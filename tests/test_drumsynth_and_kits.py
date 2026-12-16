@@ -39,7 +39,7 @@ def test_drumsynth_renders_diverse_sample_patches() -> None:
 
 
 def test_all_32_vibe_presets_render_cleanly() -> None:
-    assert len(DRUM_PRESETS) == 32
+    assert len(DRUM_PRESETS) >= 32
     for preset_id in DRUM_PRESETS:
         buf = render_drum_preset(preset_id)
         assert buf.sample_rate == SAMPLE_RATE

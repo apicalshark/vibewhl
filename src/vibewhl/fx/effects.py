@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Literal
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+
+if TYPE_CHECKING:
+    from vibewhl.core.automation import AutomationLane
+    from vibewhl.core.timeline import Timeline
 
 # Tempo-synced note lengths in beats (quarter note = 1.0 beat)
 _NOTE_BEATS: dict[str, float] = {
@@ -388,3 +392,393 @@ def multitap_echo(
             wet[0, d_n:] += x[0, :-d_n] * g_l
             wet[1, d_n:] += x[1, :-d_n] * g_r
     return _wet_dry(x, wet, mix)
+
+
+def auto_pan(
+    buf: AudioBuffer,
+    *,
+    bpm: float | None = None,
+    note: str = "2n",
+    rate_hz: float | None = None,
+    depth: float = 0.85,
+    phase_deg: float = 0.0,
+) -> AudioBuffer:
+    """Tempo-synced constant-power stereo pendulum auto-panner.
+
+    `note` sets the duration of one full L -> R -> L cycle when `rate_hz` is None.
+    """
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+    if rate_hz is not None:
+        freq = max(0.01, float(rate_hz))
+    else:
+        cycle_sec = note_value_to_seconds(note, float(bpm or 120.0))
+        freq = 1.0 / max(1e-4, cycle_sec)
+
+    t = np.arange(buf.num_samples, dtype=np.float64) / SAMPLE_RATE
+    d = float(np.clip(depth, 0.0, 1.0))
+    pan = d * np.sin(2.0 * np.pi * freq * t + np.deg2rad(phase_deg))
+    angles = (pan + 1.0) * (np.pi / 4.0)
+    gl = (np.cos(angles) * np.sqrt(2.0)).astype(np.float32)
+    gr = (np.sin(angles) * np.sqrt(2.0)).astype(np.float32)
+    out = np.vstack([buf.data[0] * gl, buf.data[1] * gr])
+    return AudioBuffer(out)
+
+
+def tape_stop(
+    buf: AudioBuffer,
+    *,
+    start_sec: float | None = None,
+    duration_sec: float | None = None,
+    start_beat: float | None = None,
+    duration_beats: float | None = None,
+    timeline: Timeline | None = None,
+    curve: float = 2.0,
+    mute_after: bool = False,
+    silence_after_beats: float = 0.0,
+    silence_after_sec: float = 0.0,
+) -> AudioBuffer:
+    """Realistic vinyl brake / tape power-off pitch-down halt on a window of `buf`."""
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+    n = buf.num_samples
+
+    end_beat_val: float | None = None
+    if start_beat is not None and timeline is not None:
+        s0 = timeline.beats_to_samples(start_beat)
+    else:
+        s0 = round(float(start_sec or 0.0) * SAMPLE_RATE)
+
+    if duration_beats is not None and timeline is not None:
+        start_b = float(start_beat) if start_beat is not None else 0.0
+        end_beat_val = start_b + float(duration_beats)
+        dur_n = timeline.beats_to_samples(end_beat_val) - timeline.beats_to_samples(start_b)
+    else:
+        dur_n = round(float(duration_sec if duration_sec is not None else 0.65) * SAMPLE_RATE)
+
+    s0 = max(0, min(n, s0))
+    rem = n - s0
+    if rem < 16 or dur_n <= 0:
+        return AudioBuffer(buf.data.copy())
+    dur_n = max(16, min(rem, dur_n))
+
+    out = buf.data.astype(np.float64).copy()
+    idx = np.arange(n, dtype=np.float64)
+
+    # Playback speed decelerates smoothly from 1.0 -> 0.0
+    u = np.linspace(0.0, 1.0, dur_n, dtype=np.float64)
+    speed = np.power(1.0 - u, max(0.5, float(curve)))
+    read_pos = np.clip(s0 + np.cumsum(speed), 0.0, n - 1.0)
+
+    stopped = np.vstack([
+        np.interp(read_pos, idx, buf.data[0].astype(np.float64)),
+        np.interp(read_pos, idx, buf.data[1].astype(np.float64)),
+    ])
+    # Click-free fade-out at the final halt
+    fade_n = min(dur_n // 3, max(16, round(0.012 * SAMPLE_RATE)))
+    stopped[:, -fade_n:] *= np.linspace(1.0, 0.0, fade_n, dtype=np.float64)[np.newaxis, :]
+    out[:, s0 : s0 + dur_n] = stopped
+
+    stop_end = s0 + dur_n
+    if mute_after:
+        out[:, stop_end:] = 0.0
+    else:
+        if silence_after_beats > 0.0 and timeline is not None:
+            if end_beat_val is not None:
+                sil_n = timeline.beats_to_samples(
+                    end_beat_val + float(silence_after_beats)
+                ) - timeline.beats_to_samples(end_beat_val)
+            else:
+                sil_n = timeline.beats_to_samples(silence_after_beats)
+        else:
+            sil_n = round(max(0.0, float(silence_after_sec)) * SAMPLE_RATE)
+        resume = min(n, stop_end + sil_n)
+        if resume > stop_end:
+            out[:, stop_end:resume] = 0.0
+        if resume < n:
+            fi = min(n - resume, round(0.005 * SAMPLE_RATE))
+            if fi > 1:
+                out[:, resume : resume + fi] *= np.linspace(0.0, 1.0, fi, dtype=np.float64)[
+                    np.newaxis, :
+                ]
+
+    return AudioBuffer(np.clip(out, -4.0, 4.0).astype(np.float32))
+
+
+def stutter_glitch(
+    buf: AudioBuffer,
+    *,
+    start_beat: float,
+    duration_beats: float,
+    timeline: Timeline,
+    slice_note: str = "16n",
+    accelerate: bool = False,
+    bits: float = 6.0,
+    sample_rate_div: int = 4,
+    mix: float = 1.0,
+) -> AudioBuffer:
+    """Rhythmic glitch / bitcrush stutter effect applied cleanly within a beat window."""
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+    n = buf.num_samples
+    s0 = max(0, min(n, timeline.beats_to_samples(start_beat)))
+    s1 = max(s0, min(n, timeline.beats_to_samples(start_beat + duration_beats)))
+    win_n = s1 - s0
+    if win_n < 32:
+        return AudioBuffer(buf.data.copy())
+
+    slice_sec = note_value_to_seconds(slice_note, timeline.bpm)
+    base_slice_n = max(32, round(slice_sec * SAMPLE_RATE))
+    src = buf.data[:, s0:s1].astype(np.float64)
+    wet = np.zeros_like(src)
+
+    pos = 0
+    step_idx = 0
+    while pos < win_n:
+        cur_len = base_slice_n
+        if accelerate and pos >= win_n // 2:
+            cur_len = max(32, base_slice_n // 2)
+        take = min(cur_len, win_n - pos)
+        # Capture fresh source every 2 beats, repeat stutter in between
+        anchor = (pos // max(1, base_slice_n * 4)) * (base_slice_n * 4)
+        seg = src[:, anchor : anchor + take].copy()
+        if seg.shape[1] < take:
+            seg = np.pad(seg, ((0, 0), (0, take - seg.shape[1])))
+        # Click-free micro-fade on each stutter slice
+        mf = min(take // 4, max(4, round(0.0015 * SAMPLE_RATE)))
+        if mf > 1:
+            seg[:, :mf] *= np.linspace(0.0, 1.0, mf)[np.newaxis, :]
+            seg[:, -mf:] *= np.linspace(1.0, 0.0, mf)[np.newaxis, :]
+        # Alternate stereo glitch panning subtly
+        if step_idx % 2 == 1:
+            seg[0] *= 0.72
+        else:
+            seg[1] *= 0.72
+        wet[:, pos : pos + take] = seg
+        pos += take
+        step_idx += 1
+
+    # Apply bitcrush & sample-rate decimation to the stuttered window
+    crushed = bitcrusher(
+        AudioBuffer(wet.astype(np.float32)),
+        bits=bits,
+        sample_rate_div=sample_rate_div,
+        mix=1.0,
+    ).data.astype(np.float64)
+
+    m = float(np.clip(mix, 0.0, 1.0))
+    out = buf.data.astype(np.float64).copy()
+    out[:, s0:s1] = src * (1.0 - m) + crushed * m
+    return AudioBuffer(np.clip(out, -4.0, 4.0).astype(np.float32))
+
+
+def trance_gate(
+    buf: AudioBuffer,
+    *,
+    bpm: float,
+    note: str = "16n",
+    duty: float = 0.55,
+    depth: float = 1.0,
+    attack_ms: float = 1.5,
+    release_ms: float = 3.5,
+    pattern: Sequence[float] | None = None,
+) -> AudioBuffer:
+    """Tempo-synced rhythmic gate/chopper for tight 16th/32nd staccato guitars & synths."""
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+    n = buf.num_samples
+    step_sec = note_value_to_seconds(note, bpm)
+    step_n = max(16, round(step_sec * SAMPLE_RATE))
+    d = float(np.clip(depth, 0.0, 1.0))
+    duty_c = float(np.clip(duty, 0.05, 0.98))
+    att_n = max(1, round(attack_ms * 0.001 * SAMPLE_RATE))
+    rel_n = max(1, round(release_ms * 0.001 * SAMPLE_RATE))
+
+    pat = [float(np.clip(v, 0.0, 1.0)) for v in pattern] if pattern else [1.0]
+    gate = np.full(n, 1.0 - d, dtype=np.float32)
+
+    num_steps = (n + step_n - 1) // step_n
+    for i in range(num_steps):
+        amp = pat[i % len(pat)]
+        if amp <= 1e-4:
+            continue
+        s0 = i * step_n
+        on_len = min(n - s0, max(2, round(step_n * duty_c)))
+        if on_len <= 0:
+            continue
+        env = np.full(on_len, amp, dtype=np.float32)
+        a = min(on_len // 2, att_n)
+        r = min(on_len // 2, rel_n)
+        if a > 1:
+            env[:a] *= np.linspace(0.0, 1.0, a, dtype=np.float32)
+        if r > 1:
+            env[-r:] *= np.linspace(1.0, 0.0, r, dtype=np.float32)
+        gate[s0 : s0 + on_len] = (1.0 - d) + d * env
+
+    return AudioBuffer(buf.data * gate[np.newaxis, :])
+
+
+def automated_filter(
+    buf: AudioBuffer,
+    *,
+    mode: Literal["lowpass", "highpass", "bandpass"] = "highpass",
+    cutoff_lane: AutomationLane,
+    timeline: Timeline,
+    high_cutoff_lane: AutomationLane | None = None,
+    mix_lane: AutomationLane | None = None,
+    q: float = 1.6,
+    order: int = 2,
+    hop: int = 512,
+) -> AudioBuffer:
+    """Click-free time-varying LP/HP/BP filter sweep driven by AutomationLane(s).
+
+    - For `highpass`, cutoffs <= 22 Hz are transparently bypassed.
+    - For `lowpass`, cutoffs >= 19500 Hz are transparently bypassed.
+    - For `bandpass`, pass both `cutoff_lane` (low edge) and `high_cutoff_lane` (high edge)
+      to sweep e.g. narrow radio (600-2200 Hz) to full bandwidth (20-20000 Hz), or omit
+      `high_cutoff_lane` to sweep a resonant center frequency with bandwidth `fc / q`.
+    """
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+    n = buf.num_samples
+    x = buf.data.astype(np.float64)
+    fc_curve = cutoff_lane.evaluate(timeline, n, default=20.0 if mode == "highpass" else 20000.0)
+    hi_curve = (
+        high_cutoff_lane.evaluate(timeline, n, default=20000.0)
+        if high_cutoff_lane is not None
+        else None
+    )
+    mix_curve = mix_lane.evaluate(timeline, n, default=1.0) if mix_lane is not None else None
+
+    out = np.zeros_like(x)
+    ord_clamped = max(1, min(4, int(order)))
+    block_size = max(16, int(hop))
+    zi: np.ndarray | None = None
+    prev_sos: np.ndarray | None = None
+    prev_bypass = True
+
+    for start in range(0, n, block_size):
+        end = min(n, start + block_size)
+        seg_len = end - start
+        mid = min(n - 1, start + seg_len // 2)
+        m = float(np.clip(mix_curve[mid], 0.0, 1.0)) if mix_curve is not None else 1.0
+        fc = float(fc_curve[mid])
+        seg = x[:, start:end]
+
+        bypass = m <= 1e-4
+        if not bypass:
+            if (mode == "highpass" and fc <= 22.0) or (mode == "lowpass" and fc >= 19500.0):
+                bypass = True
+            elif mode == "bandpass" and hi_curve is not None:
+                f_hi = float(hi_curve[mid])
+                if fc <= 25.0 and f_hi >= 19500.0:
+                    bypass = True
+
+        if bypass:
+            proc = seg
+            if not prev_bypass and prev_sos is not None and zi is not None and seg_len > 1:
+                xf = min(seg_len, 32)
+                tail, _ = signal.sosfilt(prev_sos, seg[:, :xf], axis=1, zi=zi)
+                ramp = np.linspace(0.0, 1.0, xf, dtype=np.float64)[np.newaxis, :]
+                proc = seg.copy()
+                proc[:, :xf] = tail * (1.0 - ramp) + seg[:, :xf] * ramp
+            zi = None
+            prev_sos = None
+            prev_bypass = True
+        else:
+            if mode == "highpass":
+                c = float(np.clip(fc, 22.0, SAMPLE_RATE * 0.45))
+                sos = signal.butter(ord_clamped, c, btype="highpass", fs=SAMPLE_RATE, output="sos")
+            elif mode == "lowpass":
+                c = float(np.clip(fc, 30.0, SAMPLE_RATE * 0.45))
+                sos = signal.butter(ord_clamped, c, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+            elif mode == "bandpass":
+                if hi_curve is not None:
+                    lo = float(np.clip(fc, 25.0, SAMPLE_RATE * 0.42))
+                    hi = float(np.clip(float(hi_curve[mid]), lo + 40.0, SAMPLE_RATE * 0.46))
+                else:
+                    c = float(np.clip(fc, 40.0, SAMPLE_RATE * 0.43))
+                    bw = c / max(0.35, float(q))
+                    lo = float(np.clip(c - bw * 0.5, 25.0, SAMPLE_RATE * 0.41))
+                    hi = float(np.clip(c + bw * 0.5, lo + 40.0, SAMPLE_RATE * 0.46))
+                sos = signal.butter(
+                    ord_clamped, [lo, hi], btype="bandpass", fs=SAMPLE_RATE, output="sos"
+                )
+            else:
+                raise ValueError(f"Unknown automated_filter mode '{mode}'.")
+
+            if zi is None or zi.shape[0] != sos.shape[0]:
+                base_zi = signal.sosfilt_zi(sos)
+                zi = np.stack([base_zi * seg[0, 0], base_zi * seg[1, 0]], axis=1)
+            wet, zi = signal.sosfilt(sos, seg, axis=1, zi=zi)
+            prev_sos = sos
+            proc = seg * (1.0 - m) + wet * m
+            if prev_bypass and seg_len > 1:
+                xf = min(seg_len, 32)
+                ramp = np.linspace(0.0, 1.0, xf, dtype=np.float64)[np.newaxis, :]
+                proc[:, :xf] = seg[:, :xf] * (1.0 - ramp) + proc[:, :xf] * ramp
+            prev_bypass = False
+
+        out[:, start:end] = proc
+
+    return AudioBuffer(np.clip(out, -4.0, 4.0).astype(np.float32))
+
+
+def hard_cut(
+    buf: AudioBuffer,
+    *,
+    cut_sec: float | None = None,
+    cut_beat: float | None = None,
+    timeline: Timeline | None = None,
+    fade_ms: float = 15.0,
+) -> AudioBuffer:
+    """Abruptly cut audio (including reverb/delay tails) to exact digital silence (0.0)."""
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+    n = buf.num_samples
+    if cut_beat is not None and timeline is not None:
+        c_idx = timeline.beats_to_samples(cut_beat)
+    else:
+        c_idx = round(float(cut_sec or 0.0) * SAMPLE_RATE)
+
+    c_idx = max(0, min(n, c_idx))
+    out = buf.data.copy()
+    if c_idx >= n:
+        return AudioBuffer(out)
+
+    fade_n = min(n - c_idx, max(0, round(float(fade_ms) * 0.001 * SAMPLE_RATE)))
+    if fade_n > 1:
+        ramp = np.linspace(1.0, 0.0, fade_n, dtype=np.float32)
+        out[:, c_idx : c_idx + fade_n] *= ramp[np.newaxis, :]
+    out[:, c_idx + fade_n :] = 0.0
+    return AudioBuffer(out)
+
+
+def windowed_fx(
+    buf: AudioBuffer,
+    *,
+    start_beat: float,
+    end_beat: float,
+    timeline: Timeline,
+    fn: Callable[[AudioBuffer], AudioBuffer],
+    fade_ms: float = 10.0,
+) -> AudioBuffer:
+    """Apply `fn` (e.g. an FXChain or effect callable) only within `[start_beat, end_beat)`."""
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+    n = buf.num_samples
+    s0 = max(0, min(n, timeline.beats_to_samples(start_beat)))
+    s1 = max(s0, min(n, timeline.beats_to_samples(end_beat)))
+    if s1 <= s0:
+        return AudioBuffer(buf.data.copy())
+
+    wet = fn(buf).pad_or_trim(n).data
+    mask = np.zeros(n, dtype=np.float32)
+    mask[s0:s1] = 1.0
+    fade_n = min((s1 - s0) // 2, max(0, round(float(fade_ms) * 0.001 * SAMPLE_RATE)))
+    if fade_n > 1:
+        mask[s0 : s0 + fade_n] = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+        mask[s1 - fade_n : s1] = np.linspace(1.0, 0.0, fade_n, dtype=np.float32)
+
+    out = buf.data * (1.0 - mask[np.newaxis, :]) + wet * mask[np.newaxis, :]
+    return AudioBuffer(out.astype(np.float32))

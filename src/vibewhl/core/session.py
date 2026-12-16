@@ -21,7 +21,7 @@ from vibewhl.core.automation import (
 from vibewhl.core.buffer import AudioBuffer
 from vibewhl.core.timeline import Timeline
 from vibewhl.fx.chain import FXChain
-from vibewhl.fx.master import master_bus
+from vibewhl.fx.master import master_bus, resolve_master_look
 from vibewhl.fx.routing import sidechain_duck
 
 
@@ -180,6 +180,7 @@ class Session:
         *,
         fx: FXChain | None = None,
         gain_db: float = 0.0,
+        volume_automation: AutomationLane | None = None,
         mute: bool = False,
     ) -> Bus:
         """Create a shared Send/Return Aux Bus (e.g., Concert Hall Reverb, Ping-Pong Delay)."""
@@ -187,6 +188,7 @@ class Session:
             name=name,
             fx=fx,
             gain_db=gain_db,
+            volume_automation=volume_automation,
             is_aux=True,
             mute=mute,
         )
@@ -259,8 +261,12 @@ class Session:
         *,
         target_lufs: float = -10.5,
         ceiling_dbtp: float = -1.0,
+        master_look: str | None = None,
     ) -> RenderBundle:
         """Render all tracks, buses, aux returns, automation, sidechains, and master bus."""
+        # Validate master_look before mutating out_dir or writing stems
+        resolved_look = resolve_master_look(master_look)
+
         out_root = Path(out_dir)
         stems_dir = out_root / "stems"
         stems_dir.mkdir(parents=True, exist_ok=True)
@@ -377,6 +383,8 @@ class Session:
                 aux_buf = bus.fx.process(aux_buf).pad_or_trim(total)
             if abs(bus.gain_db) > 1e-6:
                 aux_buf = aux_buf.apply_gain_db(bus.gain_db)
+            if bus.volume_automation is not None:
+                aux_buf = apply_volume_automation(aux_buf, bus.volume_automation, tl)
             rendered_buses[b_name] = aux_buf
             mix_raw = mix_raw.mix(aux_buf)
 
@@ -388,6 +396,7 @@ class Session:
             mix_raw,
             target_lufs=target_lufs,
             ceiling_dbtp=ceiling_dbtp,
+            look=resolved_look,
         )
         mix_path = mix_mastered.save_wav(out_root / "mix.wav")
 
