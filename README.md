@@ -185,28 +185,6 @@ uv build
 
 ---
 
-## Publishing to PyPI (GitHub Actions OIDC)
-
-This repository includes two GitHub Actions workflows:
-
-- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — Runs Ruff linting, `pytest` across Linux & macOS on Python 3.11 and 3.12, `uv build`, `twine check --strict`, and an isolated wheel smoke test.
-- [`.github/workflows/publish.yml`](.github/workflows/publish.yml) — Verifies the release tag matches `pyproject.toml`, runs lint & tests, builds distributions, and publishes via **PyPI Trusted Publishing (OIDC)** without storing API tokens.
-
-### One-Time Setup
-
-1. Create a GitHub repository and push this codebase.
-2. In your GitHub repo settings, create two environments: **`pypi`** and **`testpypi`**.
-3. On [PyPI](https://pypi.org/manage/account/publishing/) (and optionally [TestPyPI](https://test.pypi.org/manage/account/publishing/)), add a **Pending Publisher**:
-   - **PyPI Project Name:** `vibewhl`
-   - **Owner:** your GitHub username/org (e.g. `apicalshark`)
-   - **Repository name:** your repo name (e.g. `vibewhl`)
-   - **Workflow name:** `publish.yml`
-   - **Environment name:** `pypi` (or `testpypi` on TestPyPI)
-4. Test with **Actions → Publish to PyPI → Run workflow** (`testpypi: true`).
-5. For a production release, bump `version` in `pyproject.toml`, tag `vX.Y.Z`, and publish a GitHub Release—the workflow automatically publishes to PyPI with PEP 740 attestations.
-
----
-
 ## License
 
 `vibewhl` is licensed under the **GNU General Public License v3.0 or later** ([`LICENSE`](LICENSE)).
