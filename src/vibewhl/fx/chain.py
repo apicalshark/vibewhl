@@ -635,6 +635,31 @@ class FXChain:
             )
         )
 
+    def dynamic_eq(
+        self,
+        freq_hz: float = 3200.0,
+        *,
+        q: float = 1.4,
+        threshold_db: float = -24.0,
+        max_cut_db: float = 5.0,
+        ratio: float = 3.0,
+        attack_ms: float = 8.0,
+        release_ms: float = 90.0,
+    ) -> FXChain:
+        """Dynamic EQ: attenuates a target band only when its energy exceeds `threshold_db`."""
+        return self.add_stage(
+            lambda b: _ext_fx.dynamic_eq(
+                b,
+                freq_hz=freq_hz,
+                q=q,
+                threshold_db=threshold_db,
+                max_cut_db=max_cut_db,
+                ratio=ratio,
+                attack_ms=attack_ms,
+                release_ms=release_ms,
+            )
+        )
+
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         """Process `buf` through all stages in order."""
         if not self._stages or buf.num_samples == 0:

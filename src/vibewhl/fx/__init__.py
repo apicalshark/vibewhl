@@ -4,6 +4,7 @@ from vibewhl.fx.chain import FXChain
 from vibewhl.fx.effects import (
     auto_pan,
     automated_filter,
+    dynamic_eq,
     hard_cut,
     stutter_glitch,
     tape_stop,
@@ -35,6 +36,7 @@ __all__ = [
     "automated_filter",
     "de_harsh_eq",
     "ducked_dark_echo",
+    "dynamic_eq",
     "dynamic_vocal_pocket",
     "get_channel_chain",
     "goal_knob",

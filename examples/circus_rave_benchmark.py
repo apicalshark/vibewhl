@@ -508,30 +508,65 @@ def main() -> None:
                     vel = 104 if step % 4 == 0 else (86 if step % 2 == 0 else 64)
                     drums_notes.append(n(CHH, b(bar, bt), 0.12, vel))
             else:
-                # Bars 1-8: crisp off-beat hat accents only so space stays ultra-dry
+                # Bars 1-8: crisp off-beat hat accents + playful 16th ghost hat skips in bars 5-8
                 for bt in (0.5, 1.5, 2.5, 3.5):
                     drums_notes.append(n(CHH, b(bar, bt), 0.12, 82))
+                if i >= 4:
+                    for bt in (0.75, 2.25, 2.75):
+                        drums_notes.append(n(CHH, b(bar, bt), 0.10, 68))
+            # Crisp percussion micro-fills at Verse 1 bars 4, 8, and 12 (snare/clap/rim turnaround!)
+            if i == 3:
+                drums_notes.append(n(PERC, b(bar, 2.50), 0.12, 92))
+                drums_notes.append(n(SNARE, b(bar, 3.50), 0.12, 98))
+                drums_notes.append(n(CLAP, b(bar, 3.75), 0.12, 108))
+            elif i == 7:
+                drums_notes.append(n(PERC, b(bar, 2.25), 0.12, 90))
+                drums_notes.append(n(PERC, b(bar, 2.50), 0.12, 96))
+                drums_notes.append(n(SNARE, b(bar, 3.50), 0.10, 106))
+                drums_notes.append(n(SNARE, b(bar, 3.75), 0.10, 114))
+                drums_notes.append(n(SNARE, b(bar, 3.875), 0.10, 120))
+            elif i == 11:
+                for idx_f, (bt_f, pad_f, vel_f) in enumerate(
+                    ((3.25, PERC, 96), (3.50, SNARE, 106), (3.625, CLAP, 102), (3.75, SNARE, 116))
+                ):
+                    drums_notes.append(n(pad_f, b(bar, bt_f), 0.10, vel_f + idx_f))
         else:
             drums_notes.append(n(SNARE, b(bar, 1.0), 0.20, 114))
             for step in range(8):
                 drums_notes.append(n(CHH, b(bar, step * 0.25), 0.12, 92))
 
-        # Tight Staccato Pluck Bass (syncopated 16th/8th bounce)
-        for bt in (0.0, 0.75, 1.5, 2.0, 2.75, 3.5):
+        # Tight Staccato Pluck Bass: evolving 16th-note syncopation + playful turnaround licks!
+        bass_pat = (
+            (0.0, 0.75, 1.5, 2.0, 2.75, 3.5)
+            if i < 4
+            else (0.0, 0.5, 0.75, 1.5, 2.0, 2.25, 2.75, 3.5)
+        )
+        for bt in bass_pat:
             if bt < max_bt:
-                oct_up = 12 if bt in (0.75, 2.75) else 0
-                pluck_bass_notes.append(n(bass_p + oct_up, b(bar, bt), 0.20, 114))
+                oct_up = 12 if bt in (0.75, 2.25, 2.75) else 0
+                vel_b = 114 if bt in (0.0, 1.5, 2.0) else 98
+                pluck_bass_notes.append(n(bass_p + oct_up, b(bar, bt), 0.18, vel_b))
+        # Playful 16th-note bass pickup licks at bars 3, 7, 11!
+        if i in (2, 6, 10):
+            for bt_l, semi in ((3.25, 3), (3.50, 5), (3.75, 7)):
+                pluck_bass_notes.append(n(bass_p + semi, b(bar, bt_l), 0.16, 102))
 
-        # Release-Cut Staccato Piano: 16th-note syncopated mechanical chords
-        piano_pattern = (0.0, 0.5, 0.75, 1.25, 1.5, 2.0, 2.5, 3.0, 3.25)
+        # Release-Cut Staccato Piano: evolving 16th-note syncopated chords & ghost accents!
+        if i < 4:
+            piano_pattern = (0.0, 0.5, 0.75, 1.25, 1.5, 2.0, 2.5, 3.0, 3.25)
+        elif i < 8:
+            piano_pattern = (0.0, 0.25, 0.75, 1.0, 1.5, 1.75, 2.25, 2.5, 3.0, 3.25)
+        else:
+            piano_pattern = (0.0, 0.5, 0.75, 1.25, 1.5, 2.0, 2.25, 2.75, 3.0, 3.5, 3.75)
         voicing = ch.voicing(octave=4, spread=False)
         for bt in piano_pattern:
             if bt < max_bt:
                 # Leave Bar 9, 11, 13, 15 beats 3-4 clean for Cartoon SFX gaps!
                 if i in (1, 3, 5, 7) and bt >= 2.75:
                     continue
+                is_ghost = bt in (0.25, 1.75, 2.25, 3.75)
                 for p in voicing:
-                    staccato_piano_notes.append(n(p, b(bar, bt), 0.16, 108))
+                    staccato_piano_notes.append(n(p + (12 if bt == 3.75 else 0), b(bar, bt), 0.15, 92 if is_ghost else 108))
 
         # Chopped / Stutter Electric Guitar alternating L / R in 16th/32nd gated riffs
         gtr_voicing = [bass_p + 12, bass_p + 19]  # Power chord 5th
@@ -1256,13 +1291,12 @@ def main() -> None:
         curve="linear",
     )
 
-    # Submix Buses (LYNX Channel Chain Presets + Goal Knobs + Anti-Harshness EQ)
+    # Submix Buses (LYNX Channel Chains + Genuine Dynamic EQ 2.8/4.6 kHz + Tight Balanced Low-End!)
     session.add_bus(
         "kick_bus",
-        gain_db=+2.0,
+        gain_db=+1.5,
         fx=FXChain()
         .mono_below(120.0)
-        .low_shelf(95.0, +2.0)
         .peak_eq(2800.0, -2.0, q=1.5)
         .automated_filter(mode="bandpass", cutoff_lane=bridge_low_lane, high_cutoff_lane=bridge_high_lane, timeline=tl)
         .compressor(threshold_db=-8.0, ratio=3.5, attack_ms=4.0, release_ms=45.0),
@@ -1272,12 +1306,13 @@ def main() -> None:
         "drums_bus",
         fx=get_channel_chain("tight_kit", bpm=BPM)
         .highpass(90.0)
+        .dynamic_eq(freq_hz=4600.0, q=1.5, threshold_db=-24.0, max_cut_db=3.5, ratio=3.0, attack_ms=6.0, release_ms=80.0)
         .automated_filter(mode="bandpass", cutoff_lane=bridge_low_lane, high_cutoff_lane=bridge_high_lane, timeline=tl),
         volume_automation=climax_gate_lane,
     )
     session.add_bus(
         "bass_bus",
-        gain_db=+1.8,
+        gain_db=-1.0,
         fx=get_channel_chain("round_low", bpm=BPM)
         .mono_below(130.0)
         .automated_filter(mode="bandpass", cutoff_lane=bridge_low_lane, high_cutoff_lane=bridge_high_lane, timeline=tl),
@@ -1287,9 +1322,10 @@ def main() -> None:
         "synths_bus",
         fx=FXChain()
         .highpass(130.0)
-        .peak_eq(300.0, -2.2, q=1.0)
-        .peak_eq(2900.0, -1.5, q=1.6)
-        .high_shelf(7500.0, +2.0)
+        .peak_eq(310.0, -2.0, q=1.1)
+        # Genuine Dynamic EQ taming 2.8 kHz & 4.6 kHz bursts (especially 1:05-1:18 & 1:42-2:24!)
+        .dynamic_eq(freq_hz=2800.0, q=1.5, threshold_db=-24.0, max_cut_db=5.0, ratio=3.5, attack_ms=6.0, release_ms=85.0)
+        .dynamic_eq(freq_hz=4600.0, q=1.5, threshold_db=-26.0, max_cut_db=4.5, ratio=3.5, attack_ms=6.0, release_ms=85.0)
         .automated_filter(mode="bandpass", cutoff_lane=bridge_low_lane, high_cutoff_lane=bridge_high_lane, timeline=tl)
         # Warm Tube Saturation on Synth Bus during Final Chorus & Outro (keeping silky highs intact!)
         .windowed(
@@ -1303,13 +1339,14 @@ def main() -> None:
     session.add_bus(
         "leads_bus",
         fx=FXChain()
-        .highpass(180.0)
-        .peak_eq(2900.0, -1.5, q=1.6)
-        .high_shelf(7000.0, +2.5)
-        .stereo_width(1.22)
+        .highpass(170.0)
+        .dynamic_eq(freq_hz=2800.0, q=1.5, threshold_db=-22.0, max_cut_db=4.5, ratio=3.5, attack_ms=6.0, release_ms=80.0)
+        .dynamic_eq(freq_hz=4600.0, q=1.6, threshold_db=-24.0, max_cut_db=4.5, ratio=3.5, attack_ms=6.0, release_ms=80.0)
+        .high_shelf(7500.0, +1.5)
+        .stereo_width(1.12)
         .add_stage(
             lambda buf: ducked_dark_echo(
-                buf, bpm=BPM, note="8n.", feedback=0.28, mix=0.16, hp_hz=350.0, lp_hz=7200.0, duck_amount=0.42
+                buf, bpm=BPM, note="8n.", feedback=0.26, mix=0.14, hp_hz=350.0, lp_hz=6800.0, duck_amount=0.45
             )
         )
         .automated_filter(mode="bandpass", cutoff_lane=bridge_low_lane, high_cutoff_lane=bridge_high_lane, timeline=tl)
@@ -1358,88 +1395,117 @@ def main() -> None:
         volume_automation=v2_energy_lane,
     )
 
-    # Track Strip Placement
-    session.add_track("kick", kick_buf, gain_db=+2.5, bus="kick_bus")
+    # Subtle Verse 1 playful LPF sweep on chopped guitar & calliope (opening/closing across bars 1-16!)
+    v1_filter_lane = AutomationLane.from_pairs(
+        [
+            (0.0, 19500.0),
+            (b(V1_BAR, 0.0), 2200.0),
+            (b(V1_BAR + 4, 0.0), 5400.0),
+            (b(V1_BAR + 8, 0.0), 2600.0),
+            (b(V1_BAR + 14, 0.0), 7800.0),
+            (b(PRE1_BAR, 0.0), 19500.0),
+            (b(TOTAL_BARS, 0.0), 19500.0),
+        ],
+        curve="smooth",
+    )
+
+    # Track Strip Placement — Clear 3D Front-to-Back Depth!
+    # FOREGROUND (focused center, crisp, drier): Kick, Sub/Grit Bass, Dual Main Leads, Circus Lead
+    session.add_track("kick", kick_buf, gain_db=+2.0, bus="kick_bus")
     session.add_track("drums_perc", drums_buf, gain_db=+0.5, bus="drums_bus", sends={"plate": -12.0})
     session.add_track(
         "cymbal_wall",
         cymbal_wall_buf,
-        gain_db=-4.5,
-        width=1.35,
-        fx=FXChain().highpass(4500.0).high_shelf(9500.0, +1.0).lowpass(16000.0),
+        gain_db=-5.0,
+        width=1.45,
+        fx=FXChain()
+        .highpass(4500.0)
+        .dynamic_eq(freq_hz=5200.0, q=1.4, threshold_db=-26.0, max_cut_db=4.0, ratio=3.5)
+        .lowpass(15000.0),
         bus="drums_bus",
-        sends={"plate": -8.5},
+        sends={"plate": -6.5},
     )
 
-    session.add_track("sub_bass", sub_bass_buf, gain_db=+0.5, fx=FXChain().lowpass(125.0), bus="bass_bus")
+    session.add_track("sub_bass", sub_bass_buf, gain_db=-1.5, fx=FXChain().lowpass(115.0), bus="bass_bus")
     session.add_track("grit_saw_bass", grit_bass_buf, gain_db=-1.0, bus="bass_bus")
-    session.add_track("pluck_bass", pluck_bass_buf, gain_db=+0.5, bus="bass_bus")
+    session.add_track("pluck_bass", pluck_bass_buf, gain_db=0.0, bus="bass_bus")
 
+    # BACKGROUND (pushed back ~3 dB, softened highs, wider stereo, deeper reverb send!)
     session.add_track(
         "supersaw_chords",
         supersaw_chords_buf,
-        gain_db=-1.5,
-        width=1.45,
+        gain_db=-4.5,
+        width=1.55,
+        fx=FXChain().lowpass(7200.0).high_shelf(5500.0, -2.0),
         bus="synths_bus",
-        sends={"plate": -9.0},
+        sends={"plate": -5.5},
     )
+    # FOREGROUND LEADS (dry, focused, front-plane!)
     session.add_track(
         "circus_lead",
         circus_lead_buf,
-        gain_db=+1.8,
-        width=1.15,
+        gain_db=+2.2,
+        width=1.08,
         bus="leads_bus",
-        sends={"plate": -8.0, "delay": -11.0},
+        sends={"plate": -11.5, "delay": -12.5},
     )
     session.add_track(
         "lead_l_pulse",
         lead_l_buf,
-        gain_db=+1.2,
-        pan=-0.38,
+        gain_db=+1.8,
+        pan=-0.26,
         bus="leads_bus",
-        sends={"plate": -9.0, "delay": -11.0},
+        sends={"plate": -12.0, "delay": -12.5},
     )
     session.add_track(
         "lead_r_formant",
         lead_r_buf,
-        gain_db=+1.4,
-        pan=+0.38,
+        gain_db=+2.0,
+        pan=+0.26,
         bus="leads_bus",
-        sends={"plate": -9.0, "delay": -11.0},
+        sends={"plate": -12.0, "delay": -12.5},
     )
+    # BACKGROUND SHIMMER LAYER
     session.add_track(
         "screaming_lead",
         screaming_lead_buf,
-        gain_db=-2.8,
-        width=1.25,
-        fx=FXChain().highpass(550.0).lowpass(12000.0),
+        gain_db=-4.8,
+        width=1.42,
+        fx=FXChain()
+        .highpass(550.0)
+        .dynamic_eq(freq_hz=3600.0, q=1.5, threshold_db=-24.0, max_cut_db=4.5, ratio=3.5)
+        .lowpass(9500.0),
         bus="leads_bus",
-        sends={"plate": -8.0, "delay": -10.5},
+        sends={"plate": -6.0, "delay": -9.5},
     )
 
     session.add_track(
         "staccato_piano",
         staccato_piano_buf,
-        gain_db=+2.2,
-        pan=-0.12,
-        fx=FXChain().highpass(180.0).peak_eq(300.0, -2.0, q=1.0).high_shelf(6500.0, +3.0),
+        gain_db=+1.8,
+        pan=-0.14,
+        fx=FXChain().highpass(180.0).peak_eq(300.0, -1.8, q=1.0).high_shelf(6500.0, +2.2),
         bus="synths_bus",
+        sends={"plate": -11.0},
     )
     session.add_track(
         "sustain_piano",
         sustain_piano_buf,
-        gain_db=+1.8,
+        gain_db=+1.5,
         pan=0.0,
-        fx=FXChain().highpass(140.0).peak_eq(300.0, -1.8, q=1.0).high_shelf(6500.0, +2.0),
+        fx=FXChain().highpass(140.0).peak_eq(300.0, -1.8, q=1.0).high_shelf(6500.0, +1.5),
         bus="synths_bus",
-        sends={"plate": -7.0},
+        sends={"plate": -6.0},
     )
     session.add_track(
         "guitar_l",
         guitar_l_buf,
         gain_db=-1.5,
         pan=-0.62,
-        fx=FXChain().highpass(220.0).trance_gate(bpm=BPM, note="16n", duty=0.58),
+        fx=FXChain()
+        .highpass(220.0)
+        .automated_filter(mode="lowpass", cutoff_lane=v1_filter_lane, timeline=tl)
+        .trance_gate(bpm=BPM, note="16n", duty=0.58),
         bus="synths_bus",
     )
     session.add_track(
@@ -1447,41 +1513,64 @@ def main() -> None:
         guitar_r_buf,
         gain_db=-1.5,
         pan=+0.62,
-        fx=FXChain().highpass(220.0).trance_gate(bpm=BPM, note="16n", duty=0.58),
+        fx=FXChain()
+        .highpass(220.0)
+        .automated_filter(mode="lowpass", cutoff_lane=v1_filter_lane, timeline=tl)
+        .trance_gate(bpm=BPM, note="16n", duty=0.58),
         bus="synths_bus",
     )
-    session.add_track("calliope", calliope_buf, gain_db=-2.0, pan=0.22, bus="synths_bus", sends={"plate": -10.0})
+    session.add_track(
+        "calliope",
+        calliope_buf,
+        gain_db=-2.2,
+        pan=0.24,
+        fx=FXChain().automated_filter(mode="lowpass", cutoff_lane=v1_filter_lane, timeline=tl),
+        bus="synths_bus",
+        sends={"plate": -8.5},
+    )
     session.add_track(
         "chiptune_lead",
         chiptune_buf,
-        gain_db=+1.8,
+        gain_db=+1.2,
         pan=0.0,
-        fx=FXChain().highpass(200.0),
+        fx=FXChain()
+        .highpass(200.0)
+        .dynamic_eq(freq_hz=3000.0, q=1.5, threshold_db=-24.0, max_cut_db=5.0, ratio=4.0)
+        .dynamic_eq(freq_hz=4800.0, q=1.5, threshold_db=-26.0, max_cut_db=4.5, ratio=4.0),
         bus="leads_bus",
+        sends={"plate": -11.0},
     )
     session.add_track(
         "chiptune_arp",
         chiptune_arp_buf,
-        gain_db=-3.5,
-        pan=-0.28,
-        fx=FXChain().highpass(250.0),
+        gain_db=-5.5,
+        pan=-0.32,
+        width=1.40,
+        fx=FXChain()
+        .highpass(260.0)
+        .dynamic_eq(freq_hz=3200.0, q=1.5, threshold_db=-26.0, max_cut_db=5.0, ratio=4.0)
+        .lowpass(6200.0),
         bus="synths_bus",
+        sends={"plate": -6.5},
     )
     session.add_track(
         "wide_pad",
         wide_pad_buf,
-        gain_db=-2.5,
-        width=1.4,
+        gain_db=-4.0,
+        width=1.55,
+        fx=FXChain().lowpass(6500.0),
         bus="synths_bus",
-        sends={"plate": -6.0},
+        sends={"plate": -4.5},
     )
     session.add_track(
         "bridge_arp",
         bridge_arp_buf,
-        gain_db=-0.5,
-        pan=0.18,
+        gain_db=-2.5,
+        pan=0.22,
+        width=1.35,
+        fx=FXChain().lowpass(6800.0),
         bus="synths_bus",
-        sends={"delay": -10.0},
+        sends={"plate": -6.5, "delay": -9.0},
     )
 
     # Verse 2 Hypnosis Tracks (balanced low-end so Music Box, Coin Pendulum & Dark Pad shine without sub boom!)
@@ -1598,7 +1687,7 @@ def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".staging_", dir=OUT_DIR) as tmp_str:
         staging_dir = Path(tmp_str)
-        bundle = session.render(staging_dir, target_lufs=-5.8, ceiling_dbtp=-1.0, master_look="clarity")
+        bundle = session.render(staging_dir, target_lufs=-5.8, ceiling_dbtp=-1.0, master_look="balanced")
 
         # Post-master zero-tail gate removes any multiband IIR crossover ring so audio hits exact 0.0 (-inf dB) by +44ms!
         post_cut = FXChain().hard_cut(cut_beat=tutti_beat + (0.036 / tl.seconds_per_beat), timeline=tl, fade_ms=8.0)

@@ -782,3 +782,72 @@ def windowed_fx(
 
     out = buf.data * (1.0 - mask[np.newaxis, :]) + wet * mask[np.newaxis, :]
     return AudioBuffer(out.astype(np.float32))
+
+
+def dynamic_eq(
+    buf: AudioBuffer,
+    *,
+    freq_hz: float = 3200.0,
+    q: float = 1.4,
+    threshold_db: float = -24.0,
+    max_cut_db: float = 5.0,
+    ratio: float = 3.0,
+    attack_ms: float = 8.0,
+    release_ms: float = 90.0,
+) -> AudioBuffer:
+    """Genuine Dynamic EQ: attenuates a target frequency band ONLY when it exceeds `threshold_db`.
+
+    Uses a constant-0 dB-peak RBJ bandpass detector + subtractive dynamic bell so audio below
+    `threshold_db` passes bit-transparently with zero phase or frequency coloration.
+    """
+    if buf.num_samples == 0 or max_cut_db <= 0.0 or ratio <= 1.0:
+        return AudioBuffer(buf.data.copy())
+
+    n = buf.num_samples
+    x = buf.data.astype(np.float64)
+    fc = float(np.clip(freq_hz, 30.0, SAMPLE_RATE * 0.45))
+    q_val = float(np.clip(q, 0.25, 16.0))
+    w0 = 2.0 * np.pi * fc / SAMPLE_RATE
+    cos_w0 = np.cos(w0)
+    alpha = np.sin(w0) / (2.0 * q_val)
+
+    # Constant 0 dB peak gain bandpass biquad (unity gain & 0 rad phase at freq_hz)
+    a0 = 1.0 + alpha
+    b = np.array([alpha / a0, 0.0, -alpha / a0], dtype=np.float64)
+    a = np.array([1.0, -2.0 * cos_w0 / a0, (1.0 - alpha) / a0], dtype=np.float64)
+    band = signal.lfilter(b, a, x, axis=1)
+
+    # Stereo-linked 1 ms block envelope detector with asymmetric attack/release ballistics
+    hop = 48  # 1.0 ms @ 48 kHz
+    n_blocks = (n + hop - 1) // hop
+    pad_len = n_blocks * hop - n
+    det_mono = np.maximum(np.abs(band[0]), np.abs(band[1]))
+    if pad_len > 0:
+        det_mono = np.pad(det_mono, (0, pad_len))
+    blk_peak = det_mono.reshape(n_blocks, hop).max(axis=1)
+
+    dt = hop / float(SAMPLE_RATE)
+    att_c = float(np.exp(-dt / max(1e-4, float(attack_ms) * 0.001)))
+    rel_c = float(np.exp(-dt / max(1e-4, float(release_ms) * 0.001)))
+    env_blk = np.empty(n_blocks, dtype=np.float64)
+    cur = 0.0
+    for i in range(n_blocks):
+        v = float(blk_peak[i])
+        if v > cur:
+            cur = att_c * cur + (1.0 - att_c) * v
+        else:
+            cur = rel_c * cur + (1.0 - rel_c) * v
+        env_blk[i] = cur
+
+    env_db = 20.0 * np.log10(np.maximum(env_blk, 1e-12))
+    over_db = np.maximum(0.0, env_db - float(threshold_db))
+    cut_db = np.minimum(float(max_cut_db), over_db * (1.0 - 1.0 / float(ratio)))
+    gain_blk = np.power(10.0, -cut_db / 20.0)
+
+    # Interpolate smooth gain reduction curve back to sample rate
+    blk_pos = np.arange(n_blocks, dtype=np.float64) * hop + (hop * 0.5)
+    g_sample = np.interp(np.arange(n, dtype=np.float64), blk_pos, gain_blk)
+
+    # Subtractive dynamic bell: 0 dB change when g == 1.0, exact bell cut when g < 1.0
+    out = x - (1.0 - g_sample)[np.newaxis, :] * band
+    return AudioBuffer(np.clip(out, -4.0, 4.0).astype(np.float32))

@@ -377,3 +377,45 @@ def test_foley_very_short_durations_and_sfz_huge_release_override() -> None:
     )
     assert out.num_samples == tl.beats_to_samples(1.0)
     assert np.all(np.isfinite(out.data))
+
+
+def test_dynamic_eq_threshold_selectivity_and_transparency() -> None:
+    from vibewhl import FXChain, dynamic_eq
+
+    n = SAMPLE_RATE
+    t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
+
+    # (a) Signal well below threshold passes transparently untouched
+    quiet_sig = 0.01 * np.sin(2.0 * np.pi * 3200.0 * t)  # -40 dBFS peak
+    quiet_buf = AudioBuffer(np.vstack([quiet_sig, quiet_sig]).astype(np.float32))
+    quiet_out = dynamic_eq(quiet_buf, freq_hz=3200.0, q=1.8, threshold_db=-24.0, max_cut_db=6.0)
+    assert quiet_out.shape == quiet_buf.shape
+    assert quiet_out.data.dtype == np.float32
+    assert quiet_out.sample_rate == SAMPLE_RATE
+    assert np.allclose(quiet_out.data, quiet_buf.data, atol=1e-6)
+
+    # (b) Loud narrowband tone at freq_hz is attenuated significantly more than out-of-band tone
+    loud_in_band = 0.5 * np.sin(2.0 * np.pi * 3200.0 * t)  # -6 dBFS peak (> -24 dB threshold)
+    loud_out_band = 0.5 * np.sin(2.0 * np.pi * 200.0 * t)
+    in_buf = AudioBuffer(np.vstack([loud_in_band, loud_in_band]).astype(np.float32))
+    out_buf = AudioBuffer(np.vstack([loud_out_band, loud_out_band]).astype(np.float32))
+
+    chain = FXChain().dynamic_eq(
+        freq_hz=3200.0,
+        q=1.8,
+        threshold_db=-24.0,
+        max_cut_db=6.0,
+        ratio=4.0,
+        attack_ms=5.0,
+        release_ms=60.0,
+    )
+    res_in = chain.process(in_buf)
+    res_out = chain.process(out_buf)
+
+    # Measure steady-state RMS reduction (skip first 50ms attack settle)
+    sl = slice(round(0.05 * SAMPLE_RATE), n)
+    in_cut_db = AudioBuffer(in_buf.data[:, sl]).rms_dbfs() - AudioBuffer(res_in.data[:, sl]).rms_dbfs()
+    out_cut_db = AudioBuffer(out_buf.data[:, sl]).rms_dbfs() - AudioBuffer(res_out.data[:, sl]).rms_dbfs()
+    assert in_cut_db > 4.0, f"Expected >4 dB cut at target freq, got {in_cut_db:.2f} dB"
+    assert in_cut_db <= 6.5, f"Cut exceeded max_cut_db bound: {in_cut_db:.2f} dB"
+    assert out_cut_db < 0.3, f"Out-of-band 200Hz tone should stay untouched, got {out_cut_db:.2f} dB"
