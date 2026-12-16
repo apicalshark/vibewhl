@@ -4,9 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import dawdreamer as daw
+
+if TYPE_CHECKING:
+    from vibewhl.core.automation import AutomationLane
+    from vibewhl.core.timeline import Timeline
 import numpy as np
 from pedalboard import (
     Chorus,
@@ -469,6 +473,166 @@ class FXChain:
         """Multi-tap stereo delay (multitap echo)."""
         return self.add_stage(
             lambda b: _ext_fx.multitap_echo(b, taps_ms=taps_ms, gains=gains, mix=mix)
+        )
+
+    def auto_pan(
+        self,
+        *,
+        bpm: float | None = None,
+        note: str = "2n",
+        rate_hz: float | None = None,
+        depth: float = 0.85,
+        phase_deg: float = 0.0,
+    ) -> FXChain:
+        """Tempo-synced stereo pendulum auto-panner."""
+        return self.add_stage(
+            lambda b: _ext_fx.auto_pan(
+                b, bpm=bpm, note=note, rate_hz=rate_hz, depth=depth, phase_deg=phase_deg
+            )
+        )
+
+    def tape_stop(
+        self,
+        *,
+        start_sec: float | None = None,
+        duration_sec: float | None = None,
+        start_beat: float | None = None,
+        duration_beats: float | None = None,
+        timeline: Timeline | None = None,
+        curve: float = 2.0,
+        mute_after: bool = False,
+        silence_after_beats: float = 0.0,
+        silence_after_sec: float = 0.0,
+    ) -> FXChain:
+        """Vinyl brake / tape power-off pitch-down halt."""
+        return self.add_stage(
+            lambda b: _ext_fx.tape_stop(
+                b,
+                start_sec=start_sec,
+                duration_sec=duration_sec,
+                start_beat=start_beat,
+                duration_beats=duration_beats,
+                timeline=timeline,
+                curve=curve,
+                mute_after=mute_after,
+                silence_after_beats=silence_after_beats,
+                silence_after_sec=silence_after_sec,
+            )
+        )
+
+    def stutter_glitch(
+        self,
+        *,
+        start_beat: float,
+        duration_beats: float,
+        timeline: Timeline,
+        slice_note: str = "16n",
+        accelerate: bool = False,
+        bits: float = 6.0,
+        sample_rate_div: int = 4,
+        mix: float = 1.0,
+    ) -> FXChain:
+        """Glitch / bitcrush stutter fill within a beat window."""
+        return self.add_stage(
+            lambda b: _ext_fx.stutter_glitch(
+                b,
+                start_beat=start_beat,
+                duration_beats=duration_beats,
+                timeline=timeline,
+                slice_note=slice_note,
+                accelerate=accelerate,
+                bits=bits,
+                sample_rate_div=sample_rate_div,
+                mix=mix,
+            )
+        )
+
+    def trance_gate(
+        self,
+        *,
+        bpm: float,
+        note: str = "16n",
+        duty: float = 0.55,
+        depth: float = 1.0,
+        attack_ms: float = 1.5,
+        release_ms: float = 3.5,
+        pattern: Sequence[float] | None = None,
+    ) -> FXChain:
+        """Tempo-synced rhythmic gate/chopper."""
+        return self.add_stage(
+            lambda b: _ext_fx.trance_gate(
+                b,
+                bpm=bpm,
+                note=note,
+                duty=duty,
+                depth=depth,
+                attack_ms=attack_ms,
+                release_ms=release_ms,
+                pattern=pattern,
+            )
+        )
+
+    def automated_filter(
+        self,
+        *,
+        mode: Literal["lowpass", "highpass", "bandpass"] = "highpass",
+        cutoff_lane: AutomationLane,
+        timeline: Timeline,
+        high_cutoff_lane: AutomationLane | None = None,
+        mix_lane: AutomationLane | None = None,
+        q: float = 1.6,
+        order: int = 2,
+        hop: int = 512,
+    ) -> FXChain:
+        """Click-free time-varying LP/HP/BP filter sweep driven by AutomationLane(s)."""
+        return self.add_stage(
+            lambda b: _ext_fx.automated_filter(
+                b,
+                mode=mode,
+                cutoff_lane=cutoff_lane,
+                timeline=timeline,
+                high_cutoff_lane=high_cutoff_lane,
+                mix_lane=mix_lane,
+                q=q,
+                order=order,
+                hop=hop,
+            )
+        )
+
+    def hard_cut(
+        self,
+        *,
+        cut_sec: float | None = None,
+        cut_beat: float | None = None,
+        timeline: Timeline | None = None,
+        fade_ms: float = 15.0,
+    ) -> FXChain:
+        """Abruptly mute audio (including all reverb/delay tails) to exact digital silence (0.0)."""
+        return self.add_stage(
+            lambda b: _ext_fx.hard_cut(
+                b, cut_sec=cut_sec, cut_beat=cut_beat, timeline=timeline, fade_ms=fade_ms
+            )
+        )
+
+    def windowed(
+        self,
+        *,
+        start_beat: float,
+        end_beat: float,
+        timeline: Timeline,
+        fn: Callable[[AudioBuffer], AudioBuffer],
+        fade_ms: float = 10.0,
+    ) -> FXChain:
+        """Apply `fn` (an FXChain or callable) only within `[start_beat, end_beat)`."""
+        return self.add_stage(
+            lambda b: _ext_fx.windowed_fx(
+                b,
+                start_beat=start_beat,
+                end_beat=end_beat,
+                timeline=timeline,
+                fn=fn,
+                fade_ms=fade_ms,
+            )
         )
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:

@@ -116,6 +116,43 @@ def synth_kick(
     return _normalize_mono(body)
 
 
+def synth_hardcore_kick(
+    *,
+    pitch_start: float = 280.0,
+    pitch_end: float = 56.0,
+    pitch_decay: float = 0.026,
+    decay: float = 0.19,
+    click_hz: float = 4000.0,
+    click: float = 0.95,
+    drive: float = 0.38,
+    seed: int = 19,
+) -> AudioBuffer:
+    """High-BPM Happy Hardcore / Rave kick: sharp 3-5kHz transient click + tight 50-80Hz sub tail."""
+    dur = decay + 0.06
+    n = round(dur * SAMPLE_RATE)
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    f_end = max(30.0, pitch_end)
+    # Fast two-stage pitch drop for crisp "tok" attack + solid 56Hz sub body
+    f_curve = f_end + (pitch_start - f_end) * np.exp(-t / max(0.003, pitch_decay * 0.38))
+    phase = 2.0 * np.pi * np.cumsum(f_curve) / SAMPLE_RATE
+    amp_env = _exp_env(n, 0.0005, decay, floor=5e-4)
+    body = _waveshape(np.sin(phase) * amp_env, drive)
+    body = signal.sosfilt(_biquad_sos("highpass", 32.0), body)
+
+    if click > 0.0:
+        rng = np.random.default_rng(seed)
+        c_n = min(n, round(0.014 * SAMPLE_RATE))
+        tc = t[:c_n]
+        # Crisp 3-5kHz tonal beater + filtered noise burst
+        beater = np.sin(2.0 * np.pi * click_hz * tc) * np.exp(-tc / 0.0022)
+        nz = rng.uniform(-1.0, 1.0, size=c_n)
+        nz = signal.sosfilt(_biquad_sos("bandpass", click_hz, q=1.4), nz)
+        nz *= _exp_env(c_n, 0.0002, 0.007)
+        body[:c_n] += (beater * 0.45 + nz * 0.85) * click
+
+    return _normalize_mono(body)
+
+
 def synth_bass808(
     *,
     note: int = 36,
@@ -404,6 +441,7 @@ DRUM_PRESETS: dict[str, DrumPresetMeta] = {
     for meta in (
         DrumPresetMeta("b-kick-punchy", "Punchy Kick", "kick", ("trap", "tight", "modern"), synth_kick),
         DrumPresetMeta("b-kick-hard", "Hard Kick", "kick", ("drill", "aggressive", "clicky"), lambda: synth_kick(pitch_start=220, pitch_end=52, click=0.9, drive=0.5, decay=0.32)),
+        DrumPresetMeta("b-kick-hardcore", "Hardcore Kick", "kick", ("hardcore", "rave", "185bpm", "punchy"), synth_hardcore_kick),
         DrumPresetMeta("b-kick-dusty", "Dusty Kick", "kick", ("boom bap", "lofi", "soft", "warm"), lambda: synth_kick(pitch_start=120, pitch_end=50, click=0.15, drive=0.35, decay=0.38)),
         DrumPresetMeta("b-kick-house", "House Kick", "kick", ("house", "four on the floor", "round"), lambda: synth_kick(pitch_start=180, pitch_end=46, pitch_decay=0.04, decay=0.5, click=0.4)),
         DrumPresetMeta("b-kick-boom", "Boom Kick", "kick", ("long", "subby", "cloud"), lambda: synth_kick(pitch_start=130, pitch_end=40, pitch_decay=0.09, decay=0.9, click=0.2, drive=0.1)),
@@ -415,6 +453,7 @@ DRUM_PRESETS: dict[str, DrumPresetMeta] = {
         DrumPresetMeta("b-snare-crack", "Crack Snare", "snare", ("drill", "bright", "short", "snappy"), lambda: synth_snare(tone=230, noise_decay=0.12, brightness=0.95, snap=1.0, drive=0.3)),
         DrumPresetMeta("b-snare-dusty", "Dusty Snare", "snare", ("boom bap", "lofi", "dark"), lambda: synth_snare(tone=170, noise_decay=0.22, brightness=0.2, snap=0.3, drive=0.4)),
         DrumPresetMeta("b-snare-fat", "Fat Snare", "snare", ("emo", "big", "roomy", "pop punk"), lambda: synth_snare(tone=160, body_decay=0.16, noise_decay=0.32, brightness=0.5, snap=0.5)),
+        DrumPresetMeta("b-snare-hardcore", "Hardcore Hybrid Snare", "snare", ("hardcore", "rave", "rolls", "tight"), lambda: synth_snare(tone=215, body_decay=0.065, noise_decay=0.14, brightness=0.92, snap=0.95, drive=0.25)),
         DrumPresetMeta("b-clap-wide", "Wide Clap", "clap", ("trap", "clap", "layer"), synth_clap),
         DrumPresetMeta("b-clap-tight", "Tight Clap", "clap", ("short", "snappy"), lambda: synth_clap(decay=0.12, spread=0.008, brightness=0.8)),
         DrumPresetMeta("b-clap-big", "Big Clap", "clap", ("reverb", "big", "house"), lambda: synth_clap(decay=0.45, spread=0.014, brightness=0.4)),
@@ -423,6 +462,7 @@ DRUM_PRESETS: dict[str, DrumPresetMeta] = {
         DrumPresetMeta("b-hat-dusty", "Dusty Hat", "hat", ("boom bap", "lofi", "dark", "closed"), lambda: synth_hat(decay=0.06, brightness=0.2, metal=0.3)),
         DrumPresetMeta("b-openhat", "Open Hat", "openhat", ("open", "trap"), lambda: synth_hat(decay=0.32, brightness=0.7)),
         DrumPresetMeta("b-openhat-long", "Long Open Hat", "openhat", ("open", "long", "washy"), lambda: synth_hat(decay=0.7, brightness=0.5)),
+        DrumPresetMeta("b-openhat-rave", "Rave Open Hat", "openhat", ("open", "rave", "hardcore", "offbeat"), lambda: synth_hat(decay=0.17, brightness=0.92, metal=0.75)),
         DrumPresetMeta("b-crash", "Crash", "crash", ("cymbal", "transition"), synth_cymbal),
         DrumPresetMeta("b-ride", "Ride", "crash", ("cymbal", "ride", "house"), lambda: synth_cymbal(decay=2.4, brightness=0.9)),
         DrumPresetMeta("b-perc-rim", "Rimshot", "perc", ("rim", "click", "trap"), lambda: synth_tonal_perc(freq=1700, decay=0.035, noise=0.6, bend=1.2)),

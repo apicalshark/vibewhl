@@ -1,0 +1,379 @@
+"""LYNX-inspired one-knob mixing macros (Goal Knobs), Channel Chain Presets, and anti-harshness FX.
+
+Clean-room Python/NumPy/SciPy/Pedalboard implementations operating on canonical
+stereo (2, N) float32 @ 48 kHz AudioBuffers.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+import numpy as np
+from scipy import signal
+
+from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.fx.chain import FXChain
+from vibewhl.fx.effects import note_value_to_seconds
+from vibewhl.fx.reverb import analog_saturate, convolve_reverb, ping_pong_delay
+
+# ------------------------------------------------------------------ Anti-Harshness & Studio Primitives
+
+
+def transient_shaper(
+    buf: AudioBuffer,
+    *,
+    attack: float = 0.35,
+    sustain: float = 0.0,
+    ceiling_db: float = -3.1,
+) -> AudioBuffer:
+    """Level-independent differential-envelope transient shaper with soft tanh safety guard.
+
+    - `attack` in `[-1.0, +1.0]`: boost (>0) or soften (<0) percussive attack transients.
+    - `sustain` in `[-1.0, +1.0]`: boost (>0) or tighten (<0) body/sustain tail.
+    """
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+    x = buf.data.astype(np.float64)
+    mono_abs = 0.5 * (np.abs(x[0]) + np.abs(x[1]))
+
+    # Fast (4ms) vs slow (45ms) envelope followers for transient detection
+    sos_fast = signal.butter(1, 40.0, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+    sos_slow = signal.butter(1, 4.5, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+    env_fast = signal.sosfilt(sos_fast, mono_abs)
+    env_slow = signal.sosfilt(sos_slow, mono_abs)
+
+    # Normalized transient difference (level-independent)
+    diff = (env_fast - env_slow) / (env_slow + 0.015)
+    att_sig = np.clip(diff, 0.0, 2.0)
+    sus_sig = np.clip(-diff, 0.0, 1.5)
+
+    gain_db = float(np.clip(attack, -1.0, 1.0)) * 7.5 * att_sig + float(
+        np.clip(sustain, -1.0, 1.0)
+    ) * 6.0 * sus_sig
+    gain_lin = np.power(10.0, np.clip(gain_db, -12.0, 12.0) / 20.0)
+    shaped = x * gain_lin[np.newaxis, :]
+
+    # Soft tanh ceiling guard (default -3.1 dBFS)
+    ceil_lin = float(10.0 ** (ceiling_db / 20.0))
+    if ceil_lin > 0.0:
+        shaped = ceil_lin * np.tanh(shaped / ceil_lin)
+    return AudioBuffer(shaped.astype(np.float32))
+
+
+def ducked_dark_echo(
+    buf: AudioBuffer,
+    *,
+    bpm: float = 120.0,
+    note: str = "4n",
+    feedback: float = 0.35,
+    mix: float = 0.25,
+    hp_hz: float = 280.0,
+    lp_hz: float = 6000.0,
+    duck_amount: float = 0.40,
+) -> AudioBuffer:
+    """Tempo-synced dark filtered ping-pong echo that ducks cleanly under the dry signal."""
+    if buf.num_samples == 0 or mix <= 0.0:
+        return AudioBuffer(buf.data.copy())
+    delay_sec = note_value_to_seconds(note, bpm)
+    # Render 100% wet dark filtered ping-pong delay
+    wet_full = ping_pong_delay(
+        buf,
+        delay_seconds=delay_sec,
+        feedback=feedback,
+        mix=1.0,
+        hp_hz=hp_hz,
+        lp_hz=lp_hz,
+    )
+    # Remove dry residual from ping_pong_delay (which keeps 0.65 dry at mix=1.0)
+    wet_only = (wet_full.data - 0.65 * buf.data).astype(np.float64)
+
+    # Envelope follower on dry signal ducks the echo return so leads stay crystal clear
+    dry_env = signal.sosfilt(
+        signal.butter(1, 12.0, btype="lowpass", fs=SAMPLE_RATE, output="sos"),
+        0.5 * (np.abs(buf.data[0].astype(np.float64)) + np.abs(buf.data[1].astype(np.float64))),
+    )
+    duck_clamped = float(np.clip(duck_amount, 0.0, 0.85))
+    duck_gain = 1.0 - duck_clamped * np.clip(dry_env * 4.0, 0.0, 1.0)
+    m = float(np.clip(mix, 0.0, 1.0))
+    out = buf.data.astype(np.float64) + wet_only * duck_gain[np.newaxis, :] * m
+    return AudioBuffer(np.clip(out, -4.0, 4.0).astype(np.float32))
+
+
+def de_harsh_eq(
+    buf: AudioBuffer,
+    *,
+    harsh_cut_db: float = -3.0,
+    mud_cut_db: float = -1.8,
+    cymbal_tame_db: float = -2.0,
+) -> AudioBuffer:
+    """Studio anti-harshness EQ: carves 2.8 kHz ear-fatigue peak, 300 Hz mud, and 9.5 kHz fizz."""
+    chain = (
+        FXChain()
+        .peak_eq(300.0, float(mud_cut_db), q=1.2)
+        .peak_eq(2800.0, float(harsh_cut_db), q=2.0)
+        .peak_eq(9500.0, float(cymbal_tame_db), q=1.4)
+    )
+    return chain.process(buf)
+
+
+# ------------------------------------------------------------------ 9 One-Knob Mixing Macros (Goal Knobs)
+
+
+def goal_knob(
+    name: str,
+    amount: float = 0.5,
+    *,
+    bpm: float = 120.0,
+) -> FXChain:
+    """Return an FXChain implementing one of the 9 LYNX-inspired one-knob mixing macros.
+
+    Available knobs (`amount` in `0.0..1.0`):
+    - `warm`: Tube/tape saturation + dark tone tilt + 12.6–15.9 kHz LPF + auto-gain.
+    - `brighter`: Smooth air shelf (capped cleanly) + output trim so it never gets harsh.
+    - `bass`: +90 Hz low shelf, -300 Hz mud carve, mono sub tighten, auto-trim.
+    - `punch`: Level-independent transient shaper with -3.1 dBFS soft guard.
+    - `level`: Smooth opto-style compression (10ms attack, gentle makeup <= +2.7 dB).
+    - `dirty`: Parallel gritty saturation blended with 20%+ dry signal.
+    - `room`: Dark HPF/LPF convolution room reverb (0.4–2.0s RT60, 200 Hz HPF, 5.2 kHz LPF).
+    - `echo`: Tempo-synced 1/4 dark ducked ping-pong echo (280 Hz–6 kHz).
+    - `de_harsh`: Ear-fatigue tame at 2.8 kHz, 300 Hz mud cut, and 9.5 kHz sizzle control.
+    """
+    a = float(np.clip(amount, 0.0, 1.0))
+    key = name.strip().lower()
+    chain = FXChain()
+    if a <= 1e-4:
+        return chain
+
+    if key == "warm":
+        drive_db = 2.0 + 10.0 * a
+        lp_hz = 15900.0 - 3300.0 * a
+        chain.add_stage(lambda b, d=drive_db, m=0.25 + 0.55 * a: analog_saturate(b, drive_db=d, mix=m))
+        chain.lowpass(lp_hz).high_shelf(4500.0, -1.5 * a).gain(-0.8 * a)
+    elif key == "brighter":
+        chain.high_shelf(8500.0, 3.2 * a).peak_eq(2800.0, -1.0 * a, q=2.0).gain(-1.3 * a)
+    elif key == "bass":
+        chain.low_shelf(90.0, 4.5 * a).peak_eq(300.0, -2.5 * a, q=1.2).mono_below(120.0).gain(-1.2 * a)
+    elif key == "punch":
+        chain.add_stage(lambda b, att=0.75 * a: transient_shaper(b, attack=att, sustain=-0.15 * a))
+    elif key == "level":
+        chain.compressor(
+            threshold_db=-12.0 - 12.0 * a,
+            ratio=2.2 + 2.3 * a,
+            attack_ms=10.0,
+            release_ms=110.0,
+        ).gain(min(2.7, 2.7 * a))
+    elif key == "dirty":
+        chain.waveshaper(drive=0.3 + 0.9 * a, mode="asym", mix=min(0.8, 0.25 + 0.55 * a)).lowpass(
+            9500.0 - 2500.0 * a
+        )
+    elif key == "room":
+        rt60 = 0.45 + 1.55 * a
+        chain.add_stage(
+            lambda b, r=rt60, w=0.15 + 0.35 * a: convolve_reverb(
+                b,
+                preset="tight_room",
+                rt60_sec=r,
+                pre_delay_ms=16.0,
+                wet=w,
+                dry=1.0,
+                hp_hz=200.0,
+                lp_hz=5200.0,
+            )
+        )
+    elif key == "echo":
+        chain.add_stage(
+            lambda b, fb=0.20 + 0.35 * a, m=0.12 + 0.30 * a: ducked_dark_echo(
+                b, bpm=bpm, note="4n", feedback=fb, mix=m, hp_hz=280.0, lp_hz=6000.0, duck_amount=0.40
+            )
+        )
+    elif key == "de_harsh":
+        chain.add_stage(
+            lambda b: de_harsh_eq(
+                b,
+                harsh_cut_db=-4.0 * a,
+                mud_cut_db=-2.2 * a,
+                cymbal_tame_db=-3.5 * a,
+            )
+        )
+    else:
+        valid = "warm, brighter, bass, punch, level, dirty, room, echo, de_harsh"
+        raise ValueError(f"Unknown goal knob '{name}'. Valid: {valid}")
+    return chain
+
+
+# ------------------------------------------------------------------ 12 Channel Chain Presets
+
+
+def _build_tight_kit(_bpm: float) -> FXChain:
+    return (
+        FXChain()
+        .highpass(32.0)
+        .add_stage(lambda b: transient_shaper(b, attack=0.45, sustain=-0.20))
+        .peak_eq(300.0, -2.0, q=1.3)
+        .peak_eq(2800.0, -1.8, q=2.0)
+        .lowpass(15500.0)
+        .compressor(threshold_db=-14.0, ratio=3.0, attack_ms=12.0, release_ms=70.0)
+    )
+
+
+def _build_smash_room(_bpm: float) -> FXChain:
+    return (
+        FXChain()
+        .highpass(45.0)
+        .compressor(threshold_db=-22.0, ratio=6.0, attack_ms=5.0, release_ms=90.0)
+        .saturate(drive_db=6.0, mix=0.35)
+        .convolution_reverb(preset="tight_room", wet=0.22, dry=1.0, hp_hz=220.0, lp_hz=4800.0)
+    )
+
+
+def _build_round_low(_bpm: float) -> FXChain:
+    return (
+        FXChain()
+        .highpass(28.0)
+        .low_shelf(85.0, 2.5)
+        .peak_eq(280.0, -2.5, q=1.2)
+        .lowpass(2200.0)
+        .mono_below(140.0)
+        .saturate(drive_db=4.5, mix=0.30)
+    )
+
+
+def _build_growl(_bpm: float) -> FXChain:
+    return (
+        FXChain()
+        .highpass(90.0)
+        .saturate(drive_db=9.0, mix=0.50)
+        .peak_eq(320.0, -2.2, q=1.3)
+        .peak_eq(2800.0, -2.8, q=2.0)
+        .lowpass(4200.0)
+    )
+
+
+def _build_sub_glue(_bpm: float) -> FXChain:
+    return (
+        FXChain()
+        .highpass(26.0)
+        .lowpass(180.0)
+        .mono_below(180.0)
+        .compressor(threshold_db=-16.0, ratio=3.5, attack_ms=8.0, release_ms=85.0)
+    )
+
+
+def _build_soft_felt(_bpm: float) -> FXChain:
+    return (
+        FXChain()
+        .highpass(85.0)
+        .peak_eq(2800.0, -3.0, q=1.8)
+        .lowpass(5500.0)
+        .saturate(drive_db=3.5, mix=0.22)
+        .convolution_reverb(preset="tight_room", wet=0.18, dry=1.0, hp_hz=220.0, lp_hz=4200.0)
+    )
+
+
+def _build_glass_keys(_bpm: float) -> FXChain:
+    return (
+        FXChain()
+        .highpass(105.0)
+        .peak_eq(300.0, -2.0, q=1.2)
+        .peak_eq(2800.0, -2.5, q=2.0)
+        .high_shelf(7500.0, 1.5)
+        .lowpass(13500.0)
+        .stereo_width(1.18)
+    )
+
+
+def _build_wide_stage(bpm: float) -> FXChain:
+    return (
+        FXChain()
+        .highpass(130.0)
+        .peak_eq(300.0, -2.2, q=1.3)
+        .peak_eq(2800.0, -3.0, q=2.0)
+        .lowpass(12500.0)
+        .stereo_width(1.30)
+        .add_stage(
+            lambda b: ducked_dark_echo(
+                b, bpm=bpm, note="8n.", feedback=0.28, mix=0.18, hp_hz=300.0, lp_hz=5500.0
+            )
+        )
+    )
+
+
+def _build_old_tape(_bpm: float) -> FXChain:
+    return (
+        FXChain()
+        .lofi(wow=0.28, tone=0.45, noise=0.04, mix=0.75)
+        .peak_eq(2800.0, -2.5, q=1.8)
+        .lowpass(9500.0)
+    )
+
+
+def _build_clear_voice(bpm: float) -> FXChain:
+    return (
+        FXChain()
+        .highpass(120.0)
+        .peak_eq(300.0, -2.5, q=1.3)
+        .peak_eq(2800.0, -2.2, q=2.2)
+        .lowpass(13500.0)
+        .compressor(threshold_db=-16.0, ratio=3.0, attack_ms=8.0, release_ms=90.0)
+        .add_stage(
+            lambda b: ducked_dark_echo(
+                b, bpm=bpm, note="4n", feedback=0.25, mix=0.16, hp_hz=320.0, lp_hz=5200.0
+            )
+        )
+    )
+
+
+def _build_canyon(bpm: float) -> FXChain:
+    return (
+        FXChain()
+        .highpass(180.0)
+        .lowpass(6200.0)
+        .convolution_reverb(preset="concert_hall", wet=0.42, dry=0.9, hp_hz=240.0, lp_hz=4800.0)
+        .add_stage(
+            lambda b: ducked_dark_echo(
+                b, bpm=bpm, note="4n", feedback=0.42, mix=0.26, hp_hz=300.0, lp_hz=5000.0
+            )
+        )
+    )
+
+
+def _build_night_hall(_bpm: float) -> FXChain:
+    return (
+        FXChain()
+        .highpass(200.0)
+        .lowpass(4800.0)
+        .convolution_reverb(
+            preset="cinema_cathedral",
+            rt60_sec=2.8,
+            pre_delay_ms=28.0,
+            wet=0.55,
+            dry=0.85,
+            hp_hz=220.0,
+            lp_hz=4200.0,
+        )
+    )
+
+
+CHANNEL_CHAIN_PRESETS: dict[str, Callable[[float], FXChain]] = {
+    "tight_kit": _build_tight_kit,
+    "smash_room": _build_smash_room,
+    "round_low": _build_round_low,
+    "growl": _build_growl,
+    "sub_glue": _build_sub_glue,
+    "soft_felt": _build_soft_felt,
+    "glass_keys": _build_glass_keys,
+    "wide_stage": _build_wide_stage,
+    "old_tape": _build_old_tape,
+    "clear_voice": _build_clear_voice,
+    "canyon": _build_canyon,
+    "night_hall": _build_night_hall,
+}
+
+
+def get_channel_chain(name: str, *, bpm: float = 120.0) -> FXChain:
+    """Build one of the 12 LYNX-inspired anti-harshness channel/bus FX chains."""
+    key = name.strip().lower().replace(" ", "_")
+    if key not in CHANNEL_CHAIN_PRESETS:
+        valid = ", ".join(sorted(CHANNEL_CHAIN_PRESETS))
+        raise ValueError(f"Unknown channel chain preset '{name}'. Available: {valid}")
+    return CHANNEL_CHAIN_PRESETS[key](float(bpm))

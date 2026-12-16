@@ -587,6 +587,494 @@ process = out, out;
 effect = _, _;
 """
 
+# ------------------------------------------------------------------ High-BPM Rave / Circus / Denpa Synths (Anti-Harshness Studio Tuned)
+
+_HYPER_SUPERSAW_DSP = """
+declare name "hyper_supersaw";
+import("stdfaust.lib");
+
+freq    = hslider("freq", 440.0, 20.0, 20000.0, 0.01);
+gain    = hslider("gain", 0.6, 0.0, 1.0, 0.01);
+gate    = button("gate");
+detune  = hslider("detune", 0.012, 0.0, 0.05, 0.001);
+cutoff  = hslider("cutoff", 9500.0, 400.0, 16000.0, 10.0);
+glide   = hslider("glide", 0.0, 0.0, 0.25, 0.005);
+release = hslider("release", 0.16, 0.005, 1.5, 0.005);
+
+f = freq : si.smooth(ba.tau2pole(glide));
+env = en.adsr(0.008, 0.16, 0.82, release, gate);
+// 7-voice silky stereo supersaw with warm fundamental body
+c0 = os.sawtooth(f);
+p1 = os.sawtooth(f * (1.0 + detune * 0.45));
+m1 = os.sawtooth(f * (1.0 - detune * 0.47));
+p2 = os.sawtooth(f * (1.0 + detune * 1.02));
+m2 = os.sawtooth(f * (1.0 - detune * 1.06));
+p3 = os.sawtooth(f * (1.0 + detune * 1.65));
+m3 = os.sawtooth(f * (1.0 - detune * 1.69));
+warm = os.triangle(f * 0.5) * 0.18;
+
+raw_l = (c0 * 0.24 + p1 * 0.22 + m2 * 0.20 + p3 * 0.16 + m1 * 0.08 + warm);
+raw_r = (c0 * 0.24 + m1 * 0.22 + p2 * 0.20 + m3 * 0.16 + p1 * 0.08 + warm);
+
+// Silky open LP up to 14 kHz + gentle -2 dB @ 2.9 kHz ear-safety dip (zero aliased saturation)
+fc = max(350.0, min(16000.0, cutoff * (0.55 + 0.45 * env)));
+shape(x) = x : fi.highpass(2, 100.0) : fi.lowpass(2, fc) : fi.peak_eq(-2.0, 2900.0, 1300.0) : fi.lowpass(2, 14000.0);
+l = shape(raw_l);
+r = shape(raw_r);
+
+process = (l * env * gain * 0.50), (r * env * gain * 0.50);
+effect = _, _;
+"""
+
+_PULSE_LEAD_DSP = """
+declare name "pulse_lead";
+import("stdfaust.lib");
+
+freq    = hslider("freq", 440.0, 30.0, 16000.0, 0.01);
+gain    = hslider("gain", 0.6, 0.0, 1.0, 0.01);
+gate    = button("gate");
+duty    = hslider("duty", 0.34, 0.15, 0.5, 0.01);
+cutoff  = hslider("cutoff", 8200.0, 500.0, 14000.0, 10.0);
+glide   = hslider("glide", 0.0, 0.0, 0.2, 0.005);
+
+f = freq : si.smooth(ba.tau2pole(glide));
+vib = 1.0 + 0.0025 * os.osc(5.6);
+pw = max(0.15, min(0.5, duty + 0.05 * os.osc(3.2)));
+env = en.adsr(0.006, 0.14, 0.80, 0.12, gate);
+
+osc = os.pulsetrain(f * vib, pw) * 0.64 + os.triangle(f * vib) * 0.20 + os.pulsetrain(f * vib * 1.003, 0.5) * 0.20;
+fc = max(400.0, min(14000.0, cutoff * (0.60 + 0.40 * env)));
+sig = osc : fi.highpass(2, 140.0) : fi.lowpass(2, fc) : fi.peak_eq(-2.0, 2900.0, 1200.0);
+out = sig * env * gain * 0.46;
+
+process = out, out;
+effect = _, _;
+"""
+
+_FORMANT_SAW_LEAD_DSP = """
+declare name "formant_saw_lead";
+import("stdfaust.lib");
+
+freq   = hslider("freq", 440.0, 30.0, 16000.0, 0.01);
+gain   = hslider("gain", 0.6, 0.0, 1.0, 0.01);
+gate   = button("gate");
+drive  = hslider("drive", 1.25, 1.0, 3.0, 0.05);
+glide  = hslider("glide", 0.0, 0.0, 0.2, 0.005);
+
+f = freq : si.smooth(ba.tau2pole(glide));
+vib = 1.0 + 0.0024 * os.osc(5.4);
+env = en.adsr(0.007, 0.16, 0.82, 0.14, gate);
+
+raw = os.sawtooth(f * vib * 0.996) * 0.44 + os.sawtooth(f * vib * 1.004) * 0.44 + os.triangle(f * vib) * 0.22;
+// Smooth warm analog tone (pre-LP before soft saturation prevents aliased 2-5kHz buzz)
+pre = raw : fi.highpass(2, 130.0) : fi.lowpass(2, 7800.0);
+warm = (pre * drive) : ma.tanh;
+sig = warm : fi.peak_eq(1.2, 780.0, 450.0) : fi.peak_eq(-2.0, 2900.0, 1300.0) : fi.lowpass(2, 12000.0);
+out = sig * env * gain * 0.48;
+
+process = out, out;
+effect = _, _;
+"""
+
+_RAVE_PIANO_DSP = """
+declare name "rave_piano";
+import("stdfaust.lib");
+
+freq    = hslider("freq", 261.63, 27.5, 8000.0, 0.01);
+gain    = hslider("gain", 0.7, 0.0, 1.0, 0.01);
+gate    = button("gate");
+release = hslider("release", 0.012, 0.004, 0.5, 0.002);
+bright  = hslider("bright", 0.65, 0.1, 1.0, 0.05);
+
+// Mechanical release-cut staccato envelope (~12ms prevents click while staying razor-tight)
+amp_env = en.adsr(0.002, 0.42, 0.38, release, gate);
+ham_env = en.ar(0.0008, 0.022, gate);
+body_env = en.ar(0.001, 0.24, gate);
+
+// Warm grand/house piano harmonic spectrum (natural rapid upper-harmonic roll-off)
+h1 = os.osc(freq) * 0.56 + os.osc(freq * 1.0010) * 0.16;
+h2 = os.osc(freq * 2.0) * 0.28 * (0.55 + 0.45 * body_env);
+h3 = os.osc(freq * 3.001) * 0.15 * body_env;
+h4 = os.osc(freq * 4.003) * 0.08 * body_env * bright;
+h5 = os.osc(freq * 5.008) * 0.04 * ham_env * bright;
+hammer = (no.pink_noise : fi.resonbp(1450.0, 1.8, 0.8)) * ham_env * 0.12 * bright;
+
+raw = (h1 + h2 + h3 + h4 + h5 + hammer)
+    : fi.highpass(2, 90.0)
+    : fi.lowpass(2, 4800.0 + 2200.0 * bright)
+    : fi.peak_eq(-2.2, 2800.0, 1100.0);
+l = raw * amp_env * gain * 0.62;
+r = ((raw : de.delay(64, 11)) * 0.92 + raw * 0.08) * amp_env * gain * 0.62;
+
+process = l, r;
+effect = _, _;
+"""
+
+_OVERDRIVE_GUITAR_DSP = """
+declare name "overdrive_guitar";
+import("stdfaust.lib");
+
+freq    = hslider("freq", 146.83, 40.0, 4000.0, 0.01);
+gain    = hslider("gain", 0.7, 0.0, 1.0, 0.01);
+gate    = button("gate");
+drive   = hslider("drive", 2.4, 1.0, 6.0, 0.1);
+release = hslider("release", 0.018, 0.004, 0.4, 0.002);
+
+// Tight palm-muted / chopped guitar envelope
+amp_env = en.adsr(0.002, 0.18, 0.65, release, gate);
+pick_env = en.ar(0.0006, 0.014, gate);
+
+// Warm string fundamental + power fifth, pre-LPF'd BEFORE saturation (zero chainsaw fizz)
+pick = (no.pink_noise : fi.resonbp(1800.0, 1.8, 0.8)) * pick_env * 0.25;
+str_sig = (os.sawtooth(freq) * 0.52 + os.triangle(freq * 1.498) * 0.30 + os.osc(freq) * 0.28 + pick)
+        : fi.lowpass(2, 2600.0);
+
+// Warm tube amp crunch + authentic 4x12 guitar cabinet roll-off at 3.5 kHz
+driven = (str_sig * drive) : ma.tanh;
+cab = driven : fi.highpass(2, 110.0) : fi.peak_eq(2.0, 190.0, 120.0) : fi.peak_eq(-2.5, 2600.0, 1000.0) : fi.lowpass(4, 3600.0);
+out = cab * amp_env * gain * 0.55;
+
+process = out, out;
+effect = _, _;
+"""
+
+_CHIPTUNE_ARP_DSP = """
+declare name "chiptune_arp";
+import("stdfaust.lib");
+
+freq    = hslider("freq", 523.25, 40.0, 14000.0, 0.01);
+gain    = hslider("gain", 0.55, 0.0, 1.0, 0.01);
+gate    = button("gate");
+pw_rate = hslider("pw_rate", 6.16, 0.5, 24.0, 0.1);
+cutoff  = hslider("cutoff", 7800.0, 500.0, 13000.0, 10.0);
+
+env = en.adsr(0.002, 0.09, 0.45, 0.035, gate);
+// Smoothly interpolated 50% / 25% pulse width (zero switching clicks)
+duty = select2(os.osc(pw_rate) >= 0.0, 0.25, 0.50) : si.smooth(ba.tau2pole(0.008));
+sig = os.pulsetrain(freq, duty) : fi.lowpass(2, cutoff) : fi.peak_eq(-1.8, 2900.0, 1200.0);
+out = sig * env * gain * 0.44;
+
+process = out, out;
+effect = _, _;
+"""
+
+_EERIE_MUSIC_BOX_DSP = """
+declare name "eerie_music_box";
+import("stdfaust.lib");
+
+freq = hslider("freq", 880.0, 80.0, 14000.0, 0.01);
+gain = hslider("gain", 0.55, 0.0, 1.0, 0.01);
+gate = button("gate");
+wow  = hslider("wow", 0.0055, 0.0, 0.025, 0.0005);
+
+// Delicate antique wow (0.65 Hz) + flutter (5.2 Hz) pitch wobble
+pitch_mod = 1.0 + wow * os.osc(0.65) + (wow * 0.30) * os.osc(5.2);
+f = freq * pitch_mod;
+
+amp_env = en.adsr(0.0015, 1.05, 0.015, 0.85, gate);
+tine_env = en.ar(0.0006, 0.065, gate);
+mod = os.osc(f * 3.0) * f * 0.75 * tine_env;
+body = (os.osc(max(20.0, f + mod)) * 0.74
+     + os.osc(f * 2.0) * 0.18 * tine_env
+     + os.osc(f * 4.02) * 0.08 * tine_env)
+     : fi.lowpass(2, 9500.0);
+l = body * amp_env * gain * 0.56;
+r = (body : de.delay(64, 15)) * amp_env * gain * 0.56;
+
+process = l, r;
+effect = _, _;
+"""
+
+_CALLIOPE_DSP = """
+declare name "calliope";
+import("stdfaust.lib");
+
+freq = hslider("freq", 440.0, 40.0, 10000.0, 0.01);
+gain = hslider("gain", 0.6, 0.0, 1.0, 0.01);
+gate = button("gate");
+
+env = en.adsr(0.016, 0.12, 0.86, 0.10, gate);
+chuff_env = en.ar(0.003, 0.024, gate);
+// Gentle steam-organ pitch drift + vibrato
+vib_l = 1.0 + 0.0038 * os.osc(5.2) + 0.0015 * os.osc(1.1);
+vib_r = 1.0 + 0.0038 * os.osc(5.5) - 0.0015 * os.osc(1.3);
+
+// Warm reedy circus pipe ranks (flute/reed blend, zero harsh 3kHz buzz)
+reed(f) = os.triangle(f) * 0.45
+        + os.pulsetrain(f, 0.40) * 0.32
+        + os.osc(f * 2.0) * 0.18
+        + os.osc(f * 3.0) * 0.07;
+chuff = (no.pink_noise : fi.resonbp(1400.0, 2.0, 0.8)) * chuff_env * 0.12;
+
+pipe(x) = (x * 0.60 + (x : fi.resonbp(720.0, 1.8, 0.8)) * 0.30 + (x : fi.resonbp(1450.0, 2.0, 0.7)) * 0.20)
+        : fi.highpass(2, 160.0) : fi.lowpass(2, 7500.0) : fi.peak_eq(-1.8, 2900.0, 1200.0);
+
+l = (pipe(reed(freq * vib_l)) + chuff) * env * gain * 0.52;
+r = (pipe(reed(freq * vib_r)) + chuff) * env * gain * 0.52;
+
+process = l, r;
+effect = _, _;
+"""
+
+_DISSONANT_DARK_PAD_DSP = """
+declare name "dissonant_dark_pad";
+import("stdfaust.lib");
+
+freq   = hslider("freq", 110.0, 20.0, 4000.0, 0.01);
+gain   = hslider("gain", 0.58, 0.0, 1.0, 0.01);
+gate   = button("gate");
+cutoff = hslider("cutoff", 680.0, 100.0, 4000.0, 10.0);
+
+env = en.adsr(0.65, 0.70, 0.82, 1.40, gate);
+lfo = 0.72 + 0.28 * os.osc(0.22);
+fc = max(90.0, min(4000.0, cutoff * lfo * (0.45 + 0.55 * env)));
+
+// Heavily detuned ominous dark saws + subtle tritone tension + warm sub rumble
+rumble = os.osc(max(24.0, freq * 0.5)) * 0.45;
+s_l = os.sawtooth(freq * 0.988) * 0.35 + os.sawtooth(freq * 1.012) * 0.30 + os.triangle(freq * 1.414) * 0.10;
+s_r = os.sawtooth(freq * 1.012) * 0.35 + os.sawtooth(freq * 0.988) * 0.30 + os.triangle(freq * 1.059) * 0.09;
+
+l = ((s_l : fi.lowpass(2, fc)) + rumble) : ma.tanh;
+r = ((s_r : fi.lowpass(2, fc * 1.05)) + rumble) : ma.tanh;
+
+process = (l * env * gain * 0.55), (r * env * gain * 0.55);
+effect = _, _;
+"""
+
+_GRIT_SAW_BASS_DSP = """
+declare name "grit_saw_bass";
+import("stdfaust.lib");
+
+freq   = hslider("freq", 73.42, 25.0, 2000.0, 0.01);
+gain   = hslider("gain", 0.65, 0.0, 1.0, 0.01);
+gate   = button("gate");
+cutoff = hslider("cutoff", 1600.0, 200.0, 6000.0, 10.0);
+drive  = hslider("drive", 1.8, 1.0, 5.0, 0.1);
+
+amp_env = en.adsr(0.003, 0.13, 0.78, 0.045, gate);
+flt_env = en.ar(0.002, 0.11, gate);
+
+s_l = os.sawtooth(freq * 0.996) * 0.55 + os.sawtooth(freq * 1.004) * 0.45;
+s_r = os.sawtooth(freq * 1.004) * 0.55 + os.sawtooth(freq * 0.996) * 0.45;
+fc = max(160.0, min(6500.0, 260.0 + cutoff * (0.35 + 0.65 * flt_env)));
+// Pre-LP before warm saturation + post-LP so bass growls warmly with zero harsh fizz
+l = (s_l : fi.highpass(2, 95.0) : fi.lowpass(2, fc) : *(drive) : ma.tanh) : fi.lowpass(2, 2800.0);
+r = (s_r : fi.highpass(2, 95.0) : fi.lowpass(2, fc * 1.03) : *(drive) : ma.tanh) : fi.lowpass(2, 2800.0);
+
+process = (l * amp_env * gain * 0.54), (r * amp_env * gain * 0.54);
+effect = _, _;
+"""
+
+_STACCATO_PLUCK_BASS_DSP = """
+declare name "staccato_pluck_bass";
+import("stdfaust.lib");
+
+freq   = hslider("freq", 73.42, 25.0, 2000.0, 0.01);
+gain   = hslider("gain", 0.7, 0.0, 1.0, 0.01);
+gate   = button("gate");
+cutoff = hslider("cutoff", 2400.0, 200.0, 8000.0, 10.0);
+
+amp_env = en.adsr(0.002, 0.12, 0.18, 0.03, gate);
+flt_env = en.ar(0.001, 0.08, gate);
+
+osc = os.sawtooth(freq) * 0.52 + os.pulsetrain(freq, 0.38) * 0.32;
+fc = max(140.0, min(8000.0, 180.0 + cutoff * flt_env));
+sig = (osc : fi.lowpass(2, fc)) + os.osc(freq) * 0.44;
+out = sig * amp_env * gain * 0.60;
+
+process = out, out;
+effect = _, _;
+"""
+
+_SCREAMING_LEAD_DSP = """
+declare name "screaming_lead";
+import("stdfaust.lib");
+
+freq  = hslider("freq", 1174.66, 80.0, 18000.0, 0.01);
+gain  = hslider("gain", 0.55, 0.0, 1.0, 0.01);
+gate  = button("gate");
+glide = hslider("glide", 0.0, 0.0, 0.15, 0.005);
+
+f = freq : si.smooth(ba.tau2pole(glide));
+vib = 1.0 + 0.0038 * os.osc(6.2);
+env = en.adsr(0.006, 0.14, 0.84, 0.16, gate);
+
+// Silky high-register soaring rave layer (bright & airy up to 11.5 kHz, gentle 3 kHz ear-safety dip)
+l = (os.osc(f * vib) * 0.26 + os.triangle(f * vib) * 0.30 + os.sawtooth(f * vib * 0.996) * 0.24 + os.sawtooth(f * vib * 1.004) * 0.20)
+  : fi.highpass(2, 240.0) : fi.lowpass(2, 11500.0) : fi.peak_eq(-2.2, 3000.0, 1300.0);
+r = (os.osc(f * vib) * 0.26 + os.triangle(f * vib) * 0.30 + os.sawtooth(f * vib * 1.004) * 0.24 + os.sawtooth(f * vib * 0.996) * 0.20)
+  : fi.highpass(2, 240.0) : fi.lowpass(2, 11500.0) : fi.peak_eq(-2.2, 3000.0, 1300.0);
+
+process = (l * env * gain * 0.44), (r * env * gain * 0.44);
+effect = _, _;
+"""
+
+# ------------------------------------------------------------------ LYNX-Inspired Smooth Band-Limited Studio Synths
+
+_LYNX_SUPERSAW_DSP = """
+declare name "lynx_supersaw";
+import("stdfaust.lib");
+
+freq   = hslider("freq", 440.0, 20.0, 18000.0, 0.01);
+gain   = hslider("gain", 0.6, 0.0, 1.0, 0.01);
+gate   = button("gate");
+cutoff = hslider("cutoff", 9200.0, 400.0, 16000.0, 10.0);
+
+env = en.adsr(0.020, 0.40, 0.80, 0.40, gate);
+// Clean 3-voice detuned saw (-18c / 0 / +18c) + silky open LP + gentle de-harsh dip
+s_m = os.sawtooth(freq * 0.98966);
+s_0 = os.sawtooth(freq);
+s_p = os.sawtooth(freq * 1.01045);
+l = (s_0 * 0.42 + s_m * 0.40 + s_p * 0.18) : fi.highpass(2, 100.0) : fi.lowpass(2, cutoff) : fi.peak_eq(-1.8, 2900.0, 1300.0) : fi.lowpass(2, 14000.0);
+r = (s_0 * 0.42 + s_p * 0.40 + s_m * 0.18) : fi.highpass(2, 100.0) : fi.lowpass(2, cutoff) : fi.peak_eq(-1.8, 2900.0, 1300.0) : fi.lowpass(2, 14000.0);
+
+process = (l * env * gain * 0.52), (r * env * gain * 0.52);
+effect = _, _;
+"""
+
+_LYNX_LEAD_DSP = """
+declare name "lynx_lead";
+import("stdfaust.lib");
+
+freq   = hslider("freq", 440.0, 30.0, 16000.0, 0.01);
+gain   = hslider("gain", 0.6, 0.0, 1.0, 0.01);
+gate   = button("gate");
+cutoff = hslider("cutoff", 8500.0, 400.0, 15000.0, 10.0);
+glide  = hslider("glide", 0.0, 0.0, 0.2, 0.005);
+
+f = freq : si.smooth(ba.tau2pole(glide));
+env = en.adsr(0.010, 0.20, 0.80, 0.20, gate);
+// Warm dual detuned saw (-7c/+7c) + subtle +1 oct pulse
+l = (os.sawtooth(f * 0.99596) * 0.52 + os.sawtooth(f * 1.00405) * 0.34 + os.pulsetrain(f * 2.0, 0.5) * 0.14)
+  : fi.highpass(2, 120.0) : fi.lowpass(2, cutoff) : fi.peak_eq(-1.8, 2900.0, 1300.0);
+r = (os.sawtooth(f * 1.00405) * 0.52 + os.sawtooth(f * 0.99596) * 0.34 + os.pulsetrain(f * 2.0, 0.5) * 0.14)
+  : fi.highpass(2, 120.0) : fi.lowpass(2, cutoff) : fi.peak_eq(-1.8, 2900.0, 1300.0);
+
+process = (l * env * gain * 0.50), (r * env * gain * 0.50);
+effect = _, _;
+"""
+
+_LYNX_PAD_DSP = """
+declare name "lynx_pad";
+import("stdfaust.lib");
+
+freq   = hslider("freq", 220.0, 20.0, 10000.0, 0.01);
+gain   = hslider("gain", 0.55, 0.0, 1.0, 0.01);
+gate   = button("gate");
+cutoff = hslider("cutoff", 2200.0, 200.0, 8000.0, 10.0);
+
+env = en.adsr(0.80, 1.00, 0.70, 1.50, gate);
+// Saw(-9c) + +1 oct Tri(+9c) + -1 oct Sine sub -> warm silky pad
+l = (os.sawtooth(freq * 0.99481) * 0.42 + os.triangle(freq * 2.0 * 1.00521) * 0.32 + os.osc(freq * 0.5) * 0.36)
+  : fi.lowpass(2, cutoff);
+r = (os.sawtooth(freq * 1.00521) * 0.42 + os.triangle(freq * 2.0 * 0.99481) * 0.32 + os.osc(freq * 0.5) * 0.36)
+  : fi.lowpass(2, cutoff * 1.04);
+
+process = (l * env * gain * 0.52), (r * env * gain * 0.52);
+effect = _, _;
+"""
+
+_LYNX_PLUCK_DSP = """
+declare name "lynx_pluck";
+import("stdfaust.lib");
+
+freq   = hslider("freq", 440.0, 30.0, 12000.0, 0.01);
+gain   = hslider("gain", 0.6, 0.0, 1.0, 0.01);
+gate   = button("gate");
+cutoff = hslider("cutoff", 3500.0, 300.0, 10000.0, 10.0);
+
+env = en.adsr(0.001, 0.25, 0.0, 0.20, gate);
+flt = en.ar(0.001, 0.16, gate);
+fc = max(250.0, min(10000.0, 350.0 + cutoff * flt));
+raw = os.pulsetrain(freq, 0.5) * 0.65 + os.sawtooth(freq * 2.0 * 1.00289) * 0.28;
+l = raw : fi.lowpass(2, fc) : fi.peak_eq(-2.0, 2800.0, 1200.0);
+r = (raw : de.delay(64, 9)) : fi.lowpass(2, fc * 1.03) : fi.peak_eq(-2.0, 2800.0, 1200.0);
+
+process = (l * env * gain * 0.52), (r * env * gain * 0.52);
+effect = _, _;
+"""
+
+_LYNX_REESE_DSP = """
+declare name "lynx_reese";
+import("stdfaust.lib");
+
+freq   = hslider("freq", 65.41, 20.0, 2000.0, 0.01);
+gain   = hslider("gain", 0.68, 0.0, 1.0, 0.01);
+gate   = button("gate");
+cutoff = hslider("cutoff", 900.0, 100.0, 4000.0, 10.0);
+
+env = en.adsr(0.005, 0.30, 1.0, 0.15, gate);
+l = (os.sawtooth(freq * 0.99309) * 0.50 + os.sawtooth(freq * 1.00695) * 0.50 + os.osc(freq * 0.5) * 0.32)
+  : fi.lowpass(2, cutoff) : ma.tanh;
+r = (os.sawtooth(freq * 1.00695) * 0.50 + os.sawtooth(freq * 0.99309) * 0.50 + os.osc(freq * 0.5) * 0.32)
+  : fi.lowpass(2, cutoff) : ma.tanh;
+
+process = (l * env * gain * 0.58), (r * env * gain * 0.58);
+effect = _, _;
+"""
+
+_LYNX_BELL_DSP = """
+declare name "lynx_bell";
+import("stdfaust.lib");
+
+freq = hslider("freq", 523.25, 60.0, 12000.0, 0.01);
+gain = hslider("gain", 0.6, 0.0, 1.0, 0.01);
+gate = button("gate");
+
+env = en.adsr(0.001, 1.50, 0.0, 1.20, gate);
+// Pure 3-sine crystalline bell (zero FM aliasing/fizz)
+l = (os.osc(freq) * 0.65 + os.osc(freq * 2.0) * 0.25 + os.osc(freq * 3.0 * 1.0017) * 0.12) * env * gain * 0.60;
+r = (os.osc(freq * 1.0008) * 0.65 + os.osc(freq * 2.001) * 0.25 + os.osc(freq * 3.0 * 0.9983) * 0.12) * env * gain * 0.60;
+
+process = l, r;
+effect = _, _;
+"""
+
+_MODAL_MALLET_DSP = """
+declare name "modal_mallet";
+import("stdfaust.lib");
+
+freq = hslider("freq", 440.0, 60.0, 8000.0, 0.01);
+gain = hslider("gain", 0.65, 0.0, 1.0, 0.01);
+gate = button("gate");
+
+// Critically damped mallet strike -> harmonic modal resonators (zero digital fizz)
+e1 = en.ar(0.0008, 0.52, gate);
+e2 = en.ar(0.0008, 0.26, gate);
+e3 = en.ar(0.0008, 0.12, gate);
+knock = (no.pink_noise : fi.resonbp(min(4000.0, freq * 2.5), 2.5, 0.9)) * en.ar(0.0005, 0.012, gate) * 0.16;
+body = os.osc(freq) * 0.68 * e1 + os.osc(freq * 3.98) * 0.22 * e2 + os.osc(freq * 9.2) * 0.07 * e3 + knock;
+sig = body : fi.lowpass(2, 6500.0);
+l = sig * gain * 0.68;
+r = (sig : de.delay(64, 9)) * gain * 0.68;
+
+process = l, r;
+effect = _, _;
+"""
+
+_JUNO_CHORUS_PAD_DSP = """
+declare name "juno_chorus_pad";
+import("stdfaust.lib");
+
+freq   = hslider("freq", 220.0, 30.0, 8000.0, 0.01);
+gain   = hslider("gain", 0.55, 0.0, 1.0, 0.01);
+gate   = button("gate");
+cutoff = hslider("cutoff", 2800.0, 200.0, 9000.0, 10.0);
+
+env = en.adsr(0.18, 0.45, 0.80, 0.95, gate);
+pw = 0.5 + 0.22 * os.osc(0.75);
+dco = (os.sawtooth(freq) * 0.45 + os.pulsetrain(freq, pw) * 0.35 + os.osc(freq * 0.5) * 0.30)
+    : fi.lowpass(2, cutoff * (0.45 + 0.55 * env));
+// Lush BBD Juno stereo chorus (0.55 Hz quadrature LFO)
+d_l = 180.0 + 75.0 * os.osc(0.55);
+d_r = 180.0 - 75.0 * os.osc(0.55);
+l = (dco * 0.62 + (dco : de.fdelay(512, d_l)) * 0.48) : fi.lowpass(2, 7500.0);
+r = (dco * 0.62 + (dco : de.fdelay(512, d_r)) * 0.48) : fi.lowpass(2, 7500.0);
+
+process = (l * env * gain * 0.50), (r * env * gain * 0.50);
+effect = _, _;
+"""
+
 SYNTH_PRESETS: dict[str, str] = {
     # Core vibewhl synths
     "supersaw": _SUPERSAW_DSP,
@@ -630,6 +1118,28 @@ SYNTH_PRESETS: dict[str, str] = {
     "sid": _SID_DSP,
     "monstro": _MONSTRO_DSP,
     "bit_invader": _BIT_INVADER_DSP,
+    # High-BPM Rave / Circus / Denpa synths
+    "hyper_supersaw": _HYPER_SUPERSAW_DSP,
+    "pulse_lead": _PULSE_LEAD_DSP,
+    "formant_saw_lead": _FORMANT_SAW_LEAD_DSP,
+    "rave_piano": _RAVE_PIANO_DSP,
+    "overdrive_guitar": _OVERDRIVE_GUITAR_DSP,
+    "chiptune_arp": _CHIPTUNE_ARP_DSP,
+    "eerie_music_box": _EERIE_MUSIC_BOX_DSP,
+    "calliope": _CALLIOPE_DSP,
+    "dissonant_dark_pad": _DISSONANT_DARK_PAD_DSP,
+    "grit_saw_bass": _GRIT_SAW_BASS_DSP,
+    "staccato_pluck_bass": _STACCATO_PLUCK_BASS_DSP,
+    "screaming_lead": _SCREAMING_LEAD_DSP,
+    # LYNX-inspired smooth band-limited studio synths
+    "lynx_supersaw": _LYNX_SUPERSAW_DSP,
+    "lynx_lead": _LYNX_LEAD_DSP,
+    "lynx_pad": _LYNX_PAD_DSP,
+    "lynx_pluck": _LYNX_PLUCK_DSP,
+    "lynx_reese": _LYNX_REESE_DSP,
+    "lynx_bell": _LYNX_BELL_DSP,
+    "modal_mallet": _MODAL_MALLET_DSP,
+    "juno_chorus_pad": _JUNO_CHORUS_PAD_DSP,
 }
 
 

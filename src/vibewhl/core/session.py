@@ -259,6 +259,7 @@ class Session:
         *,
         target_lufs: float = -10.5,
         ceiling_dbtp: float = -1.0,
+        master_look: str | None = None,
     ) -> RenderBundle:
         """Render all tracks, buses, aux returns, automation, sidechains, and master bus."""
         out_root = Path(out_dir)
@@ -388,6 +389,7 @@ class Session:
             mix_raw,
             target_lufs=target_lufs,
             ceiling_dbtp=ceiling_dbtp,
+            look=master_look,
         )
         mix_path = mix_mastered.save_wav(out_root / "mix.wav")
 

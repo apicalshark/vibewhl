@@ -54,3 +54,17 @@ Use this workflow whenever composing, arranging, mixing, or mastering a track wi
      - Does the arrangement have real layering, ear-candy, dynamic contrast (Verse space vs Chorus explosion), and stereo depth?
      - Is the low-end tight and clean, without mud (`low_mid`) or harshness (`upper_mid`/`presence`)?
 3. Iterate on soundbanks, arrangement details, EQ, and sends until your ears (`read_file`) confirm cinema/studio grade.
+
+## 5. Anti-Harshness Studio Toolkit (LYNX-Inspired Smooth Presets, Chains & Mastering Looks)
+- **Zero Ear Fatigue Rules**:
+  - NEVER run raw wide-open saw/square waves at 10–18 kHz or boost 2–4 kHz on distorted synths/guitars.
+  - Always tame the human ear's pain zone (`2.5–4.0 kHz`, e.g., `de_harsh_eq(buf)` or `-2..-3 dB @ 2.8 kHz`), clear `300 Hz` mud, and keep reverbs/delays dark (`hp_hz=200–300`, `lp_hz=4500–6000`) with ducked echo (`ducked_dark_echo`).
+  - Keep cymbals/hats low-passed around `15–16.5 kHz` so near-Nyquist energy doesn't trigger inter-sample peak ducking on loud masters.
+- **Smooth Studio Synth Presets**:
+  - `lynx_supersaw`, `lynx_lead`, `lynx_pad`, `lynx_pluck`, `lynx_reese`, `lynx_bell`, `modal_mallet`, `juno_chorus_pad` (plus anti-harshness tuned `hyper_supersaw`, `pulse_lead`, `formant_saw_lead`, `rave_piano`, `overdrive_guitar`, `chiptune_arp`, `screaming_lead`).
+- **One-Knob Mixing Macros (`goal_knob`) & 12 Channel Chain Presets (`get_channel_chain`)**:
+  - Macros: `warm`, `brighter`, `bass`, `punch`, `level`, `dirty`, `room`, `echo`, `de_harsh`.
+  - Channel chains: `tight_kit`, `smash_room`, `round_low`, `growl`, `sub_glue`, `soft_felt`, `glass_keys`, `wide_stage`, `old_tape`, `clear_voice`, `canyon`, `night_hall`.
+  - Instant 4-bus + 2-aux console: `create_studio_session(bpm=..., bars=...)`, plus `preset_for_role(name)` and Piano Roll tools (`chop_notes`, `flam_notes`, `humanize_notes`).
+- **8 Studio Mastering Looks (`session.render(..., master_look=...)` / `master_bus(..., look=...)`)**:
+  - `warm_tape` (warm low-end + gentle 4 kHz/10 kHz silk roll-off + subtle tape warmth — ideal for dense loud electronic/rave mixes!), `punchy`, `balanced`, `gentle`, `loud`, `clarity`, `wide`, `cinematic`.

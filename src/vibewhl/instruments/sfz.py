@@ -404,6 +404,7 @@ class SFZInstrument:
         tail_seconds: float = 0.8,
         gain: float = 0.85,
         active_keyswitch: int | None = None,
+        release_override: float | None = None,
     ) -> AudioBuffer:
         """Render `notes` through the parsed SFZ regions to a canonical AudioBuffer."""
         tl = timeline or Timeline()
@@ -508,7 +509,12 @@ class SFZInstrument:
                     rel = 0
                 else:
                     hold = max(1, s_off - s_on)
-                    rel = round(region.ampeg_release * SAMPLE_RATE)
+                    rel_sec = (
+                        max(0.002, float(release_override))
+                        if release_override is not None
+                        else region.ampeg_release
+                    )
+                    rel = round(rel_sec * SAMPLE_RATE)
 
                 need = hold + rel
                 if region.loop_mode in ("loop_continuous", "loop_sustain"):
