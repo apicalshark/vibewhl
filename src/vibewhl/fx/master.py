@@ -346,8 +346,9 @@ def master_bus(
             g = (lo_g + hi_g) * 0.5 if lo_g is not None else max(-36.0, g + min(err * 1.5, -1.5))
 
     if best_buf is None:
-        # Never return raw unprocessed input when search fails on non-silent audio
-        best_buf, _ = _apply(0.0, limiter_ceiling)
+        raise RuntimeError(
+            "master_bus failed to produce a finite loudness measurement for non-silent audio"
+        )
 
     # Final strict 4x oversampled true-peak safety trim
     tp = measure_true_peak_dbtp(best_buf)

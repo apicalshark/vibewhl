@@ -325,13 +325,24 @@ def test_automated_filter_state_continuity_no_block_clicks() -> None:
     assert max_diff < 0.08
 
 
-def test_master_bus_fallback_never_returns_raw_unprocessed(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_master_bus_raises_on_non_finite_candidate_and_preserves_silence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import pyloudnorm as pyln_mod
+
+    # Silent zero buffer still returns cleanly without raising
+    silent = AudioBuffer.silence(SAMPLE_RATE)
+    silent_out = master_bus(silent, target_lufs=-10.0, ceiling_dbtp=-1.0)
+    assert silent_out.num_samples == SAMPLE_RATE
+    assert float(np.max(np.abs(silent_out.data))) == 0.0
 
     n = SAMPLE_RATE
     t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
-    # Loud raw buffer peaking at +6 dBFS (> ceiling)
-    hot = AudioBuffer(np.vstack([2.0 * np.sin(2.0 * np.pi * 440.0 * t), 2.0 * np.sin(2.0 * np.pi * 440.0 * t)]).astype(np.float32))
+    hot = AudioBuffer(
+        np.vstack([2.0 * np.sin(2.0 * np.pi * 440.0 * t), 2.0 * np.sin(2.0 * np.pi * 440.0 * t)]).astype(
+            np.float32
+        )
+    )
     calls = {"n": 0}
     orig = pyln_mod.Meter.integrated_loudness
 
@@ -342,8 +353,8 @@ def test_master_bus_fallback_never_returns_raw_unprocessed(monkeypatch: pytest.M
         return float("-inf")
 
     monkeypatch.setattr(pyln_mod.Meter, "integrated_loudness", _fake_lufs)
-    out = master_bus(hot, target_lufs=-10.0, ceiling_dbtp=-1.0)
-    assert measure_true_peak_dbtp(out) <= -1.0
+    with pytest.raises(RuntimeError, match="finite loudness measurement"):
+        master_bus(hot, target_lufs=-10.0, ceiling_dbtp=-1.0)
 
 
 def test_foley_very_short_durations_and_sfz_huge_release_override() -> None:
