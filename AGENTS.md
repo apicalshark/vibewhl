@@ -1,0 +1,35 @@
+# AGENTS.md — `vibewhl` Engineering Contract
+
+Read `GLOSSARY.md`, `SPEC.md`, and `reference/README.md` before designing or modifying code.
+
+## Non-Negotiable Architecture Rules
+
+1. **Pure `uv` Packaging Only:** Every command runs via `uv run ...`. Zero Docker, zero `apt`/`brew`, zero VST3/AU/DLL, zero X11/`Xvfb`, zero text-to-audio diffusion APIs.
+2. **Canonical Buffer Contract:** Every internal module accepts and returns `AudioBuffer` wrapping `np.ndarray` of shape **`(2, N)`**, dtype **`float32`**, sample rate **`48000` Hz**.
+   - `pedalboard` and `dawdreamer` use `(2, N)` natively.
+   - `soundfile`, `pyloudnorm`, and `soxr` require `(N, 2)` — always transpose via `buf.to_frames_channels()` / `AudioBuffer.from_frames_channels(...)` at module boundaries.
+3. **LLVM Import Order (Linux Crash Prevention):** Always `import dawdreamer` **before** `numba` or `librosa` (which imports `numba`/`llvmlite`) to avoid LLVM symbol-clash `SIGSEGV`. `vibewhl/__init__.py` enforces this at package import time; keep it first.
+4. **Mastering Limiter Rule:** Never use `pedalboard.Limiter` as a mastering ceiling (it applies automatic makeup gain and hard-clips at 0 dBFS). Use `pedalboard.BrickwallLimiter(ceiling_db=..., true_peak=True)` plus `soxr` 4× oversampled ITU-R BS.1770 true-peak verification and a 2-pass/iterative gain loop for `±0.2 LUFS`.
+5. **SF2 Rendering:** `meltysynth` is NOT on PyPI; use the vendored MIT `sinshu/py-meltysynth` module and pass `array("f", bytes(4 * n))` (never raw `np.ndarray` to `render()`) wrapped zero-copy with `np.frombuffer`.
+6. **Faust DSP Rules:**
+   - Polyphonic Faust DSPs MUST declare `effect = _, _;` plus `freq`, `gain`, `gate`.
+   - Call `proc.compile()` before `set_parameter()` or `get_parameters_description()`.
+   - `add_midi_note` velocity is integer `0..127` (not `0.0..1.0`).
+   - `pm.pluck` does not exist in `stdfaust.lib`; use `pm.ks`.
+
+## Disk Hygiene (No Littering)
+
+7. **Never write anything to `~/.cache` or the Antigravity brain directory (`~/.gemini/antigravity/brain/`):**
+   - Downloaded SF2/SFZ soundbanks live in the project-local git-ignored `./soundbanks/` directory (or `VIBEWHL_ASSETS_DIR` / `--dir`), NEVER in `~/.cache/vibewhl/`. Never download a new multi-GB asset library without asking first.
+   - Never write audio renders, stems, MIDI, spectrograms, or bulk scratch data into `~/.gemini/antigravity/brain/<conversation-id>/` (artifacts there are for short markdown reports only).
+   - All renders and experiment outputs go to the project's git-ignored `outputs/<example_or_experiment>/`; throwaway scratch goes to `outputs/_scratch/` and must be deleted when the task ends.
+   - Before finishing a task, delete any temporary files you created outside `outputs/`.
+
+## Verification Matrix
+
+| Scope | Command | Expected |
+| :--- | :--- | :--- |
+| Lint & format check | `uv run ruff check src tests` | Exit 0 |
+| Milestone 1 (Core & FX) | `uv run pytest tests/test_core_fx.py` | Pass (`±0.2 LUFS`, `<= -1.0 dBTP`, sidechain ducking) |
+| Milestone 2 (Instruments & SFX) | `uv run pytest tests/test_instruments.py` | Pass (SF2 + 5 Faust synths + 8 SFX + 8-bar mix) |
+| Full suite | `uv run pytest` | All tests pass |

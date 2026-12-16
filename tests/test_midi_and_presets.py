@@ -1,0 +1,134 @@
+"""Tests for MIDI I/O, JSON presets, and full Session integration with built-in features."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from vibewhl import (
+    DrumKit,
+    FXChain,
+    FXStageSpec,
+    NoteEvent,
+    NoteSpec,
+    Preset,
+    Session,
+    Synth,
+    Timeline,
+    WavetableSynth,
+    build_fx_chain_from_preset,
+    build_instrument_from_preset,
+    export_midi,
+    import_midi,
+    load_preset,
+    notes_from_preset,
+    save_preset,
+)
+
+
+def test_midi_export_and_import_roundtrip(tmp_path: Path) -> None:
+    melody = [
+        NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100),
+        NoteEvent(pitch=64, start_beat=1.0, duration_beats=0.5, velocity=90),
+        NoteEvent(pitch=67, start_beat=1.5, duration_beats=1.5, velocity=110),
+    ]
+    drums = [
+        NoteEvent(pitch=36, start_beat=0.0, duration_beats=0.5, velocity=120, channel=9),
+        NoteEvent(pitch=38, start_beat=1.0, duration_beats=0.5, velocity=115, channel=9),
+    ]
+    mid_path = export_midi({"melody": melody, "drums": drums}, tmp_path / "song.mid", bpm=128.0)
+    assert mid_path.exists()
+
+    parsed = import_midi(mid_path)
+    assert abs(parsed.bpm - 128.0) < 0.2
+    assert set(parsed.tracks) == {"melody", "drums"}
+    assert len(parsed.tracks["melody"]) == 3
+    assert parsed.tracks["melody"][0].pitch == 60
+    assert parsed.tracks["drums"][1].channel == 9
+
+
+def test_json_preset_roundtrip_and_rebuild(tmp_path: Path) -> None:
+    preset = Preset(
+        name="Lofi Keys Strip",
+        kind="synth",
+        tags=["lofi", "keys"],
+        instrument="epiano",
+        effects=[
+            FXStageSpec(type="lofi", params={"wow": 0.4, "tone": 0.5, "noise": 0.15}),
+            FXStageSpec(type="lomm", params={"depth": 0.35}),
+        ],
+        notes=[
+            NoteSpec(pitch=60, start_beat=0.0, duration_beats=2.0, velocity=95),
+            NoteSpec(pitch=64, start_beat=0.0, duration_beats=2.0, velocity=90),
+        ],
+    )
+    saved = save_preset(preset, tmp_path / "lofi_keys.json")
+    loaded = load_preset(saved)
+    assert loaded.name == "Lofi Keys Strip"
+
+    inst = build_instrument_from_preset(loaded)
+    fx = build_fx_chain_from_preset(loaded)
+    notes = notes_from_preset(loaded)
+    buf = fx(inst.render(notes, timeline=Timeline(bpm=100.0), duration_beats=2.0))
+    assert buf.peak_dbfs() > -30.0
+
+
+def test_end_to_end_session_with_sample_and_vibe_daw_stack(tmp_path: Path) -> None:
+    sess = Session(bpm=124.0, bars=2)
+    kit = DrumKit(
+        {
+            36: "drumsynth/misc/neo808",
+            38: "b-snare-trap",
+            42: "drums/hihat_closed01",
+        }
+    )
+    sess.add_track(
+        "drums",
+        kit.render(
+            [
+                NoteEvent(pitch=36, start_beat=0.0, duration_beats=0.5, velocity=115),
+                NoteEvent(pitch=42, start_beat=0.5, duration_beats=0.25, velocity=85),
+                NoteEvent(pitch=38, start_beat=1.0, duration_beats=0.5, velocity=110),
+                NoteEvent(pitch=36, start_beat=2.0, duration_beats=0.5, velocity=115),
+                NoteEvent(pitch=38, start_beat=3.0, duration_beats=0.5, velocity=110),
+            ],
+            timeline=sess.timeline,
+            duration_beats=8.0,
+        ),
+        fx=FXChain().bass_booster(gain_db=3.0).lomm(depth=0.3),
+    )
+    sess.add_track(
+        "wt_chords",
+        WavetableSynth("moog", wavetable_b="saw", morph=0.35).render(
+            [
+                NoteEvent(pitch=48, start_beat=0.0, duration_beats=4.0, velocity=95),
+                NoteEvent(pitch=55, start_beat=0.0, duration_beats=4.0, velocity=90),
+                NoteEvent(pitch=60, start_beat=4.0, duration_beats=4.0, velocity=95),
+            ],
+            timeline=sess.timeline,
+            duration_beats=8.0,
+        ),
+        fx=FXChain().lofi(wow=0.25, noise=0.1).tempo_delay("8n.", bpm=124.0, mix=0.2),
+    )
+    sess.add_track(
+        "lead",
+        Synth("triple_osc").render(
+            [
+                NoteEvent(pitch=72, start_beat=0.0, duration_beats=2.0, velocity=95),
+                NoteEvent(pitch=74, start_beat=2.0, duration_beats=2.0, velocity=95),
+            ],
+            timeline=sess.timeline,
+            duration_beats=8.0,
+        ),
+        gain_db=-6.0,
+    )
+    bundle = sess.render(tmp_path / "render", target_lufs=-14.0)
+    assert bundle.mix_path.exists()
+
+    import numpy as np
+    import pyloudnorm as pyln
+
+    from vibewhl import SAMPLE_RATE, measure_true_peak_dbtp
+
+    lufs = float(pyln.Meter(SAMPLE_RATE).integrated_loudness(bundle.mix.to_frames_channels().astype(np.float64)))
+    assert abs(lufs - (-14.0)) <= 0.35
+    assert measure_true_peak_dbtp(bundle.mix) <= -0.95

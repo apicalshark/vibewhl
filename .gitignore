@@ -1,0 +1,18 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Local renders, soundbanks, scratch outputs, and caches
+outputs/
+soundbanks/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.DS_Store

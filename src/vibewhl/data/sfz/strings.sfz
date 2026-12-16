@@ -1,0 +1,12 @@
+<control>
+default_path=../samples/stringsnpads/
+
+<global>
+ampeg_attack=0.18
+ampeg_release=0.75
+
+<region>
+sample=strings01.ogg
+pitch_keycenter=60
+lokey=36
+hikey=96

@@ -1,0 +1,12 @@
+<control>
+default_path=../samples/stringsnpads/
+
+<global>
+ampeg_attack=0.30
+ampeg_release=0.90
+
+<region>
+sample=juno_pad01.ogg
+pitch_keycenter=60
+lokey=36
+hikey=96

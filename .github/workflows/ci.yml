@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint (Ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync dependencies
+        run: uv sync --locked --group dev
+
+      - name: Run Ruff
+        run: uv run ruff check src tests
+
+  test:
+    name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Sync dependencies
+        run: uv sync --locked --python ${{ matrix.python-version }} --group dev
+
+      - name: Cache default SoundFont
+        uses: actions/cache@v4
+        with:
+          path: soundbanks
+          key: soundbanks-generaluser-v1
+
+      - name: Run doctor check
+        env:
+          VIBEWHL_ASSETS_DIR: ${{ github.workspace }}/soundbanks
+        run: uv run --python ${{ matrix.python-version }} vibewhl doctor
+
+      - name: Run pytest
+        env:
+          VIBEWHL_ASSETS_DIR: ${{ github.workspace }}/soundbanks
+        run: uv run --python ${{ matrix.python-version }} pytest
+
+  build:
+    name: Build & Verify Distributions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: Validate distributions with twine
+        run: uvx twine check --strict dist/*
+
+      - name: Smoke-test installed wheel
+        run: |
+          uv run --isolated --no-project --python 3.12 --with dist/*.whl \
+            python -c "import vibewhl; print('vibewhl', vibewhl.__version__)"
+          uv run --isolated --no-project --python 3.12 --with dist/*.whl \
+            vibewhl doctor

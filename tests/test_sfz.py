@@ -1,0 +1,97 @@
+"""Tests for the pure-Python SFZ multi-sample engine (velocity, round-robin, loops, CC)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+
+from vibewhl.core.buffer import SAMPLE_RATE
+from vibewhl.core.timeline import (
+    CCEvent,
+    NoteEvent,
+    Timeline,
+    expression_swell,
+    sustain_pedal_events,
+)
+from vibewhl.instruments.sfz import SFZInstrument, parse_sfz
+
+
+def _write_sine_wav(path: Path, freq_hz: float, dur_sec: float = 0.5, amp: float = 0.5) -> None:
+    t = np.arange(round(dur_sec * SAMPLE_RATE), dtype=np.float32) / SAMPLE_RATE
+    sig = (amp * np.sin(2.0 * np.pi * freq_hz * t)).astype(np.float32)
+    sf.write(str(path), np.column_stack([sig, sig]), SAMPLE_RATE)
+
+
+def test_sfz_velocity_layers_round_robin_and_sustain(tmp_path: Path) -> None:
+    _write_sine_wav(tmp_path / "soft_rr1.wav", 440.0, dur_sec=0.4, amp=0.25)
+    _write_sine_wav(tmp_path / "soft_rr2.wav", 440.0, dur_sec=0.4, amp=0.35)
+    _write_sine_wav(tmp_path / "loud.wav", 440.0, dur_sec=0.4, amp=0.80)
+
+    sfz_file = tmp_path / "piano.sfz"
+    sfz_file.write_text(
+        """
+<global>
+ampeg_attack=0.005
+ampeg_release=0.12
+loop_mode=loop_continuous
+loop_start=1000
+loop_end=15000
+
+<group>
+lokey=c4 hikey=c5 pitch_keycenter=a4
+<region> sample=soft_rr1.wav lovel=1 hivel=70 seq_length=2 seq_position=1
+<region> sample=soft_rr2.wav lovel=1 hivel=70 seq_length=2 seq_position=2
+<region> sample=loud.wav lovel=71 hivel=127
+""",
+        encoding="utf-8",
+    )
+
+    regions = parse_sfz(sfz_file)
+    assert len(regions) == 3
+    assert regions[0].lokey == 60
+    assert regions[0].hikey == 72
+    assert regions[0].pitch_keycenter == 69
+
+    inst = SFZInstrument(sfz_file)
+    tl = Timeline(bpm=120.0)
+    notes = [
+        NoteEvent(pitch=69, start_beat=0.0, duration_beats=0.5, velocity=50),
+        NoteEvent(pitch=69, start_beat=1.0, duration_beats=0.5, velocity=50),
+        NoteEvent(pitch=69, start_beat=2.0, duration_beats=1.5, velocity=115),
+    ]
+    # Add sustain pedal & expression swell
+    ccs = sustain_pedal_events([0.0, 2.0]) + expression_swell(0.0, 4.0, start_val=40, peak_val=127)
+    buf = inst.render(notes, timeline=tl, duration_beats=4.0, cc_events=ccs)
+    assert buf.data.shape[0] == 2
+    assert buf.rms_dbfs() > -35.0
+    # Loud note at beat 2..3.5 should be clearly louder than soft note at beat 0..0.5
+    s0, s1 = tl.beats_to_samples(0.0), tl.beats_to_samples(0.5)
+    s2, s3 = tl.beats_to_samples(2.0), tl.beats_to_samples(3.0)
+    rms_soft = float(np.sqrt(np.mean(buf.data[:, s0:s1] ** 2)))
+    rms_loud = float(np.sqrt(np.mean(buf.data[:, s2:s3] ** 2)))
+    assert rms_loud > rms_soft * 2.0
+
+
+def test_sfz_keyswitch_selection(tmp_path: Path) -> None:
+    _write_sine_wav(tmp_path / "sustain.wav", 330.0, dur_sec=0.3, amp=0.4)
+    _write_sine_wav(tmp_path / "staccato.wav", 660.0, dur_sec=0.1, amp=0.7)
+
+    sfz_file = tmp_path / "strings.sfz"
+    sfz_file.write_text(
+        """
+<global> sw_lokey=24 sw_hikey=25
+<region> sample=sustain.wav lokey=48 hikey=84 pitch_keycenter=60 sw_last=24
+<region> sample=staccato.wav lokey=48 hikey=84 pitch_keycenter=60 sw_last=25
+""",
+        encoding="utf-8",
+    )
+    inst = SFZInstrument(sfz_file)
+    tl = Timeline(bpm=120.0)
+    notes = [
+        NoteEvent(pitch=25, start_beat=0.0, duration_beats=0.1, velocity=100),  # select staccato
+        NoteEvent(pitch=60, start_beat=0.1, duration_beats=0.5, velocity=100),
+    ]
+    buf = inst.render(notes, timeline=tl, duration_beats=1.0, cc_events=[CCEvent(controller=11, value=127, beat=0.0)])
+    assert buf.peak_dbfs() > -12.0

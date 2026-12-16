@@ -1,0 +1,21 @@
+vibewhl — Third-Party License Notices
+=====================================
+
+This project is licensed under the GNU General Public License v3.0 or later (see LICENSE).
+
+It incorporates or depends on the following open-source components under compatible licenses:
+
+1. Bundled Audio Samples, DrumSynth Patches, and Bandlimited Wavetables
+   Location: src/vibewhl/data/samples/ and src/vibewhl/data/wavetables/
+   License:  GNU General Public License v2.0 or later (GPL-2.0-or-later)
+
+2. Vendored Pure-Python SoundFont2 Synthesizer
+   Location: src/vibewhl/instruments/_vendor/meltysynth.py
+   License:  MIT License (Copyright (c) Nobuaki Tanaka / sinshu)
+
+3. Core Runtime Dependencies (installed via PyPI / uv)
+   - dawdreamer, pedalboard: GNU General Public License v3.0 (GPL-3.0)
+   - pyfluidsynth: GNU Lesser General Public License v2.1 (LGPL-2.1)
+   - numpy, scipy, soxr, soundfile, pydantic, pyyaml, librosa, pyloudnorm,
+     typer, httpx, platformdirs, mido: permissive open-source licenses
+     (BSD / MIT / Apache-2.0 / ISC)

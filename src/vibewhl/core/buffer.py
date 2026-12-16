@@ -1,0 +1,185 @@
+"""Canonical 48 kHz, float32, stereo (2, N) AudioBuffer."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+import soxr
+
+SAMPLE_RATE: int = 48000
+CHANNELS: int = 2
+
+
+class AudioBuffer:
+    """Canonical stereo audio buffer enforcing shape (2, N), float32, and 48000 Hz."""
+
+    __slots__ = ("_data", "sample_rate")
+
+    def __init__(self, data: np.ndarray, sample_rate: int = SAMPLE_RATE) -> None:
+        if sample_rate != SAMPLE_RATE:
+            raise ValueError(
+                f"AudioBuffer requires sample_rate={SAMPLE_RATE}, got {sample_rate}. "
+                "Use AudioBuffer.from_array() to resample."
+            )
+        arr = np.asarray(data, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[0] != CHANNELS:
+            raise ValueError(
+                f"AudioBuffer requires shape (2, N), got {arr.shape}. "
+                "Use AudioBuffer.from_array() or from_frames_channels()."
+            )
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("AudioBuffer contains NaN or Inf samples.")
+        self._data: np.ndarray = np.ascontiguousarray(arr, dtype=np.float32)
+        self.sample_rate: int = SAMPLE_RATE
+
+    @property
+    def data(self) -> np.ndarray:
+        """Underlying C-contiguous float32 array of shape (2, num_samples)."""
+        return self._data
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (self._data.shape[0], self._data.shape[1])
+
+    @property
+    def num_samples(self) -> int:
+        return int(self._data.shape[1])
+
+    @property
+    def duration_seconds(self) -> float:
+        return self.num_samples / float(self.sample_rate)
+
+    def to_frames_channels(self) -> np.ndarray:
+        """Return (N, 2) float32 view/copy for soundfile, pyloudnorm, and soxr."""
+        return np.ascontiguousarray(self._data.T, dtype=np.float32)
+
+    @classmethod
+    def silence(cls, num_samples: int) -> AudioBuffer:
+        """Create a silent stereo buffer of length `num_samples`."""
+        if num_samples < 0:
+            raise ValueError(f"num_samples must be >= 0, got {num_samples}")
+        return cls(np.zeros((CHANNELS, num_samples), dtype=np.float32))
+
+    @classmethod
+    def from_array(
+        cls,
+        data: np.ndarray,
+        sample_rate: int = SAMPLE_RATE,
+        *,
+        channels_last: bool = False,
+    ) -> AudioBuffer:
+        """Normalize mono/stereo and arbitrary sample rates into canonical (2, N) float32 @ 48 kHz."""
+        arr = np.asarray(data, dtype=np.float32)
+        if arr.ndim == 1:
+            frames_ch = np.stack([arr, arr], axis=1)
+        elif arr.ndim == 2:
+            if channels_last:
+                frames_ch = arr
+            elif arr.shape[0] in (1, 2):
+                frames_ch = arr.T
+            elif arr.shape[1] in (1, 2):
+                frames_ch = arr
+            else:
+                raise ValueError(f"Cannot infer channel axis for shape {arr.shape}")
+
+            if frames_ch.shape[1] == 1:
+                frames_ch = np.repeat(frames_ch, 2, axis=1)
+            elif frames_ch.shape[1] != 2:
+                raise ValueError(f"Expected 1 or 2 channels, got {frames_ch.shape[1]}")
+        else:
+            raise ValueError(f"Expected 1D or 2D audio array, got {arr.ndim}D")
+
+        if sample_rate != SAMPLE_RATE and frames_ch.shape[0] > 0:
+            frames_ch = soxr.resample(
+                np.ascontiguousarray(frames_ch, dtype=np.float32),
+                sample_rate,
+                SAMPLE_RATE,
+                quality="VHQ",
+            )
+
+        return cls(np.ascontiguousarray(frames_ch.T, dtype=np.float32))
+
+    @classmethod
+    def from_frames_channels(cls, data: np.ndarray, sample_rate: int = SAMPLE_RATE) -> AudioBuffer:
+        """Construct from a channel-last (N, C) array."""
+        return cls.from_array(data, sample_rate=sample_rate, channels_last=True)
+
+    @classmethod
+    def load_wav(cls, path: str | Path) -> AudioBuffer:
+        """Read an audio file via soundfile and normalize to canonical AudioBuffer."""
+        frames_ch, sr = sf.read(str(path), dtype="float32", always_2d=True)
+        return cls.from_frames_channels(frames_ch, sample_rate=int(sr))
+
+    def save_wav(self, path: str | Path, subtype: str = "PCM_24") -> Path:
+        """Write stereo WAV via soundfile."""
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(str(out), self.to_frames_channels(), self.sample_rate, subtype=subtype)
+        return out
+
+    def apply_gain_db(self, gain_db: float) -> AudioBuffer:
+        """Return a new AudioBuffer scaled by `gain_db`."""
+        linear = float(10.0 ** (gain_db / 20.0))
+        return AudioBuffer(self._data * linear)
+
+    def peak_dbfs(self) -> float:
+        """Return sample peak level in dBFS (`-120.0` for digital silence)."""
+        if self.num_samples == 0:
+            return -120.0
+        peak = float(np.max(np.abs(self._data)))
+        return -120.0 if peak <= 1e-12 else float(20.0 * np.log10(peak))
+
+    def rms_dbfs(self) -> float:
+        """Return stereo RMS level in dBFS (`-120.0` for digital silence)."""
+        if self.num_samples == 0:
+            return -120.0
+        rms = float(np.sqrt(np.mean(self._data.astype(np.float64) ** 2)))
+        return -120.0 if rms <= 1e-12 else float(20.0 * np.log10(rms))
+
+    def apply_pan(self, pan: float) -> AudioBuffer:
+        """Apply constant-power stereo panning (`-1.0` = hard L, `0.0` = center, `+1.0` = hard R)."""
+        p = float(np.clip(pan, -1.0, 1.0))
+        if abs(p) < 1e-6:
+            return AudioBuffer(self._data.copy())
+        angle = (p + 1.0) * (np.pi / 4.0)
+        gain_l = float(np.cos(angle) * np.sqrt(2.0))
+        gain_r = float(np.sin(angle) * np.sqrt(2.0))
+        out = self._data.copy()
+        out[0] *= gain_l
+        out[1] *= gain_r
+        return AudioBuffer(out)
+
+    def apply_width(self, width: float) -> AudioBuffer:
+        """Adjust Mid/Side stereo width (`0.0` = mono, `1.0` = original, `2.0` = wide)."""
+        w = float(np.clip(width, 0.0, 2.5))
+        if abs(w - 1.0) < 1e-6:
+            return AudioBuffer(self._data.copy())
+        mid = 0.5 * (self._data[0] + self._data[1])
+        side = 0.5 * (self._data[0] - self._data[1]) * w
+        return AudioBuffer(np.vstack([mid + side, mid - side]))
+
+    def pad_or_trim(self, num_samples: int) -> AudioBuffer:
+        """Return a buffer of exact length `num_samples` (zero-padded or trimmed)."""
+        if num_samples < 0:
+            raise ValueError(f"num_samples must be >= 0, got {num_samples}")
+        if self.num_samples == num_samples:
+            return AudioBuffer(self._data.copy())
+        if self.num_samples > num_samples:
+            return AudioBuffer(self._data[:, :num_samples].copy())
+        out = np.zeros((CHANNELS, num_samples), dtype=np.float32)
+        out[:, : self.num_samples] = self._data
+        return AudioBuffer(out)
+
+    def mix(self, other: AudioBuffer, offset_samples: int = 0, gain_db: float = 0.0) -> AudioBuffer:
+        """Sum `other` into a copy of this buffer starting at `offset_samples`."""
+        if offset_samples < 0:
+            raise ValueError(f"offset_samples must be >= 0, got {offset_samples}")
+        total = max(self.num_samples, offset_samples + other.num_samples)
+        out = np.zeros((CHANNELS, total), dtype=np.float32)
+        out[:, : self.num_samples] = self._data
+        scale = float(10.0 ** (gain_db / 20.0))
+        end = offset_samples + other.num_samples
+        out[:, offset_samples:end] += other.data * scale
+        return AudioBuffer(out)

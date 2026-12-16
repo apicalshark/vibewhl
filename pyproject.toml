@@ -1,0 +1,84 @@
+[project]
+name = "vibewhl"
+version = "0.1.0"
+description = "Headless pure-Python agentic DAW and procedural SFX engine."
+readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "apicalshark" }]
+requires-python = ">=3.11,<3.13"
+keywords = [
+    "daw",
+    "audio",
+    "music-production",
+    "dsp",
+    "faust",
+    "soundfont",
+    "sfz",
+    "synth",
+    "sfx",
+    "pedalboard",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Sound/Audio",
+    "Topic :: Multimedia :: Sound/Audio :: Mixers",
+    "Topic :: Multimedia :: Sound/Audio :: Sound Synthesis",
+    "Typing :: Typed",
+]
+dependencies = [
+    "numpy>=1.26.0",
+    "scipy>=1.12.0",
+    "soxr>=1.0.0",
+    "soundfile>=0.12.1",
+    "pydantic>=2.7.0",
+    "pyyaml>=6.0.1",
+    "pedalboard>=0.9.20",
+    "dawdreamer>=0.9.0",
+    "librosa>=0.11.0,<1.0",
+    "pyloudnorm>=0.2.0",
+    "typer>=0.12.0",
+    "httpx>=0.27.0",
+    "platformdirs>=4.2.0",
+    "mido>=1.3.3",
+    "setuptools<81",
+    "pyfluidsynth>=1.4.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/apicalshark/vibewhl"
+Repository = "https://github.com/apicalshark/vibewhl"
+Issues = "https://github.com/apicalshark/vibewhl/issues"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+vibewhl = "vibewhl.cli:app"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.sdist]
+exclude = ["/.agents", "/outputs", "/soundbanks"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vibewhl"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+exclude = ["src/vibewhl/instruments/_vendor"]

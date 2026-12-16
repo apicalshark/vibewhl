@@ -1,0 +1,629 @@
+"""Procedural drum/one-shot synthesizer: vibewhl 32 kits, Kicker & Sfxr, and DrumKit."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Literal
+
+import numpy as np
+from scipy import signal
+
+from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.timeline import NoteEvent, Timeline
+
+DesignKind = Literal[
+    "kick",
+    "808",
+    "snare",
+    "clap",
+    "hat",
+    "openhat",
+    "crash",
+    "perc",
+    "shaker",
+    "riser",
+    "downlifter",
+    "impact",
+    "vinyl",
+]
+
+SfxrPreset = Literal[
+    "pickup",
+    "laser",
+    "explosion",
+    "powerup",
+    "hit",
+    "jump",
+    "blip",
+]
+
+_HAT_RATIOS = (2.0, 3.0, 4.16, 5.43, 6.79, 8.21)
+
+
+def _exp_env(n: int, attack_s: float, decay_s: float, floor: float = 1e-4) -> np.ndarray:
+    att_n = max(1, round(attack_s * SAMPLE_RATE))
+    dec_n = max(1, round(decay_s * SAMPLE_RATE))
+    out = np.zeros(n, dtype=np.float64)
+    a_end = min(n, att_n)
+    if a_end > 0:
+        out[:a_end] = np.linspace(floor, 1.0, a_end)
+    d_end = min(n, a_end + dec_n)
+    if d_end > a_end:
+        t = np.linspace(0.0, 1.0, d_end - a_end)
+        out[a_end:d_end] = np.power(floor, t)
+    return out
+
+
+def _waveshape(x: np.ndarray, amount: float) -> np.ndarray:
+    if amount <= 1e-6:
+        return x
+    k = amount * 60.0 + 0.001
+    return ((1.0 + k) * x) / (1.0 + k * np.abs(x))
+
+
+def _normalize_mono(x: np.ndarray, target: float = 0.89) -> AudioBuffer:
+    peak = float(np.max(np.abs(x))) if x.size > 0 else 0.0
+    if peak > 1e-8:
+        x = x * (target / peak)
+    mono = np.clip(x, -1.0, 1.0).astype(np.float32)
+    return AudioBuffer(np.vstack([mono, mono]))
+
+
+def _biquad_sos(
+    btype: Literal["lowpass", "highpass", "bandpass"],
+    cutoff_hz: float,
+    q: float = 0.707,
+) -> np.ndarray:
+    fc = float(np.clip(cutoff_hz, 25.0, SAMPLE_RATE * 0.46))
+    if btype == "bandpass":
+        bw = fc / max(0.3, q)
+        low = float(np.clip(fc - bw * 0.5, 20.0, SAMPLE_RATE * 0.44))
+        high = float(np.clip(fc + bw * 0.5, low + 20.0, SAMPLE_RATE * 0.48))
+        return signal.butter(2, [low, high], btype="bandpass", fs=SAMPLE_RATE, output="sos")
+    return signal.butter(2, fc, btype=btype, fs=SAMPLE_RATE, output="sos")
+
+
+# ------------------------------------------------------------------ vibewhl procedural generators
+
+
+def synth_kick(
+    *,
+    pitch_start: float = 160.0,
+    pitch_end: float = 48.0,
+    pitch_decay: float = 0.055,
+    decay: float = 0.42,
+    click: float = 0.5,
+    drive: float = 0.2,
+    seed: int = 11,
+) -> AudioBuffer:
+    """Procedural punchy kick (built-in `samples/synth.ts`)."""
+    dur = decay + 0.15
+    n = round(dur * SAMPLE_RATE)
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    f_end = max(20.0, pitch_end)
+    f_curve = f_end + (pitch_start - f_end) * np.exp(-t / max(0.004, pitch_decay * 0.35))
+    phase = 2.0 * np.pi * np.cumsum(f_curve) / SAMPLE_RATE
+    body = _waveshape(np.sin(phase) * _exp_env(n, 0.001, decay), drive)
+
+    if click > 0.0:
+        rng = np.random.default_rng(seed)
+        c_n = min(n, round(0.025 * SAMPLE_RATE))
+        nz = rng.uniform(-1.0, 1.0, size=c_n)
+        nz = signal.sosfilt(_biquad_sos("highpass", 2500.0), nz)
+        body[:c_n] += nz * _exp_env(c_n, 0.0005, 0.012) * (click * 0.6)
+
+    return _normalize_mono(body)
+
+
+def synth_bass808(
+    *,
+    note: int = 36,
+    decay: float = 1.8,
+    punch: float = 0.6,
+    drive: float = 0.3,
+    click: float = 0.3,
+) -> AudioBuffer:
+    """Tuned 808 sub-bass one-shot (built-in `samples/synth.ts`)."""
+    f = 440.0 * (2.0 ** ((note - 69) / 12.0))
+    dur = decay + 0.3
+    n = round(dur * SAMPLE_RATE)
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+
+    p_dec = 0.04 + punch * 0.04
+    f_curve = f + (f * punch * 2.5) * np.exp(-t / max(0.005, p_dec * 0.35))
+    phase = 2.0 * np.pi * np.cumsum(f_curve) / SAMPLE_RATE
+
+    hold_n = min(n, round(0.05 * SAMPLE_RATE))
+    env = _exp_env(n, 0.003, max(0.05, decay - 0.05))
+    env[int(0.003 * SAMPLE_RATE) : hold_n] = 1.0
+
+    sig = _waveshape(np.sin(phase) * env, drive * 0.6)
+    sig = signal.sosfilt(_biquad_sos("lowpass", 900.0 + drive * 3000.0), sig)
+
+    if click > 0.0:
+        c_n = min(n, round(0.06 * SAMPLE_RATE))
+        tc = t[:c_n]
+        cf = f * 1.5 + (f * 4.5) * np.exp(-tc / 0.008)
+        c_phase = 2.0 * np.pi * np.cumsum(cf) / SAMPLE_RATE
+        sig[:c_n] += np.sin(c_phase) * _exp_env(c_n, 0.001, 0.03) * (click * 0.5)
+
+    return _normalize_mono(sig)
+
+
+def synth_snare(
+    *,
+    tone: float = 190.0,
+    body_decay: float = 0.09,
+    noise_decay: float = 0.2,
+    brightness: float = 0.6,
+    snap: float = 0.6,
+    drive: float = 0.15,
+    seed: int = 23,
+) -> AudioBuffer:
+    """Procedural layered snare (built-in `samples/synth.ts`)."""
+    dur = max(body_decay, noise_decay) + 0.1
+    n = round(dur * SAMPLE_RATE)
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+
+    body = np.zeros(n, dtype=np.float64)
+    b_env = _exp_env(n, 0.001, body_decay)
+    for mult, amp in ((1.0, 1.0), (1.62, 0.45)):
+        f_curve = tone * mult * (1.0 + 0.4 * np.exp(-t / 0.008))
+        ph = 2.0 * np.pi * np.cumsum(f_curve) / SAMPLE_RATE
+        tri = 1.0 - 4.0 * np.abs(((ph / (2.0 * np.pi)) % 1.0) - 0.5)
+        body += tri * b_env * (amp * 0.8)
+
+    rng = np.random.default_rng(seed)
+    nz = rng.uniform(-1.0, 1.0, size=n)
+    nz = signal.sosfilt(_biquad_sos("highpass", 1200.0 + brightness * 3000.0), nz)
+    nz_bright = signal.sosfilt(_biquad_sos("bandpass", 5000.0 + brightness * 3000.0, q=1.2), nz)
+    nz = nz + nz_bright * (snap * 0.8)
+    nz *= _exp_env(n, 0.001, noise_decay) * 0.9
+
+    return _normalize_mono(_waveshape(body + nz, drive))
+
+
+def synth_clap(
+    *,
+    decay: float = 0.22,
+    spread: float = 0.011,
+    brightness: float = 0.5,
+    seed: int = 31,
+) -> AudioBuffer:
+    """Multi-burst handclap (built-in `samples/synth.ts`)."""
+    dur = decay + spread * 4.0 + 0.1
+    n = round(dur * SAMPLE_RATE)
+    rng = np.random.default_rng(seed)
+    nz = rng.uniform(-1.0, 1.0, size=n)
+    nz = signal.sosfilt(_biquad_sos("bandpass", 1000.0 + brightness * 1500.0, q=1.1), nz)
+
+    env = np.zeros(n, dtype=np.float64)
+    for i in range(3):
+        s_idx = round(i * spread * SAMPLE_RATE)
+        b_len = min(n - s_idx, max(1, round(spread * 0.9 * SAMPLE_RATE)))
+        if b_len > 0:
+            env[s_idx : s_idx + b_len] = np.maximum(
+                env[s_idx : s_idx + b_len], 0.9 * np.power(0.08, np.linspace(0.0, 1.0, b_len))
+            )
+    t3_idx = round(spread * 3.0 * SAMPLE_RATE)
+    tail_len = max(0, n - t3_idx)
+    if tail_len > 0:
+        env[t3_idx:] = np.maximum(env[t3_idx:], _exp_env(tail_len, 0.0005, decay))
+
+    return _normalize_mono(nz * env)
+
+
+def synth_hat(
+    *,
+    decay: float = 0.045,
+    brightness: float = 0.7,
+    metal: float = 0.6,
+    seed: int = 41,
+) -> AudioBuffer:
+    """Metallic classic analog-style hi-hat (built-in `samples/synth.ts`)."""
+    dur = decay + 0.08
+    n = round(dur * SAMPLE_RATE)
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+
+    metallic = np.zeros(n, dtype=np.float64)
+    for r in _HAT_RATIOS:
+        freq = 40.0 * r * 4.0
+        metallic += np.sign(np.sin(2.0 * np.pi * freq * t)) * (metal / len(_HAT_RATIOS))
+
+    rng = np.random.default_rng(seed)
+    nz = rng.uniform(-1.0, 1.0, size=n) * (1.0 - metal * 0.6)
+    sig = metallic + nz
+    sig = signal.sosfilt(_biquad_sos("bandpass", 9000.0 + brightness * 3000.0, q=0.8), sig)
+    sig = signal.sosfilt(_biquad_sos("highpass", 6000.0 + brightness * 2000.0), sig)
+    sig *= _exp_env(n, 0.0008, decay)
+    return _normalize_mono(sig)
+
+
+def synth_cymbal(*, decay: float = 1.6, brightness: float = 0.6, seed: int = 53) -> AudioBuffer:
+    """Crash / ride cymbal (built-in `samples/synth.ts`)."""
+    dur = decay + 0.2
+    n = round(dur * SAMPLE_RATE)
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+
+    metallic = np.zeros(n, dtype=np.float64)
+    for r in _HAT_RATIOS:
+        metallic += np.sign(np.sin(2.0 * np.pi * (55.0 * r * 3.3) * t)) * 0.08
+
+    rng = np.random.default_rng(seed)
+    sig = metallic + rng.uniform(-1.0, 1.0, size=n) * 0.7
+    sig = signal.sosfilt(_biquad_sos("highpass", 3500.0 + brightness * 2500.0), sig)
+    sig *= _exp_env(n, 0.002, decay)
+    return _normalize_mono(sig)
+
+
+def synth_tonal_perc(
+    *,
+    freq: float = 400.0,
+    decay: float = 0.12,
+    noise: float = 0.2,
+    bend: float = 1.5,
+    seed: int = 61,
+) -> AudioBuffer:
+    """Rimshot / conga / tom / woodblock (built-in `samples/synth.ts`)."""
+    dur = decay + 0.1
+    n = round(dur * SAMPLE_RATE)
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+
+    f_curve = freq + freq * (bend - 1.0) * np.exp(-t / 0.006)
+    sig = np.sin(2.0 * np.pi * np.cumsum(f_curve) / SAMPLE_RATE) * _exp_env(n, 0.0008, decay)
+    if noise > 0.0:
+        rng = np.random.default_rng(seed)
+        c_n = min(n, round(0.05 * SAMPLE_RATE))
+        nz = signal.sosfilt(_biquad_sos("highpass", 3000.0), rng.uniform(-1.0, 1.0, size=c_n))
+        sig[:c_n] += nz * _exp_env(c_n, 0.0005, 0.02) * noise
+    return _normalize_mono(sig)
+
+
+def synth_shaker(*, decay: float = 0.09, seed: int = 71) -> AudioBuffer:
+    """Shaker one-shot (built-in `samples/synth.ts`)."""
+    dur = decay + 0.08
+    n = round(dur * SAMPLE_RATE)
+    rng = np.random.default_rng(seed)
+    nz = signal.sosfilt(_biquad_sos("bandpass", 7000.0, q=1.5), rng.uniform(-1.0, 1.0, size=n))
+    sig = nz * _exp_env(n, decay * 0.4, decay * 0.6)
+    return _normalize_mono(sig)
+
+
+def synth_riser(*, seconds: float = 3.4, seed: int = 83) -> AudioBuffer:
+    """Sweeping bandpass noise riser (built-in `samples/synth.ts`)."""
+    n = max(64, round(seconds * SAMPLE_RATE))
+    rng = np.random.default_rng(seed)
+    nz = rng.uniform(-1.0, 1.0, size=n)
+    # Chunked sweep for smooth resonant frequency rise (300 Hz -> 9000 Hz)
+    chunks = 24
+    edges = np.linspace(0, n, chunks + 1, dtype=int)
+    freqs = np.geomspace(300.0, 9000.0, chunks)
+    out = np.zeros(n, dtype=np.float64)
+    for i in range(chunks):
+        s, e = int(edges[i]), int(edges[i + 1])
+        if e > s:
+            out[s:e] = signal.sosfilt(_biquad_sos("bandpass", float(freqs[i]), q=2.5), nz[s:e])
+    env = np.power(1e-4, np.linspace(1.0, 0.0, n))
+    fade = min(int(0.03 * SAMPLE_RATE), n // 8)
+    if fade > 1:
+        env[-fade:] *= np.linspace(1.0, 0.0, fade)
+    return _normalize_mono(out * env)
+
+
+def synth_downlifter(*, seconds: float = 2.5, seed: int = 89) -> AudioBuffer:
+    """Noise sweep downlifter + sub drop (built-in `samples/synth.ts`)."""
+    n = max(64, round(seconds * SAMPLE_RATE))
+    rng = np.random.default_rng(seed)
+    nz = rng.uniform(-1.0, 1.0, size=n)
+    chunks = 20
+    edges = np.linspace(0, n, chunks + 1, dtype=int)
+    freqs = np.geomspace(8000.0, 200.0, chunks)
+    out = np.zeros(n, dtype=np.float64)
+    for i in range(chunks):
+        s, e = int(edges[i]), int(edges[i + 1])
+        if e > s:
+            out[s:e] = signal.sosfilt(_biquad_sos("bandpass", float(freqs[i]), q=2.0), nz[s:e])
+    out *= _exp_env(n, 0.01, seconds)
+
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    f_sub = 30.0 + 80.0 * np.exp(-t / max(0.05, seconds * 0.35))
+    sub = np.sin(2.0 * np.pi * np.cumsum(f_sub) / SAMPLE_RATE) * _exp_env(n, 0.002, seconds * 0.7)
+    return _normalize_mono(out + sub * 0.8)
+
+
+def synth_impact(*, seconds: float = 3.0, seed: int = 101) -> AudioBuffer:
+    """Cinematic sub impact + dark noise boom (built-in `samples/synth.ts`)."""
+    n = max(64, round(seconds * SAMPLE_RATE))
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    f_sub = 28.0 + 62.0 * np.exp(-t / 0.45)
+    sub = _waveshape(
+        np.sin(2.0 * np.pi * np.cumsum(f_sub) / SAMPLE_RATE) * _exp_env(n, 0.001, 2.2), 0.3
+    )
+    rng = np.random.default_rng(seed)
+    nz = signal.sosfilt(_biquad_sos("lowpass", 1200.0), rng.uniform(-1.0, 1.0, size=n))
+    return _normalize_mono(sub + nz * _exp_env(n, 0.001, 2.5) * 0.5)
+
+
+def synth_vinyl_crackle(
+    *, seconds: float = 8.0, density: float = 0.5, seed: int = 97
+) -> AudioBuffer:
+    """Deterministic vinyl hiss & crackle texture (built-in `samples/synth.ts`)."""
+    n = max(64, round(seconds * SAMPLE_RATE))
+    rng = np.random.default_rng(seed)
+    buf = rng.uniform(-1.0, 1.0, size=n) * 0.04
+    num_pops = int(n * 0.0004 * max(0.05, density))
+    pop_positions = rng.integers(0, max(1, n - 35), size=num_pops)
+    for pos in pop_positions:
+        amp = float(rng.uniform(0.2, 1.0) * rng.choice([-1.0, 1.0]))
+        pop_len = int(rng.integers(4, 34))
+        k = np.arange(pop_len, dtype=np.float64)
+        buf[pos : pos + pop_len] += amp * np.exp(-k / 4.0)
+    buf = signal.sosfilt(_biquad_sos("highpass", 400.0), buf)
+    buf = signal.sosfilt(_biquad_sos("lowpass", 6500.0), buf)
+    return _normalize_mono(buf)
+
+
+def design_sound(kind: DesignKind, **params: float) -> AudioBuffer:
+    """Generate a custom procedural one-shot or texture (vibewhl `design()` API)."""
+    dispatch: dict[str, Callable[..., AudioBuffer]] = {
+        "kick": synth_kick,
+        "808": synth_bass808,
+        "snare": synth_snare,
+        "clap": synth_clap,
+        "hat": synth_hat,
+        "openhat": lambda **kw: synth_hat(decay=kw.pop("decay", 0.35), **kw),
+        "crash": synth_cymbal,
+        "perc": synth_tonal_perc,
+        "shaker": synth_shaker,
+        "riser": synth_riser,
+        "downlifter": synth_downlifter,
+        "impact": synth_impact,
+        "vinyl": synth_vinyl_crackle,
+    }
+    if kind not in dispatch:
+        raise ValueError(f"Unknown design kind '{kind}'. Valid: {', '.join(sorted(dispatch))}")
+    return dispatch[kind](**params)
+
+
+# ------------------------------------------------------------------ 32 vibewhl Built-in Presets
+
+
+@dataclass(frozen=True)
+class DrumPresetMeta:
+    id: str
+    name: str
+    category: str
+    tags: tuple[str, ...]
+    factory: Callable[[], AudioBuffer]
+    root_note: int | None = None
+
+
+DRUM_PRESETS: dict[str, DrumPresetMeta] = {
+    meta.id: meta
+    for meta in (
+        DrumPresetMeta("b-kick-punchy", "Punchy Kick", "kick", ("trap", "tight", "modern"), synth_kick),
+        DrumPresetMeta("b-kick-hard", "Hard Kick", "kick", ("drill", "aggressive", "clicky"), lambda: synth_kick(pitch_start=220, pitch_end=52, click=0.9, drive=0.5, decay=0.32)),
+        DrumPresetMeta("b-kick-dusty", "Dusty Kick", "kick", ("boom bap", "lofi", "soft", "warm"), lambda: synth_kick(pitch_start=120, pitch_end=50, click=0.15, drive=0.35, decay=0.38)),
+        DrumPresetMeta("b-kick-house", "House Kick", "kick", ("house", "four on the floor", "round"), lambda: synth_kick(pitch_start=180, pitch_end=46, pitch_decay=0.04, decay=0.5, click=0.4)),
+        DrumPresetMeta("b-kick-boom", "Boom Kick", "kick", ("long", "subby", "cloud"), lambda: synth_kick(pitch_start=130, pitch_end=40, pitch_decay=0.09, decay=0.9, click=0.2, drive=0.1)),
+        DrumPresetMeta("b-808-clean", "Clean 808", "808", ("808", "clean", "round", "sub"), lambda: synth_bass808(drive=0.1, decay=1.8), 36),
+        DrumPresetMeta("b-808-dirty", "Distorted 808", "808", ("808", "distorted", "gritty", "emo", "rage"), lambda: synth_bass808(drive=0.75, decay=1.9, punch=0.7), 36),
+        DrumPresetMeta("b-808-long", "Long 808", "808", ("808", "long", "sliding", "drill"), lambda: synth_bass808(decay=3.2, drive=0.3), 36),
+        DrumPresetMeta("b-808-punchy", "Punchy 808", "808", ("808", "short", "punchy", "bouncy"), lambda: synth_bass808(decay=0.9, punch=1.0, click=0.6, drive=0.4), 36),
+        DrumPresetMeta("b-snare-trap", "Trap Snare", "snare", ("trap", "crisp"), synth_snare),
+        DrumPresetMeta("b-snare-crack", "Crack Snare", "snare", ("drill", "bright", "short", "snappy"), lambda: synth_snare(tone=230, noise_decay=0.12, brightness=0.95, snap=1.0, drive=0.3)),
+        DrumPresetMeta("b-snare-dusty", "Dusty Snare", "snare", ("boom bap", "lofi", "dark"), lambda: synth_snare(tone=170, noise_decay=0.22, brightness=0.2, snap=0.3, drive=0.4)),
+        DrumPresetMeta("b-snare-fat", "Fat Snare", "snare", ("emo", "big", "roomy", "pop punk"), lambda: synth_snare(tone=160, body_decay=0.16, noise_decay=0.32, brightness=0.5, snap=0.5)),
+        DrumPresetMeta("b-clap-wide", "Wide Clap", "clap", ("trap", "clap", "layer"), synth_clap),
+        DrumPresetMeta("b-clap-tight", "Tight Clap", "clap", ("short", "snappy"), lambda: synth_clap(decay=0.12, spread=0.008, brightness=0.8)),
+        DrumPresetMeta("b-clap-big", "Big Clap", "clap", ("reverb", "big", "house"), lambda: synth_clap(decay=0.45, spread=0.014, brightness=0.4)),
+        DrumPresetMeta("b-hat-tight", "Tight Hat", "hat", ("trap", "closed", "rolls"), synth_hat),
+        DrumPresetMeta("b-hat-crisp", "Crisp Hat", "hat", ("bright", "closed"), lambda: synth_hat(decay=0.03, brightness=1.0, metal=0.8)),
+        DrumPresetMeta("b-hat-dusty", "Dusty Hat", "hat", ("boom bap", "lofi", "dark", "closed"), lambda: synth_hat(decay=0.06, brightness=0.2, metal=0.3)),
+        DrumPresetMeta("b-openhat", "Open Hat", "openhat", ("open", "trap"), lambda: synth_hat(decay=0.32, brightness=0.7)),
+        DrumPresetMeta("b-openhat-long", "Long Open Hat", "openhat", ("open", "long", "washy"), lambda: synth_hat(decay=0.7, brightness=0.5)),
+        DrumPresetMeta("b-crash", "Crash", "crash", ("cymbal", "transition"), synth_cymbal),
+        DrumPresetMeta("b-ride", "Ride", "crash", ("cymbal", "ride", "house"), lambda: synth_cymbal(decay=2.4, brightness=0.9)),
+        DrumPresetMeta("b-perc-rim", "Rimshot", "perc", ("rim", "click", "trap"), lambda: synth_tonal_perc(freq=1700, decay=0.035, noise=0.6, bend=1.2)),
+        DrumPresetMeta("b-perc-conga", "Conga", "perc", ("conga", "afro", "house"), lambda: synth_tonal_perc(freq=330, decay=0.18, noise=0.1)),
+        DrumPresetMeta("b-perc-tom", "Low Tom", "perc", ("tom", "fill"), lambda: synth_tonal_perc(freq=140, decay=0.32, noise=0.15, bend=2.0)),
+        DrumPresetMeta("b-perc-wood", "Woodblock", "perc", ("wood", "plugg", "click"), lambda: synth_tonal_perc(freq=900, decay=0.05, noise=0.2, bend=1.1)),
+        DrumPresetMeta("b-shaker", "Shaker", "perc", ("shaker", "groove"), synth_shaker),
+        DrumPresetMeta("b-fx-riser", "Noise Riser", "fx", ("riser", "build", "transition"), synth_riser),
+        DrumPresetMeta("b-fx-downlifter", "Downlifter", "fx", ("downlifter", "transition", "drop"), synth_downlifter),
+        DrumPresetMeta("b-fx-impact", "Sub Impact", "fx", ("impact", "boom", "drop"), synth_impact),
+        DrumPresetMeta("b-tex-vinyl", "Vinyl Crackle", "texture", ("vinyl", "lofi", "dust", "loop", "emo"), synth_vinyl_crackle),
+    )
+}
+
+
+def render_drum_preset(preset_id: str) -> AudioBuffer:
+    """Render one of the 32 vibewhl built-in procedural presets."""
+    if preset_id not in DRUM_PRESETS:
+        raise KeyError(f"Unknown Vibe preset '{preset_id}'. Available: {', '.join(sorted(DRUM_PRESETS))}")
+    return DRUM_PRESETS[preset_id].factory()
+
+
+# ------------------------------------------------------------------ Kicker & Sfxr
+
+
+def render_kicker(
+    *,
+    start_freq_hz: float = 150.0,
+    end_freq_hz: float = 40.0,
+    decay_ms: float = 440.0,
+    distortion: float = 0.2,
+    gain: float = 1.0,
+    env_slope: float = 1.0,
+    freq_slope: float = 1.0,
+    click: float = 0.4,
+    noise: float = 0.0,
+    seed: int = 7,
+) -> AudioBuffer:
+    """Procedural pitch-swept kick drum synthesizer."""
+    dur = max(0.05, decay_ms / 1000.0)
+    n = round(dur * SAMPLE_RATE)
+    x = np.linspace(0.0, 1.0, n, dtype=np.float64)
+    f_curve = end_freq_hz + (start_freq_hz - end_freq_hz) * np.power(1.0 - x, max(0.15, freq_slope * 3.0))
+    amp_env = np.power(1.0 - x, max(0.15, env_slope * 1.5))
+    phase = 2.0 * np.pi * np.cumsum(f_curve) / SAMPLE_RATE
+    sig = np.sin(phase) * amp_env
+
+    if click > 0.0:
+        c_n = min(n, round(0.006 * SAMPLE_RATE))
+        sig[:c_n] += np.sin(np.linspace(0.0, np.pi * 6.0, c_n)) * np.linspace(1.0, 0.0, c_n) * click * 0.8
+    if noise > 0.0:
+        rng = np.random.default_rng(seed)
+        sig += rng.uniform(-1.0, 1.0, size=n) * amp_env * noise * 0.35
+
+    if distortion > 0.0:
+        sig = np.tanh(sig * (1.0 + distortion * 8.0))
+    return _normalize_mono(sig * gain)
+
+
+def render_sfxr(
+    preset: SfxrPreset = "laser",
+    *,
+    seed: int = 42,
+    duration_seconds: float | None = None,
+) -> AudioBuffer:
+    """Procedural retro 8-bit game SFX synthesizer."""
+    rng = np.random.default_rng(seed)
+
+    if preset == "pickup":
+        dur = duration_seconds or 0.28
+        n = round(dur * SAMPLE_RATE)
+        f1 = float(rng.uniform(520.0, 880.0))
+        f2 = f1 * float(rng.uniform(1.33, 1.5))
+        split = n // 3
+        freqs = np.concatenate([np.full(split, f1), np.full(n - split, f2)])
+        sig = np.sign(np.sin(2.0 * np.pi * np.cumsum(freqs) / SAMPLE_RATE)) * _exp_env(n, 0.002, dur)
+    elif preset == "laser":
+        dur = duration_seconds or 0.24
+        n = round(dur * SAMPLE_RATE)
+        f1 = float(rng.uniform(900.0, 1800.0))
+        f2 = float(rng.uniform(120.0, 320.0))
+        freqs = np.geomspace(f1, f2, n)
+        ph = 2.0 * np.pi * np.cumsum(freqs) / SAMPLE_RATE
+        sig = (2.0 * ((ph / (2.0 * np.pi)) % 1.0) - 1.0) * _exp_env(n, 0.001, dur)
+    elif preset == "explosion":
+        dur = duration_seconds or 0.65
+        n = round(dur * SAMPLE_RATE)
+        raw = rng.uniform(-1.0, 1.0, size=n)
+        # Retro low-rate stepped noise
+        step = int(rng.integers(8, 22))
+        stepped = np.repeat(raw[::step], step)[:n]
+        sig = signal.sosfilt(_biquad_sos("lowpass", 1800.0), stepped) * _exp_env(n, 0.002, dur)
+    elif preset == "powerup":
+        dur = duration_seconds or 0.42
+        n = round(dur * SAMPLE_RATE)
+        freqs = np.geomspace(260.0, 1320.0, n) * (1.0 + 0.06 * np.sin(2.0 * np.pi * 18.0 * np.arange(n) / SAMPLE_RATE))
+        sig = np.sign(np.sin(2.0 * np.pi * np.cumsum(freqs) / SAMPLE_RATE)) * _exp_env(n, 0.005, dur)
+    elif preset == "hit":
+        dur = duration_seconds or 0.14
+        n = round(dur * SAMPLE_RATE)
+        freqs = np.geomspace(380.0, 75.0, n)
+        sq = np.sign(np.sin(2.0 * np.pi * np.cumsum(freqs) / SAMPLE_RATE))
+        nz = rng.uniform(-1.0, 1.0, size=n) * 0.5
+        sig = (sq + nz) * _exp_env(n, 0.001, dur)
+    elif preset == "jump":
+        dur = duration_seconds or 0.26
+        n = round(dur * SAMPLE_RATE)
+        freqs = np.geomspace(220.0, 660.0, n)
+        sig = np.sign(np.sin(2.0 * np.pi * np.cumsum(freqs) / SAMPLE_RATE)) * _exp_env(n, 0.002, dur)
+    elif preset == "blip":
+        dur = duration_seconds or 0.10
+        n = round(dur * SAMPLE_RATE)
+        f = float(rng.uniform(440.0, 980.0))
+        sig = np.sign(np.sin(2.0 * np.pi * f * np.arange(n) / SAMPLE_RATE)) * _exp_env(n, 0.001, dur)
+    else:
+        raise ValueError(f"Unknown Sfxr preset '{preset}'.")
+
+    return _normalize_mono(sig)
+
+
+# ------------------------------------------------------------------ DrumKit Instrument
+
+
+DEFAULT_DRUM_MAP: dict[int, str] = {
+    35: "b-kick-boom",
+    36: "b-kick-punchy",
+    37: "b-perc-rim",
+    38: "b-snare-trap",
+    39: "b-clap-wide",
+    40: "b-snare-crack",
+    42: "b-hat-tight",
+    45: "b-perc-tom",
+    46: "b-openhat",
+    47: "b-perc-conga",
+    48: "b-perc-wood",
+    49: "b-crash",
+    51: "b-ride",
+    70: "b-shaker",
+}
+
+
+class DrumKit:
+    """Multi-pad drum kit instrument mapping MIDI notes to vibewhl, bundled, or custom AudioBuffers."""
+
+    def __init__(self, pads: dict[int, str | AudioBuffer] | None = None) -> None:
+        self._pads: dict[int, AudioBuffer] = {}
+        mapping = pads if pads is not None else dict(DEFAULT_DRUM_MAP)
+        for midi_note, source in mapping.items():
+            self.set_pad(midi_note, source)
+
+    def set_pad(self, midi_note: int, source: str | AudioBuffer) -> None:
+        if isinstance(source, AudioBuffer):
+            self._pads[int(midi_note)] = source
+        elif source in DRUM_PRESETS:
+            self._pads[int(midi_note)] = render_drum_preset(source)
+        else:
+            from vibewhl.instruments.sample_library import load_sample
+
+            self._pads[int(midi_note)] = load_sample(source)
+
+    @property
+    def pads(self) -> dict[int, AudioBuffer]:
+        return dict(self._pads)
+
+    def render(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_beats: float | None = None,
+        duration_seconds: float | None = None,
+        tail_seconds: float = 0.0,
+    ) -> AudioBuffer:
+        """Render drum `NoteEvent`s onto a stereo AudioBuffer with velocity scaling."""
+        tl = timeline or Timeline()
+        if duration_seconds is not None:
+            total_sec = float(duration_seconds) + float(tail_seconds)
+        elif duration_beats is not None:
+            total_sec = tl.beats_to_seconds(duration_beats) + float(tail_seconds)
+        elif notes:
+            end_beat = max(n.start_beat + n.duration_beats for n in notes)
+            total_sec = tl.beats_to_seconds(end_beat) + max(0.5, float(tail_seconds))
+        else:
+            return AudioBuffer.silence(0)
+
+        total_samples = tl.seconds_to_samples(total_sec)
+        if total_samples <= 0:
+            return AudioBuffer.silence(0)
+
+        out = np.zeros((2, total_samples), dtype=np.float32)
+        for note in notes:
+            pad = self._pads.get(int(note.pitch))
+            if pad is None:
+                continue
+            start_idx = tl.beats_to_samples(note.start_beat)
+            if start_idx >= total_samples:
+                continue
+            vel_gain = float(np.clip(note.velocity, 1, 127)) / 127.0
+            end_idx = min(total_samples, start_idx + pad.num_samples)
+            seg_len = end_idx - start_idx
+            if seg_len > 0:
+                out[:, start_idx:end_idx] += pad.data[:, :seg_len] * vel_gain
+
+        return AudioBuffer(out)

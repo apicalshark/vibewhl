@@ -1,0 +1,12 @@
+<control>
+default_path=../samples/instruments/
+
+<global>
+ampeg_attack=0.04
+ampeg_release=0.25
+
+<region>
+sample=flute01.ogg
+pitch_keycenter=72
+lokey=60
+hikey=96

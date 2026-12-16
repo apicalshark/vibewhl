@@ -1,0 +1,179 @@
+"""Musical timeline, tempo map, note, CC, and pitch-bend event primitives."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+import numpy as np
+from pydantic import BaseModel, Field
+
+from vibewhl.core.buffer import SAMPLE_RATE
+
+
+class NoteEvent(BaseModel):
+    """A timed musical note instruction on a Track."""
+
+    pitch: int = Field(ge=0, le=127, description="MIDI note number (0..127)")
+    start_beat: float = Field(ge=0.0, description="Onset time in beats (0-indexed)")
+    duration_beats: float = Field(gt=0.0, description="Duration in beats")
+    velocity: int = Field(default=100, ge=0, le=127, description="MIDI velocity (0..127)")
+    channel: int = Field(default=0, ge=0, le=15, description="MIDI channel (0..15; 9=drums)")
+
+
+class CCEvent(BaseModel):
+    """A timed MIDI Continuous Controller event (e.g. CC1 Mod, CC11 Expression, CC64 Sustain)."""
+
+    controller: int = Field(ge=0, le=127, description="MIDI CC number (0..127)")
+    value: int = Field(ge=0, le=127, description="MIDI CC value (0..127)")
+    beat: float = Field(ge=0.0, description="Time in beats (0-indexed)")
+    channel: int = Field(default=0, ge=0, le=15, description="MIDI channel (0..15)")
+
+
+class PitchBendEvent(BaseModel):
+    """A timed pitch-bend event in semitones relative to center."""
+
+    semitones: float = Field(description="Pitch offset in semitones (e.g. -2.0..+2.0)")
+    beat: float = Field(ge=0.0, description="Time in beats (0-indexed)")
+    channel: int = Field(default=0, ge=0, le=15, description="MIDI channel (0..15)")
+    bend_range: float = Field(default=2.0, gt=0.0, description="Synth pitch bend range in semitones")
+
+
+def sustain_pedal_events(
+    change_beats: Sequence[float],
+    *,
+    release_gap_beats: float = 0.05,
+    channel: int = 0,
+) -> list[CCEvent]:
+    """Generate realistic piano sustain-pedal (CC64) re-pedaling events at chord changes."""
+    events: list[CCEvent] = []
+    for idx, b in enumerate(change_beats):
+        if idx > 0:
+            events.append(CCEvent(controller=64, value=0, beat=max(0.0, b - release_gap_beats), channel=channel))
+        events.append(CCEvent(controller=64, value=127, beat=b, channel=channel))
+    if change_beats:
+        events.append(CCEvent(controller=64, value=0, beat=change_beats[-1] + 4.0, channel=channel))
+    return events
+
+
+def expression_swell(
+    start_beat: float,
+    end_beat: float,
+    *,
+    start_val: int = 45,
+    peak_val: int = 120,
+    end_val: int | None = None,
+    controller: int = 11,
+    steps: int = 16,
+    channel: int = 0,
+) -> list[CCEvent]:
+    """Generate a smooth orchestral CC1/CC11 crescendo (or hairpin swell if `end_val` is set)."""
+    if steps < 2 or end_beat <= start_beat:
+        return [CCEvent(controller=controller, value=int(np.clip(peak_val, 0, 127)), beat=start_beat, channel=channel)]
+    ts = np.linspace(0.0, 1.0, steps)
+    events: list[CCEvent] = []
+    for t in ts:
+        beat = start_beat + float(t) * (end_beat - start_beat)
+        if end_val is None:
+            # Smooth S-curve rise from start_val -> peak_val
+            s = float(t * t * (3.0 - 2.0 * t))
+            val = start_val + s * (peak_val - start_val)
+        else:
+            # Hairpin arch: start_val -> peak_val at midpoint -> end_val
+            if t <= 0.5:
+                u = float(t * 2.0)
+                s = u * u * (3.0 - 2.0 * u)
+                val = start_val + s * (peak_val - start_val)
+            else:
+                u = float((t - 0.5) * 2.0)
+                s = u * u * (3.0 - 2.0 * u)
+                val = peak_val + s * (end_val - peak_val)
+        events.append(
+            CCEvent(
+                controller=controller,
+                value=int(np.clip(round(val), 0, 127)),
+                beat=beat,
+                channel=channel,
+            )
+        )
+    return events
+
+
+class Timeline(BaseModel):
+    """Maps musical time (bars, beats) to exact seconds and sample indices.
+
+    Supports both constant BPM (fast path) and optional piecewise-linear tempo ramps
+    via `tempo_points=[(beat, bpm), ...]`.
+    """
+
+    bpm: float = Field(default=120.0, gt=0.0, le=400.0)
+    beats_per_bar: int = Field(default=4, ge=1, le=16)
+    sample_rate: int = Field(default=SAMPLE_RATE)
+    tempo_points: list[tuple[float, float]] = Field(
+        default_factory=list,
+        description="Optional sorted (beat, bpm) breakpoints for tempo ramps",
+    )
+
+    @property
+    def seconds_per_beat(self) -> float:
+        return 60.0 / self.bpm
+
+    @property
+    def seconds_per_bar(self) -> float:
+        return self.seconds_per_beat * self.beats_per_bar
+
+    def beats_to_seconds(self, beats: float) -> float:
+        if not self.tempo_points or beats <= 0.0:
+            return beats * self.seconds_per_beat
+        pts = sorted(self.tempo_points, key=lambda p: p[0])
+        if pts[0][0] > 0.0:
+            pts.insert(0, (0.0, self.bpm))
+        sec = 0.0
+        for i in range(len(pts)):
+            b0, bpm0 = pts[i]
+            if i + 1 < len(pts):
+                b1, bpm1 = pts[i + 1]
+                if beats <= b1:
+                    seg_len = beats - b0
+                    if seg_len <= 0.0:
+                        return sec
+                    frac = seg_len / max(1e-9, b1 - b0)
+                    bpm_end = bpm0 + frac * (bpm1 - bpm0)
+                    # Exact integral of 60 / bpm(b) for linear bpm(b)
+                    if abs(bpm_end - bpm0) < 1e-6:
+                        sec += seg_len * (60.0 / bpm0)
+                    else:
+                        sec += seg_len * 60.0 * float(np.log(bpm_end / bpm0)) / (bpm_end - bpm0)
+                    return sec
+                seg_len = b1 - b0
+                if abs(bpm1 - bpm0) < 1e-6:
+                    sec += seg_len * (60.0 / bpm0)
+                else:
+                    sec += seg_len * 60.0 * float(np.log(bpm1 / bpm0)) / (bpm1 - bpm0)
+            else:
+                sec += max(0.0, beats - b0) * (60.0 / bpm0)
+        return sec
+
+    def bars_to_seconds(self, bars: float) -> float:
+        return self.beats_to_seconds(bars * self.beats_per_bar)
+
+    def seconds_to_samples(self, seconds: float) -> int:
+        return round(seconds * self.sample_rate)
+
+    def beats_to_samples(self, beats: float) -> int:
+        return self.seconds_to_samples(self.beats_to_seconds(beats))
+
+    def bars_to_samples(self, bars: float) -> int:
+        return self.seconds_to_samples(self.bars_to_seconds(bars))
+
+    def bar_beat_to_samples(self, bar: int, beat: float = 0.0) -> int:
+        """Convert 0-indexed `bar` and `beat` offset to an exact sample index."""
+        total_beats = bar * self.beats_per_bar + beat
+        return self.beats_to_samples(total_beats)
+
+    def note_start_seconds(self, note: NoteEvent) -> float:
+        return self.beats_to_seconds(note.start_beat)
+
+    def note_duration_seconds(self, note: NoteEvent) -> float:
+        return self.beats_to_seconds(note.start_beat + note.duration_beats) - self.beats_to_seconds(
+            note.start_beat
+        )

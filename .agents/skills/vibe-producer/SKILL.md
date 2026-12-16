@@ -1,0 +1,56 @@
+---
+name: vibe-producer
+description: Closed-loop autonomous music production workflow using vibewhl v2 (music theory & arrangement -> dry multi-engine rendering -> console-style bus/aux/automation mixing -> direct audio listening refinement).
+---
+
+# Vibe Producer — Pro Studio & Cinema Production Workflow (`vibewhl` v2)
+
+Use this workflow whenever composing, arranging, mixing, or mastering a track with `vibewhl`.
+
+## 1. Music Theory & Arrangement First (Zero AI-Slop Patterns!)
+- **Banned AI-Slop Anti-Patterns**:
+  - NEVER loop `i - bVI - bIII - bVII` over and over like a generic trailer template.
+  - NEVER spam robotic 16th-note arpeggio grids or beat-1 block chords for an entire piece.
+  - NEVER default to synthetic Faust synths or white-noise `SFX` risers when acoustic/orchestral realism is requested — use real recorded **SFZ** libraries first (`salamander-piano`, `sso`, `vsco2-ce`, `virtuosity-drums`, `karoryfer-*`)!
+- **Write Real Music**:
+  - Use genuine harmonic storytelling: stepwise/descending basslines, secondary dominants (`V/vi`, `V/ii`), suspensions (`sus4 -> 3`), modal colors, and modulations (`vibewhl.theory.Key`, `Chord`, `voice_lead`).
+  - Write **antecedent + consequent** melodies with pickups (anacrusis), rests/breaths, and contrary-motion counterpoint (e.g., Solo Cello answering Piano/Flute).
+  - Use **real tempo rubato** (`Session(..., tempo_points=[(beat, bpm), ...])`) at cadences and phrase turns.
+  - Attach real MIDI expression: `sustain_pedal_events(...)` (CC64) on piano, `expression_swell(...)` (CC11) on strings/winds/brass!
+
+## 2. Genre-Matched Sound Banks & Dry Stem Rendering
+- Match the soundbank palette to the genre using `vibewhl.instruments.genres` (`uv run vibewhl genres` / `uv run vibewhl fetch-genre <genre>`):
+  - **`orchestral`**: `salamander-piano`, `sso`, `vsco2-ce` (pure acoustic film score / classical / anime OST).
+  - **`rock`**: `virtuosity-drums`, `karoryfer-black-green-guitars`, `karoryfer-growlybass`, `salamander-piano` (+ optional `warm_lead`/`lush_pad`).
+  - **`jazz_lofi`**: `jrhodes3c` (1977 Rhodes Mk I), `karoryfer-meatbass` (upright bass), `karoryfer-shinyguitar` (archtop), `virtuosity-drums`, `salamander-piano`.
+  - **`acoustic_folk`**: `freepats-spanish-guitar` (nylon), `karoryfer-meatbass`, `salamander-piano`, `sso` (solo cello/flute/harp).
+  - **`electronic`**: `freepats-synth-perc` + 12 Faust `Synth` presets (`supersaw`, `reese_bass`, `sub_808`, `acid_303`, `lush_pad`, `warm_lead`, `arp_pluck`, `fm_bell`) layered with `jrhodes3c`/`salamander-piano`.
+  - **`hiphop_rnb`**: `virtuosity-drums`, `freepats-synth-perc`, `jrhodes3c`, `karoryfer-meatbass`, `sub_808`.
+- Synthesizers are welcome whenever the genre calls for them — what is banned is **AI-slop writing** (mindless 4-chord loops, robotic grids, unshaped static patches).
+- Call `configure_genre_console(session, genre)` for instant genre-tuned Submix Buses & Abbey Road Aux Returns.
+
+## 3. studio console-Style Console Mixing (`Session`)
+- **Submix Buses (`session.add_bus`)**:
+  - `"drums"` (bus glue comp + subtle tape saturation)
+  - `"bass"` (`mono_below(120.0)` + tight comp)
+  - `"orch"` / `"inst"` (highpass mud cleanup + stereo width)
+- **Shared Aux Returns (`session.add_aux`) — Abbey Road Reverb Trick**:
+  - `"hall"`: `FXChain().convolution_reverb("concert_hall", wet=1.0, dry=0.0, hp_hz=300.0, lp_hz=6800.0)`
+  - `"plate"`: `FXChain().convolution_reverb("studio_plate", wet=1.0, dry=0.0, hp_hz=450.0, lp_hz=8000.0)`
+  - `"delay"`: `FXChain().ping_pong_delay(delay_seconds=..., feedback=0.32, mix=1.0, hp_hz=350.0, lp_hz=5200.0)`
+  - Send tracks/buses via `sends={"hall": -10.0, "delay": -14.0}` instead of slapping separate reverbs on every track!
+- **Pan, Width & Automation**:
+  - Spread instruments across the stereo stage (`pan=-0.65..+0.65`); keep Kick, Bass, Snare, and Lead centered (`pan=0.0`).
+  - Use `AutomationLane.from_pairs([(beat, db), ...], curve="smooth")` so sections breathe and swell into climaxes!
+- **Sidechain Pockets**:
+  - `session.add_sidechain(target="bass", trigger="drums", ratio=4.5)`
+
+## 4. Direct Audio Listening & Refine
+1. Run `session.render(out_dir=..., target_lufs=-12.0, ceiling_dbtp=-1.0)`.
+2. **LISTEN DIRECTLY TO THE AUDIO VIA `read_file`:**
+   - Slice short 16–24s MP3/WAV excerpts of your rendered `mix.wav` (Intro, Verse, Chorus, Solo/Climax) and key isolated stems into `outputs/_scratch/` using `ffmpeg`.
+   - Call `read_file` directly on those audio files and perform an honest **ears-on A/B critique**:
+     - Do the soundbanks sound genuinely rich and genre-authentic (zero cheesy GM/N64 timbre)?
+     - Does the arrangement have real layering, ear-candy, dynamic contrast (Verse space vs Chorus explosion), and stereo depth?
+     - Is the low-end tight and clean, without mud (`low_mid`) or harshness (`upper_mid`/`presence`)?
+3. Iterate on soundbanks, arrangement details, EQ, and sends until your ears (`read_file`) confirm cinema/studio grade.

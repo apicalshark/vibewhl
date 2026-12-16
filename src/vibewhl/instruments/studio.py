@@ -1,0 +1,486 @@
+"""Professional Studio & Cinematic Instrument Bundle (`StudioBundle`).
+
+Renders dry, bus-ready studio stems from high-resolution SoundFonts (`SGM-V2.01.sf2`,
+`MuseScore_General.sf2`, `GeneralUser-GS.sf2`) and pure-Python multi-sample SFZ banks
+(`sso`, `vsco2-ce`, `salamander-piano`), with full MIDI CC (sustain pedal, modwheel,
+expression) and pitch-bend support.
+
+By design, instruments render WITHOUT baked-in room reverb so every track can feed
+into a Session's shared Convolution Reverb / Delay Aux Buses for a cohesive mix.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from pathlib import Path
+
+import numpy as np
+
+from vibewhl.assets import STUDIO_SOUNDFONT, ensure_sfz_bank, ensure_soundfont
+from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
+from vibewhl.fx.chain import FXChain
+from vibewhl.instruments.sfz import SFZInstrument
+from vibewhl.instruments.soundfont import SoundFont
+
+
+def _remap_channel(notes: Sequence[NoteEvent], channel: int) -> list[NoteEvent]:
+    return [
+        NoteEvent(
+            pitch=n.pitch,
+            start_beat=n.start_beat,
+            duration_beats=n.duration_beats,
+            velocity=n.velocity,
+            channel=channel,
+        )
+        for n in notes
+    ]
+
+
+def _humanize_notes(
+    notes: Sequence[NoteEvent],
+    *,
+    seed: int = 101,
+    timing_jitter_beats: float = 0.012,
+    vel_jitter: int = 5,
+) -> list[NoteEvent]:
+    rng = np.random.default_rng(seed)
+    out: list[NoteEvent] = []
+    for n in notes:
+        dt = float(rng.uniform(-timing_jitter_beats, timing_jitter_beats))
+        dv = int(rng.integers(-vel_jitter, vel_jitter + 1))
+        out.append(
+            NoteEvent(
+                pitch=n.pitch,
+                start_beat=max(0.0, n.start_beat + dt),
+                duration_beats=n.duration_beats,
+                velocity=int(np.clip(n.velocity + dv, 1, 127)),
+                channel=n.channel,
+            )
+        )
+    return out
+
+
+class StudioBundle:
+    """Studio & cinematic multi-sampled instrument palette with dry, bus-ready stems."""
+
+    def __init__(self, soundfont: str | Path = STUDIO_SOUNDFONT) -> None:
+        p = Path(soundfont)
+        if p.exists():
+            self.sf = SoundFont(p)
+        else:
+            self.sf = SoundFont(ensure_soundfont(str(soundfont)))
+
+    @staticmethod
+    def load_sfz(bank_name: str, pattern: str = "*.sfz") -> SFZInstrument:
+        """Load a multi-sample SFZ instrument from a cached/downloaded SFZ bank."""
+        bank_dir = ensure_sfz_bank(bank_name)
+        matches = sorted(bank_dir.rglob(pattern))
+        if not matches:
+            raise FileNotFoundError(f"No SFZ matching '{pattern}' found in {bank_dir}")
+        return SFZInstrument(matches[0])
+
+    def _render_prog(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        program: int,
+        channel: int = 0,
+        bank: int | None = None,
+        timeline: Timeline | None = None,
+        duration_seconds: float | None = None,
+        tail_seconds: float = 0.5,
+        gain: float = 0.72,
+        fx: FXChain | None = None,
+        cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
+    ) -> AudioBuffer:
+        mapped = _remap_channel(notes, channel)
+        banks = {channel: bank} if bank is not None else None
+        buf = self.sf.render(
+            mapped,
+            timeline=timeline,
+            duration_seconds=duration_seconds,
+            tail_seconds=tail_seconds,
+            programs={channel: program},
+            banks=banks,
+            gain=gain,
+            cc_events=cc_events,
+            pitch_bends=pitch_bends,
+        )
+        return fx.process(buf) if fx is not None else buf
+
+    def rock_drums(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_seconds: float | None = None,
+        kit_program: int = 16,
+    ) -> AudioBuffer:
+        """Dry, punchy multi-sampled studio rock/power drum kit (Channel 9)."""
+        fx = (
+            FXChain()
+            .highpass(28.0)
+            .low_shelf(80.0, +2.0)
+            .peak_eq(320.0, -2.0, q=1.0)
+            .peak_eq(4200.0, +2.0, q=0.9)
+            .compressor(threshold_db=-14.0, ratio=3.2, attack_ms=10.0, release_ms=70.0)
+        )
+        return self._render_prog(
+            notes,
+            program=kit_program,
+            channel=9,
+            bank=128,
+            timeline=timeline,
+            duration_seconds=duration_seconds,
+            gain=0.85,
+            fx=fx,
+        )
+
+    def timpani(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_seconds: float | None = None,
+    ) -> AudioBuffer:
+        """Orchestral Timpani (GM Program 47) with tight cinematic low-end."""
+        fx = (
+            FXChain()
+            .highpass(34.0)
+            .low_shelf(95.0, +3.0)
+            .peak_eq(280.0, -2.5, q=1.0)
+            .compressor(threshold_db=-16.0, ratio=2.8, attack_ms=12.0, release_ms=110.0)
+            .mono_below(110.0)
+        )
+        return self._render_prog(
+            notes,
+            program=47,
+            timeline=timeline,
+            duration_seconds=duration_seconds,
+            gain=0.85,
+            fx=fx,
+        )
+
+    def grand_piano(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_seconds: float | None = None,
+        cc_events: Sequence[CCEvent] | None = None,
+    ) -> AudioBuffer:
+        """Clean, dry Studio Acoustic Grand Piano (supports CC64 sustain pedal)."""
+        fx = (
+            FXChain()
+            .highpass(65.0)
+            .peak_eq(260.0, -1.5, q=1.0)
+            .peak_eq(3200.0, +1.8, q=0.8)
+            .compressor(threshold_db=-16.0, ratio=2.0, attack_ms=14.0, release_ms=110.0)
+        )
+        return self._render_prog(
+            notes,
+            program=0,
+            timeline=timeline,
+            duration_seconds=duration_seconds,
+            gain=0.74,
+            fx=fx,
+            cc_events=cc_events,
+        )
+
+    def bright_piano(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_seconds: float | None = None,
+        cc_events: Sequence[CCEvent] | None = None,
+    ) -> AudioBuffer:
+        """Crisp Bright Acoustic Piano for rhythmic pop/rock chords."""
+        fx = (
+            FXChain()
+            .highpass(140.0)
+            .peak_eq(3800.0, +2.0, q=0.9)
+            .compressor(threshold_db=-16.0, ratio=2.4, attack_ms=8.0, release_ms=80.0)
+        )
+        return self._render_prog(
+            notes,
+            program=1,
+            timeline=timeline,
+            duration_seconds=duration_seconds,
+            gain=0.72,
+            fx=fx,
+            cc_events=cc_events,
+        )
+
+    def harp(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_seconds: float | None = None,
+    ) -> AudioBuffer:
+        """Orchestral Concert Harp (GM Program 46) for shimmering cinema arpeggios."""
+        fx = FXChain().highpass(160.0).high_shelf(6500.0, +2.0)
+        return self._render_prog(
+            notes,
+            program=46,
+            timeline=timeline,
+            duration_seconds=duration_seconds,
+            gain=0.76,
+            fx=fx,
+        )
+
+    def strings(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_seconds: float | None = None,
+        cc_events: Sequence[CCEvent] | None = None,
+        program: int = 48,
+    ) -> AudioBuffer:
+        """Lush orchestral string ensemble (phase-safe stereo width, no comb-filter Haas)."""
+        fx = (
+            FXChain()
+            .highpass(140.0)
+            .peak_eq(380.0, -2.0, q=1.0)
+            .high_shelf(7500.0, +1.8)
+            .lowpass(12000.0)
+            .stereo_width(1.25)
+        )
+        return self._render_prog(
+            notes,
+            program=program,
+            timeline=timeline,
+            duration_seconds=duration_seconds,
+            gain=0.72,
+            fx=fx,
+            cc_events=cc_events,
+        )
+
+    def cello_section(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_seconds: float | None = None,
+        cc_events: Sequence[CCEvent] | None = None,
+    ) -> AudioBuffer:
+        """Warm, resonant low strings / Cello (GM Program 42) for cinematic foundation."""
+        fx = (
+            FXChain()
+            .highpass(55.0)
+            .low_shelf(130.0, +2.0)
+            .peak_eq(340.0, -2.0, q=1.0)
+            .lowpass(5500.0)
+            .mono_below(120.0)
+        )
+        return self._render_prog(
+            notes,
+            program=42,
+            timeline=timeline,
+            duration_seconds=duration_seconds,
+            gain=0.78,
+            fx=fx,
+            cc_events=cc_events,
+        )
+
+    def french_horns(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_seconds: float | None = None,
+        cc_events: Sequence[CCEvent] | None = None,
+    ) -> AudioBuffer:
+        """Epic cinematic French Horn section (GM Program 60) with warm brass saturation."""
+        fx = (
+            FXChain()
+            .highpass(90.0)
+            .peak_eq(900.0, +2.0, q=0.9)
+            .lowpass(6800.0)
+            .saturate(drive_db=4.5, mix=0.25)
+            .compressor(threshold_db=-16.0, ratio=2.5, attack_ms=18.0, release_ms=120.0)
+        )
+        return self._render_prog(
+            notes,
+            program=60,
+            timeline=timeline,
+            duration_seconds=duration_seconds,
+            gain=0.78,
+            fx=fx,
+            cc_events=cc_events,
+        )
+
+    def brass_section(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_seconds: float | None = None,
+        cc_events: Sequence[CCEvent] | None = None,
+    ) -> AudioBuffer:
+        """Full Symphonic Brass Section (GM Program 61) for climactic cinema swells."""
+        fx = (
+            FXChain()
+            .highpass(100.0)
+            .peak_eq(1800.0, +2.0, q=0.9)
+            .lowpass(8000.0)
+            .saturate(drive_db=5.5, mix=0.28)
+            .compressor(threshold_db=-15.0, ratio=3.0, attack_ms=12.0, release_ms=100.0)
+        )
+        return self._render_prog(
+            notes,
+            program=61,
+            timeline=timeline,
+            duration_seconds=duration_seconds,
+            gain=0.76,
+            fx=fx,
+            cc_events=cc_events,
+        )
+
+    def choir(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_seconds: float | None = None,
+        cc_events: Sequence[CCEvent] | None = None,
+    ) -> AudioBuffer:
+        """Epic Choir Aahs (GM Program 52) for cinematic harmonic lift."""
+        fx = (
+            FXChain()
+            .highpass(180.0)
+            .peak_eq(2600.0, +1.5, q=1.0)
+            .lowpass(9500.0)
+            .stereo_width(1.30)
+        )
+        return self._render_prog(
+            notes,
+            program=52,
+            timeline=timeline,
+            duration_seconds=duration_seconds,
+            gain=0.68,
+            fx=fx,
+            cc_events=cc_events,
+        )
+
+    def electric_guitar_power(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_seconds: float | None = None,
+        drive_db: float = 10.0,
+    ) -> AudioBuffer:
+        """True double-tracked stereo rhythm electric guitar with amp drive & speaker cab EQ."""
+        cab_fx = (
+            FXChain()
+            .highpass(115.0)
+            .distortion(drive_db=drive_db)
+            .peak_eq(280.0, -3.5, q=1.0)
+            .peak_eq(2400.0, +2.5, q=0.9)
+            .lowpass(5800.0)
+            .compressor(threshold_db=-15.0, ratio=3.0, attack_ms=6.0, release_ms=75.0)
+        )
+        take_l = self._render_prog(
+            _humanize_notes(notes, seed=101, timing_jitter_beats=0.012),
+            program=30,
+            timeline=timeline,
+            duration_seconds=duration_seconds,
+            gain=0.68,
+            fx=cab_fx,
+        )
+        take_r = self._render_prog(
+            _humanize_notes(notes, seed=202, timing_jitter_beats=0.012),
+            program=29,
+            timeline=timeline,
+            duration_seconds=duration_seconds,
+            gain=0.68,
+            fx=cab_fx,
+        )
+        n = min(take_l.num_samples, take_r.num_samples)
+        l_mono = 0.5 * (take_l.data[0, :n] + take_l.data[1, :n])
+        r_mono = 0.5 * (take_r.data[0, :n] + take_r.data[1, :n])
+        stereo = np.stack([0.92 * l_mono + 0.14 * r_mono, 0.92 * r_mono + 0.14 * l_mono], axis=0)
+        return AudioBuffer(stereo)
+
+    def electric_guitar_lead(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_seconds: float | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
+    ) -> AudioBuffer:
+        """Singing distortion lead electric guitar (dry, ready for delay/reverb aux sends)."""
+        fx = (
+            FXChain()
+            .highpass(150.0)
+            .distortion(drive_db=11.0)
+            .peak_eq(2600.0, +3.0, q=0.9)
+            .lowpass(6200.0)
+        )
+        return self._render_prog(
+            notes,
+            program=30,
+            timeline=timeline,
+            duration_seconds=duration_seconds,
+            gain=0.72,
+            fx=fx,
+            pitch_bends=pitch_bends,
+        )
+
+    def electric_bass(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_seconds: float | None = None,
+        program: int = 34,
+    ) -> AudioBuffer:
+        """Punchy picked/fingered studio electric bass with mono sub-end & compression."""
+        fx = (
+            FXChain()
+            .highpass(32.0)
+            .low_shelf(105.0, +3.5)
+            .peak_eq(300.0, -3.0, q=1.0)
+            .peak_eq(1200.0, +2.0, q=1.0)
+            .lowpass(2400.0)
+            .compressor(threshold_db=-16.0, ratio=4.0, attack_ms=6.0, release_ms=65.0)
+            .mono_below(120.0)
+        )
+        return self._render_prog(
+            notes,
+            program=program,
+            timeline=timeline,
+            duration_seconds=duration_seconds,
+            gain=0.82,
+            fx=fx,
+        )
+
+    def synth_lead(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_seconds: float | None = None,
+        program: int = 80,
+    ) -> AudioBuffer:
+        """Dry studio square/saw synth lead ready for Aux delay & reverb."""
+        fx = (
+            FXChain()
+            .highpass(260.0)
+            .peak_eq(4200.0, +2.0, q=0.9)
+            .lowpass(9500.0)
+        )
+        return self._render_prog(
+            notes,
+            program=program,
+            timeline=timeline,
+            duration_seconds=duration_seconds,
+            gain=0.68,
+            fx=fx,
+        )

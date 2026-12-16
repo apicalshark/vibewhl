@@ -1,0 +1,12 @@
+---
+trigger: always_on
+---
+
+# vibewhl Development Rules
+
+1. Enforce canonical `AudioBuffer` (`(2, N)`, `float32`, `48000` Hz) across all internal APIs.
+2. Zero external VST3/AU/DLL, zero GUI/X11, zero system package managers, zero text-to-audio diffusion models. All commands run via `uv run ...`.
+3. Import `dawdreamer` before `librosa`/`numba` to prevent LLVM `SIGSEGV` on Linux.
+4. Use `pedalboard.BrickwallLimiter(..., true_peak=True)` (never `pedalboard.Limiter`) for mastering ceilings, verified with 4× `soxr` oversampled true-peak measurement.
+5. Keep domain terms aligned with `GLOSSARY.md` and architectural rationale recorded in `docs/adr/`.
+6. Run `uv run pytest` and `uv run ruff check src tests` after every vertical slice.

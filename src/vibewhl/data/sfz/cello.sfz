@@ -1,0 +1,12 @@
+<control>
+default_path=../samples/instruments/
+
+<global>
+ampeg_attack=0.08
+ampeg_release=0.45
+
+<region>
+sample=cello01.ogg
+pitch_keycenter=48
+lokey=36
+hikey=76
