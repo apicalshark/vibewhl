@@ -516,11 +516,12 @@ class SFZInstrument:
                     )
                     rel = round(rel_sec * SAMPLE_RATE)
 
-                need = hold + rel
+                max_frames = total_samples - s_on
+                need = min(hold + rel, max_frames)
                 if region.loop_mode in ("loop_continuous", "loop_sustain"):
                     pitched = self._extend_loop(pitched, need, region, ratio)
 
-                n_play = min(pitched.shape[1], need, total_samples - s_on)
+                n_play = min(pitched.shape[1], need)
                 if n_play <= 0:
                     continue
 

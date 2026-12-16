@@ -17,9 +17,12 @@ Run:
 
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
 
 import numpy as np
+import pyloudnorm as pyln
 
 import vibewhl  # noqa: F401
 from vibewhl import (
@@ -43,6 +46,7 @@ from vibewhl import (
     ducked_dark_echo,
     get_channel_chain,
     goal_knob,
+    measure_true_peak_dbtp,
     metal_friction_riser,
     note_to_midi,
     pitch_up_sweep,
@@ -620,6 +624,14 @@ def main() -> None:
     place(sfx_front, slide_whistle(0.44, direction="down"), tl, b(V1_BAR + 5, 2.65), gain=0.85, pan=-0.20)
     place(sfx_front, squeaky_toy(0.22), tl, b(V1_BAR + 7, 2.80), gain=0.85, pan=0.20)
     place(sfx_front, squeaky_toy(0.20), tl, b(V1_BAR + 7, 3.45), gain=0.80, pan=-0.20)
+    # Smooth breathy Reverse Suck bridging Verse 1 Bar 16 reverb tail into Pre-Chorus 1 pad!
+    place(
+        sfx_front,
+        reverse_suck(tl.beats_to_seconds(0.65), root_midi=note_to_midi("Gb3")),
+        tl,
+        b(V1_BAR + 15, 3.35),
+        gain=0.85,
+    )
 
     # =========================================================================
     # SECTION 3: PRE-CHORUS 1 (Bars 24-31 | Bb Minor -> Ab7 | Energy 50%->95%->0%)
@@ -680,13 +692,12 @@ def main() -> None:
         lead_r_notes.append(n(p, b(PRE1_BAR + bo, bt), dur, vel - 4))
 
     # Pre-Chorus Bars 5-8 beats 1-2: Warm White Noise Riser + Low-Pitched Pitch-up Synth Sweep
-    # Stop strictly before Bar 8 beat 2.0 so beats 2.0-3.45 are pure vacuum silence!
-    riser_dur = tl.beats_to_seconds(13.85)  # bars 28..31.46
+    # Let reverb/pad tails breathe across beats 2.0-3.15, then smooth Reverse Suck into Chorus 1!
+    riser_dur = tl.beats_to_seconds(14.0)  # bars 28..31.5
     place(sfx_front, white_noise_riser(riser_dur), tl, b(PRE1_BAR + 4, 0.0), gain=0.72)
     place(sfx_front, pitch_up_sweep(riser_dur), tl, b(PRE1_BAR + 4, 0.0), gain=0.62)
-    # Bar 31 beat 3.5..4.0 (final half-beat): Reverse Suck FX out of pure vacuum silence!
-    suck_dur = tl.beats_to_seconds(0.50)
-    place(sfx_front, reverse_suck(suck_dur, root_midi=note_to_midi("Db3")), tl, b(PRE1_BAR + 7, 3.50), gain=1.05)
+    suck_dur = tl.beats_to_seconds(0.85)
+    place(sfx_front, reverse_suck(suck_dur, root_midi=note_to_midi("Db3")), tl, b(PRE1_BAR + 7, 3.15), gain=1.05)
 
     # =========================================================================
     # SECTION 4: CHORUS 1 (Bars 32-47 | Db Major | Marusa | Energy 95%)
@@ -841,13 +852,12 @@ def main() -> None:
     ]
     for i in range(20):
         bar = V2_BAR + i
-        # Half-time lurching drums (skip bar 9 beat 3 onwards for tape-stop silence, resume bar 10!)
-        if i != 9:
-            v2_drums_notes.append(n(KICK, b(bar, 0.0), 0.30, 96 if i < 10 else 108))
-            v2_drums_notes.append(n(CLAP, b(bar, 2.0), 0.25, 84 if i < 10 else 98))
-            # Subtle swung ghost hat for lurching hypnosis feel
-            v2_drums_notes.append(n(CHH, b(bar, 1.12), 0.14, 52 if i < 10 else 68))
-            v2_drums_notes.append(n(CHH, b(bar, 3.12), 0.14, 56 if i < 10 else 72))
+        # Half-time lurching drums flowing continuously across all 20 bars (no dead-air dropout!)
+        v2_drums_notes.append(n(KICK, b(bar, 0.0), 0.30, 96 if i < 10 else 108))
+        v2_drums_notes.append(n(CLAP, b(bar, 2.0), 0.25, 84 if i < 10 else 98))
+        # Subtle swung ghost hat for lurching hypnosis feel
+        v2_drums_notes.append(n(CHH, b(bar, 1.12), 0.14, 52 if i < 10 else 68))
+        v2_drums_notes.append(n(CHH, b(bar, 3.12), 0.14, 56 if i < 10 else 72))
 
         # Deep slow Sine Sub Bass (long held 2-bar notes)
         if i % 2 == 0:
@@ -963,10 +973,17 @@ def main() -> None:
             lead_r_notes.append(n("E6", b(bar, 0.0), 1.4, 122))
             lead_r_notes.append(n("G6", b(bar, 1.5), 1.9, 125))
 
-    # Multiple Warm Risers stacking across Bridge Bars 9-16 (ending strictly before beat 3.5 hard silence!)
-    br_riser_dur = tl.beats_to_seconds(31.35)
+    # Multiple Warm Risers stacking across Bridge Bars 9-16 + crisp Reverse Suck bridging into Final Chorus!
+    br_riser_dur = tl.beats_to_seconds(31.5)
     place(sfx_front, white_noise_riser(br_riser_dur), tl, b(BR_BAR + 8, 0.0), gain=0.72)
-    place(sfx_front, pitch_up_sweep(tl.beats_to_seconds(15.35)), tl, b(BR_BAR + 12, 0.0), gain=0.65)
+    place(sfx_front, pitch_up_sweep(tl.beats_to_seconds(15.5)), tl, b(BR_BAR + 12, 0.0), gain=0.65)
+    place(
+        sfx_front,
+        reverse_suck(tl.beats_to_seconds(0.55), root_midi=note_to_midi("D3")),
+        tl,
+        b(BR_BAR + 15, 3.45),
+        gain=0.95,
+    )
 
     # =========================================================================
     # SECTION 8: FINAL CHORUS (Bars 92-107 | D Major +1 Semitone | Energy 100%)
@@ -1173,43 +1190,12 @@ def main() -> None:
     # =========================================================================
     # 3. CONSOLE MIXING, AUTOMATION, FILTER SWEEPS, TAPE STOP & GLITCH FILLS
     # =========================================================================
-    # Silence automation curve for dramatic drops (with explicit hold points!):
-    # - Verse 1 Bar 16 beats 3-4 Hard Mute
-    # - Pre-Chorus Bar 8 beats 3-4 Total Vacuum Silence (so Reverse Suck plays out of pure silence!)
-    # - Bridge Bar 16 beat 3.5-4.0 Hard Silence before +1 semitone Final Chorus!
-    music_gate_lane = AutomationLane.from_pairs(
-        [
-            (0.0, 0.0),
-            (b(V1_BAR + 15, 1.98), 0.0),
-            (b(V1_BAR + 15, 2.02), -48.0),
-            (b(PRE1_BAR, -0.02), -48.0),
-            (b(PRE1_BAR, 0.00), 0.0),
-            (b(PRE1_BAR + 7, 1.98), 0.0),
-            (b(PRE1_BAR + 7, 2.02), -96.0),
-            (b(CH1_BAR, -0.02), -96.0),
-            (b(CH1_BAR, 0.00), 0.0),
-            (b(BR_BAR + 15, 3.48), 0.0),
-            (b(BR_BAR + 15, 3.52), -96.0),
-            (b(CH2_BAR, -0.02), -96.0),
-            (b(CH2_BAR, 0.00), 0.0),
-        ],
-        curve="linear",
-    )
-    # Same gate + +1.0 dB climax push for Final Chorus & Outro so they hit 100% MAX loudness!
+    # Smooth +1.2 dB climax push for Final Chorus & Outro (NO mid-song hard digital mutes!
+    # Natural EDM/J-Core turnarounds let reverb/delay tails & Reverse Suck bridge smoothly.)
     climax_gate_lane = AutomationLane.from_pairs(
         [
             (0.0, 0.0),
-            (b(V1_BAR + 15, 1.98), 0.0),
-            (b(V1_BAR + 15, 2.02), -48.0),
-            (b(PRE1_BAR, -0.02), -48.0),
-            (b(PRE1_BAR, 0.00), 0.0),
-            (b(PRE1_BAR + 7, 1.98), 0.0),
-            (b(PRE1_BAR + 7, 2.02), -96.0),
-            (b(CH1_BAR, -0.02), -96.0),
-            (b(CH1_BAR, 0.00), 0.0),
-            (b(BR_BAR + 15, 3.48), 0.0),
-            (b(BR_BAR + 15, 3.52), -96.0),
-            (b(CH2_BAR, -0.02), -96.0),
+            (b(CH2_BAR, -0.05), 0.0),
             (b(CH2_BAR, 0.00), +1.2),
             (b(TOTAL_BARS, 0.0), +1.2),
         ],
@@ -1253,22 +1239,16 @@ def main() -> None:
     )
     session.add_aux(
         "dark_verb",
-        fx=FXChain().convolution_reverb("concert_hall", wet=1.0, dry=0.0, pre_delay_ms=30.0, hp_hz=120.0, lp_hz=2200.0),
-        gain_db=-5.0,
+        fx=FXChain().convolution_reverb("concert_hall", wet=1.0, dry=0.0, pre_delay_ms=30.0, hp_hz=260.0, lp_hz=2400.0),
+        gain_db=-6.0,
     )
-    # Mute auxes during Pre-Chorus Bar 8 vacuum & Bridge Bar 16 hard silence!
-    session.buses["plate"].volume_automation = music_gate_lane
-    session.buses["delay"].volume_automation = music_gate_lane
-    # Match dark_verb to Verse 2 dynamics & cut cleanly before Bridge Siren!
+    # Match dark_verb to Verse 2 dynamics continuously (zero dead-air mute at Bar 9-10!) & cut cleanly before Bridge Siren!
     session.buses["dark_verb"].volume_automation = AutomationLane.from_pairs(
         [
             (0.0, -96.0),
             (b(V2_BAR, -0.02), -96.0),
-            (b(V2_BAR, 0.0), -11.0),
-            (b(V2_BAR + 8, 0.0), -14.0),
-            (b(V2_BAR + 9, 1.5), -96.0),  # Silence during Tape Stop halt!
-            (b(V2_BAR + 10, -0.02), -96.0),
-            (b(V2_BAR + 10, 0.0), -11.0),
+            (b(V2_BAR, 0.0), -7.5),
+            (b(V2_BAR + 10, 0.0), -7.5),
             (b(V2_BAR + 19, 3.0), -2.5),  # Murky dark reverb swells into Oppression climax!
             (b(BR_BAR, -0.02), -2.5),
             (b(BR_BAR, 0.0), -96.0),
@@ -1337,15 +1317,15 @@ def main() -> None:
         volume_automation=climax_gate_lane,
     )
 
-    # Dedicated Verse 2 Hypnosis Bus: Vinyl Brake / Tape Stop on Bars 9-10 + escalating Bitcrusher in Bars 11-20!
+    # Dedicated Verse 2 Hypnosis Bus: healthy presence, brief continuous Tape Stop bend at Bar 10 end (ZERO silence hole!)
     v2_energy_lane = AutomationLane.from_pairs(
         [
             (0.0, 0.0),
-            (b(V2_BAR, 0.0), -12.5),      # 30% eerie trance entry (~-11 to -14 LUFS contrast!)
-            (b(V2_BAR + 8, 0.0), -15.5),  # Dipping toward 10% into Tape Stop
-            (b(V2_BAR + 10, 0.0), -14.5), # Oppression begins hushed
-            (b(V2_BAR + 19, 3.0), -6.5),  # Claustrophobic build to 55% before Siren shatters!
-            (b(BR_BAR, -0.02), -6.5),
+            (b(V2_BAR, 0.0), -7.5),       # Present, atmospheric eerie trance (~-8.5 to -9.5 LUFS)
+            (b(V2_BAR + 8, 0.0), -8.5),   # Gentle tension dip without dropping out
+            (b(V2_BAR + 10, 0.0), -8.0),  # Smooth handoff into Oppression
+            (b(V2_BAR + 19, 3.0), -3.5),  # Claustrophobic build before Siren shatters!
+            (b(BR_BAR, -0.02), -3.5),
             (b(BR_BAR, 0.0), -96.0),
         ],
         curve="smooth",
@@ -1353,12 +1333,14 @@ def main() -> None:
     session.add_bus(
         "verse2_bus",
         fx=FXChain()
+        .highpass(38.0)
+        .low_shelf(115.0, -3.5)
         .tape_stop(
-            start_beat=b(V2_BAR + 8, 0.0),
-            duration_beats=5.5,
+            start_beat=b(V2_BAR + 9, 2.0),
+            duration_beats=2.0,
             timeline=tl,
-            curve=2.2,
-            silence_after_beats=2.5,
+            curve=1.8,
+            silence_after_beats=0.0,
         )
         # Gradually intensifying Bitcrusher across Oppression Bars 11-20!
         .windowed(
@@ -1502,13 +1484,13 @@ def main() -> None:
         sends={"delay": -10.0},
     )
 
-    # Verse 2 Hypnosis Tracks (all routed through verse2_bus for unified Tape Stop & Oppression!)
-    session.add_track("v2_drums", v2_drums_buf, gain_db=-2.0, bus="verse2_bus", sends={"dark_verb": -12.0})
-    session.add_track("v2_sub", v2_sub_buf, gain_db=+0.5, fx=FXChain().lowpass(115.0), bus="verse2_bus")
+    # Verse 2 Hypnosis Tracks (balanced low-end so Music Box, Coin Pendulum & Dark Pad shine without sub boom!)
+    session.add_track("v2_drums", v2_drums_buf, gain_db=-2.5, bus="verse2_bus", sends={"dark_verb": -12.0})
+    session.add_track("v2_sub", v2_sub_buf, gain_db=-4.5, fx=FXChain().lowpass(105.0), bus="verse2_bus")
     session.add_track(
         "v2_music_box",
         music_box_buf,
-        gain_db=+4.0,
+        gain_db=+4.5,
         fx=FXChain().auto_pan(bpm=BPM, note="2n", depth=0.92),
         bus="verse2_bus",
         sends={"dark_verb": -6.0},
@@ -1518,11 +1500,12 @@ def main() -> None:
         dark_pad_buf,
         gain_db=+0.5,
         width=1.35,
+        fx=FXChain().highpass(160.0),
         bus="verse2_bus",
-        sends={"dark_verb": -4.0},
+        sends={"dark_verb": -5.0},
     )
     session.add_track("v2_coin_pendulum", AudioBuffer(sfx_v2), gain_db=+3.0, bus="verse2_bus", sends={"dark_verb": -8.0})
-    session.add_track("v2_rumble", AudioBuffer(sfx_rumble), gain_db=+1.0, bus="verse2_bus")
+    session.add_track("v2_rumble", AudioBuffer(sfx_rumble), gain_db=-6.0, fx=FXChain().highpass(42.0).lowpass(110.0), bus="verse2_bus")
 
     # Front SFX & Ear Candy Track (bypasses music_gate & BPF so Reverse Suck, Siren, Cartoon SFX shine, warm & ear-safe!)
     session.add_track(
@@ -1560,13 +1543,6 @@ def main() -> None:
         .highpass(28.0)
         .mono_below(120.0)
         .automated_filter(mode="highpass", cutoff_lane=intro_hpf_lane, timeline=tl)
-        # Pre-Chorus Bar 8 beats 3.0-3.48: absolute vacuum drop (< -60 dB RMS) before Reverse Suck at 3.50!
-        .windowed(
-            start_beat=b(PRE1_BAR + 7, 2.02),
-            end_beat=b(PRE1_BAR + 7, 3.48),
-            timeline=tl,
-            fn=FXChain().gain(-120.0),
-        )
         # Chorus 1 Bar 8 end: Glitch Stutter fill bridging halves!
         .stutter_glitch(
             start_beat=b(CH1_BAR + 7, 2.5),
@@ -1618,13 +1594,50 @@ def main() -> None:
         .hard_cut(cut_beat=hard_cut_beat, timeline=tl, fade_ms=8.0)
     )
 
-    # Render crisp, bright, glossy Wall of Sound (-5.8 LUFS, <= -1.0 dBTP, LYNX "clarity" Master Look)!
-    bundle = session.render(OUT_DIR, target_lufs=-5.8, ceiling_dbtp=-1.0, master_look="clarity")
-    # Post-master zero-tail gate removes any multiband IIR crossover ring so audio hits exact 0.0 (-inf dB) by +44ms!
-    post_cut = FXChain().hard_cut(cut_beat=tutti_beat + (0.036 / tl.seconds_per_beat), timeline=tl, fade_ms=8.0)
-    final_mix = post_cut.process(bundle.mix)
-    final_mix.save_wav(bundle.mix_path)
-    print(f"Rendered Circus Rave Benchmark: {bundle.mix_path} ({final_mix.duration_seconds:.2f}s @ {SAMPLE_RATE}Hz)")
+    # Render into a staging directory so an uncut mix.wav NEVER appears at OUT_DIR / "mix.wav".
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".staging_", dir=OUT_DIR) as tmp_str:
+        staging_dir = Path(tmp_str)
+        bundle = session.render(staging_dir, target_lufs=-5.8, ceiling_dbtp=-1.0, master_look="clarity")
+
+        # Post-master zero-tail gate removes any multiband IIR crossover ring so audio hits exact 0.0 (-inf dB) by +44ms!
+        post_cut = FXChain().hard_cut(cut_beat=tutti_beat + (0.036 / tl.seconds_per_beat), timeline=tl, fade_ms=8.0)
+        final_mix = post_cut.process(bundle.mix)
+
+        # Post-cut independent verification on the final delivered waveform BEFORE atomic publish!
+        meter = pyln.Meter(SAMPLE_RATE)
+        final_lufs = float(meter.integrated_loudness(final_mix.to_frames_channels()))
+        final_tp_dbtp = float(measure_true_peak_dbtp(final_mix))
+        tutti_idx = tl.beats_to_samples(tutti_beat)
+        cut_50ms_idx = min(final_mix.num_samples, tutti_idx + round(0.050 * SAMPLE_RATE))
+        max_after_50ms = (
+            float(np.max(np.abs(final_mix.data[:, cut_50ms_idx:])))
+            if cut_50ms_idx < final_mix.num_samples
+            else 0.0
+        )
+        if not np.isfinite(final_lufs):
+            raise RuntimeError(f"Post-cut LUFS is not finite: {final_lufs}")
+        if final_tp_dbtp > -1.0:
+            raise RuntimeError(f"Post-cut true peak {final_tp_dbtp:.2f} dBTP exceeds -1.0 dBTP ceiling")
+        if max_after_50ms != 0.0:
+            raise RuntimeError(f"Post-cut Outro tail after +50 ms is non-zero: {max_after_50ms:.3e}")
+
+        # Atomic publish: write final mix & replace stems + mix.wav atomically
+        staged_final_mix = staging_dir / "mix_final.wav"
+        final_mix.save_wav(staged_final_mix)
+        stems_out = OUT_DIR / "stems"
+        stems_out.mkdir(parents=True, exist_ok=True)
+        for stem_file in (staging_dir / "stems").glob("*.wav"):
+            os.replace(stem_file, stems_out / stem_file.name)
+        final_mix_path = OUT_DIR / "mix.wav"
+        os.replace(staged_final_mix, final_mix_path)
+
+    print(
+        f"Rendered Circus Rave Benchmark: {final_mix_path} "
+        f"({final_mix.duration_seconds:.2f}s @ {SAMPLE_RATE}Hz | "
+        f"{final_lufs:.2f} LUFS | {final_tp_dbtp:.2f} dBTP | "
+        f"post-50ms max={max_after_50ms:.1e})"
+    )
 
 
 if __name__ == "__main__":

@@ -443,20 +443,24 @@ def tape_stop(
         return AudioBuffer.silence(0)
     n = buf.num_samples
 
+    end_beat_val: float | None = None
     if start_beat is not None and timeline is not None:
         s0 = timeline.beats_to_samples(start_beat)
     else:
         s0 = round(float(start_sec or 0.0) * SAMPLE_RATE)
 
     if duration_beats is not None and timeline is not None:
-        dur_n = timeline.beats_to_samples(duration_beats)
+        start_b = float(start_beat) if start_beat is not None else 0.0
+        end_beat_val = start_b + float(duration_beats)
+        dur_n = timeline.beats_to_samples(end_beat_val) - timeline.beats_to_samples(start_b)
     else:
         dur_n = round(float(duration_sec if duration_sec is not None else 0.65) * SAMPLE_RATE)
 
     s0 = max(0, min(n, s0))
-    dur_n = max(16, min(n - s0, dur_n))
-    if s0 >= n or dur_n <= 0:
+    rem = n - s0
+    if rem < 16 or dur_n <= 0:
         return AudioBuffer(buf.data.copy())
+    dur_n = max(16, min(rem, dur_n))
 
     out = buf.data.astype(np.float64).copy()
     idx = np.arange(n, dtype=np.float64)
@@ -480,7 +484,12 @@ def tape_stop(
         out[:, stop_end:] = 0.0
     else:
         if silence_after_beats > 0.0 and timeline is not None:
-            sil_n = timeline.beats_to_samples(silence_after_beats)
+            if end_beat_val is not None:
+                sil_n = timeline.beats_to_samples(
+                    end_beat_val + float(silence_after_beats)
+                ) - timeline.beats_to_samples(end_beat_val)
+            else:
+                sil_n = timeline.beats_to_samples(silence_after_beats)
         else:
             sil_n = round(max(0.0, float(silence_after_sec)) * SAMPLE_RATE)
         resume = min(n, stop_end + sil_n)
@@ -641,24 +650,19 @@ def automated_filter(
     )
     mix_curve = mix_lane.evaluate(timeline, n, default=1.0) if mix_lane is not None else None
 
-    win_len = hop * 2
-    window = np.hanning(win_len).astype(np.float64)
     out = np.zeros_like(x)
-    norm = np.zeros(n, dtype=np.float64)
     ord_clamped = max(1, min(4, int(order)))
+    block_size = max(16, int(hop))
+    zi: np.ndarray | None = None
+    prev_sos: np.ndarray | None = None
+    prev_bypass = True
 
-    for start in range(0, n, hop):
-        end = min(n, start + win_len)
+    for start in range(0, n, block_size):
+        end = min(n, start + block_size)
         seg_len = end - start
-        if seg_len < 8:
-            out[:, start:end] += x[:, start:end]
-            norm[start:end] += 1.0
-            break
-
         mid = min(n - 1, start + seg_len // 2)
         m = float(np.clip(mix_curve[mid], 0.0, 1.0)) if mix_curve is not None else 1.0
         fc = float(fc_curve[mid])
-        w = window[:seg_len]
         seg = x[:, start:end]
 
         bypass = m <= 1e-4
@@ -672,6 +676,15 @@ def automated_filter(
 
         if bypass:
             proc = seg
+            if not prev_bypass and prev_sos is not None and zi is not None and seg_len > 1:
+                xf = min(seg_len, 32)
+                tail, _ = signal.sosfilt(prev_sos, seg[:, :xf], axis=1, zi=zi)
+                ramp = np.linspace(0.0, 1.0, xf, dtype=np.float64)[np.newaxis, :]
+                proc = seg.copy()
+                proc[:, :xf] = tail * (1.0 - ramp) + seg[:, :xf] * ramp
+            zi = None
+            prev_sos = None
+            prev_bypass = True
         else:
             if mode == "highpass":
                 c = float(np.clip(fc, 22.0, SAMPLE_RATE * 0.45))
@@ -693,14 +706,22 @@ def automated_filter(
                 )
             else:
                 raise ValueError(f"Unknown automated_filter mode '{mode}'.")
-            wet = signal.sosfilt(sos, seg, axis=1)
+
+            if zi is None or zi.shape[0] != sos.shape[0]:
+                base_zi = signal.sosfilt_zi(sos)
+                zi = np.stack([base_zi * seg[0, 0], base_zi * seg[1, 0]], axis=1)
+            wet, zi = signal.sosfilt(sos, seg, axis=1, zi=zi)
+            prev_sos = sos
             proc = seg * (1.0 - m) + wet * m
+            if prev_bypass and seg_len > 1:
+                xf = min(seg_len, 32)
+                ramp = np.linspace(0.0, 1.0, xf, dtype=np.float64)[np.newaxis, :]
+                proc[:, :xf] = seg[:, :xf] * (1.0 - ramp) + proc[:, :xf] * ramp
+            prev_bypass = False
 
-        out[:, start:end] += proc * w[np.newaxis, :]
-        norm[start:end] += w
+        out[:, start:end] = proc
 
-    norm = np.maximum(norm, 1e-6)
-    return AudioBuffer(np.clip(out / norm[np.newaxis, :], -4.0, 4.0).astype(np.float32))
+    return AudioBuffer(np.clip(out, -4.0, 4.0).astype(np.float32))
 
 
 def hard_cut(

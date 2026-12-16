@@ -130,6 +130,7 @@ def create_studio_session(
                 hp_hz=280.0,
                 lp_hz=5500.0,
                 duck_amount=0.45,
+                wet_only=True,
             )
         ),
         gain_db=-8.0,
@@ -155,7 +156,15 @@ def chop_notes(
         end = n.start_beat + n.duration_beats
         while t < end - 1e-6:
             dur = min(step, end - t) * g
-            out.append(NoteEvent(pitch=n.pitch, start_beat=t, duration_beats=dur, velocity=n.velocity))
+            out.append(
+                NoteEvent(
+                    pitch=n.pitch,
+                    start_beat=t,
+                    duration_beats=dur,
+                    velocity=n.velocity,
+                    channel=n.channel,
+                )
+            )
             t += step
     return out
 
@@ -173,7 +182,15 @@ def flam_notes(
     for n in notes:
         g_start = max(0.0, n.start_beat - off)
         g_vel = max(1, min(127, round(n.velocity * scale)))
-        out.append(NoteEvent(pitch=n.pitch, start_beat=g_start, duration_beats=off * 0.9, velocity=g_vel))
+        out.append(
+            NoteEvent(
+                pitch=n.pitch,
+                start_beat=g_start,
+                duration_beats=off * 0.9,
+                velocity=g_vel,
+                channel=n.channel,
+            )
+        )
         out.append(n)
     return sorted(out, key=lambda e: (e.start_beat, e.pitch))
 
@@ -197,6 +214,7 @@ def humanize_notes(
                 start_beat=max(0.0, n.start_beat + dt),
                 duration_beats=n.duration_beats,
                 velocity=max(1, min(127, n.velocity + dv)),
+                channel=n.channel,
             )
         )
     return out

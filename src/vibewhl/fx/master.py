@@ -220,6 +220,19 @@ def measure_true_peak_dbtp(
     return float(20.0 * np.log10(peak))
 
 
+def resolve_master_look(look: str | MasterLook | None) -> MasterLook | None:
+    """Validate and resolve a mastering look name or MasterLook instance."""
+    if look is None:
+        return None
+    if isinstance(look, str):
+        key = look.strip().lower().replace(" ", "_")
+        if key not in MASTER_LOOKS:
+            valid = ", ".join(sorted(MASTER_LOOKS))
+            raise ValueError(f"Unknown master look '{look}'. Available: {valid}")
+        return MASTER_LOOKS[key]
+    return look
+
+
 def master_bus(
     buf: AudioBuffer,
     *,
@@ -235,20 +248,11 @@ def master_bus(
     pedalboard.BrickwallLimiter(true_peak=True) inside a bracketed monotone solver
     (ADR 0003), and verifies final output with 4x soxr oversampled true-peak measurement.
     """
+    look_obj = resolve_master_look(look)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
 
-    work_buf = buf
-    if look is not None:
-        if isinstance(look, str):
-            key = look.strip().lower().replace(" ", "_")
-            if key not in MASTER_LOOKS:
-                valid = ", ".join(sorted(MASTER_LOOKS))
-                raise ValueError(f"Unknown master look '{look}'. Available: {valid}")
-            look_obj = MASTER_LOOKS[key]
-        else:
-            look_obj = look
-        work_buf = _apply_master_look(buf, look_obj)
+    work_buf = _apply_master_look(buf, look_obj) if look_obj is not None else buf
 
     meter = pyln.Meter(SAMPLE_RATE)
     initial_lufs = float(meter.integrated_loudness(work_buf.to_frames_channels()))
@@ -319,7 +323,7 @@ def master_bus(
     g = float(np.clip(target_lufs - initial_lufs, -36.0, 54.0))
     lo_g: float | None = None
     hi_g: float | None = None
-    best_buf = buf
+    best_buf: AudioBuffer | None = None
     best_err = float("inf")
 
     for _ in range(max_iters):
@@ -340,6 +344,10 @@ def master_bus(
         else:
             hi_g = g
             g = (lo_g + hi_g) * 0.5 if lo_g is not None else max(-36.0, g + min(err * 1.5, -1.5))
+
+    if best_buf is None:
+        # Never return raw unprocessed input when search fails on non-silent audio
+        best_buf, _ = _apply(0.0, limiter_ceiling)
 
     # Final strict 4x oversampled true-peak safety trim
     tp = measure_true_peak_dbtp(best_buf)

@@ -263,7 +263,7 @@ def slide_whistle(
     """Warm, playful breathy slide whistle (pitched comfortably below piercing 2-4 kHz zone)."""
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
-    u = t / max(1e-6, duration_seconds)
+    u = np.clip(t / max(1e-6, duration_seconds), 0.0, 1.0)
     # Smooth S-curve glissando
     s = u * u * (3.0 - 2.0 * u)
 
@@ -278,7 +278,7 @@ def slide_whistle(
     elif direction == "up_down":
         f0 = 320.0 if f_start is None else float(f_start)
         f1 = 1020.0 if f_end is None else float(f_end)
-        arch = np.sin(np.pi * u) ** 1.2
+        arch = np.maximum(0.0, np.sin(np.pi * u)) ** 1.2
         freq = f0 * np.power(f1 / f0, arch)
     else:
         raise ValueError(f"Unknown slide_whistle direction '{direction}'.")
@@ -366,10 +366,10 @@ def squeaky_toy(
     """Warm playful rubber-duck / clown-nose squeaky toy honk (non-piercing register)."""
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
-    u = t / max(1e-6, duration_seconds)
+    u = np.clip(t / max(1e-6, duration_seconds), 0.0, 1.0)
 
     # Squeeze-in pitch rise followed by quick elastic release drop
-    arch = np.sin(np.pi * np.power(u, 0.75))
+    arch = np.maximum(0.0, np.sin(np.pi * np.power(u, 0.75)))
     freq = base_freq * (1.0 + 0.68 * arch)
     ph = 2.0 * np.pi * np.cumsum(freq) / SAMPLE_RATE
 
@@ -379,7 +379,7 @@ def squeaky_toy(
     shaped = signal.sosfilt(sos_nasal, reed) * 0.8 + reed * 0.20
 
     # Two-lobe squeeze-release amplitude contour
-    env = np.sin(np.pi * u) ** 0.55 * (0.75 + 0.25 * np.cos(2.0 * np.pi * u))
+    env = np.maximum(0.0, np.sin(np.pi * u)) ** 0.55 * (0.75 + 0.25 * np.cos(2.0 * np.pi * u))
     sig = _fade_edges(shaped * env, fade_in_ms=4.0, fade_out_ms=10.0)
     return _normalize_stereo(sig, peak_target=0.80)
 
