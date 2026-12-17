@@ -1204,6 +1204,20 @@ def _skip_faust_ws_and_comments(code: str, i: int) -> int:
     return i
 
 
+_FAUST_PRECISION_QUALIFIERS = frozenset(
+    {"singleprecision", "doubleprecision", "quadprecision", "fixedpointprecision"}
+)
+_POLY_EFFECT_PREFIXES = ("/Sequencer/DSP2", "/Polyphonic/Effect")
+
+
+def _normalize_effect_param_key(key: str) -> str:
+    """Map polyphonic wrapper effect parameter paths to standalone effect descriptor paths."""
+    for prefix in _POLY_EFFECT_PREFIXES:
+        if key.startswith(prefix + "/"):
+            return key[len(prefix) :]
+    return key
+
+
 def _find_top_level_defs(dsp_code: str, ident: str) -> list[tuple[int, int, int]]:
     """Find top-level Faust definitions `<ident> = ...;` outside comments, strings, and nested blocks.
 
@@ -1253,10 +1267,14 @@ def _find_top_level_defs(dsp_code: str, ident: str) -> list[tuple[int, int, int]
             while i < n and (dsp_code[i].isalnum() or dsp_code[i] == "_"):
                 i += 1
             token = dsp_code[start:i]
-            if depth == 0 and at_stmt_start and token == ident:
-                j = _skip_faust_ws_and_comments(dsp_code, i)
-                if j < n and dsp_code[j] == "=" and (j + 1 >= n or dsp_code[j + 1] != "="):
-                    found.append((start, i, j))
+            if depth == 0 and at_stmt_start:
+                if token in _FAUST_PRECISION_QUALIFIERS:
+                    # Preserve statement-start status so `singleprecision process = ...;` is matched
+                    continue
+                if token == ident:
+                    j = _skip_faust_ws_and_comments(dsp_code, i)
+                    if j < n and dsp_code[j] == "=" and (j + 1 >= n or dsp_code[j + 1] != "="):
+                        found.append((start, i, j))
             if depth == 0:
                 at_stmt_start = False
             continue
@@ -1279,8 +1297,11 @@ def _rename_top_level_def(dsp_code: str, old_name: str, new_name: str) -> str:
 
 
 def _rewrite_dsp_for_effect(dsp_code: str) -> str:
-    """Rewrite a Faust DSP so its top-level `process` is renamed and `process = effect;` runs."""
-    return _rename_top_level_def(dsp_code, "process", "_vibewhl_voice_process") + "\nprocess = effect;\n"
+    """Rewrite a Faust DSP so its top-level `process` is renamed and `process = _, _ :> effect;` runs."""
+    return (
+        _rename_top_level_def(dsp_code, "process", "_vibewhl_voice_process")
+        + "\nprocess = _, _ :> effect;\n"
+    )
 
 
 def _rewrite_dsp_bypass_effect(dsp_code: str) -> str:
@@ -1474,6 +1495,7 @@ class Synth:
         allow_missing: bool = False,
         matched_keys: set[str] | None = None,
         available_names: set[str] | None = None,
+        key_normalizer: Any | None = None,
     ) -> dict[str, np.ndarray]:
         """Resolve `param_automation` and mapped CCs (CC1, CC74) to `render_samples` arrays."""
         resolved: dict[str, np.ndarray] = {}
@@ -1491,7 +1513,16 @@ class Synth:
             from vibewhl.core.modulation import evaluate_modulator
 
             for key, source in param_automation.items():
-                desc = full_to_desc.get(str(key)) or short_to_desc.get(str(key))
+                raw_key = str(key)
+                norm_key = key_normalizer(raw_key) if key_normalizer is not None else raw_key
+                if norm_key.startswith("/"):
+                    desc = full_to_desc.get(norm_key)
+                else:
+                    desc = (
+                        full_to_desc.get(norm_key)
+                        or next((d for full, d in full_to_desc.items() if full.endswith(f"/{norm_key}")), None)
+                        or short_to_desc.get(norm_key)
+                    )
                 if desc is None:
                     if allow_missing:
                         continue
@@ -1857,9 +1888,12 @@ class Synth:
         render_sr: int,
         render_samples: int,
         block_size: int,
+        cc_events: Sequence[CCEvent] | None,
         param_automation: Mapping[str, Any] | None,
         matched_auto_keys: set[str],
         available_param_names: set[str],
+        voice_descs_inspected: bool,
+        voice_dsp: str,
     ) -> np.ndarray:
         """Apply the DSP's global `effect` once to the summed voice mix, with full param automation."""
         from vibewhl.core.faust_util import make_faust_processor_quiet
@@ -1877,7 +1911,11 @@ class Synth:
             for desc in fx_descs:
                 name = str(desc["name"])
                 for key, val in self.params.items():
-                    if name.endswith(f"/{key}") or name == key:
+                    norm_key = _normalize_effect_param_key(str(key))
+                    if norm_key.startswith("/"):
+                        if name == norm_key:
+                            fx_proc.set_parameter(name, float(val))
+                    elif name.endswith(f"/{norm_key}") or name == norm_key:
                         fx_proc.set_parameter(name, float(val))
 
         fx_auto_map = self._resolve_param_automations(
@@ -1887,12 +1925,33 @@ class Synth:
             render_samples,
             render_sr,
             param_automation,
-            None,
+            cc_events,
             allow_missing=True,
             matched_keys=matched_auto_keys,
             available_names=available_param_names,
+            key_normalizer=_normalize_effect_param_key,
         )
         if param_automation:
+            unmatched = [str(k) for k in param_automation if str(k) not in matched_auto_keys]
+            if unmatched and not voice_descs_inspected:
+                probe_engine = daw.RenderEngine(render_sr, block_size)
+                probe_proc = make_faust_processor_quiet(probe_engine, f"{self.preset}_probe")
+                probe_proc.set_dsp_string(voice_dsp)
+                probe_proc.num_voices = 0
+                probe_proc.compile()
+                probe_descs = probe_proc.get_parameters_description()
+                self._resolve_param_automations(
+                    probe_descs,
+                    tl,
+                    total_samples,
+                    render_samples,
+                    render_sr,
+                    {k: param_automation[k] for k in unmatched},
+                    None,
+                    allow_missing=True,
+                    matched_keys=matched_auto_keys,
+                    available_names=available_param_names,
+                )
             for key in param_automation:
                 if str(key) not in matched_auto_keys:
                     available = ", ".join(sorted(available_param_names))
@@ -1997,6 +2056,7 @@ class Synth:
         matched_auto_keys: set[str] = set()
         available_param_names: set[str] = set()
         used_expressive = False
+        voice_descs_inspected = False
 
         mixed_render = np.zeros((2, render_samples), dtype=np.float32)
 
@@ -2043,6 +2103,8 @@ class Synth:
                     if (self.params or param_automation or ch_cc)
                     else []
                 )
+                if descs:
+                    voice_descs_inspected = True
                 if self.params:
                     for desc in descs:
                         name = desc["name"]
@@ -2098,6 +2160,9 @@ class Synth:
         # Apply global Faust `effect` once to the summed mix across all channels
         if has_global_fx:
             fx_block = (self.EXPRESSIVE_BLOCK_SIZE if used_expressive else self.AUTOMATION_BLOCK_SIZE) * os_factor
+            fx_cc = ch_cc_map[channels_present[0]] or None if len(channels_present) == 1 else None
+            if available_param_names:
+                voice_descs_inspected = True
             mixed_render = self._apply_global_faust_effect(
                 mixed_render,
                 tl=tl,
@@ -2106,9 +2171,12 @@ class Synth:
                 render_sr=render_sr,
                 render_samples=render_samples,
                 block_size=fx_block,
+                cc_events=fx_cc,
                 param_automation=param_automation,
                 matched_auto_keys=matched_auto_keys,
                 available_param_names=available_param_names,
+                voice_descs_inspected=voice_descs_inspected,
+                voice_dsp=voice_poly_dsp,
             )
 
         if os_factor > 1:

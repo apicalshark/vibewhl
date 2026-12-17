@@ -16,8 +16,8 @@ Specifications:
     5. [1:13 - 1:29] Build-up 2 (Bars 56-67, Dm -> Chromatic -> C#7): 16th-Triplet Storm + Interlocking Hands + Timpani/Snare/Tremolo Rolls + HPF Sweep -> 1-beat Total Silence
     6. [1:29 - 2:02] Final Chorus / Climax & Outro (Bars 68-91, F# Minor +1 semitone): 4/4 Hardcore + Double-Kick Rolls + 1/32 Stutter Glitches + 8-bar Virtuoso Boss Cadenza -> F#m Tutti Slam + Natural Decay
 
-Run:
-    uv run python compose_renaissance_hardcore.py [output_dir]
+Run (from the repository root):
+    uv run python examples/compose_renaissance_hardcore.py [output_dir]
 """
 
 from __future__ import annotations
@@ -45,7 +45,6 @@ from vibewhl import (
     StudioBundle,
     Synth,
     Timeline,
-    analyze_audio,
     de_harsh_eq,
     dynamic_eq,
     ensure_soundfont,
@@ -162,19 +161,17 @@ def synth_sub_boom(duration_sec: float = 1.8, f_start: float = 92.0, f_end: floa
 
 
 def apply_silence_window(buf: AudioBuffer, tl: Timeline, start_beat: float, end_beat: float, fade_ms: float = 3.0) -> AudioBuffer:
-    """Hard-mute a stereo AudioBuffer between [start_beat, end_beat] with de-click ramps."""
+    """Hard-mute a stereo AudioBuffer across [start_beat, end_beat) with a pre-window de-click fade."""
     data = buf.data.copy()
     s0 = max(0, int(tl.beats_to_seconds(start_beat) * SAMPLE_RATE))
     s1 = min(data.shape[1], int(tl.beats_to_seconds(end_beat) * SAMPLE_RATE))
     if s1 <= s0:
         return buf
-    fade = max(1, min(int(fade_ms * 0.001 * SAMPLE_RATE), (s1 - s0) // 2))
-    data[:, s0 + fade : s1 - fade] = 0.0
+    fade = min(int(fade_ms * 0.001 * SAMPLE_RATE), s0)
     if fade > 0:
         ramp_down = np.linspace(1.0, 0.0, fade, dtype=np.float32)
-        ramp_up = np.linspace(0.0, 1.0, fade, dtype=np.float32)
-        data[:, s0 : s0 + fade] *= ramp_down
-        data[:, s1 - fade : s1] *= ramp_up
+        data[:, s0 - fade : s0] *= ramp_down
+    data[:, s0:s1] = 0.0
     return AudioBuffer(data, SAMPLE_RATE)
 
 
@@ -216,9 +213,9 @@ def build_harmony() -> list[Chord]:
         "Fm", "Dbmaj7", "Eb", "Abmaj7",
         "Bbm7", "Fm", "G7", "C7",
         # 4. Bridge / Breakdown (Bars 40-55): D Minor + Neapolitan 6th (Eb/G)
-        "Dm", "Eb", "C", "Dm",
+        "Dm", "Eb/G", "C", "Dm",
         "Dm", "D7", "Gm", "A7",
-        "Dm", "Eb", "C", "Dm",
+        "Dm", "Eb/G", "C", "Dm",
         "Dm", "Gm", "C#dim7", "A7",
         # 5. Build-up 2 (Bars 56-67): Chromatic ascending sequence -> C#7
         "Dm", "D", "E", "F",
@@ -549,19 +546,25 @@ def build_all_parts(chords: list[Chord], tl: Timeline) -> dict[str, object]:
     for bar in range(BRIDGE_BAR, BUILD2_BAR):
         t0 = b(bar, 0.0)
         ch = chords[bar]
-        root = ch.bass_note(octave=2)
+        bass = ch.bass_note(octave=2)
+        chord_root = 36 + ch.root_pc
         v_mid = voicings_mid[bar]
         piano_bridge_pedal_beats.append(t0)
 
         # Chopin Nocturne-style wide left-hand flowing 8th-note arpeggios
-        lh_arp = [root, root + 7, root + 12, v_mid[0], v_mid[1], v_mid[2], v_mid[1], v_mid[0]]
+        # Keep slash bass on beat 0 while deriving fifth/octave from the chord root (e.g. Eb/G -> G2, Bb2, Eb3)
+        fifth = chord_root + 7
+        if fifth <= bass:
+            fifth += 12
+        oct_root = chord_root + 12
+        lh_arp = [bass, fifth, oct_root, v_mid[0], v_mid[1], v_mid[2], v_mid[1], v_mid[0]]
         for idx, p in enumerate(lh_arp):
             vel = 62 if idx == 0 else (50 + (idx % 3) * 4)
             piano_bridge.append(n(p, t0 + idx * 0.5, 0.65, vel))
 
         # Bars 48-55: Chamber strings warmth + very quiet Filtered Trance Pulse
         if bar >= BRIDGE_BAR + 8:
-            cello_bass.append(n(root + 12, t0, 3.9, 66))
+            cello_bass.append(n(bass + 12, t0, 3.9, 66))
             for vp in v_mid[:2]:
                 strings_legato.append(n(vp, t0, 3.9, 62))
             # Quiet Trance Pulse (sustained chord that gets trance-gated + LPF'd)
@@ -1247,18 +1250,36 @@ def main() -> None:
         .high_shelf(10000.0, gain_db=-1.2)     # Keep cymbals metallic & silky without hiss
     )
 
+    # Post-master transition gates: silence reverb/limiter tails across the 3 structural vacuum cuts
+    # while preserving each following downbeat and leaving the final outro decay untouched.
+    silence_windows = [
+        (b(7, 3.5), b(8, 0.0)),
+        (b(23, 3.5), b(24, 0.0)),
+        (b(67, 3.0), b(68, 0.0)),
+    ]
+
+    def _apply_post_master_gates(buf: AudioBuffer) -> AudioBuffer:
+        gated = buf
+        for start_bt, end_bt in silence_windows:
+            gated = apply_silence_window(gated, tl, start_bt, end_bt, fade_ms=4.0)
+        return gated
+
+    post_master_gate = FXChain().add_stage(_apply_post_master_gates)
+
     print("[Compose] Mixing & Mastering via DawDreamer + Pedalboard Brickwall Limiter...")
     bundle_out = session.render(
         out_dir=out_dir,
         target_lufs=-6.8,
         ceiling_dbtp=-0.8,
         master_look="warm_tape",
+        post_master_fx=post_master_gate,
         save_bus_stems=False,
         write_report=True,
     )
 
     mix_wav = Path(bundle_out.mix_path)
-    report = analyze_audio(mix_wav)
+    report = bundle_out.report
+    assert report is not None
     print("\n================ AUDIO ANALYSIS REPORT ================")
     print(f"Mix WAV:         {mix_wav}")
     print(f"Duration:        {report.duration_seconds:.2f} s")

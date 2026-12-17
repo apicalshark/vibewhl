@@ -87,6 +87,12 @@ def _load_wavetable_source(source: WavetableSource) -> tuple[np.ndarray, ...]:
         mono = data[:, 0] if data.shape[1] == 1 else np.mean(data[:, :2], axis=1)
         return build_bandlimited_mipmaps(mono)
 
+    if isinstance(source, str) and source.strip():
+        try:
+            return load_wavetable(source)
+        except (FileNotFoundError, ValueError):
+            pass
+
     raise FileNotFoundError(
         f"Wavetable '{source}' not found as a built-in mipmap, audio file, or bundled sample."
     )

@@ -590,7 +590,7 @@ class SFZInstrument:
         if abs(semitones) < 1e-4:
             return stereo
         ratio = 2.0 ** (semitones / 12.0)
-        src_rate = max(8000, round(SAMPLE_RATE * ratio))
+        src_rate = max(1, round(SAMPLE_RATE * ratio))
         shifted = soxr.resample(stereo.T, src_rate, SAMPLE_RATE, quality="HQ").astype(np.float32)
         return np.ascontiguousarray(shifted.T, dtype=np.float32)
 
@@ -732,6 +732,7 @@ class SFZInstrument:
         ]
 
         rng = np.random.default_rng(seed)
+        rel_rng = np.random.default_rng(seed)
         rr_counter: dict[int, int] = {}
         rel_rr_counter: dict[int, int] = {}
         sorted_notes = sorted(notes, key=lambda n: n.start_beat)
@@ -926,7 +927,8 @@ class SFZInstrument:
             is_rel_sw = any(lo <= note.pitch <= hi for lo, hi in rel_sw_ranges)
             if is_atk_sw:
                 current_atk_sw = note.pitch
-                current_rel_sw = note.pitch
+                if is_rel_sw:
+                    current_rel_sw = note.pitch
                 continue
             if is_rel_sw:
                 current_rel_sw = note.pitch
@@ -964,7 +966,7 @@ class SFZInstrument:
                 held_sec = max(0.0, (s_off - s_on) / SAMPLE_RATE)
                 rel_rr_idx = rel_rr_counter.get(note.pitch, 0)
                 rel_rr_counter[note.pitch] = rel_rr_idx + 1
-                rel_rand_u = float(rng.random())
+                rel_rand_u = float(rel_rng.random())
                 rel_matches = [
                     r
                     for r in release_regions
@@ -995,43 +997,39 @@ class SFZInstrument:
                         still_active.append(voice)
                 scheduled = still_active
 
-            # Render segments first so missing/unplayable samples cannot choke earlier voices
-            rendered: list[tuple[SFZRegion, np.ndarray]] = []
+            # Render and mix each region immediately so non-chokable layers never accumulate in memory
+            choked_groups: set[int] = set()
             for region in evt_regions:
                 seg = _render_region_voice(
                     region, note, evt_start, evt_end, is_release=is_rel, held_sec=held_sec
                 )
-                if seg is not None:
-                    rendered.append((region, seg))
+                if seg is None:
+                    continue
 
-            if not rendered:
-                continue
-
-            triggered_groups = {region.group for region, _ in rendered if region.group is not None}
-            if triggered_groups and scheduled:
-                for voice in scheduled:
-                    _, v_off_by, v_off_mode, v_rel_s, v_start, v_seg = voice
-                    if v_off_by is not None and v_off_by in triggered_groups and v_start < evt_start:
-                        v_end = v_start + v_seg.shape[1]
-                        if v_end > evt_start:
-                            cut_offset = evt_start - v_start
-                            rem = v_seg.shape[1] - cut_offset
-                            fade_len = (
-                                max(fast_choke_n, round(v_rel_s * SAMPLE_RATE))
-                                if v_off_mode == "normal"
-                                else fast_choke_n
-                            )
-                            f_len = min(fade_len, rem)
-                            if f_len > 0:
-                                ramp = (
-                                    0.5
-                                    * (1.0 + np.cos(np.linspace(0.0, np.pi, f_len, dtype=np.float32)))
+                if region.group is not None and region.group not in choked_groups and scheduled:
+                    choked_groups.add(region.group)
+                    for voice in scheduled:
+                        _, v_off_by, v_off_mode, v_rel_s, v_start, v_seg = voice
+                        if v_off_by == region.group and v_start < evt_start:
+                            v_end = v_start + v_seg.shape[1]
+                            if v_end > evt_start:
+                                cut_offset = evt_start - v_start
+                                rem = v_seg.shape[1] - cut_offset
+                                fade_len = (
+                                    max(fast_choke_n, round(v_rel_s * SAMPLE_RATE))
+                                    if v_off_mode == "normal"
+                                    else fast_choke_n
                                 )
-                                v_seg[:, cut_offset : cut_offset + f_len] *= ramp[np.newaxis, :]
-                            if cut_offset + f_len < v_seg.shape[1]:
-                                voice[5] = v_seg[:, : cut_offset + f_len]
+                                f_len = min(fade_len, rem)
+                                if f_len > 0:
+                                    ramp = (
+                                        0.5
+                                        * (1.0 + np.cos(np.linspace(0.0, np.pi, f_len, dtype=np.float32)))
+                                    )
+                                    v_seg[:, cut_offset : cut_offset + f_len] *= ramp[np.newaxis, :]
+                                if cut_offset + f_len < v_seg.shape[1]:
+                                    voice[5] = v_seg[:, : cut_offset + f_len]
 
-            for region, seg in rendered:
                 if region.off_by is not None and region.off_by in possible_trigger_groups:
                     scheduled.append(
                         [region.group, region.off_by, region.off_mode, region.ampeg_release, evt_start, seg]

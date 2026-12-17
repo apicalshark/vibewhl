@@ -158,6 +158,7 @@ class SoundFont:
         events: list[tuple[int, int, str, int, int, int]],
         total_samples: int,
         programs: dict[int, int] | None,
+        gain: float = 0.65,
     ) -> AudioBuffer:
         if self._sf is None:
             self._sf = _load_meltysynth_cached(str(self.sf2_path))
@@ -202,7 +203,8 @@ class SoundFont:
         if cursor < total_samples:
             _render_span(cursor, total_samples)
 
-        return AudioBuffer(np.vstack([left, right]))
+        stereo = np.vstack([left, right]) * np.float32(gain)
+        return AudioBuffer(stereo)
 
     def render(
         self,
@@ -244,4 +246,4 @@ class SoundFont:
         )
         if self.backend == "fluidsynth" and _HAS_FLUIDSYNTH:
             return self._render_fluidsynth(events, total_samples, programs, banks, gain)
-        return self._render_meltysynth(events, total_samples, programs)
+        return self._render_meltysynth(events, total_samples, programs, gain)

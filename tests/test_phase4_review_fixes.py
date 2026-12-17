@@ -1155,7 +1155,7 @@ effect = clip, clip;
             NoteEvent(pitch=69, start_beat=0.0, duration_beats=0.5, velocity=127, channel=1),
         ]
         b_poly = synth.render(notes_poly, timeline=tl, duration_beats=0.5, tail_seconds=0.0)
-        assert float(np.max(np.abs(b_poly.data))) <= 0.51
+        assert 0.48 <= float(np.max(np.abs(b_poly.data))) <= 0.51
 
         # Expressive path: same two channels summing 0.4 + 0.4 = 0.8 must also clip to 0.5
         notes_expr = [
@@ -1163,7 +1163,7 @@ effect = clip, clip;
             NoteEvent(pitch=69, start_beat=0.0, duration_beats=0.5, velocity=127, channel=1, fine_pitch_cents=1.0),
         ]
         b_expr = synth.render(notes_expr, timeline=tl, duration_beats=0.5, tail_seconds=0.0)
-        assert float(np.max(np.abs(b_expr.data))) <= 0.51
+        assert 0.48 <= float(np.max(np.abs(b_expr.data))) <= 0.51
 
         # Per-channel CC7=0 on channel 1 still silences channel 1 before global effect -> peak ~0.4
         b_cc7 = synth.render(
@@ -1226,3 +1226,250 @@ effect = _, _;
         # Note 1 has timbre=1.0 (~0.707 RMS); Note 2 must use full-name override 0.5 (~0.354 RMS), not DSP default 0.1 (~0.071)
         assert rms1 > 0.65
         assert 0.42 * rms1 < rms2 < 0.58 * rms1
+
+
+class TestPhase4Round3ReviewFixes:
+    """Round-3 review fixes across drum_kit, wavetable, soundfont, sfz, faust_synths, and example."""
+
+    def test_drum_kit_copies_layer_objects_in_pad_configs_and_set_pad(self) -> None:
+        import numpy as np
+
+        from vibewhl.core.buffer import AudioBuffer
+        from vibewhl.core.timeline import NoteEvent, Timeline
+        from vibewhl.instruments.drum_kit import DrumKit, DrumPad, DrumPadLayer
+
+        orig_buf = AudioBuffer(np.full((2, 1000), 0.5, dtype=np.float32))
+        other_buf = AudioBuffer(np.full((2, 1000), 0.1, dtype=np.float32))
+        kit = DrumKit()
+        supplied = DrumPad(layers=[DrumPadLayer(buffer=orig_buf, lovel=0, hivel=127)])
+        kit.set_pad(36, supplied)
+
+        # Mutating supplied DrumPadLayer after set_pad must not affect installed pad
+        supplied.layers[0].lovel = 120
+        supplied.layers[0].buffer = other_buf
+
+        # Mutating returned DrumPadLayer from pad_configs must not affect installed pad
+        returned = kit.pad_configs[36]
+        returned.layers[0].hivel = 10
+        returned.layers[0].buffer = other_buf
+
+        buf = kit.render([NoteEvent(pitch=36, start_beat=0.0, duration_beats=0.25, velocity=64)], timeline=Timeline(bpm=120.0))
+        assert float(np.max(np.abs(buf.data))) > 0.2
+
+    def test_wavetable_binary_mipmap_fallback_for_path_qualified_name(self) -> None:
+        from vibewhl.instruments.wavetable import WavetableSynth
+
+        # Path-qualified name like "./moog" is not in list_wavetables() but resolves via load_wavetable()
+        synth = WavetableSynth(wavetable="./moog", wavetable_b="./saw", morph=0.5)
+        assert synth._mipmaps_a is not None
+        assert synth._mipmaps_b is not None
+
+    def test_soundfont_meltysynth_applies_gain_once(self) -> None:
+        import numpy as np
+
+        from vibewhl.core.timeline import NoteEvent, Timeline
+        from vibewhl.instruments.soundfont import SoundFont
+
+        sf = SoundFont.default()
+        sf.backend = "meltysynth"
+        tl = Timeline(bpm=120.0)
+        notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100)]
+        b_low = sf.render(notes, timeline=tl, duration_beats=0.5, gain=0.25)
+        b_high = sf.render(notes, timeline=tl, duration_beats=0.5, gain=0.75)
+        peak_low = float(np.max(np.abs(b_low.data)))
+        peak_high = float(np.max(np.abs(b_high.data)))
+        assert peak_low > 1e-4
+        assert peak_high == pytest.approx(peak_low * 3.0, rel=1e-3)
+
+    def test_sfz_pitch_shift_allows_minus_36_semitones_without_8000hz_floor(self, tmp_path) -> None:
+        import numpy as np
+
+        from vibewhl.instruments.sfz import SFZInstrument
+
+        sfz = tmp_path / "dummy.sfz"
+        sfz.write_text("", encoding="utf-8")
+        inst = SFZInstrument(sfz)
+        src = np.ones((2, 1000), dtype=np.float32) * 0.5
+        shifted = inst._pitch_shift_sample(src, -36.0)
+        # -36 semitones -> ratio 1/8 -> 8x longer (~8000 samples), NOT clamped at 8000 Hz (6x = 6000 samples)
+        assert shifted.shape[1] >= 7800
+
+    def test_sfz_attack_keyswitch_does_not_overwrite_distinct_release_keyswitch(self, tmp_path) -> None:
+        import numpy as np
+        import soundfile as sf
+
+        from vibewhl.core.timeline import NoteEvent, Timeline
+        from vibewhl.instruments.sfz import SFZInstrument
+
+        sf.write(str(tmp_path / "atk.wav"), np.full((1000, 2), 0.1, dtype=np.float32), 48000)
+        sf.write(str(tmp_path / "rel.wav"), np.full((1000, 2), 0.6, dtype=np.float32), 48000)
+        sfz_file = tmp_path / "split_sw.sfz"
+        # Attack sw range is 24..25; release sw range is 28..29 with sw_default=28
+        sfz_file.write_text(
+            "<region> sample=atk.wav key=60 sw_lokey=24 sw_hikey=25 sw_last=24 sw_default=24\n"
+            "<region> sample=rel.wav key=60 trigger=release sw_lokey=28 sw_hikey=29 sw_last=28 sw_default=28\n",
+            encoding="utf-8",
+        )
+        inst = SFZInstrument(sfz_file)
+        tl = Timeline(bpm=120.0)
+        # Pressing attack keyswitch 24 must NOT overwrite current_rel_sw (which is 28)
+        buf = inst.render(
+            [
+                NoteEvent(pitch=24, start_beat=0.0, duration_beats=0.1, velocity=100),
+                NoteEvent(pitch=60, start_beat=0.25, duration_beats=0.25, velocity=127),
+            ],
+            timeline=tl,
+            enable_release_triggers=True,
+            duration_beats=1.0,
+            tail_seconds=0.0,
+            gain=1.0,
+        )
+        rel_idx = tl.beats_to_samples(0.5)
+        assert float(np.max(np.abs(buf.data[:, rel_idx : rel_idx + 500]))) > 0.4
+
+    def test_sfz_release_triggers_do_not_perturb_attack_random_selection(self, tmp_path) -> None:
+        import numpy as np
+        import soundfile as sf
+
+        from vibewhl.core.timeline import NoteEvent, Timeline
+        from vibewhl.instruments.sfz import SFZInstrument
+
+        sf.write(str(tmp_path / "a1.wav"), np.full((1000, 2), 0.2, dtype=np.float32), 48000)
+        sf.write(str(tmp_path / "a2.wav"), np.full((1000, 2), 0.8, dtype=np.float32), 48000)
+        sf.write(str(tmp_path / "rel.wav"), np.full((100, 2), 0.0, dtype=np.float32), 48000)
+        sfz_file = tmp_path / "rand_iso.sfz"
+        sfz_file.write_text(
+            "<region> sample=a1.wav key=60 lorand=0.0 hirand=0.5\n"
+            "<region> sample=a2.wav key=60 lorand=0.5 hirand=1.0\n"
+            "<region> sample=rel.wav key=60 trigger=release\n",
+            encoding="utf-8",
+        )
+        inst = SFZInstrument(sfz_file)
+        tl = Timeline(bpm=120.0)
+        notes = [
+            NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.1, velocity=127),
+            NoteEvent(pitch=60, start_beat=0.25, duration_beats=0.1, velocity=127),
+            NoteEvent(pitch=60, start_beat=0.5, duration_beats=0.1, velocity=127),
+        ]
+        b_no_rel = inst.render(notes, timeline=tl, enable_release_triggers=False, duration_beats=1.0, seed=7)
+        b_with_rel = inst.render(notes, timeline=tl, enable_release_triggers=True, duration_beats=1.0, seed=7)
+        assert float(np.max(np.abs(b_no_rel.data - b_with_rel.data))) < 1e-6
+
+    def test_faust_precision_qualifier_and_1in_effect_and_wrapper_params(self) -> None:
+        import numpy as np
+
+        from vibewhl.core.timeline import CCEvent, NoteEvent, Timeline
+        from vibewhl.instruments.faust_synths import Synth
+
+        # 1. Precision qualifier on process & effect + 1-input stereo-output effect
+        dsp_1in = """
+import("stdfaust.lib");
+freq = hslider("freq", 440, 20, 20000, 0.01);
+gate = button("gate");
+gain = hslider("gain", 0.5, 0, 1, 0.01);
+singleprecision process = 0.0 * gate, 0.6 * gate;
+singleprecision effect = _ <: *(0.5), *(0.5);
+"""
+        s1 = Synth(preset="prec_1in", dsp_code=dsp_1in, num_voices=2)
+        tl = Timeline(bpm=120.0)
+        b1 = s1.render(
+            [NoteEvent(pitch=69, start_beat=0.0, duration_beats=0.5, velocity=127)],
+            timeline=tl,
+            duration_beats=0.5,
+            tail_seconds=0.0,
+        )
+        # Right channel (0.6) must NOT be skipped by 1-input effect: merged sum 0.6 * 0.5 = 0.3 on both channels
+        assert 0.25 <= float(np.max(np.abs(b1.data[0]))) <= 0.35
+        assert 0.25 <= float(np.max(np.abs(b1.data[1]))) <= 0.35
+
+        # 2. Polyphonic wrapper full paths keep identical short names distinct in params & param_automation
+        dsp_grp = """
+import("stdfaust.lib");
+freq = hslider("freq", 440, 20, 20000, 0.01);
+gate = button("gate");
+gain = hslider("gain", 0.5, 0, 1, 0.01);
+process = 0.5 * gate, 0.5 * gate;
+g_a = hslider("v:fx_a/level", 0.2, 0, 1, 0.01);
+g_b = hslider("v:fx_b/level", 0.2, 0, 1, 0.01);
+effect = *(g_a), *(g_b);
+"""
+        n_samp = tl.beats_to_samples(0.5)
+        s2 = Synth(
+            preset="fx_paths",
+            dsp_code=dsp_grp,
+            params={"/Sequencer/DSP2/dawdreamer/fx_a/level": 0.8},
+            num_voices=2,
+        )
+        b2 = s2.render(
+            [NoteEvent(pitch=69, start_beat=0.0, duration_beats=0.5, velocity=127)],
+            timeline=tl,
+            duration_beats=0.5,
+            tail_seconds=0.0,
+            param_automation={"/Sequencer/DSP2/dawdreamer/fx_b/level": np.full(n_samp, 0.4, dtype=np.float32)},
+        )
+        assert float(np.max(np.abs(b2.data[0]))) == pytest.approx(0.4, abs=0.03)
+        assert float(np.max(np.abs(b2.data[1]))) == pytest.approx(0.2, abs=0.03)
+
+        # 3. Single-channel CC74 controls effect-only cutoff; voice key valid even when no lane executes
+        dsp_fx_cc = """
+import("stdfaust.lib");
+freq = hslider("freq", 440, 20, 20000, 0.01);
+gate = button("gate");
+gain = hslider("gain", 0.5, 0, 1, 0.01);
+voice_only = hslider("voice_only", 0.5, 0, 1, 0.01);
+sig = os.sawtooth(freq) * gate * gain * voice_only;
+process = sig, sig;
+cutoff = hslider("cutoff", 500, 100, 10000, 1);
+effect = fi.lowpass(2, cutoff), fi.lowpass(2, cutoff);
+"""
+        s3 = Synth(preset="fx_cc74", dsp_code=dsp_fx_cc, num_voices=2)
+        notes_in = [NoteEvent(pitch=69, start_beat=0.0, duration_beats=0.5, velocity=127)]
+        b_dark = s3.render(
+            notes_in,
+            timeline=tl,
+            duration_beats=0.5,
+            cc_events=[CCEvent(beat=0.0, controller=74, value=0, channel=0)],
+        )
+        b_bright = s3.render(
+            notes_in,
+            timeline=tl,
+            duration_beats=0.5,
+            cc_events=[CCEvent(beat=0.0, controller=74, value=127, channel=0)],
+        )
+        assert float(np.max(np.abs(b_bright.data - b_dark.data))) > 0.05
+
+        # Valid voice-only key accepted even when note starts past duration_beats (no expressive lane rendered)
+        s3.render(
+            [NoteEvent(pitch=69, start_beat=5.0, duration_beats=0.5, velocity=127, fine_pitch_cents=1.0)],
+            timeline=tl,
+            duration_beats=0.5,
+            param_automation={"voice_only": np.full(n_samp, 0.7, dtype=np.float32)},
+        )
+
+    def test_example_harmony_inversion_and_silence_window(self) -> None:
+        import importlib.util
+
+        import numpy as np
+
+        from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+        from vibewhl.core.timeline import Timeline
+
+        spec = importlib.util.spec_from_file_location(
+            "compose_renaissance_hardcore", "examples/compose_renaissance_hardcore.py"
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        chords = mod.build_harmony()
+        assert chords[41].symbol == "Eb/G"
+        assert chords[49].symbol == "Eb/G"
+
+        tl = Timeline(bpm=183.5)
+        buf = AudioBuffer(np.ones((2, SAMPLE_RATE * 2), dtype=np.float32))
+        gated = mod.apply_silence_window(buf, tl, 1.0, 2.0, fade_ms=3.0)
+        s0 = int(tl.beats_to_seconds(1.0) * SAMPLE_RATE)
+        s1 = int(tl.beats_to_seconds(2.0) * SAMPLE_RATE)
+        # Exact digital silence across [s0, s1) and preserved downbeat at s1
+        assert float(np.max(np.abs(gated.data[:, s0:s1]))) == 0.0
+        assert float(gated.data[0, s1]) == pytest.approx(1.0, abs=1e-6)

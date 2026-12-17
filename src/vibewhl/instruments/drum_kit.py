@@ -739,7 +739,10 @@ class DrumKit:
                     "Cannot pass gain_db, pan, tune_semitones, or fx when source is a pre-processed DrumPad."
                 )
             pad_cfg = DrumPad(
-                layers=list(source.layers),
+                layers=[
+                    DrumPadLayer(buffer=layer.buffer, lovel=layer.lovel, hivel=layer.hivel)
+                    for layer in source.layers
+                ],
                 gain_db=source.gain_db,
                 pan=source.pan,
                 tune_semitones=source.tune_semitones,
@@ -796,7 +799,10 @@ class DrumKit:
     def pad_configs(self) -> dict[int, DrumPad]:
         return {
             note_id: DrumPad(
-                layers=list(cfg.layers),
+                layers=[
+                    DrumPadLayer(buffer=layer.buffer, lovel=layer.lovel, hivel=layer.hivel)
+                    for layer in cfg.layers
+                ],
                 gain_db=cfg.gain_db,
                 pan=cfg.pan,
                 tune_semitones=cfg.tune_semitones,
