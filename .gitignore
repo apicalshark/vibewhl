@@ -12,6 +12,7 @@ wheels/
 # Local renders, soundbanks, scratch outputs, and caches
 outputs/
 soundbanks/
+research/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/

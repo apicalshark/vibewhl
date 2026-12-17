@@ -11,16 +11,44 @@ A finite stereo audio signal in memory with a uniform sample rate and two channe
 _Avoid_: Sample array, PCM blob, waveform matrix
 
 **Timeline**:
-The musical time coordinate system that maps tempo, bars, and beats to exact sample positions within a **Session**.
+The musical time coordinate system that maps tempo, time-signature changes, bars, and beats to exact sample positions within a **Session**.
 _Avoid_: Clock, grid, transport
+
+**Meter Map**:
+A timeline schedule of time-signature and polymetric bar changes (such as 5/4, 7/8, or 6/8) governing bar boundaries and rhythmic accent grids within a **Session**.
+_Avoid_: Time sig hack, bar math
+
+**Tuning System**:
+A pitch-mapping specification (such as 12-TET, just intonation, maqam, raga, pelog/slendro, or Scala tuning tables) that translates scale degrees and note numbers into exact frequencies.
+_Avoid_: Detune array, pitch offset hack
 
 **Note Event**:
 A timed musical instruction specifying pitch, onset, duration, and velocity on a **Track**.
 _Avoid_: MIDI blip, hit, keystroke
 
 **Track**:
-An isolated musical lane within a **Session** that produces a single **Stem** from an **Instrument** or **SFX Generator**, optionally shaped by an **FX Chain**.
+An isolated musical lane within a **Session** that owns an **Instrument** or audio clip lane, produces a single **Stem**, and routes through an **FX Chain** into the mixer.
 _Avoid_: Channel, layer, bus (use **Track** for source lanes and **Bus** for summed groups)
+
+**Pattern**:
+A reusable musical container holding timed **Note Events** (with optional per-note expression or step-sequencer grids) for one or more **Tracks**.
+_Avoid_: MIDI clip blob, raw note list
+
+**Clip**:
+A placed instance of a **Pattern**, audio recording, or **Automation Lane** positioned on the **Playlist** with start time, trim bounds, gain, and fades.
+_Avoid_: Region hack, numpy paste
+
+**Playlist**:
+The master arrangement view of a **Session** where **Clips**, **Sections**, and the **Chord Lane** are laid out across musical time.
+_Avoid_: Canvas, song array
+
+**Section**:
+A named musical range on the **Playlist** (such as Intro, Verse, Chorus, or Bridge) that supports structural arrangement operations like repeating, reordering, or slicing.
+_Avoid_: Marker hack, bar comment
+
+**Chord Lane**:
+A global harmonic timeline on the **Playlist** defining chord changes over time that **Patterns** and **Tracks** can follow or transpose against.
+_Avoid_: Progression comment, harmony list
 
 **Bus**:
 A shared audio path that sums one or more **Tracks** for collective processing, such as drum glue, bass mono, sidechain ducking, or mastering.
@@ -31,8 +59,12 @@ A shared send/return **Bus** (such as Concert Hall **Convolution Reverb** or Pin
 _Avoid_: Effect track, wet channel
 
 **Automation Lane**:
-A breakpoint curve (linear, smoothstep S-curve, or step) modulating a **Track** or **Bus** parameter—such as volume or pan—across musical beats.
+A breakpoint curve (linear, smoothstep S-curve, or step) modulating any **Track**, **Bus**, **Instrument**, **FX Chain**, or send parameter across musical beats.
 _Avoid_: Volume array, gain hack
+
+**Modulator**:
+A reusable control source (such as an LFO, envelope follower, ADSR envelope, or macro knob) that dynamically drives one or more **Instrument**, **FX Chain**, or mixer parameters.
+_Avoid_: Modulation hack, control array
 
 **Session**:
 A complete multi-track musical arrangement that coordinates its **Timeline**, **Tracks**, **Buses**, and mastering stage to produce a **Render Bundle**.
@@ -113,3 +145,7 @@ _Avoid_: Master wav, bounce
 **Stem**:
 An isolated stereo **Audio Buffer** rendered from a single **Track** for inspection or re-balancing.
 _Avoid_: Track export, solo bounce
+
+**Audio Analyzer**:
+A deterministic metering and diagnostic tool that measures loudness, dynamic range, true peak, crest factor, stereo correlation, and spectral balance on any **Audio Buffer** or **Mix**.
+_Avoid_: Loudness script, meter hack
