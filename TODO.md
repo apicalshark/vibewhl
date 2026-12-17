@@ -91,7 +91,7 @@ Unlocks FL-Studio/studio-console freedom for parameter automation, arbitrary bus
 - [ ] **Optical Leveler (`fx/dynamics.py`):** Clean-room LA-2A-style program-dependent opto compressor (smooth two-stage release, gentle harmonics).
 - [ ] **Multiband Saturator (`fx/saturation.py`):** 4-band crossover (`Linkwitz-Riley`) tube/tape/transistor/fuzz saturation with 2×–4× `soxr` oversampling to prevent aliasing.
 - [ ] **Sidechain-Keyed Dynamic EQ (`fx/effects.py`):** Upgrade `dynamic_eq` to accept an optional external `trigger: AudioBuffer` (e.g., vocal carving 2.5 kHz out of guitars/synths, kick carving 60 Hz out of bass).
-- [ ] **Shimmer / Supermassive Reverb (`fx/reverb.py`):** Add Faust-backed shimmer/supermassive preset leveraging MIT-licensed `re.valhallaSupermassive` / pitch-shifted feedback network in `stdfaust.lib`.
+- [ ] **Shimmer / Supermassive Reverb & True-Stereo OpenAIR IRs (`fx/reverb.py`):** Add Faust-backed shimmer/supermassive preset leveraging MIT-licensed `re.valhallaSupermassive` / pitch-shifted feedback network in `stdfaust.lib`, and upgrade `convolve_reverb` from dual-mono (`L*IR_L`, `R*IR_R`) to 4-channel true-stereo (`LL/LR/RL/RR`) with curated on-demand CC0/CC-BY OpenAIR measured spaces.
 - [ ] **Upgrade `transient_shaper`:** Verify level-independent differential-envelope behavior across `-36 dBFS` to `-3 dBFS` input levels and expose directly on `FXChain.transient_shaper(...)`.
 
 **Acceptance Criteria:**
@@ -131,6 +131,7 @@ Brings all `vibewhl` instrument engines up to expressive, studio-grade parity wi
 - [ ] **Support `CCEvent`, `PitchBendEvent`, and per-note `slide`/`fine_pitch_cents` in `Synth.render()`:** Map MIDI CC, pitch bend, and slide notes into DawDreamer's Faust processor (and/or per-note pitch curves).
 - [ ] **Audio-rate Faust Parameter Automation:** Accept `param_automation: dict[str, AutomationLane | Modulator]` in `Synth.render()` and wire directly to DawDreamer's `set_automation(param_name, curve)`.
 - [ ] **Tuning System support:** Pass optional `TuningSystem` to `Synth.render()` so polyphonic Faust synths play microtonal/non-12-TET pitches accurately (converting note pitch + fine_pitch via `tuning.note_to_hz(...)`).
+- [ ] **Anti-Aliasing & Safe Oversampling:** Upgrade harsh oscillators where needed (e.g., `os.squareN(4)`, float32 `aa.tanh1`) and add optional Python-side 2×/4× oversampling (`RenderEngine(48000 * k, ...)` + `soxr` downsample) for heavy FM/acid/distortion patches. **Never** pass `-double` in DawDreamer `compile_flags` (ABI mismatch with DawDreamer's `float32` buffers produces `NaN`).
 
 ### 4B. New Faust Physical-Model, Modal & Formant World Instruments (`instruments/faust_world.py`)
 - [ ] **Plucked Strings (`pm.*` waveguide / Karplus-Strong):** Oud, Sitar (with jawari buzz/sympathetic drone), Koto/Guzheng (with pitch-bend expression), Harp/Acoustic Guitar.
@@ -148,6 +149,7 @@ Brings all `vibewhl` instrument engines up to expressive, studio-grade parity wi
   - `cutoff` / `resonance` / `fil_type` filter opcodes + CC filter modulation.
   - `group` / `off_by` choke groups (essential for hi-hats & cymbals in `virtuosity-drums`).
   - `trigger=release` (key-off / piano damper release samples) with opt-in flag.
+  - Velocity crossfade & randomization opcodes (`xfin_lovel`/`xfout_lovel`, `amp_velcurve_N`, `lorand`/`hirand`, `amp_random`).
   - `TuningSystem` support for microtonal SFZ playback.
 - [ ] **`WavetableSynth` upgrades (`instruments/wavetable.py`):**
   - Filter ADSR envelope + resonant filter (`cutoff_hz`, `resonance`, `env_amount`).
