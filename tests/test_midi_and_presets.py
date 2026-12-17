@@ -252,7 +252,80 @@ def test_midi_high_tempo_roundtrip_and_representability(tmp_path: Path) -> None:
     assert tl_steps.beats_to_seconds(8.0) == pytest.approx(0.9, abs=1e-3)
     assert tl_steps.beats_to_seconds(8.0) == pytest.approx(mid_steps.length, abs=1e-3)
 
-    # Unrepresentable MIDI tempos raise ValueError instead of silently clamping
-    for invalid_bpm in (0.0, -60.0, 1.0, 200_000_000.0, float("nan"), float("inf")):
+    # Unrepresentable MIDI tempos raise ValueError instead of silently clamping or overflowing
+    for invalid_bpm in (0.0, -60.0, 1.0, 1e-308, 200_000_000.0, float("nan"), float("inf")):
         with pytest.raises(ValueError):
             export_midi({"lead": notes}, tmp_path / "invalid.mid", bpm=invalid_bpm)
+
+
+def test_midi_review_edge_cases(tmp_path: Path) -> None:
+    import mido
+    import pytest
+
+    from vibewhl.instruments.soundfont import SoundFont
+
+    # 1. Slow-end adjacent MIDI tempo steps (diff < 1e-6 BPM) are preserved on import
+    tpb = 480
+    mid = mido.MidiFile(type=1, ticks_per_beat=tpb)
+    meta = mido.MidiTrack()
+    meta.append(mido.MetaMessage("time_signature", numerator=21, denominator=4, time=0))
+    meta.append(mido.MetaMessage("set_tempo", tempo=0xFFFFFF, time=0))
+    meta.append(mido.MetaMessage("set_tempo", tempo=0xFFFFFE, time=4 * tpb))
+    meta.append(mido.MetaMessage("end_of_track", time=0))
+    mid.tracks.append(meta)
+
+    tr = mido.MidiTrack()
+    tr.append(mido.Message("note_on", channel=0, note=60, velocity=100, time=0))
+    tr.append(mido.Message("note_off", channel=0, note=60, velocity=0, time=8 * tpb))
+    tr.append(mido.MetaMessage("end_of_track", time=0))
+    mid.tracks.append(tr)
+
+    slow_path = tmp_path / "slow_and_21_4.mid"
+    mid.save(str(slow_path))
+
+    parsed = import_midi(slow_path)
+    assert parsed.beats_per_bar == 21
+    assert len(parsed.tempo_points) == 3
+    assert parsed.tempo_points[0][1] == mido.tempo2bpm(0xFFFFFF)
+    assert parsed.tempo_points[2][1] == mido.tempo2bpm(0xFFFFFE)
+    # 2. MidiData.to_timeline() accepts valid MIDI numerators > 16
+    tl = parsed.to_timeline()
+    assert tl.beats_per_bar == 21
+    assert tl.beats_to_seconds(8.0) == pytest.approx(mid.length, abs=1e-4)
+
+    # 3. Unbounded long tempo ramps fail fast with ValueError
+    notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=4.0, velocity=100)]
+    with pytest.raises(ValueError, match="exceeds maximum"):
+        export_midi(
+            {"lead": notes},
+            tmp_path / "huge_ramp.mid",
+            bpm=120.0,
+            tempo_points=[(0.0, 120.0), (1e9, 60.0)],
+            tempo_step_beats=0.25,
+        )
+
+    # 4. Same-sample note endpoints at extreme BPM emit note-on before note-off
+    fast_tl = Timeline(bpm=60_000_000.0)
+    sf = SoundFont.__new__(SoundFont)
+    events = sf._build_events(
+        [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.01, velocity=100)],
+        fast_tl,
+        total_samples=4800,
+    )
+    assert len(events) == 2
+    assert events[0][2] == "on"
+    assert events[1][2] == "off"
+    assert events[1][0] > events[0][0]
+
+    # 5. Cached binary-search Timeline matches direct calculation on large stepwise tempo maps
+    big_steps: list[tuple[float, float]] = [(0.0, 120.0)]
+    for i in range(1, 500):
+        b = float(i)
+        prev_bpm = 120.0 if (i - 1) % 2 == 0 else 60.0
+        next_bpm = 120.0 if i % 2 == 0 else 60.0
+        big_steps.append((b, prev_bpm))
+        big_steps.append((b, next_bpm))
+    big_tl = Timeline(bpm=120.0, tempo_points=big_steps)
+    # 250 beats @ 120 BPM (0.5s) + 250 beats @ 60 BPM (1.0s) = 375.0s
+    assert big_tl.beats_to_seconds(500.0) == pytest.approx(375.0, abs=1e-6)
+    assert big_tl.beats_to_seconds(2.0) == pytest.approx(1.5, abs=1e-6)

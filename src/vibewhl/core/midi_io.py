@@ -13,13 +13,23 @@ from vibewhl.core.timeline import NoteEvent, Timeline
 
 _MIDI_TEMPO_MIN_US = 1
 _MIDI_TEMPO_MAX_US = 0xFFFFFF  # 24-bit Standard MIDI set_tempo max (~3.576 BPM)
+_MAX_MIDI_TEMPO_EVENTS = 100_000
 
 
 def _bpm_to_midi_tempo(bpm: float) -> int:
     """Convert BPM to a valid 24-bit MIDI `set_tempo` value (microseconds per beat)."""
     if not math.isfinite(bpm) or bpm <= 0.0:
         raise ValueError(f"MIDI tempo BPM must be finite and positive, got {bpm!r}")
-    tempo_us = int(mido.bpm2tempo(bpm))
+    try:
+        tempo_us = int(mido.bpm2tempo(bpm))
+    except OverflowError as exc:
+        min_bpm = mido.tempo2bpm(_MIDI_TEMPO_MAX_US)
+        max_bpm = mido.tempo2bpm(_MIDI_TEMPO_MIN_US)
+        raise ValueError(
+            f"BPM {bpm!r} overflows Standard MIDI representable range "
+            f"[{_MIDI_TEMPO_MIN_US}, {_MIDI_TEMPO_MAX_US}] "
+            f"(~{min_bpm:.3f}..{max_bpm:.1f} BPM)"
+        ) from exc
     if not (_MIDI_TEMPO_MIN_US <= tempo_us <= _MIDI_TEMPO_MAX_US):
         min_bpm = mido.tempo2bpm(_MIDI_TEMPO_MAX_US)
         max_bpm = mido.tempo2bpm(_MIDI_TEMPO_MIN_US)
@@ -79,7 +89,7 @@ def _midi_tempo_steps_to_timeline_points(
 
     for beat, tempo_bpm in deduped[1:]:
         prev_bpm = pts[-1][1]
-        if abs(tempo_bpm - prev_bpm) > 1e-6:
+        if tempo_bpm != prev_bpm:
             pts.append((beat, prev_bpm))
             pts.append((beat, tempo_bpm))
 
@@ -98,10 +108,23 @@ def _timeline_points_to_midi_tempos(
     between `(b0, bpm0)` and `(b1, bpm1)` are sampled every `tempo_step_beats` plus
     the ramp endpoint `(b1, bpm1)`.
     """
+    _bpm_to_midi_tempo(bpm)
     if not tempo_points:
         return [(0.0, float(bpm))]
 
-    pts = sorted(((max(0.0, float(b)), float(t)) for b, t in tempo_points), key=lambda p: p[0])
+    if not math.isfinite(tempo_step_beats) or tempo_step_beats <= 0.0:
+        raise ValueError(f"tempo_step_beats must be finite and positive, got {tempo_step_beats!r}")
+
+    validated: list[tuple[float, float]] = []
+    for b, t in tempo_points:
+        bf = float(b)
+        tf = float(t)
+        if not math.isfinite(bf):
+            raise ValueError(f"MIDI tempo point beat must be finite, got {b!r}")
+        _bpm_to_midi_tempo(tf)
+        validated.append((max(0.0, bf), tf))
+
+    pts = sorted(validated, key=lambda p: p[0])
     if pts[0][0] > 0.0:
         pts.insert(0, (0.0, float(bpm)))
 
@@ -116,14 +139,19 @@ def _timeline_points_to_midi_tempos(
         elif abs(bpm1 - bpm0) < 1e-6:
             continue
         else:
-            k = 1
-            while True:
+            span = b1 - b0
+            interior_steps = max(0, math.ceil((span - 1e-9) / step) - 1)
+            if len(discrete) + interior_steps + 1 > _MAX_MIDI_TEMPO_EVENTS:
+                raise ValueError(
+                    f"MIDI tempo ramp from beat {b0} to {b1} at step {step} beats "
+                    f"exceeds maximum {_MAX_MIDI_TEMPO_EVENTS} tempo events"
+                )
+            for k in range(1, interior_steps + 1):
                 b = b0 + k * step
                 if b >= b1 - 1e-9:
                     break
-                frac = (b - b0) / (b1 - b0)
+                frac = (b - b0) / span
                 discrete.append((b, bpm0 + frac * (bpm1 - bpm0)))
-                k += 1
             discrete.append((b1, bpm1))
 
     return discrete

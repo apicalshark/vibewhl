@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import math
+from bisect import bisect_right
 from collections.abc import Sequence
 
 import numpy as np
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from vibewhl.core.buffer import SAMPLE_RATE
 
@@ -106,12 +108,18 @@ class Timeline(BaseModel):
     """
 
     bpm: float = Field(default=120.0, gt=0.0, le=60_000_000.0)
-    beats_per_bar: int = Field(default=4, ge=1, le=16)
+    beats_per_bar: int = Field(default=4, ge=1, le=255)
     sample_rate: int = Field(default=SAMPLE_RATE)
     tempo_points: list[tuple[float, float]] = Field(
         default_factory=list,
         description="Optional sorted (beat, bpm) breakpoints for tempo ramps",
     )
+    _tempo_cache: tuple[list[float], list[float], list[float]] | None = PrivateAttr(default=None)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        super().__setattr__(name, value)
+        if name in ("bpm", "tempo_points"):
+            object.__setattr__(self, "_tempo_cache", None)
 
     @property
     def seconds_per_beat(self) -> float:
@@ -121,37 +129,56 @@ class Timeline(BaseModel):
     def seconds_per_bar(self) -> float:
         return self.seconds_per_beat * self.beats_per_bar
 
-    def beats_to_seconds(self, beats: float) -> float:
-        if not self.tempo_points or beats <= 0.0:
-            return beats * self.seconds_per_beat
+    def _get_tempo_cache(self) -> tuple[list[float], list[float], list[float]]:
+        cache = self._tempo_cache
+        if cache is not None:
+            return cache
         pts = sorted(self.tempo_points, key=lambda p: p[0])
         if pts[0][0] > 0.0:
             pts.insert(0, (0.0, self.bpm))
+        beat_knots: list[float] = [pts[0][0]]
+        bpm_knots: list[float] = [pts[0][1]]
+        cum_sec: list[float] = [0.0]
         sec = 0.0
-        for i in range(len(pts)):
+        for i in range(len(pts) - 1):
             b0, bpm0 = pts[i]
-            if i + 1 < len(pts):
-                b1, bpm1 = pts[i + 1]
-                if beats <= b1:
-                    seg_len = beats - b0
-                    if seg_len <= 0.0:
-                        return sec
-                    frac = seg_len / max(1e-9, b1 - b0)
-                    bpm_end = bpm0 + frac * (bpm1 - bpm0)
-                    # Exact integral of 60 / bpm(b) for linear bpm(b)
-                    if abs(bpm_end - bpm0) < 1e-6:
-                        sec += seg_len * (60.0 / bpm0)
-                    else:
-                        sec += seg_len * 60.0 * float(np.log(bpm_end / bpm0)) / (bpm_end - bpm0)
-                    return sec
-                seg_len = b1 - b0
+            b1, bpm1 = pts[i + 1]
+            seg_len = b1 - b0
+            if seg_len > 0.0:
                 if abs(bpm1 - bpm0) < 1e-6:
                     sec += seg_len * (60.0 / bpm0)
                 else:
-                    sec += seg_len * 60.0 * float(np.log(bpm1 / bpm0)) / (bpm1 - bpm0)
-            else:
-                sec += max(0.0, beats - b0) * (60.0 / bpm0)
-        return sec
+                    sec += seg_len * 60.0 * math.log(bpm1 / bpm0) / (bpm1 - bpm0)
+            beat_knots.append(b1)
+            bpm_knots.append(bpm1)
+            cum_sec.append(sec)
+        cache = (beat_knots, bpm_knots, cum_sec)
+        object.__setattr__(self, "_tempo_cache", cache)
+        return cache
+
+    def beats_to_seconds(self, beats: float) -> float:
+        if not self.tempo_points or beats <= 0.0:
+            return beats * self.seconds_per_beat
+        beat_knots, bpm_knots, cum_sec = self._get_tempo_cache()
+        idx = bisect_right(beat_knots, beats) - 1
+        if idx < 0:
+            return beats * self.seconds_per_beat
+        b0 = beat_knots[idx]
+        bpm0 = bpm_knots[idx]
+        sec = cum_sec[idx]
+        seg_len = beats - b0
+        if seg_len <= 0.0:
+            return sec
+        if idx + 1 < len(beat_knots):
+            b1 = beat_knots[idx + 1]
+            bpm1 = bpm_knots[idx + 1]
+            frac = seg_len / max(1e-9, b1 - b0)
+            bpm_end = bpm0 + frac * (bpm1 - bpm0)
+            # Exact integral of 60 / bpm(b) for linear bpm(b)
+            if abs(bpm_end - bpm0) < 1e-6:
+                return sec + seg_len * (60.0 / bpm0)
+            return sec + seg_len * 60.0 * math.log(bpm_end / bpm0) / (bpm_end - bpm0)
+        return sec + seg_len * (60.0 / bpm0)
 
     def bars_to_seconds(self, bars: float) -> float:
         return self.beats_to_seconds(bars * self.beats_per_bar)
