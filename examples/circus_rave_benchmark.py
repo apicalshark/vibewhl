@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import tempfile
 from pathlib import Path
 
@@ -81,6 +82,11 @@ def _publish_verified_bundle(staged_dir: Path, output_dir: Path) -> None:
     try:
         shutil.copy2(staged_dir / "mix.wav", publish_dir / "mix.wav")
         shutil.copytree(staged_dir / "stems", publish_dir / "stems")
+        if output_dir.exists():
+            publish_dir.chmod(stat.S_IMODE(output_dir.stat().st_mode))
+            existing_mix = output_dir / "mix.wav"
+            if existing_mix.exists():
+                (publish_dir / "mix.wav").chmod(stat.S_IMODE(existing_mix.stat().st_mode))
         if backup_dir.exists():
             shutil.rmtree(backup_dir)
         if output_dir.exists():

@@ -142,12 +142,18 @@ def multiband_saturator(
         raise ValueError(
             f"crossover_hz must be strictly ascending below Nyquist, got {freqs}"
         )
+    # Explicit boundary: mix <= 0.0 is an unfiltered dry bypass.
     if float(mix) <= 0.0:
         return AudioBuffer(buf.data.copy())
     x = buf.data.astype(np.float64)
     bands = _split_lr4(x, crossover_hz)
+    # Recombining the all-pass-aligned dry bands gives unity magnitude with the
+    # exact same crossover phase response as the wet sum, preventing cancellation
+    # at partial mix settings.
+    dry_aligned = np.zeros_like(x)
     wet = np.zeros_like(x)
     for band in bands:
+        dry_aligned += band
         wet += _oversampled_saturate(
             band,
             style=style_key,
@@ -158,7 +164,7 @@ def multiband_saturator(
     # Remove DC offset introduced by asymmetric waveshapers (e.g. tube/transistor).
     wet = wet - np.mean(wet, axis=1, keepdims=True)
     m = float(np.clip(mix, 0.0, 1.0))
-    out = (1.0 - m) * x + m * wet
+    out = (1.0 - m) * dry_aligned + m * wet
     if not np.all(np.isfinite(out)):
         out = np.nan_to_num(out, nan=0.0, posinf=1.0, neginf=-1.0)
     return AudioBuffer(out.astype(np.float32))

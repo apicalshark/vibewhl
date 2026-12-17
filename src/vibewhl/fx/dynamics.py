@@ -61,8 +61,11 @@ def optical_leveler(
     rel_fast = float(np.exp(-dt / max(1e-6, float(release_ms) * 0.001)))
     rel_slow = float(np.exp(-dt / max(1e-6, float(slow_release_ms) * 0.001)))
     # The detector observes the already-compressed output. Convert the desired
-    # input/output slope into the feedback-domain slope (ratio - 1).
+    # input/output slope into the feedback-domain slope (ratio - 1), and cap
+    # each block's target gain reduction by the closed-loop steady-state bound
+    # (1 - 1/ratio) so discrete 1-block feedback lag cannot overshoot at startup.
     slope = max(0.0, eff_ratio - 1.0)
+    ff_slope = max(0.0, 1.0 - 1.0 / max(1.0, eff_ratio))
     knee_db = 4.0
 
     env_fast = 0.0
@@ -74,7 +77,8 @@ def optical_leveler(
     for i in range(n_blocks):
         # Feedback detector: sidechain senses the *output* level from the
         # previous block's gain, giving opto-style program-dependent action.
-        det = float(blk_peak[i]) * prev_gain
+        in_peak = float(blk_peak[i])
+        det = in_peak * prev_gain
         if det > env_fast:
             env_fast = att * env_fast + (1.0 - att) * det
         else:
@@ -95,6 +99,13 @@ def optical_leveler(
             target_gr = -slope * ((over + knee_db * 0.5) ** 2) / (2.0 * knee_db)
         else:
             target_gr = -slope * over
+        in_over = 20.0 * np.log10(max(in_peak, 1e-12)) - float(threshold_db)
+        if in_over > -knee_db * 0.5:
+            if in_over < knee_db * 0.5:
+                max_gr = -ff_slope * ((in_over + knee_db * 0.5) ** 2) / (2.0 * knee_db)
+            else:
+                max_gr = -ff_slope * in_over
+            target_gr = max(target_gr, max_gr)
         # Opto gain-reduction smoothing (no overshoot; slower release in dB).
         if target_gr < smooth_gr_db:
             smooth_gr_db = att * smooth_gr_db + (1.0 - att) * target_gr

@@ -217,13 +217,18 @@ class LFO:
     def unipolar(self, value: bool) -> None:
         self.bipolar = not bool(value)
 
-    def rate_seconds(self, timeline: Timeline | None = None) -> float:
+    def rate_seconds(
+        self, timeline: Timeline | None = None, *, start_beat: float = 0.0
+    ) -> float:
         """Period of one LFO cycle in seconds for the given timeline."""
         if self.rate_hz is not None:
             return 1.0 / self.rate_hz
         tl = _coerce_timeline(timeline)
         assert self.note is not None
-        return note_value_to_beats(self.note) * (60.0 / float(tl.bpm))
+        beats = note_value_to_beats(self.note)
+        return float(
+            tl.beats_to_seconds(float(start_beat) + beats) - tl.beats_to_seconds(float(start_beat))
+        )
 
     def evaluate(
         self,
@@ -713,6 +718,10 @@ class StepModulator:
         return (out * self.depth).astype(np.float32)
 
 
+class MacroRouteDisabledError(KeyError):
+    """Raised when a MacroKnob has an explicitly disabled route matching a target."""
+
+
 @dataclass(init=False)
 class MacroRoute:
     """One scaled macro-to-parameter connection."""
@@ -849,23 +858,35 @@ class MacroKnob:
 
     def _find_route(self, target: str) -> MacroRoute:
         low = str(target).lower()
-        # An explicit disabled route is authoritative: do not silently map this
-        # target through an unrelated enabled route (including the single-route fallback).
-        if any(r.target.lower() == low and not r.enabled for r in self.routes):
-            raise KeyError(f"MacroKnob '{self.name}' has no enabled route for target '{target}'")
-        for r in self.routes:
-            if r.target == target and r.enabled:
-                return r
-        # Allow route keys that use only the parameter suffix (e.g. "pan"
-        # matching a session target "bass.pan").
-        for r in self.routes:
-            rt = r.target.lower()
-            if r.enabled and (
-                low == rt
-                or low.endswith(("." + rt, ":" + rt))
-                or rt.endswith("." + low)
-            ):
-                return r
+        # 1. Exact target match (case-insensitive) has highest specificity.
+        exact = [r for r in self.routes if r.target.lower() == low]
+        if exact:
+            for r in exact:
+                if r.enabled:
+                    return r
+            raise MacroRouteDisabledError(
+                f"MacroKnob '{self.name}' route for target '{target}' is disabled"
+            )
+        # 2. Suffix/prefix target matches (e.g. "pan" matching "pad.pan").
+        #    Prefer the most specific match; a disabled match at that specificity
+        #    blocks falling back to an unrelated enabled route.
+        matches = [
+            r
+            for r in self.routes
+            if (
+                low.endswith(("." + r.target.lower(), ":" + r.target.lower()))
+                or r.target.lower().endswith("." + low)
+            )
+        ]
+        if matches:
+            best_len = max(len(r.target) for r in matches)
+            best = [r for r in matches if len(r.target) == best_len]
+            for r in best:
+                if r.enabled:
+                    return r
+            raise MacroRouteDisabledError(
+                f"MacroKnob '{self.name}' route for target '{target}' is disabled"
+            )
         enabled = [r for r in self.routes if r.enabled]
         if len(enabled) == 1:
             return enabled[0]

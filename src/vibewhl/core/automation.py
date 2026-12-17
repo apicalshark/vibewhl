@@ -25,6 +25,12 @@ class AutomationLane:
 
     points: list[AutomationPoint] = field(default_factory=list)
     curve: Literal["linear", "smooth", "step"] = "smooth"
+    _smooth_source: tuple[tuple[AutomationPoint, ...], float, float] | None = field(
+        default=None, repr=False, compare=False
+    )
+    _smooth_points_snapshot: tuple[AutomationPoint, ...] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     @classmethod
     def from_pairs(
@@ -38,6 +44,48 @@ class AutomationLane:
             curve=curve,
         )
 
+    def _uniform_smooth_shift(self) -> float | None:
+        """Return beat shift if ``points`` still match the sliced snapshot (possibly shifted)."""
+        if self._smooth_source is None or self._smooth_points_snapshot is None:
+            return None
+        snap = self._smooth_points_snapshot
+        if len(self.points) != len(snap) or not snap:
+            return None
+        shift = float(self.points[0].beat) - float(snap[0].beat)
+        for cur, orig in zip(self.points, snap, strict=True):
+            if abs((float(cur.beat) - float(orig.beat)) - shift) > 1e-9:
+                return None
+            if abs(float(cur.value) - float(orig.value)) > 1e-9:
+                return None
+        return shift
+
+    @staticmethod
+    def _eval_smooth_at_positions(
+        pts: tuple[AutomationPoint, ...] | list[AutomationPoint],
+        timeline: Timeline,
+        x_pos: np.ndarray,
+    ) -> np.ndarray:
+        if len(pts) == 1:
+            return np.full(x_pos.shape, float(pts[0].value), dtype=np.float32)
+        xs = np.array([timeline.beats_to_seconds(p.beat) * timeline.sample_rate for p in pts], dtype=np.float64)
+        ys = np.array([p.value for p in pts], dtype=np.float64)
+        out = np.empty(x_pos.shape, dtype=np.float64)
+        out[x_pos <= xs[0]] = ys[0]
+        out[x_pos >= xs[-1]] = ys[-1]
+        for i in range(len(pts) - 1):
+            x0, x1 = xs[i], xs[i + 1]
+            y0, y1 = ys[i], ys[i + 1]
+            mask = (x_pos >= x0) & (x_pos <= x1)
+            if not np.any(mask):
+                continue
+            if x1 <= x0:
+                out[mask] = y0
+            else:
+                t = (x_pos[mask] - x0) / (x1 - x0)
+                s = t * t * (3.0 - 2.0 * t)
+                out[mask] = y0 + s * (y1 - y0)
+        return out.astype(np.float32)
+
     def evaluate(self, timeline: Timeline, num_samples: int, default: float = 0.0) -> np.ndarray:
         """Sample the automation lane across `num_samples` as a float32 array."""
         if num_samples <= 0:
@@ -45,13 +93,32 @@ class AutomationLane:
         if not self.points:
             return np.full(num_samples, float(default), dtype=np.float32)
 
+        idx = np.arange(num_samples, dtype=np.float64)
+        if self.curve == "smooth" and self._smooth_source is not None:
+            shift = self._uniform_smooth_shift()
+            if shift is not None:
+                orig_pts, win_start, win_end = self._smooth_source
+                sr = float(timeline.sample_rate)
+                if not timeline.tempo_points:
+                    spb = float(timeline.seconds_per_beat) * sr
+                    x_lo = win_start * spb
+                    x_hi = win_end * spb
+                    x_orig = np.clip(idx + (win_start - shift) * spb, x_lo, x_hi)
+                else:
+                    b_local = timeline.seconds_to_beats_array(idx / sr)
+                    b_orig = np.clip(b_local - shift + win_start, win_start, win_end)
+                    x_orig = np.array(
+                        [timeline.beats_to_seconds(float(b)) * sr for b in b_orig],
+                        dtype=np.float64,
+                    )
+                return self._eval_smooth_at_positions(orig_pts, timeline, x_orig)
+
         pts = sorted(self.points, key=lambda p: p.beat)
         if len(pts) == 1:
             return np.full(num_samples, float(pts[0].value), dtype=np.float32)
 
         xs = np.array([timeline.beats_to_samples(p.beat) for p in pts], dtype=np.float64)
         ys = np.array([p.value for p in pts], dtype=np.float64)
-        idx = np.arange(num_samples, dtype=np.float64)
 
         if self.curve == "linear":
             return np.interp(idx, xs, ys).astype(np.float32)
@@ -82,20 +149,46 @@ class AutomationLane:
         if not self.points:
             return AutomationLane(curve=self.curve)
         tl = timeline or Timeline()
+
+        smooth_source: tuple[tuple[AutomationPoint, ...], float, float] | None = None
+        if self.curve == "smooth" and self._smooth_source is not None:
+            shift = self._uniform_smooth_shift()
+            if shift is not None:
+                orig_pts, orig_start, orig_end = self._smooth_source
+                new_start = min(orig_end, max(orig_start, orig_start + float(start_beat) - shift))
+                new_end = min(orig_end, max(new_start, orig_start + float(end_beat) - shift))
+                smooth_source = (orig_pts, new_start, new_end)
+                eval_pts = list(orig_pts)
+                query_offset = orig_start - shift
+            else:
+                eval_pts = sorted(self.points, key=lambda point: point.beat)
+                smooth_source = (tuple(eval_pts), float(start_beat), float(end_beat))
+                query_offset = 0.0
+        else:
+            eval_pts = sorted(self.points, key=lambda point: point.beat)
+            if self.curve == "smooth":
+                smooth_source = (tuple(eval_pts), float(start_beat), float(end_beat))
+            query_offset = 0.0
+
         pts = sorted(self.points, key=lambda point: point.beat)
-        # Evaluate at boundaries and preserve every interior breakpoint.  A
-        # single retained interior point is not enough to describe the slice.
+
         def value_at(beat: float) -> float:
-            if len(pts) == 1 or beat <= pts[0].beat:
-                return float(pts[0].value)
-            if beat >= pts[-1].beat:
-                return float(pts[-1].value)
-            right = next(i for i, point in enumerate(pts) if point.beat >= beat)
-            a, b = pts[right - 1], pts[right]
+            q_beat = beat + query_offset
+            if len(eval_pts) == 1 or q_beat <= eval_pts[0].beat:
+                return float(eval_pts[0].value)
+            if q_beat >= eval_pts[-1].beat:
+                return float(eval_pts[-1].value)
+            right = next(i for i, point in enumerate(eval_pts) if point.beat >= q_beat)
+            a, b = eval_pts[right - 1], eval_pts[right]
             if self.curve == "step":
+                if b.beat == q_beat:
+                    last = right
+                    while last + 1 < len(eval_pts) and eval_pts[last + 1].beat == q_beat:
+                        last += 1
+                    return float(eval_pts[last].value)
                 return float(a.value)
             xa, xb = tl.beats_to_samples(a.beat), tl.beats_to_samples(b.beat)
-            x = tl.beats_to_samples(beat)
+            x = tl.beats_to_samples(q_beat)
             t = 0.0 if xb == xa else (x - xa) / (xb - xa)
             if self.curve == "smooth":
                 t = t * t * (3.0 - 2.0 * t)
@@ -107,7 +200,12 @@ class AutomationLane:
             for p in pts if start_beat < p.beat < end_beat
         )
         selected.append(AutomationPoint(float(end_beat - start_beat), value_at(end_beat)))
-        return AutomationLane(points=selected, curve=self.curve)
+        return AutomationLane(
+            points=selected,
+            curve=self.curve,
+            _smooth_source=smooth_source,
+            _smooth_points_snapshot=tuple(selected) if smooth_source is not None else None,
+        )
 
 
 def apply_volume_automation(

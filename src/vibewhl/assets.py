@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shutil
+import uuid
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -495,7 +496,8 @@ def ensure_ir(
         and valid_audio(dest)
     ):
         return dest
-    candidate = dest.with_suffix(dest.suffix + ".candidate")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    candidate = dest.parent / f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex}.candidate"
     try:
         _download_atomic(
             spec.url,

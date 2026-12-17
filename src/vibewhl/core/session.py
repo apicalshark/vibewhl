@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import os
 import re
+import shutil
 import stat
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -32,7 +33,7 @@ from vibewhl.core.automation import (
     apply_width_curve,
 )
 from vibewhl.core.buffer import AudioBuffer
-from vibewhl.core.modulation import evaluate_modulator
+from vibewhl.core.modulation import MacroRouteDisabledError, evaluate_modulator
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.playlist import (
     AudioClip,
@@ -613,16 +614,21 @@ class Session:
         if mode is not None and mode not in ("add", "replace", "multiply"):
             raise ValueError(f"Unknown modulation mode '{mode}'. Valid: add, replace, multiply")
 
+        owner_prefix = (
+            f"bus:{owner_name}"
+            if owner_kind == "bus" and owner_name is not None
+            else owner_name
+        )
         if target is None:
-            if owner_name is not None:
-                target = f"{owner_name}.{param or 'gain_db'}"
+            if owner_prefix is not None:
+                target = f"{owner_prefix}.{param or 'gain_db'}"
             elif param is not None:
                 raise ValueError("add_modulation() needs a target/owner when param is given")
             else:
                 raise ValueError("add_modulation() requires target")
         else:
             target = str(target)
-            if owner_kind is not None and owner_name is not None:
+            if owner_kind is not None and owner_prefix is not None:
                 # With explicit track=/bus=, attach either a relative param or
                 # an already-qualified target belonging to another owner.
                 low = target.lower()
@@ -632,9 +638,9 @@ class Session:
                     for nm in (*self.tracks.keys(), *self.buses.keys())
                 )
                 if param is not None:
-                    target = f"{owner_kind}:{owner_name}.{param}" if owner_kind == "bus" else f"{owner_name}.{param}"
+                    target = f"{owner_prefix}.{param}"
                 elif not prefixed and not named:
-                    target = f"{owner_name}.{target}"
+                    target = f"{owner_prefix}.{target}"
             elif param is not None:
                 target = f"{target}.{param}"
 
@@ -1199,6 +1205,9 @@ class Session:
                     trigger=trigger_buf,
                     target=route.target,
                 )
+            except MacroRouteDisabledError:
+                # Explicit disabled MacroKnob route skips this modulation.
+                continue
             except KeyError:
                 # MacroKnob route string may differ from the session target string.
                 ctrl = evaluate_modulator(
@@ -1241,13 +1250,33 @@ class Session:
             if route.max_value is not None:
                 vals = np.minimum(vals, float(route.max_value))
             if clip_mask is not None:
+                send_unconfigured = False
+                if category == "send":
+                    owner_obj = (
+                        self.tracks.get(owner)
+                        if owner_kind == "track"
+                        else self.buses.get(owner)
+                    )
+                    configured_sends = (
+                        _normalize_sends(owner_obj.sends) if owner_obj is not None else {}
+                    )
+                    send_unconfigured = str(extra) not in configured_sends and not any(
+                        k.lower() == str(extra).lower() for k in configured_sends
+                    )
+                if send_unconfigured and key not in curves and not np.any(clip_mask):
+                    # Out-of-session clip on an unconfigured send creates no effective send.
+                    continue
                 if mode == "add":
                     # Additive gain automation has no effect outside the clip.
                     vals = np.where(clip_mask, vals, prev)
                 else:
                     # Replacing automation restores the underlying target curve
-                    # outside the clip's placed range.
-                    baseline = curves.get(key, np.full(total, base_default, dtype=np.float64))
+                    # outside the clip's placed range. Unconfigured sends stay
+                    # silent (-inf dB) outside their clip.
+                    default_outside = -np.inf if send_unconfigured else base_default
+                    baseline = curves.get(
+                        key, np.full(total, default_outside, dtype=np.float64)
+                    )
                     vals = np.where(clip_mask, vals, baseline)
             curves[key] = np.asarray(vals, dtype=np.float64)
 
@@ -1567,7 +1596,6 @@ class Session:
 
         out_root = Path(out_dir)
         stems_dir = out_root / "stems"
-        stems_dir.mkdir(parents=True, exist_ok=True)
         total = self.total_samples
         any_solo = any(t.solo for t in self.tracks.values())
         rendered_stems: dict[str, AudioBuffer] = {}
@@ -1636,7 +1664,8 @@ class Session:
         ) -> AudioBuffer:
             curve = _send_curve(owner_kind, owner, route.target)
             if curve is not None:
-                gain = np.power(10.0, curve.astype(np.float64) / 20.0)
+                c64 = curve.astype(np.float64)
+                gain = np.where(np.isfinite(c64) & (c64 > -120.0), np.power(10.0, c64 / 20.0), 0.0)
                 return AudioBuffer((src.data.astype(np.float64) * gain[np.newaxis, :]).astype(np.float32))
             if not np.isfinite(route.gain_db) or route.gain_db <= -120.0:
                 return AudioBuffer.silence(src.num_samples)
@@ -1752,7 +1781,6 @@ class Session:
         mix_raw = AudioBuffer.silence(total)
 
         for name, stem in rendered_stems.items():
-            stem.save_wav(stems_dir / f"{name}.wav")
             track = self.tracks[name]
             pre_tap = rendered_prefader.get(name, stem)
             for send in _effective_sends("track", name, track.sends).values():
@@ -1872,51 +1900,101 @@ class Session:
                 attenuation = 10.0 ** ((ceiling_dbtp - post_peak) / 20.0)
                 mix_mastered = AudioBuffer((mix_mastered.data * attenuation).astype(np.float32))
 
-        # Optional bus stem export for on-disk inspection.
-        bus_stems_dir: Path | None = None
-        if save_bus_stems:
-            bus_stems_dir = out_root / "bus_stems"
-            if isinstance(save_bus_stems, str):
-                selected = {save_bus_stems}
-            elif isinstance(save_bus_stems, Sequence):
-                selected = {str(n) for n in save_bus_stems}
-            else:
-                selected = set(rendered_buses)
-            with tempfile.TemporaryDirectory(prefix=".bus-stems-", dir=out_root) as staging_root:
-                staged_bus_dir = Path(staging_root) / "bus_stems"
-                staged_bus_dir.mkdir()
-                for b_name, b_buf in rendered_buses.items():
-                    if b_name in selected:
-                        if re.fullmatch(r"[A-Za-z0-9_-]+", b_name):
-                            filename = f"{b_name}.wav"
-                        else:
-                            filename = f"bus-{b_name.encode('utf-8').hex()}.wav"
-                        b_buf.save_wav(staged_bus_dir / filename)
-
-                old_bus_dir = Path(staging_root) / "previous_bus_stems"
-                had_previous = bus_stems_dir.exists()
-                if had_previous:
-                    os.replace(bus_stems_dir, old_bus_dir)
-                try:
-                    os.replace(staged_bus_dir, bus_stems_dir)
-                except BaseException:
-                    if had_previous:
-                        os.replace(old_bus_dir, bus_stems_dir)
-                    raise
-
-        # Atomic mix.wav publish: stage beside the target, then os.replace.
+        # Stage track stems, optional bus stems, and mix.wav together after
+        # mastering and post-master checks succeed, keeping backups until all
+        # outputs are published.
+        out_root.mkdir(parents=True, exist_ok=True)
+        bus_stems_dir: Path | None = out_root / "bus_stems" if save_bus_stems else None
         final_mix_path = out_root / "mix.wav"
-        tmp_fd, tmp_name = tempfile.mkstemp(prefix=".mix-", suffix=".wav", dir=str(out_root))
-        os.close(tmp_fd)
-        tmp_path = Path(tmp_name)
-        try:
-            mix_mastered.save_wav(tmp_path)
-            mode = stat.S_IMODE(final_mix_path.stat().st_mode) if final_mix_path.exists() else 0o644
-            tmp_path.chmod(mode)
-            os.replace(tmp_path, final_mix_path)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
+        with tempfile.TemporaryDirectory(prefix=".render-stage-", dir=out_root) as staging_root:
+            stage_path = Path(staging_root)
+            staged_stems_dir = stage_path / "stems"
+            staged_stems_dir.mkdir()
+            for s_name, stem in rendered_stems.items():
+                stem.save_wav(staged_stems_dir / f"{s_name}.wav")
+            if stems_dir.exists():
+                staged_stems_dir.chmod(stat.S_IMODE(stems_dir.stat().st_mode))
+
+            staged_bus_dir: Path | None = None
+            if save_bus_stems and bus_stems_dir is not None:
+                if isinstance(save_bus_stems, str):
+                    selected = {save_bus_stems}
+                elif isinstance(save_bus_stems, Sequence):
+                    selected = {str(n) for n in save_bus_stems}
+                else:
+                    selected = set(rendered_buses)
+                staged_bus_dir = stage_path / "bus_stems"
+                staged_bus_dir.mkdir()
+                selected_names = [b_name for b_name in rendered_buses if b_name in selected]
+                lower_counts: dict[str, int] = {}
+                for b_name in selected_names:
+                    lk = b_name.lower()
+                    lower_counts[lk] = lower_counts.get(lk, 0) + 1
+                for b_name in selected_names:
+                    b_buf = rendered_buses[b_name]
+                    if (
+                        re.fullmatch(r"[A-Za-z0-9_-]+", b_name)
+                        and not b_name.lower().startswith("bus-")
+                        and lower_counts[b_name.lower()] == 1
+                    ):
+                        filename = f"{b_name}.wav"
+                    else:
+                        filename = f"bus-{b_name.encode('utf-8').hex()}.wav"
+                    b_buf.save_wav(staged_bus_dir / filename)
+                if bus_stems_dir.exists():
+                    staged_bus_dir.chmod(stat.S_IMODE(bus_stems_dir.stat().st_mode))
+
+            tmp_fd, tmp_name = tempfile.mkstemp(prefix=".mix-", suffix=".wav", dir=str(out_root))
+            os.close(tmp_fd)
+            tmp_mix_path = Path(tmp_name)
+            try:
+                mix_mastered.save_wav(tmp_mix_path)
+                # Preserve existing mix permissions when replacing; otherwise keep
+                # mkstemp's restrictive mode rather than forcing world-readable 0644.
+                if final_mix_path.exists():
+                    tmp_mix_path.chmod(stat.S_IMODE(final_mix_path.stat().st_mode))
+
+                backups: list[tuple[Path, Path | None]] = []
+                try:
+                    # 1. Publish track stems
+                    old_stems = stage_path / "previous_stems"
+                    if stems_dir.exists():
+                        os.replace(stems_dir, old_stems)
+                        backups.append((stems_dir, old_stems))
+                    else:
+                        backups.append((stems_dir, None))
+                    os.replace(staged_stems_dir, stems_dir)
+
+                    # 2. Publish bus stems (if requested)
+                    if staged_bus_dir is not None and bus_stems_dir is not None:
+                        old_bus = stage_path / "previous_bus_stems"
+                        if bus_stems_dir.exists():
+                            os.replace(bus_stems_dir, old_bus)
+                            backups.append((bus_stems_dir, old_bus))
+                        else:
+                            backups.append((bus_stems_dir, None))
+                        os.replace(staged_bus_dir, bus_stems_dir)
+
+                    # 3. Publish mix.wav
+                    old_mix = stage_path / "previous_mix.wav"
+                    if final_mix_path.exists():
+                        os.replace(final_mix_path, old_mix)
+                        backups.append((final_mix_path, old_mix))
+                    else:
+                        backups.append((final_mix_path, None))
+                    os.replace(tmp_mix_path, final_mix_path)
+                except BaseException:
+                    for dst, bkp in reversed(backups):
+                        if dst.exists():
+                            if dst.is_dir():
+                                shutil.rmtree(dst, ignore_errors=True)
+                            else:
+                                dst.unlink(missing_ok=True)
+                        if bkp is not None and bkp.exists():
+                            os.replace(bkp, dst)
+                    raise
+            finally:
+                tmp_mix_path.unlink(missing_ok=True)
         mix_path = final_mix_path
 
         return RenderBundle(

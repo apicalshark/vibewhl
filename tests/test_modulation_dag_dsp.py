@@ -788,7 +788,10 @@ def test_optical_limiter_feedback_ratio_tracks_two_sustained_levels() -> None:
             mix=1.0,
             harmonics=0.0,
         )
-        measured.append((source.rms_dbfs(), AudioBuffer(result.data[:, SAMPLE_RATE:]).rms_dbfs()))
+        first_250_rms = AudioBuffer(result.data[:, : SAMPLE_RATE // 4]).rms_dbfs()
+        steady_rms = AudioBuffer(result.data[:, SAMPLE_RATE:]).rms_dbfs()
+        assert abs(first_250_rms - steady_rms) < 4.0
+        measured.append((source.rms_dbfs(), steady_rms))
     input_delta = measured[1][0] - measured[0][0]
     output_delta = measured[1][1] - measured[0][1]
     assert input_delta == pytest.approx(20.0 * np.log10(3.0), abs=0.05)
@@ -1256,3 +1259,139 @@ def test_multiband_saturator_lr4_phase_aligned_unity_recombination() -> None:
     band = (freqs >= 30.0) & (freqs <= 18000.0)
     mag_db = 20.0 * np.log10(np.maximum(spec[band], 1e-12))
     assert float(np.max(np.abs(mag_db))) < 0.05
+
+
+def test_automation_lane_slice_preserves_smooth_curve_and_step_breakpoint() -> None:
+    tl = Timeline(bpm=120.0)
+    # Smooth curve sliced mid-segment preserves original smoothstep domain/phase.
+    smooth = AutomationLane.from_pairs([(0.0, 0.0), (4.0, 1.0)], curve="smooth")
+    full = smooth.evaluate(tl, tl.beats_to_samples(4.0))
+    cropped = smooth.slice(1.0, 3.0, tl)
+    s1 = tl.beats_to_samples(1.0)
+    s3 = tl.beats_to_samples(3.0)
+    cropped_eval = cropped.evaluate(tl, s3 - s1)
+    assert np.allclose(cropped_eval, full[s1:s3], atol=1e-4)
+
+    # Step curve starting on an exact breakpoint preserves the new breakpoint value.
+    step = AutomationLane.from_pairs([(0.0, 0.0), (1.0, 10.0), (2.0, 20.0)], curve="step")
+    at_bp = step.slice(1.0, 2.0, tl)
+    assert at_bp.points[0].value == pytest.approx(10.0)
+    between_bp = step.slice(0.5, 1.5, tl)
+    assert between_bp.points[0].value == pytest.approx(0.0)
+
+
+def test_lfo_rate_seconds_and_macro_disabled_route_semantics() -> None:
+    # LFO.rate_seconds follows tempo map while rate_hz stays seconds-based.
+    tl = Timeline(bpm=120.0, tempo_points=[(0.0, 60.0)])
+    assert LFO("sine", note="4n").rate_seconds(tl) == pytest.approx(1.0, abs=1e-6)
+    assert LFO("sine", rate_hz=2.0).rate_seconds(tl) == pytest.approx(0.5, abs=1e-6)
+
+    # Disabled suffix route "pan" blocks fallback to unrelated enabled "width" for "pad.pan",
+    # while an explicitly enabled more-specific "pad.pan" still wins.
+    knob = MacroKnob("m", value=0.8)
+    r_pan = knob.add_route("pan", -1.0, 1.0)
+    r_pan.enabled = False
+    knob.add_route("width", 0.5, 1.5)
+    with pytest.raises(KeyError):
+        knob.map_value("pad.pan")
+
+    # Session._build_curves skips disabled MacroKnob routes instead of applying raw knob value.
+    sess = Session(bpm=120.0, bars=0.25)
+    sess.add_track("pad", _sine_buffer(440.0, 0.5, 0.3), pan=0.0)
+    sess.add_modulation("pad.pan", knob, mode="replace")
+    curves, _ = sess._build_curves(sess.timeline, sess.total_samples)
+    assert ("track", "pad", "pan", None) not in curves
+
+    # Explicitly enabled more-specific route overrides disabled generic suffix route.
+    knob.add_route("pad.pan", -0.5, 0.5)
+    assert knob.map_value("pad.pan") == pytest.approx(0.3, abs=1e-6)
+
+
+def test_session_bus_collision_names_permissions_and_send_clip_baseline(tmp_path: Path) -> None:
+    import stat
+
+    from vibewhl.core.playlist import AutomationClip
+
+    # Bus-owned relative target in add_modulation preserves bus ownership on name collision.
+    sess = Session(bpm=120.0, bars=0.25)
+    sess.add_track("shared", _sine_buffer(440.0, 0.5, 0.3))
+    sess.add_bus("shared")
+    r1 = sess.add_modulation(bus="shared", param="gain_db", source=LFO("sine", rate_hz=1.0))
+    r2 = sess.add_modulation("pan", LFO("sine", rate_hz=1.0), bus="shared")
+    assert sess._resolve_target(r1.target)[:2] == ("bus", "shared")
+    assert sess._resolve_target(r2.target)[:2] == ("bus", "shared")
+
+    # Unconfigured send remains silent outside its AutomationClip (including out-of-session).
+    s_clip = Session(bpm=120.0, bars=0.5)
+    s_clip.add_aux("verb")
+    s_clip.add_track(
+        "lead",
+        _sine_buffer(440.0, 1.0, 0.3),
+        clips=[
+            AutomationClip(
+                lane=AutomationLane.from_pairs([(0.0, 0.0), (1.0, 0.0)]),
+                target="lead.send:verb",
+                start_beat=10.0,  # beyond 0.5-bar (2-beat) session
+                length_beats=1.0,
+            )
+        ],
+    )
+    b_clip = s_clip.render(tmp_path / "out_of_session_send", target_lufs=-14.0, save_bus_stems=True)
+    assert float(np.max(np.abs(b_clip.bus_stems["verb"].data))) == 0.0
+
+    # Distinct bus filenames even for colliding literal "bus-<hex>" and special-char names,
+    # and first-time mix.wav does not force world-readable 0644 permissions.
+    s_names = Session(bpm=120.0, bars=0.25)
+    hex_ab = b"a/b".hex()
+    s_names.add_bus("a/b")
+    s_names.add_bus(f"bus-{hex_ab}")
+    s_names.add_track("t1", _sine_buffer(440.0, 0.5, 0.2), bus="a/b")
+    s_names.add_track("t2", _sine_buffer(880.0, 0.5, 0.2), bus=f"bus-{hex_ab}")
+    b_names = s_names.render(tmp_path / "bus_names", target_lufs=-14.0, save_bus_stems=True)
+    assert b_names.bus_stems_dir is not None
+    wavs = sorted(p.name for p in b_names.bus_stems_dir.glob("*.wav"))
+    assert len(wavs) == 2
+    assert (stat.S_IMODE(b_names.mix_path.stat().st_mode) & 0o077) == 0
+
+
+def test_chain_plugin_config_preserved_and_delay_zero_and_mix_modulation() -> None:
+    import pedalboard
+
+    # Resample.quality (non-numeric enum) is preserved across set_param and make_processor.
+    res = pedalboard.Resample(
+        target_sample_rate=8000.0, quality=pedalboard.Resample.Quality.ZeroOrderHold
+    )
+    ch = FXChain().add_plugin(res, name="resample")
+    ch.set_stage_param(0, "target_sample_rate", 12000.0)
+    assert ch[0].processor.quality == pedalboard.Resample.Quality.ZeroOrderHold
+    rebuilt = ch[0].make_processor({"target_sample_rate": 6000.0})
+    assert rebuilt.quality == pedalboard.Resample.Quality.ZeroOrderHold
+
+    # Zero-second delay passes input through unchanged under modulation.
+    imp = AudioBuffer(np.zeros((2, 4800), dtype=np.float32))
+    imp.data[:, 10] = 0.8
+    fb_lane = AutomationLane.from_pairs([(0.0, 0.3), (1.0, 0.7)])
+    zero_d = FXChain().delay(delay_seconds=0.0, feedback=0.5, mix=0.5).modulate_param(
+        0, "feedback", fb_lane, mode="replace"
+    )
+    assert np.allclose(zero_d.process(imp, timeline=Timeline(bpm=120.0)).data, imp.data)
+
+    # Varying mix on a 50ms delay preserves echoes across the buffer.
+    mix_lane = AutomationLane.from_pairs([(0.0, 0.4), (1.0, 0.8)])
+    d_mix = FXChain().delay(delay_seconds=0.05, feedback=0.5, mix=0.5).modulate_param(
+        0, "mix", mix_lane, mode="replace"
+    )
+    out_mix = d_mix.process(imp, timeline=Timeline(bpm=120.0))
+    assert float(np.max(np.abs(out_mix.data[:, 2400:2430]))) > 0.1
+
+
+def test_multiband_saturator_partial_mix_phase_aligned() -> None:
+    # Partial mix (0.5) on a 1 kHz tone with closely spaced crossovers (900, 1000, 1100)
+    # must not suffer phase cancellation between dry and wet paths.
+    tone = _sine_buffer(1000.0, 0.5, 0.3)
+    out = multiband_saturator(
+        tone, crossover_hz=(900.0, 1000.0, 1100.0), style="tape", drive_db=0.0, mix=0.5, oversample=1
+    )
+    in_rms = AudioBuffer(tone.data[:, 4096:]).rms_dbfs()
+    out_rms = AudioBuffer(out.data[:, 4096:]).rms_dbfs()
+    assert abs(out_rms - in_rms) < 1.0

@@ -104,6 +104,48 @@ def _run_faust_de_esser(
     return AudioBuffer(out).pad_or_trim(buf.num_samples)
 
 
+def _capture_plugin_config(plugin: Any) -> dict[str, Any]:
+    """Capture all writable/public attributes (including enums like Resample.quality)."""
+    config: dict[str, Any] = {}
+    cls = type(plugin)
+    for attr in dir(cls):
+        if attr.startswith("_") or attr in ("is_effect", "is_instrument"):
+            continue
+        desc = getattr(cls, attr, None)
+        if hasattr(desc, "__set__") or isinstance(desc, property):
+            try:
+                val = getattr(plugin, attr)
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                continue
+            if not callable(val):
+                config[attr] = val
+    inst_dict = getattr(plugin, "__dict__", None)
+    if isinstance(inst_dict, dict):
+        for attr, val in inst_dict.items():
+            if not attr.startswith("_") and attr not in ("is_effect", "is_instrument") and not callable(val):
+                config[attr] = val
+    return config
+
+
+def _rebuild_plugin(plugin: Any, base_config: dict[str, Any], overrides: dict[str, float]) -> Any:
+    """Rebuild a plugin preserving non-numeric settings (e.g. Resample.quality)."""
+    merged = dict(base_config)
+    merged.update(_capture_plugin_config(plugin))
+    merged.update(overrides)
+    cls = type(plugin)
+    try:
+        return cls(**merged)
+    except TypeError:
+        inst = cls(**overrides)
+        for attr, val in merged.items():
+            if attr not in overrides:
+                try:
+                    setattr(inst, attr, val)
+                except (AttributeError, RuntimeError, TypeError, ValueError):
+                    continue
+        return inst
+
+
 @dataclass
 class FXStage:
     """One wrapped FXChain slot with per-slot ``enabled`` and wet/dry ``mix``.
@@ -121,6 +163,7 @@ class FXStage:
     mix: float = 1.0
     method_name: str | None = None
     params: dict[str, Any] = field(default_factory=dict)
+    plugin_config: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.enabled = bool(self.enabled)
@@ -207,7 +250,8 @@ class FXStage:
         if self.method_name is not None:
             processor = _build_method_processor(self.method_name, next_params)
         elif self.is_plugin:
-            processor = type(self.processor)(**next_params)
+            processor = _rebuild_plugin(self.processor, self.plugin_config, next_params)
+            self.plugin_config = _capture_plugin_config(processor)
         else:
             raise KeyError(f"FX stage '{self.name}' does not support parameter updates")
         self.processor = processor
@@ -236,7 +280,7 @@ class FXStage:
                 if key not in params:
                     raise KeyError(f"FX stage '{self.name}' has no parameter '{raw_key}'.")
                 params[key] = float(val)
-            return type(self.processor)(**params)
+            return _rebuild_plugin(self.processor, self.plugin_config, params)
         raise KeyError(f"FX stage '{self.name}' does not expose modulatable parameters")
 
     def fresh_stage(self, overrides: dict[str, float] | None = None) -> FXStage:
@@ -254,6 +298,7 @@ class FXStage:
             mix=1.0,
             method_name=self.method_name,
             params=params,
+            plugin_config=dict(self.plugin_config),
         )
 
 
@@ -492,6 +537,7 @@ class FXChain:
                 enabled=enabled,
                 mix=mix,
                 params=params,
+                plugin_config=_capture_plugin_config(plugin),
             )
         )
         return self
@@ -1461,16 +1507,27 @@ class FXChain:
 
         # Pedalboard Delay is stateful. Rebuilding a processor for overlapping
         # modulation blocks resets its delay line and drops all feedback repeats.
-        # For feedback-only automation, evaluate the delay recurrence directly so
-        # the echo history remains continuous across the full buffer.
-        if (
-            stage.name == "delay"
-            and set(varying) == {"feedback"}
-            and not const_overrides
-        ):
-            delay_samples = max(1, round(stage.get_param("delay_seconds") * SAMPLE_RATE))
+        # Evaluate the delay recurrence continuously across the full buffer for
+        # varying feedback, varying mix, simultaneous curves, and constant overrides.
+        if stage.name == "delay" and set(varying) <= {"feedback", "mix"}:
+            eff_delay_sec = float(
+                const_overrides.get("delay_seconds", stage.get_param("delay_seconds"))
+            )
+            delay_samples = round(eff_delay_sec * SAMPLE_RATE)
+            if delay_samples <= 0:
+                return AudioBuffer(current.data.copy())
             delayed = np.zeros_like(current.data)
-            feedback = np.clip(varying["feedback"], 0.0, 0.999)
+            if "feedback" in varying:
+                feedback = np.clip(varying["feedback"], 0.0, 0.999)
+            else:
+                fb_val = float(
+                    np.clip(
+                        const_overrides.get("feedback", stage.get_param("feedback")),
+                        0.0,
+                        0.999,
+                    )
+                )
+                feedback = np.full(n, fb_val, dtype=np.float32)
             for start in range(delay_samples, n, delay_samples):
                 indices = np.arange(start, min(start + delay_samples, n))
                 previous = indices - delay_samples
@@ -1478,7 +1535,12 @@ class FXChain:
                     current.data[:, previous]
                     + delayed[:, previous] * feedback[previous][np.newaxis, :]
                 )
-            internal_mix = float(np.clip(stage.get_param("mix"), 0.0, 1.0))
+            if "mix" in varying:
+                internal_mix = np.clip(varying["mix"], 0.0, 1.0)[np.newaxis, :]
+            else:
+                internal_mix = float(
+                    np.clip(const_overrides.get("mix", stage.get_param("mix")), 0.0, 1.0)
+                )
             plugin_out = (
                 current.data.astype(np.float32) * (1.0 - internal_mix)
                 + delayed.astype(np.float32) * internal_mix
