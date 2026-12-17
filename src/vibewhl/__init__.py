@@ -137,6 +137,7 @@ from vibewhl.instruments.drum_kit import (
 from vibewhl.instruments.drumsynth import render_drumsynth
 from vibewhl.instruments.faust_sfx import SFX
 from vibewhl.instruments.faust_synths import SYNTH_PRESETS, Synth
+from vibewhl.instruments.faust_world import WORLD_SYNTH_PRESETS
 from vibewhl.instruments.foley import (
     FOLEY_PRESETS,
     boing,
@@ -205,6 +206,7 @@ __all__ = [
     "SAMPLE_RATE",
     "SFX",
     "SYNTH_PRESETS",
+    "WORLD_SYNTH_PRESETS",
     "ADSRModulator",
     "AudioAnalysisReport",
     "AudioAnalyzer",

@@ -139,32 +139,32 @@ Brings all `vibewhl` instrument engines up to expressive, studio-grade parity wi
 
 ### 4A. Upgrade `Synth` (Faust DSP Engine)
 
-- [ ] **Support `CCEvent`, `PitchBendEvent`, and per-note `slide`/`fine_pitch_cents` in `Synth.render()`:** Map MIDI CC, pitch bend, and slide notes into DawDreamer's Faust processor (and/or per-note pitch curves).
-- [ ] **Audio-rate Faust Parameter Automation:** Accept `param_automation: dict[str, AutomationLane | Modulator]` in `Synth.render()` and wire directly to DawDreamer's `set_automation(param_name, curve)`.
-- [ ] **Tuning System support:** Pass optional `TuningSystem` to `Synth.render()` so polyphonic Faust synths play microtonal/non-12-TET pitches accurately (converting note pitch + fine_pitch via `tuning.note_to_hz(...)`).
-- [ ] **Anti-Aliasing & Safe Oversampling:** Upgrade harsh oscillators where needed (e.g., `os.squareN(4)`, float32 `aa.tanh1`) and add optional Python-side 2×/4× oversampling (`RenderEngine(48000 * k, ...)` + `soxr` downsample) for heavy FM/acid/distortion patches. **Never** pass `-double` in DawDreamer `compile_flags` (ABI mismatch with DawDreamer's `float32` buffers produces `NaN`).
+- [x] **Support `CCEvent`, `PitchBendEvent`, and per-note `slide`/`fine_pitch_cents` in `Synth.render()`:** Map MIDI CC, pitch bend, and slide notes into DawDreamer's Faust processor (and/or per-note pitch curves).
+- [x] **Audio-rate Faust Parameter Automation:** Accept `param_automation: dict[str, AutomationLane | Modulator]` in `Synth.render()` and wire directly to DawDreamer's `set_automation(param_name, curve)`.
+- [x] **Tuning System support:** Pass optional `TuningSystem` to `Synth.render()` so polyphonic Faust synths play microtonal/non-12-TET pitches accurately (converting note pitch + fine_pitch via `tuning.note_to_hz(...)`).
+- [x] **Anti-Aliasing & Safe Oversampling:** Upgrade harsh oscillators where needed (e.g., `os.squareN(4)`, float32 `aa.tanh1`) and add optional Python-side 2×/4× oversampling (`RenderEngine(48000 * k, ...)` + `soxr` downsample) for heavy FM/acid/distortion patches. **Never** pass `-double` in DawDreamer `compile_flags` (ABI mismatch with DawDreamer's `float32` buffers produces `NaN`).
 
 ### 4B. New Faust Physical-Model, Modal & Formant World Instruments (`instruments/faust_world.py`)
 
-- [ ] **Plucked Strings (`pm.*` waveguide / Karplus-Strong):** Oud, Sitar (with jawari buzz/sympathetic drone), Koto/Guzheng (with pitch-bend expression), Harp/Acoustic Guitar.
-- [ ] **Bowed Strings:** Erhu / Violin / Cello bowed waveguide with expressive bow pressure & vibrato (CC1/CC11).
-- [ ] **Blown Winds:** Shakuhachi / Bansuri / Ney / Flute physical breath+tube model with breath-noise chiff and pitch bend.
-- [ ] **Modal Percussion & Mallet Engines:** Gamelan metallophone/gong (inharmonic modal ratios), Tabla/Mridangam (pitched membrane modes), Taiko/Frame Drum/Djembe, Santoor/Yangqin.
-- [ ] **Expressive Vocal Formant / Choir Engine:** Morphable vowel formant bank (`a/e/i/o/u` automatable via `vowel` parameter/CC1).
+- [x] **Plucked Strings (`pm.*` waveguide / Karplus-Strong):** Oud, Sitar (with jawari buzz/sympathetic drone), Koto/Guzheng (with pitch-bend expression), Harp/Acoustic Guitar.
+- [x] **Bowed Strings:** Erhu / Violin / Cello bowed waveguide with expressive bow pressure & vibrato (CC1/CC11).
+- [x] **Blown Winds:** Shakuhachi / Bansuri / Ney / Flute physical breath+tube model with breath-noise chiff and pitch bend.
+- [x] **Modal Percussion & Mallet Engines:** Gamelan metallophone/gong (inharmonic modal ratios), Tabla/Mridangam (pitched membrane modes), Taiko/Frame Drum/Djembe, Santoor/Yangqin.
+- [x] **Expressive Vocal Formant / Choir Engine:** Morphable vowel formant bank (`a/e/i/o/u` automatable via `vowel` parameter/CC1).
 
 ### 4C. Upgrade `DrumKit`, `SFZInstrument`, and `WavetableSynth`
 
-- [ ] **`DrumKit` upgrades (`instruments/drum_kit.py`):**
+- [x] **`DrumKit` upgrades (`instruments/drum_kit.py`):**
   - Choke/cut groups (`choke_groups={42: [46], 44: [46]}` so closed/pedal hat cleanly chokes open hat with click-free micro-fade).
   - Per-pad `gain_db`, `pan`, `tune_semitones`, optional per-pad `FXChain`, and multi-velocity layer/round-robin pad lists.
-- [ ] **`SFZInstrument` upgrades (`instruments/sfz.py`):**
+- [x] **`SFZInstrument` upgrades (`instruments/sfz.py`):**
   - `PitchBendEvent` support (smooth resampling / pitch-bend curve).
   - `cutoff` / `resonance` / `fil_type` filter opcodes + CC filter modulation.
   - `group` / `off_by` choke groups (essential for hi-hats & cymbals in `virtuosity-drums`).
   - `trigger=release` (key-off / piano damper release samples) with opt-in flag.
   - Velocity crossfade & randomization opcodes (`xfin_lovel`/`xfout_lovel`, `amp_velcurve_N`, `lorand`/`hirand`, `amp_random`).
   - `TuningSystem` support for microtonal SFZ playback.
-- [ ] **`WavetableSynth` upgrades (`instruments/wavetable.py`):**
+- [x] **`WavetableSynth` upgrades (`instruments/wavetable.py`):**
   - Filter ADSR envelope + resonant filter (`cutoff_hz`, `resonance`, `env_amount`).
   - LFO / `AutomationLane` modulation of `morph` and `cutoff_hz`.
   - User-supplied custom wavetable loading from 1D `np.ndarray` or single-cycle `.wav`/`.flac` (using bundled `data/samples/waveforms/` and `data/samples/shapes/`).

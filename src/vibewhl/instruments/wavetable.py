@@ -1,21 +1,106 @@
-"""Polyphonic bandlimited Wavetable Synthesizer powered by .bin mipmap wavetables."""
+"""Polyphonic bandlimited Wavetable Synthesizer powered by mipmap wavetables.
+
+Phase 4C capabilities:
+- Built-in `.bin` mipmaps (`moog`, `saw`, `sqr`, `tri`) AND custom wavetables from
+  1D `np.ndarray` or single-cycle `.wav`/`.flac`/`.ogg` files (including bundled
+  `shapes/...` / `waveforms/...` samples), automatically converted to bandlimited mipmaps.
+- Resonant 2-pole low-pass filter (`cutoff_hz`, `resonance`, `env_amount`) with
+  dedicated filter ADSR envelope.
+- `param_automation` / `LFO` / `AutomationLane` modulation of `morph` and `cutoff_hz`.
+- Microtonal `TuningSystem` (`tuning=...`), `PitchBendEvent`, and per-note `fine_pitch_cents`.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
 
 import numpy as np
+import soundfile as sf
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.timeline import NoteEvent, Timeline
-from vibewhl.instruments.sample_library import load_wavetable
+from vibewhl.core.timeline import NoteEvent, PitchBendEvent, Timeline
+from vibewhl.instruments._tuning import resolve_note_hz
+from vibewhl.instruments.sample_library import (
+    list_wavetables,
+    load_wavetable,
+    resolve_sample,
+)
+
+WavetableSource = str | Path | np.ndarray
+
+
+def build_bandlimited_mipmaps(waveform: np.ndarray) -> tuple[np.ndarray, ...]:
+    """Build an ascending-size bandlimited mipmap pyramid from any 1D single-cycle waveform."""
+    arr = np.asarray(waveform, dtype=np.float64).reshape(-1)
+    if arr.size < 2:
+        raise ValueError("Custom wavetable array must contain at least 2 samples.")
+    # Remove DC offset and normalize peak to 1.0
+    arr = arr - float(np.mean(arr))
+    peak = float(np.max(np.abs(arr)))
+    if peak > 1e-8:
+        arr = arr / peak
+
+    # Resample to a clean power-of-two base cycle (2048 samples)
+    base_n = 2048
+    x_old = np.linspace(0.0, 1.0, arr.size, endpoint=False)
+    x_new = np.linspace(0.0, 1.0, base_n, endpoint=False)
+    base = np.interp(x_new, x_old, arr, period=1.0)
+    spec = np.fft.rfft(base)
+
+    # Ascending table sizes matching `_select_mipmap` expectations (finest last).
+    # Prepend a fundamental-only fallback table for frequencies above 12 kHz (period * 2 < 8).
+    table_specs = [(8, 1)] + [(sz, max(1, sz // 4)) for sz in (8, 16, 32, 64, 128, 256, 512, 1024, 2048)]
+    mipmaps: list[np.ndarray] = []
+    for sz, max_harm in table_specs:
+        trunc = np.zeros(sz // 2 + 1, dtype=np.complex128)
+        n_copy = min(max_harm + 1, spec.size, trunc.size)
+        trunc[:n_copy] = spec[:n_copy] * (sz / base_n)
+        tbl = np.fft.irfft(trunc, n=sz).astype(np.float32)
+        t_peak = float(np.max(np.abs(tbl)))
+        if t_peak > 1e-8:
+            tbl /= t_peak
+        mipmaps.append(tbl)
+    return tuple(mipmaps)
+
+
+def _load_wavetable_source(source: WavetableSource) -> tuple[np.ndarray, ...]:
+    """Load built-in mipmaps, 1D numpy array, or single-cycle `.wav`/`.flac`/`.ogg` file."""
+    if isinstance(source, np.ndarray):
+        return build_bandlimited_mipmaps(source)
+
+    if isinstance(source, str) and source.lower() in list_wavetables():
+        return load_wavetable(source)
+
+    cand = Path(source).expanduser()
+    if not cand.exists() and isinstance(source, str):
+        # Try resolving against bundled sample library (e.g. "shapes/additive.wav")
+        try:
+            cand = resolve_sample(source).path
+        except (FileNotFoundError, KeyError, ValueError):
+            pass
+
+    if cand.exists() and cand.is_file():
+        data, _ = sf.read(str(cand), dtype="float32", always_2d=True)
+        mono = data[:, 0] if data.shape[1] == 1 else np.mean(data[:, :2], axis=1)
+        return build_bandlimited_mipmaps(mono)
+
+    if isinstance(source, str) and source.strip():
+        try:
+            return load_wavetable(source)
+        except (FileNotFoundError, ValueError):
+            pass
+
+    raise FileNotFoundError(
+        f"Wavetable '{source}' not found as a built-in mipmap, audio file, or bundled sample."
+    )
 
 
 def _select_mipmap(mipmaps: tuple[np.ndarray, ...], freq_hz: float) -> np.ndarray:
     """Pick the highest-resolution bandlimited mipmap whose period fits `SAMPLE_RATE / freq_hz`."""
     period = SAMPLE_RATE / max(15.0, freq_hz)
-    # Pick the largest table with length <= period * 2 (or finest table for very low notes)
     chosen = mipmaps[0]
     for tbl in mipmaps:
         if tbl.size <= period * 2.0:
@@ -35,74 +120,206 @@ def _sample_table(table: np.ndarray, phase: np.ndarray) -> np.ndarray:
     return table[idx0] * (1.0 - frac) + table[idx1] * frac
 
 
+def _adsr_curve(
+    note_n: int,
+    voice_n: int,
+    *,
+    attack_s: float,
+    decay_s: float,
+    sustain: float,
+    release_s: float,
+) -> np.ndarray:
+    env = np.zeros(voice_n, dtype=np.float32)
+    att_n = max(1, round(attack_s * SAMPLE_RATE))
+    dec_n = max(1, round(decay_s * SAMPLE_RATE))
+    rel_n = max(1, round(release_s * SAMPLE_RATE))
+    gate_end = min(voice_n, max(1, note_n))
+    a_end = min(gate_end, att_n)
+    env[:a_end] = np.linspace(0.0, 1.0, a_end, dtype=np.float32)
+    d_end = min(gate_end, a_end + dec_n)
+    if d_end > a_end:
+        env[a_end:d_end] = np.linspace(1.0, sustain, d_end - a_end, dtype=np.float32)
+    if gate_end > d_end:
+        env[d_end:gate_end] = sustain
+    r_end = min(voice_n, gate_end + rel_n)
+    if r_end > gate_end:
+        start_v = float(env[gate_end - 1])
+        env[gate_end:r_end] = np.linspace(start_v, 0.0, r_end - gate_end, dtype=np.float32)
+    return env
+
+
+def _rbj_lowpass_sos(cutoff_hz: float, q: float) -> np.ndarray:
+    fc = float(np.clip(cutoff_hz, 30.0, SAMPLE_RATE * 0.45))
+    q_val = float(np.clip(q, 0.5, 14.0))
+    w0 = 2.0 * np.pi * fc / SAMPLE_RATE
+    cos_w0 = np.cos(w0)
+    sin_w0 = np.sin(w0)
+    alpha = sin_w0 / (2.0 * q_val)
+    b0 = (1.0 - cos_w0) * 0.5
+    b1 = 1.0 - cos_w0
+    b2 = (1.0 - cos_w0) * 0.5
+    a0 = 1.0 + alpha
+    a1 = -2.0 * cos_w0
+    a2 = 1.0 - alpha
+    return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
+
+
+def _apply_resonant_lowpass(
+    stereo: np.ndarray,
+    cutoff_curve_hz: np.ndarray,
+    resonance_q: float,
+) -> np.ndarray:
+    """Apply resonant 2-pole low-pass filter with static or smoothly block-varying cutoff."""
+    if cutoff_curve_hz.size == 0:
+        return stereo
+    if float(np.max(cutoff_curve_hz) - np.min(cutoff_curve_hz)) < 1.0:
+        fc = float(cutoff_curve_hz[0])
+        if fc >= SAMPLE_RATE * 0.44 and resonance_q <= 0.75:
+            return stereo
+        sos = _rbj_lowpass_sos(fc, resonance_q)
+        return signal.sosfilt(sos, stereo, axis=1).astype(np.float32)
+
+    n = stereo.shape[1]
+    block = 128
+    out = np.zeros_like(stereo)
+    zi = np.zeros((1, 2, 2), dtype=np.float64)
+    for pos in range(0, n, block):
+        end = min(n, pos + block)
+        fc = float(cutoff_curve_hz[min(pos + (end - pos) // 2, cutoff_curve_hz.size - 1)])
+        sos = _rbj_lowpass_sos(fc, resonance_q)
+        y_l, zi[:, 0, :] = signal.sosfilt(sos, stereo[0, pos:end].astype(np.float64), zi=zi[:, 0, :])
+        y_r, zi[:, 1, :] = signal.sosfilt(sos, stereo[1, pos:end].astype(np.float64), zi=zi[:, 1, :])
+        out[0, pos:end] = y_l.astype(np.float32)
+        out[1, pos:end] = y_r.astype(np.float32)
+    return out
+
+
 class WavetableSynth:
-    """Polyphonic bandlimited wavetable synth using `moog`/`saw`/`sqr`/`tri` mipmaps."""
+    """Polyphonic bandlimited wavetable synth with custom tables, filter ADSR, resonance, and LFO/automation."""
 
     def __init__(
         self,
-        wavetable: str = "moog",
+        wavetable: WavetableSource = "moog",
         *,
-        wavetable_b: str | None = None,
+        wavetable_b: WavetableSource | None = None,
         morph: float = 0.0,
         unison_detune_cents: float = 10.0,
         cutoff_hz: float = 4200.0,
+        resonance: float = 0.707,
+        env_amount: float = 0.0,
         attack_s: float = 0.01,
         decay_s: float = 0.22,
         sustain: float = 0.72,
         release_s: float = 0.25,
+        flt_attack_s: float | None = None,
+        flt_decay_s: float | None = None,
+        flt_sustain: float | None = None,
+        flt_release_s: float | None = None,
+        morph_mod: Any | None = None,
+        cutoff_mod: Any | None = None,
     ) -> None:
-        self.wavetable = wavetable
-        self.wavetable_b = wavetable_b
+        has_b = wavetable_b is not None and not (isinstance(wavetable_b, str) and not wavetable_b.strip())
+        self.wavetable = wavetable if isinstance(wavetable, str) else "custom"
+        self.wavetable_b = (
+            wavetable_b
+            if (isinstance(wavetable_b, str) and has_b)
+            else (None if not has_b else "custom_b")
+        )
         self.morph = float(np.clip(morph, 0.0, 1.0))
         self.unison_detune_cents = float(unison_detune_cents)
         self.cutoff_hz = float(cutoff_hz)
+        self.resonance = float(np.clip(resonance, 0.5, 14.0))
+        self.env_amount = float(env_amount)
         self.attack_s = float(attack_s)
         self.decay_s = float(decay_s)
         self.sustain = float(sustain)
         self.release_s = float(release_s)
+        self.flt_attack_s = self.attack_s if flt_attack_s is None else float(flt_attack_s)
+        self.flt_decay_s = self.decay_s if flt_decay_s is None else float(flt_decay_s)
+        self.flt_sustain = self.sustain if flt_sustain is None else float(flt_sustain)
+        self.flt_release_s = self.release_s if flt_release_s is None else float(flt_release_s)
+        self.morph_mod = morph_mod
+        self.cutoff_mod = cutoff_mod
 
-        self._mipmaps_a = load_wavetable(wavetable)
-        self._mipmaps_b = load_wavetable(wavetable_b) if wavetable_b else None
+        self._mipmaps_a = _load_wavetable_source(wavetable)
+        self._mipmaps_b = _load_wavetable_source(wavetable_b) if has_b and wavetable_b is not None else None
 
-    def _render_voice(self, freq_hz: float, note_n: int, voice_n: int) -> np.ndarray:
-        t = np.arange(voice_n, dtype=np.float64) / SAMPLE_RATE
+    def _render_voice(
+        self,
+        freq_hz: float,
+        note_n: int,
+        voice_n: int,
+        *,
+        morph_curve: np.ndarray | None = None,
+        cutoff_curve: np.ndarray | None = None,
+        pb_semis_curve: np.ndarray | None = None,
+    ) -> np.ndarray:
         det = float(2.0 ** (self.unison_detune_cents / 1200.0))
-        tbl_a = _select_mipmap(self._mipmaps_a, freq_hz)
-        tbl_b = _select_mipmap(self._mipmaps_b, freq_hz) if self._mipmaps_b is not None else None
+        unison_max = max(det, 1.0 / det)
 
-        def _osc(f: float) -> np.ndarray:
-            ph = (f * t) % 1.0
+        if pb_semis_curve is not None and pb_semis_curve.size > 0 and float(np.max(np.abs(pb_semis_curve))) > 1e-4:
+            f_inst = freq_hz * np.power(2.0, pb_semis_curve.astype(np.float64) / 12.0)
+            max_freq_hz = float(np.max(f_inst)) * unison_max
+            base_phase = np.cumsum(f_inst / SAMPLE_RATE)
+            l_det_phase = np.cumsum((f_inst / det) / SAMPLE_RATE)
+            r_det_phase = np.cumsum((f_inst * det) / SAMPLE_RATE)
+        else:
+            max_freq_hz = freq_hz * unison_max
+            t = np.arange(voice_n, dtype=np.float64) / SAMPLE_RATE
+            base_phase = freq_hz * t
+            l_det_phase = (freq_hz / det) * t
+            r_det_phase = (freq_hz * det) * t
+
+        tbl_a = _select_mipmap(self._mipmaps_a, max_freq_hz)
+        tbl_b = _select_mipmap(self._mipmaps_b, max_freq_hz) if self._mipmaps_b is not None else None
+
+        m_arr: np.ndarray | float = (
+            np.clip(morph_curve, 0.0, 1.0).astype(np.float32)
+            if morph_curve is not None
+            else self.morph
+        )
+
+        def _osc(ph: np.ndarray) -> np.ndarray:
             sig = _sample_table(tbl_a, ph)
-            if tbl_b is not None and self.morph > 1e-4:
-                sig = sig * (1.0 - self.morph) + _sample_table(tbl_b, ph) * self.morph
+            if tbl_b is not None and (isinstance(m_arr, np.ndarray) or m_arr > 1e-4):
+                    sig = sig * (1.0 - m_arr) + _sample_table(tbl_b, ph) * m_arr
             return sig
 
-        left = 0.6 * _osc(freq_hz) + 0.4 * _osc(freq_hz / det)
-        right = 0.6 * _osc(freq_hz) + 0.4 * _osc(freq_hz * det)
+        left = 0.6 * _osc(base_phase) + 0.4 * _osc(l_det_phase)
+        right = 0.6 * _osc(base_phase) + 0.4 * _osc(r_det_phase)
 
-        # ADSR envelope
-        env = np.zeros(voice_n, dtype=np.float32)
-        att_n = max(1, round(self.attack_s * SAMPLE_RATE))
-        dec_n = max(1, round(self.decay_s * SAMPLE_RATE))
-        rel_n = max(1, round(self.release_s * SAMPLE_RATE))
-        gate_end = min(voice_n, max(1, note_n))
-        a_end = min(gate_end, att_n)
-        env[:a_end] = np.linspace(0.0, 1.0, a_end, dtype=np.float32)
-        d_end = min(gate_end, a_end + dec_n)
-        if d_end > a_end:
-            env[a_end:d_end] = np.linspace(1.0, self.sustain, d_end - a_end, dtype=np.float32)
-        if gate_end > d_end:
-            env[d_end:gate_end] = self.sustain
-        r_end = min(voice_n, gate_end + rel_n)
-        if r_end > gate_end:
-            start_v = float(env[gate_end - 1])
-            env[gate_end:r_end] = np.linspace(start_v, 0.0, r_end - gate_end, dtype=np.float32)
+        amp_env = _adsr_curve(
+            note_n,
+            voice_n,
+            attack_s=self.attack_s,
+            decay_s=self.decay_s,
+            sustain=self.sustain,
+            release_s=self.release_s,
+        )
+        stereo = np.vstack([left, right]).astype(np.float32) * amp_env[np.newaxis, :]
 
-        stereo = np.vstack([left, right]).astype(np.float32) * env[np.newaxis, :]
-        if self.cutoff_hz < SAMPLE_RATE * 0.45:
-            fc = float(np.clip(self.cutoff_hz, 40.0, SAMPLE_RATE * 0.45))
-            sos = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-            stereo = signal.sosfilt(sos, stereo, axis=1).astype(np.float32)
+        # Compute base + modulated + filter-envelope cutoff curve
+        if cutoff_curve is not None:
+            fc_arr = cutoff_curve.astype(np.float64).copy()
+        else:
+            fc_arr = np.full(voice_n, self.cutoff_hz, dtype=np.float64)
+
+        if abs(self.env_amount) > 1e-4:
+            flt_env = _adsr_curve(
+                note_n,
+                voice_n,
+                attack_s=self.flt_attack_s,
+                decay_s=self.flt_decay_s,
+                sustain=self.flt_sustain,
+                release_s=self.flt_release_s,
+            ).astype(np.float64)
+            if abs(self.env_amount) <= 10.0:
+                fc_arr = fc_arr * np.power(2.0, self.env_amount * flt_env)
+            else:
+                fc_arr = fc_arr + self.env_amount * flt_env
+
+        fc_arr = np.clip(fc_arr, 30.0, SAMPLE_RATE * 0.45)
+        stereo = _apply_resonant_lowpass(stereo, fc_arr, self.resonance)
         return stereo * 0.45
 
     def render(
@@ -113,6 +330,9 @@ class WavetableSynth:
         duration_beats: float | None = None,
         duration_seconds: float | None = None,
         tail_seconds: float = 0.0,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
     ) -> AudioBuffer:
         """Render polyphonic `NoteEvent`s using bandlimited mipmap wavetables."""
         tl = timeline or Timeline()
@@ -130,6 +350,57 @@ class WavetableSynth:
         if total_samples <= 0:
             return AudioBuffer.silence(0)
 
+        # Evaluate optional morph / cutoff modulators & param_automation
+        morph_src = (
+            param_automation.get("morph")
+            if param_automation and "morph" in param_automation
+            else self.morph_mod
+        )
+        cutoff_src = None
+        if param_automation:
+            if "cutoff_hz" in param_automation:
+                cutoff_src = param_automation["cutoff_hz"]
+            elif "cutoff" in param_automation:
+                cutoff_src = param_automation["cutoff"]
+        if cutoff_src is None:
+            cutoff_src = self.cutoff_mod
+
+        def _eval_mod(src: Any, target: str) -> np.ndarray | None:
+            if src is None:
+                return None
+            if isinstance(src, np.ndarray):
+                arr = np.asarray(src, dtype=np.float32).reshape(-1)
+            else:
+                from vibewhl.core.modulation import evaluate_modulator
+
+                arr = np.asarray(
+                    evaluate_modulator(src, tl, total_samples, target=target),
+                    dtype=np.float32,
+                ).reshape(-1)
+            if arr.size == 0:
+                return np.zeros(total_samples, dtype=np.float32)
+            if arr.size < total_samples:
+                arr = np.pad(arr, (0, total_samples - arr.size), mode="edge")
+            return arr[:total_samples]
+
+        morph_full = _eval_mod(morph_src, "morph")
+        cutoff_full = _eval_mod(cutoff_src, "cutoff_hz")
+
+        pb_by_channel: dict[int, np.ndarray | None] = {}
+        if pitch_bends:
+            from vibewhl.instruments.sfz import _build_pitch_bend_curve
+
+            def _get_pb_curve(channel: int) -> np.ndarray | None:
+                if channel not in pb_by_channel:
+                    ch_pbs = [pb for pb in pitch_bends if int(pb.channel) == channel]
+                    pb_by_channel[channel] = (
+                        _build_pitch_bend_curve(ch_pbs, tl, total_samples) if ch_pbs else None
+                    )
+                return pb_by_channel[channel]
+        else:
+            def _get_pb_curve(channel: int) -> np.ndarray | None:
+                return None
+
         out = np.zeros((2, total_samples), dtype=np.float32)
         rel_n = round(self.release_s * SAMPLE_RATE)
 
@@ -141,10 +412,29 @@ class WavetableSynth:
             voice_n = min(note_n + rel_n, total_samples - start_idx)
             if voice_n <= 0:
                 continue
-            freq = 440.0 * (2.0 ** ((note.pitch - 69) / 12.0))
+            freq = resolve_note_hz(note.pitch, note.fine_pitch_cents, tuning)
             vel = float(np.clip(note.velocity, 1, 127)) / 127.0
-            out[:, start_idx : start_idx + voice_n] += (
-                self._render_voice(freq, note_n, voice_n) * vel
-            )
+
+            m_seg = morph_full[start_idx : start_idx + voice_n] if morph_full is not None else None
+            c_seg = cutoff_full[start_idx : start_idx + voice_n] if cutoff_full is not None else None
+            pb_ch = _get_pb_curve(int(note.channel))
+            pb_seg = pb_ch[start_idx : start_idx + voice_n] if pb_ch is not None else None
+
+            voice = self._render_voice(
+                freq,
+                note_n,
+                voice_n,
+                morph_curve=m_seg,
+                cutoff_curve=c_seg,
+                pb_semis_curve=pb_seg,
+            ) * vel
+
+            if abs(note.pan) > 1e-3:
+                p_norm = float(np.clip(note.pan, -1.0, 1.0))
+                angle = (p_norm + 1.0) * (np.pi / 4.0)
+                voice[0] *= float(np.cos(angle)) * np.sqrt(2.0)
+                voice[1] *= float(np.sin(angle)) * np.sqrt(2.0)
+
+            out[:, start_idx : start_idx + voice_n] += voice
 
         return AudioBuffer(np.clip(out, -1.0, 1.0))

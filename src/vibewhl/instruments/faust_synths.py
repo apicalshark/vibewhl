@@ -7,9 +7,11 @@ from typing import Any
 
 import dawdreamer as daw
 import numpy as np
+import soxr
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.timeline import NoteEvent, Timeline
+from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
+from vibewhl.instruments._tuning import resolve_note_hz
 
 _SUPERSAW_DSP = """
 declare name "supersaw";
@@ -52,8 +54,8 @@ osc_l = (os.sawtooth(freq * (1.0 - detune)) + os.sawtooth(freq * (1.0 + detune))
 osc_r = (os.sawtooth(freq * (1.0 + detune)) + os.sawtooth(freq * (1.0 - detune)) * 0.8) * 0.45 + os.osc(freq) * 0.35;
 fr = max(60.0, min(10000.0, cutoff * lfo));
 
-l = osc_l : ve.moog_vcf(res, fr) : ma.tanh;
-r = osc_r : ve.moog_vcf(res, fr) : ma.tanh;
+l = osc_l : ve.moog_vcf(res, fr) : aa.tanh1;
+r = osc_r : ve.moog_vcf(res, fr) : aa.tanh1;
 
 process = (l * env * gain * 0.55), (r * env * gain * 0.55);
 effect = _, _;
@@ -113,9 +115,9 @@ res    = hslider("res", 7.5, 0.7, 16.0, 0.1);
 amp_env = en.adsr(0.004, 0.18, 0.35, 0.08, gate);
 flt_env = en.ar(0.003, 0.22, gate);
 
-osc = os.sawtooth(freq) * 0.7 + os.square(freq) * 0.3;
+osc = os.sawtooth(freq) * 0.7 + os.squareN(4, freq) * 0.3;
 norm_f = min(0.92, max(0.03, cutoff + envmod * flt_env));
-sig = osc : ve.diodeLadder(norm_f, res) : *(1.6) : ma.tanh;
+sig = osc : ve.diodeLadder(norm_f, res) : *(1.6) : aa.tanh1;
 out = sig * amp_env * gain * 0.5;
 
 process = out, out;
@@ -1143,16 +1145,289 @@ SYNTH_PRESETS: dict[str, str] = {
     "juno_chorus_pad": _JUNO_CHORUS_PAD_DSP,
 }
 
+from vibewhl.instruments.faust_world import WORLD_SYNTH_PRESETS
+
+SYNTH_PRESETS.update(WORLD_SYNTH_PRESETS)
+
 
 _COMPILED_PARAM_DEFAULTS_CACHE: dict[tuple[str, int], dict[str, float]] = {}
 
 
-class Synth:
-    """Polyphonic Faust DSP synthesizer backed by DawDreamer."""
+def _build_cc_curve_sr(
+    cc_events: Sequence[CCEvent] | None,
+    controller: int,
+    default_val: int,
+    tl: Timeline,
+    num_samples: int,
+    sr: int,
+) -> np.ndarray:
+    """Build a sample-indexed 0.0..1.0 CC curve at `sr`."""
+    default_norm = default_val / 127.0
+    curve = np.full(num_samples, default_norm, dtype=np.float32)
+    if not cc_events:
+        return curve
+    pts = sorted(
+        [
+            (round(tl.beats_to_seconds(c.beat) * sr), float(np.clip(c.value, 0, 127)) / 127.0)
+            for c in cc_events
+            if c.controller == controller
+        ],
+        key=lambda x: x[0],
+    )
+    if not pts:
+        return curve
+    if pts[0][0] > 0:
+        xs = np.array([0, max(0, pts[0][0] - 1)] + [p[0] for p in pts] + [num_samples], dtype=np.float64)
+        ys = np.array([default_norm, default_norm] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
+    else:
+        xs = np.array([0] + [p[0] for p in pts] + [num_samples], dtype=np.float64)
+        ys = np.array([pts[0][1]] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
+    idx = np.arange(num_samples, dtype=np.float64)
+    return np.interp(idx, xs, ys).astype(np.float32)
 
-    #: DawDreamer RenderEngine block size; FaustProcessor samples ``set_automation``
-    #: once at each block start (block-rate control, ~10.67 ms at 48 kHz).
+
+def _skip_faust_ws_and_comments(code: str, i: int) -> int:
+    """Advance index past whitespace, `//` line comments, and `/* ... */` block comments."""
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if ch.isspace():
+            i += 1
+        elif ch == "/" and i + 1 < n and code[i + 1] == "/":
+            nl = code.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+        elif ch == "/" and i + 1 < n and code[i + 1] == "*":
+            end = code.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+        else:
+            break
+    return i
+
+
+_FAUST_PRECISION_QUALIFIERS = frozenset(
+    {"singleprecision", "doubleprecision", "quadprecision", "fixedpointprecision"}
+)
+_POLY_EFFECT_PREFIXES = ("/Sequencer/DSP2", "/Polyphonic/Effect")
+
+
+def _normalize_effect_param_key(key: str) -> str:
+    """Map polyphonic wrapper effect parameter paths to standalone effect descriptor paths."""
+    for prefix in _POLY_EFFECT_PREFIXES:
+        if key.startswith(prefix + "/"):
+            return key[len(prefix) :]
+    return key
+
+
+def _find_top_level_defs(dsp_code: str, ident: str) -> list[tuple[int, int, int]]:
+    """Find top-level Faust definitions `<ident> = ...;` outside comments, strings, and nested blocks.
+
+    Returns a list of ``(ident_start, ident_end, eq_index)`` tuples.
+    """
+    n = len(dsp_code)
+    i = 0
+    depth = 0
+    at_stmt_start = True
+    found: list[tuple[int, int, int]] = []
+
+    while i < n:
+        i = _skip_faust_ws_and_comments(dsp_code, i)
+        if i >= n:
+            break
+        ch = dsp_code[i]
+        if ch == '"':
+            i += 1
+            while i < n:
+                if dsp_code[i] == "\\" and i + 1 < n:
+                    i += 2
+                elif dsp_code[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            if depth == 0:
+                at_stmt_start = False
+            continue
+        if ch in "({[":
+            depth += 1
+            at_stmt_start = False
+            i += 1
+            continue
+        if ch in ")}]":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if ch == ";":
+            if depth == 0:
+                at_stmt_start = True
+            i += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            start = i
+            i += 1
+            while i < n and (dsp_code[i].isalnum() or dsp_code[i] == "_"):
+                i += 1
+            token = dsp_code[start:i]
+            if depth == 0 and at_stmt_start:
+                if token in _FAUST_PRECISION_QUALIFIERS:
+                    # Preserve statement-start status so `singleprecision process = ...;` is matched
+                    continue
+                if token == ident:
+                    j = _skip_faust_ws_and_comments(dsp_code, i)
+                    if j < n and dsp_code[j] == "=" and (j + 1 >= n or dsp_code[j + 1] != "="):
+                        found.append((start, i, j))
+            if depth == 0:
+                at_stmt_start = False
+            continue
+        if depth == 0:
+            at_stmt_start = False
+        i += 1
+
+    return found
+
+
+def _rename_top_level_def(dsp_code: str, old_name: str, new_name: str) -> str:
+    """Rename top-level Faust definitions of `old_name` to `new_name`."""
+    defs = _find_top_level_defs(dsp_code, old_name)
+    if not defs:
+        return dsp_code
+    out = dsp_code
+    for start, end, _ in reversed(defs):
+        out = out[:start] + new_name + out[end:]
+    return out
+
+
+def _rewrite_dsp_for_effect(dsp_code: str) -> str:
+    """Rewrite a Faust DSP so its top-level `process` is renamed and `process = _, _ :> effect;` runs."""
+    return (
+        _rename_top_level_def(dsp_code, "process", "_vibewhl_voice_process")
+        + "\nprocess = _, _ :> effect;\n"
+    )
+
+
+def _rewrite_dsp_bypass_effect(dsp_code: str) -> str:
+    """Rewrite a Faust DSP so its top-level `effect` is bypassed (`effect = _, _;`)."""
+    return _rename_top_level_def(dsp_code, "effect", "_vibewhl_orig_effect") + "\neffect = _, _;\n"
+
+
+def _has_non_identity_effect(dsp_code: str) -> bool:
+    defs = _find_top_level_defs(dsp_code, "effect")
+    if not defs:
+        return False
+    _, _, eq_idx = defs[-1]
+    n = len(dsp_code)
+    i = eq_idx + 1
+    depth = 0
+    rhs_parts: list[str] = []
+    while i < n:
+        i = _skip_faust_ws_and_comments(dsp_code, i)
+        if i >= n:
+            break
+        ch = dsp_code[i]
+        if ch == '"':
+            start = i
+            i += 1
+            while i < n:
+                if dsp_code[i] == "\\" and i + 1 < n:
+                    i += 2
+                elif dsp_code[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            rhs_parts.append(dsp_code[start:i])
+            continue
+        if ch in "({[":
+            depth += 1
+            rhs_parts.append(ch)
+            i += 1
+            continue
+        if ch in ")}]":
+            depth = max(0, depth - 1)
+            rhs_parts.append(ch)
+            i += 1
+            continue
+        if ch == ";" and depth == 0:
+            break
+        rhs_parts.append(ch)
+        i += 1
+    expr = "".join(rhs_parts)
+    return expr not in ("_,_", "(_,_)")
+
+
+
+def _build_pitch_bend_curve_sr(
+    pitch_bends: Sequence[PitchBendEvent] | None,
+    tl: Timeline,
+    num_samples: int,
+    sr: int,
+) -> np.ndarray:
+    """Build a sample-indexed pitch-bend curve in semitones at `sr`."""
+    curve = np.zeros(num_samples, dtype=np.float32)
+    if not pitch_bends:
+        return curve
+    pts = sorted(
+        [(round(tl.beats_to_seconds(pb.beat) * sr), float(pb.semitones)) for pb in pitch_bends],
+        key=lambda x: x[0],
+    )
+    if not pts:
+        return curve
+    # Hold 0.0 before the first event if the first event starts after sample 0
+    if pts[0][0] > 0:
+        xs = np.array([0, max(0, pts[0][0] - 1)] + [p[0] for p in pts] + [num_samples], dtype=np.float64)
+        ys = np.array([0.0, 0.0] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
+    else:
+        xs = np.array([0] + [p[0] for p in pts] + [num_samples], dtype=np.float64)
+        ys = np.array([pts[0][1]] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
+    idx = np.arange(num_samples, dtype=np.float64)
+    return np.interp(idx, xs, ys).astype(np.float32)
+
+
+def _apply_sustain_pedal_seconds(
+    note_start_s: float,
+    note_end_s: float,
+    sustain_downs_s: list[float],
+    sustain_ups_s: list[float],
+    total_sec: float,
+) -> float:
+    """Extend `note_end_s` when CC64 sustain pedal is held down at note-off."""
+    downs_before = [d for d in sustain_downs_s if d <= note_end_s]
+    if not downs_before:
+        return note_end_s
+    last_down = downs_before[-1]
+    ups_after = [u for u in sustain_ups_s if u > last_down]
+    if not ups_after:
+        return max(note_end_s, total_sec)
+    next_up = ups_after[0]
+    return max(note_end_s, next_up) if next_up > note_end_s else note_end_s
+
+
+def _resample_control_array(arr: np.ndarray, target_len: int) -> np.ndarray:
+    """Resample a 1D float32 control array to `target_len` via linear interpolation."""
+    arr = np.asarray(arr, dtype=np.float32).reshape(-1)
+    if arr.size == target_len:
+        return arr
+    if arr.size == 0:
+        return np.zeros(target_len, dtype=np.float32)
+    if arr.size == 1:
+        return np.full(target_len, float(arr[0]), dtype=np.float32)
+    x_old = np.linspace(0.0, 1.0, arr.size, dtype=np.float64)
+    x_new = np.linspace(0.0, 1.0, target_len, dtype=np.float64)
+    return np.interp(x_new, x_old, arr.astype(np.float64)).astype(np.float32)
+
+
+class Synth:
+    """Polyphonic Faust DSP synthesizer backed by DawDreamer.
+
+    Supports MIDI CC events (CC1/CC7/CC11/CC64/CC74), continuous ``PitchBendEvent``s,
+    per-note ``slide``/``porta``/``fine_pitch_cents``/``pan``/``expression``,
+    microtonal ``TuningSystem`` objects, Faust ``param_automation``, and safe
+    Python-side 2x/4x ``soxr`` oversampling (never ``-double`` in compile flags).
+    """
+
+    #: DawDreamer RenderEngine block size for fast polyphonic mode (~10.67 ms at 48 kHz).
     AUTOMATION_BLOCK_SIZE: int = 512
+    #: Finer block size for expressive voice-lane pitch/slide/bend mode (~1.33 ms at 48 kHz).
+    EXPRESSIVE_BLOCK_SIZE: int = 64
 
     def __init__(
         self,
@@ -1161,7 +1436,10 @@ class Synth:
         dsp_code: str | None = None,
         params: dict[str, float] | None = None,
         num_voices: int = 12,
+        oversample: int = 1,
     ) -> None:
+        if oversample not in (1, 2, 4):
+            raise ValueError(f"oversample must be 1, 2, or 4, got {oversample}")
         if dsp_code is not None:
             self.preset = preset
             self.dsp_code = dsp_code
@@ -1173,6 +1451,7 @@ class Synth:
             self.dsp_code = SYNTH_PRESETS[preset]
         self.params: dict[str, float] = dict(params or {})
         self.num_voices = int(num_voices)
+        self.oversample = int(oversample)
 
     def parameter_defaults(self) -> dict[str, float]:
         """Return ``{param_name: default}`` from the compiled Faust parameter metadata."""
@@ -1203,78 +1482,58 @@ class Synth:
         """Names of all compiled Faust parameters exposed by this synth."""
         return list(self.parameter_defaults())
 
-    def render(
+    def _resolve_param_automations(
         self,
-        notes: Sequence[NoteEvent],
+        descs: list[dict[str, Any]],
+        tl: Timeline,
+        total_samples: int,
+        render_samples: int,
+        render_sr: int,
+        param_automation: Mapping[str, Any] | None,
+        cc_events: Sequence[CCEvent] | None,
         *,
-        timeline: Timeline | None = None,
-        duration_beats: float | None = None,
-        duration_seconds: float | None = None,
-        tail_seconds: float = 0.0,
-        param_automation: Mapping[str, Any] | None = None,
-    ) -> AudioBuffer:
-        """Render polyphonic `notes` into a canonical (2, N) float32 @ 48 kHz AudioBuffer.
-
-        ``param_automation`` maps any compiled Faust parameter name (e.g.
-        ``"cutoff"``) to an ``AutomationLane``, ``Modulator``, or sample-indexed
-        control array passed to DawDreamer via ``set_automation``. Note that
-        DawDreamer's ``FaustProcessor`` applies automation at **block rate**
-        (sampled once at the start of each :attr:`AUTOMATION_BLOCK_SIZE`-frame
-        render block, i.e. every 512 frames), so changes strictly between block
-        starts do not reach the DSP.
-        """
-        tl = timeline or Timeline()
-
-        if duration_seconds is not None:
-            total_sec = float(duration_seconds) + float(tail_seconds)
-        elif duration_beats is not None:
-            total_sec = tl.beats_to_seconds(duration_beats) + float(tail_seconds)
-        elif notes:
-            end_beat = max(n.start_beat + n.duration_beats for n in notes)
-            total_sec = tl.beats_to_seconds(end_beat) + float(tail_seconds)
-        else:
-            return AudioBuffer.silence(0)
-
-        total_samples = tl.seconds_to_samples(total_sec)
-        if total_samples <= 0:
-            return AudioBuffer.silence(0)
-
-        from vibewhl.core.faust_util import make_faust_processor_quiet
-
-        engine = daw.RenderEngine(SAMPLE_RATE, self.AUTOMATION_BLOCK_SIZE)
-        proc = make_faust_processor_quiet(engine, self.preset)
-        proc.set_dsp_string(self.dsp_code)
-        proc.num_voices = self.num_voices
-        proc.group_voices = True
-        proc.compile()
-
-        descs = proc.get_parameters_description() if (self.params or param_automation) else []
-        if self.params:
-            for desc in descs:
-                name = desc["name"]
-                for key, val in self.params.items():
-                    if name.endswith(f"/{key}") or name == key:
-                        proc.set_parameter(name, float(val))
+        allow_missing: bool = False,
+        matched_keys: set[str] | None = None,
+        available_names: set[str] | None = None,
+        key_normalizer: Any | None = None,
+    ) -> dict[str, np.ndarray]:
+        """Resolve `param_automation` and mapped CCs (CC1, CC74) to `render_samples` arrays."""
+        resolved: dict[str, np.ndarray] = {}
+        short_to_desc: dict[str, dict[str, Any]] = {}
+        full_to_desc: dict[str, dict[str, Any]] = {}
+        for d in descs:
+            full_name = str(d["name"])
+            short = full_name.rsplit("/", 1)[-1]
+            short_to_desc[short] = d
+            full_to_desc[full_name] = d
+            if available_names is not None:
+                available_names.add(short)
 
         if param_automation:
             from vibewhl.core.modulation import evaluate_modulator
 
             for key, source in param_automation.items():
-                target_name: str | None = None
-                for desc in descs:
-                    full_name = str(desc["name"])
-                    short = full_name.rsplit("/", 1)[-1]
-                    if full_name == str(key) or short == str(key):
-                        target_name = full_name
-                        break
-                if target_name is None:
-                    available = ", ".join(
-                        str(d["name"]).rsplit("/", 1)[-1] for d in descs
+                raw_key = str(key)
+                norm_key = key_normalizer(raw_key) if key_normalizer is not None else raw_key
+                if norm_key.startswith("/"):
+                    desc = full_to_desc.get(norm_key)
+                else:
+                    desc = (
+                        full_to_desc.get(norm_key)
+                        or next((d for full, d in full_to_desc.items() if full.endswith(f"/{norm_key}")), None)
+                        or short_to_desc.get(norm_key)
                     )
+                if desc is None:
+                    if allow_missing:
+                        continue
+                    available = ", ".join(short_to_desc)
                     raise ValueError(
                         f"Synth '{self.preset}' has no Faust hslider parameter '{key}'. "
                         f"Available: {available}"
                     )
+                if matched_keys is not None:
+                    matched_keys.add(str(key))
+                target_name = str(desc["name"])
                 if isinstance(source, np.ndarray):
                     arr = np.asarray(source, dtype=np.float32).reshape(-1)
                 else:
@@ -1284,14 +1543,646 @@ class Synth:
                     ).reshape(-1)
                 if arr.size < total_samples:
                     arr = np.pad(arr, (0, total_samples - arr.size), mode="edge")
-                proc.set_automation(target_name, arr[:total_samples].astype(np.float32))
+                arr = arr[:total_samples]
+                if render_samples != total_samples:
+                    arr = _resample_control_array(arr, render_samples)
+                resolved[target_name] = arr.astype(np.float32)
 
-        for note in notes:
-            start_s = tl.note_start_seconds(note)
-            dur_s = tl.note_duration_seconds(note)
-            proc.add_midi_note(int(note.pitch), int(note.velocity), start_s, dur_s)
+        # Map CC1 (Mod Wheel) and CC74 (Brightness / Cutoff) to matching Faust sliders if not explicitly automated
+        if cc_events:
+            has_cc1 = any(c.controller == 1 for c in cc_events)
+            if has_cc1:
+                cc1 = _build_cc_curve_sr(cc_events, 1, 0, tl, render_samples, render_sr)
+                for candidate in ("vowel", "vibrato", "bow_pressure", "breath", "mod", "cc1"):
+                    desc = short_to_desc.get(candidate)
+                    if desc is not None and str(desc["name"]) not in resolved:
+                        lo = float(desc.get("min", 0.0))
+                        hi = float(desc.get("max", 1.0))
+                        resolved[str(desc["name"])] = (lo + cc1 * (hi - lo)).astype(np.float32)
+                        break
 
-        engine.load_graph([(proc, [])])
-        engine.render(total_sec)
-        audio = engine.get_audio().astype(np.float32)
-        return AudioBuffer(audio).pad_or_trim(total_samples)
+            has_cc74 = any(c.controller == 74 for c in cc_events)
+            if has_cc74:
+                cc74 = _build_cc_curve_sr(cc_events, 74, 64, tl, render_samples, render_sr)
+                desc = short_to_desc.get("cutoff")
+                if desc is not None and str(desc["name"]) not in resolved:
+                    lo = float(desc.get("min", 100.0))
+                    hi = float(desc.get("max", 10000.0))
+                    if lo > 0.0 and hi / max(lo, 1e-6) > 20.0:
+                        # Log-scaled frequency sweep for Hz cutoffs
+                        curve = lo * np.power(hi / lo, cc74.astype(np.float64))
+                        resolved[str(desc["name"])] = curve.astype(np.float32)
+                    else:
+                        resolved[str(desc["name"])] = (lo + cc74 * (hi - lo)).astype(np.float32)
+
+        return resolved
+
+    def _needs_expressive_lanes(
+        self,
+        notes: Sequence[NoteEvent],
+        pitch_bends: Sequence[PitchBendEvent] | None,
+        tuning: Any | None,
+    ) -> bool:
+        if tuning is not None or pitch_bends:
+            return True
+        for n in notes:
+            if (
+                abs(n.fine_pitch_cents) > 1e-4
+                or n.slide
+                or n.porta
+                or abs(n.pan) > 1e-3
+                or (
+                    n.expression is not None
+                    and (n.expression.pitch or n.expression.timbre or n.expression.pressure)
+                )
+            ):
+                return True
+        return False
+
+    def _render_expressive_lanes(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        tl: Timeline,
+        total_sec: float,
+        total_samples: int,
+        render_sr: int,
+        render_samples: int,
+        os_factor: int,
+        cc_events: Sequence[CCEvent] | None,
+        pitch_bends: Sequence[PitchBendEvent] | None,
+        param_automation: Mapping[str, Any] | None,
+        tuning: Any | None,
+        sustain_downs_s: list[float],
+        sustain_ups_s: list[float],
+        slide_time_ms: float,
+        allow_missing_auto: bool = False,
+        matched_auto_keys: set[str] | None = None,
+        available_param_names: set[str] | None = None,
+    ) -> np.ndarray:
+        """Render notes across monophonic voice lanes for exact microtonal/slide/bend/pan accuracy."""
+        from vibewhl.core.faust_util import make_faust_processor_quiet
+
+        sorted_notes = sorted(notes, key=lambda n: (n.start_beat, n.pitch))
+        max_lanes = max(1, self.num_voices)
+        # Each lane holds a list of (note, start_s, end_s)
+        lanes: list[list[tuple[NoteEvent, float, float]]] = []
+        lane_free_s: list[float] = []
+        last_lane_idx = 0
+        release_margin_s = 0.08
+
+        for note in sorted_notes:
+            s_on = tl.note_start_seconds(note)
+            if round(s_on * render_sr) >= render_samples:
+                continue
+            s_off = s_on + tl.note_duration_seconds(note)
+            s_off = _apply_sustain_pedal_seconds(s_on, s_off, sustain_downs_s, sustain_ups_s, total_sec)
+
+            if (note.slide or note.porta) and lanes:
+                chosen = last_lane_idx
+                lanes[chosen].append((note, s_on, s_off))
+                lane_free_s[chosen] = max(lane_free_s[chosen], s_off + release_margin_s)
+                continue
+
+            chosen = -1
+            for idx, free_at in enumerate(lane_free_s):
+                if s_on >= free_at:
+                    chosen = idx
+                    break
+            if chosen == -1:
+                if len(lanes) < max_lanes:
+                    chosen = len(lanes)
+                    lanes.append([])
+                    lane_free_s.append(0.0)
+                else:
+                    # Steal the earliest-finishing lane
+                    chosen = int(np.argmin(lane_free_s))
+            lanes[chosen].append((note, s_on, s_off))
+            lane_free_s[chosen] = s_off + release_margin_s
+            last_lane_idx = chosen
+
+        pb_semis = _build_pitch_bend_curve_sr(pitch_bends, tl, render_samples, render_sr)
+        pb_ratio = np.power(2.0, pb_semis.astype(np.float64) / 12.0)
+
+        block_size = self.EXPRESSIVE_BLOCK_SIZE * os_factor
+        out = np.zeros((2, render_samples), dtype=np.float32)
+        if not lanes:
+            return out
+
+        for lane_idx, lane_notes in enumerate(lanes):
+            engine = daw.RenderEngine(render_sr, block_size)
+            proc = make_faust_processor_quiet(engine, f"{self.preset}_v{lane_idx}")
+            proc.set_dsp_string(self.dsp_code)
+            proc.num_voices = 0
+            proc.compile()
+
+            descs = proc.get_parameters_description()
+            short_to_desc = {str(d["name"]).rsplit("/", 1)[-1]: d for d in descs}
+
+            if self.params:
+                for desc in descs:
+                    name = str(desc["name"])
+                    for key, val in self.params.items():
+                        if name.endswith(f"/{key}") or name == key:
+                            proc.set_parameter(name, float(val))
+
+            auto_map = self._resolve_param_automations(
+                descs,
+                tl,
+                total_samples,
+                render_samples,
+                render_sr,
+                param_automation,
+                cc_events,
+                allow_missing=allow_missing_auto,
+                matched_keys=matched_auto_keys,
+                available_names=available_param_names,
+            )
+
+            freq_desc = short_to_desc.get("freq")
+            gate_desc = short_to_desc.get("gate")
+            gain_desc = short_to_desc.get("gain")
+            freq_min = float(freq_desc.get("min", 20.0)) if freq_desc else 20.0
+            freq_max = float(freq_desc.get("max", 20000.0)) if freq_desc else 20000.0
+
+            # Resolve optional per-note timbre target control (e.g. `vowel` for vocal_formant)
+            timbre_desc: dict[str, Any] | None = None
+            for cand in ("timbre", "vowel", "cutoff", "brightness", "bow_pressure", "breath"):
+                cand_desc = short_to_desc.get(cand)
+                if cand_desc is not None and str(cand_desc["name"]) not in auto_map:
+                    timbre_desc = cand_desc
+                    break
+            timbre_arr: np.ndarray | None = None
+            has_timbre = False
+            if timbre_desc is not None:
+                t_name = str(timbre_desc["name"])
+                t_default = float(timbre_desc.get("value", 0.0))
+                if self.params:
+                    for key, val in self.params.items():
+                        if t_name.endswith(f"/{key}") or t_name == key:
+                            t_default = float(val)
+                timbre_arr = np.full(render_samples, t_default, dtype=np.float32)
+
+            first_hz = resolve_note_hz(lane_notes[0][0].pitch, lane_notes[0][0].fine_pitch_cents, tuning)
+            freq_arr = np.full(render_samples, first_hz, dtype=np.float64)
+            gate_arr = np.zeros(render_samples, dtype=np.float32)
+            gain_arr = np.full(render_samples, float(lane_notes[0][0].velocity) / 127.0, dtype=np.float32)
+            pan_arr = np.zeros(render_samples, dtype=np.float32)
+            has_pan = False
+
+            prev_hz = first_hz
+            prev_end_idx = -1
+            slide_samples_default = max(1, round((slide_time_ms / 1000.0) * render_sr))
+
+            for idx_in_lane, (note, s_on, s_off) in enumerate(lane_notes):
+                raw_i0 = round(s_on * render_sr)
+                if raw_i0 >= render_samples:
+                    continue
+                i0 = max(0, raw_i0)
+                i1 = max(i0 + 1, min(render_samples, round(s_off * render_sr)))
+                target_hz = resolve_note_hz(note.pitch, note.fine_pitch_cents, tuning)
+                vel = float(np.clip(note.velocity, 0, 127)) / 127.0
+
+                # Determine tail boundary until next note starts so pitch/gain hold cleanly during release
+                if idx_in_lane + 1 < len(lane_notes):
+                    next_i0 = max(i1, min(render_samples, round(lane_notes[idx_in_lane + 1][1] * render_sr)))
+                else:
+                    next_i0 = render_samples
+
+                is_glide = (note.slide or note.porta) and idx_in_lane > 0
+                if is_glide:
+                    glide_len = (i1 - i0) if note.slide else min(i1 - i0, slide_samples_default)
+                    glide_len = max(1, glide_len)
+                    t_ramp = np.linspace(0.0, 1.0, glide_len, dtype=np.float64)
+                    glide_hz = prev_hz * np.power(target_hz / max(1e-3, prev_hz), t_ramp)
+                    freq_arr[i0 : i0 + glide_len] = glide_hz
+                    if i0 + glide_len < next_i0:
+                        freq_arr[i0 + glide_len : next_i0] = target_hz
+                else:
+                    # Insert a brief 1-block gate-off retrigger gap if touching/stealing previous note
+                    if prev_end_idx >= i0 >= block_size:
+                        gate_arr[max(0, i0 - block_size) : i0] = 0.0
+                    freq_arr[i0:next_i0] = target_hz
+
+                # Truncate any stolen/previous note's gate beyond this replacement note's release
+                if prev_end_idx > i1:
+                    gate_arr[i1:prev_end_idx] = 0.0
+
+                # Reset this note's timbre span to default before applying optional expression
+                if timbre_arr is not None:
+                    timbre_arr[i0:next_i0] = t_default
+
+                # Per-note expression curves (pitch in cents, pressure 0..1, timbre 0..1)
+                if note.expression is not None:
+                    if note.expression.pitch:
+                        sorted_pitch = sorted(note.expression.pitch, key=lambda pt: pt[0])
+                        expr_xs = [
+                            i0 + round((tl.beats_to_seconds(note.start_beat + b_off) - s_on) * render_sr)
+                            for b_off, _ in sorted_pitch
+                        ]
+                        expr_ys = [float(c) for _, c in sorted_pitch]
+                        seg_idx = np.arange(i0, i1, dtype=np.float64)
+                        cents_curve = np.interp(seg_idx, expr_xs, expr_ys)
+                        freq_arr[i0:i1] *= np.power(2.0, cents_curve / 1200.0)
+                    if note.expression.pressure:
+                        sorted_pres = sorted(note.expression.pressure, key=lambda pt: pt[0])
+                        p_xs = [
+                            i0 + round((tl.beats_to_seconds(note.start_beat + b_off) - s_on) * render_sr)
+                            for b_off, _ in sorted_pres
+                        ]
+                        p_ys = [float(np.clip(v, 0.0, 1.0)) for _, v in sorted_pres]
+                        seg_idx = np.arange(i0, i1, dtype=np.float64)
+                        p_curve = (vel * np.interp(seg_idx, p_xs, p_ys)).astype(np.float32)
+                        gain_arr[i0:i1] = p_curve
+                        if i1 < next_i0:
+                            gain_arr[i1:next_i0] = float(p_curve[-1]) if p_curve.size > 0 else vel
+                    else:
+                        gain_arr[i0:next_i0] = vel
+                    if note.expression.timbre and timbre_desc is not None and timbre_arr is not None:
+                        sorted_timbre = sorted(note.expression.timbre, key=lambda pt: pt[0])
+                        t_xs = [
+                            i0 + round((tl.beats_to_seconds(note.start_beat + b_off) - s_on) * render_sr)
+                            for b_off, _ in sorted_timbre
+                        ]
+                        t_ys = [float(np.clip(v, 0.0, 1.0)) for _, v in sorted_timbre]
+                        seg_idx = np.arange(i0, i1, dtype=np.float64)
+                        t_norm = np.interp(seg_idx, t_xs, t_ys)
+                        lo = float(timbre_desc.get("min", 0.0))
+                        hi = float(timbre_desc.get("max", 1.0))
+                        t_short = str(timbre_desc["name"]).rsplit("/", 1)[-1]
+                        if t_short == "cutoff" and lo > 0.0 and hi / max(lo, 1e-6) > 20.0:
+                            t_vals = (lo * np.power(hi / lo, t_norm)).astype(np.float32)
+                        else:
+                            t_vals = (lo + t_norm * (hi - lo)).astype(np.float32)
+                        timbre_arr[i0:i1] = t_vals
+                        if i1 < next_i0:
+                            timbre_arr[i1:next_i0] = float(t_vals[-1])
+                        has_timbre = True
+                else:
+                    gain_arr[i0:next_i0] = vel
+
+                # Ensure positive-duration notes wholly between block boundaries still reach a block boundary
+                gate_end = i1
+                b_hit = ((i0 + block_size - 1) // block_size) * block_size
+                if b_hit >= i1:
+                    if b_hit < render_samples:
+                        gate_end = b_hit + 1
+                    else:
+                        b_prev = (i0 // block_size) * block_size
+                        gate_arr[b_prev:i1] = 1.0
+                        freq_arr[b_prev:i0] = freq_arr[i0]
+                        gain_arr[b_prev:i0] = gain_arr[i0]
+                        if timbre_arr is not None:
+                            timbre_arr[b_prev:i0] = timbre_arr[i0]
+                gate_arr[i0:gate_end] = 1.0
+                if abs(note.pan) > 1e-3:
+                    has_pan = True
+                pan_arr[i0:next_i0] = float(np.clip(note.pan, -1.0, 1.0))
+
+                prev_hz = target_hz
+                prev_end_idx = max(i1, gate_end)
+
+            # Apply continuous pitch bend curve across the entire lane
+            if pitch_bends:
+                freq_arr *= pb_ratio
+
+            freq_final = np.clip(freq_arr, freq_min, freq_max).astype(np.float32)
+
+            if freq_desc is not None and str(freq_desc["name"]) not in auto_map:
+                proc.set_automation(str(freq_desc["name"]), freq_final)
+            if gate_desc is not None and str(gate_desc["name"]) not in auto_map:
+                proc.set_automation(str(gate_desc["name"]), gate_arr)
+            if gain_desc is not None and str(gain_desc["name"]) not in auto_map:
+                proc.set_automation(str(gain_desc["name"]), gain_arr)
+            if has_timbre and timbre_desc is not None and timbre_arr is not None:
+                proc.set_automation(str(timbre_desc["name"]), timbre_arr)
+
+            for target_name, arr in auto_map.items():
+                proc.set_automation(target_name, arr)
+
+            engine.load_graph([(proc, [])])
+            engine.render(total_sec)
+            lane_audio = engine.get_audio().astype(np.float32)
+            if lane_audio.shape[1] < render_samples:
+                pad = np.zeros((2, render_samples - lane_audio.shape[1]), dtype=np.float32)
+                lane_audio = np.concatenate([lane_audio, pad], axis=1)
+            else:
+                lane_audio = lane_audio[:, :render_samples]
+
+            if has_pan:
+                angle = (pan_arr + 1.0) * (np.pi / 4.0)
+                lane_audio[0] *= np.cos(angle).astype(np.float32) * np.float32(np.sqrt(2.0))
+                lane_audio[1] *= np.sin(angle).astype(np.float32) * np.float32(np.sqrt(2.0))
+
+            out += lane_audio
+
+        return out
+
+    def _apply_global_faust_effect(
+        self,
+        summed_audio: np.ndarray,
+        *,
+        tl: Timeline,
+        total_sec: float,
+        total_samples: int,
+        render_sr: int,
+        render_samples: int,
+        block_size: int,
+        cc_events: Sequence[CCEvent] | None,
+        param_automation: Mapping[str, Any] | None,
+        matched_auto_keys: set[str],
+        available_param_names: set[str],
+        voice_descs_inspected: bool,
+        voice_dsp: str,
+    ) -> np.ndarray:
+        """Apply the DSP's global `effect` once to the summed voice mix, with full param automation."""
+        from vibewhl.core.faust_util import make_faust_processor_quiet
+
+        fx_dsp = _rewrite_dsp_for_effect(self.dsp_code)
+        fx_engine = daw.RenderEngine(render_sr, block_size)
+        pb_proc = fx_engine.make_playback_processor("summed_voices", summed_audio)
+        fx_proc = make_faust_processor_quiet(fx_engine, f"{self.preset}_fx")
+        fx_proc.set_dsp_string(fx_dsp)
+        fx_proc.num_voices = 0
+        fx_proc.compile()
+
+        fx_descs = fx_proc.get_parameters_description()
+        if self.params and fx_descs:
+            for desc in fx_descs:
+                name = str(desc["name"])
+                for key, val in self.params.items():
+                    norm_key = _normalize_effect_param_key(str(key))
+                    if norm_key.startswith("/"):
+                        if name == norm_key:
+                            fx_proc.set_parameter(name, float(val))
+                    elif name.endswith(f"/{norm_key}") or name == norm_key:
+                        fx_proc.set_parameter(name, float(val))
+
+        fx_auto_map = self._resolve_param_automations(
+            fx_descs,
+            tl,
+            total_samples,
+            render_samples,
+            render_sr,
+            param_automation,
+            cc_events,
+            allow_missing=True,
+            matched_keys=matched_auto_keys,
+            available_names=available_param_names,
+            key_normalizer=_normalize_effect_param_key,
+        )
+        if param_automation:
+            unmatched = [str(k) for k in param_automation if str(k) not in matched_auto_keys]
+            if unmatched and not voice_descs_inspected:
+                probe_engine = daw.RenderEngine(render_sr, block_size)
+                probe_proc = make_faust_processor_quiet(probe_engine, f"{self.preset}_probe")
+                probe_proc.set_dsp_string(voice_dsp)
+                probe_proc.num_voices = 0
+                probe_proc.compile()
+                probe_descs = probe_proc.get_parameters_description()
+                self._resolve_param_automations(
+                    probe_descs,
+                    tl,
+                    total_samples,
+                    render_samples,
+                    render_sr,
+                    {k: param_automation[k] for k in unmatched},
+                    None,
+                    allow_missing=True,
+                    matched_keys=matched_auto_keys,
+                    available_names=available_param_names,
+                )
+            for key in param_automation:
+                if str(key) not in matched_auto_keys:
+                    available = ", ".join(sorted(available_param_names))
+                    raise ValueError(
+                        f"Synth '{self.preset}' has no Faust hslider parameter '{key}'. "
+                        f"Available: {available}"
+                    )
+        for target_name, arr in fx_auto_map.items():
+            fx_proc.set_automation(target_name, arr)
+
+        fx_engine.load_graph([(pb_proc, []), (fx_proc, ["summed_voices"])])
+        fx_engine.render(total_sec)
+        fx_audio = fx_engine.get_audio().astype(np.float32)
+        if fx_audio.shape[1] < render_samples:
+            pad = np.zeros((2, render_samples - fx_audio.shape[1]), dtype=np.float32)
+            return np.concatenate([fx_audio, pad], axis=1)
+        return fx_audio[:, :render_samples]
+
+    def render(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_beats: float | None = None,
+        duration_seconds: float | None = None,
+        tail_seconds: float = 0.0,
+        cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+        tuning: Any | None = None,
+        oversample: int | None = None,
+        slide_time_ms: float = 65.0,
+    ) -> AudioBuffer:
+        """Render polyphonic `notes` into a canonical (2, N) float32 @ 48 kHz AudioBuffer.
+
+        Supports:
+        - ``cc_events``: CC64 sustain pedal, CC11/CC7 expression/volume, CC1 mod/vibrato/vowel,
+          CC74 cutoff/brightness.
+        - ``pitch_bends``: continuous ``PitchBendEvent`` curves in semitones.
+        - Per-note ``fine_pitch_cents``, ``slide``, ``porta``, ``pan``, and ``expression``
+          (``NoteExpression.timbre`` maps to a supported timbre control such as ``vowel``,
+          ``cutoff``, ``brightness``, ``bow_pressure``, or ``breath`` when present on the
+          patch, and is ignored on patches without a mapped timbre control).
+        - ``tuning``: optional ``TuningSystem`` / ``TuningProtocol`` (microtonal ``note_to_hz``).
+        - ``param_automation``: maps any compiled Faust parameter name to an
+          ``AutomationLane``, ``Modulator``, or sample-indexed control array.
+        - ``oversample``: optional 1, 2, or 4x Python-side oversampling via ``soxr`` downsampling.
+        """
+        os_factor = self.oversample if oversample is None else int(oversample)
+        if os_factor not in (1, 2, 4):
+            raise ValueError(f"oversample must be 1, 2, or 4, got {os_factor}")
+
+        tl = timeline or Timeline()
+
+        # Group notes by MIDI channel so CC/pitch-bend/sustain stay channel-scoped
+        channels_present: list[int] = sorted({int(n.channel) for n in notes}) if notes else [0]
+        ch_cc_map: dict[int, list[CCEvent]] = {
+            ch: [c for c in (cc_events or []) if int(c.channel) == ch] for ch in channels_present
+        }
+        ch_pb_map: dict[int, list[PitchBendEvent]] = {
+            ch: [pb for pb in (pitch_bends or []) if int(pb.channel) == ch] for ch in channels_present
+        }
+        ch_sustain_downs: dict[int, list[float]] = {
+            ch: sorted(tl.beats_to_seconds(c.beat) for c in ch_cc_map[ch] if c.controller == 64 and c.value >= 64)
+            for ch in channels_present
+        }
+        ch_sustain_ups: dict[int, list[float]] = {
+            ch: sorted(tl.beats_to_seconds(c.beat) for c in ch_cc_map[ch] if c.controller == 64 and c.value < 64)
+            for ch in channels_present
+        }
+
+        if duration_seconds is not None:
+            total_sec = float(duration_seconds) + float(tail_seconds)
+        elif duration_beats is not None:
+            total_sec = tl.beats_to_seconds(duration_beats) + float(tail_seconds)
+        elif notes:
+            max_end_s = 0.0
+            for n in notes:
+                ch = int(n.channel)
+                n_start_s = tl.note_start_seconds(n)
+                n_end_s = n_start_s + tl.note_duration_seconds(n)
+                # Extend inferred duration for known CC64 releases without extending unboundedly
+                downs_before = [d for d in ch_sustain_downs[ch] if d <= n_end_s]
+                if downs_before:
+                    ups_after = [u for u in ch_sustain_ups[ch] if u > downs_before[-1]]
+                    if ups_after and ups_after[0] > n_end_s:
+                        n_end_s = ups_after[0]
+                max_end_s = max(max_end_s, n_end_s)
+            total_sec = max_end_s + float(tail_seconds)
+        else:
+            return AudioBuffer.silence(0)
+
+        total_samples = tl.seconds_to_samples(total_sec)
+        if total_samples <= 0:
+            return AudioBuffer.silence(0)
+
+        render_sr = SAMPLE_RATE * os_factor
+        render_samples = total_samples * os_factor
+
+        has_global_fx = _has_non_identity_effect(self.dsp_code)
+        voice_poly_dsp = _rewrite_dsp_bypass_effect(self.dsp_code) if has_global_fx else self.dsp_code
+        matched_auto_keys: set[str] = set()
+        available_param_names: set[str] = set()
+        used_expressive = False
+        voice_descs_inspected = False
+
+        mixed_render = np.zeros((2, render_samples), dtype=np.float32)
+
+        for ch in channels_present:
+            ch_notes = [n for n in notes if int(n.channel) == ch] if notes else []
+            ch_cc = ch_cc_map[ch]
+            ch_pb = ch_pb_map[ch]
+            sustain_downs_s = ch_sustain_downs[ch]
+            sustain_ups_s = ch_sustain_ups[ch]
+
+            if ch_notes and self._needs_expressive_lanes(ch_notes, ch_pb, tuning):
+                used_expressive = True
+                audio = self._render_expressive_lanes(
+                    ch_notes,
+                    tl=tl,
+                    total_sec=total_sec,
+                    total_samples=total_samples,
+                    render_sr=render_sr,
+                    render_samples=render_samples,
+                    os_factor=os_factor,
+                    cc_events=ch_cc or None,
+                    pitch_bends=ch_pb or None,
+                    param_automation=param_automation,
+                    tuning=tuning,
+                    sustain_downs_s=sustain_downs_s,
+                    sustain_ups_s=sustain_ups_s,
+                    slide_time_ms=slide_time_ms,
+                    allow_missing_auto=has_global_fx,
+                    matched_auto_keys=matched_auto_keys if has_global_fx else None,
+                    available_param_names=available_param_names if has_global_fx else None,
+                )
+            else:
+                from vibewhl.core.faust_util import make_faust_processor_quiet
+
+                engine = daw.RenderEngine(render_sr, self.AUTOMATION_BLOCK_SIZE * os_factor)
+                proc = make_faust_processor_quiet(engine, self.preset)
+                proc.set_dsp_string(voice_poly_dsp)
+                proc.num_voices = self.num_voices
+                proc.group_voices = True
+                proc.compile()
+
+                descs = (
+                    proc.get_parameters_description()
+                    if (self.params or param_automation or ch_cc)
+                    else []
+                )
+                if descs:
+                    voice_descs_inspected = True
+                if self.params:
+                    for desc in descs:
+                        name = desc["name"]
+                        for key, val in self.params.items():
+                            if name.endswith(f"/{key}") or name == key:
+                                proc.set_parameter(name, float(val))
+
+                auto_map = self._resolve_param_automations(
+                    descs,
+                    tl,
+                    total_samples,
+                    render_samples,
+                    render_sr,
+                    param_automation,
+                    ch_cc or None,
+                    allow_missing=has_global_fx,
+                    matched_keys=matched_auto_keys if has_global_fx else None,
+                    available_names=available_param_names if has_global_fx else None,
+                )
+                for target_name, arr in auto_map.items():
+                    proc.set_automation(target_name, arr)
+
+                for note in ch_notes:
+                    start_s = tl.note_start_seconds(note)
+                    end_s = start_s + tl.note_duration_seconds(note)
+                    end_s = _apply_sustain_pedal_seconds(
+                        start_s, end_s, sustain_downs_s, sustain_ups_s, total_sec
+                    )
+                    dur_s = max(1e-4, end_s - start_s)
+                    proc.add_midi_note(int(note.pitch), int(note.velocity), start_s, dur_s)
+
+                engine.load_graph([(proc, [])])
+                engine.render(total_sec)
+                audio = engine.get_audio().astype(np.float32)
+
+            if audio.shape[1] < render_samples:
+                pad = np.zeros((2, render_samples - audio.shape[1]), dtype=np.float32)
+                ch_data = np.concatenate([audio, pad], axis=1)
+            else:
+                ch_data = audio[:, :render_samples].copy()
+
+            # Apply channel-scoped CC11 Expression and CC7 Channel Volume before mixing
+            if ch_cc:
+                if any(c.controller == 11 for c in ch_cc):
+                    cc11 = _build_cc_curve_sr(ch_cc, 11, 127, tl, render_samples, render_sr)
+                    ch_data *= cc11[np.newaxis, :]
+                if any(c.controller == 7 for c in ch_cc):
+                    cc7 = _build_cc_curve_sr(ch_cc, 7, 100, tl, render_samples, render_sr)
+                    ch_data *= cc7[np.newaxis, :]
+
+            mixed_render += ch_data
+
+        # Apply global Faust `effect` once to the summed mix across all channels
+        if has_global_fx:
+            fx_block = (self.EXPRESSIVE_BLOCK_SIZE if used_expressive else self.AUTOMATION_BLOCK_SIZE) * os_factor
+            fx_cc = ch_cc_map[channels_present[0]] or None if len(channels_present) == 1 else None
+            if available_param_names:
+                voice_descs_inspected = True
+            mixed_render = self._apply_global_faust_effect(
+                mixed_render,
+                tl=tl,
+                total_sec=total_sec,
+                total_samples=total_samples,
+                render_sr=render_sr,
+                render_samples=render_samples,
+                block_size=fx_block,
+                cc_events=fx_cc,
+                param_automation=param_automation,
+                matched_auto_keys=matched_auto_keys,
+                available_param_names=available_param_names,
+                voice_descs_inspected=voice_descs_inspected,
+                voice_dsp=voice_poly_dsp,
+            )
+
+        if os_factor > 1:
+            down = soxr.resample(mixed_render.T, render_sr, SAMPLE_RATE, quality="HQ").astype(np.float32)
+            mixed_out = np.ascontiguousarray(down.T, dtype=np.float32)
+        else:
+            mixed_out = mixed_render
+
+        return AudioBuffer(mixed_out).pad_or_trim(total_samples)

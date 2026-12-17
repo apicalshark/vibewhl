@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
+import soxr
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
@@ -604,28 +605,211 @@ DEFAULT_DRUM_MAP: dict[int, str] = {
 }
 
 
-class DrumKit:
-    """Multi-pad drum kit instrument mapping MIDI notes to vibewhl, bundled, or custom AudioBuffers."""
+@dataclass
+class DrumPadLayer:
+    """A single resolved pad layer with optional velocity bounds."""
 
-    def __init__(self, pads: dict[int, str | AudioBuffer] | None = None) -> None:
-        self._pads: dict[int, AudioBuffer] = {}
+    buffer: AudioBuffer
+    lovel: int = 0
+    hivel: int = 127
+
+
+@dataclass
+class DrumPad:
+    """Configured drum pad supporting multi-velocity layers, round-robin, tuning, pan, gain, and FX."""
+
+    layers: list[DrumPadLayer]
+    gain_db: float = 0.0
+    pan: float = 0.0
+    tune_semitones: float = 0.0
+    fx: Any | None = None
+
+    @property
+    def primary_buffer(self) -> AudioBuffer:
+        return self.layers[0].buffer
+
+
+PadSource = (
+    str
+    | AudioBuffer
+    | DrumPad
+    | Sequence[str | AudioBuffer | tuple[int, int, str | AudioBuffer]]
+)
+
+DEFAULT_CHOKE_GROUPS: dict[int, tuple[int, ...]] = {
+    42: (46,),  # Closed hi-hat chokes open hi-hat
+    44: (46,),  # Pedal hi-hat chokes open hi-hat
+}
+
+
+def _resolve_pad_buffer(source: str | AudioBuffer) -> AudioBuffer:
+    if isinstance(source, AudioBuffer):
+        return source
+    if source in DRUM_PRESETS:
+        return render_drum_preset(source)
+    from vibewhl.instruments.sample_library import load_sample
+
+    return load_sample(source)
+
+
+def _process_pad_buffer(
+    buf: AudioBuffer,
+    *,
+    gain_db: float = 0.0,
+    pan: float = 0.0,
+    tune_semitones: float = 0.0,
+    fx: Any | None = None,
+) -> AudioBuffer:
+    out = buf
+    if abs(tune_semitones) > 1e-4:
+        ratio = 2.0 ** (float(tune_semitones) / 12.0)
+        src_rate = round(SAMPLE_RATE * ratio)
+        if src_rate < 1:
+            raise ValueError(
+                f"Unsupported tune_semitones={tune_semitones}: computed source rate {src_rate} Hz < 1 Hz."
+            )
+        shifted = soxr.resample(out.to_frames_channels(), src_rate, SAMPLE_RATE, quality="HQ").astype(np.float32)
+        out = AudioBuffer.from_frames_channels(shifted)
+    if fx is not None:
+        out = fx.process(out)
+    data = out.data.copy()
+    if abs(gain_db) > 1e-4:
+        data *= float(10.0 ** (float(gain_db) / 20.0))
+    if abs(pan) > 1e-3:
+        p_norm = float(np.clip(pan, -1.0, 1.0))
+        angle = (p_norm + 1.0) * (np.pi / 4.0)
+        data[0] *= float(np.cos(angle)) * np.sqrt(2.0)
+        data[1] *= float(np.sin(angle)) * np.sqrt(2.0)
+    return AudioBuffer(data)
+
+
+class DrumKit:
+    """Multi-pad drum kit instrument with choke groups, per-pad FX/tuning/pan/gain, velocity layers, and round-robin."""
+
+    def __init__(
+        self,
+        pads: dict[int, PadSource] | None = None,
+        *,
+        choke_groups: dict[int, Sequence[int]] | None = None,
+        choke_fade_ms: float = 4.0,
+    ) -> None:
+        self._pad_configs: dict[int, DrumPad] = {}
+        self.choke_groups: dict[int, list[int]] = (
+            {int(k): [int(t) for t in v] for k, v in choke_groups.items()}
+            if choke_groups is not None
+            else {int(k): list(v) for k, v in DEFAULT_CHOKE_GROUPS.items()}
+        )
+        self.choke_fade_ms: float = max(0.5, float(choke_fade_ms))
         mapping = pads if pads is not None else dict(DEFAULT_DRUM_MAP)
         for midi_note, source in mapping.items():
             self.set_pad(midi_note, source)
 
-    def set_pad(self, midi_note: int, source: str | AudioBuffer) -> None:
-        if isinstance(source, AudioBuffer):
-            self._pads[int(midi_note)] = source
-        elif source in DRUM_PRESETS:
-            self._pads[int(midi_note)] = render_drum_preset(source)
-        else:
-            from vibewhl.instruments.sample_library import load_sample
+    def set_choke_group(self, trigger_note: int, target_notes: Sequence[int]) -> DrumKit:
+        """Configure `trigger_note` to cleanly choke `target_notes` on hit."""
+        self.choke_groups[int(trigger_note)] = [int(n) for n in target_notes]
+        return self
 
-            self._pads[int(midi_note)] = load_sample(source)
+    def set_pad(
+        self,
+        midi_note: int,
+        source: PadSource,
+        *,
+        gain_db: float = 0.0,
+        pan: float = 0.0,
+        tune_semitones: float = 0.0,
+        fx: Any | None = None,
+    ) -> DrumKit:
+        """Assign a single source, round-robin list, or ``(lovel, hivel, src)`` velocity layers to a MIDI note.
+
+        When ``source`` is a ``DrumPad``, its layer buffers are assumed to already have
+        ``gain_db``, ``pan``, ``tune_semitones``, and ``fx`` applied (e.g. a pad retrieved
+        from ``pad_configs``); passing non-default processing kwargs raises ``ValueError``.
+        """
+        note_id = int(midi_note)
+        if isinstance(source, DrumPad):
+            if not source.layers:
+                raise ValueError(f"DrumPad for note {note_id} must have at least one layer.")
+            if (
+                abs(float(gain_db)) > 1e-9
+                or abs(float(pan)) > 1e-9
+                or abs(float(tune_semitones)) > 1e-9
+                or fx is not None
+            ):
+                raise ValueError(
+                    "Cannot pass gain_db, pan, tune_semitones, or fx when source is a pre-processed DrumPad."
+                )
+            pad_cfg = DrumPad(
+                layers=[
+                    DrumPadLayer(buffer=layer.buffer, lovel=layer.lovel, hivel=layer.hivel)
+                    for layer in source.layers
+                ],
+                gain_db=source.gain_db,
+                pan=source.pan,
+                tune_semitones=source.tune_semitones,
+                fx=source.fx,
+            )
+        elif isinstance(source, (list, tuple)) and not isinstance(source, (str, bytes)):
+            if not source:
+                raise ValueError(f"Pad layer list for note {note_id} cannot be empty.")
+            layers: list[DrumPadLayer] = []
+            for item in source:
+                if isinstance(item, tuple) and len(item) == 3:
+                    lovel, hivel, layer_src = item
+                    raw = _resolve_pad_buffer(layer_src)
+                    proc = _process_pad_buffer(
+                        raw, gain_db=gain_db, pan=pan, tune_semitones=tune_semitones, fx=fx
+                    )
+                    layers.append(DrumPadLayer(buffer=proc, lovel=int(lovel), hivel=int(hivel)))
+                else:
+                    raw = _resolve_pad_buffer(item)  # type: ignore[arg-type]
+                    proc = _process_pad_buffer(
+                        raw, gain_db=gain_db, pan=pan, tune_semitones=tune_semitones, fx=fx
+                    )
+                    layers.append(DrumPadLayer(buffer=proc, lovel=0, hivel=127))
+            pad_cfg = DrumPad(
+                layers=layers,
+                gain_db=float(gain_db),
+                pan=float(pan),
+                tune_semitones=float(tune_semitones),
+                fx=fx,
+            )
+        else:
+            raw = _resolve_pad_buffer(source)
+            proc = _process_pad_buffer(
+                raw, gain_db=gain_db, pan=pan, tune_semitones=tune_semitones, fx=fx
+            )
+            pad_cfg = DrumPad(
+                layers=[DrumPadLayer(buffer=proc, lovel=0, hivel=127)],
+                gain_db=float(gain_db),
+                pan=float(pan),
+                tune_semitones=float(tune_semitones),
+                fx=fx,
+            )
+
+        if not pad_cfg.layers:
+            raise ValueError(f"Pad configuration for note {note_id} must have at least one layer.")
+        self._pad_configs[note_id] = pad_cfg
+        return self
 
     @property
     def pads(self) -> dict[int, AudioBuffer]:
-        return dict(self._pads)
+        return {note_id: cfg.primary_buffer for note_id, cfg in self._pad_configs.items()}
+
+    @property
+    def pad_configs(self) -> dict[int, DrumPad]:
+        return {
+            note_id: DrumPad(
+                layers=[
+                    DrumPadLayer(buffer=layer.buffer, lovel=layer.lovel, hivel=layer.hivel)
+                    for layer in cfg.layers
+                ],
+                gain_db=cfg.gain_db,
+                pan=cfg.pan,
+                tune_semitones=cfg.tune_semitones,
+                fx=cfg.fx,
+            )
+            for note_id, cfg in self._pad_configs.items()
+        }
 
     def render(
         self,
@@ -636,7 +820,7 @@ class DrumKit:
         duration_seconds: float | None = None,
         tail_seconds: float = 0.0,
     ) -> AudioBuffer:
-        """Render drum `NoteEvent`s onto a stereo AudioBuffer with velocity scaling."""
+        """Render drum `NoteEvent`s onto a stereo AudioBuffer with velocity layers, round-robin, and choke groups."""
         tl = timeline or Timeline()
         if duration_seconds is not None:
             total_sec = float(duration_seconds) + float(tail_seconds)
@@ -652,18 +836,95 @@ class DrumKit:
         if total_samples <= 0:
             return AudioBuffer.silence(0)
 
+        sorted_notes = sorted(notes, key=lambda n: n.start_beat)
+        present_pitches = {int(n.pitch) for n in sorted_notes}
+        chokable_pitches = {
+            target
+            for trig, targets in self.choke_groups.items()
+            if trig in present_pitches
+            for target in targets
+        }
+        rr_counter: dict[tuple[int, tuple[int, ...]], int] = {}
         out = np.zeros((2, total_samples), dtype=np.float32)
-        for note in notes:
-            pad = self._pads.get(int(note.pitch))
-            if pad is None:
-                continue
+        # Active hits that may still be choked: list of [midi_note, start_idx, seg_copy]
+        scheduled: list[list[Any]] = []
+        fade_n = max(8, round((self.choke_fade_ms / 1000.0) * SAMPLE_RATE))
+
+        for note in sorted_notes:
+            pitch = int(note.pitch)
             start_idx = tl.beats_to_samples(note.start_beat)
             if start_idx >= total_samples:
                 continue
-            vel_gain = float(np.clip(note.velocity, 1, 127)) / 127.0
-            end_idx = min(total_samples, start_idx + pad.num_samples)
+
+            # Flush any retained hits that finished at or before start_idx
+            if scheduled:
+                still_active: list[list[Any]] = []
+                for hit in scheduled:
+                    h_start = hit[1]
+                    h_seg = hit[2]
+                    if h_start + h_seg.shape[1] <= start_idx:
+                        out[:, h_start : h_start + h_seg.shape[1]] += h_seg
+                    else:
+                        still_active.append(hit)
+                scheduled = still_active
+
+            # Choke any currently ringing target hits before adding the new hit
+            choke_targets = self.choke_groups.get(pitch)
+            if choke_targets and scheduled:
+                target_set = set(choke_targets)
+                for hit in scheduled:
+                    h_pitch, h_start, h_seg = hit
+                    if h_pitch in target_set and h_start < start_idx:
+                        h_end = h_start + h_seg.shape[1]
+                        if h_end > start_idx:
+                            cut_offset = start_idx - h_start
+                            rem = h_seg.shape[1] - cut_offset
+                            f_len = min(fade_n, rem)
+                            if f_len > 0:
+                                ramp = (
+                                    0.5
+                                    * (1.0 + np.cos(np.linspace(0.0, np.pi, f_len, dtype=np.float32)))
+                                )
+                                h_seg[:, cut_offset : cut_offset + f_len] *= ramp[np.newaxis, :]
+                            if cut_offset + f_len < h_seg.shape[1]:
+                                hit[2] = h_seg[:, : cut_offset + f_len]
+
+            pad_cfg = self._pad_configs.get(pitch)
+            if pad_cfg is None:
+                continue
+
+            vel = int(np.clip(note.velocity, 1, 127))
+            matching_indices = tuple(
+                i for i, ly in enumerate(pad_cfg.layers) if ly.lovel <= vel <= ly.hivel
+            )
+            if not matching_indices:
+                matching_indices = tuple(range(len(pad_cfg.layers)))
+            rr_key = (pitch, matching_indices)
+            rr_idx = rr_counter.get(rr_key, 0)
+            rr_counter[rr_key] = rr_idx + 1
+            chosen_layer = pad_cfg.layers[matching_indices[rr_idx % len(matching_indices)]]
+
+            pad_buf = chosen_layer.buffer
+            vel_gain = vel / 127.0
+            end_idx = min(total_samples, start_idx + pad_buf.num_samples)
             seg_len = end_idx - start_idx
-            if seg_len > 0:
-                out[:, start_idx:end_idx] += pad.data[:, :seg_len] * vel_gain
+            if seg_len <= 0:
+                continue
+
+            seg = (pad_buf.data[:, :seg_len] * vel_gain).copy()
+            if abs(note.pan) > 1e-3:
+                p_norm = float(np.clip(note.pan, -1.0, 1.0))
+                angle = (p_norm + 1.0) * (np.pi / 4.0)
+                seg[0] *= float(np.cos(angle)) * np.sqrt(2.0)
+                seg[1] *= float(np.sin(angle)) * np.sqrt(2.0)
+
+            if pitch in chokable_pitches:
+                scheduled.append([pitch, start_idx, seg])
+            else:
+                out[:, start_idx : start_idx + seg_len] += seg
+
+        for _, start_idx, seg in scheduled:
+            seg_len = seg.shape[1]
+            out[:, start_idx : start_idx + seg_len] += seg
 
         return AudioBuffer(out)
