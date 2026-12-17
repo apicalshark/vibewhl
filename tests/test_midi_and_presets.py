@@ -132,3 +132,89 @@ def test_end_to_end_session_with_sample_and_vibe_daw_stack(tmp_path: Path) -> No
     lufs = float(pyln.Meter(SAMPLE_RATE).integrated_loudness(bundle.mix.to_frames_channels().astype(np.float64)))
     assert abs(lufs - (-14.0)) <= 0.35
     assert measure_true_peak_dbtp(bundle.mix) <= -0.95
+
+
+def test_midi_import_preserves_stepwise_tempo_and_playback_timing(tmp_path: Path) -> None:
+    import mido
+    import pytest
+
+    tpb = 480
+    mid = mido.MidiFile(type=1, ticks_per_beat=tpb)
+    meta = mido.MidiTrack()
+    meta.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(120.0), time=0))
+    meta.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(60.0), time=4 * tpb))
+    meta.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(150.0), time=2 * tpb))
+    meta.append(mido.MetaMessage("end_of_track", time=0))
+    mid.tracks.append(meta)
+
+    notes_tr = mido.MidiTrack()
+    notes_tr.append(mido.MetaMessage("track_name", name="lead", time=0))
+    notes_tr.append(mido.Message("note_on", channel=0, note=60, velocity=100, time=0))
+    notes_tr.append(mido.Message("note_off", channel=0, note=60, velocity=0, time=8 * tpb))
+    notes_tr.append(mido.MetaMessage("end_of_track", time=0))
+    mid.tracks.append(notes_tr)
+
+    mid_path = tmp_path / "stepwise.mid"
+    mid.save(str(mid_path))
+
+    parsed = import_midi(mid_path)
+    assert parsed.bpm == pytest.approx(120.0, abs=0.1)
+    assert len(parsed.tempo_points) == 5
+    beats = [b for b, _ in parsed.tempo_points]
+    bpms = [t for _, t in parsed.tempo_points]
+    assert beats == [0.0, 4.0, 4.0, 6.0, 6.0]
+    assert bpms == pytest.approx([120.0, 120.0, 60.0, 60.0, 150.0], abs=0.1)
+
+    tl = parsed.to_timeline()
+    # 0..4 @ 120 BPM = 2.0s; 4..6 @ 60 BPM = 2.0s; 6..8 @ 150 BPM = 0.8s
+    assert tl.beats_to_seconds(2.0) == pytest.approx(1.0, abs=1e-3)
+    assert tl.beats_to_seconds(4.0) == pytest.approx(2.0, abs=1e-3)
+    assert tl.beats_to_seconds(6.0) == pytest.approx(4.0, abs=1e-3)
+    assert tl.beats_to_seconds(8.0) == pytest.approx(4.8, abs=1e-3)
+    assert tl.beats_to_seconds(8.0) == pytest.approx(mid.length, abs=1e-3)
+
+
+def test_midi_export_approximates_linear_tempo_ramp_and_step_roundtrip(tmp_path: Path) -> None:
+    import mido
+    import pytest
+
+    ramp_points = [(0.0, 120.0), (4.0, 60.0)]
+    tl = Timeline(bpm=120.0, tempo_points=ramp_points)
+    notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=8.0, velocity=100)]
+
+    ramp_path = export_midi(
+        {"lead": notes},
+        tmp_path / "ramp.mid",
+        bpm=120.0,
+        tempo_points=ramp_points,
+        tempo_step_beats=0.25,
+    )
+    mid = mido.MidiFile(str(ramp_path))
+    tempo_msgs = [msg for msg in mid.tracks[0] if msg.is_meta and msg.type == "set_tempo"]
+    # 0.0, 0.25, ..., 4.0 -> 17 discrete tempo events
+    assert len(tempo_msgs) == 17
+    assert mido.tempo2bpm(tempo_msgs[0].tempo) == pytest.approx(120.0, abs=0.1)
+    assert mido.tempo2bpm(tempo_msgs[-1].tempo) == pytest.approx(60.0, abs=0.1)
+
+    # Playback duration of the 8-beat note in MIDI approximates the exact integral
+    expected_sec = tl.beats_to_seconds(8.0)
+    assert mid.length == pytest.approx(expected_sec, abs=0.08)
+
+    reimported = import_midi(ramp_path)
+    assert reimported.to_timeline().beats_to_seconds(8.0) == pytest.approx(expected_sec, abs=0.08)
+
+    # Stepwise tempo_points round-trip preserves exact timing
+    step_points = [(0.0, 120.0), (4.0, 120.0), (4.0, 90.0)]
+    step_path = export_midi(
+        {"lead": notes},
+        tmp_path / "steps.mid",
+        bpm=120.0,
+        tempo_points=step_points,
+    )
+    step_parsed = import_midi(step_path)
+    assert [b for b, _ in step_parsed.tempo_points] == [0.0, 4.0, 4.0]
+    assert [t for _, t in step_parsed.tempo_points] == pytest.approx([120.0, 120.0, 90.0], abs=0.1)
+    assert step_parsed.to_timeline().beats_to_seconds(8.0) == pytest.approx(
+        Timeline(bpm=120.0, tempo_points=step_points).beats_to_seconds(8.0),
+        abs=1e-3,
+    )

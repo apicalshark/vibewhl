@@ -28,7 +28,7 @@ Small, zero-risk fixes addressing concrete friction points found in `src/vibewhl
 
 **Acceptance Criteria:**
 - `from vibewhl import configure_genre_console, instrument_catalog, effect_catalog` succeeds.
-- `Session.render(..., post_master_fx=FXChain().hard_cut(...))` produces exact `0.0` digital silence past the cut boundary with zero IIR crossover tail and valid true peak `<= ceiling_dbtp`.
+- `Session.render(..., post_master_fx=FXChain().hard_cut(...))` produces exact `0.0` digital silence past the end of the hard-cut fade (accounting for its default `15.0` ms `fade_ms` duration) with zero IIR crossover tail and valid true peak `<= ceiling_dbtp`.
 - `uv run pytest && uv run ruff check src tests` passes.
 
 ---
@@ -205,10 +205,12 @@ Enables authentic global music composition across Western, Electronic, Folk, and
 
 ## Phase 6 — Open DAW Interchange (Full MIDI + `.dawproject` XML)
 
-Enables lossless round-tripping with open DAWs (LYNX-SHARE, Bitwig Studio, Studio One) without proprietary binary reverse-engineering ([ADR 0009](docs/adr/0009-world-music-primitives-and-dawproject-interchange.md)).
+Enables structured interchange with open DAWs (LYNX-SHARE, Bitwig Studio, Studio One) without proprietary binary reverse-engineering ([ADR 0009](docs/adr/0009-world-music-primitives-and-dawproject-interchange.md)); features outside a target DAW's `.dawproject` importer (such as per-note expressions/slide in LYNX-SHARE) are lossy on round-trip.
 
 - [ ] **Upgrade `core/midi_io.py` (Full Type-1 MIDI I/O):**
-  - Preserve `CCEvent`s, `PitchBendEvent`s, piecewise `tempo_points` (multiple `set_tempo` meta events), and `MeterMap` (`time_signature` meta events) on both `import_midi` and `export_midi`.
+  - Preserve `CCEvent`s, `PitchBendEvent`s, `MeterMap` (`time_signature` meta events), and tempo maps on both `import_midi` and `export_midi`:
+    - `import_midi` preserves MIDI's stepwise `set_tempo` changes as zero-length step pairs `[(b, prev_bpm), (b, new_bpm)]` in `Timeline.tempo_points` so `Timeline.beats_to_seconds()` holds each tempo flat until the next `set_tempo` event.
+    - `export_midi` preserves stepwise jumps and approximates linearly interpolated `Timeline.tempo_points` ramps as discrete MIDI `set_tempo` events sampled at `tempo_step_beats` (default `0.25` beats) plus ramp endpoints.
 - [ ] **Implement `.dawproject` XML Import/Export (`core/dawproject.py`):**
   - Export `Session` (Tracks, Buses, Auxes, Timeline/Tempo/Meter, PatternClips/Notes/CCs, AudioClips embedded in zip, Volume/Pan AutomationLanes, basic EQ/Comp/Reverb device metadata) into a valid `.dawproject` archive (`project.xml` + `metadata.xml` + `audio/`).
   - Import `.dawproject` archives into a `vibewhl.Session` (mapping tracks, notes, audio clips, tempo/meter, and mixer gain/pan/automation).
