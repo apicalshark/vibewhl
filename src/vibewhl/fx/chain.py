@@ -1508,17 +1508,10 @@ class FXChain:
         # Pedalboard Delay is stateful. Rebuilding a processor for overlapping
         # modulation blocks resets its delay line and drops all feedback repeats.
         # Evaluate the delay recurrence continuously across the full buffer for
-        # varying feedback, varying mix, simultaneous curves, and constant overrides.
-        if stage.name == "delay" and set(varying) <= {"feedback", "mix"}:
-            eff_delay_sec = float(
-                const_overrides.get("delay_seconds", stage.get_param("delay_seconds"))
-            )
-            delay_samples = round(eff_delay_sec * SAMPLE_RATE)
-            if delay_samples <= 0:
-                return AudioBuffer(current.data.copy())
-            delayed = np.zeros_like(current.data)
+        # varying delay_seconds, feedback, mix, simultaneous curves, and constant overrides.
+        if stage.name == "delay" and set(varying) <= {"delay_seconds", "feedback", "mix"}:
             if "feedback" in varying:
-                feedback = np.clip(varying["feedback"], 0.0, 0.999)
+                feedback = np.clip(varying["feedback"], 0.0, 0.999).astype(np.float32, copy=False)
             else:
                 fb_val = float(
                     np.clip(
@@ -1528,19 +1521,65 @@ class FXChain:
                     )
                 )
                 feedback = np.full(n, fb_val, dtype=np.float32)
-            for start in range(delay_samples, n, delay_samples):
-                indices = np.arange(start, min(start + delay_samples, n))
-                previous = indices - delay_samples
-                delayed[:, indices] = (
-                    current.data[:, previous]
-                    + delayed[:, previous] * feedback[previous][np.newaxis, :]
-                )
             if "mix" in varying:
                 internal_mix = np.clip(varying["mix"], 0.0, 1.0)[np.newaxis, :]
             else:
                 internal_mix = float(
                     np.clip(const_overrides.get("mix", stage.get_param("mix")), 0.0, 1.0)
                 )
+
+            if "delay_seconds" not in varying:
+                eff_delay_sec = float(
+                    const_overrides.get("delay_seconds", stage.get_param("delay_seconds"))
+                )
+                delay_samples = round(eff_delay_sec * SAMPLE_RATE)
+                if delay_samples <= 0:
+                    return AudioBuffer(current.data.copy())
+                delayed = np.zeros_like(current.data, dtype=np.float32)
+                for start in range(delay_samples, n, delay_samples):
+                    indices = np.arange(start, min(start + delay_samples, n))
+                    previous = indices - delay_samples
+                    delayed[:, indices] = (
+                        current.data[:, previous]
+                        + delayed[:, previous] * feedback[previous][np.newaxis, :]
+                    )
+            else:
+                # Continuous time-varying delay line with linear interpolation so
+                # delay history persists across arbitrary delay lengths and curves.
+                in_data = current.data.astype(np.float32, copy=False)
+                delayed = np.zeros((2, n), dtype=np.float32)
+                delay_samps = np.maximum(0.0, varying["delay_seconds"].astype(np.float64)) * float(
+                    SAMPLE_RATE
+                )
+                for i in range(n):
+                    d = float(delay_samps[i])
+                    if d <= 0.0:
+                        delayed[0, i] = in_data[0, i]
+                        delayed[1, i] = in_data[1, i]
+                        continue
+                    src = i - d
+                    if src < 0.0:
+                        continue
+                    k0 = int(src)
+                    frac = src - k0
+                    if k0 >= i:
+                        delayed[0, i] = in_data[0, i]
+                        delayed[1, i] = in_data[1, i]
+                        continue
+                    fb0 = float(feedback[k0])
+                    v0_l = float(in_data[0, k0]) + float(delayed[0, k0]) * fb0
+                    v0_r = float(in_data[1, k0]) + float(delayed[1, k0]) * fb0
+                    if frac <= 0.0 or k0 + 1 >= i:
+                        delayed[0, i] = v0_l
+                        delayed[1, i] = v0_r
+                    else:
+                        k1 = k0 + 1
+                        fb1 = float(feedback[k1])
+                        v1_l = float(in_data[0, k1]) + float(delayed[0, k1]) * fb1
+                        v1_r = float(in_data[1, k1]) + float(delayed[1, k1]) * fb1
+                        w0 = 1.0 - frac
+                        delayed[0, i] = w0 * v0_l + frac * v1_l
+                        delayed[1, i] = w0 * v0_r + frac * v1_r
             plugin_out = (
                 current.data.astype(np.float32) * (1.0 - internal_mix)
                 + delayed.astype(np.float32) * internal_mix

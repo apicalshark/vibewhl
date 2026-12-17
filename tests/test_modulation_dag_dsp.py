@@ -1395,3 +1395,71 @@ def test_multiband_saturator_partial_mix_phase_aligned() -> None:
     in_rms = AudioBuffer(tone.data[:, 4096:]).rms_dbfs()
     out_rms = AudioBuffer(out.data[:, 4096:]).rms_dbfs()
     assert abs(out_rms - in_rms) < 1.0
+
+
+def test_delay_varying_delay_seconds_preserves_history_and_mix_feedback() -> None:
+    # Impulse at sample 10 in a 0.25 s (12,000-sample) buffer.
+    # Delay starts at 0.0625 s (3,000 samples > 2,048-sample OLA block) and jumps
+    # to 0.125 s (6,000 samples) at sample 4,000 (after the first echo at 3,010).
+    n = 12_000
+    imp = AudioBuffer(np.zeros((2, n), dtype=np.float32))
+    imp.data[:, 10] = 0.8
+
+    delay_curve = np.full(n, 0.0625, dtype=np.float32)
+    delay_curve[4000:] = 0.125
+    mix_curve = np.full(n, 0.5, dtype=np.float32)
+    mix_curve[2000:3500] = 0.75
+    mix_curve[5000:] = 0.25
+    fb_curve = np.full(n, 0.5, dtype=np.float32)
+    fb_curve[3500:] = 0.4
+
+    # 1. Simultaneous delay_seconds + mix + feedback curves.
+    ch = (
+        FXChain()
+        .delay(delay_seconds=0.02, feedback=0.2, mix=0.1)
+        .modulate_param(0, "delay_seconds", delay_curve, mode="replace")
+        .modulate_param(0, "mix", mix_curve, mode="replace")
+        .modulate_param(0, "feedback", fb_curve, mode="replace")
+    )
+    out = ch.process(imp)
+
+    # Independent expected values:
+    # - Dry impulse at 10 with mix=0.5 -> 0.8 * (1 - 0.5) = 0.4
+    # - First echo at 10 + 3000 = 3010 with mix=0.75 -> 0.8 * 0.75 = 0.6
+    # - Second echo at 3010 + 6000 = 9010 uses delayed[3010] * fb[3010] = 0.8 * 0.5 = 0.4
+    #   with mix=0.25 -> 0.4 * 0.25 = 0.1
+    assert float(out.data[0, 10]) == pytest.approx(0.4, abs=1e-5)
+    assert float(out.data[0, 3010]) == pytest.approx(0.6, abs=1e-5)
+    assert float(out.data[0, 9010]) == pytest.approx(0.1, abs=1e-5)
+
+    # 2. Stage mix scales the wet path on top of internal mix.
+    ch_stage_mix = (
+        FXChain()
+        .delay(delay_seconds=0.02, feedback=0.2, mix=0.1, stage_mix=0.5)
+        .modulate_param(0, "delay_seconds", delay_curve, mode="replace")
+        .modulate_param(0, "mix", mix_curve, mode="replace")
+        .modulate_param(0, "feedback", fb_curve, mode="replace")
+    )
+    out_sm = ch_stage_mix.process(imp)
+    assert float(out_sm.data[0, 10]) == pytest.approx(0.5 * 0.8 + 0.5 * 0.4, abs=1e-5)
+    assert float(out_sm.data[0, 3010]) == pytest.approx(0.5 * 0.6, abs=1e-5)
+
+    # 3. Bypassed stage returns input unchanged.
+    ch_bypass = (
+        FXChain()
+        .delay(delay_seconds=0.02, feedback=0.2, mix=0.1, enabled=False)
+        .modulate_param(0, "delay_seconds", delay_curve, mode="replace")
+    )
+    assert np.array_equal(ch_bypass.process(imp).data, imp.data)
+
+    # 4. Constant delay_seconds override with varying mix preserves echo timing.
+    ch_const_d = (
+        FXChain()
+        .delay(delay_seconds=0.02, feedback=0.5, mix=0.5)
+        .modulate_param(0, "delay_seconds", np.full(n, 0.0625, dtype=np.float32), mode="replace")
+        .modulate_param(0, "mix", mix_curve, mode="replace")
+    )
+    out_cd = ch_const_d.process(imp)
+    assert float(out_cd.data[0, 10]) == pytest.approx(0.4, abs=1e-5)
+    assert float(out_cd.data[0, 3010]) == pytest.approx(0.6, abs=1e-5)
+    assert float(out_cd.data[0, 6010]) == pytest.approx(0.4 * 0.25, abs=1e-5)
