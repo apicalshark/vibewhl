@@ -17,7 +17,6 @@ from pathlib import Path
 import numpy as np
 
 from vibewhl.assets import (
-    BANK_MANIFEST_FILENAME,
     SFZ_BANK_REGISTRY,
     STUDIO_SOUNDFONT,
     ensure_sfz_bank,
@@ -72,23 +71,15 @@ class StudioBundle:
     def _sfz_bank_dir(bank_name: str | Path, cache_dir: str | Path | None = None) -> Path:
         """Resolve a bank directory without downloading when it already exists on disk."""
         candidate = Path(bank_name)
-        if candidate.is_dir():
-            return candidate
+        name = str(bank_name)
+        if name not in SFZ_BANK_REGISTRY and candidate.is_dir():
+            return candidate.resolve()
+        if name in SFZ_BANK_REGISTRY:
+            # Registry names always refer to the managed, version-checked bank.
+            # Pass a directory path explicitly to opt into local patch loading.
+            return ensure_sfz_bank(name, cache_dir=cache_dir)
         local = get_assets_dir(cache_dir, create=False) / "sfz" / str(bank_name)
         if local.is_dir() and any(local.rglob("*.sfz")):
-            # Use in place unless a version manifest proves the bank stale
-            # (legacy/fake banks without a manifest are used as-is).
-            manifest = local / BANK_MANIFEST_FILENAME
-            spec = SFZ_BANK_REGISTRY.get(str(bank_name))
-            if manifest.exists() and spec is not None:
-                import json
-
-                try:
-                    version = json.loads(manifest.read_text(encoding="utf-8")).get("version")
-                except (OSError, json.JSONDecodeError, AttributeError):
-                    version = None
-                if version != spec.version:
-                    return ensure_sfz_bank(str(bank_name), cache_dir=cache_dir)
             return local
         return ensure_sfz_bank(str(bank_name), cache_dir=cache_dir)
 
@@ -120,12 +111,12 @@ class StudioBundle:
         Exact stem matches win, then shortest matching path. Raises
         ``FileNotFoundError`` listing available patch stems when nothing matches.
         """
-        patches = StudioBundle.list_sfz_patches(bank_name, cache_dir=cache_dir)
-        bank_dir = StudioBundle._sfz_bank_dir(bank_name, cache_dir=cache_dir)
         q = query.strip().lower()
         q = q.removesuffix(".sfz")
         if not q:
             raise ValueError("SFZ patch query must be non-empty")
+        bank_dir = StudioBundle._sfz_bank_dir(bank_name, cache_dir=cache_dir)
+        patches = sorted(bank_dir.rglob("*.sfz"))
 
         def _score(p: Path) -> tuple[int, int, str] | None:
             stem = p.stem.lower()

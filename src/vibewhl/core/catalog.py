@@ -23,6 +23,8 @@ def _param_meta(fn: Any) -> list[dict[str, Any]]:
     for name, param in sig.parameters.items():
         if name in ("self", "cls"):
             continue
+        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+            continue
         ann = "" if param.annotation is inspect.Parameter.empty else str(param.annotation)
         choices: list[str] | None = None
         m = _LITERAL_RE.search(ann)
@@ -339,8 +341,9 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     ]
     for name, category, fn in extras:
         doc = (inspect.getdoc(fn) or "").splitlines()
-        entries[name] = {
-            "name": name,
+        key = f"standalone:{name}" if name in entries else name
+        entries[key] = {
+            "name": key,
             "kind": "standalone",
             "category": category,
             "tags": [category],

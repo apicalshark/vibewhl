@@ -823,7 +823,7 @@ def dynamic_eq(
     band = signal.lfilter(b, a, x, axis=1)
 
     if trigger is not None:
-        t_arr = trigger.data.astype(np.float64)
+        t_arr = trigger.data[:, :n].astype(np.float64)
         if t_arr.shape[1] < n:
             t_arr = np.pad(t_arr, ((0, 0), (0, n - t_arr.shape[1])))
         elif t_arr.shape[1] > n:
@@ -863,6 +863,9 @@ def dynamic_eq(
     blk_pos = np.arange(n_blocks, dtype=np.float64) * hop + (hop * 0.5)
     g_sample = np.interp(np.arange(n, dtype=np.float64), blk_pos, gain_blk)
 
+    if np.all(g_sample >= 1.0 - 1e-12):
+        return AudioBuffer(buf.data.copy())
+
     # Subtractive dynamic bell: 0 dB change when g == 1.0, exact bell cut when g < 1.0
     out = x - (1.0 - g_sample)[np.newaxis, :] * band
-    return AudioBuffer(np.clip(out, -4.0, 4.0).astype(np.float32))
+    return AudioBuffer(out.astype(np.float32))

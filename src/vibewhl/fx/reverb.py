@@ -377,11 +377,7 @@ def shimmer_reverb(
     key = str(preset).strip().lower()
     is_super = key in ("super", "supermassive", "super_massive", "massive")
     rt60_eff = max(float(rt60_sec), 7.0 if is_super else 2.5)
-    shift_eff = (
-        float(shift_semitones)
-        if (not is_super or abs(float(shift_semitones)) > 1e-6)
-        else 12.0
-    )
+    shift_eff = float(shift_semitones)
 
     wet_arr = _run_faust_shimmer_reverb(
         buf,

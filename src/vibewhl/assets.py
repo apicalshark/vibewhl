@@ -478,22 +478,38 @@ def ensure_ir(
 
     spec = IR_REGISTRY[name]
     dest = get_assets_dir(cache_dir, create=True) / "irs" / spec.filename
+    def valid_audio(path: Path) -> bool:
+        try:
+            import soundfile as sf
+
+            info = sf.info(str(path))
+            return info.frames > 0 and info.channels in (1, 2, 4) and info.samplerate > 0
+        except (OSError, RuntimeError, ValueError):
+            return False
+
     if (
         not force
         and dest.exists()
         and dest.stat().st_size >= spec.min_bytes
         and (spec.sha256 is None or _sha256_file(dest) == spec.sha256.lower())
+        and valid_audio(dest)
     ):
         return dest
-
-    path, _ = _download_atomic(
-        spec.url,
-        dest,
-        min_bytes=spec.min_bytes,
-        sha256=spec.sha256,
-        mirrors=spec.mirrors,
-    )
-    return path
+    candidate = dest.with_suffix(dest.suffix + ".candidate")
+    try:
+        _download_atomic(
+            spec.url,
+            candidate,
+            min_bytes=spec.min_bytes,
+            sha256=spec.sha256,
+            mirrors=spec.mirrors,
+        )
+        if not valid_audio(candidate):
+            raise RuntimeError(f"Downloaded OpenAIR IR '{name}' is not a decodable mono/stereo/true-stereo audio file.")
+        candidate.replace(dest)
+        return dest
+    finally:
+        candidate.unlink(missing_ok=True)
 
 
 def list_soundbanks(cache_dir: str | Path | None = None) -> dict[str, dict[str, str | bool]]:

@@ -144,7 +144,9 @@ def console_strip(
 
     Signal path: HPF -> LPF -> four-band EQ -> stereo VCA compressor ->
     makeup gain -> optional transformer warmth. Set ``ratio=1.0`` and all
-    EQ/warmth to zero for a unity-gain bypass configuration.
+    EQ/warmth to zero, ``hpf_hz <= 20``, ``lpf_hz >= 20000``, and
+    ``makeup_db=0`` for a unity-gain configuration. Use ``mix=0`` for a
+    guaranteed dry bypass.
     """
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)

@@ -52,7 +52,6 @@ def transient_shaper(
     """
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
-    del ceiling_db
     x = buf.data.astype(np.float64)
     if abs(float(attack)) < 1e-12 and abs(float(sustain)) < 1e-12:
         return AudioBuffer(buf.data.copy())
@@ -81,6 +80,10 @@ def transient_shaper(
     ) * 6.0 * sus_sig
     gain_lin = np.power(10.0, np.clip(gain_db, -12.0, 12.0) / 20.0)
     shaped = x * gain_lin[np.newaxis, :]
+    peak = float(np.max(np.abs(shaped))) if shaped.size else 0.0
+    ceiling = float(10.0 ** (float(ceiling_db) / 20.0))
+    if peak > ceiling > 0.0:
+        shaped *= ceiling / peak
     return AudioBuffer(shaped.astype(np.float32))
 
 

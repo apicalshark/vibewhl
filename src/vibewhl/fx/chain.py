@@ -200,13 +200,17 @@ class FXStage:
                 f"FX stage '{self.name}' has no parameter '{param}'. "
                 f"Available: {', '.join(self.params) or '(none)'}"
             )
-        self.params[key] = float(value)
-        if key == "mix" and self.mix <= 0.0 and float(value) > 0.0:
-            self.mix = 1.0
+        next_params = dict(self.params)
+        next_params[key] = float(value)
         if self.method_name is not None:
-            self.processor = _build_method_processor(self.method_name, dict(self.params))
+            processor = _build_method_processor(self.method_name, next_params)
         elif self.is_plugin:
-            setattr(self.processor, key, float(value))
+            processor = copy.deepcopy(self.processor)
+            setattr(processor, key, float(value))
+        else:
+            raise KeyError(f"FX stage '{self.name}' does not support parameter updates")
+        self.processor = processor
+        self.params = next_params
         return self
 
     def make_processor(self, overrides: dict[str, float] | None = None) -> Any:
@@ -235,6 +239,12 @@ class FXStage:
         raise KeyError(f"FX stage '{self.name}' does not expose modulatable parameters")
 
     def fresh_stage(self, overrides: dict[str, float] | None = None) -> FXStage:
+        params = dict(self.params)
+        for raw_key, value in (overrides or {}).items():
+            key = self.param_name(raw_key)
+            if key not in params:
+                raise KeyError(f"FX stage '{self.name}' has no parameter '{raw_key}'.")
+            params[key] = float(value)
         return FXStage(
             processor=self.make_processor(overrides),
             is_plugin=self.is_plugin,
@@ -242,7 +252,7 @@ class FXStage:
             enabled=True,
             mix=1.0,
             method_name=self.method_name,
-            params=dict(self.params),
+            params=params,
         )
 
 
@@ -347,7 +357,7 @@ _PARAM_ALIASES: dict[str, dict[str, str]] = {
         "attack": "attack_ms",
         "release": "release_ms",
     },
-    "delay": {"time": "delay_seconds", "delay": "delay_seconds", "wet": "mix", "dry": "mix"},
+    "delay": {"time": "delay_seconds", "delay": "delay_seconds", "wet": "mix"},
     "reverb": {
         "wet": "wet_level",
         "dry": "dry_level",
@@ -1396,17 +1406,17 @@ class FXChain:
 
     @staticmethod
     def _apply_stage_mix(stage: FXStage, dry: AudioBuffer, wet: AudioBuffer) -> AudioBuffer:
-        wet = wet.pad_or_trim(dry.num_samples)
-        if stage.mix < 1.0:
-            m = float(np.clip(stage.mix, 0.0, 1.0))
-            out = dry.data.astype(np.float32) * (1.0 - m) + wet.data.astype(np.float32) * m
-            return AudioBuffer(out.astype(np.float32))
-        return wet
+        if stage.mix >= 1.0:
+            return wet
+        m = float(np.clip(stage.mix, 0.0, 1.0))
+        wet_aligned = wet.pad_or_trim(dry.num_samples)
+        out = dry.data.astype(np.float32) * (1.0 - m) + wet_aligned.data.astype(np.float32) * m
+        return AudioBuffer(out.astype(np.float32))
 
     def _process_stage(self, stage: FXStage, current: AudioBuffer) -> AudioBuffer:
         if not stage.enabled or stage.mix <= 0.0 or current.num_samples == 0:
             return current
-        return stage.process(current).pad_or_trim(current.num_samples)
+        return stage.process(current)
 
     def _process_stage_modulated(
         self,
@@ -1453,6 +1463,7 @@ class FXChain:
         hop = min(1024, max(64, n // 4 if n >= 256 else 64))
         if n <= 64:
             overrides = {p: float(v[0]) for p, v in varying.items()}
+            overrides = {**const_overrides, **overrides}
             try:
                 temp = stage.fresh_stage(overrides)
                 wet = self._process_stage(temp, current)
@@ -1525,6 +1536,8 @@ class FXChain:
                 tl = timeline or entry.get("timeline") or _TL(bpm=120.0)
                 idx = int(entry["stage"])
                 stage = self._stages[idx]
+                if not stage.enabled:
+                    continue
                 source = entry["source"]
                 trigger = entry.get("trigger")
                 # Determine N from explicit render length, entry override, or source span.
@@ -1662,9 +1675,10 @@ class _ParallelDescriptor:
         raise AttributeError("FXChain.parallel is read-only")
 
 
-FXChain.parallel = _ParallelDescriptor()  # type: ignore[assignment]
-FXChain.add_parallel = FXChain.parallel  # type: ignore[attr-defined]
-FXChain.split_parallel = FXChain.parallel  # type: ignore[attr-defined]
+_parallel_descriptor = _ParallelDescriptor()
+FXChain.parallel = _parallel_descriptor  # type: ignore[assignment]
+FXChain.add_parallel = _parallel_descriptor  # type: ignore[attr-defined]
+FXChain.split_parallel = _parallel_descriptor  # type: ignore[attr-defined]
 
 
 # Keep original unwrapped stage methods for rebuilding parameterized stage processors.
@@ -1731,13 +1745,8 @@ def _wrap_stage_methods() -> None:
             def wrapped(self: FXChain, *args: Any, **kwargs: Any) -> Any:
                 enabled = bool(kwargs.pop("enabled", True))
                 stage_mix = kwargs.pop("stage_mix", None)
-                internal_mix = None
-                if "mix" in kwargs:
-                    if has_mix:
-                        internal_mix = kwargs.get("mix")
-                    else:
-                        if stage_mix is None:
-                            stage_mix = kwargs.pop("mix")
+                if "mix" in kwargs and not has_mix and stage_mix is None:
+                    stage_mix = kwargs.pop("mix")
                 try:
                     bound = signature.bind(self, *args, **kwargs)
                     bound.apply_defaults()
@@ -1752,8 +1761,6 @@ def _wrap_stage_methods() -> None:
                         slot.method_name = method_name
                         slot.name = method_name
                         slot.params = dict(params)
-                    if internal_mix is not None and float(internal_mix) == 0.0:
-                        slot.mix = 0.0
                     if not enabled:
                         slot.enabled = False
                     if stage_mix is not None:

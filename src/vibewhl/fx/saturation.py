@@ -23,8 +23,8 @@ def _split_lr4(data: np.ndarray, crossover_hz: Sequence[float]) -> list[np.ndarr
     freqs = [float(f) for f in crossover_hz]
     if len(freqs) != 3:
         raise ValueError(f"multiband_saturator requires exactly 3 crossover frequencies, got {len(freqs)}")
-    if not (0.0 < freqs[0] < freqs[1] < freqs[2] < SAMPLE_RATE * 0.45):
-        raise ValueError(f"crossover_hz must be strictly ascending below Nyquist, got {freqs}")
+    if not (20.0 <= freqs[0] < freqs[1] < freqs[2] < SAMPLE_RATE * 0.45):
+        raise ValueError(f"crossover_hz must be strictly ascending in 20 Hz..Nyquist, got {freqs}")
 
     def _lp(x: np.ndarray, fc: float) -> np.ndarray:
         sos = _lr_sos(fc, high=False)
@@ -34,12 +34,19 @@ def _split_lr4(data: np.ndarray, crossover_hz: Sequence[float]) -> list[np.ndarr
         sos = _lr_sos(fc, high=True)
         return signal.sosfilt(sos, signal.sosfilt(sos, x, axis=1), axis=1)
 
+    def _allpass(x: np.ndarray, fc: float) -> np.ndarray:
+        # Complementary LR4 low/high outputs have unity magnitude and the
+        # matching phase response needed for branches that skipped this split.
+        return _lp(x, fc) + _hp(x, fc)
+
     bone = _lp(data, freqs[0])
     rest1 = _hp(data, freqs[0])
     btwo = _lp(rest1, freqs[1])
     rest2 = _hp(rest1, freqs[1])
     bthree = _lp(rest2, freqs[2])
     bfour = _hp(rest2, freqs[2])
+    bone = _allpass(_allpass(bone, freqs[1]), freqs[2])
+    btwo = _allpass(btwo, freqs[2])
     return [bone, btwo, bthree, bfour]
 
 

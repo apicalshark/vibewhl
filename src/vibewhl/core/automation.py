@@ -75,6 +75,40 @@ class AutomationLane:
 
         return out.astype(np.float32)
 
+    def slice(self, start_beat: float, end_beat: float, timeline: Timeline | None = None) -> AutomationLane:
+        """Return the lane over ``[start_beat, end_beat]``, rebased to beat zero."""
+        if end_beat <= start_beat:
+            return AutomationLane(curve=self.curve)
+        if not self.points:
+            return AutomationLane(curve=self.curve)
+        tl = timeline or Timeline()
+        pts = sorted(self.points, key=lambda point: point.beat)
+        # Evaluate at boundaries and preserve every interior breakpoint.  A
+        # single retained interior point is not enough to describe the slice.
+        def value_at(beat: float) -> float:
+            if len(pts) == 1 or beat <= pts[0].beat:
+                return float(pts[0].value)
+            if beat >= pts[-1].beat:
+                return float(pts[-1].value)
+            right = next(i for i, point in enumerate(pts) if point.beat >= beat)
+            a, b = pts[right - 1], pts[right]
+            if self.curve == "step":
+                return float(a.value)
+            xa, xb = tl.beats_to_samples(a.beat), tl.beats_to_samples(b.beat)
+            x = tl.beats_to_samples(beat)
+            t = 0.0 if xb == xa else (x - xa) / (xb - xa)
+            if self.curve == "smooth":
+                t = t * t * (3.0 - 2.0 * t)
+            return float(a.value + t * (b.value - a.value))
+
+        selected = [AutomationPoint(0.0, value_at(start_beat))]
+        selected.extend(
+            AutomationPoint(float(p.beat - start_beat), float(p.value))
+            for p in pts if start_beat < p.beat < end_beat
+        )
+        selected.append(AutomationPoint(float(end_beat - start_beat), value_at(end_beat)))
+        return AutomationLane(points=selected, curve=self.curve)
+
 
 def apply_volume_automation(
     buf: AudioBuffer,
@@ -85,6 +119,8 @@ def apply_volume_automation(
     if buf.num_samples == 0 or not lane.points:
         return AudioBuffer(buf.data.copy())
     db_curve = lane.evaluate(timeline, buf.num_samples, default=0.0)
+    if db_curve.size == 0:
+        return AudioBuffer(buf.data.copy())
     lin = (10.0 ** (db_curve / 20.0)).astype(np.float32)
     return AudioBuffer(buf.data * lin[np.newaxis, :])
 
@@ -98,6 +134,8 @@ def apply_pan_automation(
     if buf.num_samples == 0 or not lane.points:
         return AudioBuffer(buf.data.copy())
     pan_curve = np.clip(lane.evaluate(timeline, buf.num_samples, default=0.0), -1.0, 1.0)
+    if pan_curve.size == 0:
+        return AudioBuffer(buf.data.copy())
     angles = (pan_curve + 1.0) * (np.pi / 4.0)
     gl = (np.cos(angles) * np.sqrt(2.0)).astype(np.float32)
     gr = (np.sin(angles) * np.sqrt(2.0)).astype(np.float32)
@@ -114,6 +152,8 @@ def apply_width_automation(
     if buf.num_samples == 0 or not lane.points:
         return AudioBuffer(buf.data.copy())
     width = np.clip(lane.evaluate(timeline, buf.num_samples, default=1.0), 0.0, 2.5)
+    if width.size == 0:
+        return AudioBuffer(buf.data.copy())
     mid = 0.5 * (buf.data[0] + buf.data[1])
     side = 0.5 * (buf.data[0] - buf.data[1]) * width.astype(np.float32)
     return AudioBuffer(np.vstack([mid + side, mid - side]).astype(np.float32))

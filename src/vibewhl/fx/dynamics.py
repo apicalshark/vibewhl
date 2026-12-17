@@ -60,7 +60,9 @@ def optical_leveler(
     att = float(np.exp(-dt / max(1e-6, eff_attack * 0.001)))
     rel_fast = float(np.exp(-dt / max(1e-6, float(release_ms) * 0.001)))
     rel_slow = float(np.exp(-dt / max(1e-6, float(slow_release_ms) * 0.001)))
-    slope = 1.0 - 1.0 / max(1.0, eff_ratio)
+    # The detector observes the already-compressed output. Convert the desired
+    # input/output slope into the feedback-domain slope (ratio - 1).
+    slope = max(0.0, eff_ratio - 1.0)
     knee_db = 4.0
 
     env_fast = 0.0
@@ -87,12 +89,12 @@ def optical_leveler(
         env = 0.62 * env_fast + 0.38 * env_slow
         lvl_db = 20.0 * np.log10(max(env, 1e-12))
         over = lvl_db - float(threshold_db)
-        if abs(over) < knee_db * 0.5:
-            target_gr = -slope * ((over + knee_db * 0.5) ** 2) / (2.0 * knee_db)
-        elif over > 0.0:
-            target_gr = -slope * over
-        else:
+        if over <= -knee_db * 0.5:
             target_gr = 0.0
+        elif over < knee_db * 0.5:
+            target_gr = -slope * ((over + knee_db * 0.5) ** 2) / (2.0 * knee_db)
+        else:
+            target_gr = -slope * over
         # Opto gain-reduction smoothing (no overshoot; slower release in dB).
         if target_gr < smooth_gr_db:
             smooth_gr_db = att * smooth_gr_db + (1.0 - att) * target_gr
@@ -111,13 +113,11 @@ def optical_leveler(
         h = float(np.clip(harmonics, 0.0, 0.5))
         # Only colour where the opto cell is actively compressing.
         gr_norm = np.clip(np.abs(gain_db) / 12.0, 0.0, 1.0)
-        colored = x + h * gr_norm[np.newaxis, :] * (
-            np.tanh(x * 1.2) - x + 0.15 * (np.tanh(x) ** 2) * np.sign(x)
-        )
-        x = colored
-
-    # Remove any tiny DC introduced by asymmetric harmonics.
-    x = x - np.mean(x, axis=1, keepdims=True)
+        even = 0.15 * (np.tanh(x) ** 2)
+        color = h * gr_norm[np.newaxis, :] * (np.tanh(x * 1.2) - x + even)
+        # Remove only DC created by the even-order coloration term.
+        color -= np.mean(h * gr_norm[np.newaxis, :] * even, axis=1, keepdims=True)
+        x = x + color
 
     m = float(np.clip(mix, 0.0, 1.0))
     out = (1.0 - m) * dry + m * x

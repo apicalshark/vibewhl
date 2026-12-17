@@ -89,6 +89,7 @@ class Preset(BaseModel):
     notes: list[NoteSpec] = Field(default_factory=list)
     cc_events: list[CCSpec] = Field(default_factory=list)
     pitch_bends: list[PitchBendSpec] = Field(default_factory=list)
+    length_beats: float | None = Field(default=None, ge=0.0)
 
 
 def save_preset(preset: Preset, path: str | Path) -> Path:
@@ -178,6 +179,7 @@ def pattern_from_preset(preset: Preset) -> Pattern:
         name=preset.name,
         cc_events=[CCEvent(**e.model_dump()) for e in preset.cc_events],
         pitch_bends=[PitchBendEvent(**e.model_dump()) for e in preset.pitch_bends],
+        length_beats=preset.length_beats,
     )
 
 
@@ -190,4 +192,5 @@ def preset_from_pattern(pattern: Pattern, name: str | None = None, *, tags: list
         notes=[NoteSpec(**n.model_dump()) for n in pattern.notes],
         cc_events=[CCSpec(**e.model_dump()) for e in pattern.cc_events],
         pitch_bends=[PitchBendSpec(**e.model_dump()) for e in pattern.pitch_bends],
+        length_beats=pattern.length_beats,
     )

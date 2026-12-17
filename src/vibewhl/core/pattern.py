@@ -62,15 +62,37 @@ def slice_notes_to_window(
         new_end = min(n_end, end_beat)
         if new_end - new_start <= 0:
             continue
-        out.append(
-            n.model_copy(
-                deep=True,
-                update={
-                    "start_beat": new_start - start_beat,
-                    "duration_beats": new_end - new_start,
-                },
+        update: dict[str, Any] = {
+            "start_beat": new_start - start_beat,
+            "duration_beats": new_end - new_start,
+        }
+        if n.expression is not None:
+            from vibewhl.core.timeline import NoteExpression
+
+            offset_start = new_start - n.start_beat
+            offset_end = new_end - n.start_beat
+
+            def crop_curve(
+                points: list[tuple[float, float]], curve_start: float, curve_end: float
+            ) -> list[tuple[float, float]]:
+                if not points:
+                    return []
+                ordered = sorted((float(x), float(y)) for x, y in points)
+                xs = np.asarray([x for x, _ in ordered])
+                ys = np.asarray([y for _, y in ordered])
+                inside = [(x - curve_start, y) for x, y in ordered if curve_start < x < curve_end]
+                boundaries = [
+                    (0.0, float(np.interp(curve_start, xs, ys))),
+                    (curve_end - curve_start, float(np.interp(curve_end, xs, ys))),
+                ]
+                return [boundaries[0], *inside, boundaries[1]]
+
+            update["expression"] = NoteExpression(
+                pitch=crop_curve(n.expression.pitch, offset_start, offset_end),
+                timbre=crop_curve(n.expression.timbre, offset_start, offset_end),
+                pressure=crop_curve(n.expression.pressure, offset_start, offset_end),
             )
-        )
+        out.append(n.model_copy(deep=True, update=update))
     out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
     return out
 
@@ -104,9 +126,10 @@ class Pattern:
         """Explicit length if set, else the last note end (0.0 when empty)."""
         if self.length_beats is not None:
             return float(self.length_beats)
-        if not self.notes:
-            return 0.0
-        return max(n.start_beat + n.duration_beats for n in self.notes)
+        event_ends = [n.start_beat + n.duration_beats for n in self.notes]
+        event_ends.extend(e.beat for e in self.cc_events)
+        event_ends.extend(e.beat for e in self.pitch_bends)
+        return max(event_ends, default=0.0)
 
     # Duration alias (musical length of this pattern in beats).
     @property
@@ -557,7 +580,8 @@ class Pattern:
                 )
             )
         notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
-        return cls(notes=notes, name=name)
+        grid_length = float(start_beat) + max((len(row) for row in rows), default=0) * float(step_beats)
+        return cls(notes=notes, name=name, length_beats=max(grid_length, max((e.start_beat + e.duration_beats for e in notes), default=0.0)))
 
     @classmethod
     def euclidean(
@@ -585,7 +609,9 @@ class Pattern:
         if rotation:
             k = int(rotation) % len(bits)
             bits = bits[k:] + bits[:k]
-        cells: list[Any] = [None if b == 0 else _coerce_pitch(pitch) for b in bits]
+        # A note at MIDI pitch 0 is still a hit. Dict cells distinguish it
+        # from numeric zero, which remains the step-grid rest marker.
+        cells: list[Any] = [None if b == 0 else {"pitch": _coerce_pitch(pitch)} for b in bits]
         return cls.from_steps(
             cells,
             step_beats=step_beats,

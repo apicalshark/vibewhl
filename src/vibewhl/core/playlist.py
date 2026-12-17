@@ -16,7 +16,7 @@ from typing import Any
 
 import numpy as np
 
-from vibewhl.core.automation import AutomationLane, AutomationPoint
+from vibewhl.core.automation import AutomationLane
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.pattern import Pattern, slice_notes_to_window
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
@@ -489,6 +489,8 @@ def expand_pattern_clip(
                 "start_beat": n.start_beat + float(clip.start_beat),
                 "pitch": new_pitch,
                 "velocity": vel,
+                "chance": 1.0,
+                "velocity_range": 0,
             },
         )
         if follow_chords and chord_lane is not None:
@@ -500,12 +502,12 @@ def expand_pattern_clip(
     cc = [
         e.model_copy(deep=True, update={"beat": e.beat - lo + float(clip.start_beat)})
         for e in resolved.cc_events
-        if lo <= e.beat < hi
+        if lo <= e.beat <= hi and (clip.length_beats is None or e.beat < hi)
     ]
     bends = [
         e.model_copy(deep=True, update={"beat": e.beat - lo + float(clip.start_beat)})
         for e in resolved.pitch_bends
-        if lo <= e.beat < hi
+        if lo <= e.beat <= hi and (clip.length_beats is None or e.beat < hi)
     ]
     out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
     return out, cc, bends
@@ -786,11 +788,17 @@ class Playlist:
                             "Playlist.slice_range() does not support warped AudioClips; "
                             "render/bounce the clip first or slice without warp"
                         )
-                    pre_src = (tl.beats_to_seconds(lo) - tl.beats_to_seconds(cs)) * float(clip.stretch_rate)
-                    post_src = (tl.beats_to_seconds(ce) - tl.beats_to_seconds(hi)) * float(clip.stretch_rate)
                     assert isinstance(clip.source, AudioBuffer)
+                    source_end_sec = float(clip.trim_start_sec) + clip._trimmed_seconds
+                    audible_end_sec = tl.beats_to_seconds(cs) + clip._trimmed_seconds / float(clip.stretch_rate)
+                    audible_end_beat = _seconds_to_beats(tl, audible_end_sec)
+                    audible_hi = min(hi, audible_end_beat)
+                    if audible_hi <= lo:
+                        continue
+                    pre_src = (tl.beats_to_seconds(lo) - tl.beats_to_seconds(cs)) * float(clip.stretch_rate)
+                    post_src = (tl.beats_to_seconds(audible_end_beat) - tl.beats_to_seconds(audible_hi)) * float(clip.stretch_rate)
                     src_dur = clip.source.duration_seconds
-                    trim_end0 = src_dur if clip.trim_end_sec is None else float(clip.trim_end_sec)
+                    trim_end0 = min(src_dur, source_end_sec)
                     if clip.reverse:
                         trim_start = max(0.0, float(clip.trim_start_sec) + post_src)
                         trim_end = min(src_dur, trim_end0 - pre_src)
@@ -810,14 +818,7 @@ class Playlist:
                     out.add_clip(track, new_clip)
                 elif isinstance(clip, AutomationClip):
                     rel_lo = lo - cs
-                    lane = AutomationLane(
-                        points=[
-                            AutomationPoint(beat=p.beat - rel_lo, value=p.value)
-                            for p in clip.lane.points
-                            if rel_lo <= p.beat < rel_lo + (hi - lo)
-                        ],
-                        curve=clip.lane.curve,
-                    )
+                    lane = clip.lane.slice(rel_lo, rel_lo + (hi - lo), tl)
                     out.add_clip(
                         track,
                         AutomationClip(lane=lane, target=clip.target, start_beat=lo - ws, length_beats=hi - lo),

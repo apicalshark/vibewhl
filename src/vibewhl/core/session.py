@@ -9,6 +9,7 @@ Inspired by professional studio consoles and studio console's mix engine:
 
 from __future__ import annotations
 
+import copy
 import os
 import re
 import tempfile
@@ -89,6 +90,7 @@ class ModulationRoute:
     min_value: float | None = None
     max_value: float | None = None
     trigger: Any = None
+    sample_range: tuple[int, int] | None = None
 
 
 SendsSpec = Mapping[str, float | SendRoute] | Sequence[SendRoute] | None
@@ -119,7 +121,7 @@ def _normalize_sends(sends: SendsSpec) -> dict[str, SendRoute]:
                 sc = bool(value[2]) if len(value) > 2 else False
                 out[key_s] = SendRoute(target=key_s, gain_db=gain, pre_fader=pre, sidechain_only=sc)
             elif isinstance(value, Mapping):
-                out[key_s] = SendRoute(
+                route = SendRoute(
                     target=str(value.get("target", key_s) or key_s),
                     gain_db=float(value.get("gain_db", value.get("gain", 0.0))),
                     pre_fader=bool(value.get("pre_fader", value.get("pre", False))),
@@ -127,6 +129,7 @@ def _normalize_sends(sends: SendsSpec) -> dict[str, SendRoute]:
                         value.get("sidechain_only", value.get("sidechain", False))
                     ),
                 )
+                out[route.target] = route
             else:
                 raise TypeError(f"Invalid send spec for '{key}': {type(value).__name__}")
         return out
@@ -148,8 +151,8 @@ def _snapshot_sends(sends: SendsSpec) -> Any:
     if sends is None:
         return {}
     if isinstance(sends, Mapping):
-        return dict(sends)
-    return list(sends)
+        return copy.deepcopy(dict(sends))
+    return copy.deepcopy(list(sends))
 
 
 @dataclass
@@ -173,10 +176,10 @@ class Track:
     sends: dict[str, float | SendRoute] | list[SendRoute] = field(default_factory=dict)
     volume_automation: AutomationLane | None = None
     pan_automation: AutomationLane | None = None
-    width_automation: AutomationLane | None = None
-    modulations: list[ModulationRoute] = field(default_factory=list)
     mute: bool = False
     solo: bool = False
+    width_automation: AutomationLane | None = None
+    modulations: list[ModulationRoute] = field(default_factory=list)
     instrument: Any | None = None
     clips: list[Clip] = field(default_factory=list)
     follow_chords: bool = False
@@ -193,12 +196,12 @@ class Bus:
     width: float = 1.0
     sends: dict[str, float | SendRoute] | list[SendRoute] = field(default_factory=dict)
     volume_automation: AutomationLane | None = None
+    is_aux: bool = False
+    mute: bool = False
     pan_automation: AutomationLane | None = None
     width_automation: AutomationLane | None = None
     output_bus: str | None = None
     modulations: list[ModulationRoute] = field(default_factory=list)
-    is_aux: bool = False
-    mute: bool = False
 
 
 @dataclass
@@ -237,8 +240,8 @@ class Session:
     tracks: dict[str, Track] = field(default_factory=dict)
     buses: dict[str, Bus] = field(default_factory=dict)
     sidechains: list[SidechainRoute] = field(default_factory=list)
-    modulations: list[ModulationRoute] = field(default_factory=list)
     master_fx: FXChain | None = None
+    modulations: list[ModulationRoute] = field(default_factory=list)
     post_master_fx: FXChain | None = None
     playlist: Playlist = field(default_factory=Playlist)
 
@@ -308,6 +311,9 @@ class Session:
             clip_list.append(PatternClip(pattern=pat, start_beat=0.0))
         if audio is None and instrument is None and not clip_list:
             raise ValueError("add_track() requires an audio buffer, instrument, pattern, or clips")
+        if name not in self.tracks and name in self.playlist.clips_by_track:
+            existing = self.playlist.clips_by_track[name]
+            clip_list = list(existing) + [clip for clip in clip_list if all(clip is not old for old in existing)]
         offset_samples = self.timeline.beats_to_samples(offset_beats)
         track = Track(
             name=name,
@@ -428,8 +434,15 @@ class Session:
         for ac in audio_clips:
             if ac.mute or _section_muted(ac):
                 continue
+            start_sample = tl.beats_to_samples(float(ac.start_beat))
+            if start_sample >= total:
+                continue
             seg = ac.render_segment(tl)
-            buf = buf.mix(seg, offset_samples=tl.beats_to_samples(float(ac.start_beat)))
+            count = min(seg.num_samples, total - start_sample)
+            if count:
+                data = buf.data.copy()
+                data[:, start_sample : start_sample + count] += seg.data[:, :count]
+                buf = AudioBuffer(data)
 
         return buf.pad_or_trim(total)
 
@@ -596,7 +609,7 @@ class Session:
                     for nm in (*self.tracks.keys(), *self.buses.keys())
                 )
                 if param is not None:
-                    target = f"{owner_name}.{param}"
+                    target = f"{owner_kind}:{owner_name}.{param}" if owner_kind == "bus" else f"{owner_name}.{param}"
                 elif not prefixed and not named:
                     target = f"{owner_name}.{target}"
             elif param is not None:
@@ -641,6 +654,7 @@ class Session:
             target = str(macro_route.target)
             if track is not None or bus is not None:
                 owner = str(track if track is not None else bus)
+                owner_prefix = "track" if track is not None else "bus"
                 low = target.lower()
                 prefixed = low.startswith(("track:", "bus:", "aux:"))
                 named = any(
@@ -648,7 +662,7 @@ class Session:
                     for nm in (*self.tracks.keys(), *self.buses.keys())
                 )
                 if not prefixed and not named:
-                    target = f"{owner}.{target}"
+                    target = f"{owner_prefix}:{owner}.{target}"
             added.append(
                 self.add_modulation(
                     target=target,
@@ -1074,14 +1088,11 @@ class Session:
                 target_raw = ac.target.strip()
                 if self._legacy_clip_category(tname, target_raw) is not None:
                     continue
-                lane = AutomationLane(
-                    points=[
-                        AutomationPoint(beat=p.beat + float(ac.start_beat), value=p.value)
-                        for p in ac.lane.points
-                        if 0.0 <= p.beat <= float(ac.length_beats)
-                    ],
-                    curve=ac.lane.curve,
-                )
+                lane = ac.lane.slice(0.0, float(ac.length_beats), tl)
+                lane.points = [
+                    AutomationPoint(beat=p.beat + float(ac.start_beat), value=p.value)
+                    for p in lane.points
+                ]
                 if not lane.points:
                     continue
                 # Validate target early and choose additive dB semantics for gain_db.
@@ -1098,6 +1109,10 @@ class Session:
                             source=lane,
                             depth=1.0,
                             mode=clip_mode,
+                            sample_range=(
+                                tl.beats_to_samples(float(ac.start_beat)),
+                                tl.beats_to_samples(float(ac.start_beat) + float(ac.length_beats)),
+                            ),
                         ),
                     )
                 )
@@ -1142,6 +1157,13 @@ class Session:
             if ctrl_arr.size < total:
                 ctrl_arr = np.pad(ctrl_arr, (0, total - ctrl_arr.size))
             ctrl_arr = ctrl_arr[:total]
+            sample_range = route.sample_range
+            if sample_range is not None:
+                start, end = (max(0, min(total, int(x))) for x in sample_range)
+                clip_mask = np.zeros(total, dtype=bool)
+                clip_mask[start:end] = True
+            else:
+                clip_mask = None
             depth = float(route.depth)
             base_default = self._target_base(owner_kind, owner, category, extra)
             if mode == "replace":
@@ -1167,6 +1189,15 @@ class Session:
                 vals = np.maximum(vals, float(route.min_value))
             if route.max_value is not None:
                 vals = np.minimum(vals, float(route.max_value))
+            if clip_mask is not None:
+                if mode == "add":
+                    # Additive gain automation has no effect outside the clip.
+                    vals = np.where(clip_mask, vals, prev)
+                else:
+                    # Replacing automation restores the underlying target curve
+                    # outside the clip's placed range.
+                    baseline = curves.get(key, np.full(total, base_default, dtype=np.float64))
+                    vals = np.where(clip_mask, vals, baseline)
             curves[key] = np.asarray(vals, dtype=np.float64)
 
         param_curves: dict[tuple[Any, ...], np.ndarray] = {}
@@ -1323,7 +1354,7 @@ class Session:
                         "sidechain_only": bool(getattr(val, "sidechain_only", False)),
                     }
                 else:
-                    out[str(key)] = val
+                    out[str(key)] = copy.deepcopy(val)
             return out
         if isinstance(sends, Sequence) and not isinstance(sends, (str, bytes)):
             return [
