@@ -67,6 +67,7 @@ def test_studiobundle_list_and_resolve_sfz_patches(tmp_path: Path, monkeypatch: 
     (bank / "Strings - Performance").mkdir(parents=True)
     (bank / "Strings - Performance" / "1st Violins Sustain.sfz").write_text("<region>\n", encoding="utf-8")
     (bank / "Cello Legato.sfz").write_text("<region>\n", encoding="utf-8")
+    (bank / ".extracted").write_text("legacy complete bank marker\n", encoding="utf-8")
     monkeypatch.setenv("VIBEWHL_ASSETS_DIR", str(tmp_path / "soundbanks"))
 
     from vibewhl import StudioBundle

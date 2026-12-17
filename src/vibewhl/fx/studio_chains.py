@@ -35,15 +35,14 @@ def transient_shaper(
     *,
     attack: float = 0.35,
     sustain: float = 0.0,
-    ceiling_db: float = -3.1,
+    ceiling_db: float | None = None,
 ) -> AudioBuffer:
     """Level-independent differential-envelope transient shaper.
 
     - `attack` in `[-1.0, +1.0]`: boost (>0) or soften (<0) percussive attack transients.
     - `sustain` in `[-1.0, +1.0]`: boost (>0) or tighten (<0) body/sustain tail.
-    - `ceiling_db` is retained for API compatibility with existing callers and
-      presets; the shaper itself is strictly scale-invariant so the same
-      waveform receives identical attack/tail gain from ``-36`` to ``-3 dBFS``.
+    - `ceiling_db`, when provided, applies a uniform output guard after shaping.
+      The default leaves level-independent shaping unclamped.
 
     The transient/sustain detector is a *relative* fast-vs-slow envelope ratio
     with a tiny scale-relative denominator, so identical waveforms at ``-36``
@@ -80,10 +79,11 @@ def transient_shaper(
     ) * 6.0 * sus_sig
     gain_lin = np.power(10.0, np.clip(gain_db, -12.0, 12.0) / 20.0)
     shaped = x * gain_lin[np.newaxis, :]
-    peak = float(np.max(np.abs(shaped))) if shaped.size else 0.0
-    ceiling = float(10.0 ** (float(ceiling_db) / 20.0))
-    if peak > ceiling > 0.0:
-        shaped *= ceiling / peak
+    if ceiling_db is not None:
+        peak = float(np.max(np.abs(shaped))) if shaped.size else 0.0
+        ceiling = float(10.0 ** (float(ceiling_db) / 20.0))
+        if peak > ceiling > 0.0:
+            shaped *= ceiling / peak
     return AudioBuffer(shaped.astype(np.float32))
 
 
@@ -188,7 +188,11 @@ def goal_knob(
     elif key == "bass":
         chain.low_shelf(90.0, 4.5 * a).peak_eq(300.0, -2.5 * a, q=1.2).mono_below(120.0).gain(-1.2 * a)
     elif key == "punch":
-        chain.add_stage(lambda b, att=0.75 * a: transient_shaper(b, attack=att, sustain=-0.15 * a))
+        chain.add_stage(
+            lambda b, att=0.75 * a: transient_shaper(
+                b, attack=att, sustain=-0.15 * a, ceiling_db=-3.1
+            )
+        )
     elif key == "level":
         chain.compressor(
             threshold_db=-12.0 - 12.0 * a,

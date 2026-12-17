@@ -205,8 +205,7 @@ class FXStage:
         if self.method_name is not None:
             processor = _build_method_processor(self.method_name, next_params)
         elif self.is_plugin:
-            processor = copy.deepcopy(self.processor)
-            setattr(processor, key, float(value))
+            processor = type(self.processor)(**next_params)
         else:
             raise KeyError(f"FX stage '{self.name}' does not support parameter updates")
         self.processor = processor
@@ -229,13 +228,13 @@ class FXStage:
                 new_params[key] = float(val)
             return _build_method_processor(self.method_name, new_params)
         if self.is_plugin:
-            proc = copy.deepcopy(self.processor)
+            params = dict(self.params)
             for raw_key, val in overrides.items():
                 key = self.param_name(raw_key)
-                if not hasattr(proc, key):
+                if key not in params:
                     raise KeyError(f"FX stage '{self.name}' has no parameter '{raw_key}'.")
-                setattr(proc, key, float(val))
-            return proc
+                params[key] = float(val)
+            return type(self.processor)(**params)
         raise KeyError(f"FX stage '{self.name}' does not expose modulatable parameters")
 
     def fresh_stage(self, overrides: dict[str, float] | None = None) -> FXStage:
@@ -1224,7 +1223,7 @@ class FXChain:
         self,
         attack: float = 0.35,
         sustain: float = 0.0,
-        ceiling_db: float = -3.1,
+        ceiling_db: float | None = None,
     ) -> FXChain:
         """Level-independent differential-envelope transient shaper."""
         from vibewhl.fx.studio_chains import transient_shaper

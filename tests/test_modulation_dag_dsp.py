@@ -314,8 +314,13 @@ def test_universal_targets_modulators_lanes_and_clips(tmp_path: Path) -> None:
     assert np.allclose(curves[("track", "bass", "pan", None)], -1.0)
     assert np.allclose(curves[("track", "bass", "width", None)], 0.5)
     assert np.allclose(curves[("track", "bass", "send", "hall")], -6.0)
-    # Bus pan clip overrides (mode=auto lane => replace) the earlier LFO add route.
-    assert np.allclose(curves[("bus", "music", "pan", None)], -0.8)
+    # The clip replaces the bus pan only while it is placed; the earlier LFO
+    # route remains active outside that interval.
+    pan_curve = curves[("bus", "music", "pan", None)]
+    clip_end = session.timeline.beats_to_samples(2.0)
+    assert np.allclose(pan_curve[:clip_end], -0.8)
+    prior_lfo = 0.25 * LFO("tri", rate_hz=1.0).evaluate(session.timeline, session.total_samples)
+    assert np.allclose(pan_curve[clip_end:], prior_lfo[clip_end:])
     # Bus gain LFO is additive to static gain 0 and spans +/-1 around it.
     gain_curve = curves[("bus", "music", "gain_db", None)]
     assert gain_curve.min() < -0.3 and gain_curve.max() > 0.3
