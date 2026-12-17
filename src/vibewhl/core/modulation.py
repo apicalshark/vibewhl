@@ -280,9 +280,25 @@ class LFO:
         """Convenience scalar sample at ``seconds`` (uses the same deterministic phase)."""
         tl = _coerce_timeline(timeline)
         sr = int(getattr(tl, "sample_rate", SAMPLE_RATE) or SAMPLE_RATE)
-        n = max(1, round(float(seconds) * sr) + 1)
-        arr = self.evaluate(tl, n)
-        return float(arr[min(n - 1, max(0, round(float(seconds) * sr)))])
+        sample_idx = max(0, round(float(seconds) * sr))
+        t = sample_idx / float(sr)
+        phase = t / max(1e-9, self.rate_seconds(tl)) + self.phase
+        frac = phase - np.floor(phase)
+        if self.waveform == "sine":
+            wave = float(np.sin(2.0 * np.pi * phase))
+        elif self.waveform == "tri":
+            wave = float(1.0 - 4.0 * abs(((phase + 0.25) % 1.0) - 0.5))
+        elif self.waveform == "saw":
+            wave = float(2.0 * frac - 1.0)
+        elif self.waveform == "square":
+            wave = 1.0 if frac < 0.5 else -1.0
+        else:
+            cycle_idx = int(np.floor(phase))
+            hashed = np.sin(float(cycle_idx) * 12.9898 + float(self.seed) * 78.233)
+            frac_hash = hashed * 43758.5453
+            frac_hash -= np.floor(frac_hash)
+            wave = float(2.0 * frac_hash - 1.0)
+        return float(wave * self.depth if self.bipolar else 0.5 * (wave + 1.0) * self.depth)
 
     def at(self, seconds: float, timeline: Timeline | None = None) -> float:
         return self.value_at(seconds, timeline)
@@ -523,7 +539,8 @@ class ADSRModulator:
             a_end = g0
         else:
             if a_end > g0:
-                out[g0:a_end] = np.linspace(0.0, 1.0, a_end - g0, endpoint=False)
+                ramp_idx = np.arange(g0, a_end, dtype=np.float64) - g0
+                out[g0:a_end] = ramp_idx / float(a_n)
             if g0 + a_n < n:
                 out[g0 + a_n] = 1.0
 
@@ -535,7 +552,8 @@ class ADSRModulator:
                 out[d_start] = self.sustain
             d_end = d_start
         elif d_end > d_start:
-            out[d_start:d_end] = np.linspace(1.0, self.sustain, d_end - d_start, endpoint=False)
+            ramp_idx = np.arange(d_start, d_end, dtype=np.float64) - d_start
+            out[d_start:d_end] = 1.0 + (self.sustain - 1.0) * ramp_idx / float(d_n)
 
         # Sustain hold until gate release
         sus_start = min(n, max(g0, d_end))
@@ -548,9 +566,7 @@ class ADSRModulator:
             if gate_off <= g0:
                 cur = 0.0
             elif d_start <= gate_off < d_end:
-                cur = self.sustain + (1.0 - self.sustain) * max(
-                    0.0, 1.0 - (gate_off - d_start) / max(1, d_n)
-                )
+                cur = 1.0 + (self.sustain - 1.0) * (gate_off - d_start) / max(1, d_n)
             else:
                 cur = float(out[gate_off - 1]) if gate_off > 0 else self.sustain
             r_end = min(n, gate_off + r_n)
@@ -558,7 +574,8 @@ class ADSRModulator:
                 if gate_off < n:
                     out[gate_off] = 0.0
             elif r_end > gate_off:
-                out[gate_off:r_end] = np.linspace(cur, 0.0, r_end - gate_off, endpoint=False)
+                ramp_idx = np.arange(gate_off, r_end, dtype=np.float64) - gate_off
+                out[gate_off:r_end] = cur * (1.0 - ramp_idx / float(r_n))
             if r_end < n:
                 out[r_end:] = 0.0
 

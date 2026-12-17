@@ -114,6 +114,24 @@ def test_pattern_from_steps_shapes() -> None:
     assert sorted((n.pitch, n.start_beat) for n in multi.notes) == [(48, 0.0), (48, 1.0), (60, 1.0)]
 
 
+def test_default_pattern_clip_keeps_terminal_pedal_and_pitch_bend() -> None:
+    pattern = Pattern().add_note(60, 0.0, 1.0)
+    pattern.add_cc(64, 127, beat=0.0).add_cc(64, 0, beat=1.0)
+    pattern.add_pitch_bend(1.0, beat=1.0)
+
+    notes, cc_events, pitch_bends = expand_pattern_clip(PatternClip(pattern, 0.0))
+    assert len(notes) == 1
+    assert [(event.controller, event.value, event.beat) for event in cc_events] == [
+        (64, 127, 0.0),
+        (64, 0, 1.0),
+    ]
+    assert [(event.semitones, event.beat) for event in pitch_bends] == [(1.0, 1.0)]
+
+    _, explicit_cc, explicit_bends = expand_pattern_clip(PatternClip(pattern, 0.0, 1.0))
+    assert [event.beat for event in explicit_cc] == [0.0]
+    assert explicit_bends == []
+
+
 def test_pattern_euclidean_maximally_even_and_rotation() -> None:
     def bits(p: Pattern, steps: int) -> list[int]:
         hits = {round(n.start_beat / 0.25) for n in p.notes}

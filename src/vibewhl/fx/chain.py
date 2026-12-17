@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import functools
 import inspect
 from collections.abc import Callable, Sequence
@@ -143,7 +142,7 @@ class FXStage:
         out = self.processor(buf)
         if not isinstance(out, AudioBuffer):
             out = AudioBuffer.from_array(np.asarray(out))
-        return out.pad_or_trim(buf.num_samples)
+        return out
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         if buf.num_samples == 0:
@@ -153,9 +152,12 @@ class FXStage:
         wet = self.process_wet(buf)
         if self.mix < 1.0:
             m = float(np.clip(self.mix, 0.0, 1.0))
+            length = max(buf.num_samples, wet.num_samples)
+            dry_aligned = buf.pad_or_trim(length)
+            wet_aligned = wet.pad_or_trim(length)
             out = (
-                buf.data.astype(np.float32) * (1.0 - m)
-                + wet.data.astype(np.float32) * m
+                dry_aligned.data.astype(np.float32) * (1.0 - m)
+                + wet_aligned.data.astype(np.float32) * m
             )
             return AudioBuffer(out.astype(np.float32))
         return wet
@@ -1408,8 +1410,10 @@ class FXChain:
         if stage.mix >= 1.0:
             return wet
         m = float(np.clip(stage.mix, 0.0, 1.0))
-        wet_aligned = wet.pad_or_trim(dry.num_samples)
-        out = dry.data.astype(np.float32) * (1.0 - m) + wet_aligned.data.astype(np.float32) * m
+        length = max(dry.num_samples, wet.num_samples)
+        dry_aligned = dry.pad_or_trim(length)
+        wet_aligned = wet.pad_or_trim(length)
+        out = dry_aligned.data.astype(np.float32) * (1.0 - m) + wet_aligned.data.astype(np.float32) * m
         return AudioBuffer(out.astype(np.float32))
 
     def _process_stage(self, stage: FXStage, current: AudioBuffer) -> AudioBuffer:
@@ -1424,11 +1428,7 @@ class FXChain:
         curves: dict[str, np.ndarray],
     ) -> AudioBuffer:
         n = current.num_samples
-        modulates_internal_mix = (
-            "mix" in stage.params
-            and any(stage.param_name(p) == "mix" for p in curves)
-        )
-        if n == 0 or not stage.enabled or (stage.mix <= 0.0 and not modulates_internal_mix):
+        if n == 0 or not stage.enabled or stage.mix <= 0.0:
             return current
         const_overrides: dict[str, float] = {}
         varying: dict[str, np.ndarray] = {}
@@ -1631,18 +1631,10 @@ class FXChain:
             if not stage.enabled:
                 continue
             if idx in compiled:
-                modulates_internal_mix = (
-                    "mix" in stage.params
-                    and any(stage.param_name(p) == "mix" for p in compiled[idx])
-                )
-                if stage.mix <= 0.0 and not modulates_internal_mix:
+                if stage.mix <= 0.0:
                     continue
                 _flush_pb()
-                effective_stage = stage
-                if stage.mix <= 0.0 and modulates_internal_mix:
-                    effective_stage = copy.copy(stage)
-                    effective_stage.mix = 1.0
-                current = self._process_stage_modulated(effective_stage, current, compiled[idx])
+                current = self._process_stage_modulated(stage, current, compiled[idx])
                 continue
             if stage.mix <= 0.0:
                 continue

@@ -22,7 +22,7 @@ REVERB_PRESETS: dict[str, tuple[float, float, float, float, int]] = {
 
 
 @lru_cache(maxsize=16)
-def generate_ir(
+def _generate_ir_cached(
     preset: str = "concert_hall",
     *,
     rt60_sec: float | None = None,
@@ -117,6 +117,24 @@ def generate_ir(
     if mat_norm > 1e-9:
         matrix = (matrix / mat_norm).astype(np.float32)
     return matrix
+
+
+def generate_ir(
+    preset: str = "concert_hall",
+    *,
+    rt60_sec: float | None = None,
+    pre_delay_ms: float | None = None,
+    damping_hz: float | None = None,
+    true_stereo: bool = False,
+) -> np.ndarray:
+    """Return a writable copy of the cached generated impulse response."""
+    return _generate_ir_cached(
+        preset,
+        rt60_sec=rt60_sec,
+        pre_delay_ms=pre_delay_ms,
+        damping_hz=damping_hz,
+        true_stereo=true_stereo,
+    ).copy()
 
 
 def _load_ir_channels(ir_path: str | Path) -> np.ndarray:

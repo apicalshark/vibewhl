@@ -502,12 +502,12 @@ def expand_pattern_clip(
     cc = [
         e.model_copy(deep=True, update={"beat": e.beat - lo + float(clip.start_beat)})
         for e in resolved.cc_events
-        if lo <= e.beat <= hi and (clip.length_beats is None or e.beat < hi)
+        if lo <= e.beat < hi or (clip.length_beats is None and lo <= e.beat <= hi)
     ]
     bends = [
         e.model_copy(deep=True, update={"beat": e.beat - lo + float(clip.start_beat)})
         for e in resolved.pitch_bends
-        if lo <= e.beat <= hi and (clip.length_beats is None or e.beat < hi)
+        if lo <= e.beat < hi or (clip.length_beats is None and lo <= e.beat <= hi)
     ]
     out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
     return out, cc, bends

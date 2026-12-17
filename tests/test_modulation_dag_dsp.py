@@ -200,6 +200,27 @@ def test_envelope_follower_adsr_and_step_modulators() -> None:
     assert adsr_env[tl.beats_to_samples(0.8)] < 0.5
     assert float(np.max(np.abs(adsr_env[tl.beats_to_samples(1.05) :]))) < 1e-5
 
+    short_attack = ADSRModulator(attack=4 / SAMPLE_RATE, decay=0.0, unit="seconds")
+    attack_short = short_attack.evaluate(Timeline(bpm=120.0), 2)
+    attack_full = short_attack.evaluate(Timeline(bpm=120.0), 4)
+    assert np.array_equal(attack_short, attack_full[:2])
+    assert attack_short.tolist() == pytest.approx([0.0, 0.25])
+
+    short_decay = ADSRModulator(
+        attack=0.0, decay=4 / SAMPLE_RATE, sustain=0.0, unit="seconds"
+    )
+    assert np.array_equal(
+        short_decay.evaluate(Timeline(bpm=120.0), 2),
+        short_decay.evaluate(Timeline(bpm=120.0), 4)[:2],
+    )
+
+    short_release = ADSRModulator(
+        attack=0.0, decay=0.0, sustain=1.0, release=4 / SAMPLE_RATE, unit="seconds"
+    )
+    gate_short = short_release.evaluate(Timeline(bpm=120.0), 3, gate=np.array([1.0, 0.0, 0.0]))
+    gate_full = short_release.evaluate(Timeline(bpm=120.0), 5, gate=np.array([1.0, 0.0, 0.0, 0.0, 0.0]))
+    assert np.array_equal(gate_short, gate_full[:3])
+
     gate = np.zeros(n, dtype=np.float32)
     gate[n // 4 : n // 2] = 1.0
     gated = ADSRModulator(attack=0.25, decay=0.25, sustain=0.5, release=0.25).evaluate(
@@ -223,6 +244,23 @@ def test_envelope_follower_adsr_and_step_modulators() -> None:
     assert one[tl.beats_to_samples(1.0)] == -1.0
     with pytest.raises(ValueError):
         StepModulator(step_beats=0.0)
+
+
+def test_lfo_scalar_value_at_is_constant_memory(monkeypatch) -> None:
+    lfo = LFO("sh", rate_hz=3.0, seed=7)
+    sample = round(3600.0 * SAMPLE_RATE)
+    phase = (sample / SAMPLE_RATE) * 3.0 + lfo.phase
+    cycle_idx = int(np.floor(phase))
+    hashed = np.sin(float(cycle_idx) * 12.9898 + float(lfo.seed) * 78.233)
+    frac_hash = hashed * 43758.5453
+    frac_hash -= np.floor(frac_hash)
+    expected = float((2.0 * frac_hash - 1.0) * lfo.depth)
+
+    def no_history_render(*_args, **_kwargs):
+        raise AssertionError("scalar LFO lookup must not render its sample history")
+
+    monkeypatch.setattr(lfo, "evaluate", no_history_render)
+    assert lfo.value_at(3600.0, Timeline(bpm=120.0)) == pytest.approx(expected)
 
 
 def test_macro_knob_one_to_many_and_session_add_macro(tmp_path: Path) -> None:
@@ -732,6 +770,31 @@ def test_optical_leveler_program_dependence_limit_mix_and_chain() -> None:
     assert np.array_equal(FXChain().optical_leveler(mix=0.0).process(loud).data, loud.data)
 
 
+def test_optical_limiter_feedback_ratio_tracks_two_sustained_levels() -> None:
+    t = np.arange(2 * SAMPLE_RATE, dtype=np.float64) / SAMPLE_RATE
+    measured: list[tuple[float, float]] = []
+    for amplitude in (0.2, 0.6):
+        samples = (amplitude * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+        source = AudioBuffer(np.vstack([samples, samples]))
+        result = optical_leveler(
+            source,
+            threshold_db=-30.0,
+            ratio=12.0,
+            attack_ms=1.0,
+            release_ms=100.0,
+            slow_release_ms=400.0,
+            makeup_db=0.0,
+            mode="limit",
+            mix=1.0,
+            harmonics=0.0,
+        )
+        measured.append((source.rms_dbfs(), AudioBuffer(result.data[:, SAMPLE_RATE:]).rms_dbfs()))
+    input_delta = measured[1][0] - measured[0][0]
+    output_delta = measured[1][1] - measured[0][1]
+    assert input_delta == pytest.approx(20.0 * np.log10(3.0), abs=0.05)
+    assert output_delta / input_delta == pytest.approx(1.0 / 12.0, abs=0.04)
+
+
 def test_multiband_saturator_styles_validation_and_chain() -> None:
     src = _sine_buffer(120.0, 0.5, 0.3)
     outputs = {}
@@ -883,6 +946,26 @@ def test_phase2_red_team_regressions(tmp_path: Path) -> None:
         0, "mix", AutomationLane.from_pairs([(0.0, 0.5), (1.0, 0.5)]), mode="replace"
     )
     assert float(np.max(np.abs(d_mod.process(tone, timeline=tl).data - tone.data))) > 1e-3
+
+    slot_bypassed = FXChain().delay(
+        delay_seconds=0.02, feedback=0.4, mix=0.0, stage_mix=0.0
+    ).modulate_param(
+        0, "mix", AutomationLane.from_pairs([(0.0, 0.5), (1.0, 0.5)]), mode="replace"
+    )
+    assert np.array_equal(slot_bypassed.process(tone, timeline=tl).data, tone.data)
+
+    tail = AudioBuffer(np.pad(tone.data, ((0, 0), (0, 32))))
+    extended = FXChain().add_stage(lambda _buf: tail).gain(0.0).process(tone)
+    assert extended.num_samples == tone.num_samples + 32
+    half_wet = FXChain().add_stage(lambda _buf: tail, mix=0.5).process(tone)
+    assert half_wet.num_samples == tone.num_samples + 32
+    assert np.all(half_wet.data[:, -32:] == 0.5 * tail.data[:, -32:])
+
+    # A caller's edits must not mutate a cached generated room for later renders.
+    ir_a = generate_ir("tight_room", rt60_sec=0.7, pre_delay_ms=5.0)
+    ir_a[:] = 0.0
+    ir_b = generate_ir("tight_room", rt60_sec=0.7, pre_delay_ms=5.0)
+    assert np.any(ir_b != 0.0)
 
     # 6. Multiband saturator removes DC offset on asymmetric styles.
     for style in ("tube", "transistor"):
