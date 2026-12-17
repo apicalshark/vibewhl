@@ -1175,3 +1175,54 @@ effect = clip, clip;
         )
         peak_cc7 = float(np.max(np.abs(b_cc7.data)))
         assert 0.35 <= peak_cc7 <= 0.43
+
+    def test_replacement_note_respects_full_faust_name_timbre_param_override(self) -> None:
+        import numpy as np
+
+        from vibewhl.core.timeline import NoteEvent, NoteExpression, Timeline
+        from vibewhl.instruments.faust_synths import Synth
+
+        # DSP default timbre is 0.1, but Synth params overrides it using the full Faust parameter name
+        dsp = """
+import("stdfaust.lib");
+freq = hslider("freq", 440, 20, 20000, 0.01);
+gate = button("gate");
+gain = hslider("gain", 0.5, 0, 1, 0.01);
+timbre = hslider("timbre", 0.1, 0.0, 1.0, 0.01);
+env = en.adsr(0.002, 0.001, 1.0, 0.05, gate);
+sig = os.osc(freq) * env * gain * timbre;
+process = sig, sig;
+effect = _, _;
+"""
+        synth = Synth(
+            preset="custom_timbre_fullname",
+            dsp_code=dsp,
+            params={"/dawdreamer/timbre": 0.5},
+            num_voices=1,
+        )
+        tl = Timeline(bpm=120.0)
+        notes = [
+            NoteEvent(
+                pitch=69,
+                start_beat=0.0,
+                duration_beats=2.0,
+                velocity=127,
+                expression=NoteExpression(timbre=[(0.0, 1.0), (2.0, 1.0)]),
+            ),
+            # Replacement note steals the lane with expression lacking timbre -> must reset to configured 0.5
+            NoteEvent(
+                pitch=69,
+                start_beat=0.5,
+                duration_beats=1.0,
+                velocity=127,
+                expression=NoteExpression(pitch=[(0.0, 0.0)]),
+            ),
+        ]
+        buf = synth.render(notes, timeline=tl, duration_beats=2.0, tail_seconds=0.0)
+        s1_a, s1_b = tl.beats_to_samples(0.1), tl.beats_to_samples(0.4)
+        s2_a, s2_b = tl.beats_to_samples(0.7), tl.beats_to_samples(1.3)
+        rms1 = float(np.sqrt(np.mean(buf.data[:, s1_a:s1_b] ** 2)))
+        rms2 = float(np.sqrt(np.mean(buf.data[:, s2_a:s2_b] ** 2)))
+        # Note 1 has timbre=1.0 (~0.707 RMS); Note 2 must use full-name override 0.5 (~0.354 RMS), not DSP default 0.1 (~0.071)
+        assert rms1 > 0.65
+        assert 0.42 * rms1 < rms2 < 0.58 * rms1

@@ -1684,8 +1684,12 @@ class Synth:
             timbre_arr: np.ndarray | None = None
             has_timbre = False
             if timbre_desc is not None:
-                t_short = str(timbre_desc["name"]).rsplit("/", 1)[-1]
-                t_default = float(self.params.get(t_short, timbre_desc.get("value", 0.0)))
+                t_name = str(timbre_desc["name"])
+                t_default = float(timbre_desc.get("value", 0.0))
+                if self.params:
+                    for key, val in self.params.items():
+                        if t_name.endswith(f"/{key}") or t_name == key:
+                            t_default = float(val)
                 timbre_arr = np.full(render_samples, t_default, dtype=np.float32)
 
             first_hz = resolve_note_hz(lane_notes[0][0].pitch, lane_notes[0][0].fine_pitch_cents, tuning)
