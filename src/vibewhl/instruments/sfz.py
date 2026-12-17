@@ -17,6 +17,7 @@ Phase 4C capabilities:
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -154,6 +155,9 @@ def _extract_opcodes(block: str) -> dict[str, str]:
     opcodes: dict[str, str] = {}
     for idx, m in enumerate(matches):
         key = m.group(1).lower()
+        m_cc = _CUTOFF_CC_RE.match(key)
+        if m_cc:
+            key = f"cutoff_cc{m_cc.group(1)}"
         val_start = m.end()
         val_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(block)
         opcodes[key] = block[val_start:val_end].strip()
@@ -224,36 +228,40 @@ def parse_sfz(sfz_path: str | Path) -> list[SFZRegion]:
                 if v is None:
                     return default
                 try:
-                    return float(v)
+                    fv = float(v)
                 except ValueError:
                     return default
+                return fv if math.isfinite(fv) else default
 
             def _safe_int(key: str, default: int, ops_map: dict[str, str] = merged) -> int:
                 v = ops_map.get(key)
                 if v is None:
                     return default
                 try:
-                    return int(float(v))
+                    fv = float(v)
                 except ValueError:
                     return default
+                return int(fv) if math.isfinite(fv) else default
 
             def _opt_int(key: str, ops_map: dict[str, str] = merged) -> int | None:
                 v = ops_map.get(key)
                 if v is None:
                     return None
                 try:
-                    return int(float(v))
+                    fv = float(v)
                 except ValueError:
                     return None
+                return int(fv) if math.isfinite(fv) else None
 
             def _opt_float(key: str, ops_map: dict[str, str] = merged) -> float | None:
                 v = ops_map.get(key)
                 if v is None:
                     return None
                 try:
-                    return float(v)
+                    fv = float(v)
                 except ValueError:
                     return None
+                return fv if math.isfinite(fv) else None
 
             amp_velcurve: dict[int, float] = {}
             cutoff_cc: dict[int, float] = {}
@@ -261,13 +269,17 @@ def parse_sfz(sfz_path: str | Path) -> list[SFZRegion]:
                 m_vc = _AMP_VELCURVE_RE.match(k_op)
                 if m_vc:
                     try:
-                        amp_velcurve[int(m_vc.group(1))] = float(np.clip(float(v_op), 0.0, 1.0))
+                        fv = float(v_op)
+                        if math.isfinite(fv):
+                            amp_velcurve[int(m_vc.group(1))] = float(np.clip(fv, 0.0, 1.0))
                     except ValueError:
                         pass
                 m_cc = _CUTOFF_CC_RE.match(k_op)
                 if m_cc:
                     try:
-                        cutoff_cc[int(m_cc.group(1))] = float(v_op)
+                        fv = float(v_op)
+                        if math.isfinite(fv):
+                            cutoff_cc[int(m_cc.group(1))] = fv
                     except ValueError:
                         pass
 
@@ -330,9 +342,12 @@ def _build_cc_curve(
     default_val: int,
     tl: Timeline,
     total_samples: int,
+    *,
+    hold_default_before_first: bool = False,
 ) -> np.ndarray:
     """Build a sample-accurate 0.0..1.0 CC curve across `total_samples`."""
-    curve = np.full(total_samples, default_val / 127.0, dtype=np.float32)
+    default_norm = default_val / 127.0
+    curve = np.full(total_samples, default_norm, dtype=np.float32)
     if not cc_events:
         return curve
     pts = sorted(
@@ -341,8 +356,12 @@ def _build_cc_curve(
     )
     if not pts:
         return curve
-    xs = np.array([0] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
-    ys = np.array([pts[0][1]] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
+    if hold_default_before_first and pts[0][0] > 0:
+        xs = np.array([0, max(0, pts[0][0] - 1)] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
+        ys = np.array([default_norm, default_norm] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
+    else:
+        xs = np.array([0] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
+        ys = np.array([pts[0][1]] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
     idx = np.arange(total_samples, dtype=np.float64)
     return np.interp(idx, xs, ys).astype(np.float32)
 
@@ -522,13 +541,15 @@ class SFZInstrument:
         self._sample_cache = {}
         self._pitched_cache = {}
 
-    def _load_sample(self, sample_path: Path) -> np.ndarray:
+    def _load_sample(self, sample_path: Path, *, allow_ffmpeg: bool = True) -> np.ndarray:
         """Load audio file as `(2, N)` float32 @ 48 kHz and cache in memory."""
         if sample_path in self._sample_cache:
             return self._sample_cache[sample_path]
         try:
             data, sr = sf.read(str(sample_path), dtype="float32", always_2d=True)
         except sf.LibsndfileError:
+            if not allow_ffmpeg:
+                raise
             import subprocess
 
             proc = subprocess.run(
@@ -647,12 +668,14 @@ class SFZInstrument:
 
         cc1_curve = _build_cc_curve(cc_events, 1, 127, tl, total_samples)
         cc11_curve = _build_cc_curve(cc_events, 11, 127, tl, total_samples)
-        cc_cache: dict[int, np.ndarray] = {1: cc1_curve, 11: cc11_curve}
+        cutoff_cc_cache: dict[int, np.ndarray] = {}
 
-        def _get_cc_curve(cc_num: int) -> np.ndarray:
-            if cc_num not in cc_cache:
-                cc_cache[cc_num] = _build_cc_curve(cc_events, cc_num, 0, tl, total_samples)
-            return cc_cache[cc_num]
+        def _get_cutoff_cc_curve(cc_num: int) -> np.ndarray:
+            if cc_num not in cutoff_cc_cache:
+                cutoff_cc_cache[cc_num] = _build_cc_curve(
+                    cc_events, cc_num, 0, tl, total_samples, hold_default_before_first=True
+                )
+            return cutoff_cc_cache[cc_num]
 
         pb_curve = _build_pitch_bend_curve(pitch_bends, tl, total_samples)
         has_pb = bool(pitch_bends) and float(np.max(np.abs(pb_curve))) > 1e-4
@@ -675,19 +698,21 @@ class SFZInstrument:
             next_up = ups_after_down[0]
             return next_up if next_up > sample_idx else None
 
-        # Determine default keyswitch from SFZ if not explicitly specified
-        default_sw = next((r.sw_default for r in attack_regions if r.sw_default is not None), None)
+        # Determine default keyswitch from enabled SFZ regions if not explicitly specified
+        enabled_regions = attack_regions + release_regions
+        default_sw = next((r.sw_default for r in enabled_regions if r.sw_default is not None), None)
         current_sw = active_keyswitch if active_keyswitch is not None else default_sw
         sw_ranges = [
             (r.sw_lokey, r.sw_hikey)
-            for r in attack_regions
+            for r in enabled_regions
             if r.sw_lokey is not None and r.sw_hikey is not None
         ]
 
         rng = np.random.default_rng(seed)
         rr_counter: dict[int, int] = {}
         sorted_notes = sorted(notes, key=lambda n: n.start_beat)
-        # Scheduled voices for group/off_by choking: [group, off_by, off_mode, rel_s, start_idx, seg]
+        out = np.zeros((2, total_samples), dtype=np.float32)
+        # Retained voices that may still be choked: [group, off_by, off_mode, rel_s, start_idx, seg]
         scheduled: list[list[Any]] = []
         fast_choke_n = max(8, round(0.004 * SAMPLE_RATE))
 
@@ -702,7 +727,10 @@ class SFZInstrument:
         ) -> np.ndarray | None:
             if not region.sample.exists() or s_start >= total_samples:
                 return None
-            raw = self._load_sample(region.sample)
+            try:
+                raw = self._load_sample(region.sample, allow_ffmpeg=not is_release)
+            except sf.LibsndfileError:
+                return None
             if region.offset > 0 and region.offset < raw.shape[1]:
                 raw = raw[:, region.offset :]
 
@@ -723,9 +751,19 @@ class SFZInstrument:
                     pitched = self._pitch_shift_sample(raw, semis)
                     self._pitched_cache[pkey] = pitched
 
-            if is_release or region.loop_mode == "one_shot":
+            max_frames = total_samples - s_start
+            if max_frames <= 0:
+                return None
+
+            if is_release:
                 hold = pitched.shape[1]
                 rel = 0
+                need = min(hold, max_frames)
+            elif region.loop_mode == "one_shot":
+                hold = pitched.shape[1]
+                rel = 0
+                # Bent one-shots may stretch beyond unbent length; stop at source exhaustion or render boundary
+                need = max_frames if has_pb else min(hold, max_frames)
             else:
                 hold = max(1, s_end - s_start)
                 rel_sec = (
@@ -734,25 +772,28 @@ class SFZInstrument:
                     else region.ampeg_release
                 )
                 rel = round(rel_sec * SAMPLE_RATE)
+                need = min(hold + rel, max_frames)
 
-            max_frames = total_samples - s_start
-            need = min(hold + rel, max_frames)
             if need <= 0:
                 return None
 
-            if not is_release and region.loop_mode in ("loop_continuous", "loop_sustain"):
-                # Extend extra headroom if pitch bend speeds up playback
-                pb_headroom = int(need * 1.35) if has_pb else need
-                pitched = self._extend_loop(pitched, pb_headroom, region, ratio)
-
+            pb_seg: np.ndarray | None = None
+            voice_has_pb = False
             if has_pb and not is_release:
                 pb_seg = pb_curve[s_start : s_start + need]
-                if float(np.max(np.abs(pb_seg))) > 1e-4:
-                    seg = _apply_pitch_bend_resample(pitched, pb_seg, need)
-                    n_play = seg.shape[1]
+                voice_has_pb = pb_seg.size > 0 and float(np.max(np.abs(pb_seg))) > 1e-4
+
+            if not is_release and region.loop_mode in ("loop_continuous", "loop_sustain"):
+                if voice_has_pb and pb_seg is not None:
+                    pb_ratios = np.power(2.0, pb_seg.astype(np.float64) / 12.0)
+                    pb_headroom = max(2, math.ceil(float(np.sum(pb_ratios) - pb_ratios[0])) + 2)
                 else:
-                    n_play = min(pitched.shape[1], need)
-                    seg = pitched[:, :n_play].copy()
+                    pb_headroom = need
+                pitched = self._extend_loop(pitched, pb_headroom, region, ratio)
+
+            if voice_has_pb and pb_seg is not None:
+                seg = _apply_pitch_bend_resample(pitched, pb_seg, need)
+                n_play = seg.shape[1]
             else:
                 n_play = min(pitched.shape[1], need)
                 seg = pitched[:, :n_play].copy()
@@ -776,7 +817,7 @@ class SFZInstrument:
                 if region.cutoff_cc:
                     cents_mod = np.zeros(n_play, dtype=np.float64)
                     for cc_num, cents_depth in region.cutoff_cc.items():
-                        cc_arr = _get_cc_curve(cc_num)[s_start : s_start + n_play].astype(np.float64)
+                        cc_arr = _get_cutoff_cc_curve(cc_num)[s_start : s_start + n_play].astype(np.float64)
                         cents_mod += cc_arr * float(cents_depth)
                     fc_curve = np.clip(base_fc * np.power(2.0, cents_mod / 1200.0), 25.0, SAMPLE_RATE * 0.45)
                     seg = _apply_sfz_filter(
@@ -786,7 +827,7 @@ class SFZInstrument:
                         resonance_db=region.resonance,
                         cutoff_curve_hz=fc_curve,
                     )
-                elif base_fc < SAMPLE_RATE * 0.44 or region.fil_type != "lpf_2p":
+                else:
                     seg = _apply_sfz_filter(
                         seg,
                         fil_type=region.fil_type,
@@ -846,6 +887,8 @@ class SFZInstrument:
 
             return seg
 
+        # Pending voice-start events: (evt_start, order_rank, note, s_end, is_release, held_sec, regions)
+        pending_events: list[tuple[int, int, NoteEvent, int, bool, float, list[SFZRegion]]] = []
         for note in sorted_notes:
             if any(lo <= note.pitch <= hi for lo, hi in sw_ranges):
                 current_sw = note.pitch
@@ -873,16 +916,62 @@ class SFZInstrument:
                 and ((rr_idx % r.seq_length) + 1 == r.seq_position)
                 and (r.lorand <= rand_u < r.hirand or (r.hirand >= 1.0 and rand_u >= r.lorand))
             ]
+            if matching:
+                pending_events.append((s_on, 0, note, s_off, False, 0.0, matching))
 
-            # Choke any active voices whose `off_by` equals any newly triggered region's `group`
-            triggered_groups = {r.group for r in matching if r.group is not None}
-            if triggered_groups:
+            # Opt-in key-off / damper release triggers (`trigger=release`)
+            if release_regions and s_off < total_samples:
+                held_sec = max(0.0, (s_off - s_on) / SAMPLE_RATE)
+                rel_rand_u = float(rng.random())
+                rel_matches = [
+                    r
+                    for r in release_regions
+                    if r.lokey <= note.pitch <= r.hikey
+                    and r.lovel <= note.velocity <= r.hivel
+                    and (r.sw_last is None or current_sw is None or r.sw_last == current_sw)
+                    and (r.lorand <= rel_rand_u < r.hirand or (r.hirand >= 1.0 and rel_rand_u >= r.lorand))
+                ]
+                if rel_matches:
+                    pending_events.append((s_off, 1, note, total_samples, True, held_sec, rel_matches))
+
+        pending_events.sort(key=lambda ev: (ev[0], ev[1]))
+        possible_trigger_groups = {
+            r.group for ev in pending_events for r in ev[6] if r.group is not None
+        }
+
+        for evt_start, _, note, evt_end, is_rel, held_sec, evt_regions in pending_events:
+            # Flush any retained voices that finished at or before evt_start
+            if scheduled:
+                still_active: list[list[Any]] = []
+                for voice in scheduled:
+                    v_start = voice[4]
+                    v_seg = voice[5]
+                    if v_start + v_seg.shape[1] <= evt_start:
+                        out[:, v_start : v_start + v_seg.shape[1]] += v_seg
+                    else:
+                        still_active.append(voice)
+                scheduled = still_active
+
+            # Render segments first so missing/unplayable samples cannot choke earlier voices
+            rendered: list[tuple[SFZRegion, np.ndarray]] = []
+            for region in evt_regions:
+                seg = _render_region_voice(
+                    region, note, evt_start, evt_end, is_release=is_rel, held_sec=held_sec
+                )
+                if seg is not None:
+                    rendered.append((region, seg))
+
+            if not rendered:
+                continue
+
+            triggered_groups = {region.group for region, _ in rendered if region.group is not None}
+            if triggered_groups and scheduled:
                 for voice in scheduled:
                     _, v_off_by, v_off_mode, v_rel_s, v_start, v_seg = voice
-                    if v_off_by is not None and v_off_by in triggered_groups and v_start < s_on:
+                    if v_off_by is not None and v_off_by in triggered_groups and v_start < evt_start:
                         v_end = v_start + v_seg.shape[1]
-                        if v_end > s_on:
-                            cut_offset = s_on - v_start
+                        if v_end > evt_start:
+                            cut_offset = evt_start - v_start
                             rem = v_seg.shape[1] - cut_offset
                             fade_len = (
                                 max(fast_choke_n, round(v_rel_s * SAMPLE_RATE))
@@ -899,33 +988,14 @@ class SFZInstrument:
                             if cut_offset + f_len < v_seg.shape[1]:
                                 voice[5] = v_seg[:, : cut_offset + f_len]
 
-            for region in matching:
-                seg = _render_region_voice(region, note, s_on, s_off, is_release=False)
-                if seg is not None:
+            for region, seg in rendered:
+                if region.off_by is not None and region.off_by in possible_trigger_groups:
                     scheduled.append(
-                        [region.group, region.off_by, region.off_mode, region.ampeg_release, s_on, seg]
+                        [region.group, region.off_by, region.off_mode, region.ampeg_release, evt_start, seg]
                     )
+                else:
+                    out[:, evt_start : evt_start + seg.shape[1]] += seg
 
-            # Opt-in key-off / damper release triggers (`trigger=release`)
-            if release_regions and s_off < total_samples:
-                held_sec = max(0.0, (s_off - s_on) / SAMPLE_RATE)
-                rel_matches = [
-                    r
-                    for r in release_regions
-                    if r.lokey <= note.pitch <= r.hikey
-                    and r.lovel <= note.velocity <= r.hivel
-                    and (r.sw_last is None or current_sw is None or r.sw_last == current_sw)
-                ]
-                for r_reg in rel_matches:
-                    r_seg = _render_region_voice(
-                        r_reg, note, s_off, total_samples, is_release=True, held_sec=held_sec
-                    )
-                    if r_seg is not None:
-                        scheduled.append(
-                            [r_reg.group, r_reg.off_by, r_reg.off_mode, r_reg.ampeg_release, s_off, r_seg]
-                        )
-
-        out = np.zeros((2, total_samples), dtype=np.float32)
         for _, _, _, _, s_start, seg in scheduled:
             n_play = seg.shape[1]
             out[:, s_start : s_start + n_play] += seg

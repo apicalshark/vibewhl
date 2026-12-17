@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -1162,7 +1163,8 @@ def _build_cc_curve_sr(
     sr: int,
 ) -> np.ndarray:
     """Build a sample-indexed 0.0..1.0 CC curve at `sr`."""
-    curve = np.full(num_samples, default_val / 127.0, dtype=np.float32)
+    default_norm = default_val / 127.0
+    curve = np.full(num_samples, default_norm, dtype=np.float32)
     if not cc_events:
         return curve
     pts = sorted(
@@ -1175,10 +1177,26 @@ def _build_cc_curve_sr(
     )
     if not pts:
         return curve
-    xs = np.array([0] + [p[0] for p in pts] + [num_samples], dtype=np.float64)
-    ys = np.array([pts[0][1]] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
+    if pts[0][0] > 0:
+        xs = np.array([0, max(0, pts[0][0] - 1)] + [p[0] for p in pts] + [num_samples], dtype=np.float64)
+        ys = np.array([default_norm, default_norm] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
+    else:
+        xs = np.array([0] + [p[0] for p in pts] + [num_samples], dtype=np.float64)
+        ys = np.array([pts[0][1]] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
     idx = np.arange(num_samples, dtype=np.float64)
     return np.interp(idx, xs, ys).astype(np.float32)
+
+
+_EFFECT_DECL_RE = re.compile(r"(?m)^\s*effect\s*=\s*(.+?)\s*;")
+
+
+def _has_non_identity_effect(dsp_code: str) -> bool:
+    matches = _EFFECT_DECL_RE.findall(dsp_code)
+    if not matches:
+        return False
+    expr = re.sub(r"\s+", "", matches[-1])
+    return expr not in ("_,_", "(_,_) ") and expr != "(_,_)"
+
 
 
 def _build_pitch_bend_curve_sr(
@@ -1436,6 +1454,8 @@ class Synth:
 
         for note in sorted_notes:
             s_on = tl.note_start_seconds(note)
+            if round(s_on * render_sr) >= render_samples:
+                continue
             s_off = s_on + tl.note_duration_seconds(note)
             s_off = _apply_sustain_pedal_seconds(s_on, s_off, sustain_downs_s, sustain_ups_s, total_sec)
 
@@ -1467,6 +1487,8 @@ class Synth:
 
         block_size = self.EXPRESSIVE_BLOCK_SIZE * os_factor
         out = np.zeros((2, render_samples), dtype=np.float32)
+        if not lanes:
+            return out
 
         for lane_idx, lane_notes in enumerate(lanes):
             engine = daw.RenderEngine(render_sr, block_size)
@@ -1495,6 +1517,20 @@ class Synth:
             freq_min = float(freq_desc.get("min", 20.0)) if freq_desc else 20.0
             freq_max = float(freq_desc.get("max", 20000.0)) if freq_desc else 20000.0
 
+            # Resolve optional per-note timbre target control (e.g. `vowel` for vocal_formant)
+            timbre_desc: dict[str, Any] | None = None
+            for cand in ("timbre", "vowel", "cutoff", "brightness", "bow_pressure", "breath"):
+                cand_desc = short_to_desc.get(cand)
+                if cand_desc is not None and str(cand_desc["name"]) not in auto_map:
+                    timbre_desc = cand_desc
+                    break
+            timbre_arr: np.ndarray | None = None
+            has_timbre = False
+            if timbre_desc is not None:
+                t_short = str(timbre_desc["name"]).rsplit("/", 1)[-1]
+                t_default = float(self.params.get(t_short, timbre_desc.get("value", 0.0)))
+                timbre_arr = np.full(render_samples, t_default, dtype=np.float32)
+
             first_hz = resolve_note_hz(lane_notes[0][0].pitch, lane_notes[0][0].fine_pitch_cents, tuning)
             freq_arr = np.full(render_samples, first_hz, dtype=np.float64)
             gate_arr = np.zeros(render_samples, dtype=np.float32)
@@ -1507,12 +1543,15 @@ class Synth:
             slide_samples_default = max(1, round((slide_time_ms / 1000.0) * render_sr))
 
             for idx_in_lane, (note, s_on, s_off) in enumerate(lane_notes):
-                i0 = max(0, min(render_samples - 1, round(s_on * render_sr)))
+                raw_i0 = round(s_on * render_sr)
+                if raw_i0 >= render_samples:
+                    continue
+                i0 = max(0, raw_i0)
                 i1 = max(i0 + 1, min(render_samples, round(s_off * render_sr)))
                 target_hz = resolve_note_hz(note.pitch, note.fine_pitch_cents, tuning)
                 vel = float(np.clip(note.velocity, 0, 127)) / 127.0
 
-                # Determine tail boundary until next note starts so pitch holds cleanly during release
+                # Determine tail boundary until next note starts so pitch/gain hold cleanly during release
                 if idx_in_lane + 1 < len(lane_notes):
                     next_i0 = max(i1, min(render_samples, round(lane_notes[idx_in_lane + 1][1] * render_sr)))
                 else:
@@ -1528,42 +1567,82 @@ class Synth:
                     if i0 + glide_len < next_i0:
                         freq_arr[i0 + glide_len : next_i0] = target_hz
                 else:
-                    # Insert a brief 1-block gate-off retrigger gap if touching previous note
+                    # Insert a brief 1-block gate-off retrigger gap if touching/stealing previous note
                     if prev_end_idx >= i0 >= block_size:
                         gate_arr[max(0, i0 - block_size) : i0] = 0.0
                     freq_arr[i0:next_i0] = target_hz
 
-                # Per-note expression curves (pitch in cents, pressure 0..1)
+                # Truncate any stolen/previous note's gate beyond this replacement note's release
+                if prev_end_idx > i1:
+                    gate_arr[i1:prev_end_idx] = 0.0
+
+                # Per-note expression curves (pitch in cents, pressure 0..1, timbre 0..1)
                 if note.expression is not None:
                     if note.expression.pitch:
+                        sorted_pitch = sorted(note.expression.pitch, key=lambda pt: pt[0])
                         expr_xs = [
                             i0 + round((tl.beats_to_seconds(note.start_beat + b_off) - s_on) * render_sr)
-                            for b_off, _ in note.expression.pitch
+                            for b_off, _ in sorted_pitch
                         ]
-                        expr_ys = [float(c) for _, c in note.expression.pitch]
+                        expr_ys = [float(c) for _, c in sorted_pitch]
                         seg_idx = np.arange(i0, i1, dtype=np.float64)
                         cents_curve = np.interp(seg_idx, expr_xs, expr_ys)
                         freq_arr[i0:i1] *= np.power(2.0, cents_curve / 1200.0)
                     if note.expression.pressure:
+                        sorted_pres = sorted(note.expression.pressure, key=lambda pt: pt[0])
                         p_xs = [
                             i0 + round((tl.beats_to_seconds(note.start_beat + b_off) - s_on) * render_sr)
-                            for b_off, _ in note.expression.pressure
+                            for b_off, _ in sorted_pres
                         ]
-                        p_ys = [float(np.clip(v, 0.0, 1.0)) for _, v in note.expression.pressure]
+                        p_ys = [float(np.clip(v, 0.0, 1.0)) for _, v in sorted_pres]
                         seg_idx = np.arange(i0, i1, dtype=np.float64)
-                        gain_arr[i0:i1] = (vel * np.interp(seg_idx, p_xs, p_ys)).astype(np.float32)
+                        p_curve = (vel * np.interp(seg_idx, p_xs, p_ys)).astype(np.float32)
+                        gain_arr[i0:i1] = p_curve
+                        if i1 < next_i0:
+                            gain_arr[i1:next_i0] = float(p_curve[-1]) if p_curve.size > 0 else vel
                     else:
                         gain_arr[i0:next_i0] = vel
+                    if note.expression.timbre and timbre_desc is not None and timbre_arr is not None:
+                        sorted_timbre = sorted(note.expression.timbre, key=lambda pt: pt[0])
+                        t_xs = [
+                            i0 + round((tl.beats_to_seconds(note.start_beat + b_off) - s_on) * render_sr)
+                            for b_off, _ in sorted_timbre
+                        ]
+                        t_ys = [float(np.clip(v, 0.0, 1.0)) for _, v in sorted_timbre]
+                        seg_idx = np.arange(i0, i1, dtype=np.float64)
+                        t_norm = np.interp(seg_idx, t_xs, t_ys)
+                        lo = float(timbre_desc.get("min", 0.0))
+                        hi = float(timbre_desc.get("max", 1.0))
+                        t_short = str(timbre_desc["name"]).rsplit("/", 1)[-1]
+                        if t_short == "cutoff" and lo > 0.0 and hi / max(lo, 1e-6) > 20.0:
+                            t_vals = (lo * np.power(hi / lo, t_norm)).astype(np.float32)
+                        else:
+                            t_vals = (lo + t_norm * (hi - lo)).astype(np.float32)
+                        timbre_arr[i0:i1] = t_vals
+                        if i1 < next_i0:
+                            timbre_arr[i1:next_i0] = float(t_vals[-1])
+                        has_timbre = True
                 else:
                     gain_arr[i0:next_i0] = vel
 
-                gate_arr[i0:i1] = 1.0
+                # Ensure positive-duration notes wholly between block boundaries still reach a block boundary
+                gate_end = i1
+                b_hit = ((i0 + block_size - 1) // block_size) * block_size
+                if b_hit >= i1:
+                    if b_hit < render_samples:
+                        gate_end = b_hit + 1
+                    else:
+                        b_prev = (i0 // block_size) * block_size
+                        gate_arr[b_prev:i1] = 1.0
+                        freq_arr[b_prev:i0] = freq_arr[i0]
+                        gain_arr[b_prev:i0] = gain_arr[i0]
+                gate_arr[i0:gate_end] = 1.0
                 if abs(note.pan) > 1e-3:
                     has_pan = True
                 pan_arr[i0:next_i0] = float(np.clip(note.pan, -1.0, 1.0))
 
                 prev_hz = target_hz
-                prev_end_idx = i1
+                prev_end_idx = max(i1, gate_end)
 
             # Apply continuous pitch bend curve across the entire lane
             if pitch_bends:
@@ -1577,6 +1656,8 @@ class Synth:
                 proc.set_automation(str(gate_desc["name"]), gate_arr)
             if gain_desc is not None and str(gain_desc["name"]) not in auto_map:
                 proc.set_automation(str(gain_desc["name"]), gain_arr)
+            if has_timbre and timbre_desc is not None and timbre_arr is not None:
+                proc.set_automation(str(timbre_desc["name"]), timbre_arr)
 
             for target_name, arr in auto_map.items():
                 proc.set_automation(target_name, arr)
@@ -1596,6 +1677,34 @@ class Synth:
                 lane_audio[1] *= np.sin(angle).astype(np.float32) * np.float32(np.sqrt(2.0))
 
             out += lane_audio
+
+        # Apply global Faust `effect` once after summing expressive lanes (matching polyphonic mode)
+        if _has_non_identity_effect(self.dsp_code):
+            fx_dsp = (
+                re.sub(r"(?m)^(\s*)process(\s*=)", r"\1_vibewhl_voice_process\2", self.dsp_code)
+                + "\nprocess = effect;\n"
+            )
+            fx_engine = daw.RenderEngine(render_sr, block_size)
+            pb_proc = fx_engine.make_playback_processor("summed_voices", out)
+            fx_proc = make_faust_processor_quiet(fx_engine, f"{self.preset}_fx")
+            fx_proc.set_dsp_string(fx_dsp)
+            fx_proc.num_voices = 0
+            fx_proc.compile()
+            fx_descs = fx_proc.get_parameters_description()
+            if self.params and fx_descs:
+                for desc in fx_descs:
+                    name = str(desc["name"])
+                    for key, val in self.params.items():
+                        if name.endswith(f"/{key}") or name == key:
+                            fx_proc.set_parameter(name, float(val))
+            fx_engine.load_graph([(pb_proc, []), (fx_proc, ["summed_voices"])])
+            fx_engine.render(total_sec)
+            fx_audio = fx_engine.get_audio().astype(np.float32)
+            if fx_audio.shape[1] < render_samples:
+                pad = np.zeros((2, render_samples - fx_audio.shape[1]), dtype=np.float32)
+                out = np.concatenate([fx_audio, pad], axis=1)
+            else:
+                out = fx_audio[:, :render_samples]
 
         return out
 
@@ -1620,7 +1729,10 @@ class Synth:
         - ``cc_events``: CC64 sustain pedal, CC11/CC7 expression/volume, CC1 mod/vibrato/vowel,
           CC74 cutoff/brightness.
         - ``pitch_bends``: continuous ``PitchBendEvent`` curves in semitones.
-        - Per-note ``fine_pitch_cents``, ``slide``, ``porta``, ``pan``, and ``expression``.
+        - Per-note ``fine_pitch_cents``, ``slide``, ``porta``, ``pan``, and ``expression``
+          (``NoteExpression.timbre`` maps to a supported timbre control such as ``vowel``,
+          ``cutoff``, ``brightness``, ``bow_pressure``, or ``breath`` when present on the
+          patch, and is ignored on patches without a mapped timbre control).
         - ``tuning``: optional ``TuningSystem`` / ``TuningProtocol`` (microtonal ``note_to_hz``).
         - ``param_automation``: maps any compiled Faust parameter name to an
           ``AutomationLane``, ``Modulator``, or sample-indexed control array.
@@ -1632,13 +1744,41 @@ class Synth:
 
         tl = timeline or Timeline()
 
+        # Group notes by MIDI channel so CC/pitch-bend/sustain stay channel-scoped
+        channels_present: list[int] = sorted({int(n.channel) for n in notes}) if notes else [0]
+        ch_cc_map: dict[int, list[CCEvent]] = {
+            ch: [c for c in (cc_events or []) if int(c.channel) == ch] for ch in channels_present
+        }
+        ch_pb_map: dict[int, list[PitchBendEvent]] = {
+            ch: [pb for pb in (pitch_bends or []) if int(pb.channel) == ch] for ch in channels_present
+        }
+        ch_sustain_downs: dict[int, list[float]] = {
+            ch: sorted(tl.beats_to_seconds(c.beat) for c in ch_cc_map[ch] if c.controller == 64 and c.value >= 64)
+            for ch in channels_present
+        }
+        ch_sustain_ups: dict[int, list[float]] = {
+            ch: sorted(tl.beats_to_seconds(c.beat) for c in ch_cc_map[ch] if c.controller == 64 and c.value < 64)
+            for ch in channels_present
+        }
+
         if duration_seconds is not None:
             total_sec = float(duration_seconds) + float(tail_seconds)
         elif duration_beats is not None:
             total_sec = tl.beats_to_seconds(duration_beats) + float(tail_seconds)
         elif notes:
-            end_beat = max(n.start_beat + n.duration_beats for n in notes)
-            total_sec = tl.beats_to_seconds(end_beat) + float(tail_seconds)
+            max_end_s = 0.0
+            for n in notes:
+                ch = int(n.channel)
+                n_start_s = tl.note_start_seconds(n)
+                n_end_s = n_start_s + tl.note_duration_seconds(n)
+                # Extend inferred duration for known CC64 releases without extending unboundedly
+                downs_before = [d for d in ch_sustain_downs[ch] if d <= n_end_s]
+                if downs_before:
+                    ups_after = [u for u in ch_sustain_ups[ch] if u > downs_before[-1]]
+                    if ups_after and ups_after[0] > n_end_s:
+                        n_end_s = ups_after[0]
+                max_end_s = max(max_end_s, n_end_s)
+            total_sec = max_end_s + float(tail_seconds)
         else:
             return AudioBuffer.silence(0)
 
@@ -1649,90 +1789,88 @@ class Synth:
         render_sr = SAMPLE_RATE * os_factor
         render_samples = total_samples * os_factor
 
-        sustain_downs_s = sorted(
-            tl.beats_to_seconds(c.beat) for c in (cc_events or []) if c.controller == 64 and c.value >= 64
-        )
-        sustain_ups_s = sorted(
-            tl.beats_to_seconds(c.beat) for c in (cc_events or []) if c.controller == 64 and c.value < 64
-        )
+        mixed = np.zeros((2, total_samples), dtype=np.float32)
 
-        if notes and self._needs_expressive_lanes(notes, pitch_bends, tuning):
-            audio = self._render_expressive_lanes(
-                notes,
-                tl=tl,
-                total_sec=total_sec,
-                total_samples=total_samples,
-                render_sr=render_sr,
-                render_samples=render_samples,
-                os_factor=os_factor,
-                cc_events=cc_events,
-                pitch_bends=pitch_bends,
-                param_automation=param_automation,
-                tuning=tuning,
-                sustain_downs_s=sustain_downs_s,
-                sustain_ups_s=sustain_ups_s,
-                slide_time_ms=slide_time_ms,
-            )
-        else:
-            from vibewhl.core.faust_util import make_faust_processor_quiet
+        for ch in channels_present:
+            ch_notes = [n for n in notes if int(n.channel) == ch] if notes else []
+            ch_cc = ch_cc_map[ch]
+            ch_pb = ch_pb_map[ch]
+            sustain_downs_s = ch_sustain_downs[ch]
+            sustain_ups_s = ch_sustain_ups[ch]
 
-            engine = daw.RenderEngine(render_sr, self.AUTOMATION_BLOCK_SIZE * os_factor)
-            proc = make_faust_processor_quiet(engine, self.preset)
-            proc.set_dsp_string(self.dsp_code)
-            proc.num_voices = self.num_voices
-            proc.group_voices = True
-            proc.compile()
-
-            descs = (
-                proc.get_parameters_description()
-                if (self.params or param_automation or cc_events)
-                else []
-            )
-            if self.params:
-                for desc in descs:
-                    name = desc["name"]
-                    for key, val in self.params.items():
-                        if name.endswith(f"/{key}") or name == key:
-                            proc.set_parameter(name, float(val))
-
-            auto_map = self._resolve_param_automations(
-                descs, tl, total_samples, render_samples, render_sr, param_automation, cc_events
-            )
-            for target_name, arr in auto_map.items():
-                proc.set_automation(target_name, arr)
-
-            for note in notes:
-                start_s = tl.note_start_seconds(note)
-                end_s = start_s + tl.note_duration_seconds(note)
-                end_s = _apply_sustain_pedal_seconds(
-                    start_s, end_s, sustain_downs_s, sustain_ups_s, total_sec
+            if ch_notes and self._needs_expressive_lanes(ch_notes, ch_pb, tuning):
+                audio = self._render_expressive_lanes(
+                    ch_notes,
+                    tl=tl,
+                    total_sec=total_sec,
+                    total_samples=total_samples,
+                    render_sr=render_sr,
+                    render_samples=render_samples,
+                    os_factor=os_factor,
+                    cc_events=ch_cc or None,
+                    pitch_bends=ch_pb or None,
+                    param_automation=param_automation,
+                    tuning=tuning,
+                    sustain_downs_s=sustain_downs_s,
+                    sustain_ups_s=sustain_ups_s,
+                    slide_time_ms=slide_time_ms,
                 )
-                dur_s = max(1e-4, end_s - start_s)
-                proc.add_midi_note(int(note.pitch), int(note.velocity), start_s, dur_s)
+            else:
+                from vibewhl.core.faust_util import make_faust_processor_quiet
 
-            engine.load_graph([(proc, [])])
-            engine.render(total_sec)
-            audio = engine.get_audio().astype(np.float32)
+                engine = daw.RenderEngine(render_sr, self.AUTOMATION_BLOCK_SIZE * os_factor)
+                proc = make_faust_processor_quiet(engine, self.preset)
+                proc.set_dsp_string(self.dsp_code)
+                proc.num_voices = self.num_voices
+                proc.group_voices = True
+                proc.compile()
 
-        if os_factor > 1:
-            down = soxr.resample(audio.T, render_sr, SAMPLE_RATE, quality="HQ").astype(np.float32)
-            audio = np.ascontiguousarray(down.T, dtype=np.float32)
+                descs = (
+                    proc.get_parameters_description()
+                    if (self.params or param_automation or ch_cc)
+                    else []
+                )
+                if self.params:
+                    for desc in descs:
+                        name = desc["name"]
+                        for key, val in self.params.items():
+                            if name.endswith(f"/{key}") or name == key:
+                                proc.set_parameter(name, float(val))
 
-        buf = AudioBuffer(audio).pad_or_trim(total_samples)
+                auto_map = self._resolve_param_automations(
+                    descs, tl, total_samples, render_samples, render_sr, param_automation, ch_cc or None
+                )
+                for target_name, arr in auto_map.items():
+                    proc.set_automation(target_name, arr)
 
-        # Apply CC11 Expression and CC7 Channel Volume curves at canonical 48 kHz
-        if cc_events:
-            data = buf.data.copy()
-            modified = False
-            if any(c.controller == 11 for c in cc_events):
-                cc11 = _build_cc_curve_sr(cc_events, 11, 127, tl, total_samples, SAMPLE_RATE)
-                data *= cc11[np.newaxis, :]
-                modified = True
-            if any(c.controller == 7 for c in cc_events):
-                cc7 = _build_cc_curve_sr(cc_events, 7, 100, tl, total_samples, SAMPLE_RATE)
-                data *= cc7[np.newaxis, :]
-                modified = True
-            if modified:
-                buf = AudioBuffer(data)
+                for note in ch_notes:
+                    start_s = tl.note_start_seconds(note)
+                    end_s = start_s + tl.note_duration_seconds(note)
+                    end_s = _apply_sustain_pedal_seconds(
+                        start_s, end_s, sustain_downs_s, sustain_ups_s, total_sec
+                    )
+                    dur_s = max(1e-4, end_s - start_s)
+                    proc.add_midi_note(int(note.pitch), int(note.velocity), start_s, dur_s)
 
-        return buf
+                engine.load_graph([(proc, [])])
+                engine.render(total_sec)
+                audio = engine.get_audio().astype(np.float32)
+
+            if os_factor > 1:
+                down = soxr.resample(audio.T, render_sr, SAMPLE_RATE, quality="HQ").astype(np.float32)
+                audio = np.ascontiguousarray(down.T, dtype=np.float32)
+
+            ch_data = AudioBuffer(audio).pad_or_trim(total_samples).data.copy()
+
+            # Apply channel-scoped CC11 Expression and CC7 Channel Volume before mixing
+            if ch_cc:
+                if any(c.controller == 11 for c in ch_cc):
+                    cc11 = _build_cc_curve_sr(ch_cc, 11, 127, tl, total_samples, SAMPLE_RATE)
+                    ch_data *= cc11[np.newaxis, :]
+                if any(c.controller == 7 for c in ch_cc):
+                    cc7 = _build_cc_curve_sr(ch_cc, 7, 100, tl, total_samples, SAMPLE_RATE)
+                    ch_data *= cc7[np.newaxis, :]
+
+            mixed += ch_data
+
+        return AudioBuffer(mixed)

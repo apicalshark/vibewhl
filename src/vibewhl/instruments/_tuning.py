@@ -7,6 +7,7 @@ hard-coupling to a single tuning implementation.
 
 from __future__ import annotations
 
+import inspect
 import math
 from collections.abc import Callable
 from typing import Any, Protocol, runtime_checkable
@@ -17,6 +18,14 @@ class TuningProtocol(Protocol):
     """Minimal protocol satisfied by `TuningSystem` and custom microtonal tunings."""
 
     def note_to_hz(self, midi_note: int, *args: Any, **kwargs: Any) -> float: ...
+
+
+def _accepts_two_positional(fn: Callable[..., Any]) -> bool:
+    try:
+        inspect.signature(fn).bind(0, 0.0)
+        return True
+    except (TypeError, ValueError):
+        return False
 
 
 def resolve_note_hz(
@@ -37,12 +46,10 @@ def resolve_note_hz(
 
     if hasattr(tuning, "note_to_hz"):
         fn = tuning.note_to_hz
-        if abs(cents) > 1e-9:
-            try:
-                return float(fn(int(pitch), cents))
-            except TypeError:
-                return float(fn(int(pitch))) * (2.0 ** (cents / 1200.0))
-        return float(fn(int(pitch)))
+        if _accepts_two_positional(fn):
+            return float(fn(int(pitch), cents))
+        base_hz = float(fn(int(pitch)))
+        return base_hz * (2.0 ** (cents / 1200.0)) if abs(cents) > 1e-9 else base_hz
 
     if callable(tuning):
         base_hz = float(tuning(int(pitch)))

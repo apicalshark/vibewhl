@@ -54,7 +54,8 @@ def build_bandlimited_mipmaps(waveform: np.ndarray) -> tuple[np.ndarray, ...]:
     sizes = (8, 16, 32, 64, 128, 256, 512, 1024, 2048)
     mipmaps: list[np.ndarray] = []
     for sz in sizes:
-        max_harm = max(1, sz // 2 - 1)
+        # _select_mipmap selects table of size sz up to freq_hz = 2 * SAMPLE_RATE / sz.
+        max_harm = max(1, sz // 4)
         trunc = np.zeros(sz // 2 + 1, dtype=np.complex128)
         n_copy = min(max_harm + 1, spec.size, trunc.size)
         trunc[:n_copy] = spec[:n_copy] * (sz / base_n)
@@ -248,19 +249,23 @@ class WavetableSynth:
         pb_semis_curve: np.ndarray | None = None,
     ) -> np.ndarray:
         det = float(2.0 ** (self.unison_detune_cents / 1200.0))
-        tbl_a = _select_mipmap(self._mipmaps_a, freq_hz)
-        tbl_b = _select_mipmap(self._mipmaps_b, freq_hz) if self._mipmaps_b is not None else None
+        unison_max = max(det, 1.0 / det)
 
-        if pb_semis_curve is not None and float(np.max(np.abs(pb_semis_curve))) > 1e-4:
+        if pb_semis_curve is not None and pb_semis_curve.size > 0 and float(np.max(np.abs(pb_semis_curve))) > 1e-4:
             f_inst = freq_hz * np.power(2.0, pb_semis_curve.astype(np.float64) / 12.0)
+            max_freq_hz = float(np.max(f_inst)) * unison_max
             base_phase = np.cumsum(f_inst / SAMPLE_RATE)
             l_det_phase = np.cumsum((f_inst / det) / SAMPLE_RATE)
             r_det_phase = np.cumsum((f_inst * det) / SAMPLE_RATE)
         else:
+            max_freq_hz = freq_hz * unison_max
             t = np.arange(voice_n, dtype=np.float64) / SAMPLE_RATE
             base_phase = freq_hz * t
             l_det_phase = (freq_hz / det) * t
             r_det_phase = (freq_hz * det) * t
+
+        tbl_a = _select_mipmap(self._mipmaps_a, max_freq_hz)
+        tbl_b = _select_mipmap(self._mipmaps_b, max_freq_hz) if self._mipmaps_b is not None else None
 
         m_arr: np.ndarray | float = (
             np.clip(morph_curve, 0.0, 1.0).astype(np.float32)
@@ -366,6 +371,8 @@ class WavetableSynth:
                     evaluate_modulator(src, tl, total_samples, target=target),
                     dtype=np.float32,
                 ).reshape(-1)
+            if arr.size == 0:
+                return np.zeros(total_samples, dtype=np.float32)
             if arr.size < total_samples:
                 arr = np.pad(arr, (0, total_samples - arr.size), mode="edge")
             return arr[:total_samples]

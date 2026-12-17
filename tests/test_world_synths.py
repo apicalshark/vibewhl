@@ -108,14 +108,37 @@ effect = _, _;
 
 def test_synth_slide_and_cc_events_and_oversample() -> None:
     tl = Timeline(bpm=120.0)
-    # Per-note slide from A4 (440 Hz) to A5 (880 Hz)
-    notes = [
+    # Per-note slide from A4 (440 Hz) to A5 (880 Hz) verified against non-slide jump control
+    sine_dsp = '''
+import("stdfaust.lib");
+freq = hslider("freq", 440, 20, 20000, 0.01);
+gain = hslider("gain", 0.5, 0, 1, 0.01);
+gate = button("gate");
+env = en.adsr(0.005, 0.05, 1.0, 0.05, gate);
+process = (os.osc(freq) * gain * env) <: _, _;
+effect = _, _;
+'''
+    notes_slide = [
         NoteEvent(pitch=69, start_beat=0.0, duration_beats=1.0, velocity=110),
         NoteEvent(pitch=81, start_beat=1.0, duration_beats=1.0, velocity=110, slide=True),
     ]
-    buf_slide = Synth("warm_lead").render(notes, timeline=tl, duration_beats=2.2)
+    notes_jump = [
+        NoteEvent(pitch=69, start_beat=0.0, duration_beats=1.0, velocity=110),
+        NoteEvent(pitch=81, start_beat=1.0, duration_beats=1.0, velocity=110, slide=False),
+    ]
+    sine_synth = Synth("test_sine_slide", dsp_code=sine_dsp)
+    buf_slide = sine_synth.render(notes_slide, timeline=tl, duration_beats=2.2)
+    buf_jump = sine_synth.render(notes_jump, timeline=tl, duration_beats=2.2)
     assert np.all(np.isfinite(buf_slide.data))
     assert float(np.max(np.abs(buf_slide.data))) > 0.05
+    # Around midpoint of beat 1..2 (0.70s..0.78s), slide is near geometric mean (~622 Hz) while jump is 880 Hz
+    mid_lo = tl.seconds_to_samples(0.70)
+    mid_hi = tl.seconds_to_samples(0.78)
+    mid_slide_hz = _peak_freq_hz(buf_slide.data[0, mid_lo:mid_hi])
+    mid_jump_hz = _peak_freq_hz(buf_jump.data[0, mid_lo:mid_hi])
+    assert 520.0 < mid_slide_hz < 760.0, f"Expected intermediate glide freq, got {mid_slide_hz:.1f} Hz"
+    assert mid_jump_hz > 830.0, f"Expected control jump near 880 Hz, got {mid_jump_hz:.1f} Hz"
+    assert mid_jump_hz - mid_slide_hz > 100.0
 
     # CC64 sustain pedal extends short note into tail
     short_note = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.25, velocity=110)]
@@ -303,6 +326,11 @@ def test_sfz_pitch_bend_choke_filter_release_and_tuning(tmp_path: Path) -> None:
     ) * 1.3
 
     # 4. group / off_by choke group silences open hat (46) when closed hat (42) hits
+    buf_open_only = inst.render(
+        [NoteEvent(pitch=46, start_beat=0.0, duration_beats=0.25, velocity=120)],
+        timeline=tl,
+        duration_beats=1.5,
+    )
     buf_choke = inst.render(
         [
             NoteEvent(pitch=46, start_beat=0.0, duration_beats=0.25, velocity=120),
@@ -312,6 +340,8 @@ def test_sfz_pitch_bend_choke_filter_release_and_tuning(tmp_path: Path) -> None:
         duration_beats=1.5,
     )
     choke_idx = tl.beats_to_samples(0.5)
+    open_after_rms = float(np.sqrt(np.mean(buf_open_only.data[:, choke_idx + 1000 :] ** 2)))
+    assert open_after_rms > 0.02, f"Expected unchoked open hat energy after choke point, got RMS={open_after_rms}"
     after_rms = float(np.sqrt(np.mean(buf_choke.data[:, choke_idx + 1000 :] ** 2)))
     assert after_rms < 1e-4, f"Expected SFZ off_by choke to silence open hat, got RMS={after_rms}"
 
