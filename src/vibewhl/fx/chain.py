@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import copy
+import functools
+import inspect
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -101,20 +105,551 @@ def _run_faust_de_esser(
     return AudioBuffer(out).pad_or_trim(buf.num_samples)
 
 
+@dataclass
+class FXStage:
+    """One wrapped FXChain slot with per-slot ``enabled`` and wet/dry ``mix``.
+
+    ``processor`` is either a Pedalboard plugin (``is_plugin=True``) or a
+    callable ``AudioBuffer -> AudioBuffer``.  Built-in fluent stages also keep
+    their original method name and keyword parameters so individual parameters
+    can be targeted by automation/modulation or changed via ``set_param``.
+    """
+
+    processor: Any
+    is_plugin: bool = False
+    name: str = "stage"
+    enabled: bool = True
+    mix: float = 1.0
+    method_name: str | None = None
+    params: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.enabled = bool(self.enabled)
+        self.mix = float(self.mix)
+        if not self.name:
+            self.name = "stage"
+
+    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
+        return self.process(buf)
+
+    def process_wet(self, buf: AudioBuffer) -> AudioBuffer:
+        """Run the underlying processor on ``buf`` without applying slot enabled/mix."""
+        if buf.num_samples == 0:
+            return AudioBuffer.silence(0)
+        if self.is_plugin:
+            board = Pedalboard([self.processor])
+            out = board(buf.data, SAMPLE_RATE).astype(np.float32)
+            return AudioBuffer(out).pad_or_trim(buf.num_samples)
+        out = self.processor(buf)
+        if not isinstance(out, AudioBuffer):
+            out = AudioBuffer.from_array(np.asarray(out))
+        return out.pad_or_trim(buf.num_samples)
+
+    def process(self, buf: AudioBuffer) -> AudioBuffer:
+        if buf.num_samples == 0:
+            return AudioBuffer.silence(0)
+        if not self.enabled or self.mix <= 0.0:
+            return AudioBuffer(buf.data.copy())
+        wet = self.process_wet(buf)
+        if self.mix < 1.0:
+            m = float(np.clip(self.mix, 0.0, 1.0))
+            out = (
+                buf.data.astype(np.float32) * (1.0 - m)
+                + wet.data.astype(np.float32) * m
+            )
+            return AudioBuffer(out.astype(np.float32))
+        return wet
+
+    def set_enabled(self, enabled: bool) -> FXStage:
+        self.enabled = bool(enabled)
+        return self
+
+    def set_mix(self, mix: float) -> FXStage:
+        self.mix = float(np.clip(float(mix), 0.0, 1.0))
+        return self
+
+    def param_name(self, param: str) -> str:
+        """Resolve convenient parameter aliases to this stage's real kwarg name."""
+        aliases = _PARAM_ALIASES.get(self.method_name or self.name, {})
+        raw = str(param)
+        key = aliases.get(raw, raw)
+        if self.params and key not in self.params:
+            if raw in self.params:
+                return raw
+            low = raw.lower()
+            for candidate in self.params:
+                if candidate.lower() == low:
+                    return str(candidate)
+                if aliases.get(str(candidate), str(candidate)) == key:
+                    return str(candidate)
+        return key
+
+    def get_param(self, param: str) -> float:
+        key = self.param_name(param)
+        if key not in self.params:
+            raise KeyError(
+                f"FX stage '{self.name}' (index method '{self.method_name}') has no parameter "
+                f"'{param}'. Available: {', '.join(self.params) or '(none)'}"
+            )
+        return float(self.params[key])
+
+    def set_param(self, param: str, value: float) -> FXStage:
+        key = self.param_name(param)
+        if key not in self.params:
+            raise KeyError(
+                f"FX stage '{self.name}' has no parameter '{param}'. "
+                f"Available: {', '.join(self.params) or '(none)'}"
+            )
+        self.params[key] = float(value)
+        if key == "mix" and self.mix <= 0.0 and float(value) > 0.0:
+            self.mix = 1.0
+        if self.method_name is not None:
+            self.processor = _build_method_processor(self.method_name, dict(self.params))
+        elif self.is_plugin:
+            setattr(self.processor, key, float(value))
+        return self
+
+    def make_processor(self, overrides: dict[str, float] | None = None) -> Any:
+        """Return a processor rebuilt with ``overrides`` merged over stored params."""
+        if not overrides:
+            return self.processor
+        if self.method_name is not None and self.params:
+            new_params = dict(self.params)
+            for raw_key, val in overrides.items():
+                key = self.param_name(raw_key)
+                if key not in new_params:
+                    raise KeyError(
+                        f"FX stage '{self.name}' has no parameter '{raw_key}'. "
+                        f"Available: {', '.join(new_params)}"
+                    )
+                new_params[key] = float(val)
+            return _build_method_processor(self.method_name, new_params)
+        if self.is_plugin:
+            proc = copy.deepcopy(self.processor)
+            for raw_key, val in overrides.items():
+                key = self.param_name(raw_key)
+                if not hasattr(proc, key):
+                    raise KeyError(f"FX stage '{self.name}' has no parameter '{raw_key}'.")
+                setattr(proc, key, float(val))
+            return proc
+        raise KeyError(f"FX stage '{self.name}' does not expose modulatable parameters")
+
+    def fresh_stage(self, overrides: dict[str, float] | None = None) -> FXStage:
+        return FXStage(
+            processor=self.make_processor(overrides),
+            is_plugin=self.is_plugin,
+            name=self.name,
+            enabled=True,
+            mix=1.0,
+            method_name=self.method_name,
+            params=dict(self.params),
+        )
+
+
+class ParallelFX:
+    """Parallel multi-chain FX container (Patcher-lite) with linear branch weights.
+
+    Each branch receives the same input buffer; outputs are summed with
+    ``weights`` (default equal weights ``1/n``).  An empty branch is dry.
+    """
+
+    def __init__(
+        self,
+        chains: Sequence[FXChain | Callable[[AudioBuffer], AudioBuffer] | None],
+        weights: Sequence[float] | None = None,
+        *,
+        enabled: bool = True,
+        mix: float = 1.0,
+    ) -> None:
+        self.chains: list[Any] = list(chains)
+        if not self.chains:
+            raise ValueError("ParallelFX requires at least one chain/branch")
+        if weights is None:
+            n = len(self.chains)
+            self.weights = [1.0 / float(n)] * n
+        else:
+            if len(weights) == 0:
+                raise ValueError("ParallelFX weights cannot be empty")
+            if len(weights) != len(self.chains):
+                raise ValueError(
+                    f"ParallelFX: expected {len(self.chains)} weights, got {len(weights)}"
+                )
+            self.weights = [float(w) for w in weights]
+        self.enabled = bool(enabled)
+        self.mix = float(np.clip(float(mix), 0.0, 1.0))
+
+    def process(self, buf: AudioBuffer) -> AudioBuffer:
+        if buf.num_samples == 0:
+            return AudioBuffer.silence(0)
+        if not self.enabled or self.mix <= 0.0:
+            return AudioBuffer(buf.data.copy())
+        n = buf.num_samples
+        out = np.zeros((2, n), dtype=np.float64)
+        for branch, weight in zip(self.chains, self.weights, strict=True):
+            if branch is None:
+                branch_out = buf.data
+            elif hasattr(branch, "process") and callable(branch.process):
+                branch_out = branch.process(AudioBuffer(buf.data.copy())).pad_or_trim(n).data
+            elif callable(branch):
+                branch_out = branch(AudioBuffer(buf.data.copy()))
+                if not isinstance(branch_out, AudioBuffer):
+                    branch_out = AudioBuffer.from_array(np.asarray(branch_out))
+                branch_out = branch_out.pad_or_trim(n).data
+            else:
+                raise TypeError(f"ParallelFX branch {type(branch).__name__} is not processible")
+            out += float(weight) * np.asarray(branch_out, dtype=np.float64)
+        if self.mix < 1.0:
+            out = (1.0 - self.mix) * buf.data.astype(np.float64) + self.mix * out
+        return AudioBuffer(out.astype(np.float32))
+
+    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
+        return self.process(buf)
+
+
+# Common user-facing parameter aliases for built-in FX stages.
+_PARAM_ALIASES: dict[str, dict[str, str]] = {
+    "highpass": {
+        "cutoff": "cutoff_hz",
+        "freq": "cutoff_hz",
+        "frequency": "cutoff_hz",
+        "cutoff_frequency_hz": "cutoff_hz",
+    },
+    "lowpass": {
+        "cutoff": "cutoff_hz",
+        "freq": "cutoff_hz",
+        "frequency": "cutoff_hz",
+        "cutoff_frequency_hz": "cutoff_hz",
+    },
+    "peak_eq": {
+        "cutoff": "cutoff_hz",
+        "freq": "cutoff_hz",
+        "frequency": "cutoff_hz",
+        "cutoff_frequency_hz": "cutoff_hz",
+        "gain": "gain_db",
+    },
+    "low_shelf": {
+        "cutoff": "cutoff_hz",
+        "freq": "cutoff_hz",
+        "frequency": "cutoff_hz",
+        "cutoff_frequency_hz": "cutoff_hz",
+        "gain": "gain_db",
+    },
+    "high_shelf": {
+        "cutoff": "cutoff_hz",
+        "freq": "cutoff_hz",
+        "frequency": "cutoff_hz",
+        "cutoff_frequency_hz": "cutoff_hz",
+        "gain": "gain_db",
+    },
+    "compressor": {
+        "threshold": "threshold_db",
+        "ratio": "ratio",
+        "attack": "attack_ms",
+        "release": "release_ms",
+    },
+    "delay": {"time": "delay_seconds", "delay": "delay_seconds", "wet": "mix", "dry": "mix"},
+    "reverb": {
+        "wet": "wet_level",
+        "dry": "dry_level",
+        "room": "room_size",
+        "size": "room_size",
+        "damp": "damping",
+        "width": "width",
+    },
+    "distortion": {"drive": "drive_db", "gain": "drive_db"},
+    "gain": {"gain": "gain_db"},
+    "pitch_shift": {"pitch": "semitones"},
+    "de_esser": {"freq": "freq_hz", "threshold": "threshold_db"},
+    "convolution_reverb": {
+        "rt60": "rt60_sec",
+        "pre_delay": "pre_delay_ms",
+        "highpass": "hp_hz",
+        "lowpass": "lp_hz",
+        "ir": "ir_path",
+    },
+    "tempo_delay": {"fb": "feedback"},
+    "bitcrusher": {"bit_depth": "bits", "sample_rate": "sample_rate_div"},
+    "flanger": {"rate": "rate_hz"},
+    "phaser": {"rate": "rate_hz"},
+    "resonant_filter": {
+        "cutoff": "cutoff_hz",
+        "freq": "cutoff_hz",
+        "frequency": "cutoff_hz",
+        "cutoff_frequency_hz": "cutoff_hz",
+    },
+    "bass_booster": {"freq": "freq_hz", "gain": "gain_db"},
+    "dynamic_eq": {
+        "freq": "freq_hz",
+        "cutoff": "freq_hz",
+        "frequency": "freq_hz",
+        "threshold": "threshold_db",
+        "attack": "attack_ms",
+        "release": "release_ms",
+        "max_cut": "max_cut_db",
+    },
+    "shimmer_reverb": {
+        "wet": "wet",
+        "dry": "dry",
+        "rt60": "rt60_sec",
+        "shift": "shift_semitones",
+        "fb": "feedback",
+    },
+    "supermassive_reverb": {
+        "wet": "wet",
+        "dry": "dry",
+        "rt60": "rt60_sec",
+        "shift": "shift_semitones",
+        "fb": "feedback",
+    },
+    "console_strip": {
+        "hpf": "hpf_hz",
+        "lpf": "lpf_hz",
+        "threshold": "threshold_db",
+        "ratio": "ratio",
+    },
+    "optical_leveler": {"threshold": "threshold_db", "attack": "attack_ms", "release": "release_ms"},
+    "multiband_saturator": {"drive": "drive_db", "mode": "style"},
+}
+
+
 class FXChain:
     """Fluent, ordered studio FX chain operating on canonical AudioBuffers."""
 
     def __init__(self) -> None:
-        # Each stage is either a pedalboard Plugin or a Callable[[AudioBuffer], AudioBuffer]
-        self._stages: list[Any] = []
+        # ``_stages`` contains FXStage wrappers around plugins/callables.
+        self._stages: list[FXStage] = []
+        self._param_modulations: list[dict[str, Any]] = []
 
-    def add_plugin(self, plugin: Any) -> FXChain:
-        self._stages.append(plugin)
+    @property
+    def stages(self) -> list[FXStage]:
+        """Public list of stage slots (mutable ``enabled``/``mix``/params)."""
+        return self._stages
+
+    def __len__(self) -> int:
+        return len(self._stages)
+
+    def __getitem__(self, index: int | slice) -> Any:
+        return self._stages[index]
+
+    def _infer_name(self, processor: Any) -> str:
+        mapping = {
+            HighpassFilter: "highpass",
+            LowpassFilter: "lowpass",
+            PeakFilter: "peak_eq",
+            LowShelfFilter: "low_shelf",
+            HighShelfFilter: "high_shelf",
+            Compressor: "compressor",
+            Chorus: "chorus",
+            Delay: "delay",
+            Reverb: "reverb",
+            Distortion: "distortion",
+            Gain: "gain",
+            PitchShift: "pitch_shift",
+            Phaser: "phaser",
+        }
+        for cls, name in mapping.items():
+            if isinstance(processor, cls):
+                return name
+        nm = getattr(processor, "__name__", None)
+        if nm and nm != "<lambda>":
+            return str(nm)
+        return type(processor).__name__
+
+    def add_plugin(
+        self,
+        plugin: Any,
+        *,
+        enabled: bool = True,
+        mix: float = 1.0,
+        name: str | None = None,
+    ) -> FXChain:
+        params: dict[str, Any] = {}
+        for attr in dir(plugin):
+            if attr.startswith("_") or attr in ("is_effect", "is_instrument"):
+                continue
+            try:
+                value = getattr(plugin, attr)
+            except Exception:  # noqa: BLE001 - properties may raise on probe
+                value = None
+            if isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool):
+                params[attr] = float(value)
+        self._stages.append(
+            FXStage(
+                processor=plugin,
+                is_plugin=True,
+                name=name or self._infer_name(plugin),
+                enabled=enabled,
+                mix=mix,
+                params=params,
+            )
+        )
         return self
 
-    def add_stage(self, fn: Callable[[AudioBuffer], AudioBuffer]) -> FXChain:
-        self._stages.append(fn)
+    def add_stage(
+        self,
+        fn: Callable[[AudioBuffer], AudioBuffer],
+        *,
+        enabled: bool = True,
+        mix: float = 1.0,
+        name: str | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> FXChain:
+        self._stages.append(
+            FXStage(
+                processor=fn,
+                is_plugin=False,
+                name=name or getattr(fn, "__name__", type(fn).__name__),
+                enabled=enabled,
+                mix=mix,
+                params=dict(params or {}),
+            )
+        )
         return self
+
+    def _resolve_stage_index(self, stage: int | str | FXStage) -> int:
+        if isinstance(stage, FXStage):
+            for i, st in enumerate(self._stages):
+                if st is stage:
+                    return i
+            raise IndexError("FXStage does not belong to this FXChain")
+        if isinstance(stage, (int, np.integer)):
+            idx = int(stage)
+            if idx < 0:
+                idx += len(self._stages)
+            if not (0 <= idx < len(self._stages)):
+                raise IndexError(f"FXChain stage index {stage} out of range (len={len(self._stages)})")
+            return idx
+        key = str(stage)
+        if key.isdigit():
+            return self._resolve_stage_index(int(key))
+        key = key.removeprefix("fx:")
+        key = key.removeprefix("fx.")
+        for i, st in enumerate(self._stages):
+            if st.name == key or st.method_name == key:
+                return i
+        raise KeyError(
+            f"FXChain has no stage named '{stage}'. Available: "
+            + ", ".join(f"{i}:{st.name}" for i, st in enumerate(self._stages))
+        )
+
+    def get_stage(self, stage: int | str | FXStage) -> FXStage:
+        return self._stages[self._resolve_stage_index(stage)]
+
+    # Fluent/imperative per-slot controls (multiple intuitive spellings).
+    def set_stage(
+        self,
+        stage: int | str | FXStage,
+        *,
+        enabled: bool | None = None,
+        mix: float | None = None,
+        params: dict[str, float] | None = None,
+    ) -> FXChain:
+        slot = self.get_stage(stage)
+        if enabled is not None:
+            slot.enabled = bool(enabled)
+        if mix is not None:
+            slot.mix = float(np.clip(float(mix), 0.0, 1.0))
+        if params:
+            for key, value in params.items():
+                slot.set_param(key, value)
+        return self
+
+    def set_enabled(self, stage: int | str | FXStage, enabled: bool) -> FXChain:
+        self.get_stage(stage).enabled = bool(enabled)
+        return self
+
+    def set_mix(self, stage: int | str | FXStage, mix: float) -> FXChain:
+        self.get_stage(stage).mix = float(np.clip(float(mix), 0.0, 1.0))
+        return self
+
+    def set_stage_param(self, stage: int | str | FXStage, param: str, value: float) -> FXChain:
+        self.get_stage(stage).set_param(param, value)
+        return self
+
+    set_stage_enabled = set_enabled
+    set_stage_mix = set_mix
+    configure_stage = set_stage
+
+    def modulate_param(
+        self,
+        stage: int | str | FXStage,
+        param: str,
+        source: Any,
+        *,
+        depth: float = 1.0,
+        base: float | None = None,
+        mode: Literal["add", "replace", "multiply"] = "add",
+        timeline: Timeline | None = None,
+        trigger: AudioBuffer | None = None,
+        min_value: float | None = None,
+        max_value: float | None = None,
+    ) -> FXChain:
+        """Attach an inline parameter source (LFO/Modulator/AutomationLane) to a stage."""
+        idx = self._resolve_stage_index(stage)
+        if mode not in ("add", "replace", "multiply"):
+            raise ValueError(f"Unknown parameter modulation mode '{mode}'. Valid: add, replace, multiply")
+        slot = self._stages[idx]
+        canon = slot.param_name(str(param))
+        try:
+            slot.get_param(canon)
+        except (KeyError, TypeError, ValueError) as exc:
+            avail = ", ".join(slot.params) or "(none)"
+            raise KeyError(
+                f"FX stage {idx}:{slot.name} has no numeric parameter '{param}'. Available: {avail}"
+            ) from exc
+        self._param_modulations.append(
+            {
+                "stage": idx,
+                "param": canon,
+                "source": source,
+                "depth": float(depth),
+                "base": None if base is None else float(base),
+                "mode": mode,
+                "timeline": timeline,
+                "trigger": trigger,
+                "min_value": min_value,
+                "max_value": max_value,
+            }
+        )
+        return self
+
+    modulate = modulate_param
+    add_param_modulation = modulate_param
+    automate_param = modulate_param
+
+    def _add_parallel_stage(
+        self,
+        chains: Sequence[FXChain | Callable[[AudioBuffer], AudioBuffer] | None] | None,
+        weights: Sequence[float] | None = None,
+        *,
+        enabled: bool = True,
+        mix: float = 1.0,
+    ) -> FXChain:
+        if chains is None:
+            raise ValueError("FXChain.parallel() requires chains=[...]")
+        container = ParallelFX(chains, weights, enabled=True, mix=1.0)
+        self._stages.append(
+            FXStage(
+                processor=container,
+                is_plugin=False,
+                name="parallel",
+                enabled=enabled,
+                mix=mix,
+                method_name="parallel",
+                params={"chains": list(chains), "weights": container.weights},
+            )
+        )
+        return self
+
+    def _parallel(
+        self,
+        chains: Sequence[FXChain | Callable[[AudioBuffer], AudioBuffer] | None] | None = None,
+        weights: Sequence[float] | None = None,
+        *,
+        enabled: bool = True,
+        mix: float = 1.0,
+    ) -> FXChain:
+        return self._add_parallel_stage(chains, weights, enabled=enabled, mix=mix)
 
     def highpass(self, cutoff_hz: float = 80.0) -> FXChain:
         return self.add_plugin(HighpassFilter(cutoff_frequency_hz=cutoff_hz))
@@ -221,6 +756,7 @@ class FXChain:
         hp_hz: float = 250.0,
         lp_hz: float = 7500.0,
         ir_path: str | Path | None = None,
+        ir_name: str | None = None,
     ) -> FXChain:
         """True stereo convolution reverb with Abbey Road wet-return filtering."""
         return self.add_stage(
@@ -234,6 +770,7 @@ class FXChain:
                 hp_hz=hp_hz,
                 lp_hz=lp_hz,
                 ir_path=ir_path,
+                ir_name=ir_name,
             )
         )
 
@@ -645,8 +1182,9 @@ class FXChain:
         ratio: float = 3.0,
         attack_ms: float = 8.0,
         release_ms: float = 90.0,
+        trigger: AudioBuffer | None = None,
     ) -> FXChain:
-        """Dynamic EQ: attenuates a target band only when its energy exceeds `threshold_db`."""
+        """Dynamic EQ: attenuates a target band only when `trigger`/input has band energy above `threshold_db`."""
         return self.add_stage(
             lambda b: _ext_fx.dynamic_eq(
                 b,
@@ -657,15 +1195,390 @@ class FXChain:
                 ratio=ratio,
                 attack_ms=attack_ms,
                 release_ms=release_ms,
-            )
+                trigger=trigger,
+            ),
+            name="dynamic_eq",
+            params={
+                "freq_hz": freq_hz,
+                "q": q,
+                "threshold_db": threshold_db,
+                "max_cut_db": max_cut_db,
+                "ratio": ratio,
+                "attack_ms": attack_ms,
+                "release_ms": release_ms,
+                "trigger": trigger,
+            },
         )
 
-    def process(self, buf: AudioBuffer) -> AudioBuffer:
-        """Process `buf` through all stages in order."""
-        if not self._stages or buf.num_samples == 0:
+    def transient_shaper(
+        self,
+        attack: float = 0.35,
+        sustain: float = 0.0,
+        ceiling_db: float = -3.1,
+    ) -> FXChain:
+        """Level-independent differential-envelope transient shaper."""
+        from vibewhl.fx.studio_chains import transient_shaper
+
+        return self.add_stage(
+            lambda b: transient_shaper(b, attack=attack, sustain=sustain, ceiling_db=ceiling_db),
+            name="transient_shaper",
+        )
+
+    def console_strip(
+        self,
+        *,
+        hpf_hz: float = 20.0,
+        lpf_hz: float = 20000.0,
+        low_db: float = 0.0,
+        low_mid_db: float = 0.0,
+        high_mid_db: float = 0.0,
+        high_db: float = 0.0,
+        low_hz: float = 80.0,
+        low_mid_hz: float = 250.0,
+        high_mid_hz: float = 2500.0,
+        high_hz: float = 10000.0,
+        low_mid_q: float = 0.9,
+        high_mid_q: float = 1.1,
+        threshold_db: float = -18.0,
+        ratio: float = 2.0,
+        attack_ms: float = 10.0,
+        release_ms: float = 100.0,
+        knee_db: float = 6.0,
+        makeup_db: float = 0.0,
+        warmth: float = 0.0,
+    ) -> FXChain:
+        """Clean-room SSL/Harrison-style channel/bus strip."""
+        from vibewhl.fx.console import console_strip
+
+        return self.add_stage(
+            lambda b: console_strip(
+                b,
+                hpf_hz=hpf_hz,
+                lpf_hz=lpf_hz,
+                low_db=low_db,
+                low_mid_db=low_mid_db,
+                high_mid_db=high_mid_db,
+                high_db=high_db,
+                low_hz=low_hz,
+                low_mid_hz=low_mid_hz,
+                high_mid_hz=high_mid_hz,
+                high_hz=high_hz,
+                low_mid_q=low_mid_q,
+                high_mid_q=high_mid_q,
+                threshold_db=threshold_db,
+                ratio=ratio,
+                attack_ms=attack_ms,
+                release_ms=release_ms,
+                knee_db=knee_db,
+                makeup_db=makeup_db,
+                warmth=warmth,
+            ),
+            name="console_strip",
+        )
+
+    def optical_leveler(
+        self,
+        *,
+        threshold_db: float = -18.0,
+        ratio: float = 3.0,
+        attack_ms: float = 10.0,
+        release_ms: float = 120.0,
+        slow_release_ms: float = 1500.0,
+        makeup_db: float = 0.0,
+        mode: Literal["compress", "limit"] = "compress",
+        mix: float = 1.0,
+        harmonics: float = 0.15,
+    ) -> FXChain:
+        """Program-dependent LA-2A-style optical leveler."""
+        from vibewhl.fx.dynamics import optical_leveler
+
+        return self.add_stage(
+            lambda b: optical_leveler(
+                b,
+                threshold_db=threshold_db,
+                ratio=ratio,
+                attack_ms=attack_ms,
+                release_ms=release_ms,
+                slow_release_ms=slow_release_ms,
+                makeup_db=makeup_db,
+                mode=mode,
+                mix=mix,
+                harmonics=harmonics,
+            ),
+            name="optical_leveler",
+        )
+
+    def multiband_saturator(
+        self,
+        *,
+        crossover_hz: Sequence[float] = (120.0, 800.0, 4000.0),
+        style: Literal["tube", "tape", "transistor", "fuzz"] = "tube",
+        drive_db: float = 6.0,
+        mix: float = 1.0,
+        oversample: int = 2,
+        auto_gain: bool = True,
+    ) -> FXChain:
+        """4-band Linkwitz-Riley crossover saturator with soxr oversampling."""
+        from vibewhl.fx.saturation import multiband_saturator
+
+        return self.add_stage(
+            lambda b: multiband_saturator(
+                b,
+                crossover_hz=crossover_hz,
+                style=style,
+                drive_db=drive_db,
+                mix=mix,
+                oversample=oversample,
+                auto_gain=auto_gain,
+            ),
+            name="multiband_saturator",
+        )
+
+    def shimmer_reverb(
+        self,
+        *,
+        preset: str = "shimmer",
+        wet: float = 0.35,
+        dry: float = 1.0,
+        rt60_sec: float = 4.0,
+        shift_semitones: float = 12.0,
+        feedback: float = 0.55,
+        hp_hz: float = 180.0,
+        lp_hz: float = 8500.0,
+    ) -> FXChain:
+        """Shimmer / supermassive lush pitch-shifted feedback reverb."""
+        from vibewhl.fx.reverb import shimmer_reverb
+
+        return self.add_stage(
+            lambda b: shimmer_reverb(
+                b,
+                preset=preset,
+                wet=wet,
+                dry=dry,
+                rt60_sec=rt60_sec,
+                shift_semitones=shift_semitones,
+                feedback=feedback,
+                hp_hz=hp_hz,
+                lp_hz=lp_hz,
+            ),
+            name="shimmer_reverb",
+        )
+
+    def supermassive_reverb(
+        self,
+        *,
+        preset: str = "supermassive",
+        wet: float = 0.35,
+        dry: float = 1.0,
+        rt60_sec: float = 8.0,
+        shift_semitones: float = 12.0,
+        feedback: float = 0.55,
+        hp_hz: float = 180.0,
+        lp_hz: float = 8500.0,
+    ) -> FXChain:
+        """Supermassive wall-of-sound shimmer reverb."""
+        from vibewhl.fx.reverb import supermassive_reverb as _supermassive_reverb
+
+        return self.add_stage(
+            lambda b: _supermassive_reverb(
+                b,
+                preset=preset,
+                wet=wet,
+                dry=dry,
+                rt60_sec=rt60_sec,
+                shift_semitones=shift_semitones,
+                feedback=feedback,
+                hp_hz=hp_hz,
+                lp_hz=lp_hz,
+            ),
+            name="supermassive_reverb",
+        )
+
+    @staticmethod
+    def _apply_stage_mix(stage: FXStage, dry: AudioBuffer, wet: AudioBuffer) -> AudioBuffer:
+        wet = wet.pad_or_trim(dry.num_samples)
+        if stage.mix < 1.0:
+            m = float(np.clip(stage.mix, 0.0, 1.0))
+            out = dry.data.astype(np.float32) * (1.0 - m) + wet.data.astype(np.float32) * m
+            return AudioBuffer(out.astype(np.float32))
+        return wet
+
+    def _process_stage(self, stage: FXStage, current: AudioBuffer) -> AudioBuffer:
+        if not stage.enabled or stage.mix <= 0.0 or current.num_samples == 0:
+            return current
+        return stage.process(current).pad_or_trim(current.num_samples)
+
+    def _process_stage_modulated(
+        self,
+        stage: FXStage,
+        current: AudioBuffer,
+        curves: dict[str, np.ndarray],
+    ) -> AudioBuffer:
+        n = current.num_samples
+        modulates_internal_mix = (
+            "mix" in stage.params
+            and any(stage.param_name(p) == "mix" for p in curves)
+        )
+        if n == 0 or not stage.enabled or (stage.mix <= 0.0 and not modulates_internal_mix):
+            return current
+        const_overrides: dict[str, float] = {}
+        varying: dict[str, np.ndarray] = {}
+        for raw_param, raw_curve in curves.items():
+            param = stage.param_name(raw_param)
+            arr = np.asarray(raw_curve, dtype=np.float32).reshape(-1)
+            if arr.size == 0:
+                continue
+            if arr.size < n:
+                arr = np.pad(arr, (0, n - arr.size), mode="edge")
+            else:
+                arr = arr[:n]
+            if float(np.ptp(arr)) < 1e-9:
+                const_overrides[param] = float(arr[0])
+            else:
+                varying[param] = arr
+        if const_overrides and stage.params:
+            # If all modulation is constant, render exactly like a static stage.
+            if all(abs(const_overrides[p] - stage.get_param(p)) < 1e-7 for p in const_overrides):
+                const_overrides = {}
+            elif not varying:
+                try:
+                    temp = stage.fresh_stage(const_overrides)
+                    wet = self._process_stage(temp, current)
+                    return self._apply_stage_mix(stage, current, wet)
+                except (KeyError, ValueError, TypeError, RuntimeError):
+                    pass
+        if not varying:
+            return self._process_stage(stage, current)
+
+        hop = min(1024, max(64, n // 4 if n >= 256 else 64))
+        if n <= 64:
+            overrides = {p: float(v[0]) for p, v in varying.items()}
+            try:
+                temp = stage.fresh_stage(overrides)
+                wet = self._process_stage(temp, current)
+                return self._apply_stage_mix(stage, current, wet)
+            except (KeyError, ValueError, TypeError, RuntimeError):
+                return self._process_stage(stage, current)
+
+        block = 2 * hop
+        pad_in = np.zeros((2, hop + n + hop), dtype=np.float32)
+        pad_in[:, hop : hop + n] = current.data
+        out_pad = np.zeros_like(pad_in)
+        win_acc = np.zeros(pad_in.shape[1], dtype=np.float32)
+        k = np.arange(block, dtype=np.float32)
+        win = 0.5 - 0.5 * np.cos(2.0 * np.pi * k / float(block))
+        center = 0
+        while center - hop < n:
+            p0 = center  # padded start corresponding to original center-hop
+            seg = pad_in[:, p0 : p0 + block]
+            if seg.shape[1] < block:
+                seg = np.pad(seg, ((0, 0), (0, block - seg.shape[1])))
+            idx = min(n - 1, max(0, center))
+            overrides = {p: float(v[idx]) for p, v in varying.items()}
+            try:
+                block_overrides = {**const_overrides, **overrides}
+                temp = stage.fresh_stage(block_overrides)
+                wet_buf = self._process_stage(temp, AudioBuffer(seg.copy()))
+                wet = wet_buf.data.astype(np.float32)
+            except (KeyError, ValueError, TypeError, RuntimeError):
+                wet = (
+                    stage.process_wet(AudioBuffer(seg.copy()))
+                    .pad_or_trim(block)
+                    .data.astype(np.float32)
+                )
+            w = win
+            valid_end = min(pad_in.shape[1], p0 + block)
+            if valid_end > p0:
+                ln = valid_end - p0
+                out_pad[:, p0:valid_end] += wet[:, :ln] * w[:ln][np.newaxis, :]
+                win_acc[p0:valid_end] += w[:ln]
+            center += hop
+        denom = np.maximum(win_acc[hop : hop + n], 1e-6)
+        result = out_pad[:, hop : hop + n] / denom[np.newaxis, :]
+        return self._apply_stage_mix(stage, current, AudioBuffer(result.astype(np.float32)))
+
+    def _compile_param_curves(
+        self,
+        param_curves: dict[Any, dict[str, Any]] | None,
+        timeline: Timeline | None,
+        num_samples: int | None = None,
+    ) -> dict[int, dict[str, np.ndarray | float]]:
+        compiled: dict[int, dict[str, np.ndarray | float]] = {}
+        if param_curves:
+            for stage_key, pmap in param_curves.items():
+                if not pmap:
+                    continue
+                idx = self._resolve_stage_index(stage_key)
+                slot = compiled.setdefault(idx, {})
+                for key, val in pmap.items():
+                    if isinstance(val, np.ndarray):
+                        slot[key] = val
+                    elif isinstance(val, (int, float, np.floating)):
+                        slot[key] = np.full(1, float(val), dtype=np.float32)
+                    else:
+                        slot[key] = np.asarray(val, dtype=np.float32).reshape(-1)
+        if self._param_modulations:
+            from vibewhl.core.modulation import evaluate_modulator
+            from vibewhl.core.timeline import Timeline as _TL
+
+            for entry in self._param_modulations:
+                tl = timeline or entry.get("timeline") or _TL(bpm=120.0)
+                idx = int(entry["stage"])
+                stage = self._stages[idx]
+                source = entry["source"]
+                trigger = entry.get("trigger")
+                # Determine N from explicit render length, entry override, or source span.
+                n = int(num_samples or 0)
+                if not n:
+                    n = int(entry.get("num_samples") or 0)
+                if not n:
+                    if hasattr(source, "points"):
+                        n = max(1, int(tl.beats_to_samples(max((p.beat for p in source.points), default=1.0))))
+                    else:
+                        n = max(1, int(tl.bars_to_samples(1.0)))
+                raw = evaluate_modulator(source, tl, n, trigger=trigger, target=entry["param"])
+                curve = raw.astype(np.float64)
+                mode = entry.get("mode", "add")
+                base = entry.get("base")
+                if base is None:
+                    try:
+                        base = stage.get_param(entry["param"])
+                    except KeyError:
+                        base = 0.0
+                depth = float(entry.get("depth", 1.0))
+                if mode == "replace":
+                    vals = float(base) + depth * curve if entry.get("base") is not None else depth * curve
+                elif mode == "multiply":
+                    vals = float(base) * (1.0 + depth * curve)
+                else:
+                    vals = float(base) + depth * curve
+                if entry.get("min_value") is not None:
+                    vals = np.maximum(vals, float(entry["min_value"]))
+                if entry.get("max_value") is not None:
+                    vals = np.minimum(vals, float(entry["max_value"]))
+                compiled.setdefault(idx, {})[entry["param"]] = vals.astype(np.float32)
+        return compiled
+
+    def process(
+        self,
+        buf: AudioBuffer,
+        *,
+        param_curves: dict[Any, dict[str, Any]] | None = None,
+        timeline: Timeline | None = None,
+    ) -> AudioBuffer:
+        """Process ``buf`` through all active stages in order.
+
+        ``mix=0.0`` or ``enabled=False`` stages are skipped bit-identically.
+        Optional ``param_curves`` maps stage index/name -> parameter -> array for
+        block overlap-add parameter modulation.
+        """
+        if buf.num_samples == 0:
+            return AudioBuffer.silence(0)
+        if not self._stages:
             return AudioBuffer(buf.data.copy())
 
-        current = buf
+        compiled = self._compile_param_curves(param_curves, timeline, buf.num_samples)
+        current = AudioBuffer(buf.data.copy())
         pb_batch: list[Any] = []
 
         def _flush_pb() -> None:
@@ -676,15 +1589,180 @@ class FXChain:
                 current = AudioBuffer(out).pad_or_trim(current.num_samples)
                 pb_batch = []
 
-        for stage in self._stages:
-            if callable(stage) and not hasattr(stage, "process"):
+        for idx, stage in enumerate(self._stages):
+            if not stage.enabled:
+                continue
+            if idx in compiled:
+                modulates_internal_mix = (
+                    "mix" in stage.params
+                    and any(stage.param_name(p) == "mix" for p in compiled[idx])
+                )
+                if stage.mix <= 0.0 and not modulates_internal_mix:
+                    continue
                 _flush_pb()
-                current = stage(current)
+                effective_stage = stage
+                if stage.mix <= 0.0 and modulates_internal_mix:
+                    effective_stage = copy.copy(stage)
+                    effective_stage.mix = 1.0
+                current = self._process_stage_modulated(effective_stage, current, compiled[idx])
+                continue
+            if stage.mix <= 0.0:
+                continue
+            if stage.is_plugin and stage.mix >= 1.0:
+                pb_batch.append(stage.processor)
             else:
-                pb_batch.append(stage)
+                _flush_pb()
+                current = self._process_stage(stage, current)
 
         _flush_pb()
         return current
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
+    def __call__(
+        self,
+        buf: AudioBuffer,
+        *,
+        param_curves: dict[Any, dict[str, Any]] | None = None,
+        timeline: Timeline | None = None,
+    ) -> AudioBuffer:
+        return self.process(buf, param_curves=param_curves, timeline=timeline)
+
+
+class _ParallelDescriptor:
+    """Allow both ``chain.parallel([...])`` and ``FXChain.parallel([...])``."""
+
+    def __get__(self, obj: Any, owner: type[FXChain] | None = None) -> Callable[..., Any]:
+        cls = owner or FXChain
+
+        if obj is None:
+            def class_parallel(
+                chains: Sequence[Any] | None = None,
+                weights: Sequence[float] | None = None,
+                *,
+                enabled: bool = True,
+                mix: float = 1.0,
+            ) -> FXChain:
+                """Create a new FXChain containing a parallel multi-branch container."""
+                return cls()._add_parallel_stage(chains, weights, enabled=enabled, mix=mix)
+
+            return class_parallel
+
+        def instance_parallel(
+            chains: Sequence[Any] | None = None,
+            weights: Sequence[float] | None = None,
+            *,
+            enabled: bool = True,
+            mix: float = 1.0,
+        ) -> FXChain:
+            """Append a parallel multi-branch container to this FXChain."""
+            return obj._add_parallel_stage(chains, weights, enabled=enabled, mix=mix)
+
+        return instance_parallel
+
+    def __set__(self, obj: Any, value: Any) -> None:  # pragma: no cover
+        raise AttributeError("FXChain.parallel is read-only")
+
+
+FXChain.parallel = _ParallelDescriptor()  # type: ignore[assignment]
+FXChain.add_parallel = FXChain.parallel  # type: ignore[attr-defined]
+FXChain.split_parallel = FXChain.parallel  # type: ignore[attr-defined]
+
+
+# Keep original unwrapped stage methods for rebuilding parameterized stage processors.
+_ORIGINAL_METHODS: dict[str, Callable[..., Any]] = {}
+
+
+def _build_method_processor(method_name: str, params: dict[str, Any]) -> Any:
+    fresh = FXChain()
+    if method_name == "parallel":
+        fresh._add_parallel_stage(
+            params.get("chains"),
+            params.get("weights"),
+        )
+        return fresh._stages[0].processor
+    orig = _ORIGINAL_METHODS[method_name]
+    orig(fresh, **params)
+    if not fresh._stages:
+        raise RuntimeError(f"FXChain.{method_name} did not create a stage")
+    return fresh._stages[0].processor
+
+
+_NON_STAGE_METHODS = {
+    "add_plugin",
+    "add_stage",
+    "process",
+    "get_stage",
+    "set_stage",
+    "set_enabled",
+    "set_mix",
+    "set_stage_param",
+    "set_stage_enabled",
+    "set_stage_mix",
+    "configure_stage",
+    "modulate_param",
+    "modulate",
+    "add_param_modulation",
+    "automate_param",
+    "parallel",
+    "add_parallel",
+    "split_parallel",
+    "_parallel",
+    "_add_parallel_stage",
+    "stages",
+    "_resolve_stage_index",
+    "_infer_name",
+    "_process_stage",
+    "_process_stage_modulated",
+    "_compile_param_curves",
+}
+
+
+def _wrap_stage_methods() -> None:
+    for name, attr in list(FXChain.__dict__.items()):
+        if name.startswith("_") or name in _NON_STAGE_METHODS:
+            continue
+        if not inspect.isfunction(attr):
+            continue
+        _ORIGINAL_METHODS[name] = attr
+        sig = inspect.signature(attr)
+        has_internal_mix = "mix" in sig.parameters
+
+        def make_wrapper(method_name: str, original: Callable[..., Any], signature: inspect.Signature, has_mix: bool):
+            @functools.wraps(original)
+            def wrapped(self: FXChain, *args: Any, **kwargs: Any) -> Any:
+                enabled = bool(kwargs.pop("enabled", True))
+                stage_mix = kwargs.pop("stage_mix", None)
+                internal_mix = None
+                if "mix" in kwargs:
+                    if has_mix:
+                        internal_mix = kwargs.get("mix")
+                    else:
+                        if stage_mix is None:
+                            stage_mix = kwargs.pop("mix")
+                try:
+                    bound = signature.bind(self, *args, **kwargs)
+                    bound.apply_defaults()
+                    params = dict(bound.arguments)
+                    params.pop("self", None)
+                except TypeError:
+                    params = {}
+                before = len(self._stages)
+                result = original(self, *args, **kwargs)
+                for slot in self._stages[before:]:
+                    if slot.method_name is None:
+                        slot.method_name = method_name
+                        slot.name = method_name
+                        slot.params = dict(params)
+                    if internal_mix is not None and float(internal_mix) == 0.0:
+                        slot.mix = 0.0
+                    if not enabled:
+                        slot.enabled = False
+                    if stage_mix is not None:
+                        slot.mix = float(np.clip(float(stage_mix), 0.0, 1.0))
+                return result
+
+            return wrapped
+
+        setattr(FXChain, name, make_wrapper(name, attr, sig, has_internal_mix))
+
+
+_wrap_stage_methods()

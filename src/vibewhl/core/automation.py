@@ -103,3 +103,55 @@ def apply_pan_automation(
     gr = (np.sin(angles) * np.sqrt(2.0)).astype(np.float32)
     out = np.vstack([buf.data[0] * gl, buf.data[1] * gr])
     return AudioBuffer(out)
+
+
+def apply_width_automation(
+    buf: AudioBuffer,
+    lane: AutomationLane,
+    timeline: Timeline,
+) -> AudioBuffer:
+    """Apply a mid/side width automation lane sample-accurately to `buf`."""
+    if buf.num_samples == 0 or not lane.points:
+        return AudioBuffer(buf.data.copy())
+    width = np.clip(lane.evaluate(timeline, buf.num_samples, default=1.0), 0.0, 2.5)
+    mid = 0.5 * (buf.data[0] + buf.data[1])
+    side = 0.5 * (buf.data[0] - buf.data[1]) * width.astype(np.float32)
+    return AudioBuffer(np.vstack([mid + side, mid - side]).astype(np.float32))
+
+
+def apply_gain_db_curve(buf: AudioBuffer, db_curve: np.ndarray) -> AudioBuffer:
+    """Apply a sample-rate dB gain curve to `buf`."""
+    if buf.num_samples == 0:
+        return AudioBuffer(buf.data.copy())
+    curve = np.asarray(db_curve, dtype=np.float64).reshape(-1)
+    if curve.size < buf.num_samples:
+        curve = np.pad(curve, (0, buf.num_samples - curve.size), mode="edge")
+    lin = np.power(10.0, curve[: buf.num_samples] / 20.0)
+    return AudioBuffer((buf.data.astype(np.float64) * lin[np.newaxis, :]).astype(np.float32))
+
+
+def apply_pan_curve(buf: AudioBuffer, pan_curve: np.ndarray) -> AudioBuffer:
+    """Apply a sample-rate constant-power pan curve to `buf`."""
+    if buf.num_samples == 0:
+        return AudioBuffer(buf.data.copy())
+    curve = np.asarray(pan_curve, dtype=np.float64).reshape(-1)
+    if curve.size < buf.num_samples:
+        curve = np.pad(curve, (0, buf.num_samples - curve.size), mode="edge")
+    pan = np.clip(curve[: buf.num_samples], -1.0, 1.0)
+    angles = (pan + 1.0) * (np.pi / 4.0)
+    gl = (np.cos(angles) * np.sqrt(2.0)).astype(np.float32)
+    gr = (np.sin(angles) * np.sqrt(2.0)).astype(np.float32)
+    return AudioBuffer(np.vstack([buf.data[0] * gl, buf.data[1] * gr]).astype(np.float32))
+
+
+def apply_width_curve(buf: AudioBuffer, width_curve: np.ndarray) -> AudioBuffer:
+    """Apply a sample-rate mid/side width curve to `buf`."""
+    if buf.num_samples == 0:
+        return AudioBuffer(buf.data.copy())
+    curve = np.asarray(width_curve, dtype=np.float64).reshape(-1)
+    if curve.size < buf.num_samples:
+        curve = np.pad(curve, (0, buf.num_samples - curve.size), mode="edge")
+    width = np.clip(curve[: buf.num_samples], 0.0, 2.5)
+    mid = 0.5 * (buf.data[0] + buf.data[1])
+    side = 0.5 * (buf.data[0] - buf.data[1]) * width.astype(np.float32)
+    return AudioBuffer(np.vstack([mid + side, mid - side]).astype(np.float32))

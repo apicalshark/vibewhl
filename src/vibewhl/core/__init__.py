@@ -1,8 +1,27 @@
 """Core audio buffer, timeline, pattern/playlist, and multi-track session primitives."""
 
-from vibewhl.core.automation import AutomationLane, AutomationPoint
+from vibewhl.core.automation import (
+    AutomationLane,
+    AutomationPoint,
+    apply_gain_db_curve,
+    apply_pan_automation,
+    apply_pan_curve,
+    apply_volume_automation,
+    apply_width_automation,
+    apply_width_curve,
+)
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import effect_catalog, instrument_catalog
+from vibewhl.core.modulation import (
+    LFO,
+    ADSRModulator,
+    EnvelopeFollower,
+    MacroKnob,
+    MacroRoute,
+    StepModulator,
+    evaluate_modulator,
+    note_value_to_beats,
+)
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.playlist import (
     AudioClip,
@@ -16,7 +35,15 @@ from vibewhl.core.playlist import (
     SectionLane,
     SectionsLane,
 )
-from vibewhl.core.session import Bus, RenderBundle, Session, SidechainRoute, Track
+from vibewhl.core.session import (
+    Bus,
+    ModulationRoute,
+    RenderBundle,
+    SendRoute,
+    Session,
+    SidechainRoute,
+    Track,
+)
 from vibewhl.core.timeline import (
     CCEvent,
     NoteEvent,
@@ -26,7 +53,9 @@ from vibewhl.core.timeline import (
 )
 
 __all__ = [
+    "LFO",
     "SAMPLE_RATE",
+    "ADSRModulator",
     "AudioBuffer",
     "AudioClip",
     "AutomationClip",
@@ -37,6 +66,10 @@ __all__ = [
     "ChordBlock",
     "ChordLane",
     "Clip",
+    "EnvelopeFollower",
+    "MacroKnob",
+    "MacroRoute",
+    "ModulationRoute",
     "NoteEvent",
     "NoteExpression",
     "Pattern",
@@ -47,10 +80,20 @@ __all__ = [
     "Section",
     "SectionLane",
     "SectionsLane",
+    "SendRoute",
     "Session",
     "SidechainRoute",
+    "StepModulator",
     "Timeline",
     "Track",
+    "apply_gain_db_curve",
+    "apply_pan_automation",
+    "apply_pan_curve",
+    "apply_volume_automation",
+    "apply_width_automation",
+    "apply_width_curve",
     "effect_catalog",
+    "evaluate_modulator",
     "instrument_catalog",
+    "note_value_to_beats",
 ]

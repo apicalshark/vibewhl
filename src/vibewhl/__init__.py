@@ -13,6 +13,8 @@ except PackageNotFoundError:  # pragma: no cover - editable/uninstalled fallback
     __version__ = "0.1.0"
 
 from vibewhl.assets import (
+    IR_REGISTRY,
+    ensure_ir,
     ensure_sfz_bank,
     ensure_soundfont,
     get_assets_dir,
@@ -24,6 +26,16 @@ from vibewhl.core.automation import AutomationLane, AutomationPoint
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import effect_catalog, instrument_catalog
 from vibewhl.core.midi_io import MidiData, export_midi, import_midi
+from vibewhl.core.modulation import (
+    LFO,
+    ADSRModulator,
+    EnvelopeFollower,
+    MacroKnob,
+    MacroRoute,
+    StepModulator,
+    evaluate_modulator,
+    note_value_to_beats,
+)
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.playlist import (
     AudioClip,
@@ -51,7 +63,15 @@ from vibewhl.core.presets import (
     preset_from_pattern,
     save_preset,
 )
-from vibewhl.core.session import Bus, RenderBundle, Session, SidechainRoute, Track
+from vibewhl.core.session import (
+    Bus,
+    ModulationRoute,
+    RenderBundle,
+    SendRoute,
+    Session,
+    SidechainRoute,
+    Track,
+)
 from vibewhl.core.timeline import (
     CCEvent,
     NoteEvent,
@@ -69,7 +89,9 @@ from vibewhl.core.workflow import (
     humanize_notes,
     preset_for_role,
 )
-from vibewhl.fx.chain import FXChain
+from vibewhl.fx.chain import FXChain, FXStage, ParallelFX
+from vibewhl.fx.console import console_strip
+from vibewhl.fx.dynamics import optical_leveler
 from vibewhl.fx.effects import (
     auto_pan,
     automated_filter,
@@ -86,7 +108,14 @@ from vibewhl.fx.master import (
     master_bus,
     measure_true_peak_dbtp,
 )
+from vibewhl.fx.reverb import (
+    convolve_reverb,
+    generate_ir,
+    shimmer_reverb,
+    supermassive_reverb,
+)
 from vibewhl.fx.routing import dynamic_vocal_pocket, parallel_saturate, sidechain_duck
+from vibewhl.fx.saturation import multiband_saturator
 from vibewhl.fx.studio_chains import (
     CHANNEL_CHAIN_PRESETS,
     de_harsh_eq,
@@ -169,10 +198,13 @@ __all__ = [
     "DRUM_PRESETS",
     "FOLEY_PRESETS",
     "GENRE_PALETTES",
+    "IR_REGISTRY",
+    "LFO",
     "MASTER_LOOKS",
     "SAMPLE_RATE",
     "SFX",
     "SYNTH_PRESETS",
+    "ADSRModulator",
     "AudioBuffer",
     "AudioClip",
     "AutomationClip",
@@ -187,16 +219,22 @@ __all__ = [
     "ChordLane",
     "Clip",
     "DrumKit",
+    "EnvelopeFollower",
     "FXChain",
+    "FXStage",
     "FXStageSpec",
     "GenrePalette",
     "GrooveTemplate",
     "Key",
+    "MacroKnob",
+    "MacroRoute",
     "MasterLook",
     "MidiData",
+    "ModulationRoute",
     "NoteEvent",
     "NoteExpression",
     "NoteSpec",
+    "ParallelFX",
     "Pattern",
     "PatternClip",
     "PitchBendEvent",
@@ -210,10 +248,12 @@ __all__ = [
     "Section",
     "SectionLane",
     "SectionsLane",
+    "SendRoute",
     "Session",
     "SidechainRoute",
     "SoundEntry",
     "SoundFont",
+    "StepModulator",
     "StudioBundle",
     "Synth",
     "Timeline",
@@ -232,6 +272,8 @@ __all__ = [
     "clock_tick",
     "coin_pendulum",
     "configure_genre_console",
+    "console_strip",
+    "convolve_reverb",
     "create_studio_session",
     "de_harsh_eq",
     "design_sound",
@@ -240,11 +282,14 @@ __all__ = [
     "dynamic_vocal_pocket",
     "effect_catalog",
     "ensure_genre_banks",
+    "ensure_ir",
     "ensure_sfz_bank",
     "ensure_soundfont",
+    "evaluate_modulator",
     "export_midi",
     "expression_swell",
     "flam_notes",
+    "generate_ir",
     "get_assets_dir",
     "get_channel_chain",
     "get_genre_palette",
@@ -266,8 +311,11 @@ __all__ = [
     "measure_true_peak_dbtp",
     "metal_friction_riser",
     "midi_to_note",
+    "multiband_saturator",
     "note_to_midi",
+    "note_value_to_beats",
     "notes_from_preset",
+    "optical_leveler",
     "parallel_saturate",
     "pattern_from_preset",
     "pitch_up_sweep",
@@ -286,11 +334,13 @@ __all__ = [
     "reverse_suck",
     "save_preset",
     "shape_dynamics",
+    "shimmer_reverb",
     "sidechain_duck",
     "slide_whistle",
     "squeaky_toy",
     "strum_chord",
     "stutter_glitch",
+    "supermassive_reverb",
     "sustain_pedal_events",
     "synth_hardcore_kick",
     "tape_stop",

@@ -1,6 +1,8 @@
 """Studio FX chains, sidechain routing, and mastering."""
 
-from vibewhl.fx.chain import FXChain
+from vibewhl.fx.chain import FXChain, FXStage, ParallelFX
+from vibewhl.fx.console import console_strip
+from vibewhl.fx.dynamics import optical_leveler
 from vibewhl.fx.effects import (
     auto_pan,
     automated_filter,
@@ -17,7 +19,14 @@ from vibewhl.fx.master import (
     master_bus,
     measure_true_peak_dbtp,
 )
+from vibewhl.fx.reverb import (
+    convolve_reverb,
+    generate_ir,
+    shimmer_reverb,
+    supermassive_reverb,
+)
 from vibewhl.fx.routing import dynamic_vocal_pocket, parallel_saturate, sidechain_duck
+from vibewhl.fx.saturation import multiband_saturator
 from vibewhl.fx.studio_chains import (
     CHANNEL_CHAIN_PRESETS,
     de_harsh_eq,
@@ -31,21 +40,30 @@ __all__ = [
     "CHANNEL_CHAIN_PRESETS",
     "MASTER_LOOKS",
     "FXChain",
+    "FXStage",
     "MasterLook",
+    "ParallelFX",
     "auto_pan",
     "automated_filter",
+    "console_strip",
+    "convolve_reverb",
     "de_harsh_eq",
     "ducked_dark_echo",
     "dynamic_eq",
     "dynamic_vocal_pocket",
+    "generate_ir",
     "get_channel_chain",
     "goal_knob",
     "hard_cut",
     "master_bus",
     "measure_true_peak_dbtp",
+    "multiband_saturator",
+    "optical_leveler",
     "parallel_saturate",
+    "shimmer_reverb",
     "sidechain_duck",
     "stutter_glitch",
+    "supermassive_reverb",
     "tape_stop",
     "trance_gate",
     "transient_shaper",

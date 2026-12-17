@@ -519,6 +519,7 @@ def render_instrument_notes(
     *,
     cc_events: list[CCEvent] | None = None,
     pitch_bends: list[PitchBendEvent] | None = None,
+    param_automation: dict[str, Any] | None = None,
 ) -> AudioBuffer:
     """Call `instrument.render(...)` passing only the kwargs its signature accepts."""
     render = getattr(instrument, "render", None)
@@ -537,6 +538,8 @@ def render_instrument_notes(
         kwargs["cc_events"] = list(cc_events)
     if ("pitch_bends" in params or accepts_any) and pitch_bends:
         kwargs["pitch_bends"] = list(pitch_bends)
+    if ("param_automation" in params or accepts_any) and param_automation:
+        kwargs["param_automation"] = dict(param_automation)
     buf = render(notes, **kwargs)
     if not isinstance(buf, AudioBuffer):
         raise TypeError(f"Instrument.render returned {type(buf).__name__}, expected AudioBuffer")

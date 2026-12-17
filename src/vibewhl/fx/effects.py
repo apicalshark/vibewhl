@@ -794,11 +794,16 @@ def dynamic_eq(
     ratio: float = 3.0,
     attack_ms: float = 8.0,
     release_ms: float = 90.0,
+    trigger: AudioBuffer | None = None,
 ) -> AudioBuffer:
-    """Genuine Dynamic EQ: attenuates a target frequency band ONLY when it exceeds `threshold_db`.
+    """Genuine Dynamic EQ: attenuates a target band only when energy exceeds `threshold_db`.
 
-    Uses a constant-0 dB-peak RBJ bandpass detector + subtractive dynamic bell so audio below
-    `threshold_db` passes bit-transparently with zero phase or frequency coloration.
+    When ``trigger`` is supplied, the detector is keyed from that external
+    sidechain buffer (band-passed at ``freq_hz``/``q``) instead of the input.
+    Thus a trigger with no energy in the target band causes zero attenuation
+    even when the input itself is loud in that band. Uses a constant-0 dB-peak
+    RBJ bandpass detector + subtractive dynamic bell so quiet/untriggered audio
+    passes transparently.
     """
     if buf.num_samples == 0 or max_cut_db <= 0.0 or ratio <= 1.0:
         return AudioBuffer(buf.data.copy())
@@ -817,11 +822,21 @@ def dynamic_eq(
     a = np.array([1.0, -2.0 * cos_w0 / a0, (1.0 - alpha) / a0], dtype=np.float64)
     band = signal.lfilter(b, a, x, axis=1)
 
+    if trigger is not None:
+        t_arr = trigger.data.astype(np.float64)
+        if t_arr.shape[1] < n:
+            t_arr = np.pad(t_arr, ((0, 0), (0, n - t_arr.shape[1])))
+        elif t_arr.shape[1] > n:
+            t_arr = t_arr[:, :n]
+        detector_band = signal.lfilter(b, a, t_arr, axis=1)
+    else:
+        detector_band = band
+
     # Stereo-linked 1 ms block envelope detector with asymmetric attack/release ballistics
     hop = 48  # 1.0 ms @ 48 kHz
     n_blocks = (n + hop - 1) // hop
     pad_len = n_blocks * hop - n
-    det_mono = np.maximum(np.abs(band[0]), np.abs(band[1]))
+    det_mono = np.maximum(np.abs(detector_band[0]), np.abs(detector_band[1]))
     if pad_len > 0:
         det_mono = np.pad(det_mono, (0, pad_len))
     blk_peak = det_mono.reshape(n_blocks, hop).max(axis=1)

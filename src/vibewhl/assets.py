@@ -181,6 +181,49 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
     ),
 }
 
+IR_REGISTRY: dict[str, AssetSpec] = {
+    "openair-usina-symphony": AssetSpec(
+        name="openair-usina-symphony",
+        filename="usina_main_s1_p1.wav",
+        url="https://webfiles.york.ac.uk/OPENAIR/IRs/usina-del-arte-symphony-hall/stereo/usina_main_s1_p1.wav",
+        license="CC-BY 4.0 (University of York OpenAIR — Usina del Arte Symphony Hall)",
+        version="openair-v1",
+        min_bytes=100_000,
+    ),
+    "openair-york-minster": AssetSpec(
+        name="openair-york-minster",
+        filename="minster1_000_ortf_48k.wav",
+        url="https://webfiles.york.ac.uk/OPENAIR/IRs/york-minster/stereo/minster1_000_ortf_48k.wav",
+        license="CC-BY 4.0 (University of York OpenAIR — York Minster Cathedral, ORTF 48 kHz)",
+        version="openair-v1",
+        min_bytes=500_000,
+    ),
+    "openair-hamilton-mausoleum": AssetSpec(
+        name="openair-hamilton-mausoleum",
+        filename="hm2_000_ortf_48k.wav",
+        url="https://webfiles.york.ac.uk/OPENAIR/IRs/hamilton-mausoleum/stereo/hm2_000_ortf_48k.wav",
+        license="CC-BY 4.0 (University of York OpenAIR — Hamilton Mausoleum, ORTF 48 kHz)",
+        version="openair-v1",
+        min_bytes=500_000,
+    ),
+    "openair-st-albans-chapel": AssetSpec(
+        name="openair-st-albans-chapel",
+        filename="stalbans_a_ortf.wav",
+        url="https://webfiles.york.ac.uk/OPENAIR/IRs/lady-chapel-st-albans-cathedral/stereo/stalbans_a_ortf.wav",
+        license="CC-BY 4.0 (University of York OpenAIR — Lady Chapel, St Albans Cathedral, ORTF)",
+        version="openair-v1",
+        min_bytes=200_000,
+    ),
+    "openair-terrys-typing-room": AssetSpec(
+        name="openair-terrys-typing-room",
+        filename="terrys_typing_ortf.wav",
+        url="https://webfiles.york.ac.uk/OPENAIR/IRs/terrys-typing-room/stereo/terrys_typing_ortf.wav",
+        license="CC-BY 4.0 (University of York OpenAIR — Terry's Typing Room, ORTF 48 kHz)",
+        version="openair-v1",
+        min_bytes=500_000,
+    ),
+}
+
 DEFAULT_SOUNDFONT = "generaluser-gs"
 STUDIO_SOUNDFONT = "sgm-v2.01"
 BUNDLED_SFZ_DIR: Path = Path(__file__).resolve().parent / "data" / "sfz"
@@ -422,6 +465,37 @@ def ensure_sfz_bank(
     return bank_dir
 
 
+def ensure_ir(
+    name: str,
+    *,
+    cache_dir: str | Path | None = None,
+    force: bool = False,
+) -> Path:
+    """Ensure a curated on-demand OpenAIR convolution impulse response WAV is cached locally."""
+    if name not in IR_REGISTRY:
+        valid = ", ".join(sorted(IR_REGISTRY))
+        raise ValueError(f"Unknown OpenAIR IR '{name}'. Available: {valid}")
+
+    spec = IR_REGISTRY[name]
+    dest = get_assets_dir(cache_dir, create=True) / "irs" / spec.filename
+    if (
+        not force
+        and dest.exists()
+        and dest.stat().st_size >= spec.min_bytes
+        and (spec.sha256 is None or _sha256_file(dest) == spec.sha256.lower())
+    ):
+        return dest
+
+    path, _ = _download_atomic(
+        spec.url,
+        dest,
+        min_bytes=spec.min_bytes,
+        sha256=spec.sha256,
+        mirrors=spec.mirrors,
+    )
+    return path
+
+
 def list_soundbanks(cache_dir: str | Path | None = None) -> dict[str, dict[str, str | bool]]:
     """Return status of bundled starter SFZ patches and registered downloadable SF2/SFZ banks."""
     root = get_assets_dir(cache_dir, create=False)
@@ -451,5 +525,14 @@ def list_soundbanks(cache_dir: str | Path | None = None) -> dict[str, dict[str, 
             "cached": _is_sfz_bank_ready(d, spec),
             "license": spec.license,
             "path": str(d),
+        }
+    for k, spec in IR_REGISTRY.items():
+        p = root / "irs" / spec.filename
+        out[f"ir:{k}"] = {
+            "kind": "ir",
+            "version": spec.version,
+            "cached": p.exists() and p.stat().st_size >= spec.min_bytes,
+            "license": spec.license,
+            "path": str(p),
         }
     return out

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 import dawdreamer as daw
 import numpy as np
@@ -1166,6 +1167,25 @@ class Synth:
         self.params: dict[str, float] = dict(params or {})
         self.num_voices = int(num_voices)
 
+    def parameter_defaults(self) -> dict[str, float]:
+        """Return ``{hslider_name: default}`` declared in this synth's Faust DSP."""
+        import re
+
+        out: dict[str, float] = {}
+        for match in re.finditer(
+            r'hslider\s*\(\s*"([^"]+)"\s*,\s*([-+0-9.eE]+)', str(getattr(self, "dsp_code", ""))
+        ):
+            try:
+                out[match.group(1)] = float(match.group(2))
+            except ValueError:
+                continue
+        return out
+
+    @property
+    def parameter_names(self) -> list[str]:
+        """Names of all Faust ``hslider`` parameters exposed by this synth."""
+        return list(self.parameter_defaults())
+
     def render(
         self,
         notes: Sequence[NoteEvent],
@@ -1174,8 +1194,14 @@ class Synth:
         duration_beats: float | None = None,
         duration_seconds: float | None = None,
         tail_seconds: float = 0.0,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        """Render polyphonic `notes` into a canonical (2, N) float32 @ 48 kHz AudioBuffer."""
+        """Render polyphonic `notes` into a canonical (2, N) float32 @ 48 kHz AudioBuffer.
+
+        ``param_automation`` maps any Faust ``hslider`` name (e.g. ``"cutoff"``)
+        to an ``AutomationLane``, ``Modulator``, or control array; it is wired to
+        DawDreamer at audio rate via ``set_automation``.
+        """
         tl = timeline or Timeline()
 
         if duration_seconds is not None:
@@ -1201,12 +1227,43 @@ class Synth:
         proc.group_voices = True
         proc.compile()
 
+        descs = proc.get_parameters_description() if (self.params or param_automation) else []
         if self.params:
-            for desc in proc.get_parameters_description():
+            for desc in descs:
                 name = desc["name"]
                 for key, val in self.params.items():
-                    if name.endswith(f"/{key}"):
+                    if name.endswith(f"/{key}") or name == key:
                         proc.set_parameter(name, float(val))
+
+        if param_automation:
+            from vibewhl.core.modulation import evaluate_modulator
+
+            for key, source in param_automation.items():
+                target_name: str | None = None
+                for desc in descs:
+                    full_name = str(desc["name"])
+                    short = full_name.rsplit("/", 1)[-1]
+                    if full_name == str(key) or short == str(key):
+                        target_name = full_name
+                        break
+                if target_name is None:
+                    available = ", ".join(
+                        str(d["name"]).rsplit("/", 1)[-1] for d in descs
+                    )
+                    raise ValueError(
+                        f"Synth '{self.preset}' has no Faust hslider parameter '{key}'. "
+                        f"Available: {available}"
+                    )
+                if isinstance(source, np.ndarray):
+                    arr = np.asarray(source, dtype=np.float32).reshape(-1)
+                else:
+                    arr = np.asarray(
+                        evaluate_modulator(source, tl, total_samples, target=str(key)),
+                        dtype=np.float32,
+                    ).reshape(-1)
+                if arr.size < total_samples:
+                    arr = np.pad(arr, (0, total_samples - arr.size), mode="edge")
+                proc.set_automation(target_name, arr[:total_samples].astype(np.float32))
 
         for note in notes:
             start_s = tl.note_start_seconds(note)

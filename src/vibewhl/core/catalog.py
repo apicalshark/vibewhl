@@ -254,22 +254,57 @@ _EFFECT_TAGS: dict[str, tuple[str, list[str]]] = {
     "trance_gate": ("timing", ["gate", "tempo-synced"]),
     "hard_cut": ("timing", ["gate", "silence"]),
     "windowed": ("utility", ["window", "timing"]),
+    "console_strip": ("channel-strip", ["console", "eq", "compressor", "warmth"]),
+    "optical_leveler": ("dynamics", ["compressor", "limiter", "optical", "program-dependent"]),
+    "multiband_saturator": ("distortion", ["multiband", "saturation", "crossover", "oversampling"]),
+    "shimmer_reverb": ("reverb", ["reverb", "shimmer", "supermassive", "pitch-shifted"]),
+    "supermassive_reverb": ("reverb", ["reverb", "supermassive", "shimmer"]),
+    "transient_shaper": ("dynamics", ["transient", "attack", "sustain"]),
+    "parallel": ("routing", ["parallel", "split", "patcher"]),
 }
 
 
 def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     """Return structured metadata for every FXChain stage, keyed by stage method name."""
     from vibewhl.fx.chain import FXChain
+    from vibewhl.fx.console import console_strip
+    from vibewhl.fx.dynamics import optical_leveler
     from vibewhl.fx.master import MASTER_LOOKS, MasterLook, master_bus
+    from vibewhl.fx.reverb import (
+        convolve_reverb,
+        generate_ir,
+        shimmer_reverb,
+        supermassive_reverb,
+    )
     from vibewhl.fx.routing import (
         dynamic_vocal_pocket,
         parallel_saturate,
         sidechain_duck,
     )
+    from vibewhl.fx.saturation import multiband_saturator
     from vibewhl.fx.studio_chains import transient_shaper
 
     entries: dict[str, dict[str, Any]] = {}
-    skip = {"add_plugin", "add_stage", "process"}
+    skip = {
+        "add_plugin",
+        "add_stage",
+        "process",
+        "stages",
+        "add_parallel",
+        "split_parallel",
+        "add_param_modulation",
+        "automate_param",
+        "configure_stage",
+        "get_stage",
+        "modulate",
+        "modulate_param",
+        "set_enabled",
+        "set_mix",
+        "set_stage",
+        "set_stage_enabled",
+        "set_stage_mix",
+        "set_stage_param",
+    }
     for name in sorted(dir(FXChain)):
         if name.startswith("_") or name in skip:
             continue
@@ -294,6 +329,13 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
         ("sidechain_duck", "routing", sidechain_duck),
         ("parallel_saturate", "routing", parallel_saturate),
         ("dynamic_vocal_pocket", "routing", dynamic_vocal_pocket),
+        ("console_strip", "channel-strip", console_strip),
+        ("optical_leveler", "dynamics", optical_leveler),
+        ("multiband_saturator", "distortion", multiband_saturator),
+        ("convolve_reverb", "reverb", convolve_reverb),
+        ("generate_ir", "reverb", generate_ir),
+        ("shimmer_reverb", "reverb", shimmer_reverb),
+        ("supermassive_reverb", "reverb", supermassive_reverb),
     ]
     for name, category, fn in extras:
         doc = (inspect.getdoc(fn) or "").splitlines()
