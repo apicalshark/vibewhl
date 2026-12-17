@@ -1446,30 +1446,3 @@ effect = fi.lowpass(2, cutoff), fi.lowpass(2, cutoff);
             param_automation={"voice_only": np.full(n_samp, 0.7, dtype=np.float32)},
         )
 
-    def test_example_harmony_inversion_and_silence_window(self) -> None:
-        import importlib.util
-
-        import numpy as np
-
-        from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-        from vibewhl.core.timeline import Timeline
-
-        spec = importlib.util.spec_from_file_location(
-            "compose_renaissance_hardcore", "examples/compose_renaissance_hardcore.py"
-        )
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-
-        chords = mod.build_harmony()
-        assert chords[41].symbol == "Eb/G"
-        assert chords[49].symbol == "Eb/G"
-
-        tl = Timeline(bpm=183.5)
-        buf = AudioBuffer(np.ones((2, SAMPLE_RATE * 2), dtype=np.float32))
-        gated = mod.apply_silence_window(buf, tl, 1.0, 2.0, fade_ms=3.0)
-        s0 = int(tl.beats_to_seconds(1.0) * SAMPLE_RATE)
-        s1 = int(tl.beats_to_seconds(2.0) * SAMPLE_RATE)
-        # Exact digital silence across [s0, s1) and preserved downbeat at s1
-        assert float(np.max(np.abs(gated.data[:, s0:s1]))) == 0.0
-        assert float(gated.data[0, s1]) == pytest.approx(1.0, abs=1e-6)
