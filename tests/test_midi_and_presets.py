@@ -218,3 +218,41 @@ def test_midi_export_approximates_linear_tempo_ramp_and_step_roundtrip(tmp_path:
         Timeline(bpm=120.0, tempo_points=step_points).beats_to_seconds(8.0),
         abs=1e-3,
     )
+
+
+def test_midi_high_tempo_roundtrip_and_representability(tmp_path: Path) -> None:
+    import mido
+    import pytest
+
+    notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=8.0, velocity=100)]
+
+    # Constant high tempo above 400 BPM is preserved without clamping
+    high_const_path = export_midi({"lead": notes}, tmp_path / "high_const.mid", bpm=480.0)
+    parsed_const = import_midi(high_const_path)
+    assert parsed_const.bpm == pytest.approx(480.0, abs=0.1)
+    tl_const = parsed_const.to_timeline()
+    assert tl_const.bpm == pytest.approx(480.0, abs=0.1)
+    # 8 beats @ 480 BPM = 1.0s
+    assert tl_const.beats_to_seconds(8.0) == pytest.approx(1.0, abs=1e-3)
+
+    # Stepwise tempo points above 400 BPM round-trip and convert cleanly to Timeline
+    high_steps = [(0.0, 480.0), (4.0, 480.0), (4.0, 600.0)]
+    high_step_path = export_midi(
+        {"lead": notes},
+        tmp_path / "high_steps.mid",
+        bpm=480.0,
+        tempo_points=high_steps,
+    )
+    mid_steps = mido.MidiFile(str(high_step_path))
+    parsed_steps = import_midi(high_step_path)
+    assert parsed_steps.bpm == pytest.approx(480.0, abs=0.1)
+    assert [t for _, t in parsed_steps.tempo_points] == pytest.approx([480.0, 480.0, 600.0], abs=0.1)
+    tl_steps = parsed_steps.to_timeline()
+    # 4 beats @ 480 BPM (0.5s) + 4 beats @ 600 BPM (0.4s) = 0.9s
+    assert tl_steps.beats_to_seconds(8.0) == pytest.approx(0.9, abs=1e-3)
+    assert tl_steps.beats_to_seconds(8.0) == pytest.approx(mid_steps.length, abs=1e-3)
+
+    # Unrepresentable MIDI tempos raise ValueError instead of silently clamping
+    for invalid_bpm in (0.0, -60.0, 1.0, 200_000_000.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            export_midi({"lead": notes}, tmp_path / "invalid.mid", bpm=invalid_bpm)

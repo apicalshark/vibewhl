@@ -105,7 +105,7 @@ class Timeline(BaseModel):
     via `tempo_points=[(beat, bpm), ...]`.
     """
 
-    bpm: float = Field(default=120.0, gt=0.0, le=400.0)
+    bpm: float = Field(default=120.0, gt=0.0, le=60_000_000.0)
     beats_per_bar: int = Field(default=4, ge=1, le=16)
     sample_rate: int = Field(default=SAMPLE_RATE)
     tempo_points: list[tuple[float, float]] = Field(

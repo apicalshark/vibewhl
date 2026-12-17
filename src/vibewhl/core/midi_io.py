@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -9,6 +10,25 @@ from pathlib import Path
 import mido
 
 from vibewhl.core.timeline import NoteEvent, Timeline
+
+_MIDI_TEMPO_MIN_US = 1
+_MIDI_TEMPO_MAX_US = 0xFFFFFF  # 24-bit Standard MIDI set_tempo max (~3.576 BPM)
+
+
+def _bpm_to_midi_tempo(bpm: float) -> int:
+    """Convert BPM to a valid 24-bit MIDI `set_tempo` value (microseconds per beat)."""
+    if not math.isfinite(bpm) or bpm <= 0.0:
+        raise ValueError(f"MIDI tempo BPM must be finite and positive, got {bpm!r}")
+    tempo_us = int(mido.bpm2tempo(bpm))
+    if not (_MIDI_TEMPO_MIN_US <= tempo_us <= _MIDI_TEMPO_MAX_US):
+        min_bpm = mido.tempo2bpm(_MIDI_TEMPO_MAX_US)
+        max_bpm = mido.tempo2bpm(_MIDI_TEMPO_MIN_US)
+        raise ValueError(
+            f"BPM {bpm!r} converts to {tempo_us} us/beat, outside Standard MIDI "
+            f"representable range [{_MIDI_TEMPO_MIN_US}, {_MIDI_TEMPO_MAX_US}] "
+            f"(~{min_bpm:.3f}..{max_bpm:.1f} BPM)"
+        )
+    return tempo_us
 
 
 @dataclass(frozen=True)
@@ -200,7 +220,7 @@ def export_midi(
     tick_tempos: list[tuple[int, int]] = []
     for beat_pos, beat_bpm in discrete_tempos:
         tick = max(0, round(beat_pos * tpb))
-        tempo_us = int(mido.bpm2tempo(max(1.0, min(400.0, beat_bpm))))
+        tempo_us = _bpm_to_midi_tempo(beat_bpm)
         if tick_tempos and tick_tempos[-1][0] == tick:
             tick_tempos[-1] = (tick, tempo_us)
         elif not tick_tempos or tick_tempos[-1][1] != tempo_us:
