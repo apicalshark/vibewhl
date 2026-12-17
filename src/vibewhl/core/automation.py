@@ -93,10 +93,10 @@ class AutomationLane:
         if not self.points:
             return np.full(num_samples, float(default), dtype=np.float32)
 
-        idx = np.arange(num_samples, dtype=np.float64)
         if self.curve == "smooth" and self._smooth_source is not None:
             shift = self._uniform_smooth_shift()
             if shift is not None:
+                idx = np.arange(num_samples, dtype=np.float64)
                 orig_pts, win_start, win_end = self._smooth_source
                 sr = float(timeline.sample_rate)
                 if not timeline.tempo_points:
@@ -121,24 +121,30 @@ class AutomationLane:
         ys = np.array([p.value for p in pts], dtype=np.float64)
 
         if self.curve == "linear":
+            idx = np.arange(num_samples, dtype=np.float64)
             return np.interp(idx, xs, ys).astype(np.float32)
 
         out = np.empty(num_samples, dtype=np.float64)
-        out[idx <= xs[0]] = ys[0]
-        out[idx >= xs[-1]] = ys[-1]
+        head_end = min(num_samples, max(0, int(np.floor(xs[0])) + 1))
+        if head_end > 0:
+            out[:head_end] = ys[0]
+        tail_start = min(num_samples, max(0, int(np.ceil(xs[-1]))))
+        if tail_start < num_samples:
+            out[tail_start:] = ys[-1]
 
         for i in range(len(pts) - 1):
             x0, x1 = xs[i], xs[i + 1]
             y0, y1 = ys[i], ys[i + 1]
-            mask = (idx >= x0) & (idx <= x1)
-            if not np.any(mask):
+            i0 = max(0, int(np.ceil(x0)))
+            i1 = min(num_samples, int(np.floor(x1)) + 1)
+            if i0 >= i1:
                 continue
-            if self.curve == "step" or x1 <= x0:
-                out[mask] = y0
+            if self.curve == "step" or x1 <= x0 or y0 == y1:
+                out[i0:i1] = y0
             else:
-                t = (idx[mask] - x0) / (x1 - x0)
+                t = (np.arange(i0, i1, dtype=np.float64) - x0) / (x1 - x0)
                 s = t * t * (3.0 - 2.0 * t)  # smoothstep S-curve
-                out[mask] = y0 + s * (y1 - y0)
+                out[i0:i1] = y0 + s * (y1 - y0)
 
         return out.astype(np.float32)
 

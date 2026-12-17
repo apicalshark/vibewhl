@@ -1750,7 +1750,11 @@ class Session:
                 # Universal AutomationClip targets (width/send/fx/bus) are
                 # compiled into curves by _build_curves().
             rendered_stems[name] = aligned.pad_or_trim(total)
-            rendered_prefader[name] = pre_fader.pad_or_trim(total)
+            if any(
+                s.pre_fader
+                for s in _effective_sends("track", name, track.sends).values()
+            ):
+                rendered_prefader[name] = pre_fader.pad_or_trim(total)
 
         # 2. Track-level Sidechain Routes (applies to both post-fader stem and pre-fader tap)
         for route in self.sidechains:
@@ -1780,6 +1784,11 @@ class Session:
         sidechain_trigger_accum: dict[str, AudioBuffer] = {}
         mix_raw = AudioBuffer.silence(total)
 
+        def _accum_inplace(dst: AudioBuffer, src: AudioBuffer) -> None:
+            n = min(dst.num_samples, src.num_samples)
+            if n > 0:
+                dst.data[:, :n] += src.data[:, :n]
+
         for name, stem in rendered_stems.items():
             track = self.tracks[name]
             pre_tap = rendered_prefader.get(name, stem)
@@ -1790,19 +1799,24 @@ class Session:
                 src = pre_tap if send.pre_fader else stem
                 scaled = _apply_send_gain(src, "track", name, send)
                 if send.sidechain_only:
-                    cur = sidechain_trigger_accum.get(send.target, AudioBuffer.silence(total))
-                    sidechain_trigger_accum[send.target] = cur.mix(scaled)
+                    cur = sidechain_trigger_accum.get(send.target)
+                    if cur is None:
+                        cur = AudioBuffer.silence(total)
+                        sidechain_trigger_accum[send.target] = cur
+                    _accum_inplace(cur, scaled)
                 else:
-                    bus_accum[send.target] = bus_accum[send.target].mix(scaled)
+                    _accum_inplace(bus_accum[send.target], scaled)
 
             if (
                 track.bus != "master"
                 and track.bus in self.buses
                 and not self.buses[track.bus].is_aux
             ):
-                bus_accum[track.bus] = bus_accum[track.bus].mix(stem)
+                _accum_inplace(bus_accum[track.bus], stem)
             else:
-                mix_raw = mix_raw.mix(stem)
+                _accum_inplace(mix_raw, stem)
+
+        rendered_prefader.clear()
 
         # 4. Process Buses in cycle-checked DAG topological order.
         rendered_buses: dict[str, AudioBuffer] = {}
@@ -1818,9 +1832,9 @@ class Session:
 
         for b_name in bus_order:
             bus = self.buses[b_name]
+            b_buf = bus_accum.pop(b_name)
             if bus.mute:
                 continue
-            b_buf = bus_accum[b_name]
             if bus.fx is not None:
                 b_buf = bus.fx.process(
                     b_buf,
@@ -1866,17 +1880,20 @@ class Session:
                 src = bus_pre_fader if send.pre_fader else b_buf
                 scaled = _apply_send_gain(src, "bus", b_name, send)
                 if send.sidechain_only:
-                    cur = sidechain_trigger_accum.get(send.target, AudioBuffer.silence(total))
-                    sidechain_trigger_accum[send.target] = cur.mix(scaled)
+                    cur = sidechain_trigger_accum.get(send.target)
+                    if cur is None:
+                        cur = AudioBuffer.silence(total)
+                        sidechain_trigger_accum[send.target] = cur
+                    _accum_inplace(cur, scaled)
                 else:
-                    bus_accum[send.target] = bus_accum[send.target].mix(scaled)
+                    _accum_inplace(bus_accum[send.target], scaled)
 
             # Route processed bus to its output_bus (DAG parent) or Master.
             out_target = bus.output_bus
             if out_target is None or out_target == "master":
-                mix_raw = mix_raw.mix(b_buf)
+                _accum_inplace(mix_raw, b_buf)
             else:
-                bus_accum[out_target] = bus_accum[out_target].mix(b_buf)
+                _accum_inplace(bus_accum[out_target], b_buf)
 
         # 5. Optional Pre-Master Bus FX + Iterative LUFS & 4x True-Peak Mastering
         if self.master_fx is not None:
