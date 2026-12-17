@@ -22,6 +22,7 @@ from typing import Any, ClassVar, Literal
 
 import numpy as np
 
+from vibewhl.core.analysis import AudioAnalysisReport, analyze_audio
 from vibewhl.core.automation import (
     AutomationLane,
     AutomationPoint,
@@ -229,6 +230,8 @@ class RenderBundle:
     stems_dir: Path
     bus_stems: dict[str, AudioBuffer] = field(default_factory=dict)
     bus_stems_dir: Path | None = None
+    report: AudioAnalysisReport | None = None
+    report_path: Path | None = None
 
 
 @dataclass
@@ -1746,6 +1749,7 @@ class Session:
         master_look: str | None = None,
         post_master_fx: FXChain | None = None,
         save_bus_stems: bool | Sequence[str] = False,
+        write_report: bool = False,
     ) -> RenderBundle:
         """Render all tracks, buses, aux returns, automation, sidechains, and master bus.
 
@@ -2090,9 +2094,11 @@ class Session:
         # Stage track stems, optional bus stems, and mix.wav together after
         # mastering and post-master checks succeed, keeping backups until all
         # outputs are published.
+        report_obj: AudioAnalysisReport | None = analyze_audio(mix_mastered) if write_report else None
         out_root.mkdir(parents=True, exist_ok=True)
         bus_stems_dir: Path | None = out_root / "bus_stems" if save_bus_stems else None
         final_mix_path = out_root / "mix.wav"
+        final_report_path: Path | None = out_root / "report.json" if write_report else None
         with tempfile.TemporaryDirectory(prefix=".render-stage-", dir=out_root) as staging_root:
             stage_path = Path(staging_root)
             staged_stems_dir = stage_path / "stems"
@@ -2170,6 +2176,18 @@ class Session:
                     else:
                         backups.append((final_mix_path, None))
                     os.replace(tmp_mix_path, final_mix_path)
+
+                    # 4. Publish report.json (if requested)
+                    if report_obj is not None and final_report_path is not None:
+                        staged_report = stage_path / "report.json"
+                        staged_report.write_text(report_obj.to_json() + "\n", encoding="utf-8")
+                        old_report = stage_path / "previous_report.json"
+                        if final_report_path.exists():
+                            os.replace(final_report_path, old_report)
+                            backups.append((final_report_path, old_report))
+                        else:
+                            backups.append((final_report_path, None))
+                        os.replace(staged_report, final_report_path)
                 except BaseException:
                     for dst, bkp in reversed(backups):
                         if dst.exists():
@@ -2191,4 +2209,6 @@ class Session:
             stems_dir=stems_dir,
             bus_stems=rendered_buses,
             bus_stems_dir=bus_stems_dir,
+            report=report_obj,
+            report_path=final_report_path,
         )

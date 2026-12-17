@@ -156,3 +156,22 @@ def catalog(
         req = [p["name"] for p in entry.get("parameters", []) if p.get("required")]
         req_txt = f" | required: {', '.join(req)}" if req else ""
         typer.echo(f"  {name:24s} [{entry.get('kind', '?')}] {entry.get('description', '')}{req_txt}")
+
+
+@app.command()
+def analyze(
+    wav_path: Annotated[Path, typer.Argument(help="Path to a WAV file to analyze.")],
+    json_out: Annotated[bool, typer.Option("--json", help="Print JSON report instead of summary text.")] = False,
+    output: Annotated[Path | None, typer.Option("-o", "--output", help="Optional path to write report.json.")] = None,
+) -> None:
+    """Run deterministic AudioAnalyzer metering on a WAV file."""
+    from vibewhl.core.analysis import analyze_audio
+
+    if not wav_path.exists():
+        typer.echo(f"File not found: {wav_path}", err=True)
+        raise typer.Exit(code=1)
+    report = analyze_audio(wav_path)
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(report.to_json() + "\n", encoding="utf-8")
+    typer.echo(report.to_json() if json_out else report.summary_text())

@@ -22,6 +22,7 @@ from vibewhl.assets import (
     list_soundbanks,
     list_starter_sfz,
 )
+from vibewhl.core.analysis import AudioAnalysisReport, AudioAnalyzer, analyze_audio
 from vibewhl.core.automation import AutomationLane, AutomationPoint
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import effect_catalog, instrument_catalog
@@ -205,6 +206,8 @@ __all__ = [
     "SFX",
     "SYNTH_PRESETS",
     "ADSRModulator",
+    "AudioAnalysisReport",
+    "AudioAnalyzer",
     "AudioBuffer",
     "AudioClip",
     "AutomationClip",
@@ -260,6 +263,7 @@ __all__ = [
     "Track",
     "WavetableSynth",
     "__version__",
+    "analyze_audio",
     "apply_groove",
     "arpeggiate",
     "auto_pan",

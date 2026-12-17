@@ -115,14 +115,14 @@ Unlocks FL-Studio/studio-console freedom for parameter automation, arbitrary bus
 
 Provides first-class programmatic metering for agents and automated DSP quality verification in CI.
 
-- [ ] **Implement `AudioAnalyzer` / `analyze_audio(buf)` (`core/analysis.py`):** Deterministic report dataclass returning:
+- [x] **Implement `AudioAnalyzer` / `analyze_audio(buf)` (`core/analysis.py`):** Deterministic report dataclass returning:
   - Integrated LUFS, Short-term LUFS (max/min/curve), Momentary LUFS max, Loudness Range (LRA, EBU R128).
   - Sample peak (dBFS), 4× `soxr` True Peak (dBTP), RMS (dBFS), Crest Factor (dB).
   - Stereo metrics: L/R phase correlation (`-1.0..+1.0`), M/S side-to-mid ratio (dB), sub-bass (`<120 Hz`) stereo width check.
   - Spectral metrics: 6-band energy distribution (`sub`, `bass`, `low_mid`, `mid`, `upper_mid/presence`, `air`), spectral centroid, spectral tilt (dB/octave), ear-fatigue `2.5–4.0 kHz` harshness index.
   - Artifact detectors: DC offset, NaN/Inf check, click/discontinuity detector (max sample-to-sample jump), silence/tail-length detector.
-- [ ] **Integrate into `Session.render()` & `vibewhl analyze <wav>` CLI:** Emit optional `report.json` alongside `mix.wav` and add CLI inspection command.
-- [ ] **Automated DSP & Regression Gates (`tests/test_dsp_gates.py`):**
+- [x] **Integrate into `Session.render()` & `vibewhl analyze <wav>` CLI:** Emit optional `report.json` alongside `mix.wav` and add CLI inspection command.
+- [x] **Automated DSP & Regression Gates (`tests/test_dsp_gates.py`):**
   - `fxparity`-style black-box assertions: RT60/EDC decay verification on `convolution_reverb`, THD & anti-aliasing ceiling on oversampled saturation, click-free automation transitions (no step-jump clicks on `automated_filter`, `AutomationLane`, `AudioClip` fades), loudness/true-peak compliance across all 8 `MASTER_LOOKS`.
 
 **Acceptance Criteria:**
