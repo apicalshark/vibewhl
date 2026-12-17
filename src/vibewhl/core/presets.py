@@ -7,14 +7,29 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from vibewhl.core.timeline import NoteEvent
+from vibewhl.core.pattern import Pattern
+from vibewhl.core.timeline import CCEvent, NoteEvent, NoteExpression, PitchBendEvent
 from vibewhl.fx.chain import FXChain
 from vibewhl.instruments.drum_kit import DrumKit
 from vibewhl.instruments.faust_synths import Synth
 from vibewhl.instruments.sampler import BeatSlicer, SampleInstrument
+from vibewhl.instruments.sfz import SFZInstrument
+from vibewhl.instruments.soundfont import SoundFont
 from vibewhl.instruments.wavetable import WavetableSynth
 
-PresetKind = Literal["synth", "drum_kit", "sampler", "wavetable", "fx_chain", "clip"]
+PresetKind = Literal[
+    "synth",
+    "drum_kit",
+    "sampler",
+    "wavetable",
+    "fx_chain",
+    "clip",
+    "sfz",
+    "sfz_instrument",
+    "soundfont",
+    "pattern",
+    "beat_slicer",
+]
 
 
 class FXStageSpec(BaseModel):
@@ -25,13 +40,40 @@ class FXStageSpec(BaseModel):
 
 
 class NoteSpec(BaseModel):
-    """Serializable NoteEvent."""
+    """Serializable NoteEvent (mirrors NoteEvent fields incl. Phase 1A expression)."""
 
-    pitch: int
-    start_beat: float
-    duration_beats: float
-    velocity: int = 100
-    channel: int = 0
+    pitch: int = Field(ge=0, le=127)
+    start_beat: float = Field(ge=0.0)
+    duration_beats: float = Field(gt=0.0)
+    velocity: int = Field(default=100, ge=0, le=127)
+    channel: int = Field(default=0, ge=0, le=15)
+    fine_pitch_cents: float = Field(default=0.0, ge=-2400.0, le=2400.0)
+    pan: float = Field(default=0.0, ge=-1.0, le=1.0)
+    slide: bool = False
+    porta: bool = False
+    chance: float = Field(default=1.0, ge=0.0, le=1.0)
+    velocity_range: int = Field(default=0, ge=0, le=127)
+    mod_x: float = Field(default=0.5, ge=0.0, le=1.0)
+    mod_y: float = Field(default=0.5, ge=0.0, le=1.0)
+    expression: NoteExpression | None = None
+
+
+class CCSpec(BaseModel):
+    """Serializable CCEvent."""
+
+    controller: int = Field(ge=0, le=127)
+    value: int = Field(ge=0, le=127)
+    beat: float = Field(ge=0.0)
+    channel: int = Field(default=0, ge=0, le=15)
+
+
+class PitchBendSpec(BaseModel):
+    """Serializable PitchBendEvent."""
+
+    semitones: float
+    beat: float = Field(ge=0.0)
+    channel: int = Field(default=0, ge=0, le=15)
+    bend_range: float = Field(default=2.0, gt=0.0)
 
 
 class Preset(BaseModel):
@@ -45,6 +87,8 @@ class Preset(BaseModel):
     pads: dict[int, str] = Field(default_factory=dict)
     effects: list[FXStageSpec] = Field(default_factory=list)
     notes: list[NoteSpec] = Field(default_factory=list)
+    cc_events: list[CCSpec] = Field(default_factory=list)
+    pitch_bends: list[PitchBendSpec] = Field(default_factory=list)
 
 
 def save_preset(preset: Preset, path: str | Path) -> Path:
@@ -71,10 +115,19 @@ def build_fx_chain_from_preset(preset: Preset) -> FXChain:
     return chain
 
 
+def _preset_path(preset: Preset) -> str | None:
+    if preset.instrument:
+        return preset.instrument
+    for key in ("path", "sfz_path", "sf2_path", "source"):
+        if preset.params.get(key):
+            return str(preset.params[key])
+    return None
+
+
 def build_instrument_from_preset(
     preset: Preset,
-) -> Synth | DrumKit | SampleInstrument | BeatSlicer | WavetableSynth:
-    """Instantiate a vibewhl instrument from a `Preset`."""
+) -> Synth | DrumKit | SampleInstrument | BeatSlicer | WavetableSynth | SFZInstrument | SoundFont:
+    """Instantiate a vibewhl instrument from a `Preset` (synth/drum/sampler/wavetable/sfz/soundfont)."""
     if preset.kind == "synth":
         return Synth(preset.instrument or "supersaw", params=preset.params)
     if preset.kind == "drum_kit":
@@ -83,20 +136,58 @@ def build_instrument_from_preset(
         if not preset.instrument:
             raise ValueError(f"Sampler preset '{preset.name}' requires `instrument` sample ID/path.")
         return SampleInstrument(preset.instrument, **preset.params)
+    if preset.kind == "beat_slicer":
+        source = _preset_path(preset)
+        if not source:
+            raise ValueError(f"BeatSlicer preset '{preset.name}' requires `instrument` sample ID/path.")
+        slicer_params = {
+            k: v for k, v in preset.params.items() if k not in ("path", "sfz_path", "sf2_path", "source")
+        }
+        return BeatSlicer(source, **slicer_params)
     if preset.kind == "wavetable":
         return WavetableSynth(preset.instrument or "moog", **preset.params)
-    raise ValueError(f"Preset kind '{preset.kind}' does not define an instrument.")
+    if preset.kind in ("sfz", "sfz_instrument"):
+        path = _preset_path(preset)
+        if not path:
+            raise ValueError(
+                f"SFZ preset '{preset.name}' requires `instrument` (path to .sfz) or params['sfz_path']."
+            )
+        return SFZInstrument(path)
+    if preset.kind == "soundfont":
+        path = _preset_path(preset)
+        if not path:
+            raise ValueError(
+                f"SoundFont preset '{preset.name}' requires `instrument` (path to .sf2) or params['path']."
+            )
+        return SoundFont(path, backend=str(preset.params.get("backend", "auto")))
+    raise ValueError(
+        f"Preset kind '{preset.kind}' does not define an instrument; "
+        "use pattern_from_preset() for kind='pattern'."
+    )
 
 
 def notes_from_preset(preset: Preset) -> list[NoteEvent]:
-    """Convert a clip preset's notes into `NoteEvent` instances."""
-    return [
-        NoteEvent(
-            pitch=n.pitch,
-            start_beat=n.start_beat,
-            duration_beats=n.duration_beats,
-            velocity=n.velocity,
-            channel=n.channel,
-        )
-        for n in preset.notes
-    ]
+    """Convert a clip preset's notes into `NoteEvent` instances (expression fields preserved)."""
+    return [NoteEvent(**n.model_dump()) for n in preset.notes]
+
+
+def pattern_from_preset(preset: Preset) -> Pattern:
+    """Build a `Pattern` from a kind='pattern' (or 'clip') Preset, lanes included."""
+    return Pattern(
+        notes=notes_from_preset(preset),
+        name=preset.name,
+        cc_events=[CCEvent(**e.model_dump()) for e in preset.cc_events],
+        pitch_bends=[PitchBendEvent(**e.model_dump()) for e in preset.pitch_bends],
+    )
+
+
+def preset_from_pattern(pattern: Pattern, name: str | None = None, *, tags: list[str] | None = None) -> Preset:
+    """Capture a `Pattern` as a small, reusable kind='pattern' Preset (JSON round-trippable)."""
+    return Preset(
+        name=name or pattern.name or "pattern",
+        kind="pattern",
+        tags=list(tags or []),
+        notes=[NoteSpec(**n.model_dump()) for n in pattern.notes],
+        cc_events=[CCSpec(**e.model_dump()) for e in pattern.cc_events],
+        pitch_bends=[PitchBendSpec(**e.model_dump()) for e in pattern.pitch_bends],
+    )

@@ -20,11 +20,11 @@
 
 Small, zero-risk fixes addressing concrete friction points found in `src/vibewhl/` and `examples/`.
 
-- [ ] **Export `configure_genre_console` in `vibewhl/__init__.py`:** Add `configure_genre_console` to top-level exports and `__all__` (already referenced in `.agents/skills/vibe-producer/SKILL.md`).
-- [ ] **Add `post_master_fx` / tail-gate hook on `Session`:** Allow an optional post-master `FXChain` stage (e.g., `hard_cut`) and atomic `mix.wav` staging in `Session.render()`, removing the `tempfile.TemporaryDirectory` + `os.replace()` workaround in `examples/circus_rave_benchmark.py`.
-- [ ] **Add `AudioBuffer.layer()` / multi-buffer blend helper:** Replace raw NumPy mixing (`AudioBuffer((a.data * 0.72 + b.data * 0.38).astype(np.float32))`) with a clean canonical helper.
-- [ ] **Add `StudioBundle.list_sfz_patches(bank_name)` & friendly lookup:** Allow listing and fuzzy-resolving `.sfz` patches inside a downloaded `SFZ Bank` instead of memorizing exact glob strings like `"*Strings - Performance/1st Violins Sustain.sfz"`.
-- [ ] **Catalog Discovery API:** Expose `instrument_catalog()` and `effect_catalog()` returning structured metadata (presets, parameter names/ranges/defaults, tags) for agent introspection and CLI (`vibewhl sounds` / `vibewhl catalog`).
+- [x] **Export `configure_genre_console` in `vibewhl/__init__.py`:** Add `configure_genre_console` to top-level exports and `__all__` (already referenced in `.agents/skills/vibe-producer/SKILL.md`).
+- [x] **Add `post_master_fx` / tail-gate hook on `Session`:** Allow an optional post-master `FXChain` stage (e.g., `hard_cut`) and atomic `mix.wav` staging in `Session.render()`, removing the `tempfile.TemporaryDirectory` + `os.replace()` workaround in `examples/circus_rave_benchmark.py`.
+- [x] **Add `AudioBuffer.layer()` / multi-buffer blend helper:** Replace raw NumPy mixing (`AudioBuffer((a.data * 0.72 + b.data * 0.38).astype(np.float32))`) with a clean canonical helper.
+- [x] **Add `StudioBundle.list_sfz_patches(bank_name)` & friendly lookup:** Allow listing and fuzzy-resolving `.sfz` patches inside a downloaded `SFZ Bank` instead of memorizing exact glob strings like `"*Strings - Performance/1st Violins Sustain.sfz"`.
+- [x] **Catalog Discovery API:** Expose `instrument_catalog()` and `effect_catalog()` returning structured metadata (presets, parameter names/ranges/defaults, tags) for agent introspection and CLI (`vibewhl sounds` / `vibewhl catalog`).
 
 **Acceptance Criteria:**
 - `from vibewhl import configure_genre_console, instrument_catalog, effect_catalog` succeeds.
@@ -38,26 +38,26 @@ Small, zero-risk fixes addressing concrete friction points found in `src/vibewhl
 Eliminates raw `list[NoteEvent]` boilerplate and raw NumPy audio-placement canvases (`place(canvas, clip, ...)` in `examples/circus_rave_benchmark.py`) while preserving 100% backward compatibility with `Session.add_track(name, audio_buffer)`.
 
 ### 1A. Expressive `NoteEvent` & `Pattern`
-- [ ] **Extend `NoteEvent` with optional FL/MPE expression fields:** `fine_pitch_cents: float = 0.0`, `pan: float = 0.0`, `slide: bool = False` (glide/portamento target), `porta: bool = False`, `chance: float = 1.0` (deterministic seeded probability), `velocity_range: int = 0`, `mod_x: float = 0.5`, `mod_y: float = 0.5`, and optional per-note `expression` curves (`pitch`, `timbre`, `pressure`).
-- [ ] **Implement `Pattern` (`core/pattern.py`):** Reusable single- or multi-track note/expression container with:
+- [x] **Extend `NoteEvent` with optional FL/MPE expression fields:** `fine_pitch_cents: float = 0.0`, `pan: float = 0.0`, `slide: bool = False` (glide/portamento target), `porta: bool = False`, `chance: float = 1.0` (deterministic seeded probability), `velocity_range: int = 0`, `mod_x: float = 0.5`, `mod_y: float = 0.5`, and optional per-note `expression` curves (`pitch`, `timbre`, `pressure`).
+- [x] **Implement `Pattern` (`core/pattern.py`):** Reusable single- or multi-track note/expression container with:
   - Note builders & Piano Roll transforms: `.add_note(...)`, `.transpose(semitones)`, `.shift(beats)`, `.repeat(times)`, `.slice(start, end)`, `.clone()`, `.merge(...)`, `.humanize(...)`, `.quantize(...)`.
   - **Step Sequencer & Euclidean Generator:** `Pattern.from_steps(grid, step_beats=0.25, ...)` and `Pattern.euclidean(pulses, steps, ...)` supporting per-step velocity/pan/pitch/probability lanes and rotation.
   - Per-pattern `CCEvent` and `PitchBendEvent` lanes.
 
 ### 1B. `Clip`, `Playlist`, `Section`, and `Chord Lane`
-- [ ] **Implement `Clip` hierarchy (`core/playlist.py`):**
+- [x] **Implement `Clip` hierarchy (`core/playlist.py`):**
   - `PatternClip(pattern, start_beat, length_beats, offset_beats=0.0, transpose=0, gain_db=0.0, mute=False)`
   - `AudioClip(source, start_beat, trim_start_sec=0.0, trim_end_sec=None, gain_db=0.0, pan=0.0, fade_in_ms=2.0, fade_out_ms=4.0, declick=True, stretch_rate=1.0, reverse=False, warp_markers=...)`
   - `AutomationClip(lane, target, start_beat, length_beats)`
-- [ ] **Implement `Section` & `SectionsLane`:** Named arrangement ranges (`Intro`, `Verse`, `Chorus`, `Bridge`, `Outro`) with structural operations (`duplicate_section`, `reorder_sections`, `slice_range`, `mute_section`).
-- [ ] **Implement `ChordLane`:** Global harmonic timeline of `(start_beat, duration_beats, Chord)` blocks on the `Playlist`; support `follow_chords=True` on `PatternClip`/`Track` to automatically re-voice/quantize notes to the active chord.
-- [ ] **Integrate `Playlist` into `Session` & `Track`:**
+- [x] **Implement `Section` & `SectionsLane`:** Named arrangement ranges (`Intro`, `Verse`, `Chorus`, `Bridge`, `Outro`) with structural operations (`duplicate_section`, `reorder_sections`, `slice_range`, `mute_section`).
+- [x] **Implement `ChordLane`:** Global harmonic timeline of `(start_beat, duration_beats, Chord)` blocks on the `Playlist`; support `follow_chords=True` on `PatternClip`/`Track` to automatically re-voice/quantize notes to the active chord.
+- [x] **Integrate `Playlist` into `Session` & `Track`:**
   - `Track` can hold an `Instrument` (rendered from its `PatternClip`s), an `AudioClip` lane (multi-clip placement with fades/pan/gain), or a pre-rendered `AudioBuffer` (v2 backward compatible).
   - Always emits 1 `Stem` per `Track`.
 
 ### 1C. Read-Only Session Introspection & Small Presets
-- [ ] **Expand `session.inspect()` (`core/session.py`):** Return a structured, read-only summary (dict/pretty text) of `Timeline`, `Meter Map`, `Tuning System`, `Track`s, `Playlist` clips/`Section`s/`ChordLane`, `Bus`/`Aux Bus` DAG, active `FXChain` stages, and `SidechainRoute`s—zero round-trip deserializer or patch engine to maintain.
-- [ ] **Extend `core/presets.py`:** Support small, reusable single-component `Preset`s for `SFZInstrument`, `SoundFont`, and `Pattern` in addition to `Synth`/`DrumKit`/`SampleInstrument`/`WavetableSynth`/`FXChain`.
+- [x] **Expand `session.inspect()` (`core/session.py`):** Return a structured, read-only summary (dict/pretty text) of `Timeline`, `Meter Map`, `Tuning System`, `Track`s, `Playlist` clips/`Section`s/`ChordLane`, `Bus`/`Aux Bus` DAG, active `FXChain` stages, and `SidechainRoute`s—zero round-trip deserializer or patch engine to maintain.
+- [x] **Extend `core/presets.py`:** Support small, reusable single-component `Preset`s for `SFZInstrument`, `SoundFont`, and `Pattern` in addition to `Synth`/`DrumKit`/`SampleInstrument`/`WavetableSynth`/`FXChain`.
 
 **Acceptance Criteria:**
 - Multi-clip `AudioClip` track replaces manual NumPy `place()` canvases with click-free declick fades.

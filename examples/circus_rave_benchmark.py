@@ -17,8 +17,6 @@ Run:
 
 from __future__ import annotations
 
-import os
-import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -1216,7 +1214,7 @@ def main() -> None:
     music_box_bell = Synth("lynx_bell", num_voices=6).render(
         music_box_notes, timeline=tl, duration_seconds=dur_sec
     )
-    music_box_buf = AudioBuffer((music_box_raw.data * 0.72 + music_box_bell.data * 0.38).astype(np.float32))
+    music_box_buf = AudioBuffer.layer([music_box_raw, music_box_bell], weights=[0.72, 0.38])
     dark_pad_buf = Synth("dissonant_dark_pad", num_voices=8, params={"cutoff": 720.0}).render(
         dark_pad_notes, timeline=tl, duration_seconds=dur_sec
     )
@@ -1683,43 +1681,37 @@ def main() -> None:
         .hard_cut(cut_beat=hard_cut_beat, timeline=tl, fade_ms=8.0)
     )
 
-    # Render into a staging directory so an uncut mix.wav NEVER appears at OUT_DIR / "mix.wav".
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".staging_", dir=OUT_DIR) as tmp_str:
-        staging_dir = Path(tmp_str)
-        bundle = session.render(staging_dir, target_lufs=-5.8, ceiling_dbtp=-1.0, master_look="balanced")
+    # Post-master zero-tail gate: Session.render applies post_master_fx AFTER
+    # mastering (removing any multiband IIR crossover ring so audio hits exact
+    # 0.0 by +44ms) and atomically publishes mix.wav -- no staging workaround.
+    post_cut = FXChain().hard_cut(cut_beat=tutti_beat + (0.036 / tl.seconds_per_beat), timeline=tl, fade_ms=8.0)
+    bundle = session.render(
+        OUT_DIR,
+        target_lufs=-5.8,
+        ceiling_dbtp=-1.0,
+        master_look="balanced",
+        post_master_fx=post_cut,
+    )
+    final_mix = bundle.mix
+    final_mix_path = bundle.mix_path
 
-        # Post-master zero-tail gate removes any multiband IIR crossover ring so audio hits exact 0.0 (-inf dB) by +44ms!
-        post_cut = FXChain().hard_cut(cut_beat=tutti_beat + (0.036 / tl.seconds_per_beat), timeline=tl, fade_ms=8.0)
-        final_mix = post_cut.process(bundle.mix)
-
-        # Post-cut independent verification on the final delivered waveform BEFORE atomic publish!
-        meter = pyln.Meter(SAMPLE_RATE)
-        final_lufs = float(meter.integrated_loudness(final_mix.to_frames_channels()))
-        final_tp_dbtp = float(measure_true_peak_dbtp(final_mix))
-        tutti_idx = tl.beats_to_samples(tutti_beat)
-        cut_50ms_idx = min(final_mix.num_samples, tutti_idx + round(0.050 * SAMPLE_RATE))
-        max_after_50ms = (
-            float(np.max(np.abs(final_mix.data[:, cut_50ms_idx:])))
-            if cut_50ms_idx < final_mix.num_samples
-            else 0.0
-        )
-        if not np.isfinite(final_lufs):
-            raise RuntimeError(f"Post-cut LUFS is not finite: {final_lufs}")
-        if final_tp_dbtp > -1.0:
-            raise RuntimeError(f"Post-cut true peak {final_tp_dbtp:.2f} dBTP exceeds -1.0 dBTP ceiling")
-        if max_after_50ms != 0.0:
-            raise RuntimeError(f"Post-cut Outro tail after +50 ms is non-zero: {max_after_50ms:.3e}")
-
-        # Atomic publish: write final mix & replace stems + mix.wav atomically
-        staged_final_mix = staging_dir / "mix_final.wav"
-        final_mix.save_wav(staged_final_mix)
-        stems_out = OUT_DIR / "stems"
-        stems_out.mkdir(parents=True, exist_ok=True)
-        for stem_file in (staging_dir / "stems").glob("*.wav"):
-            os.replace(stem_file, stems_out / stem_file.name)
-        final_mix_path = OUT_DIR / "mix.wav"
-        os.replace(staged_final_mix, final_mix_path)
+    # Independent verification on the final delivered waveform.
+    meter = pyln.Meter(SAMPLE_RATE)
+    final_lufs = float(meter.integrated_loudness(final_mix.to_frames_channels()))
+    final_tp_dbtp = float(measure_true_peak_dbtp(final_mix))
+    tutti_idx = tl.beats_to_samples(tutti_beat)
+    cut_50ms_idx = min(final_mix.num_samples, tutti_idx + round(0.050 * SAMPLE_RATE))
+    max_after_50ms = (
+        float(np.max(np.abs(final_mix.data[:, cut_50ms_idx:])))
+        if cut_50ms_idx < final_mix.num_samples
+        else 0.0
+    )
+    if not np.isfinite(final_lufs):
+        raise RuntimeError(f"Post-cut LUFS is not finite: {final_lufs}")
+    if final_tp_dbtp > -1.0:
+        raise RuntimeError(f"Post-cut true peak {final_tp_dbtp:.2f} dBTP exceeds -1.0 dBTP ceiling")
+    if max_after_50ms != 0.0:
+        raise RuntimeError(f"Post-cut Outro tail after +50 ms is non-zero: {max_after_50ms:.3e}")
 
     print(
         f"Rendered Circus Rave Benchmark: {final_mix_path} "

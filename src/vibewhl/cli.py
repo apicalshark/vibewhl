@@ -134,3 +134,25 @@ def sounds(
     typer.echo(f"Sample matches ({len(matches)} total, showing up to {limit}):")
     for entry in matches[:limit]:
         typer.echo(f"  [{entry.kind:9s}] {entry.id}")
+
+
+@app.command()
+def catalog(
+    query: Annotated[str | None, typer.Argument(help="Filter by substring (name, tag, or preset).")] = None,
+) -> None:
+    """List built-in instrument engines and FXChain stages with parameters and presets."""
+    from vibewhl.core.catalog import effect_catalog, instrument_catalog
+
+    instruments = instrument_catalog(query)
+    typer.echo(f"Instruments ({len(instruments)}):")
+    for name, entry in instruments.items():
+        presets = entry.get("presets") or []
+        preset_txt = f" | presets: {', '.join(presets[:12])}" + (f" (+{len(presets) - 12} more)" if len(presets) > 12 else "")
+        typer.echo(f"  {name:20s} [{entry.get('render_kind', '?')}] {entry.get('description', '')}{preset_txt}")
+
+    effects = effect_catalog(query)
+    typer.echo(f"Effects ({len(effects)}):")
+    for name, entry in effects.items():
+        req = [p["name"] for p in entry.get("parameters", []) if p.get("required")]
+        req_txt = f" | required: {', '.join(req)}" if req else ""
+        typer.echo(f"  {name:24s} [{entry.get('kind', '?')}] {entry.get('description', '')}{req_txt}")

@@ -106,15 +106,7 @@ def apply_groove(
         dv = int(rng.integers(-tpl.velocity_jitter, tpl.velocity_jitter + 1))
         new_vel = int(np.clip(round(n.velocity * accent) + dv, 1, 127))
 
-        out.append(
-            NoteEvent(
-                pitch=n.pitch,
-                start_beat=new_start,
-                duration_beats=n.duration_beats,
-                velocity=new_vel,
-                channel=n.channel,
-            )
-        )
+        out.append(n.model_copy(deep=True, update={"start_beat": new_start, "velocity": new_vel}))
     return out
 
 
@@ -215,13 +207,5 @@ def shape_dynamics(
             vel = int(np.clip(round(n.velocity * scale), 1, 127))
         else:
             vel = n.velocity
-        out.append(
-            NoteEvent(
-                pitch=n.pitch,
-                start_beat=n.start_beat,
-                duration_beats=n.duration_beats,
-                velocity=vel,
-                channel=n.channel,
-            )
-        )
+        out.append(n.model_copy(deep=True, update={"velocity": vel}))
     return out

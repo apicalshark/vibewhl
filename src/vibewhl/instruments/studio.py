@@ -16,7 +16,14 @@ from pathlib import Path
 
 import numpy as np
 
-from vibewhl.assets import STUDIO_SOUNDFONT, ensure_sfz_bank, ensure_soundfont
+from vibewhl.assets import (
+    BANK_MANIFEST_FILENAME,
+    SFZ_BANK_REGISTRY,
+    STUDIO_SOUNDFONT,
+    ensure_sfz_bank,
+    ensure_soundfont,
+    get_assets_dir,
+)
 from vibewhl.core.buffer import AudioBuffer
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.fx.chain import FXChain
@@ -25,16 +32,7 @@ from vibewhl.instruments.soundfont import SoundFont
 
 
 def _remap_channel(notes: Sequence[NoteEvent], channel: int) -> list[NoteEvent]:
-    return [
-        NoteEvent(
-            pitch=n.pitch,
-            start_beat=n.start_beat,
-            duration_beats=n.duration_beats,
-            velocity=n.velocity,
-            channel=channel,
-        )
-        for n in notes
-    ]
+    return [n.model_copy(update={"channel": channel}) for n in notes]
 
 
 def _humanize_notes(
@@ -50,12 +48,11 @@ def _humanize_notes(
         dt = float(rng.uniform(-timing_jitter_beats, timing_jitter_beats))
         dv = int(rng.integers(-vel_jitter, vel_jitter + 1))
         out.append(
-            NoteEvent(
-                pitch=n.pitch,
-                start_beat=max(0.0, n.start_beat + dt),
-                duration_beats=n.duration_beats,
-                velocity=int(np.clip(n.velocity + dv, 1, 127)),
-                channel=n.channel,
+            n.model_copy(
+                update={
+                    "start_beat": max(0.0, n.start_beat + dt),
+                    "velocity": int(np.clip(n.velocity + dv, 1, 127)),
+                }
             )
         )
     return out
@@ -72,9 +69,118 @@ class StudioBundle:
             self.sf = SoundFont(ensure_soundfont(str(soundfont)))
 
     @staticmethod
-    def load_sfz(bank_name: str, pattern: str = "*.sfz") -> SFZInstrument:
-        """Load a multi-sample SFZ instrument from a cached/downloaded SFZ bank."""
-        bank_dir = ensure_sfz_bank(bank_name)
+    def _sfz_bank_dir(bank_name: str | Path, cache_dir: str | Path | None = None) -> Path:
+        """Resolve a bank directory without downloading when it already exists on disk."""
+        candidate = Path(bank_name)
+        if candidate.is_dir():
+            return candidate
+        local = get_assets_dir(cache_dir, create=False) / "sfz" / str(bank_name)
+        if local.is_dir() and any(local.rglob("*.sfz")):
+            # Use in place unless a version manifest proves the bank stale
+            # (legacy/fake banks without a manifest are used as-is).
+            manifest = local / BANK_MANIFEST_FILENAME
+            spec = SFZ_BANK_REGISTRY.get(str(bank_name))
+            if manifest.exists() and spec is not None:
+                import json
+
+                try:
+                    version = json.loads(manifest.read_text(encoding="utf-8")).get("version")
+                except (OSError, json.JSONDecodeError, AttributeError):
+                    version = None
+                if version != spec.version:
+                    return ensure_sfz_bank(str(bank_name), cache_dir=cache_dir)
+            return local
+        return ensure_sfz_bank(str(bank_name), cache_dir=cache_dir)
+
+    @staticmethod
+    def list_sfz_patches(
+        bank_name: str | Path,
+        pattern: str = "*.sfz",
+        *,
+        cache_dir: str | Path | None = None,
+    ) -> list[Path]:
+        """List ``.sfz`` patches inside a downloaded SFZ bank (sorted absolute paths).
+
+        ``bank_name`` may be a registry name (``"sso"``) or a path to a bank
+        directory. An already-downloaded bank is listed in place; only a
+        missing bank triggers ``ensure_sfz_bank``.
+        """
+        bank_dir = StudioBundle._sfz_bank_dir(bank_name, cache_dir=cache_dir)
+        return sorted(bank_dir.rglob(pattern))
+
+    @staticmethod
+    def resolve_sfz_patch(
+        bank_name: str | Path,
+        query: str,
+        *,
+        cache_dir: str | Path | None = None,
+    ) -> Path:
+        """Fuzzy-resolve a patch inside a bank: case-insensitive substring of stem or relative path.
+
+        Exact stem matches win, then shortest matching path. Raises
+        ``FileNotFoundError`` listing available patch stems when nothing matches.
+        """
+        patches = StudioBundle.list_sfz_patches(bank_name, cache_dir=cache_dir)
+        bank_dir = StudioBundle._sfz_bank_dir(bank_name, cache_dir=cache_dir)
+        q = query.strip().lower()
+        q = q.removesuffix(".sfz")
+        if not q:
+            raise ValueError("SFZ patch query must be non-empty")
+
+        def _score(p: Path) -> tuple[int, int, str] | None:
+            stem = p.stem.lower()
+            rel = p.relative_to(bank_dir).as_posix().lower()
+            if stem == q:
+                return (0, len(rel), rel)
+            if rel == q or rel.removesuffix(".sfz") == q:
+                return (1, len(rel), rel)
+            if q in stem:
+                return (2, len(rel), rel)
+            if q in rel:
+                return (3, len(rel), rel)
+            return None
+
+        scored = [(s, p) for p in patches if (s := _score(p)) is not None]
+        if not scored:
+            available = ", ".join(p.stem for p in patches[:20])
+            raise FileNotFoundError(
+                f"No SFZ patch matching '{query}' in bank '{bank_name}'. Available: {available}"
+            )
+        scored.sort(key=lambda item: item[0])
+        return scored[0][1]
+
+    @staticmethod
+    def find_sfz_patch(
+        bank_name: str | Path,
+        query: str,
+        *,
+        cache_dir: str | Path | None = None,
+    ) -> Path | None:
+        """Like `resolve_sfz_patch` but returns ``None`` instead of raising."""
+        try:
+            return StudioBundle.resolve_sfz_patch(bank_name, query, cache_dir=cache_dir)
+        except FileNotFoundError:
+            return None
+
+    # Friendly alias: substring lookup reads naturally as "get this patch".
+    get_sfz_patch = resolve_sfz_patch
+
+    @staticmethod
+    def load_sfz(
+        bank_name: str,
+        pattern: str = "*.sfz",
+        *,
+        cache_dir: str | Path | None = None,
+    ) -> SFZInstrument:
+        """Load a multi-sample SFZ instrument from a cached/downloaded SFZ bank.
+
+        ``pattern`` is a glob (default ``"*.sfz"`` = first patch); a plain
+        non-glob string is treated as a friendly substring query instead,
+        e.g. ``load_sfz("sso", "1st Violins")``.
+        """
+        if pattern != "*.sfz" and not any(ch in pattern for ch in "*?["):
+            return SFZInstrument(StudioBundle.resolve_sfz_patch(bank_name, pattern, cache_dir=cache_dir))
+        bank_dir = StudioBundle._sfz_bank_dir(bank_name, cache_dir=cache_dir)
         matches = sorted(bank_dir.rglob(pattern))
         if not matches:
             raise FileNotFoundError(f"No SFZ matching '{pattern}' found in {bank_dir}")
