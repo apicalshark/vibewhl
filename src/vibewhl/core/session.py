@@ -1831,20 +1831,33 @@ class Session:
         bus_stems_dir: Path | None = None
         if save_bus_stems:
             bus_stems_dir = out_root / "bus_stems"
-            bus_stems_dir.mkdir(parents=True, exist_ok=True)
             if isinstance(save_bus_stems, str):
                 selected = {save_bus_stems}
             elif isinstance(save_bus_stems, Sequence):
                 selected = {str(n) for n in save_bus_stems}
             else:
                 selected = set(rendered_buses)
-            for b_name, b_buf in rendered_buses.items():
-                if b_name in selected:
-                    if re.fullmatch(r"[A-Za-z0-9_-]+", b_name):
-                        filename = f"{b_name}.wav"
-                    else:
-                        filename = f"bus-{b_name.encode('utf-8').hex()}.wav"
-                    b_buf.save_wav(bus_stems_dir / filename)
+            with tempfile.TemporaryDirectory(prefix=".bus-stems-", dir=out_root) as staging_root:
+                staged_bus_dir = Path(staging_root) / "bus_stems"
+                staged_bus_dir.mkdir()
+                for b_name, b_buf in rendered_buses.items():
+                    if b_name in selected:
+                        if re.fullmatch(r"[A-Za-z0-9_-]+", b_name):
+                            filename = f"{b_name}.wav"
+                        else:
+                            filename = f"bus-{b_name.encode('utf-8').hex()}.wav"
+                        b_buf.save_wav(staged_bus_dir / filename)
+
+                old_bus_dir = Path(staging_root) / "previous_bus_stems"
+                had_previous = bus_stems_dir.exists()
+                if had_previous:
+                    os.replace(bus_stems_dir, old_bus_dir)
+                try:
+                    os.replace(staged_bus_dir, bus_stems_dir)
+                except BaseException:
+                    if had_previous:
+                        os.replace(old_bus_dir, bus_stems_dir)
+                    raise
 
         # Atomic mix.wav publish: stage beside the target, then os.replace.
         final_mix_path = out_root / "mix.wav"

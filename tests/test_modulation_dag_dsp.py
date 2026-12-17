@@ -400,7 +400,7 @@ def test_bus_dag_cycle_detection_validation_and_render(tmp_path: Path) -> None:
     ) * 2.0
 
     # Selective bus stem export writes only the requested bus.
-    bundle2 = session.render(tmp_path / "dag_selected", save_bus_stems="drums")
+    bundle2 = session.render(tmp_path / "dag", save_bus_stems="drums")
     assert bundle2.bus_stems_dir is not None
     assert sorted(p.name for p in bundle2.bus_stems_dir.iterdir()) == ["drums.wav"]
 
@@ -517,11 +517,22 @@ def test_fxchain_per_slot_null_mix_enabled_and_parameter_metadata() -> None:
     mult = FXChain().gain(-6.0).modulate_param(0, "gain_db", lane, depth=1.0, mode="multiply")
     out3 = mult.process(buf, timeline=tl)
     assert out3.rms_dbfs() - buf.rms_dbfs() == pytest.approx(-6.0 * (1.0 - 12.0), abs=0.5)
-    lfo_mod = FXChain().delay(delay_seconds=0.03, feedback=0.2).modulate_param(
-        0, "feedback", LFO("sine", rate_hz=3.0), depth=0.2
+    impulse_data = np.zeros((2, SAMPLE_RATE), dtype=np.float32)
+    impulse_data[:, 0] = 1.0
+    impulse = AudioBuffer(impulse_data)
+    lfo_mod = FXChain().delay(delay_seconds=0.03, feedback=0.35, mix=1.0).modulate_param(
+        0, "feedback", LFO("sine", rate_hz=0.5), depth=0.25
     )
-    out4 = lfo_mod.process(buf, timeline=tl)
-    assert out4.shape == buf.shape and np.all(np.isfinite(out4.data))
+    out4 = lfo_mod.process(impulse, timeline=tl)
+    static_echo = FXChain().delay(delay_seconds=0.03, feedback=0.35, mix=1.0).process(
+        impulse, timeline=tl
+    )
+    first_echo = round(0.03 * SAMPLE_RATE)
+    second_echo = 2 * first_echo
+    assert np.max(np.abs(out4.data[:, first_echo - 8 : first_echo + 8])) > 0.05
+    assert np.max(np.abs(out4.data[:, second_echo - 8 : second_echo + 8])) > 0.005
+    assert not np.allclose(out4.data, static_echo.data)
+    assert np.all(np.isfinite(out4.data))
     with pytest.raises(KeyError):
         FXChain().gain(0.0).modulate_param(0, "no_such_param", lane)
     with pytest.raises(ValueError):
@@ -897,4 +908,31 @@ def test_phase2_red_team_regressions(tmp_path: Path) -> None:
     assert banks["ir:openair-york-minster"]["cached"] is False
     with pytest.raises(ValueError, match="Unknown OpenAIR IR"):
         ensure_ir("no-such-openair-ir", cache_dir=tmp_path / "empty_assets")
+
+
+def test_invalid_openair_download_is_not_published_to_cache(tmp_path: Path, monkeypatch) -> None:
+    from vibewhl import assets
+
+    cache = tmp_path / "ir-cache"
+    spec = assets.IR_REGISTRY["openair-york-minster"]
+
+    def download_invalid(_url, dest, **_kwargs):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"not a supported audio file")
+        return dest, "untrusted-digest"
+
+    monkeypatch.setattr(assets, "_download_atomic", download_invalid)
+    with pytest.raises(RuntimeError, match="not a decodable"):
+        assets.ensure_ir(spec.name, cache_dir=cache)
+    assert not (cache / "irs" / spec.filename).exists()
+
+    def download_valid(_url, dest, **_kwargs):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(dest, np.zeros((256, 2), dtype=np.float32), SAMPLE_RATE, format="WAV")
+        return dest, "valid-audio-digest"
+
+    monkeypatch.setattr(assets, "_download_atomic", download_valid)
+    recovered = assets.ensure_ir(spec.name, cache_dir=cache)
+    assert recovered.exists()
+    assert sf.info(recovered).channels == 2
 

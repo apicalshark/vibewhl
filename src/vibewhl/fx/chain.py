@@ -1459,6 +1459,32 @@ class FXChain:
         if not varying:
             return self._process_stage(stage, current)
 
+        # Pedalboard Delay is stateful. Rebuilding a processor for overlapping
+        # modulation blocks resets its delay line and drops all feedback repeats.
+        # For feedback-only automation, evaluate the delay recurrence directly so
+        # the echo history remains continuous across the full buffer.
+        if (
+            stage.name == "delay"
+            and set(varying) == {"feedback"}
+            and not const_overrides
+        ):
+            delay_samples = max(1, round(stage.get_param("delay_seconds") * SAMPLE_RATE))
+            delayed = np.zeros_like(current.data)
+            feedback = np.clip(varying["feedback"], 0.0, 0.999)
+            for start in range(delay_samples, n, delay_samples):
+                indices = np.arange(start, min(start + delay_samples, n))
+                previous = indices - delay_samples
+                delayed[:, indices] = (
+                    current.data[:, previous]
+                    + delayed[:, previous] * feedback[previous][np.newaxis, :]
+                )
+            internal_mix = float(np.clip(stage.get_param("mix"), 0.0, 1.0))
+            plugin_out = (
+                current.data.astype(np.float32) * (1.0 - internal_mix)
+                + delayed.astype(np.float32) * internal_mix
+            )
+            return self._apply_stage_mix(stage, current, AudioBuffer(plugin_out))
+
         hop = min(1024, max(64, n // 4 if n >= 256 else 64))
         if n <= 64:
             overrides = {p: float(v[0]) for p, v in varying.items()}

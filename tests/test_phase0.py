@@ -85,6 +85,39 @@ def test_studiobundle_list_and_resolve_sfz_patches(tmp_path: Path, monkeypatch: 
         StudioBundle.resolve_sfz_patch("sso", "   ")
 
 
+def test_registered_sfz_name_ignores_cwd_shadow_and_repairs_incomplete_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vibewhl import StudioBundle, assets
+
+    cache = tmp_path / "managed"
+    managed = cache / "sfz" / "sso"
+    managed.mkdir(parents=True)
+    managed_patch = managed / "Managed Violin.sfz"
+    managed_patch.write_text("<region>\n", encoding="utf-8")
+    (managed / ".extracted").write_text("legacy complete bank marker\n", encoding="utf-8")
+
+    monkeypatch.chdir(tmp_path)
+    shadow = tmp_path / "sso"
+    shadow.mkdir()
+    shadow_patch = shadow / "Managed Violin.sfz"
+    shadow_patch.write_text("<region>\n", encoding="utf-8")
+    assert StudioBundle.resolve_sfz_patch(
+        "sso", "Managed Violin", cache_dir=cache
+    ) == managed_patch
+
+    incomplete = cache / "sfz" / "vsco2-ce"
+    incomplete.mkdir(parents=True)
+    (incomplete / "Partial patch.sfz").write_text("<region>\n", encoding="utf-8")
+
+    def fail_download(*args, **kwargs):
+        raise RuntimeError("installer was invoked for incomplete cache")
+
+    monkeypatch.setattr(assets, "_download_atomic", fail_download)
+    with pytest.raises(RuntimeError, match="installer was invoked"):
+        assets.ensure_sfz_bank("vsco2-ce", cache_dir=cache)
+
+
 def test_session_render_post_master_hard_cut_is_exact_silence_and_atomic(tmp_path: Path) -> None:
     from vibewhl import FXChain
 

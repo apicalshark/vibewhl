@@ -70,6 +70,38 @@ MUSICAL_BARS = 117
 TOTAL_BARS = MUSICAL_BARS + (PRE_ROLL_BEATS / BEATS_PER_BAR)  # 117.5 bars (~152.4s)
 OUT_DIR = Path("outputs/circus_rave_benchmark")
 
+
+def _publish_verified_bundle(staged_dir: Path, output_dir: Path) -> None:
+    """Publish a validated mix and its stems together, restoring the old bundle on failure."""
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    publish_dir = Path(tempfile.mkdtemp(prefix=f".{output_dir.name}-publish-", dir=output_dir.parent))
+    backup_dir = Path(tempfile.mkdtemp(prefix=f".{output_dir.name}-previous-", dir=output_dir.parent))
+    backup_dir.rmdir()
+    moved_previous = False
+    try:
+        shutil.copy2(staged_dir / "mix.wav", publish_dir / "mix.wav")
+        shutil.copytree(staged_dir / "stems", publish_dir / "stems")
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir)
+        if output_dir.exists():
+            os.replace(output_dir, backup_dir)
+            moved_previous = True
+        try:
+            os.replace(publish_dir, output_dir)
+        except BaseException:
+            if moved_previous:
+                os.replace(backup_dir, output_dir)
+                moved_previous = False
+            raise
+        if moved_previous:
+            shutil.rmtree(backup_dir)
+            moved_previous = False
+    finally:
+        if publish_dir.exists():
+            shutil.rmtree(publish_dir)
+        if moved_previous and backup_dir.exists() and not output_dir.exists():
+            os.replace(backup_dir, output_dir)
+
 # Section start bars (0-indexed musical bars)
 INTRO_BAR = 0
 V1_BAR = 8
@@ -1718,10 +1750,7 @@ def main() -> None:
         if max_after_50ms != 0.0:
             raise RuntimeError(f"Post-cut Outro tail after +50 ms is non-zero: {max_after_50ms:.3e}")
 
-        OUT_DIR.mkdir(parents=True, exist_ok=True)
-        os.replace(bundle.mix_path, OUT_DIR / "mix.wav")
-        if bundle.stems_dir is not None:
-            shutil.copytree(bundle.stems_dir, OUT_DIR / "stems", dirs_exist_ok=True)
+        _publish_verified_bundle(staged_dir, OUT_DIR)
         final_mix_path = OUT_DIR / "mix.wav"
 
     print(

@@ -148,12 +148,23 @@ def test_pattern_cc_and_pitch_bend_lanes() -> None:
 def test_instrument_track_renders_pattern_clips_to_one_stem(tmp_path) -> None:
     session = Session(bpm=120.0, bars=2.0)
     pat = Pattern().add_note(60, 0.0, 1.0).add_note(64, 1.0, 1.0).add_note(67, 2.0, 1.0)
+    class CapturingSynth:
+        def __init__(self) -> None:
+            self.delegate = WavetableSynth("moog")
+            self.rendered_notes: list[NoteEvent] = []
+
+        def render(self, notes, **kwargs):
+            self.rendered_notes = list(notes)
+            return self.delegate.render(notes, **kwargs)
+
+    instrument = CapturingSynth()
     session.add_instrument_track(
         "keys",
-        WavetableSynth("moog"),
+        instrument,
         clips=[PatternClip(pat, 0.0, 4.0), PatternClip(pat, 4.0, 4.0, transpose=12)],
     )
     bundle = session.render(tmp_path / "out")
+    assert set(bundle.stems) == {"keys"}
     stem = bundle.stems["keys"]
     tl = session.timeline
     first_half = stem.data[:, : tl.beats_to_samples(4.0)]
@@ -163,7 +174,10 @@ def test_instrument_track_renders_pattern_clips_to_one_stem(tmp_path) -> None:
     # Same Pattern object reused (shared), transposed only in second placement.
     info = session.inspect()
     assert len(info["tracks"]["keys"]["clips"]) == 2
-    assert info["tracks"]["keys"]["instrument"] == "WavetableSynth"
+    assert info["tracks"]["keys"]["instrument"] == "CapturingSynth"
+    assert [(note.start_beat, note.pitch) for note in instrument.rendered_notes] == [
+        (0.0, 60), (1.0, 64), (2.0, 67), (4.0, 72), (5.0, 76), (6.0, 79)
+    ]
 
 
 def test_multi_clip_audio_track_click_free_trim(tmp_path) -> None:
