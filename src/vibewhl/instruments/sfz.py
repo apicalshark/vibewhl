@@ -3,7 +3,16 @@
 Supports real-world orchestral, piano, guitar, bass, and drum SFZ libraries
 (Salamander Grand Piano V3, Sonatina Symphonic Orchestra, VSCO 2 CE, Virtuosity Drums,
 Karoryfer CC0 libraries) with zero external system binaries — strictly `soundfile` +
-`soxr` + `numpy`.
+`soxr` + `scipy` + `numpy`.
+
+Phase 4C capabilities:
+- `PitchBendEvent` continuous pitch-bend resampling
+- `cutoff` / `resonance` / `fil_type` filters + CC filter modulation (`cutoff_onccN` / `cutoff_ccN`)
+- `group` / `off_by` / `off_mode` choke groups with click-free micro-fades
+- Opt-in `trigger=release` key-off / damper release samples (`enable_release_triggers=True`)
+- Velocity crossfade (`xfin_lovel`/`xfin_hivel`/`xfout_lovel`/`xfout_hivel`),
+  `amp_velcurve_N`, and seeded randomization (`lorand`/`hirand`, `amp_random`)
+- Microtonal `TuningSystem` support (`tuning=...`) + per-note `fine_pitch_cents`
 """
 
 from __future__ import annotations
@@ -12,18 +21,23 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import soundfile as sf
 import soxr
+from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.timeline import CCEvent, NoteEvent, Timeline
+from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
+from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
 from vibewhl.theory.harmony import note_to_midi
 
 _HEADER_RE = re.compile(r"<(control|global|group|region|master|curve)>", re.IGNORECASE)
 _OPCODE_RE = re.compile(r"([a-zA-Z0-9_$]+)\s*=")
 _INCLUDE_RE = re.compile(r'#include\s+"([^"]+)"')
+_AMP_VELCURVE_RE = re.compile(r"^amp_velcurve_(\d+)$")
+_CUTOFF_CC_RE = re.compile(r"^cutoff_(?:on)?cc(\d+)$")
 
 
 def _parse_sfz_note(val: str) -> int:
@@ -68,6 +82,23 @@ class SFZRegion:
     xfin_hicc1: int = 0
     xfout_locc1: int = 127
     xfout_hicc1: int = 127
+    # Phase 4C opcodes: choke groups, filters, velocity crossfades, randomization, release decay
+    group: int | None = None
+    off_by: int | None = None
+    off_mode: str = "fast"
+    cutoff: float | None = None
+    resonance: float = 0.0  # dB (0..40)
+    fil_type: str = "lpf_2p"
+    cutoff_cc: dict[int, float] = field(default_factory=dict)  # {cc_num: cents}
+    xfin_lovel: int = 0
+    xfin_hivel: int = 0
+    xfout_lovel: int = 127
+    xfout_hivel: int = 127
+    amp_velcurve: dict[int, float] = field(default_factory=dict)
+    lorand: float = 0.0
+    hirand: float = 1.0
+    amp_random: float = 0.0  # dB
+    rt_decay: float = 0.0  # dB per second for release triggers
 
 
 def _expand_sfz_text(
@@ -206,6 +237,40 @@ def parse_sfz(sfz_path: str | Path) -> list[SFZRegion]:
                 except ValueError:
                     return default
 
+            def _opt_int(key: str, ops_map: dict[str, str] = merged) -> int | None:
+                v = ops_map.get(key)
+                if v is None:
+                    return None
+                try:
+                    return int(float(v))
+                except ValueError:
+                    return None
+
+            def _opt_float(key: str, ops_map: dict[str, str] = merged) -> float | None:
+                v = ops_map.get(key)
+                if v is None:
+                    return None
+                try:
+                    return float(v)
+                except ValueError:
+                    return None
+
+            amp_velcurve: dict[int, float] = {}
+            cutoff_cc: dict[int, float] = {}
+            for k_op, v_op in merged.items():
+                m_vc = _AMP_VELCURVE_RE.match(k_op)
+                if m_vc:
+                    try:
+                        amp_velcurve[int(m_vc.group(1))] = float(np.clip(float(v_op), 0.0, 1.0))
+                    except ValueError:
+                        pass
+                m_cc = _CUTOFF_CC_RE.match(k_op)
+                if m_cc:
+                    try:
+                        cutoff_cc[int(m_cc.group(1))] = float(v_op)
+                    except ValueError:
+                        pass
+
             regions.append(
                 SFZRegion(
                     sample=sample_path,
@@ -238,6 +303,22 @@ def parse_sfz(sfz_path: str | Path) -> list[SFZRegion]:
                     xfin_hicc1=_safe_int("xfin_hicc1", 0),
                     xfout_locc1=_safe_int("xfout_locc1", 127),
                     xfout_hicc1=_safe_int("xfout_hicc1", 127),
+                    group=_opt_int("group"),
+                    off_by=_opt_int("off_by"),
+                    off_mode=merged.get("off_mode", "fast").lower(),
+                    cutoff=_opt_float("cutoff"),
+                    resonance=max(0.0, _safe_float("resonance", 0.0)),
+                    fil_type=merged.get("fil_type", "lpf_2p").lower(),
+                    cutoff_cc=cutoff_cc,
+                    xfin_lovel=_safe_int("xfin_lovel", 0),
+                    xfin_hivel=_safe_int("xfin_hivel", 0),
+                    xfout_lovel=_safe_int("xfout_lovel", 127),
+                    xfout_hivel=_safe_int("xfout_hivel", 127),
+                    amp_velcurve=amp_velcurve,
+                    lorand=float(np.clip(_safe_float("lorand", 0.0), 0.0, 1.0)),
+                    hirand=float(np.clip(_safe_float("hirand", 1.0), 0.0, 1.0)),
+                    amp_random=max(0.0, _safe_float("amp_random", 0.0)),
+                    rt_decay=max(0.0, _safe_float("rt_decay", 0.0)),
                 )
             )
     return regions
@@ -264,6 +345,139 @@ def _build_cc_curve(
     ys = np.array([pts[0][1]] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
     idx = np.arange(total_samples, dtype=np.float64)
     return np.interp(idx, xs, ys).astype(np.float32)
+
+
+def _build_pitch_bend_curve(
+    pitch_bends: Sequence[PitchBendEvent] | None,
+    tl: Timeline,
+    total_samples: int,
+) -> np.ndarray:
+    """Build a sample-accurate pitch-bend curve in semitones across `total_samples`."""
+    curve = np.zeros(total_samples, dtype=np.float32)
+    if not pitch_bends:
+        return curve
+    pts = sorted(
+        [(tl.beats_to_samples(pb.beat), float(pb.semitones)) for pb in pitch_bends],
+        key=lambda x: x[0],
+    )
+    if not pts:
+        return curve
+    if pts[0][0] > 0:
+        xs = np.array([0, max(0, pts[0][0] - 1)] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
+        ys = np.array([0.0, 0.0] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
+    else:
+        xs = np.array([0] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
+        ys = np.array([pts[0][1]] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
+    idx = np.arange(total_samples, dtype=np.float64)
+    return np.interp(idx, xs, ys).astype(np.float32)
+
+
+def _apply_pitch_bend_resample(stereo: np.ndarray, pb_semitones: np.ndarray, out_len: int) -> np.ndarray:
+    """Resample `stereo` `(2, M)` with a time-varying pitch-bend curve `(out_len,)` in semitones."""
+    in_len = stereo.shape[1]
+    if in_len < 2 or out_len <= 0:
+        return stereo[:, :out_len].copy()
+    ratios = np.power(2.0, pb_semitones[:out_len].astype(np.float64) / 12.0)
+    pos = np.cumsum(ratios) - ratios[0]
+    valid_mask = pos < (in_len - 1)
+    if not np.any(valid_mask):
+        return np.zeros((2, out_len), dtype=np.float32)
+    n_valid = int(np.argmax(~valid_mask)) if not np.all(valid_mask) else out_len
+    p = pos[:n_valid]
+    idx0 = np.floor(p).astype(np.int64)
+    frac = (p - idx0).astype(np.float32)
+    idx1 = np.minimum(idx0 + 1, in_len - 1)
+    out = np.zeros((2, n_valid), dtype=np.float32)
+    out[0] = stereo[0, idx0] * (1.0 - frac) + stereo[0, idx1] * frac
+    out[1] = stereo[1, idx0] * (1.0 - frac) + stereo[1, idx1] * frac
+    return out
+
+
+def _design_sfz_biquad(fil_type: str, cutoff_hz: float, resonance_db: float) -> np.ndarray:
+    """Design a stable RBJ/Butterworth SOS filter for SFZ `fil_type`, `cutoff`, and `resonance`."""
+    fc = float(np.clip(cutoff_hz, 25.0, SAMPLE_RATE * 0.45))
+    q = float(np.clip(0.7071 * (10.0 ** (max(0.0, resonance_db) / 20.0)), 0.5, 12.0))
+    w0 = 2.0 * np.pi * fc / SAMPLE_RATE
+    cos_w0 = np.cos(w0)
+    sin_w0 = np.sin(w0)
+    alpha = sin_w0 / (2.0 * q)
+
+    ft = fil_type.lower()
+    if ft in ("lpf_1p", "hpf_1p"):
+        btype = "highpass" if ft == "hpf_1p" else "lowpass"
+        return signal.butter(1, fc, btype=btype, fs=SAMPLE_RATE, output="sos")
+    if ft in ("hpf_2p", "hpf_4p"):
+        b0 = (1.0 + cos_w0) * 0.5
+        b1 = -(1.0 + cos_w0)
+        b2 = (1.0 + cos_w0) * 0.5
+        a0 = 1.0 + alpha
+        a1 = -2.0 * cos_w0
+        a2 = 1.0 - alpha
+        sos = np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
+        return np.vstack([sos, sos]) if ft == "hpf_4p" else sos
+    if ft == "bpf_2p":
+        b0 = alpha
+        b1 = 0.0
+        b2 = -alpha
+        a0 = 1.0 + alpha
+        a1 = -2.0 * cos_w0
+        a2 = 1.0 - alpha
+        return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
+    if ft == "brf_2p":
+        b0 = 1.0
+        b1 = -2.0 * cos_w0
+        b2 = 1.0
+        a0 = 1.0 + alpha
+        a1 = -2.0 * cos_w0
+        a2 = 1.0 - alpha
+        return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
+    # Default: lpf_2p (or lpf_4p)
+    b0 = (1.0 - cos_w0) * 0.5
+    b1 = 1.0 - cos_w0
+    b2 = (1.0 - cos_w0) * 0.5
+    a0 = 1.0 + alpha
+    a1 = -2.0 * cos_w0
+    a2 = 1.0 - alpha
+    sos = np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
+    return np.vstack([sos, sos]) if ft == "lpf_4p" else sos
+
+
+def _apply_sfz_filter(
+    seg: np.ndarray,
+    *,
+    fil_type: str,
+    cutoff_hz: float,
+    resonance_db: float,
+    cutoff_curve_hz: np.ndarray | None = None,
+) -> np.ndarray:
+    """Apply static or smoothly block-modulated SFZ filter to stereo `(2, N)` segment."""
+    if cutoff_curve_hz is None or (float(np.max(cutoff_curve_hz) - np.min(cutoff_curve_hz)) < 1.0):
+        fc = float(cutoff_curve_hz[0]) if cutoff_curve_hz is not None and cutoff_curve_hz.size > 0 else cutoff_hz
+        sos = _design_sfz_biquad(fil_type, fc, resonance_db)
+        return signal.sosfilt(sos, seg, axis=1).astype(np.float32)
+
+    n = seg.shape[1]
+    block = 256
+    out = np.zeros_like(seg)
+    sos_init = _design_sfz_biquad(fil_type, float(cutoff_curve_hz[0]), resonance_db)
+    zi = np.zeros((sos_init.shape[0], 2, 2), dtype=np.float64)
+    for pos in range(0, n, block):
+        end = min(n, pos + block)
+        fc = float(cutoff_curve_hz[min(pos + (end - pos) // 2, cutoff_curve_hz.size - 1)])
+        sos = _design_sfz_biquad(fil_type, fc, resonance_db)
+        y_l, zi[:, 0, :] = signal.sosfilt(sos, seg[0, pos:end].astype(np.float64), zi=zi[:, 0, :])
+        y_r, zi[:, 1, :] = signal.sosfilt(sos, seg[1, pos:end].astype(np.float64), zi=zi[:, 1, :])
+        out[0, pos:end] = y_l.astype(np.float32)
+        out[1, pos:end] = y_r.astype(np.float32)
+    return out
+
+
+def _eval_amp_velcurve(vel: int, velcurve: dict[int, float]) -> float:
+    """Interpolate SFZ `amp_velcurve_N` points (0->0.0, 127->1.0 anchored unless overridden)."""
+    pts = {0: 0.0, 127: 1.0, **velcurve}
+    xs = sorted(pts)
+    ys = [pts[x] for x in xs]
+    return float(np.interp(float(vel), xs, ys))
 
 
 def _adsr_envelope(
@@ -295,7 +509,7 @@ def _adsr_envelope(
 
 @dataclass
 class SFZInstrument:
-    """Pure-Python multi-sample SFZ renderer supporting velocity layers, round-robin, and loops."""
+    """Pure-Python multi-sample SFZ renderer supporting velocity layers, round-robin, choke groups, filters, pitch bend, and microtonal tuning."""
 
     sfz_path: Path
     regions: list[SFZRegion] = field(default_factory=list)
@@ -401,10 +615,14 @@ class SFZInstrument:
         duration_beats: float | None = None,
         duration_seconds: float | None = None,
         cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
         tail_seconds: float = 0.8,
         gain: float = 0.85,
         active_keyswitch: int | None = None,
         release_override: float | None = None,
+        enable_release_triggers: bool = False,
+        tuning: Any | None = None,
+        seed: int = 42,
     ) -> AudioBuffer:
         """Render `notes` through the parsed SFZ regions to a canonical AudioBuffer."""
         tl = timeline or Timeline()
@@ -422,14 +640,22 @@ class SFZInstrument:
         if total_samples <= 0 or not self.regions:
             return AudioBuffer.silence(max(0, total_samples))
 
-        # Only trigger attack regions on note-on (skip release/hammer-noise trigger=release regions)
         attack_regions = [r for r in self.regions if r.trigger == "attack"]
-        if not attack_regions:
+        release_regions = [r for r in self.regions if r.trigger == "release"] if enable_release_triggers else []
+        if not attack_regions and not release_regions:
             return AudioBuffer.silence(total_samples)
 
-        out = np.zeros((2, total_samples), dtype=np.float32)
         cc1_curve = _build_cc_curve(cc_events, 1, 127, tl, total_samples)
         cc11_curve = _build_cc_curve(cc_events, 11, 127, tl, total_samples)
+        cc_cache: dict[int, np.ndarray] = {1: cc1_curve, 11: cc11_curve}
+
+        def _get_cc_curve(cc_num: int) -> np.ndarray:
+            if cc_num not in cc_cache:
+                cc_cache[cc_num] = _build_cc_curve(cc_events, cc_num, 0, tl, total_samples)
+            return cc_cache[cc_num]
+
+        pb_curve = _build_pitch_bend_curve(pitch_bends, tl, total_samples)
+        has_pb = bool(pitch_bends) and float(np.max(np.abs(pb_curve))) > 1e-4
 
         sustain_releases: list[int] = sorted(
             tl.beats_to_samples(c.beat) for c in (cc_events or []) if c.controller == 64 and c.value < 64
@@ -458,8 +684,168 @@ class SFZInstrument:
             if r.sw_lokey is not None and r.sw_hikey is not None
         ]
 
+        rng = np.random.default_rng(seed)
         rr_counter: dict[int, int] = {}
         sorted_notes = sorted(notes, key=lambda n: n.start_beat)
+        # Scheduled voices for group/off_by choking: [group, off_by, off_mode, rel_s, start_idx, seg]
+        scheduled: list[list[Any]] = []
+        fast_choke_n = max(8, round(0.004 * SAMPLE_RATE))
+
+        def _render_region_voice(
+            region: SFZRegion,
+            note: NoteEvent,
+            s_start: int,
+            s_end: int,
+            *,
+            is_release: bool = False,
+            held_sec: float = 0.0,
+        ) -> np.ndarray | None:
+            if not region.sample.exists() or s_start >= total_samples:
+                return None
+            raw = self._load_sample(region.sample)
+            if region.offset > 0 and region.offset < raw.shape[1]:
+                raw = raw[:, region.offset :]
+
+            if tuning is not None or abs(note.fine_pitch_cents) > 1e-4:
+                target_hz = resolve_note_hz(note.pitch, note.fine_pitch_cents, tuning)
+                base_semis = hz_to_semitone_offset(target_hz, region.pitch_keycenter)
+            else:
+                base_semis = float(note.pitch - region.pitch_keycenter)
+
+            semis = base_semis + region.transpose + (region.tune_cents / 100.0)
+            ratio = 2.0 ** (semis / 12.0)
+            if abs(semis) < 1e-4:
+                pitched = raw
+            else:
+                pkey = (region.sample, region.offset, round(semis, 3))
+                pitched = self._pitched_cache.get(pkey)
+                if pitched is None:
+                    pitched = self._pitch_shift_sample(raw, semis)
+                    self._pitched_cache[pkey] = pitched
+
+            if is_release or region.loop_mode == "one_shot":
+                hold = pitched.shape[1]
+                rel = 0
+            else:
+                hold = max(1, s_end - s_start)
+                rel_sec = (
+                    max(0.002, float(release_override))
+                    if release_override is not None
+                    else region.ampeg_release
+                )
+                rel = round(rel_sec * SAMPLE_RATE)
+
+            max_frames = total_samples - s_start
+            need = min(hold + rel, max_frames)
+            if need <= 0:
+                return None
+
+            if not is_release and region.loop_mode in ("loop_continuous", "loop_sustain"):
+                # Extend extra headroom if pitch bend speeds up playback
+                pb_headroom = int(need * 1.35) if has_pb else need
+                pitched = self._extend_loop(pitched, pb_headroom, region, ratio)
+
+            if has_pb and not is_release:
+                pb_seg = pb_curve[s_start : s_start + need]
+                if float(np.max(np.abs(pb_seg))) > 1e-4:
+                    seg = _apply_pitch_bend_resample(pitched, pb_seg, need)
+                    n_play = seg.shape[1]
+                else:
+                    n_play = min(pitched.shape[1], need)
+                    seg = pitched[:, :n_play].copy()
+            else:
+                n_play = min(pitched.shape[1], need)
+                seg = pitched[:, :n_play].copy()
+
+            if n_play <= 0:
+                return None
+
+            if not is_release and region.loop_mode != "one_shot":
+                env = _adsr_envelope(
+                    min(hold, n_play),
+                    max(0, n_play - min(hold, n_play)),
+                    attack_s=region.ampeg_attack,
+                    decay_s=region.ampeg_decay,
+                    sustain_pct=region.ampeg_sustain,
+                )
+                seg *= env[np.newaxis, :]
+
+            # Filter opcode (static or CC-modulated cutoff)
+            if region.cutoff is not None or region.cutoff_cc:
+                base_fc = region.cutoff if region.cutoff is not None else 18000.0
+                if region.cutoff_cc:
+                    cents_mod = np.zeros(n_play, dtype=np.float64)
+                    for cc_num, cents_depth in region.cutoff_cc.items():
+                        cc_arr = _get_cc_curve(cc_num)[s_start : s_start + n_play].astype(np.float64)
+                        cents_mod += cc_arr * float(cents_depth)
+                    fc_curve = np.clip(base_fc * np.power(2.0, cents_mod / 1200.0), 25.0, SAMPLE_RATE * 0.45)
+                    seg = _apply_sfz_filter(
+                        seg,
+                        fil_type=region.fil_type,
+                        cutoff_hz=base_fc,
+                        resonance_db=region.resonance,
+                        cutoff_curve_hz=fc_curve,
+                    )
+                elif base_fc < SAMPLE_RATE * 0.44 or region.fil_type != "lpf_2p":
+                    seg = _apply_sfz_filter(
+                        seg,
+                        fil_type=region.fil_type,
+                        cutoff_hz=base_fc,
+                        resonance_db=region.resonance,
+                    )
+
+            # Velocity scaling (amp_velcurve_N or default veltrack) + velocity crossfades
+            vel_norm = note.velocity / 127.0
+            if region.amp_velcurve:
+                vel_gain = _eval_amp_velcurve(note.velocity, region.amp_velcurve)
+            elif (region.hivel - region.lovel) < 100:
+                vel_gain = 0.45 + 0.55 * vel_norm
+            else:
+                vt = float(np.clip(region.amp_veltrack / 100.0, 0.0, 1.0))
+                vel_gain = (1.0 - vt) + vt * (vel_norm**1.5)
+
+            if region.xfin_hivel > region.xfin_lovel:
+                vel_gain *= float(
+                    np.clip((note.velocity - region.xfin_lovel) / (region.xfin_hivel - region.xfin_lovel), 0.0, 1.0)
+                )
+            if region.xfout_hivel > region.xfout_lovel:
+                vel_gain *= float(
+                    np.clip((region.xfout_hivel - note.velocity) / (region.xfout_hivel - region.xfout_lovel), 0.0, 1.0)
+                )
+
+            amp_rand_db = float(rng.uniform(0.0, region.amp_random)) if region.amp_random > 0.0 else 0.0
+            rt_atten_db = -region.rt_decay * max(0.0, held_sec) if is_release and region.rt_decay > 0.0 else 0.0
+            reg_gain = float(10.0 ** ((region.volume_db + amp_rand_db + rt_atten_db) / 20.0)) * vel_gain * gain
+            seg *= reg_gain
+
+            expr = cc11_curve[s_start : s_start + n_play]
+            seg *= expr[np.newaxis, :]
+
+            if region.xfin_hicc1 > region.xfin_locc1 or region.xfout_locc1 < region.xfout_hicc1:
+                cc1_val = cc1_curve[s_start : s_start + n_play] * 127.0
+                xf_gain = np.ones(n_play, dtype=np.float32)
+                if region.xfin_hicc1 > region.xfin_locc1:
+                    xf_gain *= np.clip(
+                        (cc1_val - region.xfin_locc1) / max(1.0, region.xfin_hicc1 - region.xfin_locc1),
+                        0.0,
+                        1.0,
+                    )
+                if region.xfout_hicc1 > region.xfout_locc1:
+                    xf_gain *= np.clip(
+                        (region.xfout_hicc1 - cc1_val) / max(1.0, region.xfout_hicc1 - region.xfout_locc1),
+                        0.0,
+                        1.0,
+                    )
+                seg *= xf_gain[np.newaxis, :]
+
+            combined_pan = float(np.clip((region.pan / 100.0) + note.pan, -1.0, 1.0))
+            if abs(combined_pan) > 1e-3:
+                angle = (combined_pan + 1.0) * (np.pi / 4.0)
+                seg[0] *= float(np.cos(angle)) * np.sqrt(2.0)
+                seg[1] *= float(np.sin(angle)) * np.sqrt(2.0)
+
+            return seg
+
         for note in sorted_notes:
             if any(lo <= note.pitch <= hi for lo, hi in sw_ranges):
                 current_sw = note.pitch
@@ -476,6 +862,7 @@ class SFZInstrument:
 
             rr_idx = rr_counter.get(note.pitch, 0)
             rr_counter[note.pitch] = rr_idx + 1
+            rand_u = float(rng.random())
 
             matching = [
                 r
@@ -484,96 +871,63 @@ class SFZInstrument:
                 and r.lovel <= note.velocity <= r.hivel
                 and (r.sw_last is None or current_sw is None or r.sw_last == current_sw)
                 and ((rr_idx % r.seq_length) + 1 == r.seq_position)
+                and (r.lorand <= rand_u < r.hirand or (r.hirand >= 1.0 and rand_u >= r.lorand))
             ]
 
+            # Choke any active voices whose `off_by` equals any newly triggered region's `group`
+            triggered_groups = {r.group for r in matching if r.group is not None}
+            if triggered_groups:
+                for voice in scheduled:
+                    _, v_off_by, v_off_mode, v_rel_s, v_start, v_seg = voice
+                    if v_off_by is not None and v_off_by in triggered_groups and v_start < s_on:
+                        v_end = v_start + v_seg.shape[1]
+                        if v_end > s_on:
+                            cut_offset = s_on - v_start
+                            rem = v_seg.shape[1] - cut_offset
+                            fade_len = (
+                                max(fast_choke_n, round(v_rel_s * SAMPLE_RATE))
+                                if v_off_mode == "normal"
+                                else fast_choke_n
+                            )
+                            f_len = min(fade_len, rem)
+                            if f_len > 0:
+                                ramp = (
+                                    0.5
+                                    * (1.0 + np.cos(np.linspace(0.0, np.pi, f_len, dtype=np.float32)))
+                                )
+                                v_seg[:, cut_offset : cut_offset + f_len] *= ramp[np.newaxis, :]
+                            if cut_offset + f_len < v_seg.shape[1]:
+                                voice[5] = v_seg[:, : cut_offset + f_len]
+
             for region in matching:
-                if not region.sample.exists():
-                    continue
-                raw = self._load_sample(region.sample)
-                if region.offset > 0 and region.offset < raw.shape[1]:
-                    raw = raw[:, region.offset :]
-
-                semis = (note.pitch - region.pitch_keycenter) + region.transpose + (region.tune_cents / 100.0)
-                ratio = 2.0 ** (semis / 12.0)
-                if abs(semis) < 1e-4:
-                    pitched = raw
-                else:
-                    pkey = (region.sample, region.offset, round(semis, 3))
-                    pitched = self._pitched_cache.get(pkey)
-                    if pitched is None:
-                        pitched = self._pitch_shift_sample(raw, semis)
-                        self._pitched_cache[pkey] = pitched
-
-                if region.loop_mode == "one_shot":
-                    hold = pitched.shape[1]
-                    rel = 0
-                else:
-                    hold = max(1, s_off - s_on)
-                    rel_sec = (
-                        max(0.002, float(release_override))
-                        if release_override is not None
-                        else region.ampeg_release
+                seg = _render_region_voice(region, note, s_on, s_off, is_release=False)
+                if seg is not None:
+                    scheduled.append(
+                        [region.group, region.off_by, region.off_mode, region.ampeg_release, s_on, seg]
                     )
-                    rel = round(rel_sec * SAMPLE_RATE)
 
-                max_frames = total_samples - s_on
-                need = min(hold + rel, max_frames)
-                if region.loop_mode in ("loop_continuous", "loop_sustain"):
-                    pitched = self._extend_loop(pitched, need, region, ratio)
-
-                n_play = min(pitched.shape[1], need)
-                if n_play <= 0:
-                    continue
-
-                seg = pitched[:, :n_play].copy()
-                if region.loop_mode != "one_shot":
-                    env = _adsr_envelope(
-                        min(hold, n_play),
-                        max(0, n_play - min(hold, n_play)),
-                        attack_s=region.ampeg_attack,
-                        decay_s=region.ampeg_decay,
-                        sustain_pct=region.ampeg_sustain,
+            # Opt-in key-off / damper release triggers (`trigger=release`)
+            if release_regions and s_off < total_samples:
+                held_sec = max(0.0, (s_off - s_on) / SAMPLE_RATE)
+                rel_matches = [
+                    r
+                    for r in release_regions
+                    if r.lokey <= note.pitch <= r.hikey
+                    and r.lovel <= note.velocity <= r.hivel
+                    and (r.sw_last is None or current_sw is None or r.sw_last == current_sw)
+                ]
+                for r_reg in rel_matches:
+                    r_seg = _render_region_voice(
+                        r_reg, note, s_off, total_samples, is_release=True, held_sec=held_sec
                     )
-                    seg *= env[np.newaxis, :]
-
-                # Respect multi-velocity recordings (don't crush soft layers that are already recorded soft)
-                vel_norm = note.velocity / 127.0
-                if (region.hivel - region.lovel) < 100:
-                    # Multi-velocity layer: gentle musical curve so pp layers stay warm & audible
-                    vel_gain = 0.45 + 0.55 * vel_norm
-                else:
-                    vt = float(np.clip(region.amp_veltrack / 100.0, 0.0, 1.0))
-                    vel_gain = (1.0 - vt) + vt * (vel_norm**1.5)
-
-                reg_gain = float(10.0 ** (region.volume_db / 20.0)) * vel_gain * gain
-                seg *= reg_gain
-
-                expr = cc11_curve[s_on : s_on + n_play]
-                seg *= expr[np.newaxis, :]
-
-                if region.xfin_hicc1 > region.xfin_locc1 or region.xfout_locc1 < region.xfout_hicc1:
-                    cc1_val = cc1_curve[s_on : s_on + n_play] * 127.0
-                    xf_gain = np.ones(n_play, dtype=np.float32)
-                    if region.xfin_hicc1 > region.xfin_locc1:
-                        xf_gain *= np.clip(
-                            (cc1_val - region.xfin_locc1) / max(1.0, region.xfin_hicc1 - region.xfin_locc1),
-                            0.0,
-                            1.0,
+                    if r_seg is not None:
+                        scheduled.append(
+                            [r_reg.group, r_reg.off_by, r_reg.off_mode, r_reg.ampeg_release, s_off, r_seg]
                         )
-                    if region.xfout_hicc1 > region.xfout_locc1:
-                        xf_gain *= np.clip(
-                            (region.xfout_hicc1 - cc1_val) / max(1.0, region.xfout_hicc1 - region.xfout_locc1),
-                            0.0,
-                            1.0,
-                        )
-                    seg *= xf_gain[np.newaxis, :]
 
-                if abs(region.pan) > 1e-3:
-                    p_norm = float(np.clip(region.pan / 100.0, -1.0, 1.0))
-                    angle = (p_norm + 1.0) * (np.pi / 4.0)
-                    seg[0] *= float(np.cos(angle)) * np.sqrt(2.0)
-                    seg[1] *= float(np.sin(angle)) * np.sqrt(2.0)
-
-                out[:, s_on : s_on + n_play] += seg
+        out = np.zeros((2, total_samples), dtype=np.float32)
+        for _, _, _, _, s_start, seg in scheduled:
+            n_play = seg.shape[1]
+            out[:, s_start : s_start + n_play] += seg
 
         return AudioBuffer(out)
