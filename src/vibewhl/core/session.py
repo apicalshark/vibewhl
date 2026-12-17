@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import os
 import re
+import stat
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -45,7 +46,7 @@ from vibewhl.core.playlist import (
 )
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.fx.chain import FXChain
-from vibewhl.fx.master import master_bus, resolve_master_look
+from vibewhl.fx.master import master_bus, measure_true_peak_dbtp, resolve_master_look
 from vibewhl.fx.routing import sidechain_duck
 
 
@@ -1128,6 +1129,19 @@ class Session:
                 default_owner_kind=ctx_kind,
                 default_owner=ctx_owner,
             )
+            if category == "fx":
+                fx_chain = (
+                    self.tracks[owner].fx
+                    if owner_kind == "track"
+                    else self.buses[owner].fx
+                )
+                stage_index = int(extra[0])
+                if (
+                    fx_chain is not None
+                    and 0 <= stage_index < len(fx_chain._stages)
+                    and not fx_chain._stages[stage_index].enabled
+                ):
+                    continue
             key = (owner_kind, owner, category, extra)
             trigger_buf = self._trigger_buffer(route.trigger, total)
             mode = route.mode
@@ -1507,8 +1521,8 @@ class Session:
 
         ``post_master_fx`` (kwarg overrides the ``Session.post_master_fx`` field) runs
         *after* LUFS/true-peak mastering -- e.g. ``FXChain().hard_cut(...)`` to gate
-        reverb/limiter tails to exact digital silence. Because nothing limits after
-        it, only attenuating stages (cuts/fades) preserve the ceiling guarantee.
+        reverb/limiter tails to exact digital silence. The final mix is checked again
+        and attenuated if a post-master stage raises the true peak above the ceiling.
         ``save_bus_stems`` writes submix/aux returns to ``<out_dir>/bus_stems/``.
         ``mix.wav`` is staged to a temp file in the output dir and atomically
         ``os.replace``-d into place, so an unprocessed mix never appears at the
@@ -1808,6 +1822,10 @@ class Session:
         effective_post = post_master_fx if post_master_fx is not None else self.post_master_fx
         if effective_post is not None:
             mix_mastered = effective_post.process(mix_mastered, timeline=tl).pad_or_trim(total)
+            post_peak = measure_true_peak_dbtp(mix_mastered)
+            if post_peak > ceiling_dbtp:
+                attenuation = 10.0 ** ((ceiling_dbtp - post_peak) / 20.0)
+                mix_mastered = AudioBuffer((mix_mastered.data * attenuation).astype(np.float32))
 
         # Optional bus stem export for on-disk inspection.
         bus_stems_dir: Path | None = None
@@ -1816,13 +1834,17 @@ class Session:
             bus_stems_dir.mkdir(parents=True, exist_ok=True)
             if isinstance(save_bus_stems, str):
                 selected = {save_bus_stems}
-            elif isinstance(save_bus_stems, (list, tuple, set)):
+            elif isinstance(save_bus_stems, Sequence):
                 selected = {str(n) for n in save_bus_stems}
             else:
                 selected = set(rendered_buses)
             for b_name, b_buf in rendered_buses.items():
                 if b_name in selected:
-                    b_buf.save_wav(bus_stems_dir / f"{b_name}.wav")
+                    if re.fullmatch(r"[A-Za-z0-9_-]+", b_name):
+                        filename = f"{b_name}.wav"
+                    else:
+                        filename = f"bus-{b_name.encode('utf-8').hex()}.wav"
+                    b_buf.save_wav(bus_stems_dir / filename)
 
         # Atomic mix.wav publish: stage beside the target, then os.replace.
         final_mix_path = out_root / "mix.wav"
@@ -1831,6 +1853,8 @@ class Session:
         tmp_path = Path(tmp_name)
         try:
             mix_mastered.save_wav(tmp_path)
+            mode = stat.S_IMODE(final_mix_path.stat().st_mode) if final_mix_path.exists() else 0o644
+            tmp_path.chmod(mode)
             os.replace(tmp_path, final_mix_path)
         except BaseException:
             tmp_path.unlink(missing_ok=True)

@@ -164,6 +164,8 @@ def apply_gain_db_curve(buf: AudioBuffer, db_curve: np.ndarray) -> AudioBuffer:
     if buf.num_samples == 0:
         return AudioBuffer(buf.data.copy())
     curve = np.asarray(db_curve, dtype=np.float64).reshape(-1)
+    if curve.size == 0:
+        return AudioBuffer(buf.data.copy())
     if curve.size < buf.num_samples:
         curve = np.pad(curve, (0, buf.num_samples - curve.size), mode="edge")
     lin = np.power(10.0, curve[: buf.num_samples] / 20.0)
@@ -175,6 +177,8 @@ def apply_pan_curve(buf: AudioBuffer, pan_curve: np.ndarray) -> AudioBuffer:
     if buf.num_samples == 0:
         return AudioBuffer(buf.data.copy())
     curve = np.asarray(pan_curve, dtype=np.float64).reshape(-1)
+    if curve.size == 0:
+        return AudioBuffer(buf.data.copy())
     if curve.size < buf.num_samples:
         curve = np.pad(curve, (0, buf.num_samples - curve.size), mode="edge")
     pan = np.clip(curve[: buf.num_samples], -1.0, 1.0)
@@ -189,6 +193,8 @@ def apply_width_curve(buf: AudioBuffer, width_curve: np.ndarray) -> AudioBuffer:
     if buf.num_samples == 0:
         return AudioBuffer(buf.data.copy())
     curve = np.asarray(width_curve, dtype=np.float64).reshape(-1)
+    if curve.size == 0:
+        return AudioBuffer(buf.data.copy())
     if curve.size < buf.num_samples:
         curve = np.pad(curve, (0, buf.num_samples - curve.size), mode="edge")
     width = np.clip(curve[: buf.num_samples], 0.0, 2.5)

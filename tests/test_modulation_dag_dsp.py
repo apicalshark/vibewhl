@@ -244,8 +244,8 @@ def test_macro_knob_one_to_many_and_session_add_macro(tmp_path: Path) -> None:
     assert knob.routes[-1].min == -1.0 and knob.routes[-1].max == 1.0
     with pytest.raises(KeyError):
         knob.map_value("pad.gain_db.unknown")
+    MacroRoute("x")  # A valid route can be constructed outside the invalid-input assertion.
     with pytest.raises(ValueError):
-        MacroRoute("x")
         knob.add_route("x", 0.0, 1.0, curve=0.0)
 
     session = Session(bpm=120.0, bars=1.0)

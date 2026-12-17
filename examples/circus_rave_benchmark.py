@@ -17,6 +17,9 @@ Run:
 
 from __future__ import annotations
 
+import os
+import shutil
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -1683,35 +1686,43 @@ def main() -> None:
 
     # Post-master zero-tail gate: Session.render applies post_master_fx AFTER
     # mastering (removing any multiband IIR crossover ring so audio hits exact
-    # 0.0 by +44ms) and atomically publishes mix.wav -- no staging workaround.
+    # 0.0 by +44ms); the verified render is staged before its files are published.
     post_cut = FXChain().hard_cut(cut_beat=tutti_beat + (0.036 / tl.seconds_per_beat), timeline=tl, fade_ms=8.0)
-    bundle = session.render(
-        OUT_DIR,
-        target_lufs=-5.8,
-        ceiling_dbtp=-1.0,
-        master_look="balanced",
-        post_master_fx=post_cut,
-    )
-    final_mix = bundle.mix
-    final_mix_path = bundle.mix_path
+    OUT_DIR.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".circus-rave-", dir=OUT_DIR.parent) as temp_dir:
+        staged_dir = Path(temp_dir) / "render"
+        bundle = session.render(
+            staged_dir,
+            target_lufs=-5.8,
+            ceiling_dbtp=-1.0,
+            master_look="balanced",
+            post_master_fx=post_cut,
+        )
+        final_mix = bundle.mix
 
-    # Independent verification on the final delivered waveform.
-    meter = pyln.Meter(SAMPLE_RATE)
-    final_lufs = float(meter.integrated_loudness(final_mix.to_frames_channels()))
-    final_tp_dbtp = float(measure_true_peak_dbtp(final_mix))
-    tutti_idx = tl.beats_to_samples(tutti_beat)
-    cut_50ms_idx = min(final_mix.num_samples, tutti_idx + round(0.050 * SAMPLE_RATE))
-    max_after_50ms = (
-        float(np.max(np.abs(final_mix.data[:, cut_50ms_idx:])))
-        if cut_50ms_idx < final_mix.num_samples
-        else 0.0
-    )
-    if not np.isfinite(final_lufs):
-        raise RuntimeError(f"Post-cut LUFS is not finite: {final_lufs}")
-    if final_tp_dbtp > -1.0:
-        raise RuntimeError(f"Post-cut true peak {final_tp_dbtp:.2f} dBTP exceeds -1.0 dBTP ceiling")
-    if max_after_50ms != 0.0:
-        raise RuntimeError(f"Post-cut Outro tail after +50 ms is non-zero: {max_after_50ms:.3e}")
+        # Verify the complete staged render before publishing any output files.
+        meter = pyln.Meter(SAMPLE_RATE)
+        final_lufs = float(meter.integrated_loudness(final_mix.to_frames_channels()))
+        final_tp_dbtp = float(measure_true_peak_dbtp(final_mix))
+        tutti_idx = tl.beats_to_samples(tutti_beat)
+        cut_50ms_idx = min(final_mix.num_samples, tutti_idx + round(0.050 * SAMPLE_RATE))
+        max_after_50ms = (
+            float(np.max(np.abs(final_mix.data[:, cut_50ms_idx:])))
+            if cut_50ms_idx < final_mix.num_samples
+            else 0.0
+        )
+        if not np.isfinite(final_lufs):
+            raise RuntimeError(f"Post-cut LUFS is not finite: {final_lufs}")
+        if final_tp_dbtp > -1.0:
+            raise RuntimeError(f"Post-cut true peak {final_tp_dbtp:.2f} dBTP exceeds -1.0 dBTP ceiling")
+        if max_after_50ms != 0.0:
+            raise RuntimeError(f"Post-cut Outro tail after +50 ms is non-zero: {max_after_50ms:.3e}")
+
+        OUT_DIR.mkdir(parents=True, exist_ok=True)
+        os.replace(bundle.mix_path, OUT_DIR / "mix.wav")
+        if bundle.stems_dir is not None:
+            shutil.copytree(bundle.stems_dir, OUT_DIR / "stems", dirs_exist_ok=True)
+        final_mix_path = OUT_DIR / "mix.wav"
 
     print(
         f"Rendered Circus Rave Benchmark: {final_mix_path} "

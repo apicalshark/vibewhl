@@ -781,12 +781,16 @@ class MacroKnob:
     connect = add_route
 
     def _find_route(self, target: str) -> MacroRoute:
+        low = str(target).lower()
+        # An explicit disabled route is authoritative: do not silently map this
+        # target through an unrelated enabled route (including the single-route fallback).
+        if any(r.target.lower() == low and not r.enabled for r in self.routes):
+            raise KeyError(f"MacroKnob '{self.name}' has no enabled route for target '{target}'")
         for r in self.routes:
             if r.target == target and r.enabled:
                 return r
         # Allow route keys that use only the parameter suffix (e.g. "pan"
         # matching a session target "bass.pan").
-        low = str(target).lower()
         for r in self.routes:
             rt = r.target.lower()
             if r.enabled and (

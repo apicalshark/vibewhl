@@ -275,7 +275,8 @@ def test_session_inspect_reports_playlist_and_automation_clip(tmp_path) -> None:
     stem = bundle.stems["tone"].data[0]
     tl = session.timeline
     assert abs(stem[100]) > 0.4  # starts at 0 dB
-    assert abs(stem[min(len(stem) - 1, tl.beats_to_samples(3.0))]) < 0.01  # faded out by clip
+    fade_sample = tl.beats_to_samples(0.5)
+    assert 0.0 < abs(stem[fade_sample]) < abs(stem[100])  # fade is active while source still plays
 
 
 def test_preset_pattern_roundtrip_and_sfz_soundfont_kinds(tmp_path) -> None:
