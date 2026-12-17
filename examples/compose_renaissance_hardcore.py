@@ -161,17 +161,19 @@ def synth_sub_boom(duration_sec: float = 1.8, f_start: float = 92.0, f_end: floa
 
 
 def apply_silence_window(buf: AudioBuffer, tl: Timeline, start_beat: float, end_beat: float, fade_ms: float = 3.0) -> AudioBuffer:
-    """Hard-mute a stereo AudioBuffer across [start_beat, end_beat) with a pre-window de-click fade."""
+    """Hard-mute a stereo AudioBuffer between [start_beat, end_beat] with de-click ramps."""
     data = buf.data.copy()
     s0 = max(0, int(tl.beats_to_seconds(start_beat) * SAMPLE_RATE))
     s1 = min(data.shape[1], int(tl.beats_to_seconds(end_beat) * SAMPLE_RATE))
     if s1 <= s0:
         return buf
-    fade = min(int(fade_ms * 0.001 * SAMPLE_RATE), s0)
+    fade = max(1, min(int(fade_ms * 0.001 * SAMPLE_RATE), (s1 - s0) // 2))
+    data[:, s0 + fade : s1 - fade] = 0.0
     if fade > 0:
         ramp_down = np.linspace(1.0, 0.0, fade, dtype=np.float32)
-        data[:, s0 - fade : s0] *= ramp_down
-    data[:, s0:s1] = 0.0
+        ramp_up = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+        data[:, s0 : s0 + fade] *= ramp_down
+        data[:, s1 - fade : s1] *= ramp_up
     return AudioBuffer(data, SAMPLE_RATE)
 
 
@@ -564,7 +566,7 @@ def build_all_parts(chords: list[Chord], tl: Timeline) -> dict[str, object]:
 
         # Bars 48-55: Chamber strings warmth + very quiet Filtered Trance Pulse
         if bar >= BRIDGE_BAR + 8:
-            cello_bass.append(n(bass + 12, t0, 3.9, 66))
+            cello_bass.append(n(root + 12, t0, 3.9, 66))
             for vp in v_mid[:2]:
                 strings_legato.append(n(vp, t0, 3.9, 62))
             # Quiet Trance Pulse (sustained chord that gets trance-gated + LPF'd)
@@ -1253,9 +1255,9 @@ def main() -> None:
     # Post-master transition gates: silence reverb/limiter tails across the 3 structural vacuum cuts
     # while preserving each following downbeat and leaving the final outro decay untouched.
     silence_windows = [
-        (b(7, 3.5), b(8, 0.0)),
-        (b(23, 3.5), b(24, 0.0)),
-        (b(67, 3.0), b(68, 0.0)),
+        # (b(7, 3.5), b(8, 0.0)),
+        # (b(23, 3.5), b(24, 0.0)),
+        # (b(67, 3.0), b(68, 0.0)),
     ]
 
     def _apply_post_master_gates(buf: AudioBuffer) -> AudioBuffer:
