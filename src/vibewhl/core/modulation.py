@@ -248,9 +248,14 @@ class LFO:
             return np.zeros(0, dtype=np.float32)
         tl = _coerce_timeline(timeline if isinstance(timeline, Timeline) else None)
         sr = int(getattr(tl, "sample_rate", SAMPLE_RATE) or SAMPLE_RATE)
-        period = self.rate_seconds(tl)
         t = np.arange(num_samples, dtype=np.float64) / float(sr)
-        p = t / max(1e-9, period) + self.phase
+        if self.rate_hz is not None:
+            p = t * float(self.rate_hz) + self.phase
+        else:
+            assert self.note is not None
+            period_beats = note_value_to_beats(self.note)
+            beats = tl.seconds_to_beats_array(t)
+            p = beats / max(1e-9, period_beats) + self.phase
         frac = p - np.floor(p)
 
         if self.waveform == "sine":
@@ -282,7 +287,12 @@ class LFO:
         sr = int(getattr(tl, "sample_rate", SAMPLE_RATE) or SAMPLE_RATE)
         sample_idx = max(0, round(float(seconds) * sr))
         t = sample_idx / float(sr)
-        phase = t / max(1e-9, self.rate_seconds(tl)) + self.phase
+        if self.rate_hz is not None:
+            phase = t * float(self.rate_hz) + self.phase
+        else:
+            assert self.note is not None
+            period_beats = note_value_to_beats(self.note)
+            phase = tl.seconds_to_beats(t) / max(1e-9, period_beats) + self.phase
         frac = phase - np.floor(phase)
         if self.waveform == "sine":
             wave = float(np.sin(2.0 * np.pi * phase))
@@ -468,10 +478,22 @@ class ADSRModulator:
         self.sustain = float(self.sustain)
         self.depth = float(self.depth)
 
-    def _dur_samples(self, value: float, tl: Timeline, unit: str) -> int:
+    def _dur_samples(
+        self,
+        value: float,
+        tl: Timeline,
+        unit: str,
+        *,
+        start_beat: float = 0.0,
+    ) -> int:
         if unit == "beats":
-            return max(0, tl.beats_to_samples(value))
-        return max(0, round(float(value) * SAMPLE_RATE))
+            return max(
+                0,
+                int(tl.beats_to_samples(float(start_beat) + float(value)))
+                - int(tl.beats_to_samples(float(start_beat))),
+            )
+        sr = int(getattr(tl, "sample_rate", SAMPLE_RATE) or SAMPLE_RATE)
+        return max(0, round(float(value) * sr))
 
     def evaluate(
         self,
@@ -510,74 +532,103 @@ class ADSRModulator:
                 gate_arr = np.pad(gate_arr, (0, n - len(gate_arr)))
             gate_arr = gate_arr[:n]
 
+        pulses: list[tuple[int, int, float, float | None]] = []
         if gate_arr is not None:
-            on_idx = np.flatnonzero(gate_arr > 0.5)
-            if on_idx.size == 0:
+            on = gate_arr > 0.5
+            if not np.any(on):
                 return (out * self.depth).astype(np.float32)
-            g0 = int(on_idx[0])
-            off_rel = np.flatnonzero(gate_arr[g0 + 1 :] <= 0.5)
-            gate_off = g0 + 1 + int(off_rel[0]) if off_rel.size else n
+            padded = np.empty(n + 2, dtype=bool)
+            padded[0] = False
+            padded[1:-1] = on
+            padded[-1] = False
+            starts = np.flatnonzero(~padded[:-1] & padded[1:])
+            ends = np.flatnonzero(padded[:-1] & ~padded[1:])
+            for s, e in zip(starts, ends, strict=True):
+                s_i = int(s)
+                e_i = int(e)
+                pulses.append(
+                    (
+                        s_i,
+                        e_i,
+                        tl.samples_to_beats(s_i),
+                        tl.samples_to_beats(e_i) if e_i < n else None,
+                    )
+                )
         else:
-            tb = self.trigger_beat if trigger_beat is None else trigger_beat
+            tb = float(self.trigger_beat if trigger_beat is None else trigger_beat)
             g0 = max(0, int(tl.beats_to_samples(tb)))
             if g0 >= n:
                 return (out * self.depth).astype(np.float32)
             gb = self.gate_beats if gate_beats is None else gate_beats
             if gb is None:
                 gate_off = n
+                off_beat: float | None = None
             else:
-                gate_off = min(n, g0 + self._dur_samples(gb, tl, "beats"))
+                off_beat = tb + float(gb)
+                gate_off = min(n, max(g0, int(tl.beats_to_samples(off_beat))))
+            pulses.append((g0, gate_off, tb, off_beat))
 
-        a_n = self._dur_samples(self.attack, tl, self.unit)
-        d_n = self._dur_samples(self.decay, tl, self.unit)
-        r_n = self._dur_samples(self.release, tl, self.unit)
+        for idx, (g0, gate_off, start_b, off_b) in enumerate(pulses):
+            seg_end = pulses[idx + 1][0] if idx + 1 < len(pulses) else n
+            a_n = self._dur_samples(self.attack, tl, self.unit, start_beat=start_b)
+            dec_start_b = start_b + self.attack if self.unit == "beats" else start_b
+            d_n = self._dur_samples(self.decay, tl, self.unit, start_beat=dec_start_b)
+            rel_start_b = (
+                off_b
+                if off_b is not None
+                else (tl.samples_to_beats(gate_off) if gate_off < n else start_b)
+            )
+            r_n = self._dur_samples(self.release, tl, self.unit, start_beat=rel_start_b)
 
-        # Attack ramp
-        a_end = min(n, g0 + a_n)
-        if a_n <= 0:
-            out[g0] = 1.0
-            a_end = g0
-        else:
-            if a_end > g0:
-                ramp_idx = np.arange(g0, a_end, dtype=np.float64) - g0
-                out[g0:a_end] = ramp_idx / float(a_n)
-            if g0 + a_n < n:
-                out[g0 + a_n] = 1.0
-
-        # Decay from 1.0 -> sustain
-        d_start = g0 + a_n
-        d_end = min(n, d_start + d_n)
-        if d_n <= 0:
-            if d_start < n:
-                out[d_start] = self.sustain
-            d_end = d_start
-        elif d_end > d_start:
-            ramp_idx = np.arange(d_start, d_end, dtype=np.float64) - d_start
-            out[d_start:d_end] = 1.0 + (self.sustain - 1.0) * ramp_idx / float(d_n)
-
-        # Sustain hold until gate release
-        sus_start = min(n, max(g0, d_end))
-        rel_start = min(n, max(sus_start, gate_off))
-        if rel_start > sus_start:
-            out[sus_start:rel_start] = self.sustain
-
-        # Release current level -> 0
-        if gate_off < n:
-            if gate_off <= g0:
-                cur = 0.0
-            elif d_start <= gate_off < d_end:
-                cur = 1.0 + (self.sustain - 1.0) * (gate_off - d_start) / max(1, d_n)
+            # Attack ramp
+            a_end = min(seg_end, g0 + a_n)
+            if a_n <= 0:
+                if g0 < seg_end:
+                    out[g0] = 1.0
+                a_end = g0
             else:
-                cur = float(out[gate_off - 1]) if gate_off > 0 else self.sustain
-            r_end = min(n, gate_off + r_n)
-            if r_n <= 0:
-                if gate_off < n:
-                    out[gate_off] = 0.0
-            elif r_end > gate_off:
-                ramp_idx = np.arange(gate_off, r_end, dtype=np.float64) - gate_off
-                out[gate_off:r_end] = cur * (1.0 - ramp_idx / float(r_n))
-            if r_end < n:
-                out[r_end:] = 0.0
+                if a_end > g0:
+                    ramp_idx = np.arange(g0, a_end, dtype=np.float64) - g0
+                    out[g0:a_end] = ramp_idx / float(a_n)
+                if g0 + a_n < seg_end:
+                    out[g0 + a_n] = 1.0
+
+            # Decay from 1.0 -> sustain
+            d_start = g0 + a_n
+            d_end = min(seg_end, d_start + d_n)
+            if d_n <= 0:
+                if d_start < seg_end:
+                    out[d_start] = self.sustain
+                d_end = d_start
+            elif d_end > d_start:
+                ramp_idx = np.arange(d_start, d_end, dtype=np.float64) - d_start
+                out[d_start:d_end] = 1.0 + (self.sustain - 1.0) * ramp_idx / float(d_n)
+
+            # Sustain hold until gate release
+            sus_start = min(seg_end, max(g0, d_end))
+            rel_start = min(seg_end, max(sus_start, gate_off))
+            if rel_start > sus_start:
+                out[sus_start:rel_start] = self.sustain
+
+            # Release current level -> 0
+            if gate_off < seg_end:
+                if gate_off <= g0:
+                    cur = 0.0
+                elif a_n > 0 and gate_off < g0 + a_n:
+                    cur = (gate_off - g0) / float(a_n)
+                elif d_n > 0 and d_start <= gate_off < d_start + d_n:
+                    cur = 1.0 + (self.sustain - 1.0) * (gate_off - d_start) / float(d_n)
+                else:
+                    cur = float(out[gate_off - 1]) if gate_off > 0 else self.sustain
+                r_end = min(seg_end, gate_off + r_n)
+                if r_n <= 0:
+                    out[gate_off:seg_end] = 0.0
+                else:
+                    if r_end > gate_off:
+                        ramp_idx = np.arange(gate_off, r_end, dtype=np.float64) - gate_off
+                        out[gate_off:r_end] = cur * (1.0 - ramp_idx / float(r_n))
+                    if r_end < seg_end:
+                        out[r_end:seg_end] = 0.0
 
         out *= self.depth
         return out.astype(np.float32)
@@ -646,9 +697,8 @@ class StepModulator:
             return np.full(num_samples, fallback, dtype=np.float32)
         tl = _coerce_timeline(timeline if isinstance(timeline, Timeline) else None)
         sr = int(getattr(tl, "sample_rate", SAMPLE_RATE) or SAMPLE_RATE)
-        beats_per_second = float(tl.bpm) / 60.0
-        idx = np.arange(num_samples, dtype=np.float64) / float(sr)
-        beats = idx * beats_per_second
+        t = np.arange(num_samples, dtype=np.float64) / float(sr)
+        beats = tl.seconds_to_beats_array(t)
         step_index = np.floor((beats - self.offset_beat) / self.step_beats).astype(np.int64)
         out = np.full(num_samples, fallback, dtype=np.float64)
         n_steps = len(self.steps)

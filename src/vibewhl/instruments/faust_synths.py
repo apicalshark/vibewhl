@@ -1144,8 +1144,15 @@ SYNTH_PRESETS: dict[str, str] = {
 }
 
 
+_COMPILED_PARAM_DEFAULTS_CACHE: dict[tuple[str, int], dict[str, float]] = {}
+
+
 class Synth:
     """Polyphonic Faust DSP synthesizer backed by DawDreamer."""
+
+    #: DawDreamer RenderEngine block size; FaustProcessor samples ``set_automation``
+    #: once at each block start (block-rate control, ~10.67 ms at 48 kHz).
+    AUTOMATION_BLOCK_SIZE: int = 512
 
     def __init__(
         self,
@@ -1168,22 +1175,32 @@ class Synth:
         self.num_voices = int(num_voices)
 
     def parameter_defaults(self) -> dict[str, float]:
-        """Return ``{hslider_name: default}`` declared in this synth's Faust DSP."""
-        import re
+        """Return ``{param_name: default}`` from the compiled Faust parameter metadata."""
+        dsp = str(getattr(self, "dsp_code", ""))
+        cache_key = (dsp, int(self.num_voices))
+        cached = _COMPILED_PARAM_DEFAULTS_CACHE.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+
+        from vibewhl.core.faust_util import make_faust_processor_quiet
+
+        engine = daw.RenderEngine(SAMPLE_RATE, self.AUTOMATION_BLOCK_SIZE)
+        proc = make_faust_processor_quiet(engine, self.preset)
+        proc.set_dsp_string(dsp)
+        proc.num_voices = self.num_voices
+        proc.group_voices = True
+        proc.compile()
 
         out: dict[str, float] = {}
-        for match in re.finditer(
-            r'hslider\s*\(\s*"([^"]+)"\s*,\s*([-+0-9.eE]+)', str(getattr(self, "dsp_code", ""))
-        ):
-            try:
-                out[match.group(1)] = float(match.group(2))
-            except ValueError:
-                continue
+        for desc in proc.get_parameters_description():
+            short_name = str(desc["name"]).rsplit("/", 1)[-1]
+            out[short_name] = float(desc["value"])
+        _COMPILED_PARAM_DEFAULTS_CACHE[cache_key] = dict(out)
         return out
 
     @property
     def parameter_names(self) -> list[str]:
-        """Names of all Faust ``hslider`` parameters exposed by this synth."""
+        """Names of all compiled Faust parameters exposed by this synth."""
         return list(self.parameter_defaults())
 
     def render(
@@ -1198,9 +1215,13 @@ class Synth:
     ) -> AudioBuffer:
         """Render polyphonic `notes` into a canonical (2, N) float32 @ 48 kHz AudioBuffer.
 
-        ``param_automation`` maps any Faust ``hslider`` name (e.g. ``"cutoff"``)
-        to an ``AutomationLane``, ``Modulator``, or control array; it is wired to
-        DawDreamer at audio rate via ``set_automation``.
+        ``param_automation`` maps any compiled Faust parameter name (e.g.
+        ``"cutoff"``) to an ``AutomationLane``, ``Modulator``, or sample-indexed
+        control array passed to DawDreamer via ``set_automation``. Note that
+        DawDreamer's ``FaustProcessor`` applies automation at **block rate**
+        (sampled once at the start of each :attr:`AUTOMATION_BLOCK_SIZE`-frame
+        render block, i.e. every 512 frames), so changes strictly between block
+        starts do not reach the DSP.
         """
         tl = timeline or Timeline()
 
@@ -1220,7 +1241,7 @@ class Synth:
 
         from vibewhl.core.faust_util import make_faust_processor_quiet
 
-        engine = daw.RenderEngine(SAMPLE_RATE, 512)
+        engine = daw.RenderEngine(SAMPLE_RATE, self.AUTOMATION_BLOCK_SIZE)
         proc = make_faust_processor_quiet(engine, self.preset)
         proc.set_dsp_string(self.dsp_code)
         proc.num_voices = self.num_voices

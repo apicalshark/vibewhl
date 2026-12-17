@@ -208,6 +208,66 @@ class Timeline(BaseModel):
             return sec + seg_len * 60.0 * math.log(bpm_end / bpm0) / (bpm_end - bpm0)
         return sec + seg_len * (60.0 / bpm0)
 
+    def seconds_to_beats(self, seconds: float) -> float:
+        """Exact inverse of :meth:`beats_to_seconds` (supports tempo ramps and steps)."""
+        if not self.tempo_points or seconds <= 0.0:
+            return seconds * (self.bpm / 60.0)
+        beat_knots, bpm_knots, cum_sec = self._get_tempo_cache()
+        idx = bisect_right(cum_sec, seconds) - 1
+        if idx < 0:
+            return seconds * (self.bpm / 60.0)
+        b0 = beat_knots[idx]
+        bpm0 = bpm_knots[idx]
+        dt = seconds - cum_sec[idx]
+        if dt <= 0.0:
+            return b0
+        if idx + 1 < len(beat_knots):
+            b1 = beat_knots[idx + 1]
+            bpm1 = bpm_knots[idx + 1]
+            seg_len = b1 - b0
+            if seg_len > 0.0 and abs(bpm1 - bpm0) >= 1e-6:
+                slope = (bpm1 - bpm0) / seg_len
+                return b0 + (bpm0 / slope) * math.expm1(dt * slope / 60.0)
+        return b0 + dt * (bpm0 / 60.0)
+
+    def seconds_to_beats_array(self, seconds: np.ndarray) -> np.ndarray:
+        """Vectorized :meth:`seconds_to_beats` returning ``float64`` musical beats."""
+        s = np.asarray(seconds, dtype=np.float64)
+        if not self.tempo_points:
+            return s * (self.bpm / 60.0)
+        beat_knots, bpm_knots, cum_sec = self._get_tempo_cache()
+        bk = np.asarray(beat_knots, dtype=np.float64)
+        bp = np.asarray(bpm_knots, dtype=np.float64)
+        cs = np.asarray(cum_sec, dtype=np.float64)
+        out = np.empty_like(s, dtype=np.float64)
+        neg = s <= 0.0
+        if np.any(neg):
+            out[neg] = s[neg] * (self.bpm / 60.0)
+        pos = ~neg
+        if np.any(pos):
+            sp = s[pos]
+            idx = np.maximum(np.searchsorted(cs, sp, side="right") - 1, 0)
+            b0 = bk[idx]
+            bpm0 = bp[idx]
+            dt = sp - cs[idx]
+            res = b0 + dt * (bpm0 / 60.0)
+            has_next = idx + 1 < len(bk)
+            if np.any(has_next):
+                nxt = np.minimum(idx + 1, len(bk) - 1)
+                seg_len = bk[nxt] - b0
+                dbpm = bp[nxt] - bpm0
+                ramp = has_next & (seg_len > 0.0) & (np.abs(dbpm) >= 1e-6)
+                if np.any(ramp):
+                    slope = dbpm[ramp] / seg_len[ramp]
+                    res[ramp] = b0[ramp] + (bpm0[ramp] / slope) * np.expm1(
+                        dt[ramp] * slope / 60.0
+                    )
+            out[pos] = res
+        return out
+
+    def samples_to_beats(self, samples: float) -> float:
+        return self.seconds_to_beats(float(samples) / float(self.sample_rate))
+
     def bars_to_seconds(self, bars: float) -> float:
         return self.beats_to_seconds(bars * self.beats_per_bar)
 

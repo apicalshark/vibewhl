@@ -184,6 +184,7 @@ class Track:
     instrument: Any | None = None
     clips: list[Clip] = field(default_factory=list)
     follow_chords: bool = False
+    fader_db: float = 0.0
 
 
 @dataclass
@@ -268,6 +269,7 @@ class Session:
         pattern: Pattern | list[NoteEvent] | None = None,
         follow_chords: bool = False,
         gain_db: float = 0.0,
+        fader_db: float = 0.0,
         pan: float = 0.0,
         width: float = 1.0,
         phase_invert: bool = False,
@@ -336,6 +338,7 @@ class Session:
             instrument=instrument,
             clips=clip_list,
             follow_chords=follow_chords,
+            fader_db=fader_db,
         )
         self.tracks[name] = track
         # Register clips on the Session playlist too (render/inspect merge both
@@ -382,7 +385,10 @@ class Session:
         total: int,
         param_curves: dict[tuple[Any, ...], np.ndarray] | None = None,
     ) -> AudioBuffer:
-        """Sum legacy audio + instrument PatternClips + AudioClips into one pre-strip buffer."""
+        """Sum legacy audio + instrument PatternClips + AudioClips into one fixed-size buffer."""
+        if total <= 0:
+            return AudioBuffer.silence(0)
+
         clips = self._merged_clips(track)
         pattern_clips = [c for c in clips if isinstance(c, PatternClip)]
         audio_clips = [c for c in clips if isinstance(c, AudioClip)]
@@ -390,11 +396,31 @@ class Session:
         def _section_muted(clip: Clip) -> bool:
             return self.playlist.sections.is_muted_at(float(clip.start_beat))
 
-        buf = AudioBuffer.silence(total)
-        if track.audio is not None:
-            buf = buf.mix(track.audio, offset_samples=track.offset_samples)
+        acc = np.zeros((2, total), dtype=np.float32)
 
-        live_pattern_clips = [c for c in pattern_clips if not c.mute and not _section_muted(c)]
+        def _accumulate(src_buf: AudioBuffer, offset_samples: int = 0) -> None:
+            if src_buf.num_samples <= 0:
+                return
+            off = int(offset_samples)
+            if off >= total:
+                return
+            src_start = max(0, -off)
+            dst_start = max(0, off)
+            count = min(src_buf.num_samples - src_start, total - dst_start)
+            if count > 0:
+                acc[:, dst_start : dst_start + count] += src_buf.data[
+                    :, src_start : src_start + count
+                ]
+
+        if track.audio is not None:
+            _accumulate(track.audio, track.offset_samples)
+
+        total_beats = float(self.bars) * float(tl.beats_per_bar)
+        live_pattern_clips = [
+            c
+            for c in pattern_clips
+            if not c.mute and not _section_muted(c) and float(c.start_beat) < total_beats
+        ]
         if live_pattern_clips:
             if track.instrument is None:
                 raise ValueError(
@@ -411,26 +437,26 @@ class Session:
                     chord_lane=self.playlist.chord_lane if follow else None,
                     follow_chords=follow,
                 )
-                notes.extend(n)
+                notes.extend(e for e in n if float(e.start_beat) < total_beats)
                 cc_events.extend(cc)
                 pitch_bends.extend(bends)
-            notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
-            total_beats = float(self.bars) * float(tl.beats_per_bar)
-            synth_automation: dict[str, Any] = {}
-            if param_curves:
-                for (kind, owner, category, extra), arr in param_curves.items():
-                    if kind == "track" and owner == track.name and category == "synth":
-                        synth_automation[str(extra)] = arr
-            rendered = render_instrument_notes(
-                track.instrument,
-                notes,
-                tl,
-                total_beats,
-                cc_events=cc_events,
-                pitch_bends=pitch_bends,
-                param_automation=synth_automation or None,
-            )
-            buf = buf.mix(rendered)
+            if notes:
+                notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+                synth_automation: dict[str, Any] = {}
+                if param_curves:
+                    for (kind, owner, category, extra), arr in param_curves.items():
+                        if kind == "track" and owner == track.name and category == "synth":
+                            synth_automation[str(extra)] = arr
+                rendered = render_instrument_notes(
+                    track.instrument,
+                    notes,
+                    tl,
+                    total_beats,
+                    cc_events=cc_events,
+                    pitch_bends=pitch_bends,
+                    param_automation=synth_automation or None,
+                )
+                _accumulate(rendered, 0)
 
         for ac in audio_clips:
             if ac.mute or _section_muted(ac):
@@ -439,13 +465,9 @@ class Session:
             if start_sample >= total:
                 continue
             seg = ac.render_segment(tl)
-            count = min(seg.num_samples, total - start_sample)
-            if count:
-                data = buf.data.copy()
-                data[:, start_sample : start_sample + count] += seg.data[:, :count]
-                buf = AudioBuffer(data)
+            _accumulate(seg, start_sample)
 
-        return buf.pad_or_trim(total)
+        return AudioBuffer(acc)
 
     def add_bus(
         self,
@@ -733,6 +755,7 @@ class Session:
     _PARAM_GAIN: ClassVar[frozenset[str]] = frozenset(
         {"gain_db", "gain", "volume", "volume_db", "level"}
     )
+    _PARAM_FADER: ClassVar[frozenset[str]] = frozenset({"fader_db", "fader"})
     _PARAM_PAN: ClassVar[frozenset[str]] = frozenset({"pan"})
     _PARAM_WIDTH: ClassVar[frozenset[str]] = frozenset({"width", "stereo_width"})
 
@@ -869,6 +892,8 @@ class Session:
                 "sends",
                 "gain_db",
                 "gain",
+                "fader_db",
+                "fader",
                 "volume",
                 "volume_db",
                 "level",
@@ -909,6 +934,10 @@ class Session:
         low = r.lower()
         if low == "" or low in self._PARAM_GAIN:
             return owner_kind, owner, "gain_db", None
+        if low in self._PARAM_FADER:
+            if owner_kind != "track":
+                raise ValueError(f"Fader target '{raw_target}' is only supported on Tracks")
+            return owner_kind, owner, "fader_db", None
         if low in self._PARAM_PAN:
             return owner_kind, owner, "pan", None
         if low in self._PARAM_WIDTH:
@@ -999,7 +1028,7 @@ class Session:
         obj = self.tracks.get(owner) if owner_kind == "track" else self.buses.get(owner)
         if obj is None:
             raise ValueError(f"Unknown {owner_kind} '{owner}'")
-        if category in ("gain_db", "pan", "width"):
+        if category in ("gain_db", "fader_db", "pan", "width"):
             return float(getattr(obj, category))
         if category == "send":
             sends = _normalize_sends(obj.sends)
@@ -1065,11 +1094,10 @@ class Session:
             return None
         return None
 
-    def _build_curves(
-        self, tl: Timeline, total: int
-    ) -> tuple[dict[tuple[Any, ...], np.ndarray], dict[tuple[str, str, int], dict[str, np.ndarray]]]:
-        """Evaluate all session/Track/Bus modulation and AutomationClip routes."""
-        # Collect (context_kind, context_owner, route) entries.
+    def _collect_modulation_entries(
+        self, tl: Timeline
+    ) -> list[tuple[str | None, str | None, ModulationRoute]]:
+        """Collect all session/Track/Bus modulation routes and universal AutomationClips."""
         entries: list[tuple[str | None, str | None, ModulationRoute]] = []
         for route in self.modulations:
             entries.append((None, None, route))
@@ -1096,11 +1124,13 @@ class Session:
                 ]
                 if not lane.points:
                     continue
-                # Validate target early and choose additive dB semantics for gain_db.
+                # Validate target early and choose additive dB semantics for gain_db/fader_db.
                 _, _, cat, _ = self._resolve_target(
                     target_raw, default_owner_kind="track", default_owner=tname
                 )
-                clip_mode: Literal["add", "replace"] = "add" if cat == "gain_db" else "replace"
+                clip_mode: Literal["add", "replace"] = (
+                    "add" if cat in ("gain_db", "fader_db") else "replace"
+                )
                 entries.append(
                     (
                         "track",
@@ -1117,6 +1147,13 @@ class Session:
                         ),
                     )
                 )
+        return entries
+
+    def _build_curves(
+        self, tl: Timeline, total: int
+    ) -> tuple[dict[tuple[Any, ...], np.ndarray], dict[tuple[str, str, int], dict[str, np.ndarray]]]:
+        """Evaluate all session/Track/Bus modulation and AutomationClip routes."""
+        entries = self._collect_modulation_entries(tl)
 
         curves: dict[tuple[Any, ...], np.ndarray] = {}
         for ctx_kind, ctx_owner, route in entries:
@@ -1227,7 +1264,7 @@ class Session:
                 param_curves[key] = arr.astype(np.float32)
         return param_curves, fx_curves
 
-    def _bus_order(self) -> list[str]:
+    def _bus_order(self, tl: Timeline | None = None) -> list[str]:
         """Kahn topological sort with deterministic order and clear cycle ValueError."""
         names = list(self.buses)
         index = {n: i for i, n in enumerate(names)}
@@ -1258,14 +1295,9 @@ class Session:
                         f"Bus '{name}' sends to unknown Bus '{send.target}'. "
                         "Add it with add_aux()/add_bus() first."
                     )
-        # Bus-to-bus sends created solely via modulation routes must also be ordered/cycle-checked.
-        mod_entries: list[tuple[str | None, str | None, ModulationRoute]] = [
-            (None, None, r) for r in self.modulations
-        ]
-        for b_name, bus in self.buses.items():
-            for r in bus.modulations:
-                mod_entries.append(("bus", b_name, r))
-        for ctx_kind, ctx_owner, route in mod_entries:
+        # Every effective bus-to-bus send (session, track, bus routes, and AutomationClips)
+        # must participate in bus ordering and cycle validation.
+        for ctx_kind, ctx_owner, route in self._collect_modulation_entries(tl or self.timeline):
             if not route.enabled:
                 continue
             try:
@@ -1530,13 +1562,12 @@ class Session:
         """
         # Validate master_look and bus DAG before mutating out_dir or writing stems
         resolved_look = resolve_master_look(master_look)
-        bus_order = self._bus_order()
+        tl = self.timeline
+        bus_order = self._bus_order(tl)
 
         out_root = Path(out_dir)
         stems_dir = out_root / "stems"
         stems_dir.mkdir(parents=True, exist_ok=True)
-
-        tl = self.timeline
         total = self.total_samples
         any_solo = any(t.solo for t in self.tracks.values())
         rendered_stems: dict[str, AudioBuffer] = {}
@@ -1625,11 +1656,25 @@ class Session:
                         existing_lower[target.lower()] = target
             return out
 
-        # 1. Process each Track channel strip (assemble -> FX -> phase -> fader -> width/pan -> automation)
+        def _apply_fader_param(
+            buf: AudioBuffer,
+            owner: str,
+            static_fader_db: float,
+        ) -> AudioBuffer:
+            curve = _param_curve("track", owner, "fader_db")
+            if curve is not None:
+                return apply_gain_db_curve(buf, curve)
+            if abs(float(static_fader_db)) > 1e-12:
+                return buf.apply_gain_db(float(static_fader_db))
+            return buf
+
+        # 1. Process each Track channel strip (assemble -> input trim -> FX -> phase -> fader -> width/pan -> automation)
         for name, track in self.tracks.items():
             if track.mute or (any_solo and not track.solo):
                 continue
             aligned = self._assemble_track_source(track, tl, total, param_curves)
+            # Legacy pre-insert input trim (gain_db) runs before nonlinear insert FX.
+            aligned = _apply_gain_param(aligned, "track", name, track.gain_db)
             if track.fx is not None:
                 aligned = track.fx.process(
                     aligned,
@@ -1638,9 +1683,9 @@ class Session:
                 ).pad_or_trim(total)
             if track.phase_invert:
                 aligned = AudioBuffer(-aligned.data)
-            # Pre-fader tap: post-inserts/FX/phase, before fader (gain/width/pan/volume).
+            # Pre-fader tap: post-inserts/FX/phase, before post-insert fader/width/pan/volume.
             pre_fader = aligned
-            aligned = _apply_gain_param(aligned, "track", name, track.gain_db)
+            aligned = _apply_fader_param(aligned, name, track.fader_db)
             aligned = _apply_width_pan(
                 aligned,
                 "track",

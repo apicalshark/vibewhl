@@ -451,13 +451,13 @@ def test_pre_post_sidechain_only_sends_and_bus_sidechain(tmp_path: Path) -> None
     session.add_track(
         "pre_track",
         _sine_buffer(440.0, 1.0, 0.3),
-        gain_db=-12.0,
+        fader_db=-12.0,
         sends={"pre_aux": SendRoute("pre_aux", 0.0, pre_fader=True)},
     )
     session.add_track(
         "post_track",
         _sine_buffer(440.0, 1.0, 0.3),
-        gain_db=-12.0,
+        fader_db=-12.0,
         sends=[SendRoute("post_aux", 0.0, pre_fader=False)],
     )
     bundle = session.render(tmp_path / "sends", target_lufs=-14.0)
@@ -1019,3 +1019,240 @@ def test_invalid_openair_download_is_not_published_to_cache(tmp_path: Path, monk
     assert recovered.exists()
     assert sf.info(recovered).channels == 2
 
+
+
+def test_adsr_tempo_change_phase_durations_and_retrigger() -> None:
+    # Tempo drops from 120 to 60 BPM at beat 1 -> beat 1 is at 0.5 s, beat 2 at 1.5 s.
+    tl = Timeline(bpm=120.0, tempo_points=[(1.0, 120.0), (1.0, 60.0)])
+    n = SAMPLE_RATE * 3  # 3.0 seconds
+
+    # 1. Beat-based one-beat gate at beat 1 must release at 1.5 s (72_000 samples), not 1.0 s.
+    adsr_beats = ADSRModulator(
+        attack=0.0,
+        decay=0.0,
+        sustain=1.0,
+        release=0.5,
+        trigger_beat=1.0,
+        gate_beats=1.0,
+        unit="beats",
+    )
+    env_b = adsr_beats.evaluate(tl, n)
+    # Still at sustain at 1.25 s (beat 1.75), starts releasing at 1.5 s (beat 2.0),
+    # and 0.5-beat release at 60 BPM lasts 0.5 s -> reaches 0.0 at 2.0 s.
+    assert float(env_b[int(1.25 * SAMPLE_RATE)]) == pytest.approx(1.0, abs=1e-4)
+    assert float(env_b[int(1.5 * SAMPLE_RATE) - 1]) == pytest.approx(1.0, abs=1e-4)
+    assert float(env_b[int(1.75 * SAMPLE_RATE)]) == pytest.approx(0.5, abs=1e-2)
+    assert float(env_b[int(2.0 * SAMPLE_RATE)]) == pytest.approx(0.0, abs=1e-4)
+
+    # Seconds-based phases remain independent of tempo changes.
+    adsr_sec = ADSRModulator(
+        attack=0.25,
+        decay=0.0,
+        sustain=1.0,
+        release=0.25,
+        trigger_beat=1.0,
+        gate_beats=1.0,
+        unit="seconds",
+    )
+    env_s = adsr_sec.evaluate(tl, n)
+    # Attack starts at 0.5 s and takes 0.25 s -> peak 1.0 at 0.75 s (independent of 60 BPM).
+    assert float(env_s[int(0.625 * SAMPLE_RATE)]) == pytest.approx(0.5, abs=1e-2)
+    assert float(env_s[int(0.75 * SAMPLE_RATE)]) == pytest.approx(1.0, abs=1e-4)
+    # Gate ends at beat 2 (1.5 s); 0.25 s release finishes at 1.75 s.
+    assert float(env_s[int(1.625 * SAMPLE_RATE)]) == pytest.approx(0.5, abs=1e-2)
+    assert float(env_s[int(1.75 * SAMPLE_RATE)]) == pytest.approx(0.0, abs=1e-4)
+
+    # 2. Retrigger on subsequent gate pulses.
+    instant = ADSRModulator(attack=0.0, decay=0.0, sustain=1.0, release=0.0, unit="seconds")
+    out = instant.evaluate(tl, 4, gate=[1.0, 0.0, 1.0, 0.0])
+    assert np.allclose(out, [1.0, 0.0, 1.0, 0.0])
+
+
+def test_beat_synced_lfo_and_step_follow_tempo_changes() -> None:
+    # Tempo drops from 120 to 60 BPM at beat 1 -> beat 1 at 0.5 s, beat 1.5 at 1.0 s, beat 2 at 1.5 s.
+    tl = Timeline(bpm=120.0, tempo_points=[(1.0, 120.0), (1.0, 60.0)])
+    n = SAMPLE_RATE * 2
+
+    # 3a. Quarter-note saw LFO: at 1.0 s (beat 1.5) frac=0.5 -> 0.0; at 1.5 s (beat 2.0) wraps to -1.0.
+    lfo_sync = LFO("saw", note="4n", bipolar=True)
+    sig_sync = lfo_sync.evaluate(tl, n)
+    assert float(sig_sync[SAMPLE_RATE]) == pytest.approx(0.0, abs=1e-2)
+    assert float(sig_sync[int(1.5 * SAMPLE_RATE)]) == pytest.approx(-1.0, abs=1e-2)
+    assert lfo_sync.value_at(1.0, tl) == pytest.approx(0.0, abs=1e-2)
+
+    # 3b. One-beat StepModulator: still on step 1 at 1.0 s (beat 1.5), advances to step 2 at 1.5 s (beat 2.0).
+    step = StepModulator([10.0, 20.0, 30.0, 40.0], step_beats=1.0)
+    sig_step = step.evaluate(tl, n)
+    assert float(sig_step[int(0.25 * SAMPLE_RATE)]) == pytest.approx(10.0)
+    assert float(sig_step[SAMPLE_RATE]) == pytest.approx(20.0)
+    assert float(sig_step[int(1.5 * SAMPLE_RATE) + 10]) == pytest.approx(30.0)
+
+    # 3c. Hz LFO stays seconds-based and ignores tempo changes.
+    lfo_hz = LFO("saw", rate_hz=2.0, bipolar=True)
+    sig_hz_ramp = lfo_hz.evaluate(tl, n)
+    sig_hz_const = lfo_hz.evaluate(Timeline(bpm=120.0), n)
+    assert np.allclose(sig_hz_ramp, sig_hz_const)
+
+
+def test_faust_block_rate_automation_and_evaluated_defaults(tmp_path: Path) -> None:
+    from vibewhl.core.timeline import NoteEvent
+    from vibewhl.instruments.faust_synths import Synth
+
+    # 4 & 5. Custom Faust DSP with expression default (1.0/2.0 == 0.5) outputting the slider value.
+    dsp = '''
+import("stdfaust.lib");
+freq = hslider("freq", 440, 20, 20000, 0.01);
+gain = hslider("gain", 0.5, 0, 1, 0.01);
+gate = button("gate");
+tone = hslider("tone", 1.0/2.0, 0.0, 2.0, 0.01);
+process = tone * 0.25 <: _, _;
+effect = _, _;
+'''
+    synth = Synth("custom_tone", dsp_code=dsp, num_voices=1)
+    assert synth.parameter_defaults()["tone"] == pytest.approx(0.5, abs=1e-5)
+
+    # 4. Block-rate limit: changes strictly between 512-frame block starts do not reach the DSP,
+    # while changes at frame 512 do.
+    n = 1024
+    notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100)]
+    tl = Timeline(bpm=120.0)
+    mid_block = np.full(n, 0.5, dtype=np.float32)
+    mid_block[100:400] = 2.0
+    out_mid = synth.render(
+        notes, timeline=tl, duration_seconds=n / SAMPLE_RATE, param_automation={"tone": mid_block}
+    )
+    assert float(np.max(np.abs(out_mid.data - 0.125))) < 1e-4
+
+    at_boundary = np.full(n, 0.5, dtype=np.float32)
+    at_boundary[Synth.AUTOMATION_BLOCK_SIZE :] = 2.0
+    out_blk = synth.render(
+        notes, timeline=tl, duration_seconds=n / SAMPLE_RATE, param_automation={"tone": at_boundary}
+    )
+    assert float(np.mean(out_blk.data[0, :512])) == pytest.approx(0.125, abs=1e-3)
+    assert float(np.mean(out_blk.data[0, 512:])) == pytest.approx(0.5, abs=1e-3)
+
+    # 5. Additive modulation route with depth=0.0 must preserve the evaluated default (0.5).
+    base_sess = Session(bpm=120.0, bars=0.25)
+    base_sess.add_instrument_track("t", synth, pattern=notes)
+    base_bundle = base_sess.render(tmp_path / "base_default", target_lufs=-14.0)
+
+    mod_sess = Session(bpm=120.0, bars=0.25)
+    mod_sess.add_instrument_track("t", synth, pattern=notes)
+    mod_sess.add_modulation("t.synth:tone", LFO("sine", rate_hz=1.0), depth=0.0, mode="add")
+    mod_bundle = mod_sess.render(tmp_path / "mod_default", target_lufs=-14.0)
+    assert np.allclose(base_bundle.stems["t"].data, mod_bundle.stems["t"].data, atol=1e-5)
+
+
+def test_legacy_pre_insert_gain_preserved_with_nonlinear_fx(tmp_path: Path) -> None:
+    # 6. Legacy buffer of 0.5 with gain_db=-12 and full-wet hard waveshaper (drive=0.5 -> 5x).
+    # Pre-insert trim gives 0.5 * 10^(-12/20) * 5 ~= 0.628 without clipping.
+    n = SAMPLE_RATE // 2
+    const_half = AudioBuffer(np.full((2, n), 0.5, dtype=np.float32))
+    fx = FXChain().waveshaper(drive=0.5, mode="hard", mix=1.0)
+
+    sess = Session(bpm=120.0, bars=0.25)
+    sess.add_track("legacy", const_half, gain_db=-12.0, fx=fx)
+    bundle = sess.render(tmp_path / "pre_insert_gain", target_lufs=-14.0)
+    stem = bundle.stems["legacy"]
+    expected_pre = 0.5 * (10.0 ** (-12.0 / 20.0)) * 5.0
+    assert float(np.mean(stem.data)) == pytest.approx(expected_pre, abs=1e-3)
+
+    # Distinct post-insert fader_db clips first (0.5 * 5 -> 1.0) then trims by -12 dB (~0.251).
+    sess_post = Session(bpm=120.0, bars=0.25)
+    sess_post.add_track("fader_only", const_half, fader_db=-12.0, fx=fx)
+    bundle_post = sess_post.render(tmp_path / "post_insert_fader", target_lufs=-14.0)
+    expected_post = 1.0 * (10.0 ** (-12.0 / 20.0))
+    assert float(np.mean(bundle_post.stems["fader_only"].data)) == pytest.approx(expected_post, abs=1e-3)
+
+
+def test_out_of_range_clips_are_skipped_without_huge_allocation(tmp_path: Path) -> None:
+    from vibewhl.core.playlist import AudioClip
+
+    # 7. A clip placed at beat 50,000 in a 1-bar session must be skipped before rendering/mixing.
+    sess = Session(bpm=120.0, bars=1.0)
+    in_range = _sine_buffer(440.0, 0.25, 0.4)
+    far_clip = AudioClip(in_range, start_beat=50_000.0)
+    near_clip = AudioClip(in_range, start_beat=0.0)
+    sess.add_track("clips", clips=[near_clip, far_clip])
+    bundle = sess.render(tmp_path / "bounded_clips", target_lufs=-14.0)
+    assert bundle.stems["clips"].num_samples == sess.total_samples
+    assert bundle.stems["clips"].peak_dbfs() > -20.0
+
+
+def test_bus_dag_includes_track_local_routes_and_automation_clips(tmp_path: Path) -> None:
+    from vibewhl.core.playlist import AutomationClip
+
+    # 8a. Bus 'a' added before 'b', audio fed to 'b', send b->a defined via track-local route.
+    sess = Session(bpm=120.0, bars=0.5)
+    sess.add_bus("a")
+    sess.add_bus("b")
+    sess.add_track(
+        "src",
+        _sine_buffer(440.0, 0.5, 0.3),
+        bus="b",
+        modulations=[
+            ModulationRoute(
+                target="bus:b.send:a",
+                source=AutomationLane.from_pairs([(0.0, 0.0), (2.0, 0.0)]),
+                mode="replace",
+            )
+        ],
+    )
+    bundle = sess.render(tmp_path / "track_route_bus_send", target_lufs=-14.0, save_bus_stems=True)
+    assert bundle.bus_stems["a"].peak_dbfs() > -30.0
+
+    # 8b. Same via unmuted AutomationClip targeting bus:b.send:a.
+    sess_clip = Session(bpm=120.0, bars=0.5)
+    sess_clip.add_bus("a")
+    sess_clip.add_bus("b")
+    sess_clip.add_track(
+        "src",
+        _sine_buffer(440.0, 0.5, 0.3),
+        bus="b",
+        clips=[
+            AutomationClip(
+                lane=AutomationLane.from_pairs([(0.0, 0.0), (2.0, 0.0)]),
+                target="bus:b.send:a",
+                start_beat=0.0,
+                length_beats=2.0,
+            )
+        ],
+    )
+    bundle_clip = sess_clip.render(
+        tmp_path / "auto_clip_bus_send", target_lufs=-14.0, save_bus_stems=True
+    )
+    assert bundle_clip.bus_stems["a"].peak_dbfs() > -30.0
+
+    # 8c. Cyclic variant (a.output_bus="b" + bus:b.send:a on track) must be rejected before export.
+    cyc = Session(bpm=120.0, bars=0.5)
+    cyc.add_bus("a", output_bus="b")
+    cyc.add_bus("b")
+    cyc.add_track(
+        "src",
+        _sine_buffer(440.0, 0.5, 0.3),
+        bus="b",
+        clips=[
+            AutomationClip(
+                lane=AutomationLane.from_pairs([(0.0, 0.0), (2.0, 0.0)]),
+                target="bus:b.send:a",
+                start_beat=0.0,
+                length_beats=2.0,
+            )
+        ],
+    )
+    with pytest.raises(ValueError, match="cycle"):
+        cyc.render(tmp_path / "auto_clip_bus_cycle")
+
+
+def test_multiband_saturator_lr4_phase_aligned_unity_recombination() -> None:
+    from vibewhl.fx.saturation import _split_lr4
+
+    # 9. Identity recombination across closely spaced crossovers (900, 1000, 1100) must be flat.
+    imp = np.zeros((2, 16384), dtype=np.float64)
+    imp[:, 0] = 1.0
+    recombined = sum(_split_lr4(imp, (900.0, 1000.0, 1100.0)))
+    spec = np.abs(np.fft.rfft(recombined[0]))
+    freqs = np.fft.rfftfreq(16384, 1.0 / SAMPLE_RATE)
+    band = (freqs >= 30.0) & (freqs <= 18000.0)
+    mag_db = 20.0 * np.log10(np.maximum(spec[band], 1e-12))
+    assert float(np.max(np.abs(mag_db))) < 0.05
