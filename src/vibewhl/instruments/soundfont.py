@@ -71,7 +71,7 @@ class SoundFont:
         # Priority order at identical sample: 0=noteoff, 1=cc/bend, 2=noteon
         for note in notes:
             s_on = tl.beats_to_samples(note.start_beat)
-            s_off = tl.beats_to_samples(note.start_beat + note.duration_beats)
+            s_off = max(s_on + 1, tl.beats_to_samples(note.start_beat + note.duration_beats))
             if s_on < total_samples:
                 events.append((s_on, 2, "on", note.channel, note.pitch, note.velocity))
             if s_off <= total_samples:

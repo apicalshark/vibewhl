@@ -16,6 +16,7 @@ Read `GLOSSARY.md`, `SPEC.md`, and `reference/README.md` before designing or mod
    - Call `proc.compile()` before `set_parameter()` or `get_parameters_description()`.
    - `add_midi_note` velocity is integer `0..127` (not `0.0..1.0`).
    - `pm.pluck` does not exist in `stdfaust.lib`; use `pm.ks`.
+   - Never pass `-double` in DawDreamer `FaustProcessor.compile_flags` (ABI mismatch with DawDreamer's `float32` buffers silently outputs `NaN`); use float32 `aa.*` or Python-side 2×/4× `soxr` oversampling instead.
 
 ## Disk Hygiene (No Littering)
 
