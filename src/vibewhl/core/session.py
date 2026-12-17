@@ -9,28 +9,165 @@ Inspired by professional studio consoles and studio console's mix engine:
 
 from __future__ import annotations
 
+import copy
+import os
+import re
+import shutil
+import stat
+import tempfile
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar, Literal
+
+import numpy as np
 
 from vibewhl.core.automation import (
     AutomationLane,
+    AutomationPoint,
+    apply_gain_db_curve,
     apply_pan_automation,
+    apply_pan_curve,
     apply_volume_automation,
+    apply_width_automation,
+    apply_width_curve,
 )
 from vibewhl.core.buffer import AudioBuffer
-from vibewhl.core.timeline import Timeline
+from vibewhl.core.modulation import MacroRouteDisabledError, evaluate_modulator
+from vibewhl.core.pattern import Pattern
+from vibewhl.core.playlist import (
+    AudioClip,
+    AutomationClip,
+    Clip,
+    PatternClip,
+    Playlist,
+    clip_summary,
+    expand_pattern_clip,
+    render_instrument_notes,
+)
+from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.fx.chain import FXChain
-from vibewhl.fx.master import master_bus, resolve_master_look
+from vibewhl.fx.master import master_bus, measure_true_peak_dbtp, resolve_master_look
 from vibewhl.fx.routing import sidechain_duck
 
 
 @dataclass
+class SendRoute:
+    """A Send from a Track/Bus to another Bus/Aux with routing options.
+
+    - ``pre_fader=True`` taps the channel before its fader (gain/width/pan and
+      volume automation), so fader moves do not change the send level.
+    - ``sidechain_only=True`` routes the signal only into the target's
+      sidechain/trigger path (level-0) without adding audible signal to the
+      target bus.
+    """
+
+    target: str = ""
+    gain_db: float = 0.0
+    pre_fader: bool = False
+    sidechain_only: bool = False
+
+    def __post_init__(self) -> None:
+        self.target = str(self.target)
+        self.gain_db = float(self.gain_db)
+        self.pre_fader = bool(self.pre_fader)
+        self.sidechain_only = bool(self.sidechain_only)
+
+
+@dataclass
+class ModulationRoute:
+    """Route an LFO/EnvelopeFollower/ADSR/Step/Macro/AutomationLane to a parameter.
+
+    ``target`` follows the universal target grammar, e.g. ``"bass.gain_db"``,
+    ``"bus:drums.pan"``, ``"bass.send:hall"``, ``"bass.fx:0.feedback"`` or
+    ``"bass.fx.delay.feedback"``.
+    """
+
+    target: str
+    source: Any = None
+    depth: float = 1.0
+    base: float | None = None
+    mode: Literal["add", "replace", "multiply"] | None = None
+    enabled: bool = True
+    min_value: float | None = None
+    max_value: float | None = None
+    trigger: Any = None
+    sample_range: tuple[int, int] | None = None
+
+
+SendsSpec = Mapping[str, float | SendRoute] | Sequence[SendRoute] | None
+
+
+def _normalize_sends(sends: SendsSpec) -> dict[str, SendRoute]:
+    """Normalize dict/sequence send specifications into ordered SendRoutes."""
+    out: dict[str, SendRoute] = {}
+    if sends is None:
+        return out
+    if isinstance(sends, Mapping):
+        for key, value in sends.items():
+            key_s = str(key)
+            if isinstance(value, SendRoute):
+                route = SendRoute(
+                    target=value.target or key_s,
+                    gain_db=value.gain_db,
+                    pre_fader=value.pre_fader,
+                    sidechain_only=value.sidechain_only,
+                )
+                out[route.target] = route
+            elif isinstance(value, (int, float, np.floating)):
+                out[key_s] = SendRoute(target=key_s, gain_db=float(value))
+            elif isinstance(value, (tuple, list)) and len(value) >= 1:
+                # Convenience tuple form: (gain_db, pre_fader[, sidechain_only])
+                gain = float(value[0])
+                pre = bool(value[1]) if len(value) > 1 else False
+                sc = bool(value[2]) if len(value) > 2 else False
+                out[key_s] = SendRoute(target=key_s, gain_db=gain, pre_fader=pre, sidechain_only=sc)
+            elif isinstance(value, Mapping):
+                route = SendRoute(
+                    target=str(value.get("target", key_s) or key_s),
+                    gain_db=float(value.get("gain_db", value.get("gain", 0.0))),
+                    pre_fader=bool(value.get("pre_fader", value.get("pre", False))),
+                    sidechain_only=bool(
+                        value.get("sidechain_only", value.get("sidechain", False))
+                    ),
+                )
+                out[route.target] = route
+            else:
+                raise TypeError(f"Invalid send spec for '{key}': {type(value).__name__}")
+        return out
+    for item in sends:
+        if not isinstance(item, SendRoute):
+            raise TypeError(f"sends sequence must contain SendRoute, got {type(item).__name__}")
+        route = SendRoute(
+            target=item.target,
+            gain_db=item.gain_db,
+            pre_fader=item.pre_fader,
+            sidechain_only=item.sidechain_only,
+        )
+        out[route.target] = route
+    return out
+
+
+def _snapshot_sends(sends: SendsSpec) -> Any:
+    """Store sends in a user-friendly form: floats stay floats, routes stay SendRoute."""
+    if sends is None:
+        return {}
+    if isinstance(sends, Mapping):
+        return copy.deepcopy(dict(sends))
+    return copy.deepcopy(list(sends))
+
+
+@dataclass
 class Track:
-    """An isolated musical lane within a Session with a full studio channel strip."""
+    """An isolated musical lane within a Session with a full studio channel strip.
+
+    Source may be a pre-rendered `audio` buffer (v1/v2 backward compatible),
+    an `instrument` rendered from PatternClips in `clips`, an audio-clip
+    lane in `clips`, or any combination (summed). Always emits one Stem.
+    """
 
     name: str
-    audio: AudioBuffer
+    audio: AudioBuffer | None = None
     gain_db: float = 0.0
     pan: float = 0.0
     width: float = 1.0
@@ -38,11 +175,17 @@ class Track:
     offset_samples: int = 0
     fx: FXChain | None = None
     bus: str = "master"
-    sends: dict[str, float] = field(default_factory=dict)
+    sends: dict[str, float | SendRoute] | list[SendRoute] = field(default_factory=dict)
     volume_automation: AutomationLane | None = None
     pan_automation: AutomationLane | None = None
     mute: bool = False
     solo: bool = False
+    width_automation: AutomationLane | None = None
+    modulations: list[ModulationRoute] = field(default_factory=list)
+    instrument: Any | None = None
+    clips: list[Clip] = field(default_factory=list)
+    follow_chords: bool = False
+    fader_db: float = 0.0
 
 
 @dataclass
@@ -54,10 +197,14 @@ class Bus:
     gain_db: float = 0.0
     pan: float = 0.0
     width: float = 1.0
-    sends: dict[str, float] = field(default_factory=dict)
+    sends: dict[str, float | SendRoute] | list[SendRoute] = field(default_factory=dict)
     volume_automation: AutomationLane | None = None
     is_aux: bool = False
     mute: bool = False
+    pan_automation: AutomationLane | None = None
+    width_automation: AutomationLane | None = None
+    output_bus: str | None = None
+    modulations: list[ModulationRoute] = field(default_factory=list)
 
 
 @dataclass
@@ -81,6 +228,7 @@ class RenderBundle:
     mix_path: Path
     stems_dir: Path
     bus_stems: dict[str, AudioBuffer] = field(default_factory=dict)
+    bus_stems_dir: Path | None = None
 
 
 @dataclass
@@ -96,6 +244,9 @@ class Session:
     buses: dict[str, Bus] = field(default_factory=dict)
     sidechains: list[SidechainRoute] = field(default_factory=list)
     master_fx: FXChain | None = None
+    modulations: list[ModulationRoute] = field(default_factory=list)
+    post_master_fx: FXChain | None = None
+    playlist: Playlist = field(default_factory=Playlist)
 
     @property
     def timeline(self) -> Timeline:
@@ -112,21 +263,61 @@ class Session:
     def add_track(
         self,
         name: str,
-        audio: AudioBuffer,
+        audio: AudioBuffer | Any | None = None,
         *,
+        instrument: Any | None = None,
+        clips: list[Clip] | None = None,
+        pattern: Pattern | list[NoteEvent] | None = None,
+        follow_chords: bool = False,
         gain_db: float = 0.0,
+        fader_db: float = 0.0,
         pan: float = 0.0,
         width: float = 1.0,
         phase_invert: bool = False,
         offset_beats: float = 0.0,
         fx: FXChain | None = None,
         bus: str = "master",
-        sends: dict[str, float] | None = None,
+        sends: SendsSpec = None,
         volume_automation: AutomationLane | None = None,
         pan_automation: AutomationLane | None = None,
+        width_automation: AutomationLane | None = None,
+        modulations: Sequence[ModulationRoute] | None = None,
         mute: bool = False,
         solo: bool = False,
     ) -> Track:
+        """Add a Track from a pre-rendered buffer (v1/v2), an instrument, and/or clips.
+
+        Backward compatible: ``add_track(name, audio_buffer)`` is unchanged.
+        An instrument passed positionally (any object with ``render(notes, ...)``)
+        is treated as ``instrument=``. ``pattern=`` wraps a Pattern/notes in a
+        PatternClip at beat 0. At least one source is required.
+        """
+        if audio is not None and not isinstance(audio, AudioBuffer):
+            if callable(getattr(audio, "render", None)):
+                if instrument is not None:
+                    raise TypeError("add_track(): pass the instrument either positionally or as instrument=")
+                instrument, audio = audio, None
+            else:
+                raise TypeError(
+                    "add_track() audio must be an AudioBuffer or an instrument with render(); "
+                    f"got {type(audio).__name__}"
+                )
+        if instrument is not None and not callable(getattr(instrument, "render", None)):
+            raise TypeError(
+                f"add_track() instrument {type(instrument).__name__} has no callable render(notes, ...)"
+            )
+        clip_list: list[Clip] = list(clips or [])
+        for c in clip_list:
+            if not isinstance(c, Clip):
+                raise TypeError(f"add_track() clips must be Clip instances, got {type(c).__name__}")
+        if pattern is not None:
+            pat = pattern if isinstance(pattern, Pattern) else Pattern(notes=list(pattern))
+            clip_list.append(PatternClip(pattern=pat, start_beat=0.0))
+        if audio is None and instrument is None and not clip_list:
+            raise ValueError("add_track() requires an audio buffer, instrument, pattern, or clips")
+        if name not in self.tracks and name in self.playlist.clips_by_track:
+            existing = self.playlist.clips_by_track[name]
+            clip_list = list(existing) + [clip for clip in clip_list if all(clip is not old for old in existing)]
         offset_samples = self.timeline.beats_to_samples(offset_beats)
         track = Track(
             name=name,
@@ -138,14 +329,146 @@ class Session:
             offset_samples=offset_samples,
             fx=fx,
             bus=bus,
-            sends=dict(sends or {}),
+            sends=_snapshot_sends(sends),
             volume_automation=volume_automation,
             pan_automation=pan_automation,
+            width_automation=width_automation,
+            modulations=list(modulations or []),
             mute=mute,
             solo=solo,
+            instrument=instrument,
+            clips=clip_list,
+            follow_chords=follow_chords,
+            fader_db=fader_db,
         )
         self.tracks[name] = track
+        # Register clips on the Session playlist too (render/inspect merge both
+        # views deduped by identity). Re-adding a name replaces its old clips.
+        self.playlist.clips_by_track[name] = list(clip_list)
         return track
+
+    def add_instrument_track(
+        self,
+        name: str,
+        instrument: Any,
+        *,
+        pattern: Pattern | list[NoteEvent] | None = None,
+        clips: list[Clip] | None = None,
+        follow_chords: bool = False,
+        **kwargs: Any,
+    ) -> Track:
+        """Add a Track owned by an Instrument, rendered from its PatternClips."""
+        return self.add_track(
+            name, instrument=instrument, pattern=pattern, clips=clips, follow_chords=follow_chords, **kwargs
+        )
+
+    def add_clip(self, track_name: str, clip: Clip) -> Clip:
+        """Place a clip on a track's Playlist lane (track must exist)."""
+        if track_name not in self.tracks:
+            raise KeyError(f"Unknown track '{track_name}'. Add it with add_track() first.")
+        return self.playlist.add_clip(track_name, clip)
+
+    def _merged_clips(self, track: Track) -> list[Clip]:
+        """Track.clips + playlist clips for the track, deduped by identity, sorted."""
+        seen: set[int] = set()
+        out: list[Clip] = []
+        for c in [*track.clips, *self.playlist.clips_by_track.get(track.name, [])]:
+            if id(c) not in seen:
+                seen.add(id(c))
+                out.append(c)
+        out.sort(key=lambda c: float(c.start_beat))
+        return out
+
+    def _assemble_track_source(
+        self,
+        track: Track,
+        tl: Timeline,
+        total: int,
+        param_curves: dict[tuple[Any, ...], np.ndarray] | None = None,
+    ) -> AudioBuffer:
+        """Sum legacy audio + instrument PatternClips + AudioClips into one fixed-size buffer."""
+        if total <= 0:
+            return AudioBuffer.silence(0)
+
+        clips = self._merged_clips(track)
+        pattern_clips = [c for c in clips if isinstance(c, PatternClip)]
+        audio_clips = [c for c in clips if isinstance(c, AudioClip)]
+
+        def _section_muted(clip: Clip) -> bool:
+            return self.playlist.sections.is_muted_at(float(clip.start_beat))
+
+        acc = np.zeros((2, total), dtype=np.float32)
+
+        def _accumulate(src_buf: AudioBuffer, offset_samples: int = 0) -> None:
+            if src_buf.num_samples <= 0:
+                return
+            off = int(offset_samples)
+            if off >= total:
+                return
+            src_start = max(0, -off)
+            dst_start = max(0, off)
+            count = min(src_buf.num_samples - src_start, total - dst_start)
+            if count > 0:
+                acc[:, dst_start : dst_start + count] += src_buf.data[
+                    :, src_start : src_start + count
+                ]
+
+        if track.audio is not None:
+            _accumulate(track.audio, track.offset_samples)
+
+        total_beats = float(self.bars) * float(tl.beats_per_bar)
+        live_pattern_clips = [
+            c
+            for c in pattern_clips
+            if not c.mute and not _section_muted(c) and float(c.start_beat) < total_beats
+        ]
+        if live_pattern_clips:
+            if track.instrument is None:
+                raise ValueError(
+                    f"Track '{track.name}' has PatternClips but no instrument; "
+                    "pass instrument= to add_track()/add_instrument_track()"
+                )
+            notes: list[NoteEvent] = []
+            cc_events: list[CCEvent] = []
+            pitch_bends: list[PitchBendEvent] = []
+            for pc in live_pattern_clips:
+                follow = bool(pc.follow_chords or track.follow_chords)
+                n, cc, bends = expand_pattern_clip(
+                    pc,
+                    chord_lane=self.playlist.chord_lane if follow else None,
+                    follow_chords=follow,
+                )
+                notes.extend(e for e in n if float(e.start_beat) < total_beats)
+                cc_events.extend(cc)
+                pitch_bends.extend(bends)
+            if notes:
+                notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+                synth_automation: dict[str, Any] = {}
+                if param_curves:
+                    for (kind, owner, category, extra), arr in param_curves.items():
+                        if kind == "track" and owner == track.name and category == "synth":
+                            synth_automation[str(extra)] = arr
+                rendered = render_instrument_notes(
+                    track.instrument,
+                    notes,
+                    tl,
+                    total_beats,
+                    cc_events=cc_events,
+                    pitch_bends=pitch_bends,
+                    param_automation=synth_automation or None,
+                )
+                _accumulate(rendered, 0)
+
+        for ac in audio_clips:
+            if ac.mute or _section_muted(ac):
+                continue
+            start_sample = tl.beats_to_samples(float(ac.start_beat))
+            if start_sample >= total:
+                continue
+            seg = ac.render_segment(tl)
+            _accumulate(seg, start_sample)
+
+        return AudioBuffer(acc)
 
     def add_bus(
         self,
@@ -155,19 +478,31 @@ class Session:
         gain_db: float = 0.0,
         pan: float = 0.0,
         width: float = 1.0,
-        sends: dict[str, float] | None = None,
+        sends: SendsSpec = None,
         volume_automation: AutomationLane | None = None,
+        pan_automation: AutomationLane | None = None,
+        width_automation: AutomationLane | None = None,
+        output_bus: str | None = None,
+        modulations: Sequence[ModulationRoute] | None = None,
         mute: bool = False,
     ) -> Bus:
-        """Create a submix Bus that sums any Track with `bus=name`."""
+        """Create a submix Bus that sums any Track with `bus=name`.
+
+        ``output_bus`` routes this bus into another Bus (forming a DAG) or to
+        ``"master"``/``None`` for the master mix.
+        """
         bus = Bus(
             name=name,
             fx=fx,
             gain_db=gain_db,
             pan=pan,
             width=width,
-            sends=dict(sends or {}),
+            sends=_snapshot_sends(sends),
             volume_automation=volume_automation,
+            pan_automation=pan_automation,
+            width_automation=width_automation,
+            output_bus=output_bus,
+            modulations=list(modulations or []),
             is_aux=False,
             mute=mute,
         )
@@ -180,7 +515,14 @@ class Session:
         *,
         fx: FXChain | None = None,
         gain_db: float = 0.0,
+        pan: float = 0.0,
+        width: float = 1.0,
+        sends: SendsSpec = None,
         volume_automation: AutomationLane | None = None,
+        pan_automation: AutomationLane | None = None,
+        width_automation: AutomationLane | None = None,
+        output_bus: str | None = None,
+        modulations: Sequence[ModulationRoute] | None = None,
         mute: bool = False,
     ) -> Bus:
         """Create a shared Send/Return Aux Bus (e.g., Concert Hall Reverb, Ping-Pong Delay)."""
@@ -188,12 +530,211 @@ class Session:
             name=name,
             fx=fx,
             gain_db=gain_db,
+            pan=pan,
+            width=width,
+            sends=_snapshot_sends(sends),
             volume_automation=volume_automation,
+            pan_automation=pan_automation,
+            width_automation=width_automation,
+            output_bus=output_bus,
+            modulations=list(modulations or []),
             is_aux=True,
             mute=mute,
         )
         self.buses[name] = aux
         return aux
+
+    def add_modulation(
+        self,
+        *args: Any,
+        target: str | None = None,
+        param: str | None = None,
+        source: Any = None,
+        track: str | None = None,
+        bus: str | None = None,
+        depth: float = 1.0,
+        base: float | None = None,
+        mode: Literal["add", "replace", "multiply"] | None = None,
+        enabled: bool = True,
+        min_value: float | None = None,
+        max_value: float | None = None,
+        trigger: Any = None,
+    ) -> ModulationRoute:
+        """Attach an AutomationLane/Modulator to any Track, Bus, Send, or FX stage parameter.
+
+        Flexible forms::
+
+            session.add_modulation("bass.pan", LFO("sine", rate_hz=0.5), depth=0.4)
+            session.add_modulation("bass", "fx:0.feedback", lfo, depth=0.3)
+            session.add_modulation(track="bass", param="send:hall", source=lane)
+        """
+        owner_kind: str | None = None
+        owner_name: str | None = None
+        if track is not None:
+            owner_kind, owner_name = "track", str(track)
+        elif bus is not None:
+            owner_kind, owner_name = "bus", str(bus)
+
+        pos = list(args)
+        # Positional forms (with or without an explicit ``source=``):
+        #   (owner, param, source), (target, source), (source, target), (source,)
+        if len(pos) == 3 and isinstance(pos[0], str) and isinstance(pos[1], str) and source is None:
+            target = str(pos[0]) if target is None else target
+            param = str(pos[1]) if param is None else param
+            source = pos[2]
+            pos = []
+        elif len(pos) == 3 and isinstance(pos[0], str) and isinstance(pos[1], str) and source is not None:
+            target = str(pos[0]) if target is None else target
+            param = str(pos[1]) if param is None else param
+            pos = []
+        elif len(pos) == 2:
+            if source is None:
+                if isinstance(pos[0], str) and not isinstance(pos[1], str):
+                    target = str(pos[0]) if target is None else target
+                    source = pos[1]
+                elif not isinstance(pos[0], str) and isinstance(pos[1], str):
+                    source = pos[0]
+                    target = str(pos[1]) if target is None else target
+                elif isinstance(pos[0], str) and isinstance(pos[1], str):
+                    target = str(pos[0]) if target is None else target
+                    param = str(pos[1]) if param is None else param
+                    pos = []
+            elif isinstance(pos[0], str) and isinstance(pos[1], str):
+                target = str(pos[0]) if target is None else target
+                param = str(pos[1]) if param is None else param
+                pos = []
+        elif len(pos) == 1:
+            if source is None:
+                source = pos[0]
+            elif target is None and isinstance(pos[0], str):
+                target = str(pos[0])
+            pos = []
+        if source is None:
+            raise ValueError("add_modulation() requires a source (Modulator or AutomationLane)")
+        if mode is not None and mode not in ("add", "replace", "multiply"):
+            raise ValueError(f"Unknown modulation mode '{mode}'. Valid: add, replace, multiply")
+
+        owner_prefix = (
+            f"bus:{owner_name}"
+            if owner_kind == "bus" and owner_name is not None
+            else owner_name
+        )
+        if target is None:
+            if owner_prefix is not None:
+                target = f"{owner_prefix}.{param or 'gain_db'}"
+            elif param is not None:
+                raise ValueError("add_modulation() needs a target/owner when param is given")
+            else:
+                raise ValueError("add_modulation() requires target")
+        else:
+            target = str(target)
+            if owner_kind is not None and owner_prefix is not None:
+                # With explicit track=/bus=, attach either a relative param or
+                # an already-qualified target belonging to another owner.
+                low = target.lower()
+                prefixed = low.startswith(("track:", "bus:", "aux:"))
+                named = any(
+                    target.startswith((nm + ".", nm + ":"))
+                    for nm in (*self.tracks.keys(), *self.buses.keys())
+                )
+                if param is not None:
+                    target = f"{owner_prefix}.{param}"
+                elif not prefixed and not named:
+                    target = f"{owner_prefix}.{target}"
+            elif param is not None:
+                target = f"{target}.{param}"
+
+        # Validate the universal target immediately for clear early feedback.
+        self._resolve_target(target)
+        route = ModulationRoute(
+            target=target,
+            source=source,
+            depth=float(depth),
+            base=None if base is None else float(base),
+            mode=mode,
+            enabled=bool(enabled),
+            min_value=min_value,
+            max_value=max_value,
+            trigger=trigger,
+        )
+        self.modulations.append(route)
+        return route
+
+    modulate = add_modulation
+
+    def add_macro(
+        self,
+        macro: Any,
+        *,
+        enabled: bool = True,
+        track: str | None = None,
+        bus: str | None = None,
+    ) -> list[ModulationRoute]:
+        """Attach every enabled route of a :class:`MacroKnob` as a session modulation."""
+        routes = getattr(macro, "routes", None)
+        if routes is None:
+            raise TypeError(
+                f"add_macro() expects a MacroKnob-like object with routes, got {type(macro).__name__}"
+            )
+        added: list[ModulationRoute] = []
+        for macro_route in routes:
+            if not getattr(macro_route, "enabled", True):
+                continue
+            target = str(macro_route.target)
+            if track is not None or bus is not None:
+                owner = str(track if track is not None else bus)
+                owner_prefix = "track" if track is not None else "bus"
+                low = target.lower()
+                prefixed = low.startswith(("track:", "bus:", "aux:"))
+                named = any(
+                    target.startswith((nm + ".", nm + ":"))
+                    for nm in (*self.tracks.keys(), *self.buses.keys())
+                )
+                if not prefixed and not named:
+                    target = f"{owner_prefix}:{owner}.{target}"
+            added.append(
+                self.add_modulation(
+                    target=target,
+                    source=macro,
+                    depth=1.0,
+                    mode="replace",
+                    enabled=enabled,
+                )
+            )
+        return added
+
+    def add_automation(
+        self,
+        *args: Any,
+        target: str | None = None,
+        param: str | None = None,
+        lane: AutomationLane | None = None,
+        source: AutomationLane | None = None,
+        depth: float = 1.0,
+        mode: Literal["add", "replace", "multiply"] | None = None,
+        **kwargs: Any,
+    ) -> ModulationRoute:
+        """Attach an AutomationLane to any universal target (alias of add_modulation)."""
+        if lane is not None:
+            source = lane
+        if source is None and args:
+            if len(args) >= 3 and isinstance(args[2], AutomationLane):
+                source = args[2]
+            elif len(args) >= 2 and isinstance(args[1], AutomationLane):
+                source = args[1]
+                args = args[:1]
+            elif isinstance(args[0], AutomationLane) and len(args) >= 2:
+                source = args[0]
+                args = args[1:]
+        return self.add_modulation(
+            *args,
+            target=target,
+            param=param,
+            source=source,
+            depth=depth,
+            mode=mode,
+            **kwargs,
+        )
 
     def add_sidechain(
         self,
@@ -216,36 +757,774 @@ class Session:
         self.sidechains.append(route)
         return route
 
+    # ------------------------------------------------------------------ Universal routing helpers
+    _PARAM_GAIN: ClassVar[frozenset[str]] = frozenset(
+        {"gain_db", "gain", "volume", "volume_db", "level"}
+    )
+    _PARAM_FADER: ClassVar[frozenset[str]] = frozenset({"fader_db", "fader"})
+    _PARAM_PAN: ClassVar[frozenset[str]] = frozenset({"pan"})
+    _PARAM_WIDTH: ClassVar[frozenset[str]] = frozenset({"width", "stereo_width"})
+
+    def _stage_names(self, owner_kind: str, owner: str) -> list[str]:
+        obj = self.tracks.get(owner) if owner_kind == "track" else self.buses.get(owner)
+        chain = getattr(obj, "fx", None) if obj is not None else None
+        if chain is None:
+            return []
+        names: list[str] = []
+        for st in chain._stages:
+            names.append(str(st.name))
+            if st.method_name:
+                names.append(str(st.method_name))
+        return names
+
+    @staticmethod
+    def _synth_parameter_defaults(obj: Any) -> dict[str, float]:
+        inst = getattr(obj, "instrument", None)
+        if inst is None:
+            return {}
+        getter = getattr(inst, "parameter_defaults", None)
+        if callable(getter):
+            try:
+                return {str(k): float(v) for k, v in getter().items()}
+            except Exception:  # noqa: BLE001 - custom instrument probe
+                return {}
+        return {}
+
+    def _resolve_synth_parameter(self, owner: str, param: str) -> str | None:
+        obj = self.tracks.get(owner)
+        if obj is None:
+            return None
+        defaults = self._synth_parameter_defaults(obj)
+        raw = str(param).strip()
+        if raw in defaults:
+            return raw
+        low = raw.lower()
+        for name in defaults:
+            if name.lower() == low:
+                return name
+        return None
+
+    def _resolve_fx_target(
+        self,
+        owner_kind: str,
+        owner: str,
+        *,
+        stage_spec: str | None,
+        param: str | None,
+    ) -> tuple[int, str]:
+        obj = self.tracks.get(owner) if owner_kind == "track" else self.buses.get(owner)
+        if obj is None or obj.fx is None:
+            raise ValueError(f"Target owner '{owner}' has no FXChain to target")
+        chain = obj.fx
+        if param is None or not str(param).strip():
+            raise ValueError(
+                f"FX target on '{owner}' must include a parameter, e.g. 'fx:0.feedback'"
+            )
+        if stage_spec is None:
+            for idx, st in enumerate(chain._stages):
+                try:
+                    canon = st.param_name(param)
+                    st.get_param(canon)
+                    return idx, canon
+                except (KeyError, ValueError, TypeError):
+                    continue
+            raise ValueError(
+                f"FXChain on '{owner}' has no stage exposing modulatable parameter '{param}'"
+            )
+        try:
+            if str(stage_spec).lstrip("-").isdigit():
+                stage_idx = chain._resolve_stage_index(int(stage_spec))
+            else:
+                stage_idx = chain._resolve_stage_index(str(stage_spec))
+        except (KeyError, IndexError, ValueError) as exc:
+            raise ValueError(
+                f"FX stage '{stage_spec}' not found on '{owner}'. "
+                + ", ".join(f"{i}:{st.name}" for i, st in enumerate(chain._stages))
+            ) from exc
+        stage = chain._stages[stage_idx]
+        canon = stage.param_name(str(param))
+        try:
+            stage.get_param(canon)
+        except (KeyError, ValueError, TypeError) as exc:
+            avail = ", ".join(stage.params) or "(none)"
+            raise ValueError(
+                f"FX stage {stage_idx}:{stage.name} on '{owner}' has no numeric parameter "
+                f"'{param}'. Available: {avail}"
+            ) from exc
+        return stage_idx, canon
+
+    def _resolve_target(
+        self,
+        raw_target: str,
+        *,
+        default_owner_kind: str | None = None,
+        default_owner: str | None = None,
+    ) -> tuple[str, str, str, Any]:
+        """Resolve a universal target string to ``(owner_kind, owner, category, extra)``.
+
+        ``category`` is one of ``gain_db``, ``pan``, ``width``, ``send`` or
+        ``fx`` (with ``extra=(stage_index, param_name)``).
+        """
+        raw = str(raw_target).strip()
+        if not raw:
+            raise ValueError("Universal target cannot be empty")
+        forced: str | None = None
+        m = re.match(r"^(track|bus|aux):", raw, flags=re.IGNORECASE)
+        if m:
+            tag = m.group(1).lower()
+            forced = "bus" if tag == "aux" else tag
+            raw = raw[m.end() :]
+        owner_kind: str | None = None
+        owner: str | None = None
+        rest = raw
+        candidates: list[tuple[str, str]] = []
+        if forced in (None, "track"):
+            candidates.extend(("track", n) for n in self.tracks)
+        if forced in (None, "bus"):
+            candidates.extend(("bus", n) for n in self.buses)
+        candidates.sort(key=lambda item: len(item[1]), reverse=True)
+        for kind, nm in candidates:
+            if raw == nm:
+                owner_kind, owner, rest = kind, nm, ""
+                break
+            if raw.startswith((nm + ".", nm + ":")):
+                owner_kind, owner, rest = kind, nm, raw[len(nm) + 1 :]
+                break
+        if owner is None:
+            first = re.split(r"[.:]", raw, maxsplit=1)[0].lower()
+            param_tokens = {
+                "fx",
+                "send",
+                "sends",
+                "gain_db",
+                "gain",
+                "fader_db",
+                "fader",
+                "volume",
+                "volume_db",
+                "level",
+                "pan",
+                "width",
+                "stereo_width",
+            }
+            default_stage_names = (
+                set(self._stage_names(default_owner_kind or "track", default_owner))
+                if default_owner is not None
+                else set()
+            )
+            if default_owner is not None and (
+                first in param_tokens or first in default_stage_names or "." not in raw
+            ):
+                owner_kind, owner, rest = default_owner_kind, default_owner, raw
+            else:
+                parts = re.split(r"[.:]", raw, maxsplit=1)
+                owner = parts[0]
+                rest = parts[1] if len(parts) > 1 else ""
+                if forced is not None:
+                    owner_kind = forced
+                elif owner in self.tracks:
+                    owner_kind = "track"
+                elif owner in self.buses:
+                    owner_kind = "bus"
+                else:
+                    raise ValueError(
+                        f"Unknown target '{raw_target}': no Track or Bus named '{owner}'"
+                    )
+        assert owner_kind is not None and owner is not None
+        if owner_kind == "track" and owner not in self.tracks:
+            raise ValueError(f"Unknown Track '{owner}' in target '{raw_target}'")
+        if owner_kind == "bus" and owner not in self.buses:
+            raise ValueError(f"Unknown Bus '{owner}' in target '{raw_target}'")
+
+        r = rest.strip()
+        low = r.lower()
+        if low == "" or low in self._PARAM_GAIN:
+            return owner_kind, owner, "gain_db", None
+        if low in self._PARAM_FADER:
+            if owner_kind != "track":
+                raise ValueError(f"Fader target '{raw_target}' is only supported on Tracks")
+            return owner_kind, owner, "fader_db", None
+        if low in self._PARAM_PAN:
+            return owner_kind, owner, "pan", None
+        if low in self._PARAM_WIDTH:
+            return owner_kind, owner, "width", None
+        if low.startswith(("send:", "send.", "sends:")):
+            sep_pos = min(idx for idx, ch in enumerate(r) if ch in ".:")
+            send_target = r[sep_pos + 1 :].strip()
+            if not send_target:
+                raise ValueError(f"Send target '{raw_target}' is missing the destination bus name")
+            return owner_kind, owner, "send", send_target
+
+        # Faust Synth hslider parameter target, e.g. "synth:cutoff" / "synth.cutoff".
+        if low.startswith(("synth:", "synth.", "inst:", "inst.", "instrument:", "instrument.")):
+            sep_pos = min(idx for idx, ch in enumerate(r) if ch in ".:")
+            synth_param = r[sep_pos + 1 :].strip()
+            if owner_kind != "track" or self.tracks[owner].instrument is None:
+                raise ValueError(
+                    f"Synth parameter target '{raw_target}' requires a Track with an instrument"
+                )
+            defaults = self._synth_parameter_defaults(self.tracks[owner])
+            if defaults:
+                resolved = self._resolve_synth_parameter(owner, synth_param)
+                if resolved is None:
+                    raise ValueError(
+                        f"Synth on track '{owner}' has no Faust hslider parameter '{synth_param}'. "
+                        f"Available: {', '.join(sorted(defaults))}"
+                    )
+                return owner_kind, owner, "synth", resolved
+            if not synth_param:
+                raise ValueError(f"Synth target '{raw_target}' is missing a parameter name")
+            return owner_kind, owner, "synth", synth_param
+
+        # FX stage parameter target.
+        chain_names = set(self._stage_names(owner_kind, owner))
+        stage_spec: str | None = None
+        param: str | None = None
+        if low.startswith("fx"):
+            tail = r[2:]
+            if tail and tail[0] in ".:":
+                tail = tail[1:]
+            if not tail:
+                raise ValueError(
+                    f"FX target '{raw_target}' must include a parameter, e.g. 'fx:0.feedback'"
+                )
+            sep_idxs = [idx for idx, ch in enumerate(tail) if ch in ".:"]
+            if sep_idxs:
+                idx = sep_idxs[0]
+                stage_spec = tail[:idx]
+                param = tail[idx + 1 :]
+            else:
+                stage_spec = None
+                param = tail
+        else:
+            sep_idxs = [idx for idx, ch in enumerate(r) if ch in ".:"]
+            if sep_idxs:
+                idx = sep_idxs[0]
+                left = r[:idx]
+                right = r[idx + 1 :]
+                if left.lstrip("-").isdigit() or left in chain_names:
+                    stage_spec, param = left, right
+                else:
+                    stage_spec, param = None, r
+            else:
+                stage_spec, param = None, r
+        try:
+            stage_idx, canon = self._resolve_fx_target(
+                owner_kind, owner, stage_spec=stage_spec, param=param
+            )
+        except ValueError as exc:
+            # Unprefixed ``bass.cutoff`` may target a Faust Synth hslider when
+            # the owner is an instrument track without a matching FX stage.
+            if owner_kind == "track" and not low.startswith("fx"):
+                resolved = self._resolve_synth_parameter(owner, r)
+                if resolved is not None:
+                    return owner_kind, owner, "synth", resolved
+            raise ValueError(
+                f"Unsupported target '{raw_target}' on {owner_kind} '{owner}': {exc}"
+            ) from exc
+        return owner_kind, owner, "fx", (stage_idx, canon)
+
+    def _target_base(
+        self,
+        owner_kind: str,
+        owner: str,
+        category: str,
+        extra: Any,
+    ) -> float:
+        obj = self.tracks.get(owner) if owner_kind == "track" else self.buses.get(owner)
+        if obj is None:
+            raise ValueError(f"Unknown {owner_kind} '{owner}'")
+        if category in ("gain_db", "fader_db", "pan", "width"):
+            return float(getattr(obj, category))
+        if category == "send":
+            sends = _normalize_sends(obj.sends)
+            route = sends.get(str(extra))
+            if route is None:
+                # case-insensitive fallback
+                for key, candidate in sends.items():
+                    if key.lower() == str(extra).lower():
+                        route = candidate
+                        break
+            return float(route.gain_db) if route is not None else 0.0
+        if category == "fx":
+            stage_idx, param = extra
+            assert obj.fx is not None
+            return float(obj.fx.get_stage(int(stage_idx)).get_param(str(param)))
+        if category == "synth":
+            param = str(extra)
+            defaults = self._synth_parameter_defaults(obj)
+            inst_params = getattr(getattr(obj, "instrument", None), "params", None)
+            if isinstance(inst_params, Mapping) and param in inst_params:
+                return float(inst_params[param])
+            return float(defaults.get(param, 0.0))
+        raise ValueError(f"Unknown target category '{category}'")
+
+    @staticmethod
+    def _legacy_clip_category(track_name: str, raw_target: str) -> str | None:
+        """Classify legacy bare volume/pan AutomationClip targets for ``track_name``.
+
+        Only track-local legacy targets are treated as sample-rate volume/pan
+        lanes. Qualified targets (``bus:...``, ``fx:...``, ``send:...``, other
+        owners, ``gain_db``/``width``) flow through the universal routing path.
+        """
+        target = str(raw_target).strip()
+        low = target.lower()
+        tname = str(track_name).lower()
+        if low in ("volume", "gain", "volume_db"):
+            return "volume"
+        if low == "pan":
+            return "pan"
+        if low in (tname, f"{tname}.volume", f"{tname}.gain", f"{tname}.volume_db", f"{tname}.pan"):
+            return "volume" if low != f"{tname}.pan" else "pan"
+        if low in (f"track:{tname}.volume", f"track:{tname}.gain", f"track:{tname}.volume_db"):
+            return "volume"
+        if low == f"track:{tname}.pan":
+            return "pan"
+        if not low.startswith(("track:", "bus:", "aux:", "fx:", "send:", "sends:")):
+            if low.endswith("_volume"):
+                return "volume"
+            if low.endswith("_pan"):
+                return "pan"
+        return None
+
+    def _trigger_buffer(self, trigger: Any, total: int) -> AudioBuffer | None:
+        if trigger is None:
+            return None
+        if isinstance(trigger, AudioBuffer):
+            return trigger.pad_or_trim(total)
+        if isinstance(trigger, str):
+            if trigger in self.tracks:
+                track = self.tracks[trigger]
+                tl = self.timeline
+                return self._assemble_track_source(track, tl, int(total)).pad_or_trim(total)
+            return None
+        return None
+
+    def _collect_modulation_entries(
+        self, tl: Timeline
+    ) -> list[tuple[str | None, str | None, ModulationRoute]]:
+        """Collect all session/Track/Bus modulation routes and universal AutomationClips."""
+        entries: list[tuple[str | None, str | None, ModulationRoute]] = []
+        for route in self.modulations:
+            entries.append((None, None, route))
+        for track in self.tracks.values():
+            for route in track.modulations:
+                entries.append(("track", track.name, route))
+        for bus in self.buses.values():
+            for route in bus.modulations:
+                entries.append(("bus", bus.name, route))
+        # Universal AutomationClip targets (legacy volume/pan handled in track loop).
+        for tname, track in self.tracks.items():
+            for ac in self._merged_clips(track):
+                if not isinstance(ac, AutomationClip) or ac.mute:
+                    continue
+                if self.playlist.sections.is_muted_at(float(ac.start_beat)):
+                    continue
+                target_raw = ac.target.strip()
+                if self._legacy_clip_category(tname, target_raw) is not None:
+                    continue
+                lane = ac.lane.slice(0.0, float(ac.length_beats), tl)
+                lane.points = [
+                    AutomationPoint(beat=p.beat + float(ac.start_beat), value=p.value)
+                    for p in lane.points
+                ]
+                if not lane.points:
+                    continue
+                # Validate target early and choose additive dB semantics for gain_db/fader_db.
+                _, _, cat, _ = self._resolve_target(
+                    target_raw, default_owner_kind="track", default_owner=tname
+                )
+                clip_mode: Literal["add", "replace"] = (
+                    "add" if cat in ("gain_db", "fader_db") else "replace"
+                )
+                entries.append(
+                    (
+                        "track",
+                        tname,
+                        ModulationRoute(
+                            target=target_raw,
+                            source=lane,
+                            depth=1.0,
+                            mode=clip_mode,
+                            sample_range=(
+                                tl.beats_to_samples(float(ac.start_beat)),
+                                tl.beats_to_samples(float(ac.start_beat) + float(ac.length_beats)),
+                            ),
+                        ),
+                    )
+                )
+        return entries
+
+    def _build_curves(
+        self, tl: Timeline, total: int
+    ) -> tuple[dict[tuple[Any, ...], np.ndarray], dict[tuple[str, str, int], dict[str, np.ndarray]]]:
+        """Evaluate all session/Track/Bus modulation and AutomationClip routes."""
+        entries = self._collect_modulation_entries(tl)
+
+        curves: dict[tuple[Any, ...], np.ndarray] = {}
+        for ctx_kind, ctx_owner, route in entries:
+            if not route.enabled:
+                continue
+            if route.source is None:
+                raise ValueError(f"Modulation route for '{route.target}' has no source")
+            owner_kind, owner, category, extra = self._resolve_target(
+                route.target,
+                default_owner_kind=ctx_kind,
+                default_owner=ctx_owner,
+            )
+            if category == "fx":
+                fx_chain = (
+                    self.tracks[owner].fx
+                    if owner_kind == "track"
+                    else self.buses[owner].fx
+                )
+                stage_index = int(extra[0])
+                if (
+                    fx_chain is not None
+                    and 0 <= stage_index < len(fx_chain._stages)
+                    and not fx_chain._stages[stage_index].enabled
+                ):
+                    continue
+            key = (owner_kind, owner, category, extra)
+            trigger_buf = self._trigger_buffer(route.trigger, total)
+            mode = route.mode
+            if mode is None:
+                from vibewhl.core.automation import AutomationLane as _AL
+                from vibewhl.core.modulation import MacroKnob as _MK
+
+                mode = "replace" if isinstance(route.source, (_AL, _MK)) else "add"
+            if mode not in ("add", "replace", "multiply"):
+                raise ValueError(
+                    f"Unknown modulation mode '{mode}'. Valid: add, replace, multiply"
+                )
+            try:
+                ctrl = evaluate_modulator(
+                    route.source,
+                    tl,
+                    total,
+                    trigger=trigger_buf,
+                    target=route.target,
+                )
+            except MacroRouteDisabledError:
+                # Explicit disabled MacroKnob route skips this modulation.
+                continue
+            except KeyError:
+                # MacroKnob route string may differ from the session target string.
+                ctrl = evaluate_modulator(
+                    route.source, tl, total, trigger=trigger_buf, target=None
+                )
+            ctrl_arr = np.asarray(ctrl, dtype=np.float64).reshape(-1)
+            if ctrl_arr.size < total:
+                ctrl_arr = np.pad(ctrl_arr, (0, total - ctrl_arr.size))
+            ctrl_arr = ctrl_arr[:total]
+            sample_range = route.sample_range
+            if sample_range is not None:
+                start, end = (max(0, min(total, int(x))) for x in sample_range)
+                clip_mask = np.zeros(total, dtype=bool)
+                clip_mask[start:end] = True
+            else:
+                clip_mask = None
+            depth = float(route.depth)
+            base_default = self._target_base(owner_kind, owner, category, extra)
+            if mode == "replace":
+                if route.base is not None:
+                    vals = float(route.base) + depth * ctrl_arr
+                else:
+                    vals = depth * ctrl_arr
+            elif mode == "multiply":
+                if key in curves:
+                    prev = curves[key]
+                else:
+                    base_v = base_default if route.base is None else float(route.base)
+                    prev = np.full(total, base_v, dtype=np.float64)
+                vals = prev * (1.0 + depth * ctrl_arr)
+            else:  # add
+                if key in curves:
+                    prev = curves[key]
+                else:
+                    base_v = base_default if route.base is None else float(route.base)
+                    prev = np.full(total, base_v, dtype=np.float64)
+                vals = prev + depth * ctrl_arr
+            if route.min_value is not None:
+                vals = np.maximum(vals, float(route.min_value))
+            if route.max_value is not None:
+                vals = np.minimum(vals, float(route.max_value))
+            if clip_mask is not None:
+                send_unconfigured = False
+                if category == "send":
+                    owner_obj = (
+                        self.tracks.get(owner)
+                        if owner_kind == "track"
+                        else self.buses.get(owner)
+                    )
+                    configured_sends = (
+                        _normalize_sends(owner_obj.sends) if owner_obj is not None else {}
+                    )
+                    send_unconfigured = str(extra) not in configured_sends and not any(
+                        k.lower() == str(extra).lower() for k in configured_sends
+                    )
+                if send_unconfigured and key not in curves and not np.any(clip_mask):
+                    # Out-of-session clip on an unconfigured send creates no effective send.
+                    continue
+                if mode == "add":
+                    # Additive gain automation has no effect outside the clip.
+                    vals = np.where(clip_mask, vals, prev)
+                else:
+                    # Replacing automation restores the underlying target curve
+                    # outside the clip's placed range. Unconfigured sends stay
+                    # silent (-inf dB) outside their clip.
+                    default_outside = -np.inf if send_unconfigured else base_default
+                    baseline = curves.get(
+                        key, np.full(total, default_outside, dtype=np.float64)
+                    )
+                    vals = np.where(clip_mask, vals, baseline)
+            curves[key] = np.asarray(vals, dtype=np.float64)
+
+        param_curves: dict[tuple[Any, ...], np.ndarray] = {}
+        fx_curves: dict[tuple[str, str, int], dict[str, np.ndarray]] = {}
+        for key, arr in curves.items():
+            owner_kind, owner, category, extra = key
+            if category == "fx":
+                stage_idx, param = extra
+                fx_curves.setdefault((owner_kind, owner, int(stage_idx)), {})[str(param)] = (
+                    arr.astype(np.float32)
+                )
+            else:
+                param_curves[key] = arr.astype(np.float32)
+        return param_curves, fx_curves
+
+    def _bus_order(self, tl: Timeline | None = None) -> list[str]:
+        """Kahn topological sort with deterministic order and clear cycle ValueError."""
+        names = list(self.buses)
+        index = {n: i for i, n in enumerate(names)}
+        adj: dict[str, set[str]] = {n: set() for n in names}
+        deps: dict[str, set[str]] = {n: set() for n in names}
+
+        def add_edge(src: str, dst: str) -> None:
+            if src == dst:
+                raise ValueError(f"Bus routing cycle detected: {src} -> {src}")
+            if dst not in self.buses:
+                raise ValueError(
+                    f"Bus '{src}' routes to unknown Bus '{dst}'. Add it with add_bus() first."
+                )
+            if dst not in adj[src]:
+                adj[src].add(dst)
+                deps[dst].add(src)
+
+        for name, bus in self.buses.items():
+            if bus.output_bus is not None and bus.output_bus != "master":
+                add_edge(name, str(bus.output_bus))
+            for send in _normalize_sends(bus.sends).values():
+                if send.target in self.buses:
+                    add_edge(name, send.target)
+                elif send.target == "master":
+                    continue
+                else:
+                    raise ValueError(
+                        f"Bus '{name}' sends to unknown Bus '{send.target}'. "
+                        "Add it with add_aux()/add_bus() first."
+                    )
+        # Every effective bus-to-bus send (session, track, bus routes, and AutomationClips)
+        # must participate in bus ordering and cycle validation.
+        for ctx_kind, ctx_owner, route in self._collect_modulation_entries(tl or self.timeline):
+            if not route.enabled:
+                continue
+            try:
+                okind, owner, cat, extra = self._resolve_target(
+                    route.target, default_owner_kind=ctx_kind, default_owner=ctx_owner
+                )
+            except ValueError:
+                continue
+            if okind == "bus" and cat == "send" and str(extra) in self.buses:
+                add_edge(owner, str(extra))
+        # Bus-to-bus sidechain trigger dependencies must be processed first.
+        for route in self.sidechains:
+            if route.target in self.buses and route.trigger in self.buses:
+                add_edge(route.trigger, route.target)
+
+        import heapq
+
+        heap: list[tuple[int, int, str]] = []
+        for n in names:
+            if not deps[n]:
+                # Process non-aux buses before aux buses to preserve legacy ordering.
+                priority = 1 if self.buses[n].is_aux else 0
+                heapq.heappush(heap, (priority, index[n], n))
+        order: list[str] = []
+        while heap:
+            _, _, n = heapq.heappop(heap)
+            order.append(n)
+            for nxt in adj[n]:
+                deps[nxt].discard(n)
+                if not deps[nxt]:
+                    priority = 1 if self.buses[nxt].is_aux else 0
+                    heapq.heappush(heap, (priority, index[nxt], nxt))
+        if len(order) != len(names):
+            remaining = [n for n in names if n not in set(order)]
+            rem_set = set(remaining)
+            color: dict[str, int] = {}
+            stack: list[str] = []
+            cycle_path: list[str] | None = None
+
+            def _dfs(node: str) -> list[str] | None:
+                color[node] = 1
+                stack.append(node)
+                for nxt in sorted(adj[node], key=lambda x: index[x]):
+                    if nxt not in rem_set:
+                        continue
+                    state = color.get(nxt, 0)
+                    if state == 0:
+                        found = _dfs(nxt)
+                        if found is not None:
+                            return found
+                    elif state == 1:
+                        start = stack.index(nxt)
+                        return stack[start:] + [nxt]
+                stack.pop()
+                color[node] = 2
+                return None
+
+            for n in remaining:
+                if color.get(n, 0) == 0:
+                    cycle_path = _dfs(n)
+                    if cycle_path is not None:
+                        break
+            cycle_nodes = cycle_path if cycle_path is not None else remaining + [remaining[0]]
+            cycle_desc = " -> ".join(cycle_nodes)
+            raise ValueError(
+                f"Bus routing cycle detected: {cycle_desc} "
+                "(check Bus.output_bus and Bus.sends edges)"
+            )
+        return order
+
+    def _fx_curves_for(
+        self,
+        fx_curves: dict[tuple[str, str, int], dict[str, np.ndarray]],
+        owner_kind: str,
+        owner: str,
+    ) -> dict[Any, dict[str, Any]] | None:
+        out: dict[Any, dict[str, Any]] = {}
+        for (kind, name, stage_idx), pmap in fx_curves.items():
+            if kind == owner_kind and name == owner and pmap:
+                out[stage_idx] = pmap
+        return out or None
+
+    @staticmethod
+    def _sends_for_inspect(sends: Any) -> Any:
+        if isinstance(sends, Mapping):
+            out: dict[str, Any] = {}
+            for key, val in sends.items():
+                if isinstance(val, SendRoute):
+                    out[str(key)] = {
+                        "target": val.target or str(key),
+                        "gain_db": val.gain_db,
+                        "pre_fader": val.pre_fader,
+                        "sidechain_only": val.sidechain_only,
+                    }
+                elif hasattr(val, "target") and hasattr(val, "gain_db"):
+                    out[str(key)] = {
+                        "target": str(val.target),
+                        "gain_db": float(val.gain_db),
+                        "pre_fader": bool(getattr(val, "pre_fader", False)),
+                        "sidechain_only": bool(getattr(val, "sidechain_only", False)),
+                    }
+                else:
+                    out[str(key)] = copy.deepcopy(val)
+            return out
+        if isinstance(sends, Sequence) and not isinstance(sends, (str, bytes)):
+            return [
+                {
+                    "target": getattr(val, "target", ""),
+                    "gain_db": float(getattr(val, "gain_db", 0.0)),
+                    "pre_fader": bool(getattr(val, "pre_fader", False)),
+                    "sidechain_only": bool(getattr(val, "sidechain_only", False)),
+                }
+                for val in sends
+            ]
+        return sends
+
+    @staticmethod
+    def _fx_stage_names(chain: FXChain | None) -> list[str]:
+        if chain is None:
+            return []
+        names: list[str] = []
+        for stage in getattr(chain, "_stages", []):
+            nm = getattr(stage, "name", None)
+            if not nm:
+                raw_nm = getattr(stage, "__name__", None)
+                nm = raw_nm if raw_nm and raw_nm != "<lambda>" else type(stage).__name__
+            names.append(str(nm))
+        return names
+
     def inspect(self) -> dict[str, Any]:
-        """Return a structured console summary (inspired by studio console's session.inspect)."""
+        """Return a structured, read-only session summary (ADR 0008 introspection).
+
+        Covers Timeline/tempo, Meter Map (current beats_per_bar; changes land
+        in Phase 5), Tuning System (12-TET default until Phase 5), Tracks with
+        instruments/clips/FX stages, Playlist clips/Sections/Chord Lane, and
+        Bus/Aux routing with sidechains. Existing keys are preserved.
+        """
+        tl = self.timeline
+        tracks: dict[str, Any] = {}
+        for name, t in self.tracks.items():
+            tracks[name] = {
+                "gain_db": t.gain_db,
+                "pan": t.pan,
+                "width": t.width,
+                "bus": t.bus,
+                "sends": self._sends_for_inspect(t.sends),
+                "mute": t.mute,
+                "solo": t.solo,
+                "has_volume_automation": t.volume_automation is not None,
+                "has_pan_automation": t.pan_automation is not None,
+                "has_width_automation": t.width_automation is not None,
+                "has_modulations": bool(t.modulations),
+                "offset_samples": t.offset_samples,
+                "phase_invert": t.phase_invert,
+                "fx_stages": self._fx_stage_names(t.fx),
+                "instrument": type(t.instrument).__name__ if t.instrument is not None else None,
+                "has_audio": t.audio is not None,
+                "follow_chords": t.follow_chords,
+                "clips": [clip_summary(c, tl) for c in self._merged_clips(t)],
+            }
+        playlist_clips: dict[str, Any] = {
+            track_name: [clip_summary(c, tl) for c in clips]
+            for track_name, clips in self.playlist.clips_by_track.items()
+        }
+        # Tracks may own clips not registered on the playlist (direct Track.clips appends).
+        for name, t in self.tracks.items():
+            merged = [clip_summary(c, tl) for c in self._merged_clips(t)]
+            if merged:
+                playlist_clips[name] = merged
         return {
             "title": self.title,
             "bpm": self.bpm,
             "bars": self.bars,
             "beats_per_bar": self.beats_per_bar,
-            "duration_seconds": self.timeline.bars_to_seconds(self.bars),
-            "tracks": {
-                name: {
-                    "gain_db": t.gain_db,
-                    "pan": t.pan,
-                    "width": t.width,
-                    "bus": t.bus,
-                    "sends": dict(t.sends),
-                    "mute": t.mute,
-                    "solo": t.solo,
-                    "has_volume_automation": t.volume_automation is not None,
-                    "has_pan_automation": t.pan_automation is not None,
-                }
-                for name, t in self.tracks.items()
+            "duration_seconds": tl.bars_to_seconds(self.bars),
+            "tempo_points": [list(p) for p in self.tempo_points],
+            "total_samples": self.total_samples,
+            "timeline": {
+                "bpm": self.bpm,
+                "beats_per_bar": self.beats_per_bar,
+                "tempo_points": [list(p) for p in self.tempo_points],
+                "duration_seconds": tl.bars_to_seconds(self.bars),
+                "total_samples": self.total_samples,
             },
+            "meter_map": {"beats_per_bar": self.beats_per_bar, "changes": []},
+            "tuning_system": {"name": "12-TET", "status": "default"},
+            "tracks": tracks,
             "buses": {
                 name: {
                     "is_aux": b.is_aux,
                     "gain_db": b.gain_db,
                     "pan": b.pan,
                     "width": b.width,
-                    "sends": dict(b.sends),
+                    "sends": self._sends_for_inspect(b.sends),
+                    "output_bus": b.output_bus,
                     "mute": b.mute,
+                    "has_modulations": bool(b.modulations),
+                    "fx_stages": self._fx_stage_names(b.fx),
                 }
                 for name, b in self.buses.items()
             },
@@ -253,6 +1532,40 @@ class Session:
                 {"target": s.target, "trigger": s.trigger, "ratio": s.ratio}
                 for s in self.sidechains
             ],
+            "modulations": [
+                {
+                    "target": r.target,
+                    "source": type(r.source).__name__ if r.source is not None else None,
+                    "depth": r.depth,
+                    "mode": r.mode or "auto",
+                    "enabled": r.enabled,
+                }
+                for r in self.modulations
+            ],
+            "master_fx_stages": self._fx_stage_names(self.master_fx),
+            "post_master_fx_stages": self._fx_stage_names(self.post_master_fx),
+            "playlist": {
+                "clips": playlist_clips,
+                "sections": [
+                    {
+                        "name": s.name,
+                        "start_beat": float(s.start_beat),
+                        "length_beats": float(s.length_beats),
+                        "end_beat": float(s.end_beat),
+                        "mute": bool(s.mute),
+                    }
+                    for s in self.playlist.sections.sections
+                ],
+                "chord_lane": [
+                    {
+                        "start_beat": float(b.start_beat),
+                        "duration_beats": float(b.duration_beats),
+                        "end_beat": float(b.end_beat),
+                        "chord": b.chord.symbol if hasattr(b.chord, "symbol") else str(b.chord),
+                    }
+                    for b in self.playlist.chord_lane.blocks
+                ],
+            },
         }
 
     def render(
@@ -262,48 +1575,188 @@ class Session:
         target_lufs: float = -10.5,
         ceiling_dbtp: float = -1.0,
         master_look: str | None = None,
+        post_master_fx: FXChain | None = None,
+        save_bus_stems: bool | Sequence[str] = False,
     ) -> RenderBundle:
-        """Render all tracks, buses, aux returns, automation, sidechains, and master bus."""
-        # Validate master_look before mutating out_dir or writing stems
+        """Render all tracks, buses, aux returns, automation, sidechains, and master bus.
+
+        ``post_master_fx`` (kwarg overrides the ``Session.post_master_fx`` field) runs
+        *after* LUFS/true-peak mastering -- e.g. ``FXChain().hard_cut(...)`` to gate
+        reverb/limiter tails to exact digital silence. The final mix is checked again
+        and attenuated if a post-master stage raises the true peak above the ceiling.
+        ``save_bus_stems`` writes submix/aux returns to ``<out_dir>/bus_stems/``.
+        ``mix.wav`` is staged to a temp file in the output dir and atomically
+        ``os.replace``-d into place, so an unprocessed mix never appears at the
+        final path.
+        """
+        # Validate master_look and bus DAG before mutating out_dir or writing stems
         resolved_look = resolve_master_look(master_look)
+        tl = self.timeline
+        bus_order = self._bus_order(tl)
 
         out_root = Path(out_dir)
         stems_dir = out_root / "stems"
-        stems_dir.mkdir(parents=True, exist_ok=True)
-
-        tl = self.timeline
         total = self.total_samples
         any_solo = any(t.solo for t in self.tracks.values())
         rendered_stems: dict[str, AudioBuffer] = {}
+        rendered_prefader: dict[str, AudioBuffer] = {}
+        param_curves, fx_curves = self._build_curves(tl, total)
 
-        # 1. Process each Track channel strip (align -> FX -> phase -> width -> pan -> automation)
+        def _param_curve(owner_kind: str, owner: str, category: str, extra: Any = None) -> np.ndarray | None:
+            return param_curves.get((owner_kind, owner, category, extra))
+
+        def _apply_gain_param(
+            buf: AudioBuffer,
+            owner_kind: str,
+            owner: str,
+            static_gain_db: float,
+        ) -> AudioBuffer:
+            curve = _param_curve(owner_kind, owner, "gain_db")
+            if curve is not None:
+                return apply_gain_db_curve(buf, curve)
+            if abs(float(static_gain_db)) > 1e-12:
+                return buf.apply_gain_db(float(static_gain_db))
+            return buf
+
+        def _apply_width_pan(
+            buf: AudioBuffer,
+            owner_kind: str,
+            owner: str,
+            static_width: float,
+            static_pan: float,
+            *,
+            pan_automation: AutomationLane | None = None,
+            width_automation: AutomationLane | None = None,
+        ) -> AudioBuffer:
+            w_curve = _param_curve(owner_kind, owner, "width")
+            if w_curve is not None:
+                buf = apply_width_curve(buf, w_curve)
+            elif width_automation is not None:
+                buf = apply_width_automation(buf, width_automation, tl)
+            elif abs(float(static_width) - 1.0) > 1e-6:
+                buf = buf.apply_width(static_width)
+            p_curve = _param_curve(owner_kind, owner, "pan")
+            if p_curve is not None:
+                buf = apply_pan_curve(buf, p_curve)
+            elif pan_automation is not None:
+                buf = apply_pan_automation(buf, pan_automation, tl)
+            elif abs(float(static_pan)) > 1e-6:
+                buf = buf.apply_pan(static_pan)
+            return buf
+
+        def _send_curve(
+            owner_kind: str, owner: str, target: str
+        ) -> np.ndarray | None:
+            curve = _param_curve(owner_kind, owner, "send", target)
+            if curve is not None:
+                return curve
+            low = str(target).lower()
+            for (k, o, category, extra), arr in param_curves.items():
+                if k == owner_kind and o == owner and category == "send" and str(extra).lower() == low:
+                    return arr
+            return None
+
+        def _apply_send_gain(
+            src: AudioBuffer,
+            owner_kind: str,
+            owner: str,
+            route: SendRoute,
+        ) -> AudioBuffer:
+            curve = _send_curve(owner_kind, owner, route.target)
+            if curve is not None:
+                c64 = curve.astype(np.float64)
+                gain = np.where(np.isfinite(c64) & (c64 > -120.0), np.power(10.0, c64 / 20.0), 0.0)
+                return AudioBuffer((src.data.astype(np.float64) * gain[np.newaxis, :]).astype(np.float32))
+            if not np.isfinite(route.gain_db) or route.gain_db <= -120.0:
+                return AudioBuffer.silence(src.num_samples)
+            if abs(route.gain_db) > 1e-12:
+                return src.apply_gain_db(route.gain_db)
+            return src
+
+        def _effective_sends(owner_kind: str, owner: str, configured: Any) -> dict[str, SendRoute]:
+            out = _normalize_sends(configured)
+            existing_lower = {k.lower(): k for k in out}
+            for key in param_curves:
+                k, o, category, extra = key
+                if k == owner_kind and o == owner and category == "send":
+                    target = str(extra)
+                    if target.lower() not in existing_lower:
+                        out[target] = SendRoute(target=target, gain_db=0.0)
+                        existing_lower[target.lower()] = target
+            return out
+
+        def _apply_fader_param(
+            buf: AudioBuffer,
+            owner: str,
+            static_fader_db: float,
+        ) -> AudioBuffer:
+            curve = _param_curve("track", owner, "fader_db")
+            if curve is not None:
+                return apply_gain_db_curve(buf, curve)
+            if abs(float(static_fader_db)) > 1e-12:
+                return buf.apply_gain_db(float(static_fader_db))
+            return buf
+
+        # 1. Process each Track channel strip (assemble -> input trim -> FX -> phase -> fader -> width/pan -> automation)
         for name, track in self.tracks.items():
             if track.mute or (any_solo and not track.solo):
                 continue
-            aligned = (
-                AudioBuffer.silence(total)
-                .mix(
-                    track.audio,
-                    offset_samples=track.offset_samples,
-                    gain_db=track.gain_db,
-                )
-                .pad_or_trim(total)
-            )
+            aligned = self._assemble_track_source(track, tl, total, param_curves)
+            # Legacy pre-insert input trim (gain_db) runs before nonlinear insert FX.
+            aligned = _apply_gain_param(aligned, "track", name, track.gain_db)
             if track.fx is not None:
-                aligned = track.fx.process(aligned).pad_or_trim(total)
+                aligned = track.fx.process(
+                    aligned,
+                    param_curves=self._fx_curves_for(fx_curves, "track", name),
+                    timeline=tl,
+                ).pad_or_trim(total)
             if track.phase_invert:
                 aligned = AudioBuffer(-aligned.data)
-            if abs(track.width - 1.0) > 1e-6:
-                aligned = aligned.apply_width(track.width)
-            if track.pan_automation is not None:
-                aligned = apply_pan_automation(aligned, track.pan_automation, tl)
-            elif abs(track.pan) > 1e-6:
-                aligned = aligned.apply_pan(track.pan)
+            # Pre-fader tap: post-inserts/FX/phase, before post-insert fader/width/pan/volume.
+            pre_fader = aligned
+            aligned = _apply_fader_param(aligned, name, track.fader_db)
+            aligned = _apply_width_pan(
+                aligned,
+                "track",
+                name,
+                track.width,
+                track.pan,
+                pan_automation=track.pan_automation,
+                width_automation=track.width_automation,
+            )
             if track.volume_automation is not None:
                 aligned = apply_volume_automation(aligned, track.volume_automation, tl)
-            rendered_stems[name] = aligned
+            # Legacy Playlist AutomationClips (volume/pan) applied per track.
+            for ac in self._merged_clips(track):
+                if not isinstance(ac, AutomationClip) or ac.mute:
+                    continue
+                if self.playlist.sections.is_muted_at(float(ac.start_beat)):
+                    continue
+                lane = AutomationLane(
+                    points=[
+                        AutomationPoint(beat=p.beat + float(ac.start_beat), value=p.value)
+                        for p in ac.lane.points
+                        if 0.0 <= p.beat <= float(ac.length_beats)
+                    ],
+                    curve=ac.lane.curve,
+                )
+                if not lane.points:
+                    continue
+                legacy_cat = self._legacy_clip_category(name, ac.target)
+                if legacy_cat == "volume":
+                    aligned = apply_volume_automation(aligned, lane, tl)
+                elif legacy_cat == "pan":
+                    aligned = apply_pan_automation(aligned, lane, tl)
+                # Universal AutomationClip targets (width/send/fx/bus) are
+                # compiled into curves by _build_curves().
+            rendered_stems[name] = aligned.pad_or_trim(total)
+            if any(
+                s.pre_fader
+                for s in _effective_sends("track", name, track.sends).values()
+            ):
+                rendered_prefader[name] = pre_fader.pad_or_trim(total)
 
-        # 2. Track-level Sidechain Routes
+        # 2. Track-level Sidechain Routes (applies to both post-fader stem and pre-fader tap)
         for route in self.sidechains:
             if route.target in rendered_stems and route.trigger in rendered_stems:
                 rendered_stems[route.target] = sidechain_duck(
@@ -314,83 +1767,141 @@ class Session:
                     attack_ms=route.attack_ms,
                     release_ms=route.release_ms,
                 ).pad_or_trim(total)
+                if route.target in rendered_prefader:
+                    rendered_prefader[route.target] = sidechain_duck(
+                        target=rendered_prefader[route.target],
+                        trigger=rendered_stems[route.trigger],
+                        threshold_db=route.threshold_db,
+                        ratio=route.ratio,
+                        attack_ms=route.attack_ms,
+                        release_ms=route.release_ms,
+                    ).pad_or_trim(total)
 
         # 3. Save isolated Track stems & accumulate into Submix Buses / Aux Sends / Master
         bus_accum: dict[str, AudioBuffer] = {
             b_name: AudioBuffer.silence(total) for b_name in self.buses
         }
+        sidechain_trigger_accum: dict[str, AudioBuffer] = {}
         mix_raw = AudioBuffer.silence(total)
 
+        def _accum_inplace(dst: AudioBuffer, src: AudioBuffer) -> None:
+            n = min(dst.num_samples, src.num_samples)
+            if n > 0:
+                dst.data[:, :n] += src.data[:, :n]
+
         for name, stem in rendered_stems.items():
-            stem.save_wav(stems_dir / f"{name}.wav")
             track = self.tracks[name]
+            pre_tap = rendered_prefader.get(name, stem)
+            for send in _effective_sends("track", name, track.sends).values():
+                target_bus = self.buses.get(send.target)
+                if target_bus is None or target_bus.mute:
+                    continue
+                src = pre_tap if send.pre_fader else stem
+                scaled = _apply_send_gain(src, "track", name, send)
+                if send.sidechain_only:
+                    cur = sidechain_trigger_accum.get(send.target)
+                    if cur is None:
+                        cur = AudioBuffer.silence(total)
+                        sidechain_trigger_accum[send.target] = cur
+                    _accum_inplace(cur, scaled)
+                else:
+                    _accum_inplace(bus_accum[send.target], scaled)
 
-            # Post-fader sends to Aux buses
-            for aux_name, send_db in track.sends.items():
-                if aux_name in bus_accum and not self.buses[aux_name].mute:
-                    bus_accum[aux_name] = bus_accum[aux_name].mix(stem, gain_db=send_db)
-
-            # Route to Submix Bus or directly to Master
-            if track.bus != "master" and track.bus in self.buses and not self.buses[track.bus].is_aux:
-                bus_accum[track.bus] = bus_accum[track.bus].mix(stem)
+            if (
+                track.bus != "master"
+                and track.bus in self.buses
+                and not self.buses[track.bus].is_aux
+            ):
+                _accum_inplace(bus_accum[track.bus], stem)
             else:
-                mix_raw = mix_raw.mix(stem)
+                _accum_inplace(mix_raw, stem)
 
-        # 4. Process Submix Buses (non-aux) -> feed Aux sends -> apply Bus-level sidechains
+        rendered_prefader.clear()
+
+        # 4. Process Buses in cycle-checked DAG topological order.
         rendered_buses: dict[str, AudioBuffer] = {}
-        for b_name, bus in self.buses.items():
-            if bus.is_aux or bus.mute:
+
+        def _resolve_trigger(name: str) -> AudioBuffer | None:
+            if name in sidechain_trigger_accum:
+                return sidechain_trigger_accum[name]
+            if name in rendered_stems:
+                return rendered_stems[name]
+            if name in rendered_buses:
+                return rendered_buses[name]
+            return None
+
+        for b_name in bus_order:
+            bus = self.buses[b_name]
+            b_buf = bus_accum.pop(b_name)
+            if bus.mute:
                 continue
-            b_buf = bus_accum[b_name]
             if bus.fx is not None:
-                b_buf = bus.fx.process(b_buf).pad_or_trim(total)
-            if abs(bus.width - 1.0) > 1e-6:
-                b_buf = b_buf.apply_width(bus.width)
-            if abs(bus.pan) > 1e-6:
-                b_buf = b_buf.apply_pan(bus.pan)
-            if abs(bus.gain_db) > 1e-6:
-                b_buf = b_buf.apply_gain_db(bus.gain_db)
+                b_buf = bus.fx.process(
+                    b_buf,
+                    param_curves=self._fx_curves_for(fx_curves, "bus", b_name),
+                    timeline=tl,
+                ).pad_or_trim(total)
+            # Bus pre-fader tap (post-FX, before width/pan/gain/volume automation).
+            bus_pre_fader = b_buf
+            b_buf = _apply_width_pan(
+                b_buf,
+                "bus",
+                b_name,
+                bus.width,
+                bus.pan,
+                pan_automation=bus.pan_automation,
+                width_automation=bus.width_automation,
+            )
+            b_buf = _apply_gain_param(b_buf, "bus", b_name, bus.gain_db)
             if bus.volume_automation is not None:
                 b_buf = apply_volume_automation(b_buf, bus.volume_automation, tl)
+
+            # Bus-level Sidechain Routes (e.g. duck entire "inst" bus against "drums")
+            for route in self.sidechains:
+                if route.target == b_name:
+                    trig = _resolve_trigger(route.trigger)
+                    if trig is not None:
+                        b_buf = sidechain_duck(
+                            target=b_buf,
+                            trigger=trig,
+                            threshold_db=route.threshold_db,
+                            ratio=route.ratio,
+                            attack_ms=route.attack_ms,
+                            release_ms=route.release_ms,
+                        ).pad_or_trim(total)
+
             rendered_buses[b_name] = b_buf
 
-            for aux_name, send_db in bus.sends.items():
-                if aux_name in bus_accum and not self.buses[aux_name].mute:
-                    bus_accum[aux_name] = bus_accum[aux_name].mix(b_buf, gain_db=send_db)
+            # Bus sends (post-fader by default, or pre-fader).
+            for send in _effective_sends("bus", b_name, bus.sends).values():
+                target_bus = self.buses.get(send.target)
+                if target_bus is None or target_bus.mute:
+                    continue
+                src = bus_pre_fader if send.pre_fader else b_buf
+                scaled = _apply_send_gain(src, "bus", b_name, send)
+                if send.sidechain_only:
+                    cur = sidechain_trigger_accum.get(send.target)
+                    if cur is None:
+                        cur = AudioBuffer.silence(total)
+                        sidechain_trigger_accum[send.target] = cur
+                    _accum_inplace(cur, scaled)
+                else:
+                    _accum_inplace(bus_accum[send.target], scaled)
 
-        # Bus-level Sidechain Routes (e.g. duck entire "inst" bus against "vocals" or "drums")
-        all_sources = {**rendered_stems, **rendered_buses}
-        for route in self.sidechains:
-            if route.target in rendered_buses and route.trigger in all_sources:
-                rendered_buses[route.target] = sidechain_duck(
-                    target=rendered_buses[route.target],
-                    trigger=all_sources[route.trigger],
-                    threshold_db=route.threshold_db,
-                    ratio=route.ratio,
-                    attack_ms=route.attack_ms,
-                    release_ms=route.release_ms,
-                ).pad_or_trim(total)
+            # Route processed bus to its output_bus (DAG parent) or Master.
+            out_target = bus.output_bus
+            if out_target is None or out_target == "master":
+                _accum_inplace(mix_raw, b_buf)
+            else:
+                _accum_inplace(bus_accum[out_target], b_buf)
 
-        for b_buf in rendered_buses.values():
-            mix_raw = mix_raw.mix(b_buf)
-
-        # 5. Process Shared Aux Return Buses (Reverb, Delay, Parallel Crush) -> Master
-        for b_name, bus in self.buses.items():
-            if not bus.is_aux or bus.mute:
-                continue
-            aux_buf = bus_accum[b_name]
-            if bus.fx is not None:
-                aux_buf = bus.fx.process(aux_buf).pad_or_trim(total)
-            if abs(bus.gain_db) > 1e-6:
-                aux_buf = aux_buf.apply_gain_db(bus.gain_db)
-            if bus.volume_automation is not None:
-                aux_buf = apply_volume_automation(aux_buf, bus.volume_automation, tl)
-            rendered_buses[b_name] = aux_buf
-            mix_raw = mix_raw.mix(aux_buf)
-
-        # 6. Optional Pre-Master Bus FX + Iterative LUFS & 4x True-Peak Mastering
+        # 5. Optional Pre-Master Bus FX + Iterative LUFS & 4x True-Peak Mastering
         if self.master_fx is not None:
-            mix_raw = self.master_fx.process(mix_raw).pad_or_trim(total)
+            mix_raw = self.master_fx.process(
+                mix_raw,
+                param_curves=self._fx_curves_for(fx_curves, "master", "master"),
+                timeline=tl,
+            ).pad_or_trim(total)
 
         mix_mastered = master_bus(
             mix_raw,
@@ -398,7 +1909,110 @@ class Session:
             ceiling_dbtp=ceiling_dbtp,
             look=resolved_look,
         )
-        mix_path = mix_mastered.save_wav(out_root / "mix.wav")
+        effective_post = post_master_fx if post_master_fx is not None else self.post_master_fx
+        if effective_post is not None:
+            mix_mastered = effective_post.process(mix_mastered, timeline=tl).pad_or_trim(total)
+            post_peak = measure_true_peak_dbtp(mix_mastered)
+            if post_peak > ceiling_dbtp:
+                attenuation = 10.0 ** ((ceiling_dbtp - post_peak) / 20.0)
+                mix_mastered = AudioBuffer((mix_mastered.data * attenuation).astype(np.float32))
+
+        # Stage track stems, optional bus stems, and mix.wav together after
+        # mastering and post-master checks succeed, keeping backups until all
+        # outputs are published.
+        out_root.mkdir(parents=True, exist_ok=True)
+        bus_stems_dir: Path | None = out_root / "bus_stems" if save_bus_stems else None
+        final_mix_path = out_root / "mix.wav"
+        with tempfile.TemporaryDirectory(prefix=".render-stage-", dir=out_root) as staging_root:
+            stage_path = Path(staging_root)
+            staged_stems_dir = stage_path / "stems"
+            staged_stems_dir.mkdir()
+            for s_name, stem in rendered_stems.items():
+                stem.save_wav(staged_stems_dir / f"{s_name}.wav")
+            if stems_dir.exists():
+                staged_stems_dir.chmod(stat.S_IMODE(stems_dir.stat().st_mode))
+
+            staged_bus_dir: Path | None = None
+            if save_bus_stems and bus_stems_dir is not None:
+                if isinstance(save_bus_stems, str):
+                    selected = {save_bus_stems}
+                elif isinstance(save_bus_stems, Sequence):
+                    selected = {str(n) for n in save_bus_stems}
+                else:
+                    selected = set(rendered_buses)
+                staged_bus_dir = stage_path / "bus_stems"
+                staged_bus_dir.mkdir()
+                selected_names = [b_name for b_name in rendered_buses if b_name in selected]
+                lower_counts: dict[str, int] = {}
+                for b_name in selected_names:
+                    lk = b_name.lower()
+                    lower_counts[lk] = lower_counts.get(lk, 0) + 1
+                for b_name in selected_names:
+                    b_buf = rendered_buses[b_name]
+                    if (
+                        re.fullmatch(r"[A-Za-z0-9_-]+", b_name)
+                        and not b_name.lower().startswith("bus-")
+                        and lower_counts[b_name.lower()] == 1
+                    ):
+                        filename = f"{b_name}.wav"
+                    else:
+                        filename = f"bus-{b_name.encode('utf-8').hex()}.wav"
+                    b_buf.save_wav(staged_bus_dir / filename)
+                if bus_stems_dir.exists():
+                    staged_bus_dir.chmod(stat.S_IMODE(bus_stems_dir.stat().st_mode))
+
+            tmp_fd, tmp_name = tempfile.mkstemp(prefix=".mix-", suffix=".wav", dir=str(out_root))
+            os.close(tmp_fd)
+            tmp_mix_path = Path(tmp_name)
+            try:
+                mix_mastered.save_wav(tmp_mix_path)
+                # Preserve existing mix permissions when replacing; otherwise keep
+                # mkstemp's restrictive mode rather than forcing world-readable 0644.
+                if final_mix_path.exists():
+                    tmp_mix_path.chmod(stat.S_IMODE(final_mix_path.stat().st_mode))
+
+                backups: list[tuple[Path, Path | None]] = []
+                try:
+                    # 1. Publish track stems
+                    old_stems = stage_path / "previous_stems"
+                    if stems_dir.exists():
+                        os.replace(stems_dir, old_stems)
+                        backups.append((stems_dir, old_stems))
+                    else:
+                        backups.append((stems_dir, None))
+                    os.replace(staged_stems_dir, stems_dir)
+
+                    # 2. Publish bus stems (if requested)
+                    if staged_bus_dir is not None and bus_stems_dir is not None:
+                        old_bus = stage_path / "previous_bus_stems"
+                        if bus_stems_dir.exists():
+                            os.replace(bus_stems_dir, old_bus)
+                            backups.append((bus_stems_dir, old_bus))
+                        else:
+                            backups.append((bus_stems_dir, None))
+                        os.replace(staged_bus_dir, bus_stems_dir)
+
+                    # 3. Publish mix.wav
+                    old_mix = stage_path / "previous_mix.wav"
+                    if final_mix_path.exists():
+                        os.replace(final_mix_path, old_mix)
+                        backups.append((final_mix_path, old_mix))
+                    else:
+                        backups.append((final_mix_path, None))
+                    os.replace(tmp_mix_path, final_mix_path)
+                except BaseException:
+                    for dst, bkp in reversed(backups):
+                        if dst.exists():
+                            if dst.is_dir():
+                                shutil.rmtree(dst, ignore_errors=True)
+                            else:
+                                dst.unlink(missing_ok=True)
+                        if bkp is not None and bkp.exists():
+                            os.replace(bkp, dst)
+                    raise
+            finally:
+                tmp_mix_path.unlink(missing_ok=True)
+        mix_path = final_mix_path
 
         return RenderBundle(
             mix=mix_mastered,
@@ -406,4 +2020,5 @@ class Session:
             mix_path=mix_path,
             stems_dir=stems_dir,
             bus_stems=rendered_buses,
+            bus_stems_dir=bus_stems_dir,
         )

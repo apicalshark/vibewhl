@@ -1,16 +1,99 @@
-"""Core audio buffer, timeline, and multi-track session primitives."""
+"""Core audio buffer, timeline, pattern/playlist, and multi-track session primitives."""
 
+from vibewhl.core.automation import (
+    AutomationLane,
+    AutomationPoint,
+    apply_gain_db_curve,
+    apply_pan_automation,
+    apply_pan_curve,
+    apply_volume_automation,
+    apply_width_automation,
+    apply_width_curve,
+)
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.session import RenderBundle, Session, SidechainRoute, Track
-from vibewhl.core.timeline import NoteEvent, Timeline
+from vibewhl.core.catalog import effect_catalog, instrument_catalog
+from vibewhl.core.modulation import (
+    LFO,
+    ADSRModulator,
+    EnvelopeFollower,
+    MacroKnob,
+    MacroRoute,
+    StepModulator,
+    evaluate_modulator,
+    note_value_to_beats,
+)
+from vibewhl.core.pattern import Pattern
+from vibewhl.core.playlist import (
+    AudioClip,
+    AutomationClip,
+    ChordBlock,
+    ChordLane,
+    Clip,
+    PatternClip,
+    Playlist,
+    Section,
+    SectionLane,
+    SectionsLane,
+)
+from vibewhl.core.session import (
+    Bus,
+    ModulationRoute,
+    RenderBundle,
+    SendRoute,
+    Session,
+    SidechainRoute,
+    Track,
+)
+from vibewhl.core.timeline import (
+    CCEvent,
+    NoteEvent,
+    NoteExpression,
+    PitchBendEvent,
+    Timeline,
+)
 
 __all__ = [
+    "LFO",
     "SAMPLE_RATE",
+    "ADSRModulator",
     "AudioBuffer",
+    "AudioClip",
+    "AutomationClip",
+    "AutomationLane",
+    "AutomationPoint",
+    "Bus",
+    "CCEvent",
+    "ChordBlock",
+    "ChordLane",
+    "Clip",
+    "EnvelopeFollower",
+    "MacroKnob",
+    "MacroRoute",
+    "ModulationRoute",
     "NoteEvent",
+    "NoteExpression",
+    "Pattern",
+    "PatternClip",
+    "PitchBendEvent",
+    "Playlist",
     "RenderBundle",
+    "Section",
+    "SectionLane",
+    "SectionsLane",
+    "SendRoute",
     "Session",
     "SidechainRoute",
+    "StepModulator",
     "Timeline",
     "Track",
+    "apply_gain_db_curve",
+    "apply_pan_automation",
+    "apply_pan_curve",
+    "apply_volume_automation",
+    "apply_width_automation",
+    "apply_width_curve",
+    "effect_catalog",
+    "evaluate_modulator",
+    "instrument_catalog",
+    "note_value_to_beats",
 ]

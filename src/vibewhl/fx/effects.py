@@ -641,7 +641,6 @@ def automated_filter(
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     n = buf.num_samples
-    x = buf.data.astype(np.float64)
     fc_curve = cutoff_lane.evaluate(timeline, n, default=20.0 if mode == "highpass" else 20000.0)
     hi_curve = (
         high_cutoff_lane.evaluate(timeline, n, default=20000.0)
@@ -650,11 +649,12 @@ def automated_filter(
     )
     mix_curve = mix_lane.evaluate(timeline, n, default=1.0) if mix_lane is not None else None
 
-    out = np.zeros_like(x)
+    out = np.clip(buf.data, -4.0, 4.0).astype(np.float32, copy=True)
     ord_clamped = max(1, min(4, int(order)))
     block_size = max(16, int(hop))
     zi: np.ndarray | None = None
     prev_sos: np.ndarray | None = None
+    prev_sos_key: tuple[float, ...] | None = None
     prev_bypass = True
 
     for start in range(0, n, block_size):
@@ -663,7 +663,6 @@ def automated_filter(
         mid = min(n - 1, start + seg_len // 2)
         m = float(np.clip(mix_curve[mid], 0.0, 1.0)) if mix_curve is not None else 1.0
         fc = float(fc_curve[mid])
-        seg = x[:, start:end]
 
         bypass = m <= 1e-4
         if not bypass:
@@ -675,53 +674,68 @@ def automated_filter(
                     bypass = True
 
         if bypass:
-            proc = seg
             if not prev_bypass and prev_sos is not None and zi is not None and seg_len > 1:
                 xf = min(seg_len, 32)
-                tail, _ = signal.sosfilt(prev_sos, seg[:, :xf], axis=1, zi=zi)
+                seg_xf = buf.data[:, start : start + xf].astype(np.float64)
+                tail, _ = signal.sosfilt(prev_sos, seg_xf, axis=1, zi=zi)
                 ramp = np.linspace(0.0, 1.0, xf, dtype=np.float64)[np.newaxis, :]
-                proc = seg.copy()
-                proc[:, :xf] = tail * (1.0 - ramp) + seg[:, :xf] * ramp
+                blended = tail * (1.0 - ramp) + seg_xf * ramp
+                out[:, start : start + xf] = np.clip(blended, -4.0, 4.0).astype(np.float32)
             zi = None
             prev_sos = None
+            prev_sos_key = None
             prev_bypass = True
-        else:
-            if mode == "highpass":
-                c = float(np.clip(fc, 22.0, SAMPLE_RATE * 0.45))
+            continue
+
+        seg = buf.data[:, start:end].astype(np.float64)
+        if mode == "highpass":
+            c = float(np.clip(fc, 22.0, SAMPLE_RATE * 0.45))
+            sos_key: tuple[float, ...] = (c,)
+            if prev_sos is not None and prev_sos_key == sos_key:
+                sos = prev_sos
+            else:
                 sos = signal.butter(ord_clamped, c, btype="highpass", fs=SAMPLE_RATE, output="sos")
-            elif mode == "lowpass":
-                c = float(np.clip(fc, 30.0, SAMPLE_RATE * 0.45))
+        elif mode == "lowpass":
+            c = float(np.clip(fc, 30.0, SAMPLE_RATE * 0.45))
+            sos_key = (c,)
+            if prev_sos is not None and prev_sos_key == sos_key:
+                sos = prev_sos
+            else:
                 sos = signal.butter(ord_clamped, c, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-            elif mode == "bandpass":
-                if hi_curve is not None:
-                    lo = float(np.clip(fc, 25.0, SAMPLE_RATE * 0.42))
-                    hi = float(np.clip(float(hi_curve[mid]), lo + 40.0, SAMPLE_RATE * 0.46))
-                else:
-                    c = float(np.clip(fc, 40.0, SAMPLE_RATE * 0.43))
-                    bw = c / max(0.35, float(q))
-                    lo = float(np.clip(c - bw * 0.5, 25.0, SAMPLE_RATE * 0.41))
-                    hi = float(np.clip(c + bw * 0.5, lo + 40.0, SAMPLE_RATE * 0.46))
+        elif mode == "bandpass":
+            if hi_curve is not None:
+                lo = float(np.clip(fc, 25.0, SAMPLE_RATE * 0.42))
+                hi = float(np.clip(float(hi_curve[mid]), lo + 40.0, SAMPLE_RATE * 0.46))
+            else:
+                c = float(np.clip(fc, 40.0, SAMPLE_RATE * 0.43))
+                bw = c / max(0.35, float(q))
+                lo = float(np.clip(c - bw * 0.5, 25.0, SAMPLE_RATE * 0.41))
+                hi = float(np.clip(c + bw * 0.5, lo + 40.0, SAMPLE_RATE * 0.46))
+            sos_key = (lo, hi)
+            if prev_sos is not None and prev_sos_key == sos_key:
+                sos = prev_sos
+            else:
                 sos = signal.butter(
                     ord_clamped, [lo, hi], btype="bandpass", fs=SAMPLE_RATE, output="sos"
                 )
-            else:
-                raise ValueError(f"Unknown automated_filter mode '{mode}'.")
+        else:
+            raise ValueError(f"Unknown automated_filter mode '{mode}'.")
 
-            if zi is None or zi.shape[0] != sos.shape[0]:
-                base_zi = signal.sosfilt_zi(sos)
-                zi = np.stack([base_zi * seg[0, 0], base_zi * seg[1, 0]], axis=1)
-            wet, zi = signal.sosfilt(sos, seg, axis=1, zi=zi)
-            prev_sos = sos
-            proc = seg * (1.0 - m) + wet * m
-            if prev_bypass and seg_len > 1:
-                xf = min(seg_len, 32)
-                ramp = np.linspace(0.0, 1.0, xf, dtype=np.float64)[np.newaxis, :]
-                proc[:, :xf] = seg[:, :xf] * (1.0 - ramp) + proc[:, :xf] * ramp
-            prev_bypass = False
+        if zi is None or zi.shape[0] != sos.shape[0]:
+            base_zi = signal.sosfilt_zi(sos)
+            zi = np.stack([base_zi * seg[0, 0], base_zi * seg[1, 0]], axis=1)
+        wet, zi = signal.sosfilt(sos, seg, axis=1, zi=zi)
+        prev_sos = sos
+        prev_sos_key = sos_key
+        proc = seg * (1.0 - m) + wet * m
+        if prev_bypass and seg_len > 1:
+            xf = min(seg_len, 32)
+            ramp = np.linspace(0.0, 1.0, xf, dtype=np.float64)[np.newaxis, :]
+            proc[:, :xf] = seg[:, :xf] * (1.0 - ramp) + proc[:, :xf] * ramp
+        prev_bypass = False
+        out[:, start:end] = np.clip(proc, -4.0, 4.0).astype(np.float32)
 
-        out[:, start:end] = proc
-
-    return AudioBuffer(np.clip(out, -4.0, 4.0).astype(np.float32))
+    return AudioBuffer(out)
 
 
 def hard_cut(
@@ -794,17 +808,21 @@ def dynamic_eq(
     ratio: float = 3.0,
     attack_ms: float = 8.0,
     release_ms: float = 90.0,
+    trigger: AudioBuffer | None = None,
 ) -> AudioBuffer:
-    """Genuine Dynamic EQ: attenuates a target frequency band ONLY when it exceeds `threshold_db`.
+    """Genuine Dynamic EQ: attenuates a target band only when energy exceeds `threshold_db`.
 
-    Uses a constant-0 dB-peak RBJ bandpass detector + subtractive dynamic bell so audio below
-    `threshold_db` passes bit-transparently with zero phase or frequency coloration.
+    When ``trigger`` is supplied, the detector is keyed from that external
+    sidechain buffer (band-passed at ``freq_hz``/``q``) instead of the input.
+    Thus a trigger with no energy in the target band causes zero attenuation
+    even when the input itself is loud in that band. Uses a constant-0 dB-peak
+    RBJ bandpass detector + subtractive dynamic bell so quiet/untriggered audio
+    passes transparently.
     """
     if buf.num_samples == 0 or max_cut_db <= 0.0 or ratio <= 1.0:
         return AudioBuffer(buf.data.copy())
 
     n = buf.num_samples
-    x = buf.data.astype(np.float64)
     fc = float(np.clip(freq_hz, 30.0, SAMPLE_RATE * 0.45))
     q_val = float(np.clip(q, 0.25, 16.0))
     w0 = 2.0 * np.pi * fc / SAMPLE_RATE
@@ -815,16 +833,32 @@ def dynamic_eq(
     a0 = 1.0 + alpha
     b = np.array([alpha / a0, 0.0, -alpha / a0], dtype=np.float64)
     a = np.array([1.0, -2.0 * cos_w0 / a0, (1.0 - alpha) / a0], dtype=np.float64)
-    band = signal.lfilter(b, a, x, axis=1)
+    band32 = signal.lfilter(b, a, buf.data.astype(np.float64), axis=1).astype(np.float32)
+
+    if trigger is not None:
+        t_arr = trigger.data[:, :n].astype(np.float64)
+        if t_arr.shape[1] < n:
+            t_arr = np.pad(t_arr, ((0, 0), (0, n - t_arr.shape[1])))
+        elif t_arr.shape[1] > n:
+            t_arr = t_arr[:, :n]
+        detector_band32 = signal.lfilter(b, a, t_arr, axis=1).astype(np.float32)
+    else:
+        detector_band32 = band32
 
     # Stereo-linked 1 ms block envelope detector with asymmetric attack/release ballistics
     hop = 48  # 1.0 ms @ 48 kHz
     n_blocks = (n + hop - 1) // hop
-    pad_len = n_blocks * hop - n
-    det_mono = np.maximum(np.abs(band[0]), np.abs(band[1]))
-    if pad_len > 0:
-        det_mono = np.pad(det_mono, (0, pad_len))
-    blk_peak = det_mono.reshape(n_blocks, hop).max(axis=1)
+    full_blocks = n // hop
+    rem = n - full_blocks * hop
+    blk_peak = np.empty(n_blocks, dtype=np.float64)
+    if full_blocks > 0:
+        head = detector_band32[:, : full_blocks * hop].reshape(2, full_blocks, hop)
+        blk_peak[:full_blocks] = np.maximum(
+            head.max(axis=2), -head.min(axis=2)
+        ).max(axis=0)
+    if rem > 0:
+        tail = detector_band32[:, full_blocks * hop :]
+        blk_peak[full_blocks] = float(max(tail.max(), -tail.min()))
 
     dt = hop / float(SAMPLE_RATE)
     att_c = float(np.exp(-dt / max(1e-4, float(attack_ms) * 0.001)))
@@ -844,10 +878,16 @@ def dynamic_eq(
     cut_db = np.minimum(float(max_cut_db), over_db * (1.0 - 1.0 / float(ratio)))
     gain_blk = np.power(10.0, -cut_db / 20.0)
 
+    if np.all(gain_blk >= 1.0 - 1e-12):
+        return AudioBuffer(buf.data.copy())
+
     # Interpolate smooth gain reduction curve back to sample rate
     blk_pos = np.arange(n_blocks, dtype=np.float64) * hop + (hop * 0.5)
-    g_sample = np.interp(np.arange(n, dtype=np.float64), blk_pos, gain_blk)
+    cut_sample = (1.0 - np.interp(np.arange(n, dtype=np.float64), blk_pos, gain_blk)).astype(
+        np.float32
+    )
 
     # Subtractive dynamic bell: 0 dB change when g == 1.0, exact bell cut when g < 1.0
-    out = x - (1.0 - g_sample)[np.newaxis, :] * band
-    return AudioBuffer(np.clip(out, -4.0, 4.0).astype(np.float32))
+    band32 *= cut_sample[np.newaxis, :]
+    out = buf.data - band32
+    return AudioBuffer(out.astype(np.float32, copy=False))

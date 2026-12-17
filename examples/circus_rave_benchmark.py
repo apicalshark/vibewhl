@@ -18,6 +18,8 @@ Run:
 from __future__ import annotations
 
 import os
+import shutil
+import stat
 import tempfile
 from pathlib import Path
 
@@ -68,6 +70,43 @@ PRE_ROLL_BEATS = 2.0  # 0.649s cold-open pre-roll for the 0.5s metal friction ri
 MUSICAL_BARS = 117
 TOTAL_BARS = MUSICAL_BARS + (PRE_ROLL_BEATS / BEATS_PER_BAR)  # 117.5 bars (~152.4s)
 OUT_DIR = Path("outputs/circus_rave_benchmark")
+
+
+def _publish_verified_bundle(staged_dir: Path, output_dir: Path) -> None:
+    """Publish a validated mix and its stems together, restoring the old bundle on failure."""
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    publish_dir = Path(tempfile.mkdtemp(prefix=f".{output_dir.name}-publish-", dir=output_dir.parent))
+    backup_dir = Path(tempfile.mkdtemp(prefix=f".{output_dir.name}-previous-", dir=output_dir.parent))
+    backup_dir.rmdir()
+    moved_previous = False
+    try:
+        shutil.copy2(staged_dir / "mix.wav", publish_dir / "mix.wav")
+        shutil.copytree(staged_dir / "stems", publish_dir / "stems")
+        if output_dir.exists():
+            publish_dir.chmod(stat.S_IMODE(output_dir.stat().st_mode))
+            existing_mix = output_dir / "mix.wav"
+            if existing_mix.exists():
+                (publish_dir / "mix.wav").chmod(stat.S_IMODE(existing_mix.stat().st_mode))
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir)
+        if output_dir.exists():
+            os.replace(output_dir, backup_dir)
+            moved_previous = True
+        try:
+            os.replace(publish_dir, output_dir)
+        except BaseException:
+            if moved_previous:
+                os.replace(backup_dir, output_dir)
+                moved_previous = False
+            raise
+        if moved_previous:
+            shutil.rmtree(backup_dir)
+            moved_previous = False
+    finally:
+        if publish_dir.exists():
+            shutil.rmtree(publish_dir)
+        if moved_previous and backup_dir.exists() and not output_dir.exists():
+            os.replace(backup_dir, output_dir)
 
 # Section start bars (0-indexed musical bars)
 INTRO_BAR = 0
@@ -1216,7 +1255,7 @@ def main() -> None:
     music_box_bell = Synth("lynx_bell", num_voices=6).render(
         music_box_notes, timeline=tl, duration_seconds=dur_sec
     )
-    music_box_buf = AudioBuffer((music_box_raw.data * 0.72 + music_box_bell.data * 0.38).astype(np.float32))
+    music_box_buf = AudioBuffer.layer([music_box_raw, music_box_bell], weights=[0.72, 0.38])
     dark_pad_buf = Synth("dissonant_dark_pad", num_voices=8, params={"cutoff": 720.0}).render(
         dark_pad_notes, timeline=tl, duration_seconds=dur_sec
     )
@@ -1683,17 +1722,23 @@ def main() -> None:
         .hard_cut(cut_beat=hard_cut_beat, timeline=tl, fade_ms=8.0)
     )
 
-    # Render into a staging directory so an uncut mix.wav NEVER appears at OUT_DIR / "mix.wav".
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".staging_", dir=OUT_DIR) as tmp_str:
-        staging_dir = Path(tmp_str)
-        bundle = session.render(staging_dir, target_lufs=-5.8, ceiling_dbtp=-1.0, master_look="balanced")
+    # Post-master zero-tail gate: Session.render applies post_master_fx AFTER
+    # mastering (removing any multiband IIR crossover ring so audio hits exact
+    # 0.0 by +44ms); the verified render is staged before its files are published.
+    post_cut = FXChain().hard_cut(cut_beat=tutti_beat + (0.036 / tl.seconds_per_beat), timeline=tl, fade_ms=8.0)
+    OUT_DIR.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".circus-rave-", dir=OUT_DIR.parent) as temp_dir:
+        staged_dir = Path(temp_dir) / "render"
+        bundle = session.render(
+            staged_dir,
+            target_lufs=-5.8,
+            ceiling_dbtp=-1.0,
+            master_look="balanced",
+            post_master_fx=post_cut,
+        )
+        final_mix = bundle.mix
 
-        # Post-master zero-tail gate removes any multiband IIR crossover ring so audio hits exact 0.0 (-inf dB) by +44ms!
-        post_cut = FXChain().hard_cut(cut_beat=tutti_beat + (0.036 / tl.seconds_per_beat), timeline=tl, fade_ms=8.0)
-        final_mix = post_cut.process(bundle.mix)
-
-        # Post-cut independent verification on the final delivered waveform BEFORE atomic publish!
+        # Verify the complete staged render before publishing any output files.
         meter = pyln.Meter(SAMPLE_RATE)
         final_lufs = float(meter.integrated_loudness(final_mix.to_frames_channels()))
         final_tp_dbtp = float(measure_true_peak_dbtp(final_mix))
@@ -1711,15 +1756,8 @@ def main() -> None:
         if max_after_50ms != 0.0:
             raise RuntimeError(f"Post-cut Outro tail after +50 ms is non-zero: {max_after_50ms:.3e}")
 
-        # Atomic publish: write final mix & replace stems + mix.wav atomically
-        staged_final_mix = staging_dir / "mix_final.wav"
-        final_mix.save_wav(staged_final_mix)
-        stems_out = OUT_DIR / "stems"
-        stems_out.mkdir(parents=True, exist_ok=True)
-        for stem_file in (staging_dir / "stems").glob("*.wav"):
-            os.replace(stem_file, stems_out / stem_file.name)
+        _publish_verified_bundle(staged_dir, OUT_DIR)
         final_mix_path = OUT_DIR / "mix.wav"
-        os.replace(staged_final_mix, final_mix_path)
 
     print(
         f"Rendered Circus Rave Benchmark: {final_mix_path} "

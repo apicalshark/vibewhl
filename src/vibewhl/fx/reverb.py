@@ -16,18 +16,26 @@ REVERB_PRESETS: dict[str, tuple[float, float, float, float, int]] = {
     "studio_plate": (1.60, 18.0, 0.35, 8500.0, 202),
     "concert_hall": (2.60, 28.0, 0.45, 5800.0, 303),
     "cinema_cathedral": (4.20, 40.0, 0.40, 4800.0, 404),
+    "shimmer": (5.00, 35.0, 0.25, 7000.0, 505),
+    "supermassive": (8.00, 55.0, 0.30, 6500.0, 606),
 }
 
 
 @lru_cache(maxsize=16)
-def generate_ir(
+def _generate_ir_cached(
     preset: str = "concert_hall",
     *,
     rt60_sec: float | None = None,
     pre_delay_ms: float | None = None,
     damping_hz: float | None = None,
+    true_stereo: bool = False,
 ) -> np.ndarray:
-    """Synthesize a high-density, decorrelated stereo Impulse Response `(2, N)` @ 48 kHz."""
+    """Synthesize a high-density, decorrelated stereo Impulse Response `(2, N)` @ 48 kHz.
+
+    When ``true_stereo=True`` returns a 4-channel matrix ``(4, N)`` laid out as
+    ``[L->L, L->R, R->L, R->R]`` for true-stereo convolution.  The default
+    ``(2, N)`` result is preserved for backward compatibility.
+    """
     if preset not in REVERB_PRESETS:
         valid = ", ".join(sorted(REVERB_PRESETS))
         raise ValueError(f"Unknown reverb preset '{preset}'. Available: {valid}")
@@ -78,7 +86,111 @@ def generate_ir(
     l2_norm = float(np.sqrt(np.sum(ir.astype(np.float64) ** 2) / 2.0))
     if l2_norm > 1e-9:
         ir = (ir / l2_norm).astype(np.float32)
-    return ir
+    if not true_stereo:
+        return ir
+
+    # True-stereo 4-channel matrix [L->L, L->R, R->L, R->R]: the same-tune
+    # diagonal terms carry the direct room response; cross-feed terms add
+    # decorrelated opposite-ear diffusion at a gentle level.
+    rng_cross = np.random.default_rng(seed + 7919)
+    tail_len = total - pre_samps
+    t_tail = np.arange(tail_len, dtype=np.float64) / SAMPLE_RATE
+    onset_tail = np.clip(t_tail / 0.030, 0.0, 1.0)
+    decay_cross = np.exp(-6.907755 * t_tail / max(0.1, rt60 * 0.85)) * onset_tail
+    cross = np.zeros((2, total), dtype=np.float32)
+    for ch in range(2):
+        nz = rng_cross.standard_normal(tail_len)
+        nz = sosfilt(sos_lp, nz) * decay_cross
+        cross[ch, pre_samps:] = nz.astype(np.float32)
+    cross_energy = float(np.sqrt(np.sum(cross.astype(np.float64) ** 2) / 2.0))
+    if cross_energy > 1e-9:
+        # Cross terms sit ~-6 dB relative to the already-normalized main diagonal (l2_norm == 1.0).
+        cross = (cross * (0.5 / cross_energy)).astype(np.float32)
+    matrix = np.vstack([
+        ir[0:1],
+        cross[0:1],
+        cross[1:2],
+        ir[1:2],
+    ]).astype(np.float32)
+    # Normalize overall matrix energy to keep wet gain comparable to 2ch IR.
+    mat_norm = float(np.sqrt(np.sum(matrix.astype(np.float64) ** 2) / 2.0))
+    if mat_norm > 1e-9:
+        matrix = (matrix / mat_norm).astype(np.float32)
+    return matrix
+
+
+def generate_ir(
+    preset: str = "concert_hall",
+    *,
+    rt60_sec: float | None = None,
+    pre_delay_ms: float | None = None,
+    damping_hz: float | None = None,
+    true_stereo: bool = False,
+) -> np.ndarray:
+    """Return a writable copy of the cached generated impulse response."""
+    return _generate_ir_cached(
+        preset,
+        rt60_sec=rt60_sec,
+        pre_delay_ms=pre_delay_ms,
+        damping_hz=damping_hz,
+        true_stereo=true_stereo,
+    ).copy()
+
+
+def _load_ir_channels(ir_path: str | Path) -> np.ndarray:
+    """Load a 2-channel or 4-channel convolution IR as float32 ``(C, M)`` at 48 kHz."""
+    import soundfile as sf
+    from scipy.signal import resample_poly
+
+    frames, sr = sf.read(str(ir_path), dtype="float32", always_2d=True)
+    arr = frames.T.astype(np.float32)  # (C, M)
+    channels = arr.shape[0]
+    if channels not in (2, 4):
+        if channels == 1:
+            arr = np.vstack([arr, arr])
+        else:
+            raise ValueError(
+                f"Convolution IR must be mono, stereo, or 4-channel true stereo; got {channels} channels"
+            )
+    if int(sr) != SAMPLE_RATE:
+        up = SAMPLE_RATE
+        down = int(sr)
+        from math import gcd
+
+        g = gcd(up, down)
+        arr = resample_poly(arr, up // g, down // g, axis=1).astype(np.float32)
+    return arr
+
+
+def _apply_ir(
+    buf: AudioBuffer,
+    ir: np.ndarray,
+    *,
+    hp_hz: float,
+    lp_hz: float,
+) -> np.ndarray:
+    """Convolve ``buf`` with a 2-channel dual-mono or 4-channel true-stereo IR."""
+    n = buf.num_samples
+    if ir.ndim == 2 and ir.shape[0] == 4:
+        # [LL, LR, RL, RR]: L input -> LL to L + LR to R; R input -> RL to L + RR to R.
+        x_l = buf.data[0]
+        x_r = buf.data[1]
+        wet_l = fftconvolve(x_l, ir[0], mode="full")[:n] + fftconvolve(x_r, ir[2], mode="full")[:n]
+        wet_r = fftconvolve(x_l, ir[1], mode="full")[:n] + fftconvolve(x_r, ir[3], mode="full")[:n]
+    else:
+        wet_l = fftconvolve(buf.data[0], ir[0], mode="full")[:n]
+        wet_r = fftconvolve(buf.data[1], ir[1], mode="full")[:n]
+    wet_arr = np.vstack([wet_l, wet_r]).astype(np.float32)
+
+    if hp_hz > 20.0:
+        sos_hp = butter(2, min(hp_hz, SAMPLE_RATE * 0.45), btype="high", fs=SAMPLE_RATE, output="sos")
+        wet_arr[0] = sosfilt(sos_hp, wet_arr[0]).astype(np.float32)
+        wet_arr[1] = sosfilt(sos_hp, wet_arr[1]).astype(np.float32)
+    if lp_hz < SAMPLE_RATE * 0.45:
+        sos_lp = butter(2, lp_hz, btype="low", fs=SAMPLE_RATE, output="sos")
+        wet_arr[0] = sosfilt(sos_lp, wet_arr[0]).astype(np.float32)
+        wet_arr[1] = sosfilt(sos_lp, wet_arr[1]).astype(np.float32)
+    return wet_arr
 
 
 def convolve_reverb(
@@ -92,34 +204,241 @@ def convolve_reverb(
     hp_hz: float = 250.0,
     lp_hz: float = 7500.0,
     ir_path: str | Path | None = None,
+    ir_name: str | None = None,
+    true_stereo: bool = True,
 ) -> AudioBuffer:
-    """Apply true stereo convolution reverb with Abbey Road return filtering."""
+    """Apply true stereo convolution reverb with Abbey Road return filtering.
+
+    2-channel IRs are convolved dual-mono (or seeded into a 4-channel
+    true-stereo matrix when ``true_stereo`` is true and using a generated IR);
+    4-channel IR WAVs are interpreted as ``[LL, LR, RL, RR]`` true-stereo and
+    mixed with full cross-feed. Pass ``ir_name`` (e.g. ``'openair-york-minster'``)
+    to fetch and convolve a curated on-demand OpenAIR measured space.
+    """
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
 
-    if ir_path is not None:
-        ir_buf = AudioBuffer.load_wav(ir_path)
-        ir = ir_buf.data
+    resolved_ir_path = ir_path
+    if resolved_ir_path is None and ir_name is not None:
+        from vibewhl.assets import ensure_ir
+
+        resolved_ir_path = ensure_ir(ir_name)
+
+    if resolved_ir_path is not None:
+        ir = _load_ir_channels(resolved_ir_path)
     else:
-        ir = generate_ir(preset=preset, rt60_sec=rt60_sec, pre_delay_ms=pre_delay_ms)
+        # Generated IRs use the true-stereo matrix unless explicitly disabled.
+        ir = generate_ir(
+            preset=preset,
+            rt60_sec=rt60_sec,
+            pre_delay_ms=pre_delay_ms,
+            true_stereo=bool(true_stereo),
+        )
 
-    n = buf.num_samples
-    wet_l = fftconvolve(buf.data[0], ir[0], mode="full")[:n]
-    wet_r = fftconvolve(buf.data[1], ir[1], mode="full")[:n]
-    wet_arr = np.vstack([wet_l, wet_r]).astype(np.float32)
-
-    # Abbey Road reverb trick: clean mud below hp_hz and harshness above lp_hz on wet signal
-    if hp_hz > 20.0:
-        sos_hp = butter(2, min(hp_hz, SAMPLE_RATE * 0.45), btype="high", fs=SAMPLE_RATE, output="sos")
-        wet_arr[0] = sosfilt(sos_hp, wet_arr[0]).astype(np.float32)
-        wet_arr[1] = sosfilt(sos_hp, wet_arr[1]).astype(np.float32)
-    if lp_hz < SAMPLE_RATE * 0.45:
-        sos_lp = butter(2, lp_hz, btype="low", fs=SAMPLE_RATE, output="sos")
-        wet_arr[0] = sosfilt(sos_lp, wet_arr[0]).astype(np.float32)
-        wet_arr[1] = sosfilt(sos_lp, wet_arr[1]).astype(np.float32)
-
+    wet_arr = _apply_ir(buf, ir, hp_hz=hp_hz, lp_hz=lp_hz)
     out = float(dry) * buf.data + float(wet) * wet_arr
-    return AudioBuffer(out)
+    return AudioBuffer(out.astype(np.float32))
+
+
+def _grain_pitch_shift(buf: AudioBuffer, semitones: float) -> AudioBuffer:
+    """Lightweight Hann-windowed granular pitch shifter (used for shimmer feedback)."""
+    if buf.num_samples == 0 or abs(semitones) < 1e-6:
+        return AudioBuffer(buf.data.copy())
+    n = buf.num_samples
+    ratio = float(2.0 ** (semitones / 12.0))
+    grain = 2048 if n >= 4096 else max(64, n // 4)
+    hop = max(1, grain // 4)
+    win = 0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(grain, dtype=np.float64) / float(grain))
+    seg_len = max(2, int(np.ceil(grain * ratio)))
+    # Pad tail with zeros so every grain stays time-aligned and constant-pitch through sample n-1.
+    src = np.pad(buf.data.astype(np.float64), ((0, 0), (0, seg_len)))
+    out = np.zeros((2, n), dtype=np.float64)
+    norm = np.zeros(n, dtype=np.float64)
+    x_old = np.linspace(0.0, 1.0, seg_len)
+    x_new = np.linspace(0.0, 1.0, grain)
+    for pos in range(0, n, hop):
+        chunk = src[:, pos : pos + seg_len]
+        resampled = np.vstack([np.interp(x_new, x_old, chunk[ch]) for ch in range(2)])
+        hi = min(n, pos + grain)
+        ln = hi - pos
+        if ln <= 0:
+            break
+        out[:, pos:hi] += resampled[:, :ln] * win[:ln][np.newaxis, :]
+        norm[pos:hi] += win[:ln]
+    norm = np.maximum(norm, 1e-3)
+    return AudioBuffer((out / norm[np.newaxis, :]).astype(np.float32))
+
+
+_FAUST_SHIMMER_DSP = """
+declare name "shimmer_reverb";
+import("stdfaust.lib");
+
+t60      = hslider("t60", 4.0, 0.5, 30.0, 0.1);
+shift    = hslider("shift", 12.0, -24.0, 24.0, 0.1);
+fb       = hslider("feedback", 0.55, 0.0, 0.80, 0.01);
+hp_hz    = hslider("hp_hz", 180.0, 20.0, 2000.0, 1.0);
+lp_hz    = hslider("lp_hz", 8500.0, 500.0, 20000.0, 10.0);
+size     = hslider("size", 1.4, 0.5, 5.0, 0.05);
+
+fb_ch    = ef.transpose(2048, 512, shift) : fi.highpass(2, hp_hz) : fi.lowpass(2, lp_hz) : *(fb) : ma.tanh;
+rev      = re.jpverb(t60, 0.25, size, 0.85, 0.25, 1.4, 0.9, 1.0, 0.75, 400.0, 4500.0);
+band     = fi.highpass(2, hp_hz) : fi.lowpass(2, lp_hz);
+
+process  = (((+, +) : rev) ~ (fb_ch, fb_ch)) : (band, band);
+"""
+
+_FAUST_SUPERMASSIVE_DSP = """
+declare name "supermassive_reverb";
+import("stdfaust.lib");
+
+dt       = hslider("dt", 0.45, 0.05, 2.0, 0.01);
+damp     = hslider("damp", 0.25, 0.0, 0.95, 0.01);
+size     = hslider("size", 2.2, 0.5, 5.0, 0.05);
+diff     = hslider("diff", 0.85, 0.0, 0.99, 0.01);
+fb       = hslider("feedback", 0.65, 0.0, 0.85, 0.01);
+shift    = hslider("shift", 12.0, -24.0, 24.0, 0.1);
+hp_hz    = hslider("hp_hz", 180.0, 20.0, 2000.0, 1.0);
+lp_hz    = hslider("lp_hz", 8500.0, 500.0, 20000.0, 10.0);
+
+fb_ch    = ef.transpose(2048, 512, shift) : fi.highpass(2, hp_hz) : fi.lowpass(2, lp_hz) : *(fb * 0.65) : ma.tanh;
+rev      = re.greyhole(dt, damp, size, diff, fb, 0.35, 1.6);
+band     = fi.highpass(2, hp_hz) : fi.lowpass(2, lp_hz);
+
+process  = (((+, +) : rev) ~ (fb_ch, fb_ch)) : (band, band);
+"""
+
+
+def _run_faust_shimmer_reverb(
+    buf: AudioBuffer,
+    *,
+    supermassive: bool,
+    rt60_sec: float,
+    shift_semitones: float,
+    feedback: float,
+    hp_hz: float,
+    lp_hz: float,
+) -> np.ndarray:
+    """Render Faust ``re.jpverb``/``re.greyhole`` + ``ef.transpose`` pitch-shifted feedback wet signal."""
+    import dawdreamer as daw
+
+    from vibewhl.core.faust_util import make_faust_processor_quiet
+
+    engine = daw.RenderEngine(SAMPLE_RATE, 512)
+    playback = engine.make_playback_processor("in", buf.data)
+    proc_name = "supermassive_reverb" if supermassive else "shimmer_reverb"
+    fx = make_faust_processor_quiet(engine, proc_name)
+    fx.set_dsp_string(_FAUST_SUPERMASSIVE_DSP if supermassive else _FAUST_SHIMMER_DSP)
+    fx.compile()
+
+    hp = float(np.clip(hp_hz, 20.0, 2000.0))
+    lp = float(np.clip(lp_hz, max(hp + 100.0, 500.0), 20000.0))
+    shift = float(np.clip(shift_semitones, -24.0, 24.0))
+    if supermassive:
+        fb_val = float(np.clip(feedback, 0.0, 0.85))
+        dt_val = float(np.clip(0.25 + 0.03 * float(rt60_sec), 0.1, 1.8))
+        size_val = float(np.clip(1.4 + 0.12 * float(rt60_sec), 1.0, 4.5))
+        params = {
+            "dt": dt_val,
+            "damp": 0.22,
+            "size": size_val,
+            "diff": 0.88,
+            "feedback": fb_val,
+            "shift": shift,
+            "hp_hz": hp,
+            "lp_hz": lp,
+        }
+    else:
+        fb_val = float(np.clip(feedback, 0.0, 0.78))
+        t60_val = float(np.clip(rt60_sec, 0.5, 30.0))
+        params = {
+            "t60": t60_val,
+            "shift": shift,
+            "feedback": fb_val,
+            "hp_hz": hp,
+            "lp_hz": lp,
+            "size": float(np.clip(1.0 + 0.1 * t60_val, 0.8, 3.5)),
+        }
+    for desc in fx.get_parameters_description():
+        name = desc["name"]
+        for key, val in params.items():
+            if name.endswith(f"/{key}"):
+                fx.set_parameter(name, val)
+
+    engine.load_graph([(playback, []), (fx, ["in"])])
+    engine.render(buf.duration_seconds)
+    out = engine.get_audio().astype(np.float32)
+    return AudioBuffer(out).pad_or_trim(buf.num_samples).data
+
+
+def shimmer_reverb(
+    buf: AudioBuffer,
+    *,
+    preset: str = "shimmer",
+    wet: float = 0.35,
+    dry: float = 1.0,
+    rt60_sec: float = 4.0,
+    shift_semitones: float = 12.0,
+    feedback: float = 0.55,
+    hp_hz: float = 180.0,
+    lp_hz: float = 8500.0,
+) -> AudioBuffer:
+    """Faust-backed shimmer / supermassive lush reverb with pitch-shifted feedback.
+
+    Uses ``stdfaust.lib`` ``re.jpverb`` (``preset='shimmer'``) or ``re.greyhole``
+    (``preset='supermassive'``) coupled with ``ef.transpose`` inside a band-limited,
+    soft-saturated feedback loop.
+    """
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+    if float(np.max(np.abs(buf.data))) == 0.0:
+        return AudioBuffer.silence(buf.num_samples)
+    key = str(preset).strip().lower()
+    is_super = key in ("super", "supermassive", "super_massive", "massive")
+    rt60_eff = max(float(rt60_sec), 7.0 if is_super else 2.5)
+    shift_eff = float(shift_semitones)
+
+    wet_arr = _run_faust_shimmer_reverb(
+        buf,
+        supermassive=is_super,
+        rt60_sec=rt60_eff,
+        shift_semitones=shift_eff,
+        feedback=float(feedback),
+        hp_hz=float(hp_hz),
+        lp_hz=float(lp_hz),
+    )
+    if not np.all(np.isfinite(wet_arr)):
+        wet_arr = np.nan_to_num(wet_arr, nan=0.0, posinf=0.0, neginf=0.0)
+    peak = float(np.max(np.abs(wet_arr)))
+    if peak > 2.0:
+        wet_arr = wet_arr / (peak / 2.0)
+    out = float(dry) * buf.data.astype(np.float64) + float(wet) * wet_arr.astype(np.float64)
+    return AudioBuffer(out.astype(np.float32))
+
+
+def supermassive_reverb(
+    buf: AudioBuffer,
+    *,
+    preset: str = "supermassive",
+    wet: float = 0.35,
+    dry: float = 1.0,
+    rt60_sec: float = 8.0,
+    shift_semitones: float = 12.0,
+    feedback: float = 0.55,
+    hp_hz: float = 180.0,
+    lp_hz: float = 8500.0,
+) -> AudioBuffer:
+    """Supermassive wall-of-sound preset (shimmer reverb with long true-stereo decay)."""
+    return shimmer_reverb(
+        buf,
+        preset=preset,
+        wet=wet,
+        dry=dry,
+        rt60_sec=rt60_sec,
+        shift_semitones=shift_semitones,
+        feedback=feedback,
+        hp_hz=hp_hz,
+        lp_hz=lp_hz,
+    )
 
 
 def mono_below_hz(buf: AudioBuffer, cutoff_hz: float = 120.0) -> AudioBuffer:

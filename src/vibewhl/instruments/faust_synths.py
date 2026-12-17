@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 import dawdreamer as daw
 import numpy as np
@@ -1143,8 +1144,15 @@ SYNTH_PRESETS: dict[str, str] = {
 }
 
 
+_COMPILED_PARAM_DEFAULTS_CACHE: dict[tuple[str, int], dict[str, float]] = {}
+
+
 class Synth:
     """Polyphonic Faust DSP synthesizer backed by DawDreamer."""
+
+    #: DawDreamer RenderEngine block size; FaustProcessor samples ``set_automation``
+    #: once at each block start (block-rate control, ~10.67 ms at 48 kHz).
+    AUTOMATION_BLOCK_SIZE: int = 512
 
     def __init__(
         self,
@@ -1166,6 +1174,35 @@ class Synth:
         self.params: dict[str, float] = dict(params or {})
         self.num_voices = int(num_voices)
 
+    def parameter_defaults(self) -> dict[str, float]:
+        """Return ``{param_name: default}`` from the compiled Faust parameter metadata."""
+        dsp = str(getattr(self, "dsp_code", ""))
+        cache_key = (dsp, int(self.num_voices))
+        cached = _COMPILED_PARAM_DEFAULTS_CACHE.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+
+        from vibewhl.core.faust_util import make_faust_processor_quiet
+
+        engine = daw.RenderEngine(SAMPLE_RATE, self.AUTOMATION_BLOCK_SIZE)
+        proc = make_faust_processor_quiet(engine, self.preset)
+        proc.set_dsp_string(dsp)
+        proc.num_voices = self.num_voices
+        proc.group_voices = True
+        proc.compile()
+
+        out: dict[str, float] = {}
+        for desc in proc.get_parameters_description():
+            short_name = str(desc["name"]).rsplit("/", 1)[-1]
+            out[short_name] = float(desc["value"])
+        _COMPILED_PARAM_DEFAULTS_CACHE[cache_key] = dict(out)
+        return out
+
+    @property
+    def parameter_names(self) -> list[str]:
+        """Names of all compiled Faust parameters exposed by this synth."""
+        return list(self.parameter_defaults())
+
     def render(
         self,
         notes: Sequence[NoteEvent],
@@ -1174,8 +1211,18 @@ class Synth:
         duration_beats: float | None = None,
         duration_seconds: float | None = None,
         tail_seconds: float = 0.0,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
-        """Render polyphonic `notes` into a canonical (2, N) float32 @ 48 kHz AudioBuffer."""
+        """Render polyphonic `notes` into a canonical (2, N) float32 @ 48 kHz AudioBuffer.
+
+        ``param_automation`` maps any compiled Faust parameter name (e.g.
+        ``"cutoff"``) to an ``AutomationLane``, ``Modulator``, or sample-indexed
+        control array passed to DawDreamer via ``set_automation``. Note that
+        DawDreamer's ``FaustProcessor`` applies automation at **block rate**
+        (sampled once at the start of each :attr:`AUTOMATION_BLOCK_SIZE`-frame
+        render block, i.e. every 512 frames), so changes strictly between block
+        starts do not reach the DSP.
+        """
         tl = timeline or Timeline()
 
         if duration_seconds is not None:
@@ -1194,19 +1241,50 @@ class Synth:
 
         from vibewhl.core.faust_util import make_faust_processor_quiet
 
-        engine = daw.RenderEngine(SAMPLE_RATE, 512)
+        engine = daw.RenderEngine(SAMPLE_RATE, self.AUTOMATION_BLOCK_SIZE)
         proc = make_faust_processor_quiet(engine, self.preset)
         proc.set_dsp_string(self.dsp_code)
         proc.num_voices = self.num_voices
         proc.group_voices = True
         proc.compile()
 
+        descs = proc.get_parameters_description() if (self.params or param_automation) else []
         if self.params:
-            for desc in proc.get_parameters_description():
+            for desc in descs:
                 name = desc["name"]
                 for key, val in self.params.items():
-                    if name.endswith(f"/{key}"):
+                    if name.endswith(f"/{key}") or name == key:
                         proc.set_parameter(name, float(val))
+
+        if param_automation:
+            from vibewhl.core.modulation import evaluate_modulator
+
+            for key, source in param_automation.items():
+                target_name: str | None = None
+                for desc in descs:
+                    full_name = str(desc["name"])
+                    short = full_name.rsplit("/", 1)[-1]
+                    if full_name == str(key) or short == str(key):
+                        target_name = full_name
+                        break
+                if target_name is None:
+                    available = ", ".join(
+                        str(d["name"]).rsplit("/", 1)[-1] for d in descs
+                    )
+                    raise ValueError(
+                        f"Synth '{self.preset}' has no Faust hslider parameter '{key}'. "
+                        f"Available: {available}"
+                    )
+                if isinstance(source, np.ndarray):
+                    arr = np.asarray(source, dtype=np.float32).reshape(-1)
+                else:
+                    arr = np.asarray(
+                        evaluate_modulator(source, tl, total_samples, target=str(key)),
+                        dtype=np.float32,
+                    ).reshape(-1)
+                if arr.size < total_samples:
+                    arr = np.pad(arr, (0, total_samples - arr.size), mode="edge")
+                proc.set_automation(target_name, arr[:total_samples].astype(np.float32))
 
         for note in notes:
             start_s = tl.note_start_seconds(note)

@@ -1,0 +1,170 @@
+"""Clean-room 4-band Linkwitz-Riley multiband saturator (Phase 2C)."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Literal
+
+import numpy as np
+import soxr
+from scipy import signal
+
+from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+
+
+def _lr_sos(freq_hz: float, *, high: bool) -> list[np.ndarray]:
+    """Fourth-order Linkwitz-Riley (two cascaded 2nd-order Butterworth sections)."""
+    fc = float(np.clip(freq_hz, 20.0, SAMPLE_RATE * 0.45))
+    btype = "highpass" if high else "lowpass"
+    return signal.butter(2, fc, btype=btype, fs=SAMPLE_RATE, output="sos")
+
+
+def _split_lr4(data: np.ndarray, crossover_hz: Sequence[float]) -> list[np.ndarray]:
+    freqs = [float(f) for f in crossover_hz]
+    if len(freqs) != 3:
+        raise ValueError(f"multiband_saturator requires exactly 3 crossover frequencies, got {len(freqs)}")
+    if not (20.0 <= freqs[0] < freqs[1] < freqs[2] < SAMPLE_RATE * 0.45):
+        raise ValueError(f"crossover_hz must be strictly ascending in 20 Hz..Nyquist, got {freqs}")
+
+    def _lp(x: np.ndarray, fc: float) -> np.ndarray:
+        sos = _lr_sos(fc, high=False)
+        return signal.sosfilt(sos, signal.sosfilt(sos, x, axis=1), axis=1)
+
+    def _hp(x: np.ndarray, fc: float) -> np.ndarray:
+        sos = _lr_sos(fc, high=True)
+        return signal.sosfilt(sos, signal.sosfilt(sos, x, axis=1), axis=1)
+
+    def _allpass(x: np.ndarray, fc: float) -> np.ndarray:
+        # Complementary LR4 low/high outputs have unity magnitude and the
+        # matching phase response needed for branches that skipped this split.
+        return _lp(x, fc) + _hp(x, fc)
+
+    bone = _lp(data, freqs[0])
+    rest1 = _hp(data, freqs[0])
+    btwo = _lp(rest1, freqs[1])
+    rest2 = _hp(rest1, freqs[1])
+    bthree = _lp(rest2, freqs[2])
+    bfour = _hp(rest2, freqs[2])
+    bone = _allpass(_allpass(bone, freqs[1]), freqs[2])
+    btwo = _allpass(btwo, freqs[2])
+    return [bone, btwo, bthree, bfour]
+
+
+def _saturate_curve(x: np.ndarray, style: str) -> np.ndarray:
+    """Band waveshaper for tube / tape / transistor / fuzz styles."""
+    if style == "tube":
+        # Asymmetric triode-like soft saturation with subtle even harmonics.
+        driven = x + 0.16 * (x * x) * np.sign(1.0)
+        return np.tanh(driven) + 0.04 * np.tanh(x * 0.5)
+    if style == "tape":
+        # Symmetric soft magnetic compression with gentle head saturation.
+        return np.tanh(x * 0.95) * (1.0 / 0.95)
+    if style == "transistor":
+        # Harder asymmetric clipping diode-like knee.
+        y = 1.25 * x
+        y = np.where(y >= 0.0, np.tanh(y * 1.4), np.tanh(y * 0.9) * 0.92)
+        return y
+    if style == "fuzz":
+        heavy = np.tanh(x * 4.0)
+        return np.sign(heavy) * np.abs(heavy) ** 0.65
+    raise ValueError(
+        f"Unknown multiband_saturator style '{style}'. Valid: tube, tape, transistor, fuzz"
+    )
+
+
+def _oversampled_saturate(
+    band: np.ndarray,
+    *,
+    style: str,
+    drive_db: float,
+    oversample: int,
+    auto_gain: bool,
+) -> np.ndarray:
+    n = band.shape[1]
+    if n == 0:
+        return band
+    in_rms = float(np.sqrt(np.mean(band.astype(np.float64) ** 2)))
+    if in_rms <= 1e-12:
+        return band.copy()
+    os_factor = int(max(1, min(8, oversample)))
+    drive = 10.0 ** (float(drive_db) / 20.0)
+    # Limiter-esque input trim so high drive stays stable before waveshaping.
+    pre = band.astype(np.float64) * drive
+    if os_factor > 1:
+        up = soxr.resample(np.ascontiguousarray(pre.T), SAMPLE_RATE, SAMPLE_RATE * os_factor, quality="HQ")
+        shaped = _saturate_curve(up.astype(np.float64), style)
+        down = soxr.resample(np.ascontiguousarray(shaped), SAMPLE_RATE * os_factor, SAMPLE_RATE, quality="HQ")
+        wet = down.T.astype(np.float64)
+        if wet.shape[1] < n:
+            wet = np.pad(wet, ((0, 0), (0, n - wet.shape[1])))
+        wet = wet[:, :n]
+    else:
+        wet = _saturate_curve(pre, style)
+
+    if auto_gain:
+        out_rms = float(np.sqrt(np.mean(wet**2)))
+        if out_rms > 1e-12:
+            wet = wet * (in_rms / out_rms)
+    return wet.astype(np.float32)
+
+
+def multiband_saturator(
+    buf: AudioBuffer,
+    *,
+    crossover_hz: Sequence[float] = (120.0, 800.0, 4000.0),
+    style: Literal["tube", "tape", "transistor", "fuzz"] = "tube",
+    drive_db: float = 6.0,
+    mix: float = 1.0,
+    oversample: int = 2,
+    auto_gain: bool = True,
+) -> AudioBuffer:
+    """Four-band Linkwitz-Riley crossover saturator with soxr oversampling.
+
+    Bands are split at ``crossover_hz`` (three frequencies -> four bands),
+    each band is independently driven through the selected tube/tape/
+    transistor/fuzz waveshaper at 2x-4x oversampling to suppress aliasing,
+    then recombined and blended with ``mix``.
+    """
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+    style_key = str(style).strip().lower()
+    valid_styles = {"tube", "tape", "transistor", "fuzz"}
+    if style_key not in valid_styles:
+        raise ValueError(
+            f"Unknown multiband_saturator style '{style}'. Valid: tube, tape, transistor, fuzz"
+        )
+    freqs = [float(f) for f in crossover_hz]
+    if len(freqs) != 3:
+        raise ValueError(
+            f"multiband_saturator requires exactly 3 crossover frequencies, got {len(freqs)}"
+        )
+    if not (0.0 < freqs[0] < freqs[1] < freqs[2] < SAMPLE_RATE * 0.45):
+        raise ValueError(
+            f"crossover_hz must be strictly ascending below Nyquist, got {freqs}"
+        )
+    # Explicit boundary: mix <= 0.0 is an unfiltered dry bypass.
+    if float(mix) <= 0.0:
+        return AudioBuffer(buf.data.copy())
+    x = buf.data.astype(np.float64)
+    bands = _split_lr4(x, crossover_hz)
+    # Recombining the all-pass-aligned dry bands gives unity magnitude with the
+    # exact same crossover phase response as the wet sum, preventing cancellation
+    # at partial mix settings.
+    dry_aligned = np.zeros_like(x)
+    wet = np.zeros_like(x)
+    for band in bands:
+        dry_aligned += band
+        wet += _oversampled_saturate(
+            band,
+            style=style_key,
+            drive_db=drive_db,
+            oversample=oversample,
+            auto_gain=bool(auto_gain),
+        ).astype(np.float64)
+    # Remove DC offset introduced by asymmetric waveshapers (e.g. tube/transistor).
+    wet = wet - np.mean(wet, axis=1, keepdims=True)
+    m = float(np.clip(mix, 0.0, 1.0))
+    out = (1.0 - m) * dry_aligned + m * wet
+    if not np.all(np.isfinite(out)):
+        out = np.nan_to_num(out, nan=0.0, posinf=1.0, neginf=-1.0)
+    return AudioBuffer(out.astype(np.float32))

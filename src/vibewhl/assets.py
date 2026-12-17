@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shutil
+import uuid
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -177,6 +178,49 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         url="https://github.com/freepats/synthesizer-percussion/archive/39bbabce8e0e10aa259d5d94fca329f668733185.zip",
         license="CC0 1.0 Public Domain (FreePats Vintage Analog Synth Percussion)",
         version="39bbabce8e0e",
+        min_bytes=500_000,
+    ),
+}
+
+IR_REGISTRY: dict[str, AssetSpec] = {
+    "openair-usina-symphony": AssetSpec(
+        name="openair-usina-symphony",
+        filename="usina_main_s1_p1.wav",
+        url="https://webfiles.york.ac.uk/OPENAIR/IRs/usina-del-arte-symphony-hall/stereo/usina_main_s1_p1.wav",
+        license="CC-BY 4.0 (University of York OpenAIR — Usina del Arte Symphony Hall)",
+        version="openair-v1",
+        min_bytes=100_000,
+    ),
+    "openair-york-minster": AssetSpec(
+        name="openair-york-minster",
+        filename="minster1_000_ortf_48k.wav",
+        url="https://webfiles.york.ac.uk/OPENAIR/IRs/york-minster/stereo/minster1_000_ortf_48k.wav",
+        license="CC-BY 4.0 (University of York OpenAIR — York Minster Cathedral, ORTF 48 kHz)",
+        version="openair-v1",
+        min_bytes=500_000,
+    ),
+    "openair-hamilton-mausoleum": AssetSpec(
+        name="openair-hamilton-mausoleum",
+        filename="hm2_000_ortf_48k.wav",
+        url="https://webfiles.york.ac.uk/OPENAIR/IRs/hamilton-mausoleum/stereo/hm2_000_ortf_48k.wav",
+        license="CC-BY 4.0 (University of York OpenAIR — Hamilton Mausoleum, ORTF 48 kHz)",
+        version="openair-v1",
+        min_bytes=500_000,
+    ),
+    "openair-st-albans-chapel": AssetSpec(
+        name="openair-st-albans-chapel",
+        filename="stalbans_a_ortf.wav",
+        url="https://webfiles.york.ac.uk/OPENAIR/IRs/lady-chapel-st-albans-cathedral/stereo/stalbans_a_ortf.wav",
+        license="CC-BY 4.0 (University of York OpenAIR — Lady Chapel, St Albans Cathedral, ORTF)",
+        version="openair-v1",
+        min_bytes=200_000,
+    ),
+    "openair-terrys-typing-room": AssetSpec(
+        name="openair-terrys-typing-room",
+        filename="terrys_typing_ortf.wav",
+        url="https://webfiles.york.ac.uk/OPENAIR/IRs/terrys-typing-room/stereo/terrys_typing_ortf.wav",
+        license="CC-BY 4.0 (University of York OpenAIR — Terry's Typing Room, ORTF 48 kHz)",
+        version="openair-v1",
         min_bytes=500_000,
     ),
 }
@@ -422,6 +466,54 @@ def ensure_sfz_bank(
     return bank_dir
 
 
+def ensure_ir(
+    name: str,
+    *,
+    cache_dir: str | Path | None = None,
+    force: bool = False,
+) -> Path:
+    """Ensure a curated on-demand OpenAIR convolution impulse response WAV is cached locally."""
+    if name not in IR_REGISTRY:
+        valid = ", ".join(sorted(IR_REGISTRY))
+        raise ValueError(f"Unknown OpenAIR IR '{name}'. Available: {valid}")
+
+    spec = IR_REGISTRY[name]
+    dest = get_assets_dir(cache_dir, create=True) / "irs" / spec.filename
+    def valid_audio(path: Path) -> bool:
+        try:
+            import soundfile as sf
+
+            info = sf.info(str(path))
+            return info.frames > 0 and info.channels in (1, 2, 4) and info.samplerate > 0
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    if (
+        not force
+        and dest.exists()
+        and dest.stat().st_size >= spec.min_bytes
+        and (spec.sha256 is None or _sha256_file(dest) == spec.sha256.lower())
+        and valid_audio(dest)
+    ):
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    candidate = dest.parent / f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex}.candidate"
+    try:
+        _download_atomic(
+            spec.url,
+            candidate,
+            min_bytes=spec.min_bytes,
+            sha256=spec.sha256,
+            mirrors=spec.mirrors,
+        )
+        if not valid_audio(candidate):
+            raise RuntimeError(f"Downloaded OpenAIR IR '{name}' is not a decodable mono/stereo/true-stereo audio file.")
+        candidate.replace(dest)
+        return dest
+    finally:
+        candidate.unlink(missing_ok=True)
+
+
 def list_soundbanks(cache_dir: str | Path | None = None) -> dict[str, dict[str, str | bool]]:
     """Return status of bundled starter SFZ patches and registered downloadable SF2/SFZ banks."""
     root = get_assets_dir(cache_dir, create=False)
@@ -451,5 +543,14 @@ def list_soundbanks(cache_dir: str | Path | None = None) -> dict[str, dict[str, 
             "cached": _is_sfz_bank_ready(d, spec),
             "license": spec.license,
             "path": str(d),
+        }
+    for k, spec in IR_REGISTRY.items():
+        p = root / "irs" / spec.filename
+        out[f"ir:{k}"] = {
+            "kind": "ir",
+            "version": spec.version,
+            "cached": p.exists() and p.stat().st_size >= spec.min_bytes,
+            "license": spec.license,
+            "path": str(p),
         }
     return out

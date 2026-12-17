@@ -146,21 +146,22 @@ def _apply_3band_mbc(
     b_hi = signal.sosfilt(sos_hi, x, axis=1)
     b_mid = x - b_lo - b_hi
 
-    def _comp_band(band: np.ndarray, ratio: float, thresh: float, att_hz: float) -> np.ndarray:
+    def _comp_band_inplace(band: np.ndarray, ratio: float, thresh: float, att_hz: float) -> np.ndarray:
         if ratio <= 1.01:
             return band
         env_sos = signal.butter(1, att_hz, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-        env = np.maximum(1e-5, signal.sosfilt(env_sos, np.abs(band), axis=1))
-        gain = np.ones_like(env)
+        env = signal.sosfilt(env_sos, np.abs(band), axis=1)
+        np.maximum(env, 1e-5, out=env)
         above = env > thresh
-        gain[above] = (thresh + (env[above] - thresh) / ratio) / env[above]
-        return band * gain
+        env_above = env[above]
+        band[above] *= (thresh + (env_above - thresh) / ratio) / env_above
+        return band
 
-    out = (
-        _comp_band(b_lo, ratio_lo, thresh=0.22, att_hz=12.0)
-        + _comp_band(b_mid, ratio_mid, thresh=0.18, att_hz=18.0)
-        + _comp_band(b_hi, ratio_hi, thresh=0.12, att_hz=28.0)
-    )
+    out = _comp_band_inplace(b_lo, ratio_lo, thresh=0.22, att_hz=12.0)
+    out += _comp_band_inplace(b_mid, ratio_mid, thresh=0.18, att_hz=18.0)
+    del b_mid
+    out += _comp_band_inplace(b_hi, ratio_hi, thresh=0.12, att_hz=28.0)
+    del b_hi
     return out.astype(np.float32)
 
 
@@ -214,7 +215,7 @@ def measure_true_peak_dbtp(
         )
     else:
         os_audio = frames_ch
-    peak = float(np.max(np.abs(os_audio)))
+    peak = max(float(os_audio.max()), float(-os_audio.min()))
     if peak <= 1e-12:
         return -120.0
     return float(20.0 * np.log10(peak))
@@ -288,8 +289,10 @@ def master_bus(
                 quality="MQ",
             )
             ceil_lin = float(10.0 ** ((ceil_db + 0.25) / 20.0))
-            os_clipped = (ceil_lin * np.tanh(os_frames / max(1e-6, ceil_lin))).astype(np.float32)
-            down = soxr.resample(os_clipped, SAMPLE_RATE * 2, SAMPLE_RATE, quality="MQ")
+            os_frames *= np.float32(1.0 / max(1e-6, ceil_lin))
+            np.tanh(os_frames, out=os_frames)
+            os_frames *= np.float32(ceil_lin)
+            down = soxr.resample(os_frames, SAMPLE_RATE * 2, SAMPLE_RATE, quality="MQ")
             cleaned = np.ascontiguousarray(down.T, dtype=np.float32)
             lim_board = Pedalboard([
                 BrickwallLimiter(

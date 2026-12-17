@@ -13,8 +13,19 @@ from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.fx.chain import FXChain
+from vibewhl.fx.console import console_strip
 from vibewhl.fx.effects import note_value_to_seconds
 from vibewhl.fx.reverb import analog_saturate, convolve_reverb, ping_pong_delay
+
+__all__ = [
+    "CHANNEL_CHAIN_PRESETS",
+    "console_strip",
+    "de_harsh_eq",
+    "ducked_dark_echo",
+    "get_channel_chain",
+    "goal_knob",
+    "transient_shaper",
+]
 
 # ------------------------------------------------------------------ Anti-Harshness & Studio Primitives
 
@@ -24,39 +35,55 @@ def transient_shaper(
     *,
     attack: float = 0.35,
     sustain: float = 0.0,
-    ceiling_db: float = -3.1,
+    ceiling_db: float | None = None,
 ) -> AudioBuffer:
-    """Level-independent differential-envelope transient shaper with soft tanh safety guard.
+    """Level-independent differential-envelope transient shaper.
 
     - `attack` in `[-1.0, +1.0]`: boost (>0) or soften (<0) percussive attack transients.
     - `sustain` in `[-1.0, +1.0]`: boost (>0) or tighten (<0) body/sustain tail.
+    - `ceiling_db`, when provided, applies a uniform output guard after shaping.
+      The default leaves level-independent shaping unclamped.
+
+    The transient/sustain detector is a *relative* fast-vs-slow envelope ratio
+    with a tiny scale-relative denominator, so identical waveforms at ``-36``
+    and ``-3 dBFS`` receive the same attack/tail gain (within numerical noise).
+    A neutral setting (``attack=0, sustain=0``) passes the input bit-identically.
     """
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     x = buf.data.astype(np.float64)
+    if abs(float(attack)) < 1e-12 and abs(float(sustain)) < 1e-12:
+        return AudioBuffer(buf.data.copy())
+
     mono_abs = 0.5 * (np.abs(x[0]) + np.abs(x[1]))
 
-    # Fast (4ms) vs slow (45ms) envelope followers for transient detection
+    # Fast (~4 ms) vs slow (~35 ms) one-pole followers.  Both are linear, so
+    # their ratio is scale-invariant across the full working dynamic range.
     sos_fast = signal.butter(1, 40.0, btype="lowpass", fs=SAMPLE_RATE, output="sos")
     sos_slow = signal.butter(1, 4.5, btype="lowpass", fs=SAMPLE_RATE, output="sos")
     env_fast = signal.sosfilt(sos_fast, mono_abs)
     env_slow = signal.sosfilt(sos_slow, mono_abs)
 
-    # Normalized transient difference (level-independent)
-    diff = (env_fast - env_slow) / (env_slow + 0.015)
-    att_sig = np.clip(diff, 0.0, 2.0)
-    sus_sig = np.clip(-diff, 0.0, 1.5)
+    # Scale-relative epsilon preserves exact level independence at -36 dBFS.
+    peak_level = float(np.max(mono_abs)) if mono_abs.size else 0.0
+    eps = max(1e-12, 1e-6 * peak_level)
+    diff = (env_fast - env_slow) / (env_slow + eps)
 
-    gain_db = float(np.clip(attack, -1.0, 1.0)) * 7.5 * att_sig + float(
+    # 3% dead zone (matching LYNX Strike-style neutral band) rejects steady tones.
+    dead = 0.03
+    att_sig = np.clip((diff - dead) / (1.0 - dead), 0.0, 2.0)
+    sus_sig = np.clip((-diff - dead) / (1.0 - dead), 0.0, 1.5)
+
+    gain_db = float(np.clip(attack, -1.0, 1.0)) * 5.0 * att_sig + float(
         np.clip(sustain, -1.0, 1.0)
     ) * 6.0 * sus_sig
     gain_lin = np.power(10.0, np.clip(gain_db, -12.0, 12.0) / 20.0)
     shaped = x * gain_lin[np.newaxis, :]
-
-    # Soft tanh ceiling guard (default -3.1 dBFS)
-    ceil_lin = float(10.0 ** (ceiling_db / 20.0))
-    if ceil_lin > 0.0:
-        shaped = ceil_lin * np.tanh(shaped / ceil_lin)
+    if ceiling_db is not None:
+        peak = float(np.max(np.abs(shaped))) if shaped.size else 0.0
+        ceiling = float(10.0 ** (float(ceiling_db) / 20.0))
+        if peak > ceiling > 0.0:
+            shaped *= ceiling / peak
     return AudioBuffer(shaped.astype(np.float32))
 
 
@@ -161,7 +188,11 @@ def goal_knob(
     elif key == "bass":
         chain.low_shelf(90.0, 4.5 * a).peak_eq(300.0, -2.5 * a, q=1.2).mono_below(120.0).gain(-1.2 * a)
     elif key == "punch":
-        chain.add_stage(lambda b, att=0.75 * a: transient_shaper(b, attack=att, sustain=-0.15 * a))
+        chain.add_stage(
+            lambda b, att=0.75 * a: transient_shaper(
+                b, attack=att, sustain=-0.15 * a, ceiling_db=-3.1
+            )
+        )
     elif key == "level":
         chain.compressor(
             threshold_db=-12.0 - 12.0 * a,

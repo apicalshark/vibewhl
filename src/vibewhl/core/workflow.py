@@ -157,13 +157,7 @@ def chop_notes(
         while t < end - 1e-6:
             dur = min(step, end - t) * g
             out.append(
-                NoteEvent(
-                    pitch=n.pitch,
-                    start_beat=t,
-                    duration_beats=dur,
-                    velocity=n.velocity,
-                    channel=n.channel,
-                )
+                n.model_copy(deep=True, update={"start_beat": t, "duration_beats": dur})
             )
             t += step
     return out
@@ -183,12 +177,13 @@ def flam_notes(
         g_start = max(0.0, n.start_beat - off)
         g_vel = max(1, min(127, round(n.velocity * scale)))
         out.append(
-            NoteEvent(
-                pitch=n.pitch,
-                start_beat=g_start,
-                duration_beats=off * 0.9,
-                velocity=g_vel,
-                channel=n.channel,
+            n.model_copy(
+                deep=True,
+                update={
+                    "start_beat": g_start,
+                    "duration_beats": off * 0.9,
+                    "velocity": g_vel,
+                },
             )
         )
         out.append(n)
@@ -209,12 +204,12 @@ def humanize_notes(
         dt = float(rng.uniform(-timing_beats, timing_beats)) if timing_beats > 0 else 0.0
         dv = int(rng.integers(-velocity_range, velocity_range + 1)) if velocity_range > 0 else 0
         out.append(
-            NoteEvent(
-                pitch=n.pitch,
-                start_beat=max(0.0, n.start_beat + dt),
-                duration_beats=n.duration_beats,
-                velocity=max(1, min(127, n.velocity + dv)),
-                channel=n.channel,
+            n.model_copy(
+                deep=True,
+                update={
+                    "start_beat": max(0.0, n.start_beat + dt),
+                    "velocity": max(1, min(127, n.velocity + dv)),
+                },
             )
         )
     return out

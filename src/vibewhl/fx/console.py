@@ -1,0 +1,206 @@
+"""Clean-room SSL/Harrison-style console channel/bus strip (Phase 2C).
+
+Pure NumPy/SciPy implementation operating on canonical stereo ``(2, N)``
+float32 :class:`AudioBuffer` at 48 kHz: HPF/LPF, four-band musical parametric
+EQ, VCA-style compressor, and optional subtle transformer warmth.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+from scipy import signal
+
+from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+
+
+def _biquad_peak(freq_hz: float, q: float, gain_db: float) -> np.ndarray:
+    """RBJ peaking-EQ biquad coefficients ``[b0, b1, b2, a0, a1, a2]``."""
+    fc = float(np.clip(freq_hz, 20.0, SAMPLE_RATE * 0.45))
+    q_val = max(0.1, float(q))
+    a = 10.0 ** (float(gain_db) / 40.0)
+    w0 = 2.0 * np.pi * fc / SAMPLE_RATE
+    alpha = np.sin(w0) / (2.0 * q_val)
+    cos_w0 = np.cos(w0)
+    b0 = 1.0 + alpha * a
+    b1 = -2.0 * cos_w0
+    b2 = 1.0 - alpha * a
+    a0 = 1.0 + alpha / a
+    a1 = -2.0 * cos_w0
+    a2 = 1.0 - alpha / a
+    return np.array([b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0], dtype=np.float64)
+
+
+def _biquad_shelf(freq_hz: float, gain_db: float, *, high: bool) -> np.ndarray:
+    """RBJ low/high shelving biquad with slope 1.0."""
+    fc = float(np.clip(freq_hz, 20.0, SAMPLE_RATE * 0.45))
+    a = 10.0 ** (float(gain_db) / 40.0)
+    w0 = 2.0 * np.pi * fc / SAMPLE_RATE
+    cos_w0 = np.cos(w0)
+    sin_w0 = np.sin(w0)
+    alpha = sin_w0 / 2.0 * np.sqrt((a + 1.0 / a) * (1.0 / 1.0 - 1.0) + 2.0)
+    # Standard slope S=1 -> alpha = sin(w0)/2 * sqrt(2). RBJ uses:
+    two_sqrt_a_alpha = 2.0 * np.sqrt(a) * alpha
+    if not high:
+        b0 = a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha)
+        b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0)
+        b2 = a * ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha)
+        a0 = (a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha
+        a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0)
+        a2 = (a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha
+    else:
+        b0 = a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha)
+        b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0)
+        b2 = a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha)
+        a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha
+        a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos_w0)
+        a2 = (a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha
+    return np.array([b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0], dtype=np.float64)
+
+
+def _apply_biquad(data: np.ndarray, coeffs: np.ndarray) -> np.ndarray:
+    if abs(coeffs[0] - 1.0) < 1e-12 and abs(coeffs[1]) < 1e-12 and abs(coeffs[2]) < 1e-12:
+        return data
+    if abs(coeffs[0] - coeffs[3]) < 1e-12 and abs(coeffs[1] - coeffs[4]) < 1e-12 and abs(coeffs[2] - coeffs[5]) < 1e-12:
+        return data
+    return signal.lfilter(coeffs[:3], coeffs[3:6], data, axis=1)
+
+
+def _vca_gain_curve(
+    data: np.ndarray,
+    *,
+    threshold_db: float,
+    ratio: float,
+    attack_ms: float,
+    release_ms: float,
+    knee_db: float = 6.0,
+) -> np.ndarray:
+    """Return a sample-rate linear gain curve for a stereo-linked VCA compressor."""
+    n = data.shape[1]
+    if n == 0 or ratio <= 1.0:
+        return np.ones(n, dtype=np.float64)
+    hop = 48  # 1 ms
+    n_blocks = (n + hop - 1) // hop
+    pad_len = n_blocks * hop - n
+    abs_sig = np.maximum(np.abs(data[0]), np.abs(data[1])).astype(np.float64)
+    if pad_len:
+        abs_sig = np.pad(abs_sig, (0, pad_len))
+    blk_peak = abs_sig.reshape(n_blocks, hop).max(axis=1)
+
+    dt = hop / float(SAMPLE_RATE)
+    att = float(np.exp(-dt / max(1e-6, float(attack_ms) * 0.001)))
+    rel = float(np.exp(-dt / max(1e-6, float(release_ms) * 0.001)))
+    env = 0.0
+    gain_db_blk = np.empty(n_blocks, dtype=np.float64)
+    slope = 1.0 - 1.0 / float(ratio)
+    knee = max(0.0, float(knee_db))
+
+    for i in range(n_blocks):
+        v = float(blk_peak[i])
+        if v > env:
+            env = att * env + (1.0 - att) * v
+        else:
+            env = rel * env + (1.0 - rel) * v
+        lvl_db = 20.0 * np.log10(max(env, 1e-12))
+        over = lvl_db - float(threshold_db)
+        if knee > 0.0 and abs(over) < knee * 0.5:
+            # Soft knee quadratic interpolation.
+            gr_db = -slope * ((over + knee * 0.5) ** 2) / (2.0 * knee)
+        elif over > 0.0:
+            gr_db = -slope * over
+        else:
+            gr_db = 0.0
+        gain_db_blk[i] = gr_db
+
+    centers = (np.arange(n_blocks, dtype=np.float64) + 0.5) * hop
+    gain_db = np.interp(np.arange(n, dtype=np.float64), centers, gain_db_blk)
+    return np.power(10.0, gain_db / 20.0)
+
+
+def console_strip(
+    buf: AudioBuffer,
+    *,
+    hpf_hz: float = 20.0,
+    lpf_hz: float = 20000.0,
+    low_db: float = 0.0,
+    low_mid_db: float = 0.0,
+    high_mid_db: float = 0.0,
+    high_db: float = 0.0,
+    low_hz: float = 80.0,
+    low_mid_hz: float = 250.0,
+    high_mid_hz: float = 2500.0,
+    high_hz: float = 10000.0,
+    low_mid_q: float = 0.9,
+    high_mid_q: float = 1.1,
+    threshold_db: float = -18.0,
+    ratio: float = 2.0,
+    attack_ms: float = 10.0,
+    release_ms: float = 100.0,
+    knee_db: float = 6.0,
+    makeup_db: float = 0.0,
+    warmth: float = 0.0,
+    mix: float = 1.0,
+) -> AudioBuffer:
+    """Clean-room SSL/Harrison-style channel/bus strip.
+
+    Signal path: HPF -> LPF -> four-band EQ -> stereo VCA compressor ->
+    makeup gain -> optional transformer warmth. Set ``ratio=1.0`` and all
+    EQ/warmth to zero, ``hpf_hz <= 20``, ``lpf_hz >= 20000``, and
+    ``makeup_db=0`` for a unity-gain configuration. Use ``mix=0`` for a
+    guaranteed dry bypass.
+    """
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+    if float(mix) <= 0.0:
+        return AudioBuffer(buf.data.copy())
+    dry = buf.data.astype(np.float64)
+    x = dry.copy()
+
+    if float(hpf_hz) > 20.0:
+        sos_hp = signal.butter(2, min(float(hpf_hz), SAMPLE_RATE * 0.45), btype="high", fs=SAMPLE_RATE, output="sos")
+        x = signal.sosfilt(sos_hp, x, axis=1)
+    if float(lpf_hz) < 20000.0:
+        sos_lp = signal.butter(2, max(20.0, min(float(lpf_hz), SAMPLE_RATE * 0.45)), btype="low", fs=SAMPLE_RATE, output="sos")
+        x = signal.sosfilt(sos_lp, x, axis=1)
+
+    # Four-band musical EQ: low shelf, two parametric bells, high shelf.
+    if abs(float(low_db)) > 1e-9:
+        x = _apply_biquad(x, _biquad_shelf(low_hz, low_db, high=False))
+    if abs(float(low_mid_db)) > 1e-9:
+        x = _apply_biquad(x, _biquad_peak(low_mid_hz, low_mid_q, low_mid_db))
+    if abs(float(high_mid_db)) > 1e-9:
+        x = _apply_biquad(x, _biquad_peak(high_mid_hz, high_mid_q, high_mid_db))
+    if abs(float(high_db)) > 1e-9:
+        x = _apply_biquad(x, _biquad_shelf(high_hz, high_db, high=True))
+
+    # VCA compressor.
+    if float(ratio) > 1.0 and np.max(np.abs(x)) > 1e-12:
+        gain = _vca_gain_curve(
+            x,
+            threshold_db=threshold_db,
+            ratio=ratio,
+            attack_ms=attack_ms,
+            release_ms=release_ms,
+            knee_db=knee_db,
+        )
+        x = x * gain[np.newaxis, :]
+
+    if abs(float(makeup_db)) > 1e-9:
+        x = x * (10.0 ** (float(makeup_db) / 20.0))
+
+    # Subtle transformer warmth: asymmetric soft saturation blended by amount.
+    if abs(float(warmth)) > 1e-9:
+        amount = float(np.clip(abs(float(warmth)), 0.0, 1.0))
+        drive = 1.0 + 2.0 * amount
+        driven = x * drive
+        # Keep small-signal slope unchanged while introducing 2nd/3rd harmonics.
+        wet = np.tanh(driven + 0.08 * amount * np.tanh(driven * driven)) / drive
+        x = (1.0 - amount) * x + amount * wet
+        # Remove DC offset introduced by asymmetric waveshaping.
+        x = x - np.mean(x, axis=1, keepdims=True)
+
+    if not np.all(np.isfinite(x)):
+        x = np.nan_to_num(x, nan=0.0, posinf=1.0, neginf=-1.0)
+    m = float(np.clip(float(mix), 0.0, 1.0))
+    if m < 1.0:
+        x = (1.0 - m) * dry + m * x
+    return AudioBuffer(x.astype(np.float32))

@@ -172,6 +172,68 @@ class AudioBuffer:
         out[:, : self.num_samples] = self._data
         return AudioBuffer(out)
 
+    def layer(
+        self: AudioBuffer | list[AudioBuffer] | tuple[AudioBuffer, ...],
+        other: AudioBuffer | None = None,
+        *others: AudioBuffer,
+        weights: list[float] | tuple[float, ...] | None = None,
+        gains_db: list[float] | tuple[float, ...] | None = None,
+        weight: float = 1.0,
+        gain: float | None = None,
+        gain_db: float = 0.0,
+    ) -> AudioBuffer:
+        """Weighted same-offset blend of equal-or-unequal length buffers (no auto-normalization).
+
+        Forms (all equivalent for two buffers): ``AudioBuffer.layer([a, b], weights=[0.72, 0.38])``,
+        ``AudioBuffer.layer(a, b, weights=[0.72, 0.38])``, ``a.layer(b, weights=[0.72, 0.38])``.
+        Without ``weights``/``gains_db`` this buffer keeps weight ``1.0`` and each other buffer
+        is scaled by ``gain`` (linear, default ``weight``) or ``gain_db`` (mix()-consistent).
+        Shorter buffers are zero-padded to the longest; output length is that maximum.
+        Replaces raw ``AudioBuffer(a.data * 0.72 + b.data * 0.38)`` NumPy blends.
+        """
+        buffers: list[AudioBuffer] = []
+        if isinstance(self, (list, tuple)):
+            for buf in self:
+                if not isinstance(buf, AudioBuffer):
+                    raise TypeError(f"layer() expected AudioBuffer, got {type(buf).__name__}")
+                buffers.append(buf)
+        elif isinstance(self, AudioBuffer):
+            buffers.append(self)
+        else:
+            raise TypeError(f"layer() expected AudioBuffer(s), got {type(self).__name__}")
+        for buf in (other, *others):
+            if buf is None:
+                continue
+            if not isinstance(buf, AudioBuffer):
+                raise TypeError(f"layer() expected AudioBuffer, got {type(buf).__name__}")
+            buffers.append(buf)
+        if not buffers:
+            raise ValueError("layer() requires at least one AudioBuffer")
+        if weights is not None and gains_db is not None:
+            raise ValueError("layer(): pass either weights or gains_db, not both")
+        if (weights is not None or gains_db is not None) and (
+            abs(weight - 1.0) > 1e-12 or gain is not None or abs(gain_db) > 1e-12
+        ):
+            raise ValueError("layer(): weight/gain/gain_db cannot be combined with weights or gains_db")
+        n = len(buffers)
+        if weights is not None:
+            if len(weights) != n:
+                raise ValueError(f"layer(): {len(weights)} weights for {n} buffers")
+            scales = [float(w) for w in weights]
+        elif gains_db is not None:
+            if len(gains_db) != n:
+                raise ValueError(f"layer(): {len(gains_db)} gains_db for {n} buffers")
+            scales = [float(10.0 ** (float(g) / 20.0)) for g in gains_db]
+        else:
+            other_scale = float(gain) if gain is not None else float(weight) * float(10.0 ** (gain_db / 20.0))
+            scales = [1.0] + [other_scale] * (n - 1)
+        total = max(b.num_samples for b in buffers)
+        out = np.zeros((CHANNELS, total), dtype=np.float32)
+        for buf, scale in zip(buffers, scales, strict=True):
+            if scale != 0.0 and buf.num_samples:
+                out[:, : buf.num_samples] += buf.data * np.float32(scale)
+        return AudioBuffer(out)
+
     def mix(self, other: AudioBuffer, offset_samples: int = 0, gain_db: float = 0.0) -> AudioBuffer:
         """Sum `other` into a copy of this buffer starting at `offset_samples`."""
         if offset_samples < 0:
