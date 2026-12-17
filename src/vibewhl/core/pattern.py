@@ -114,9 +114,18 @@ class Pattern:
     cc_events: list[CCEvent] = field(default_factory=list)
     pitch_bends: list[PitchBendEvent] = field(default_factory=list)
     length_beats: float | None = None
+    tracks: dict[str, list[NoteEvent]] = field(default_factory=dict)
+
+    @property
+    def is_multitrack(self) -> bool:
+        return bool(self.tracks)
+
+    @property
+    def track_names(self) -> tuple[str, ...]:
+        return tuple(self.tracks.keys())
 
     def __len__(self) -> int:
-        return len(self.notes)
+        return len(self.notes) + sum(len(v) for v in self.tracks.values())
 
     def __iter__(self):  # type: ignore[no-untyped-def]
         return iter(self.sorted_notes())
@@ -127,6 +136,8 @@ class Pattern:
         if self.length_beats is not None:
             return float(self.length_beats)
         event_ends = [n.start_beat + n.duration_beats for n in self.notes]
+        for lane in self.tracks.values():
+            event_ends.extend(n.start_beat + n.duration_beats for n in lane)
         event_ends.extend(e.beat for e in self.cc_events)
         event_ends.extend(e.beat for e in self.pitch_bends)
         return max(event_ends, default=0.0)
@@ -161,11 +172,14 @@ class Pattern:
         duration_beats: float | None = None,
         velocity: int = 100,
         channel: int = 0,
+        *,
+        track: str | None = None,
         **kwargs: Any,
     ) -> Pattern:
         """Append a note. Accepts a NoteEvent, or ``(pitch, start_beat, duration_beats, ...)``.
 
-        ``pitch`` may be a MIDI int or a note name (``"C4"``). Extra kwargs
+        ``pitch`` may be a MIDI int or a note name (``"C4"``). Pass ``track="name"``
+        to store the note in a named multi-track lane. Extra kwargs
         (``fine_pitch_cents``, ``pan``, ``chance``, ...) pass to NoteEvent.
         ``start=``/``beat=`` are accepted as aliases for ``start_beat``.
         Returns ``self`` for chaining.
@@ -196,15 +210,39 @@ class Pattern:
                 channel=channel,
                 **kwargs,
             )
-        self.notes.append(note)
-        self.notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+        target_list = self.tracks.setdefault(str(track), []) if track is not None else self.notes
+        target_list.append(note)
+        target_list.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
         return self
 
-    def add_notes(self, notes: list[NoteEvent]) -> Pattern:
+    def add_notes(self, notes: list[NoteEvent], *, track: str | None = None) -> Pattern:
+        target_list = self.tracks.setdefault(str(track), []) if track is not None else self.notes
         for n in notes:
-            self.notes.append(n.model_copy(deep=True))
-        self.notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+            target_list.append(n.model_copy(deep=True))
+        target_list.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
         return self
+
+    def set_track(self, track_name: str, notes_or_pattern: list[NoteEvent] | Pattern) -> Pattern:
+        """Attach a named multi-track lane from a list of NoteEvents or a Pattern."""
+        src = notes_or_pattern.sorted_notes() if isinstance(notes_or_pattern, Pattern) else notes_or_pattern
+        lane = [n.model_copy(deep=True) for n in src]
+        lane.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+        self.tracks[str(track_name)] = lane
+        return self
+
+    def for_track(self, track_name: str) -> Pattern:
+        """Extract a single-track Pattern for ``track_name``."""
+        if self.tracks:
+            lane = [n.model_copy(deep=True) for n in self.tracks.get(str(track_name), [])]
+        else:
+            lane = [n.model_copy(deep=True) for n in self.notes]
+        return Pattern(
+            notes=lane,
+            name=f"{self.name}:{track_name}" if self.name else str(track_name),
+            cc_events=[e.model_copy(deep=True) for e in self.cc_events],
+            pitch_bends=[e.model_copy(deep=True) for e in self.pitch_bends],
+            length_beats=self.length_beats,
+        )
 
     def add_cc(
         self,
@@ -249,13 +287,21 @@ class Pattern:
     add_pitch_bend_event = add_pitch_bend
 
     # -- transforms (pure: return new Patterns) ----------------------------
-    def _spawn(self, notes=None, cc_events=None, pitch_bends=None, length_beats="keep") -> Pattern:  # type: ignore[no-untyped-def]
+    def _spawn(
+        self,
+        notes=None,
+        cc_events=None,
+        pitch_bends=None,
+        length_beats="keep",
+        tracks=None,
+    ) -> Pattern:  # type: ignore[no-untyped-def]
         return Pattern(
             notes=list(self.notes) if notes is None else notes,
             name=self.name,
             cc_events=list(self.cc_events) if cc_events is None else cc_events,
             pitch_bends=list(self.pitch_bends) if pitch_bends is None else pitch_bends,
             length_beats=self.length_beats if length_beats == "keep" else length_beats,
+            tracks={k: list(v) for k, v in self.tracks.items()} if tracks is None else tracks,
         )
 
     def transpose(self, semitones: int = 0, **kwargs: Any) -> Pattern:
@@ -266,13 +312,20 @@ class Pattern:
                 raise TypeError(f"transpose(): unknown arguments {sorted(unknown)}")
             semitones = int(next(iter(kwargs.values())))
         semis = int(semitones)
-        notes: list[NoteEvent] = []
-        for n in self.notes:
-            new_pitch = n.pitch + semis
-            if not 0 <= new_pitch <= 127:
-                raise ValueError(f"transpose({semis:+d}) pushes pitch {n.pitch} out of 0..127")
-            notes.append(n.model_copy(deep=True, update={"pitch": new_pitch}))
-        return self._spawn(notes=notes)
+
+        def _tx(src: list[NoteEvent]) -> list[NoteEvent]:
+            out: list[NoteEvent] = []
+            for n in src:
+                new_pitch = n.pitch + semis
+                if not 0 <= new_pitch <= 127:
+                    raise ValueError(f"transpose({semis:+d}) pushes pitch {n.pitch} out of 0..127")
+                out.append(n.model_copy(deep=True, update={"pitch": new_pitch}))
+            return out
+
+        return self._spawn(
+            notes=_tx(self.notes),
+            tracks={k: _tx(v) for k, v in self.tracks.items()},
+        )
 
     def shift(self, beats: float = 0.0, **kwargs: Any) -> Pattern:
         """Move every event by `beats` (alias: offset_beats). Notes landing < 0 raise."""
@@ -282,12 +335,18 @@ class Pattern:
                 raise TypeError(f"shift(): unknown arguments {sorted(unknown)}")
             beats = float(next(iter(kwargs.values())))
         delta = float(beats)
-        notes: list[NoteEvent] = []
-        for n in self.notes:
-            new_start = n.start_beat + delta
-            if new_start < 0.0:
-                raise ValueError(f"shift({delta:+g}) moves note at beat {n.start_beat} below 0")
-            notes.append(n.model_copy(deep=True, update={"start_beat": new_start}))
+
+        def _sh(src: list[NoteEvent]) -> list[NoteEvent]:
+            out: list[NoteEvent] = []
+            for n in src:
+                new_start = n.start_beat + delta
+                if new_start < 0.0:
+                    raise ValueError(f"shift({delta:+g}) moves note at beat {n.start_beat} below 0")
+                out.append(n.model_copy(deep=True, update={"start_beat": new_start}))
+            return out
+
+        notes = _sh(self.notes)
+        tracks = {k: _sh(v) for k, v in self.tracks.items()}
         cc: list[CCEvent] = []
         for e in self.cc_events:
             new_beat = e.beat + delta
@@ -303,7 +362,7 @@ class Pattern:
         length = None if self.length_beats is None else self.length_beats + delta
         if length is not None and length < 0.0:
             raise ValueError(f"shift({delta:+g}) makes length_beats negative ({length})")
-        return self._spawn(notes=notes, cc_events=cc, pitch_bends=bends, length_beats=length)
+        return self._spawn(notes=notes, cc_events=cc, pitch_bends=bends, length_beats=length, tracks=tracks)
 
     def repeat(self, times: int, *, gap_beats: float = 0.0) -> Pattern:
         """Tile this pattern `times` times in total (original first), `gap_beats` between copies."""
@@ -311,6 +370,7 @@ class Pattern:
             raise ValueError(f"repeat(times) requires times >= 1, got {times}")
         span = self.end_beat + float(gap_beats)
         notes: list[NoteEvent] = []
+        tracks: dict[str, list[NoteEvent]] = {k: [] for k in self.tracks}
         cc: list[CCEvent] = []
         bends: list[PitchBendEvent] = []
         for i in range(int(times)):
@@ -318,16 +378,26 @@ class Pattern:
             notes.extend(
                 n.model_copy(deep=True, update={"start_beat": n.start_beat + off}) for n in self.notes
             )
+            for k, lane in self.tracks.items():
+                tracks[k].extend(
+                    n.model_copy(deep=True, update={"start_beat": n.start_beat + off}) for n in lane
+                )
             cc.extend(e.model_copy(deep=True, update={"beat": e.beat + off}) for e in self.cc_events)
             bends.extend(e.model_copy(deep=True, update={"beat": e.beat + off}) for e in self.pitch_bends)
         length = None if self.length_beats is None else times * self.length_beats + (times - 1) * float(gap_beats)
-        out = self._spawn(notes=notes, cc_events=cc, pitch_bends=bends, length_beats=length)
+        for lane in tracks.values():
+            lane.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+        out = self._spawn(notes=notes, cc_events=cc, pitch_bends=bends, length_beats=length, tracks=tracks)
         out.notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
         return out
 
     def slice(self, start_beat: float, end_beat: float) -> Pattern:
         """Extract ``[start_beat, end_beat)`` as a new Pattern rebased to beat 0 (notes trimmed)."""
         notes = slice_notes_to_window(self.notes, float(start_beat), float(end_beat))
+        tracks = {
+            k: slice_notes_to_window(v, float(start_beat), float(end_beat))
+            for k, v in self.tracks.items()
+        }
         cc = [
             e.model_copy(deep=True, update={"beat": e.beat - float(start_beat)})
             for e in self.cc_events
@@ -344,20 +414,28 @@ class Pattern:
             cc_events=cc,
             pitch_bends=bends,
             length_beats=max(0.0, float(end_beat) - float(start_beat)),
+            tracks=tracks,
         )
 
     def merge(self, other: Pattern, *more: Pattern) -> Pattern:
         """Union of this pattern's events with `other` (and any further Patterns)."""
         notes = [n.model_copy(deep=True) for n in self.notes]
+        tracks: dict[str, list[NoteEvent]] = {
+            k: [n.model_copy(deep=True) for n in v] for k, v in self.tracks.items()
+        }
         cc = [e.model_copy(deep=True) for e in self.cc_events]
         bends = [e.model_copy(deep=True) for e in self.pitch_bends]
         for pat in (other, *more):
             if not isinstance(pat, Pattern):
                 raise TypeError(f"merge() expected Pattern, got {type(pat).__name__}")
             notes.extend(n.model_copy(deep=True) for n in pat.notes)
+            for k, lane in pat.tracks.items():
+                tracks.setdefault(k, []).extend(n.model_copy(deep=True) for n in lane)
             cc.extend(e.model_copy(deep=True) for e in pat.cc_events)
             bends.extend(e.model_copy(deep=True) for e in pat.pitch_bends)
         notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+        for lane in tracks.values():
+            lane.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
         cc.sort(key=lambda e: e.beat)
         bends.sort(key=lambda e: e.beat)
         pats = (self, other, *more)
@@ -367,7 +445,7 @@ class Pattern:
             )
         else:
             length = None
-        return self._spawn(notes=notes, cc_events=cc, pitch_bends=bends, length_beats=length)
+        return self._spawn(notes=notes, cc_events=cc, pitch_bends=bends, length_beats=length, tracks=tracks)
 
     def humanize(
         self,
@@ -393,20 +471,27 @@ class Pattern:
         if kwargs:
             raise TypeError(f"humanize(): unknown arguments {sorted(kwargs)}")
         rng = np.random.default_rng(seed)
-        notes: list[NoteEvent] = []
-        for n in self.notes:
-            dt = float(rng.uniform(-timing_beats, timing_beats)) if timing_beats > 0 else 0.0
-            dv = int(rng.integers(-velocity_range, velocity_range + 1)) if velocity_range > 0 else 0
-            notes.append(
-                n.model_copy(
-                    deep=True,
-                    update={
-                        "start_beat": max(0.0, n.start_beat + dt),
-                        "velocity": int(np.clip(n.velocity + dv, 1, 127)),
-                    },
+
+        def _hum(src: list[NoteEvent]) -> list[NoteEvent]:
+            out: list[NoteEvent] = []
+            for n in src:
+                dt = float(rng.uniform(-timing_beats, timing_beats)) if timing_beats > 0 else 0.0
+                dv = int(rng.integers(-velocity_range, velocity_range + 1)) if velocity_range > 0 else 0
+                out.append(
+                    n.model_copy(
+                        deep=True,
+                        update={
+                            "start_beat": max(0.0, n.start_beat + dt),
+                            "velocity": int(np.clip(n.velocity + dv, 1, 127)),
+                        },
+                    )
                 )
-            )
-        return self._spawn(notes=notes)
+            return out
+
+        return self._spawn(
+            notes=_hum(self.notes),
+            tracks={k: _hum(v) for k, v in self.tracks.items()},
+        )
 
     def quantize(
         self,
@@ -421,13 +506,20 @@ class Pattern:
         if step <= 0:
             raise ValueError(f"quantize step must be > 0, got {step}")
         s = float(np.clip(strength, 0.0, 1.0))
-        notes: list[NoteEvent] = []
-        for n in self.notes:
-            snapped = round(n.start_beat / step) * step
-            new_start = max(0.0, n.start_beat + (snapped - n.start_beat) * s)
-            notes.append(n.model_copy(deep=True, update={"start_beat": float(new_start)}))
-        notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
-        return self._spawn(notes=notes)
+
+        def _q(src: list[NoteEvent]) -> list[NoteEvent]:
+            out: list[NoteEvent] = []
+            for n in src:
+                snapped = round(n.start_beat / step) * step
+                new_start = max(0.0, n.start_beat + (snapped - n.start_beat) * s)
+                out.append(n.model_copy(deep=True, update={"start_beat": float(new_start)}))
+            out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+            return out
+
+        return self._spawn(
+            notes=_q(self.notes),
+            tracks={k: _q(v) for k, v in self.tracks.items()},
+        )
 
     def resolve_chance(self, seed: int = 0) -> Pattern:
         """Resolve seeded per-note `chance` filtering and `velocity_range` jitter.
@@ -436,18 +528,25 @@ class Pattern:
         ``chance == 1.0`` and ``velocity_range == 0`` always pass unchanged.
         """
         rng = np.random.default_rng(seed)
-        notes: list[NoteEvent] = []
-        for n in self.sorted_notes():
-            if n.chance < 1.0 and float(rng.random()) >= n.chance:
-                continue
-            vel = n.velocity
-            if n.velocity_range > 0:
-                vel = int(np.clip(vel + int(rng.integers(-n.velocity_range, n.velocity_range + 1)), 1, 127))
-            if vel != n.velocity:
-                notes.append(n.model_copy(deep=True, update={"velocity": vel}))
-            else:
-                notes.append(n.model_copy(deep=True))
-        return self._spawn(notes=notes)
+
+        def _res(src: list[NoteEvent]) -> list[NoteEvent]:
+            out: list[NoteEvent] = []
+            for n in sorted(src, key=lambda e: (e.start_beat, e.pitch, e.channel)):
+                if n.chance < 1.0 and float(rng.random()) >= n.chance:
+                    continue
+                vel = n.velocity
+                if n.velocity_range > 0:
+                    vel = int(np.clip(vel + int(rng.integers(-n.velocity_range, n.velocity_range + 1)), 1, 127))
+                if vel != n.velocity:
+                    out.append(n.model_copy(deep=True, update={"velocity": vel}))
+                else:
+                    out.append(n.model_copy(deep=True))
+            return out
+
+        return self._spawn(
+            notes=_res(self.notes),
+            tracks={k: _res(v) for k, v in self.tracks.items()},
+        )
 
     # -- generators ---------------------------------------------------------
     @classmethod

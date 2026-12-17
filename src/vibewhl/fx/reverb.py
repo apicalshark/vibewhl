@@ -162,6 +162,45 @@ def _load_ir_channels(ir_path: str | Path) -> np.ndarray:
     return arr
 
 
+def stereo_ir_to_true_stereo(
+    ir: np.ndarray,
+    *,
+    crossfeed: float = 0.55,
+    cross_delay_ms: float = 7.5,
+) -> np.ndarray:
+    """Promote a 2-channel stereo IR ``(2, M)`` to a 4-channel ``[LL, LR, RL, RR]`` matrix.
+
+    Uses slightly asymmetric cross-channel reflection delays and preserves total
+    IR energy so wet level matches the original 2-channel IR. If ``ir`` is
+    already 4-channel, it is returned unchanged.
+    """
+    arr = np.asarray(ir, dtype=np.float32)
+    if arr.ndim == 2 and arr.shape[0] == 4:
+        return arr
+    if arr.ndim != 2 or arr.shape[0] != 2:
+        raise ValueError(f"stereo_ir_to_true_stereo expects shape (2, M) or (4, M), got {arr.shape}")
+    m = arr.shape[1]
+    if m == 0:
+        return np.zeros((4, 0), dtype=np.float32)
+    cf = float(np.clip(crossfeed, 0.0, 1.0))
+    d_lr = min(m - 1, max(1, round(cross_delay_ms * 1e-3 * SAMPLE_RATE)))
+    d_rl = min(m - 1, max(1, round(cross_delay_ms * 1.17 * 1e-3 * SAMPLE_RATE)))
+    ll = arr[0].copy()
+    rr = arr[1].copy()
+    lr = np.zeros(m, dtype=np.float32)
+    rl = np.zeros(m, dtype=np.float32)
+    if d_lr < m:
+        lr[d_lr:] = cf * arr[1, : m - d_lr]
+    if d_rl < m:
+        rl[d_rl:] = cf * arr[0, : m - d_rl]
+    matrix = np.vstack([ll, lr, rl, rr]).astype(np.float32)
+    orig_energy = float(np.sum(arr.astype(np.float64) ** 2))
+    mat_energy = float(np.sum(matrix.astype(np.float64) ** 2))
+    if orig_energy > 1e-12 and mat_energy > 1e-12:
+        matrix *= float(np.sqrt(orig_energy / mat_energy))
+    return matrix
+
+
 def _apply_ir(
     buf: AudioBuffer,
     ir: np.ndarray,
@@ -226,6 +265,8 @@ def convolve_reverb(
 
     if resolved_ir_path is not None:
         ir = _load_ir_channels(resolved_ir_path)
+        if ir_name is not None and true_stereo and ir.shape[0] == 2:
+            ir = stereo_ir_to_true_stereo(ir)
     else:
         # Generated IRs use the true-stereo matrix unless explicitly disabled.
         ir = generate_ir(

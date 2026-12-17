@@ -54,6 +54,7 @@ class PatternClip(Clip):
     mute: bool = False
     follow_chords: bool = False
     seed: int = 0
+    track_lane: str | None = None
 
     def __post_init__(self) -> None:
         self.start_beat = _validate_start("PatternClip.start_beat", self.start_beat)
@@ -94,7 +95,7 @@ def _seconds_to_beats(timeline: Timeline, seconds: float) -> float:
 
 
 def _apply_warp(buf: AudioBuffer, markers: list[tuple[float, float]]) -> AudioBuffer:
-    """Piecewise-linear time warp. Markers are (source_sec, dest_sec) on the trimmed segment."""
+    """Pitch-preserving piecewise time warp. Markers are (source_sec, dest_sec) on the trimmed segment."""
     if len(markers) < 2:
         raise ValueError("AudioClip warp_markers requires at least 2 (source_sec, dest_sec) points")
     src_times = np.array([m[0] for m in markers], dtype=np.float64)
@@ -104,11 +105,34 @@ def _apply_warp(buf: AudioBuffer, markers: list[tuple[float, float]]) -> AudioBu
     out_len = round(float(dst_times[-1]) * SAMPLE_RATE)
     if out_len <= 0:
         return AudioBuffer.silence(0)
-    src_t = np.arange(buf.num_samples, dtype=np.float64) / SAMPLE_RATE
-    out_t = np.arange(out_len, dtype=np.float64) / SAMPLE_RATE
-    mapped = np.interp(out_t, dst_times, src_times)
-    out = np.vstack([np.interp(mapped, src_t, buf.data[ch].astype(np.float64)) for ch in range(2)])
-    return AudioBuffer(out.astype(np.float32))
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(out_len)
+
+    from vibewhl.instruments.sampler import time_stretch
+
+    out = np.zeros((2, out_len), dtype=np.float32)
+    for i in range(len(markers) - 1):
+        s0 = max(0, min(buf.num_samples, round(float(src_times[i]) * SAMPLE_RATE)))
+        s1 = max(s0, min(buf.num_samples, round(float(src_times[i + 1]) * SAMPLE_RATE)))
+        d0 = max(0, min(out_len, round(float(dst_times[i]) * SAMPLE_RATE)))
+        d1 = max(d0, min(out_len, round(float(dst_times[i + 1]) * SAMPLE_RATE)))
+        src_len = s1 - s0
+        dst_len = d1 - d0
+        if src_len <= 0 or dst_len <= 0:
+            continue
+        piece = AudioBuffer(buf.data[:, s0:s1].copy())
+        rate = src_len / dst_len
+        if abs(rate - 1.0) <= 1e-6:
+            seg = piece.pad_or_trim(dst_len)
+        elif src_len >= 256 and dst_len >= 256:
+            seg = time_stretch(piece, rate=rate).pad_or_trim(dst_len)
+        else:
+            src_idx = np.linspace(0.0, float(src_len - 1), num=dst_len, dtype=np.float64)
+            base_idx = np.arange(src_len, dtype=np.float64)
+            interp = np.vstack([np.interp(src_idx, base_idx, piece.data[ch].astype(np.float64)) for ch in range(2)])
+            seg = AudioBuffer(interp.astype(np.float32))
+        out[:, d0:d1] = seg.data
+    return AudioBuffer(out)
 
 
 @dataclass
@@ -466,6 +490,7 @@ def expand_pattern_clip(
     chord_lane: ChordLane | None = None,
     *,
     follow_chords: bool = False,
+    track_name: str | None = None,
 ) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
     """Absolute-beat notes/CC/bends for a PatternClip (transpose/gain/chance/follow applied)."""
     if clip.mute:
@@ -473,7 +498,12 @@ def expand_pattern_clip(
     assert isinstance(clip.pattern, Pattern)
     length = clip.effective_length_beats
     resolved = clip.pattern.resolve_chance(seed=clip.seed)
-    notes = slice_notes_to_window(resolved.notes, float(clip.offset_beats), float(clip.offset_beats) + length)
+    lane_key = clip.track_lane or track_name
+    if resolved.tracks:
+        raw_notes = resolved.tracks.get(lane_key, []) if lane_key is not None else list(resolved.notes)
+    else:
+        raw_notes = resolved.notes
+    notes = slice_notes_to_window(raw_notes, float(clip.offset_beats), float(clip.offset_beats) + length)
     scale = float(10.0 ** (float(clip.gain_db) / 20.0))
     out: list[NoteEvent] = []
     for n in notes:

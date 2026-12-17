@@ -17,10 +17,7 @@ Run:
 
 from __future__ import annotations
 
-import os
-import shutil
-import stat
-import tempfile
+import math
 from pathlib import Path
 
 import numpy as np
@@ -31,6 +28,7 @@ from vibewhl import (
     SAMPLE_RATE,
     SFX,
     AudioBuffer,
+    AudioClip,
     AutomationLane,
     Chord,
     DrumKit,
@@ -72,42 +70,6 @@ TOTAL_BARS = MUSICAL_BARS + (PRE_ROLL_BEATS / BEATS_PER_BAR)  # 117.5 bars (~152
 OUT_DIR = Path("outputs/circus_rave_benchmark")
 
 
-def _publish_verified_bundle(staged_dir: Path, output_dir: Path) -> None:
-    """Publish a validated mix and its stems together, restoring the old bundle on failure."""
-    output_dir.parent.mkdir(parents=True, exist_ok=True)
-    publish_dir = Path(tempfile.mkdtemp(prefix=f".{output_dir.name}-publish-", dir=output_dir.parent))
-    backup_dir = Path(tempfile.mkdtemp(prefix=f".{output_dir.name}-previous-", dir=output_dir.parent))
-    backup_dir.rmdir()
-    moved_previous = False
-    try:
-        shutil.copy2(staged_dir / "mix.wav", publish_dir / "mix.wav")
-        shutil.copytree(staged_dir / "stems", publish_dir / "stems")
-        if output_dir.exists():
-            publish_dir.chmod(stat.S_IMODE(output_dir.stat().st_mode))
-            existing_mix = output_dir / "mix.wav"
-            if existing_mix.exists():
-                (publish_dir / "mix.wav").chmod(stat.S_IMODE(existing_mix.stat().st_mode))
-        if backup_dir.exists():
-            shutil.rmtree(backup_dir)
-        if output_dir.exists():
-            os.replace(output_dir, backup_dir)
-            moved_previous = True
-        try:
-            os.replace(publish_dir, output_dir)
-        except BaseException:
-            if moved_previous:
-                os.replace(backup_dir, output_dir)
-                moved_previous = False
-            raise
-        if moved_previous:
-            shutil.rmtree(backup_dir)
-            moved_previous = False
-    finally:
-        if publish_dir.exists():
-            shutil.rmtree(publish_dir)
-        if moved_previous and backup_dir.exists() and not output_dir.exists():
-            os.replace(backup_dir, output_dir)
-
 # Section start bars (0-indexed musical bars)
 INTRO_BAR = 0
 V1_BAR = 8
@@ -147,24 +109,27 @@ def n(pitch: str | int, start: float, dur: float, vel: int = 108) -> NoteEvent:
 
 
 def place(
-    canvas: np.ndarray,
+    clips: list[AudioClip],
     clip: AudioBuffer,
-    tl: Timeline,
+    _tl: Timeline,
     start_beat: float,
     gain: float = 1.0,
     pan: float = 0.0,
 ) -> None:
-    """Mix a one-shot AudioBuffer into a stereo `(2, N)` float32 canvas at `start_beat`."""
-    idx = max(0, tl.beats_to_samples(start_beat))
-    if idx >= canvas.shape[1] or clip.num_samples == 0:
+    """Append a one-shot AudioBuffer onto an AudioClip lane at `start_beat`."""
+    if clip.num_samples == 0:
         return
-    end = min(canvas.shape[1], idx + clip.num_samples)
-    seg = end - idx
-    angle = (float(np.clip(pan, -1.0, 1.0)) + 1.0) * 0.25 * np.pi
-    gl = float(np.cos(angle) * np.sqrt(2.0)) * gain
-    gr = float(np.sin(angle) * np.sqrt(2.0)) * gain
-    canvas[0, idx:end] += clip.data[0, :seg] * gl
-    canvas[1, idx:end] += clip.data[1, :seg] * gr
+    clips.append(
+        AudioClip(
+            source=clip,
+            start_beat=max(0.0, float(start_beat)),
+            gain_db=20.0 * math.log10(max(float(gain), 1e-6)),
+            pan=float(np.clip(pan, -1.0, 1.0)),
+            fade_in_ms=0.0,
+            fade_out_ms=0.0,
+            declick=False,
+        )
+    )
 
 
 def _circus_riff_melody(start_bar: int, transpose: int = 0) -> list[NoteEvent]:
@@ -426,7 +391,6 @@ def main() -> None:
     )
     tl = session.timeline
     dur_sec = tl.bars_to_seconds(TOTAL_BARS)
-    total_samples = tl.seconds_to_samples(dur_sec)
 
     # =========================================================================
     # 1. NOTE LISTS FOR ALL INSTRUMENT LANES
@@ -460,9 +424,9 @@ def main() -> None:
     bridge_arp_notes: list[NoteEvent] = []
 
     # SFX stereo canvases
-    sfx_front = np.zeros((2, total_samples), dtype=np.float32)  # Transitions, cartoon, quiz, siren
-    sfx_v2 = np.zeros((2, total_samples), dtype=np.float32)  # Verse 2 coin pendulum (routed to Tape Stop!)
-    sfx_rumble = np.zeros((2, total_samples), dtype=np.float32)  # Verse 2 Oppression rumble
+    sfx_front: list[AudioClip] = []  # Transitions, cartoon, quiz, siren
+    sfx_v2: list[AudioClip] = []  # Verse 2 coin pendulum (routed to Tape Stop!)
+    sfx_rumble: list[AudioClip] = []  # Verse 2 Oppression rumble
 
     # =========================================================================
     # SECTION 1: INTRO (Bars 0-7 | Db Major | Energy 95% -> 30%)
@@ -1632,13 +1596,13 @@ def main() -> None:
         bus="verse2_bus",
         sends={"dark_verb": -5.0},
     )
-    session.add_track("v2_coin_pendulum", AudioBuffer(sfx_v2), gain_db=+3.0, bus="verse2_bus", sends={"dark_verb": -8.0})
-    session.add_track("v2_rumble", AudioBuffer(sfx_rumble), gain_db=-6.0, fx=FXChain().highpass(42.0).lowpass(110.0), bus="verse2_bus")
+    session.add_track("v2_coin_pendulum", clips=sfx_v2, gain_db=+3.0, bus="verse2_bus", sends={"dark_verb": -8.0})
+    session.add_track("v2_rumble", clips=sfx_rumble, gain_db=-6.0, fx=FXChain().highpass(42.0).lowpass(110.0), bus="verse2_bus")
 
     # Front SFX & Ear Candy Track (bypasses music_gate & BPF so Reverse Suck, Siren, Cartoon SFX shine, warm & ear-safe!)
     session.add_track(
         "sfx_front",
-        AudioBuffer(sfx_front),
+        clips=sfx_front,
         gain_db=0.0,
         fx=FXChain().add_stage(de_harsh_eq).peak_eq(3200.0, -3.0, q=1.5).lowpass(6200.0),
         bus="master",
@@ -1726,38 +1690,34 @@ def main() -> None:
     # mastering (removing any multiband IIR crossover ring so audio hits exact
     # 0.0 by +44ms); the verified render is staged before its files are published.
     post_cut = FXChain().hard_cut(cut_beat=tutti_beat + (0.036 / tl.seconds_per_beat), timeline=tl, fade_ms=8.0)
-    OUT_DIR.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".circus-rave-", dir=OUT_DIR.parent) as temp_dir:
-        staged_dir = Path(temp_dir) / "render"
-        bundle = session.render(
-            staged_dir,
-            target_lufs=-5.8,
-            ceiling_dbtp=-1.0,
-            master_look="balanced",
-            post_master_fx=post_cut,
-        )
-        final_mix = bundle.mix
+    # Session.render() stages mix.wav and stems atomically and applies post_master_fx
+    # after mastering with true-peak re-verification.
+    bundle = session.render(
+        OUT_DIR,
+        target_lufs=-5.8,
+        ceiling_dbtp=-1.0,
+        master_look="balanced",
+        post_master_fx=post_cut,
+    )
+    final_mix = bundle.mix
+    final_mix_path = OUT_DIR / "mix.wav"
 
-        # Verify the complete staged render before publishing any output files.
-        meter = pyln.Meter(SAMPLE_RATE)
-        final_lufs = float(meter.integrated_loudness(final_mix.to_frames_channels()))
-        final_tp_dbtp = float(measure_true_peak_dbtp(final_mix))
-        tutti_idx = tl.beats_to_samples(tutti_beat)
-        cut_50ms_idx = min(final_mix.num_samples, tutti_idx + round(0.050 * SAMPLE_RATE))
-        max_after_50ms = (
-            float(np.max(np.abs(final_mix.data[:, cut_50ms_idx:])))
-            if cut_50ms_idx < final_mix.num_samples
-            else 0.0
-        )
-        if not np.isfinite(final_lufs):
-            raise RuntimeError(f"Post-cut LUFS is not finite: {final_lufs}")
-        if final_tp_dbtp > -1.0:
-            raise RuntimeError(f"Post-cut true peak {final_tp_dbtp:.2f} dBTP exceeds -1.0 dBTP ceiling")
-        if max_after_50ms != 0.0:
-            raise RuntimeError(f"Post-cut Outro tail after +50 ms is non-zero: {max_after_50ms:.3e}")
-
-        _publish_verified_bundle(staged_dir, OUT_DIR)
-        final_mix_path = OUT_DIR / "mix.wav"
+    meter = pyln.Meter(SAMPLE_RATE)
+    final_lufs = float(meter.integrated_loudness(final_mix.to_frames_channels()))
+    final_tp_dbtp = float(measure_true_peak_dbtp(final_mix))
+    tutti_idx = tl.beats_to_samples(tutti_beat)
+    cut_50ms_idx = min(final_mix.num_samples, tutti_idx + round(0.050 * SAMPLE_RATE))
+    max_after_50ms = (
+        float(np.max(np.abs(final_mix.data[:, cut_50ms_idx:])))
+        if cut_50ms_idx < final_mix.num_samples
+        else 0.0
+    )
+    if not np.isfinite(final_lufs):
+        raise RuntimeError(f"Post-cut LUFS is not finite: {final_lufs}")
+    if final_tp_dbtp > -1.0:
+        raise RuntimeError(f"Post-cut true peak {final_tp_dbtp:.2f} dBTP exceeds -1.0 dBTP ceiling")
+    if max_after_50ms != 0.0:
+        raise RuntimeError(f"Post-cut Outro tail after +50 ms is non-zero: {max_after_50ms:.3e}")
 
     print(
         f"Rendered Circus Rave Benchmark: {final_mix_path} "

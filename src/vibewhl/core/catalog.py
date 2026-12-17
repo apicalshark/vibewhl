@@ -205,7 +205,7 @@ def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             "parameters": _param_meta(StudioBundle.__init__),
             "render_parameters": [],
             "render_kind": "named_methods",
-            "description": "Studio/cinematic SF2 stems with baked channel FX (named methods).",
+            "description": "Dry studio/cinematic SF2 & SFZ instruments (named methods; pair with FXChain/configure_genre_console).",
         },
     }
     if query:

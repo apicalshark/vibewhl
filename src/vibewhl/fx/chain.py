@@ -1462,9 +1462,32 @@ class FXChain:
         out = dry_aligned.data.astype(np.float32) * (1.0 - m) + wet_aligned.data.astype(np.float32) * m
         return AudioBuffer(out.astype(np.float32))
 
-    def _process_stage(self, stage: FXStage, current: AudioBuffer) -> AudioBuffer:
+    def _process_stage(
+        self,
+        stage: FXStage,
+        current: AudioBuffer,
+        *,
+        sidechain_trigger: AudioBuffer | None = None,
+    ) -> AudioBuffer:
         if not stage.enabled or stage.mix <= 0.0 or current.num_samples == 0:
             return current
+        if (
+            sidechain_trigger is not None
+            and stage.name == "dynamic_eq"
+            and stage.params.get("trigger") is None
+        ):
+            wet = _ext_fx.dynamic_eq(
+                current,
+                freq_hz=float(stage.params.get("freq_hz", 3200.0)),
+                q=float(stage.params.get("q", 1.4)),
+                threshold_db=float(stage.params.get("threshold_db", -24.0)),
+                max_cut_db=float(stage.params.get("max_cut_db", 5.0)),
+                ratio=float(stage.params.get("ratio", 3.0)),
+                attack_ms=float(stage.params.get("attack_ms", 8.0)),
+                release_ms=float(stage.params.get("release_ms", 90.0)),
+                trigger=sidechain_trigger,
+            )
+            return self._apply_stage_mix(stage, current, wet)
         return stage.process(current)
 
     def _process_stage_modulated(
@@ -1704,6 +1727,7 @@ class FXChain:
         *,
         param_curves: dict[Any, dict[str, Any]] | None = None,
         timeline: Timeline | None = None,
+        sidechain_trigger: AudioBuffer | None = None,
     ) -> AudioBuffer:
         """Process ``buf`` through all active stages in order.
 
@@ -1743,7 +1767,7 @@ class FXChain:
                 pb_batch.append(stage.processor)
             else:
                 _flush_pb()
-                current = self._process_stage(stage, current)
+                current = self._process_stage(stage, current, sidechain_trigger=sidechain_trigger)
 
         _flush_pb()
         return current
@@ -1754,8 +1778,14 @@ class FXChain:
         *,
         param_curves: dict[Any, dict[str, Any]] | None = None,
         timeline: Timeline | None = None,
+        sidechain_trigger: AudioBuffer | None = None,
     ) -> AudioBuffer:
-        return self.process(buf, param_curves=param_curves, timeline=timeline)
+        return self.process(
+            buf,
+            param_curves=param_curves,
+            timeline=timeline,
+            sidechain_trigger=sidechain_trigger,
+        )
 
 
 class _ParallelDescriptor:

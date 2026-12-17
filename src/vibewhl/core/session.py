@@ -368,6 +368,55 @@ class Session:
             raise KeyError(f"Unknown track '{track_name}'. Add it with add_track() first.")
         return self.playlist.add_clip(track_name, clip)
 
+    def place_pattern(
+        self,
+        pattern: Pattern,
+        start_beat: float,
+        *,
+        tracks: Sequence[str] | Mapping[str, str] | None = None,
+        length_beats: float | None = None,
+        offset_beats: float = 0.0,
+        gain_db: float = 0.0,
+        transpose: int = 0,
+        follow_chords: bool = False,
+        mute: bool = False,
+        seed: int = 0,
+    ) -> list[PatternClip]:
+        """Place a single-track or multi-track Pattern onto one or more Session Tracks."""
+        if pattern.tracks:
+            if tracks is None:
+                lane_to_track = {lane: lane for lane in pattern.tracks}
+            elif isinstance(tracks, Mapping):
+                lane_to_track = {str(k): str(v) for k, v in tracks.items()}
+            else:
+                lane_to_track = {str(name): str(name) for name in tracks}
+        else:
+            if not tracks or isinstance(tracks, Mapping):
+                raise ValueError(
+                    "place_pattern() requires tracks=[...] for a single-track Pattern"
+                )
+            lane_to_track = {str(name): str(name) for name in tracks}
+
+        placed: list[PatternClip] = []
+        for lane_name, target_track in lane_to_track.items():
+            if target_track not in self.tracks:
+                raise KeyError(f"Unknown Track '{target_track}' in place_pattern()")
+            clip = PatternClip(
+                pattern=pattern,
+                start_beat=float(start_beat),
+                length_beats=length_beats,
+                offset_beats=offset_beats,
+                gain_db=gain_db,
+                transpose=transpose,
+                follow_chords=follow_chords,
+                mute=mute,
+                seed=seed,
+                track_lane=lane_name if pattern.tracks else None,
+            )
+            self.add_clip(target_track, clip)
+            placed.append(clip)
+        return placed
+
     def _merged_clips(self, track: Track) -> list[Clip]:
         """Track.clips + playlist clips for the track, deduped by identity, sorted."""
         seen: set[int] = set()
@@ -437,6 +486,7 @@ class Session:
                     pc,
                     chord_lane=self.playlist.chord_lane if follow else None,
                     follow_chords=follow,
+                    track_name=track.name,
                 )
                 notes.extend(e for e in n if float(e.start_beat) < total_beats)
                 cc_events.extend(cc)
@@ -766,8 +816,11 @@ class Session:
     _PARAM_WIDTH: ClassVar[frozenset[str]] = frozenset({"width", "stereo_width"})
 
     def _stage_names(self, owner_kind: str, owner: str) -> list[str]:
-        obj = self.tracks.get(owner) if owner_kind == "track" else self.buses.get(owner)
-        chain = getattr(obj, "fx", None) if obj is not None else None
+        if owner_kind == "master":
+            chain = self.master_fx
+        else:
+            obj = self.tracks.get(owner) if owner_kind == "track" else self.buses.get(owner)
+            chain = getattr(obj, "fx", None) if obj is not None else None
         if chain is None:
             return []
         names: list[str] = []
@@ -812,10 +865,15 @@ class Session:
         stage_spec: str | None,
         param: str | None,
     ) -> tuple[int, str]:
-        obj = self.tracks.get(owner) if owner_kind == "track" else self.buses.get(owner)
-        if obj is None or obj.fx is None:
-            raise ValueError(f"Target owner '{owner}' has no FXChain to target")
-        chain = obj.fx
+        if owner_kind == "master":
+            chain = self.master_fx
+            if chain is None:
+                raise ValueError("Target owner 'master' has no master_fx FXChain to target")
+        else:
+            obj = self.tracks.get(owner) if owner_kind == "track" else self.buses.get(owner)
+            if obj is None or obj.fx is None:
+                raise ValueError(f"Target owner '{owner}' has no FXChain to target")
+            chain = obj.fx
         if param is None or not str(param).strip():
             raise ValueError(
                 f"FX target on '{owner}' must include a parameter, e.g. 'fx:0.feedback'"
@@ -869,27 +927,35 @@ class Session:
         if not raw:
             raise ValueError("Universal target cannot be empty")
         forced: str | None = None
-        m = re.match(r"^(track|bus|aux):", raw, flags=re.IGNORECASE)
-        if m:
-            tag = m.group(1).lower()
-            forced = "bus" if tag == "aux" else tag
-            raw = raw[m.end() :]
         owner_kind: str | None = None
         owner: str | None = None
         rest = raw
-        candidates: list[tuple[str, str]] = []
-        if forced in (None, "track"):
-            candidates.extend(("track", n) for n in self.tracks)
-        if forced in (None, "bus"):
-            candidates.extend(("bus", n) for n in self.buses)
-        candidates.sort(key=lambda item: len(item[1]), reverse=True)
-        for kind, nm in candidates:
-            if raw == nm:
-                owner_kind, owner, rest = kind, nm, ""
-                break
-            if raw.startswith((nm + ".", nm + ":")):
-                owner_kind, owner, rest = kind, nm, raw[len(nm) + 1 :]
-                break
+        m = re.match(r"^(track|bus|aux|master):", raw, flags=re.IGNORECASE)
+        if m:
+            tag = m.group(1).lower()
+            if tag == "master":
+                owner_kind, owner, rest = "master", "master", raw[m.end() :]
+            else:
+                forced = "bus" if tag == "aux" else tag
+                raw = raw[m.end() :]
+                rest = raw
+        if owner is None:
+            candidates: list[tuple[str, str]] = []
+            if forced in (None, "track"):
+                candidates.extend(("track", n) for n in self.tracks)
+            if forced in (None, "bus"):
+                candidates.extend(("bus", n) for n in self.buses)
+            candidates.sort(key=lambda item: len(item[1]), reverse=True)
+            for kind, nm in candidates:
+                if raw == nm:
+                    owner_kind, owner, rest = kind, nm, ""
+                    break
+                if raw.startswith((nm + ".", nm + ":")):
+                    owner_kind, owner, rest = kind, nm, raw[len(nm) + 1 :]
+                    break
+            if owner is None and forced is None and re.match(r"^master(\.|:|$)", raw, flags=re.IGNORECASE):
+                owner_kind, owner = "master", "master"
+                rest = raw[7:] if len(raw) > 6 else ""
         if owner is None:
             first = re.split(r"[.:]", raw, maxsplit=1)[0].lower()
             param_tokens = {
@@ -938,7 +1004,12 @@ class Session:
 
         r = rest.strip()
         low = r.lower()
-        if low == "" or low in self._PARAM_GAIN:
+        if owner_kind == "master":
+            if low == "" or low in self._PARAM_GAIN or low in self._PARAM_FADER or low in self._PARAM_PAN or low in self._PARAM_WIDTH or low.startswith(("send:", "send.", "sends:", "synth:", "synth.", "inst:", "inst.", "instrument:", "instrument.")):
+                raise ValueError(
+                    f"Master target '{raw_target}' only supports master_fx stage parameters, e.g. 'master.fx:0.gain_db'"
+                )
+        elif low == "" or low in self._PARAM_GAIN:
             return owner_kind, owner, "gain_db", None
         if low in self._PARAM_FADER:
             if owner_kind != "track":
@@ -1031,6 +1102,11 @@ class Session:
         category: str,
         extra: Any,
     ) -> float:
+        if owner_kind == "master":
+            if category != "fx" or self.master_fx is None:
+                raise ValueError("Master target requires master_fx and an FX stage parameter")
+            stage_idx, param = extra
+            return float(self.master_fx.get_stage(int(stage_idx)).get_param(str(param)))
         obj = self.tracks.get(owner) if owner_kind == "track" else self.buses.get(owner)
         if obj is None:
             raise ValueError(f"Unknown {owner_kind} '{owner}'")
@@ -1080,7 +1156,7 @@ class Session:
             return "volume"
         if low == f"track:{tname}.pan":
             return "pan"
-        if not low.startswith(("track:", "bus:", "aux:", "fx:", "send:", "sends:")):
+        if not low.startswith(("track:", "bus:", "aux:", "master:", "fx:", "send:", "sends:")):
             if low.endswith("_volume"):
                 return "volume"
             if low.endswith("_pan"):
@@ -1173,11 +1249,12 @@ class Session:
                 default_owner=ctx_owner,
             )
             if category == "fx":
-                fx_chain = (
-                    self.tracks[owner].fx
-                    if owner_kind == "track"
-                    else self.buses[owner].fx
-                )
+                if owner_kind == "track":
+                    fx_chain = self.tracks[owner].fx
+                elif owner_kind == "bus":
+                    fx_chain = self.buses[owner].fx
+                else:
+                    fx_chain = self.master_fx
                 stage_index = int(extra[0])
                 if (
                     fx_chain is not None
@@ -1469,6 +1546,7 @@ class Session:
         for name, t in self.tracks.items():
             tracks[name] = {
                 "gain_db": t.gain_db,
+                "fader_db": t.fader_db,
                 "pan": t.pan,
                 "width": t.width,
                 "bus": t.bus,
@@ -1523,6 +1601,9 @@ class Session:
                     "sends": self._sends_for_inspect(b.sends),
                     "output_bus": b.output_bus,
                     "mute": b.mute,
+                    "has_volume_automation": b.volume_automation is not None,
+                    "has_pan_automation": b.pan_automation is not None,
+                    "has_width_automation": b.width_automation is not None,
                     "has_modulations": bool(b.modulations),
                     "fx_stages": self._fx_stage_names(b.fx),
                 }
@@ -1533,14 +1614,41 @@ class Session:
                 for s in self.sidechains
             ],
             "modulations": [
-                {
-                    "target": r.target,
-                    "source": type(r.source).__name__ if r.source is not None else None,
-                    "depth": r.depth,
-                    "mode": r.mode or "auto",
-                    "enabled": r.enabled,
-                }
-                for r in self.modulations
+                *[
+                    {
+                        "owner": "session",
+                        "target": r.target,
+                        "source": type(r.source).__name__ if r.source is not None else None,
+                        "depth": r.depth,
+                        "mode": r.mode or "auto",
+                        "enabled": r.enabled,
+                    }
+                    for r in self.modulations
+                ],
+                *[
+                    {
+                        "owner": f"track:{t.name}",
+                        "target": r.target,
+                        "source": type(r.source).__name__ if r.source is not None else None,
+                        "depth": r.depth,
+                        "mode": r.mode or "auto",
+                        "enabled": r.enabled,
+                    }
+                    for t in self.tracks.values()
+                    for r in t.modulations
+                ],
+                *[
+                    {
+                        "owner": f"bus:{b.name}",
+                        "target": r.target,
+                        "source": type(r.source).__name__ if r.source is not None else None,
+                        "depth": r.depth,
+                        "mode": r.mode or "auto",
+                        "enabled": r.enabled,
+                    }
+                    for b in self.buses.values()
+                    for r in b.modulations
+                ],
             ],
             "master_fx_stages": self._fx_stage_names(self.master_fx),
             "post_master_fx_stages": self._fx_stage_names(self.post_master_fx),
@@ -1567,6 +1675,67 @@ class Session:
                 ],
             },
         }
+
+    def inspect_text(self) -> str:
+        """Return a compact, human-readable text summary of ``self.inspect()``."""
+        info = self.inspect()
+        lines = [
+            (
+                f"Session '{info['title']}' | {info['bpm']:.1f} BPM | {info['bars']} bars "
+                f"({info['beats_per_bar']}/4, {info['duration_seconds']:.2f}s)"
+            )
+        ]
+        if info["tracks"]:
+            lines.append(f"Tracks ({len(info['tracks'])}):")
+            for name, t in info["tracks"].items():
+                flags = []
+                if t["mute"]:
+                    flags.append("M")
+                if t["solo"]:
+                    flags.append("S")
+                flag_s = f" [{','.join(flags)}]" if flags else ""
+                fx_s = f" fx={t['fx_stages']}" if t["fx_stages"] else ""
+                lines.append(
+                    f"  - {name}: bus={t['bus']} gain={t['gain_db']:+.1f}dB "
+                    f"fader={t['fader_db']:+.1f}dB pan={t['pan']:+.2f}{flag_s}{fx_s}"
+                )
+        if info["buses"]:
+            lines.append(f"Buses ({len(info['buses'])}):")
+            for name, b in info["buses"].items():
+                kind = "aux" if b["is_aux"] else "bus"
+                out_b = b["output_bus"] or "master"
+                fx_s = f" fx={b['fx_stages']}" if b["fx_stages"] else ""
+                lines.append(
+                    f"  - {name} ({kind} -> {out_b}): gain={b['gain_db']:+.1f}dB "
+                    f"pan={b['pan']:+.2f}{fx_s}"
+                )
+        if info["sidechains"]:
+            lines.append(
+                "Sidechains: "
+                + ", ".join(
+                    f"{s['trigger']}->{s['target']} ({s['ratio']}:1)" for s in info["sidechains"]
+                )
+            )
+        if info["modulations"]:
+            lines.append(f"Modulations ({len(info['modulations'])}):")
+            for m in info["modulations"]:
+                lines.append(
+                    f"  - [{m['owner']}] {m['source']} -> {m['target']} "
+                    f"(depth={m['depth']}, mode={m['mode']})"
+                )
+        if info["playlist"]["sections"]:
+            lines.append(
+                "Sections: "
+                + ", ".join(
+                    f"{s['name']}@{s['start_beat']:.1f}..{s['end_beat']:.1f}"
+                    for s in info["playlist"]["sections"]
+                )
+            )
+        if info["master_fx_stages"]:
+            lines.append(f"Master FX: {info['master_fx_stages']}")
+        if info["post_master_fx_stages"]:
+            lines.append(f"Post-Master FX: {info['post_master_fx_stages']}")
+        return "\n".join(lines)
 
     def render(
         self,
@@ -1840,6 +2009,7 @@ class Session:
                     b_buf,
                     param_curves=self._fx_curves_for(fx_curves, "bus", b_name),
                     timeline=tl,
+                    sidechain_trigger=sidechain_trigger_accum.get(b_name),
                 ).pad_or_trim(total)
             # Bus pre-fader tap (post-FX, before width/pan/gain/volume automation).
             bus_pre_fader = b_buf
