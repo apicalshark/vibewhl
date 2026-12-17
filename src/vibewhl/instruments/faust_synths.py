@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -1187,15 +1186,151 @@ def _build_cc_curve_sr(
     return np.interp(idx, xs, ys).astype(np.float32)
 
 
-_EFFECT_DECL_RE = re.compile(r"(?m)^\s*effect\s*=\s*(.+?)\s*;")
+def _skip_faust_ws_and_comments(code: str, i: int) -> int:
+    """Advance index past whitespace, `//` line comments, and `/* ... */` block comments."""
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if ch.isspace():
+            i += 1
+        elif ch == "/" and i + 1 < n and code[i + 1] == "/":
+            nl = code.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+        elif ch == "/" and i + 1 < n and code[i + 1] == "*":
+            end = code.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+        else:
+            break
+    return i
+
+
+def _find_top_level_defs(dsp_code: str, ident: str) -> list[tuple[int, int, int]]:
+    """Find top-level Faust definitions `<ident> = ...;` outside comments, strings, and nested blocks.
+
+    Returns a list of ``(ident_start, ident_end, eq_index)`` tuples.
+    """
+    n = len(dsp_code)
+    i = 0
+    depth = 0
+    at_stmt_start = True
+    found: list[tuple[int, int, int]] = []
+
+    while i < n:
+        i = _skip_faust_ws_and_comments(dsp_code, i)
+        if i >= n:
+            break
+        ch = dsp_code[i]
+        if ch == '"':
+            i += 1
+            while i < n:
+                if dsp_code[i] == "\\" and i + 1 < n:
+                    i += 2
+                elif dsp_code[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            if depth == 0:
+                at_stmt_start = False
+            continue
+        if ch in "({[":
+            depth += 1
+            at_stmt_start = False
+            i += 1
+            continue
+        if ch in ")}]":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if ch == ";":
+            if depth == 0:
+                at_stmt_start = True
+            i += 1
+            continue
+        if ch.isalpha() or ch == "_":
+            start = i
+            i += 1
+            while i < n and (dsp_code[i].isalnum() or dsp_code[i] == "_"):
+                i += 1
+            token = dsp_code[start:i]
+            if depth == 0 and at_stmt_start and token == ident:
+                j = _skip_faust_ws_and_comments(dsp_code, i)
+                if j < n and dsp_code[j] == "=" and (j + 1 >= n or dsp_code[j + 1] != "="):
+                    found.append((start, i, j))
+            if depth == 0:
+                at_stmt_start = False
+            continue
+        if depth == 0:
+            at_stmt_start = False
+        i += 1
+
+    return found
+
+
+def _rename_top_level_def(dsp_code: str, old_name: str, new_name: str) -> str:
+    """Rename top-level Faust definitions of `old_name` to `new_name`."""
+    defs = _find_top_level_defs(dsp_code, old_name)
+    if not defs:
+        return dsp_code
+    out = dsp_code
+    for start, end, _ in reversed(defs):
+        out = out[:start] + new_name + out[end:]
+    return out
+
+
+def _rewrite_dsp_for_effect(dsp_code: str) -> str:
+    """Rewrite a Faust DSP so its top-level `process` is renamed and `process = effect;` runs."""
+    return _rename_top_level_def(dsp_code, "process", "_vibewhl_voice_process") + "\nprocess = effect;\n"
+
+
+def _rewrite_dsp_bypass_effect(dsp_code: str) -> str:
+    """Rewrite a Faust DSP so its top-level `effect` is bypassed (`effect = _, _;`)."""
+    return _rename_top_level_def(dsp_code, "effect", "_vibewhl_orig_effect") + "\neffect = _, _;\n"
 
 
 def _has_non_identity_effect(dsp_code: str) -> bool:
-    matches = _EFFECT_DECL_RE.findall(dsp_code)
-    if not matches:
+    defs = _find_top_level_defs(dsp_code, "effect")
+    if not defs:
         return False
-    expr = re.sub(r"\s+", "", matches[-1])
-    return expr not in ("_,_", "(_,_) ") and expr != "(_,_)"
+    _, _, eq_idx = defs[-1]
+    n = len(dsp_code)
+    i = eq_idx + 1
+    depth = 0
+    rhs_parts: list[str] = []
+    while i < n:
+        i = _skip_faust_ws_and_comments(dsp_code, i)
+        if i >= n:
+            break
+        ch = dsp_code[i]
+        if ch == '"':
+            start = i
+            i += 1
+            while i < n:
+                if dsp_code[i] == "\\" and i + 1 < n:
+                    i += 2
+                elif dsp_code[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            rhs_parts.append(dsp_code[start:i])
+            continue
+        if ch in "({[":
+            depth += 1
+            rhs_parts.append(ch)
+            i += 1
+            continue
+        if ch in ")}]":
+            depth = max(0, depth - 1)
+            rhs_parts.append(ch)
+            i += 1
+            continue
+        if ch == ";" and depth == 0:
+            break
+        rhs_parts.append(ch)
+        i += 1
+    expr = "".join(rhs_parts)
+    return expr not in ("_,_", "(_,_)")
 
 
 
@@ -1335,6 +1470,10 @@ class Synth:
         render_sr: int,
         param_automation: Mapping[str, Any] | None,
         cc_events: Sequence[CCEvent] | None,
+        *,
+        allow_missing: bool = False,
+        matched_keys: set[str] | None = None,
+        available_names: set[str] | None = None,
     ) -> dict[str, np.ndarray]:
         """Resolve `param_automation` and mapped CCs (CC1, CC74) to `render_samples` arrays."""
         resolved: dict[str, np.ndarray] = {}
@@ -1345,6 +1484,8 @@ class Synth:
             short = full_name.rsplit("/", 1)[-1]
             short_to_desc[short] = d
             full_to_desc[full_name] = d
+            if available_names is not None:
+                available_names.add(short)
 
         if param_automation:
             from vibewhl.core.modulation import evaluate_modulator
@@ -1352,11 +1493,15 @@ class Synth:
             for key, source in param_automation.items():
                 desc = full_to_desc.get(str(key)) or short_to_desc.get(str(key))
                 if desc is None:
+                    if allow_missing:
+                        continue
                     available = ", ".join(short_to_desc)
                     raise ValueError(
                         f"Synth '{self.preset}' has no Faust hslider parameter '{key}'. "
                         f"Available: {available}"
                     )
+                if matched_keys is not None:
+                    matched_keys.add(str(key))
                 target_name = str(desc["name"])
                 if isinstance(source, np.ndarray):
                     arr = np.asarray(source, dtype=np.float32).reshape(-1)
@@ -1440,6 +1585,9 @@ class Synth:
         sustain_downs_s: list[float],
         sustain_ups_s: list[float],
         slide_time_ms: float,
+        allow_missing_auto: bool = False,
+        matched_auto_keys: set[str] | None = None,
+        available_param_names: set[str] | None = None,
     ) -> np.ndarray:
         """Render notes across monophonic voice lanes for exact microtonal/slide/bend/pan accuracy."""
         from vibewhl.core.faust_util import make_faust_processor_quiet
@@ -1508,7 +1656,16 @@ class Synth:
                             proc.set_parameter(name, float(val))
 
             auto_map = self._resolve_param_automations(
-                descs, tl, total_samples, render_samples, render_sr, param_automation, cc_events
+                descs,
+                tl,
+                total_samples,
+                render_samples,
+                render_sr,
+                param_automation,
+                cc_events,
+                allow_missing=allow_missing_auto,
+                matched_keys=matched_auto_keys,
+                available_names=available_param_names,
             )
 
             freq_desc = short_to_desc.get("freq")
@@ -1576,6 +1733,10 @@ class Synth:
                 if prev_end_idx > i1:
                     gate_arr[i1:prev_end_idx] = 0.0
 
+                # Reset this note's timbre span to default before applying optional expression
+                if timbre_arr is not None:
+                    timbre_arr[i0:next_i0] = t_default
+
                 # Per-note expression curves (pitch in cents, pressure 0..1, timbre 0..1)
                 if note.expression is not None:
                     if note.expression.pitch:
@@ -1636,6 +1797,8 @@ class Synth:
                         gate_arr[b_prev:i1] = 1.0
                         freq_arr[b_prev:i0] = freq_arr[i0]
                         gain_arr[b_prev:i0] = gain_arr[i0]
+                        if timbre_arr is not None:
+                            timbre_arr[b_prev:i0] = timbre_arr[i0]
                 gate_arr[i0:gate_end] = 1.0
                 if abs(note.pan) > 1e-3:
                     has_pan = True
@@ -1678,35 +1841,71 @@ class Synth:
 
             out += lane_audio
 
-        # Apply global Faust `effect` once after summing expressive lanes (matching polyphonic mode)
-        if _has_non_identity_effect(self.dsp_code):
-            fx_dsp = (
-                re.sub(r"(?m)^(\s*)process(\s*=)", r"\1_vibewhl_voice_process\2", self.dsp_code)
-                + "\nprocess = effect;\n"
-            )
-            fx_engine = daw.RenderEngine(render_sr, block_size)
-            pb_proc = fx_engine.make_playback_processor("summed_voices", out)
-            fx_proc = make_faust_processor_quiet(fx_engine, f"{self.preset}_fx")
-            fx_proc.set_dsp_string(fx_dsp)
-            fx_proc.num_voices = 0
-            fx_proc.compile()
-            fx_descs = fx_proc.get_parameters_description()
-            if self.params and fx_descs:
-                for desc in fx_descs:
-                    name = str(desc["name"])
-                    for key, val in self.params.items():
-                        if name.endswith(f"/{key}") or name == key:
-                            fx_proc.set_parameter(name, float(val))
-            fx_engine.load_graph([(pb_proc, []), (fx_proc, ["summed_voices"])])
-            fx_engine.render(total_sec)
-            fx_audio = fx_engine.get_audio().astype(np.float32)
-            if fx_audio.shape[1] < render_samples:
-                pad = np.zeros((2, render_samples - fx_audio.shape[1]), dtype=np.float32)
-                out = np.concatenate([fx_audio, pad], axis=1)
-            else:
-                out = fx_audio[:, :render_samples]
-
         return out
+
+    def _apply_global_faust_effect(
+        self,
+        summed_audio: np.ndarray,
+        *,
+        tl: Timeline,
+        total_sec: float,
+        total_samples: int,
+        render_sr: int,
+        render_samples: int,
+        block_size: int,
+        param_automation: Mapping[str, Any] | None,
+        matched_auto_keys: set[str],
+        available_param_names: set[str],
+    ) -> np.ndarray:
+        """Apply the DSP's global `effect` once to the summed voice mix, with full param automation."""
+        from vibewhl.core.faust_util import make_faust_processor_quiet
+
+        fx_dsp = _rewrite_dsp_for_effect(self.dsp_code)
+        fx_engine = daw.RenderEngine(render_sr, block_size)
+        pb_proc = fx_engine.make_playback_processor("summed_voices", summed_audio)
+        fx_proc = make_faust_processor_quiet(fx_engine, f"{self.preset}_fx")
+        fx_proc.set_dsp_string(fx_dsp)
+        fx_proc.num_voices = 0
+        fx_proc.compile()
+
+        fx_descs = fx_proc.get_parameters_description()
+        if self.params and fx_descs:
+            for desc in fx_descs:
+                name = str(desc["name"])
+                for key, val in self.params.items():
+                    if name.endswith(f"/{key}") or name == key:
+                        fx_proc.set_parameter(name, float(val))
+
+        fx_auto_map = self._resolve_param_automations(
+            fx_descs,
+            tl,
+            total_samples,
+            render_samples,
+            render_sr,
+            param_automation,
+            None,
+            allow_missing=True,
+            matched_keys=matched_auto_keys,
+            available_names=available_param_names,
+        )
+        if param_automation:
+            for key in param_automation:
+                if str(key) not in matched_auto_keys:
+                    available = ", ".join(sorted(available_param_names))
+                    raise ValueError(
+                        f"Synth '{self.preset}' has no Faust hslider parameter '{key}'. "
+                        f"Available: {available}"
+                    )
+        for target_name, arr in fx_auto_map.items():
+            fx_proc.set_automation(target_name, arr)
+
+        fx_engine.load_graph([(pb_proc, []), (fx_proc, ["summed_voices"])])
+        fx_engine.render(total_sec)
+        fx_audio = fx_engine.get_audio().astype(np.float32)
+        if fx_audio.shape[1] < render_samples:
+            pad = np.zeros((2, render_samples - fx_audio.shape[1]), dtype=np.float32)
+            return np.concatenate([fx_audio, pad], axis=1)
+        return fx_audio[:, :render_samples]
 
     def render(
         self,
@@ -1789,7 +1988,13 @@ class Synth:
         render_sr = SAMPLE_RATE * os_factor
         render_samples = total_samples * os_factor
 
-        mixed = np.zeros((2, total_samples), dtype=np.float32)
+        has_global_fx = _has_non_identity_effect(self.dsp_code)
+        voice_poly_dsp = _rewrite_dsp_bypass_effect(self.dsp_code) if has_global_fx else self.dsp_code
+        matched_auto_keys: set[str] = set()
+        available_param_names: set[str] = set()
+        used_expressive = False
+
+        mixed_render = np.zeros((2, render_samples), dtype=np.float32)
 
         for ch in channels_present:
             ch_notes = [n for n in notes if int(n.channel) == ch] if notes else []
@@ -1799,6 +2004,7 @@ class Synth:
             sustain_ups_s = ch_sustain_ups[ch]
 
             if ch_notes and self._needs_expressive_lanes(ch_notes, ch_pb, tuning):
+                used_expressive = True
                 audio = self._render_expressive_lanes(
                     ch_notes,
                     tl=tl,
@@ -1814,13 +2020,16 @@ class Synth:
                     sustain_downs_s=sustain_downs_s,
                     sustain_ups_s=sustain_ups_s,
                     slide_time_ms=slide_time_ms,
+                    allow_missing_auto=has_global_fx,
+                    matched_auto_keys=matched_auto_keys if has_global_fx else None,
+                    available_param_names=available_param_names if has_global_fx else None,
                 )
             else:
                 from vibewhl.core.faust_util import make_faust_processor_quiet
 
                 engine = daw.RenderEngine(render_sr, self.AUTOMATION_BLOCK_SIZE * os_factor)
                 proc = make_faust_processor_quiet(engine, self.preset)
-                proc.set_dsp_string(self.dsp_code)
+                proc.set_dsp_string(voice_poly_dsp)
                 proc.num_voices = self.num_voices
                 proc.group_voices = True
                 proc.compile()
@@ -1838,7 +2047,16 @@ class Synth:
                                 proc.set_parameter(name, float(val))
 
                 auto_map = self._resolve_param_automations(
-                    descs, tl, total_samples, render_samples, render_sr, param_automation, ch_cc or None
+                    descs,
+                    tl,
+                    total_samples,
+                    render_samples,
+                    render_sr,
+                    param_automation,
+                    ch_cc or None,
+                    allow_missing=has_global_fx,
+                    matched_keys=matched_auto_keys if has_global_fx else None,
+                    available_names=available_param_names if has_global_fx else None,
                 )
                 for target_name, arr in auto_map.items():
                     proc.set_automation(target_name, arr)
@@ -1856,21 +2074,43 @@ class Synth:
                 engine.render(total_sec)
                 audio = engine.get_audio().astype(np.float32)
 
-            if os_factor > 1:
-                down = soxr.resample(audio.T, render_sr, SAMPLE_RATE, quality="HQ").astype(np.float32)
-                audio = np.ascontiguousarray(down.T, dtype=np.float32)
-
-            ch_data = AudioBuffer(audio).pad_or_trim(total_samples).data.copy()
+            if audio.shape[1] < render_samples:
+                pad = np.zeros((2, render_samples - audio.shape[1]), dtype=np.float32)
+                ch_data = np.concatenate([audio, pad], axis=1)
+            else:
+                ch_data = audio[:, :render_samples].copy()
 
             # Apply channel-scoped CC11 Expression and CC7 Channel Volume before mixing
             if ch_cc:
                 if any(c.controller == 11 for c in ch_cc):
-                    cc11 = _build_cc_curve_sr(ch_cc, 11, 127, tl, total_samples, SAMPLE_RATE)
+                    cc11 = _build_cc_curve_sr(ch_cc, 11, 127, tl, render_samples, render_sr)
                     ch_data *= cc11[np.newaxis, :]
                 if any(c.controller == 7 for c in ch_cc):
-                    cc7 = _build_cc_curve_sr(ch_cc, 7, 100, tl, total_samples, SAMPLE_RATE)
+                    cc7 = _build_cc_curve_sr(ch_cc, 7, 100, tl, render_samples, render_sr)
                     ch_data *= cc7[np.newaxis, :]
 
-            mixed += ch_data
+            mixed_render += ch_data
 
-        return AudioBuffer(mixed)
+        # Apply global Faust `effect` once to the summed mix across all channels
+        if has_global_fx:
+            fx_block = (self.EXPRESSIVE_BLOCK_SIZE if used_expressive else self.AUTOMATION_BLOCK_SIZE) * os_factor
+            mixed_render = self._apply_global_faust_effect(
+                mixed_render,
+                tl=tl,
+                total_sec=total_sec,
+                total_samples=total_samples,
+                render_sr=render_sr,
+                render_samples=render_samples,
+                block_size=fx_block,
+                param_automation=param_automation,
+                matched_auto_keys=matched_auto_keys,
+                available_param_names=available_param_names,
+            )
+
+        if os_factor > 1:
+            down = soxr.resample(mixed_render.T, render_sr, SAMPLE_RATE, quality="HQ").astype(np.float32)
+            mixed_out = np.ascontiguousarray(down.T, dtype=np.float32)
+        else:
+            mixed_out = mixed_render
+
+        return AudioBuffer(mixed_out).pad_or_trim(total_samples)

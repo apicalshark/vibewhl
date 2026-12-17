@@ -794,7 +794,16 @@ class DrumKit:
 
     @property
     def pad_configs(self) -> dict[int, DrumPad]:
-        return dict(self._pad_configs)
+        return {
+            note_id: DrumPad(
+                layers=list(cfg.layers),
+                gain_db=cfg.gain_db,
+                pan=cfg.pan,
+                tune_semitones=cfg.tune_semitones,
+                fx=cfg.fx,
+            )
+            for note_id, cfg in self._pad_configs.items()
+        }
 
     def render(
         self,

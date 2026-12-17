@@ -668,17 +668,34 @@ class SFZInstrument:
 
         cc1_curve = _build_cc_curve(cc_events, 1, 127, tl, total_samples)
         cc11_curve = _build_cc_curve(cc_events, 11, 127, tl, total_samples)
-        cutoff_cc_cache: dict[int, np.ndarray] = {}
+        cutoff_cc_cache: dict[tuple[int, int], np.ndarray] = {}
 
-        def _get_cutoff_cc_curve(cc_num: int) -> np.ndarray:
-            if cc_num not in cutoff_cc_cache:
-                cutoff_cc_cache[cc_num] = _build_cc_curve(
-                    cc_events, cc_num, 0, tl, total_samples, hold_default_before_first=True
+        def _get_cutoff_cc_curve(channel: int, cc_num: int) -> np.ndarray:
+            key = (channel, cc_num)
+            if key not in cutoff_cc_cache:
+                ch_cc = [c for c in (cc_events or []) if int(c.channel) == channel]
+                cutoff_cc_cache[key] = _build_cc_curve(
+                    ch_cc or None, cc_num, 0, tl, total_samples, hold_default_before_first=True
                 )
-            return cutoff_cc_cache[cc_num]
+            return cutoff_cc_cache[key]
 
-        pb_curve = _build_pitch_bend_curve(pitch_bends, tl, total_samples)
-        has_pb = bool(pitch_bends) and float(np.max(np.abs(pb_curve))) > 1e-4
+        # Per-channel pitch-bend cache: channel -> (curve_or_none, has_pb, min_ratio)
+        pb_cache: dict[int, tuple[np.ndarray | None, bool, float]] = {}
+
+        def _get_channel_pb(channel: int) -> tuple[np.ndarray | None, bool, float]:
+            if channel not in pb_cache:
+                if not pitch_bends:
+                    pb_cache[channel] = (None, False, 1.0)
+                else:
+                    ch_pbs = [pb for pb in pitch_bends if int(pb.channel) == channel]
+                    if not ch_pbs:
+                        pb_cache[channel] = (None, False, 1.0)
+                    else:
+                        curve = _build_pitch_bend_curve(ch_pbs, tl, total_samples)
+                        active = float(np.max(np.abs(curve))) > 1e-4
+                        min_ratio = float(2.0 ** (float(np.min(curve)) / 12.0)) if active else 1.0
+                        pb_cache[channel] = (curve if active else None, active, min_ratio)
+            return pb_cache[channel]
 
         sustain_releases: list[int] = sorted(
             tl.beats_to_samples(c.beat) for c in (cc_events or []) if c.controller == 64 and c.value < 64
@@ -698,18 +715,25 @@ class SFZInstrument:
             next_up = ups_after_down[0]
             return next_up if next_up > sample_idx else None
 
-        # Determine default keyswitch from enabled SFZ regions if not explicitly specified
-        enabled_regions = attack_regions + release_regions
-        default_sw = next((r.sw_default for r in enabled_regions if r.sw_default is not None), None)
-        current_sw = active_keyswitch if active_keyswitch is not None else default_sw
-        sw_ranges = [
+        # Derive attack and release keyswitch state separately so release-only ranges never silence playable attacks
+        atk_default_sw = next((r.sw_default for r in attack_regions if r.sw_default is not None), None)
+        rel_default_sw = next((r.sw_default for r in release_regions if r.sw_default is not None), atk_default_sw)
+        current_atk_sw = active_keyswitch if active_keyswitch is not None else atk_default_sw
+        current_rel_sw = active_keyswitch if active_keyswitch is not None else rel_default_sw
+        atk_sw_ranges = [
             (r.sw_lokey, r.sw_hikey)
-            for r in enabled_regions
+            for r in attack_regions
+            if r.sw_lokey is not None and r.sw_hikey is not None
+        ]
+        rel_sw_ranges = [
+            (r.sw_lokey, r.sw_hikey)
+            for r in release_regions
             if r.sw_lokey is not None and r.sw_hikey is not None
         ]
 
         rng = np.random.default_rng(seed)
         rr_counter: dict[int, int] = {}
+        rel_rr_counter: dict[int, int] = {}
         sorted_notes = sorted(notes, key=lambda n: n.start_beat)
         out = np.zeros((2, total_samples), dtype=np.float32)
         # Retained voices that may still be choked: [group, off_by, off_mode, rel_s, start_idx, seg]
@@ -755,6 +779,10 @@ class SFZInstrument:
             if max_frames <= 0:
                 return None
 
+            ch_pb_curve, ch_has_pb, ch_min_ratio = (
+                (None, False, 1.0) if is_release else _get_channel_pb(int(note.channel))
+            )
+
             if is_release:
                 hold = pitched.shape[1]
                 rel = 0
@@ -762,8 +790,12 @@ class SFZInstrument:
             elif region.loop_mode == "one_shot":
                 hold = pitched.shape[1]
                 rel = 0
-                # Bent one-shots may stretch beyond unbent length; stop at source exhaustion or render boundary
-                need = max_frames if has_pb else min(hold, max_frames)
+                # Bound bent one-shot window conservatively by source length / slowest channel bend ratio
+                if ch_has_pb:
+                    max_bent_len = math.ceil(hold / max(1e-6, ch_min_ratio)) + 2
+                    need = min(max_frames, max_bent_len)
+                else:
+                    need = min(hold, max_frames)
             else:
                 hold = max(1, s_end - s_start)
                 rel_sec = (
@@ -779,8 +811,8 @@ class SFZInstrument:
 
             pb_seg: np.ndarray | None = None
             voice_has_pb = False
-            if has_pb and not is_release:
-                pb_seg = pb_curve[s_start : s_start + need]
+            if ch_has_pb and ch_pb_curve is not None and not is_release:
+                pb_seg = ch_pb_curve[s_start : s_start + need]
                 voice_has_pb = pb_seg.size > 0 and float(np.max(np.abs(pb_seg))) > 1e-4
 
             if not is_release and region.loop_mode in ("loop_continuous", "loop_sustain"):
@@ -817,7 +849,7 @@ class SFZInstrument:
                 if region.cutoff_cc:
                     cents_mod = np.zeros(n_play, dtype=np.float64)
                     for cc_num, cents_depth in region.cutoff_cc.items():
-                        cc_arr = _get_cutoff_cc_curve(cc_num)[s_start : s_start + n_play].astype(np.float64)
+                        cc_arr = _get_cutoff_cc_curve(int(note.channel), cc_num)[s_start : s_start + n_play].astype(np.float64)
                         cents_mod += cc_arr * float(cents_depth)
                     fc_curve = np.clip(base_fc * np.power(2.0, cents_mod / 1200.0), 25.0, SAMPLE_RATE * 0.45)
                     seg = _apply_sfz_filter(
@@ -890,9 +922,17 @@ class SFZInstrument:
         # Pending voice-start events: (evt_start, order_rank, note, s_end, is_release, held_sec, regions)
         pending_events: list[tuple[int, int, NoteEvent, int, bool, float, list[SFZRegion]]] = []
         for note in sorted_notes:
-            if any(lo <= note.pitch <= hi for lo, hi in sw_ranges):
-                current_sw = note.pitch
+            is_atk_sw = any(lo <= note.pitch <= hi for lo, hi in atk_sw_ranges)
+            is_rel_sw = any(lo <= note.pitch <= hi for lo, hi in rel_sw_ranges)
+            if is_atk_sw:
+                current_atk_sw = note.pitch
+                current_rel_sw = note.pitch
                 continue
+            if is_rel_sw:
+                current_rel_sw = note.pitch
+                # Only consume release-only keyswitch notes when no attack region plays this pitch
+                if not any(r.lokey <= note.pitch <= r.hikey for r in attack_regions):
+                    continue
 
             s_on = tl.beats_to_samples(note.start_beat)
             s_off = tl.beats_to_samples(note.start_beat + note.duration_beats)
@@ -912,7 +952,7 @@ class SFZInstrument:
                 for r in attack_regions
                 if r.lokey <= note.pitch <= r.hikey
                 and r.lovel <= note.velocity <= r.hivel
-                and (r.sw_last is None or current_sw is None or r.sw_last == current_sw)
+                and (r.sw_last is None or current_atk_sw is None or r.sw_last == current_atk_sw)
                 and ((rr_idx % r.seq_length) + 1 == r.seq_position)
                 and (r.lorand <= rand_u < r.hirand or (r.hirand >= 1.0 and rand_u >= r.lorand))
             ]
@@ -922,13 +962,16 @@ class SFZInstrument:
             # Opt-in key-off / damper release triggers (`trigger=release`)
             if release_regions and s_off < total_samples:
                 held_sec = max(0.0, (s_off - s_on) / SAMPLE_RATE)
+                rel_rr_idx = rel_rr_counter.get(note.pitch, 0)
+                rel_rr_counter[note.pitch] = rel_rr_idx + 1
                 rel_rand_u = float(rng.random())
                 rel_matches = [
                     r
                     for r in release_regions
                     if r.lokey <= note.pitch <= r.hikey
                     and r.lovel <= note.velocity <= r.hivel
-                    and (r.sw_last is None or current_sw is None or r.sw_last == current_sw)
+                    and (r.sw_last is None or current_rel_sw is None or r.sw_last == current_rel_sw)
+                    and ((rel_rr_idx % r.seq_length) + 1 == r.seq_position)
                     and (r.lorand <= rel_rand_u < r.hirand or (r.hirand >= 1.0 and rel_rand_u >= r.lorand))
                 ]
                 if rel_matches:

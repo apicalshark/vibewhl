@@ -50,12 +50,11 @@ def build_bandlimited_mipmaps(waveform: np.ndarray) -> tuple[np.ndarray, ...]:
     base = np.interp(x_new, x_old, arr, period=1.0)
     spec = np.fft.rfft(base)
 
-    # Ascending table sizes matching `_select_mipmap` expectations (finest last)
-    sizes = (8, 16, 32, 64, 128, 256, 512, 1024, 2048)
+    # Ascending table sizes matching `_select_mipmap` expectations (finest last).
+    # Prepend a fundamental-only fallback table for frequencies above 12 kHz (period * 2 < 8).
+    table_specs = [(8, 1)] + [(sz, max(1, sz // 4)) for sz in (8, 16, 32, 64, 128, 256, 512, 1024, 2048)]
     mipmaps: list[np.ndarray] = []
-    for sz in sizes:
-        # _select_mipmap selects table of size sz up to freq_hz = 2 * SAMPLE_RATE / sz.
-        max_harm = max(1, sz // 4)
+    for sz, max_harm in table_specs:
         trunc = np.zeros(sz // 2 + 1, dtype=np.complex128)
         n_copy = min(max_harm + 1, spec.size, trunc.size)
         trunc[:n_copy] = spec[:n_copy] * (sz / base_n)
@@ -213,11 +212,12 @@ class WavetableSynth:
         morph_mod: Any | None = None,
         cutoff_mod: Any | None = None,
     ) -> None:
+        has_b = wavetable_b is not None and not (isinstance(wavetable_b, str) and not wavetable_b.strip())
         self.wavetable = wavetable if isinstance(wavetable, str) else "custom"
         self.wavetable_b = (
             wavetable_b
-            if isinstance(wavetable_b, str) or wavetable_b is None
-            else "custom_b"
+            if (isinstance(wavetable_b, str) and has_b)
+            else (None if not has_b else "custom_b")
         )
         self.morph = float(np.clip(morph, 0.0, 1.0))
         self.unison_detune_cents = float(unison_detune_cents)
@@ -236,7 +236,7 @@ class WavetableSynth:
         self.cutoff_mod = cutoff_mod
 
         self._mipmaps_a = _load_wavetable_source(wavetable)
-        self._mipmaps_b = _load_wavetable_source(wavetable_b) if wavetable_b is not None else None
+        self._mipmaps_b = _load_wavetable_source(wavetable_b) if has_b and wavetable_b is not None else None
 
     def _render_voice(
         self,
@@ -380,11 +380,20 @@ class WavetableSynth:
         morph_full = _eval_mod(morph_src, "morph")
         cutoff_full = _eval_mod(cutoff_src, "cutoff_hz")
 
-        pb_full: np.ndarray | None = None
+        pb_by_channel: dict[int, np.ndarray | None] = {}
         if pitch_bends:
             from vibewhl.instruments.sfz import _build_pitch_bend_curve
 
-            pb_full = _build_pitch_bend_curve(pitch_bends, tl, total_samples)
+            def _get_pb_curve(channel: int) -> np.ndarray | None:
+                if channel not in pb_by_channel:
+                    ch_pbs = [pb for pb in pitch_bends if int(pb.channel) == channel]
+                    pb_by_channel[channel] = (
+                        _build_pitch_bend_curve(ch_pbs, tl, total_samples) if ch_pbs else None
+                    )
+                return pb_by_channel[channel]
+        else:
+            def _get_pb_curve(channel: int) -> np.ndarray | None:
+                return None
 
         out = np.zeros((2, total_samples), dtype=np.float32)
         rel_n = round(self.release_s * SAMPLE_RATE)
@@ -402,7 +411,8 @@ class WavetableSynth:
 
             m_seg = morph_full[start_idx : start_idx + voice_n] if morph_full is not None else None
             c_seg = cutoff_full[start_idx : start_idx + voice_n] if cutoff_full is not None else None
-            pb_seg = pb_full[start_idx : start_idx + voice_n] if pb_full is not None else None
+            pb_ch = _get_pb_curve(int(note.channel))
+            pb_seg = pb_ch[start_idx : start_idx + voice_n] if pb_ch is not None else None
 
             voice = self._render_voice(
                 freq,
