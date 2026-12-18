@@ -1252,29 +1252,12 @@ def main() -> None:
         .high_shelf(10000.0, gain_db=-1.2)     # Keep cymbals metallic & silky without hiss
     )
 
-    # Post-master transition gates: silence reverb/limiter tails across the 3 structural vacuum cuts
-    # while preserving each following downbeat and leaving the final outro decay untouched.
-    silence_windows = [
-        # (b(7, 3.5), b(8, 0.0)),
-        # (b(23, 3.5), b(24, 0.0)),
-        # (b(67, 3.0), b(68, 0.0)),
-    ]
-
-    def _apply_post_master_gates(buf: AudioBuffer) -> AudioBuffer:
-        gated = buf
-        for start_bt, end_bt in silence_windows:
-            gated = apply_silence_window(gated, tl, start_bt, end_bt, fade_ms=4.0)
-        return gated
-
-    post_master_gate = FXChain().add_stage(_apply_post_master_gates)
-
     print("[Compose] Mixing & Mastering via DawDreamer + Pedalboard Brickwall Limiter...")
     bundle_out = session.render(
         out_dir=out_dir,
         target_lufs=-6.8,
         ceiling_dbtp=-0.8,
         master_look="warm_tape",
-        post_master_fx=post_master_gate,
         save_bus_stems=False,
         write_report=True,
     )
