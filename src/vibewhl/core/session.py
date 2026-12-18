@@ -232,6 +232,7 @@ class RenderBundle:
     bus_stems_dir: Path | None = None
     report: AudioAnalysisReport | None = None
     report_path: Path | None = None
+    mix_m4a_path: Path | None = None
 
 
 @dataclass
@@ -1750,6 +1751,8 @@ class Session:
         post_master_fx: FXChain | None = None,
         save_bus_stems: bool | Sequence[str] = False,
         write_report: bool = False,
+        export_m4a: bool = False,
+        m4a_bitrate: str = "320k",
     ) -> RenderBundle:
         """Render all tracks, buses, aux returns, automation, sidechains, and master bus.
 
@@ -2098,6 +2101,7 @@ class Session:
         out_root.mkdir(parents=True, exist_ok=True)
         bus_stems_dir: Path | None = out_root / "bus_stems" if save_bus_stems else None
         final_mix_path = out_root / "mix.wav"
+        final_m4a_path: Path | None = out_root / "mix.m4a" if export_m4a else None
         final_report_path: Path | None = out_root / "report.json" if write_report else None
         with tempfile.TemporaryDirectory(prefix=".render-stage-", dir=out_root) as staging_root:
             stage_path = Path(staging_root)
@@ -2177,6 +2181,20 @@ class Session:
                         backups.append((final_mix_path, None))
                     os.replace(tmp_mix_path, final_mix_path)
 
+                    # 3b. Publish mix.m4a (if requested)
+                    if final_m4a_path is not None:
+                        staged_m4a = stage_path / "mix.m4a"
+                        mix_mastered.save_m4a(staged_m4a, bitrate=m4a_bitrate)
+                        if final_m4a_path.exists():
+                            staged_m4a.chmod(stat.S_IMODE(final_m4a_path.stat().st_mode))
+                        old_m4a = stage_path / "previous_mix.m4a"
+                        if final_m4a_path.exists():
+                            os.replace(final_m4a_path, old_m4a)
+                            backups.append((final_m4a_path, old_m4a))
+                        else:
+                            backups.append((final_m4a_path, None))
+                        os.replace(staged_m4a, final_m4a_path)
+
                     # 4. Publish report.json (if requested)
                     if report_obj is not None and final_report_path is not None:
                         staged_report = stage_path / "report.json"
@@ -2211,4 +2229,5 @@ class Session:
             bus_stems_dir=bus_stems_dir,
             report=report_obj,
             report_path=final_report_path,
+            mix_m4a_path=final_m4a_path,
         )

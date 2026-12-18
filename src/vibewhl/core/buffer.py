@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -117,6 +119,56 @@ class AudioBuffer:
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
         sf.write(str(out), self.to_frames_channels(), self.sample_rate, subtype=subtype)
+        return out
+
+    def save_m4a(
+        self,
+        path: str | Path,
+        *,
+        bitrate: str = "256k",
+        codec: str = "aac",
+    ) -> Path:
+        """Write stereo M4A (AAC) via ffmpeg."""
+        if not bitrate or bitrate.startswith("-"):
+            raise ValueError(f"Invalid bitrate: {bitrate!r}")
+        if not codec or codec.startswith("-"):
+            raise ValueError(f"Invalid codec: {codec!r}")
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin is None:
+            raise RuntimeError(
+                "ffmpeg executable not found on PATH; required for .m4a export"
+            )
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        pcm = np.ascontiguousarray(self.to_frames_channels(), dtype="<f4").tobytes()
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "f32le",
+            "-ar",
+            str(self.sample_rate),
+            "-ac",
+            str(CHANNELS),
+            "-i",
+            "pipe:0",
+            "-c:a",
+            codec,
+            "-b:a",
+            bitrate,
+            "-movflags",
+            "+faststart",
+            "-f",
+            "ipod",
+            str(out),
+        ]
+        proc = subprocess.run(cmd, input=pcm, capture_output=True, check=False)
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"ffmpeg .m4a encoding failed (exit {proc.returncode}): {err}")
         return out
 
     def apply_gain_db(self, gain_db: float) -> AudioBuffer:
