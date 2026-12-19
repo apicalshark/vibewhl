@@ -17,6 +17,7 @@ Run:
 
 from __future__ import annotations
 
+import gc
 import math
 from pathlib import Path
 
@@ -1068,9 +1069,9 @@ def main() -> None:
         lead_l_notes.append(ev)
         lead_r_notes.append(ev)
         lead_r_notes.append(n(ev.pitch - 12, ev.start_beat, ev.duration_beats, max(84, ev.velocity - 12)))
-        # Silky upper sheen locked <= D6 (MIDI 86)
-        scream_p = ev.pitch if ev.pitch >= 81 else ev.pitch + 12
-        screaming_lead_notes.append(n(min(86, scream_p), ev.start_beat, ev.duration_beats, 102))
+        # Silky soaring upper sheen up to F#6 (MIDI 90) for euphoric +1 semitone climax
+        scream_p = ev.pitch if ev.pitch >= 83 else ev.pitch + 12
+        screaming_lead_notes.append(n(min(90, scream_p), ev.start_beat, ev.duration_beats, 100))
 
     # =========================================================================
     # SECTION 9: OUTRO (Bars 108-116 | 9 bars | D Major | Energy 100% -> Hard 0%)
@@ -1110,7 +1111,7 @@ def main() -> None:
     outro_riff = _circus_riff_melody(OUT_BAR, transpose=+1)
     circus_lead_notes.extend(outro_riff)
     for ev in outro_riff:
-        screaming_lead_notes.append(n(min(86, ev.pitch), ev.start_beat, ev.duration_beats, 98))
+        screaming_lead_notes.append(n(min(90, ev.pitch), ev.start_beat, ev.duration_beats, 98))
 
     # Cartoon SFX Chaos layered across Outro Bars 1-8 (warm, ear-safe levels)!
     place(sfx_front, slide_whistle(0.40, direction="up"), tl, b(OUT_BAR + 1, 3.0), gain=0.80, pan=-0.35)
@@ -1192,12 +1193,14 @@ def main() -> None:
     # Real recorded Salamander Grand Piano SFZ (Yamaha C5) with release-cut for mechanical staccato!
     piano_sfz = StudioBundle.load_sfz("salamander-piano", "*Salamander*.sfz")
     staccato_piano_buf = piano_sfz.render(
-        staccato_piano_notes, timeline=tl, duration_seconds=dur_sec, release_override=0.014, gain=1.15
+        staccato_piano_notes, timeline=tl, duration_seconds=dur_sec, release_override=0.028, gain=1.15
     )
     pre_pedal_cc = sustain_pedal_events([b(PRE1_BAR + i, 0.0) for i in range(7)], release_gap_beats=0.06)
     sustain_piano_buf = piano_sfz.render(
         sustain_piano_notes, timeline=tl, duration_seconds=dur_sec, cc_events=pre_pedal_cc, gain=1.10
     )
+    del piano_sfz
+    gc.collect()
 
     guitar_l_buf = Synth("overdrive_guitar", num_voices=4, params={"drive": 2.8, "release": 0.015}).render(
         guitar_l_notes, timeline=tl, duration_seconds=dur_sec
@@ -1477,7 +1480,8 @@ def main() -> None:
         fx=FXChain()
         .highpass(550.0)
         .dynamic_eq(freq_hz=3600.0, q=1.5, threshold_db=-24.0, max_cut_db=4.5, ratio=3.5)
-        .lowpass(9500.0),
+        .dynamic_eq(freq_hz=5200.0, q=1.6, threshold_db=-26.0, max_cut_db=3.5, ratio=3.0)
+        .lowpass(10800.0),
         bus="leads_bus",
         sends={"plate": -6.0, "delay": -9.5},
     )
@@ -1692,12 +1696,14 @@ def main() -> None:
     post_cut = FXChain().hard_cut(cut_beat=tutti_beat + (0.036 / tl.seconds_per_beat), timeline=tl, fade_ms=8.0)
     # Session.render() stages mix.wav and stems atomically and applies post_master_fx
     # after mastering with true-peak re-verification.
+    gc.collect()
     bundle = session.render(
         OUT_DIR,
-        target_lufs=-5.8,
-        ceiling_dbtp=-1.0,
+        target_lufs=-6.8,
+        ceiling_dbtp=-1.3,
         master_look="balanced",
         post_master_fx=post_cut,
+        export_m4a=True,
     )
     final_mix = bundle.mix
     final_mix_path = OUT_DIR / "mix.wav"

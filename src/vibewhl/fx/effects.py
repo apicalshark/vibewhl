@@ -470,10 +470,19 @@ def tape_stop(
     speed = np.power(1.0 - u, max(0.5, float(curve)))
     read_pos = np.clip(s0 + np.cumsum(speed), 0.0, n - 1.0)
 
-    stopped = np.vstack([
-        np.interp(read_pos, idx, buf.data[0].astype(np.float64)),
-        np.interp(read_pos, idx, buf.data[1].astype(np.float64)),
+    src64 = buf.data.astype(np.float64)
+    # Soft analog HF roll-off / anti-aliasing LPF before variable-rate resampling
+    aa_sos = signal.butter(2, min(14000.0, SAMPLE_RATE * 0.35), btype="lowpass", fs=SAMPLE_RATE, output="sos")
+    src_aa = signal.sosfiltfilt(aa_sos, src64, axis=1)
+    stopped_raw = np.vstack([
+        np.interp(read_pos, idx, src_aa[0]),
+        np.interp(read_pos, idx, src_aa[1]),
     ])
+    # Gradual tape-head darkening as playback speed decelerates to 0
+    dark_sos = signal.butter(2, 2400.0, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+    stopped_dark = signal.sosfilt(dark_sos, stopped_raw, axis=1)
+    darken = np.clip(1.0 - speed, 0.0, 1.0)[np.newaxis, :]
+    stopped = stopped_raw * (1.0 - darken) + stopped_dark * darken
     # Click-free fade-out at the final halt
     fade_n = min(dur_n // 3, max(16, round(0.012 * SAMPLE_RATE)))
     stopped[:, -fade_n:] *= np.linspace(1.0, 0.0, fade_n, dtype=np.float64)[np.newaxis, :]
@@ -675,7 +684,7 @@ def automated_filter(
 
         if bypass:
             if not prev_bypass and prev_sos is not None and zi is not None and seg_len > 1:
-                xf = min(seg_len, 32)
+                xf = min(seg_len, max(128, int(0.005 * SAMPLE_RATE)))
                 seg_xf = buf.data[:, start : start + xf].astype(np.float64)
                 tail, _ = signal.sosfilt(prev_sos, seg_xf, axis=1, zi=zi)
                 ramp = np.linspace(0.0, 1.0, xf, dtype=np.float64)[np.newaxis, :]

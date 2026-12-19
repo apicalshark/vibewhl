@@ -180,6 +180,14 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="39bbabce8e0e",
         min_bytes=500_000,
     ),
+    "freepats-button-accordion": AssetSpec(
+        name="freepats-button-accordion",
+        filename="button-accordion-HN-d70d16456fd9.zip",
+        url="https://github.com/freepats/button-accordion-HN/archive/d70d16456fd99305d1c24c612b205ab38846eb0f.zip",
+        license="CC0 1.0 Public Domain (FreePats Button Accordion HN)",
+        version="d70d16456fd9",
+        min_bytes=1_000_000,
+    ),
     # --- Catalog expanded from https://sfzinstruments.github.io/ (CC & Free FOSS) ---
     "aliexpress-erhu": AssetSpec(
         name="aliexpress-erhu",

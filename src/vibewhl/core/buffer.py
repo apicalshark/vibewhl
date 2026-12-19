@@ -125,10 +125,11 @@ class AudioBuffer:
         self,
         path: str | Path,
         *,
-        bitrate: str = "256k",
+        bitrate: str = "320k",
         codec: str = "aac",
+        max_peak_dbfs: float | None = -2.8,
     ) -> Path:
-        """Write stereo M4A (AAC) via ffmpeg."""
+        """Write stereo M4A (AAC) via ffmpeg with optional AAC-safe headroom trim."""
         if not bitrate or bitrate.startswith("-"):
             raise ValueError(f"Invalid bitrate: {bitrate!r}")
         if not codec or codec.startswith("-"):
@@ -140,7 +141,13 @@ class AudioBuffer:
             )
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        pcm = np.ascontiguousarray(self.to_frames_channels(), dtype="<f4").tobytes()
+        frames = self.to_frames_channels().astype(np.float32, copy=True)
+        if max_peak_dbfs is not None and frames.size > 0:
+            peak = float(np.max(np.abs(frames)))
+            ceil = float(10.0 ** (max_peak_dbfs / 20.0))
+            if peak > ceil and peak > 1e-9:
+                frames *= ceil / peak
+        pcm = np.ascontiguousarray(frames, dtype="<f4").tobytes()
         cmd = [
             ffmpeg_bin,
             "-y",
@@ -159,6 +166,7 @@ class AudioBuffer:
             codec,
             "-b:a",
             bitrate,
+            *(["-aac_pns", "0", "-cutoff", "18000"] if codec == "aac" else []),
             "-movflags",
             "+faststart",
             "-f",
