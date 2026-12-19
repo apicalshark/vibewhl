@@ -20,7 +20,7 @@ from vibewhl.core.automation import AutomationLane
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.pattern import Pattern, slice_notes_to_window
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
-from vibewhl.theory.harmony import Chord
+from vibewhl.theory.harmony import Chord, Key
 
 
 class Clip:
@@ -469,6 +469,46 @@ class ChordLane:
         block = self.block_at(beat)
         return None if block is None else block.chord  # type: ignore[return-value]
 
+    @classmethod
+    def from_harte_lab(
+        cls,
+        source: str | Path,
+        *,
+        bpm: float,
+        offset_sec: float = 0.0,
+    ) -> ChordLane:
+        """Load a Harte-format `.lab` chord annotation file (e.g., IdolSongsJp or RWC-Pop) into a `ChordLane`.
+
+        Accepts either a file path or raw multi-line `.lab` text (`start_sec end_sec chord_label`).
+        No-chord (`N`) and unknown (`X`) segments are skipped automatically.
+        """
+        if bpm <= 0:
+            raise ValueError(f"bpm must be > 0, got {bpm}")
+        if isinstance(source, Path) or (isinstance(source, str) and "\n" not in source and Path(source).is_file()):
+            raw_text = Path(source).read_text(encoding="utf-8")
+        else:
+            raw_text = str(source)
+
+        beats_per_sec = float(bpm) / 60.0
+        lane = cls()
+        for line in raw_text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            parts = stripped.split()
+            if len(parts) < 3:
+                continue
+            t0, t1, label = float(parts[0]), float(parts[1]), parts[2]
+            chord = Chord.from_harte(label)
+            if chord is None:
+                continue
+            start_b = max(0.0, (t0 - offset_sec) * beats_per_sec)
+            end_b = max(start_b, (t1 - offset_sec) * beats_per_sec)
+            dur_b = end_b - start_b
+            if dur_b > 1e-6:
+                lane.add_chord(start_b, chord, dur_b)
+        return lane
+
 
 def quantize_note_to_chord(note: NoteEvent, chord: Chord) -> NoteEvent:
     """Nearest chord tone to `note.pitch` (ties resolve down; octave preserved)."""
@@ -878,3 +918,89 @@ class Playlist:
             seg = clip.render_segment(timeline)
             buf = buf.mix(seg, offset_samples=timeline.beats_to_samples(float(clip.start_beat)))
         return buf.pad_or_trim(total_samples)
+
+
+def build_anime_structure(
+    key: Key,
+    *,
+    form: str = "tv_size",
+    sabi_progression: str = "royal_road",
+    verse_progression: str = "komuro",
+    prechorus_progression: str = "anisong_prechorus_pr",
+    modulation: str | None = "pr",
+    chords_per_bar: float = 1.0,
+    beats_per_bar: float = 4.0,
+) -> tuple[SectionsLane, ChordLane]:
+    """Generate a canonical anime OP / J-Pop / idol `(SectionsLane, ChordLane)` skeleton.
+
+    Forms:
+    - `'tv_size'`: 48-bar 90s TV-size OP (Intro 4 -> A-melo 16 -> B-melo 8 -> Sabi 16 -> Outro 4).
+    - `'full'`: 116-bar full arrangement including D-melo, Ochisabi, and +1 semitone Last Sabi lift.
+    """
+    if chords_per_bar <= 0 or beats_per_bar <= 0:
+        raise ValueError("chords_per_bar and beats_per_bar must be > 0")
+
+    sections = SectionsLane()
+    chords = ChordLane()
+    chord_dur = beats_per_bar / chords_per_bar
+
+    def _fill_section(name: str, start_beat: float, bars: int, prog: list[Chord]) -> float:
+        length_beats = bars * beats_per_bar
+        sections.add_section(name, start_beat, length_beats)
+        n_slots = round(bars * chords_per_bar)
+        for i in range(n_slots):
+            chords.add_chord(start_beat + i * chord_dur, prog[i % len(prog)], chord_dur)
+        return start_beat + length_beats
+
+    sabi_key = key.modulate(modulation) if modulation else key
+    pivot_chords = key.modulation_pivot(modulation)[0] if modulation else []
+
+    a_prog = key.named_progression(verse_progression)
+    b_base = key.named_progression(prechorus_progression)
+    sabi_prog = sabi_key.named_progression(sabi_progression)
+    intro_prog = sabi_prog[:4]
+
+    # Build B-melo with optional modulation pivot in the tail slots
+    def _make_b_melo(bars: int) -> list[Chord]:
+        n_slots = round(bars * chords_per_bar)
+        seq = [b_base[i % len(b_base)] for i in range(n_slots)]
+        if pivot_chords and len(pivot_chords) < n_slots:
+            seq[-len(pivot_chords) :] = pivot_chords
+        return seq
+
+    cursor = 0.0
+    form_l = form.strip().lower()
+    if form_l == "tv_size":
+        cursor = _fill_section("intro", cursor, 4, intro_prog)
+        cursor = _fill_section("a_melo", cursor, 16, a_prog)
+        cursor = _fill_section("b_melo", cursor, 8, _make_b_melo(8))
+        cursor = _fill_section("sabi", cursor, 16, sabi_prog)
+        _fill_section("outro", cursor, 4, sabi_key.named_progression("backdoor_cadence") + [sabi_key.chord_from_roman("Imaj7")])
+        return sections, chords
+
+    if form_l == "full":
+        last_key = sabi_key.modulate("truck_driver")
+        last_pivots, _ = sabi_key.modulation_pivot("truck_driver")
+        last_sabi_prog = last_key.named_progression(sabi_progression)
+        d_prog = key.named_progression("marunouchi")
+
+        ochisabi_slots = round(8 * chords_per_bar)
+        ochi_seq = [sabi_prog[i % len(sabi_prog)] for i in range(ochisabi_slots)]
+        if len(last_pivots) < ochisabi_slots:
+            ochi_seq[-len(last_pivots) :] = last_pivots
+
+        cursor = _fill_section("intro", cursor, 4, intro_prog)
+        cursor = _fill_section("a_melo_1", cursor, 16, a_prog)
+        cursor = _fill_section("b_melo_1", cursor, 8, _make_b_melo(8))
+        cursor = _fill_section("sabi_1", cursor, 16, sabi_prog)
+        cursor = _fill_section("interlude", cursor, 4, intro_prog)
+        cursor = _fill_section("a_melo_2", cursor, 8, a_prog)
+        cursor = _fill_section("b_melo_2", cursor, 8, _make_b_melo(8))
+        cursor = _fill_section("sabi_2", cursor, 16, sabi_prog)
+        cursor = _fill_section("d_melo", cursor, 8, d_prog)
+        cursor = _fill_section("ochisabi", cursor, 8, ochi_seq)
+        cursor = _fill_section("last_sabi", cursor, 16, last_sabi_prog)
+        _fill_section("outro", cursor, 4, last_key.named_progression("mario_cadence") + [last_key.chord_from_roman("Imaj7")])
+        return sections, chords
+
+    raise ValueError(f"Unknown anime form {form!r}. Available: 'tv_size', 'full'")

@@ -85,6 +85,26 @@ GENRE_PALETTES: dict[str, GenrePalette] = {
         target_lufs=-10.0,
         target_lra_range=(3.5, 7.0),
     ),
+    "anime_pop": GenrePalette(
+        name="anime_pop",
+        description="Anime OP/ED, Japanese Idol & Vocaloid Pop — bright piano, tight rock drums, high-gain guitars, lush strings, commercial -8 LUFS loudness.",
+        sfz_banks=("salamander-piano", "virtuosity-drums", "karoryfer-black-green-guitars", "karoryfer-growlybass", "sso"),
+        synths=("supersaw", "arp_pluck", "lush_pad", "fm_bell"),
+        default_groove="tight_studio",
+        reverb_preset="studio_plate",
+        target_lufs=-8.0,
+        target_lra_range=(2.5, 5.5),
+    ),
+    "jcore": GenrePalette(
+        name="jcore",
+        description="J-Core, Happy Hardcore & Kawaii Future Bass — 170-190 BPM hyper-supersaws, reese/sub bass, rave piano, bright orchestral hits.",
+        sfz_banks=("freepats-synth-perc", "salamander-piano", "sso"),
+        synths=("hyper_supersaw", "supersaw", "reese_bass", "sub_bass", "rave_piano", "arp_pluck", "chiptune_arp", "fm_bell"),
+        default_groove="tight_studio",
+        reverb_preset="studio_plate",
+        target_lufs=-7.5,
+        target_lra_range=(2.0, 5.0),
+    ),
 }
 
 

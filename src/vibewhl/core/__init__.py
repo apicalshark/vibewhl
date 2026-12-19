@@ -34,6 +34,7 @@ from vibewhl.core.playlist import (
     Section,
     SectionLane,
     SectionsLane,
+    build_anime_structure,
 )
 from vibewhl.core.reverse_engineer import (
     ProcessorNode,
@@ -105,6 +106,7 @@ __all__ = [
     "Section",
     "SectionLane",
     "SectionsLane",
+    "build_anime_structure",
     "SendRoute",
     "Session",
     "SidechainRoute",
