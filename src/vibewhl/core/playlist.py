@@ -18,8 +18,10 @@ import numpy as np
 
 from vibewhl.core.automation import AutomationLane
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.meter import MeterMap
 from vibewhl.core.pattern import Pattern, slice_notes_to_window
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
+from vibewhl.theory.groove import GrooveTemplate, apply_groove
 from vibewhl.theory.harmony import Chord, Key
 
 
@@ -55,15 +57,22 @@ class PatternClip(Clip):
     follow_chords: bool = False
     seed: int = 0
     track_lane: str | None = None
+    groove: str | GrooveTemplate | None = None
+    groove_amount: float = 1.0
+    groove_quantize: float = 0.0
 
     def __post_init__(self) -> None:
         self.start_beat = _validate_start("PatternClip.start_beat", self.start_beat)
         if isinstance(self.pattern, (list, tuple)):
             self.pattern = Pattern(notes=list(self.pattern))
         if self.length_beats is not None and float(self.length_beats) <= 0:
-            raise ValueError(f"PatternClip.length_beats must be > 0, got {self.length_beats}")
+            raise ValueError(
+                f"PatternClip.length_beats must be > 0, got {self.length_beats}"
+            )
         if float(self.offset_beats) < 0:
-            raise ValueError(f"PatternClip.offset_beats must be >= 0, got {self.offset_beats}")
+            raise ValueError(
+                f"PatternClip.offset_beats must be >= 0, got {self.offset_beats}"
+            )
 
     @property
     def effective_length_beats(self) -> float:
@@ -97,11 +106,20 @@ def _seconds_to_beats(timeline: Timeline, seconds: float) -> float:
 def _apply_warp(buf: AudioBuffer, markers: list[tuple[float, float]]) -> AudioBuffer:
     """Pitch-preserving piecewise time warp. Markers are (source_sec, dest_sec) on the trimmed segment."""
     if len(markers) < 2:
-        raise ValueError("AudioClip warp_markers requires at least 2 (source_sec, dest_sec) points")
+        raise ValueError(
+            "AudioClip warp_markers requires at least 2 (source_sec, dest_sec) points"
+        )
     src_times = np.array([m[0] for m in markers], dtype=np.float64)
     dst_times = np.array([m[1] for m in markers], dtype=np.float64)
-    if src_times[0] < 0 or dst_times[0] < 0 or np.any(np.diff(dst_times) <= 0) or np.any(np.diff(src_times) < 0):
-        raise ValueError("AudioClip warp_markers must be non-negative and increasing in source and dest time")
+    if (
+        src_times[0] < 0
+        or dst_times[0] < 0
+        or np.any(np.diff(dst_times) <= 0)
+        or np.any(np.diff(src_times) < 0)
+    ):
+        raise ValueError(
+            "AudioClip warp_markers must be non-negative and increasing in source and dest time"
+        )
     out_len = round(float(dst_times[-1]) * SAMPLE_RATE)
     if out_len <= 0:
         return AudioBuffer.silence(0)
@@ -127,9 +145,16 @@ def _apply_warp(buf: AudioBuffer, markers: list[tuple[float, float]]) -> AudioBu
         elif src_len >= 256 and dst_len >= 256:
             seg = time_stretch(piece, rate=rate).pad_or_trim(dst_len)
         else:
-            src_idx = np.linspace(0.0, float(src_len - 1), num=dst_len, dtype=np.float64)
+            src_idx = np.linspace(
+                0.0, float(src_len - 1), num=dst_len, dtype=np.float64
+            )
             base_idx = np.arange(src_len, dtype=np.float64)
-            interp = np.vstack([np.interp(src_idx, base_idx, piece.data[ch].astype(np.float64)) for ch in range(2)])
+            interp = np.vstack(
+                [
+                    np.interp(src_idx, base_idx, piece.data[ch].astype(np.float64))
+                    for ch in range(2)
+                ]
+            )
             seg = AudioBuffer(interp.astype(np.float32))
         out[:, d0:d1] = seg.data
     return AudioBuffer(out)
@@ -167,11 +192,17 @@ class AudioClip(Clip):
         if isinstance(self.source, (str, Path)):
             self.source = AudioBuffer.load_wav(self.source)
         if float(self.trim_start_sec) < 0:
-            raise ValueError(f"AudioClip.trim_start_sec must be >= 0, got {self.trim_start_sec}")
-        if self.trim_end_sec is not None and float(self.trim_end_sec) <= float(self.trim_start_sec):
+            raise ValueError(
+                f"AudioClip.trim_start_sec must be >= 0, got {self.trim_start_sec}"
+            )
+        if self.trim_end_sec is not None and float(self.trim_end_sec) <= float(
+            self.trim_start_sec
+        ):
             raise ValueError("AudioClip.trim_end_sec must be > trim_start_sec")
         if float(self.stretch_rate) <= 0:
-            raise ValueError(f"AudioClip.stretch_rate must be > 0, got {self.stretch_rate}")
+            raise ValueError(
+                f"AudioClip.stretch_rate must be > 0, got {self.stretch_rate}"
+            )
         if self.warp_markers is not None:
             self.warp_markers = [(float(a), float(b)) for a, b in self.warp_markers]
         if float(self.fade_in_ms) < 0 or float(self.fade_out_ms) < 0:
@@ -181,15 +212,25 @@ class AudioClip(Clip):
     def _trimmed_seconds(self) -> float:
         assert isinstance(self.source, AudioBuffer)
         start = round(float(self.trim_start_sec) * SAMPLE_RATE)
-        end = self.source.num_samples if self.trim_end_sec is None else round(float(self.trim_end_sec) * SAMPLE_RATE)
-        return max(0, min(end, self.source.num_samples) - min(start, self.source.num_samples)) / SAMPLE_RATE
+        end = (
+            self.source.num_samples
+            if self.trim_end_sec is None
+            else round(float(self.trim_end_sec) * SAMPLE_RATE)
+        )
+        return (
+            max(
+                0,
+                min(end, self.source.num_samples) - min(start, self.source.num_samples),
+            )
+            / SAMPLE_RATE
+        )
 
     def segment_duration_seconds(self, timeline: Timeline | None = None) -> float:
         if self.length_beats is not None:
             tl = timeline or Timeline()
-            return tl.beats_to_seconds(float(self.start_beat) + float(self.length_beats)) - tl.beats_to_seconds(
-                float(self.start_beat)
-            )
+            return tl.beats_to_seconds(
+                float(self.start_beat) + float(self.length_beats)
+            ) - tl.beats_to_seconds(float(self.start_beat))
         if self.warp_markers:
             return float(self.warp_markers[-1][1])
         return self._trimmed_seconds / float(self.stretch_rate)
@@ -202,14 +243,20 @@ class AudioClip(Clip):
         if self.length_beats is not None:
             return float(self.start_beat) + float(self.length_beats)
         start_sec = timeline.beats_to_seconds(float(self.start_beat))
-        return _seconds_to_beats(timeline, start_sec + self.segment_duration_seconds(timeline))
+        return _seconds_to_beats(
+            timeline, start_sec + self.segment_duration_seconds(timeline)
+        )
 
     def render_segment(self, timeline: Timeline | None = None) -> AudioBuffer:
         """Render this clip's audio (trim/reverse/stretch-or-warp/gain/pan/fades), pre-placement."""
         assert isinstance(self.source, AudioBuffer)
         tl = timeline or Timeline()
         start = round(float(self.trim_start_sec) * SAMPLE_RATE)
-        end = self.source.num_samples if self.trim_end_sec is None else round(float(self.trim_end_sec) * SAMPLE_RATE)
+        end = (
+            self.source.num_samples
+            if self.trim_end_sec is None
+            else round(float(self.trim_end_sec) * SAMPLE_RATE)
+        )
         start = max(0, min(start, self.source.num_samples))
         end = max(start, min(end, self.source.num_samples))
         seg = AudioBuffer(self.source.data[:, start:end].copy())
@@ -222,9 +269,9 @@ class AudioClip(Clip):
 
             seg = time_stretch(seg, rate=float(self.stretch_rate))
         if self.length_beats is not None:
-            target_samples = tl.beats_to_samples(float(self.start_beat) + float(self.length_beats)) - tl.beats_to_samples(
-                float(self.start_beat)
-            )
+            target_samples = tl.beats_to_samples(
+                float(self.start_beat) + float(self.length_beats)
+            ) - tl.beats_to_samples(float(self.start_beat))
             seg = seg.pad_or_trim(target_samples)
         if abs(float(self.gain_db)) > 1e-12:
             seg = seg.apply_gain_db(float(self.gain_db))
@@ -251,7 +298,9 @@ class AutomationClip(Clip):
     def __post_init__(self) -> None:
         self.start_beat = _validate_start("AutomationClip.start_beat", self.start_beat)
         if float(self.length_beats) <= 0:
-            raise ValueError(f"AutomationClip.length_beats must be > 0, got {self.length_beats}")
+            raise ValueError(
+                f"AutomationClip.length_beats must be > 0, got {self.length_beats}"
+            )
 
     @property
     def end_beat(self) -> float:
@@ -275,8 +324,12 @@ def _apply_declick_fades(seg: AudioBuffer, clip: AudioClip) -> AudioBuffer:
         data[:, :fin] *= ramp[np.newaxis, :].astype(np.float32)
     fout = _fade_len(clip.fade_out_ms)
     if fout > 0:
-        ramp = 0.5 - 0.5 * np.cos(np.pi * np.arange(fout, dtype=np.float64) / float(fout))
-        data[:, seg.num_samples - fout:] *= ramp[::-1][np.newaxis, :].astype(np.float32)
+        ramp = 0.5 - 0.5 * np.cos(
+            np.pi * np.arange(fout, dtype=np.float64) / float(fout)
+        )
+        data[:, seg.num_samples - fout :] *= ramp[::-1][np.newaxis, :].astype(
+            np.float32
+        )
     return AudioBuffer(data)
 
 
@@ -295,7 +348,9 @@ class Section:
     def __post_init__(self) -> None:
         self.start_beat = _validate_start("Section.start_beat", self.start_beat)
         if float(self.length_beats) <= 0:
-            raise ValueError(f"Section.length_beats must be > 0, got {self.length_beats}")
+            raise ValueError(
+                f"Section.length_beats must be > 0, got {self.length_beats}"
+            )
 
     @property
     def end_beat(self) -> float:
@@ -327,10 +382,17 @@ class SectionsLane:
         available = ", ".join(s.name for s in self.sections) or "(none)"
         raise KeyError(f"Unknown section '{name}'. Available: {available}")
 
-    def add_section(self, name: str, start_beat: float, length_beats: float, *, mute: bool = False) -> Section:
+    def add_section(
+        self, name: str, start_beat: float, length_beats: float, *, mute: bool = False
+    ) -> Section:
         if name in self:
             raise ValueError(f"Section '{name}' already exists")
-        sec = Section(name=name, start_beat=float(start_beat), length_beats=float(length_beats), mute=mute)
+        sec = Section(
+            name=name,
+            start_beat=float(start_beat),
+            length_beats=float(length_beats),
+            mute=mute,
+        )
         self.sections.append(sec)
         self.sections.sort(key=lambda s: s.start_beat)
         return sec
@@ -372,7 +434,9 @@ class SectionsLane:
 
     def reorder_sections(self, order: list[str]) -> SectionsLane:
         """Reorder sections to `order` (every section once) and pack `start_beat` contiguously."""
-        if set(order) != {s.name for s in self.sections} or len(order) != len(self.sections):
+        if set(order) != {s.name for s in self.sections} or len(order) != len(
+            self.sections
+        ):
             raise ValueError(
                 f"reorder_sections order must list every section once; got {list(order)}, "
                 f"sections are {[s.name for s in self.sections]}"
@@ -395,7 +459,12 @@ class SectionsLane:
             if hi <= lo:
                 continue
             out.append(
-                Section(name=s.name, start_beat=lo - float(start_beat), length_beats=hi - lo, mute=s.mute)
+                Section(
+                    name=s.name,
+                    start_beat=lo - float(start_beat),
+                    length_beats=hi - lo,
+                    mute=s.mute,
+                )
             )
         return SectionsLane(sections=out)
 
@@ -427,7 +496,9 @@ class ChordBlock:
     def __post_init__(self) -> None:
         self.start_beat = _validate_start("ChordBlock.start_beat", self.start_beat)
         if float(self.duration_beats) <= 0:
-            raise ValueError(f"ChordBlock.duration_beats must be > 0, got {self.duration_beats}")
+            raise ValueError(
+                f"ChordBlock.duration_beats must be > 0, got {self.duration_beats}"
+            )
         if isinstance(self.chord, str):
             self.chord = Chord.parse(self.chord)
 
@@ -451,8 +522,14 @@ class ChordLane:
     def __len__(self) -> int:
         return len(self.blocks)
 
-    def add_chord(self, start_beat: float, chord: Chord | str, duration_beats: float) -> ChordBlock:
-        block = ChordBlock(start_beat=float(start_beat), duration_beats=float(duration_beats), chord=chord)
+    def add_chord(
+        self, start_beat: float, chord: Chord | str, duration_beats: float
+    ) -> ChordBlock:
+        block = ChordBlock(
+            start_beat=float(start_beat),
+            duration_beats=float(duration_beats),
+            chord=chord,
+        )
         self.blocks.append(block)
         self.blocks.sort(key=lambda b: b.start_beat)
         return block
@@ -484,7 +561,9 @@ class ChordLane:
         """
         if bpm <= 0:
             raise ValueError(f"bpm must be > 0, got {bpm}")
-        if isinstance(source, Path) or (isinstance(source, str) and "\n" not in source and Path(source).is_file()):
+        if isinstance(source, Path) or (
+            isinstance(source, str) and "\n" not in source and Path(source).is_file()
+        ):
             raw_text = Path(source).read_text(encoding="utf-8")
         else:
             raw_text = str(source)
@@ -531,6 +610,7 @@ def expand_pattern_clip(
     *,
     follow_chords: bool = False,
     track_name: str | None = None,
+    meter_map: MeterMap | None = None,
 ) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
     """Absolute-beat notes/CC/bends for a PatternClip (transpose/gain/chance/follow applied)."""
     if clip.mute:
@@ -540,10 +620,16 @@ def expand_pattern_clip(
     resolved = clip.pattern.resolve_chance(seed=clip.seed)
     lane_key = clip.track_lane or track_name
     if resolved.tracks:
-        raw_notes = resolved.tracks.get(lane_key, []) if lane_key is not None else list(resolved.notes)
+        raw_notes = (
+            resolved.tracks.get(lane_key, [])
+            if lane_key is not None
+            else list(resolved.notes)
+        )
     else:
         raw_notes = resolved.notes
-    notes = slice_notes_to_window(raw_notes, float(clip.offset_beats), float(clip.offset_beats) + length)
+    notes = slice_notes_to_window(
+        raw_notes, float(clip.offset_beats), float(clip.offset_beats) + length
+    )
     scale = float(10.0 ** (float(clip.gain_db) / 20.0))
     out: list[NoteEvent] = []
     for n in notes:
@@ -579,6 +665,15 @@ def expand_pattern_clip(
         for e in resolved.pitch_bends
         if lo <= e.beat < hi or (clip.length_beats is None and lo <= e.beat <= hi)
     ]
+    if clip.groove is not None and out:
+        out = apply_groove(
+            out,
+            clip.groove,
+            meter_map=meter_map,
+            quantize=clip.groove_quantize,
+            global_amount=clip.groove_amount,
+            seed=clip.seed,
+        )
     out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
     return out, cc, bends
 
@@ -596,7 +691,9 @@ def render_instrument_notes(
     """Call `instrument.render(...)` passing only the kwargs its signature accepts."""
     render = getattr(instrument, "render", None)
     if not callable(render):
-        raise TypeError(f"Instrument {type(instrument).__name__} has no callable render(notes, ...)")
+        raise TypeError(
+            f"Instrument {type(instrument).__name__} has no callable render(notes, ...)"
+        )
     params = inspect.signature(render).parameters
     accepts_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
     kwargs: dict[str, Any] = {}
@@ -614,7 +711,9 @@ def render_instrument_notes(
         kwargs["param_automation"] = dict(param_automation)
     buf = render(notes, **kwargs)
     if not isinstance(buf, AudioBuffer):
-        raise TypeError(f"Instrument.render returned {type(buf).__name__}, expected AudioBuffer")
+        raise TypeError(
+            f"Instrument.render returned {type(buf).__name__}, expected AudioBuffer"
+        )
     return buf
 
 
@@ -637,6 +736,11 @@ def clip_summary(clip: Clip, timeline: Timeline | None = None) -> dict[str, Any]
                 "follow_chords": bool(clip.follow_chords),
                 "pattern_name": clip.pattern.name,
                 "num_notes": len(clip.pattern),
+                "groove": clip.groove.name
+                if isinstance(clip.groove, GrooveTemplate)
+                else clip.groove,
+                "groove_amount": float(clip.groove_amount),
+                "groove_quantize": float(clip.groove_quantize),
             }
         )
     elif isinstance(clip, AudioClip):
@@ -669,6 +773,110 @@ def _copy_clip_shifted(clip: Clip, new_start: float) -> Clip:
     return dataclasses.replace(clip, start_beat=float(new_start))
 
 
+@dataclass(frozen=True)
+class KeyMarker:
+    """A timeline key/scale change taking effect at ``start_beat``."""
+
+    start_beat: float
+    tonic: str
+    mode: str = "major"
+    label: str = ""
+    tuning: Any = None
+
+    def __post_init__(self) -> None:
+        if float(self.start_beat) < 0.0:
+            raise ValueError(
+                f"KeyMarker.start_beat must be >= 0, got {self.start_beat}"
+            )
+        # Validate tonic and mode eagerly
+        _ = Key(self.tonic, self.mode, tuning=self.tuning)
+
+    @property
+    def key(self) -> Key:
+        return Key(self.tonic, self.mode, tuning=self.tuning)
+
+
+@dataclass
+class KeyMap:
+    """Sorted timeline map of key/mode changes (mid-song modulations)."""
+
+    markers: list[KeyMarker] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.markers.sort(key=lambda m: float(m.start_beat))
+
+    def __len__(self) -> int:
+        return len(self.markers)
+
+    def __iter__(self):  # type: ignore[no-untyped-def]
+        return iter(self.markers)
+
+    def add(
+        self,
+        start_beat: float,
+        tonic: str,
+        mode: str = "major",
+        *,
+        label: str = "",
+        tuning: Any = None,
+    ) -> KeyMarker:
+        marker = KeyMarker(
+            start_beat=float(start_beat),
+            tonic=tonic,
+            mode=mode,
+            label=label,
+            tuning=tuning,
+        )
+        self.markers = [
+            m for m in self.markers if abs(m.start_beat - marker.start_beat) > 1e-9
+        ]
+        self.markers.append(marker)
+        self.markers.sort(key=lambda m: float(m.start_beat))
+        return marker
+
+    def modulate_at(
+        self,
+        start_beat: float,
+        semitones: int,
+        *,
+        mode: str | None = None,
+        label: str = "",
+    ) -> KeyMarker:
+        """Insert a key marker modulated by ``semitones`` from the active key before ``start_beat``."""
+        sb = float(start_beat)
+        if sb < 0.0:
+            raise ValueError(f"KeyMarker.start_beat must be >= 0, got {start_beat}")
+        if sb == 0.0 and any(abs(m.start_beat) <= 1e-9 for m in self.markers):
+            raise ValueError(
+                "Cannot call modulate_at(0.0, ...) when a marker already exists at beat 0.0; "
+                "use add(0.0, ...) to replace the initial key."
+            )
+        prev = self.key_at(max(0.0, sb - 1e-6))
+        if prev is None:
+            raise ValueError(
+                "Cannot call modulate_at() on an empty KeyMap; add an initial key first."
+            )
+        modulated = prev.modulate(semitones)
+        new_key = (
+            Key(modulated.tonic, mode, tuning=modulated.tuning)
+            if mode is not None
+            else modulated
+        )
+        return self.add(
+            sb, new_key.tonic, new_key.mode, label=label, tuning=new_key.tuning
+        )
+
+    def key_at(self, beat: float) -> Key | None:
+        """Return the active ``Key`` at ``beat`` (or None if no marker at/before ``beat``)."""
+        active: KeyMarker | None = None
+        for m in self.markers:
+            if m.start_beat <= float(beat) + 1e-9:
+                active = m
+            else:
+                break
+        return active.key if active is not None else None
+
+
 # --------------------------------------------------------------------- Playlist
 
 
@@ -679,12 +887,15 @@ class Playlist:
     clips_by_track: dict[str, list[Clip]] = field(default_factory=dict)
     sections: SectionsLane | list[Section] = field(default_factory=SectionsLane)
     chord_lane: ChordLane | list[ChordBlock] = field(default_factory=ChordLane)
+    key_map: KeyMap | list[KeyMarker] = field(default_factory=KeyMap)
 
     def __post_init__(self) -> None:
         if isinstance(self.sections, list):
             self.sections = SectionsLane(sections=list(self.sections))
         if isinstance(self.chord_lane, list):
             self.chord_lane = ChordLane(blocks=list(self.chord_lane))
+        if isinstance(self.key_map, list):
+            self.key_map = KeyMap(markers=list(self.key_map))
         for name in self.clips_by_track:
             self.clips_by_track[name].sort(key=lambda c: float(c.start_beat))
 
@@ -701,7 +912,9 @@ class Playlist:
         """Place `clip` on `track_name`'s lane. ``add_clip(clip, track=...)`` is also accepted."""
         if isinstance(track_name, Clip):
             if not isinstance(clip, str):
-                raise TypeError("add_clip(clip, track_name) requires the track name as second argument")
+                raise TypeError(
+                    "add_clip(clip, track_name) requires the track name as second argument"
+                )
             track_name, clip = clip, track_name  # type: ignore[assignment]
         if not isinstance(clip, Clip):
             raise TypeError(f"add_clip expected a Clip, got {type(clip).__name__}")
@@ -721,14 +934,26 @@ class Playlist:
         return out
 
     # -- sections / chords --------------------------------------------------
-    def add_section(self, name: str, start_beat: float, length_beats: float, *, mute: bool = False) -> Section:
+    def add_section(
+        self, name: str, start_beat: float, length_beats: float, *, mute: bool = False
+    ) -> Section:
         return self.sections.add_section(name, start_beat, length_beats, mute=mute)  # type: ignore[attr-defined]
 
-    def add_chord(self, start_beat: float, chord: Chord | str, duration_beats: float) -> ChordBlock:
+    def add_chord(
+        self, start_beat: float, chord: Chord | str, duration_beats: float
+    ) -> ChordBlock:
         return self.chord_lane.add_chord(start_beat, chord, duration_beats)  # type: ignore[attr-defined]
 
     def chord_at(self, beat: float) -> Chord | None:
         return self.chord_lane.chord_at(beat)  # type: ignore[attr-defined]
+
+    def add_key_marker(
+        self, start_beat: float, tonic: str, mode: str = "major", *, label: str = ""
+    ) -> KeyMarker:
+        return self.key_map.add(start_beat, tonic, mode, label=label)  # type: ignore[attr-defined]
+
+    def key_at(self, beat: float) -> Key | None:
+        return self.key_map.key_at(beat)  # type: ignore[attr-defined]
 
     def mute_section(self, name: str, mute: bool = True) -> Section:
         return self.sections.mute_section(name, mute=mute)  # type: ignore[attr-defined]
@@ -774,6 +999,23 @@ class Playlist:
             if orig_start <= b.start_beat < orig_end
         )
         chord_lane.blocks.sort(key=lambda b: b.start_beat)
+        key_map: KeyMap = self.key_map  # type: ignore[assignment]
+        if key_map.markers:
+            updated_km: list[KeyMarker] = []
+            for m in key_map.markers:
+                if insert_shift and m.start_beat >= orig_end:
+                    updated_km.append(
+                        dataclasses.replace(m, start_beat=m.start_beat + insert_shift)
+                    )
+                else:
+                    updated_km.append(m)
+            for m in list(key_map.markers):
+                if orig_start <= m.start_beat < orig_end:
+                    updated_km.append(
+                        dataclasses.replace(m, start_beat=m.start_beat + delta)
+                    )
+            updated_km.sort(key=lambda m: m.start_beat)
+            key_map.markers = updated_km
         return new_sec
 
     def reorder_sections(self, order: list[str]) -> SectionsLane:
@@ -781,7 +1023,9 @@ class Playlist:
         lane: SectionsLane = self.sections  # type: ignore[assignment]
         old_starts = {s.name: s.start_beat for s in lane.sections}
         old_lengths = {s.name: s.length_beats for s in lane.sections}
-        lane.reorder_sections(list(order))  # validates full coverage and packs start_beat
+        lane.reorder_sections(
+            list(order)
+        )  # validates full coverage and packs start_beat
         new_starts = {s.name: s.start_beat for s in lane.sections}
 
         def _remap(beat: float) -> float:
@@ -798,6 +1042,15 @@ class Playlist:
         for b in chord_lane.blocks:
             b.start_beat = _remap(b.start_beat)
         chord_lane.blocks.sort(key=lambda b: b.start_beat)
+        key_map: KeyMap = self.key_map  # type: ignore[assignment]
+        if key_map.markers:
+            key_map.markers = sorted(
+                (
+                    dataclasses.replace(m, start_beat=_remap(m.start_beat))
+                    for m in key_map.markers
+                ),
+                key=lambda m: m.start_beat,
+            )
         return lane
 
     def slice_range(
@@ -818,13 +1071,20 @@ class Playlist:
                 if clip.mute:
                     continue
                 cs = float(clip.start_beat)
-                ce = float(clip.end_beat_for(tl)) if isinstance(clip, AudioClip) else float(clip.end_beat)
+                ce = (
+                    float(clip.end_beat_for(tl))
+                    if isinstance(clip, AudioClip)
+                    else float(clip.end_beat)
+                )
                 lo, hi = max(cs, ws), min(ce, we)
                 if hi <= lo:
                     continue
                 if isinstance(clip, PatternClip):
                     notes, cc, bends = expand_pattern_clip(
-                        clip, chord_lane=self.chord_lane, follow_chords=clip.follow_chords  # type: ignore[arg-type]
+                        clip,
+                        chord_lane=self.chord_lane,  # type: ignore[arg-type]
+                        follow_chords=clip.follow_chords,
+                        meter_map=tl.meter_map,
                     )
                     sliced = slice_notes_to_window(notes, lo, hi)
                     sliced_cc = [
@@ -839,7 +1099,9 @@ class Playlist:
                     ]
                     new_pattern = Pattern(
                         notes=sliced,
-                        name=clip.pattern.name if isinstance(clip.pattern, Pattern) else "",
+                        name=clip.pattern.name
+                        if isinstance(clip.pattern, Pattern)
+                        else "",
                         cc_events=sliced_cc,
                         pitch_bends=sliced_bends,
                     )
@@ -860,13 +1122,20 @@ class Playlist:
                         )
                     assert isinstance(clip.source, AudioBuffer)
                     source_end_sec = float(clip.trim_start_sec) + clip._trimmed_seconds
-                    audible_end_sec = tl.beats_to_seconds(cs) + clip._trimmed_seconds / float(clip.stretch_rate)
+                    audible_end_sec = tl.beats_to_seconds(
+                        cs
+                    ) + clip._trimmed_seconds / float(clip.stretch_rate)
                     audible_end_beat = _seconds_to_beats(tl, audible_end_sec)
                     audible_hi = min(hi, audible_end_beat)
                     if audible_hi <= lo:
                         continue
-                    pre_src = (tl.beats_to_seconds(lo) - tl.beats_to_seconds(cs)) * float(clip.stretch_rate)
-                    post_src = (tl.beats_to_seconds(audible_end_beat) - tl.beats_to_seconds(audible_hi)) * float(clip.stretch_rate)
+                    pre_src = (
+                        tl.beats_to_seconds(lo) - tl.beats_to_seconds(cs)
+                    ) * float(clip.stretch_rate)
+                    post_src = (
+                        tl.beats_to_seconds(audible_end_beat)
+                        - tl.beats_to_seconds(audible_hi)
+                    ) * float(clip.stretch_rate)
                     src_dur = clip.source.duration_seconds
                     trim_end0 = min(src_dur, source_end_sec)
                     if clip.reverse:
@@ -891,13 +1160,38 @@ class Playlist:
                     lane = clip.lane.slice(rel_lo, rel_lo + (hi - lo), tl)
                     out.add_clip(
                         track,
-                        AutomationClip(lane=lane, target=clip.target, start_beat=lo - ws, length_beats=hi - lo),
+                        AutomationClip(
+                            lane=lane,
+                            target=clip.target,
+                            start_beat=lo - ws,
+                            length_beats=hi - lo,
+                        ),
                     )
         chord_lane: ChordLane = self.chord_lane  # type: ignore[assignment]
         for b in chord_lane.blocks:
             lo, hi = max(b.start_beat, ws), min(b.end_beat, we)
             if hi > lo:
                 out.chord_lane.add_chord(lo - ws, b.chord, hi - lo)  # type: ignore[attr-defined]
+        key_map: KeyMap = self.key_map  # type: ignore[assignment]
+        if key_map.markers:
+            active_at_ws = key_map.key_at(ws)
+            has_exact_ws = any(abs(m.start_beat - ws) <= 1e-9 for m in key_map.markers)
+            if active_at_ws is not None and not has_exact_ws:
+                out.key_map.add(
+                    0.0,
+                    active_at_ws.tonic,
+                    active_at_ws.mode,
+                    tuning=active_at_ws.tuning,
+                )  # type: ignore[attr-defined]
+            for m in key_map.markers:
+                if ws - 1e-9 <= m.start_beat < we:
+                    out.key_map.add(  # type: ignore[attr-defined]
+                        max(0.0, m.start_beat - ws),
+                        m.tonic,
+                        m.mode,
+                        label=m.label,
+                        tuning=m.tuning,
+                    )
         return out
 
     # -- standalone track rendering -----------------------------------------
@@ -910,13 +1204,19 @@ class Playlist:
         clips: list[Clip] | None = None,
     ) -> AudioBuffer:
         """Sum a track's AudioClips into a placed buffer (standalone Playlist use)."""
-        use = [c for c in (self.clips_for(track_name) if clips is None else clips) if isinstance(c, AudioClip)]
+        use = [
+            c
+            for c in (self.clips_for(track_name) if clips is None else clips)
+            if isinstance(c, AudioClip)
+        ]
         buf = AudioBuffer.silence(total_samples)
         for clip in use:
             if clip.mute or self.sections.is_muted_at(float(clip.start_beat)):  # type: ignore[attr-defined]
                 continue
             seg = clip.render_segment(timeline)
-            buf = buf.mix(seg, offset_samples=timeline.beats_to_samples(float(clip.start_beat)))
+            buf = buf.mix(
+                seg, offset_samples=timeline.beats_to_samples(float(clip.start_beat))
+            )
         return buf.pad_or_trim(total_samples)
 
 
@@ -944,7 +1244,9 @@ def build_anime_structure(
     chords = ChordLane()
     chord_dur = beats_per_bar / chords_per_bar
 
-    def _fill_section(name: str, start_beat: float, bars: int, prog: list[Chord]) -> float:
+    def _fill_section(
+        name: str, start_beat: float, bars: int, prog: list[Chord]
+    ) -> float:
         length_beats = bars * beats_per_bar
         sections.add_section(name, start_beat, length_beats)
         n_slots = round(bars * chords_per_bar)
@@ -975,7 +1277,13 @@ def build_anime_structure(
         cursor = _fill_section("a_melo", cursor, 16, a_prog)
         cursor = _fill_section("b_melo", cursor, 8, _make_b_melo(8))
         cursor = _fill_section("sabi", cursor, 16, sabi_prog)
-        _fill_section("outro", cursor, 4, sabi_key.named_progression("backdoor_cadence") + [sabi_key.chord_from_roman("Imaj7")])
+        _fill_section(
+            "outro",
+            cursor,
+            4,
+            sabi_key.named_progression("backdoor_cadence")
+            + [sabi_key.chord_from_roman("Imaj7")],
+        )
         return sections, chords
 
     if form_l == "full":
@@ -1000,7 +1308,13 @@ def build_anime_structure(
         cursor = _fill_section("d_melo", cursor, 8, d_prog)
         cursor = _fill_section("ochisabi", cursor, 8, ochi_seq)
         cursor = _fill_section("last_sabi", cursor, 16, last_sabi_prog)
-        _fill_section("outro", cursor, 4, last_key.named_progression("mario_cadence") + [last_key.chord_from_roman("Imaj7")])
+        _fill_section(
+            "outro",
+            cursor,
+            4,
+            last_key.named_progression("mario_cadence")
+            + [last_key.chord_from_roman("Imaj7")],
+        )
         return sections, chords
 
     raise ValueError(f"Unknown anime form {form!r}. Available: 'tv_size', 'full'")

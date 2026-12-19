@@ -185,14 +185,14 @@ Enables authentic global music composition across Western, Electronic, Folk, and
 
 ### 5A. Pillar A — `Tuning System`, `Meter Map` & World Rhythm/Groove Primitives
 
-- [ ] **Implement `TuningSystem` (`theory/tuning.py`):**
+- [x] **Implement `TuningSystem` (`theory/tuning.py`):**
   - Standard `12-TET` (default), `just_intonation`, `pythagorean`, `meantone`, `24-TET` (quarter-tone Arabic maqam), `22-shruti` (Indian raga), `pelog` (5/7-tone), `slendro`, and custom cents/ratio tables.
   - **Scala `.scl` & `.kbm` parser:** `TuningSystem.from_scl(path_or_text)` so any world tuning scale works out of the box.
   - Integrate `TuningSystem` into `Key`, `Synth`, `SFZInstrument`, and `WavetableSynth`.
-- [ ] **Implement `MeterMap` (`core/timeline.py` / `theory/meter.py`):**
+- [x] **Implement `MeterMap` (`core/timeline.py` / `theory/meter.py`):**
   - Piecewise time-signature changes on `Timeline` (`[(bar, numerator, denominator, accent_grouping), ...]`), supporting `3/4`, `4/4`, `5/4` (`3+2`/`2+3`), `6/8`, `7/8` (`2+2+3`/`3+2+2`), `9/8` (Aksak `2+2+2+3`), `11/16`, `12/8`, and polymetric overlays.
   - `Timeline.bar_beat_to_samples(...)` and `apply_groove(...)` honor `MeterMap` accents.
-- [ ] **Expand `theory/harmony.py` & `theory/groove.py`:**
+- [x] **Expand `theory/harmony.py` & `theory/groove.py`:**
   - World scales/modes: Arabic Maqamat (`hijaz`, `bayati`, `rast`, `saba`, `nahawand`, `kurd`), Hindustani/Carnatic Thaats (`bhairav`, `kalyan`, `kafi`, `asavari`, `todi`, `purvi`, `marwa`, `bhairavi`), East Asian pentatonics (`insen`, `iwato`, `gong`, `shang`, `jiao`, `zhi`, `yu`), Balkan/Klezmer (`freygish`, `ukrainian_dorian`), Bebop/Altered/Diminished.
   - World rhythmic/groove frameworks: Son/Rumba Clave (`3-2`, `2-3`), Bossa Nova, Tresillo, West African `12/8` Bell (`Agogo`/Standard Pattern), Indian Talas (`Teental 16`, `Jhaptal 10`, `Rupak 7`, `Adi 8`), Balkan Aksak (`7/8`, `9/8`, `11/8`), Reggae/Dub one-drop, Polyrhythm/Tuplet builders (`3:2`, `4:3`, `5:4`).
 

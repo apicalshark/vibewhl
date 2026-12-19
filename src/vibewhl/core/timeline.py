@@ -10,6 +10,7 @@ import numpy as np
 from pydantic import BaseModel, Field, PrivateAttr
 
 from vibewhl.core.buffer import SAMPLE_RATE
+from vibewhl.core.meter import MeterMap
 
 
 class NoteExpression(BaseModel):
@@ -37,17 +38,46 @@ class NoteEvent(BaseModel):
     pitch: int = Field(ge=0, le=127, description="MIDI note number (0..127)")
     start_beat: float = Field(ge=0.0, description="Onset time in beats (0-indexed)")
     duration_beats: float = Field(gt=0.0, description="Duration in beats")
-    velocity: int = Field(default=100, ge=0, le=127, description="MIDI velocity (0..127)")
-    channel: int = Field(default=0, ge=0, le=15, description="MIDI channel (0..15; 9=drums)")
-    fine_pitch_cents: float = Field(default=0.0, ge=-2400.0, le=2400.0, description="Per-note fine pitch offset in cents")
-    pan: float = Field(default=0.0, ge=-1.0, le=1.0, description="Per-note pan (-1.0 hard L .. +1.0 hard R)")
-    slide: bool = Field(default=False, description="Glide/portamento target from previous note")
+    velocity: int = Field(
+        default=100, ge=0, le=127, description="MIDI velocity (0..127)"
+    )
+    channel: int = Field(
+        default=0, ge=0, le=15, description="MIDI channel (0..15; 9=drums)"
+    )
+    fine_pitch_cents: float = Field(
+        default=0.0,
+        ge=-2400.0,
+        le=2400.0,
+        description="Per-note fine pitch offset in cents",
+    )
+    pan: float = Field(
+        default=0.0,
+        ge=-1.0,
+        le=1.0,
+        description="Per-note pan (-1.0 hard L .. +1.0 hard R)",
+    )
+    slide: bool = Field(
+        default=False, description="Glide/portamento target from previous note"
+    )
     porta: bool = Field(default=False, description="Portamento (legato glide) flag")
-    chance: float = Field(default=1.0, ge=0.0, le=1.0, description="Seeded probability 0.0..1.0 of sounding")
-    velocity_range: int = Field(default=0, ge=0, le=127, description="Max seeded +/- velocity deviation")
-    mod_x: float = Field(default=0.5, ge=0.0, le=1.0, description="Free per-note modulation X (0.0..1.0)")
-    mod_y: float = Field(default=0.5, ge=0.0, le=1.0, description="Free per-note modulation Y (0.0..1.0)")
-    expression: NoteExpression | None = Field(default=None, description="Optional per-note pitch/timbre/pressure curves")
+    chance: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=1.0,
+        description="Seeded probability 0.0..1.0 of sounding",
+    )
+    velocity_range: int = Field(
+        default=0, ge=0, le=127, description="Max seeded +/- velocity deviation"
+    )
+    mod_x: float = Field(
+        default=0.5, ge=0.0, le=1.0, description="Free per-note modulation X (0.0..1.0)"
+    )
+    mod_y: float = Field(
+        default=0.5, ge=0.0, le=1.0, description="Free per-note modulation Y (0.0..1.0)"
+    )
+    expression: NoteExpression | None = Field(
+        default=None, description="Optional per-note pitch/timbre/pressure curves"
+    )
 
 
 class CCEvent(BaseModel):
@@ -65,7 +95,9 @@ class PitchBendEvent(BaseModel):
     semitones: float = Field(description="Pitch offset in semitones (e.g. -2.0..+2.0)")
     beat: float = Field(ge=0.0, description="Time in beats (0-indexed)")
     channel: int = Field(default=0, ge=0, le=15, description="MIDI channel (0..15)")
-    bend_range: float = Field(default=2.0, gt=0.0, description="Synth pitch bend range in semitones")
+    bend_range: float = Field(
+        default=2.0, gt=0.0, description="Synth pitch bend range in semitones"
+    )
 
 
 def sustain_pedal_events(
@@ -78,10 +110,21 @@ def sustain_pedal_events(
     events: list[CCEvent] = []
     for idx, b in enumerate(change_beats):
         if idx > 0:
-            events.append(CCEvent(controller=64, value=0, beat=max(0.0, b - release_gap_beats), channel=channel))
+            events.append(
+                CCEvent(
+                    controller=64,
+                    value=0,
+                    beat=max(0.0, b - release_gap_beats),
+                    channel=channel,
+                )
+            )
         events.append(CCEvent(controller=64, value=127, beat=b, channel=channel))
     if change_beats:
-        events.append(CCEvent(controller=64, value=0, beat=change_beats[-1] + 4.0, channel=channel))
+        events.append(
+            CCEvent(
+                controller=64, value=0, beat=change_beats[-1] + 4.0, channel=channel
+            )
+        )
     return events
 
 
@@ -98,7 +141,14 @@ def expression_swell(
 ) -> list[CCEvent]:
     """Generate a smooth orchestral CC1/CC11 crescendo (or hairpin swell if `end_val` is set)."""
     if steps < 2 or end_beat <= start_beat:
-        return [CCEvent(controller=controller, value=int(np.clip(peak_val, 0, 127)), beat=start_beat, channel=channel)]
+        return [
+            CCEvent(
+                controller=controller,
+                value=int(np.clip(peak_val, 0, 127)),
+                beat=start_beat,
+                channel=channel,
+            )
+        ]
     ts = np.linspace(0.0, 1.0, steps)
     events: list[CCEvent] = []
     for t in ts:
@@ -142,7 +192,13 @@ class Timeline(BaseModel):
         default_factory=list,
         description="Optional sorted (beat, bpm) breakpoints for tempo ramps",
     )
-    _tempo_cache: tuple[list[float], list[float], list[float]] | None = PrivateAttr(default=None)
+    meter_map: MeterMap | None = Field(
+        default=None,
+        description="Optional piecewise time-signature map; preserves uniform beats_per_bar when None.",
+    )
+    _tempo_cache: tuple[list[float], list[float], list[float]] | None = PrivateAttr(
+        default=None
+    )
 
     def __setattr__(self, name: str, value: object) -> None:
         super().__setattr__(name, value)
@@ -268,8 +324,33 @@ class Timeline(BaseModel):
     def samples_to_beats(self, samples: float) -> float:
         return self.seconds_to_beats(float(samples) / float(self.sample_rate))
 
+    def _bars_to_beats(self, bars: float) -> float:
+        if self.meter_map is None:
+            return float(bars) * self.beats_per_bar
+        if bars < 0:
+            raise ValueError(f"bars must be >= 0, got {bars}")
+        whole_bar = int(bars)
+        frac = float(bars) - whole_bar
+        start = self.meter_map.bar_start_beat(whole_bar)
+        if frac == 0.0:
+            return start
+        return start + frac * self.meter_map.meter_at_bar(whole_bar).beats_per_bar
+
+    def bar_beat_to_beats(self, bar: int, beat: float = 0.0) -> float:
+        """Convert 0-indexed ``bar`` and quarter-note ``beat`` offset to cumulative beats."""
+        if self.meter_map is None:
+            return bar * self.beats_per_bar + beat
+        return self.meter_map.bar_beat_to_beats(bar, beat)
+
+    def beats_to_bar_beat(self, beats: float) -> tuple[int, float]:
+        """Convert cumulative quarter-note ``beats`` to 0-indexed ``(bar, beat_in_bar)``."""
+        if self.meter_map is None:
+            bar = int(beats // self.beats_per_bar)
+            return bar, beats - bar * self.beats_per_bar
+        return self.meter_map.beats_to_bar_beat(beats)
+
     def bars_to_seconds(self, bars: float) -> float:
-        return self.beats_to_seconds(bars * self.beats_per_bar)
+        return self.beats_to_seconds(self._bars_to_beats(bars))
 
     def seconds_to_samples(self, seconds: float) -> int:
         return round(seconds * self.sample_rate)
@@ -282,13 +363,12 @@ class Timeline(BaseModel):
 
     def bar_beat_to_samples(self, bar: int, beat: float = 0.0) -> int:
         """Convert 0-indexed `bar` and `beat` offset to an exact sample index."""
-        total_beats = bar * self.beats_per_bar + beat
-        return self.beats_to_samples(total_beats)
+        return self.beats_to_samples(self.bar_beat_to_beats(bar, beat))
 
     def note_start_seconds(self, note: NoteEvent) -> float:
         return self.beats_to_seconds(note.start_beat)
 
     def note_duration_seconds(self, note: NoteEvent) -> float:
-        return self.beats_to_seconds(note.start_beat + note.duration_beats) - self.beats_to_seconds(
-            note.start_beat
-        )
+        return self.beats_to_seconds(
+            note.start_beat + note.duration_beats
+        ) - self.beats_to_seconds(note.start_beat)

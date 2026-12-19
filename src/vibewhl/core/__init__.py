@@ -12,6 +12,16 @@ from vibewhl.core.automation import (
 )
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import effect_catalog, instrument_catalog
+from vibewhl.core.interchange import InterchangeIssue, InterchangeReport
+from vibewhl.core.meter import (
+    VALID_DENOMINATORS,
+    AccentLevel,
+    MeterChange,
+    MeterChangeInput,
+    MeterMap,
+    PolymeterOverlay,
+    default_accent_grouping,
+)
 from vibewhl.core.modulation import (
     LFO,
     ADSRModulator,
@@ -29,6 +39,8 @@ from vibewhl.core.playlist import (
     ChordBlock,
     ChordLane,
     Clip,
+    KeyMap,
+    KeyMarker,
     PatternClip,
     Playlist,
     Section,
@@ -75,7 +87,9 @@ from vibewhl.core.timeline import (
 __all__ = [
     "LFO",
     "SAMPLE_RATE",
+    "VALID_DENOMINATORS",
     "ADSRModulator",
+    "AccentLevel",
     "AudioBuffer",
     "AudioClip",
     "AutomationClip",
@@ -87,9 +101,16 @@ __all__ = [
     "ChordLane",
     "Clip",
     "EnvelopeFollower",
+    "InterchangeIssue",
+    "InterchangeReport",
     "JointStereoSMSModel",
+    "KeyMap",
+    "KeyMarker",
     "MacroKnob",
     "MacroRoute",
+    "MeterChange",
+    "MeterChangeInput",
+    "MeterMap",
     "ModulationRoute",
     "MultiResSMSModel",
     "NoteEvent",
@@ -98,6 +119,7 @@ __all__ = [
     "PatternClip",
     "PitchBendEvent",
     "Playlist",
+    "PolymeterOverlay",
     "ProcessorNode",
     "RenderBundle",
     "ReverseEngineerResult",
@@ -106,7 +128,6 @@ __all__ = [
     "Section",
     "SectionLane",
     "SectionsLane",
-    "build_anime_structure",
     "SendRoute",
     "Session",
     "SidechainRoute",
@@ -122,6 +143,8 @@ __all__ = [
     "apply_volume_automation",
     "apply_width_automation",
     "apply_width_curve",
+    "build_anime_structure",
+    "default_accent_grouping",
     "effect_catalog",
     "evaluate_modulator",
     "instrument_catalog",

@@ -6,6 +6,8 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from vibewhl.theory.tuning import TuningSystem
+
 _NOTE_TO_SEMITONE: dict[str, int] = {
     "C": 0,
     "C#": 1,
@@ -87,6 +89,48 @@ SCALES: dict[str, tuple[int, ...]] = {
     "altered": (0, 1, 3, 4, 6, 8, 10),
     "half_whole_dim": (0, 1, 3, 4, 6, 7, 9, 10),
     "whole_half_dim": (0, 2, 3, 5, 6, 8, 9, 11),
+    # Arabic Maqamat (12-TET semitone approximations; pair with MAQAM_QUARTER_TONE_CENTS + TuningSystem)
+    "hijaz": (0, 1, 4, 5, 7, 8, 10),
+    "bayati": (0, 2, 3, 5, 7, 8, 10),
+    "rast": (0, 2, 4, 5, 7, 9, 10),
+    "saba": (0, 2, 3, 4, 7, 8, 10),
+    "nahawand": (0, 2, 3, 5, 7, 8, 11),
+    "kurd": (0, 1, 3, 5, 7, 8, 10),
+    # Hindustani / Carnatic Thaats
+    "bhairav": (0, 1, 4, 5, 7, 8, 11),
+    "kalyan": (0, 2, 4, 6, 7, 9, 11),
+    "kafi": (0, 2, 3, 5, 7, 9, 10),
+    "asavari": (0, 2, 3, 5, 7, 8, 10),
+    "todi": (0, 1, 3, 6, 7, 8, 11),
+    "purvi": (0, 1, 4, 6, 7, 8, 11),
+    "marwa": (0, 1, 4, 6, 7, 9, 11),
+    "bhairavi": (0, 1, 3, 5, 7, 8, 10),
+    # East Asian Pentatonics (Chinese Wusheng / 五聲音階)
+    "gong": (0, 2, 4, 7, 9),
+    "shang": (0, 2, 5, 7, 10),
+    "jiao": (0, 3, 5, 8, 10),
+    "zhi": (0, 2, 5, 7, 9),
+    "yu": (0, 3, 5, 7, 10),
+    # Balkan / Klezmer
+    "freygish": (0, 1, 4, 5, 7, 8, 10),
+    "ukrainian_dorian": (0, 2, 3, 6, 7, 9, 10),
+    "misheberak": (0, 2, 3, 6, 7, 9, 10),
+    # Bebop scales
+    "bebop_dominant": (0, 2, 4, 5, 7, 9, 10, 11),
+    "bebop_major": (0, 2, 4, 5, 7, 8, 9, 11),
+    "bebop_dorian": (0, 2, 3, 4, 5, 7, 9, 10),
+    "bebop_minor": (0, 2, 3, 5, 7, 8, 9, 10),
+}
+
+# Authentic 24-TET quarter-tone cents tables for Arabic maqamat.
+# Pair with TuningSystem.from_cents(...) for microtonal playback.
+MAQAM_QUARTER_TONE_CENTS: dict[str, tuple[float, ...]] = {
+    "bayati": (0.0, 150.0, 300.0, 500.0, 700.0, 800.0, 1000.0),
+    "rast": (0.0, 200.0, 350.0, 500.0, 700.0, 900.0, 1050.0),
+    "saba": (0.0, 150.0, 300.0, 400.0, 700.0, 800.0, 1000.0),
+    "hijaz": (0.0, 100.0, 400.0, 500.0, 700.0, 800.0, 1000.0),
+    "nahawand": (0.0, 200.0, 300.0, 500.0, 700.0, 800.0, 1100.0),
+    "kurd": (0.0, 100.0, 300.0, 500.0, 700.0, 800.0, 1000.0),
 }
 
 CHORD_INTERVALS: dict[str, tuple[int, ...]] = {
@@ -167,9 +211,7 @@ CHORD_INTERVALS: dict[str, tuple[int, ...]] = {
 _NOTE_RE = re.compile(r"^([A-Ga-g])([#b]?)(-?\d)$")
 _CHORD_RE = re.compile(r"^([A-G][#b]?)(.*?)(?:/([A-G][#b]?))?$")
 _HARTE_RE = re.compile(r"^([A-G][#b]?):([^/\s]+)(?:/([#b]{0,2}\d+))?$")
-_ROMAN_RE = re.compile(
-    r"^([b#]{0,2})(VII|III|VI|IV|II|V|I|vii|iii|vi|iv|ii|v|i)(.*)$"
-)
+_ROMAN_RE = re.compile(r"^([b#]{0,2})(VII|III|VI|IV|II|V|I|vii|iii|vi|iv|ii|v|i)(.*)$")
 _BASS_DEGREE_RE = re.compile(r"^([b#]{0,2})([1-7])$")
 
 _ROMAN_DEGREE: dict[str, int] = {
@@ -253,11 +295,15 @@ class Chord:
                 raise ValueError(f"Cannot parse Harte chord symbol: {symbol!r}")
             root_str, qual, bass_deg = hm.groups()
             if qual not in CHORD_INTERVALS:
-                raise ValueError(f"Unsupported Harte chord quality {qual!r} in {symbol!r}")
+                raise ValueError(
+                    f"Unsupported Harte chord quality {qual!r} in {symbol!r}"
+                )
             root = pitch_class(root_str)
             if bass_deg:
                 if bass_deg not in _DEGREE_TO_SEMITONE:
-                    raise ValueError(f"Unsupported Harte bass degree {bass_deg!r} in {symbol!r}")
+                    raise ValueError(
+                        f"Unsupported Harte bass degree {bass_deg!r} in {symbol!r}"
+                    )
                 bass = (root + _DEGREE_TO_SEMITONE[bass_deg]) % 12
             else:
                 bass = root
@@ -543,10 +589,11 @@ def list_progressions(category: str | None = None) -> list[str]:
 
 @dataclass(frozen=True)
 class Key:
-    """A musical key (tonic + scale/mode) supporting diatonic chords, modulations, and Roman progressions."""
+    """A musical key (tonic + scale/mode) supporting diatonic chords, modulations, Roman progressions, and optional microtonal tuning."""
 
     tonic: str
     mode: str = "major"
+    tuning: TuningSystem | None = None
 
     def __post_init__(self) -> None:
         _ = pitch_class(self.tonic)
@@ -571,6 +618,18 @@ class Key:
         pcs = set(self.pitch_classes)
         return [m for m in range(low_midi, high_midi + 1) if (m % 12) in pcs]
 
+    def note_to_hz(self, midi: int, fine_pitch_cents: float = 0.0) -> float:
+        """Resolve a MIDI pitch to Hz using ``self.tuning`` (or standard 12-TET when None)."""
+        if self.tuning is not None:
+            return self.tuning.note_to_hz(int(midi), fine_pitch_cents)
+        return 440.0 * (
+            2.0 ** (((float(midi) - 69.0) * 100.0 + float(fine_pitch_cents)) / 1200.0)
+        )
+
+    def scale_frequencies(self, low_midi: int = 48, high_midi: int = 84) -> list[float]:
+        """Return Hz frequencies for all scale notes within ``[low_midi, high_midi]``."""
+        return [self.note_to_hz(m) for m in self.scale_notes(low_midi, high_midi)]
+
     def degree_to_midi(self, degree: int, octave: int = 4) -> int:
         """Convert a 1-based scale degree (supports >len or <=0) to MIDI pitch."""
         ivs = self.intervals
@@ -584,13 +643,46 @@ class Key:
         pcs = self.pitch_classes
         best = midi
         best_dist = 999
-        for cand in range(max(0, midi - 2), min(127, midi + 3)):
+        for cand in range(max(0, midi - 2), min(128, midi + 3)):
             if (cand % 12) in pcs:
                 d = abs(cand - midi)
                 if d < best_dist:
                     best_dist = d
                     best = cand
         return best
+
+    def transpose_note_diatonic(self, midi: int, steps: int) -> int:
+        """Transpose a single MIDI pitch by ``steps`` diatonic scale degrees in this key.
+
+        Non-scale input notes are first snapped to the nearest in-scale pitch.
+        Result is clamped to valid MIDI range ``0..127``.
+        """
+        snapped = self.snap_to_scale(int(midi))
+        all_notes = self.scale_notes(0, 127)
+        if not all_notes:
+            return int(max(0, min(127, snapped)))
+        idx = min(range(len(all_notes)), key=lambda i: abs(all_notes[i] - snapped))
+        target_idx = max(0, min(len(all_notes) - 1, idx + int(steps)))
+        return all_notes[target_idx]
+
+    def transpose_diatonic(self, midi_notes: Sequence[int], steps: int) -> list[int]:
+        """Transpose every note in ``midi_notes`` by ``steps`` diatonic scale degrees.
+
+        Preserves diatonic chord/melody intervals (e.g. C-E-G +1 step in C major -> D-F-A).
+        """
+        all_notes = self.scale_notes(0, 127)
+        if not all_notes:
+            return [
+                int(max(0, min(127, self.snap_to_scale(int(m))))) for m in midi_notes
+            ]
+        step_i = int(steps)
+        out: list[int] = []
+        for m in midi_notes:
+            snapped = self.snap_to_scale(int(m))
+            idx = min(range(len(all_notes)), key=lambda i: abs(all_notes[i] - snapped))
+            target_idx = max(0, min(len(all_notes) - 1, idx + step_i))
+            out.append(all_notes[target_idx])
+        return out
 
     def _degree_root_pc(self, deg_str: str) -> int:
         """Resolve an Arabic scale degree (e.g. '3', '4', 'b7', '#4') to pitch class in this key."""
@@ -666,12 +758,11 @@ class Key:
             if lhs_m and rhs_m:
                 lhs_acc, lhs_num, _ = lhs_m.groups()
                 _, rhs_num, _ = rhs_m.groups()
-                is_applied_lhs = (
-                    lhs_num in ("V", "vii", "ii")
-                    or (lhs_acc == "b" and lhs_num == "II")
+                is_applied_lhs = lhs_num in ("V", "vii", "ii") or (
+                    lhs_acc == "b" and lhs_num == "II"
                 )
                 # V/VII is virtually always first-inversion V (G/B), not V of VII
-                is_slash_override = (lhs_num == "V" and rhs_num.upper() == "VII")
+                is_slash_override = lhs_num == "V" and rhs_num.upper() == "VII"
                 if not is_applied_lhs or is_slash_override:
                     upper = self.chord_from_roman(lhs)
                     bass_pc = self.chord_from_roman(rhs).root_pc
@@ -756,55 +847,102 @@ class Key:
         """
         if isinstance(kind, int):
             new_pc = (self.tonic_pc + kind) % 12
-            return Key(_SEMITONE_TO_SHARP[new_pc], self.mode)
+            return Key(_SEMITONE_TO_SHARP[new_pc], self.mode, tuning=self.tuning)
 
         k = kind.strip().lower()
         mode_l = self.mode.lower()
         if k in ("truck_driver", "half_step_up", "last_sabi"):
-            return Key(_SEMITONE_TO_SHARP[(self.tonic_pc + 1) % 12], self.mode)
+            return Key(
+                _SEMITONE_TO_SHARP[(self.tonic_pc + 1) % 12],
+                self.mode,
+                tuning=self.tuning,
+            )
         if k == "whole_step_up":
-            return Key(_SEMITONE_TO_SHARP[(self.tonic_pc + 2) % 12], self.mode)
+            return Key(
+                _SEMITONE_TO_SHARP[(self.tonic_pc + 2) % 12],
+                self.mode,
+                tuning=self.tuning,
+            )
         if k in ("pr", "chromatic_mediant_up"):
-            return Key(_SEMITONE_TO_SHARP[(self.tonic_pc + 3) % 12], self.mode)
+            return Key(
+                _SEMITONE_TO_SHARP[(self.tonic_pc + 3) % 12],
+                self.mode,
+                tuning=self.tuning,
+            )
         if k in ("rp", "chromatic_mediant_down"):
-            return Key(_SEMITONE_TO_SHARP[(self.tonic_pc - 3) % 12], self.mode)
+            return Key(
+                _SEMITONE_TO_SHARP[(self.tonic_pc - 3) % 12],
+                self.mode,
+                tuning=self.tuning,
+            )
         if k == "major_third_up":
-            return Key(_SEMITONE_TO_SHARP[(self.tonic_pc + 4) % 12], self.mode)
+            return Key(
+                _SEMITONE_TO_SHARP[(self.tonic_pc + 4) % 12],
+                self.mode,
+                tuning=self.tuning,
+            )
         if k == "major_third_down":
-            return Key(_SEMITONE_TO_SHARP[(self.tonic_pc - 4) % 12], self.mode)
+            return Key(
+                _SEMITONE_TO_SHARP[(self.tonic_pc - 4) % 12],
+                self.mode,
+                tuning=self.tuning,
+            )
         if k == "relative":
             if "minor" in mode_l or mode_l == "aeolian":
-                return Key(_SEMITONE_TO_SHARP[(self.tonic_pc + 3) % 12], "major")
-            return Key(_SEMITONE_TO_SHARP[(self.tonic_pc - 3) % 12], "minor")
+                return Key(
+                    _SEMITONE_TO_SHARP[(self.tonic_pc + 3) % 12],
+                    "major",
+                    tuning=self.tuning,
+                )
+            return Key(
+                _SEMITONE_TO_SHARP[(self.tonic_pc - 3) % 12],
+                "minor",
+                tuning=self.tuning,
+            )
         if k == "parallel":
             if "minor" in mode_l or mode_l == "aeolian":
-                return Key(self.tonic, "major")
-            return Key(self.tonic, "minor")
+                return Key(self.tonic, "major", tuning=self.tuning)
+            return Key(self.tonic, "minor", tuning=self.tuning)
         raise ValueError(f"Unknown modulation kind: {kind!r}")
 
     def modulation_pivot(self, kind: str | int) -> tuple[list[Chord], Key]:
         """Return `(pivot_chords, target_key)` using canonical anime/J-Pop modulation preparations."""
         target = self.modulate(kind)
         if isinstance(kind, int):
-            return ([target.chord_from_roman("V9sus4"), target.chord_from_roman("V7")], target)
+            return (
+                [target.chord_from_roman("V9sus4"), target.chord_from_roman("V7")],
+                target,
+            )
 
         k = kind.strip().lower()
         if k in ("pr", "chromatic_mediant_up"):
             # Li (2026) MTO: bVI -> bVII (IV -> V of bIII)
-            return ([self.chord_from_roman("bVI"), self.chord_from_roman("bVII")], target)
+            return (
+                [self.chord_from_roman("bVI"), self.chord_from_roman("bVII")],
+                target,
+            )
         if k in ("rp", "chromatic_mediant_down"):
             # Li (2026) MTO: III7 (V7/VI) -> VI
             return ([self.chord_from_roman("III7")], target)
         if k in ("truck_driver", "half_step_up", "last_sabi", "whole_step_up"):
             # Classic J-Pop last-sabi lift: V9sus4 (IV/V) -> V7 of the new key
-            return ([target.chord_from_roman("V9sus4"), target.chord_from_roman("V7")], target)
+            return (
+                [target.chord_from_roman("V9sus4"), target.chord_from_roman("V7")],
+                target,
+            )
         if k == "relative":
             if "minor" in target.mode.lower():
                 return ([self.chord_from_roman("III7")], target)
-            return ([target.chord_from_roman("IV/V"), target.chord_from_roman("V7")], target)
+            return (
+                [target.chord_from_roman("IV/V"), target.chord_from_roman("V7")],
+                target,
+            )
         if k == "parallel":
             return ([self.chord_from_roman("iv7"), self.chord_from_roman("V7")], target)
-        return ([target.chord_from_roman("V9sus4"), target.chord_from_roman("V7")], target)
+        return (
+            [target.chord_from_roman("V9sus4"), target.chord_from_roman("V7")],
+            target,
+        )
 
     def modal_interchange_chords(self) -> dict[str, Chord]:
         """Return curated borrowed / modal-interchange color chords for J-Pop, anime, and Vocaloid writing."""
@@ -875,7 +1013,11 @@ def _candidate_voicings(
             candidates.append(v)
         if i + voices < len(pool):
             v_open = [pool[i], pool[i + 2]] + pool[i + 3 : i + voices + 1]
-            if len(v_open) == voices and (v_open[-1] - v_open[0]) <= 28 and _is_valid(v_open):
+            if (
+                len(v_open) == voices
+                and (v_open[-1] - v_open[0]) <= 28
+                and _is_valid(v_open)
+            ):
                 candidates.append(v_open)
 
     if not candidates:
@@ -999,7 +1141,9 @@ def blackadder_chord(key: Key) -> Chord:
     return Chord.parse(f"{_SEMITONE_TO_SHARP[root_pc]}aug7")
 
 
-def insert_passing_diminished(chords: Sequence[Chord | str]) -> list[tuple[Chord, float]]:
+def insert_passing_diminished(
+    chords: Sequence[Chord | str],
+) -> list[tuple[Chord, float]]:
     """Insert chromatic passing `dim7` chords between adjacent chords separated by a whole step.
 
     Returns a list of `(Chord, duration_weight)` tuples where unmodified chords have weight `1.0`

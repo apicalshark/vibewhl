@@ -122,7 +122,9 @@ def _normalize_sends(sends: SendsSpec) -> dict[str, SendRoute]:
                 gain = float(value[0])
                 pre = bool(value[1]) if len(value) > 1 else False
                 sc = bool(value[2]) if len(value) > 2 else False
-                out[key_s] = SendRoute(target=key_s, gain_db=gain, pre_fader=pre, sidechain_only=sc)
+                out[key_s] = SendRoute(
+                    target=key_s, gain_db=gain, pre_fader=pre, sidechain_only=sc
+                )
             elif isinstance(value, Mapping):
                 route = SendRoute(
                     target=str(value.get("target", key_s) or key_s),
@@ -134,11 +136,15 @@ def _normalize_sends(sends: SendsSpec) -> dict[str, SendRoute]:
                 )
                 out[route.target] = route
             else:
-                raise TypeError(f"Invalid send spec for '{key}': {type(value).__name__}")
+                raise TypeError(
+                    f"Invalid send spec for '{key}': {type(value).__name__}"
+                )
         return out
     for item in sends:
         if not isinstance(item, SendRoute):
-            raise TypeError(f"sends sequence must contain SendRoute, got {type(item).__name__}")
+            raise TypeError(
+                f"sends sequence must contain SendRoute, got {type(item).__name__}"
+            )
         route = SendRoute(
             target=item.target,
             gain_db=item.gain_db,
@@ -299,7 +305,9 @@ class Session:
         if audio is not None and not isinstance(audio, AudioBuffer):
             if callable(getattr(audio, "render", None)):
                 if instrument is not None:
-                    raise TypeError("add_track(): pass the instrument either positionally or as instrument=")
+                    raise TypeError(
+                        "add_track(): pass the instrument either positionally or as instrument="
+                    )
                 instrument, audio = audio, None
             else:
                 raise TypeError(
@@ -313,15 +321,25 @@ class Session:
         clip_list: list[Clip] = list(clips or [])
         for c in clip_list:
             if not isinstance(c, Clip):
-                raise TypeError(f"add_track() clips must be Clip instances, got {type(c).__name__}")
+                raise TypeError(
+                    f"add_track() clips must be Clip instances, got {type(c).__name__}"
+                )
         if pattern is not None:
-            pat = pattern if isinstance(pattern, Pattern) else Pattern(notes=list(pattern))
+            pat = (
+                pattern
+                if isinstance(pattern, Pattern)
+                else Pattern(notes=list(pattern))
+            )
             clip_list.append(PatternClip(pattern=pat, start_beat=0.0))
         if audio is None and instrument is None and not clip_list:
-            raise ValueError("add_track() requires an audio buffer, instrument, pattern, or clips")
+            raise ValueError(
+                "add_track() requires an audio buffer, instrument, pattern, or clips"
+            )
         if name not in self.tracks and name in self.playlist.clips_by_track:
             existing = self.playlist.clips_by_track[name]
-            clip_list = list(existing) + [clip for clip in clip_list if all(clip is not old for old in existing)]
+            clip_list = list(existing) + [
+                clip for clip in clip_list if all(clip is not old for old in existing)
+            ]
         offset_samples = self.timeline.beats_to_samples(offset_beats)
         track = Track(
             name=name,
@@ -363,13 +381,20 @@ class Session:
     ) -> Track:
         """Add a Track owned by an Instrument, rendered from its PatternClips."""
         return self.add_track(
-            name, instrument=instrument, pattern=pattern, clips=clips, follow_chords=follow_chords, **kwargs
+            name,
+            instrument=instrument,
+            pattern=pattern,
+            clips=clips,
+            follow_chords=follow_chords,
+            **kwargs,
         )
 
     def add_clip(self, track_name: str, clip: Clip) -> Clip:
         """Place a clip on a track's Playlist lane (track must exist)."""
         if track_name not in self.tracks:
-            raise KeyError(f"Unknown track '{track_name}'. Add it with add_track() first.")
+            raise KeyError(
+                f"Unknown track '{track_name}'. Add it with add_track() first."
+            )
         return self.playlist.add_clip(track_name, clip)
 
     def place_pattern(
@@ -473,7 +498,9 @@ class Session:
         live_pattern_clips = [
             c
             for c in pattern_clips
-            if not c.mute and not _section_muted(c) and float(c.start_beat) < total_beats
+            if not c.mute
+            and not _section_muted(c)
+            and float(c.start_beat) < total_beats
         ]
         if live_pattern_clips:
             if track.instrument is None:
@@ -491,6 +518,7 @@ class Session:
                     chord_lane=self.playlist.chord_lane if follow else None,
                     follow_chords=follow,
                     track_name=track.name,
+                    meter_map=tl.meter_map,
                 )
                 notes.extend(e for e in n if float(e.start_beat) < total_beats)
                 cc_events.extend(cc)
@@ -500,7 +528,11 @@ class Session:
                 synth_automation: dict[str, Any] = {}
                 if param_curves:
                     for (kind, owner, category, extra), arr in param_curves.items():
-                        if kind == "track" and owner == track.name and category == "synth":
+                        if (
+                            kind == "track"
+                            and owner == track.name
+                            and category == "synth"
+                        ):
                             synth_automation[str(extra)] = arr
                 rendered = render_instrument_notes(
                     track.instrument,
@@ -632,12 +664,22 @@ class Session:
         pos = list(args)
         # Positional forms (with or without an explicit ``source=``):
         #   (owner, param, source), (target, source), (source, target), (source,)
-        if len(pos) == 3 and isinstance(pos[0], str) and isinstance(pos[1], str) and source is None:
+        if (
+            len(pos) == 3
+            and isinstance(pos[0], str)
+            and isinstance(pos[1], str)
+            and source is None
+        ):
             target = str(pos[0]) if target is None else target
             param = str(pos[1]) if param is None else param
             source = pos[2]
             pos = []
-        elif len(pos) == 3 and isinstance(pos[0], str) and isinstance(pos[1], str) and source is not None:
+        elif (
+            len(pos) == 3
+            and isinstance(pos[0], str)
+            and isinstance(pos[1], str)
+            and source is not None
+        ):
             target = str(pos[0]) if target is None else target
             param = str(pos[1]) if param is None else param
             pos = []
@@ -664,9 +706,13 @@ class Session:
                 target = str(pos[0])
             pos = []
         if source is None:
-            raise ValueError("add_modulation() requires a source (Modulator or AutomationLane)")
+            raise ValueError(
+                "add_modulation() requires a source (Modulator or AutomationLane)"
+            )
         if mode is not None and mode not in ("add", "replace", "multiply"):
-            raise ValueError(f"Unknown modulation mode '{mode}'. Valid: add, replace, multiply")
+            raise ValueError(
+                f"Unknown modulation mode '{mode}'. Valid: add, replace, multiply"
+            )
 
         owner_prefix = (
             f"bus:{owner_name}"
@@ -677,7 +723,9 @@ class Session:
             if owner_prefix is not None:
                 target = f"{owner_prefix}.{param or 'gain_db'}"
             elif param is not None:
-                raise ValueError("add_modulation() needs a target/owner when param is given")
+                raise ValueError(
+                    "add_modulation() needs a target/owner when param is given"
+                )
             else:
                 raise ValueError("add_modulation() requires target")
         else:
@@ -823,7 +871,11 @@ class Session:
         if owner_kind == "master":
             chain = self.master_fx
         else:
-            obj = self.tracks.get(owner) if owner_kind == "track" else self.buses.get(owner)
+            obj = (
+                self.tracks.get(owner)
+                if owner_kind == "track"
+                else self.buses.get(owner)
+            )
             chain = getattr(obj, "fx", None) if obj is not None else None
         if chain is None:
             return []
@@ -872,9 +924,15 @@ class Session:
         if owner_kind == "master":
             chain = self.master_fx
             if chain is None:
-                raise ValueError("Target owner 'master' has no master_fx FXChain to target")
+                raise ValueError(
+                    "Target owner 'master' has no master_fx FXChain to target"
+                )
         else:
-            obj = self.tracks.get(owner) if owner_kind == "track" else self.buses.get(owner)
+            obj = (
+                self.tracks.get(owner)
+                if owner_kind == "track"
+                else self.buses.get(owner)
+            )
             if obj is None or obj.fx is None:
                 raise ValueError(f"Target owner '{owner}' has no FXChain to target")
             chain = obj.fx
@@ -957,7 +1015,11 @@ class Session:
                 if raw.startswith((nm + ".", nm + ":")):
                     owner_kind, owner, rest = kind, nm, raw[len(nm) + 1 :]
                     break
-            if owner is None and forced is None and re.match(r"^master(\.|:|$)", raw, flags=re.IGNORECASE):
+            if (
+                owner is None
+                and forced is None
+                and re.match(r"^master(\.|:|$)", raw, flags=re.IGNORECASE)
+            ):
                 owner_kind, owner = "master", "master"
                 rest = raw[7:] if len(raw) > 6 else ""
         if owner is None:
@@ -1009,7 +1071,26 @@ class Session:
         r = rest.strip()
         low = r.lower()
         if owner_kind == "master":
-            if low == "" or low in self._PARAM_GAIN or low in self._PARAM_FADER or low in self._PARAM_PAN or low in self._PARAM_WIDTH or low.startswith(("send:", "send.", "sends:", "synth:", "synth.", "inst:", "inst.", "instrument:", "instrument.")):
+            if (
+                low == ""
+                or low in self._PARAM_GAIN
+                or low in self._PARAM_FADER
+                or low in self._PARAM_PAN
+                or low in self._PARAM_WIDTH
+                or low.startswith(
+                    (
+                        "send:",
+                        "send.",
+                        "sends:",
+                        "synth:",
+                        "synth.",
+                        "inst:",
+                        "inst.",
+                        "instrument:",
+                        "instrument.",
+                    )
+                )
+            ):
                 raise ValueError(
                     f"Master target '{raw_target}' only supports master_fx stage parameters, e.g. 'master.fx:0.gain_db'"
                 )
@@ -1017,7 +1098,9 @@ class Session:
             return owner_kind, owner, "gain_db", None
         if low in self._PARAM_FADER:
             if owner_kind != "track":
-                raise ValueError(f"Fader target '{raw_target}' is only supported on Tracks")
+                raise ValueError(
+                    f"Fader target '{raw_target}' is only supported on Tracks"
+                )
             return owner_kind, owner, "fader_db", None
         if low in self._PARAM_PAN:
             return owner_kind, owner, "pan", None
@@ -1027,11 +1110,15 @@ class Session:
             sep_pos = min(idx for idx, ch in enumerate(r) if ch in ".:")
             send_target = r[sep_pos + 1 :].strip()
             if not send_target:
-                raise ValueError(f"Send target '{raw_target}' is missing the destination bus name")
+                raise ValueError(
+                    f"Send target '{raw_target}' is missing the destination bus name"
+                )
             return owner_kind, owner, "send", send_target
 
         # Faust Synth hslider parameter target, e.g. "synth:cutoff" / "synth.cutoff".
-        if low.startswith(("synth:", "synth.", "inst:", "inst.", "instrument:", "instrument.")):
+        if low.startswith(
+            ("synth:", "synth.", "inst:", "inst.", "instrument:", "instrument.")
+        ):
             sep_pos = min(idx for idx, ch in enumerate(r) if ch in ".:")
             synth_param = r[sep_pos + 1 :].strip()
             if owner_kind != "track" or self.tracks[owner].instrument is None:
@@ -1048,7 +1135,9 @@ class Session:
                     )
                 return owner_kind, owner, "synth", resolved
             if not synth_param:
-                raise ValueError(f"Synth target '{raw_target}' is missing a parameter name")
+                raise ValueError(
+                    f"Synth target '{raw_target}' is missing a parameter name"
+                )
             return owner_kind, owner, "synth", synth_param
 
         # FX stage parameter target.
@@ -1108,7 +1197,9 @@ class Session:
     ) -> float:
         if owner_kind == "master":
             if category != "fx" or self.master_fx is None:
-                raise ValueError("Master target requires master_fx and an FX stage parameter")
+                raise ValueError(
+                    "Master target requires master_fx and an FX stage parameter"
+                )
             stage_idx, param = extra
             return float(self.master_fx.get_stage(int(stage_idx)).get_param(str(param)))
         obj = self.tracks.get(owner) if owner_kind == "track" else self.buses.get(owner)
@@ -1154,13 +1245,25 @@ class Session:
             return "volume"
         if low == "pan":
             return "pan"
-        if low in (tname, f"{tname}.volume", f"{tname}.gain", f"{tname}.volume_db", f"{tname}.pan"):
+        if low in (
+            tname,
+            f"{tname}.volume",
+            f"{tname}.gain",
+            f"{tname}.volume_db",
+            f"{tname}.pan",
+        ):
             return "volume" if low != f"{tname}.pan" else "pan"
-        if low in (f"track:{tname}.volume", f"track:{tname}.gain", f"track:{tname}.volume_db"):
+        if low in (
+            f"track:{tname}.volume",
+            f"track:{tname}.gain",
+            f"track:{tname}.volume_db",
+        ):
             return "volume"
         if low == f"track:{tname}.pan":
             return "pan"
-        if not low.startswith(("track:", "bus:", "aux:", "master:", "fx:", "send:", "sends:")):
+        if not low.startswith(
+            ("track:", "bus:", "aux:", "master:", "fx:", "send:", "sends:")
+        ):
             if low.endswith("_volume"):
                 return "volume"
             if low.endswith("_pan"):
@@ -1176,7 +1279,9 @@ class Session:
             if trigger in self.tracks:
                 track = self.tracks[trigger]
                 tl = self.timeline
-                return self._assemble_track_source(track, tl, int(total)).pad_or_trim(total)
+                return self._assemble_track_source(track, tl, int(total)).pad_or_trim(
+                    total
+                )
             return None
         return None
 
@@ -1228,7 +1333,9 @@ class Session:
                             mode=clip_mode,
                             sample_range=(
                                 tl.beats_to_samples(float(ac.start_beat)),
-                                tl.beats_to_samples(float(ac.start_beat) + float(ac.length_beats)),
+                                tl.beats_to_samples(
+                                    float(ac.start_beat) + float(ac.length_beats)
+                                ),
                             ),
                         ),
                     )
@@ -1237,7 +1344,10 @@ class Session:
 
     def _build_curves(
         self, tl: Timeline, total: int
-    ) -> tuple[dict[tuple[Any, ...], np.ndarray], dict[tuple[str, str, int], dict[str, np.ndarray]]]:
+    ) -> tuple[
+        dict[tuple[Any, ...], np.ndarray],
+        dict[tuple[str, str, int], dict[str, np.ndarray]],
+    ]:
         """Evaluate all session/Track/Bus modulation and AutomationClip routes."""
         entries = self._collect_modulation_entries(tl)
 
@@ -1339,7 +1449,9 @@ class Session:
                         else self.buses.get(owner)
                     )
                     configured_sends = (
-                        _normalize_sends(owner_obj.sends) if owner_obj is not None else {}
+                        _normalize_sends(owner_obj.sends)
+                        if owner_obj is not None
+                        else {}
                     )
                     send_unconfigured = str(extra) not in configured_sends and not any(
                         k.lower() == str(extra).lower() for k in configured_sends
@@ -1367,9 +1479,9 @@ class Session:
             owner_kind, owner, category, extra = key
             if category == "fx":
                 stage_idx, param = extra
-                fx_curves.setdefault((owner_kind, owner, int(stage_idx)), {})[str(param)] = (
-                    arr.astype(np.float32)
-                )
+                fx_curves.setdefault((owner_kind, owner, int(stage_idx)), {})[
+                    str(param)
+                ] = arr.astype(np.float32)
             else:
                 param_curves[key] = arr.astype(np.float32)
         return param_curves, fx_curves
@@ -1407,7 +1519,9 @@ class Session:
                     )
         # Every effective bus-to-bus send (session, track, bus routes, and AutomationClips)
         # must participate in bus ordering and cycle validation.
-        for ctx_kind, ctx_owner, route in self._collect_modulation_entries(tl or self.timeline):
+        for ctx_kind, ctx_owner, route in self._collect_modulation_entries(
+            tl or self.timeline
+        ):
             if not route.enabled:
                 continue
             try:
@@ -1470,7 +1584,9 @@ class Session:
                     cycle_path = _dfs(n)
                     if cycle_path is not None:
                         break
-            cycle_nodes = cycle_path if cycle_path is not None else remaining + [remaining[0]]
+            cycle_nodes = (
+                cycle_path if cycle_path is not None else remaining + [remaining[0]]
+            )
             cycle_desc = " -> ".join(cycle_nodes)
             raise ValueError(
                 f"Bus routing cycle detected: {cycle_desc} "
@@ -1564,7 +1680,9 @@ class Session:
                 "offset_samples": t.offset_samples,
                 "phase_invert": t.phase_invert,
                 "fx_stages": self._fx_stage_names(t.fx),
-                "instrument": type(t.instrument).__name__ if t.instrument is not None else None,
+                "instrument": type(t.instrument).__name__
+                if t.instrument is not None
+                else None,
                 "has_audio": t.audio is not None,
                 "follow_chords": t.follow_chords,
                 "clips": [clip_summary(c, tl) for c in self._merged_clips(t)],
@@ -1593,7 +1711,21 @@ class Session:
                 "duration_seconds": tl.bars_to_seconds(self.bars),
                 "total_samples": self.total_samples,
             },
-            "meter_map": {"beats_per_bar": self.beats_per_bar, "changes": []},
+            "meter_map": (
+                {
+                    "beats_per_bar": self.beats_per_bar,
+                    "changes": [
+                        {
+                            "bar": mc.bar,
+                            "numerator": mc.numerator,
+                            "denominator": mc.denominator,
+                        }
+                        for mc in tl.meter_map.changes
+                    ],
+                }
+                if tl.meter_map is not None
+                else {"beats_per_bar": self.beats_per_bar, "changes": []}
+            ),
             "tuning_system": {"name": "12-TET", "status": "default"},
             "tracks": tracks,
             "buses": {
@@ -1622,7 +1754,9 @@ class Session:
                     {
                         "owner": "session",
                         "target": r.target,
-                        "source": type(r.source).__name__ if r.source is not None else None,
+                        "source": type(r.source).__name__
+                        if r.source is not None
+                        else None,
                         "depth": r.depth,
                         "mode": r.mode or "auto",
                         "enabled": r.enabled,
@@ -1633,7 +1767,9 @@ class Session:
                     {
                         "owner": f"track:{t.name}",
                         "target": r.target,
-                        "source": type(r.source).__name__ if r.source is not None else None,
+                        "source": type(r.source).__name__
+                        if r.source is not None
+                        else None,
                         "depth": r.depth,
                         "mode": r.mode or "auto",
                         "enabled": r.enabled,
@@ -1645,7 +1781,9 @@ class Session:
                     {
                         "owner": f"bus:{b.name}",
                         "target": r.target,
-                        "source": type(r.source).__name__ if r.source is not None else None,
+                        "source": type(r.source).__name__
+                        if r.source is not None
+                        else None,
                         "depth": r.depth,
                         "mode": r.mode or "auto",
                         "enabled": r.enabled,
@@ -1673,7 +1811,9 @@ class Session:
                         "start_beat": float(b.start_beat),
                         "duration_beats": float(b.duration_beats),
                         "end_beat": float(b.end_beat),
-                        "chord": b.chord.symbol if hasattr(b.chord, "symbol") else str(b.chord),
+                        "chord": b.chord.symbol
+                        if hasattr(b.chord, "symbol")
+                        else str(b.chord),
                     }
                     for b in self.playlist.chord_lane.blocks
                 ],
@@ -1717,7 +1857,8 @@ class Session:
             lines.append(
                 "Sidechains: "
                 + ", ".join(
-                    f"{s['trigger']}->{s['target']} ({s['ratio']}:1)" for s in info["sidechains"]
+                    f"{s['trigger']}->{s['target']} ({s['ratio']}:1)"
+                    for s in info["sidechains"]
                 )
             )
         if info["modulations"]:
@@ -1778,7 +1919,9 @@ class Session:
         rendered_prefader: dict[str, AudioBuffer] = {}
         param_curves, fx_curves = self._build_curves(tl, total)
 
-        def _param_curve(owner_kind: str, owner: str, category: str, extra: Any = None) -> np.ndarray | None:
+        def _param_curve(
+            owner_kind: str, owner: str, category: str, extra: Any = None
+        ) -> np.ndarray | None:
             return param_curves.get((owner_kind, owner, category, extra))
 
         def _apply_gain_param(
@@ -1820,15 +1963,18 @@ class Session:
                 buf = buf.apply_pan(static_pan)
             return buf
 
-        def _send_curve(
-            owner_kind: str, owner: str, target: str
-        ) -> np.ndarray | None:
+        def _send_curve(owner_kind: str, owner: str, target: str) -> np.ndarray | None:
             curve = _param_curve(owner_kind, owner, "send", target)
             if curve is not None:
                 return curve
             low = str(target).lower()
             for (k, o, category, extra), arr in param_curves.items():
-                if k == owner_kind and o == owner and category == "send" and str(extra).lower() == low:
+                if (
+                    k == owner_kind
+                    and o == owner
+                    and category == "send"
+                    and str(extra).lower() == low
+                ):
                     return arr
             return None
 
@@ -1841,15 +1987,23 @@ class Session:
             curve = _send_curve(owner_kind, owner, route.target)
             if curve is not None:
                 c64 = curve.astype(np.float64)
-                gain = np.where(np.isfinite(c64) & (c64 > -120.0), np.power(10.0, c64 / 20.0), 0.0)
-                return AudioBuffer((src.data.astype(np.float64) * gain[np.newaxis, :]).astype(np.float32))
+                gain = np.where(
+                    np.isfinite(c64) & (c64 > -120.0), np.power(10.0, c64 / 20.0), 0.0
+                )
+                return AudioBuffer(
+                    (src.data.astype(np.float64) * gain[np.newaxis, :]).astype(
+                        np.float32
+                    )
+                )
             if not np.isfinite(route.gain_db) or route.gain_db <= -120.0:
                 return AudioBuffer.silence(src.num_samples)
             if abs(route.gain_db) > 1e-12:
                 return src.apply_gain_db(route.gain_db)
             return src
 
-        def _effective_sends(owner_kind: str, owner: str, configured: Any) -> dict[str, SendRoute]:
+        def _effective_sends(
+            owner_kind: str, owner: str, configured: Any
+        ) -> dict[str, SendRoute]:
             out = _normalize_sends(configured)
             existing_lower = {k.lower(): k for k in out}
             for key in param_curves:
@@ -1910,7 +2064,9 @@ class Session:
                     continue
                 lane = AutomationLane(
                     points=[
-                        AutomationPoint(beat=p.beat + float(ac.start_beat), value=p.value)
+                        AutomationPoint(
+                            beat=p.beat + float(ac.start_beat), value=p.value
+                        )
                         for p in ac.lane.points
                         if 0.0 <= p.beat <= float(ac.length_beats)
                     ],
@@ -2086,24 +2242,36 @@ class Session:
             ceiling_dbtp=ceiling_dbtp,
             look=resolved_look,
         )
-        effective_post = post_master_fx if post_master_fx is not None else self.post_master_fx
+        effective_post = (
+            post_master_fx if post_master_fx is not None else self.post_master_fx
+        )
         if effective_post is not None:
-            mix_mastered = effective_post.process(mix_mastered, timeline=tl).pad_or_trim(total)
+            mix_mastered = effective_post.process(
+                mix_mastered, timeline=tl
+            ).pad_or_trim(total)
             post_peak = measure_true_peak_dbtp(mix_mastered)
             if post_peak > ceiling_dbtp:
                 attenuation = 10.0 ** ((ceiling_dbtp - post_peak) / 20.0)
-                mix_mastered = AudioBuffer((mix_mastered.data * attenuation).astype(np.float32))
+                mix_mastered = AudioBuffer(
+                    (mix_mastered.data * attenuation).astype(np.float32)
+                )
 
         # Stage track stems, optional bus stems, and mix.wav together after
         # mastering and post-master checks succeed, keeping backups until all
         # outputs are published.
-        report_obj: AudioAnalysisReport | None = analyze_audio(mix_mastered) if write_report else None
+        report_obj: AudioAnalysisReport | None = (
+            analyze_audio(mix_mastered) if write_report else None
+        )
         out_root.mkdir(parents=True, exist_ok=True)
         bus_stems_dir: Path | None = out_root / "bus_stems" if save_bus_stems else None
         final_mix_path = out_root / "mix.wav"
         final_m4a_path: Path | None = out_root / "mix.m4a" if export_m4a else None
-        final_report_path: Path | None = out_root / "report.json" if write_report else None
-        with tempfile.TemporaryDirectory(prefix=".render-stage-", dir=out_root) as staging_root:
+        final_report_path: Path | None = (
+            out_root / "report.json" if write_report else None
+        )
+        with tempfile.TemporaryDirectory(
+            prefix=".render-stage-", dir=out_root
+        ) as staging_root:
             stage_path = Path(staging_root)
             staged_stems_dir = stage_path / "stems"
             staged_stems_dir.mkdir()
@@ -2122,7 +2290,9 @@ class Session:
                     selected = set(rendered_buses)
                 staged_bus_dir = stage_path / "bus_stems"
                 staged_bus_dir.mkdir()
-                selected_names = [b_name for b_name in rendered_buses if b_name in selected]
+                selected_names = [
+                    b_name for b_name in rendered_buses if b_name in selected
+                ]
                 lower_counts: dict[str, int] = {}
                 for b_name in selected_names:
                     lk = b_name.lower()
@@ -2141,7 +2311,9 @@ class Session:
                 if bus_stems_dir.exists():
                     staged_bus_dir.chmod(stat.S_IMODE(bus_stems_dir.stat().st_mode))
 
-            tmp_fd, tmp_name = tempfile.mkstemp(prefix=".mix-", suffix=".wav", dir=str(out_root))
+            tmp_fd, tmp_name = tempfile.mkstemp(
+                prefix=".mix-", suffix=".wav", dir=str(out_root)
+            )
             os.close(tmp_fd)
             tmp_mix_path = Path(tmp_name)
             try:
@@ -2186,7 +2358,9 @@ class Session:
                         staged_m4a = stage_path / "mix.m4a"
                         mix_mastered.save_m4a(staged_m4a, bitrate=m4a_bitrate)
                         if final_m4a_path.exists():
-                            staged_m4a.chmod(stat.S_IMODE(final_m4a_path.stat().st_mode))
+                            staged_m4a.chmod(
+                                stat.S_IMODE(final_m4a_path.stat().st_mode)
+                            )
                         old_m4a = stage_path / "previous_mix.m4a"
                         if final_m4a_path.exists():
                             os.replace(final_m4a_path, old_m4a)
@@ -2198,7 +2372,9 @@ class Session:
                     # 4. Publish report.json (if requested)
                     if report_obj is not None and final_report_path is not None:
                         staged_report = stage_path / "report.json"
-                        staged_report.write_text(report_obj.to_json() + "\n", encoding="utf-8")
+                        staged_report.write_text(
+                            report_obj.to_json() + "\n", encoding="utf-8"
+                        )
                         old_report = stage_path / "previous_report.json"
                         if final_report_path.exists():
                             os.replace(final_report_path, old_report)
