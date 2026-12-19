@@ -1,6 +1,6 @@
 [project]
 name = "vibewhl"
-version = "0.2.0"
+version = "0.3.0"
 description = "Headless pure-Python agentic DAW and procedural SFX engine."
 readme = "README.md"
 license = "GPL-3.0-or-later"
