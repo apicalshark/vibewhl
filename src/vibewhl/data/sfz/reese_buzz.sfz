@@ -1,0 +1,16 @@
+// Full-bandwidth pitch-locked 1-sample SFZ instrument: reese_buzz
+<control>
+default_path=../samples/basses/
+<global>
+loop_mode=no_loop
+ampeg_attack=0.0080
+ampeg_release=0.2800
+amp_veltrack=100
+fil_type=lpf_2p
+cutoff=119.8
+fil_keycenter=36
+fileg_decay=0.1600
+fileg_sustain=15.0
+fileg_depth=2400.0
+<group>
+<region> sample=reese_buzz.ogg pitch_keycenter=36 lokey=0 hikey=127

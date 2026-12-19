@@ -108,3 +108,100 @@ def dynamic_vocal_pocket(
         attack_ms=attack_ms,
         release_ms=release_ms,
     )
+
+
+def _smooth_band_mask(
+    freqs: np.ndarray,
+    low_hz: float | None,
+    high_hz: float | None,
+    width_oct: float = 0.22,
+) -> np.ndarray:
+    """Smooth log-frequency band mask in [0, 1] for phase-coherent multiband splitting."""
+    mask = np.ones_like(freqs, dtype=np.float64)
+    if low_hz is not None and low_hz > 0.0:
+        lr = np.log2(np.maximum(freqs, 1.0) / float(low_hz))
+        mask *= 1.0 / (1.0 + np.exp(-lr / (width_oct / 4.0)))
+    if high_hz is not None and high_hz > 0.0:
+        hr = np.log2(np.maximum(freqs, 1.0) / float(high_hz))
+        mask *= 1.0 - 1.0 / (1.0 + np.exp(-hr / (width_oct / 4.0)))
+    return mask
+
+
+def multiband_sidechain_duck(
+    target: AudioBuffer,
+    trigger: AudioBuffer,
+    *,
+    threshold_db: float = -24.0,
+    ratio: float = 4.0,
+    max_depth_db: float = 9.0,
+    attack_ms: float = 3.0,
+    release_ms: float = 95.0,
+    low_hz: float | None = None,
+    high_hz: float | None = None,
+    key_hp_hz: float | None = None,
+    key_lp_hz: float | None = None,
+) -> AudioBuffer:
+    """Envelope-follower full-band or multiband sidechain ducker.
+
+    Ducks ``target`` whenever ``trigger`` exceeds ``threshold_db``. When ``low_hz``
+    and/or ``high_hz`` are given, only that frequency band is ducked while the
+    complementary band passes untouched with zero crossover phase ringing.
+    Optional ``key_hp_hz`` / ``key_lp_hz`` filter the sidechain detector (e.g.,
+    ``key_lp_hz=180.0`` to trigger cleanly off a kick drum's sub energy).
+    """
+    n = max(target.num_samples, trigger.num_samples)
+    if n == 0:
+        return AudioBuffer.silence(0)
+
+    t_data = target.pad_or_trim(n).data.astype(np.float64)
+    k_data = trigger.pad_or_trim(n).data.astype(np.float64)
+    key_mono = 0.5 * (k_data[0] + k_data[1])
+
+    if key_hp_hz is not None or key_lp_hz is not None:
+        freqs = np.fft.rfftfreq(n, 1.0 / float(SAMPLE_RATE))
+        k_mask = _smooth_band_mask(freqs, key_hp_hz, key_lp_hz, width_oct=0.25)
+        key_mono = np.fft.irfft(np.fft.rfft(key_mono) * k_mask, n=n)
+
+    hop = 48  # 1 ms control blocks
+    n_blocks = (n + hop - 1) // hop
+    pad_len = n_blocks * hop - n
+    abs_key = np.abs(key_mono)
+    if pad_len:
+        abs_key = np.pad(abs_key, (0, pad_len))
+    blk_peak = abs_key.reshape(n_blocks, hop).max(axis=1)
+
+    dt = hop / float(SAMPLE_RATE)
+    att = float(np.exp(-dt / max(1e-6, float(attack_ms) * 0.001)))
+    rel = float(np.exp(-dt / max(1e-6, float(release_ms) * 0.001)))
+    slope = max(0.0, 1.0 - 1.0 / max(1.0, float(ratio)))
+    max_atten = max(0.0, float(max_depth_db))
+    thr = float(threshold_db)
+
+    env = 0.0
+    gain_db_blk = np.empty(n_blocks, dtype=np.float64)
+    for i in range(n_blocks):
+        det = float(blk_peak[i])
+        if det > env:
+            env = att * env + (1.0 - att) * det
+        else:
+            env = rel * env + (1.0 - rel) * det
+        lvl_db = 20.0 * np.log10(max(env, 1e-12))
+        over = max(0.0, lvl_db - thr)
+        gain_db_blk[i] = -min(max_atten, slope * over)
+
+    centers = (np.arange(n_blocks, dtype=np.float64) + 0.5) * hop
+    gain_db = np.interp(np.arange(n, dtype=np.float64), centers, gain_db_blk)
+    gain_lin = np.power(10.0, gain_db / 20.0)
+
+    if low_hz is None and high_hz is None:
+        out = t_data * gain_lin[np.newaxis, :]
+    else:
+        freqs = np.fft.rfftfreq(n, 1.0 / float(SAMPLE_RATE))
+        b_mask = _smooth_band_mask(freqs, low_hz, high_hz, width_oct=0.22)
+        out = np.empty_like(t_data)
+        for ch in range(2):
+            spec = np.fft.rfft(t_data[ch])
+            in_band = np.fft.irfft(spec * b_mask, n=n)
+            out_band = t_data[ch] - in_band
+            out[ch] = out_band + in_band * gain_lin
+    return AudioBuffer(out.astype(np.float32))

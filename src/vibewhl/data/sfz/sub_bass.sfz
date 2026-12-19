@@ -1,0 +1,14 @@
+// Full-bandwidth pitch-locked 1-sample SFZ instrument: sub_bass
+<control>
+default_path=../samples/basses/
+<global>
+loop_mode=no_loop
+ampeg_attack=0.0050
+ampeg_release=0.0250
+amp_veltrack=100
+fil_type=lpf_2p
+cutoff=180.0
+fil_keycenter=36
+fil_keytrack=110.0
+<group>
+<region> sample=sub_bass.ogg pitch_keycenter=36 lokey=0 hikey=127

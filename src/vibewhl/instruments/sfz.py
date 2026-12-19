@@ -90,6 +90,14 @@ class SFZRegion:
     cutoff: float | None = None
     resonance: float = 0.0  # dB (0..40)
     fil_type: str = "lpf_2p"
+    fil_keytrack: float = 0.0  # cents per semitone from fil_keycenter
+    fil_keycenter: int = 60
+    fil_veltrack: float = 0.0  # cents at velocity 127
+    fileg_attack: float = 0.0
+    fileg_decay: float = 0.0
+    fileg_sustain: float = 100.0  # 0..100 %
+    fileg_release: float = 0.0
+    fileg_depth: float = 0.0  # cents
     cutoff_cc: dict[int, float] = field(default_factory=dict)  # {cc_num: cents}
     xfin_lovel: int = 0
     xfin_hivel: int = 0
@@ -321,6 +329,16 @@ def parse_sfz(sfz_path: str | Path) -> list[SFZRegion]:
                     cutoff=_opt_float("cutoff"),
                     resonance=max(0.0, _safe_float("resonance", 0.0)),
                     fil_type=merged.get("fil_type", "lpf_2p").lower(),
+                    fil_keytrack=_safe_float("fil_keytrack", _safe_float("keytrack", 0.0)),
+                    fil_keycenter=_parse_sfz_note(merged["fil_keycenter"])
+                    if "fil_keycenter" in merged
+                    else 60,
+                    fil_veltrack=_safe_float("fil_veltrack", 0.0),
+                    fileg_attack=max(0.0, _safe_float("fileg_attack", 0.0)),
+                    fileg_decay=max(0.0, _safe_float("fileg_decay", 0.0)),
+                    fileg_sustain=float(np.clip(_safe_float("fileg_sustain", 100.0), 0.0, 100.0)),
+                    fileg_release=max(0.0, _safe_float("fileg_release", 0.0)),
+                    fileg_depth=_safe_float("fileg_depth", 0.0),
                     cutoff_cc=cutoff_cc,
                     xfin_lovel=_safe_int("xfin_lovel", 0),
                     xfin_hivel=_safe_int("xfin_hivel", 0),
@@ -523,6 +541,50 @@ def _adsr_envelope(
     if release_samples > 0:
         rel_start = float(env[hold_samples - 1]) if hold_samples > 0 else sus
         env[hold_samples:] = rel_start * np.linspace(1.0, 0.0, release_samples, dtype=np.float32) ** 1.5
+    return env
+
+
+def _filter_eg_envelope(
+    hold_samples: int,
+    release_samples: int,
+    *,
+    attack_s: float,
+    decay_s: float,
+    sustain_pct: float,
+    release_s: float,
+) -> np.ndarray:
+    """Compute a 0..1 filter envelope (linear attack, exponential-like decay, sustain, release)."""
+    total = hold_samples + release_samples
+    if total <= 0:
+        return np.zeros(0, dtype=np.float64)
+    sus = float(np.clip(sustain_pct / 100.0, 0.0, 1.0))
+    env = np.full(total, sus, dtype=np.float64)
+
+    att = min(hold_samples, round(max(0.0, attack_s) * SAMPLE_RATE))
+    dec = min(max(0, hold_samples - att), round(max(0.0, decay_s) * SAMPLE_RATE))
+
+    if att > 0:
+        env[:att] = np.linspace(0.0, 1.0, att, dtype=np.float64)
+    if dec > 0:
+        t_norm = np.linspace(0.0, 1.0, dec, dtype=np.float64)
+        # Smooth exponential-like decay from 1.0 -> sus
+        exp_curve = (np.exp(-4.0 * t_norm) - np.exp(-4.0)) / (1.0 - np.exp(-4.0))
+        env[att : att + dec] = sus + (1.0 - sus) * exp_curve
+    elif att == 0 and hold_samples > 0 and sustain_pct >= 100.0:
+        env[:hold_samples] = 1.0
+    if att + dec < hold_samples:
+        env[att + dec : hold_samples] = sus
+
+    if release_samples > 0:
+        rel_start = float(env[hold_samples - 1]) if hold_samples > 0 else sus
+        if release_s > 0.0:
+            rel_n = min(release_samples, max(1, round(release_s * SAMPLE_RATE)))
+            t_rel = np.linspace(0.0, 1.0, rel_n, dtype=np.float64)
+            env[hold_samples : hold_samples + rel_n] = rel_start * np.power(1.0 - t_rel, 1.5)
+            if rel_n < release_samples:
+                env[hold_samples + rel_n :] = 0.0
+        else:
+            env[hold_samples:] = rel_start
     return env
 
 
@@ -844,19 +906,41 @@ class SFZInstrument:
                 )
                 seg *= env[np.newaxis, :]
 
-            # Filter opcode (static or CC-modulated cutoff)
-            if region.cutoff is not None or region.cutoff_cc:
+            # Filter opcode (static, keytrack/veltrack, filter EG, and/or CC-modulated cutoff)
+            has_fileg = abs(region.fileg_depth) > 1e-4
+            if region.cutoff is not None or region.cutoff_cc or has_fileg:
                 base_fc = region.cutoff if region.cutoff is not None else 18000.0
-                if region.cutoff_cc:
+                static_cents = (
+                    region.fil_keytrack * float(note.pitch - region.fil_keycenter)
+                    + region.fil_veltrack * (float(note.velocity) / 127.0)
+                )
+                note_fc = float(
+                    np.clip(base_fc * (2.0 ** (static_cents / 1200.0)), 25.0, SAMPLE_RATE * 0.45)
+                )
+                if region.cutoff_cc or has_fileg:
                     cents_mod = np.zeros(n_play, dtype=np.float64)
                     for cc_num, cents_depth in region.cutoff_cc.items():
-                        cc_arr = _get_cutoff_cc_curve(int(note.channel), cc_num)[s_start : s_start + n_play].astype(np.float64)
+                        cc_arr = _get_cutoff_cc_curve(int(note.channel), cc_num)[
+                            s_start : s_start + n_play
+                        ].astype(np.float64)
                         cents_mod += cc_arr * float(cents_depth)
-                    fc_curve = np.clip(base_fc * np.power(2.0, cents_mod / 1200.0), 25.0, SAMPLE_RATE * 0.45)
+                    if has_fileg:
+                        feg = _filter_eg_envelope(
+                            min(hold, n_play),
+                            max(0, n_play - min(hold, n_play)),
+                            attack_s=region.fileg_attack,
+                            decay_s=region.fileg_decay,
+                            sustain_pct=region.fileg_sustain,
+                            release_s=region.fileg_release,
+                        )
+                        cents_mod += feg * float(region.fileg_depth)
+                    fc_curve = np.clip(
+                        note_fc * np.power(2.0, cents_mod / 1200.0), 25.0, SAMPLE_RATE * 0.45
+                    )
                     seg = _apply_sfz_filter(
                         seg,
                         fil_type=region.fil_type,
-                        cutoff_hz=base_fc,
+                        cutoff_hz=note_fc,
                         resonance_db=region.resonance,
                         cutoff_curve_hz=fc_curve,
                     )
@@ -864,7 +948,7 @@ class SFZInstrument:
                     seg = _apply_sfz_filter(
                         seg,
                         fil_type=region.fil_type,
-                        cutoff_hz=base_fc,
+                        cutoff_hz=note_fc,
                         resonance_db=region.resonance,
                     )
 

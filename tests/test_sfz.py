@@ -95,3 +95,85 @@ def test_sfz_keyswitch_selection(tmp_path: Path) -> None:
     ]
     buf = inst.render(notes, timeline=tl, duration_beats=1.0, cc_events=[CCEvent(controller=11, value=127, beat=0.0)])
     assert buf.peak_dbfs() > -12.0
+
+
+def test_sfz_fil_keytrack_and_keytrack_alias(tmp_path: Path) -> None:
+    """fil_keytrack (and keytrack alias) shifts filter cutoff with MIDI pitch."""
+    sr = 48000
+    t = np.arange(int(0.4 * sr), dtype=np.float32) / sr
+    # Rich harmonic saw-like signal so lowpass cutoff differences are clearly measurable
+    sig = sum((1.0 / k) * np.sin(2.0 * np.pi * 220.0 * k * t) for k in range(1, 25))
+    sig = (sig / np.max(np.abs(sig)) * 0.6).astype(np.float32)
+    wav_path = tmp_path / "saw.wav"
+    sf.write(str(wav_path), np.stack([sig, sig], axis=1), sr)
+
+    sfz_kt = tmp_path / "kt.sfz"
+    sfz_kt.write_text(
+        "<region> sample=saw.wav pitch_keycenter=60 lokey=0 hikey=127 "
+        "fil_type=lpf_2p cutoff=1200 fil_keycenter=60 fil_keytrack=100\n",
+        encoding="utf-8",
+    )
+    sfz_alias = tmp_path / "alias.sfz"
+    sfz_alias.write_text(
+        "<region> sample=saw.wav pitch_keycenter=60 lokey=0 hikey=127 "
+        "fil_type=lpf_2p cutoff=1200 keytrack=100\n",
+        encoding="utf-8",
+    )
+
+    inst = SFZInstrument(sfz_kt)
+    inst_alias = SFZInstrument(sfz_alias)
+    assert inst.regions[0].fil_keytrack == 100.0
+    assert inst_alias.regions[0].fil_keytrack == 100.0
+
+    tl = Timeline(bpm=120.0)
+    low_buf = inst.render([NoteEvent(pitch=48, start_beat=0.0, duration_beats=0.5, velocity=100)], timeline=tl, tail_seconds=0.05)
+    high_buf = inst.render([NoteEvent(pitch=72, start_beat=0.0, duration_beats=0.5, velocity=100)], timeline=tl, tail_seconds=0.05)
+
+    def _centroid(buf: object) -> float:
+        spec = np.abs(np.fft.rfft(buf.data[0].astype(np.float64)))
+        freqs = np.fft.rfftfreq(len(buf.data[0]), 1.0 / sr)
+        return float(np.sum(freqs * spec) / (np.sum(spec) + 1e-12))
+
+    # Higher note with positive keytrack must have significantly higher spectral centroid
+    assert _centroid(high_buf) > _centroid(low_buf) * 1.6
+
+
+def test_sfz_fil_veltrack_and_fileg_envelope(tmp_path: Path) -> None:
+    """fil_veltrack brightens harder hits; fileg_decay/fileg_depth sweeps cutoff over time."""
+    sr = 48000
+    t = np.arange(int(0.6 * sr), dtype=np.float32) / sr
+    sig = sum((1.0 / k) * np.sin(2.0 * np.pi * 220.0 * k * t) for k in range(1, 30))
+    sig = (sig / np.max(np.abs(sig)) * 0.6).astype(np.float32)
+    wav_path = tmp_path / "saw.wav"
+    sf.write(str(wav_path), np.stack([sig, sig], axis=1), sr)
+
+    sfz_vel = tmp_path / "vel.sfz"
+    sfz_vel.write_text(
+        "<region> sample=saw.wav pitch_keycenter=60 lokey=0 hikey=127 "
+        "fil_type=lpf_2p cutoff=500 fil_veltrack=3600\n",
+        encoding="utf-8",
+    )
+    inst_vel = SFZInstrument(sfz_vel)
+    tl = Timeline(bpm=120.0)
+    soft = inst_vel.render([NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.8, velocity=30)], timeline=tl, tail_seconds=0.05)
+    hard = inst_vel.render([NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.8, velocity=127)], timeline=tl, tail_seconds=0.05)
+
+    def _hf_ratio(x: np.ndarray) -> float:
+        spec = np.abs(np.fft.rfft(x.astype(np.float64))) ** 2
+        freqs = np.fft.rfftfreq(len(x), 1.0 / sr)
+        return float(np.sum(spec[freqs > 1500.0]) / (np.sum(spec) + 1e-12))
+
+    assert _hf_ratio(hard.data[0]) > _hf_ratio(soft.data[0]) * 2.0
+
+    # Filter envelope: bright attack decaying to dark sustain
+    sfz_eg = tmp_path / "eg.sfz"
+    sfz_eg.write_text(
+        "<region> sample=saw.wav pitch_keycenter=60 lokey=0 hikey=127 "
+        "fil_type=lpf_2p cutoff=450 fileg_attack=0.0 fileg_decay=0.12 fileg_sustain=0 fileg_depth=4800\n",
+        encoding="utf-8",
+    )
+    inst_eg = SFZInstrument(sfz_eg)
+    eg_buf = inst_eg.render([NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=120)], timeline=tl, tail_seconds=0.05)
+    early_hf = _hf_ratio(eg_buf.data[0, : int(0.05 * sr)])
+    late_hf = _hf_ratio(eg_buf.data[0, int(0.25 * sr) : int(0.40 * sr)])
+    assert early_hf > late_hf * 3.0

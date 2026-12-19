@@ -1,0 +1,597 @@
+"""Spectral Modeling Synthesis (SMS: Sinusoidal + Stochastic FFT Resynthesis) for vibewhl.
+
+Implements Xavier Serra's Spectral Modeling Synthesis with Fast Griffin-Lim phase reconstruction
+(Perraudin et al., 2013), supporting both single-resolution (`analyze_sms` / `synthesize_sms`)
+and 2-band Multi-Resolution crossover (`analyze_multires_sms` / `synthesize_multires_sms`):
+    s(t) = sum_k A_k(t) * cos(theta_k(t))  +  (u * h)(t)
+
+Key V12 upgrades:
+- Asymmetric Hann mainlobe sinusoidal reconstruction from parabolically interpolated sub-bin peaks.
+- Exact Serra SMS stochastic residual: `E = sqrt(max(0, |X|^2 - |S_harm|^2))` summarized into
+  compact log-frequency bands (no missing skirt/reverb energy).
+- Shared-seed float32 Fast Griffin-Lim (`momentum=0.99`) across Mid/Side with exact RMS calibration.
+- Stores ZERO raw audio samples and ZERO original STFT phases.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+from scipy import signal
+
+from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+
+
+@dataclass
+class SMSChannelModel:
+    """Compact parametric Spectral Modeling representation of one mono channel (zero raw audio/phase)."""
+
+    n_samples: int
+    n_fft: int
+    hop_length: int
+    peak_bins: np.ndarray  # int16, shape (n_frames, n_partials)
+    peak_freqs_hz: np.ndarray  # float32, shape (n_frames, n_partials)
+    peak_amps: np.ndarray  # float32, shape (n_frames, n_partials)
+    noise_band_edges_hz: np.ndarray  # float32, shape (n_noise_bands + 1,)
+    noise_band_env: np.ndarray  # float32, shape (n_noise_bands, n_frames)
+    target_rms: float = 0.0
+
+
+@dataclass
+class SMSModel:
+    """Mid/Side stereo parametric SMS model (sinusoidal partials + stochastic noise envelopes)."""
+
+    mid: SMSChannelModel
+    side: SMSChannelModel
+    sample_rate: int = SAMPLE_RATE
+
+
+@dataclass
+class MultiResSMSModel:
+    """Two-band crossover Multi-Resolution SMS model (high-freq-res low band + high-time-res high band)."""
+
+    low: SMSModel
+    high: SMSModel
+    crossover_hz: float = 1200.0
+    sample_rate: int = SAMPLE_RATE
+
+
+def _hann_mainlobe(delta: np.ndarray) -> np.ndarray:
+    """Magnitude of the continuous Hann window mainlobe at bin offset `delta`."""
+    d2 = 1.0 - delta * delta
+    safe = np.where(np.abs(d2) > 1e-6, d2, np.float32(1e-6))
+    return np.abs(np.sinc(delta) / safe).astype(np.float32)
+
+
+def _reconstruct_harmonic_mag(
+    peak_bins: np.ndarray,
+    peak_freqs_hz: np.ndarray,
+    peak_amps: np.ndarray,
+    *,
+    n_bins: int,
+    n_fft: int,
+    sample_rate: int,
+    harmonic_gain: float = 1.0,
+) -> np.ndarray:
+    """Reconstruct sinusoidal magnitude spectrogram using asymmetric Hann mainlobe weights."""
+    n_frames = peak_bins.shape[0]
+    df = float(sample_rate) / float(n_fft)
+    f_idx = np.arange(n_frames)[:, np.newaxis]
+    bins = peak_bins.astype(np.intp)
+    b_m1 = np.clip(bins - 1, 0, n_bins - 1)
+    b_p1 = np.clip(bins + 1, 0, n_bins - 1)
+
+    delta = np.clip(peak_freqs_hz.astype(np.float32) / np.float32(df) - bins.astype(np.float32), -0.5, 0.5)
+    w0 = _hann_mainlobe(delta)
+    wm1 = _hann_mainlobe(-1.0 - delta) / np.maximum(w0, np.float32(1e-6))
+    wp1 = _hann_mainlobe(1.0 - delta) / np.maximum(w0, np.float32(1e-6))
+    amps = peak_amps.astype(np.float32) * np.float32(harmonic_gain)
+
+    harm_mag = np.zeros((n_bins, n_frames), dtype=np.float32)
+    np.maximum.at(harm_mag, (bins, f_idx), amps)
+    np.maximum.at(harm_mag, (b_m1, f_idx), amps * wm1)
+    np.maximum.at(harm_mag, (b_p1, f_idx), amps * wp1)
+    return harm_mag
+
+
+def _build_hybrid_band_edges(lo_hz: float, hi_hz: float, n_bands: int) -> np.ndarray:
+    """Hybrid linear (<300 Hz) + logarithmic (>=300 Hz) band edges so sub-bass bins are never skipped."""
+    if lo_hz < 250.0 and hi_hz > 350.0 and n_bands >= 24:
+        n_lo = min(16, n_bands // 4)
+        low_edges = np.linspace(0.0 if lo_hz <= 25.0 else lo_hz, 300.0, n_lo + 1)
+        hi_edges = np.geomspace(300.0, hi_hz, n_bands - n_lo + 1)
+        return np.concatenate([low_edges[:-1], hi_edges]).astype(np.float32)
+    return np.geomspace(max(1.0, lo_hz), hi_hz, n_bands + 1).astype(np.float32)
+
+
+def _analyze_channel(
+    mono: np.ndarray,
+    *,
+    n_fft: int,
+    hop_length: int,
+    n_partials: int,
+    n_noise_bands: int,
+    sample_rate: int,
+    f_min_hz: float = 20.0,
+    f_max_hz: float | None = None,
+) -> SMSChannelModel:
+    n_samples = mono.size
+    target_rms = float(np.sqrt(np.mean(mono.astype(np.float64) ** 2)))
+    _, _, zxx = signal.stft(
+        mono.astype(np.float32, copy=False),
+        fs=sample_rate,
+        window="hann",
+        nperseg=n_fft,
+        noverlap=n_fft - hop_length,
+    )
+    mag = np.abs(zxx).astype(np.float32)
+    n_bins, n_frames = mag.shape
+
+    # Local spectral peak detection on total magnitude (Serra SMS sinusoidal analysis)
+    is_peak = np.zeros_like(mag, dtype=bool)
+    is_peak[1:-1, :] = (mag[1:-1, :] > mag[:-2, :]) & (mag[1:-1, :] >= mag[2:, :])
+    peak_vals = np.where(is_peak, mag, np.float32(-1.0))
+
+    k = min(n_partials, max(1, n_bins - 2))
+    top_bins = np.argpartition(peak_vals, -k, axis=0)[-k:, :]  # (k, n_frames)
+    frame_idx = np.arange(n_frames)[np.newaxis, :]
+    top_amps = np.maximum(peak_vals[top_bins, frame_idx], np.float32(0.0))
+
+    order = np.argsort(-top_amps, axis=0)
+    top_bins = np.take_along_axis(top_bins, order, axis=0)
+    top_amps = np.take_along_axis(top_amps, order, axis=0)
+
+    # Parabolic interpolation in log-magnitude for sub-bin frequency estimation
+    b_m1 = np.clip(top_bins - 1, 0, n_bins - 1)
+    b_p1 = np.clip(top_bins + 1, 0, n_bins - 1)
+    alpha = np.log(mag[b_m1, frame_idx] + np.float32(1e-12))
+    beta = np.log(mag[top_bins, frame_idx] + np.float32(1e-12))
+    gamma = np.log(mag[b_p1, frame_idx] + np.float32(1e-12))
+    denom = alpha - 2.0 * beta + gamma
+    safe_denom = np.where(np.abs(denom) > 1e-12, denom, np.float32(1.0))
+    delta = np.where(np.abs(denom) > 1e-12, 0.5 * (alpha - gamma) / safe_denom, np.float32(0.0))
+    delta = np.clip(delta, -0.5, 0.5)
+    df = float(sample_rate) / float(n_fft)
+    top_freqs = ((top_bins + delta) * df).astype(np.float32)
+
+    peak_bins_t = top_bins.T.astype(np.int16)
+    peak_freqs_t = top_freqs.T
+    peak_amps_t = top_amps.T.astype(np.float32)
+
+    # Exact Serra SMS stochastic residual: magnitude not accounted for by sinusoidal peaks
+    harm_mag = _reconstruct_harmonic_mag(
+        peak_bins_t,
+        peak_freqs_t,
+        peak_amps_t,
+        n_bins=n_bins,
+        n_fft=n_fft,
+        sample_rate=sample_rate,
+    )
+    harm_mag = np.minimum(harm_mag, mag)
+    res_mag = np.sqrt(np.maximum(np.float32(0.0), mag**2 - harm_mag**2))
+
+    # Summarize stochastic residual into compact log-frequency band envelopes
+    bin_freqs = np.fft.rfftfreq(n_fft, 1.0 / sample_rate)
+    hi_hz = float(sample_rate * 0.5 + 1.0) if f_max_hz is None else min(float(f_max_hz), float(sample_rate * 0.5 + 1.0))
+    lo_hz = max(0.0, min(float(f_min_hz), hi_hz * 0.5))
+    edges = _build_hybrid_band_edges(lo_hz, hi_hz, n_noise_bands)
+    env = np.zeros((n_noise_bands, n_frames), dtype=np.float32)
+    for b in range(n_noise_bands):
+        m = (bin_freqs >= edges[b]) & (bin_freqs < edges[b + 1])
+        if np.any(m):
+            env[b] = np.sqrt(np.mean(res_mag[m, :] ** 2, axis=0))
+
+    return SMSChannelModel(
+        n_samples=n_samples,
+        n_fft=n_fft,
+        hop_length=hop_length,
+        peak_bins=peak_bins_t,
+        peak_freqs_hz=peak_freqs_t,
+        peak_amps=peak_amps_t,
+        noise_band_edges_hz=edges,
+        noise_band_env=env,
+        target_rms=target_rms,
+    )
+
+
+def _fast_griffin_lim(
+    target_mag: np.ndarray,
+    *,
+    n_samples: int,
+    n_fft: int,
+    hop_length: int,
+    sample_rate: int,
+    n_iter: int,
+    seed: int,
+    momentum: float = 0.99,
+) -> np.ndarray:
+    """Fast Griffin-Lim (Perraudin et al., 2013) in float32 from fresh PRNG initial phase."""
+    rng = np.random.default_rng(seed)
+    n_overlap = n_fft - hop_length
+    mag32 = target_mag.astype(np.float32, copy=False)
+    angles = np.exp(1j * rng.uniform(-np.pi, np.pi, size=mag32.shape).astype(np.float32)).astype(np.complex64)
+    t_prev = np.zeros_like(mag32, dtype=np.complex64)
+
+    spec = (mag32 * angles).astype(np.complex64)
+    for _ in range(max(1, n_iter)):
+        _, y = signal.istft(spec, fs=sample_rate, window="hann", nperseg=n_fft, noverlap=n_overlap)
+        _, _, rebuilt = signal.stft(y[:n_samples], fs=sample_rate, window="hann", nperseg=n_fft, noverlap=n_overlap)
+        min_t = min(rebuilt.shape[1], mag32.shape[1])
+        r = rebuilt[:, :min_t].astype(np.complex64, copy=False)
+        tp = t_prev[:, :min_t]
+        c = r + np.float32(momentum) * (r - tp)
+        angles = c / (np.abs(c) + np.float32(1e-10))
+        spec = mag32[:, :min_t] * angles
+        t_prev[:, :min_t] = r
+
+    _, y_out = signal.istft(spec, fs=sample_rate, window="hann", nperseg=n_fft, noverlap=n_overlap)
+    return y_out[:n_samples].astype(np.float64)
+
+
+def _synthesize_channel(
+    ch: SMSChannelModel,
+    *,
+    sample_rate: int,
+    seed: int,
+    harmonic_gain: float = 1.0,
+    noise_gain: float = 1.0,
+    gl_iters: int = 28,
+) -> np.ndarray:
+    n_frames = ch.peak_bins.shape[0]
+    n_bins = ch.n_fft // 2 + 1
+    bin_freqs = np.fft.rfftfreq(ch.n_fft, 1.0 / sample_rate)
+
+    harm_mag = _reconstruct_harmonic_mag(
+        ch.peak_bins,
+        ch.peak_freqs_hz,
+        ch.peak_amps,
+        n_bins=n_bins,
+        n_fft=ch.n_fft,
+        sample_rate=sample_rate,
+        harmonic_gain=harmonic_gain,
+    )
+
+    noise_mag = np.zeros((n_bins, n_frames), dtype=np.float32)
+    edges = ch.noise_band_edges_hz
+    for b in range(ch.noise_band_env.shape[0]):
+        m = (bin_freqs >= edges[b]) & (bin_freqs < edges[b + 1])
+        if np.any(m):
+            noise_mag[m, :] = ch.noise_band_env[b, :][np.newaxis, :] * np.float32(noise_gain)
+
+    total_mag = np.sqrt(harm_mag**2 + noise_mag**2)
+    y = _fast_griffin_lim(
+        total_mag,
+        n_samples=ch.n_samples,
+        n_fft=ch.n_fft,
+        hop_length=ch.hop_length,
+        sample_rate=sample_rate,
+        n_iter=gl_iters,
+        seed=seed,
+    )
+    if ch.target_rms > 1e-8:
+        cur_rms = float(np.sqrt(np.mean(y**2)) + 1e-12)
+        y *= ch.target_rms / cur_rms
+    return y
+
+
+def analyze_sms(
+    buf: AudioBuffer | np.ndarray,
+    *,
+    n_fft: int = 1024,
+    hop_length: int = 128,
+    n_partials: int = 220,
+    n_noise_bands: int = 192,
+    sample_rate: int = SAMPLE_RATE,
+    f_min_hz: float = 20.0,
+    f_max_hz: float | None = None,
+) -> SMSModel:
+    """Analyze a stereo audio buffer into a parametric Mid/Side SMS model (zero raw audio/phase stored)."""
+    data = (buf.data if isinstance(buf, AudioBuffer) else np.asarray(buf, dtype=np.float32)).astype(np.float64, copy=False)
+    if data.ndim == 1:
+        mid = data
+        side = np.zeros_like(data)
+    else:
+        mid = 0.5 * (data[0] + data[1])
+        side = 0.5 * (data[0] - data[1])
+
+    mid_m = _analyze_channel(
+        mid,
+        n_fft=n_fft,
+        hop_length=hop_length,
+        n_partials=n_partials,
+        n_noise_bands=n_noise_bands,
+        sample_rate=sample_rate,
+        f_min_hz=f_min_hz,
+        f_max_hz=f_max_hz,
+    )
+    side_m = _analyze_channel(
+        side,
+        n_fft=n_fft,
+        hop_length=hop_length,
+        n_partials=n_partials,
+        n_noise_bands=n_noise_bands,
+        sample_rate=sample_rate,
+        f_min_hz=f_min_hz,
+        f_max_hz=f_max_hz,
+    )
+    return SMSModel(mid=mid_m, side=side_m, sample_rate=sample_rate)
+
+
+def synthesize_sms(
+    model: SMSModel,
+    *,
+    seed: int = 42,
+    harmonic_gain: float = 1.0,
+    noise_gain: float = 1.0,
+    gl_iters: int = 28,
+    normalize_peak: bool = True,
+) -> AudioBuffer:
+    """Resynthesize a stereo 48 kHz `AudioBuffer` purely from an `SMSModel` via shared-seed Fast Griffin-Lim."""
+    y_mid = _synthesize_channel(
+        model.mid,
+        sample_rate=model.sample_rate,
+        seed=seed,
+        harmonic_gain=harmonic_gain,
+        noise_gain=noise_gain,
+        gl_iters=gl_iters,
+    )
+    # Shared PRNG seed keeps Mid/Side phase-coherent for stereo panning and mono sub-bass lock
+    y_side = _synthesize_channel(
+        model.side,
+        sample_rate=model.sample_rate,
+        seed=seed,
+        harmonic_gain=harmonic_gain,
+        noise_gain=noise_gain,
+        gl_iters=gl_iters,
+    )
+    n = min(y_mid.size, y_side.size)
+    left = y_mid[:n] + y_side[:n]
+    right = y_mid[:n] - y_side[:n]
+    out = np.vstack([left, right])
+    if normalize_peak:
+        peak = float(np.max(np.abs(out)))
+        if peak > 0.99:
+            out *= 0.99 / peak
+    return AudioBuffer(out.astype(np.float32))
+
+
+def analyze_multires_sms(
+    buf: AudioBuffer | np.ndarray,
+    *,
+    crossover_hz: float = 1200.0,
+    low_n_fft: int = 4096,
+    low_hop: int = 512,
+    low_partials: int = 180,
+    low_noise_bands: int = 64,
+    high_n_fft: int = 512,
+    high_hop: int = 128,
+    high_partials: int = 128,
+    high_noise_bands: int = 96,
+    sample_rate: int = SAMPLE_RATE,
+) -> MultiResSMSModel:
+    """Analyze a stereo clip into a 2-band Multi-Resolution SMS model."""
+    data = (buf.data if isinstance(buf, AudioBuffer) else np.asarray(buf, dtype=np.float32)).astype(np.float64, copy=False)
+    if data.ndim == 1:
+        data = np.vstack([data, data])
+
+    sos_lp = signal.butter(4, float(crossover_hz), btype="lowpass", fs=sample_rate, output="sos")
+    low_sig = signal.sosfiltfilt(sos_lp, data, axis=1)
+    high_sig = data - low_sig
+
+    low_model = analyze_sms(
+        low_sig,
+        n_fft=low_n_fft,
+        hop_length=low_hop,
+        n_partials=low_partials,
+        n_noise_bands=low_noise_bands,
+        sample_rate=sample_rate,
+        f_min_hz=20.0,
+        f_max_hz=crossover_hz * 1.4,
+    )
+    high_model = analyze_sms(
+        high_sig,
+        n_fft=high_n_fft,
+        hop_length=high_hop,
+        n_partials=high_partials,
+        n_noise_bands=high_noise_bands,
+        sample_rate=sample_rate,
+        f_min_hz=crossover_hz * 0.7,
+        f_max_hz=sample_rate * 0.495,
+    )
+    return MultiResSMSModel(low=low_model, high=high_model, crossover_hz=crossover_hz, sample_rate=sample_rate)
+
+
+def synthesize_multires_sms(
+    model: MultiResSMSModel,
+    *,
+    seed: int = 42,
+    low_gl_iters: int = 28,
+    high_gl_iters: int = 24,
+) -> AudioBuffer:
+    """Resynthesize a stereo 48 kHz `AudioBuffer` from a 2-band `MultiResSMSModel`."""
+    low_buf = synthesize_sms(model.low, seed=seed, gl_iters=low_gl_iters, normalize_peak=False)
+    high_buf = synthesize_sms(model.high, seed=seed + 503, gl_iters=high_gl_iters, normalize_peak=False)
+    n = min(low_buf.num_samples, high_buf.num_samples)
+    sos_lp = signal.butter(4, float(model.crossover_hz), btype="lowpass", fs=model.sample_rate, output="sos")
+    low_clean = signal.sosfiltfilt(sos_lp, low_buf.data[:, :n].astype(np.float64), axis=1)
+    high_raw = high_buf.data[:, :n].astype(np.float64)
+    high_clean = high_raw - signal.sosfiltfilt(sos_lp, high_raw, axis=1)
+
+    out = low_clean + high_clean
+    peak = float(np.max(np.abs(out)))
+    if peak > 0.99:
+        out *= 0.99 / peak
+    return AudioBuffer(out.astype(np.float32))
+
+
+@dataclass
+class JointStereoSMSModel:
+    """4-way L/R/M/S parametric SMS model + band-level IPD spatial cues (zero raw audio/absolute phase)."""
+
+    left: SMSChannelModel
+    right: SMSChannelModel
+    mid: SMSChannelModel
+    side: SMSChannelModel
+    spatial_band_edges_hz: np.ndarray  # float32, shape (n_spatial_bands + 1,)
+    ipd_band_phasor: np.ndarray  # complex64, shape (n_spatial_bands, n_frames)
+    sample_rate: int = SAMPLE_RATE
+
+
+def _build_channel_mag(ch: SMSChannelModel, *, sample_rate: int) -> np.ndarray:
+    n_frames = ch.peak_bins.shape[0]
+    n_bins = ch.n_fft // 2 + 1
+    bin_freqs = np.fft.rfftfreq(ch.n_fft, 1.0 / sample_rate)
+    hm = _reconstruct_harmonic_mag(
+        ch.peak_bins,
+        ch.peak_freqs_hz,
+        ch.peak_amps,
+        n_bins=n_bins,
+        n_fft=ch.n_fft,
+        sample_rate=sample_rate,
+    )
+    nm = np.zeros((n_bins, n_frames), dtype=np.float32)
+    edges = ch.noise_band_edges_hz
+    for b in range(ch.noise_band_env.shape[0]):
+        m = (bin_freqs >= edges[b]) & (bin_freqs < edges[b + 1])
+        if np.any(m):
+            nm[m, :] = ch.noise_band_env[b, :][np.newaxis, :]
+    return np.sqrt(hm**2 + nm**2)
+
+
+def analyze_joint_stereo_sms(
+    buf: AudioBuffer | np.ndarray,
+    *,
+    n_fft: int = 1024,
+    hop_length: int = 128,
+    n_partials: int = 220,
+    n_noise_bands: int = 192,
+    n_spatial_bands: int = 128,
+    sample_rate: int = SAMPLE_RATE,
+) -> JointStereoSMSModel:
+    """Analyze stereo audio into 4-way L/R/M/S SMS models + band-level IPD spatial cues."""
+    data = (buf.data if isinstance(buf, AudioBuffer) else np.asarray(buf, dtype=np.float32)).astype(np.float64, copy=False)
+    if data.ndim == 1:
+        l_sig, r_sig = data, data
+    else:
+        l_sig, r_sig = data[0], data[1]
+    m_sig = 0.5 * (l_sig + r_sig)
+    s_sig = 0.5 * (l_sig - r_sig)
+
+    left_m = _analyze_channel(l_sig, n_fft=n_fft, hop_length=hop_length, n_partials=n_partials, n_noise_bands=n_noise_bands, sample_rate=sample_rate)
+    right_m = _analyze_channel(r_sig, n_fft=n_fft, hop_length=hop_length, n_partials=n_partials, n_noise_bands=n_noise_bands, sample_rate=sample_rate)
+    mid_m = _analyze_channel(m_sig, n_fft=n_fft, hop_length=hop_length, n_partials=n_partials, n_noise_bands=n_noise_bands, sample_rate=sample_rate)
+    side_m = _analyze_channel(s_sig, n_fft=n_fft, hop_length=hop_length, n_partials=n_partials, n_noise_bands=n_noise_bands, sample_rate=sample_rate)
+
+    # Compact band-level Inter-channel Phase Difference (unit phasor per log band, zero absolute phase)
+    _, _, zl = signal.stft(l_sig.astype(np.float32), fs=sample_rate, window="hann", nperseg=n_fft, noverlap=n_fft - hop_length)
+    _, _, zr = signal.stft(r_sig.astype(np.float32), fs=sample_rate, window="hann", nperseg=n_fft, noverlap=n_fft - hop_length)
+    cross = np.conj(zl) * zr
+    n_frames = zl.shape[1]
+    bin_freqs = np.fft.rfftfreq(n_fft, 1.0 / sample_rate)
+    sp_edges = _build_hybrid_band_edges(0.0, float(sample_rate * 0.5 + 1.0), n_spatial_bands)
+    ipd_bands = np.ones((n_spatial_bands, n_frames), dtype=np.complex64)
+    for b in range(n_spatial_bands):
+        m = (bin_freqs >= sp_edges[b]) & (bin_freqs < sp_edges[b + 1])
+        if np.any(m):
+            c_sum = np.sum(cross[m, :], axis=0)
+            ipd_bands[b, :] = (c_sum / (np.abs(c_sum) + np.float32(1e-12))).astype(np.complex64)
+
+    return JointStereoSMSModel(
+        left=left_m,
+        right=right_m,
+        mid=mid_m,
+        side=side_m,
+        spatial_band_edges_hz=sp_edges,
+        ipd_band_phasor=ipd_bands,
+        sample_rate=sample_rate,
+    )
+
+
+def synthesize_joint_stereo_sms(
+    model: JointStereoSMSModel,
+    *,
+    seed: int = 42,
+    gl_iters: int = 36,
+    ms_alpha: float = 0.65,
+    momentum: float = 0.99,
+) -> AudioBuffer:
+    """Resynthesize stereo audio via 4-way POCS Joint Stereo Fast Griffin-Lim from fresh PRNG phase."""
+    sr = model.sample_rate
+    n_fft = model.left.n_fft
+    hop = model.left.hop_length
+    n_overlap = n_fft - hop
+    n_samples = model.left.n_samples
+    n_bins = n_fft // 2 + 1
+    n_frames = model.left.peak_bins.shape[0]
+
+    mag_l = _build_channel_mag(model.left, sample_rate=sr)
+    mag_r = _build_channel_mag(model.right, sample_rate=sr)
+    mag_m = _build_channel_mag(model.mid, sample_rate=sr)
+    mag_s = _build_channel_mag(model.side, sample_rate=sr)
+
+    # Expand band-level IPD unit phasor for initial L/R spatial alignment
+    bin_freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+    ipd_full = np.ones((n_bins, n_frames), dtype=np.complex64)
+    edges = model.spatial_band_edges_hz
+    for b in range(model.ipd_band_phasor.shape[0]):
+        m = (bin_freqs >= edges[b]) & (bin_freqs < edges[b + 1])
+        if np.any(m):
+            ipd_full[m, :] = model.ipd_band_phasor[b, :n_frames][np.newaxis, :]
+
+    rng = np.random.default_rng(seed)
+    ang_l = np.exp(1j * rng.uniform(-np.pi, np.pi, size=(n_bins, n_frames)).astype(np.float32)).astype(np.complex64)
+    spec_l = (mag_l * ang_l).astype(np.complex64)
+    spec_r = (mag_r * (ang_l * ipd_full)).astype(np.complex64)
+    tp_l = np.zeros_like(spec_l)
+    tp_r = np.zeros_like(spec_r)
+    mom = np.float32(momentum)
+    a_ms = np.float32(ms_alpha)
+    one_m_a = np.float32(1.0 - ms_alpha)
+    half = np.float32(0.5)
+    eps = np.float32(1e-10)
+
+    for _ in range(max(1, gl_iters)):
+        _, yl = signal.istft(spec_l, fs=sr, window="hann", nperseg=n_fft, noverlap=n_overlap)
+        _, yr = signal.istft(spec_r, fs=sr, window="hann", nperseg=n_fft, noverlap=n_overlap)
+        _, _, rl = signal.stft(yl[:n_samples], fs=sr, window="hann", nperseg=n_fft, noverlap=n_overlap)
+        _, _, rr = signal.stft(yr[:n_samples], fs=sr, window="hann", nperseg=n_fft, noverlap=n_overlap)
+        mt = min(rl.shape[1], n_frames)
+        rl32 = rl[:, :mt].astype(np.complex64, copy=False)
+        rr32 = rr[:, :mt].astype(np.complex64, copy=False)
+
+        cl = rl32 + mom * (rl32 - tp_l[:, :mt])
+        cr = rr32 + mom * (rr32 - tp_r[:, :mt])
+
+        # Projection 1: L/R SMS magnitudes
+        zl_p = mag_l[:, :mt] * (cl / (np.abs(cl) + eps))
+        zr_p = mag_r[:, :mt] * (cr / (np.abs(cr) + eps))
+
+        # Projection 2: Mid/Side SMS magnitudes (enforces Law of Cosines stereo width & panning)
+        zm = half * (zl_p + zr_p)
+        zs = half * (zl_p - zr_p)
+        zm_p = mag_m[:, :mt] * (zm / (np.abs(zm) + eps))
+        zs_p = mag_s[:, :mt] * (zs / (np.abs(zs) + eps))
+
+        spec_l = one_m_a * zl_p + a_ms * (zm_p + zs_p)
+        spec_r = one_m_a * zr_p + a_ms * (zm_p - zs_p)
+        tp_l[:, :mt] = rl32
+        tp_r[:, :mt] = rr32
+
+    _, yl_out = signal.istft(spec_l, fs=sr, window="hann", nperseg=n_fft, noverlap=n_overlap)
+    _, yr_out = signal.istft(spec_r, fs=sr, window="hann", nperseg=n_fft, noverlap=n_overlap)
+    yl_out = yl_out[:n_samples].astype(np.float64)
+    yr_out = yr_out[:n_samples].astype(np.float64)
+
+    ym_out = 0.5 * (yl_out + yr_out)
+    ys_out = 0.5 * (yl_out - yr_out)
+    if model.mid.target_rms > 1e-8:
+        ym_out *= model.mid.target_rms / (float(np.sqrt(np.mean(ym_out**2))) + 1e-12)
+    if model.side.target_rms > 1e-8:
+        ys_out *= model.side.target_rms / (float(np.sqrt(np.mean(ys_out**2))) + 1e-12)
+
+    out = np.vstack([ym_out + ys_out, ym_out - ys_out])
+    peak = float(np.max(np.abs(out)))
+    if peak > 0.99:
+        out *= 0.99 / peak
+    return AudioBuffer(out.astype(np.float32))

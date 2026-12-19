@@ -163,3 +163,49 @@ def test_master_bus_hits_lufs_and_true_peak_ceiling() -> None:
     assert tp_dbtp <= -1.0, f"True peak={tp_dbtp:.2f} dBTP"
 
 
+
+
+def test_multiband_sidechain_duck_preserves_out_of_band() -> None:
+    """multiband_sidechain_duck ducks only the targeted frequency band on trigger hits."""
+    from vibewhl import AudioBuffer, multiband_sidechain_duck
+
+    sr = 48000
+    n = sr  # 1.0 s
+    t = np.arange(n, dtype=np.float32) / sr
+    # Target: 80 Hz sub + 4000 Hz high tone
+    target_sig = 0.4 * np.sin(2.0 * np.pi * 80.0 * t) + 0.4 * np.sin(2.0 * np.pi * 4000.0 * t)
+    target = AudioBuffer(np.stack([target_sig, target_sig], axis=0))
+
+    # Trigger: loud pulse in [0.25s, 0.35s]
+    trig = np.zeros(n, dtype=np.float32)
+    trig[int(0.25 * sr) : int(0.35 * sr)] = 0.8 * np.sin(2.0 * np.pi * 60.0 * t[: int(0.10 * sr)])
+    trigger = AudioBuffer(np.stack([trig, trig], axis=0))
+
+    ducked = multiband_sidechain_duck(
+        target,
+        trigger,
+        threshold_db=-20.0,
+        ratio=8.0,
+        max_depth_db=12.0,
+        attack_ms=2.0,
+        release_ms=40.0,
+        low_hz=None,
+        high_hz=250.0,
+    )
+    assert ducked.data.shape == target.data.shape
+
+    def _band_rms(x: np.ndarray, f0: float, f1: float) -> float:
+        spec = np.fft.rfft(x.astype(np.float64))
+        freqs = np.fft.rfftfreq(len(x), 1.0 / sr)
+        m = (freqs >= f0) & (freqs <= f1)
+        return float(np.sqrt(np.mean(np.abs(spec[m]) ** 2)))
+
+    s0, s1 = int(0.27 * sr), int(0.34 * sr)
+    sub_before = _band_rms(target.data[0, s0:s1], 50.0, 120.0)
+    sub_after = _band_rms(ducked.data[0, s0:s1], 50.0, 120.0)
+    hi_before = _band_rms(target.data[0, s0:s1], 3500.0, 4500.0)
+    hi_after = _band_rms(ducked.data[0, s0:s1], 3500.0, 4500.0)
+
+    # Low band must be noticeably ducked while 4 kHz band stays intact
+    assert sub_after < sub_before * 0.6
+    assert abs(hi_after - hi_before) / hi_before < 0.05

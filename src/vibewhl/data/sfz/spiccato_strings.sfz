@@ -1,0 +1,10 @@
+// Full-bandwidth pitch-locked 1-sample SFZ instrument: spiccato_strings
+<control>
+default_path=../samples/stringsnpads/
+<global>
+loop_mode=no_loop
+ampeg_attack=0.0050
+ampeg_release=0.3500
+amp_veltrack=100
+<group>
+<region> sample=spiccato_strings.ogg pitch_keycenter=67 lokey=0 hikey=127

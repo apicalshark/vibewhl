@@ -25,7 +25,12 @@ from vibewhl.fx.reverb import (
     shimmer_reverb,
     supermassive_reverb,
 )
-from vibewhl.fx.routing import dynamic_vocal_pocket, parallel_saturate, sidechain_duck
+from vibewhl.fx.routing import (
+    dynamic_vocal_pocket,
+    multiband_sidechain_duck,
+    parallel_saturate,
+    sidechain_duck,
+)
 from vibewhl.fx.saturation import multiband_saturator
 from vibewhl.fx.studio_chains import (
     CHANNEL_CHAIN_PRESETS,
@@ -58,6 +63,7 @@ __all__ = [
     "master_bus",
     "measure_true_peak_dbtp",
     "multiband_saturator",
+    "multiband_sidechain_duck",
     "optical_leveler",
     "parallel_saturate",
     "shimmer_reverb",

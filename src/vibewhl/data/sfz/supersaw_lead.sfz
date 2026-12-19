@@ -1,0 +1,18 @@
+// Full-bandwidth pitch-locked 1-sample SFZ instrument: supersaw_lead
+<control>
+default_path=../samples/instruments/
+<global>
+loop_mode=no_loop
+ampeg_attack=0.0060
+ampeg_release=0.2200
+amp_veltrack=100
+fil_type=lpf_2p
+cutoff=5005.0
+fil_keycenter=60
+fil_keytrack=100.0
+fil_veltrack=2400.0
+fileg_decay=0.1500
+fileg_sustain=15.0
+fileg_depth=2400.0
+<group>
+<region> sample=supersaw_lead.ogg pitch_keycenter=60 lokey=0 hikey=127

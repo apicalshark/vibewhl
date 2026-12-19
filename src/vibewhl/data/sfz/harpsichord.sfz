@@ -1,0 +1,14 @@
+// Full-bandwidth pitch-locked 1-sample SFZ instrument: harpsichord
+<control>
+default_path=../samples/instruments/
+<global>
+loop_mode=no_loop
+ampeg_attack=0.0040
+ampeg_release=0.3500
+amp_veltrack=100
+fil_type=lpf_2p
+cutoff=9000.0
+fil_keycenter=60
+fil_keytrack=100.0
+<group>
+<region> sample=harpsichord.ogg pitch_keycenter=60 lokey=0 hikey=127

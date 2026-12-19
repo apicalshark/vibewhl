@@ -1,0 +1,10 @@
+// Full-bandwidth pitch-locked 1-sample SFZ instrument: orch_hit
+<control>
+default_path=../samples/instruments/
+<global>
+loop_mode=no_loop
+ampeg_attack=0.0050
+ampeg_release=0.0700
+amp_veltrack=100
+<group>
+<region> sample=orch_hit.ogg pitch_keycenter=60 lokey=0 hikey=127

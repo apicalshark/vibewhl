@@ -1,0 +1,14 @@
+// High-quality 1-sample air/shimmer FX with 4 bandpass filter zones
+<control>
+default_path=../samples/effects/
+<global>
+loop_mode=no_loop
+ampeg_attack=0.012
+ampeg_release=0.14
+amp_veltrack=100
+<group>
+<region> sample=air_shimmer_fx.ogg key=60 pitch_keycenter=60 fil_type=bpf_2p cutoff=9000 resonance=0.7
+<region> sample=air_shimmer_fx.ogg key=62 pitch_keycenter=62 fil_type=bpf_2p cutoff=12200 resonance=0.7
+<region> sample=air_shimmer_fx.ogg key=64 pitch_keycenter=64 fil_type=bpf_2p cutoff=15800 resonance=0.7
+<region> sample=air_shimmer_fx.ogg key=66 pitch_keycenter=66 fil_type=hpf_2p cutoff=18200 resonance=0.5
+<region> sample=air_shimmer_fx.ogg key=69 pitch_keycenter=69

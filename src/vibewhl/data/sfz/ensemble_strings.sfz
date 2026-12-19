@@ -1,0 +1,10 @@
+// Full-bandwidth pitch-locked 1-sample SFZ instrument: ensemble_strings
+<control>
+default_path=../samples/stringsnpads/
+<global>
+loop_mode=no_loop
+ampeg_attack=0.0200
+ampeg_release=0.2800
+amp_veltrack=100
+<group>
+<region> sample=ensemble_strings.ogg pitch_keycenter=60 lokey=0 hikey=127

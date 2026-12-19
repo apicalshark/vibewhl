@@ -22,7 +22,6 @@ Run (from the repository root):
 
 from __future__ import annotations
 
-import math
 import sys
 from pathlib import Path
 
@@ -34,7 +33,6 @@ from vibewhl import (
     AudioBuffer,
     AudioClip,
     AutomationLane,
-    CCEvent,
     Chord,
     DrumKit,
     FXChain,
@@ -45,21 +43,15 @@ from vibewhl import (
     StudioBundle,
     Synth,
     Timeline,
-    de_harsh_eq,
-    dynamic_eq,
     ensure_soundfont,
-    expression_swell,
-    hard_cut,
     humanize_notes,
     load_sample,
     note_to_midi,
     pitch_up_sweep,
-    reverse_crash,
     stutter_glitch,
     sustain_pedal_events,
     synth_hardcore_kick,
     trance_gate,
-    transient_shaper,
     voice_lead,
     white_noise_downlifter,
     white_noise_riser,
@@ -390,11 +382,11 @@ def build_all_parts(chords: list[Chord], tl: Timeline) -> dict[str, object]:
         is_fill = bar >= CHORUS1_BAR - 2  # Bars 22-23
 
         # Build a 2-octave virtuoso piano broken-chord pool for this chord
-        tone_pool = sorted(set([
+        tone_pool = sorted({
             v_mid[0], v_mid[1], v_mid[2],
             v_mid[0] + 12, v_mid[1] + 12, v_mid[2] + 12,
             v_hi[2] + 12,
-        ]))
+        })
         # 16th-note baroque-romantic arpeggio pattern with wide 2-octave leaps!
         leap_indices = [0, 2, 4, 6, 5, 3, 1, 4, 2, 5, 6, 4, 3, 5, 2, 1]
         for step in range(16):
@@ -761,7 +753,7 @@ def build_all_parts(chords: list[Chord], tl: Timeline) -> dict[str, object]:
     #     - Bar 90: Hammering High-Register Octave Hits into Bar 91 F#m Slam!
     # =========================================================================
     # F# harmonic minor scale pitches for sweeping runs
-    fsharp_hm = [
+    [
         note_to_midi(p) for p in [
             "F#2", "G#2", "A2", "B2", "C#3", "D3", "F3",
             "F#3", "G#3", "A3", "B3", "C#4", "D4", "F4",
