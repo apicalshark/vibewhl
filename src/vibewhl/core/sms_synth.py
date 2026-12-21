@@ -58,10 +58,14 @@ class MultiResSMSModel:
 
 
 def _hann_mainlobe(delta: np.ndarray) -> np.ndarray:
-    """Magnitude of the continuous Hann window mainlobe at bin offset `delta`."""
-    d2 = 1.0 - delta * delta
-    safe = np.where(np.abs(d2) > 1e-6, d2, np.float32(1e-6))
-    return np.abs(np.sinc(delta) / safe).astype(np.float32)
+    """Magnitude of the continuous Hann window mainlobe at bin offset `delta`.
+
+    Uses the sinc-sum identity sinc(d) + 0.5*sinc(d-1) + 0.5*sinc(d+1), which is
+    algebraically equal to sinc(d)/(1-d^2) but analytic everywhere -- the old
+    guarded division collapsed ~18x discontinuously at exactly |delta|=1.
+    """
+    d = delta.astype(np.float64, copy=False)
+    return np.abs(np.sinc(d) + 0.5 * np.sinc(d - 1.0) + 0.5 * np.sinc(d + 1.0)).astype(np.float32)
 
 
 def _reconstruct_harmonic_mag(
@@ -118,6 +122,11 @@ def _analyze_channel(
 ) -> SMSChannelModel:
     n_samples = mono.size
     target_rms = float(np.sqrt(np.mean(mono.astype(np.float64) ** 2)))
+    # Buffers shorter than one FFT (or hop > n_fft) crashed obscurely in scipy;
+    # zero-pad to one frame and clamp the hop so analysis always proceeds.
+    if n_samples < n_fft:
+        mono = np.pad(mono, (0, n_fft - n_samples))
+    hop_length = int(min(max(1, hop_length), n_fft))
     _, _, zxx = signal.stft(
         mono.astype(np.float32, copy=False),
         fs=sample_rate,
@@ -128,10 +137,16 @@ def _analyze_channel(
     mag = np.abs(zxx).astype(np.float32)
     n_bins, n_frames = mag.shape
 
-    # Local spectral peak detection on total magnitude (Serra SMS sinusoidal analysis)
+    # Local spectral peak detection on total magnitude (Serra SMS sinusoidal analysis),
+    # restricted to the requested partial frequency range.
     is_peak = np.zeros_like(mag, dtype=bool)
     is_peak[1:-1, :] = (mag[1:-1, :] > mag[:-2, :]) & (mag[1:-1, :] >= mag[2:, :])
     peak_vals = np.where(is_peak, mag, np.float32(-1.0))
+    bin_freqs = np.arange(n_bins, dtype=np.float64) * (float(sample_rate) / float(n_fft))
+    f_hi = float(sample_rate) * 0.5 if f_max_hz is None else float(f_max_hz)
+    out_of_range = (bin_freqs < float(f_min_hz)) | (bin_freqs > f_hi)
+    if np.any(out_of_range):
+        peak_vals[out_of_range, :] = np.float32(-1.0)
 
     k = min(n_partials, max(1, n_bins - 2))
     top_bins = np.argpartition(peak_vals, -k, axis=0)[-k:, :]  # (k, n_frames)

@@ -98,7 +98,7 @@ import("stdfaust.lib");
 dur = hslider("duration", 4.0, 0.2, 32.0, 0.05);
 
 ramp = min(1.0, ba.time / max(1.0, dur * ma.SR));
-env  = sin(ma.PI * ramp) * 0.65;
+env  = sin(ma.PI * ramp) * 2.9;
 f_l  = 420.0 + 320.0 * os.osc(0.27);
 f_r  = 460.0 + 340.0 * os.osc(0.31);
 
@@ -192,4 +192,16 @@ class SFX:
         engine.load_graph([(proc, [])])
         engine.render(duration_seconds)
         audio = engine.get_audio().astype(np.float32)
-        return AudioBuffer(audio).pad_or_trim(total_samples)
+        out = AudioBuffer(audio).pad_or_trim(total_samples)
+        # Edge fades for envelopes that are maximal at a buffer boundary
+        # (riser ends at full level, downlifter starts at full level).
+        data = out.data.astype(np.float64)
+        if kind == "riser" and data.shape[1] > 64:
+            fade_n = min(data.shape[1] // 4, round(0.010 * SAMPLE_RATE))
+            ramp = 0.5 + 0.5 * np.cos(np.linspace(0.0, np.pi, fade_n))
+            data[:, -fade_n:] *= ramp[np.newaxis, :]
+        elif kind == "downlifter" and data.shape[1] > 64:
+            fade_n = min(data.shape[1] // 4, round(0.005 * SAMPLE_RATE))
+            ramp = 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, fade_n))
+            data[:, :fade_n] *= ramp[np.newaxis, :]
+        return AudioBuffer(data.astype(np.float32))

@@ -20,7 +20,8 @@ rel    = hslider("release", 0.12, 0.01, 1.0, 0.005);
 // 4 inputs: target L/R (ch 0-1), trigger L/R (ch 2-3) -> 2 outputs: ducked target L/R
 process(tl, tr, kl, kr) = tl * g, tr * g
 with {
-    key = 0.5 * (kl + kr);
+    // Rectify BEFORE summing: a signed L+R key cancels completely on antiphase triggers.
+    key = 0.5 * (abs(kl) + abs(kr));
     g = key : co.compression_gain_mono(ratio, thresh, att, rel);
 };
 """
@@ -85,9 +86,14 @@ def parallel_saturate(
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     mix_clamped = float(np.clip(mix, 0.0, 1.0))
-    wet = Pedalboard([Distortion(drive_db=drive_db)])(buf.data, SAMPLE_RATE).astype(np.float32)
+    wet = Pedalboard([Distortion(drive_db=drive_db)])(buf.data, SAMPLE_RATE).astype(np.float64)
+    # Unity-RMS makeup: normalize wet to dry RMS so mix is a pure blend, not a gain knob.
+    dry_rms = float(np.sqrt(np.mean(buf.data.astype(np.float64) ** 2)))
+    wet_rms = float(np.sqrt(np.mean(wet**2)))
+    if wet_rms > 1e-12 and dry_rms > 1e-12:
+        wet = wet * (dry_rms / wet_rms)
     blended = (1.0 - mix_clamped) * buf.data + mix_clamped * wet
-    return AudioBuffer(blended)
+    return AudioBuffer(blended.astype(np.float32))
 
 
 def dynamic_vocal_pocket(
@@ -155,12 +161,17 @@ def multiband_sidechain_duck(
 
     t_data = target.pad_or_trim(n).data.astype(np.float64)
     k_data = trigger.pad_or_trim(n).data.astype(np.float64)
-    key_mono = 0.5 * (k_data[0] + k_data[1])
 
     if key_hp_hz is not None or key_lp_hz is not None:
         freqs = np.fft.rfftfreq(n, 1.0 / float(SAMPLE_RATE))
         k_mask = _smooth_band_mask(freqs, key_hp_hz, key_lp_hz, width_oct=0.25)
-        key_mono = np.fft.irfft(np.fft.rfft(key_mono) * k_mask, n=n)
+        k_filt = np.vstack([
+            np.fft.irfft(np.fft.rfft(k_data[ch]) * k_mask, n=n) for ch in range(2)
+        ])
+    else:
+        k_filt = k_data
+    # Rectify per channel BEFORE summing: a signed mono sum cancels antiphase triggers.
+    key_mono = 0.5 * (np.abs(k_filt[0]) + np.abs(k_filt[1]))
 
     hop = 48  # 1 ms control blocks
     n_blocks = (n + hop - 1) // hop

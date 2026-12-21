@@ -325,6 +325,32 @@ def test_automated_filter_state_continuity_no_block_clicks() -> None:
     assert max_diff < 0.08
 
 
+def test_automated_filter_orders_1_to_4_passband_and_stopband() -> None:
+    from vibewhl import AutomationLane, automated_filter
+
+    tl = Timeline(bpm=120.0)
+    n = SAMPLE_RATE
+    t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
+    low = np.sin(2.0 * np.pi * 100.0 * t).astype(np.float32) * 0.5
+    high = np.sin(2.0 * np.pi * 10000.0 * t).astype(np.float32) * 0.5
+    low_buf = AudioBuffer(np.vstack([low, low]))
+    high_buf = AudioBuffer(np.vstack([high, high]))
+    lane = AutomationLane.from_pairs([(0.0, 1000.0), (2.0, 1000.0)], curve="step")
+
+    low_rms = float(np.sqrt(np.mean(low[12000:] ** 2)))
+    high_rms = float(np.sqrt(np.mean(high[12000:] ** 2)))
+    for order in (1, 2, 3, 4):
+        lp_pass = automated_filter(low_buf, mode="lowpass", cutoff_lane=lane, timeline=tl, order=order)
+        lp_stop = automated_filter(high_buf, mode="lowpass", cutoff_lane=lane, timeline=tl, order=order)
+        assert float(np.sqrt(np.mean(lp_pass.data[0, 12000:] ** 2))) / low_rms > 0.95
+        assert float(np.sqrt(np.mean(lp_stop.data[0, 12000:] ** 2))) / high_rms < 0.15
+
+        hp_stop = automated_filter(low_buf, mode="highpass", cutoff_lane=lane, timeline=tl, order=order)
+        hp_pass = automated_filter(high_buf, mode="highpass", cutoff_lane=lane, timeline=tl, order=order)
+        assert float(np.sqrt(np.mean(hp_pass.data[0, 12000:] ** 2))) / high_rms > 0.95
+        assert float(np.sqrt(np.mean(hp_stop.data[0, 12000:] ** 2))) / low_rms < 0.15
+
+
 def test_master_bus_raises_on_non_finite_candidate_and_preserves_silence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

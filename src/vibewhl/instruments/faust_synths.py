@@ -34,7 +34,8 @@ l = (s0 * 0.35 + s1 * 0.35 + s3 * 0.30) : fi.resonlp(cutoff * (0.4 + 0.6 * env),
 r = (s0 * 0.35 + s2 * 0.35 + s4 * 0.30) : fi.resonlp(cutoff * (0.4 + 0.6 * env), 1.4, 0.9);
 
 process = (l * env * gain * 0.45), (r * env * gain * 0.45);
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _REESE_BASS_DSP = """
@@ -58,7 +59,8 @@ l = osc_l : ve.moog_vcf(res, fr) : aa.tanh1;
 r = osc_r : ve.moog_vcf(res, fr) : aa.tanh1;
 
 process = (l * env * gain * 0.55), (r * env * gain * 0.55);
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _FM_BELL_DSP = """
@@ -81,7 +83,8 @@ l = os.osc(max(20.0, freq + mod_l)) * amp_env * gain * 0.5;
 r = os.osc(max(20.0, freq + mod_r)) * amp_env * gain * 0.5;
 
 process = l, r;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _PLUCK_DSP = """
@@ -93,12 +96,14 @@ gain    = hslider("gain", 0.6, 0.0, 1.0, 0.01);
 gate    = button("gate");
 damping = hslider("damping", 0.18, 0.01, 0.95, 0.01);
 
-exc = no.noise * en.ar(0.0005, 0.007, gate);
-len = max(0.01, pm.f2l(freq));
-sig = pm.ks(len, damping, exc) * gain * 0.8;
+exc = (no.noise : fi.lowpass(2, max(3500.0, freq * 2.0))) * en.ar(0.0005, 0.007, gate) * 0.8;
+// KS loop delay is N+0.5 samples; pre-compensate freq so perceived pitch is exact.
+len = max(0.01, pm.f2l(freq / (1.0 + 0.5 * freq / ma.SR)));
+sig = pm.ks(len, damping, exc) : fi.dcblocker : *(1.4) : ma.tanh : *(0.714) * gain * 0.5;
 
 process = sig, (sig : de.delay(256, 17));
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _ACID_303_DSP = """
@@ -118,10 +123,11 @@ flt_env = en.ar(0.003, 0.22, gate);
 osc = os.sawtooth(freq) * 0.7 + os.squareN(4, freq) * 0.3;
 norm_f = min(0.92, max(0.03, cutoff + envmod * flt_env));
 sig = osc : ve.diodeLadder(norm_f, res) : *(1.6) : aa.tanh1;
-out = sig * amp_env * gain * 0.5;
+out = sig * amp_env * gain * 1.25;
 
 process = out, out;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _CINEMA_BRAAAM_DSP = """
@@ -139,11 +145,12 @@ sub = os.osc(freq) * 0.45 + os.osc(freq * 0.5) * 0.25;
 s1 = os.sawtooth(freq * 0.994) + os.sawtooth(freq * 1.006);
 s2 = os.sawtooth(freq * 2.0 * 0.996) + os.sawtooth(freq * 2.0 * 1.004);
 fc = max(80.0, min(14000.0, cutoff * (0.25 + 0.95 * flt_env)));
-l = (sub + s1 * 0.32 + s2 * 0.16) : fi.resonlp(fc, 1.8, 0.9) : *(1.7) : ma.tanh;
-r = (sub + s1 * 0.30 + s2 * 0.18) : fi.resonlp(fc * 1.03, 1.8, 0.9) : *(1.7) : ma.tanh;
+l = (sub + s1 * 0.32 + s2 * 0.16) : fi.resonlp(fc, 1.8, 0.9) : fi.dcblocker : *(1.7) : ma.tanh;
+r = (sub + s1 * 0.30 + s2 * 0.18) : fi.resonlp(fc * 1.03, 1.8, 0.9) : fi.dcblocker : *(1.7) : ma.tanh;
 
 process = (l * amp_env * gain * 0.55), (r * amp_env * gain * 0.55);
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _LUSH_PAD_DSP = """
@@ -165,7 +172,8 @@ l = osc_l : fi.lowpass(2, fc);
 r = osc_r : fi.lowpass(2, fc * 1.04);
 
 process = (l * env * gain * 0.50), (r * env * gain * 0.50);
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _SUB_808_DSP = """
@@ -184,7 +192,8 @@ sig = (os.osc(f) * 0.82 + os.triangle(f) * 0.25) : *(drive) : ma.tanh;
 out = sig * amp_env * gain * 0.72;
 
 process = out, out;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _RHODES_EP_DSP = """
@@ -203,7 +212,8 @@ trem_l = 0.85 + 0.15 * os.osc(4.2);
 trem_r = 0.85 - 0.15 * os.osc(4.2);
 
 process = (body * amp_env * gain * trem_l * 0.6), (body * amp_env * gain * trem_r * 0.6);
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _WARM_LEAD_DSP = """
@@ -225,7 +235,8 @@ l = osc : fi.resonlp(fc, 1.6, 0.9) : ma.tanh;
 r = osc : fi.resonlp(fc * 1.05, 1.6, 0.9) : ma.tanh;
 
 process = (l * amp_env * gain * 0.48), (r * amp_env * gain * 0.48);
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _CHOIR_PAD_DSP = """
@@ -242,12 +253,13 @@ vib_r = 1.0 + 0.004 * os.osc(5.5);
 src_l = os.sawtooth(freq * vib_l) * 0.6 + os.sawtooth(freq * 1.005 * vib_l) * 0.4;
 src_r = os.sawtooth(freq * vib_r) * 0.6 + os.sawtooth(freq * 0.995 * vib_r) * 0.4;
 // Warm "Aah/Ooh" vocal formant filter bank (650 Hz, 1150 Hz, 2650 Hz)
-formant(x) = (x : fi.resonbp(650.0, 4.5, 0.9)) + (x : fi.resonbp(1150.0, 5.5, 0.65)) + (x : fi.resonbp(2650.0, 7.0, 0.35));
+formant(x) = (((x : fi.resonbp(650.0, 4.5, 0.9)) + (x : fi.resonbp(1150.0, 5.5, 0.65)) + (x : fi.resonbp(2650.0, 7.0, 0.35))) * 0.33) : ma.tanh;
 l = formant(src_l) * env * gain * 0.42;
 r = formant(src_r) * env * gain * 0.42;
 
 process = l, r;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _ARP_PLUCK_DSP = """
@@ -268,7 +280,8 @@ l = s_l : fi.resonlp(fc, 1.8, 0.9);
 r = s_r : fi.resonlp(fc * 1.04, 1.8, 0.9);
 
 process = (l * amp_env * gain * 0.52), (r * amp_env * gain * 0.52);
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _SUB_BASS_DSP = """
@@ -282,7 +295,8 @@ gate = button("gate");
 env = en.adsr(0.008, 0.12, 0.90, 0.18, gate);
 sig = os.osc(freq) * env * gain * 0.78;
 process = sig, sig;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _DARK_PAD_DSP = """
@@ -302,7 +316,8 @@ s_r = (os.sawtooth(freq * 1.007) + os.sawtooth(freq * 0.5) * 0.7 + os.triangle(f
 l = s_l : fi.resonlp(fc, 1.8, 0.9);
 r = s_r : fi.resonlp(fc * 1.05, 1.8, 0.9);
 process = (l * env * gain * 0.55), (r * env * gain * 0.55);
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _SYNTH_STRINGS_DSP = """
@@ -319,7 +334,8 @@ vib_r = 1.0 + 0.003 * os.osc(5.2);
 l = (os.sawtooth(freq * vib_l * 0.995) + os.sawtooth(freq * vib_l * 1.004) + os.sawtooth(freq * 2.0) * 0.25) * 0.35 : fi.lowpass(2, 3600.0);
 r = (os.sawtooth(freq * vib_r * 1.005) + os.sawtooth(freq * vib_r * 0.996) + os.sawtooth(freq * 2.0) * 0.25) * 0.35 : fi.lowpass(2, 3900.0);
 process = (l * env * gain * 0.50), (r * env * gain * 0.50);
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _MUSIC_BOX_DSP = """
@@ -337,7 +353,8 @@ body = os.osc(max(20.0, freq + mod)) * 0.75 + os.osc(freq * 2.0) * 0.25 * tine_e
 l = body * amp_env * gain * 0.55;
 r = (body : de.delay(64, 11)) * amp_env * gain * 0.55;
 process = l, r;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _ANALOG_BRASS_DSP = """
@@ -358,7 +375,8 @@ fc = max(180.0, min(14000.0, 320.0 + cutoff * flt_env * 2.2));
 l = s_l : fi.resonlp(fc, res, 0.9) : ma.tanh;
 r = s_r : fi.resonlp(fc * 1.03, res, 0.9) : ma.tanh;
 process = (l * amp_env * gain * 0.52), (r * amp_env * gain * 0.52);
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _FM_BASS_DSP = """
@@ -376,7 +394,8 @@ mod = os.osc(freq * 2.0) * freq * bite * mod_env;
 sig = (os.osc(max(20.0, freq + mod)) * 0.8 + os.osc(freq) * 0.3) : ma.tanh;
 out = sig * amp_env * gain * 0.62;
 process = out, out;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _MARIMBA_DSP = """
@@ -395,7 +414,8 @@ body = os.osc(max(20.0, freq + mod)) * 0.85 + os.osc(freq * 4.0) * 0.15 * hit_en
 l = body * amp_env * gain * 0.65;
 r = (body : de.delay(64, 7)) * amp_env * gain * 0.65;
 process = l, r;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _KALIMBA_DSP = """
@@ -414,7 +434,8 @@ sig = os.osc(max(20.0, freq + mod)) * 0.8 + os.triangle(freq * 2.0) * 0.2 * tine
 l = sig * amp_env * gain * 0.60;
 r = (sig : de.delay(64, 9)) * amp_env * gain * 0.60;
 process = l, r;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _CHIPTUNE_DSP = """
@@ -430,7 +451,8 @@ env = en.adsr(0.002, 0.14, 0.72, 0.10, gate);
 sig = os.pulsetrain(freq, 0.25) : fi.lowpass(2, cutoff);
 out = sig * env * gain * 0.42;
 process = out, out;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _GLASS_PAD_DSP = """
@@ -448,7 +470,8 @@ am_r = 0.65 + 0.35 * os.osc(freq * (shimmer + 0.004));
 l = (os.osc(freq) * am_l + os.osc(freq * 2.0) * 0.25) * env * gain * 0.48;
 r = (os.osc(freq * 1.002) * am_r + os.osc(freq * 2.003) * 0.25) * env * gain * 0.48;
 process = l, r;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _SAW_LEAD_DSP = """
@@ -465,7 +488,8 @@ vib = 1.0 + 0.0025 * os.osc(5.6);
 sig = (os.sawtooth(freq * vib) * 0.7 + os.sawtooth(freq * vib * 1.005) * 0.3) : fi.resonlp(cutoff, 1.8, 0.9) : ma.tanh;
 out = sig * env * gain * 0.48;
 process = out, out;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 # ------------------------------------------------------------------ Classic Synthesizers
@@ -488,7 +512,8 @@ osc1 = os.sawtooth(max(20.0, freq * (1.0 - detune) + osc3 * freq * pm_amt * 0.35
 l = (osc1 * 0.45 + osc2 * 0.35 + osc3 * 0.30) : fi.resonlp(cutoff * (0.35 + 0.65 * env), 1.5, 0.9);
 r = (osc1 * 0.35 + osc2 * 0.45 + osc3 * 0.30) : fi.resonlp(cutoff * (0.35 + 0.65 * env) * 1.03, 1.5, 0.9);
 process = (l * env * gain * 0.50), (r * env * gain * 0.50);
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _ORGANIC_DSP = """
@@ -512,7 +537,8 @@ h = os.osc(freq * 0.5) * 0.35
   + os.osc(freq * 6.0) * 0.09
   + os.osc(freq * 8.0) * 0.07;
 process = (h * env * gain * rot_l * 0.42), (h * env * gain * rot_r * 0.42);
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _NES_DSP = """
@@ -529,7 +555,8 @@ pulse = os.pulsetrain(freq, duty) * 0.6;
 tri = os.triangle(freq * 0.5) * 0.4;
 out = (pulse + tri) * env * gain * 0.48;
 process = out, out;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _SID_DSP = """
@@ -547,7 +574,8 @@ osc = os.pulsetrain(freq, pw) * 0.65 + os.sawtooth(freq) * 0.35;
 sig = osc : fi.resonlp(max(120.0, cutoff * (0.3 + 0.7 * env)), 2.4, 0.9);
 out = sig * env * gain * 0.46;
 process = out, out;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _MONSTRO_DSP = """
@@ -569,7 +597,8 @@ fc = max(120.0, min(14000.0, cutoff * lfo));
 l = (o1 * 0.4 + o2 * 0.4 + o3 * 0.4) : fi.resonlp(fc, 2.2, 0.9) : ma.tanh;
 r = (o1 * 0.35 + o2 * 0.45 + o3 * 0.4) : fi.resonlp(fc * 1.04, 2.2, 0.9) : ma.tanh;
 process = (l * env * gain * 0.52), (r * env * gain * 0.52);
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _BIT_INVADER_DSP = """
@@ -587,7 +616,8 @@ raw = os.sawtooth(freq) * 0.6 + os.triangle(freq * 2.0) * 0.4;
 crushed = rint(raw * steps) / steps;
 out = (crushed : fi.lowpass(2, 6500.0)) * env * gain * 0.48;
 process = out, out;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 # ------------------------------------------------------------------ High-BPM Rave / Circus / Denpa Synths (Anti-Harshness Studio Tuned)
@@ -604,7 +634,7 @@ cutoff  = hslider("cutoff", 9500.0, 400.0, 16000.0, 10.0);
 glide   = hslider("glide", 0.0, 0.0, 0.25, 0.005);
 release = hslider("release", 0.16, 0.005, 1.5, 0.005);
 
-f = freq : si.smooth(ba.tau2pole(glide));
+f = freq : si.polySmooth(gate, ba.tau2pole(glide), 32);
 env = en.adsr(0.008, 0.16, 0.82, release, gate);
 // 7-voice silky stereo supersaw with warm fundamental body
 c0 = os.sawtooth(f);
@@ -626,7 +656,8 @@ l = shape(raw_l);
 r = shape(raw_r);
 
 process = (l * env * gain * 0.50), (r * env * gain * 0.50);
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _PULSE_LEAD_DSP = """
@@ -640,7 +671,7 @@ duty    = hslider("duty", 0.34, 0.15, 0.5, 0.01);
 cutoff  = hslider("cutoff", 8200.0, 500.0, 14000.0, 10.0);
 glide   = hslider("glide", 0.0, 0.0, 0.2, 0.005);
 
-f = freq : si.smooth(ba.tau2pole(glide));
+f = freq : si.polySmooth(gate, ba.tau2pole(glide), 32);
 vib = 1.0 + 0.0025 * os.osc(5.6);
 pw = max(0.15, min(0.5, duty + 0.05 * os.osc(3.2)));
 env = en.adsr(0.006, 0.14, 0.80, 0.12, gate);
@@ -651,7 +682,8 @@ sig = osc : fi.highpass(2, 140.0) : fi.lowpass(2, fc) : fi.peak_eq(-2.0, 2900.0,
 out = sig * env * gain * 0.46;
 
 process = out, out;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _FORMANT_SAW_LEAD_DSP = """
@@ -664,7 +696,7 @@ gate   = button("gate");
 drive  = hslider("drive", 1.25, 1.0, 3.0, 0.05);
 glide  = hslider("glide", 0.0, 0.0, 0.2, 0.005);
 
-f = freq : si.smooth(ba.tau2pole(glide));
+f = freq : si.polySmooth(gate, ba.tau2pole(glide), 32);
 vib = 1.0 + 0.0024 * os.osc(5.4);
 env = en.adsr(0.007, 0.16, 0.82, 0.14, gate);
 
@@ -676,7 +708,8 @@ sig = warm : fi.peak_eq(1.2, 780.0, 450.0) : fi.peak_eq(-2.0, 2900.0, 1300.0) : 
 out = sig * env * gain * 0.48;
 
 process = out, out;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _RAVE_PIANO_DSP = """
@@ -710,7 +743,8 @@ l = raw * amp_env * gain * 0.62;
 r = ((raw : de.delay(64, 11)) * 0.92 + raw * 0.08) * amp_env * gain * 0.62;
 
 process = l, r;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _OVERDRIVE_GUITAR_DSP = """
@@ -738,7 +772,8 @@ cab = driven : fi.highpass(2, 110.0) : fi.peak_eq(2.0, 190.0, 120.0) : fi.peak_e
 out = cab * amp_env * gain * 0.55;
 
 process = out, out;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _CHIPTUNE_ARP_DSP = """
@@ -758,7 +793,8 @@ sig = os.pulsetrain(freq, duty) : fi.lowpass(2, cutoff) : fi.peak_eq(-1.8, 2900.
 out = sig * env * gain * 0.44;
 
 process = out, out;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _EERIE_MUSIC_BOX_DSP = """
@@ -785,7 +821,8 @@ l = body * amp_env * gain * 0.56;
 r = (body : de.delay(64, 15)) * amp_env * gain * 0.56;
 
 process = l, r;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _CALLIOPE_DSP = """
@@ -816,7 +853,8 @@ l = (pipe(reed(freq * vib_l)) + chuff) * env * gain * 0.52;
 r = (pipe(reed(freq * vib_r)) + chuff) * env * gain * 0.52;
 
 process = l, r;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _DISSONANT_DARK_PAD_DSP = """
@@ -841,7 +879,8 @@ l = ((s_l : fi.lowpass(2, fc)) + rumble) : ma.tanh;
 r = ((s_r : fi.lowpass(2, fc * 1.05)) + rumble) : ma.tanh;
 
 process = (l * env * gain * 0.55), (r * env * gain * 0.55);
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _GRIT_SAW_BASS_DSP = """
@@ -865,7 +904,8 @@ l = (s_l : fi.highpass(2, 95.0) : fi.lowpass(2, fc) : *(drive) : ma.tanh) : fi.l
 r = (s_r : fi.highpass(2, 95.0) : fi.lowpass(2, fc * 1.03) : *(drive) : ma.tanh) : fi.lowpass(2, 2800.0);
 
 process = (l * amp_env * gain * 0.54), (r * amp_env * gain * 0.54);
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _STACCATO_PLUCK_BASS_DSP = """
@@ -886,7 +926,8 @@ sig = (osc : fi.lowpass(2, fc)) + os.osc(freq) * 0.44;
 out = sig * amp_env * gain * 0.60;
 
 process = out, out;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _SCREAMING_LEAD_DSP = """
@@ -898,7 +939,7 @@ gain  = hslider("gain", 0.55, 0.0, 1.0, 0.01);
 gate  = button("gate");
 glide = hslider("glide", 0.0, 0.0, 0.15, 0.005);
 
-f = freq : si.smooth(ba.tau2pole(glide));
+f = freq : si.polySmooth(gate, ba.tau2pole(glide), 32);
 vib = 1.0 + 0.0038 * os.osc(6.2);
 env = en.adsr(0.006, 0.14, 0.84, 0.16, gate);
 
@@ -909,7 +950,8 @@ r = (os.osc(f * vib) * 0.26 + os.triangle(f * vib) * 0.30 + os.sawtooth(f * vib 
   : fi.highpass(2, 240.0) : fi.lowpass(2, 11500.0) : fi.peak_eq(-2.2, 3000.0, 1300.0);
 
 process = (l * env * gain * 0.44), (r * env * gain * 0.44);
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 # ------------------------------------------------------------------ LYNX-Inspired Smooth Band-Limited Studio Synths
@@ -932,7 +974,8 @@ l = (s_0 * 0.42 + s_m * 0.40 + s_p * 0.18) : fi.highpass(2, 100.0) : fi.lowpass(
 r = (s_0 * 0.42 + s_p * 0.40 + s_m * 0.18) : fi.highpass(2, 100.0) : fi.lowpass(2, cutoff) : fi.peak_eq(-1.8, 2900.0, 1300.0) : fi.lowpass(2, 14000.0);
 
 process = (l * env * gain * 0.52), (r * env * gain * 0.52);
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _LYNX_LEAD_DSP = """
@@ -945,7 +988,7 @@ gate   = button("gate");
 cutoff = hslider("cutoff", 8500.0, 400.0, 15000.0, 10.0);
 glide  = hslider("glide", 0.0, 0.0, 0.2, 0.005);
 
-f = freq : si.smooth(ba.tau2pole(glide));
+f = freq : si.polySmooth(gate, ba.tau2pole(glide), 32);
 env = en.adsr(0.010, 0.20, 0.80, 0.20, gate);
 // Warm dual detuned saw (-7c/+7c) + subtle +1 oct pulse
 l = (os.sawtooth(f * 0.99596) * 0.52 + os.sawtooth(f * 1.00405) * 0.34 + os.pulsetrain(f * 2.0, 0.5) * 0.14)
@@ -954,7 +997,8 @@ r = (os.sawtooth(f * 1.00405) * 0.52 + os.sawtooth(f * 0.99596) * 0.34 + os.puls
   : fi.highpass(2, 120.0) : fi.lowpass(2, cutoff) : fi.peak_eq(-1.8, 2900.0, 1300.0);
 
 process = (l * env * gain * 0.50), (r * env * gain * 0.50);
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _LYNX_PAD_DSP = """
@@ -974,7 +1018,8 @@ r = (os.sawtooth(freq * 1.00521) * 0.42 + os.triangle(freq * 2.0 * 0.99481) * 0.
   : fi.lowpass(2, cutoff * 1.04);
 
 process = (l * env * gain * 0.52), (r * env * gain * 0.52);
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _LYNX_PLUCK_DSP = """
@@ -994,7 +1039,8 @@ l = raw : fi.lowpass(2, fc) : fi.peak_eq(-2.0, 2800.0, 1200.0);
 r = (raw : de.delay(64, 9)) : fi.lowpass(2, fc * 1.03) : fi.peak_eq(-2.0, 2800.0, 1200.0);
 
 process = (l * env * gain * 0.52), (r * env * gain * 0.52);
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _LYNX_REESE_DSP = """
@@ -1009,11 +1055,12 @@ cutoff = hslider("cutoff", 900.0, 100.0, 4000.0, 10.0);
 env = en.adsr(0.005, 0.30, 1.0, 0.15, gate);
 l = (os.sawtooth(freq * 0.99309) * 0.50 + os.sawtooth(freq * 1.00695) * 0.50 + os.osc(freq * 0.5) * 0.32)
   : fi.lowpass(2, cutoff) : ma.tanh;
-r = (os.sawtooth(freq * 1.00695) * 0.50 + os.sawtooth(freq * 0.99309) * 0.50 + os.osc(freq * 0.5) * 0.32)
-  : fi.lowpass(2, cutoff) : ma.tanh;
+r = (os.sawtooth(freq * 1.00695) * 0.55 + os.sawtooth(freq * 0.99309) * 0.45 + os.osc(freq * 0.5) * 0.32)
+  : fi.lowpass(2, cutoff * 1.05) : ma.tanh;
 
 process = (l * env * gain * 0.58), (r * env * gain * 0.58);
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _LYNX_BELL_DSP = """
@@ -1030,7 +1077,8 @@ l = (os.osc(freq) * 0.65 + os.osc(freq * 2.0) * 0.25 + os.osc(freq * 3.0 * 1.001
 r = (os.osc(freq * 1.0008) * 0.65 + os.osc(freq * 2.001) * 0.25 + os.osc(freq * 3.0 * 0.9983) * 0.12) * env * gain * 0.60;
 
 process = l, r;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _MODAL_MALLET_DSP = """
@@ -1052,7 +1100,8 @@ l = sig * gain * 0.68;
 r = (sig : de.delay(64, 9)) * gain * 0.68;
 
 process = l, r;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _JUNO_CHORUS_PAD_DSP = """
@@ -1075,7 +1124,8 @@ l = (dco * 0.62 + (dco : de.fdelay(512, d_l)) * 0.48) : fi.lowpass(2, 7500.0);
 r = (dco * 0.62 + (dco : de.fdelay(512, d_r)) * 0.48) : fi.lowpass(2, 7500.0);
 
 process = (l * env * gain * 0.50), (r * env * gain * 0.50);
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 
@@ -1128,7 +1178,8 @@ l = (rawL : shape);
 r = (rawR : shape);
 
 process = l * env * gain, r * env * gain;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _KAWAII_LEAD_DSP = """
@@ -1143,7 +1194,7 @@ glide     = hslider("glide", 0.018, 0.0, 0.20, 0.002);
 scoop_amt = hslider("scoop_amt", 0.024, 0.0, 0.15, 0.005);
 vibrato   = hslider("vibrato", 0.32, 0.0, 1.0, 0.01);
 
-f_glide = freq : si.smooth(ba.tau2pole(glide));
+f_glide = freq : si.polySmooth(gate, ba.tau2pole(glide), 32);
 scoop = 1.0 - scoop_amt * en.ar(0.0005, 0.020, gate);
 vib = 1.0 + (0.0055 * vibrato) * en.adsr(0.14, 0.10, 1.0, 0.10, gate) * os.osc(5.6);
 fp = max(40.0, f_glide * scoop * vib);
@@ -1166,7 +1217,8 @@ l = (coreL + air_click) : fi.highpass(2, 200.0) : fi.lowpass(2, fc) : fi.peak_eq
 r = (coreR + air_click) : fi.highpass(2, 200.0) : fi.lowpass(2, fc * 1.02) : fi.peak_eq(1.6, 4200.0, 1600.0) : fi.high_shelf(3.2, 6800.0);
 
 process = (l * env * gain * 0.78), (r * env * gain * 0.78);
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _KAWAII_GLASS_PLUCK_DSP = """
@@ -1196,7 +1248,8 @@ l = (toneL + click) : fi.highpass(2, 240.0) : fi.high_shelf(2.8, 6500.0) : fi.lo
 r = (toneR + click) : fi.highpass(2, 240.0) : fi.high_shelf(2.8, 6500.0) : fi.lowpass(2, 14800.0);
 
 process = (l * body_env * gain * 0.82), (r * body_env * gain * 0.82);
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _KAWAII_WUB_BASS_DSP = """
@@ -1234,11 +1287,11 @@ f_vow1 = max(310.0, min(940.0, 330.0 + 520.0 * mod_amt));
 f_vow2 = max(880.0, min(2800.0, 900.0 + 1750.0 * talk_env));
 mid_shaped = mid_raw
            : fi.highpass(2, 165.0)
-           : fi.resonlp(f_lp, 2.7, 1.0)
-           : fi.peak_eq(7.2, f_vow1, f_vow1 * 0.30)
-           : fi.peak_eq(7.8, f_vow2, f_vow2 * 0.28)
-           : fi.high_shelf(5.0, 4200.0)
-           : fi.lowpass(2, 13200.0);
+           : fi.resonlp(f_lp, 1.4, 1.0)
+           : fi.peak_eq(3.5, f_vow1, f_vow1 * 0.30)
+           : fi.peak_eq(3.8, f_vow2, f_vow2 * 0.28)
+           : fi.high_shelf(3.0, 4200.0)
+           : fi.lowpass(2, 13200.0) : *(1.6) : ma.tanh : *(0.625);
 
 // Glossy band-limited OTT-style top-end sparkle fizz locked to the wub envelope!
 fizz = (no.pink_noise : fi.bandpass(2, 4200.0, 12200.0)) * (0.070 * mod_amt);
@@ -1249,8 +1302,9 @@ d_r = 52.0 - 18.0 * os.osc(2.1);
 midL = (mid_shaped + fizz) * 0.62 + (mid_shaped : de.fdelay(128, d_l)) * 0.38;
 midR = (mid_shaped + fizz) * 0.62 + (mid_shaped : de.fdelay(128, d_r)) * 0.38;
 
-process = (sub + midL * 0.70) * env * gain * 0.80, (sub + midR * 0.70) * env * gain * 0.80;
-effect = _, _;
+process = (sub + midL * 0.70) * env * gain * 0.60, (sub + midR * 0.70) * env * gain * 0.60;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 SYNTH_PRESETS: dict[str, str] = {
@@ -1327,6 +1381,47 @@ SYNTH_PRESETS: dict[str, str] = {
 from vibewhl.instruments.faust_world import WORLD_SYNTH_PRESETS
 
 SYNTH_PRESETS.update(WORLD_SYNTH_PRESETS)
+
+
+def _clip_to_desc(desc: dict, val: float) -> float:
+    """Clip a parameter value to its Faust descriptor [min, max] range.
+
+    Unclamped values (e.g. cutoff=-50 or 999999) previously reached tf2s-based
+    filters and produced NaN buffers; descriptor ranges are the contract.
+    """
+    lo = float(desc.get("min", -np.inf))
+    hi = float(desc.get("max", np.inf))
+    if lo > hi:
+        lo, hi = hi, lo
+    return float(np.clip(float(val), lo, hi))
+
+
+def _preset_release_seconds(dsp_code: str, params: dict[str, float] | None = None) -> float:
+    """Longest `en.adsr` release time in a Faust DSP string (seconds).
+
+    Resolves both numeric literals and slider-variable release arguments (using
+    `params` overrides when provided, falling back to the `hslider` default).
+    """
+    import re
+
+    vals: list[float] = []
+    for raw_rel in re.findall(r"en\.adsr\([^,]+,[^,]+,[^,]+,\s*([^,\)]+)\s*[,)]", dsp_code):
+        token = raw_rel.strip()
+        try:
+            vals.append(float(token))
+            continue
+        except ValueError:
+            pass
+        if params and token in params:
+            vals.append(float(params[token]))
+            continue
+        slider_match = re.search(
+            rf'hslider\(\s*"{re.escape(token)}"\s*,\s*([0-9]*\.?[0-9]+)',
+            dsp_code,
+        )
+        if slider_match:
+            vals.append(float(slider_match.group(1)))
+    return float(np.clip(max(vals) if vals else 0.5, 0.08, 2.0))
 
 
 _COMPILED_PARAM_DEFAULTS_CACHE: dict[tuple[str, int], dict[str, float]] = {}
@@ -1725,6 +1820,11 @@ class Synth:
                 arr = arr[:total_samples]
                 if render_samples != total_samples:
                     arr = _resample_control_array(arr, render_samples)
+                arr = np.clip(
+                    arr,
+                    float(desc.get("min", -np.inf)),
+                    float(desc.get("max", np.inf)),
+                )
                 resolved[target_name] = arr.astype(np.float32)
 
         # Map CC1 (Mod Wheel) and CC74 (Brightness / Cutoff) to matching Faust sliders if not explicitly automated
@@ -1808,7 +1908,9 @@ class Synth:
         lanes: list[list[tuple[NoteEvent, float, float]]] = []
         lane_free_s: list[float] = []
         last_lane_idx = 0
-        release_margin_s = 0.08
+        # Preset-aware: a lane stays busy until the preset's own adsr release has rung
+        # out (the fixed 80 ms margin truncated long releases, then the lane was stolen).
+        release_margin_s = 0.05 + _preset_release_seconds(self.dsp_code, self.params)
 
         for note in sorted_notes:
             s_on = tl.note_start_seconds(note)
@@ -1863,7 +1965,7 @@ class Synth:
                     name = str(desc["name"])
                     for key, val in self.params.items():
                         if name.endswith(f"/{key}") or name == key:
-                            proc.set_parameter(name, float(val))
+                            proc.set_parameter(name, _clip_to_desc(desc, val))
 
             auto_map = self._resolve_param_automations(
                 descs,
@@ -2093,9 +2195,9 @@ class Synth:
                     norm_key = _normalize_effect_param_key(str(key))
                     if norm_key.startswith("/"):
                         if name == norm_key:
-                            fx_proc.set_parameter(name, float(val))
+                            fx_proc.set_parameter(name, _clip_to_desc(desc, val))
                     elif name.endswith(f"/{norm_key}") or name == norm_key:
-                        fx_proc.set_parameter(name, float(val))
+                        fx_proc.set_parameter(name, _clip_to_desc(desc, val))
 
         fx_auto_map = self._resolve_param_automations(
             fx_descs,
@@ -2219,7 +2321,13 @@ class Synth:
                     if ups_after and ups_after[0] > n_end_s:
                         n_end_s = ups_after[0]
                 max_end_s = max(max_end_s, n_end_s)
-            total_sec = max_end_s + float(tail_seconds)
+            # Inferred duration: always leave room for the preset's release tail
+            # (previously last sample was a hard cut mid-release when tail_seconds=0).
+            inferred_tail = max(
+                float(tail_seconds),
+                min(2.0, _preset_release_seconds(self.dsp_code, self.params) + 0.1),
+            )
+            total_sec = max_end_s + inferred_tail
         else:
             return AudioBuffer.silence(0)
 
@@ -2275,6 +2383,7 @@ class Synth:
                 proc.set_dsp_string(voice_poly_dsp)
                 proc.num_voices = self.num_voices
                 proc.group_voices = True
+                proc.release_length = _preset_release_seconds(voice_poly_dsp, self.params)
                 proc.compile()
 
                 descs = (
@@ -2289,7 +2398,7 @@ class Synth:
                         name = desc["name"]
                         for key, val in self.params.items():
                             if name.endswith(f"/{key}") or name == key:
-                                proc.set_parameter(name, float(val))
+                                proc.set_parameter(name, _clip_to_desc(desc, val))
 
                 auto_map = self._resolve_param_automations(
                     descs,

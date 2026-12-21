@@ -185,6 +185,8 @@ class FXStage:
         out = self.processor(buf)
         if not isinstance(out, AudioBuffer):
             out = AudioBuffer.from_array(np.asarray(out))
+        # Callable stages may legitimately EXTEND length (reverb/delay tails);
+        # length preservation is the chain mixer's job (see process()).
         return out
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
@@ -212,6 +214,14 @@ class FXStage:
     def set_mix(self, mix: float) -> FXStage:
         self.mix = float(np.clip(float(mix), 0.0, 1.0))
         return self
+
+    def _resolve_value(self, raw: str, key: str, value: float) -> float:
+        # The bitcrusher "sample_rate" alias denotes Hz, but the real parameter is a
+        # divisor: convert Hz -> divisor instead of feeding 48000 as a divisor (silence).
+        if raw == "sample_rate" and key == "sample_rate_div":
+            v = float(value)
+            return float(SAMPLE_RATE) / v if v > 0 else 1.0
+        return float(value)
 
     def param_name(self, param: str) -> str:
         """Resolve convenient parameter aliases to this stage's real kwarg name."""
@@ -246,7 +256,7 @@ class FXStage:
                 f"Available: {', '.join(self.params) or '(none)'}"
             )
         next_params = dict(self.params)
-        next_params[key] = float(value)
+        next_params[key] = self._resolve_value(str(param), key, float(value))
         if self.method_name is not None:
             processor = _build_method_processor(self.method_name, next_params)
         elif self.is_plugin:
@@ -271,7 +281,7 @@ class FXStage:
                         f"FX stage '{self.name}' has no parameter '{raw_key}'. "
                         f"Available: {', '.join(new_params)}"
                     )
-                new_params[key] = float(val)
+                new_params[key] = self._resolve_value(str(raw_key), key, float(val))
             return _build_method_processor(self.method_name, new_params)
         if self.is_plugin:
             params = dict(self.params)
@@ -279,7 +289,7 @@ class FXStage:
                 key = self.param_name(raw_key)
                 if key not in params:
                     raise KeyError(f"FX stage '{self.name}' has no parameter '{raw_key}'.")
-                params[key] = float(val)
+                params[key] = self._resolve_value(str(raw_key), key, float(val))
             return _rebuild_plugin(self.processor, self.plugin_config, params)
         raise KeyError(f"FX stage '{self.name}' does not expose modulatable parameters")
 
@@ -289,13 +299,13 @@ class FXStage:
             key = self.param_name(raw_key)
             if key not in params:
                 raise KeyError(f"FX stage '{self.name}' has no parameter '{raw_key}'.")
-            params[key] = float(value)
+            params[key] = self._resolve_value(str(raw_key), key, float(value))
         return FXStage(
             processor=self.make_processor(overrides),
             is_plugin=self.is_plugin,
             name=self.name,
-            enabled=True,
-            mix=1.0,
+            enabled=self.enabled,
+            mix=self.mix,
             method_name=self.method_name,
             params=params,
             plugin_config=dict(self.plugin_config),
@@ -1615,6 +1625,8 @@ class FXChain:
             overrides = {**const_overrides, **overrides}
             try:
                 temp = stage.fresh_stage(overrides)
+                temp.enabled = True
+                temp.mix = 1.0  # original stage mix is applied once by _apply_stage_mix
                 wet = self._process_stage(temp, current)
                 return self._apply_stage_mix(stage, current, wet)
             except (KeyError, ValueError, TypeError, RuntimeError):
@@ -1628,6 +1640,7 @@ class FXChain:
         k = np.arange(block, dtype=np.float32)
         win = 0.5 - 0.5 * np.cos(2.0 * np.pi * k / float(block))
         center = 0
+        temp_stage: FXStage | None = None  # reused across blocks: preserves plugin LFO/envelope state
         while center - hop < n:
             p0 = center  # padded start corresponding to original center-hop
             seg = pad_in[:, p0 : p0 + block]
@@ -1637,8 +1650,24 @@ class FXChain:
             overrides = {p: float(v[idx]) for p, v in varying.items()}
             try:
                 block_overrides = {**const_overrides, **overrides}
-                temp = stage.fresh_stage(block_overrides)
-                wet_buf = self._process_stage(temp, AudioBuffer(seg.copy()))
+                if temp_stage is None:
+                    temp_stage = stage.fresh_stage(block_overrides)
+                    temp_stage.enabled = True
+                    temp_stage.mix = 1.0  # original stage mix applied once, below
+                else:
+                    for _rk, _val in block_overrides.items():
+                        _key = temp_stage.param_name(str(_rk))
+                        _resolved = temp_stage._resolve_value(str(_rk), _key, float(_val))
+                        if temp_stage.is_plugin:
+                            try:
+                                setattr(temp_stage.processor, _key, _resolved)
+                                temp_stage.params[_key] = _resolved
+                                temp_stage.plugin_config[_key] = _resolved
+                            except (AttributeError, RuntimeError, TypeError, ValueError):
+                                temp_stage.set_param(str(_rk), float(_val))
+                        else:
+                            temp_stage.set_param(str(_rk), float(_val))
+                wet_buf = self._process_stage(temp_stage, AudioBuffer(seg.copy()))
                 wet = wet_buf.data.astype(np.float32)
             except (KeyError, ValueError, TypeError, RuntimeError):
                 wet = (

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 
@@ -106,11 +107,10 @@ def optical_leveler(
             else:
                 max_gr = -ff_slope * in_over
             target_gr = max(target_gr, max_gr)
-        # Opto gain-reduction smoothing (no overshoot; slower release in dB).
-        if target_gr < smooth_gr_db:
-            smooth_gr_db = att * smooth_gr_db + (1.0 - att) * target_gr
-        else:
-            smooth_gr_db = rel_fast * smooth_gr_db + (1.0 - rel_fast) * target_gr
+        # Single smoothing stage only: the env followers above already ballistically
+        # smooth with att/rel taus. Cascading a second same-tau smoother here made
+        # the measured attack ~2x slower than labelled (Faust reference smooths once).
+        smooth_gr_db = float(target_gr)
         gain_db_blk[i] = smooth_gr_db
         prev_gain = 10.0 ** (smooth_gr_db / 20.0)
 
@@ -126,8 +126,14 @@ def optical_leveler(
         gr_norm = np.clip(np.abs(gain_db) / 12.0, 0.0, 1.0)
         even = 0.15 * (np.tanh(x) ** 2)
         color = h * gr_norm[np.newaxis, :] * (np.tanh(x * 1.2) - x + even)
-        # Remove only DC created by the even-order coloration term.
-        color -= np.mean(h * gr_norm[np.newaxis, :] * even, axis=1, keepdims=True)
+        # Remove DC locally with a 10 Hz one-pole blocker (steady-state initialized);
+        # a whole-buffer mean subtraction leaves constant DC on silent tails.
+        a_dc = float(np.exp(-2.0 * np.pi * 10.0 / float(SAMPLE_RATE)))
+        zi = signal.lfilter_zi([1.0 - a_dc], [1.0, -a_dc])
+        lp_color, _ = signal.lfilter(
+            [1.0 - a_dc], [1.0, -a_dc], color, axis=1, zi=zi[:, np.newaxis] * color[:, :1]
+        )
+        color = color - lp_color
         x = x + color
 
     m = float(np.clip(mix, 0.0, 1.0))

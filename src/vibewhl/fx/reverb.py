@@ -6,7 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
-from scipy.signal import butter, fftconvolve, sosfilt
+from scipy.signal import butter, fftconvolve, lfilter, lfilter_zi, sosfilt, sosfiltfilt
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 
@@ -82,10 +82,12 @@ def _generate_ir_cached(
         high_band = sosfilt(sos_hp, noise) * decay_high * 0.55
         ir[ch, pre_samps:] += (low_band + high_band).astype(np.float32)
 
-    # Normalize by per-channel L2 energy so wet=1.0 sits cleanly at unity (0 dB) gain
-    l2_norm = float(np.sqrt(np.sum(ir.astype(np.float64) ** 2) / 2.0))
-    if l2_norm > 1e-9:
-        ir = (ir / l2_norm).astype(np.float32)
+    # Normalize EACH channel to unit L2 energy (pooled normalization left a
+    # ~0.13 dB inter-channel imbalance depending on the random draws).
+    for ch in range(2):
+        ch_norm = float(np.sqrt(np.sum(ir[ch].astype(np.float64) ** 2)))
+        if ch_norm > 1e-9:
+            ir[ch] = (ir[ch] / ch_norm).astype(np.float32)
     if not true_stereo:
         return ir
 
@@ -159,6 +161,12 @@ def _load_ir_channels(ir_path: str | Path) -> np.ndarray:
 
         g = gcd(up, down)
         arr = resample_poly(arr, up // g, down // g, axis=1).astype(np.float32)
+    # Normalize EACH channel to unit L2 energy (same convention as generated IRs)
+    # so wet levels are predictable and balanced regardless of the loaded file's level.
+    for ch in range(arr.shape[0]):
+        ch_norm = float(np.sqrt(np.sum(arr[ch].astype(np.float64) ** 2)))
+        if ch_norm > 1e-12:
+            arr[ch] = (arr[ch] / ch_norm).astype(np.float32)
     return arr
 
 
@@ -208,7 +216,11 @@ def _apply_ir(
     hp_hz: float,
     lp_hz: float,
 ) -> np.ndarray:
-    """Convolve ``buf`` with a 2-channel dual-mono or 4-channel true-stereo IR."""
+    """Convolve ``buf`` with a 2-channel dual-mono or 4-channel true-stereo IR.
+
+    Note: the reverb tail is truncated at the input length (output length is
+    preserved exactly); render extra tail room in `buf` if the full decay is needed.
+    """
     n = buf.num_samples
     if ir.ndim == 2 and ir.shape[0] == 4:
         # [LL, LR, RL, RR]: L input -> LL to L + LR to R; R input -> RL to L + RR to R.
@@ -450,8 +462,8 @@ def shimmer_reverb(
     if not np.all(np.isfinite(wet_arr)):
         wet_arr = np.nan_to_num(wet_arr, nan=0.0, posinf=0.0, neginf=0.0)
     peak = float(np.max(np.abs(wet_arr)))
-    if peak > 2.0:
-        wet_arr = wet_arr / (peak / 2.0)
+    if peak > 1.0:
+        wet_arr = wet_arr * (1.0 / peak)
     out = float(dry) * buf.data.astype(np.float64) + float(wet) * wet_arr.astype(np.float64)
     return AudioBuffer(out.astype(np.float32))
 
@@ -487,13 +499,20 @@ def mono_below_hz(buf: AudioBuffer, cutoff_hz: float = 120.0) -> AudioBuffer:
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     fc = float(np.clip(cutoff_hz, 30.0, 500.0))
+    # Zero-phase LR4-magnitude split applied to the SIDE signal only: mid is preserved
+    # bit-exactly, and the complementary residual cannot bump at/above crossover
+    # (the old causal residual structure measured +1.76 dB side gain at fc).
+    x = buf.data.astype(np.float64)
+    mid = 0.5 * (x[0] + x[1])
+    side = 0.5 * (x[0] - x[1])
     sos_lp = butter(2, fc, btype="low", fs=SAMPLE_RATE, output="sos")
-    low_l = sosfilt(sos_lp, buf.data[0]).astype(np.float32)
-    low_r = sosfilt(sos_lp, buf.data[1]).astype(np.float32)
-    low_mono = 0.5 * (low_l + low_r)
-    high_l = buf.data[0] - low_l
-    high_r = buf.data[1] - low_r
-    return AudioBuffer(np.vstack([low_mono + high_l, low_mono + high_r]))
+    if side.shape[0] > 64:
+        side_low = sosfiltfilt(sos_lp, side)
+    else:
+        side_low = sosfilt(sos_lp, side)
+    side_high = side - side_low
+    out = np.vstack([mid + side_high, mid - side_high])
+    return AudioBuffer(out.astype(np.float32))
 
 
 def ping_pong_delay(
@@ -546,8 +565,16 @@ def analog_saturate(buf: AudioBuffer, *, drive_db: float = 6.0, mix: float = 0.3
     if buf.num_samples == 0 or mix <= 0.0:
         return AudioBuffer(buf.data.copy())
     drive = float(10.0 ** (drive_db / 20.0))
-    # Subtle asymmetric even+odd harmonic warmth
-    driven = buf.data * drive
-    wet = np.tanh(driven + 0.08 * (driven**2)) / max(1.0, np.tanh(drive))
+    # Subtle asymmetric even+odd harmonic warmth. Divide by `drive` for unity
+    # small-signal slope (the old max(1, tanh(drive)) denominator left +2.6 dB at
+    # small levels); block the asymmetric term's DC locally.
+    driven = buf.data.astype(np.float64) * drive
+    wet = np.tanh(driven + 0.08 * (driven**2)) / drive
+    a_dc = float(np.exp(-2.0 * np.pi * 10.0 / SAMPLE_RATE))
+    zi_dc = lfilter_zi([1.0 - a_dc], [1.0, -a_dc])
+    lp_wet, _ = lfilter(
+        [1.0 - a_dc], [1.0, -a_dc], wet, axis=1, zi=zi_dc[:, np.newaxis] * wet[:, :1]
+    )
+    wet = wet - lp_wet
     m = float(np.clip(mix, 0.0, 1.0))
     return AudioBuffer(((1.0 - m) * buf.data + m * wet).astype(np.float32))

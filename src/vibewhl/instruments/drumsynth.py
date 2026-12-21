@@ -83,7 +83,7 @@ def _eval_envelope(times: np.ndarray, vals: np.ndarray, length: int) -> np.ndarr
 
 
 def _osc_wave(phase: np.ndarray, wave_type: int) -> np.ndarray:
-    """Evaluate DrumSynth overtone waveform (0=sine, 1=sine^2, 2=tri, 3=saw, 4=square)."""
+    """Evaluate DrumSynth overtone waveform (0=sine, 1=|sin|*sin signed square, 2=tri, 3=saw, 4=square)."""
     if wave_type == 0:
         return np.sin(phase)
     if wave_type == 1:
@@ -217,7 +217,9 @@ def render_drumsynth(
         else:
             tone_omega = w1 + (w2 - w1) * np.minimum(1.0, n_idx / t_max)
 
-        tone_omega = np.clip(tone_omega, 0.0, np.pi * 0.95)
+        # Floor at ~15 Hz: droop overshoot could take omega to ~0, turning tracked
+        # overtones into a DC ramp (patched patches measured -0.17 mean).
+        tone_omega = np.clip(tone_omega, 2.0 * np.pi * 15.0 / SAMPLE_RATE, np.pi * 0.95)
         phase = phase0 + np.cumsum(tone_omega)
         out += t_lvl * t_env * np.sin(phase)
 
@@ -263,8 +265,9 @@ def render_drumsynth(
         base_f1 = max(1e-4, float(tone_omega[0]))
         omega1 = tone_omega * (w_of1 / base_f1) if track1 else np.full(length, w_of1)
         omega2 = tone_omega * (w_of2 / base_f1) if track2 else np.full(length, w_of2)
-        ph1 = np.cumsum(np.clip(omega1, 0.0, np.pi * 0.95))
-        ph2 = np.cumsum(np.clip(omega2, 0.0, np.pi * 0.95))
+        _omega_lo = 2.0 * np.pi * 15.0 / SAMPLE_RATE
+        ph1 = np.cumsum(np.clip(omega1, _omega_lo, np.pi * 0.95))
+        ph2 = np.cumsum(np.clip(omega2, _omega_lo, np.pi * 0.95))
 
         if omode == 1:
             # Ring modulation
@@ -294,13 +297,36 @@ def render_drumsynth(
         b2_env = _eval_envelope(*envelopes["nb2"], length)
         out += b2_lvl * _bandpass_noise(rng, length, b2_f, b2_df, b2_env)
 
-    # 5. Main filter (lowpass or highpass if enabled)
+    # 5. Main filter: time-varying RBJ LP/HP following FilterEnv, with patch Resonance.
+    # (Previously flattened the envelope to its mean cutoff and ignored Resonance.)
     if _get_int(gen, "filter", 0) == 1:
         f_env = _eval_envelope(*envelopes["filter"], length)
-        mean_cutoff = float(np.clip(np.mean(f_env) * 14000.0 + 120.0, 80.0, SAMPLE_RATE * 0.45))
-        btype = "highpass" if _get_int(gen, "highpass", 0) == 1 else "lowpass"
-        sos = signal.butter(2, mean_cutoff, btype=btype, fs=SAMPLE_RATE, output="sos")
-        out = signal.sosfilt(sos, out)
+        fc_t = np.clip(120.0 + f_env * 14000.0, 80.0, SAMPLE_RATE * 0.45)
+        a_sm = float(np.exp(-1.0 / (0.002 * SAMPLE_RATE)))
+        zi_sm = signal.lfilter_zi([1.0 - a_sm], [1.0, -a_sm]) * fc_t[0]
+        fc_t, _ = signal.lfilter([1.0 - a_sm], [1.0, -a_sm], fc_t, zi=zi_sm)
+        q_res = 0.7 + float(np.clip(_get_float(gen, "resonance", 0.0), 0.0, 100.0)) / 100.0 * 7.3
+        is_hp = _get_int(gen, "highpass", 0) == 1
+        filtered = np.empty_like(out)
+        blk = 64
+        zi_state = None
+        for start in range(0, length, blk):
+            end = min(length, start + blk)
+            fc_b = float(np.clip(fc_t[(start + end) // 2], 80.0, SAMPLE_RATE * 0.45))
+            w0 = 2.0 * np.pi * fc_b / SAMPLE_RATE
+            cos_w0 = float(np.cos(w0))
+            alpha = float(np.sin(w0) / (2.0 * q_res))
+            a0 = 1.0 + alpha
+            if is_hp:
+                b_coeff = np.array([(1.0 + cos_w0) * 0.5, -(1.0 + cos_w0), (1.0 + cos_w0) * 0.5]) / a0
+            else:
+                b_coeff = np.array([(1.0 - cos_w0) * 0.5, 1.0 - cos_w0, (1.0 - cos_w0) * 0.5]) / a0
+            a_coeff = np.array([1.0, -2.0 * cos_w0 / a0, (1.0 - alpha) / a0])
+            seg = out[start:end]
+            if zi_state is None:
+                zi_state = signal.lfilter_zi(b_coeff, a_coeff) * seg[0]
+            filtered[start:end], zi_state = signal.lfilter(b_coeff, a_coeff, seg, zi=zi_state)
+        out = filtered
 
     # 6. Distortion section (clipping + bit reduction + sample-rate reduction)
     if dist_on:
@@ -322,10 +348,18 @@ def render_drumsynth(
         if rate_div > 1:
             held = out[::rate_div]
             out = np.repeat(held, rate_div)[:length]
+        # Asymmetric clipping creates sustained DC after loud hits (measured to
+        # -0.17 mean); block it locally at 20 Hz.
+        sos_hp = signal.butter(1, 20.0, btype="highpass", fs=SAMPLE_RATE, output="sos")
+        out = signal.sosfilt(sos_hp, out)
 
     out *= master_gain
 
-    # Clean tiny fade-out on last 2 ms to prevent end clicks
+    # 2 ms raised-cosine fade-in (envelopes/oscillator phase start at full value,
+    # so most patches otherwise begin with a full-scale step) + fade-out tail guard.
+    fade_in = min(96, length // 4)
+    if fade_in > 1:
+        out[:fade_in] *= 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, fade_in))
     fade_n = min(96, length // 4)
     if fade_n > 1:
         out[-fade_n:] *= np.linspace(1.0, 0.0, fade_n)

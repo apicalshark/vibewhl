@@ -187,16 +187,22 @@ def console_strip(
     if abs(float(makeup_db)) > 1e-9:
         x = x * (10.0 ** (float(makeup_db) / 20.0))
 
-    # Subtle transformer warmth: asymmetric soft saturation blended by amount.
+    # Subtle transformer warmth: asymmetric soft saturation blended by SIGNED amount
+    # (negative warmth extrapolates away from the saturated path, i.e. cooler/cleaner;
+    # the old abs() made warmth=-1 identical to +1). Drive follows |amount|.
     if abs(float(warmth)) > 1e-9:
-        amount = float(np.clip(abs(float(warmth)), 0.0, 1.0))
-        drive = 1.0 + 2.0 * amount
+        amount = float(np.clip(float(warmth), -1.0, 1.0))
+        drive = 1.0 + 2.0 * abs(amount)
         driven = x * drive
         # Keep small-signal slope unchanged while introducing 2nd/3rd harmonics.
-        wet = np.tanh(driven + 0.08 * amount * np.tanh(driven * driven)) / drive
+        wet = np.tanh(driven + 0.08 * abs(amount) * np.tanh(driven * driven)) / drive
+        # Remove DC introduced by asymmetric waveshaping with a LOCAL causal 10 Hz
+        # highpass on the wet path only (whole-buffer mean injected constant DC into
+        # silent regions), plus a capped (<=5e-4) trim of the blocker settling residue.
+        sos_hp = signal.butter(1, 10.0, btype="highpass", fs=SAMPLE_RATE, output="sos")
+        wet = signal.sosfilt(sos_hp, wet, axis=1)
+        wet = wet - np.clip(np.mean(wet, axis=1, keepdims=True), -5e-4, 5e-4)
         x = (1.0 - amount) * x + amount * wet
-        # Remove DC offset introduced by asymmetric waveshaping.
-        x = x - np.mean(x, axis=1, keepdims=True)
 
     if not np.all(np.isfinite(x)):
         x = np.nan_to_num(x, nan=0.0, posinf=1.0, neginf=-1.0)

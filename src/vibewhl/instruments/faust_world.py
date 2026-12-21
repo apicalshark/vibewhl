@@ -1,7 +1,7 @@
 """Faust physical-model, modal, and formant world instruments (Phase 4B).
 
 All presets follow the `vibewhl` Faust DSP contract:
-- Polyphonic-compatible (`freq`, `gain`, `gate`, `effect = _, _;`).
+- Polyphonic-compatible (`freq`, `gain`, `gate`, `effect = _soft_lim, _soft_lim;` — transparent below 0.85, soft-knee ceiling at 1.0).
 - Pure `stdfaust.lib` (`pm.ks`, `pm.modeFilter`, `fi.resonbp`, `os.*`, `en.*`, `aa.*`).
 - Strictly float32-safe, finite, DC-blocked, ear-safe stereo output.
 - Registered automatically into `SYNTH_PRESETS` so `Synth("<world_preset>")` works
@@ -32,10 +32,11 @@ body = str * 0.55
      + (str : fi.resonbp(135.0, 3.2, 0.55))
      + (str : fi.resonbp(310.0, 4.0, 0.45))
      + (str : fi.resonbp(780.0, 3.5, 0.25));
-out = (body : fi.dcblocker : aa.tanh1) * gain * 0.72;
+out = (body : ma.tanh : fi.dcblocker) * gain * 0.72;
 
 process = out, (out : de.delay(256, 19));
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _SITAR_DSP = """
@@ -53,17 +54,18 @@ exc = (no.noise : fi.bandpass(2, 600.0, 6800.0)) * en.ar(0.0005, 0.008, gate);
 len = max(0.01, pm.f2l(freq));
 str = pm.ks(len, 0.11, exc);
 // Jawari bridge buzz via asymmetric harmonic folding + resonant brightness
-buzz = (str * (1.0 + jawari * 3.2) : aa.tanh1) - str * 0.5;
-buzz_flt = (buzz : fi.resonbp(1850.0, 3.2, 0.75)) + (buzz : fi.resonbp(3600.0, 4.2, 0.45));
+buzz = (str * (1.0 + jawari * 3.2) : ma.tanh) - str * 0.5;
+buzz_flt = ((buzz : fi.resonbp(1850.0, 3.2, 0.75)) + (buzz : fi.resonbp(3600.0, 4.2, 0.45))) * 0.5;
 // Sympathetic drone at fundamental & fifth below
 drone_env = en.adsr(0.08, 0.4, 0.7, 0.8, gate);
 drone = (os.sawtooth(freq * 0.5) * 0.45 + os.sawtooth(freq * 0.75) * 0.35)
         : fi.resonbp(950.0, 4.5, 0.5) * drone_env * drone_level;
-sig = (str * 0.65 + buzz_flt * (0.28 + 0.42 * jawari) + drone) : fi.dcblocker : aa.tanh1;
+sig = (str * 0.65 + buzz_flt * (0.28 + 0.42 * jawari) + drone) : ma.tanh : fi.dcblocker;
 out = sig * gain * 0.68;
 
 process = out, (out : de.delay(256, 23));
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _KOTO_DSP = """
@@ -82,10 +84,11 @@ str = pm.ks(len, damping, exc);
 body = str * 0.62
      + (str : fi.resonbp(240.0, 3.5, 0.40))
      + (str : fi.resonbp(1450.0, 4.0, 0.32));
-out = (body : fi.dcblocker : aa.tanh1) * gain * 0.72;
+out = (body : ma.tanh : fi.dcblocker) * gain * 0.72;
 
 process = out, (out : de.delay(256, 15));
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _GUZHENG_DSP = """
@@ -102,11 +105,12 @@ exc = (no.noise : fi.bandpass(2, 400.0, 8500.0)) * en.ar(0.0003, 0.007, gate);
 l_str = pm.ks(max(0.01, pm.f2l(freq)), damping, exc);
 r_str = pm.ks(max(0.01, pm.f2l(freq * 1.0012)), damping * 1.05, exc);
 body(x) = x * 0.65 + (x : fi.resonbp(290.0, 3.8, 0.35)) + (x : fi.resonbp(2200.0, 4.5, 0.25));
-l = (body(l_str) : fi.dcblocker : aa.tanh1) * gain * 0.68;
-r = (body(r_str) : fi.dcblocker : aa.tanh1) * gain * 0.68;
+l = (body(l_str) : ma.tanh : fi.dcblocker) * gain * 0.68;
+r = (body(r_str) : ma.tanh : fi.dcblocker) * gain * 0.68;
 
 process = l, r;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _HARP_DSP = """
@@ -123,10 +127,11 @@ exc = (no.noise : fi.lowpass(2, 2600.0)) * en.ar(0.0012, 0.011, gate);
 len = max(0.01, pm.f2l(freq));
 str = pm.ks(len, damping, exc);
 board = str * 0.68 + (str : fi.resonbp(185.0, 3.0, 0.42)) + (str : fi.resonbp(540.0, 3.2, 0.28));
-out = (board : fi.dcblocker : aa.tanh1) * gain * 0.72;
+out = (board : ma.tanh : fi.dcblocker) * gain * 0.72;
 
 process = out, (out : de.delay(256, 29));
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _ACOUSTIC_GUITAR_DSP = """
@@ -146,10 +151,11 @@ body = str * 0.58
      + (str : fi.resonbp(105.0, 4.0, 0.48))
      + (str : fi.resonbp(210.0, 3.6, 0.42))
      + (str : fi.resonbp(420.0, 3.2, 0.25));
-out = (body : fi.dcblocker : aa.tanh1) * gain * 0.72;
+out = (body : ma.tanh : fi.dcblocker) * gain * 0.72;
 
 process = out, (out : de.delay(256, 17));
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 # ---------------------------------------------------------------------------
@@ -174,15 +180,14 @@ f = freq * vib;
 // Slip-stick bowed harmonic core + subtle bow rosin noise
 rosin = (no.noise : fi.bandpass(2, 1200.0, 5200.0)) * 0.045 * bow_pressure;
 core = (os.sawtooth(f) * 0.72 + os.triangle(f * 2.0) * 0.22 + rosin)
-       : *(0.9 + 0.8 * bow_pressure) : aa.tanh1;
+       : *(0.9 + 0.8 * bow_pressure) : ma.tanh;
 // Signature nasal python-skin soundbox formants
-body = (core : fi.resonbp(520.0, 4.0, 0.55))
-     + (core : fi.resonbp(1080.0, 5.2, 0.85))
-     + (core : fi.resonbp(2450.0, 5.5, 0.45));
-out = (body : fi.dcblocker) * env * gain * 0.52;
+body = ((core : fi.resonbp(520.0, 4.0, 0.55)) + (core : fi.resonbp(1080.0, 5.2, 0.85)) + (core : fi.resonbp(2450.0, 5.5, 0.45))) * 0.22 : ma.tanh : fi.dcblocker;
+out = body * env * gain * 0.52;
 
 process = out, (out : de.delay(256, 13));
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _VIOLIN_BOWED_DSP = """
@@ -204,22 +209,20 @@ rosin = (no.noise : fi.bandpass(2, 1800.0, 7000.0)) * 0.035 * bow_pressure;
 src = (os.sawtooth(f) * 0.78 + os.sawtooth(f * 1.002) * 0.22 + rosin)
       : fi.lowpass(2, 1800.0 + 4800.0 * bow_pressure);
 // Violin Helmholtz air (280 Hz), main wood (500 Hz), and bridge hill (2500 Hz)
-body = (src : fi.resonbp(280.0, 3.8, 0.65))
-     + (src : fi.resonbp(510.0, 4.2, 0.72))
-     + (src : fi.resonbp(1350.0, 3.5, 0.40))
-     + (src : fi.resonbp(2550.0, 4.5, 0.55));
-l = (body : fi.dcblocker : aa.tanh1) * env * gain * 0.48;
-r = (body : de.delay(256, 21) : fi.dcblocker : aa.tanh1) * env * gain * 0.48;
+body = ((src : fi.resonbp(280.0, 3.8, 0.65)) + (src : fi.resonbp(510.0, 4.2, 0.72)) + (src : fi.resonbp(1350.0, 3.5, 0.40)) + (src : fi.resonbp(2550.0, 4.5, 0.55))) * 0.20;
+l = (body : ma.tanh : fi.dcblocker) * env * gain * 0.48;
+r = (body : de.delay(256, 21) : ma.tanh : fi.dcblocker) * env * gain * 0.48;
 
 process = l, r;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _CELLO_BOWED_DSP = """
 declare name "cello_bowed";
 import("stdfaust.lib");
 
-freq         = hslider("freq", 130.81, 55.0, 1800.0, 0.01);
+freq         = hslider("freq", 130.81, 55.0, 6000.0, 0.01);
 gain         = hslider("gain", 0.65, 0.0, 1.0, 0.01);
 gate         = button("gate");
 bow_pressure = hslider("bow_pressure", 0.58, 0.1, 1.0, 0.01);
@@ -234,15 +237,13 @@ rosin = (no.noise : fi.bandpass(2, 600.0, 3600.0)) * 0.03 * bow_pressure;
 src = (os.sawtooth(f) * 0.76 + os.sawtooth(f * 0.9985) * 0.24 + rosin)
       : fi.lowpass(2, 950.0 + 2800.0 * bow_pressure);
 // Cello A0 (100 Hz), B1 (195 Hz), bridge resonance (1100 Hz)
-body = (src : fi.resonbp(115.0, 3.2, 0.72))
-     + (src : fi.resonbp(220.0, 3.8, 0.68))
-     + (src : fi.resonbp(580.0, 3.4, 0.42))
-     + (src : fi.resonbp(1150.0, 4.2, 0.38));
-l = (body : fi.dcblocker : aa.tanh1) * env * gain * 0.52;
-r = (body : de.delay(256, 27) : fi.dcblocker : aa.tanh1) * env * gain * 0.52;
+body = ((src : fi.resonbp(115.0, 3.2, 0.72)) + (src : fi.resonbp(220.0, 3.8, 0.68)) + (src : fi.resonbp(580.0, 3.4, 0.42)) + (src : fi.resonbp(1150.0, 4.2, 0.38))) * 0.25;
+l = (body : ma.tanh : fi.dcblocker) * env * gain * 0.52;
+r = (body : de.delay(256, 27) : ma.tanh : fi.dcblocker) * env * gain * 0.52;
 
 process = l, r;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 # ---------------------------------------------------------------------------
@@ -268,12 +269,13 @@ f = freq * vib;
 chiff = (no.noise : fi.bandpass(2, max(200.0, f * 1.4), min(9500.0, f * 4.5)))
         * (0.22 * chiff_env + 0.08 * env) * breath;
 tone = (os.osc(f) * 0.68 + os.osc(f * 2.0) * 0.22 + os.osc(f * 3.0) * 0.12)
-       : *(1.0 + 0.4 * breath) : aa.tanh1;
+       : *(1.0 + 0.4 * breath) : ma.tanh;
 pipe = (tone * env + chiff) : fi.lowpass(2, min(12000.0, f * 5.5 + 800.0));
 out = (pipe : fi.dcblocker) * gain * 0.66;
 
 process = out, (out : de.delay(256, 17));
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _BANSURI_DSP = """
@@ -294,10 +296,11 @@ f = freq * vib;
 air = (no.noise : fi.bandpass(2, max(250.0, f * 1.2), min(8500.0, f * 3.8)))
       * (0.14 * chiff_env + 0.05 * env) * breath;
 tone = os.osc(f) * 0.76 + os.osc(f * 2.0) * 0.18 + os.triangle(f * 3.0) * 0.06;
-out = ((tone * env + air) : fi.dcblocker : aa.tanh1) * gain * 0.68;
+out = ((tone * env + air) : ma.tanh : fi.dcblocker) * gain * 0.68;
 
 process = out, (out : de.delay(256, 15));
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _NEY_DSP = """
@@ -319,10 +322,11 @@ air = (no.noise : fi.bandpass(2, max(250.0, f * 1.5), min(9000.0, f * 5.0)))
       * (0.24 * chiff_env + 0.10 * env) * breath;
 tone = (os.osc(f) * 0.60 + os.osc(f * 2.0) * 0.26 + os.osc(f * 3.0) * 0.14)
        : fi.resonbp(min(4500.0, f * 2.1), 2.2, 0.45) + os.osc(f) * 0.45;
-out = ((tone * env + air) : fi.dcblocker : aa.tanh1) * gain * 0.64;
+out = ((tone * env + air) : ma.tanh : fi.dcblocker) * gain * 0.64;
 
 process = out, (out : de.delay(256, 19));
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _FLUTE_PHYSICAL_DSP = """
@@ -343,10 +347,11 @@ f = freq * vib;
 chiff = (no.noise : fi.bandpass(2, max(400.0, f * 1.5), min(11000.0, f * 4.2)))
         * (0.16 * chiff_env + 0.04 * env) * breath;
 tone = os.osc(f) * 0.72 + os.osc(f * 2.0) * 0.20 + os.osc(f * 3.0) * 0.08;
-out = ((tone * env + chiff) : fi.dcblocker : aa.tanh1) * gain * 0.66;
+out = ((tone * env + chiff) : ma.tanh : fi.dcblocker) * gain * 0.66;
 
 process = out, (out : de.delay(256, 11));
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 # ---------------------------------------------------------------------------
@@ -363,18 +368,19 @@ gate  = button("gate");
 ombak = hslider("ombak", 0.0055, 0.0, 0.02, 0.0005);
 
 // Hard wooden/horn mallet strike exciting bronze bar modes + ombak beating pair
-exc = (no.noise : fi.lowpass(2, 6500.0)) * en.ar(0.0004, 0.005, gate);
+exc = (no.noise : fi.lowpass(2, 6500.0)) * en.ar(0.0004, 0.005, gate) * 0.5;
 bar(f0) = exc <: (
     pm.modeFilter(min(18000.0, f0), 2.4, 0.55)
   + pm.modeFilter(min(18000.0, f0 * 2.756), 1.35, 0.30)
   + pm.modeFilter(min(18000.0, f0 * 5.404), 0.65, 0.16)
   + pm.modeFilter(min(18000.0, f0 * 8.933), 0.28, 0.08)
 );
-l = (bar(freq) : fi.dcblocker : aa.tanh1) * gain * 0.65;
-r = (bar(freq * (1.0 + ombak)) : fi.dcblocker : aa.tanh1) * gain * 0.65;
+l = (bar(freq) : ma.tanh : fi.dcblocker) * gain * 0.65;
+r = (bar(freq * (1.0 + ombak)) : ma.tanh : fi.dcblocker) * gain * 0.65;
 
 process = l, r;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _GAMELAN_GONG_DSP = """
@@ -387,7 +393,7 @@ gate  = button("gate");
 ombak = hslider("ombak", 2.2, 0.2, 6.0, 0.1);
 
 // Padded beater strike + rich inharmonic bronze gong modal bank + slow ombak shimmer
-exc = (no.noise : fi.lowpass(2, 2200.0)) * en.ar(0.003, 0.022, gate);
+exc = (no.noise : fi.lowpass(2, 2200.0)) * en.ar(0.003, 0.022, gate) * 0.5;
 modes = exc <: (
     pm.modeFilter(min(18000.0, freq), 4.8, 0.60)
   + pm.modeFilter(min(18000.0, freq * 1.52), 3.6, 0.38)
@@ -398,11 +404,12 @@ modes = exc <: (
 );
 shimmer_l = 0.78 + 0.22 * os.osc(ombak);
 shimmer_r = 0.78 - 0.22 * os.osc(ombak * 1.04);
-l = (modes : fi.dcblocker : aa.tanh1) * shimmer_l * gain * 0.68;
-r = (modes : de.delay(512, 47) : fi.dcblocker : aa.tanh1) * shimmer_r * gain * 0.68;
+l = (modes : ma.tanh : fi.dcblocker) * shimmer_l * gain * 0.68;
+r = (modes : de.delay(512, 47) : ma.tanh : fi.dcblocker) * shimmer_r * gain * 0.68;
 
 process = l, r;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _TABLA_DSP = """
@@ -425,10 +432,11 @@ head = exc <: (
   + pm.modeFilter(min(18000.0, f * 2.52), decay * 0.40, 0.20)
   + pm.modeFilter(min(18000.0, f * 3.01), decay * 0.25, 0.12)
 );
-out = (head : fi.dcblocker : aa.tanh1) * gain * 0.78;
+out = (head : ma.tanh : fi.dcblocker) * gain * 0.78;
 
 process = out, (out : de.delay(256, 13));
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _MRIDANGAM_DSP = """
@@ -451,10 +459,11 @@ head = exc <: (
   + pm.modeFilter(min(18000.0, f * 3.0), decay * 0.36, 0.20)
   + pm.modeFilter(min(18000.0, f * 4.02), decay * 0.18, 0.10)
 );
-out = (head : fi.dcblocker : aa.tanh1) * gain * 0.78;
+out = (head : ma.tanh : fi.dcblocker) * gain * 0.78;
 
 process = out, (out : de.delay(256, 17));
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _TAIKO_DSP = """
@@ -472,10 +481,11 @@ pitch_env = en.ar(0.001, 0.055, gate);
 f = freq * (1.0 + 0.85 * pitch_env);
 body = (os.osc(f) * 0.75 + os.osc(f * 1.59) * 0.28 + os.osc(f * 2.14) * 0.14) * amp_env;
 stick = (no.noise : fi.bandpass(2, 450.0, 2800.0)) * en.ar(0.0005, 0.018, gate) * 0.45;
-out = ((body + stick) : *(1.35) : aa.tanh1 : fi.dcblocker) * gain * 0.76;
+out = ((body + stick) : *(1.35) : ma.tanh : fi.dcblocker) * gain * 0.76;
 
 process = out, (out : de.delay(256, 23));
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _FRAME_DRUM_DSP = """
@@ -495,10 +505,11 @@ head = exc <: (
   + pm.modeFilter(min(18000.0, freq * 2.136), decay * 0.48, 0.22)
   + pm.modeFilter(min(18000.0, freq * 2.917), decay * 0.26, 0.12)
 );
-out = (head : fi.dcblocker : aa.tanh1) * gain * 0.82;
+out = (head : ma.tanh : fi.dcblocker) * gain * 0.82;
 
 process = out, (out : de.delay(256, 15));
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _DJEMBE_DSP = """
@@ -521,10 +532,11 @@ head = exc <: (
   + pm.modeFilter(min(18000.0, f * 3.45), 0.09, 0.18 + 0.22 * slap)
 );
 slap_burst = (no.noise : fi.bandpass(2, 900.0, 5200.0)) * en.ar(0.0003, 0.012, gate) * slap * 0.40;
-out = ((head + slap_burst) : fi.dcblocker : aa.tanh1) * gain * 0.80;
+out = ((head + slap_burst) : ma.tanh : fi.dcblocker) * gain * 0.80;
 
 process = out, (out : de.delay(256, 11));
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _SANTOOR_DSP = """
@@ -541,11 +553,12 @@ exc = (no.noise : fi.bandpass(2, 600.0, 9500.0)) * en.ar(0.0002, 0.005, gate);
 s1 = pm.ks(max(0.01, pm.f2l(freq)), damping, exc);
 s2 = pm.ks(max(0.01, pm.f2l(freq * 1.0022)), damping * 1.04, exc);
 s3 = pm.ks(max(0.01, pm.f2l(freq * 0.9978)), damping * 1.06, exc);
-l = ((s1 * 0.50 + s2 * 0.50) : fi.dcblocker : aa.tanh1) * gain * 0.66;
-r = ((s1 * 0.50 + s3 * 0.50) : fi.dcblocker : aa.tanh1) * gain * 0.66;
+l = ((s1 * 0.50 + s2 * 0.50) : ma.tanh : fi.dcblocker) * gain * 0.66;
+r = ((s1 * 0.50 + s3 * 0.50) : ma.tanh : fi.dcblocker) * gain * 0.66;
 
 process = l, r;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _YANGQIN_DSP = """
@@ -562,11 +575,12 @@ exc = (no.noise : fi.bandpass(2, 500.0, 8200.0)) * en.ar(0.0002, 0.0045, gate);
 s_l = pm.ks(max(0.01, pm.f2l(freq)), damping, exc);
 s_r = pm.ks(max(0.01, pm.f2l(freq * 1.0016)), damping * 1.05, exc);
 wood = (no.noise : fi.resonbp(2400.0, 5.0, 0.25)) * en.ar(0.0002, 0.004, gate);
-l = ((s_l + wood) : fi.dcblocker : aa.tanh1) * gain * 0.68;
-r = ((s_r + wood) : fi.dcblocker : aa.tanh1) * gain * 0.68;
+l = ((s_l + wood) : ma.tanh : fi.dcblocker) * gain * 0.68;
+r = ((s_r + wood) : ma.tanh : fi.dcblocker) * gain * 0.68;
 
 process = l, r;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 # ---------------------------------------------------------------------------
@@ -600,13 +614,12 @@ f2 = lerp5(1090.0, 1840.0, 2290.0, 840.0, 870.0, v);
 f3 = lerp5(2440.0, 2480.0, 3010.0, 2410.0, 2240.0, v);
 
 src = os.sawtooth(f) * 0.70 + os.sawtooth(f * 1.003) * 0.30 + (no.noise : fi.bandpass(2, 1500.0, 4500.0)) * 0.025;
-formants(x) = (x : fi.resonbp(f1, 5.5, 0.95))
-            + (x : fi.resonbp(f2, 7.0, 0.72))
-            + (x : fi.resonbp(f3, 9.0, 0.42));
-sig = (formants(src) : fi.dcblocker : aa.tanh1) * env * gain * 0.56;
+formants(x) = (((x : fi.resonbp(f1, 5.5, 0.95)) + (x : fi.resonbp(f2, 7.0, 0.72)) + (x : fi.resonbp(f3, 9.0, 0.42))) * 0.18);
+sig = (formants(src) : ma.tanh : fi.dcblocker) * env * gain * 0.56;
 
 process = sig, (sig : de.delay(256, 23));
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 _MORPH_CHOIR_DSP = """
@@ -635,14 +648,13 @@ vib_l = 1.0 + (0.002 + 0.008 * vibrato) * os.osc(5.1);
 vib_r = 1.0 + (0.002 + 0.008 * vibrato) * os.osc(5.6);
 src_l = os.sawtooth(freq * vib_l) * 0.55 + os.sawtooth(freq * 1.0055 * vib_l) * 0.45;
 src_r = os.sawtooth(freq * vib_r) * 0.55 + os.sawtooth(freq * 0.9945 * vib_r) * 0.45;
-formants(x) = (x : fi.resonbp(f1, 5.2, 0.92))
-            + (x : fi.resonbp(f2, 6.8, 0.70))
-            + (x : fi.resonbp(f3, 8.5, 0.38));
-l = (formants(src_l) : fi.dcblocker : aa.tanh1) * env * gain * 0.48;
-r = (formants(src_r) : fi.dcblocker : aa.tanh1) * env * gain * 0.48;
+formants(x) = (((x : fi.resonbp(f1, 5.2, 0.92)) + (x : fi.resonbp(f2, 6.8, 0.70)) + (x : fi.resonbp(f3, 8.5, 0.38))) * 0.22);
+l = (formants(src_l) : ma.tanh : fi.dcblocker) * env * gain * 0.48;
+r = (formants(src_r) : ma.tanh : fi.dcblocker) * env * gain * 0.48;
 
 process = l, r;
-effect = _, _;
+_soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
+effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
 WORLD_SYNTH_PRESETS: dict[str, str] = {

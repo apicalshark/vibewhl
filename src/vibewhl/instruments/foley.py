@@ -608,20 +608,23 @@ def coin_pendulum(
 
 def water_drop(
     *,
-    duration: float = 0.22,
+    duration_seconds: float = 0.22,
+    duration: float | None = None,  # legacy alias
     f_start: float = 540.0,
     f_end: float = 1950.0,
     seed: int = 0,
 ) -> AudioBuffer:
     """Kawaii water droplet bloop: fast exponential sine chirp with liquid bubble ring."""
     _ = seed
-    n = max(64, round(duration * SAMPLE_RATE))
+    if duration is not None:
+        duration_seconds = duration
+    n = max(64, round(duration_seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
-    u = t / max(1e-6, duration)
+    u = t / max(1e-6, duration_seconds)
     # Rapid upward bubble pitch sweep
     f_inst = f_start * np.power(f_end / max(20.0, f_start), np.power(u, 0.55))
     phase = 2.0 * np.pi * np.cumsum(f_inst) / SAMPLE_RATE
-    env = np.exp(-t * (11.0 / max(0.08, duration))) * (1.0 - np.exp(-t / 0.0025))
+    env = np.exp(-t * (11.0 / max(0.08, duration_seconds))) * (1.0 - np.exp(-t / 0.0025))
     sig = (np.sin(phase) + 0.18 * np.sin(2.0 * phase + 0.4)) * env
     # Subtle stereo Haas sparkle
     r_sig = np.roll(sig, 7)
@@ -632,15 +635,18 @@ def water_drop(
 
 def bed_squeak(
     *,
-    duration: float = 0.26,
+    duration_seconds: float = 0.26,
+    duration: float | None = None,  # legacy alias
     base_hz: float = 1480.0,
     seed: int = 0,
 ) -> AudioBuffer:
     """Classic Future Bass / Kawaii Bass twin-chirp rhythmic bed squeak."""
     rng = np.random.default_rng(seed)
-    n = max(64, round(duration * SAMPLE_RATE))
+    if duration is not None:
+        duration_seconds = duration
+    n = max(64, round(duration_seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
-    u = t / max(1e-6, duration)
+    u = t / max(1e-6, duration_seconds)
     # Iconic double pitch arc (squeak-squeak)
     pitch_curve = 1.0 + 0.28 * np.sin(np.pi * u) + 0.14 * np.sin(2.0 * np.pi * u)
     f_inst = base_hz * pitch_curve
@@ -657,7 +663,9 @@ def bed_squeak(
         np.exp(-((u - 0.26) / 0.18) ** 2) * 0.95
         + np.exp(-((u - 0.72) / 0.16) ** 2) * 0.80
     )
-    sos_bp = signal.butter(2, [base_hz * 0.65, min(14000.0, base_hz * 3.2)], btype="bandpass", fs=SAMPLE_RATE, output="sos")
+    bp_lo = float(np.clip(base_hz * 0.65, 30.0, 10000.0))
+    bp_hi = float(np.clip(min(14000.0, base_hz * 3.2), bp_lo + 40.0, SAMPLE_RATE * 0.46))
+    sos_bp = signal.butter(2, [bp_lo, bp_hi], btype="bandpass", fs=SAMPLE_RATE, output="sos")
     filt = signal.sosfilt(sos_bp, raw * env)
     r_sig = np.roll(filt, 9)
     r_sig[:9] = 0.0
@@ -667,13 +675,17 @@ def bed_squeak(
 
 def sparkle_chime(
     *,
-    duration: float = 0.85,
+    duration_seconds: float = 0.85,
+    duration: float | None = None,  # legacy alias
     root_midi: int = 84,
     notes_semitones: tuple[int, ...] = (0, 2, 4, 7, 9, 12, 14, 16),
     seed: int = 0,
 ) -> AudioBuffer:
     """Cascading kawaii major-pentatonic bell glissando with stereo pan sweep."""
     _ = seed
+    if duration is not None:
+        duration_seconds = duration
+    duration = duration_seconds
     n = max(128, round(duration * SAMPLE_RATE))
     l_out = np.zeros(n, dtype=np.float64)
     r_out = np.zeros(n, dtype=np.float64)

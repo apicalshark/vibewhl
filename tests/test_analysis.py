@@ -40,7 +40,9 @@ def test_analyze_audio_loudness_dynamics_stereo_spectral_and_determinism() -> No
     assert r1.short_term_lufs_max >= r1.short_term_lufs_min
     assert len(r1.short_term_lufs_curve) > 5
     assert r1.momentary_lufs_max >= r1.short_term_lufs_max - 1.0
-    assert r1.lra_lu == pytest.approx(0.0, abs=0.5)
+    # Tech 3342 LRA appends 1.5 s of silence: a constant tone decays through the 3 s
+    # short-term window at the end, so LRA is ~2.3 LU (pyloudnorm agrees), not 0.
+    assert r1.lra_lu == pytest.approx(2.34, abs=0.6)
     assert r1.sample_peak_dbfs == pytest.approx(-12.04, abs=0.15)
     assert r1.true_peak_dbtp == pytest.approx(-12.04, abs=0.25)
     assert r1.rms_dbfs == pytest.approx(-15.05, abs=0.15)

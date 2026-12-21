@@ -136,7 +136,13 @@ class AutomationLane:
             x0, x1 = xs[i], xs[i + 1]
             y0, y1 = ys[i], ys[i + 1]
             i0 = max(0, int(np.ceil(x0)))
-            i1 = min(num_samples, int(np.floor(x1)) + 1)
+            # Step curves hold y0 on [x0, x1): the sample at x1 already belongs to y1.
+            # (Including it here overwrote the tail with y0, applying the final step
+            # point one sample late.) Smooth curves include the endpoint at y1.
+            if self.curve == "step":
+                i1 = min(num_samples, int(np.ceil(x1)))
+            else:
+                i1 = min(num_samples, int(np.floor(x1)) + 1)
             if i0 >= i1:
                 continue
             if self.curve == "step" or x1 <= x0 or y0 == y1:

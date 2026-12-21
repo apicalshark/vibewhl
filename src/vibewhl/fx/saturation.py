@@ -60,13 +60,20 @@ def _saturate_curve(x: np.ndarray, style: str) -> np.ndarray:
         # Symmetric soft magnetic compression with gentle head saturation.
         return np.tanh(x * 0.95) * (1.0 / 0.95)
     if style == "transistor":
-        # Harder asymmetric clipping diode-like knee.
+        # Harder asymmetric clipping diode-like knee, normalized to unit slope at 0
+        # (raw slope was 1.25*1.4 = 1.75, boosting near-zero-crossing hiss relative to peaks).
         y = 1.25 * x
         y = np.where(y >= 0.0, np.tanh(y * 1.4), np.tanh(y * 0.9) * 0.92)
-        return y
+        return y / 1.75
     if style == "fuzz":
         heavy = np.tanh(x * 4.0)
-        return np.sign(heavy) * np.abs(heavy) ** 0.65
+        # |h|^0.65 has infinite slope at h=0 (27x gain at x=0.001); blend to a finite
+        # linear knee below |h|=eps with value+derivative matched at eps.
+        p_exp = 0.65
+        eps = 0.05
+        knee_slope = eps ** (p_exp - 1.0)
+        shaped = np.sign(heavy) * np.abs(heavy) ** p_exp
+        return np.where(np.abs(heavy) < eps, knee_slope * heavy, shaped)
     raise ValueError(
         f"Unknown multiband_saturator style '{style}'. Valid: tube, tape, transistor, fuzz"
     )
@@ -147,9 +154,10 @@ def multiband_saturator(
         return AudioBuffer(buf.data.copy())
     x = buf.data.astype(np.float64)
     bands = _split_lr4(x, crossover_hz)
-    # Recombining the all-pass-aligned dry bands gives unity magnitude with the
-    # exact same crossover phase response as the wet sum, preventing cancellation
-    # at partial mix settings.
+    # Blend against the allpass-ALIGNED dry band sum: with closely spaced crossovers
+    # the wet sum carries LR allpass phase, and blending against true (zero-phase)
+    # dry cancels catastrophically at partial mix (measured -41 dB at mix=0.5,
+    # 1 kHz tone, crossovers 900/1000/1100 Hz). Aligned dry keeps magnitude flat.
     dry_aligned = np.zeros_like(x)
     wet = np.zeros_like(x)
     for band in bands:
@@ -161,8 +169,15 @@ def multiband_saturator(
             oversample=oversample,
             auto_gain=bool(auto_gain),
         ).astype(np.float64)
-    # Remove DC offset introduced by asymmetric waveshapers (e.g. tube/transistor).
-    wet = wet - np.mean(wet, axis=1, keepdims=True)
+    # Remove DC from asymmetric waveshapers with a LOCAL causal 10 Hz highpass:
+    # subtracting the whole-buffer mean left constant DC (-0.009..-0.022) on silent
+    # regions after bursts. The blocker settling residue is then trimmed by a
+    # capped (<=5e-4, inaudible) constant, so silent tails decay to ~0 instead of
+    # carrying the burst's DC forever. (filtfilt was tried and rejected: its short
+    # default padding rings badly on a 10 Hz highpass at buffer edges.)
+    sos_hp = signal.butter(1, 10.0, btype="highpass", fs=SAMPLE_RATE, output="sos")
+    wet = signal.sosfilt(sos_hp, wet, axis=1)
+    wet = wet - np.clip(np.mean(wet, axis=1, keepdims=True), -5e-4, 5e-4)
     m = float(np.clip(mix, 0.0, 1.0))
     out = (1.0 - m) * dry_aligned + m * wet
     if not np.all(np.isfinite(out)):

@@ -437,4 +437,12 @@ class WavetableSynth:
 
             out[:, start_idx : start_idx + voice_n] += voice
 
-        return AudioBuffer(np.clip(out, -1.0, 1.0))
+        # Soft knee ceiling instead of hard clip: linear to +/-0.8, tanh-asymptotic
+        # to +/-1.0. Single voices (peak <=0.45) are untouched; dense polyphony
+        # (which previously hard-clipped up to 5% of samples) is bounded smoothly.
+        mag = np.abs(out)
+        over = mag > 0.8
+        if np.any(over):
+            out = out.copy()
+            out[over] = np.sign(out[over]) * (0.8 + 0.2 * np.tanh((mag[over] - 0.8) / 0.2))
+        return AudioBuffer(out.astype(np.float32))

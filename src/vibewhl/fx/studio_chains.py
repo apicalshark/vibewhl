@@ -120,13 +120,17 @@ def ducked_dark_echo(
     # Remove dry residual from ping_pong_delay (which keeps 0.65 dry at mix=1.0)
     wet_sig = (wet_full.data - 0.65 * buf.data).astype(np.float64)
 
-    # Envelope follower on dry signal ducks the echo return so leads stay crystal clear
+    # Envelope follower on dry signal ducks the echo return so leads stay crystal clear.
+    # Level-normalized: duck depth is relative to program RMS, not an absolute threshold
+    # (the old fixed x4 gain barely ducked quiet sources).
+    env_sig = 0.5 * (np.abs(buf.data[0].astype(np.float64)) + np.abs(buf.data[1].astype(np.float64)))
     dry_env = signal.sosfilt(
         signal.butter(1, 12.0, btype="lowpass", fs=SAMPLE_RATE, output="sos"),
-        0.5 * (np.abs(buf.data[0].astype(np.float64)) + np.abs(buf.data[1].astype(np.float64))),
+        env_sig,
     )
+    ref_rms = float(np.sqrt(np.mean(env_sig**2))) + 1e-12
     duck_clamped = float(np.clip(duck_amount, 0.0, 0.85))
-    duck_gain = 1.0 - duck_clamped * np.clip(dry_env * 4.0, 0.0, 1.0)
+    duck_gain = 1.0 - duck_clamped * np.clip(dry_env / (1.2 * ref_rms), 0.0, 1.0)
     m = float(np.clip(mix, 0.0, 1.0))
     wet_ducked = wet_sig * duck_gain[np.newaxis, :] * m
     out = wet_ducked if wet_only else (buf.data.astype(np.float64) + wet_ducked)

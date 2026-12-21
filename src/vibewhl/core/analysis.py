@@ -309,7 +309,10 @@ class AudioAnalyzer:
         if n == 0:
             return np.array([], dtype=np.float64)
         if n < win:
-            mean_sq = float(cs[n]) / float(n)
+            # Single window zero-padded to the full window length (silence counts
+            # toward the window energy), not a whole-file average that fabricates
+            # up to +6 dB on short programmes.
+            mean_sq = float(cs[n]) / float(win)
             val = -0.691 + 10.0 * np.log10(mean_sq) if mean_sq > 1e-18 else _FLOOR_DB
             return np.array([max(_FLOOR_DB, val)], dtype=np.float64)
         starts = np.arange(0, n - win + 1, hop, dtype=np.int64)
@@ -336,34 +339,42 @@ class AudioAnalyzer:
         mom_blocks = self._window_lufs(cs, n, win_400ms, hop_100ms)
         mom_max = float(np.max(mom_blocks)) if mom_blocks.size else _FLOOR_DB
 
-        # Integrated LUFS (BS.1770-4 dual-gate on 400 ms / 75% overlap blocks)
-        abs_gated = mom_blocks[mom_blocks >= -70.0]
+        # Integrated LUFS (BS.1770-4 dual-gate on 400 ms / 75% overlap blocks;
+        # BS.1770 defines the gate sets with strict > thresholds)
+        abs_gated = mom_blocks[mom_blocks > -70.0]
         if abs_gated.size == 0:
             integrated_lufs = _FLOOR_DB
         else:
             abs_pow = np.power(10.0, (abs_gated + 0.691) / 10.0)
             ungated_lufs = -0.691 + 10.0 * float(np.log10(np.mean(abs_pow)))
-            rel_gated = abs_gated[abs_gated >= ungated_lufs - 10.0]
+            rel_gated = abs_gated[abs_gated > ungated_lufs - 10.0]
             if rel_gated.size == 0:
                 integrated_lufs = float(max(_FLOOR_DB, ungated_lufs))
             else:
                 rel_pow = np.power(10.0, (rel_gated + 0.691) / 10.0)
                 integrated_lufs = float(max(_FLOOR_DB, -0.691 + 10.0 * float(np.log10(np.mean(rel_pow)))))
 
-        # Short-term (3.0 s, 100 ms hop) & EBU Tech 3342 LRA
+        # Short-term (3.0 s, 100 ms hop) & EBU Tech 3342 LRA.
+        # LRA appends 1.5 s of silence before the short-term windows (Tech 3342 /
+        # pyloudnorm), so programme endings decay through the window instead of
+        # truncating; the reported ST curve/max/min use the unpadded blocks.
         st_blocks = self._window_lufs(cs, n, win_3s, hop_100ms)
         if st_blocks.size == 0:
             st_max, st_min, lra_lu = _FLOOR_DB, _FLOOR_DB, 0.0
         else:
             st_max = float(np.max(st_blocks))
-            st_min = float(np.min(st_blocks))
-            st_abs = st_blocks[st_blocks >= -70.0]
+            st_gated = st_blocks[st_blocks > -70.0]
+            st_min = float(np.min(st_gated)) if st_gated.size else _FLOOR_DB
+            pad_silence = round(1.5 * SAMPLE_RATE)
+            cs_ext = np.concatenate([cs, np.full(pad_silence, cs[-1], dtype=np.float64)])
+            st_lra_blocks = self._window_lufs(cs_ext, n + pad_silence, win_3s, hop_100ms)
+            st_abs = st_lra_blocks[st_lra_blocks > -70.0]
             if st_abs.size < 2:
                 lra_lu = 0.0
             else:
                 st_pow = np.power(10.0, (st_abs + 0.691) / 10.0)
                 st_mean = -0.691 + 10.0 * float(np.log10(np.mean(st_pow)))
-                st_rel = st_abs[st_abs >= st_mean - 20.0]
+                st_rel = st_abs[st_abs > st_mean - 20.0]
                 if st_rel.size < 2:
                     lra_lu = 0.0
                 else:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
@@ -166,30 +167,47 @@ def _apply_3band_mbc(
     ratio_mid: float,
     ratio_hi: float,
 ) -> np.ndarray:
-    """Clean Linkwitz-Riley-style 3-band multiband compression (200 Hz & 4000 Hz crossovers)."""
-    x = data.astype(np.float64)
-    sos_lo = signal.butter(2, 200.0, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-    sos_hi = signal.butter(2, 4000.0, btype="highpass", fs=SAMPLE_RATE, output="sos")
-    b_lo = signal.sosfilt(sos_lo, x, axis=1)
-    b_hi = signal.sosfilt(sos_hi, x, axis=1)
-    b_mid = x - b_lo - b_hi
+    """3-band multiband compression with a proper LR4 crossover tree (200/4000 Hz).
 
-    def _comp_band_inplace(band: np.ndarray, ratio: float, thresh: float, att_hz: float) -> np.ndarray:
+    Zero-phase LR4 magnitudes (Butterworth-2 via filtfilt = |H|^2) in a telescoping
+    tree -- lo=LP4(200), lp4k=LP4(4000), mid=lp4k-lo, hi=x-lp4k -- sum exactly to x
+    (bit-exact identity when all ratios are 1) with flat magnitude at crossovers.
+    Envelopes are stereo-linked and zero-phase smoothed (offline lookahead by
+    construction), and gains are <=1 per band, so no crossover overshoot/dip.
+    """
+    x = data.astype(np.float64)
+
+    def _lr4_lowpass(sig: np.ndarray, fc: float) -> np.ndarray:
+        sos = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+        if sig.shape[1] > 64:
+            return signal.sosfiltfilt(sos, sig, axis=1)
+        return signal.sosfilt(sos, sig, axis=1)
+
+    lp_hi = _lr4_lowpass(x, 4000.0)
+    b_lo = _lr4_lowpass(lp_hi, 200.0)
+    b_mid = lp_hi - b_lo
+    b_hi = x - lp_hi
+
+    def _comp_band(band: np.ndarray, ratio: float, thresh: float, att_hz: float) -> np.ndarray:
         if ratio <= 1.01:
             return band
         env_sos = signal.butter(1, att_hz, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-        env = signal.sosfilt(env_sos, np.abs(band), axis=1)
-        np.maximum(env, 1e-5, out=env)
-        above = env > thresh
-        env_above = env[above]
-        band[above] *= (thresh + (env_above - thresh) / ratio) / env_above
-        return band
+        linked = np.mean(np.abs(band), axis=0)
+        if band.shape[1] > 64:
+            env = signal.sosfiltfilt(env_sos, linked)
+        else:
+            env = signal.sosfilt(env_sos, linked)
+        env = np.maximum(env, 1e-5)
+        gain = np.where(
+            env > thresh,
+            (thresh + (env - thresh) / float(ratio)) / env,
+            1.0,
+        )
+        return band * gain[np.newaxis, :]
 
-    out = _comp_band_inplace(b_lo, ratio_lo, thresh=0.22, att_hz=12.0)
-    out += _comp_band_inplace(b_mid, ratio_mid, thresh=0.18, att_hz=18.0)
-    del b_mid
-    out += _comp_band_inplace(b_hi, ratio_hi, thresh=0.12, att_hz=28.0)
-    del b_hi
+    out = _comp_band(b_lo, ratio_lo, thresh=0.22, att_hz=12.0)
+    out += _comp_band(b_mid, ratio_mid, thresh=0.18, att_hz=18.0)
+    out += _comp_band(b_hi, ratio_hi, thresh=0.12, att_hz=28.0)
     return out.astype(np.float32)
 
 
@@ -221,6 +239,14 @@ def _apply_master_look(buf: AudioBuffer, look: MasterLook) -> AudioBuffer:
         sos_lp = signal.butter(2, 15500.0 - 2000.0 * w, btype="lowpass", fs=SAMPLE_RATE, output="sos")
         sat = signal.sosfilt(sos_lp, sat, axis=1)
         blended = (1.0 - 0.45 * w) * res.data.astype(np.float64) + (0.45 * w) * sat
+        # The asymmetric warmth term (d + 0.06d^2) creates power-proportional DC;
+        # block it locally with a 5 Hz one-pole highpass (steady-state initialized).
+        a_dc = float(np.exp(-2.0 * np.pi * 5.0 / SAMPLE_RATE))
+        zi_dc = signal.lfilter_zi([1.0 - a_dc], [1.0, -a_dc])
+        lp_dc, _ = signal.lfilter(
+            [1.0 - a_dc], [1.0, -a_dc], blended, axis=1, zi=zi_dc[:, np.newaxis] * blended[:, :1]
+        )
+        blended = blended - lp_dc
         res = AudioBuffer(blended.astype(np.float32))
     if abs(look.stereo_width - 1.0) > 1e-4:
         res = res.apply_width(look.stereo_width)
@@ -230,10 +256,19 @@ def _apply_master_look(buf: AudioBuffer, look: MasterLook) -> AudioBuffer:
 def measure_true_peak_dbtp(
     buf: AudioBuffer, oversample: int = 4, quality: str = "VHQ"
 ) -> float:
-    """Compute oversampled true peak in dBTP using high-quality soxr interpolation."""
+    """Compute oversampled true peak in dBTP using high-quality soxr interpolation.
+
+    The signal is reflection-padded before resampling (and the pad trimmed after)
+    so soxr's zero-boundary step cannot manufacture spurious edge peaks
+    (e.g. constant DC 0.9 previously read +0.18 dBTP instead of -0.92).
+    """
     if buf.num_samples == 0:
         return -np.inf
     frames_ch = buf.to_frames_channels()
+    n = frames_ch.shape[0]
+    pad = int(min(8192, max(0, n - 1))) if oversample > 1 and n > 1 else 0
+    if pad:
+        frames_ch = np.pad(frames_ch, ((pad, pad), (0, 0)), mode="reflect")
     if oversample > 1:
         os_audio = soxr.resample(
             frames_ch,
@@ -241,6 +276,8 @@ def measure_true_peak_dbtp(
             SAMPLE_RATE * oversample,
             quality=quality,
         )
+        if pad:
+            os_audio = os_audio[pad * oversample : len(os_audio) - pad * oversample]
     else:
         os_audio = frames_ch
     peak = max(float(os_audio.max()), float(-os_audio.min()))
@@ -283,8 +320,33 @@ def master_bus(
 
     work_buf = _apply_master_look(buf, look_obj) if look_obj is not None else buf
 
-    meter = pyln.Meter(SAMPLE_RATE)
-    initial_lufs = float(meter.integrated_loudness(work_buf.to_frames_channels()))
+    # DeMan filter class = exact BS.1770 K-weighting (the "K-weighting" default is an
+    # RBJ approximation with a ~-0.04 LU systematic offset).
+    meter = pyln.Meter(SAMPLE_RATE, filter_class="DeMan")
+
+    def _lufs_of(candidate: AudioBuffer) -> float:
+        """Integrated LUFS tolerant of short (<400 ms) and sub-gate (<-70 LUFS) audio."""
+        frames = candidate.to_frames_channels()
+        if frames.shape[0] < 19200:  # pyloudnorm block size; pad with silence
+            frames = np.pad(frames, ((0, 19200 - frames.shape[0]), (0, 0)))
+        val = float(meter.integrated_loudness(frames))
+        if np.isfinite(val):
+            return val
+        peak = float(np.max(np.abs(candidate.data))) if candidate.num_samples else 0.0
+        if peak <= 1e-12:
+            return val  # true silence: -inf
+        # Sub-gate but non-silent: measure a gained-up copy and subtract the gain.
+        scale = 0.5 / peak
+        scaled = (candidate.data.astype(np.float64) * scale).astype(np.float32)
+        s_frames = AudioBuffer(scaled).to_frames_channels()
+        if s_frames.shape[0] < 19200:
+            s_frames = np.pad(s_frames, ((0, 19200 - s_frames.shape[0]), (0, 0)))
+        val2 = float(meter.integrated_loudness(s_frames))
+        if not np.isfinite(val2):
+            return val2
+        return val2 - 20.0 * float(np.log10(scale))
+
+    initial_lufs = _lufs_of(work_buf)
     if not np.isfinite(initial_lufs):
         return AudioBuffer(work_buf.data.copy())
 
@@ -344,10 +406,12 @@ def master_bus(
             ])
             out = board(work_buf.data, SAMPLE_RATE).astype(np.float32)
         cand = AudioBuffer(out).pad_or_trim(buf.num_samples)
-        tp = measure_true_peak_dbtp(cand, quality="LQ")
+        # Same VHQ padded measurement as the final check (the old LQ in-loop check
+        # under-read HF peaks by >10 dB and let the post-loop trim break LUFS).
+        tp = measure_true_peak_dbtp(cand, oversample=4, quality="VHQ")
         if tp > ceiling_dbtp:
             cand = cand.apply_gain_db((ceiling_dbtp - 0.05) - tp)
-        lufs = float(meter.integrated_loudness(cand.to_frames_channels()))
+        lufs = _lufs_of(cand)
         return cand, lufs
 
     # Start at the linear gain estimate and bracket/bisect monotonically
@@ -381,10 +445,20 @@ def master_bus(
             "master_bus failed to produce a finite loudness measurement for non-silent audio"
         )
 
-    # Final strict 4x oversampled true-peak safety trim
-    tp = measure_true_peak_dbtp(best_buf)
+    # Final strict 8x oversampled true-peak safety verification (BS.1770 Annex 2:
+    # 4x can under-read peaks near Nyquist; 8x closes most of that gap).
+    tp = measure_true_peak_dbtp(best_buf, oversample=8, quality="VHQ")
     if tp > ceiling_dbtp:
         trim_db = (ceiling_dbtp - 0.05) - tp
         best_buf = best_buf.apply_gain_db(trim_db)
+        best_err = abs(target_lufs - _lufs_of(best_buf))
 
+    if best_err > tolerance_lufs:
+        warnings.warn(
+            f"master_bus could not reach target {target_lufs} LUFS within "
+            f"{tolerance_lufs} LU (best err {best_err:.2f} LU) under ceiling "
+            f"{ceiling_dbtp} dBTP; returning closest achievable result",
+            UserWarning,
+            stacklevel=2,
+        )
     return best_buf

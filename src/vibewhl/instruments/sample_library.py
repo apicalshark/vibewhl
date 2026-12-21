@@ -179,6 +179,10 @@ def load_wavetable(name: str) -> tuple[np.ndarray, ...]:
     tables: list[np.ndarray] = []
     offset = 0
     for length in _MIPMAP_LENS:
-        tables.append(data[offset : offset + length].copy())
+        tbl = data[offset : offset + length].copy()
+        # Single-cycle tables must be zero-mean (the smallest built-in tables
+        # shipped with up to +/-0.5 DC, audible as thumps at high pitches).
+        tbl = (tbl - float(np.mean(tbl))).astype(np.float32)
+        tables.append(tbl)
         offset += length
     return tuple(tables)
