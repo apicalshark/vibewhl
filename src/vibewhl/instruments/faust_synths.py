@@ -1078,6 +1078,181 @@ process = (l * env * gain * 0.50), (r * env * gain * 0.50);
 effect = _, _;
 """
 
+
+_KAWAII_SUPERSAW_DSP = """
+declare name "kawaii_supersaw";
+import("stdfaust.lib");
+
+freq    = hslider("freq", 440.0, 20.0, 18000.0, 0.01);
+gain    = hslider("gain", 0.65, 0.0, 1.0, 0.01);
+gate    = button("gate");
+cutoff  = hslider("cutoff", 14500.0, 300.0, 18500.0, 10.0) : si.smoo;
+q       = hslider("q", 0.75, 0.5, 4.0, 0.05);
+attack  = hslider("attack", 0.004, 0.001, 0.5, 0.001);
+release = hslider("release", 0.09, 0.01, 1.5, 0.01);
+
+env = en.adsr(attack, 0.20, 0.80, release, gate);
+pluck_env = en.ar(0.0015, 0.13, gate);
+chime_env = en.ar(0.0008, 0.060, gate);
+
+// Wide, glossy 7-voice stereo supersaw + subtle stereo octave shimmer + crystal FM attack kiss
+s0  = os.sawtooth(freq);
+sm1 = os.sawtooth(freq * 0.9964); // -6.2c
+sp1 = os.sawtooth(freq * 1.0036); // +6.2c
+sm2 = os.sawtooth(freq * 0.9912); // -15.3c
+sp2 = os.sawtooth(freq * 1.0089); // +15.3c
+sm3 = os.sawtooth(freq * 0.9862); // -24.0c
+sp3 = os.sawtooth(freq * 1.0140); // +24.0c
+// Sparkling stereo upper-octave saw shimmer for commercial Kawaii Bass gloss
+octL = os.sawtooth(freq * 2.0 * 0.9955) * 0.14;
+octR = os.sawtooth(freq * 2.0 * 1.0045) * 0.14;
+// Lean warm sine foundation (no boxy mid buildup)
+body = os.osc(freq) * 0.12;
+// Crystal glass chime kiss on chord attack
+glassL = os.osc(freq * 2.0 * 0.998 + os.osc(freq * 4.0) * (freq * 0.90 * chime_env)) * chime_env * 0.14;
+glassR = os.osc(freq * 2.0 * 1.002 + os.osc(freq * 4.0) * (freq * 0.90 * chime_env)) * chime_env * 0.14;
+
+// True wide stereo panning of detuned pairs (outer voices strongly separated L vs R)
+rawL = (s0 * 0.15 + sm1 * 0.24 + sp1 * 0.04 + sm2 * 0.25 + sp2 * 0.02 + sm3 * 0.22 + octL + body + glassL) * 0.29;
+rawR = (s0 * 0.15 + sp1 * 0.24 + sm1 * 0.04 + sp2 * 0.25 + sm2 * 0.02 + sp3 * 0.22 + octR + body + glassR) * 0.29;
+
+fc = max(450.0, min(18200.0, cutoff * (0.64 + 0.36 * pluck_env)));
+shape = fi.highpass(2, 210.0)
+      : fi.resonlp(fc, q, 1.0)
+      : fi.peak_eq(-4.2, 340.0, 190.0)
+      : fi.peak_eq(-1.2, 2900.0, 1400.0)
+      : fi.high_shelf(4.8, 6800.0);
+
+// Phase-safe wide stereo detuned voices (zero Haas comb-filtering!)
+l = (rawL : shape);
+r = (rawR : shape);
+
+process = l * env * gain, r * env * gain;
+effect = _, _;
+"""
+
+_KAWAII_LEAD_DSP = """
+declare name "kawaii_lead";
+import("stdfaust.lib");
+
+freq      = hslider("freq", 440.0, 40.0, 16000.0, 0.01);
+gain      = hslider("gain", 0.68, 0.0, 1.0, 0.01);
+gate      = button("gate");
+cutoff    = hslider("cutoff", 10500.0, 500.0, 17500.0, 10.0) : si.smoo;
+glide     = hslider("glide", 0.018, 0.0, 0.20, 0.002);
+scoop_amt = hslider("scoop_amt", 0.024, 0.0, 0.15, 0.005);
+vibrato   = hslider("vibrato", 0.32, 0.0, 1.0, 0.01);
+
+f_glide = freq : si.smooth(ba.tau2pole(glide));
+scoop = 1.0 - scoop_amt * en.ar(0.0005, 0.020, gate);
+vib = 1.0 + (0.0055 * vibrato) * en.adsr(0.14, 0.10, 1.0, 0.10, gate) * os.osc(5.6);
+fp = max(40.0, f_glide * scoop * vib);
+
+env = en.adsr(0.0045, 0.16, 0.64, 0.12, gate);
+fm_env = en.ar(0.002, 0.085, gate);
+spark_env = en.ar(0.0015, 0.032, gate);
+flt_env = en.ar(0.003, 0.18, gate);
+
+// Lush, thick commercial anime-pop crystal lead: warm sub-octave body + 3-voice unison FM glass bell + silky shimmer
+body = os.osc(fp * 0.5) * 0.24 + os.osc(fp) * 0.22;
+fm_mod = os.osc(fp * 2.0) * (fp * 1.45 * fm_env) + os.osc(fp * 3.0) * (fp * 0.42 * spark_env);
+coreL = body + os.osc(fp * 0.9968 + fm_mod) * 0.42 + os.triangle(fp * 0.9974) * 0.24 + os.osc(fp * 2.0 * 0.9980) * 0.16;
+coreR = body + os.osc(fp * 1.0032 + fm_mod) * 0.42 + os.triangle(fp * 1.0026) * 0.24 + os.osc(fp * 2.0 * 1.0020) * 0.16;
+// Silky band-limited crystal attack kiss (no harsh ultrasonic clicks)
+air_click = (no.pink_noise : fi.bandpass(2, 3800.0, 8800.0)) * en.ar(0.0015, 0.014, gate) * 0.12;
+
+fc = max(1600.0, min(14500.0, cutoff * (0.62 + 0.38 * flt_env)));
+l = (coreL + air_click) : fi.highpass(2, 200.0) : fi.lowpass(2, fc) : fi.peak_eq(1.6, 4200.0, 1600.0) : fi.high_shelf(3.2, 6800.0);
+r = (coreR + air_click) : fi.highpass(2, 200.0) : fi.lowpass(2, fc * 1.02) : fi.peak_eq(1.6, 4200.0, 1600.0) : fi.high_shelf(3.2, 6800.0);
+
+process = (l * env * gain * 0.78), (r * env * gain * 0.78);
+effect = _, _;
+"""
+
+_KAWAII_GLASS_PLUCK_DSP = """
+declare name "kawaii_glass_pluck";
+import("stdfaust.lib");
+
+freq   = hslider("freq", 523.25, 60.0, 14000.0, 0.01);
+gain   = hslider("gain", 0.74, 0.0, 1.0, 0.01);
+gate   = button("gate");
+bright = hslider("bright", 1.15, 0.2, 2.0, 0.05);
+
+// Signature Kawaii Bass / Emocute crystal candy pluck: pitch-pop + glassy FM chime + clean pure body
+pop = 1.0 + 0.065 * en.ar(0.0004, 0.014, gate);
+fp = max(60.0, freq * pop);
+
+body_env = en.ar(0.001, 0.25, gate);
+fm_env   = en.ar(0.0006, 0.058, gate);
+spark_env = en.ar(0.0005, 0.024, gate);
+
+fm1 = os.osc(fp * 2.0) * (fp * 1.45 * bright * fm_env);
+fm2 = os.osc(fp * 4.0) * (fp * 0.72 * bright * spark_env);
+toneL = os.osc(fp * 0.9985 + fm1 + fm2) * 0.66 + os.triangle(fp * 2.0) * 0.18 * fm_env;
+toneR = os.osc(fp * 1.0015 + fm1 + fm2) * 0.66 + os.triangle(fp * 2.0) * 0.18 * fm_env;
+click = (no.pink_noise : fi.bandpass(2, 4800.0, 13000.0)) * en.ar(0.0003, 0.008, gate) * 0.16;
+
+l = (toneL + click) : fi.highpass(2, 240.0) : fi.high_shelf(2.8, 6500.0) : fi.lowpass(2, 14800.0);
+r = (toneR + click) : fi.highpass(2, 240.0) : fi.high_shelf(2.8, 6500.0) : fi.lowpass(2, 14800.0);
+
+process = (l * body_env * gain * 0.82), (r * body_env * gain * 0.82);
+effect = _, _;
+"""
+
+_KAWAII_WUB_BASS_DSP = """
+declare name "kawaii_wub_bass";
+import("stdfaust.lib");
+
+freq     = hslider("freq", 77.78, 25.0, 600.0, 0.01);
+gain     = hslider("gain", 0.78, 0.0, 1.0, 0.01);
+gate     = button("gate");
+wub_rate = hslider("wub_rate", 5.0, 0.5, 16.0, 0.1);
+growl    = hslider("growl", 0.92, 0.1, 1.5, 0.05);
+
+// Juicy, glossy Kawaii Riddim / Future Bass talking FM wub stab (dead-mono sub + wide OTT-style sparkling FM mid!)
+env = en.adsr(0.0025, 0.14, 0.84, 0.040, gate);
+// Rubbery pitch-drop bounce on attack + tempo-friendly talking "yoi/wub" vowel curve
+p_drop = 1.0 + 0.32 * en.ar(0.0008, 0.032, gate);
+fp = max(25.0, freq * p_drop);
+talk_env = en.ar(0.010, 0.19, gate);
+lfo = 0.5 + 0.5 * os.osc(wub_rate);
+mod_amt = (0.36 + 0.64 * talk_env) * (0.46 + 0.54 * lfo) * growl;
+
+// Dead-mono clean sub foundation
+sub = os.osc(freq) * 0.48;
+
+// Dense rubbery FM talking riddim mid-bass (2:1 + 3:1 + 5:1 metallic FM growl + unison bite)
+fm_car = os.osc(fp * 2.0
+              + os.osc(fp * 3.0) * (fp * 7.6 * mod_amt)
+              + os.osc(fp * 5.0) * (fp * 3.4 * mod_amt));
+saw_grit = (os.sawtooth(fp * 2.0 * 0.993) + os.sawtooth(fp * 2.0 * 1.007)) * 0.28;
+mid_raw = (fm_car * 0.76 + saw_grit) : ma.tanh(_ * (1.9 + 1.8 * mod_amt));
+
+// Expressive dual talking vowel formant sweep ("oo -> ah -> yee": F1 330->860 Hz, F2 900->2650 Hz) + resonant lowpass
+f_lp = max(400.0, min(11500.0, 520.0 + 7800.0 * mod_amt));
+f_vow1 = max(310.0, min(940.0, 330.0 + 520.0 * mod_amt));
+f_vow2 = max(880.0, min(2800.0, 900.0 + 1750.0 * talk_env));
+mid_shaped = mid_raw
+           : fi.highpass(2, 165.0)
+           : fi.resonlp(f_lp, 2.7, 1.0)
+           : fi.peak_eq(7.2, f_vow1, f_vow1 * 0.30)
+           : fi.peak_eq(7.8, f_vow2, f_vow2 * 0.28)
+           : fi.high_shelf(5.0, 4200.0)
+           : fi.lowpass(2, 13200.0);
+
+// Glossy band-limited OTT-style top-end sparkle fizz locked to the wub envelope!
+fizz = (no.pink_noise : fi.bandpass(2, 4200.0, 12200.0)) * (0.070 * mod_amt);
+
+// Wide stereo dimension spread ONLY on mid/high (> 175 Hz) while sub stays 100% phase-locked mono!
+d_l = 52.0 + 18.0 * os.osc(2.1);
+d_r = 52.0 - 18.0 * os.osc(2.1);
+midL = (mid_shaped + fizz) * 0.62 + (mid_shaped : de.fdelay(128, d_l)) * 0.38;
+midR = (mid_shaped + fizz) * 0.62 + (mid_shaped : de.fdelay(128, d_r)) * 0.38;
+
+process = (sub + midL * 0.70) * env * gain * 0.80, (sub + midR * 0.70) * env * gain * 0.80;
+effect = _, _;
+"""
+
 SYNTH_PRESETS: dict[str, str] = {
     # Core vibewhl synths
     "supersaw": _SUPERSAW_DSP,
@@ -1141,6 +1316,10 @@ SYNTH_PRESETS: dict[str, str] = {
     "lynx_pluck": _LYNX_PLUCK_DSP,
     "lynx_reese": _LYNX_REESE_DSP,
     "lynx_bell": _LYNX_BELL_DSP,
+    "kawaii_supersaw": _KAWAII_SUPERSAW_DSP,
+    "kawaii_lead": _KAWAII_LEAD_DSP,
+    "kawaii_glass_pluck": _KAWAII_GLASS_PLUCK_DSP,
+    "kawaii_wub_bass": _KAWAII_WUB_BASS_DSP,
     "modal_mallet": _MODAL_MALLET_DSP,
     "juno_chorus_pad": _JUNO_CHORUS_PAD_DSP,
 }

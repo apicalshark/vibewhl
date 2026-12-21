@@ -900,3 +900,124 @@ def dynamic_eq(
     band32 *= cut_sample[np.newaxis, :]
     out = buf.data - band32
     return AudioBuffer(out.astype(np.float32, copy=False))
+
+
+def future_bass_wobble(
+    buf: AudioBuffer,
+    *,
+    segments: Sequence[tuple[float, float, float, str, float, float, float]],
+    timeline: Timeline,
+    q: float = 1.1,
+    hop: int = 64,
+) -> AudioBuffer:
+    """Tempo-synced Future Bass LFO filter + amplitude swell processor.
+
+    Each segment is ``(start_beat, end_beat, rate_beats, shape, min_cutoff_hz, max_cutoff_hz, amp_depth)``:
+    - ``shape``: ``"saw_down"`` (punchy pluck/swell), ``"saw_up"`` (reverse swell),
+      ``"sine"`` (smooth wub), ``"tri"`` (bouncy), or ``"open"`` (unmodulated).
+    - ``amp_depth`` in ``[0.0, 1.0]`` controls volume modulation depth.
+    """
+    n = buf.num_samples
+    if n == 0 or not segments:
+        return AudioBuffer(buf.data.copy())
+
+    x = buf.data.astype(np.float64, copy=False)
+    cutoff_per_sample = np.full(n, 20000.0, dtype=np.float64)
+    amp_per_sample = np.ones(n, dtype=np.float64)
+    active_mask = np.zeros(n, dtype=np.float64)
+
+    for start_b, end_b, rate_b, shape, min_fc, max_fc, amp_depth in segments:
+        s0 = max(0, round(timeline.beats_to_seconds(start_b) * SAMPLE_RATE))
+        s1 = min(n, round(timeline.beats_to_seconds(end_b) * SAMPLE_RATE))
+        if s1 <= s0:
+            continue
+        s1 - s0
+        if shape == "open" or rate_b <= 0:
+            cutoff_per_sample[s0:s1] = float(max_fc)
+            amp_per_sample[s0:s1] = 1.0
+            active_mask[s0:s1] = 1.0
+            continue
+
+        # Compute beat position across segment
+        t_sec = np.arange(s0, s1, dtype=np.float64) / SAMPLE_RATE
+        # Linear beat interpolation across segment (exact for constant BPM, smooth for tempo maps)
+        b0 = float(start_b)
+        b1 = float(end_b)
+        seg_dur = max(1e-9, (s1 - s0) / SAMPLE_RATE)
+        beats = b0 + (t_sec - (s0 / SAMPLE_RATE)) * ((b1 - b0) / seg_dur)
+        phase = ((beats - b0) / float(rate_b)) % 1.0
+
+        if shape == "saw_down":
+            # Crisp 6% attack ramp into exponential decay (classic future bass swell)
+            lfo = np.where(phase < 0.06, phase / 0.06, np.power(1.0 - (phase - 0.06) / 0.94, 1.35))
+        elif shape == "saw_up":
+            # Reverse swell with 6% anti-click release
+            lfo = np.where(phase < 0.94, np.power(phase / 0.94, 1.35), (1.0 - phase) / 0.06)
+        elif shape == "tri":
+            lfo = 1.0 - np.abs(2.0 * phase - 1.0)
+        else:  # "sine"
+            lfo = 0.5 - 0.5 * np.cos(2.0 * np.pi * phase)
+
+        # Log-frequency interpolation for musical cutoff sweep
+        lo = max(80.0, float(min_fc))
+        hi = min(19500.0, max(lo + 10.0, float(max_fc)))
+        fc = lo * np.power(hi / lo, lfo)
+        depth = max(0.0, min(1.0, float(amp_depth)))
+        amp = (1.0 - depth) + depth * lfo
+
+        cutoff_per_sample[s0:s1] = fc
+        amp_per_sample[s0:s1] = amp
+        active_mask[s0:s1] = 1.0
+
+    # Smooth amplitude & cutoff envelopes (4 ms) to guarantee zero clicks at segment edges
+    win = max(1, round(0.004 * SAMPLE_RATE))
+    if win > 1 and n > win:
+        kernel = np.ones(win, dtype=np.float64) / win
+        amp_per_sample = np.convolve(amp_per_sample, kernel, mode="same")
+        active_mask = np.convolve(active_mask, kernel, mode="same")
+        cutoff_per_sample = np.convolve(cutoff_per_sample, kernel, mode="same")
+
+    # Hop-based stateful 2nd-order resonant lowpass filter
+    hop_sz = max(64, int(hop))
+    nyq = 0.5 * SAMPLE_RATE
+    out_l = np.empty(n, dtype=np.float64)
+    out_r = np.empty(n, dtype=np.float64)
+    zi_l: np.ndarray | None = None
+    zi_r: np.ndarray | None = None
+    q_val = max(0.5, min(6.0, float(q)))
+
+    for pos in range(0, n, hop_sz):
+        end = min(n, pos + hop_sz)
+        mid = (pos + end) // 2
+        fc_blk = float(cutoff_per_sample[mid])
+        act = float(active_mask[mid])
+        if act < 1e-4 or fc_blk >= 19200.0:
+            out_l[pos:end] = x[0, pos:end]
+            out_r[pos:end] = x[1, pos:end]
+            zi_l = None
+            zi_r = None
+            continue
+
+        # 2nd-order RBJ resonant lowpass biquad
+        w0 = 2.0 * np.pi * min(nyq * 0.92, max(60.0, fc_blk)) / SAMPLE_RATE
+        cos_w = np.cos(w0)
+        alpha = np.sin(w0) / (2.0 * q_val)
+        b0 = (1.0 - cos_w) * 0.5
+        b1 = 1.0 - cos_w
+        b2 = (1.0 - cos_w) * 0.5
+        a0 = 1.0 + alpha
+        a1 = -2.0 * cos_w
+        a2 = 1.0 - alpha
+        sos = np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
+        if zi_l is None:
+            zi_l = signal.sosfilt_zi(sos) * x[0, pos]
+            zi_r = signal.sosfilt_zi(sos) * x[1, pos]
+        yl, zi_l = signal.sosfilt(sos, x[0, pos:end], zi=zi_l)
+        yr, zi_r = signal.sosfilt(sos, x[1, pos:end], zi=zi_r)
+        # Blend with dry via active_mask for seamless boundary transitions
+        m = active_mask[pos:end]
+        out_l[pos:end] = x[0, pos:end] * (1.0 - m) + yl * m
+        out_r[pos:end] = x[1, pos:end] * (1.0 - m) + yr * m
+
+    out = np.vstack([out_l, out_r]) * amp_per_sample[np.newaxis, :]
+    return AudioBuffer(out.astype(np.float32, copy=False))

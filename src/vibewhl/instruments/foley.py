@@ -604,6 +604,104 @@ def coin_pendulum(
     return _normalize_stereo(out[0], out[1], peak_target=0.80)
 
 
+
+
+def water_drop(
+    *,
+    duration: float = 0.22,
+    f_start: float = 540.0,
+    f_end: float = 1950.0,
+    seed: int = 0,
+) -> AudioBuffer:
+    """Kawaii water droplet bloop: fast exponential sine chirp with liquid bubble ring."""
+    _ = seed
+    n = max(64, round(duration * SAMPLE_RATE))
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    u = t / max(1e-6, duration)
+    # Rapid upward bubble pitch sweep
+    f_inst = f_start * np.power(f_end / max(20.0, f_start), np.power(u, 0.55))
+    phase = 2.0 * np.pi * np.cumsum(f_inst) / SAMPLE_RATE
+    env = np.exp(-t * (11.0 / max(0.08, duration))) * (1.0 - np.exp(-t / 0.0025))
+    sig = (np.sin(phase) + 0.18 * np.sin(2.0 * phase + 0.4)) * env
+    # Subtle stereo Haas sparkle
+    r_sig = np.roll(sig, 7)
+    r_sig[:7] = 0.0
+    out = _fade_edges(np.vstack([sig, r_sig]), fade_in_ms=0.8, fade_out_ms=12.0)
+    return _normalize_stereo(out[0], out[1], peak_target=0.82)
+
+
+def bed_squeak(
+    *,
+    duration: float = 0.26,
+    base_hz: float = 1480.0,
+    seed: int = 0,
+) -> AudioBuffer:
+    """Classic Future Bass / Kawaii Bass twin-chirp rhythmic bed squeak."""
+    rng = np.random.default_rng(seed)
+    n = max(64, round(duration * SAMPLE_RATE))
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    u = t / max(1e-6, duration)
+    # Iconic double pitch arc (squeak-squeak)
+    pitch_curve = 1.0 + 0.28 * np.sin(np.pi * u) + 0.14 * np.sin(2.0 * np.pi * u)
+    f_inst = base_hz * pitch_curve
+    phase = 2.0 * np.pi * np.cumsum(f_inst) / SAMPLE_RATE
+    # Harmonic friction + tonal squeak
+    raw = (
+        0.70 * np.sin(phase)
+        + 0.28 * np.sin(2.0 * phase)
+        + 0.15 * np.sin(3.0 * phase)
+        + 0.08 * rng.standard_normal(n)
+    )
+    # Two-pulse envelope
+    env = (
+        np.exp(-((u - 0.26) / 0.18) ** 2) * 0.95
+        + np.exp(-((u - 0.72) / 0.16) ** 2) * 0.80
+    )
+    sos_bp = signal.butter(2, [base_hz * 0.65, min(14000.0, base_hz * 3.2)], btype="bandpass", fs=SAMPLE_RATE, output="sos")
+    filt = signal.sosfilt(sos_bp, raw * env)
+    r_sig = np.roll(filt, 9)
+    r_sig[:9] = 0.0
+    out = _fade_edges(np.vstack([filt, r_sig]), fade_in_ms=2.0, fade_out_ms=15.0)
+    return _normalize_stereo(out[0], out[1], peak_target=0.80)
+
+
+def sparkle_chime(
+    *,
+    duration: float = 0.85,
+    root_midi: int = 84,
+    notes_semitones: tuple[int, ...] = (0, 2, 4, 7, 9, 12, 14, 16),
+    seed: int = 0,
+) -> AudioBuffer:
+    """Cascading kawaii major-pentatonic bell glissando with stereo pan sweep."""
+    _ = seed
+    n = max(128, round(duration * SAMPLE_RATE))
+    l_out = np.zeros(n, dtype=np.float64)
+    r_out = np.zeros(n, dtype=np.float64)
+    count = max(1, len(notes_semitones))
+    step_sec = min(0.055, (duration * 0.45) / count)
+    for i, semi in enumerate(notes_semitones):
+        start_i = round(i * step_sec * SAMPLE_RATE)
+        if start_i >= n:
+            break
+        rem = n - start_i
+        t = np.arange(rem, dtype=np.float64) / SAMPLE_RATE
+        freq = 440.0 * (2.0 ** ((root_midi + semi - 69) / 12.0))
+        env = np.exp(-t * 7.5) * (1.0 - np.exp(-t / 0.0015))
+        tone = (
+            0.70 * np.sin(2.0 * np.pi * freq * t)
+            + 0.22 * np.sin(2.0 * np.pi * freq * 2.0 * t) * np.exp(-t * 14.0)
+            + 0.12 * np.sin(2.0 * np.pi * freq * 3.01 * t) * np.exp(-t * 22.0)
+        ) * env
+        pan = -0.65 + 1.30 * (i / max(1, count - 1))
+        gl = np.cos((pan + 1.0) * np.pi * 0.25)
+        gr = np.sin((pan + 1.0) * np.pi * 0.25)
+        l_out[start_i:] += tone * gl
+        r_out[start_i:] += tone * gr
+
+    out = _fade_edges(np.vstack([l_out, r_out]), fade_in_ms=1.0, fade_out_ms=35.0)
+    return _normalize_stereo(out[0], out[1], peak_target=0.80)
+
+
 FOLEY_PRESETS: dict[str, Callable[..., AudioBuffer]] = {
     "metal_friction_riser": metal_friction_riser,
     "white_noise_riser": white_noise_riser,
@@ -620,6 +718,9 @@ FOLEY_PRESETS: dict[str, Callable[..., AudioBuffer]] = {
     "quiz_wrong": quiz_wrong,
     "power_down_glitch": power_down_glitch,
     "coin_pendulum": coin_pendulum,
+    "water_drop": water_drop,
+    "bed_squeak": bed_squeak,
+    "sparkle_chime": sparkle_chime,
 }
 
 
