@@ -5,12 +5,14 @@ from __future__ import annotations
 from collections.abc import Sequence
 from itertools import pairwise
 from pathlib import Path
+from typing import Annotated
 
 import librosa
 import numpy as np
 import soxr
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import Param
 from vibewhl.core.timeline import NoteEvent, Timeline
 
 
@@ -92,15 +94,15 @@ class SampleInstrument:
         self,
         source: str | Path | AudioBuffer,
         *,
-        root_note: int = 60,
-        start_frac: float = 0.0,
-        end_frac: float = 1.0,
+        root_note: Annotated[int, Param(min=0, max=127, unit="MIDI note", description="Unity-pitch MIDI root note")] = 60,
+        start_frac: Annotated[float, Param(min=0.0, max=0.99, unit="ratio", description="Normalized sample trim start")] = 0.0,
+        end_frac: Annotated[float, Param(min=0.01, max=1.0, unit="ratio", description="Normalized sample trim end")] = 1.0,
         reverse: bool = False,
         loop: bool = False,
-        attack_s: float = 0.003,
-        decay_s: float = 0.1,
-        sustain: float = 1.0,
-        release_s: float = 0.08,
+        attack_s: Annotated[float, Param(min=0.0, unit="s", description="Envelope attack time")] = 0.003,
+        decay_s: Annotated[float, Param(min=0.0, unit="s", description="Envelope decay time")] = 0.1,
+        sustain: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Envelope sustain level")] = 1.0,
+        release_s: Annotated[float, Param(min=0.0, unit="s", description="Envelope release time")] = 0.08,
         one_shot: bool = False,
     ) -> None:
         buf = _resolve_audio_source(source)
@@ -133,9 +135,15 @@ class SampleInstrument:
         notes: Sequence[NoteEvent],
         *,
         timeline: Timeline | None = None,
-        duration_beats: float | None = None,
-        duration_seconds: float | None = None,
-        tail_seconds: float = 0.0,
+        duration_beats: Annotated[
+            float | None, Param(min=0.0, unit="beats", description="Optional render length in beats")
+        ] = None,
+        duration_seconds: Annotated[
+            float | None, Param(min=0.0, unit="s", description="Optional render length in seconds")
+        ] = None,
+        tail_seconds: Annotated[
+            float, Param(min=0.0, unit="s", description="Extra decay tail appended after the last note")
+        ] = 0.0,
     ) -> AudioBuffer:
         """Render pitched/looped `NoteEvent`s to a canonical stereo AudioBuffer."""
         tl = timeline or Timeline()
@@ -207,9 +215,11 @@ class BeatSlicer:
         self,
         source: str | Path | AudioBuffer,
         *,
-        num_slices: int | None = None,
-        base_note: int = 48,
-        fade_ms: float = 4.0,
+        num_slices: Annotated[
+            int | None, Param(min=1, unit="slices", description="Optional equal-grid slice count (None = transient detection)")
+        ] = None,
+        base_note: Annotated[int, Param(min=0, max=127, unit="MIDI note", description="MIDI note mapped to slice 0")] = 48,
+        fade_ms: Annotated[float, Param(min=0.0, unit="ms", description="Edge de-click fade duration per slice")] = 4.0,
     ) -> None:
         self.buffer = _resolve_audio_source(source)
         self.base_note = int(base_note)
@@ -246,9 +256,15 @@ class BeatSlicer:
         notes: Sequence[NoteEvent],
         *,
         timeline: Timeline | None = None,
-        duration_beats: float | None = None,
-        duration_seconds: float | None = None,
-        tail_seconds: float = 0.0,
+        duration_beats: Annotated[
+            float | None, Param(min=0.0, unit="beats", description="Optional render length in beats")
+        ] = None,
+        duration_seconds: Annotated[
+            float | None, Param(min=0.0, unit="s", description="Optional render length in seconds")
+        ] = None,
+        tail_seconds: Annotated[
+            float, Param(min=0.0, unit="s", description="Extra decay tail appended after the last note")
+        ] = 0.0,
     ) -> AudioBuffer:
         """Trigger slices via MIDI notes (`base_note + slice_index`)."""
         tl = timeline or Timeline()

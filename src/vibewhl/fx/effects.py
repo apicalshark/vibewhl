@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
 import numpy as np
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import Param
 
 if TYPE_CHECKING:
     from vibewhl.core.automation import AutomationLane
@@ -955,11 +956,11 @@ def hard_cut(
 def windowed_fx(
     buf: AudioBuffer,
     *,
-    start_beat: float,
-    end_beat: float,
+    start_beat: Annotated[float, Param(min=0.0, unit="beats", description="Window start beat")],
+    end_beat: Annotated[float, Param(min=0.0, unit="beats", description="Window end beat")],
     timeline: Timeline,
     fn: Callable[[AudioBuffer], AudioBuffer],
-    fade_ms: float = 10.0,
+    fade_ms: Annotated[float, Param(min=0.0, unit="ms", description="Crossfade duration at window edges")] = 10.0,
 ) -> AudioBuffer:
     """Apply `fn` (e.g. an FXChain or effect callable) only within `[start_beat, end_beat)`."""
     if buf.num_samples == 0:
@@ -1134,8 +1135,8 @@ def future_bass_wobble(
     *,
     segments: Sequence[tuple[float, float, float, str, float, float, float]],
     timeline: Timeline,
-    q: float = 1.1,
-    hop: int = 64,
+    q: Annotated[float, Param(min=0.1, unit="Q", description="Low-pass filter resonance Q")] = 1.1,
+    hop: Annotated[int, Param(min=1, unit="samples", description="Legacy hop parameter (ignored)")] = 64,
 ) -> AudioBuffer:
     """Tempo-synced future-bass wobble: timbre-only LFO -> lowpass cutoff modulation.
 

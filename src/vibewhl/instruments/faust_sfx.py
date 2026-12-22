@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from typing import Annotated
+
 import dawdreamer as daw
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import Param
 
 _RISER_DSP = """
 declare name "riser";
@@ -150,14 +153,57 @@ SFX_PRESETS: dict[str, str] = {
 }
 
 
+_COMPILED_SFX_PARAM_SPECS_CACHE: dict[str, dict[str, dict[str, float]]] = {}
+
+
 class SFX:
     """Procedural Faust DSP sound effect generator."""
+
+    @staticmethod
+    def parameter_specs(
+        kind: str | None = None,
+        *,
+        dsp_code: str | None = None,
+    ) -> dict[str, dict[str, float]]:
+        """Return ``{param_name: {default, min, max, step}}`` from compiled Faust metadata."""
+        if dsp_code is None:
+            if kind is None:
+                raise ValueError("Provide either 'kind' or 'dsp_code' to inspect SFX parameters.")
+            if kind not in SFX_PRESETS:
+                valid = ", ".join(sorted(SFX_PRESETS))
+                raise ValueError(f"Unknown SFX kind '{kind}'. Available: {valid}")
+            dsp_code = SFX_PRESETS[kind]
+
+        cached = _COMPILED_SFX_PARAM_SPECS_CACHE.get(dsp_code)
+        if cached is not None:
+            return {k: dict(v) for k, v in cached.items()}
+
+        from vibewhl.core.faust_util import make_faust_processor_quiet
+
+        engine = daw.RenderEngine(SAMPLE_RATE, 512)
+        proc = make_faust_processor_quiet(engine, kind or "custom_sfx")
+        proc.set_dsp_string(dsp_code)
+        proc.compile()
+
+        out: dict[str, dict[str, float]] = {}
+        for desc in proc.get_parameters_description():
+            short_name = str(desc["name"]).rsplit("/", 1)[-1]
+            out[short_name] = {
+                "default": float(desc["value"]),
+                "min": float(desc["min"]),
+                "max": float(desc["max"]),
+                "step": float(desc["step"]),
+            }
+        _COMPILED_SFX_PARAM_SPECS_CACHE[dsp_code] = {k: dict(v) for k, v in out.items()}
+        return out
 
     @staticmethod
     def render(
         kind: str,
         *,
-        duration_seconds: float = 2.0,
+        duration_seconds: Annotated[
+            float, Param(min=0.0, unit="s", description="SFX render duration in seconds (> 0)")
+        ] = 2.0,
         params: dict[str, float] | None = None,
         dsp_code: str | None = None,
     ) -> AudioBuffer:

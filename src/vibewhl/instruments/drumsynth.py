@@ -7,12 +7,13 @@ canonical (2, N) float32 @ 48 kHz AudioBuffers.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import numpy as np
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import Param
 
 _DS_BASE_SR = 44100.0
 
@@ -120,10 +121,16 @@ def _bandpass_noise(
 def render_drumsynth(
     path_or_id: str | Path,
     *,
-    tuning_semitones: float = 0.0,
-    stretch: float = 1.0,
-    seed: int = 42,
-    normalize_peak: float = 0.9,
+    tuning_semitones: Annotated[
+        float, Param(unit="semitones", description="Additional pitch shift on top of patch tuning")
+    ] = 0.0,
+    stretch: Annotated[
+        float, Param(min=0.2, max=10.0, unit="x", description="Time-stretch multiplier on top of patch Stretch")
+    ] = 1.0,
+    seed: Annotated[int, Param(description="Deterministic RNG seed for noise components")] = 42,
+    normalize_peak: Annotated[
+        float, Param(min=0.0, max=1.0, unit="amplitude", description="Target peak amplitude (<= 0 disables normalization)")
+    ] = 0.9,
 ) -> AudioBuffer:
     """Synthesize an DrumSynth `.ds` patch into a canonical AudioBuffer.
 

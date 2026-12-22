@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Literal
+from typing import Annotated, Literal
 
 import numpy as np
 import soxr
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import Param
 
 
 def _lr_sos(freq_hz: float, *, high: bool) -> list[np.ndarray]:
@@ -120,9 +121,11 @@ def multiband_saturator(
     *,
     crossover_hz: Sequence[float] = (120.0, 800.0, 4000.0),
     style: Literal["tube", "tape", "transistor", "fuzz"] = "tube",
-    drive_db: float = 6.0,
-    mix: float = 1.0,
-    oversample: int = 2,
+    drive_db: Annotated[float, Param(unit="dB", description="Per-band saturation drive")] = 6.0,
+    mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix")] = 1.0,
+    oversample: Annotated[
+        int, Param(min=1, max=4, choices=(1, 2, 4), unit="x", description="Oversampling factor (1, 2, or 4)")
+    ] = 2,
     auto_gain: bool = True,
 ) -> AudioBuffer:
     """Four-band Linkwitz-Riley crossover saturator with soxr oversampling.

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Annotated, Any
 
 import dawdreamer as daw
 import numpy as np
 import soxr
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import resolve_note_hz
 
@@ -1425,6 +1426,7 @@ def _preset_release_seconds(dsp_code: str, params: dict[str, float] | None = Non
 
 
 _COMPILED_PARAM_DEFAULTS_CACHE: dict[tuple[str, int], dict[str, float]] = {}
+_COMPILED_PARAM_SPECS_CACHE: dict[tuple[str, int], dict[str, dict[str, float]]] = {}
 
 
 def _build_cc_curve_sr(
@@ -1709,8 +1711,19 @@ class Synth:
         *,
         dsp_code: str | None = None,
         params: dict[str, float] | None = None,
-        num_voices: int = 12,
-        oversample: int = 1,
+        num_voices: Annotated[
+            int, Param(min=1, unit="voices", description="Maximum polyphonic voice count")
+        ] = 12,
+        oversample: Annotated[
+            int,
+            Param(
+                min=1,
+                max=4,
+                choices=(1, 2, 4),
+                unit="x",
+                description="Python-side oversampling factor (1, 2, or 4)",
+            ),
+        ] = 1,
     ) -> None:
         if oversample not in (1, 2, 4):
             raise ValueError(f"oversample must be 1, 2, or 4, got {oversample}")
@@ -1727,13 +1740,13 @@ class Synth:
         self.num_voices = int(num_voices)
         self.oversample = int(oversample)
 
-    def parameter_defaults(self) -> dict[str, float]:
-        """Return ``{param_name: default}`` from the compiled Faust parameter metadata."""
+    def parameter_specs(self) -> dict[str, dict[str, float]]:
+        """Return ``{param_name: {default, min, max, step}}`` from compiled Faust metadata."""
         dsp = str(getattr(self, "dsp_code", ""))
         cache_key = (dsp, int(self.num_voices))
-        cached = _COMPILED_PARAM_DEFAULTS_CACHE.get(cache_key)
+        cached = _COMPILED_PARAM_SPECS_CACHE.get(cache_key)
         if cached is not None:
-            return dict(cached)
+            return {k: dict(v) for k, v in cached.items()}
 
         from vibewhl.core.faust_util import make_faust_processor_quiet
 
@@ -1744,12 +1757,28 @@ class Synth:
         proc.group_voices = True
         proc.compile()
 
-        out: dict[str, float] = {}
+        out: dict[str, dict[str, float]] = {}
         for desc in proc.get_parameters_description():
             short_name = str(desc["name"]).rsplit("/", 1)[-1]
-            out[short_name] = float(desc["value"])
-        _COMPILED_PARAM_DEFAULTS_CACHE[cache_key] = dict(out)
+            out[short_name] = {
+                "default": float(desc["value"]),
+                "min": float(desc["min"]),
+                "max": float(desc["max"]),
+                "step": float(desc["step"]),
+            }
+        _COMPILED_PARAM_SPECS_CACHE[cache_key] = {k: dict(v) for k, v in out.items()}
+        _COMPILED_PARAM_DEFAULTS_CACHE[cache_key] = {k: v["default"] for k, v in out.items()}
         return out
+
+    def parameter_defaults(self) -> dict[str, float]:
+        """Return ``{param_name: default}`` from the compiled Faust parameter metadata."""
+        dsp = str(getattr(self, "dsp_code", ""))
+        cache_key = (dsp, int(self.num_voices))
+        cached = _COMPILED_PARAM_DEFAULTS_CACHE.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+        specs = self.parameter_specs()
+        return {name: spec["default"] for name, spec in specs.items()}
 
     @property
     def parameter_names(self) -> list[str]:
@@ -2256,15 +2285,32 @@ class Synth:
         notes: Sequence[NoteEvent],
         *,
         timeline: Timeline | None = None,
-        duration_beats: float | None = None,
-        duration_seconds: float | None = None,
-        tail_seconds: float = 0.0,
+        duration_beats: Annotated[
+            float | None, Param(min=0.0, unit="beats", description="Optional render length in beats")
+        ] = None,
+        duration_seconds: Annotated[
+            float | None, Param(min=0.0, unit="s", description="Optional render length in seconds")
+        ] = None,
+        tail_seconds: Annotated[
+            float, Param(min=0.0, unit="s", description="Extra decay tail appended after the last note")
+        ] = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         param_automation: Mapping[str, Any] | None = None,
         tuning: Any | None = None,
-        oversample: int | None = None,
-        slide_time_ms: float = 65.0,
+        oversample: Annotated[
+            int | None,
+            Param(
+                min=1,
+                max=4,
+                choices=(1, 2, 4),
+                unit="x",
+                description="Optional per-render oversampling override (1, 2, or 4)",
+            ),
+        ] = None,
+        slide_time_ms: Annotated[
+            float, Param(min=0.0, unit="ms", description="Default portamento/slide glide time")
+        ] = 65.0,
     ) -> AudioBuffer:
         """Render polyphonic `notes` into a canonical (2, N) float32 @ 48 kHz AudioBuffer.
 

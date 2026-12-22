@@ -7,10 +7,13 @@ EQ, VCA-style compressor, and optional subtle transformer warmth.
 
 from __future__ import annotations
 
+from typing import Annotated
+
 import numpy as np
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import Param
 
 
 def _biquad_peak(freq_hz: float, q: float, gain_db: float) -> np.ndarray:
@@ -119,26 +122,26 @@ def _vca_gain_curve(
 def console_strip(
     buf: AudioBuffer,
     *,
-    hpf_hz: float = 20.0,
-    lpf_hz: float = 20000.0,
-    low_db: float = 0.0,
-    low_mid_db: float = 0.0,
-    high_mid_db: float = 0.0,
-    high_db: float = 0.0,
-    low_hz: float = 80.0,
-    low_mid_hz: float = 250.0,
-    high_mid_hz: float = 2500.0,
-    high_hz: float = 10000.0,
-    low_mid_q: float = 0.9,
-    high_mid_q: float = 1.1,
-    threshold_db: float = -18.0,
-    ratio: float = 2.0,
-    attack_ms: float = 10.0,
-    release_ms: float = 100.0,
-    knee_db: float = 6.0,
-    makeup_db: float = 0.0,
-    warmth: float = 0.0,
-    mix: float = 1.0,
+    hpf_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="High-pass filter cutoff")] = 20.0,
+    lpf_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="Low-pass filter cutoff")] = 20000.0,
+    low_db: Annotated[float, Param(unit="dB", description="Low shelf EQ gain")] = 0.0,
+    low_mid_db: Annotated[float, Param(unit="dB", description="Low-mid peaking EQ gain")] = 0.0,
+    high_mid_db: Annotated[float, Param(unit="dB", description="High-mid peaking EQ gain")] = 0.0,
+    high_db: Annotated[float, Param(unit="dB", description="High shelf EQ gain")] = 0.0,
+    low_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="Low shelf frequency")] = 80.0,
+    low_mid_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="Low-mid band frequency")] = 250.0,
+    high_mid_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="High-mid band frequency")] = 2500.0,
+    high_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="High shelf frequency")] = 10000.0,
+    low_mid_q: Annotated[float, Param(min=0.1, unit="Q", description="Low-mid peaking Q")] = 0.9,
+    high_mid_q: Annotated[float, Param(min=0.1, unit="Q", description="High-mid peaking Q")] = 1.1,
+    threshold_db: Annotated[float, Param(unit="dB", description="VCA compressor threshold")] = -18.0,
+    ratio: Annotated[float, Param(min=1.0, unit="ratio", description="VCA compressor ratio")] = 2.0,
+    attack_ms: Annotated[float, Param(min=0.0, unit="ms", description="VCA compressor attack time")] = 10.0,
+    release_ms: Annotated[float, Param(min=0.0, unit="ms", description="VCA compressor release time")] = 100.0,
+    knee_db: Annotated[float, Param(min=0.0, unit="dB", description="Soft-knee width")] = 6.0,
+    makeup_db: Annotated[float, Param(unit="dB", description="Post-compressor makeup gain")] = 0.0,
+    warmth: Annotated[float, Param(min=-1.0, max=1.0, unit="ratio", description="Console harmonic warmth/saturation")] = 0.0,
+    mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet strip mix")] = 1.0,
 ) -> AudioBuffer:
     """Clean-room SSL/Harrison-style channel/bus strip.
 

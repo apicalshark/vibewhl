@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Annotated
 
 import numpy as np
 from scipy.signal import butter, fftconvolve, lfilter, lfilter_zi, sosfilt, sosfiltfilt
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import Param
 
 # (rt60_sec, pre_delay_ms, er_level, damping_hz, seed)
 REVERB_PRESETS: dict[str, tuple[float, float, float, float, int]] = {
@@ -124,9 +126,11 @@ def _generate_ir_cached(
 def generate_ir(
     preset: str = "concert_hall",
     *,
-    rt60_sec: float | None = None,
-    pre_delay_ms: float | None = None,
-    damping_hz: float | None = None,
+    rt60_sec: Annotated[float | None, Param(min=0.05, unit="s", description="Optional reverb decay time (RT60)")] = None,
+    pre_delay_ms: Annotated[float | None, Param(min=0.0, unit="ms", description="Optional pre-delay before wet onset")] = None,
+    damping_hz: Annotated[
+        float | None, Param(min=20.0, max=21600.0, unit="Hz", description="Optional high-frequency damping cutoff")
+    ] = None,
     true_stereo: bool = False,
 ) -> np.ndarray:
     """Return a writable copy of the cached generated impulse response."""
@@ -248,12 +252,12 @@ def convolve_reverb(
     buf: AudioBuffer,
     *,
     preset: str = "concert_hall",
-    wet: float = 0.28,
-    dry: float = 1.0,
-    rt60_sec: float | None = None,
-    pre_delay_ms: float | None = None,
-    hp_hz: float = 250.0,
-    lp_hz: float = 7500.0,
+    wet: Annotated[float, Param(min=0.0, unit="ratio", description="Wet reverb send level")] = 0.28,
+    dry: Annotated[float, Param(min=0.0, unit="ratio", description="Dry pass-through level")] = 1.0,
+    rt60_sec: Annotated[float | None, Param(min=0.05, unit="s", description="Optional reverb decay time (RT60)")] = None,
+    pre_delay_ms: Annotated[float | None, Param(min=0.0, unit="ms", description="Optional pre-delay before wet onset")] = None,
+    hp_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="Wet-return high-pass frequency")] = 250.0,
+    lp_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="Wet-return low-pass frequency")] = 7500.0,
     ir_path: str | Path | None = None,
     ir_name: str | None = None,
     true_stereo: bool = True,
@@ -427,13 +431,15 @@ def shimmer_reverb(
     buf: AudioBuffer,
     *,
     preset: str = "shimmer",
-    wet: float = 0.35,
-    dry: float = 1.0,
-    rt60_sec: float = 4.0,
-    shift_semitones: float = 12.0,
-    feedback: float = 0.55,
-    hp_hz: float = 180.0,
-    lp_hz: float = 8500.0,
+    wet: Annotated[float, Param(min=0.0, unit="ratio", description="Wet shimmer reverb level")] = 0.35,
+    dry: Annotated[float, Param(min=0.0, unit="ratio", description="Dry pass-through level")] = 1.0,
+    rt60_sec: Annotated[float, Param(min=0.5, max=30.0, unit="s", description="Reverb decay time (RT60)")] = 4.0,
+    shift_semitones: Annotated[
+        float, Param(min=-24.0, max=24.0, unit="semitones", description="Feedback pitch shift interval")
+    ] = 12.0,
+    feedback: Annotated[float, Param(min=0.0, max=0.78, unit="ratio", description="Shimmer feedback amount")] = 0.55,
+    hp_hz: Annotated[float, Param(min=20.0, max=2000.0, unit="Hz", description="Wet high-pass filter cutoff")] = 180.0,
+    lp_hz: Annotated[float, Param(min=500.0, max=20000.0, unit="Hz", description="Wet low-pass filter cutoff")] = 8500.0,
 ) -> AudioBuffer:
     """Faust-backed shimmer / supermassive lush reverb with pitch-shifted feedback.
 
@@ -472,13 +478,15 @@ def supermassive_reverb(
     buf: AudioBuffer,
     *,
     preset: str = "supermassive",
-    wet: float = 0.35,
-    dry: float = 1.0,
-    rt60_sec: float = 8.0,
-    shift_semitones: float = 12.0,
-    feedback: float = 0.55,
-    hp_hz: float = 180.0,
-    lp_hz: float = 8500.0,
+    wet: Annotated[float, Param(min=0.0, unit="ratio", description="Wet reverb level")] = 0.35,
+    dry: Annotated[float, Param(min=0.0, unit="ratio", description="Dry pass-through level")] = 1.0,
+    rt60_sec: Annotated[float, Param(min=0.5, max=30.0, unit="s", description="Reverb decay time (RT60)")] = 8.0,
+    shift_semitones: Annotated[
+        float, Param(min=-24.0, max=24.0, unit="semitones", description="Feedback pitch shift interval")
+    ] = 12.0,
+    feedback: Annotated[float, Param(min=0.0, max=0.85, unit="ratio", description="Feedback density amount")] = 0.55,
+    hp_hz: Annotated[float, Param(min=20.0, max=2000.0, unit="Hz", description="Wet high-pass filter cutoff")] = 180.0,
+    lp_hz: Annotated[float, Param(min=500.0, max=20000.0, unit="Hz", description="Wet low-pass filter cutoff")] = 8500.0,
 ) -> AudioBuffer:
     """Supermassive wall-of-sound preset (shimmer reverb with long true-stereo decay)."""
     return shimmer_reverb(

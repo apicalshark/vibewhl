@@ -7,11 +7,13 @@ stereo (2, N) float32 @ 48 kHz AudioBuffers.
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Annotated, Literal
 
 import numpy as np
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import Param
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.console import console_strip
 from vibewhl.fx.effects import note_value_to_seconds
@@ -33,9 +35,15 @@ __all__ = [
 def transient_shaper(
     buf: AudioBuffer,
     *,
-    attack: float = 0.35,
-    sustain: float = 0.0,
-    ceiling_db: float | None = None,
+    attack: Annotated[
+        float, Param(min=-1.0, max=1.0, unit="ratio", description="Attack transient boost (>0) or soften (<0)")
+    ] = 0.35,
+    sustain: Annotated[
+        float, Param(min=-1.0, max=1.0, unit="ratio", description="Sustain tail boost (>0) or tighten (<0)")
+    ] = 0.0,
+    ceiling_db: Annotated[
+        float | None, Param(unit="dBFS", description="Optional output peak guard ceiling")
+    ] = None,
 ) -> AudioBuffer:
     """Level-independent differential-envelope transient shaper.
 
@@ -90,13 +98,13 @@ def transient_shaper(
 def ducked_dark_echo(
     buf: AudioBuffer,
     *,
-    bpm: float = 120.0,
+    bpm: Annotated[float, Param(min=1.0, unit="BPM", description="Tempo in beats per minute")] = 120.0,
     note: str = "4n",
-    feedback: float = 0.35,
-    mix: float = 0.25,
-    hp_hz: float = 280.0,
-    lp_hz: float = 6000.0,
-    duck_amount: float = 0.40,
+    feedback: Annotated[float, Param(min=0.0, max=0.85, unit="ratio", description="Ping-pong feedback amount")] = 0.35,
+    mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Echo return wet level")] = 0.25,
+    hp_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="Wet high-pass filter cutoff")] = 280.0,
+    lp_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="Wet low-pass filter cutoff")] = 6000.0,
+    duck_amount: Annotated[float, Param(min=0.0, max=0.85, unit="ratio", description="Dry-signal envelope ducking depth")] = 0.40,
     wet_only: bool = False,
 ) -> AudioBuffer:
     """Tempo-synced dark filtered ping-pong echo that ducks cleanly under the dry signal.
@@ -140,9 +148,9 @@ def ducked_dark_echo(
 def de_harsh_eq(
     buf: AudioBuffer,
     *,
-    harsh_cut_db: float = -3.0,
-    mud_cut_db: float = -1.8,
-    cymbal_tame_db: float = -2.0,
+    harsh_cut_db: Annotated[float, Param(unit="dB", description="2.8 kHz ear-fatigue peak adjustment")] = -3.0,
+    mud_cut_db: Annotated[float, Param(unit="dB", description="300 Hz low-mid mud adjustment")] = -1.8,
+    cymbal_tame_db: Annotated[float, Param(unit="dB", description="9.5 kHz high-frequency sizzle adjustment")] = -2.0,
 ) -> AudioBuffer:
     """Studio anti-harshness EQ: carves 2.8 kHz ear-fatigue peak, 300 Hz mud, and 9.5 kHz fizz."""
     chain = (
@@ -158,10 +166,10 @@ def de_harsh_eq(
 
 
 def goal_knob(
-    name: str,
-    amount: float = 0.5,
+    name: Literal["warm", "brighter", "bass", "punch", "level", "dirty", "room", "echo", "de_harsh"],
+    amount: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="One-knob macro intensity")] = 0.5,
     *,
-    bpm: float = 120.0,
+    bpm: Annotated[float, Param(min=1.0, unit="BPM", description="Tempo for tempo-synced echo macro")] = 120.0,
 ) -> FXChain:
     """Return an FXChain implementing one of the 9 LYNX-inspired one-knob mixing macros.
 
@@ -412,7 +420,11 @@ CHANNEL_CHAIN_PRESETS: dict[str, Callable[[float], FXChain]] = {
 }
 
 
-def get_channel_chain(name: str, *, bpm: float = 120.0) -> FXChain:
+def get_channel_chain(
+    name: str,
+    *,
+    bpm: Annotated[float, Param(min=1.0, unit="BPM", description="Tempo for tempo-synced stages in the preset")] = 120.0,
+) -> FXChain:
     """Build one of the 12 LYNX-inspired anti-harshness channel/bus FX chains."""
     key = name.strip().lower().replace(" ", "_")
     if key not in CHANNEL_CHAIN_PRESETS:
