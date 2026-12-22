@@ -432,6 +432,12 @@ class SectionsLane:
         sec.mute = bool(mute)
         return sec
 
+    def remove_section(self, name: str) -> Section:
+        """Remove and return the named Section, raising KeyError if not found."""
+        sec = self.get(name)
+        self.sections.remove(sec)
+        return sec
+
     def reorder_sections(self, order: list[str]) -> SectionsLane:
         """Reorder sections to `order` (every section once) and pack `start_beat` contiguously."""
         if set(order) != {s.name for s in self.sections} or len(order) != len(
@@ -535,6 +541,32 @@ class ChordLane:
         return block
 
     add_block = add_chord
+
+    def remove_chord(self, chord: ChordBlock | float) -> ChordBlock:
+        """Remove and return a ChordBlock by object, index (int), or beat position (float)."""
+        if isinstance(chord, ChordBlock):
+            for i, b in enumerate(self.blocks):
+                if b is chord:
+                    return self.blocks.pop(i)
+            for i, b in enumerate(self.blocks):
+                if b == chord:
+                    return self.blocks.pop(i)
+            raise ValueError("ChordBlock not found in ChordLane")
+        if isinstance(chord, int) and not isinstance(chord, bool):
+            return self.blocks.pop(chord)
+        if isinstance(chord, float):
+            for i, b in enumerate(self.blocks):
+                if abs(b.start_beat - chord) <= 1e-9:
+                    return self.blocks.pop(i)
+            for i, b in enumerate(self.blocks):
+                if b.start_beat <= chord < b.end_beat:
+                    return self.blocks.pop(i)
+            raise KeyError(f"No chord block found at beat {chord}")
+        raise TypeError(
+            f"remove_chord() expected ChordBlock, int index, or float beat, got {type(chord).__name__}"
+        )
+
+    remove_block = remove_chord
 
     def block_at(self, beat: float) -> ChordBlock | None:
         for b in self.blocks:
@@ -926,6 +958,47 @@ class Playlist:
     def clips_for(self, track_name: str) -> list[Clip]:
         return list(self.clips_by_track.get(track_name, []))
 
+    def remove_clip(
+        self, track_name: str | Clip, clip: Clip | int | str | None = None
+    ) -> Clip:
+        """Remove and return `clip` (object or index) from `track_name`'s lane."""
+        if isinstance(track_name, Clip):
+            if not isinstance(clip, str):
+                raise TypeError(
+                    "remove_clip(clip, track_name) requires the track name as second argument"
+                )
+            track_name, clip = clip, track_name  # type: ignore[assignment]
+        if track_name not in self.clips_by_track:
+            raise KeyError(f"Unknown track '{track_name}' in Playlist")
+        lst = self.clips_by_track[track_name]
+        if isinstance(clip, int) and not isinstance(clip, bool):
+            return lst.pop(clip)
+        if isinstance(clip, Clip):
+            for i, c in enumerate(lst):
+                if c is clip:
+                    return lst.pop(i)
+            for i, c in enumerate(lst):
+                if c == clip:
+                    return lst.pop(i)
+            raise ValueError(f"Clip not found on track '{track_name}'")
+        raise TypeError(
+            f"remove_clip() expected a Clip or int index, got {type(clip).__name__}"
+        )
+
+    def clear_clips(self, track_name: str | None = None) -> int:
+        """Remove all clips for `track_name` (or all tracks if None); returns count removed."""
+        if track_name is None:
+            removed = sum(len(lst) for lst in self.clips_by_track.values())
+            for lst in self.clips_by_track.values():
+                lst.clear()
+            return removed
+        lst = self.clips_by_track.get(track_name)
+        if lst is None:
+            return 0
+        removed = len(lst)
+        lst.clear()
+        return removed
+
     def all_clips(self) -> list[tuple[str, Clip]]:
         out: list[tuple[str, Clip]] = []
         for track, clips in self.clips_by_track.items():
@@ -957,6 +1030,23 @@ class Playlist:
 
     def mute_section(self, name: str, mute: bool = True) -> Section:
         return self.sections.mute_section(name, mute=mute)  # type: ignore[attr-defined]
+
+    def remove_section(self, name: str, *, remove_clips: bool = False) -> Section:
+        """Remove and return the named Section; optionally drop clips/chords in its beat range."""
+        sec = self.sections.remove_section(name)  # type: ignore[attr-defined]
+        if remove_clips:
+            lo, hi = float(sec.start_beat), float(sec.end_beat)
+            for clips in self.clips_by_track.values():
+                clips[:] = [c for c in clips if not (lo <= float(c.start_beat) < hi)]
+            chord_lane: ChordLane = self.chord_lane  # type: ignore[assignment]
+            chord_lane.blocks = [
+                b for b in chord_lane.blocks if not (lo <= b.start_beat < hi)
+            ]
+        return sec
+
+    def remove_chord(self, chord: ChordBlock | float) -> ChordBlock:
+        """Remove and return a ChordBlock from the ChordLane."""
+        return self.chord_lane.remove_chord(chord)  # type: ignore[attr-defined]
 
     def duplicate_section(
         self, name: str, *, new_name: str | None = None, at_beat: float | None = None
