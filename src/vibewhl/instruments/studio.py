@@ -1,9 +1,9 @@
 """Professional Studio & Cinematic Instrument Bundle (`StudioBundle`).
 
-Renders dry, bus-ready studio stems from high-resolution SoundFonts (`SGM-V2.01.sf2`,
-`MuseScore_General.sf2`, `GeneralUser-GS.sf2`) and pure-Python multi-sample SFZ banks
-(`sso`, `vsco2-ce`, `salamander-piano`), with full MIDI CC (sustain pedal, modwheel,
-expression) and pitch-bend support.
+Renders dry, bus-ready studio stems from studio-grade SoundFonts (`MuseScore_General.sf2`,
+`GeneralUser-GS.sf2`, `FluidR3_GM.sf2`) and pure-Python multi-sample studio SFZ banks
+(`salamander-piano`, `vsco2-ce`, `vcsl`, `sm-drums`, `virtuosity-drums`, `jrhodes3c`, etc.),
+with full MIDI CC (sustain pedal, modwheel, expression) and pitch-bend support.
 
 By design, instruments render WITHOUT baked-in room reverb so every track can feed
 into a Session's shared Convolution Reverb / Delay Aux Buses for a cohesive mix.
@@ -18,7 +18,9 @@ import numpy as np
 
 from vibewhl.assets import (
     SFZ_BANK_REGISTRY,
+    STUDIO_SFZ_DEFAULTS,
     STUDIO_SOUNDFONT,
+    StudioRoleSpec,
     ensure_sfz_bank,
     ensure_soundfont,
     get_assets_dir,
@@ -155,6 +157,35 @@ class StudioBundle:
 
     # Friendly alias: substring lookup reads naturally as "get this patch".
     get_sfz_patch = resolve_sfz_patch
+
+    @staticmethod
+    def studio_roles() -> dict[str, StudioRoleSpec]:
+        """Return canonical studio instrument roles mapped to studio-tier SFZ banks."""
+        return dict(STUDIO_SFZ_DEFAULTS)
+
+    @staticmethod
+    def load_studio_instrument(
+        role: str,
+        *,
+        patch_query: str | None = None,
+        cache_dir: str | Path | None = None,
+    ) -> SFZInstrument:
+        """Load the default studio-tier multi-sample SFZ instrument for a musical role.
+
+        Examples: ``StudioBundle.load_studio_instrument("grand_piano")``,
+        ``StudioBundle.load_studio_instrument("acoustic_drums")``,
+        ``StudioBundle.load_studio_instrument("strings")``.
+        """
+        key = role.strip().lower()
+        if key not in STUDIO_SFZ_DEFAULTS:
+            valid = ", ".join(sorted(STUDIO_SFZ_DEFAULTS))
+            raise ValueError(f"Unknown studio role '{role}'. Available: {valid}")
+        spec = STUDIO_SFZ_DEFAULTS[key]
+        query = patch_query if patch_query is not None else spec.patch_query
+        found = StudioBundle.find_sfz_patch(spec.bank, query, cache_dir=cache_dir)
+        if found is not None:
+            return SFZInstrument(found)
+        return StudioBundle.load_sfz(spec.bank, "*.sfz", cache_dir=cache_dir)
 
     @staticmethod
     def load_sfz(
