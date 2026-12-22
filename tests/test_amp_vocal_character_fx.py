@@ -1,0 +1,469 @@
+"""Tests for standalone amp, cabinet IR, vocal DSP, and character modulation FX stages."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+from scipy import signal
+
+import vibewhl
+from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import effect_catalog
+from vibewhl.fx import (
+    AMP_MODELS,
+    CABINET_PRESETS,
+    FXChain,
+    cabinet_ir,
+    formant_shift,
+    generate_cabinet_ir,
+    guitar_amp,
+    pitch_correct,
+    rotary_speaker,
+    tape_delay,
+    vibrato,
+    vocoder,
+)
+
+
+def _sine_buf(freq_hz: float, duration_sec: float = 0.5, amp: float = 0.5) -> AudioBuffer:
+    n = round(duration_sec * SAMPLE_RATE)
+    t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
+    s = (amp * np.sin(2.0 * np.pi * freq_hz * t)).astype(np.float32)
+    return AudioBuffer(np.vstack([s, s]))
+
+
+def _noise_buf(duration_sec: float = 0.5, amp: float = 0.25, seed: int = 42) -> AudioBuffer:
+    rng = np.random.default_rng(seed)
+    n = round(duration_sec * SAMPLE_RATE)
+    data = rng.uniform(-amp, amp, size=(2, n)).astype(np.float32)
+    return AudioBuffer(data)
+
+
+def _band_rms(buf: AudioBuffer, lo_hz: float, hi_hz: float) -> float:
+    sos = signal.butter(4, [lo_hz, hi_hz], btype="bandpass", fs=SAMPLE_RATE, output="sos")
+    filt = signal.sosfilt(sos, buf.data.astype(np.float64), axis=1)
+    return float(np.sqrt(np.mean(filt**2)))
+
+
+def _estimate_f0_fft(buf: AudioBuffer, fmin: float = 80.0, fmax: float = 1200.0) -> float:
+    x = 0.5 * (buf.data[0].astype(np.float64) + buf.data[1].astype(np.float64))
+    # Trim edges slightly to avoid boundary transients
+    trim = min(x.size // 8, 2048)
+    if x.size > 2 * trim + 1024:
+        x = x[trim:-trim]
+    win = np.hanning(x.size)
+    n_fft = 1 << int(np.ceil(np.log2(max(4096, x.size * 2))))
+    spec = np.abs(np.fft.rfft(x * win, n=n_fft))
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / SAMPLE_RATE)
+    mask = (freqs >= fmin) & (freqs <= fmax)
+    sub_freqs = freqs[mask]
+    sub_spec = spec[mask]
+    return float(sub_freqs[int(np.argmax(sub_spec))])
+
+
+def _thd_ratio(buf: AudioBuffer, fundamental_hz: float) -> float:
+    """Measure non-fundamental harmonic energy ratio for a steady sine input."""
+    x = buf.data[0].astype(np.float64)
+    trim = x.size // 6
+    x = x[trim:-trim]
+    win = np.hanning(x.size)
+    spec = np.abs(np.fft.rfft(x * win)) ** 2
+    freqs = np.fft.rfftfreq(x.size, d=1.0 / SAMPLE_RATE)
+    fund_mask = np.abs(freqs - fundamental_hz) <= 25.0
+    harm_mask = (freqs > fundamental_hz + 35.0) & (freqs <= fundamental_hz * 10.0)
+    fund_e = float(np.sum(spec[fund_mask]))
+    harm_e = float(np.sum(spec[harm_mask]))
+    return float(np.sqrt(harm_e / max(fund_e, 1e-18)))
+
+
+# ---------------------------------------------------------------------------
+# 1. Canonical contract & empty buffer safety
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [
+        lambda b: guitar_amp(b),
+        lambda b: cabinet_ir(b),
+        lambda b: vocoder(b),
+        lambda b: pitch_correct(b),
+        lambda b: formant_shift(b, semitones=-2.0),
+        lambda b: tape_delay(b),
+        lambda b: rotary_speaker(b),
+        lambda b: vibrato(b),
+    ],
+)
+def test_all_new_stages_handle_empty_and_canonical_buffers(fn) -> None:
+    empty = AudioBuffer.silence(0)
+    out_empty = fn(empty)
+    assert out_empty.shape == (2, 0)
+    assert out_empty.data.dtype == np.float32
+    assert out_empty.sample_rate == SAMPLE_RATE
+
+    tone = _sine_buf(220.0, duration_sec=0.15)
+    out = fn(tone)
+    assert out.shape == tone.shape
+    assert out.data.dtype == np.float32
+    assert out.sample_rate == SAMPLE_RATE
+    assert np.all(np.isfinite(out.data))
+
+
+# ---------------------------------------------------------------------------
+# 2. Guitar Amp & Cabinet IR
+# ---------------------------------------------------------------------------
+
+
+def test_guitar_amp_models_add_harmonic_saturation() -> None:
+    dry = _sine_buf(220.0, duration_sec=0.4, amp=0.4)
+    dry_thd = _thd_ratio(dry, 220.0)
+    assert dry_thd < 0.01
+
+    thds: dict[str, float] = {}
+    for model in AMP_MODELS:
+        out = guitar_amp(dry, model=model, gain=0.75)  # type: ignore[arg-type]
+        assert out.shape == dry.shape
+        assert np.all(np.isfinite(out.data))
+        thds[model] = _thd_ratio(out, 220.0)
+        assert thds[model] > dry_thd + 0.02, f"{model} did not add measurable harmonic saturation"
+
+    assert thds["modern_high_gain"] > thds["clean_twin"]
+
+
+def test_guitar_amp_4x_oversampling_suppresses_aliasing() -> None:
+    # A high-frequency 5200 Hz sine heavily driven creates harmonics > Nyquist (24 kHz)
+    # that fold back into sub-5200 Hz frequencies without oversampling.
+    high_tone = _sine_buf(5200.0, duration_sec=0.35, amp=0.6)
+    out_1x = guitar_amp(high_tone, model="modern_high_gain", gain=0.95, oversample=1)
+    out_4x = guitar_amp(high_tone, model="modern_high_gain", gain=0.95, oversample=4)
+
+    def _sub_fundamental_alias_ratio(buf: AudioBuffer) -> float:
+        x = buf.data[0].astype(np.float64)[2048:-2048]
+        spec = np.abs(np.fft.rfft(x * np.hanning(x.size))) ** 2
+        freqs = np.fft.rfftfreq(x.size, d=1.0 / SAMPLE_RATE)
+        # All energy between 200 Hz and 4800 Hz is strictly non-harmonic aliasing!
+        alias_e = float(np.sum(spec[(freqs >= 200.0) & (freqs <= 4800.0)]))
+        fund_e = float(np.sum(spec[np.abs(freqs - 5200.0) <= 100.0]))
+        return alias_e / max(fund_e, 1e-18)
+
+    alias_1x = _sub_fundamental_alias_ratio(out_1x)
+    alias_4x = _sub_fundamental_alias_ratio(out_4x)
+    assert alias_4x < alias_1x * 0.25, f"Expected 4x oversampling to suppress aliasing ({alias_4x} vs {alias_1x})"
+
+
+def test_guitar_amp_tone_stack_and_validation() -> None:
+    noise = _noise_buf(duration_sec=0.4, amp=0.2)
+    bass_boosted = guitar_amp(noise, model="british_crunch", gain=0.3, bass=1.0, treble=0.0)
+    treble_boosted = guitar_amp(noise, model="british_crunch", gain=0.3, bass=0.0, treble=1.0)
+
+    low_b = _band_rms(bass_boosted, 80.0, 220.0)
+    high_b = _band_rms(bass_boosted, 2500.0, 6000.0)
+    low_t = _band_rms(treble_boosted, 80.0, 220.0)
+    high_t = _band_rms(treble_boosted, 2500.0, 6000.0)
+
+    assert (low_b / max(high_b, 1e-9)) > (low_t / max(high_t, 1e-9)) * 2.0
+
+    # mix=0.0 is dry bypass
+    bypass = guitar_amp(noise, model="british_crunch", gain=0.9, mix=0.0)
+    assert np.allclose(bypass.data, noise.data, atol=1e-6)
+
+    with pytest.raises(ValueError, match="Unknown guitar_amp model"):
+        guitar_amp(noise, model="unknown_amp")  # type: ignore[arg-type]
+
+
+def test_cabinet_ir_presets_attenuate_above_5khz_and_load_custom_wav(tmp_path: Path) -> None:
+    noise = _noise_buf(duration_sec=0.5, amp=0.3)
+
+    for preset in ("1x12_open", "2x12_combo", "4x12_vintage"):
+        ir = generate_cabinet_ir(preset)
+        assert ir.shape[0] == 2
+        assert ir.dtype == np.float32
+        out = cabinet_ir(noise, preset=preset)
+        assert out.shape == noise.shape
+        mid_e = _band_rms(out, 400.0, 2200.0)
+        hi_e = _band_rms(out, 5500.0, 14000.0)
+        # Guitar speaker cabinets strongly roll off fizzy frequencies above 5 kHz (>12 dB)
+        atten_db = 20.0 * np.log10(max(hi_e, 1e-12) / max(mid_e, 1e-12))
+        assert atten_db < -12.0, f"{preset} high-freq attenuation only {atten_db:.1f} dB"
+
+    # Bass cab retains more sub/low-end than 1x12 open guitar cab
+    bass_out = cabinet_ir(noise, preset="8x10_bass")
+    open_out = cabinet_ir(noise, preset="1x12_open")
+    assert _band_rms(bass_out, 45.0, 100.0) > _band_rms(open_out, 45.0, 100.0) * 1.5
+
+    # Custom .wav IR loading via AudioBuffer.load_wav
+    ir_len = 256
+    delay_samples = 64
+    custom_ir = np.zeros((2, ir_len), dtype=np.float32)
+    custom_ir[:, delay_samples] = 1.0
+    ir_file = tmp_path / "custom_cab.wav"
+    AudioBuffer(custom_ir).save_wav(ir_file)
+
+    imp = np.zeros((2, 1024), dtype=np.float32)
+    imp[:, 10] = 0.8
+    out_custom = cabinet_ir(AudioBuffer(imp), ir_path=ir_file)
+    peak_idx = int(np.argmax(np.abs(out_custom.data[0])))
+    assert peak_idx == 10 + delay_samples
+
+    with pytest.raises(ValueError, match="Unknown cabinet_ir preset"):
+        cabinet_ir(noise, preset="nonexistent_cab")
+
+
+# ---------------------------------------------------------------------------
+# 3. Vocal DSP: Vocoder, Pitch Correct, Formant Shift
+# ---------------------------------------------------------------------------
+
+
+def test_vocoder_transfers_envelope_and_handles_edge_cases() -> None:
+    dur = 0.6
+    n = round(dur * SAMPLE_RATE)
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+
+    # Modulator: 1000 Hz tone active in first half, silent in second half
+    mod_env = np.where(t < 0.3, 1.0, 0.0)
+    mod_sig = (0.5 * mod_env * np.sin(2.0 * np.pi * 1000.0 * t)).astype(np.float32)
+    mod_buf = AudioBuffer(np.vstack([mod_sig, mod_sig]))
+
+    # Steady broadband carrier
+    car_buf = _noise_buf(duration_sec=dur, amp=0.35, seed=7)
+
+    out = vocoder(mod_buf, carrier=car_buf, bands=24, attack_ms=4.0, release_ms=15.0)
+    assert out.shape == mod_buf.shape
+    assert np.all(np.isfinite(out.data))
+
+    # First half (active modulator) must have much higher energy than late second half (silent modulator)
+    active_rms = float(np.sqrt(np.mean(out.data[:, int(0.05 * SAMPLE_RATE) : int(0.28 * SAMPLE_RATE)] ** 2)))
+    silent_rms = float(np.sqrt(np.mean(out.data[:, int(0.42 * SAMPLE_RATE) :] ** 2)))
+    assert active_rms > silent_rms * 8.0
+
+    # Band-focused transfer: output energy should concentrate near 1000 Hz rather than 4000 Hz
+    near_1k = _band_rms(out, 700.0, 1400.0)
+    near_4k = _band_rms(out, 3000.0, 5500.0)
+    assert near_1k > near_4k * 3.0
+
+    # Formant band shift moves spectral energy upward
+    out_shifted = vocoder(mod_buf, carrier=car_buf, bands=24, formant_shift_bands=5.0)
+    assert _band_rms(out_shifted, 1500.0, 4500.0) > _band_rms(out, 1500.0, 4500.0)
+
+    # Internal carriers (16 and 32 bands)
+    for mode in ("saw", "noise", "saw_noise"):
+        out_int = vocoder(mod_buf, carrier=mode, bands=16)  # type: ignore[arg-type]
+        assert out_int.shape == mod_buf.shape
+        assert np.all(np.isfinite(out_int.data))
+    out_32 = vocoder(mod_buf, carrier="saw", bands=32)
+    assert out_32.shape == mod_buf.shape
+
+    # Edge cases: silent modulator, shorter carrier, longer carrier, empty carrier
+    silent_out = vocoder(AudioBuffer.silence(n), carrier=car_buf)
+    assert np.allclose(silent_out.data, 0.0)
+
+    short_car = _noise_buf(duration_sec=0.2, amp=0.3)
+    long_car = _noise_buf(duration_sec=1.0, amp=0.3)
+    assert vocoder(mod_buf, carrier=short_car).shape == mod_buf.shape
+    assert vocoder(mod_buf, carrier=long_car).shape == mod_buf.shape
+    assert np.allclose(vocoder(mod_buf, carrier=AudioBuffer.silence(0)).data, 0.0)
+
+
+def test_pitch_correct_quantizes_detuned_tone_and_bypasses_unvoiced() -> None:
+    # 455 Hz is ~58 cents sharp of A4 (440 Hz). In C major (which contains A4=440 Hz,
+    # and NOT A#4=466.16 Hz), nearest scale note is A4 = 440.0 Hz.
+    detuned = _sine_buf(455.0, duration_sec=0.6, amp=0.45)
+    corrected = pitch_correct(detuned, key="C", scale="major", retune_speed=1.0, humanize=0.0)
+    assert corrected.shape == detuned.shape
+    assert np.all(np.isfinite(corrected.data))
+
+    f0_before = _estimate_f0_fft(detuned)
+    f0_after = _estimate_f0_fft(corrected)
+    assert abs(f0_after - 440.0) < abs(f0_before - 440.0) * 0.4
+    assert abs(f0_after - 440.0) < 6.0
+
+    # C minor contains Eb4 (311.13 Hz) and F4 (349.23 Hz), NOT E4 (329.63 Hz).
+    # A 322 Hz tone is closer to Eb4 (311.13 Hz) than F4 (349.23 Hz).
+    detuned_cmin = _sine_buf(322.0, duration_sec=0.6, amp=0.45)
+    corrected_cmin = pitch_correct(detuned_cmin, key="C", scale="minor", retune_speed=1.0)
+    f0_cmin = _estimate_f0_fft(corrected_cmin)
+    assert abs(f0_cmin - 311.13) < abs(322.0 - 311.13) * 0.5
+
+    # Unvoiced consonant / breath (high-frequency noise) should pass through without glitches
+    noise = _noise_buf(duration_sec=0.4, amp=0.2, seed=123)
+    sos_hp = signal.butter(4, 3000.0, btype="highpass", fs=SAMPLE_RATE, output="sos")
+    breath = AudioBuffer(signal.sosfilt(sos_hp, noise.data, axis=1).astype(np.float32))
+    breath_out = pitch_correct(breath, key="C", scale="minor", retune_speed=0.9)
+    assert breath_out.shape == breath.shape
+    assert np.all(np.isfinite(breath_out.data))
+    # Unvoiced frames are bypassed cleanly so RMS stays very close to input
+    in_rms = float(np.sqrt(np.mean(breath.data**2)))
+    out_rms = float(np.sqrt(np.mean(breath_out.data**2)))
+    assert abs(out_rms - in_rms) / max(in_rms, 1e-9) < 0.15
+
+
+def test_formant_shift_warps_spectral_envelope_without_changing_f0() -> None:
+    # Synthesize a vowel-like harmonic stack at F0 = 150 Hz shaped by a resonant formant at 1000 Hz.
+    dur = 0.5
+    n = round(dur * SAMPLE_RATE)
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    f0 = 150.0
+    sig = np.zeros(n, dtype=np.float64)
+    for h in range(1, 35):
+        fh = f0 * h
+        # Gaussian formant peak around 1000 Hz
+        gain = np.exp(-0.5 * ((fh - 1000.0) / 220.0) ** 2) + 0.08 / np.sqrt(h)
+        sig += gain * np.sin(2.0 * np.pi * fh * t)
+    sig = (sig / np.max(np.abs(sig)) * 0.45).astype(np.float32)
+    vowel = AudioBuffer(np.vstack([sig, sig]))
+
+    shifted_up = formant_shift(vowel, semitones=5.0)
+    shifted_down = formant_shift(vowel, semitones=-5.0)
+
+    def _spectral_centroid(buf: AudioBuffer) -> float:
+        x = buf.data[0].astype(np.float64)[2048:-2048]
+        mag = np.abs(np.fft.rfft(x * np.hanning(x.size)))
+        freqs = np.fft.rfftfreq(x.size, d=1.0 / SAMPLE_RATE)
+        mask = (freqs >= 250.0) & (freqs <= 4500.0)
+        return float(np.sum(freqs[mask] * mag[mask]) / max(np.sum(mag[mask]), 1e-12))
+
+    c_orig = _spectral_centroid(vowel)
+    c_up = _spectral_centroid(shifted_up)
+    c_down = _spectral_centroid(shifted_down)
+    assert c_up > c_orig + 120.0
+    assert c_down < c_orig - 120.0
+
+    # Fundamental F0 (150 Hz) must remain unchanged!
+    assert abs(_estimate_f0_fft(shifted_up, fmin=100.0, fmax=220.0) - f0) < 3.0
+    assert abs(_estimate_f0_fft(shifted_down, fmin=100.0, fmax=220.0) - f0) < 3.0
+
+
+# ---------------------------------------------------------------------------
+# 4. Character Modulation & Tape Delay: tape_delay, rotary_speaker, vibrato
+# ---------------------------------------------------------------------------
+
+
+def test_tape_delay_echoes_and_high_feedback_stability() -> None:
+    # Short impulse burst at t=0.05s; echo should appear at t=0.05 + 0.15 = 0.20s
+    n = round(1.0 * SAMPLE_RATE)
+    arr = np.zeros((2, n), dtype=np.float32)
+    burst_start = round(0.05 * SAMPLE_RATE)
+    burst_len = round(0.02 * SAMPLE_RATE)
+    t_b = np.arange(burst_len, dtype=np.float32) / SAMPLE_RATE
+    burst = (0.6 * np.sin(2.0 * np.pi * 600.0 * t_b) * np.hanning(burst_len)).astype(np.float32)
+    arr[:, burst_start : burst_start + burst_len] = burst
+    buf = AudioBuffer(arr)
+
+    out = tape_delay(buf, delay_seconds=0.15, feedback=0.5, wow=0.35, flutter=0.2, saturation=0.4, mix=0.5)
+    assert out.shape == buf.shape
+    assert np.all(np.isfinite(out.data))
+    # Verify echo energy around 0.20s
+    echo_slice = out.data[:, round(0.19 * SAMPLE_RATE) : round(0.24 * SAMPLE_RATE)]
+    assert float(np.sqrt(np.mean(echo_slice**2))) > 0.02
+
+    # High feedback stability test (feedback=0.98 must remain finite and bounded)
+    hot = tape_delay(
+        _sine_buf(440.0, duration_sec=1.0, amp=0.8),
+        delay_seconds=0.08,
+        feedback=0.98,
+        wow=0.5,
+        flutter=0.4,
+        saturation=0.7,
+        mix=1.0,
+    )
+    assert np.all(np.isfinite(hot.data))
+    assert float(np.max(np.abs(hot.data))) < 5.0
+
+
+def test_rotary_speaker_stereo_modulation_and_presets() -> None:
+    # Rich organ-like chord (low + high components across the 800 Hz crossover)
+    n = round(0.8 * SAMPLE_RATE)
+    t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
+    organ = (
+        0.25 * np.sin(2.0 * np.pi * 220.0 * t)
+        + 0.25 * np.sin(2.0 * np.pi * 1320.0 * t)
+    ).astype(np.float32)
+    buf = AudioBuffer(np.vstack([organ, organ]))
+
+    for speed in ("slow", "fast", 3.5):
+        out = rotary_speaker(buf, speed=speed)  # type: ignore[arg-type]
+        assert out.shape == buf.shape
+        assert np.all(np.isfinite(out.data))
+        # Stereo horn/drum panning creates L/R difference from dual-mono input
+        lr_diff = float(np.sqrt(np.mean((out.data[0] - out.data[1]) ** 2)))
+        assert lr_diff > 0.02
+
+    with pytest.raises(ValueError, match="Unknown rotary_speaker speed"):
+        rotary_speaker(buf, speed="turbo")  # type: ignore[arg-type]
+
+
+def test_vibrato_pitch_modulation_and_stereo_phase() -> None:
+    tone = _sine_buf(440.0, duration_sec=0.8, amp=0.5)
+    out = vibrato(tone, rate_hz=6.0, depth_cents=60.0, stereo_phase_deg=90.0, mix=1.0)
+    assert out.shape == tone.shape
+    assert np.all(np.isfinite(out.data))
+
+    # Vibrato creates FM sidebands around 440 Hz (at 440 +/- 6 Hz, 440 +/- 12 Hz)
+    x = out.data[0].astype(np.float64)[4096:-4096]
+    spec = np.abs(np.fft.rfft(x * np.hanning(x.size))) ** 2
+    freqs = np.fft.rfftfreq(x.size, d=1.0 / SAMPLE_RATE)
+    sideband_e = float(np.sum(spec[(freqs >= 420.0) & (freqs <= 460.0) & (np.abs(freqs - 440.0) > 3.0)]))
+    carrier_e = float(np.sum(spec[np.abs(freqs - 440.0) <= 3.0]))
+    assert sideband_e > carrier_e * 0.1
+
+    # Stereo phase offset produces distinct L and R channels
+    assert float(np.sqrt(np.mean((out.data[0] - out.data[1]) ** 2))) > 0.05
+
+    # Zero depth is clean dry passthrough
+    dry_pass = vibrato(tone, depth_cents=0.0)
+    assert np.allclose(dry_pass.data, tone.data, atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 5. FXChain integration, exports, and effect_catalog discovery
+# ---------------------------------------------------------------------------
+
+
+def test_fxchain_user_scenarios_and_catalog_exports() -> None:
+    tone = _sine_buf(220.0, duration_sec=0.35, amp=0.4)
+    pad = _noise_buf(duration_sec=0.35, amp=0.25)
+
+    # Scenario 1: Re-amping through guitar_amp + cabinet_ir
+    amp_chain = (
+        FXChain()
+        .guitar_amp(model="british_crunch", gain=0.7, bass=0.5, mid=0.6, treble=0.6)
+        .cabinet_ir(preset="4x12_vintage")
+    )
+    reamped = amp_chain.process(tone)
+    assert reamped.shape == tone.shape
+    assert np.all(np.isfinite(reamped.data))
+
+    # Scenario 2: Vocal & character FX chain
+    vocal_chain = (
+        FXChain()
+        .pitch_correct(key="C", scale="minor", retune_speed=0.8)
+        .formant_shift(semitones=-2.0)
+        .vocoder(carrier=pad, bands=24)
+        .tape_delay(wow=0.35, flutter=0.2, saturation=0.4)
+        .rotary_speaker()
+        .vibrato()
+    )
+    processed = vocal_chain.process(tone)
+    assert processed.shape == tone.shape
+    assert np.all(np.isfinite(processed.data))
+
+    # Exports & effect_catalog discovery
+    expected_names = (
+        "guitar_amp",
+        "cabinet_ir",
+        "vocoder",
+        "pitch_correct",
+        "formant_shift",
+        "tape_delay",
+        "rotary_speaker",
+        "vibrato",
+    )
+    cat = effect_catalog()
+    for name in expected_names:
+        assert name in vibewhl.__all__
+        assert hasattr(vibewhl, name)
+        assert hasattr(vibewhl.fx, name)
+        assert name in cat
+    assert CABINET_PRESETS == ("1x12_open", "2x12_combo", "4x12_vintage", "8x10_bass")

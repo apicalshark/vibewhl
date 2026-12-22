@@ -1225,3 +1225,302 @@ def future_bass_wobble(
     wet = _wobble_lp_run(x, fc, q_val)
     out = (x * (1.0 - wet_mask[np.newaxis, :]) + wet * wet_mask[np.newaxis, :]) * amp_env[np.newaxis, :]
     return AudioBuffer(out.astype(np.float32, copy=False))
+
+
+def _cubic_hermite_read(x: np.ndarray, read_pos: np.ndarray) -> np.ndarray:
+    """Vectorized 4-point cubic Hermite fractional-delay interpolation for `(2, N)` audio."""
+    n = x.shape[1]
+    pos = np.clip(read_pos, 0.0, float(n - 1))
+    i1 = np.floor(pos).astype(np.int64)
+    frac = pos - i1
+    i0 = np.clip(i1 - 1, 0, n - 1)
+    i2 = np.clip(i1 + 1, 0, n - 1)
+    i3 = np.clip(i1 + 2, 0, n - 1)
+
+    y = np.empty_like(x)
+    for ch in range(2):
+        p0 = x[ch, i0]
+        p1 = x[ch, i1]
+        p2 = x[ch, i2]
+        p3 = x[ch, i3]
+        c0 = p1
+        c1 = 0.5 * (p2 - p0)
+        c2 = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3
+        c3 = 0.5 * (p3 - p0) + 1.5 * (p1 - p2)
+        y[ch] = ((c3 * frac + c2) * frac + c1) * frac + c0
+    return y
+
+
+def _tape_delay_kernel(
+    x_in: np.ndarray,
+    dly: np.ndarray,
+    fb_val: float,
+    sat_drive: float,
+    sat_norm: float,
+    lp_a: float,
+    hp_a: float,
+    buf_size: int,
+) -> np.ndarray:
+    n = x_in.shape[1]
+    y = np.empty((2, n), dtype=np.float64)
+    line = np.zeros((2, buf_size), dtype=np.float64)
+    lp_state = np.zeros(2, dtype=np.float64)
+    hp_prev_in = np.zeros(2, dtype=np.float64)
+    hp_prev_out = np.zeros(2, dtype=np.float64)
+
+    for i in range(n):
+        w = i % buf_size
+        for ch in range(2):
+            rp = float(i) - dly[ch, i]
+            if rp < 0.0:
+                delayed = 0.0
+            else:
+                i0 = int(np.floor(rp)) % buf_size
+                i1 = (i0 + 1) % buf_size
+                frac = rp - np.floor(rp)
+                delayed = (1.0 - frac) * line[ch, i0] + frac * line[ch, i1]
+
+            # 1-pole LP damping in feedback path
+            lp_val = (1.0 - lp_a) * delayed + lp_a * lp_state[ch]
+            lp_state[ch] = lp_val
+
+            # 1-pole HP DC/rumble damping in feedback path
+            hp_val = hp_a * (hp_prev_out[ch] + lp_val - hp_prev_in[ch])
+            hp_prev_in[ch] = lp_val
+            hp_prev_out[ch] = hp_val
+
+            # Soft analog tape saturation in feedback loop (keeps high feedback bounded)
+            sat_val = np.tanh(hp_val * sat_drive) * sat_norm
+            y[ch, i] = sat_val
+            line[ch, w] = x_in[ch, i] + fb_val * sat_val
+    return y
+
+
+def tape_delay(
+    buf: AudioBuffer,
+    *,
+    delay_seconds: float = 0.35,
+    feedback: float = 0.45,
+    wow: float = 0.25,
+    flutter: float = 0.15,
+    saturation: float = 0.35,
+    lp_hz: float = 4800.0,
+    hp_hz: float = 160.0,
+    mix: float = 0.35,
+) -> AudioBuffer:
+    """Analog tape echo with dual-LFO wow/flutter, in-loop tape saturation, and LP/HP damping.
+
+    Args:
+        buf: Canonical `(2, N)` float32 48 kHz input buffer.
+        delay_seconds: Base echo delay time in seconds.
+        feedback: Echo feedback in `0.0..0.98` (bounded safely by in-loop tape saturation).
+        wow: Slow tape transport pitch warble (~0.55 Hz) in `0.0..1.0`.
+        flutter: Fast tape capstan flutter (~6.8 Hz) in `0.0..1.0`.
+        saturation: Analog tape head saturation in `0.0..1.0`.
+        lp_hz: High-frequency tape damping cutoff in Hz.
+        hp_hz: Low-frequency rumble/DC damping cutoff in Hz.
+        mix: Dry/wet blend in `0.0..1.0`.
+    """
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+
+    n = buf.num_samples
+    x = buf.data.astype(np.float64)
+    m = float(np.clip(mix, 0.0, 1.0))
+    if m <= 0.0:
+        return AudioBuffer(buf.data.copy())
+
+    base_sec = float(np.clip(delay_seconds, 0.01, 2.5))
+    fb = float(np.clip(feedback, 0.0, 0.98))
+    w_amt = float(np.clip(wow, 0.0, 1.0))
+    f_amt = float(np.clip(flutter, 0.0, 1.0))
+    sat = float(np.clip(saturation, 0.0, 1.0))
+
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    # Dual-LFO wow (~0.55 Hz) + flutter (~6.8 Hz) with subtle stereo tape-head phase offset
+    wow_excursion = w_amt * 0.004  # up to +/-4.0 ms
+    flutter_excursion = f_amt * 0.00065  # up to +/-0.65 ms
+
+    dly_l = (
+        base_sec
+        + wow_excursion * np.sin(2.0 * np.pi * 0.55 * t)
+        + flutter_excursion * np.sin(2.0 * np.pi * 6.8 * t)
+    ) * SAMPLE_RATE
+    dly_r = (
+        base_sec
+        + wow_excursion * np.sin(2.0 * np.pi * 0.55 * t + 0.45)
+        + flutter_excursion * np.sin(2.0 * np.pi * 6.8 * t + 0.9)
+    ) * SAMPLE_RATE
+    delays = np.maximum(1.0, np.vstack([dly_l, dly_r]))
+
+    lp_fc = float(np.clip(lp_hz, 300.0, SAMPLE_RATE * 0.45))
+    hp_fc = float(np.clip(hp_hz, 20.0, min(lp_fc * 0.5, 4000.0)))
+    lp_a = float(np.exp(-2.0 * np.pi * lp_fc / SAMPLE_RATE))
+    hp_a = float(np.exp(-2.0 * np.pi * hp_fc / SAMPLE_RATE))
+
+    sat_drive = 1.0 + sat * 3.5
+    # Guarantee unity-or-less small-signal loop gain so high feedback saturates warmly without exploding.
+    sat_norm = 1.0 / max(1.0, float(np.tanh(sat_drive)))
+    if sat_drive * sat_norm > 1.0:
+        sat_norm = 1.0 / sat_drive
+
+    buf_size = int(np.ceil(float(delays.max()))) + 4
+    kernel = _get_jit_kernel(_tape_delay_kernel)
+    wet = kernel(
+        np.ascontiguousarray(x, dtype=np.float64),
+        np.ascontiguousarray(delays, dtype=np.float64),
+        fb,
+        sat_drive,
+        sat_norm,
+        lp_a,
+        hp_a,
+        buf_size,
+    )
+    return _wet_dry(x, wet, m)
+
+
+def rotary_speaker(
+    buf: AudioBuffer,
+    *,
+    speed: Literal["slow", "fast"] | float = "fast",
+    horn_rate_hz: float | None = None,
+    drum_rate_hz: float | None = None,
+    crossover_hz: float = 800.0,
+    doppler_depth: float = 0.5,
+    am_depth: float = 0.45,
+    stereo_width: float = 0.85,
+    mix: float = 1.0,
+) -> AudioBuffer:
+    """Split-band Leslie-style rotary speaker with horn/drum Doppler pitch shift and AM stereo panning.
+
+    Args:
+        buf: Canonical `(2, N)` float32 48 kHz input buffer.
+        speed: Preset `"slow"` (Chorale) or `"fast"` (Tremolo), or numeric horn speed in Hz.
+        horn_rate_hz: Optional explicit high-frequency horn rotation rate in Hz.
+        drum_rate_hz: Optional explicit low-frequency drum rotation rate in Hz.
+        crossover_hz: Split frequency between bass drum and treble horn in Hz.
+        doppler_depth: Fractional-delay Doppler modulation depth in `0.0..1.0`.
+        am_depth: Directional microphone amplitude-modulation depth in `0.0..1.0`.
+        stereo_width: Stereo microphone phase separation in `0.0..1.0`.
+        mix: Dry/wet blend in `0.0..1.0`.
+    """
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+
+    m = float(np.clip(mix, 0.0, 1.0))
+    if m <= 0.0:
+        return AudioBuffer(buf.data.copy())
+
+    if isinstance(speed, str):
+        sp = speed.strip().lower()
+        if sp == "slow":
+            default_horn, default_drum = 0.8, 0.65
+        elif sp == "fast":
+            default_horn, default_drum = 6.2, 5.4
+        else:
+            raise ValueError(f"Unknown rotary_speaker speed '{speed}'. Valid: 'slow', 'fast', or float Hz")
+    else:
+        default_horn = float(np.clip(float(speed), 0.05, 20.0))
+        default_drum = default_horn * 0.85
+
+    h_rate = float(np.clip(horn_rate_hz if horn_rate_hz is not None else default_horn, 0.05, 20.0))
+    d_rate = float(np.clip(drum_rate_hz if drum_rate_hz is not None else default_drum, 0.05, 20.0))
+    fc = float(np.clip(crossover_hz, 150.0, 4000.0))
+    dopp = float(np.clip(doppler_depth, 0.0, 1.0))
+    am = float(np.clip(am_depth, 0.0, 1.0))
+    width = float(np.clip(stereo_width, 0.0, 1.0))
+
+    n = buf.num_samples
+    x = buf.data.astype(np.float64)
+    idx = np.arange(n, dtype=np.float64)
+    t = idx / SAMPLE_RATE
+
+    # Split into low (drum) and high (horn) bands
+    sos_lp = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+    sos_hp = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
+    drum_band = signal.sosfilt(sos_lp, x, axis=1)
+    horn_band = signal.sosfilt(sos_hp, x, axis=1)
+
+    phase_offset = np.pi * 0.5 * width
+
+    # Horn rotor: wider Doppler delay excursion + directional AM panning
+    horn_ph_l = 2.0 * np.pi * h_rate * t
+    horn_ph_r = horn_ph_l + phase_offset
+    horn_base_s = 0.0025 * SAMPLE_RATE
+    horn_amp_s = dopp * 0.0012 * SAMPLE_RATE
+    horn_rp_l = idx - (horn_base_s + horn_amp_s * np.sin(horn_ph_l))
+    horn_rp_r = idx - (horn_base_s + horn_amp_s * np.sin(horn_ph_r))
+    horn_wet = np.vstack([
+        np.interp(np.clip(horn_rp_l, 0.0, float(n - 1)), idx, horn_band[0]),
+        np.interp(np.clip(horn_rp_r, 0.0, float(n - 1)), idx, horn_band[1]),
+    ])
+    horn_am_l = 1.0 - am * 0.5 * (1.0 - np.cos(horn_ph_l))
+    horn_am_r = 1.0 - am * 0.5 * (1.0 - np.cos(horn_ph_r))
+    horn_wet[0] *= horn_am_l
+    horn_wet[1] *= horn_am_r
+
+    # Drum rotor: gentler Doppler excursion + counter-rotating stereo AM
+    drum_ph_l = 2.0 * np.pi * d_rate * t + 0.7
+    drum_ph_r = drum_ph_l - phase_offset
+    drum_base_s = 0.0018 * SAMPLE_RATE
+    drum_amp_s = dopp * 0.0006 * SAMPLE_RATE
+    drum_rp_l = idx - (drum_base_s + drum_amp_s * np.sin(drum_ph_l))
+    drum_rp_r = idx - (drum_base_s + drum_amp_s * np.sin(drum_ph_r))
+    drum_wet = np.vstack([
+        np.interp(np.clip(drum_rp_l, 0.0, float(n - 1)), idx, drum_band[0]),
+        np.interp(np.clip(drum_rp_r, 0.0, float(n - 1)), idx, drum_band[1]),
+    ])
+    drum_am_l = 1.0 - (am * 0.7) * 0.5 * (1.0 - np.cos(drum_ph_l))
+    drum_am_r = 1.0 - (am * 0.7) * 0.5 * (1.0 - np.cos(drum_ph_r))
+    drum_wet[0] *= drum_am_l
+    drum_wet[1] *= drum_am_r
+
+    wet = horn_wet + drum_wet
+    return _wet_dry(x, wet, m)
+
+
+def vibrato(
+    buf: AudioBuffer,
+    *,
+    rate_hz: float = 5.5,
+    depth_cents: float = 25.0,
+    stereo_phase_deg: float = 0.0,
+    mix: float = 1.0,
+) -> AudioBuffer:
+    """LFO-modulated fractional-delay pitch vibrato.
+
+    Args:
+        buf: Canonical `(2, N)` float32 48 kHz input buffer.
+        rate_hz: LFO modulation rate in Hz.
+        depth_cents: Peak pitch deviation in cents (`0.0..200.0`).
+        stereo_phase_deg: Right-channel LFO phase offset in degrees for stereo motion.
+        mix: Dry/wet blend in `0.0..1.0`.
+    """
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+
+    m = float(np.clip(mix, 0.0, 1.0))
+    cents = float(np.clip(depth_cents, 0.0, 200.0))
+    if m <= 0.0 or cents <= 1e-4:
+        return AudioBuffer(buf.data.copy())
+
+    n = buf.num_samples
+    x = buf.data.astype(np.float64)
+    rate = float(np.clip(rate_hz, 0.05, 25.0))
+    idx = np.arange(n, dtype=np.float64)
+    t = idx / SAMPLE_RATE
+
+    # Peak fractional pitch deviation delta = 2^(cents/1200) - 1 = 2*pi*rate*A
+    delta = (2.0 ** (cents / 1200.0)) - 1.0
+    amp_sec = min(0.020, delta / (2.0 * np.pi * rate))
+    base_sec = amp_sec + 0.002
+
+    ph_r = np.deg2rad(float(stereo_phase_deg))
+    dly_l = (base_sec + amp_sec * np.sin(2.0 * np.pi * rate * t)) * SAMPLE_RATE
+    dly_r = (base_sec + amp_sec * np.sin(2.0 * np.pi * rate * t + ph_r)) * SAMPLE_RATE
+
+    wet_l = _cubic_hermite_read(np.vstack([x[0], x[0]]), idx - dly_l)[0]
+    wet_r = _cubic_hermite_read(np.vstack([x[1], x[1]]), idx - dly_r)[1]
+    wet = np.vstack([wet_l, wet_r])
+    return _wet_dry(x, wet, m)
+

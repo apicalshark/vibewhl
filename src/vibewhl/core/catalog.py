@@ -263,14 +263,24 @@ _EFFECT_TAGS: dict[str, tuple[str, list[str]]] = {
     "supermassive_reverb": ("reverb", ["reverb", "supermassive", "shimmer"]),
     "transient_shaper": ("dynamics", ["transient", "attack", "sustain"]),
     "parallel": ("routing", ["parallel", "split", "patcher"]),
+    "guitar_amp": ("amp", ["amp", "guitar", "tube", "distortion", "oversampling"]),
+    "cabinet_ir": ("amp", ["cabinet", "ir", "convolution", "guitar", "speaker"]),
+    "vocoder": ("vocal", ["vocoder", "vocal", "filterbank", "carrier"]),
+    "pitch_correct": ("vocal", ["pitch", "vocal", "autotune", "scale"]),
+    "formant_shift": ("vocal", ["formant", "vocal", "cepstral", "timbre"]),
+    "tape_delay": ("delay", ["delay", "tape", "echo", "wow", "flutter", "saturation"]),
+    "rotary_speaker": ("modulation", ["rotary", "leslie", "doppler", "modulation"]),
+    "vibrato": ("modulation", ["vibrato", "pitch", "modulation", "lfo"]),
 }
 
 
 def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     """Return structured metadata for every FXChain stage, keyed by stage method name."""
+    from vibewhl.fx.amp_cab import cabinet_ir, guitar_amp
     from vibewhl.fx.chain import FXChain
     from vibewhl.fx.console import console_strip
     from vibewhl.fx.dynamics import optical_leveler
+    from vibewhl.fx.effects import rotary_speaker, tape_delay, vibrato
     from vibewhl.fx.master import MASTER_LOOKS, MasterLook, master_bus
     from vibewhl.fx.reverb import (
         convolve_reverb,
@@ -285,6 +295,7 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     )
     from vibewhl.fx.saturation import multiband_saturator
     from vibewhl.fx.studio_chains import transient_shaper
+    from vibewhl.fx.vocal_dsp import formant_shift, pitch_correct, vocoder
 
     entries: dict[str, dict[str, Any]] = {}
     skip = {
@@ -338,6 +349,14 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
         ("generate_ir", "reverb", generate_ir),
         ("shimmer_reverb", "reverb", shimmer_reverb),
         ("supermassive_reverb", "reverb", supermassive_reverb),
+        ("guitar_amp", "amp", guitar_amp),
+        ("cabinet_ir", "amp", cabinet_ir),
+        ("vocoder", "vocal", vocoder),
+        ("pitch_correct", "vocal", pitch_correct),
+        ("formant_shift", "vocal", formant_shift),
+        ("tape_delay", "delay", tape_delay),
+        ("rotary_speaker", "modulation", rotary_speaker),
+        ("vibrato", "modulation", vibrato),
     ]
     for name, category, fn in extras:
         doc = (inspect.getdoc(fn) or "").splitlines()
