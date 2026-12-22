@@ -11,6 +11,7 @@ import soxr
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
+from vibewhl.instruments._faust_stereo import with_ms_widen
 from vibewhl.instruments._tuning import resolve_note_hz
 
 _SUPERSAW_DSP = """
@@ -87,7 +88,7 @@ _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
-_PLUCK_DSP = """
+_PLUCK_DSP = with_ms_widen("""
 declare name "pluck";
 import("stdfaust.lib");
 
@@ -101,10 +102,10 @@ exc = (no.noise : fi.lowpass(2, max(3500.0, freq * 2.0))) * en.ar(0.0005, 0.007,
 len = max(0.01, pm.f2l(freq / (1.0 + 0.5 * freq / ma.SR)));
 sig = pm.ks(len, damping, exc) : fi.dcblocker : *(1.4) : ma.tanh : *(0.714) * gain * 0.5;
 
-process = sig, (sig : de.delay(256, 17));
+process = _ms_widen(sig, 0.24);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
 _ACID_303_DSP = """
 declare name "acid_303";
@@ -338,7 +339,7 @@ _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
-_MUSIC_BOX_DSP = """
+_MUSIC_BOX_DSP = with_ms_widen("""
 declare name "music_box";
 import("stdfaust.lib");
 
@@ -350,12 +351,11 @@ amp_env = en.adsr(0.001, 0.90, 0.02, 0.80, gate);
 tine_env = en.ar(0.0005, 0.12, gate);
 mod = os.osc(freq * 6.02) * freq * 1.4 * tine_env;
 body = os.osc(max(20.0, freq + mod)) * 0.75 + os.osc(freq * 2.0) * 0.25 * tine_env;
-l = body * amp_env * gain * 0.55;
-r = (body : de.delay(64, 11)) * amp_env * gain * 0.55;
-process = l, r;
+out = body * amp_env * gain * 0.55;
+process = _ms_widen(out, 0.24);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
 _ANALOG_BRASS_DSP = """
 declare name "analog_brass";
@@ -398,7 +398,7 @@ _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
-_MARIMBA_DSP = """
+_MARIMBA_DSP = with_ms_widen("""
 declare name "marimba";
 import("stdfaust.lib");
 
@@ -411,14 +411,13 @@ amp_env = en.adsr(0.002, 0.42, 0.02, 0.30, gate);
 hit_env = en.ar(0.0008, 0.045, gate);
 mod = os.osc(freq * 4.0) * freq * bite * hit_env;
 body = os.osc(max(20.0, freq + mod)) * 0.85 + os.osc(freq * 4.0) * 0.15 * hit_env;
-l = body * amp_env * gain * 0.65;
-r = (body : de.delay(64, 7)) * amp_env * gain * 0.65;
-process = l, r;
+out = body * amp_env * gain * 0.65;
+process = _ms_widen(out, 0.22);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
-_KALIMBA_DSP = """
+_KALIMBA_DSP = with_ms_widen("""
 declare name "kalimba";
 import("stdfaust.lib");
 
@@ -431,12 +430,11 @@ amp_env = en.adsr(0.001, 0.68, 0.02, 0.45, gate);
 tine_env = en.ar(0.0005, 0.035, gate);
 mod = os.osc(freq * 5.4) * freq * bite * tine_env;
 sig = os.osc(max(20.0, freq + mod)) * 0.8 + os.triangle(freq * 2.0) * 0.2 * tine_env;
-l = sig * amp_env * gain * 0.60;
-r = (sig : de.delay(64, 9)) * amp_env * gain * 0.60;
-process = l, r;
+out = sig * amp_env * gain * 0.60;
+process = _ms_widen(out, 0.23);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
 _CHIPTUNE_DSP = """
 declare name "chiptune";
@@ -712,7 +710,7 @@ _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
-_RAVE_PIANO_DSP = """
+_RAVE_PIANO_DSP = with_ms_widen("""
 declare name "rave_piano";
 import("stdfaust.lib");
 
@@ -739,13 +737,12 @@ raw = (h1 + h2 + h3 + h4 + h5 + hammer)
     : fi.highpass(2, 90.0)
     : fi.lowpass(2, 4800.0 + 2200.0 * bright)
     : fi.peak_eq(-2.2, 2800.0, 1100.0);
-l = raw * amp_env * gain * 0.62;
-r = ((raw : de.delay(64, 11)) * 0.92 + raw * 0.08) * amp_env * gain * 0.62;
+out = raw * amp_env * gain * 0.62;
 
-process = l, r;
+process = _ms_widen(out, 0.24);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
 _OVERDRIVE_GUITAR_DSP = """
 declare name "overdrive_guitar";
@@ -797,7 +794,7 @@ _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
-_EERIE_MUSIC_BOX_DSP = """
+_EERIE_MUSIC_BOX_DSP = with_ms_widen("""
 declare name "eerie_music_box";
 import("stdfaust.lib");
 
@@ -817,13 +814,12 @@ body = (os.osc(max(20.0, f + mod)) * 0.74
      + os.osc(f * 2.0) * 0.18 * tine_env
      + os.osc(f * 4.02) * 0.08 * tine_env)
      : fi.lowpass(2, 9500.0);
-l = body * amp_env * gain * 0.56;
-r = (body : de.delay(64, 15)) * amp_env * gain * 0.56;
+out = body * amp_env * gain * 0.56;
 
-process = l, r;
+process = _ms_widen(out, 0.25);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
 _CALLIOPE_DSP = """
 declare name "calliope";
@@ -1022,7 +1018,7 @@ _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
-_LYNX_PLUCK_DSP = """
+_LYNX_PLUCK_DSP = with_ms_widen("""
 declare name "lynx_pluck";
 import("stdfaust.lib");
 
@@ -1035,13 +1031,12 @@ env = en.adsr(0.001, 0.25, 0.0, 0.20, gate);
 flt = en.ar(0.001, 0.16, gate);
 fc = max(250.0, min(10000.0, 350.0 + cutoff * flt));
 raw = os.pulsetrain(freq, 0.5) * 0.65 + os.sawtooth(freq * 2.0 * 1.00289) * 0.28;
-l = raw : fi.lowpass(2, fc) : fi.peak_eq(-2.0, 2800.0, 1200.0);
-r = (raw : de.delay(64, 9)) : fi.lowpass(2, fc * 1.03) : fi.peak_eq(-2.0, 2800.0, 1200.0);
+out = (raw : fi.lowpass(2, fc) : fi.peak_eq(-2.0, 2800.0, 1200.0)) * env * gain * 0.52;
 
-process = (l * env * gain * 0.52), (r * env * gain * 0.52);
+process = _ms_widen(out, 0.23);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
 _LYNX_REESE_DSP = """
 declare name "lynx_reese";
@@ -1081,7 +1076,7 @@ _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
-_MODAL_MALLET_DSP = """
+_MODAL_MALLET_DSP = with_ms_widen("""
 declare name "modal_mallet";
 import("stdfaust.lib");
 
@@ -1096,13 +1091,12 @@ e3 = en.ar(0.0008, 0.12, gate);
 knock = (no.pink_noise : fi.resonbp(min(4000.0, freq * 2.5), 2.5, 0.9)) * en.ar(0.0005, 0.012, gate) * 0.16;
 body = os.osc(freq) * 0.68 * e1 + os.osc(freq * 3.98) * 0.22 * e2 + os.osc(freq * 9.2) * 0.07 * e3 + knock;
 sig = body : fi.lowpass(2, 6500.0);
-l = sig * gain * 0.68;
-r = (sig : de.delay(64, 9)) * gain * 0.68;
+out = sig * gain * 0.68;
 
-process = l, r;
+process = _ms_widen(out, 0.23);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
 _JUNO_CHORUS_PAD_DSP = """
 declare name "juno_chorus_pad";
