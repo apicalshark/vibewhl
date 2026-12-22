@@ -163,15 +163,67 @@ def analyze(
     wav_path: Annotated[Path, typer.Argument(help="Path to a WAV file to analyze.")],
     json_out: Annotated[bool, typer.Option("--json", help="Print JSON report instead of summary text.")] = False,
     output: Annotated[Path | None, typer.Option("-o", "--output", help="Optional path to write report.json.")] = None,
+    curve_mode: Annotated[
+        str,
+        typer.Option(
+            "--curve-mode",
+            help="Loudness curve serialization profile: full, downsampled, or none.",
+        ),
+    ] = "full",
+    compare: Annotated[
+        Path | None,
+        typer.Option(
+            "--compare",
+            help="Baseline WAV file or JSON report to diff against.",
+        ),
+    ] = None,
 ) -> None:
     """Run deterministic AudioAnalyzer metering on a WAV file."""
-    from vibewhl.core.analysis import analyze_audio
+    import json
+
+    from vibewhl.core.analysis import (
+        _validate_curve_options,
+        analyze_audio,
+        compare_reports,
+    )
+
+    try:
+        _validate_curve_options(curve_mode)
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
 
     if not wav_path.exists():
         typer.echo(f"File not found: {wav_path}", err=True)
         raise typer.Exit(code=1)
+
+    if compare is not None and not compare.exists():
+        typer.echo(f"Baseline file not found: {compare}", err=True)
+        raise typer.Exit(code=1)
+
     report = analyze_audio(wav_path)
+
+    if compare is not None:
+        if compare.suffix.lower() == ".json":
+            try:
+                baseline_data = json.loads(compare.read_text(encoding="utf-8"))
+                diff = compare_reports(baseline_data, report)
+            except (OSError, json.JSONDecodeError, ValueError, TypeError, KeyError) as exc:
+                typer.echo(f"Failed to load baseline report {compare}: {exc}", err=True)
+                raise typer.Exit(code=1) from exc
+        else:
+            baseline_report = analyze_audio(compare)
+            diff = compare_reports(baseline_report, report)
+
+        diff_json = diff.to_json()
+        if output is not None:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(diff_json + "\n", encoding="utf-8")
+        typer.echo(diff_json if json_out else diff.summary_text())
+        return
+
+    report_json = report.to_json(curve_mode=curve_mode)  # type: ignore[arg-type]
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(report.to_json() + "\n", encoding="utf-8")
-    typer.echo(report.to_json() if json_out else report.summary_text())
+        output.write_text(report_json + "\n", encoding="utf-8")
+    typer.echo(report_json if json_out else report.summary_text())

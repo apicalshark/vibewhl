@@ -22,7 +22,13 @@ from vibewhl.assets import (
     list_soundbanks,
     list_starter_sfz,
 )
-from vibewhl.core.analysis import AudioAnalysisReport, AudioAnalyzer, analyze_audio
+from vibewhl.core.analysis import (
+    AudioAnalysisReport,
+    AudioAnalyzer,
+    ReportDiff,
+    analyze_audio,
+    compare_reports,
+)
 from vibewhl.core.automation import AutomationLane, AutomationPoint
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import effect_catalog, instrument_catalog
@@ -321,6 +327,7 @@ __all__ = [
     "ProcessorNode",
     "ProgressionPreset",
     "RenderBundle",
+    "ReportDiff",
     "ReverseEngineerResult",
     "RhythmPattern",
     "RoleSpec",
@@ -363,6 +370,7 @@ __all__ = [
     "chop_notes",
     "clock_tick",
     "coin_pendulum",
+    "compare_reports",
     "configure_genre_console",
     "console_strip",
     "convolve_reverb",

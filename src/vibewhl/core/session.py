@@ -10,6 +10,7 @@ Inspired by professional studio consoles and studio console's mix engine:
 from __future__ import annotations
 
 import copy
+import json
 import os
 import re
 import shutil
@@ -22,7 +23,14 @@ from typing import Any, ClassVar, Literal
 
 import numpy as np
 
-from vibewhl.core.analysis import AudioAnalysisReport, analyze_audio
+from vibewhl.core.analysis import (
+    AudioAnalysisReport,
+    CurveMode,
+    ReportDiff,
+    _validate_curve_options,
+    analyze_audio,
+    compare_reports,
+)
 from vibewhl.core.automation import (
     AutomationLane,
     AutomationPoint,
@@ -239,6 +247,8 @@ class RenderBundle:
     report: AudioAnalysisReport | None = None
     report_path: Path | None = None
     mix_m4a_path: Path | None = None
+    report_diff: ReportDiff | None = None
+    report_diff_path: Path | None = None
 
 
 @dataclass
@@ -1892,6 +1902,7 @@ class Session:
         post_master_fx: FXChain | None = None,
         save_bus_stems: bool | Sequence[str] = False,
         write_report: bool = False,
+        report_curve_mode: CurveMode = "full",
         export_m4a: bool = False,
         m4a_bitrate: str = "320k",
     ) -> RenderBundle:
@@ -1906,7 +1917,8 @@ class Session:
         ``os.replace``-d into place, so an unprocessed mix never appears at the
         final path.
         """
-        # Validate master_look and bus DAG before mutating out_dir or writing stems
+        # Validate master_look, report_curve_mode, and bus DAG before mutating out_dir or writing stems
+        _validate_curve_options(report_curve_mode)
         resolved_look = resolve_master_look(master_look)
         tl = self.timeline
         bus_order = self._bus_order(tl)
@@ -2269,6 +2281,19 @@ class Session:
         final_report_path: Path | None = (
             out_root / "report.json" if write_report else None
         )
+        report_diff_obj: ReportDiff | None = None
+        final_report_diff_path: Path | None = None
+        if report_obj is not None and final_report_path is not None and final_report_path.exists():
+            try:
+                prev_report_data = json.loads(
+                    final_report_path.read_text(encoding="utf-8")
+                )
+                if isinstance(prev_report_data, dict):
+                    report_diff_obj = compare_reports(prev_report_data, report_obj)
+                    final_report_diff_path = out_root / "report_diff.json"
+            except (OSError, json.JSONDecodeError, ValueError, TypeError, KeyError):
+                report_diff_obj = None
+                final_report_diff_path = None
         with tempfile.TemporaryDirectory(
             prefix=".render-stage-", dir=out_root
         ) as staging_root:
@@ -2369,12 +2394,21 @@ class Session:
                             backups.append((final_m4a_path, None))
                         os.replace(staged_m4a, final_m4a_path)
 
-                    # 4. Publish report.json (if requested)
+                    # 4. Publish report.json and optional report_diff.json (if requested)
                     if report_obj is not None and final_report_path is not None:
                         staged_report = stage_path / "report.json"
                         staged_report.write_text(
-                            report_obj.to_json() + "\n", encoding="utf-8"
+                            report_obj.to_json(curve_mode=report_curve_mode) + "\n",
+                            encoding="utf-8",
                         )
+                        staged_report_diff: Path | None = None
+                        if report_diff_obj is not None and final_report_diff_path is not None:
+                            staged_report_diff = stage_path / "report_diff.json"
+                            staged_report_diff.write_text(
+                                report_diff_obj.to_json() + "\n",
+                                encoding="utf-8",
+                            )
+
                         old_report = stage_path / "previous_report.json"
                         if final_report_path.exists():
                             os.replace(final_report_path, old_report)
@@ -2382,6 +2416,15 @@ class Session:
                         else:
                             backups.append((final_report_path, None))
                         os.replace(staged_report, final_report_path)
+
+                        if staged_report_diff is not None and final_report_diff_path is not None:
+                            old_report_diff = stage_path / "previous_report_diff.json"
+                            if final_report_diff_path.exists():
+                                os.replace(final_report_diff_path, old_report_diff)
+                                backups.append((final_report_diff_path, old_report_diff))
+                            else:
+                                backups.append((final_report_diff_path, None))
+                            os.replace(staged_report_diff, final_report_diff_path)
                 except BaseException:
                     for dst, bkp in reversed(backups):
                         if dst.exists():
@@ -2406,4 +2449,6 @@ class Session:
             report=report_obj,
             report_path=final_report_path,
             mix_m4a_path=final_m4a_path,
+            report_diff=report_diff_obj,
+            report_diff_path=final_report_diff_path,
         )

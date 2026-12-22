@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from scipy import signal
@@ -48,6 +49,35 @@ _SPECTRAL_BANDS: tuple[tuple[str, float, float], ...] = (
 
 _SUB_LP_SOS_48K = signal.butter(4, 120.0, btype="lowpass", fs=SAMPLE_RATE, output="sos")
 _FLOOR_DB = -120.0
+_SHORT_TERM_HOP_SEC = 0.1
+
+CurveMode = Literal["full", "downsampled", "none"]
+_VALID_CURVE_MODES: tuple[str, ...] = ("full", "downsampled", "none")
+_BAND_NAMES: tuple[str, ...] = tuple(name for name, _, _ in _SPECTRAL_BANDS)
+
+
+def _validate_curve_options(curve_mode: str, curve_max_points: int = 60) -> None:
+    if curve_mode not in _VALID_CURVE_MODES:
+        raise ValueError(
+            f"Unknown curve_mode {curve_mode!r}; expected one of {_VALID_CURVE_MODES}"
+        )
+    if isinstance(curve_max_points, bool) or not isinstance(curve_max_points, int) or curve_max_points < 1:
+        raise ValueError(
+            f"curve_max_points must be an integer >= 1, got {curve_max_points!r}"
+        )
+
+
+def _downsample_curve(curve: list[float], max_points: int) -> tuple[list[float], float]:
+    n = len(curve)
+    if n == 0:
+        return [], _SHORT_TERM_HOP_SEC
+    if n <= max_points:
+        return [round(float(v), 2) for v in curve], _SHORT_TERM_HOP_SEC
+    arr = np.asarray(curve, dtype=np.float64)
+    buckets = np.array_split(arr, max_points)
+    downsampled = [round(float(np.mean(bucket)), 2) for bucket in buckets]
+    hop_sec = round(_SHORT_TERM_HOP_SEC * (n / float(len(downsampled))), 4)
+    return downsampled, hop_sec
 
 
 def _lin_to_db(val: float, floor_db: float = _FLOOR_DB) -> float:
@@ -126,11 +156,34 @@ class AudioAnalysisReport:
     tail_length_sec: float
     is_silent: bool
 
-    def to_dict(self) -> dict[str, Any]:
-        return _sanitize_json_value(asdict(self))
+    def to_dict(
+        self,
+        *,
+        curve_mode: CurveMode = "full",
+        curve_max_points: int = 60,
+    ) -> dict[str, Any]:
+        _validate_curve_options(curve_mode, curve_max_points)
+        data: dict[str, Any] = _sanitize_json_value(asdict(self))
+        if curve_mode == "none":
+            data.pop("short_term_lufs_curve", None)
+        elif curve_mode == "downsampled":
+            curve_ds, hop_sec = _downsample_curve(self.short_term_lufs_curve, curve_max_points)
+            data["short_term_lufs_curve"] = _sanitize_json_value(curve_ds)
+            data["short_term_lufs_curve_hop_sec"] = hop_sec
+        return data
 
-    def to_json(self, *, indent: int = 2) -> str:
-        return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
+    def to_json(
+        self,
+        *,
+        indent: int = 2,
+        curve_mode: CurveMode = "full",
+        curve_max_points: int = 60,
+    ) -> str:
+        return json.dumps(
+            self.to_dict(curve_mode=curve_mode, curve_max_points=curve_max_points),
+            indent=indent,
+            allow_nan=False,
+        )
 
     def summary_text(self) -> str:
         """Compact, human-readable text summary of the analysis report."""
@@ -518,6 +571,214 @@ class AudioAnalyzer:
         trail_sec = float(n - 1 - last_idx) / float(SAMPLE_RATE)
         tail_len_sec = float(last_idx + 1 - first_idx) / float(SAMPLE_RATE)
         return lead_sec, trail_sec, tail_len_sec, False
+
+
+@dataclass(frozen=True)
+class ReportDiff:
+    """Metric-by-metric delta between a baseline and candidate AudioAnalysisReport.
+
+    All numeric deltas are computed as ``candidate - baseline``.
+    """
+
+    # Metadata
+    duration_seconds_delta: float
+
+    # Loudness (ITU-R BS.1770-4 / EBU R128)
+    integrated_lufs_delta: float
+    short_term_lufs_max_delta: float
+    short_term_lufs_min_delta: float
+    momentary_lufs_max_delta: float
+    lra_lu_delta: float
+
+    # Level & Dynamics
+    sample_peak_dbfs_delta: float
+    true_peak_dbtp_delta: float
+    rms_dbfs_delta: float
+    crest_factor_db_delta: float
+
+    # Stereo Metrics
+    phase_correlation_delta: float
+    side_to_mid_ratio_db_delta: float
+    sub_bass_stereo_width_delta: float
+    sub_bass_correlation_delta: float
+
+    # Spectral Metrics (6-band + broadband)
+    band_energy_db_delta: dict[str, float]
+    band_energy_ratio_delta: dict[str, float]
+    spectral_centroid_hz_delta: float
+    spectral_tilt_db_per_oct_delta: float
+    harshness_index_db_delta: float
+
+    # Artifact Counts & Indicators
+    dc_offset_max_delta: float
+    max_sample_jump_delta: float
+    click_count_delta: int
+    baseline_click_count: int
+    candidate_click_count: int
+    has_nan_or_inf_baseline: bool
+    has_nan_or_inf_candidate: bool
+    leading_silence_sec_delta: float
+    trailing_silence_sec_delta: float
+    is_silent_baseline: bool
+    is_silent_candidate: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return _sanitize_json_value(asdict(self))
+
+    def to_json(self, *, indent: int = 2) -> str:
+        return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
+
+    def summary_text(self) -> str:
+        """Compact, human-readable text summary of metric changes (candidate - baseline)."""
+        bands = " | ".join(
+            f"{k}:{v:+.1f}dB" for k, v in self.band_energy_db_delta.items()
+        )
+        lines = [
+            f"Audio Analysis Diff (candidate vs baseline, dur {self.duration_seconds_delta:+.2f}s)",
+            (
+                f"  Loudness:  Integrated={self.integrated_lufs_delta:+.2f} LUFS | "
+                f"ST max/min={self.short_term_lufs_max_delta:+.2f}/{self.short_term_lufs_min_delta:+.2f} LUFS | "
+                f"Momentary max={self.momentary_lufs_max_delta:+.2f} LUFS | LRA={self.lra_lu_delta:+.2f} LU"
+            ),
+            (
+                f"  Dynamics:  Peak={self.sample_peak_dbfs_delta:+.2f} dBFS | "
+                f"TruePeak={self.true_peak_dbtp_delta:+.2f} dBTP | "
+                f"RMS={self.rms_dbfs_delta:+.2f} dBFS | Crest={self.crest_factor_db_delta:+.2f} dB"
+            ),
+            (
+                f"  Stereo:    Corr={self.phase_correlation_delta:+.3f} | "
+                f"S/M={self.side_to_mid_ratio_db_delta:+.1f} dB | "
+                f"Sub(<120Hz) width={self.sub_bass_stereo_width_delta:+.3f} "
+                f"(corr={self.sub_bass_correlation_delta:+.3f})"
+            ),
+            (
+                f"  Spectral:  Centroid={self.spectral_centroid_hz_delta:+.0f} Hz | "
+                f"Tilt={self.spectral_tilt_db_per_oct_delta:+.2f} dB/oct | "
+                f"Harsh(2.5-4k)={self.harshness_index_db_delta:+.1f} dB"
+            ),
+            f"  Bands:     {bands}",
+            (
+                f"  Artifacts: Clicks={self.click_count_delta:+d} "
+                f"({self.baseline_click_count}->{self.candidate_click_count}) | "
+                f"DC={self.dc_offset_max_delta:+.5f} | "
+                f"MaxJump={self.max_sample_jump_delta:+.4f} | "
+                f"NaN/Inf={self.has_nan_or_inf_baseline}->{self.has_nan_or_inf_candidate} | "
+                f"Silent={self.is_silent_baseline}->{self.is_silent_candidate}"
+            ),
+        ]
+        return "\n".join(lines)
+
+
+def _as_float(mapping: Mapping[str, Any], key: str) -> float:
+    if key not in mapping:
+        raise KeyError(f"Missing required report field: {key!r}")
+    val = mapping[key]
+    if isinstance(val, bool) or not isinstance(val, (int, float, np.floating, np.integer)):
+        raise TypeError(f"Expected numeric value for report field {key!r}, got {type(val).__name__}")
+    return float(val)
+
+
+def _as_int(mapping: Mapping[str, Any], key: str) -> int:
+    if key not in mapping:
+        raise KeyError(f"Missing required report field: {key!r}")
+    val = mapping[key]
+    if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
+        raise TypeError(f"Expected int value for report field {key!r}, got {type(val).__name__}")
+    return int(val)
+
+
+def _as_bool(mapping: Mapping[str, Any], key: str) -> bool:
+    if key not in mapping:
+        raise KeyError(f"Missing required report field: {key!r}")
+    val = mapping[key]
+    if not isinstance(val, bool):
+        raise TypeError(f"Expected bool value for report field {key!r}, got {type(val).__name__}")
+    return val
+
+
+def _as_bands(mapping: Mapping[str, Any], key: str) -> dict[str, float]:
+    if key not in mapping:
+        raise KeyError(f"Missing required report field: {key!r}")
+    val = mapping[key]
+    if not isinstance(val, Mapping):
+        raise TypeError(f"Expected mapping for report field {key!r}, got {type(val).__name__}")
+    out: dict[str, float] = {}
+    for band in _BAND_NAMES:
+        if band not in val:
+            raise KeyError(f"Missing band {band!r} in report field {key!r}")
+        bval = val[band]
+        if isinstance(bval, bool) or not isinstance(bval, (int, float, np.floating, np.integer)):
+            raise TypeError(
+                f"Expected numeric value for {key}[{band!r}], got {type(bval).__name__}"
+            )
+        out[band] = float(bval)
+    return out
+
+
+def _normalize_report_mapping(report: AudioAnalysisReport | Mapping[str, Any]) -> Mapping[str, Any]:
+    if isinstance(report, AudioAnalysisReport):
+        return report.to_dict(curve_mode="none")
+    if isinstance(report, Mapping):
+        return report
+    raise TypeError(
+        f"compare_reports expected AudioAnalysisReport or Mapping, got {type(report).__name__}"
+    )
+
+
+def compare_reports(
+    baseline: AudioAnalysisReport | Mapping[str, Any],
+    candidate: AudioAnalysisReport | Mapping[str, Any],
+) -> ReportDiff:
+    """Compute a deterministic metric diff (``candidate - baseline``) between two reports.
+
+    Accepts ``AudioAnalysisReport`` instances or parsed JSON report dictionaries
+    (regardless of whether ``short_term_lufs_curve`` was included, downsampled, or omitted).
+    """
+    b = _normalize_report_mapping(baseline)
+    c = _normalize_report_mapping(candidate)
+
+    b_band_db = _as_bands(b, "band_energy_db")
+    c_band_db = _as_bands(c, "band_energy_db")
+    b_band_ratio = _as_bands(b, "band_energy_ratio")
+    c_band_ratio = _as_bands(c, "band_energy_ratio")
+
+    b_clicks = _as_int(b, "click_count")
+    c_clicks = _as_int(c, "click_count")
+
+    return ReportDiff(
+        duration_seconds_delta=_as_float(c, "duration_seconds") - _as_float(b, "duration_seconds"),
+        integrated_lufs_delta=_as_float(c, "integrated_lufs") - _as_float(b, "integrated_lufs"),
+        short_term_lufs_max_delta=_as_float(c, "short_term_lufs_max") - _as_float(b, "short_term_lufs_max"),
+        short_term_lufs_min_delta=_as_float(c, "short_term_lufs_min") - _as_float(b, "short_term_lufs_min"),
+        momentary_lufs_max_delta=_as_float(c, "momentary_lufs_max") - _as_float(b, "momentary_lufs_max"),
+        lra_lu_delta=_as_float(c, "lra_lu") - _as_float(b, "lra_lu"),
+        sample_peak_dbfs_delta=_as_float(c, "sample_peak_dbfs") - _as_float(b, "sample_peak_dbfs"),
+        true_peak_dbtp_delta=_as_float(c, "true_peak_dbtp") - _as_float(b, "true_peak_dbtp"),
+        rms_dbfs_delta=_as_float(c, "rms_dbfs") - _as_float(b, "rms_dbfs"),
+        crest_factor_db_delta=_as_float(c, "crest_factor_db") - _as_float(b, "crest_factor_db"),
+        phase_correlation_delta=_as_float(c, "phase_correlation") - _as_float(b, "phase_correlation"),
+        side_to_mid_ratio_db_delta=_as_float(c, "side_to_mid_ratio_db") - _as_float(b, "side_to_mid_ratio_db"),
+        sub_bass_stereo_width_delta=_as_float(c, "sub_bass_stereo_width") - _as_float(b, "sub_bass_stereo_width"),
+        sub_bass_correlation_delta=_as_float(c, "sub_bass_correlation") - _as_float(b, "sub_bass_correlation"),
+        band_energy_db_delta={band: c_band_db[band] - b_band_db[band] for band in _BAND_NAMES},
+        band_energy_ratio_delta={band: c_band_ratio[band] - b_band_ratio[band] for band in _BAND_NAMES},
+        spectral_centroid_hz_delta=_as_float(c, "spectral_centroid_hz") - _as_float(b, "spectral_centroid_hz"),
+        spectral_tilt_db_per_oct_delta=(
+            _as_float(c, "spectral_tilt_db_per_oct") - _as_float(b, "spectral_tilt_db_per_oct")
+        ),
+        harshness_index_db_delta=_as_float(c, "harshness_index_db") - _as_float(b, "harshness_index_db"),
+        dc_offset_max_delta=_as_float(c, "dc_offset_max") - _as_float(b, "dc_offset_max"),
+        max_sample_jump_delta=_as_float(c, "max_sample_jump") - _as_float(b, "max_sample_jump"),
+        click_count_delta=c_clicks - b_clicks,
+        baseline_click_count=b_clicks,
+        candidate_click_count=c_clicks,
+        has_nan_or_inf_baseline=_as_bool(b, "has_nan_or_inf"),
+        has_nan_or_inf_candidate=_as_bool(c, "has_nan_or_inf"),
+        leading_silence_sec_delta=_as_float(c, "leading_silence_sec") - _as_float(b, "leading_silence_sec"),
+        trailing_silence_sec_delta=_as_float(c, "trailing_silence_sec") - _as_float(b, "trailing_silence_sec"),
+        is_silent_baseline=_as_bool(b, "is_silent"),
+        is_silent_candidate=_as_bool(c, "is_silent"),
+    )
 
 
 def analyze_audio(
