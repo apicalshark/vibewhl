@@ -112,6 +112,8 @@ class SoundFont:
             used_channels = {e[3] for e in events}
             if programs:
                 used_channels.update(programs.keys())
+            if banks:
+                used_channels.update(banks.keys())
             for ch in used_channels:
                 default_bank = 128 if ch == 9 else 0
                 bank = int((banks or {}).get(ch, default_bank))
@@ -158,6 +160,7 @@ class SoundFont:
         events: list[tuple[int, int, str, int, int, int]],
         total_samples: int,
         programs: dict[int, int] | None,
+        banks: dict[int, int] | None = None,
         gain: float = 0.65,
     ) -> AudioBuffer:
         if self._sf is None:
@@ -167,9 +170,19 @@ class SoundFont:
         settings.enable_reverb_and_chorus = False
         synth = ms.Synthesizer(self._sf, settings)
 
+        used_channels: set[int] = set()
         if programs:
-            for ch, prog in programs.items():
-                synth.process_midi_message(int(ch), 0xC0, int(prog), 0)
+            used_channels.update(int(ch) for ch in programs)
+        if banks:
+            used_channels.update(int(ch) for ch in banks)
+        for ch in sorted(used_channels):
+            if banks and ch in banks:
+                bank = int(banks[ch])
+                if ch == 9 and bank >= 128:
+                    bank -= 128
+                synth.process_midi_message(ch, 0xB0, 0x00, bank)
+            prog = int((programs or {}).get(ch, 0))
+            synth.process_midi_message(ch, 0xC0, prog, 0)
 
         left = np.zeros(total_samples, dtype=np.float32)
         right = np.zeros(total_samples, dtype=np.float32)
@@ -246,4 +259,4 @@ class SoundFont:
         )
         if self.backend == "fluidsynth" and _HAS_FLUIDSYNTH:
             return self._render_fluidsynth(events, total_samples, programs, banks, gain)
-        return self._render_meltysynth(events, total_samples, programs, gain)
+        return self._render_meltysynth(events, total_samples, programs, banks, gain)

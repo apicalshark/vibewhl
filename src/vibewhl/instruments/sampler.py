@@ -168,7 +168,7 @@ class SampleInstrument:
             if src_len == 0:
                 continue
 
-            note_n = tl.beats_to_samples(note.duration_beats)
+            note_n = tl.note_duration_samples(note)
             rel_n = round(self.release_s * SAMPLE_RATE)
             voice_len = src_len if self.one_shot else (note_n + rel_n)
             voice_len = min(voice_len, total_samples - start_idx)
@@ -277,7 +277,7 @@ class BeatSlicer:
                 continue
             max_len = min(
                 sl.num_samples,
-                tl.beats_to_samples(note.duration_beats),
+                tl.note_duration_samples(note),
                 total_samples - start_idx,
             )
             if max_len <= 0:
