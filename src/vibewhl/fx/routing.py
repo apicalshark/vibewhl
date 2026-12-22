@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import dawdreamer as daw
 import numpy as np
-from pedalboard import Distortion, Pedalboard
+from pedalboard import Distortion
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.fx._pedalboard import run_pedalboard
 
 _FAUST_SIDECHAIN_DSP = """
 declare name "sidechain";
@@ -86,7 +87,7 @@ def parallel_saturate(
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     mix_clamped = float(np.clip(mix, 0.0, 1.0))
-    wet = Pedalboard([Distortion(drive_db=drive_db)])(buf.data, SAMPLE_RATE).astype(np.float64)
+    wet = run_pedalboard([Distortion(drive_db=drive_db)], buf.data, SAMPLE_RATE).astype(np.float64)
     # Unity-RMS makeup: normalize wet to dry RMS so mix is a pure blend, not a gain knob.
     dry_rms = float(np.sqrt(np.mean(buf.data.astype(np.float64) ** 2)))
     wet_rms = float(np.sqrt(np.mean(wet**2)))

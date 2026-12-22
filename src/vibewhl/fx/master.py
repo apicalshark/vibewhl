@@ -16,11 +16,11 @@ from pedalboard import (
     HighShelfFilter,
     LowShelfFilter,
     PeakFilter,
-    Pedalboard,
 )
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.fx._pedalboard import run_pedalboard
 
 
 @dataclass(frozen=True)
@@ -213,16 +213,19 @@ def _apply_3band_mbc(
 
 def _apply_master_look(buf: AudioBuffer, look: MasterLook) -> AudioBuffer:
     """Apply 7-band EQ + 3-band Multiband Comp + optional warm tape & width."""
-    eq_board = Pedalboard([
-        HighpassFilter(cutoff_frequency_hz=25.0),
-        LowShelfFilter(cutoff_frequency_hz=110.0, gain_db=look.low_110_db),
-        PeakFilter(cutoff_frequency_hz=300.0, gain_db=look.mud_300_db, q=1.2),
-        PeakFilter(cutoff_frequency_hz=1200.0, gain_db=look.mid_1200_db, q=1.0),
-        PeakFilter(cutoff_frequency_hz=2800.0, gain_db=look.deharsh_2800_db, q=1.8),
-        PeakFilter(cutoff_frequency_hz=4000.0, gain_db=look.pres_4000_db, q=1.4),
-        HighShelfFilter(cutoff_frequency_hz=10000.0, gain_db=look.air_10000_db),
-    ])
-    eq_data = eq_board(buf.data, SAMPLE_RATE).astype(np.float32)
+    eq_data = run_pedalboard(
+        [
+            HighpassFilter(cutoff_frequency_hz=25.0),
+            LowShelfFilter(cutoff_frequency_hz=110.0, gain_db=look.low_110_db),
+            PeakFilter(cutoff_frequency_hz=300.0, gain_db=look.mud_300_db, q=1.2),
+            PeakFilter(cutoff_frequency_hz=1200.0, gain_db=look.mid_1200_db, q=1.0),
+            PeakFilter(cutoff_frequency_hz=2800.0, gain_db=look.deharsh_2800_db, q=1.8),
+            PeakFilter(cutoff_frequency_hz=4000.0, gain_db=look.pres_4000_db, q=1.4),
+            HighShelfFilter(cutoff_frequency_hz=10000.0, gain_db=look.air_10000_db),
+        ],
+        buf.data,
+        SAMPLE_RATE,
+    )
     mb_data = _apply_3band_mbc(
         eq_data,
         ratio_lo=look.mb_ratio_lo,
@@ -361,10 +364,11 @@ def master_bus(
         pre_cleaned = signal.sosfilt(
             ultrasonic_sos, work_buf.data.astype(np.float64), axis=1
         ).astype(np.float32)
-        glue_board = Pedalboard([
-            Compressor(threshold_db=-14.0, ratio=2.5, attack_ms=8.0, release_ms=55.0),
-        ])
-        pre_hyper_data = glue_board(pre_cleaned, SAMPLE_RATE).astype(np.float32)
+        pre_hyper_data = run_pedalboard(
+            [Compressor(threshold_db=-14.0, ratio=2.5, attack_ms=8.0, release_ms=55.0)],
+            pre_cleaned,
+            SAMPLE_RATE,
+        )
 
     def _apply(gain_db: float, ceil_db: float) -> tuple[AudioBuffer, float]:
         if is_hyper_loud:
@@ -384,27 +388,33 @@ def master_bus(
             os_frames *= np.float32(ceil_lin)
             down = soxr.resample(os_frames, SAMPLE_RATE * 2, SAMPLE_RATE, quality="MQ")
             cleaned = np.ascontiguousarray(down.T, dtype=np.float32)
-            lim_board = Pedalboard([
-                BrickwallLimiter(
-                    ceiling_db=float(ceil_db),
-                    release_ms=35.0,
-                    lookahead_ms=4.0,
-                    true_peak=True,
-                ),
-            ])
-            out = lim_board(cleaned, SAMPLE_RATE).astype(np.float32)
+            out = run_pedalboard(
+                [
+                    BrickwallLimiter(
+                        ceiling_db=float(ceil_db),
+                        release_ms=35.0,
+                        lookahead_ms=4.0,
+                        true_peak=True,
+                    ),
+                ],
+                cleaned,
+                SAMPLE_RATE,
+            )
         else:
-            board = Pedalboard([
-                Gain(gain_db=float(gain_db)),
-                Compressor(threshold_db=-10.0, ratio=2.5, attack_ms=10.0, release_ms=80.0),
-                BrickwallLimiter(
-                    ceiling_db=float(ceil_db),
-                    release_ms=80.0,
-                    lookahead_ms=5.0,
-                    true_peak=True,
-                ),
-            ])
-            out = board(work_buf.data, SAMPLE_RATE).astype(np.float32)
+            out = run_pedalboard(
+                [
+                    Gain(gain_db=float(gain_db)),
+                    Compressor(threshold_db=-10.0, ratio=2.5, attack_ms=10.0, release_ms=80.0),
+                    BrickwallLimiter(
+                        ceiling_db=float(ceil_db),
+                        release_ms=80.0,
+                        lookahead_ms=5.0,
+                        true_peak=True,
+                    ),
+                ],
+                work_buf.data,
+                SAMPLE_RATE,
+            )
         cand = AudioBuffer(out).pad_or_trim(buf.num_samples)
         # Same VHQ padded measurement as the final check (the old LQ in-loop check
         # under-read HF peaks by >10 dB and let the post-loop trim break LUFS).

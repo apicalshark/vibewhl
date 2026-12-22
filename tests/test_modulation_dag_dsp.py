@@ -1463,3 +1463,184 @@ def test_delay_varying_delay_seconds_preserves_history_and_mix_feedback() -> Non
     assert float(out_cd.data[0, 10]) == pytest.approx(0.4, abs=1e-5)
     assert float(out_cd.data[0, 3010]) == pytest.approx(0.6, abs=1e-5)
     assert float(out_cd.data[0, 6010]) == pytest.approx(0.4 * 0.25, abs=1e-5)
+
+
+def test_modulated_reverb_preserves_tail_state_and_short_final_chunks() -> None:
+    # 10 ms burst followed by 1.99 s silence so reverb tail energy is isolated.
+    n = SAMPLE_RATE * 2
+    burst = np.zeros((2, n), dtype=np.float32)
+    t_burst = np.arange(480, dtype=np.float64) / SAMPLE_RATE
+    burst[:, :480] = (0.5 * np.sin(2.0 * np.pi * 440.0 * t_burst)).astype(np.float32)
+    src = AudioBuffer(burst)
+
+    static_out = (
+        FXChain()
+        .reverb(room_size=0.8, damping=0.4, wet_level=0.7, dry_level=0.0)
+        .process(src)
+    )
+    mod_curve = np.linspace(0.78, 0.82, n, dtype=np.float32)
+    mod_out = (
+        FXChain()
+        .reverb(room_size=0.8, damping=0.4, wet_level=0.7, dry_level=0.0)
+        .modulate_param(0, "room_size", mod_curve, mode="replace")
+        .process(src)
+    )
+
+    tail_slice = slice(SAMPLE_RATE // 2, n)
+    static_tail_rms = float(np.sqrt(np.mean(static_out.data[:, tail_slice] ** 2)))
+    mod_tail_rms = float(np.sqrt(np.mean(mod_out.data[:, tail_slice] ** 2)))
+    assert static_tail_rms > 1e-3
+    assert mod_tail_rms > static_tail_rms * 0.75
+    assert np.all(np.isfinite(mod_out.data))
+
+    # Streaming modulated plugins must safely handle final 1-sample and 2-sample chunks.
+    for length in (1025, 1026):
+        short_src = AudioBuffer(burst[:, :length].copy())
+        curve = np.linspace(0.5, 0.7, length, dtype=np.float32)
+        out = (
+            FXChain()
+            .reverb(room_size=0.5, wet_level=0.5, dry_level=0.5)
+            .modulate_param(0, "room_size", curve, mode="replace")
+            .process(short_src)
+        )
+        assert out.shape == (2, length)
+        assert out.data.dtype == np.float32
+        assert np.all(np.isfinite(out.data))
+
+
+def test_modulated_chorus_and_lowpass_constant_curve_equivalence() -> None:
+    tone = _stereo_buffer(0.5)
+    n = tone.num_samples
+
+    # 1. Exact constant curves match static processing.
+    static_ch = FXChain().chorus(rate_hz=1.5, depth=0.35, mix=0.6).process(tone)
+    const_ch = (
+        FXChain()
+        .chorus(rate_hz=1.0, depth=0.35, mix=0.6)
+        .modulate_param(0, "rate_hz", np.full(n, 1.5, dtype=np.float32), mode="replace")
+        .process(tone)
+    )
+    assert np.allclose(const_ch.data, static_ch.data, atol=1e-5)
+
+    # 2. Near-constant curve exercises chunked reset=False streaming path and preserves LFO state.
+    stream_ch_curve = np.full(n, 1.5, dtype=np.float32)
+    stream_ch_curve[-1] = 1.5 + 1e-6
+    stream_ch = (
+        FXChain()
+        .chorus(rate_hz=1.5, depth=0.35, mix=0.6)
+        .modulate_param(0, "rate_hz", stream_ch_curve, mode="replace")
+        .process(tone)
+    )
+    assert np.allclose(stream_ch.data, static_ch.data, atol=1e-5)
+
+    # 3. Lowpass constant + streaming equivalence and live cutoff sweep.
+    static_lp = FXChain().lowpass(cutoff_hz=1200.0).process(tone)
+    const_lp = (
+        FXChain()
+        .lowpass(cutoff_hz=5000.0)
+        .modulate_param(0, "cutoff_hz", np.full(n, 1200.0, dtype=np.float32), mode="replace")
+        .process(tone)
+    )
+    assert np.allclose(const_lp.data, static_lp.data, atol=1e-5)
+
+    stream_lp_curve = np.full(n, 1200.0, dtype=np.float32)
+    stream_lp_curve[-1] = 1200.0 + 1e-4
+    stream_lp = (
+        FXChain()
+        .lowpass(cutoff_hz=1200.0)
+        .modulate_param(0, "cutoff_hz", stream_lp_curve, mode="replace")
+        .process(tone)
+    )
+    assert np.allclose(stream_lp.data, static_lp.data, atol=1e-5)
+
+    # Sweeping cutoff from 200 Hz to 10 kHz on a 4 kHz tone increases level in the second half.
+    hi_tone = _sine_buffer(4000.0, 0.5, 0.3)
+    sweep_curve = np.linspace(200.0, 10000.0, hi_tone.num_samples, dtype=np.float32)
+    swept = (
+        FXChain()
+        .lowpass(cutoff_hz=200.0)
+        .modulate_param(0, "cutoff_hz", sweep_curve, mode="replace")
+        .process(hi_tone)
+    )
+    first_q = float(np.sqrt(np.mean(swept.data[:, : hi_tone.num_samples // 4] ** 2)))
+    last_q = float(np.sqrt(np.mean(swept.data[:, 3 * hi_tone.num_samples // 4 :] ** 2)))
+    assert last_q > first_q * 2.5
+
+
+def test_modulated_delay_vectorized_accuracy_and_runtime() -> None:
+    import time
+
+    # Accuracy test covering fractional delays > 2 samples AND sub-2-sample fallback.
+    n = 4096
+    rng = np.random.default_rng(42)
+    in_data = rng.uniform(-0.4, 0.4, size=(2, n)).astype(np.float32)
+    src = AudioBuffer(in_data.copy())
+
+    delay_samps = np.linspace(0.0, 120.0, n, dtype=np.float64)
+    # Dip back below 2 samples mid-buffer to verify fallback transitions both ways.
+    delay_samps[1500:1540] = np.linspace(3.0, 0.25, 40)
+    delay_samps[1540:1580] = np.linspace(0.25, 4.0, 40)
+    delay_sec = (delay_samps / float(SAMPLE_RATE)).astype(np.float32)
+    fb_curve = np.linspace(0.2, 0.65, n, dtype=np.float32)
+    mix_curve = np.linspace(0.3, 0.8, n, dtype=np.float32)
+
+    actual = (
+        FXChain()
+        .delay(delay_seconds=0.01, feedback=0.3, mix=0.5)
+        .modulate_param(0, "delay_seconds", delay_sec, mode="replace")
+        .modulate_param(0, "feedback", fb_curve, mode="replace")
+        .modulate_param(0, "mix", mix_curve, mode="replace")
+        .process(src)
+    )
+
+    # Independent per-sample reference recurrence.
+    ref_delayed = np.zeros((2, n), dtype=np.float32)
+    ref_d = np.maximum(0.0, delay_sec.astype(np.float64)) * float(SAMPLE_RATE)
+    for i in range(n):
+        d = float(ref_d[i])
+        if d <= 0.0:
+            ref_delayed[:, i] = in_data[:, i]
+            continue
+        pos = i - d
+        if pos < 0.0:
+            continue
+        k0 = int(pos)
+        frac = pos - k0
+        if k0 >= i:
+            ref_delayed[:, i] = in_data[:, i]
+            continue
+        v0 = in_data[:, k0].astype(np.float64) + ref_delayed[:, k0].astype(np.float64) * float(
+            fb_curve[k0]
+        )
+        if frac <= 0.0 or k0 + 1 >= i:
+            ref_delayed[:, i] = v0.astype(np.float32)
+        else:
+            k1 = k0 + 1
+            v1 = in_data[:, k1].astype(np.float64) + ref_delayed[:, k1].astype(np.float64) * float(
+                fb_curve[k1]
+            )
+            ref_delayed[:, i] = ((1.0 - frac) * v0 + frac * v1).astype(np.float32)
+    ref_out = (
+        in_data * (1.0 - mix_curve[np.newaxis, :]) + ref_delayed * mix_curve[np.newaxis, :]
+    ).astype(np.float32)
+    assert np.allclose(actual.data, ref_out, atol=1e-5)
+
+    # Performance regression guard: 5-second stereo modulated delay should stay well under 0.5 s.
+    n5 = SAMPLE_RATE * 5
+    t5 = np.arange(n5, dtype=np.float32) / float(SAMPLE_RATE)
+    buf5 = AudioBuffer(
+        np.vstack([0.3 * np.sin(2.0 * np.pi * 440.0 * t5), 0.25 * np.sin(2.0 * np.pi * 550.0 * t5)])
+    )
+    dcurve5 = (0.05 + 0.02 * np.sin(2.0 * np.pi * 0.5 * t5)).astype(np.float32)
+    chain5 = (
+        FXChain()
+        .delay(delay_seconds=0.05, feedback=0.45, mix=0.5)
+        .modulate_param(0, "delay_seconds", dcurve5, mode="replace")
+    )
+    t0 = time.perf_counter()
+    out5 = chain5.process(buf5)
+    elapsed = time.perf_counter() - t0
+    assert out5.shape == buf5.shape
+    assert np.all(np.isfinite(out5.data))
+    assert elapsed < 0.5, f"5s modulated delay took {elapsed * 1000.0:.1f} ms"
+

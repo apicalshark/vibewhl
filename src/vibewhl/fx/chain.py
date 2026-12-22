@@ -34,6 +34,7 @@ from pedalboard import (
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.fx import effects as _ext_fx
+from vibewhl.fx._pedalboard import run_pedalboard
 from vibewhl.fx.reverb import (
     analog_saturate,
     convolve_reverb,
@@ -179,8 +180,7 @@ class FXStage:
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         if self.is_plugin:
-            board = Pedalboard([self.processor])
-            out = board(buf.data, SAMPLE_RATE).astype(np.float32)
+            out = run_pedalboard([self.processor], buf.data, SAMPLE_RATE)
             return AudioBuffer(out).pad_or_trim(buf.num_samples)
         out = self.processor(buf)
         if not isinstance(out, AudioBuffer):
@@ -371,6 +371,12 @@ class ParallelFX:
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
         return self.process(buf)
 
+
+# Mapping from FXChain method parameter names to Pedalboard plugin attributes
+# when the two differ (enables in-place parameter updates during streaming).
+_PLUGIN_ATTR_MAP: dict[str, str] = {
+    "cutoff_hz": "cutoff_frequency_hz",
+}
 
 # Common user-facing parameter aliases for built-in FX stages.
 _PARAM_ALIASES: dict[str, dict[str, str]] = {
@@ -1579,40 +1585,83 @@ class FXChain:
             else:
                 # Continuous time-varying delay line with linear interpolation so
                 # delay history persists across arbitrary delay lengths and curves.
+                # Adaptive block stepping processes floor(min_delay) - 1 samples at a
+                # time with vectorized NumPy indexing, falling back to single-sample
+                # evaluation whenever delay drops below 2 samples.
                 in_data = current.data.astype(np.float32, copy=False)
                 delayed = np.zeros((2, n), dtype=np.float32)
                 delay_samps = np.maximum(0.0, varying["delay_seconds"].astype(np.float64)) * float(
                     SAMPLE_RATE
                 )
-                for i in range(n):
-                    d = float(delay_samps[i])
-                    if d <= 0.0:
-                        delayed[0, i] = in_data[0, i]
-                        delayed[1, i] = in_data[1, i]
+                pos = 0
+                max_block = 8192
+                while pos < n:
+                    d0 = float(delay_samps[pos])
+                    if d0 < 2.0:
+                        if d0 <= 0.0:
+                            delayed[0, pos] = in_data[0, pos]
+                            delayed[1, pos] = in_data[1, pos]
+                            pos += 1
+                            continue
+                        src = pos - d0
+                        if src < 0.0:
+                            pos += 1
+                            continue
+                        k0 = int(src)
+                        frac = src - k0
+                        if k0 >= pos:
+                            delayed[0, pos] = in_data[0, pos]
+                            delayed[1, pos] = in_data[1, pos]
+                            pos += 1
+                            continue
+                        fb0 = float(feedback[k0])
+                        v0_l = float(in_data[0, k0]) + float(delayed[0, k0]) * fb0
+                        v0_r = float(in_data[1, k0]) + float(delayed[1, k0]) * fb0
+                        if frac <= 0.0 or k0 + 1 >= pos:
+                            delayed[0, pos] = v0_l
+                            delayed[1, pos] = v0_r
+                        else:
+                            k1 = k0 + 1
+                            fb1 = float(feedback[k1])
+                            v1_l = float(in_data[0, k1]) + float(delayed[0, k1]) * fb1
+                            v1_r = float(in_data[1, k1]) + float(delayed[1, k1]) * fb1
+                            w0 = 1.0 - frac
+                            delayed[0, pos] = w0 * v0_l + frac * v1_l
+                            delayed[1, pos] = w0 * v0_r + frac * v1_r
+                        pos += 1
                         continue
-                    src = i - d
-                    if src < 0.0:
-                        continue
-                    k0 = int(src)
-                    frac = src - k0
-                    if k0 >= i:
-                        delayed[0, i] = in_data[0, i]
-                        delayed[1, i] = in_data[1, i]
-                        continue
-                    fb0 = float(feedback[k0])
-                    v0_l = float(in_data[0, k0]) + float(delayed[0, k0]) * fb0
-                    v0_r = float(in_data[1, k0]) + float(delayed[1, k0]) * fb0
-                    if frac <= 0.0 or k0 + 1 >= i:
-                        delayed[0, i] = v0_l
-                        delayed[1, i] = v0_r
-                    else:
-                        k1 = k0 + 1
-                        fb1 = float(feedback[k1])
-                        v1_l = float(in_data[0, k1]) + float(delayed[0, k1]) * fb1
-                        v1_r = float(in_data[1, k1]) + float(delayed[1, k1]) * fb1
-                        w0 = 1.0 - frac
-                        delayed[0, i] = w0 * v0_l + frac * v1_l
-                        delayed[1, i] = w0 * v0_r + frac * v1_r
+
+                    cand_step = min(n - pos, max_block, int(np.floor(d0)) - 1)
+                    sub_d = delay_samps[pos : pos + cand_step]
+                    min_d = float(np.min(sub_d))
+                    if min_d < 2.0:
+                        cand_step = int(np.argmax(sub_d < 2.0))
+                        sub_d = delay_samps[pos : pos + cand_step]
+                        min_d = float(np.min(sub_d))
+                    step = min(cand_step, int(np.floor(min_d)) - 1)
+
+                    idx = np.arange(pos, pos + step, dtype=np.int64)
+                    src_arr = idx.astype(np.float64) - delay_samps[pos : pos + step]
+                    valid = src_arr >= 0.0
+                    if np.any(valid):
+                        v_idx = idx[valid]
+                        v_src = src_arr[valid]
+                        k0_arr = np.floor(v_src).astype(np.int64)
+                        frac_arr = v_src - k0_arr
+                        k1_arr = k0_arr + 1
+                        fb0_arr = feedback[k0_arr].astype(np.float64)[np.newaxis, :]
+                        fb1_arr = feedback[k1_arr].astype(np.float64)[np.newaxis, :]
+                        v0_arr = in_data[:, k0_arr].astype(np.float64) + delayed[:, k0_arr].astype(
+                            np.float64
+                        ) * fb0_arr
+                        v1_arr = in_data[:, k1_arr].astype(np.float64) + delayed[:, k1_arr].astype(
+                            np.float64
+                        ) * fb1_arr
+                        w1_arr = frac_arr[np.newaxis, :]
+                        delayed[:, v_idx] = ((1.0 - w1_arr) * v0_arr + w1_arr * v1_arr).astype(
+                            np.float32
+                        )
+                    pos += step
             plugin_out = (
                 current.data.astype(np.float32) * (1.0 - internal_mix)
                 + delayed.astype(np.float32) * internal_mix
@@ -1632,6 +1681,48 @@ class FXChain:
             except (KeyError, ValueError, TypeError, RuntimeError):
                 return self._process_stage(stage, current)
 
+        if stage.is_plugin:
+            # Contiguous chunked streaming preserves Pedalboard internal DSP state
+            # (reverb tails, chorus LFOs, filter histories) via reset=False.
+            out = np.empty((2, n), dtype=np.float32)
+            temp_stage: FXStage | None = None
+            board: Pedalboard | None = None
+            try:
+                for start in range(0, n, hop):
+                    end = min(n, start + hop)
+                    mid = min(n - 1, start + (end - start) // 2)
+                    overrides = {p: float(v[mid]) for p, v in varying.items()}
+                    block_overrides = {**const_overrides, **overrides}
+                    if temp_stage is None:
+                        temp_stage = stage.fresh_stage(block_overrides)
+                        temp_stage.enabled = True
+                        temp_stage.mix = 1.0  # original stage mix applied once, below
+                        board = Pedalboard([temp_stage.processor])
+                        board.reset()
+                    else:
+                        assert board is not None
+                        for _rk, _val in block_overrides.items():
+                            _key = temp_stage.param_name(str(_rk))
+                            _resolved = temp_stage._resolve_value(str(_rk), _key, float(_val))
+                            _attr = _key
+                            if not hasattr(temp_stage.processor, _attr):
+                                mapped = _PLUGIN_ATTR_MAP.get(_key)
+                                if mapped is not None and hasattr(temp_stage.processor, mapped):
+                                    _attr = mapped
+                            try:
+                                setattr(temp_stage.processor, _attr, _resolved)
+                                temp_stage.params[_key] = _resolved
+                                temp_stage.plugin_config[_attr] = _resolved
+                            except (AttributeError, RuntimeError, TypeError, ValueError):
+                                temp_stage.set_param(str(_rk), float(_val))
+                                board[0] = temp_stage.processor
+                    assert board is not None
+                    chunk = current.data[:, start:end]
+                    out[:, start:end] = run_pedalboard(board, chunk, SAMPLE_RATE, reset=False)
+                return self._apply_stage_mix(stage, current, AudioBuffer(out))
+            except (KeyError, ValueError, TypeError, RuntimeError):
+                return self._process_stage(stage, current)
+
         block = 2 * hop
         pad_in = np.zeros((2, hop + n + hop), dtype=np.float32)
         pad_in[:, hop : hop + n] = current.data
@@ -1640,7 +1731,7 @@ class FXChain:
         k = np.arange(block, dtype=np.float32)
         win = 0.5 - 0.5 * np.cos(2.0 * np.pi * k / float(block))
         center = 0
-        temp_stage: FXStage | None = None  # reused across blocks: preserves plugin LFO/envelope state
+        temp_stage = None
         while center - hop < n:
             p0 = center  # padded start corresponding to original center-hop
             seg = pad_in[:, p0 : p0 + block]
@@ -1656,17 +1747,7 @@ class FXChain:
                     temp_stage.mix = 1.0  # original stage mix applied once, below
                 else:
                     for _rk, _val in block_overrides.items():
-                        _key = temp_stage.param_name(str(_rk))
-                        _resolved = temp_stage._resolve_value(str(_rk), _key, float(_val))
-                        if temp_stage.is_plugin:
-                            try:
-                                setattr(temp_stage.processor, _key, _resolved)
-                                temp_stage.params[_key] = _resolved
-                                temp_stage.plugin_config[_key] = _resolved
-                            except (AttributeError, RuntimeError, TypeError, ValueError):
-                                temp_stage.set_param(str(_rk), float(_val))
-                        else:
-                            temp_stage.set_param(str(_rk), float(_val))
+                        temp_stage.set_param(str(_rk), float(_val))
                 wet_buf = self._process_stage(temp_stage, AudioBuffer(seg.copy()))
                 wet = wet_buf.data.astype(np.float32)
             except (KeyError, ValueError, TypeError, RuntimeError):
@@ -1776,8 +1857,7 @@ class FXChain:
         def _flush_pb() -> None:
             nonlocal current, pb_batch
             if pb_batch:
-                board = Pedalboard(pb_batch)
-                out = board(current.data, SAMPLE_RATE).astype(np.float32)
+                out = run_pedalboard(pb_batch, current.data, SAMPLE_RATE)
                 current = AudioBuffer(out).pad_or_trim(current.num_samples)
                 pb_batch = []
 
