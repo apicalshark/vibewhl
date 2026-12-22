@@ -190,5 +190,143 @@ def test_eight_bar_arrangement_mixes_sf2_drums_faust_synths_and_riser(tmp_path: 
     assert tp <= -1.0
 
 
+def test_soundfont_fluidsynth_7thorder_sinc_and_float32_and_meltysynth_banks(tmp_path: Path) -> None:
+    """SoundFont enables INTERP_7THORDER + fluid_synth_write_float on FluidSynth and forwards banks on MeltySynth."""
+    import ctypes
+    from unittest.mock import patch
+
+    import numpy as np
+
+    from vibewhl.core.timeline import NoteEvent, Timeline
+    from vibewhl.instruments import soundfont as sf_mod
+    from vibewhl.instruments.soundfont import INTERP_7THORDER, SoundFont
+
+    dummy_sf2 = tmp_path / "dummy.sf2"
+    dummy_sf2.write_bytes(b"RIFF")
+
+    # 1. Verify FluidSynth configures INTERP_7THORDER and renders float32 via fluid_synth_write_float
+    interp_calls: list[tuple[object, int, int]] = []
+    write_float_calls: list[int] = []
+    get_samples_called = False
+
+    class _FakeFL:
+        @staticmethod
+        def fluid_synth_set_interp_method(synth_ptr: object, chan: int, method: int) -> int:
+            interp_calls.append((synth_ptr, chan, method))
+            return 0
+
+        @staticmethod
+        def fluid_synth_write_float(
+            _synth_ptr: object,
+            length: int,
+            lout: int,
+            _loff: int,
+            _lincr: int,
+            rout: int,
+            _roff: int,
+            _rincr: int,
+        ) -> int:
+            write_float_calls.append(length)
+            l_arr = (ctypes.c_float * length).from_address(lout)
+            r_arr = (ctypes.c_float * length).from_address(rout)
+            for i in range(length):
+                l_arr[i] = 0.25
+                r_arr[i] = -0.25
+            return 0
+
+    class _FakeFluidSynth:
+        def __init__(self, gain: float = 0.65, samplerate: float = 48000.0) -> None:
+            self.synth = 0x1234
+            self.gain = gain
+            self.samplerate = samplerate
+
+        def setting(self, _key: str, _val: object) -> None:
+            return None
+
+        def sfload(self, _path: str) -> int:
+            return 1
+
+        def program_select(self, _ch: int, _sfid: int, _bank: int, _prog: int) -> None:
+            return None
+
+        def noteon(self, _ch: int, _pitch: int, _vel: int) -> None:
+            return None
+
+        def noteoff(self, _ch: int, _pitch: int) -> None:
+            return None
+
+        def cc(self, _ch: int, _ctrl: int, _val: int) -> None:
+            return None
+
+        def pitch_bend(self, _ch: int, _val: int) -> None:
+            return None
+
+        def get_samples(self, _chunk: int) -> np.ndarray:
+            nonlocal get_samples_called
+            get_samples_called = True
+            return np.zeros(_chunk * 2, dtype=np.int16)
+
+        def delete(self) -> None:
+            return None
+
+    class _FakeFSModule:
+        _fl = _FakeFL()
+        Synth = _FakeFluidSynth
+
+    with patch.object(sf_mod, "_fs", _FakeFSModule()), patch.object(sf_mod, "_HAS_FLUIDSYNTH", True):
+        inst_fs = SoundFont(dummy_sf2, backend="fluidsynth")
+        tl = Timeline(bpm=120.0)
+        buf_fs = inst_fs.render(
+            [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.25, velocity=100)],
+            timeline=tl,
+            duration_seconds=0.05,
+        )
+        assert interp_calls == [(0x1234, -1, INTERP_7THORDER)]
+        assert sum(write_float_calls) == buf_fs.num_samples
+        assert not get_samples_called
+        assert buf_fs.data.dtype == np.float32
+        assert np.allclose(buf_fs.data[0], 0.25)
+        assert np.allclose(buf_fs.data[1], -0.25)
+
+    # 2. Verify MeltySynth accepts and applies `banks` via MIDI CC0 Bank Select
+    midi_msgs: list[tuple[int, int, int, int]] = []
+
+    class _FakeMeltySynth:
+        def __init__(self, _sf: object, _settings: object) -> None:
+            return None
+
+        def process_midi_message(self, ch: int, cmd: int, data1: int, data2: int) -> None:
+            midi_msgs.append((ch, cmd, data1, data2))
+
+        def note_on(self, _ch: int, _pitch: int, _vel: int) -> None:
+            return None
+
+        def note_off(self, _ch: int, _pitch: int) -> None:
+            return None
+
+        def render(self, _l_arr: object, _r_arr: object) -> None:
+            return None
+
+    with (
+        patch.object(sf_mod, "_load_meltysynth_cached", return_value=object()),
+        patch.object(sf_mod.ms, "Synthesizer", _FakeMeltySynth),
+    ):
+        inst_ms = SoundFont(dummy_sf2, backend="meltysynth")
+        tl = Timeline(bpm=120.0)
+        inst_ms.render(
+            [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.25, velocity=100, channel=0)],
+            timeline=tl,
+            duration_seconds=0.05,
+            programs={0: 5},
+            banks={0: 2, 9: 128},
+        )
+        # Bank select CC0 must be sent before program change
+        assert (0, 0xB0, 0x00, 2) in midi_msgs
+        assert (9, 0xB0, 0x00, 0) in midi_msgs
+        assert (0, 0xC0, 5, 0) in midi_msgs
+        assert midi_msgs.index((0, 0xB0, 0x00, 2)) < midi_msgs.index((0, 0xC0, 5, 0))
+
+
+
 
 

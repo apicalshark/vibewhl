@@ -8,6 +8,8 @@ SoundFonts in <0.5s), and falls back seamlessly to vendored pure-Python
 
 from __future__ import annotations
 
+import ctypes
+import logging
 from array import array
 from collections.abc import Sequence
 from functools import lru_cache
@@ -27,6 +29,10 @@ try:
 except (ImportError, OSError):
     _fs = None
     _HAS_FLUIDSYNTH = False
+
+_LOG = logging.getLogger(__name__)
+_CTYPES_ERRORS = (AttributeError, ctypes.ArgumentError, OSError, TypeError, ValueError)
+INTERP_7THORDER = 7
 
 
 @lru_cache(maxsize=4)
@@ -108,6 +114,28 @@ class SoundFont:
             if sfid < 0:
                 raise RuntimeError(f"FluidSynth failed to load {self.sf2_path}")
 
+            fl = getattr(_fs, "_fl", None)
+            synth_ptr = getattr(synth, "synth", None)
+            interp_method = int(getattr(_fs, "INTERP_7THORDER", INTERP_7THORDER))
+
+            # Configure 7th-order windowed-sinc interpolation (INTERP_7THORDER = 7) across all channels
+            if hasattr(synth, "set_interp_method"):
+                try:
+                    synth.set_interp_method(-1, interp_method)
+                except _CTYPES_ERRORS as exc:
+                    _LOG.debug("FluidSynth set_interp_method skipped: %s", exc)
+            elif fl is not None and synth_ptr is not None and hasattr(fl, "fluid_synth_set_interp_method"):
+                try:
+                    fl.fluid_synth_set_interp_method.argtypes = [
+                        ctypes.c_void_p,
+                        ctypes.c_int,
+                        ctypes.c_int,
+                    ]
+                    fl.fluid_synth_set_interp_method.restype = ctypes.c_int
+                    fl.fluid_synth_set_interp_method(synth_ptr, -1, interp_method)
+                except _CTYPES_ERRORS as exc:
+                    _LOG.debug("FluidSynth 7th-order sinc setup skipped: %s", exc)
+
             # Configure drum channel (ch 9 -> bank 128) and melodic programs
             used_channels = {e[3] for e in events}
             if programs:
@@ -121,11 +149,47 @@ class SoundFont:
             left = np.zeros(total_samples, dtype=np.float32)
             right = np.zeros(total_samples, dtype=np.float32)
 
+            write_float = None
+            if fl is not None and synth_ptr is not None and hasattr(fl, "fluid_synth_write_float"):
+                try:
+                    write_float = fl.fluid_synth_write_float
+                    write_float.argtypes = [
+                        ctypes.c_void_p,
+                        ctypes.c_int,
+                        ctypes.c_void_p,
+                        ctypes.c_int,
+                        ctypes.c_int,
+                        ctypes.c_void_p,
+                        ctypes.c_int,
+                        ctypes.c_int,
+                    ]
+                    write_float.restype = ctypes.c_int
+                except _CTYPES_ERRORS as exc:
+                    _LOG.debug("FluidSynth write_float unavailable, falling back to int16: %s", exc)
+                    write_float = None
+
             def _render_span(start: int, end: int) -> None:
                 chunk = end - start
                 if chunk <= 0:
                     return
-                # get_samples returns int16 stereo interleaved
+                if write_float is not None:
+                    l_buf = np.empty(chunk, dtype=np.float32)
+                    r_buf = np.empty(chunk, dtype=np.float32)
+                    res = write_float(
+                        synth_ptr,
+                        int(chunk),
+                        l_buf.ctypes.data,
+                        0,
+                        1,
+                        r_buf.ctypes.data,
+                        0,
+                        1,
+                    )
+                    if res == 0:
+                        left[start:end] = l_buf
+                        right[start:end] = r_buf
+                        return
+                # Fallback: get_samples returns int16 stereo interleaved
                 raw = synth.get_samples(chunk)
                 stereo = raw.astype(np.float32).reshape(-1, 2) * (1.0 / 32768.0)
                 left[start:end] = stereo[:chunk, 0]
@@ -158,6 +222,7 @@ class SoundFont:
         events: list[tuple[int, int, str, int, int, int]],
         total_samples: int,
         programs: dict[int, int] | None,
+        banks: dict[int, int] | None = None,
         gain: float = 0.65,
     ) -> AudioBuffer:
         if self._sf is None:
@@ -166,6 +231,14 @@ class SoundFont:
         settings = ms.SynthesizerSettings(SAMPLE_RATE)
         settings.enable_reverb_and_chorus = False
         synth = ms.Synthesizer(self._sf, settings)
+
+        if banks:
+            for ch, bank in banks.items():
+                bank_val = int(bank)
+                # MeltySynth percussion channel (9) adds 128 internally when bank select is processed
+                if int(ch) == 9 and bank_val >= 128:
+                    bank_val -= 128
+                synth.process_midi_message(int(ch), 0xB0, 0x00, int(np.clip(bank_val, 0, 127)))
 
         if programs:
             for ch, prog in programs.items():
@@ -246,4 +319,4 @@ class SoundFont:
         )
         if self.backend == "fluidsynth" and _HAS_FLUIDSYNTH:
             return self._render_fluidsynth(events, total_samples, programs, banks, gain)
-        return self._render_meltysynth(events, total_samples, programs, gain)
+        return self._render_meltysynth(events, total_samples, programs, banks=banks, gain=gain)
