@@ -70,6 +70,7 @@ jobs:
           VIBEWHL_ASSETS_DIR: ${{ github.workspace }}/soundbanks
           OMP_NUM_THREADS: "1"
           OPENBLAS_NUM_THREADS: "1"
+          NUMBA_NUM_THREADS: "1"
         run: uv run --no-sync --python ${{ matrix.python-version }} pytest -n auto
 
   build:

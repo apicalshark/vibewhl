@@ -49,6 +49,7 @@ jobs:
         env:
           OMP_NUM_THREADS: "1"
           OPENBLAS_NUM_THREADS: "1"
+          NUMBA_NUM_THREADS: "1"
         run: uv run --no-sync pytest -n auto
 
       - name: Build sdist and wheel
