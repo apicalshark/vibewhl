@@ -64,7 +64,7 @@ session = Session(bpm=124.0, bars=4.0, title="Quickstart Groove")
 tl = session.timeline
 
 # 1. Procedural four-on-the-floor drums
-kit = DrumKit.preset("house")
+kit = DrumKit()
 drum_notes = []
 for bar in range(4):
     base = bar * 4.0
@@ -75,16 +75,19 @@ for bar in range(4):
     for step in range(8):
         drum_notes.append(NoteEvent(pitch=42, start_beat=base + step * 0.5, duration_beats=0.25, velocity=76))
 
-drums_buf = kit.render(drum_notes, tl, total_samples=tl.bars_to_samples(4.0))
+drums_buf = kit.render(drum_notes, timeline=tl, duration_beats=16.0)
 
 # 2. Voice-led supersaw chords
-prog = voice_lead([Chord("Am9"), Chord("Fmaj7"), Chord("Cmaj7"), Chord("G6")], octave=4)
+prog = voice_lead(
+    [Chord.parse("Am9"), Chord.parse("Fmaj7"), Chord.parse("Cmaj7"), Chord.parse("G6")],
+    register=(52, 76),
+)
 pad_notes = [
     NoteEvent(pitch=midi, start_beat=i * 4.0, duration_beats=3.8, velocity=86)
     for i, voicing in enumerate(prog)
     for midi in voicing
 ]
-pad_buf = Synth("supersaw").render(pad_notes, tl, total_samples=tl.bars_to_samples(4.0))
+pad_buf = Synth("supersaw").render(pad_notes, timeline=tl, duration_beats=16.0)
 
 # 3. Sub bass
 bass_roots = ["A1", "F1", "C2", "G1"]
@@ -92,10 +95,10 @@ bass_notes = [
     NoteEvent(pitch=note_to_midi(root), start_beat=i * 4.0, duration_beats=3.75, velocity=100)
     for i, root in enumerate(bass_roots)
 ]
-bass_buf = Synth("reese_bass").render(bass_notes, tl, total_samples=tl.bars_to_samples(4.0))
+bass_buf = Synth("reese_bass").render(bass_notes, timeline=tl, duration_beats=16.0)
 
 # 4. Procedural transition riser on bar 4
-riser_buf = SFX.riser(duration_sec=tl.beats_to_seconds(4.0))
+riser_buf = SFX.render("riser", duration_seconds=tl.beats_to_seconds(4.0))
 
 # 5. Mix, sidechain-duck pad & bass to drums, and master to -14 LUFS / -1.0 dBTP
 session.add_track("drums", drums_buf, gain_db=-1.0)
@@ -106,11 +109,11 @@ session.add_track(
     fx=FXChain().highpass(160.0).reverb(room_size=0.6, wet_level=0.25),
 )
 session.add_track("bass", bass_buf, gain_db=-6.0, fx=FXChain().lowpass(240.0))
-session.add_track("riser", riser_buf, gain_db=-10.0, offset_samples=tl.bars_to_samples(3.0))
+session.add_track("riser", riser_buf, gain_db=-10.0, offset_beats=12.0)
 session.add_sidechain(target="pad", trigger="drums", threshold_db=-24.0, ratio=4.0)
 session.add_sidechain(target="bass", trigger="drums", threshold_db=-22.0, ratio=5.0)
 
-bundle = session.render(Path("outputs/quickstart"), target_lufs=-14.0, true_peak_db=-1.0)
+bundle = session.render(Path("outputs/quickstart"), target_lufs=-14.0, ceiling_dbtp=-1.0)
 print(f"Mastered mix: {bundle.mix_path}")
 print(f"Stems:        {sorted(bundle.stems.keys())}")
 ```
