@@ -9,6 +9,13 @@ import numpy as np
 from scipy.signal import butter, fftconvolve, lfilter, lfilter_zi, sosfilt, sosfiltfilt
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.fx.validation import (
+    validate_drive_db,
+    validate_finite,
+    validate_hz,
+    validate_range,
+    validate_time,
+)
 
 # (rt60_sec, pre_delay_ms, er_level, damping_hz, seed)
 REVERB_PRESETS: dict[str, tuple[float, float, float, float, int]] = {
@@ -266,6 +273,14 @@ def convolve_reverb(
     mixed with full cross-feed. Pass ``ir_name`` (e.g. ``'openair-york-minster'``)
     to fetch and convolve a curated on-demand OpenAIR measured space.
     """
+    hp_hz = validate_hz("hp_hz", hp_hz, allow_zero=True)
+    lp_hz = validate_hz("lp_hz", lp_hz, allow_zero=False)
+    wet = validate_finite("wet", wet)
+    dry = validate_finite("dry", dry)
+    if rt60_sec is not None:
+        rt60_sec = validate_time("rt60_sec", rt60_sec, allow_zero=False, unit="s")
+    if pre_delay_ms is not None:
+        pre_delay_ms = validate_time("pre_delay_ms", pre_delay_ms, allow_zero=True, unit="ms")
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
 
@@ -525,6 +540,11 @@ def ping_pong_delay(
     lp_hz: float = 5500.0,
 ) -> AudioBuffer:
     """Filtered stereo ping-pong delay (L -> R -> L bouncing echoes)."""
+    delay_seconds = validate_time("delay_seconds", delay_seconds, allow_zero=False, unit="s")
+    feedback = validate_range("feedback", feedback, min_value=0.0, max_value=1.0)
+    mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
+    hp_hz = validate_hz("hp_hz", hp_hz, allow_zero=True)
+    lp_hz = validate_hz("lp_hz", lp_hz, allow_zero=False)
     if buf.num_samples == 0 or mix <= 0.0:
         return AudioBuffer(buf.data.copy())
     n = buf.num_samples
@@ -562,6 +582,8 @@ def ping_pong_delay(
 
 def analog_saturate(buf: AudioBuffer, *, drive_db: float = 6.0, mix: float = 0.35) -> AudioBuffer:
     """Warm analog soft-clipping saturation with automatic level compensation."""
+    drive_db = validate_drive_db("drive_db", drive_db)
+    mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
     if buf.num_samples == 0 or mix <= 0.0:
         return AudioBuffer(buf.data.copy())
     drive = float(10.0 ** (drive_db / 20.0))

@@ -9,6 +9,7 @@ import numpy as np
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.fx.validation import validate_bpm, validate_range, validate_time
 
 if TYPE_CHECKING:
     from vibewhl.core.automation import AutomationLane
@@ -33,11 +34,12 @@ _NOTE_BEATS: dict[str, float] = {
 
 def note_value_to_seconds(note: str, bpm: float) -> float:
     """Convert musical note duration string (e.g. ``'8n.'``, ``'16n'``) to seconds at `bpm`."""
+    bpm_val = validate_bpm("bpm", bpm)
     key = note.strip().lower()
     if key not in _NOTE_BEATS:
         valid = ", ".join(sorted(_NOTE_BEATS))
         raise ValueError(f"Unknown note value '{note}'. Valid: {valid}")
-    return _NOTE_BEATS[key] * (60.0 / float(bpm))
+    return _NOTE_BEATS[key] * (60.0 / bpm_val)
 
 
 def _wet_dry(dry: np.ndarray, wet: np.ndarray, mix: float) -> AudioBuffer:
@@ -515,7 +517,7 @@ def auto_pan(
     if rate_hz is not None:
         freq = max(0.01, float(rate_hz))
     else:
-        cycle_sec = note_value_to_seconds(note, float(bpm or 120.0))
+        cycle_sec = note_value_to_seconds(note, 120.0 if bpm is None else bpm)
         freq = 1.0 / max(1e-4, cycle_sec)
 
     t = np.arange(buf.num_samples, dtype=np.float64) / SAMPLE_RATE
@@ -710,10 +712,17 @@ def trance_gate(
     pattern: Sequence[float] | None = None,
 ) -> AudioBuffer:
     """Tempo-synced rhythmic gate/chopper for tight 16th/32nd staccato guitars & synths."""
+    bpm = validate_bpm("bpm", bpm)
+    duty = validate_range(
+        "duty", duty, min_value=0.0, max_value=1.0, min_inclusive=False, max_inclusive=True
+    )
+    depth = validate_range("depth", depth, min_value=0.0, max_value=1.0)
+    attack_ms = validate_time("attack_ms", attack_ms, allow_zero=True, unit="ms")
+    release_ms = validate_time("release_ms", release_ms, allow_zero=True, unit="ms")
+    step_sec = note_value_to_seconds(note, bpm)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     n = buf.num_samples
-    step_sec = note_value_to_seconds(note, bpm)
     step_n = max(16, round(step_sec * SAMPLE_RATE))
     d = float(np.clip(depth, 0.0, 1.0))
     duty_c = float(np.clip(duty, 0.05, 0.98))
