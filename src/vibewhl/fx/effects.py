@@ -31,8 +31,110 @@ _NOTE_BEATS: dict[str, float] = {
 }
 
 
+RESONANT_FILTER_MODES: frozenset[str] = frozenset({"lowpass", "highpass", "bandpass"})
+WAVESHAPER_MODES: frozenset[str] = frozenset({"tanh", "fold", "hard", "asym"})
+
+
+def validate_resonant_filter_params(
+    *,
+    mode: str = "lowpass",
+    cutoff_hz: float = 1200.0,
+    q: float = 1.5,
+) -> str:
+    """Validate ``resonant_filter`` arguments eagerly."""
+    if mode not in RESONANT_FILTER_MODES:
+        valid = ", ".join(sorted(RESONANT_FILTER_MODES))
+        raise ValueError(f"Unknown filter mode '{mode}'. Valid: {valid}")
+    if not np.isfinite(float(cutoff_hz)) or float(cutoff_hz) <= 0.0:
+        raise ValueError(f"resonant_filter cutoff_hz must be > 0, got {cutoff_hz!r}")
+    if not np.isfinite(float(q)) or float(q) <= 0.0:
+        raise ValueError(f"resonant_filter q must be > 0, got {q!r}")
+    return mode
+
+
+def validate_waveshaper_params(*, mode: str = "tanh") -> str:
+    """Validate ``waveshaper`` arguments eagerly."""
+    if mode not in WAVESHAPER_MODES:
+        valid = ", ".join(sorted(WAVESHAPER_MODES))
+        raise ValueError(f"Unknown waveshaper mode '{mode}'. Valid: {valid}")
+    return mode
+
+
+def validate_automated_filter_params(*, mode: str = "highpass") -> str:
+    """Validate ``automated_filter`` arguments eagerly."""
+    if mode not in RESONANT_FILTER_MODES:
+        valid = ", ".join(sorted(RESONANT_FILTER_MODES))
+        raise ValueError(f"Unknown automated_filter mode '{mode}'. Valid: {valid}")
+    return mode
+
+
+def validate_hard_cut_params(
+    *,
+    cut_sec: float | None = None,
+    cut_beat: float | None = None,
+    timeline: Timeline | None = None,
+    fade_ms: float = 15.0,
+) -> None:
+    """Validate ``hard_cut`` timing arguments eagerly."""
+    if cut_beat is not None and timeline is None:
+        raise ValueError("hard_cut() requires timeline= when cut_beat is specified")
+    if cut_sec is None and cut_beat is None:
+        raise ValueError("hard_cut() requires either cut_sec or cut_beat (with timeline)")
+    if cut_sec is not None and float(cut_sec) < 0.0:
+        raise ValueError(f"hard_cut() cut_sec must be >= 0, got {cut_sec!r}")
+    if cut_beat is not None and float(cut_beat) < 0.0:
+        raise ValueError(f"hard_cut() cut_beat must be >= 0, got {cut_beat!r}")
+    if float(fade_ms) < 0.0:
+        raise ValueError(f"hard_cut() fade_ms must be >= 0, got {fade_ms!r}")
+
+
+def validate_tape_stop_params(
+    *,
+    start_sec: float | None = None,
+    duration_sec: float | None = None,
+    start_beat: float | None = None,
+    duration_beats: float | None = None,
+    timeline: Timeline | None = None,
+    curve: float = 2.0,
+    silence_after_beats: float = 0.0,
+    silence_after_sec: float = 0.0,
+) -> None:
+    """Validate ``tape_stop`` timing arguments eagerly."""
+    if (
+        start_beat is not None
+        or duration_beats is not None
+        or float(silence_after_beats) > 0.0
+    ) and timeline is None:
+        raise ValueError(
+            "tape_stop() requires timeline= when start_beat, duration_beats, "
+            "or silence_after_beats is specified"
+        )
+    if start_sec is not None and float(start_sec) < 0.0:
+        raise ValueError(f"tape_stop() start_sec must be >= 0, got {start_sec!r}")
+    if start_beat is not None and float(start_beat) < 0.0:
+        raise ValueError(f"tape_stop() start_beat must be >= 0, got {start_beat!r}")
+    if duration_sec is not None and float(duration_sec) <= 0.0:
+        raise ValueError(f"tape_stop() duration_sec must be > 0, got {duration_sec!r}")
+    if duration_beats is not None and float(duration_beats) <= 0.0:
+        raise ValueError(
+            f"tape_stop() duration_beats must be > 0, got {duration_beats!r}"
+        )
+    if float(curve) <= 0.0:
+        raise ValueError(f"tape_stop() curve must be > 0, got {curve!r}")
+    if float(silence_after_beats) < 0.0:
+        raise ValueError(
+            f"tape_stop() silence_after_beats must be >= 0, got {silence_after_beats!r}"
+        )
+    if float(silence_after_sec) < 0.0:
+        raise ValueError(
+            f"tape_stop() silence_after_sec must be >= 0, got {silence_after_sec!r}"
+        )
+
+
 def note_value_to_seconds(note: str, bpm: float) -> float:
     """Convert musical note duration string (e.g. ``'8n.'``, ``'16n'``) to seconds at `bpm`."""
+    if not np.isfinite(float(bpm)) or float(bpm) <= 0.0:
+        raise ValueError(f"bpm must be > 0, got {bpm!r}")
     key = note.strip().lower()
     if key not in _NOTE_BEATS:
         valid = ", ".join(sorted(_NOTE_BEATS))
@@ -233,6 +335,7 @@ def resonant_filter(
     q: float = 1.5,
 ) -> AudioBuffer:
     """Resonant biquad LP/HP/BP filter (vibewhl `filter` / dual filter)."""
+    validate_resonant_filter_params(mode=mode, cutoff_hz=cutoff_hz, q=q)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     fc = float(np.clip(cutoff_hz, 25.0, SAMPLE_RATE * 0.45))
@@ -289,6 +392,7 @@ def waveshaper(
     mix: float = 1.0,
 ) -> AudioBuffer:
     """waveshaper non-linear transfer function distortion."""
+    validate_waveshaper_params(mode=mode)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     x = buf.data.astype(np.float64)
@@ -542,6 +646,16 @@ def tape_stop(
     silence_after_sec: float = 0.0,
 ) -> AudioBuffer:
     """Realistic vinyl brake / tape power-off pitch-down halt on a window of `buf`."""
+    validate_tape_stop_params(
+        start_sec=start_sec,
+        duration_sec=duration_sec,
+        start_beat=start_beat,
+        duration_beats=duration_beats,
+        timeline=timeline,
+        curve=curve,
+        silence_after_beats=silence_after_beats,
+        silence_after_sec=silence_after_sec,
+    )
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     n = buf.num_samples
@@ -847,6 +961,7 @@ def automated_filter(
       `high_cutoff_lane` to sweep a resonant center frequency with bandwidth `fc / q`.
     - `hop` is accepted for backward compatibility and ignored.
     """
+    validate_automated_filter_params(mode=mode)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     n = buf.num_samples
@@ -931,6 +1046,12 @@ def hard_cut(
     fade_ms: float = 15.0,
 ) -> AudioBuffer:
     """Abruptly cut audio (including reverb/delay tails) to exact digital silence (0.0)."""
+    validate_hard_cut_params(
+        cut_sec=cut_sec,
+        cut_beat=cut_beat,
+        timeline=timeline,
+        fade_ms=fade_ms,
+    )
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     n = buf.num_samples

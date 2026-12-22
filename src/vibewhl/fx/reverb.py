@@ -20,6 +20,65 @@ REVERB_PRESETS: dict[str, tuple[float, float, float, float, int]] = {
     "supermassive": (8.00, 55.0, 0.30, 6500.0, 606),
 }
 
+SHIMMER_REVERB_PRESETS: frozenset[str] = frozenset(
+    {"shimmer", "super", "supermassive", "super_massive", "massive"}
+)
+
+
+def validate_shimmer_reverb_preset(preset: str) -> str:
+    """Validate and normalize a ``shimmer_reverb`` preset name."""
+    key = str(preset).strip().lower()
+    if key not in SHIMMER_REVERB_PRESETS:
+        valid = ", ".join(sorted(SHIMMER_REVERB_PRESETS))
+        raise ValueError(
+            f"Unknown shimmer_reverb preset '{preset}'. Valid: {valid}"
+        )
+    return key
+
+
+def validate_convolution_reverb_params(
+    *,
+    preset: str = "concert_hall",
+    rt60_sec: float | None = None,
+    pre_delay_ms: float | None = None,
+    hp_hz: float = 250.0,
+    lp_hz: float = 7500.0,
+    ir_path: str | Path | None = None,
+    ir_name: str | None = None,
+) -> None:
+    """Eagerly validate convolution_reverb arguments without loading or convolving audio."""
+    if rt60_sec is not None and float(rt60_sec) <= 0.0:
+        raise ValueError(f"convolution_reverb rt60_sec must be > 0, got {rt60_sec!r}")
+    if pre_delay_ms is not None and float(pre_delay_ms) < 0.0:
+        raise ValueError(
+            f"convolution_reverb pre_delay_ms must be >= 0, got {pre_delay_ms!r}"
+        )
+    if float(hp_hz) < 0.0:
+        raise ValueError(f"convolution_reverb hp_hz must be >= 0, got {hp_hz!r}")
+    if float(lp_hz) <= 0.0:
+        raise ValueError(f"convolution_reverb lp_hz must be > 0, got {lp_hz!r}")
+
+    if ir_path is not None:
+        resolved = Path(ir_path)
+        if not resolved.is_file():
+            raise FileNotFoundError(
+                f"Impulse response file not found: {ir_path}"
+            )
+    elif ir_name is not None:
+        from vibewhl.assets import IR_REGISTRY
+
+        if ir_name not in IR_REGISTRY:
+            valid = ", ".join(sorted(IR_REGISTRY))
+            raise ValueError(
+                f"Unknown IR name '{ir_name}'. Available: {valid}"
+            )
+    else:
+        if preset not in REVERB_PRESETS:
+            valid = ", ".join(sorted(REVERB_PRESETS))
+            raise ValueError(
+                f"Unknown reverb preset '{preset}'. Available: {valid}"
+            )
+
 
 @lru_cache(maxsize=16)
 def _generate_ir_cached(
@@ -441,11 +500,11 @@ def shimmer_reverb(
     (``preset='supermassive'``) coupled with ``ef.transpose`` inside a band-limited,
     soft-saturated feedback loop.
     """
+    key = validate_shimmer_reverb_preset(preset)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     if float(np.max(np.abs(buf.data))) == 0.0:
         return AudioBuffer.silence(buf.num_samples)
-    key = str(preset).strip().lower()
     is_super = key in ("super", "supermassive", "super_massive", "massive")
     rt60_eff = max(float(rt60_sec), 7.0 if is_super else 2.5)
     shift_eff = float(shift_semitones)

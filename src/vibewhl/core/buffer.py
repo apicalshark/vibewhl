@@ -14,6 +14,29 @@ SAMPLE_RATE: int = 48000
 CHANNELS: int = 2
 
 
+def validate_m4a_export_options(
+    *,
+    bitrate: str = "320k",
+    codec: str = "aac",
+) -> str:
+    """Preflight-check M4A export arguments and ffmpeg availability without encoding audio.
+
+    Returns the resolved ``ffmpeg`` executable path.
+    Raises ``ValueError`` for invalid ``bitrate``/``codec`` and ``RuntimeError`` when
+    ``ffmpeg`` is not found on ``PATH``.
+    """
+    if not isinstance(bitrate, str) or not bitrate.strip() or bitrate.startswith("-"):
+        raise ValueError(f"Invalid bitrate: {bitrate!r}")
+    if not isinstance(codec, str) or not codec.strip() or codec.startswith("-"):
+        raise ValueError(f"Invalid codec: {codec!r}")
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
+        raise RuntimeError(
+            "ffmpeg executable not found on PATH; required for .m4a export"
+        )
+    return ffmpeg_bin
+
+
 class AudioBuffer:
     """Canonical stereo audio buffer enforcing shape (2, N), float32, and 48000 Hz."""
 
@@ -130,15 +153,7 @@ class AudioBuffer:
         max_peak_dbfs: float | None = -2.8,
     ) -> Path:
         """Write stereo M4A (AAC) via ffmpeg with optional AAC-safe headroom trim."""
-        if not bitrate or bitrate.startswith("-"):
-            raise ValueError(f"Invalid bitrate: {bitrate!r}")
-        if not codec or codec.startswith("-"):
-            raise ValueError(f"Invalid codec: {codec!r}")
-        ffmpeg_bin = shutil.which("ffmpeg")
-        if ffmpeg_bin is None:
-            raise RuntimeError(
-                "ffmpeg executable not found on PATH; required for .m4a export"
-            )
+        ffmpeg_bin = validate_m4a_export_options(bitrate=bitrate, codec=codec)
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
         frames = self.to_frames_channels().astype(np.float32, copy=True)

@@ -7,6 +7,18 @@ from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 
+OPTICAL_LEVELER_MODES: frozenset[str] = frozenset({"compress", "limit", "comp"})
+
+
+def validate_optical_leveler_params(*, mode: str = "compress") -> str:
+    """Validate and normalize ``optical_leveler`` mode."""
+    mode_key = str(mode).strip().lower()
+    if mode_key not in OPTICAL_LEVELER_MODES:
+        raise ValueError(
+            f"optical_leveler mode must be 'compress' or 'limit', got {mode!r}"
+        )
+    return mode_key
+
 
 def optical_leveler(
     buf: AudioBuffer,
@@ -32,11 +44,9 @@ def optical_leveler(
     - Small feedback-waveform asymmetry adds gentle even/odd harmonics before
       the make-up stage, and ``mix`` blends dry/wet parallel compression.
     """
+    mode_key = validate_optical_leveler_params(mode=mode)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
-    mode_key = str(mode).strip().lower()
-    if mode_key not in ("compress", "limit", "comp"):
-        raise ValueError(f"optical_leveler mode must be 'compress' or 'limit', got {mode!r}")
     if float(mix) <= 0.0:
         return AudioBuffer(buf.data.copy())
     n = buf.num_samples
