@@ -182,7 +182,12 @@ class AudioAnalyzer:
         self.silence_threshold_dbfs = float(silence_threshold_dbfs)
         self.click_jump_threshold = float(click_jump_threshold)
 
-    def analyze(self, source: AudioBuffer | str | Path) -> AudioAnalysisReport:
+    def analyze(
+        self,
+        source: AudioBuffer | str | Path,
+        *,
+        true_peak_dbtp: float | None = None,
+    ) -> AudioAnalysisReport:
         buf = AudioBuffer.load_wav(source) if isinstance(source, (str, Path)) else source
         if not isinstance(buf, AudioBuffer):
             raise TypeError(f"AudioAnalyzer.analyze expected AudioBuffer or path, got {type(buf).__name__}")
@@ -204,9 +209,13 @@ class AudioAnalyzer:
         rms = float(np.sqrt(np.mean(data * data)))
         rms_dbfs = _lin_to_db(rms)
         crest_factor_db = float(max(0.0, sample_peak_dbfs - rms_dbfs)) if sample_peak > 0.0 else 0.0
-        true_peak_dbtp = float(measure_true_peak_dbtp(clean_buf))
-        if not np.isfinite(true_peak_dbtp):
-            true_peak_dbtp = _FLOOR_DB
+        if true_peak_dbtp is not None and not has_nan_or_inf:
+            measured_true_peak = float(true_peak_dbtp)
+        else:
+            measured_true_peak = float(measure_true_peak_dbtp(clean_buf))
+        if not np.isfinite(measured_true_peak):
+            measured_true_peak = _FLOOR_DB
+        true_peak_dbtp = measured_true_peak
 
         # 2. Loudness (ITU-R BS.1770-4 / EBU R128)
         (
@@ -525,9 +534,10 @@ def analyze_audio(
     *,
     silence_threshold_dbfs: float = -60.0,
     click_jump_threshold: float = 0.25,
+    true_peak_dbtp: float | None = None,
 ) -> AudioAnalysisReport:
     """Run deterministic AudioAnalyzer metering on an AudioBuffer or WAV file."""
     return AudioAnalyzer(
         silence_threshold_dbfs=silence_threshold_dbfs,
         click_jump_threshold=click_jump_threshold,
-    ).analyze(source)
+    ).analyze(source, true_peak_dbtp=true_peak_dbtp)

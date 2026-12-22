@@ -377,7 +377,8 @@ def _run_faust_shimmer_reverb(
     from vibewhl.core.faust_util import make_faust_processor_quiet
 
     engine = daw.RenderEngine(SAMPLE_RATE, 512)
-    playback = engine.make_playback_processor("in", buf.data)
+    playback_data = buf.data if buf.data.flags.writeable else buf.data.copy()
+    playback = engine.make_playback_processor("in", playback_data)
     proc_name = "supermassive_reverb" if supermassive else "shimmer_reverb"
     fx = make_faust_processor_quiet(engine, proc_name)
     fx.set_dsp_string(_FAUST_SUPERMASSIVE_DSP if supermassive else _FAUST_SHIMMER_DSP)

@@ -80,7 +80,8 @@ def _run_faust_de_esser(
     from vibewhl.core.faust_util import make_faust_processor_quiet
 
     engine = daw.RenderEngine(SAMPLE_RATE, 512)
-    playback = engine.make_playback_processor("in", buf.data)
+    playback_data = buf.data if buf.data.flags.writeable else buf.data.copy()
+    playback = engine.make_playback_processor("in", playback_data)
     deess = make_faust_processor_quiet(engine, "deesser")
     deess.set_dsp_string(_FAUST_DE_ESSER_DSP)
     deess.compile()

@@ -299,7 +299,7 @@ def resolve_master_look(look: str | MasterLook | None) -> MasterLook | None:
     return look
 
 
-def master_bus(
+def _master_bus_with_true_peak(
     buf: AudioBuffer,
     *,
     target_lufs: float = -10.5,
@@ -307,16 +307,11 @@ def master_bus(
     tolerance_lufs: float = 0.15,
     max_iters: int = 16,
     look: str | MasterLook | None = None,
-) -> AudioBuffer:
-    """Master `buf` to `target_lufs` (±tolerance) while strictly enforcing `<= ceiling_dbtp`.
-
-    Uses optional LYNX-inspired MasterLook (7-band EQ + 3-band MBC + warmth/width),
-    pedalboard.BrickwallLimiter(true_peak=True) inside a bracketed monotone solver
-    (ADR 0003), and verifies final output with 4x soxr oversampled true-peak measurement.
-    """
+) -> tuple[AudioBuffer, float | None]:
+    """Master `buf` and also return the final verified true peak in dBTP (or None for silence)."""
     look_obj = resolve_master_look(look)
     if buf.num_samples == 0:
-        return AudioBuffer.silence(0)
+        return AudioBuffer.silence(0), None
 
     work_buf = _apply_master_look(buf, look_obj) if look_obj is not None else buf
 
@@ -348,7 +343,7 @@ def master_bus(
 
     initial_lufs = _lufs_of(work_buf)
     if not np.isfinite(initial_lufs):
-        return AudioBuffer(work_buf.data.copy())
+        return AudioBuffer._from_trusted(work_buf.data.copy()), None
 
     limiter_ceiling = ceiling_dbtp - 0.15
     # For hyper-loud wall-of-sound targets (> -8 LUFS), glue + ultrasonic clean before
@@ -452,6 +447,7 @@ def master_bus(
         trim_db = (ceiling_dbtp - 0.05) - tp
         best_buf = best_buf.apply_gain_db(trim_db)
         best_err = abs(target_lufs - _lufs_of(best_buf))
+        tp = float(ceiling_dbtp - 0.05)
 
     if best_err > tolerance_lufs:
         warnings.warn(
@@ -461,4 +457,30 @@ def master_bus(
             UserWarning,
             stacklevel=2,
         )
-    return best_buf
+    return best_buf, tp
+
+
+def master_bus(
+    buf: AudioBuffer,
+    *,
+    target_lufs: float = -10.5,
+    ceiling_dbtp: float = -1.0,
+    tolerance_lufs: float = 0.15,
+    max_iters: int = 16,
+    look: str | MasterLook | None = None,
+) -> AudioBuffer:
+    """Master `buf` to `target_lufs` (±tolerance) while strictly enforcing `<= ceiling_dbtp`.
+
+    Uses optional LYNX-inspired MasterLook (7-band EQ + 3-band MBC + warmth/width),
+    pedalboard.BrickwallLimiter(true_peak=True) inside a bracketed monotone solver
+    (ADR 0003), and verifies final output with 4x soxr oversampled true-peak measurement.
+    """
+    mastered, _ = _master_bus_with_true_peak(
+        buf,
+        target_lufs=target_lufs,
+        ceiling_dbtp=ceiling_dbtp,
+        tolerance_lufs=tolerance_lufs,
+        max_iters=max_iters,
+        look=look,
+    )
+    return mastered

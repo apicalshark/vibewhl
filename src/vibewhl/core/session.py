@@ -15,7 +15,8 @@ import re
 import shutil
 import stat
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar, Literal
@@ -48,8 +49,15 @@ from vibewhl.core.playlist import (
 )
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.fx.chain import FXChain
-from vibewhl.fx.master import master_bus, measure_true_peak_dbtp, resolve_master_look
+from vibewhl.fx.master import (
+    _master_bus_with_true_peak,
+    master_bus,
+    measure_true_peak_dbtp,
+    resolve_master_look,
+)
 from vibewhl.fx.routing import sidechain_duck
+
+_DEFAULT_MASTER_BUS = master_bus
 
 
 @dataclass
@@ -554,7 +562,7 @@ class Session:
             seg = ac.render_segment(tl)
             _accumulate(seg, start_sample)
 
-        return AudioBuffer(acc)
+        return AudioBuffer._from_trusted(acc)
 
     def add_bus(
         self,
@@ -1270,18 +1278,32 @@ class Session:
                 return "pan"
         return None
 
-    def _trigger_buffer(self, trigger: Any, total: int) -> AudioBuffer | None:
+    def _trigger_buffer(
+        self,
+        trigger: Any,
+        total: int,
+        *,
+        tl: Timeline | None = None,
+        source_cache: dict[tuple[str, int], AudioBuffer] | None = None,
+    ) -> AudioBuffer | None:
         if trigger is None:
             return None
         if isinstance(trigger, AudioBuffer):
             return trigger.pad_or_trim(total)
         if isinstance(trigger, str):
             if trigger in self.tracks:
+                total_int = int(total)
+                cache_key = (trigger, total_int)
+                if source_cache is not None and cache_key in source_cache:
+                    return source_cache[cache_key]
                 track = self.tracks[trigger]
-                tl = self.timeline
-                return self._assemble_track_source(track, tl, int(total)).pad_or_trim(
-                    total
-                )
+                resolved_tl = tl if tl is not None else self.timeline
+                buf = self._assemble_track_source(
+                    track, resolved_tl, total_int
+                ).pad_or_trim(total_int)
+                if source_cache is not None:
+                    source_cache[cache_key] = buf
+                return buf
             return None
         return None
 
@@ -1343,7 +1365,11 @@ class Session:
         return entries
 
     def _build_curves(
-        self, tl: Timeline, total: int
+        self,
+        tl: Timeline,
+        total: int,
+        *,
+        source_cache: dict[tuple[str, int], AudioBuffer] | None = None,
     ) -> tuple[
         dict[tuple[Any, ...], np.ndarray],
         dict[tuple[str, str, int], dict[str, np.ndarray]],
@@ -1377,7 +1403,9 @@ class Session:
                 ):
                     continue
             key = (owner_kind, owner, category, extra)
-            trigger_buf = self._trigger_buffer(route.trigger, total)
+            trigger_buf = self._trigger_buffer(
+                route.trigger, total, tl=tl, source_cache=source_cache
+            )
             mode = route.mode
             if mode is None:
                 from vibewhl.core.automation import AutomationLane as _AL
@@ -1917,7 +1945,10 @@ class Session:
         any_solo = any(t.solo for t in self.tracks.values())
         rendered_stems: dict[str, AudioBuffer] = {}
         rendered_prefader: dict[str, AudioBuffer] = {}
-        param_curves, fx_curves = self._build_curves(tl, total)
+        assembled_cache: dict[tuple[str, int], AudioBuffer] = {}
+        param_curves, fx_curves = self._build_curves(
+            tl, total, source_cache=assembled_cache
+        )
 
         def _param_curve(
             owner_kind: str, owner: str, category: str, extra: Any = None
@@ -2028,10 +2059,19 @@ class Session:
             return buf
 
         # 1. Process each Track channel strip (assemble -> input trim -> FX -> phase -> fader -> width/pan -> automation)
+        synth_curve_tracks = {
+            owner
+            for kind, owner, category, _ in param_curves
+            if kind == "track" and category == "synth"
+        }
         for name, track in self.tracks.items():
             if track.mute or (any_solo and not track.solo):
                 continue
-            aligned = self._assemble_track_source(track, tl, total, param_curves)
+            cache_key = (name, total)
+            if name not in synth_curve_tracks and cache_key in assembled_cache:
+                aligned = assembled_cache[cache_key]
+            else:
+                aligned = self._assemble_track_source(track, tl, total, param_curves)
             # Legacy pre-insert input trim (gain_db) runs before nonlinear insert FX.
             aligned = _apply_gain_param(aligned, "track", name, track.gain_db)
             if track.fx is not None:
@@ -2041,7 +2081,7 @@ class Session:
                     timeline=tl,
                 ).pad_or_trim(total)
             if track.phase_invert:
-                aligned = AudioBuffer(-aligned.data)
+                aligned = AudioBuffer._from_trusted(-aligned.data)
             # Pre-fader tap: post-inserts/FX/phase, before post-insert fader/width/pan/volume.
             pre_fader = aligned
             aligned = _apply_fader_param(aligned, name, track.fader_db)
@@ -2236,16 +2276,26 @@ class Session:
                 timeline=tl,
             ).pad_or_trim(total)
 
-        mix_mastered = master_bus(
-            mix_raw,
-            target_lufs=target_lufs,
-            ceiling_dbtp=ceiling_dbtp,
-            look=resolved_look,
-        )
+        master_true_peak: float | None = None
+        if master_bus is _DEFAULT_MASTER_BUS:
+            mix_mastered, master_true_peak = _master_bus_with_true_peak(
+                mix_raw,
+                target_lufs=target_lufs,
+                ceiling_dbtp=ceiling_dbtp,
+                look=resolved_look,
+            )
+        else:
+            mix_mastered = master_bus(
+                mix_raw,
+                target_lufs=target_lufs,
+                ceiling_dbtp=ceiling_dbtp,
+                look=resolved_look,
+            )
         effective_post = (
             post_master_fx if post_master_fx is not None else self.post_master_fx
         )
         if effective_post is not None:
+            master_true_peak = None
             mix_mastered = effective_post.process(
                 mix_mastered, timeline=tl
             ).pad_or_trim(total)
@@ -2256,12 +2306,9 @@ class Session:
                     (mix_mastered.data * attenuation).astype(np.float32)
                 )
 
-        # Stage track stems, optional bus stems, and mix.wav together after
-        # mastering and post-master checks succeed, keeping backups until all
-        # outputs are published.
-        report_obj: AudioAnalysisReport | None = (
-            analyze_audio(mix_mastered) if write_report else None
-        )
+        # Stage track stems, optional bus stems, mix.wav, optional mix.m4a, and
+        # optional report.json concurrently after mastering and post-master
+        # checks succeed, keeping backups until all outputs are published.
         out_root.mkdir(parents=True, exist_ok=True)
         bus_stems_dir: Path | None = out_root / "bus_stems" if save_bus_stems else None
         final_mix_path = out_root / "mix.wav"
@@ -2269,18 +2316,19 @@ class Session:
         final_report_path: Path | None = (
             out_root / "report.json" if write_report else None
         )
+        # Mark mix_mastered read-only (zero-copy) so concurrent exporters share
+        # any cached (N, 2) transpose safely.
+        mix_mastered = mix_mastered.pad_or_trim(mix_mastered.num_samples)
+        report_obj: AudioAnalysisReport | None = None
         with tempfile.TemporaryDirectory(
             prefix=".render-stage-", dir=out_root
         ) as staging_root:
             stage_path = Path(staging_root)
             staged_stems_dir = stage_path / "stems"
             staged_stems_dir.mkdir()
-            for s_name, stem in rendered_stems.items():
-                stem.save_wav(staged_stems_dir / f"{s_name}.wav")
-            if stems_dir.exists():
-                staged_stems_dir.chmod(stat.S_IMODE(stems_dir.stat().st_mode))
 
             staged_bus_dir: Path | None = None
+            bus_export_jobs: list[tuple[AudioBuffer, Path]] = []
             if save_bus_stems and bus_stems_dir is not None:
                 if isinstance(save_bus_stems, str):
                     selected = {save_bus_stems}
@@ -2307,9 +2355,14 @@ class Session:
                         filename = f"{b_name}.wav"
                     else:
                         filename = f"bus-{b_name.encode('utf-8').hex()}.wav"
-                    b_buf.save_wav(staged_bus_dir / filename)
-                if bus_stems_dir.exists():
-                    staged_bus_dir.chmod(stat.S_IMODE(bus_stems_dir.stat().st_mode))
+                    bus_export_jobs.append((b_buf, staged_bus_dir / filename))
+
+            staged_m4a: Path | None = (
+                stage_path / "mix.m4a" if final_m4a_path is not None else None
+            )
+            staged_report: Path | None = (
+                stage_path / "report.json" if final_report_path is not None else None
+            )
 
             tmp_fd, tmp_name = tempfile.mkstemp(
                 prefix=".mix-", suffix=".wav", dir=str(out_root)
@@ -2317,11 +2370,74 @@ class Session:
             os.close(tmp_fd)
             tmp_mix_path = Path(tmp_name)
             try:
-                mix_mastered.save_wav(tmp_mix_path)
+                export_tasks: list[Callable[[], Any]] = [
+                    (lambda b=stem, p=staged_stems_dir / f"{s_name}.wav": b.save_wav(p))
+                    for s_name, stem in rendered_stems.items()
+                ]
+                export_tasks.extend(
+                    (lambda b=b_buf, p=bus_path: b.save_wav(p))
+                    for b_buf, bus_path in bus_export_jobs
+                )
+                export_tasks.append(lambda: mix_mastered.save_wav(tmp_mix_path))
+                if staged_m4a is not None:
+                    export_tasks.append(
+                        lambda p=staged_m4a: mix_mastered.save_m4a(
+                            p, bitrate=m4a_bitrate
+                        )
+                    )
+
+                def _stage_report() -> AudioAnalysisReport:
+                    rep = analyze_audio(
+                        mix_mastered, true_peak_dbtp=master_true_peak
+                    )
+                    assert staged_report is not None
+                    staged_report.write_text(rep.to_json() + "\n", encoding="utf-8")
+                    return rep
+
+                total_tasks = len(export_tasks) + (1 if staged_report is not None else 0)
+                if total_tasks <= 1:
+                    for task in export_tasks:
+                        task()
+                    if staged_report is not None:
+                        report_obj = _stage_report()
+                else:
+                    max_workers = min(total_tasks, min(8, os.cpu_count() or 4))
+                    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                        futures: list[Future[Any]] = [
+                            pool.submit(task) for task in export_tasks
+                        ]
+                        report_future: Future[AudioAnalysisReport] | None = (
+                            pool.submit(_stage_report)
+                            if staged_report is not None
+                            else None
+                        )
+                        all_futures: list[Future[Any]] = list(futures)
+                        if report_future is not None:
+                            all_futures.append(report_future)
+                        try:
+                            for fut in futures:
+                                fut.result()
+                            if report_future is not None:
+                                report_obj = report_future.result()
+                        except BaseException:
+                            for fut in all_futures:
+                                fut.cancel()
+                            raise
+
+                if stems_dir.exists():
+                    staged_stems_dir.chmod(stat.S_IMODE(stems_dir.stat().st_mode))
+                if staged_bus_dir is not None and bus_stems_dir is not None and bus_stems_dir.exists():
+                    staged_bus_dir.chmod(stat.S_IMODE(bus_stems_dir.stat().st_mode))
                 # Preserve existing mix permissions when replacing; otherwise keep
                 # mkstemp's restrictive mode rather than forcing world-readable 0644.
                 if final_mix_path.exists():
                     tmp_mix_path.chmod(stat.S_IMODE(final_mix_path.stat().st_mode))
+                if (
+                    staged_m4a is not None
+                    and final_m4a_path is not None
+                    and final_m4a_path.exists()
+                ):
+                    staged_m4a.chmod(stat.S_IMODE(final_m4a_path.stat().st_mode))
 
                 backups: list[tuple[Path, Path | None]] = []
                 try:
@@ -2354,13 +2470,7 @@ class Session:
                     os.replace(tmp_mix_path, final_mix_path)
 
                     # 3b. Publish mix.m4a (if requested)
-                    if final_m4a_path is not None:
-                        staged_m4a = stage_path / "mix.m4a"
-                        mix_mastered.save_m4a(staged_m4a, bitrate=m4a_bitrate)
-                        if final_m4a_path.exists():
-                            staged_m4a.chmod(
-                                stat.S_IMODE(final_m4a_path.stat().st_mode)
-                            )
+                    if staged_m4a is not None and final_m4a_path is not None:
                         old_m4a = stage_path / "previous_mix.m4a"
                         if final_m4a_path.exists():
                             os.replace(final_m4a_path, old_m4a)
@@ -2370,11 +2480,11 @@ class Session:
                         os.replace(staged_m4a, final_m4a_path)
 
                     # 4. Publish report.json (if requested)
-                    if report_obj is not None and final_report_path is not None:
-                        staged_report = stage_path / "report.json"
-                        staged_report.write_text(
-                            report_obj.to_json() + "\n", encoding="utf-8"
-                        )
+                    if (
+                        staged_report is not None
+                        and report_obj is not None
+                        and final_report_path is not None
+                    ):
                         old_report = stage_path / "previous_report.json"
                         if final_report_path.exists():
                             os.replace(final_report_path, old_report)

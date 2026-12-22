@@ -45,8 +45,10 @@ def sidechain_duck(
     k_buf = trigger.pad_or_trim(n)
 
     engine = daw.RenderEngine(SAMPLE_RATE, 512)
-    p_target = engine.make_playback_processor("target", t_buf.data)
-    p_trigger = engine.make_playback_processor("trigger", k_buf.data)
+    t_data = t_buf.data if t_buf.data.flags.writeable else t_buf.data.copy()
+    k_data = k_buf.data if k_buf.data.flags.writeable else k_buf.data.copy()
+    p_target = engine.make_playback_processor("target", t_data)
+    p_trigger = engine.make_playback_processor("trigger", k_data)
 
     from vibewhl.core.faust_util import make_faust_processor_quiet
 

@@ -17,7 +17,7 @@ CHANNELS: int = 2
 class AudioBuffer:
     """Canonical stereo audio buffer enforcing shape (2, N), float32, and 48000 Hz."""
 
-    __slots__ = ("_data", "sample_rate")
+    __slots__ = ("_data", "_frames_channels", "sample_rate")
 
     def __init__(self, data: np.ndarray, sample_rate: int = SAMPLE_RATE) -> None:
         if sample_rate != SAMPLE_RATE:
@@ -35,6 +35,29 @@ class AudioBuffer:
             raise ValueError("AudioBuffer contains NaN or Inf samples.")
         self._data: np.ndarray = np.ascontiguousarray(arr, dtype=np.float32)
         self.sample_rate: int = SAMPLE_RATE
+        self._frames_channels: np.ndarray | None = None
+
+    @classmethod
+    def _from_trusted(
+        cls,
+        data: np.ndarray,
+        *,
+        readonly: bool = False,
+    ) -> AudioBuffer:
+        """Internal fast constructor for already-validated finite (2, N) float32 arrays."""
+        arr = np.ascontiguousarray(data, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[0] != CHANNELS:
+            raise ValueError(
+                f"AudioBuffer requires shape (2, N), got {arr.shape}. "
+                "Use AudioBuffer.from_array() or from_frames_channels()."
+            )
+        if readonly:
+            arr.setflags(write=False)
+        buf = cls.__new__(cls)
+        buf._data = arr
+        buf.sample_rate = SAMPLE_RATE
+        buf._frames_channels = None
+        return buf
 
     @property
     def data(self) -> np.ndarray:
@@ -53,16 +76,29 @@ class AudioBuffer:
     def duration_seconds(self) -> float:
         return self.num_samples / float(self.sample_rate)
 
-    def to_frames_channels(self) -> np.ndarray:
-        """Return (N, 2) float32 view/copy for soundfile, pyloudnorm, and soxr."""
-        return np.ascontiguousarray(self._data.T, dtype=np.float32)
+    def to_frames_channels(self, *, contiguous: bool = True) -> np.ndarray:
+        """Return (N, 2) float32 view/copy for soundfile, pyloudnorm, and soxr.
+
+        When ``contiguous=False``, returns a zero-copy strided transpose view.
+        When ``contiguous=True`` (default) and the buffer is read-only, caches
+        the contiguous transposed array so repeated exports/metering reuse it.
+        """
+        if not contiguous:
+            return self._data.T
+        if not self._data.flags.writeable and self._frames_channels is not None:
+            return self._frames_channels
+        arr = np.ascontiguousarray(self._data.T, dtype=np.float32)
+        if not self._data.flags.writeable:
+            arr.setflags(write=False)
+            self._frames_channels = arr
+        return arr
 
     @classmethod
     def silence(cls, num_samples: int) -> AudioBuffer:
         """Create a silent stereo buffer of length `num_samples`."""
         if num_samples < 0:
             raise ValueError(f"num_samples must be >= 0, got {num_samples}")
-        return cls(np.zeros((CHANNELS, num_samples), dtype=np.float32))
+        return cls._from_trusted(np.zeros((CHANNELS, num_samples), dtype=np.float32))
 
     @classmethod
     def from_array(
@@ -141,12 +177,12 @@ class AudioBuffer:
             )
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        frames = self.to_frames_channels().astype(np.float32, copy=True)
+        frames = self.to_frames_channels()
         if max_peak_dbfs is not None and frames.size > 0:
             peak = float(np.max(np.abs(frames)))
             ceil = float(10.0 ** (max_peak_dbfs / 20.0))
             if peak > ceil and peak > 1e-9:
-                frames *= ceil / peak
+                frames = frames * np.float32(ceil / peak)
         pcm = np.ascontiguousarray(frames, dtype="<f4").tobytes()
         cmd = [
             ffmpeg_bin,
@@ -182,7 +218,10 @@ class AudioBuffer:
     def apply_gain_db(self, gain_db: float) -> AudioBuffer:
         """Return a new AudioBuffer scaled by `gain_db`."""
         linear = float(10.0 ** (gain_db / 20.0))
-        return AudioBuffer(self._data * linear)
+        scaled = self._data * linear
+        if np.isfinite(gain_db) and abs(float(gain_db)) <= 120.0:
+            return AudioBuffer._from_trusted(scaled)
+        return AudioBuffer(scaled)
 
     def peak_dbfs(self) -> float:
         """Return sample peak level in dBFS (`-120.0` for digital silence)."""
@@ -202,35 +241,36 @@ class AudioBuffer:
         """Apply constant-power stereo panning (`-1.0` = hard L, `0.0` = center, `+1.0` = hard R)."""
         p = float(np.clip(pan, -1.0, 1.0))
         if abs(p) < 1e-6:
-            return AudioBuffer(self._data.copy())
+            return AudioBuffer._from_trusted(self._data.copy())
         angle = (p + 1.0) * (np.pi / 4.0)
         gain_l = float(np.cos(angle) * np.sqrt(2.0))
         gain_r = float(np.sin(angle) * np.sqrt(2.0))
         out = self._data.copy()
         out[0] *= gain_l
         out[1] *= gain_r
-        return AudioBuffer(out)
+        return AudioBuffer._from_trusted(out)
 
     def apply_width(self, width: float) -> AudioBuffer:
         """Adjust Mid/Side stereo width (`0.0` = mono, `1.0` = original, `2.0` = wide)."""
         w = float(np.clip(width, 0.0, 2.5))
         if abs(w - 1.0) < 1e-6:
-            return AudioBuffer(self._data.copy())
+            return AudioBuffer._from_trusted(self._data.copy())
         mid = 0.5 * (self._data[0] + self._data[1])
         side = 0.5 * (self._data[0] - self._data[1]) * w
-        return AudioBuffer(np.vstack([mid + side, mid - side]))
+        return AudioBuffer._from_trusted(np.vstack([mid + side, mid - side]))
 
     def pad_or_trim(self, num_samples: int) -> AudioBuffer:
         """Return a buffer of exact length `num_samples` (zero-padded or trimmed)."""
         if num_samples < 0:
             raise ValueError(f"num_samples must be >= 0, got {num_samples}")
         if self.num_samples == num_samples:
-            return AudioBuffer(self._data.copy())
+            self._data.setflags(write=False)
+            return self
         if self.num_samples > num_samples:
-            return AudioBuffer(self._data[:, :num_samples].copy())
+            return AudioBuffer._from_trusted(self._data[:, :num_samples].copy())
         out = np.zeros((CHANNELS, num_samples), dtype=np.float32)
         out[:, : self.num_samples] = self._data
-        return AudioBuffer(out)
+        return AudioBuffer._from_trusted(out)
 
     def layer(
         self: AudioBuffer | list[AudioBuffer] | tuple[AudioBuffer, ...],
@@ -292,6 +332,8 @@ class AudioBuffer:
         for buf, scale in zip(buffers, scales, strict=True):
             if scale != 0.0 and buf.num_samples:
                 out[:, : buf.num_samples] += buf.data * np.float32(scale)
+        if all(np.isfinite(s) and abs(s) <= 1e6 for s in scales):
+            return AudioBuffer._from_trusted(out)
         return AudioBuffer(out)
 
     def mix(self, other: AudioBuffer, offset_samples: int = 0, gain_db: float = 0.0) -> AudioBuffer:
@@ -304,4 +346,6 @@ class AudioBuffer:
         scale = float(10.0 ** (gain_db / 20.0))
         end = offset_samples + other.num_samples
         out[:, offset_samples:end] += other.data * scale
+        if np.isfinite(gain_db) and abs(float(gain_db)) <= 120.0:
+            return AudioBuffer._from_trusted(out)
         return AudioBuffer(out)
