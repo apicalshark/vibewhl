@@ -126,11 +126,18 @@ class AudioAnalysisReport:
     tail_length_sec: float
     is_silent: bool
 
-    def to_dict(self) -> dict[str, Any]:
-        return _sanitize_json_value(asdict(self))
+    def to_dict(self, include_curve: bool = False) -> dict[str, Any]:
+        data = asdict(self)
+        if not include_curve:
+            data.pop("short_term_lufs_curve", None)
+        return _sanitize_json_value(data)
 
-    def to_json(self, *, indent: int = 2) -> str:
-        return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
+    def to_json(self, *, indent: int = 2, include_curve: bool = False) -> str:
+        return json.dumps(
+            self.to_dict(include_curve=include_curve),
+            indent=indent,
+            allow_nan=False,
+        )
 
     def summary_text(self) -> str:
         """Compact, human-readable text summary of the analysis report."""
@@ -531,3 +538,239 @@ def analyze_audio(
         silence_threshold_dbfs=silence_threshold_dbfs,
         click_jump_threshold=click_jump_threshold,
     ).analyze(source)
+
+
+@dataclass(frozen=True)
+class ReportDiff:
+    """Signed metric deltas (candidate - baseline) between two AudioAnalysisReports."""
+
+    # Metadata
+    duration_seconds: float
+
+    # Loudness (ITU-R BS.1770-4 / EBU R128)
+    integrated_lufs: float
+    short_term_lufs_max: float
+    short_term_lufs_min: float
+    momentary_lufs_max: float
+    lra_lu: float
+
+    # Level & Dynamics
+    sample_peak_dbfs: float
+    true_peak_dbtp: float
+    rms_dbfs: float
+    crest_factor_db: float
+
+    # Stereo Metrics
+    phase_correlation: float
+    side_to_mid_ratio_db: float
+    sub_bass_stereo_width: float
+    sub_bass_correlation: float
+
+    # Spectral Metrics
+    band_energy_db: dict[str, float]
+    band_energy_ratio: dict[str, float]
+    spectral_centroid_hz: float
+    spectral_tilt_db_per_oct: float
+    harshness_index_db: float
+
+    # Artifact Detectors
+    dc_offset_max: float
+    max_sample_jump: float
+    click_count: int
+    leading_silence_sec: float
+    trailing_silence_sec: float
+    has_nan_or_inf: dict[str, bool]
+    is_silent: dict[str, bool]
+
+    def to_dict(self) -> dict[str, Any]:
+        return _sanitize_json_value(asdict(self))
+
+    def to_json(self, *, indent: int = 2) -> str:
+        return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
+
+    def summary_text(self) -> str:
+        """Compact, human-readable text summary of metric deltas (candidate - baseline)."""
+        bands = " | ".join(
+            f"{k}:{v:+.1f}dB" for k, v in self.band_energy_db.items()
+        )
+        nan_txt = f"{self.has_nan_or_inf['baseline']}->{self.has_nan_or_inf['candidate']}"
+        sil_txt = f"{self.is_silent['baseline']}->{self.is_silent['candidate']}"
+        lines = [
+            f"Report Diff (candidate - baseline, duration={self.duration_seconds:+.2f}s)",
+            (
+                f"  Loudness:  Integrated={self.integrated_lufs:+.2f} LUFS | "
+                f"ST max/min={self.short_term_lufs_max:+.2f}/{self.short_term_lufs_min:+.2f} LUFS | "
+                f"Momentary max={self.momentary_lufs_max:+.2f} LUFS | LRA={self.lra_lu:+.2f} LU"
+            ),
+            (
+                f"  Dynamics:  Peak={self.sample_peak_dbfs:+.2f} dB | "
+                f"TruePeak={self.true_peak_dbtp:+.2f} dB | "
+                f"RMS={self.rms_dbfs:+.2f} dB | Crest={self.crest_factor_db:+.2f} dB"
+            ),
+            (
+                f"  Stereo:    Corr={self.phase_correlation:+.3f} | "
+                f"S/M={self.side_to_mid_ratio_db:+.1f} dB | "
+                f"Sub(<120Hz) width={self.sub_bass_stereo_width:+.3f} "
+                f"(corr={self.sub_bass_correlation:+.3f})"
+            ),
+            (
+                f"  Spectral:  Centroid={self.spectral_centroid_hz:+.0f} Hz | "
+                f"Tilt={self.spectral_tilt_db_per_oct:+.2f} dB/oct | "
+                f"Harsh(2.5-4k)={self.harshness_index_db:+.1f} dB"
+            ),
+            f"  Bands:     {bands}",
+            (
+                f"  Artifacts: DC={self.dc_offset_max:+.5f} | NaN/Inf={nan_txt} | "
+                f"MaxJump={self.max_sample_jump:+.4f} | Clicks={self.click_count:+d} | "
+                f"Silence(lead/trail)={self.leading_silence_sec:+.2f}s/{self.trailing_silence_sec:+.2f}s | "
+                f"Silent={sil_txt}"
+            ),
+        ]
+        return "\n".join(lines)
+
+
+def _as_float(val: Any) -> float:
+    return float("nan") if val is None else float(val)
+
+
+def _load_report_from_json(path: Path) -> AudioAnalysisReport:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise TypeError(f"Expected JSON object in report file: {path}")
+
+    required = (
+        "integrated_lufs",
+        "short_term_lufs_max",
+        "short_term_lufs_min",
+        "momentary_lufs_max",
+        "lra_lu",
+        "sample_peak_dbfs",
+        "true_peak_dbtp",
+        "rms_dbfs",
+        "crest_factor_db",
+        "phase_correlation",
+        "side_to_mid_ratio_db",
+        "sub_bass_stereo_width",
+        "sub_bass_correlation",
+        "band_energy_db",
+        "band_energy_ratio",
+        "spectral_centroid_hz",
+        "spectral_tilt_db_per_oct",
+        "harshness_index_db",
+        "dc_offset_max",
+        "has_nan_or_inf",
+        "max_sample_jump",
+        "click_count",
+        "leading_silence_sec",
+        "trailing_silence_sec",
+        "is_silent",
+    )
+    missing = [key for key in required if key not in raw]
+    if missing:
+        raise ValueError(f"Report JSON {path} is missing required fields: {', '.join(missing)}")
+
+    band_db_raw = raw["band_energy_db"]
+    band_ratio_raw = raw["band_energy_ratio"]
+    if not isinstance(band_db_raw, dict) or not isinstance(band_ratio_raw, dict):
+        raise TypeError(f"Report JSON {path} has invalid spectral band dictionaries")
+
+    curve_raw = raw.get("short_term_lufs_curve")
+    curve = [_as_float(v) for v in curve_raw] if isinstance(curve_raw, list) else []
+
+    return AudioAnalysisReport(
+        sample_rate=int(raw.get("sample_rate", SAMPLE_RATE)),
+        num_samples=int(raw.get("num_samples", 0)),
+        duration_seconds=_as_float(raw.get("duration_seconds", 0.0)),
+        integrated_lufs=_as_float(raw["integrated_lufs"]),
+        short_term_lufs_max=_as_float(raw["short_term_lufs_max"]),
+        short_term_lufs_min=_as_float(raw["short_term_lufs_min"]),
+        short_term_lufs_curve=curve,
+        momentary_lufs_max=_as_float(raw["momentary_lufs_max"]),
+        lra_lu=_as_float(raw["lra_lu"]),
+        sample_peak_dbfs=_as_float(raw["sample_peak_dbfs"]),
+        true_peak_dbtp=_as_float(raw["true_peak_dbtp"]),
+        rms_dbfs=_as_float(raw["rms_dbfs"]),
+        crest_factor_db=_as_float(raw["crest_factor_db"]),
+        phase_correlation=_as_float(raw["phase_correlation"]),
+        side_to_mid_ratio_db=_as_float(raw["side_to_mid_ratio_db"]),
+        sub_bass_stereo_width=_as_float(raw["sub_bass_stereo_width"]),
+        sub_bass_correlation=_as_float(raw["sub_bass_correlation"]),
+        band_energy_db={str(k): _as_float(v) for k, v in band_db_raw.items()},
+        band_energy_ratio={str(k): _as_float(v) for k, v in band_ratio_raw.items()},
+        spectral_centroid_hz=_as_float(raw["spectral_centroid_hz"]),
+        spectral_tilt_db_per_oct=_as_float(raw["spectral_tilt_db_per_oct"]),
+        harshness_index_db=_as_float(raw["harshness_index_db"]),
+        dc_offset_l=_as_float(raw.get("dc_offset_l", 0.0)),
+        dc_offset_r=_as_float(raw.get("dc_offset_r", 0.0)),
+        dc_offset_max=_as_float(raw["dc_offset_max"]),
+        has_nan_or_inf=bool(raw["has_nan_or_inf"]),
+        max_sample_jump=_as_float(raw["max_sample_jump"]),
+        click_count=int(raw["click_count"]),
+        leading_silence_sec=_as_float(raw["leading_silence_sec"]),
+        trailing_silence_sec=_as_float(raw["trailing_silence_sec"]),
+        tail_length_sec=_as_float(raw.get("tail_length_sec", 0.0)),
+        is_silent=bool(raw["is_silent"]),
+    )
+
+
+def _coerce_report(source: AudioAnalysisReport | str | Path) -> AudioAnalysisReport:
+    if isinstance(source, AudioAnalysisReport):
+        return source
+    if isinstance(source, (str, Path)):
+        path = Path(source)
+        if not path.exists():
+            raise FileNotFoundError(f"File not found: {path}")
+        if path.suffix.lower() == ".json":
+            return _load_report_from_json(path)
+        return analyze_audio(path)
+    raise TypeError(
+        f"compare_reports expected AudioAnalysisReport, WAV path, or JSON report path, got {type(source).__name__}"
+    )
+
+
+def compare_reports(
+    baseline: AudioAnalysisReport | str | Path,
+    candidate: AudioAnalysisReport | str | Path,
+) -> ReportDiff:
+    """Compute signed metric deltas (candidate - baseline) between two reports or audio files."""
+    base = _coerce_report(baseline)
+    cand = _coerce_report(candidate)
+
+    band_names = [name for name, _, _ in _SPECTRAL_BANDS]
+    band_energy_db = {
+        name: float(cand.band_energy_db[name] - base.band_energy_db[name])
+        for name in band_names
+    }
+    band_energy_ratio = {
+        name: float(cand.band_energy_ratio[name] - base.band_energy_ratio[name])
+        for name in band_names
+    }
+
+    return ReportDiff(
+        duration_seconds=float(cand.duration_seconds - base.duration_seconds),
+        integrated_lufs=float(cand.integrated_lufs - base.integrated_lufs),
+        short_term_lufs_max=float(cand.short_term_lufs_max - base.short_term_lufs_max),
+        short_term_lufs_min=float(cand.short_term_lufs_min - base.short_term_lufs_min),
+        momentary_lufs_max=float(cand.momentary_lufs_max - base.momentary_lufs_max),
+        lra_lu=float(cand.lra_lu - base.lra_lu),
+        sample_peak_dbfs=float(cand.sample_peak_dbfs - base.sample_peak_dbfs),
+        true_peak_dbtp=float(cand.true_peak_dbtp - base.true_peak_dbtp),
+        rms_dbfs=float(cand.rms_dbfs - base.rms_dbfs),
+        crest_factor_db=float(cand.crest_factor_db - base.crest_factor_db),
+        phase_correlation=float(cand.phase_correlation - base.phase_correlation),
+        side_to_mid_ratio_db=float(cand.side_to_mid_ratio_db - base.side_to_mid_ratio_db),
+        sub_bass_stereo_width=float(cand.sub_bass_stereo_width - base.sub_bass_stereo_width),
+        sub_bass_correlation=float(cand.sub_bass_correlation - base.sub_bass_correlation),
+        band_energy_db=band_energy_db,
+        band_energy_ratio=band_energy_ratio,
+        spectral_centroid_hz=float(cand.spectral_centroid_hz - base.spectral_centroid_hz),
+        spectral_tilt_db_per_oct=float(cand.spectral_tilt_db_per_oct - base.spectral_tilt_db_per_oct),
+        harshness_index_db=float(cand.harshness_index_db - base.harshness_index_db),
+        dc_offset_max=float(cand.dc_offset_max - base.dc_offset_max),
+        max_sample_jump=float(cand.max_sample_jump - base.max_sample_jump),
+        click_count=int(cand.click_count - base.click_count),
+        leading_silence_sec=float(cand.leading_silence_sec - base.leading_silence_sec),
+        trailing_silence_sec=float(cand.trailing_silence_sec - base.trailing_silence_sec),
+        has_nan_or_inf={"baseline": bool(base.has_nan_or_inf), "candidate": bool(cand.has_nan_or_inf)},
+        is_silent={"baseline": bool(base.is_silent), "candidate": bool(cand.is_silent)},
+    )

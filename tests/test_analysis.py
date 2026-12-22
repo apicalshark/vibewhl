@@ -13,7 +13,9 @@ from vibewhl import (
     AudioAnalysisReport,
     AudioAnalyzer,
     AudioBuffer,
+    ReportDiff,
     analyze_audio,
+    compare_reports,
 )
 
 
@@ -158,3 +160,225 @@ def test_session_render_write_report_and_cli_analyze(tmp_path) -> None:
     parsed = json.loads(res_json.output)
     assert parsed["sample_rate"] == SAMPLE_RATE
     assert json.loads(out_json.read_text(encoding="utf-8")) == parsed
+
+
+def test_compact_json_default_and_include_curve_on_180s_buffer() -> None:
+    n = 180 * SAMPLE_RATE
+    t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
+    wave = (0.2 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    buf = AudioBuffer(np.vstack([wave, wave]))
+
+    report = analyze_audio(buf)
+    # In-memory curve stays populated at 100 ms hop: (180 - 3) / 0.1 + 1 = 1771
+    assert len(report.short_term_lufs_curve) == 1771
+
+    compact_dict = report.to_dict()
+    assert "short_term_lufs_curve" not in compact_dict
+
+    compact_json = report.to_json()
+    assert len(compact_json.encode("utf-8")) < 2000
+    assert "short_term_lufs_curve" not in json.loads(compact_json)
+
+    full_dict = report.to_dict(include_curve=True)
+    assert full_dict["short_term_lufs_curve"] == report.short_term_lufs_curve
+
+    full_json = report.to_json(include_curve=True)
+    full_parsed = json.loads(full_json)
+    assert len(full_parsed["short_term_lufs_curve"]) == 1771
+    assert full_parsed["short_term_lufs_curve"] == report.short_term_lufs_curve
+
+
+def test_session_render_and_cli_analyze_include_curve(tmp_path) -> None:
+    from typer.testing import CliRunner
+
+    from vibewhl import Session
+    from vibewhl.cli import app
+
+    sess = Session(bpm=120.0, bars=2, title="curve_opt_in")
+    dur = sess.timeline.bars_to_seconds(2)
+    sess.add_track("tone", audio=_sine(440.0, dur, amp=0.25))
+
+    compact_bundle = sess.render(tmp_path / "compact", target_lufs=-14.0, write_report=True)
+    assert compact_bundle.report is not None
+    assert len(compact_bundle.report.short_term_lufs_curve) > 5
+    compact_data = json.loads(compact_bundle.report_path.read_text(encoding="utf-8"))
+    assert "short_term_lufs_curve" not in compact_data
+
+    full_bundle = sess.render(
+        tmp_path / "full",
+        target_lufs=-14.0,
+        write_report=True,
+        include_curve=True,
+    )
+    assert full_bundle.report is not None
+    full_data = json.loads(full_bundle.report_path.read_text(encoding="utf-8"))
+    assert full_data["short_term_lufs_curve"] == full_bundle.report.short_term_lufs_curve
+
+    runner = CliRunner()
+    out_compact = tmp_path / "cli_compact.json"
+    res_compact = runner.invoke(
+        app,
+        ["analyze", str(compact_bundle.mix_path), "--json", "-o", str(out_compact)],
+    )
+    assert res_compact.exit_code == 0, res_compact.output
+    assert "short_term_lufs_curve" not in json.loads(res_compact.output)
+    assert "short_term_lufs_curve" not in json.loads(out_compact.read_text(encoding="utf-8"))
+
+    out_full = tmp_path / "cli_full.json"
+    res_full = runner.invoke(
+        app,
+        [
+            "analyze",
+            str(compact_bundle.mix_path),
+            "--json",
+            "--include-curve",
+            "-o",
+            str(out_full),
+        ],
+    )
+    assert res_full.exit_code == 0, res_full.output
+    parsed_full = json.loads(res_full.output)
+    assert "short_term_lufs_curve" in parsed_full
+    assert len(parsed_full["short_term_lufs_curve"]) > 5
+    assert json.loads(out_full.read_text(encoding="utf-8")) == parsed_full
+
+
+def test_compare_reports_all_input_combinations_and_deltas(tmp_path) -> None:
+    # Baseline: quiet 500 Hz mono tone with a click and DC offset
+    base_buf = _sine(500.0, 2.0, amp=0.15)
+    base_buf.data[:] += np.float32(0.05)
+    base_buf.data[0, SAMPLE_RATE] += np.float32(0.85)
+
+    # Candidate: louder 1500 Hz panned tone without clicks or DC offset
+    cand_buf = _sine(1500.0, 2.0, amp=0.35, pan=0.4)
+
+    base_wav = tmp_path / "base.wav"
+    cand_wav = tmp_path / "cand.wav"
+    base_buf.save_wav(base_wav)
+    cand_buf.save_wav(cand_wav)
+
+    base_rep = analyze_audio(base_wav)
+    cand_rep = analyze_audio(cand_wav)
+
+    base_compact_json = tmp_path / "base_compact.json"
+    cand_compact_json = tmp_path / "cand_compact.json"
+    base_full_json = tmp_path / "base_full.json"
+    cand_full_json = tmp_path / "cand_full.json"
+    base_compact_json.write_text(base_rep.to_json() + "\n", encoding="utf-8")
+    cand_compact_json.write_text(cand_rep.to_json() + "\n", encoding="utf-8")
+    base_full_json.write_text(base_rep.to_json(include_curve=True) + "\n", encoding="utf-8")
+    cand_full_json.write_text(cand_rep.to_json(include_curve=True) + "\n", encoding="utf-8")
+
+    diff_obj = compare_reports(base_rep, cand_rep)
+    assert isinstance(diff_obj, ReportDiff)
+
+    # All input combinations must produce identical results
+    for b_in, c_in in [
+        (base_wav, cand_wav),
+        (base_compact_json, cand_compact_json),
+        (base_full_json, cand_full_json),
+        (base_compact_json, cand_full_json),
+        (base_rep, cand_wav),
+        (base_wav, cand_compact_json),
+    ]:
+        other = compare_reports(b_in, c_in)
+        assert other.to_dict() == diff_obj.to_dict()
+
+    # Signed deltas (candidate - baseline)
+    assert diff_obj.integrated_lufs == pytest.approx(cand_rep.integrated_lufs - base_rep.integrated_lufs)
+    assert diff_obj.integrated_lufs > 0.0
+    assert diff_obj.short_term_lufs_max == pytest.approx(cand_rep.short_term_lufs_max - base_rep.short_term_lufs_max)
+    assert diff_obj.short_term_lufs_min == pytest.approx(cand_rep.short_term_lufs_min - base_rep.short_term_lufs_min)
+    assert diff_obj.momentary_lufs_max == pytest.approx(cand_rep.momentary_lufs_max - base_rep.momentary_lufs_max)
+    assert diff_obj.lra_lu == pytest.approx(cand_rep.lra_lu - base_rep.lra_lu)
+
+    assert diff_obj.sample_peak_dbfs == pytest.approx(cand_rep.sample_peak_dbfs - base_rep.sample_peak_dbfs)
+    assert diff_obj.true_peak_dbtp == pytest.approx(cand_rep.true_peak_dbtp - base_rep.true_peak_dbtp)
+    assert diff_obj.rms_dbfs == pytest.approx(cand_rep.rms_dbfs - base_rep.rms_dbfs)
+    assert diff_obj.crest_factor_db == pytest.approx(cand_rep.crest_factor_db - base_rep.crest_factor_db)
+
+    assert diff_obj.phase_correlation == pytest.approx(cand_rep.phase_correlation - base_rep.phase_correlation)
+    assert diff_obj.side_to_mid_ratio_db == pytest.approx(cand_rep.side_to_mid_ratio_db - base_rep.side_to_mid_ratio_db)
+    assert diff_obj.sub_bass_stereo_width == pytest.approx(cand_rep.sub_bass_stereo_width - base_rep.sub_bass_stereo_width)
+    assert diff_obj.sub_bass_correlation == pytest.approx(cand_rep.sub_bass_correlation - base_rep.sub_bass_correlation)
+
+    expected_bands = {"sub", "bass", "low_mid", "mid", "upper_mid", "air"}
+    assert set(diff_obj.band_energy_db.keys()) == expected_bands
+    assert set(diff_obj.band_energy_ratio.keys()) == expected_bands
+    for band in expected_bands:
+        assert diff_obj.band_energy_db[band] == pytest.approx(
+            cand_rep.band_energy_db[band] - base_rep.band_energy_db[band]
+        )
+        assert diff_obj.band_energy_ratio[band] == pytest.approx(
+            cand_rep.band_energy_ratio[band] - base_rep.band_energy_ratio[band]
+        )
+    assert diff_obj.spectral_centroid_hz == pytest.approx(cand_rep.spectral_centroid_hz - base_rep.spectral_centroid_hz)
+    assert diff_obj.spectral_centroid_hz > 500.0
+    assert diff_obj.spectral_tilt_db_per_oct == pytest.approx(
+        cand_rep.spectral_tilt_db_per_oct - base_rep.spectral_tilt_db_per_oct
+    )
+    assert diff_obj.harshness_index_db == pytest.approx(cand_rep.harshness_index_db - base_rep.harshness_index_db)
+
+    assert diff_obj.dc_offset_max == pytest.approx(cand_rep.dc_offset_max - base_rep.dc_offset_max)
+    assert diff_obj.dc_offset_max < 0.0
+    assert diff_obj.max_sample_jump == pytest.approx(cand_rep.max_sample_jump - base_rep.max_sample_jump)
+    assert diff_obj.click_count == cand_rep.click_count - base_rep.click_count
+    assert diff_obj.click_count < 0
+    assert diff_obj.leading_silence_sec == pytest.approx(cand_rep.leading_silence_sec - base_rep.leading_silence_sec)
+    assert diff_obj.trailing_silence_sec == pytest.approx(cand_rep.trailing_silence_sec - base_rep.trailing_silence_sec)
+    assert diff_obj.has_nan_or_inf == {"baseline": False, "candidate": False}
+    assert diff_obj.is_silent == {"baseline": False, "candidate": False}
+
+    # Serialization and summary formatting
+    parsed = json.loads(diff_obj.to_json())
+    assert parsed == diff_obj.to_dict()
+    summary = diff_obj.summary_text()
+    assert "Report Diff" in summary
+    assert "Loudness:" in summary
+    assert "Bands:" in summary
+    assert "Artifacts:" in summary
+
+    # Boolean artifact transitions (silent -> non-silent, NaN -> clean)
+    silent_rep = analyze_audio(AudioBuffer.silence(SAMPLE_RATE))
+    nan_buf = _sine(440.0, 0.5, amp=0.2)
+    nan_buf.data[0, 10] = np.nan
+    nan_rep = analyze_audio(nan_buf)
+    bool_diff = compare_reports(silent_rep, nan_rep)
+    assert bool_diff.is_silent == {"baseline": True, "candidate": False}
+    assert bool_diff.has_nan_or_inf == {"baseline": False, "candidate": True}
+
+    with pytest.raises(FileNotFoundError):
+        compare_reports(tmp_path / "missing.wav", cand_rep)
+    with pytest.raises(TypeError):
+        compare_reports(123, cand_rep)  # type: ignore[arg-type]
+
+
+def test_cli_compare_command(tmp_path) -> None:
+    from typer.testing import CliRunner
+
+    from vibewhl.cli import app
+
+    v1 = tmp_path / "v1.wav"
+    v2 = tmp_path / "v2.wav"
+    _sine(440.0, 1.0, amp=0.2).save_wav(v1)
+    _sine(880.0, 1.0, amp=0.4).save_wav(v2)
+
+    runner = CliRunner()
+    res_text = runner.invoke(app, ["compare", str(v1), str(v2)])
+    assert res_text.exit_code == 0, res_text.output
+    assert "Report Diff" in res_text.output
+    assert "Loudness:" in res_text.output
+
+    out_diff = tmp_path / "diff.json"
+    res_json = runner.invoke(app, ["compare", str(v1), str(v2), "--json", "-o", str(out_diff)])
+    assert res_json.exit_code == 0, res_json.output
+    parsed = json.loads(res_json.output)
+    assert parsed == compare_reports(v1, v2).to_dict()
+    assert json.loads(out_diff.read_text(encoding="utf-8")) == parsed
+
+    # Missing file returns exit code 1
+    res_missing_base = runner.invoke(app, ["compare", str(tmp_path / "nope.wav"), str(v2)])
+    assert res_missing_base.exit_code == 1
+    res_missing_cand = runner.invoke(app, ["compare", str(v1), str(tmp_path / "nope.wav")])
+    assert res_missing_cand.exit_code == 1
+

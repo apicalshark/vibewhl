@@ -163,6 +163,10 @@ def analyze(
     wav_path: Annotated[Path, typer.Argument(help="Path to a WAV file to analyze.")],
     json_out: Annotated[bool, typer.Option("--json", help="Print JSON report instead of summary text.")] = False,
     output: Annotated[Path | None, typer.Option("-o", "--output", help="Optional path to write report.json.")] = None,
+    include_curve: Annotated[
+        bool,
+        typer.Option("--include-curve", help="Include the 100 ms short_term_lufs_curve array in JSON output."),
+    ] = False,
 ) -> None:
     """Run deterministic AudioAnalyzer metering on a WAV file."""
     from vibewhl.core.analysis import analyze_audio
@@ -171,7 +175,34 @@ def analyze(
         typer.echo(f"File not found: {wav_path}", err=True)
         raise typer.Exit(code=1)
     report = analyze_audio(wav_path)
+    json_payload = report.to_json(include_curve=include_curve) if (json_out or output is not None) else ""
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(report.to_json() + "\n", encoding="utf-8")
-    typer.echo(report.to_json() if json_out else report.summary_text())
+        output.write_text(json_payload + "\n", encoding="utf-8")
+    typer.echo(json_payload if json_out else report.summary_text())
+
+
+@app.command()
+def compare(
+    baseline: Annotated[Path, typer.Argument(help="Path to baseline WAV file or report.json.")],
+    candidate: Annotated[Path, typer.Argument(help="Path to candidate WAV file or report.json.")],
+    json_out: Annotated[bool, typer.Option("--json", help="Print JSON diff instead of summary text.")] = False,
+    output: Annotated[Path | None, typer.Option("-o", "--output", help="Optional path to write diff JSON.")] = None,
+) -> None:
+    """Compare two WAV files or analysis reports and print signed metric deltas."""
+    from vibewhl.core.analysis import compare_reports
+
+    for path in (baseline, candidate):
+        if not path.exists():
+            typer.echo(f"File not found: {path}", err=True)
+            raise typer.Exit(code=1)
+    try:
+        diff = compare_reports(baseline, candidate)
+    except (TypeError, ValueError, OSError) as exc:
+        typer.echo(f"Failed to compare reports: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    json_payload = diff.to_json() if (json_out or output is not None) else ""
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json_payload + "\n", encoding="utf-8")
+    typer.echo(json_payload if json_out else diff.summary_text())

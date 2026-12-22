@@ -1892,6 +1892,7 @@ class Session:
         post_master_fx: FXChain | None = None,
         save_bus_stems: bool | Sequence[str] = False,
         write_report: bool = False,
+        include_curve: bool = False,
         export_m4a: bool = False,
         m4a_bitrate: str = "320k",
     ) -> RenderBundle:
@@ -2373,7 +2374,8 @@ class Session:
                     if report_obj is not None and final_report_path is not None:
                         staged_report = stage_path / "report.json"
                         staged_report.write_text(
-                            report_obj.to_json() + "\n", encoding="utf-8"
+                            report_obj.to_json(include_curve=include_curve) + "\n",
+                            encoding="utf-8",
                         )
                         old_report = stage_path / "previous_report.json"
                         if final_report_path.exists():
