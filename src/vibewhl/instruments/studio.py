@@ -78,10 +78,13 @@ class StudioBundle:
             # Registry names always refer to the managed, version-checked bank.
             # Pass a directory path explicitly to opt into local patch loading.
             return ensure_sfz_bank(name, cache_dir=cache_dir)
-        local = get_assets_dir(cache_dir, create=False) / "sfz" / str(bank_name)
+        sfz_root = (get_assets_dir(cache_dir, create=False) / "sfz").resolve()
+        local = (sfz_root / name).resolve()
+        if not local.is_relative_to(sfz_root) or local == sfz_root:
+            raise ValueError(f"Invalid SFZ bank name '{bank_name}': escapes SFZ cache directory.")
         if local.is_dir() and any(local.rglob("*.sfz")):
             return local
-        return ensure_sfz_bank(str(bank_name), cache_dir=cache_dir)
+        return ensure_sfz_bank(name, cache_dir=cache_dir)
 
     @staticmethod
     def list_sfz_patches(

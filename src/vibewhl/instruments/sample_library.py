@@ -163,8 +163,9 @@ def load_wavetable(name: str) -> tuple[np.ndarray, ...]:
     Returns a tuple of 24 float32 1D numpy arrays ordered from coarsest (len 2)
     to finest (len 6144), bandlimited mipmap tables.
     """
-    path = WAVETABLES_DIR / f"{name.lower()}.bin"
-    if not path.exists():
+    base = WAVETABLES_DIR.resolve()
+    path = (WAVETABLES_DIR / f"{name.lower()}.bin").resolve()
+    if not path.is_relative_to(base) or not path.is_file():
         avail = ", ".join(list_wavetables())
         raise KeyError(f"Unknown bundled wavetable '{name}'. Available: {avail}")
 
