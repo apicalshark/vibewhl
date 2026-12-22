@@ -10,16 +10,19 @@ import uuid
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Literal
 
 import httpx
 from platformdirs import user_data_dir
 
 BANK_MANIFEST_FILENAME = ".vibewhl-bank.json"
 
+QualityTier = Literal["studio", "standard", "legacy"]
+
 
 @dataclass(frozen=True)
 class AssetSpec:
-    """Metadata for a downloadable, version-locked soundbank asset."""
+    """Metadata for a downloadable, version-locked soundbank or IR asset."""
 
     name: str
     filename: str
@@ -29,6 +32,27 @@ class AssetSpec:
     sha256: str | None = None
     mirrors: tuple[str, ...] = ()
     min_bytes: int = 1024
+    tier: QualityTier = "standard"
+    category: str = ""
+    description: str = ""
+    attribution: str = ""
+    velocity_layers: int | None = None
+    round_robins: int | None = None
+    sample_rate_hz: int | None = None
+    bit_depth: int | None = None
+    audio_format: str = ""
+
+
+@dataclass(frozen=True)
+class StudioRoleSpec:
+    """Canonical studio instrument role mapped to a curated multi-sample SFZ bank."""
+
+    role: str
+    bank: str
+    patch_query: str
+    description: str
+    fallback_gm_program: int | None = None
+    fallback_channel: int = 0
 
 
 SOUNDFONT_REGISTRY: dict[str, AssetSpec] = {
@@ -40,6 +64,13 @@ SOUNDFONT_REGISTRY: dict[str, AssetSpec] = {
         version="684543d5e5ef",
         sha256="9575028c7a1f589f5770fccc8cff2734566af40cd26ed836944e9a5152688cfe",
         min_bytes=20_000_000,
+        tier="standard",
+        category="gm-soundfont",
+        description="Compact 31 MB General MIDI + Roland GS SoundFont for fast sketching and CI.",
+        attribution="S. Christian Collins (GeneralUser GS v2.0.3)",
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="SF2",
     ),
     "fluidr3-gm": AssetSpec(
         name="fluidr3-gm",
@@ -48,6 +79,13 @@ SOUNDFONT_REGISTRY: dict[str, AssetSpec] = {
         license="MIT",
         version="v3.1",
         min_bytes=100_000_000,
+        tier="standard",
+        category="gm-soundfont",
+        description="Classic 148 MB MIT-licensed General MIDI SoundFont.",
+        attribution="Frank Wen (FluidR3 GM v3.1)",
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="SF2",
     ),
     "sgm-v2.01": AssetSpec(
         name="sgm-v2.01",
@@ -56,14 +94,28 @@ SOUNDFONT_REGISTRY: dict[str, AssetSpec] = {
         license="SGM-V2.01 Freeware SoundFont",
         version="2.01",
         min_bytes=200_000_000,
+        tier="legacy",
+        category="gm-soundfont",
+        description="Legacy 235 MB General MIDI SoundFont (retained for backward compatibility; prefer musescore-general or studio SFZ banks).",
+        attribution="Shan (SGM-V2.01)",
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="SF2",
     ),
     "musescore-general": AssetSpec(
         name="musescore-general",
         filename="MuseScore_General.sf2",
         url="https://ftp.osuosl.org/pub/musescore/soundfont/MuseScore_General/MuseScore_General.sf2",
         license="MIT",
-        version="latest",
+        version="0.2",
         min_bytes=150_000_000,
+        tier="studio",
+        category="gm-soundfont",
+        description="Studio-grade 205 MB MIT-licensed orchestral and band SoundFont (default StudioBundle SF2).",
+        attribution="S. Christian Collins & Frank Wen (MuseScore General)",
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="SF2",
     ),
 }
 
@@ -75,6 +127,14 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         license="CC Sampling Plus 1.0 (Sonatina Symphonic Orchestra — Full Orchestra)",
         version="825e240ee518",
         min_bytes=5_000_000,
+        tier="legacy",
+        category="orchestra",
+        description="Compact legacy orchestral SFZ library (mostly single-velocity; prefer vsco2-ce + vcsl for studio realism).",
+        attribution="Mattias Westlund / Peter Eastman (Sonatina Symphonic Orchestra)",
+        velocity_layers=1,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="WAV",
     ),
     "vsco2-ce": AssetSpec(
         name="vsco2-ce",
@@ -83,6 +143,15 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         license="CC0 1.0 Public Domain (Versilian Studios Chamber Orchestra CE)",
         version="440300901dfe",
         min_bytes=10_000_000,
+        tier="studio",
+        category="orchestra",
+        description="Multi-velocity, round-robin chamber orchestra (strings, brass, woodwinds, percussion, keys).",
+        attribution="Versilian Studios (VSCO 2 Community Edition, CC0)",
+        velocity_layers=3,
+        round_robins=2,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="WAV",
     ),
     "salamander-piano": AssetSpec(
         name="salamander-piano",
@@ -91,6 +160,14 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         license="CC-BY 3.0 (Yamaha C5 Concert Grand Piano, 16 velocity layers FLAC)",
         version="3382bf9496bb",
         min_bytes=10_000_000,
+        tier="studio",
+        category="piano",
+        description="Yamaha C5 concert grand piano recorded with 16 velocity layers, hammer/release resonances, and lossless 48 kHz/24-bit FLAC.",
+        attribution="Alexander Holm (Salamander Grand Piano, CC-BY 3.0)",
+        velocity_layers=16,
+        sample_rate_hz=48000,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "splendid-piano": AssetSpec(
         name="splendid-piano",
@@ -99,6 +176,14 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         license="Public Domain (Steinway Concert Grand Piano, multi-velocity FLAC)",
         version="1c595d827b7f",
         min_bytes=10_000_000,
+        tier="studio",
+        category="piano",
+        description="Steinway concert grand piano with multi-velocity dynamics in lossless FLAC.",
+        attribution="Splendid Grand Piano (Public Domain)",
+        velocity_layers=4,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="FLAC",
     ),
     "virtuosity-drums": AssetSpec(
         name="virtuosity-drums",
@@ -107,6 +192,15 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         license="CC0 1.0 Public Domain (Versilian + Karoryfer Acoustic Studio Drum Kit)",
         version="9f04cf9a7345",
         min_bytes=5_000_000,
+        tier="studio",
+        category="drums",
+        description="Acoustic studio drum kit with multi-velocity layers, round-robins, and hi-hat choke groups.",
+        attribution="Versilian Studios & Karoryfer Samples (CC0)",
+        velocity_layers=8,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-meatbass": AssetSpec(
         name="karoryfer-meatbass",
@@ -115,6 +209,15 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         license="CC0 1.0 Public Domain (Karoryfer Acoustic Upright Double Bass)",
         version="ac9e859564bd",
         min_bytes=5_000_000,
+        tier="studio",
+        category="bass",
+        description="Deeply sampled acoustic upright double bass with velocity layers and round-robin plucks.",
+        attribution="Karoryfer Samples (CC0)",
+        velocity_layers=4,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-emilyguitar": AssetSpec(
         name="karoryfer-emilyguitar",
@@ -123,6 +226,15 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         license="CC0 1.0 Public Domain (Karoryfer Acoustic/Electric Guitar)",
         version="b4920dc662fd",
         min_bytes=5_000_000,
+        tier="studio",
+        category="guitar",
+        description="Multi-velocity, round-robin acoustic and clean electric guitar.",
+        attribution="Karoryfer Samples (CC0)",
+        velocity_layers=4,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-growlybass": AssetSpec(
         name="karoryfer-growlybass",
@@ -131,6 +243,15 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         license="CC0 1.0 Public Domain (Karoryfer Squier Jazz Electric Bass)",
         version="4f483268fc66",
         min_bytes=5_000_000,
+        tier="studio",
+        category="bass",
+        description="Squier Jazz electric bass with multi-velocity fingered/picked layers and round-robin alternations.",
+        attribution="Karoryfer Samples (CC0)",
+        velocity_layers=4,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-shinyguitar": AssetSpec(
         name="karoryfer-shinyguitar",
@@ -139,6 +260,15 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         license="CC0 1.0 Public Domain (Karoryfer Hollowbody Jazz Archtop Guitar)",
         version="57243cca8527",
         min_bytes=5_000_000,
+        tier="studio",
+        category="guitar",
+        description="Hollowbody jazz archtop guitar with velocity layers and round-robins.",
+        attribution="Karoryfer Samples (CC0)",
+        velocity_layers=4,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-black-green-guitars": AssetSpec(
         name="karoryfer-black-green-guitars",
@@ -147,6 +277,15 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         license="CC0 1.0 Public Domain (Karoryfer Electric Guitars — Rock/Indie)",
         version="b3b3249d37dc",
         min_bytes=5_000_000,
+        tier="studio",
+        category="guitar",
+        description="Dual rock/indie electric guitars with palm mutes, sustains, velocity layers, and round-robins.",
+        attribution="Karoryfer Samples (CC0)",
+        velocity_layers=4,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "jrhodes3c": AssetSpec(
         name="jrhodes3c",
@@ -155,6 +294,14 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         license="MIT/Open (1977 Fender Rhodes Mark I Stage 73 Electric Piano)",
         version="a61459a0cbf9",
         min_bytes=2_000_000,
+        tier="studio",
+        category="epiano",
+        description="1977 Fender Rhodes Mark I Stage 73 electric piano with 5 velocity layers and authentic bark.",
+        attribution="Jeff Learman (jRhodes3c)",
+        velocity_layers=5,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="FLAC",
     ),
     "freepats-spanish-guitar": AssetSpec(
         name="freepats-spanish-guitar",
@@ -163,6 +310,14 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         license="CC-BY 3.0 (FreePats Nylon-String Classical Acoustic Guitar)",
         version="6f4eb1b092ac",
         min_bytes=2_000_000,
+        tier="studio",
+        category="guitar",
+        description="Nylon-string classical acoustic guitar recorded chromatically with natural dynamics.",
+        attribution="FreePats Project (CC-BY 3.0)",
+        velocity_layers=3,
+        sample_rate_hz=48000,
+        bit_depth=24,
+        audio_format="WAV",
     ),
     "freepats-clean-guitar": AssetSpec(
         name="freepats-clean-guitar",
@@ -171,6 +326,14 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         license="CC0 1.0 Public Domain (FreePats Clean Electric Guitar)",
         version="192cf0d9bf2c",
         min_bytes=2_000_000,
+        tier="studio",
+        category="guitar",
+        description="Clean direct-injected electric guitar ready for amp/cabinet modeling.",
+        attribution="FreePats Project (CC0)",
+        velocity_layers=3,
+        sample_rate_hz=48000,
+        bit_depth=24,
+        audio_format="WAV",
     ),
     "freepats-synth-perc": AssetSpec(
         name="freepats-synth-perc",
@@ -179,6 +342,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         license="CC0 1.0 Public Domain (FreePats Vintage Analog Synth Percussion)",
         version="39bbabce8e0e",
         min_bytes=500_000,
+        tier="studio",
+        category="drums",
+        description="Vintage analog electronic drum and percussion hits.",
+        attribution="FreePats Project (CC0)",
+        sample_rate_hz=48000,
+        bit_depth=24,
+        audio_format="WAV",
     ),
     "freepats-button-accordion": AssetSpec(
         name="freepats-button-accordion",
@@ -228,6 +398,15 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         license="CC-BY-4.0 (DrumGizmo DRSKit v1.0 Multi-Mic Drum Kit)",
         version="b01448990a31",
         min_bytes=5_000_000,
+        tier="studio",
+        category="drums",
+        description="Multi-mic acoustic studio drum kit with close, overhead, and room perspectives.",
+        attribution="DrumGizmo Project (CC-BY 4.0)",
+        velocity_layers=12,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="WAV",
     ),
     "drumgizmo-muldjordkit": AssetSpec(
         name="drumgizmo-muldjordkit",
@@ -236,6 +415,15 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         license="CC-BY-4.0 (DrumGizmo MuldjordKit v1.0 Drum Kit)",
         version="fc165714974a",
         min_bytes=5_000_000,
+        tier="studio",
+        category="drums",
+        description="Punchy multi-mic rock/metal acoustic drum kit.",
+        attribution="DrumGizmo Project (CC-BY 4.0)",
+        velocity_layers=10,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="WAV",
     ),
     "dsmolken-double-bass": AssetSpec(
         name="dsmolken-double-bass",
@@ -276,6 +464,14 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         license="CC-BY-3.0 (Greg Sullivan Electric Pianos (Yamaha CP80, Hohner Pianet T, Wurlitzer EP200))",
         version="8c3e581acda3",
         min_bytes=4_809_472,
+        tier="studio",
+        category="epiano",
+        description="Vintage electric pianos: Yamaha CP80, Hohner Pianet T, and Wurlitzer EP200.",
+        attribution="Greg Sullivan (CC-BY 3.0)",
+        velocity_layers=4,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="FLAC",
     ),
     "gtown-church": AssetSpec(
         name="gtown-church",
@@ -292,6 +488,14 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         license="CC-BY-4.0 (Bengt Nilsson Headroom Piano (Yamaha C3 Grand Piano))",
         version="2a7df3f72522",
         min_bytes=5_000_000,
+        tier="studio",
+        category="piano",
+        description="Intimate Yamaha C3 grand piano with warm studio room capture.",
+        attribution="Bengt Nilsson (CC-BY 4.0)",
+        velocity_layers=5,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "hungarian-zither": AssetSpec(
         name="hungarian-zither",
@@ -308,6 +512,14 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         license="CC-BY-4.0 (Xavier Hosxe Ixox Flute)",
         version="0cc54468bb0d",
         min_bytes=2_377_472,
+        tier="studio",
+        category="woodwinds",
+        description="Expressive multi-velocity concert flute with breath and vibrato articulations.",
+        attribution="Xavier Hosxe (Ixox Flute, CC-BY 4.0)",
+        velocity_layers=3,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="FLAC",
     ),
     "jlearman-steeldrum": AssetSpec(
         name="jlearman-steeldrum",
@@ -364,6 +576,15 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         license="CC0-1.0 (Karoryfer & Bigcat Flexible Solo Cello)",
         version="6fd75fbfc1db",
         min_bytes=5_000_000,
+        tier="studio",
+        category="strings",
+        description="Expressive solo cello with sustains, spiccato, pizzicato, and multi-velocity dynamics.",
+        attribution="Karoryfer Samples & Bigcat Instruments (CC0)",
+        velocity_layers=3,
+        round_robins=2,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-black-blue-basses": AssetSpec(
         name="karoryfer-black-blue-basses",
@@ -544,18 +765,28 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
     "mf-tin-whistle": AssetSpec(
         name="mf-tin-whistle",
         filename="mf-tin-whistle2-ogg.zip",
-        url="http://www.fiedler-audio.de/cc-sounds/mf-tin-whistle2-ogg.zip",
+        url="https://www.fiedler-audio.de/cc-sounds/mf-tin-whistle2-ogg.zip",
         license="CC BY-NC-SA 3.0 (Markus Fiedler Tin Whistle in D v2.0)",
         version="2.0",
         min_bytes=2_000_000,
+        tier="standard",
+        category="woodwinds",
+        description="Celtic Tin Whistle in D (Ogg Vorbis SFZ).",
+        attribution="Markus Fiedler (CC BY-NC-SA 3.0)",
+        audio_format="OGG",
     ),
     "mslp-vibes": AssetSpec(
         name="mslp-vibes",
         filename="mslp-vibes.zip",
-        url="http://www.bandshed.net/sounds/sfz/vibes.zip",
+        url="https://www.bandshed.net/sounds/sfz/vibes.zip",
         license="CC-BY-3.0 (Bandshed Records MSLP Vibraphone)",
         version="1.0",
         min_bytes=2_000_000,
+        tier="standard",
+        category="mallets",
+        description="Multi-sampled studio vibraphone from Bandshed Records MSLP.",
+        attribution="Bandshed Records (CC-BY 3.0)",
+        audio_format="WAV",
     ),
     "mtg-solo-sax": AssetSpec(
         name="mtg-solo-sax",
@@ -564,6 +795,14 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         license="CC-BY-4.0 (MTG Solo Saxophones (Soprano, Alto, Tenor, Baritone))",
         version="b494d256549b",
         min_bytes=5_000_000,
+        tier="studio",
+        category="brass",
+        description="Complete solo saxophone quartet (soprano, alto, tenor, baritone) with chromatic multisampling.",
+        attribution="Music Technology Group, UPF (CC-BY 4.0)",
+        velocity_layers=3,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="FLAC",
     ),
     "osiris-piano": AssetSpec(
         name="osiris-piano",
@@ -572,6 +811,14 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         license="CC0-1.0 (Versilian Studios & Karoryfer Osiris Piano)",
         version="18c6afccb60c",
         min_bytes=5_000_000,
+        tier="studio",
+        category="piano",
+        description="Characterful CC0 studio upright/grand piano with multi-velocity dynamics.",
+        attribution="Versilian Studios & Karoryfer Samples (CC0)",
+        velocity_layers=4,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "rickenbacker-4001": AssetSpec(
         name="rickenbacker-4001",
@@ -596,6 +843,15 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         license="Public Domain (SM Drums v1.2 — Deeply Sampled Acoustic Drum Kit)",
         version="32cfbff5df7f",
         min_bytes=5_000_000,
+        tier="studio",
+        category="drums",
+        description="Deeply sampled studio acoustic drum kit with extensive velocity layers, round-robins, and multi-mic room captures.",
+        attribution="SM Drums Project (Public Domain)",
+        velocity_layers=32,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "vcsl": AssetSpec(
         name="vcsl",
@@ -604,6 +860,15 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         license="CC0-1.0 (Versilian Community Sample Library — General-Purpose Expansion to VSCO 2 CE)",
         version="v1.2.2-RC",
         min_bytes=10_000_000,
+        tier="studio",
+        category="orchestra",
+        description="CC0 orchestral and world expansion: pitched percussion, mallets, harpsichord, keyboards, strings, and brass.",
+        attribution="Versilian Studios Community (CC0)",
+        velocity_layers=3,
+        round_robins=2,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="WAV",
     ),
     "wilkinson-naked-drums": AssetSpec(
         name="wilkinson-naked-drums",
@@ -612,6 +877,15 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         license="CC-BY-4.0 (Wilkinson Audio Naked Drums (Multi-Mic, 10x Round-Robin))",
         version="407732a54860",
         min_bytes=5_000_000,
+        tier="studio",
+        category="drums",
+        description="Raw, unprocessed multi-mic studio drum kit with 10x round-robin hits for zero machine-gunning.",
+        attribution="Wilkinson Audio (CC-BY 4.0)",
+        velocity_layers=8,
+        round_robins=10,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "zamenhof-stickmusterstuch": AssetSpec(
         name="zamenhof-stickmusterstuch",
@@ -631,6 +905,13 @@ IR_REGISTRY: dict[str, AssetSpec] = {
         license="CC-BY 4.0 (University of York OpenAIR — Usina del Arte Symphony Hall)",
         version="openair-v1",
         min_bytes=100_000,
+        tier="studio",
+        category="reverb-ir",
+        description="Real symphony concert hall stereo impulse response (~1.9s RT60, orchestral and cinematic mixes).",
+        attribution="University of York OpenAIR Library (CC-BY 4.0)",
+        sample_rate_hz=48000,
+        bit_depth=24,
+        audio_format="WAV",
     ),
     "openair-york-minster": AssetSpec(
         name="openair-york-minster",
@@ -639,6 +920,13 @@ IR_REGISTRY: dict[str, AssetSpec] = {
         license="CC-BY 4.0 (University of York OpenAIR — York Minster Cathedral, ORTF 48 kHz)",
         version="openair-v1",
         min_bytes=500_000,
+        tier="studio",
+        category="reverb-ir",
+        description="Grand Gothic cathedral ORTF 48 kHz stereo impulse response for lush choir, organ, and cinematic tails.",
+        attribution="University of York OpenAIR Library (CC-BY 4.0)",
+        sample_rate_hz=48000,
+        bit_depth=24,
+        audio_format="WAV",
     ),
     "openair-hamilton-mausoleum": AssetSpec(
         name="openair-hamilton-mausoleum",
@@ -647,6 +935,13 @@ IR_REGISTRY: dict[str, AssetSpec] = {
         license="CC-BY 4.0 (University of York OpenAIR — Hamilton Mausoleum, ORTF 48 kHz)",
         version="openair-v1",
         min_bytes=500_000,
+        tier="studio",
+        category="reverb-ir",
+        description="Ultra-long stone reverberation chamber ORTF 48 kHz impulse response for ambient pads and sound design.",
+        attribution="University of York OpenAIR Library (CC-BY 4.0)",
+        sample_rate_hz=48000,
+        bit_depth=24,
+        audio_format="WAV",
     ),
     "openair-st-albans-chapel": AssetSpec(
         name="openair-st-albans-chapel",
@@ -655,6 +950,13 @@ IR_REGISTRY: dict[str, AssetSpec] = {
         license="CC-BY 4.0 (University of York OpenAIR — Lady Chapel, St Albans Cathedral, ORTF)",
         version="openair-v1",
         min_bytes=200_000,
+        tier="studio",
+        category="reverb-ir",
+        description="Warm medium stone chapel ORTF stereo impulse response for chamber strings, acoustic guitar, and vocals.",
+        attribution="University of York OpenAIR Library (CC-BY 4.0)",
+        sample_rate_hz=48000,
+        bit_depth=24,
+        audio_format="WAV",
     ),
     "openair-terrys-typing-room": AssetSpec(
         name="openair-terrys-typing-room",
@@ -663,12 +965,170 @@ IR_REGISTRY: dict[str, AssetSpec] = {
         license="CC-BY 4.0 (University of York OpenAIR — Terry's Typing Room, ORTF 48 kHz)",
         version="openair-v1",
         min_bytes=500_000,
+        tier="studio",
+        category="reverb-ir",
+        description="Tight live acoustic room ORTF 48 kHz impulse response for drums, rock, jazz, and studio glue.",
+        attribution="University of York OpenAIR Library (CC-BY 4.0)",
+        sample_rate_hz=48000,
+        bit_depth=24,
+        audio_format="WAV",
     ),
 }
 
 DEFAULT_SOUNDFONT = "generaluser-gs"
-STUDIO_SOUNDFONT = "sgm-v2.01"
+STUDIO_SOUNDFONT = "musescore-general"
 BUNDLED_SFZ_DIR: Path = Path(__file__).resolve().parent / "data" / "sfz"
+
+STUDIO_SFZ_DEFAULTS: dict[str, StudioRoleSpec] = {
+    "grand_piano": StudioRoleSpec(
+        role="grand_piano",
+        bank="salamander-piano",
+        patch_query="Salamander",
+        description="Yamaha C5 Concert Grand Piano (16 velocity layers, 48 kHz/24-bit FLAC).",
+        fallback_gm_program=0,
+    ),
+    "steinway_piano": StudioRoleSpec(
+        role="steinway_piano",
+        bank="splendid-piano",
+        patch_query="Splendid",
+        description="Steinway Concert Grand Piano (Public Domain, multi-velocity FLAC).",
+        fallback_gm_program=0,
+    ),
+    "electric_piano": StudioRoleSpec(
+        role="electric_piano",
+        bank="jrhodes3c",
+        patch_query="jRhodes",
+        description="1977 Fender Rhodes Mark I Stage 73 (5 velocity layers, MIT/Open).",
+        fallback_gm_program=4,
+    ),
+    "strings": StudioRoleSpec(
+        role="strings",
+        bank="vsco2-ce",
+        patch_query="Violin",
+        description="Versilian Studios Chamber Orchestra CE multi-velocity strings (CC0).",
+        fallback_gm_program=48,
+    ),
+    "cello": StudioRoleSpec(
+        role="cello",
+        bank="karoryfer-bigcat-cello",
+        patch_query="cello",
+        description="Karoryfer & Bigcat expressive solo cello (CC0).",
+        fallback_gm_program=42,
+    ),
+    "brass": StudioRoleSpec(
+        role="brass",
+        bank="vsco2-ce",
+        patch_query="Horn",
+        description="Versilian Studios Chamber Orchestra CE French horns & brass (CC0).",
+        fallback_gm_program=60,
+    ),
+    "flute": StudioRoleSpec(
+        role="flute",
+        bank="ixox-flute",
+        patch_query="flute",
+        description="Ixox multi-velocity concert flute (CC-BY 4.0).",
+        fallback_gm_program=73,
+    ),
+    "saxophone": StudioRoleSpec(
+        role="saxophone",
+        bank="mtg-solo-sax",
+        patch_query="sax",
+        description="MTG Solo Saxophones (soprano, alto, tenor, baritone, CC-BY 4.0).",
+        fallback_gm_program=66,
+    ),
+    "acoustic_drums": StudioRoleSpec(
+        role="acoustic_drums",
+        bank="sm-drums",
+        patch_query="SM",
+        description="SM Drums v1.2 deeply sampled acoustic studio kit (Public Domain).",
+        fallback_gm_program=16,
+        fallback_channel=9,
+    ),
+    "studio_drums": StudioRoleSpec(
+        role="studio_drums",
+        bank="virtuosity-drums",
+        patch_query="virtuosity",
+        description="Versilian + Karoryfer acoustic studio drum kit with round-robins (CC0).",
+        fallback_gm_program=16,
+        fallback_channel=9,
+    ),
+    "multi_mic_drums": StudioRoleSpec(
+        role="multi_mic_drums",
+        bank="wilkinson-naked-drums",
+        patch_query="naked",
+        description="Wilkinson Audio multi-mic studio kit with 10x round-robin (CC-BY 4.0).",
+        fallback_gm_program=16,
+        fallback_channel=9,
+    ),
+    "electronic_drums": StudioRoleSpec(
+        role="electronic_drums",
+        bank="freepats-synth-perc",
+        patch_query="perc",
+        description="FreePats vintage analog synth percussion (CC0).",
+        fallback_gm_program=25,
+        fallback_channel=9,
+    ),
+    "electric_bass": StudioRoleSpec(
+        role="electric_bass",
+        bank="karoryfer-growlybass",
+        patch_query="growly",
+        description="Karoryfer Squier Jazz electric bass with velocity layers & round-robins (CC0).",
+        fallback_gm_program=33,
+    ),
+    "upright_bass": StudioRoleSpec(
+        role="upright_bass",
+        bank="karoryfer-meatbass",
+        patch_query="meatbass",
+        description="Karoryfer acoustic upright double bass with round-robins (CC0).",
+        fallback_gm_program=32,
+    ),
+    "rock_guitar": StudioRoleSpec(
+        role="rock_guitar",
+        bank="karoryfer-black-green-guitars",
+        patch_query="guitar",
+        description="Karoryfer rock/indie electric guitars with palm mutes & round-robins (CC0).",
+        fallback_gm_program=29,
+    ),
+    "jazz_guitar": StudioRoleSpec(
+        role="jazz_guitar",
+        bank="karoryfer-shinyguitar",
+        patch_query="shiny",
+        description="Karoryfer hollowbody jazz archtop guitar (CC0).",
+        fallback_gm_program=26,
+    ),
+    "classical_guitar": StudioRoleSpec(
+        role="classical_guitar",
+        bank="freepats-spanish-guitar",
+        patch_query="guitar",
+        description="FreePats nylon-string classical acoustic guitar (CC-BY 3.0).",
+        fallback_gm_program=24,
+    ),
+    "clean_guitar": StudioRoleSpec(
+        role="clean_guitar",
+        bank="freepats-clean-guitar",
+        patch_query="guitar",
+        description="FreePats direct-injected clean electric guitar (CC0).",
+        fallback_gm_program=27,
+    ),
+}
+
+STUDIO_IR_DEFAULTS: dict[str, str] = {
+    "concert_hall": "openair-usina-symphony",
+    "cathedral": "openair-york-minster",
+    "ambient_hall": "openair-hamilton-mausoleum",
+    "chamber": "openair-st-albans-chapel",
+    "studio_room": "openair-terrys-typing-room",
+}
+
+STUDIO_STARTER_PACK: tuple[str, ...] = (
+    "salamander-piano",
+    "vsco2-ce",
+    "sm-drums",
+    "jrhodes3c",
+    "karoryfer-growlybass",
+    "karoryfer-meatbass",
+    "karoryfer-black-green-guitars",
+)
 
 
 def list_starter_sfz() -> dict[str, Path]:
@@ -741,6 +1201,11 @@ def _download_atomic(
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
     candidates = (url, *mirrors)
+    for candidate in candidates:
+        if not candidate.startswith("https://"):
+            raise ValueError(
+                f"Refusing insecure non-HTTPS asset URL '{candidate}'. All soundbank assets must use HTTPS."
+            )
     last_error: Exception | None = None
 
     for candidate in candidates:
@@ -846,8 +1311,22 @@ def ensure_studio_soundfont(
     cache_dir: str | Path | None = None,
     force: bool = False,
 ) -> Path:
-    """Ensure the high-resolution studio SoundFont (`SGM-V2.01.sf2`) is cached locally."""
+    """Ensure the studio-grade MIT SoundFont (`MuseScore_General.sf2`) is cached locally."""
     return ensure_soundfont(STUDIO_SOUNDFONT, cache_dir=cache_dir, force=force)
+
+
+def ensure_studio_pack(
+    banks: tuple[str, ...] | list[str] | None = None,
+    *,
+    cache_dir: str | Path | None = None,
+    force: bool = False,
+) -> dict[str, Path]:
+    """Download and extract the curated studio-tier multi-sample SFZ pack."""
+    selected = tuple(banks) if banks is not None else STUDIO_STARTER_PACK
+    return {
+        bank: ensure_sfz_bank(bank, cache_dir=cache_dir, force=force)
+        for bank in selected
+    }
 
 
 def ensure_sfz_bank(
@@ -955,43 +1434,85 @@ def ensure_ir(
         candidate.unlink(missing_ok=True)
 
 
-def list_soundbanks(cache_dir: str | Path | None = None) -> dict[str, dict[str, str | bool]]:
-    """Return status of bundled starter SFZ patches and registered downloadable SF2/SFZ banks."""
+def _spec_metadata(spec: AssetSpec, *, kind: str, cached: bool, path: Path) -> dict[str, Any]:
+    return {
+        "kind": kind,
+        "version": spec.version,
+        "cached": cached,
+        "license": spec.license,
+        "path": str(path),
+        "tier": spec.tier,
+        "category": spec.category,
+        "description": spec.description,
+        "attribution": spec.attribution,
+        "velocity_layers": spec.velocity_layers,
+        "round_robins": spec.round_robins,
+        "sample_rate_hz": spec.sample_rate_hz,
+        "bit_depth": spec.bit_depth,
+        "audio_format": spec.audio_format,
+        "url": spec.url,
+    }
+
+
+def list_soundbanks(
+    cache_dir: str | Path | None = None,
+    *,
+    tier: QualityTier | None = None,
+    kind: Literal["sfz", "sf2", "ir"] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Return status and fidelity metadata for bundled starter SFZ patches and registered SF2/SFZ/IR assets."""
     root = get_assets_dir(cache_dir, create=False)
-    out: dict[str, dict[str, str | bool]] = {}
-    for name, path in list_starter_sfz().items():
-        out[f"starter-sfz:{name}"] = {
-            "kind": "sfz",
-            "version": "bundled",
-            "cached": True,
-            "license": "GPLv2 (Bundled offline starter SFZ wrapping bundled samples)",
-            "path": str(path),
-        }
-    for k, spec in SOUNDFONT_REGISTRY.items():
-        p = root / "soundfonts" / spec.filename
-        out[f"sf2:{k}"] = {
-            "kind": "sf2",
-            "version": spec.version,
-            "cached": p.exists() and p.stat().st_size >= spec.min_bytes,
-            "license": spec.license,
-            "path": str(p),
-        }
-    for k, spec in SFZ_BANK_REGISTRY.items():
-        d = root / "sfz" / k
-        out[f"sfz:{k}"] = {
-            "kind": "sfz",
-            "version": spec.version,
-            "cached": _is_sfz_bank_ready(d, spec),
-            "license": spec.license,
-            "path": str(d),
-        }
-    for k, spec in IR_REGISTRY.items():
-        p = root / "irs" / spec.filename
-        out[f"ir:{k}"] = {
-            "kind": "ir",
-            "version": spec.version,
-            "cached": p.exists() and p.stat().st_size >= spec.min_bytes,
-            "license": spec.license,
-            "path": str(p),
-        }
+    out: dict[str, dict[str, Any]] = {}
+    if kind in (None, "sfz") and tier in (None, "standard"):
+        for name, path in list_starter_sfz().items():
+            out[f"starter-sfz:{name}"] = {
+                "kind": "sfz",
+                "version": "bundled",
+                "cached": True,
+                "license": "GPLv2 (Bundled offline starter SFZ wrapping bundled samples)",
+                "path": str(path),
+                "tier": "standard",
+                "category": "starter-sfz",
+                "description": f"Offline bundled starter SFZ patch '{name}'.",
+                "attribution": "vibewhl bundled starter library",
+                "velocity_layers": 1,
+                "round_robins": None,
+                "sample_rate_hz": 44100,
+                "bit_depth": 16,
+                "audio_format": "OGG/WAV",
+                "url": "",
+            }
+    if kind in (None, "sf2"):
+        for k, spec in SOUNDFONT_REGISTRY.items():
+            if tier is not None and spec.tier != tier:
+                continue
+            p = root / "soundfonts" / spec.filename
+            out[f"sf2:{k}"] = _spec_metadata(
+                spec,
+                kind="sf2",
+                cached=p.exists() and p.stat().st_size >= spec.min_bytes,
+                path=p,
+            )
+    if kind in (None, "sfz"):
+        for k, spec in SFZ_BANK_REGISTRY.items():
+            if tier is not None and spec.tier != tier:
+                continue
+            d = root / "sfz" / k
+            out[f"sfz:{k}"] = _spec_metadata(
+                spec,
+                kind="sfz",
+                cached=_is_sfz_bank_ready(d, spec),
+                path=d,
+            )
+    if kind in (None, "ir"):
+        for k, spec in IR_REGISTRY.items():
+            if tier is not None and spec.tier != tier:
+                continue
+            p = root / "irs" / spec.filename
+            out[f"ir:{k}"] = _spec_metadata(
+                spec,
+                kind="ir",
+                cached=p.exists() and p.stat().st_size >= spec.min_bytes,
+                path=p,
+            )
     return out

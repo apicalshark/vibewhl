@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from vibewhl.assets import ensure_sfz_bank
+from vibewhl.assets import STUDIO_SOUNDFONT, ensure_ir, ensure_sfz_bank
 from vibewhl.core.session import Session
 from vibewhl.fx.chain import FXChain
 
@@ -22,88 +22,98 @@ class GenrePalette:
     reverb_preset: str
     target_lufs: float
     target_lra_range: tuple[float, float]
+    ir_name: str | None = None
+    soundfont: str = STUDIO_SOUNDFONT
 
 
 GENRE_PALETTES: dict[str, GenrePalette] = {
     "orchestral": GenrePalette(
         name="orchestral",
-        description="Film score, classical, anime OST — real concert-hall strings, winds, brass, and Yamaha C5 piano.",
-        sfz_banks=("salamander-piano", "sso", "vsco2-ce"),
+        description="Film score, classical, anime OST — studio multi-velocity chamber orchestra (VSCO 2 CE + VCSL), solo cello, and 16-layer Yamaha C5 grand piano.",
+        sfz_banks=("salamander-piano", "vsco2-ce", "vcsl", "karoryfer-bigcat-cello"),
         synths=(),
         default_groove="cinematic_rubato",
         reverb_preset="concert_hall",
         target_lufs=-15.0,
         target_lra_range=(7.0, 15.0),
+        ir_name="openair-usina-symphony",
     ),
     "rock": GenrePalette(
         name="rock",
-        description="Rock, J-Rock, Indie, Pop-Punk — real acoustic studio drums, electric guitars, Squier Jazz bass, grand piano.",
-        sfz_banks=("virtuosity-drums", "karoryfer-black-green-guitars", "karoryfer-growlybass", "salamander-piano"),
+        description="Rock, J-Rock, Indie, Pop-Punk — deeply sampled acoustic studio drums, electric guitars, Squier Jazz bass, and Yamaha C5 grand piano.",
+        sfz_banks=("sm-drums", "virtuosity-drums", "karoryfer-black-green-guitars", "karoryfer-growlybass", "salamander-piano"),
         synths=("warm_lead", "lush_pad"),
         default_groove="tight_studio",
         reverb_preset="tight_room",
         target_lufs=-10.5,
         target_lra_range=(3.5, 7.0),
+        ir_name="openair-terrys-typing-room",
     ),
     "jazz_lofi": GenrePalette(
         name="jazz_lofi",
-        description="Jazz, Lo-Fi, Neo-Soul, City Pop, R&B — 1977 Fender Rhodes Mk I, upright double bass, hollowbody archtop, warm kit.",
-        sfz_banks=("jrhodes3c", "karoryfer-meatbass", "karoryfer-shinyguitar", "virtuosity-drums", "salamander-piano"),
+        description="Jazz, Lo-Fi, Neo-Soul, City Pop, R&B — 1977 Fender Rhodes Mk I, upright double bass, hollowbody archtop, solo saxophones, warm studio kit.",
+        sfz_banks=("jrhodes3c", "karoryfer-meatbass", "karoryfer-shinyguitar", "virtuosity-drums", "salamander-piano", "mtg-solo-sax"),
         synths=("rhodes_ep", "lush_pad"),
         default_groove="jazz_swing",
         reverb_preset="studio_plate",
         target_lufs=-13.0,
         target_lra_range=(5.0, 10.0),
+        ir_name="openair-terrys-typing-room",
     ),
     "acoustic_folk": GenrePalette(
         name="acoustic_folk",
-        description="Acoustic singer-songwriter, Bossa Nova, chamber folk — nylon classical guitar, upright bass, solo cello & flute.",
-        sfz_banks=("freepats-spanish-guitar", "karoryfer-meatbass", "salamander-piano", "sso"),
+        description="Acoustic singer-songwriter, Bossa Nova, chamber folk — nylon classical guitar, upright bass, solo cello, concert flute & chamber strings.",
+        sfz_banks=("freepats-spanish-guitar", "karoryfer-meatbass", "salamander-piano", "vsco2-ce", "karoryfer-bigcat-cello", "ixox-flute"),
         synths=(),
         default_groove="cinematic_rubato",
         reverb_preset="tight_room",
         target_lufs=-14.0,
         target_lra_range=(6.0, 12.0),
+        ir_name="openair-st-albans-chapel",
     ),
     "electronic": GenrePalette(
         name="electronic",
-        description="Synthwave, House, Techno, Cyberpunk, Future Bass — vintage analog synth percussion + 12 Faust synths + real acoustic layers.",
+        description="Synthwave, House, Techno, Cyberpunk, Future Bass — vintage analog synth percussion + 12 Faust synths + studio Rhodes & grand piano layers.",
         sfz_banks=("freepats-synth-perc", "jrhodes3c", "salamander-piano"),
         synths=("supersaw", "reese_bass", "sub_808", "acid_303", "lush_pad", "warm_lead", "arp_pluck", "fm_bell"),
         default_groove="tight_studio",
         reverb_preset="studio_plate",
         target_lufs=-9.5,
         target_lra_range=(3.0, 6.0),
+        ir_name="openair-terrys-typing-room",
     ),
     "hiphop_rnb": GenrePalette(
         name="hiphop_rnb",
-        description="Hip-Hop, Boom-Bap, Trap, Modern R&B — punchy acoustic/electronic drums, pitch-envelope 808s, Rhodes & jazz samples.",
+        description="Hip-Hop, Boom-Bap, Trap, Modern R&B — punchy acoustic/electronic drums, pitch-envelope 808s, 1977 Rhodes & upright bass.",
         sfz_banks=("virtuosity-drums", "freepats-synth-perc", "jrhodes3c", "karoryfer-meatbass"),
         synths=("sub_808", "rhodes_ep", "lush_pad", "warm_lead"),
         default_groove="mpc_swing",
         reverb_preset="studio_plate",
         target_lufs=-10.0,
         target_lra_range=(3.5, 7.0),
+        ir_name="openair-terrys-typing-room",
     ),
     "anime_pop": GenrePalette(
         name="anime_pop",
-        description="Anime OP/ED, Japanese Idol & Vocaloid Pop — bright piano, tight rock drums, high-gain guitars, lush strings, commercial -8 LUFS loudness.",
-        sfz_banks=("salamander-piano", "virtuosity-drums", "karoryfer-black-green-guitars", "karoryfer-growlybass", "sso"),
+        description="Anime OP/ED, Japanese Idol & Vocaloid Pop — 16-layer Yamaha C5 piano, studio rock drums, electric guitars, VSCO 2 CE strings, -8 LUFS loudness.",
+        sfz_banks=("salamander-piano", "virtuosity-drums", "karoryfer-black-green-guitars", "karoryfer-growlybass", "vsco2-ce"),
         synths=("supersaw", "arp_pluck", "lush_pad", "fm_bell"),
         default_groove="tight_studio",
         reverb_preset="studio_plate",
         target_lufs=-8.0,
         target_lra_range=(2.5, 5.5),
+        ir_name="openair-usina-symphony",
     ),
     "jcore": GenrePalette(
         name="jcore",
-        description="J-Core, Happy Hardcore & Kawaii Future Bass — 170-190 BPM hyper-supersaws, reese/sub bass, rave piano, bright orchestral hits.",
-        sfz_banks=("freepats-synth-perc", "salamander-piano", "sso"),
+        description="J-Core, Happy Hardcore & Kawaii Future Bass — 170-190 BPM hyper-supersaws, reese/sub bass, rave piano, studio orchestral hits.",
+        sfz_banks=("freepats-synth-perc", "salamander-piano", "vsco2-ce"),
         synths=("hyper_supersaw", "supersaw", "reese_bass", "sub_bass", "rave_piano", "arp_pluck", "chiptune_arp", "fm_bell"),
         default_groove="tight_studio",
         reverb_preset="studio_plate",
         target_lufs=-7.5,
         target_lra_range=(2.0, 5.0),
+        ir_name="openair-terrys-typing-room",
     ),
 }
 
@@ -122,18 +132,32 @@ def ensure_genre_banks(
     *,
     cache_dir: str | Path | None = None,
     force: bool = False,
+    include_ir: bool = False,
 ) -> dict[str, Path]:
-    """Download and cache all curated SFZ banks for `genre`."""
+    """Download and cache all curated SFZ banks (and optionally the OpenAIR IR) for `genre`."""
     pal = get_genre_palette(genre)
-    return {
+    paths: dict[str, Path] = {
         bank: ensure_sfz_bank(bank, cache_dir=cache_dir, force=force)
         for bank in pal.sfz_banks
     }
+    if include_ir and pal.ir_name:
+        paths[f"ir:{pal.ir_name}"] = ensure_ir(pal.ir_name, cache_dir=cache_dir, force=force)
+    return paths
 
 
-def configure_genre_console(session: Session, genre: str) -> GenrePalette:
-    """Pre-wire standard Submix Buses & Abbey Road Aux Returns on `session` for `genre`."""
+def configure_genre_console(
+    session: Session,
+    genre: str,
+    *,
+    use_real_ir: bool = False,
+) -> GenrePalette:
+    """Pre-wire standard Submix Buses & Abbey Road Aux Returns on `session` for `genre`.
+
+    Set ``use_real_ir=True`` to convolve with the palette's curated OpenAIR measured
+    acoustic space IR (fetched on demand) instead of the offline synthetic IR preset.
+    """
     pal = get_genre_palette(genre)
+    ir_name = pal.ir_name if use_real_ir else None
     session.add_aux(
         "space",
         fx=FXChain().convolution_reverb(
@@ -142,6 +166,7 @@ def configure_genre_console(session: Session, genre: str) -> GenrePalette:
             dry=0.0,
             hp_hz=280.0,
             lp_hz=6800.0,
+            ir_name=ir_name,
         ),
         gain_db=-5.5,
     )
