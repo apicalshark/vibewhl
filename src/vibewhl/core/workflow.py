@@ -9,15 +9,21 @@ Provides reusable production helpers for every future `vibewhl` session:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 
-import numpy as np
-
+from vibewhl.core.midi_fx import chop_notes, flam_notes, humanize_notes
 from vibewhl.core.session import Session
-from vibewhl.core.timeline import NoteEvent
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.studio_chains import ducked_dark_echo, get_channel_chain
+
+__all__ = [
+    "RoleSpec",
+    "chop_notes",
+    "create_studio_session",
+    "flam_notes",
+    "humanize_notes",
+    "preset_for_role",
+]
 
 
 @dataclass(frozen=True)
@@ -137,79 +143,3 @@ def create_studio_session(
     )
     return session
 
-
-# ------------------------------------------------------------------ Piano Roll Note Tools
-
-
-def chop_notes(
-    notes: Sequence[NoteEvent],
-    *,
-    step_beats: float = 0.25,
-    gate: float = 0.85,
-) -> list[NoteEvent]:
-    """Slice each NoteEvent into rhythmic equal-length sub-notes (Piano Roll Chop tool)."""
-    step = max(1e-4, float(step_beats))
-    g = float(np.clip(gate, 0.1, 1.0))
-    out: list[NoteEvent] = []
-    for n in notes:
-        t = n.start_beat
-        end = n.start_beat + n.duration_beats
-        while t < end - 1e-6:
-            dur = min(step, end - t) * g
-            out.append(
-                n.model_copy(deep=True, update={"start_beat": t, "duration_beats": dur})
-            )
-            t += step
-    return out
-
-
-def flam_notes(
-    notes: Sequence[NoteEvent],
-    *,
-    offset_beats: float = 0.04,
-    grace_velocity_scale: float = 0.62,
-) -> list[NoteEvent]:
-    """Prepend a softer grace note before each note (Piano Roll Flam tool)."""
-    off = max(0.005, float(offset_beats))
-    scale = float(np.clip(grace_velocity_scale, 0.1, 1.0))
-    out: list[NoteEvent] = []
-    for n in notes:
-        g_start = max(0.0, n.start_beat - off)
-        g_vel = max(1, min(127, round(n.velocity * scale)))
-        out.append(
-            n.model_copy(
-                deep=True,
-                update={
-                    "start_beat": g_start,
-                    "duration_beats": off * 0.9,
-                    "velocity": g_vel,
-                },
-            )
-        )
-        out.append(n)
-    return sorted(out, key=lambda e: (e.start_beat, e.pitch))
-
-
-def humanize_notes(
-    notes: Sequence[NoteEvent],
-    *,
-    timing_beats: float = 0.015,
-    velocity_range: int = 8,
-    seed: int = 42,
-) -> list[NoteEvent]:
-    """Apply deterministic micro-timing and velocity humanization (Piano Roll Humanize tool)."""
-    rng = np.random.default_rng(seed)
-    out: list[NoteEvent] = []
-    for n in notes:
-        dt = float(rng.uniform(-timing_beats, timing_beats)) if timing_beats > 0 else 0.0
-        dv = int(rng.integers(-velocity_range, velocity_range + 1)) if velocity_range > 0 else 0
-        out.append(
-            n.model_copy(
-                deep=True,
-                update={
-                    "start_beat": max(0.0, n.start_beat + dt),
-                    "velocity": max(1, min(127, n.velocity + dv)),
-                },
-            )
-        )
-    return out

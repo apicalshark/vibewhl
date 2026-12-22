@@ -19,6 +19,7 @@ import numpy as np
 from vibewhl.core.automation import AutomationLane
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.meter import MeterMap
+from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.pattern import Pattern, slice_notes_to_window
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.theory.groove import GrooveTemplate, apply_groove
@@ -60,6 +61,7 @@ class PatternClip(Clip):
     groove: str | GrooveTemplate | None = None
     groove_amount: float = 1.0
     groove_quantize: float = 0.0
+    midi_fx: MidiFXChain | None = None
 
     def __post_init__(self) -> None:
         self.start_beat = _validate_start("PatternClip.start_beat", self.start_beat)
@@ -675,6 +677,18 @@ def expand_pattern_clip(
             seed=clip.seed,
         )
     out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+    if clip.midi_fx is not None:
+        effective_seed = (
+            clip.midi_fx.seed
+            if clip.seed == 0
+            else int(clip.midi_fx.seed) + int(clip.seed)
+        )
+        out, cc, bends = clip.midi_fx.process(
+            out,
+            cc,
+            bends,
+            seed=effective_seed,
+        )
     return out, cc, bends
 
 
@@ -741,6 +755,9 @@ def clip_summary(clip: Clip, timeline: Timeline | None = None) -> dict[str, Any]
                 else clip.groove,
                 "groove_amount": float(clip.groove_amount),
                 "groove_quantize": float(clip.groove_quantize),
+                "midi_fx_stages": [
+                    st.name for st in (clip.midi_fx.stages if clip.midi_fx is not None else [])
+                ],
             }
         )
     elif isinstance(clip, AudioClip):

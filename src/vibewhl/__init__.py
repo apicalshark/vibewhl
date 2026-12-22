@@ -27,6 +27,7 @@ from vibewhl.core.automation import AutomationLane, AutomationPoint
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import effect_catalog, instrument_catalog
 from vibewhl.core.interchange import InterchangeIssue, InterchangeReport
+from vibewhl.core.midi_fx import MidiFXChain, MidiFXStage
 from vibewhl.core.midi_io import MidiData, export_midi, import_midi
 from vibewhl.core.modulation import (
     LFO,
@@ -304,6 +305,8 @@ __all__ = [
     "MeterChange",
     "MeterMap",
     "MidiData",
+    "MidiFXChain",
+    "MidiFXStage",
     "ModulationRoute",
     "MultiResSMSModel",
     "NoteEvent",
