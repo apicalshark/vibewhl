@@ -1,0 +1,445 @@
+"""Unified InstrumentProtocol, ParameterSpec, and shared pure-Python expressive mixins.
+
+All seven playable instruments (`Synth`, `WavetableSynth`, `SFZInstrument`,
+`SoundFont`, `DrumKit`, `SampleInstrument`, `BeatSlicer`) implement
+`InstrumentProtocol` and share the pure-Python helpers here for:
+- MIDI CC curves (`CC1`, `CC7`, `CC11`, `CC64`, `CC74`)
+- Continuous pitch-bend curves and variable-rate resampling
+- Microtonal tuning offsets via `TuningProtocol`
+- Block-level parameter automation evaluation and post-filter/gain curves
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Protocol, runtime_checkable
+
+import numpy as np
+from scipy import signal
+
+from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
+from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
+
+
+@dataclass(frozen=True)
+class ParameterSpec:
+    """Metadata for a single automatable instrument parameter.
+
+    ``min_value`` and ``max_value`` are emitted as ``None`` whenever an upstream
+    DSP parameter has no physical limit (never invented).
+    """
+
+    name: str
+    default: float
+    min_value: float | None = None
+    max_value: float | None = None
+    step: float | None = None
+    unit: str | None = None
+    description: str | None = None
+
+    @property
+    def range(self) -> tuple[float | None, float | None] | None:
+        """Return ``(min_value, max_value)`` if at least one bound exists, else ``None``."""
+        if self.min_value is None and self.max_value is None:
+            return None
+        return (self.min_value, self.max_value)
+
+
+@runtime_checkable
+class InstrumentProtocol(Protocol):
+    """Unified contract satisfied by every playable instrument in ``vibewhl``."""
+
+    def render(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_beats: float | None = None,
+        duration_seconds: float | None = None,
+        tail_seconds: float = 0.0,
+        cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
+        tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+    ) -> AudioBuffer: ...
+
+    def parameter_defaults(self) -> dict[str, float]: ...
+
+    def parameter_specs(self) -> dict[str, ParameterSpec]: ...
+
+
+def build_cc_curve(
+    cc_events: Sequence[CCEvent] | None,
+    controller: int,
+    default_val: int,
+    tl: Timeline,
+    total_samples: int,
+    *,
+    channel: int | None = None,
+    hold_default_before_first: bool = False,
+) -> np.ndarray:
+    """Build a normalized ``[0.0, 1.0]`` sample-accurate curve for a MIDI CC controller."""
+    if total_samples <= 0:
+        return np.zeros(0, dtype=np.float32)
+    default_norm = float(np.clip(default_val, 0, 127)) / 127.0
+    if not cc_events:
+        return np.full(total_samples, default_norm, dtype=np.float32)
+
+    pts = sorted(
+        [
+            (tl.beats_to_samples(c.beat), float(np.clip(c.value, 0, 127)) / 127.0)
+            for c in cc_events
+            if int(c.controller) == int(controller)
+            and (channel is None or int(c.channel) == int(channel))
+        ],
+        key=lambda x: x[0],
+    )
+    if not pts:
+        return np.full(total_samples, default_norm, dtype=np.float32)
+
+    if hold_default_before_first and pts[0][0] > 0:
+        xs = np.array([0, max(0, pts[0][0] - 1)] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
+        ys = np.array([default_norm, default_norm] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
+    else:
+        xs = np.array([0] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
+        ys = np.array([pts[0][1]] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
+    idx = np.arange(total_samples, dtype=np.float64)
+    return np.interp(idx, xs, ys).astype(np.float32)
+
+
+def extract_sustain_windows(
+    cc_events: Sequence[CCEvent] | None,
+    tl: Timeline,
+    *,
+    channel: int | None = None,
+) -> tuple[list[int], list[int]]:
+    """Return sorted ``(sustain_downs, sustain_ups)`` sample indices for CC64."""
+    if not cc_events:
+        return [], []
+    downs = sorted(
+        tl.beats_to_samples(c.beat)
+        for c in cc_events
+        if int(c.controller) == 64
+        and int(c.value) >= 64
+        and (channel is None or int(c.channel) == int(channel))
+    )
+    ups = sorted(
+        tl.beats_to_samples(c.beat)
+        for c in cc_events
+        if int(c.controller) == 64
+        and int(c.value) < 64
+        and (channel is None or int(c.channel) == int(channel))
+    )
+    return downs, ups
+
+
+def extend_for_sustain(
+    s_off: int,
+    sustain_downs: Sequence[int],
+    sustain_ups: Sequence[int],
+    total_samples: int,
+) -> int:
+    """Extend a note-off sample index while CC64 sustain pedal is held."""
+    downs_before = [d for d in sustain_downs if d <= s_off]
+    if not downs_before:
+        return s_off
+    last_down = downs_before[-1]
+    ups_after = [u for u in sustain_ups if u > last_down]
+    if not ups_after:
+        return max(s_off, total_samples)
+    next_up = ups_after[0]
+    return max(s_off, next_up) if next_up > s_off else s_off
+
+
+def build_pitch_bend_curve(
+    pitch_bends: Sequence[PitchBendEvent] | None,
+    tl: Timeline,
+    total_samples: int,
+    *,
+    channel: int | None = None,
+) -> np.ndarray:
+    """Build a sample-accurate pitch-bend curve in semitones across ``total_samples``."""
+    if total_samples <= 0:
+        return np.zeros(0, dtype=np.float32)
+    if not pitch_bends:
+        return np.zeros(total_samples, dtype=np.float32)
+
+    pts = sorted(
+        [
+            (tl.beats_to_samples(pb.beat), float(pb.semitones))
+            for pb in pitch_bends
+            if channel is None or int(pb.channel) == int(channel)
+        ],
+        key=lambda x: x[0],
+    )
+    if not pts:
+        return np.zeros(total_samples, dtype=np.float32)
+
+    if pts[0][0] > 0:
+        xs = np.array([0, max(0, pts[0][0] - 1)] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
+        ys = np.array([0.0, 0.0] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
+    else:
+        xs = np.array([0] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
+        ys = np.array([pts[0][1]] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
+    idx = np.arange(total_samples, dtype=np.float64)
+    return np.interp(idx, xs, ys).astype(np.float32)
+
+
+def apply_pitch_bend_resample(
+    stereo: np.ndarray,
+    pb_semitones: np.ndarray,
+    out_len: int,
+) -> np.ndarray:
+    """Resample ``stereo`` ``(2, M)`` using a time-varying pitch-bend curve in semitones."""
+    in_len = stereo.shape[1]
+    if in_len < 2 or out_len <= 0:
+        return stereo[:, : max(0, out_len)].copy()
+    if pb_semitones.size < out_len:
+        pb = np.pad(pb_semitones, (0, out_len - pb_semitones.size), mode="edge")
+    else:
+        pb = pb_semitones[:out_len]
+    ratios = np.power(2.0, pb.astype(np.float64) / 12.0)
+    pos = np.cumsum(ratios) - ratios[0]
+    valid_mask = pos < (in_len - 1)
+    if not np.any(valid_mask):
+        return np.zeros((2, out_len), dtype=np.float32)
+    n_valid = int(np.argmax(~valid_mask)) if not np.all(valid_mask) else out_len
+    p = pos[:n_valid]
+    idx0 = np.floor(p).astype(np.int64)
+    frac = (p - idx0).astype(np.float32)
+    idx1 = np.minimum(idx0 + 1, in_len - 1)
+    out = np.zeros((2, n_valid), dtype=np.float32)
+    out[0] = stereo[0, idx0] * (1.0 - frac) + stereo[0, idx1] * frac
+    out[1] = stereo[1, idx0] * (1.0 - frac) + stereo[1, idx1] * frac
+    return out
+
+
+def _rbj_lowpass_sos(cutoff_hz: float, q: float = 0.707) -> np.ndarray:
+    fc = float(np.clip(cutoff_hz, 25.0, SAMPLE_RATE * 0.45))
+    q_val = float(np.clip(q, 0.5, 14.0))
+    w0 = 2.0 * np.pi * fc / SAMPLE_RATE
+    cos_w0 = float(np.cos(w0))
+    sin_w0 = float(np.sin(w0))
+    alpha = sin_w0 / (2.0 * q_val)
+    b0 = (1.0 - cos_w0) * 0.5
+    b1 = 1.0 - cos_w0
+    b2 = (1.0 - cos_w0) * 0.5
+    a0 = 1.0 + alpha
+    a1 = -2.0 * cos_w0
+    a2 = 1.0 - alpha
+    return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
+
+
+def apply_block_lowpass(
+    stereo: np.ndarray,
+    cutoff_curve_hz: np.ndarray,
+    resonance_q: float = 0.707,
+    *,
+    block_size: int = 128,
+) -> np.ndarray:
+    """Apply a static or block-varying 2-pole RBJ low-pass filter to ``(2, N)`` stereo audio."""
+    n = stereo.shape[1]
+    if n == 0 or cutoff_curve_hz.size == 0:
+        return stereo
+    lo_fc = float(np.min(cutoff_curve_hz))
+    hi_fc = float(np.max(cutoff_curve_hz))
+    if hi_fc - lo_fc < 1.0:
+        if lo_fc >= SAMPLE_RATE * 0.44 and resonance_q <= 0.75:
+            return stereo
+        sos = _rbj_lowpass_sos(lo_fc, resonance_q)
+        return signal.sosfilt(sos, stereo, axis=1).astype(np.float32)
+
+    out = np.zeros_like(stereo, dtype=np.float32)
+    zi = np.zeros((1, 2, 2), dtype=np.float64)
+    for pos in range(0, n, block_size):
+        end = min(n, pos + block_size)
+        mid = min(pos + (end - pos) // 2, cutoff_curve_hz.size - 1)
+        sos = _rbj_lowpass_sos(float(cutoff_curve_hz[mid]), resonance_q)
+        y_l, zi[:, 0, :] = signal.sosfilt(sos, stereo[0, pos:end].astype(np.float64), zi=zi[:, 0, :])
+        y_r, zi[:, 1, :] = signal.sosfilt(sos, stereo[1, pos:end].astype(np.float64), zi=zi[:, 1, :])
+        out[0, pos:end] = y_l.astype(np.float32)
+        out[1, pos:end] = y_r.astype(np.float32)
+    return out
+
+
+class ExpressiveInstrumentMixin:
+    """Shared pure-Python mixin providing tuning, pitch-bend, CC, and automation helpers."""
+
+    def parameter_specs(self) -> dict[str, ParameterSpec]:
+        return {}
+
+    def parameter_defaults(self) -> dict[str, float]:
+        """Return ``{param_name: default_value}`` derived from :meth:`parameter_specs`."""
+        return {name: float(spec.default) for name, spec in self.parameter_specs().items()}
+
+    @staticmethod
+    def _resolve_semitone_offset(
+        pitch: int,
+        reference_midi: int,
+        fine_pitch_cents: float = 0.0,
+        tuning: Any | None = None,
+    ) -> float:
+        """Compute exact semitone offset from ``reference_midi`` to ``pitch`` under ``tuning``."""
+        if tuning is None and abs(float(fine_pitch_cents)) <= 1e-4:
+            return float(pitch - reference_midi)
+        target_hz = resolve_note_hz(pitch, fine_pitch_cents, tuning)
+        return hz_to_semitone_offset(target_hz, reference_midi)
+
+    @staticmethod
+    def _build_cc_curve(
+        cc_events: Sequence[CCEvent] | None,
+        controller: int,
+        default_val: int,
+        tl: Timeline,
+        total_samples: int,
+        *,
+        channel: int | None = None,
+        hold_default_before_first: bool = False,
+    ) -> np.ndarray:
+        return build_cc_curve(
+            cc_events,
+            controller,
+            default_val,
+            tl,
+            total_samples,
+            channel=channel,
+            hold_default_before_first=hold_default_before_first,
+        )
+
+    @staticmethod
+    def _extract_sustain_windows(
+        cc_events: Sequence[CCEvent] | None,
+        tl: Timeline,
+        *,
+        channel: int | None = None,
+    ) -> tuple[list[int], list[int]]:
+        return extract_sustain_windows(cc_events, tl, channel=channel)
+
+    @staticmethod
+    def _extend_for_sustain(
+        s_off: int,
+        sustain_downs: Sequence[int],
+        sustain_ups: Sequence[int],
+        total_samples: int,
+    ) -> int:
+        return extend_for_sustain(s_off, sustain_downs, sustain_ups, total_samples)
+
+    @staticmethod
+    def _build_pitch_bend_curve(
+        pitch_bends: Sequence[PitchBendEvent] | None,
+        tl: Timeline,
+        total_samples: int,
+        *,
+        channel: int | None = None,
+    ) -> np.ndarray:
+        return build_pitch_bend_curve(pitch_bends, tl, total_samples, channel=channel)
+
+    @staticmethod
+    def _apply_pitch_bend_resample(
+        stereo: np.ndarray,
+        pb_semitones: np.ndarray,
+        out_len: int,
+    ) -> np.ndarray:
+        return apply_pitch_bend_resample(stereo, pb_semitones, out_len)
+
+    @staticmethod
+    def _apply_expression_ccs(
+        stereo: np.ndarray,
+        cc_events: Sequence[CCEvent] | None,
+        tl: Timeline,
+        total_samples: int,
+        *,
+        channel: int | None = None,
+    ) -> np.ndarray:
+        """Apply MIDI CC11 (Expression) and CC7 (Channel Volume) smoothly to ``(2, N)`` audio."""
+        if not cc_events or total_samples <= 0:
+            return stereo
+        scoped = [c for c in cc_events if channel is None or int(c.channel) == int(channel)]
+        if not scoped:
+            return stereo
+        out = stereo
+        if any(int(c.controller) == 11 for c in scoped):
+            cc11 = build_cc_curve(scoped, 11, 127, tl, total_samples)
+            out = out * cc11[np.newaxis, :]
+        if any(int(c.controller) == 7 for c in scoped):
+            cc7 = build_cc_curve(scoped, 7, 100, tl, total_samples)
+            out = out * cc7[np.newaxis, :]
+        return out.astype(np.float32, copy=False)
+
+    @staticmethod
+    def _evaluate_control_source(
+        source: Any,
+        tl: Timeline,
+        total_samples: int,
+        *,
+        target: str,
+    ) -> np.ndarray:
+        """Evaluate an AutomationLane, Modulator, scalar, or ndarray to ``(total_samples,)`` float32."""
+        if total_samples <= 0:
+            return np.zeros(0, dtype=np.float32)
+        if isinstance(source, (int, float, np.number)):
+            return np.full(total_samples, float(source), dtype=np.float32)
+        if isinstance(source, np.ndarray):
+            arr = np.asarray(source, dtype=np.float32).reshape(-1)
+        else:
+            from vibewhl.core.modulation import evaluate_modulator
+
+            arr = np.asarray(
+                evaluate_modulator(source, tl, total_samples, target=target),
+                dtype=np.float32,
+            ).reshape(-1)
+        if arr.size == 0:
+            return np.zeros(total_samples, dtype=np.float32)
+        if arr.size < total_samples:
+            arr = np.pad(arr, (0, total_samples - arr.size), mode="edge")
+        return arr[:total_samples].astype(np.float32, copy=False)
+
+    def _evaluate_param_automation(
+        self,
+        param_automation: Mapping[str, Any] | None,
+        tl: Timeline,
+        total_samples: int,
+        *,
+        aliases: Mapping[str, str] | None = None,
+    ) -> dict[str, np.ndarray]:
+        """Validate and evaluate ``param_automation`` against ``self.parameter_specs()``."""
+        if not param_automation:
+            return {}
+        specs = self.parameter_specs()
+        lower_map = {k.lower(): k for k in specs}
+        alias_map = {k.lower(): v for k, v in (aliases or {}).items()}
+        resolved: dict[str, np.ndarray] = {}
+        for raw_key, source in param_automation.items():
+            key_str = str(raw_key).strip()
+            low = key_str.lower()
+            canon = specs.get(key_str)
+            if canon is not None:
+                canon_name = key_str
+            elif low in lower_map:
+                canon_name = lower_map[low]
+            elif low in alias_map and alias_map[low] in specs:
+                canon_name = alias_map[low]
+            else:
+                avail = ", ".join(sorted(specs)) or "(none)"
+                raise ValueError(
+                    f"{type(self).__name__} has no automatable parameter '{raw_key}'. "
+                    f"Available: {avail}"
+                )
+            spec = specs[canon_name]
+            arr = self._evaluate_control_source(source, tl, total_samples, target=canon_name)
+            lo = -np.inf if spec.min_value is None else float(spec.min_value)
+            hi = np.inf if spec.max_value is None else float(spec.max_value)
+            if np.isfinite(lo) or np.isfinite(hi):
+                arr = np.clip(arr, lo, hi).astype(np.float32)
+            resolved[canon_name] = arr
+        return resolved
+
+    @staticmethod
+    def _apply_block_lowpass(
+        stereo: np.ndarray,
+        cutoff_curve_hz: np.ndarray,
+        resonance_q: float = 0.707,
+    ) -> np.ndarray:
+        return apply_block_lowpass(stereo, cutoff_curve_hz, resonance_q)

@@ -33,6 +33,11 @@ from vibewhl.instruments.foley import (
     white_noise_downlifter,
     white_noise_riser,
 )
+from vibewhl.instruments.protocol import (
+    ExpressiveInstrumentMixin,
+    InstrumentProtocol,
+    ParameterSpec,
+)
 from vibewhl.instruments.sample_library import (
     SoundEntry,
     list_sample_categories,
@@ -63,6 +68,9 @@ __all__ = [
     "WORLD_SYNTH_PRESETS",
     "BeatSlicer",
     "DrumKit",
+    "ExpressiveInstrumentMixin",
+    "InstrumentProtocol",
+    "ParameterSpec",
     "SFZInstrument",
     "SampleInstrument",
     "SoundEntry",

@@ -65,9 +65,11 @@ from vibewhl.core.presets import (
     load_preset,
     notes_from_preset,
     pattern_from_preset,
+    preset_from_instrument,
     preset_from_pattern,
     save_preset,
 )
+from vibewhl.core.registry import InstrumentRegistry, get_instrument_registry
 from vibewhl.core.reverse_engineer import (
     ProcessorNode,
     ReverseEngineerResult,
@@ -196,6 +198,11 @@ from vibewhl.instruments.genres import (
     ensure_genre_banks,
     get_genre_palette,
 )
+from vibewhl.instruments.protocol import (
+    ExpressiveInstrumentMixin,
+    InstrumentProtocol,
+    ParameterSpec,
+)
 from vibewhl.instruments.sample_library import (
     SoundEntry,
     list_sample_categories,
@@ -286,11 +293,14 @@ __all__ = [
     "Clip",
     "DrumKit",
     "EnvelopeFollower",
+    "ExpressiveInstrumentMixin",
     "FXChain",
     "FXStage",
     "FXStageSpec",
     "GenrePalette",
     "GrooveTemplate",
+    "InstrumentProtocol",
+    "InstrumentRegistry",
     "InterchangeIssue",
     "InterchangeReport",
     "JointStereoSMSModel",
@@ -310,6 +320,7 @@ __all__ = [
     "NoteExpression",
     "NoteSpec",
     "ParallelFX",
+    "ParameterSpec",
     "ParsedSCL",
     "Pattern",
     "PatternClip",
@@ -387,6 +398,7 @@ __all__ = [
     "get_assets_dir",
     "get_channel_chain",
     "get_genre_palette",
+    "get_instrument_registry",
     "get_starter_sfz",
     "goal_knob",
     "hard_cut",
@@ -424,6 +436,7 @@ __all__ = [
     "polyrhythm_events",
     "power_down_glitch",
     "preset_for_role",
+    "preset_from_instrument",
     "preset_from_pattern",
     "quiz_correct",
     "quiz_wrong",

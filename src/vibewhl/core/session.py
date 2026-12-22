@@ -894,7 +894,15 @@ class Session:
         getter = getattr(inst, "parameter_defaults", None)
         if callable(getter):
             try:
-                return {str(k): float(v) for k, v in getter().items()}
+                defaults = {str(k): float(v) for k, v in getter().items()}
+                if defaults:
+                    return defaults
+            except Exception:  # noqa: BLE001 - custom instrument probe
+                defaults = {}
+        spec_getter = getattr(inst, "parameter_specs", None)
+        if callable(spec_getter):
+            try:
+                return {str(k): float(v.default) for k, v in spec_getter().items()}
             except Exception:  # noqa: BLE001 - custom instrument probe
                 return {}
         return {}
@@ -911,6 +919,10 @@ class Session:
         for name in defaults:
             if name.lower() == low:
                 return name
+        if low == "cutoff" and "cutoff_hz" in defaults:
+            return "cutoff_hz"
+        if low == "cutoff_hz" and "cutoff" in defaults:
+            return "cutoff"
         return None
 
     def _resolve_fx_target(
@@ -1129,8 +1141,9 @@ class Session:
             if defaults:
                 resolved = self._resolve_synth_parameter(owner, synth_param)
                 if resolved is None:
+                    inst_name = type(self.tracks[owner].instrument).__name__
                     raise ValueError(
-                        f"Synth on track '{owner}' has no Faust hslider parameter '{synth_param}'. "
+                        f"Instrument {inst_name} on track '{owner}' has no automatable parameter '{synth_param}'. "
                         f"Available: {', '.join(sorted(defaults))}"
                     )
                 return owner_kind, owner, "synth", resolved

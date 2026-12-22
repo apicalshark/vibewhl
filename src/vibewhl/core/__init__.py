@@ -48,6 +48,7 @@ from vibewhl.core.playlist import (
     SectionsLane,
     build_anime_structure,
 )
+from vibewhl.core.registry import InstrumentRegistry, get_instrument_registry
 from vibewhl.core.reverse_engineer import (
     ProcessorNode,
     ReverseEngineerResult,
@@ -101,6 +102,7 @@ __all__ = [
     "ChordLane",
     "Clip",
     "EnvelopeFollower",
+    "InstrumentRegistry",
     "InterchangeIssue",
     "InterchangeReport",
     "JointStereoSMSModel",
@@ -147,6 +149,7 @@ __all__ = [
     "default_accent_grouping",
     "effect_catalog",
     "evaluate_modulator",
+    "get_instrument_registry",
     "instrument_catalog",
     "mrstft_mel_loss",
     "note_value_to_beats",

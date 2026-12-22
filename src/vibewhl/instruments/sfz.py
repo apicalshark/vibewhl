@@ -19,10 +19,10 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import soundfile as sf
@@ -32,6 +32,10 @@ from scipy import signal
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
+from vibewhl.instruments.protocol import ExpressiveInstrumentMixin, ParameterSpec
+
+if TYPE_CHECKING:
+    from vibewhl.core.presets import Preset
 from vibewhl.theory.harmony import note_to_midi
 
 _HEADER_RE = re.compile(r"<(control|global|group|region|master|curve)>", re.IGNORECASE)
@@ -589,19 +593,125 @@ def _filter_eg_envelope(
 
 
 @dataclass
-class SFZInstrument:
+class SFZInstrument(ExpressiveInstrumentMixin):
     """Pure-Python multi-sample SFZ renderer supporting velocity layers, round-robin, choke groups, filters, pitch bend, and microtonal tuning."""
 
     sfz_path: Path
     regions: list[SFZRegion] = field(default_factory=list)
+    gain: float = 0.85
+    tail_seconds: float = 0.8
+    active_keyswitch: int | None = None
+    release_override: float | None = None
+    enable_release_triggers: bool = False
+    seed: int = 42
+    cutoff_hz: float | None = None
+    resonance_db: float = 0.0
     _sample_cache: dict[Path, np.ndarray] = field(default_factory=dict, repr=False)
     _pitched_cache: dict[tuple[Path, int, float], np.ndarray] = field(default_factory=dict, repr=False)
 
-    def __init__(self, sfz_path: str | Path) -> None:
+    def __init__(
+        self,
+        sfz_path: str | Path,
+        *,
+        gain: float = 0.85,
+        tail_seconds: float = 0.8,
+        active_keyswitch: int | None = None,
+        release_override: float | None = None,
+        enable_release_triggers: bool = False,
+        seed: int = 42,
+        cutoff_hz: float | None = None,
+        resonance_db: float = 0.0,
+    ) -> None:
         self.sfz_path = Path(sfz_path).expanduser().resolve()
         self.regions = parse_sfz(self.sfz_path)
+        self.gain = float(gain)
+        self.tail_seconds = float(tail_seconds)
+        self.active_keyswitch = int(active_keyswitch) if active_keyswitch is not None else None
+        self.release_override = float(release_override) if release_override is not None else None
+        self.enable_release_triggers = bool(enable_release_triggers)
+        self.seed = int(seed)
+        self.cutoff_hz = float(cutoff_hz) if cutoff_hz is not None else None
+        self.resonance_db = float(resonance_db)
         self._sample_cache = {}
         self._pitched_cache = {}
+
+    @classmethod
+    def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
+        return {
+            "gain": ParameterSpec("gain", 0.85, min_value=0.0, max_value=None),
+            "cutoff_hz": ParameterSpec("cutoff_hz", SAMPLE_RATE * 0.45, min_value=25.0, max_value=SAMPLE_RATE * 0.45, unit="Hz"),
+            "resonance_db": ParameterSpec("resonance_db", 0.0, min_value=0.0, max_value=24.0, unit="dB"),
+            "expression": ParameterSpec("expression", 1.0, min_value=0.0, max_value=1.0),
+            "modulation": ParameterSpec("modulation", 1.0, min_value=0.0, max_value=1.0),
+            "tail_seconds": ParameterSpec("tail_seconds", 0.8, min_value=0.0, max_value=None, unit="s"),
+        }
+
+    def parameter_specs(self) -> dict[str, ParameterSpec]:
+        return {
+            "gain": ParameterSpec("gain", self.gain, min_value=0.0, max_value=None),
+            "cutoff_hz": ParameterSpec(
+                "cutoff_hz",
+                self.cutoff_hz if self.cutoff_hz is not None else SAMPLE_RATE * 0.45,
+                min_value=25.0,
+                max_value=SAMPLE_RATE * 0.45,
+                unit="Hz",
+            ),
+            "resonance_db": ParameterSpec("resonance_db", self.resonance_db, min_value=0.0, max_value=24.0, unit="dB"),
+            "expression": ParameterSpec("expression", 1.0, min_value=0.0, max_value=1.0),
+            "modulation": ParameterSpec("modulation", 1.0, min_value=0.0, max_value=1.0),
+            "tail_seconds": ParameterSpec("tail_seconds", self.tail_seconds, min_value=0.0, max_value=None, unit="s"),
+        }
+
+    def to_preset(self, name: str | None = None, *, tags: list[str] | None = None) -> Preset:
+        """Serialize this SFZInstrument configuration to a lossless ``Preset``."""
+        from vibewhl.core.presets import Preset
+
+        params: dict[str, Any] = {
+            "gain": self.gain,
+            "tail_seconds": self.tail_seconds,
+            "enable_release_triggers": self.enable_release_triggers,
+            "seed": self.seed,
+            "resonance_db": self.resonance_db,
+        }
+        if self.active_keyswitch is not None:
+            params["active_keyswitch"] = self.active_keyswitch
+        if self.release_override is not None:
+            params["release_override"] = self.release_override
+        if self.cutoff_hz is not None:
+            params["cutoff_hz"] = self.cutoff_hz
+        return Preset(
+            name=name or self.sfz_path.stem,
+            kind="sfz",
+            tags=list(tags or []),
+            instrument=str(self.sfz_path),
+            params=params,
+        )
+
+    @classmethod
+    def from_preset(cls, preset: Preset) -> SFZInstrument:
+        """Reconstruct an ``SFZInstrument`` from a ``Preset`` preserving all parameters."""
+        path = preset.instrument
+        if not path:
+            for key in ("path", "sfz_path", "source"):
+                if preset.params.get(key):
+                    path = str(preset.params[key])
+                    break
+        if not path:
+            raise ValueError(
+                f"SFZ preset '{preset.name}' requires `instrument` (path to .sfz) or params['sfz_path']."
+            )
+        allowed = {
+            "gain",
+            "tail_seconds",
+            "active_keyswitch",
+            "release_override",
+            "enable_release_triggers",
+            "seed",
+            "cutoff_hz",
+            "resonance_db",
+        }
+        kwargs = {k: v for k, v in preset.params.items() if k in allowed}
+        return cls(path, **kwargs)
 
     def _load_sample(self, sample_path: Path, *, allow_ffmpeg: bool = True) -> np.ndarray:
         """Load audio file as `(2, N)` float32 @ 48 kHz and cache in memory."""
@@ -699,23 +809,33 @@ class SFZInstrument:
         duration_seconds: float | None = None,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
-        tail_seconds: float = 0.8,
-        gain: float = 0.85,
+        tail_seconds: float | None = None,
+        gain: float | None = None,
         active_keyswitch: int | None = None,
         release_override: float | None = None,
-        enable_release_triggers: bool = False,
+        enable_release_triggers: bool | None = None,
         tuning: Any | None = None,
-        seed: int = 42,
+        param_automation: Mapping[str, Any] | None = None,
+        seed: int | None = None,
     ) -> AudioBuffer:
         """Render `notes` through the parsed SFZ regions to a canonical AudioBuffer."""
         tl = timeline or Timeline()
+        eff_tail = self.tail_seconds if tail_seconds is None else float(tail_seconds)
+        eff_gain = self.gain if gain is None else float(gain)
+        eff_keyswitch = self.active_keyswitch if active_keyswitch is None else int(active_keyswitch)
+        eff_release_override = self.release_override if release_override is None else float(release_override)
+        eff_release_triggers = (
+            self.enable_release_triggers if enable_release_triggers is None else bool(enable_release_triggers)
+        )
+        eff_seed = self.seed if seed is None else int(seed)
+
         if duration_seconds is not None:
-            total_sec = float(duration_seconds) + float(tail_seconds)
+            total_sec = float(duration_seconds) + eff_tail
         elif duration_beats is not None:
-            total_sec = tl.beats_to_seconds(duration_beats) + float(tail_seconds)
+            total_sec = tl.beats_to_seconds(duration_beats) + eff_tail
         elif notes:
             end_beat = max(n.start_beat + n.duration_beats for n in notes)
-            total_sec = tl.beats_to_seconds(end_beat) + float(tail_seconds)
+            total_sec = tl.beats_to_seconds(end_beat) + eff_tail
         else:
             return AudioBuffer.silence(0)
 
@@ -723,13 +843,23 @@ class SFZInstrument:
         if total_samples <= 0 or not self.regions:
             return AudioBuffer.silence(max(0, total_samples))
 
+        auto = self._evaluate_param_automation(
+            param_automation, tl, total_samples, aliases={"cutoff": "cutoff_hz"}
+        )
+
         attack_regions = [r for r in self.regions if r.trigger == "attack"]
-        release_regions = [r for r in self.regions if r.trigger == "release"] if enable_release_triggers else []
+        release_regions = [r for r in self.regions if r.trigger == "release"] if eff_release_triggers else []
         if not attack_regions and not release_regions:
             return AudioBuffer.silence(total_samples)
 
-        cc1_curve = _build_cc_curve(cc_events, 1, 127, tl, total_samples)
+        cc1_curve = (
+            auto["modulation"]
+            if "modulation" in auto
+            else _build_cc_curve(cc_events, 1, 127, tl, total_samples)
+        )
         cc11_curve = _build_cc_curve(cc_events, 11, 127, tl, total_samples)
+        if "expression" in auto:
+            cc11_curve = (cc11_curve * auto["expression"]).astype(np.float32)
         cutoff_cc_cache: dict[tuple[int, int], np.ndarray] = {}
 
         def _get_cutoff_cc_curve(channel: int, cc_num: int) -> np.ndarray:
@@ -780,8 +910,8 @@ class SFZInstrument:
         # Derive attack and release keyswitch state separately so release-only ranges never silence playable attacks
         atk_default_sw = next((r.sw_default for r in attack_regions if r.sw_default is not None), None)
         rel_default_sw = next((r.sw_default for r in release_regions if r.sw_default is not None), atk_default_sw)
-        current_atk_sw = active_keyswitch if active_keyswitch is not None else atk_default_sw
-        current_rel_sw = active_keyswitch if active_keyswitch is not None else rel_default_sw
+        current_atk_sw = eff_keyswitch if eff_keyswitch is not None else atk_default_sw
+        current_rel_sw = eff_keyswitch if eff_keyswitch is not None else rel_default_sw
         atk_sw_ranges = [
             (r.sw_lokey, r.sw_hikey)
             for r in attack_regions
@@ -793,8 +923,8 @@ class SFZInstrument:
             if r.sw_lokey is not None and r.sw_hikey is not None
         ]
 
-        rng = np.random.default_rng(seed)
-        rel_rng = np.random.default_rng(seed)
+        rng = np.random.default_rng(eff_seed)
+        rel_rng = np.random.default_rng(eff_seed)
         rr_counter: dict[int, int] = {}
         rel_rr_counter: dict[int, int] = {}
         sorted_notes = sorted(notes, key=lambda n: n.start_beat)
@@ -862,8 +992,8 @@ class SFZInstrument:
             else:
                 hold = max(1, s_end - s_start)
                 rel_sec = (
-                    max(0.002, float(release_override))
-                    if release_override is not None
+                    max(0.002, float(eff_release_override))
+                    if eff_release_override is not None
                     else region.ampeg_release
                 )
                 rel = round(rel_sec * SAMPLE_RATE)
@@ -973,7 +1103,7 @@ class SFZInstrument:
 
             amp_rand_db = float(rng.uniform(0.0, region.amp_random)) if region.amp_random > 0.0 else 0.0
             rt_atten_db = -region.rt_decay * max(0.0, held_sec) if is_release and region.rt_decay > 0.0 else 0.0
-            reg_gain = float(10.0 ** ((region.volume_db + amp_rand_db + rt_atten_db) / 20.0)) * vel_gain * gain
+            reg_gain = float(10.0 ** ((region.volume_db + amp_rand_db + rt_atten_db) / 20.0)) * vel_gain * eff_gain
             seg *= reg_gain
 
             expr = cc11_curve[s_start : s_start + n_play]
@@ -1124,5 +1254,23 @@ class SFZInstrument:
         for _, _, _, _, s_start, seg in scheduled:
             n_play = seg.shape[1]
             out[:, s_start : s_start + n_play] += seg
+
+        if "gain" in auto and eff_gain > 1e-9:
+            out = (out * (auto["gain"] / np.float32(eff_gain))[np.newaxis, :]).astype(np.float32)
+
+        if "cutoff_hz" in auto or self.cutoff_hz is not None:
+            fc_curve = (
+                auto["cutoff_hz"]
+                if "cutoff_hz" in auto
+                else np.full(total_samples, float(self.cutoff_hz), dtype=np.float32)
+            )
+            res_db = float(np.mean(auto["resonance_db"])) if "resonance_db" in auto else self.resonance_db
+            out = _apply_sfz_filter(
+                out,
+                fil_type="lpf_2p",
+                cutoff_hz=float(fc_curve[0]) if fc_curve.size > 0 else 18000.0,
+                resonance_db=res_db,
+                cutoff_curve_hz=fc_curve,
+            )
 
         return AudioBuffer(out)

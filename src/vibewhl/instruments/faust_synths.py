@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import dawdreamer as daw
 import numpy as np
@@ -12,6 +12,10 @@ import soxr
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import resolve_note_hz
+from vibewhl.instruments.protocol import ExpressiveInstrumentMixin, ParameterSpec
+
+if TYPE_CHECKING:
+    from vibewhl.core.presets import Preset
 
 _SUPERSAW_DSP = """
 declare name "supersaw";
@@ -1425,6 +1429,7 @@ def _preset_release_seconds(dsp_code: str, params: dict[str, float] | None = Non
 
 
 _COMPILED_PARAM_DEFAULTS_CACHE: dict[tuple[str, int], dict[str, float]] = {}
+_COMPILED_PARAM_SPECS_CACHE: dict[tuple[str, int], dict[str, ParameterSpec]] = {}
 
 
 def _build_cc_curve_sr(
@@ -1689,7 +1694,7 @@ def _resample_control_array(arr: np.ndarray, target_len: int) -> np.ndarray:
     return np.interp(x_new, x_old, arr.astype(np.float64)).astype(np.float32)
 
 
-class Synth:
+class Synth(ExpressiveInstrumentMixin):
     """Polyphonic Faust DSP synthesizer backed by DawDreamer.
 
     Supports MIDI CC events (CC1/CC7/CC11/CC64/CC74), continuous ``PitchBendEvent``s,
@@ -1727,11 +1732,16 @@ class Synth:
         self.num_voices = int(num_voices)
         self.oversample = int(oversample)
 
-    def parameter_defaults(self) -> dict[str, float]:
-        """Return ``{param_name: default}`` from the compiled Faust parameter metadata."""
+    @classmethod
+    def default_parameter_specs(cls, preset: str = "supersaw") -> dict[str, ParameterSpec]:
+        """Return parameter specs for a built-in Faust synth preset."""
+        return cls(preset).parameter_specs()
+
+    def parameter_specs(self) -> dict[str, ParameterSpec]:
+        """Return ``{param_name: ParameterSpec}`` from compiled Faust parameter metadata."""
         dsp = str(getattr(self, "dsp_code", ""))
         cache_key = (dsp, int(self.num_voices))
-        cached = _COMPILED_PARAM_DEFAULTS_CACHE.get(cache_key)
+        cached = _COMPILED_PARAM_SPECS_CACHE.get(cache_key)
         if cached is not None:
             return dict(cached)
 
@@ -1744,12 +1754,75 @@ class Synth:
         proc.group_voices = True
         proc.compile()
 
-        out: dict[str, float] = {}
+        specs: dict[str, ParameterSpec] = {}
+        defaults: dict[str, float] = {}
         for desc in proc.get_parameters_description():
             short_name = str(desc["name"]).rsplit("/", 1)[-1]
-            out[short_name] = float(desc["value"])
-        _COMPILED_PARAM_DEFAULTS_CACHE[cache_key] = dict(out)
-        return out
+            val = float(desc["value"])
+            lo = float(desc["min"]) if "min" in desc and desc["min"] is not None else None
+            hi = float(desc["max"]) if "max" in desc and desc["max"] is not None else None
+            step = float(desc["step"]) if "step" in desc and desc["step"] is not None else None
+            specs[short_name] = ParameterSpec(
+                name=short_name,
+                default=val,
+                min_value=lo,
+                max_value=hi,
+                step=step,
+            )
+            defaults[short_name] = val
+        _COMPILED_PARAM_SPECS_CACHE[cache_key] = dict(specs)
+        _COMPILED_PARAM_DEFAULTS_CACHE[cache_key] = dict(defaults)
+        return specs
+
+    def parameter_defaults(self) -> dict[str, float]:
+        """Return ``{param_name: default}`` from the compiled Faust parameter metadata."""
+        dsp = str(getattr(self, "dsp_code", ""))
+        cache_key = (dsp, int(self.num_voices))
+        cached = _COMPILED_PARAM_DEFAULTS_CACHE.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+        return {k: float(s.default) for k, s in self.parameter_specs().items()}
+
+    def to_preset(self, name: str | None = None, *, tags: list[str] | None = None) -> Preset:
+        """Serialize this Synth configuration to a lossless ``Preset``."""
+        from vibewhl.core.presets import Preset
+
+        params: dict[str, Any] = {
+            **{str(k): float(v) for k, v in self.params.items()},
+            "num_voices": int(self.num_voices),
+            "oversample": int(self.oversample),
+        }
+        if self.preset not in SYNTH_PRESETS or self.dsp_code != SYNTH_PRESETS.get(self.preset):
+            params["dsp_code"] = self.dsp_code
+        return Preset(
+            name=name or self.preset,
+            kind="synth",
+            tags=list(tags or []),
+            instrument=self.preset,
+            params=params,
+        )
+
+    @classmethod
+    def from_preset(cls, preset: Preset) -> Synth:
+        """Reconstruct a ``Synth`` from a ``Preset`` preserving oversample, voice count, and params."""
+        raw = dict(preset.params)
+        num_voices = int(raw.pop("num_voices", 12))
+        oversample = int(raw.pop("oversample", 1))
+        dsp_code = raw.pop("dsp_code", None)
+        nested = raw.pop("params", None)
+        synth_params: dict[str, float] = {}
+        if isinstance(nested, Mapping):
+            synth_params.update({str(k): float(v) for k, v in nested.items()})
+        for k, v in raw.items():
+            if isinstance(v, (int, float)):
+                synth_params[str(k)] = float(v)
+        return cls(
+            preset.instrument or "supersaw",
+            dsp_code=str(dsp_code) if dsp_code is not None else None,
+            params=synth_params or None,
+            num_voices=num_voices,
+            oversample=oversample,
+        )
 
     @property
     def parameter_names(self) -> list[str]:

@@ -14,20 +14,24 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import soundfile as sf
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.timeline import NoteEvent, PitchBendEvent, Timeline
+from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import resolve_note_hz
+from vibewhl.instruments.protocol import ExpressiveInstrumentMixin, ParameterSpec
 from vibewhl.instruments.sample_library import (
     list_wavetables,
     load_wavetable,
     resolve_sample,
 )
+
+if TYPE_CHECKING:
+    from vibewhl.core.presets import Preset
 
 WavetableSource = str | Path | np.ndarray
 
@@ -194,7 +198,7 @@ def _apply_resonant_lowpass(
     return out
 
 
-class WavetableSynth:
+class WavetableSynth(ExpressiveInstrumentMixin):
     """Polyphonic bandlimited wavetable synth with custom tables, filter ADSR, resonance, and LFO/automation."""
 
     def __init__(
@@ -225,6 +229,12 @@ class WavetableSynth:
             if (isinstance(wavetable_b, str) and has_b)
             else (None if not has_b else "custom_b")
         )
+        self._wavetable_source: str | None = (
+            str(wavetable) if isinstance(wavetable, (str, Path)) else None
+        )
+        self._wavetable_b_source: str | None = (
+            str(wavetable_b) if (has_b and isinstance(wavetable_b, (str, Path))) else None
+        )
         self.morph = float(np.clip(morph, 0.0, 1.0))
         self.unison_detune_cents = float(unison_detune_cents)
         self.cutoff_hz = float(cutoff_hz)
@@ -243,6 +253,69 @@ class WavetableSynth:
 
         self._mipmaps_a = _load_wavetable_source(wavetable)
         self._mipmaps_b = _load_wavetable_source(wavetable_b) if has_b and wavetable_b is not None else None
+
+    @classmethod
+    def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
+        return {
+            "morph": ParameterSpec("morph", 0.0, min_value=0.0, max_value=1.0),
+            "cutoff_hz": ParameterSpec("cutoff_hz", 4200.0, min_value=30.0, max_value=SAMPLE_RATE * 0.45, unit="Hz"),
+            "resonance": ParameterSpec("resonance", 0.707, min_value=0.5, max_value=14.0),
+            "unison_detune_cents": ParameterSpec("unison_detune_cents", 10.0, min_value=0.0, max_value=None, unit="cents"),
+            "env_amount": ParameterSpec("env_amount", 0.0, min_value=None, max_value=None),
+            "attack_s": ParameterSpec("attack_s", 0.01, min_value=0.0, max_value=None, unit="s"),
+            "decay_s": ParameterSpec("decay_s", 0.22, min_value=0.0, max_value=None, unit="s"),
+            "sustain": ParameterSpec("sustain", 0.72, min_value=0.0, max_value=1.0),
+            "release_s": ParameterSpec("release_s", 0.25, min_value=0.0, max_value=None, unit="s"),
+            "gain": ParameterSpec("gain", 1.0, min_value=0.0, max_value=None),
+        }
+
+    def parameter_specs(self) -> dict[str, ParameterSpec]:
+        return {
+            "morph": ParameterSpec("morph", self.morph, min_value=0.0, max_value=1.0),
+            "cutoff_hz": ParameterSpec("cutoff_hz", self.cutoff_hz, min_value=30.0, max_value=SAMPLE_RATE * 0.45, unit="Hz"),
+            "resonance": ParameterSpec("resonance", self.resonance, min_value=0.5, max_value=14.0),
+            "unison_detune_cents": ParameterSpec("unison_detune_cents", self.unison_detune_cents, min_value=0.0, max_value=None, unit="cents"),
+            "env_amount": ParameterSpec("env_amount", self.env_amount, min_value=None, max_value=None),
+            "attack_s": ParameterSpec("attack_s", self.attack_s, min_value=0.0, max_value=None, unit="s"),
+            "decay_s": ParameterSpec("decay_s", self.decay_s, min_value=0.0, max_value=None, unit="s"),
+            "sustain": ParameterSpec("sustain", self.sustain, min_value=0.0, max_value=1.0),
+            "release_s": ParameterSpec("release_s", self.release_s, min_value=0.0, max_value=None, unit="s"),
+            "gain": ParameterSpec("gain", 1.0, min_value=0.0, max_value=None),
+        }
+
+    def to_preset(self, name: str | None = None, *, tags: list[str] | None = None) -> Preset:
+        """Serialize this WavetableSynth configuration to a lossless ``Preset``."""
+        from vibewhl.core.presets import Preset
+
+        params: dict[str, Any] = {
+            "morph": self.morph,
+            "unison_detune_cents": self.unison_detune_cents,
+            "cutoff_hz": self.cutoff_hz,
+            "resonance": self.resonance,
+            "env_amount": self.env_amount,
+            "attack_s": self.attack_s,
+            "decay_s": self.decay_s,
+            "sustain": self.sustain,
+            "release_s": self.release_s,
+            "flt_attack_s": self.flt_attack_s,
+            "flt_decay_s": self.flt_decay_s,
+            "flt_sustain": self.flt_sustain,
+            "flt_release_s": self.flt_release_s,
+        }
+        if self._wavetable_b_source is not None:
+            params["wavetable_b"] = self._wavetable_b_source
+        return Preset(
+            name=name or f"wavetable_{self.wavetable}",
+            kind="wavetable",
+            tags=list(tags or []),
+            instrument=self._wavetable_source or self.wavetable,
+            params=params,
+        )
+
+    @classmethod
+    def from_preset(cls, preset: Preset) -> WavetableSynth:
+        """Reconstruct a ``WavetableSynth`` from a ``Preset`` preserving all engine settings."""
+        return cls(preset.instrument or "moog", **preset.params)
 
     def _render_voice(
         self,
@@ -330,6 +403,7 @@ class WavetableSynth:
         duration_beats: float | None = None,
         duration_seconds: float | None = None,
         tail_seconds: float = 0.0,
+        cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         param_automation: Mapping[str, Any] | None = None,
         tuning: Any | None = None,
@@ -350,92 +424,131 @@ class WavetableSynth:
         if total_samples <= 0:
             return AudioBuffer.silence(0)
 
-        # Evaluate optional morph / cutoff modulators & param_automation
-        morph_src = (
-            param_automation.get("morph")
-            if param_automation and "morph" in param_automation
-            else self.morph_mod
+        auto = self._evaluate_param_automation(
+            param_automation, tl, total_samples, aliases={"cutoff": "cutoff_hz"}
         )
-        cutoff_src = None
-        if param_automation:
-            if "cutoff_hz" in param_automation:
-                cutoff_src = param_automation["cutoff_hz"]
-            elif "cutoff" in param_automation:
-                cutoff_src = param_automation["cutoff"]
-        if cutoff_src is None:
-            cutoff_src = self.cutoff_mod
 
-        def _eval_mod(src: Any, target: str) -> np.ndarray | None:
-            if src is None:
-                return None
-            if isinstance(src, np.ndarray):
-                arr = np.asarray(src, dtype=np.float32).reshape(-1)
-            else:
-                from vibewhl.core.modulation import evaluate_modulator
+        # Evaluate optional morph / cutoff modulators & param_automation
+        morph_full: np.ndarray | None = auto.get("morph")
+        if morph_full is None and self.morph_mod is not None:
+            morph_full = self._evaluate_control_source(
+                self.morph_mod, tl, total_samples, target="morph"
+            )
+        if morph_full is None and cc_events and any(int(c.controller) == 1 for c in cc_events):
+            morph_full = self._build_cc_curve(cc_events, 1, 0, tl, total_samples)
 
-                arr = np.asarray(
-                    evaluate_modulator(src, tl, total_samples, target=target),
-                    dtype=np.float32,
-                ).reshape(-1)
-            if arr.size == 0:
-                return np.zeros(total_samples, dtype=np.float32)
-            if arr.size < total_samples:
-                arr = np.pad(arr, (0, total_samples - arr.size), mode="edge")
-            return arr[:total_samples]
+        cutoff_full: np.ndarray | None = auto.get("cutoff_hz")
+        if cutoff_full is None and self.cutoff_mod is not None:
+            cutoff_full = self._evaluate_control_source(
+                self.cutoff_mod, tl, total_samples, target="cutoff_hz"
+            )
+        if cutoff_full is None and cc_events and any(int(c.controller) == 74 for c in cc_events):
+            cc74 = self._build_cc_curve(cc_events, 74, 64, tl, total_samples)
+            lo_fc, hi_fc = 30.0, SAMPLE_RATE * 0.45
+            cutoff_full = (lo_fc * np.power(hi_fc / lo_fc, cc74.astype(np.float64))).astype(np.float32)
 
-        morph_full = _eval_mod(morph_src, "morph")
-        cutoff_full = _eval_mod(cutoff_src, "cutoff_hz")
+        res_full = auto.get("resonance")
+        detune_full = auto.get("unison_detune_cents")
+        env_amt_full = auto.get("env_amount")
+        att_full = auto.get("attack_s")
+        dec_full = auto.get("decay_s")
+        sus_full = auto.get("sustain")
+        rel_full = auto.get("release_s")
 
         pb_by_channel: dict[int, np.ndarray | None] = {}
         if pitch_bends:
-            from vibewhl.instruments.sfz import _build_pitch_bend_curve
-
             def _get_pb_curve(channel: int) -> np.ndarray | None:
                 if channel not in pb_by_channel:
                     ch_pbs = [pb for pb in pitch_bends if int(pb.channel) == channel]
                     pb_by_channel[channel] = (
-                        _build_pitch_bend_curve(ch_pbs, tl, total_samples) if ch_pbs else None
+                        self._build_pitch_bend_curve(ch_pbs, tl, total_samples) if ch_pbs else None
                     )
                 return pb_by_channel[channel]
         else:
             def _get_pb_curve(channel: int) -> np.ndarray | None:
                 return None
 
+        sustain_by_ch: dict[int, tuple[list[int], list[int]]] = {}
+        if cc_events:
+            for ch in {int(n.channel) for n in notes}:
+                sustain_by_ch[ch] = self._extract_sustain_windows(cc_events, tl, channel=ch)
+
         out = np.zeros((2, total_samples), dtype=np.float32)
-        rel_n = round(self.release_s * SAMPLE_RATE)
+        orig_res = self.resonance
+        orig_det = self.unison_detune_cents
+        orig_env = self.env_amount
+        orig_att = self.attack_s
+        orig_dec = self.decay_s
+        orig_sus = self.sustain
+        orig_rel = self.release_s
 
-        for note in notes:
-            start_idx = tl.beats_to_samples(note.start_beat)
-            if start_idx >= total_samples:
-                continue
-            note_n = tl.beats_to_samples(note.duration_beats)
-            voice_n = min(note_n + rel_n, total_samples - start_idx)
-            if voice_n <= 0:
-                continue
-            freq = resolve_note_hz(note.pitch, note.fine_pitch_cents, tuning)
-            vel = float(np.clip(note.velocity, 1, 127)) / 127.0
+        try:
+            for note in notes:
+                start_idx = tl.beats_to_samples(note.start_beat)
+                if start_idx >= total_samples:
+                    continue
+                if res_full is not None:
+                    self.resonance = float(res_full[start_idx])
+                if detune_full is not None:
+                    self.unison_detune_cents = float(detune_full[start_idx])
+                if env_amt_full is not None:
+                    self.env_amount = float(env_amt_full[start_idx])
+                if att_full is not None:
+                    self.attack_s = float(att_full[start_idx])
+                if dec_full is not None:
+                    self.decay_s = float(dec_full[start_idx])
+                if sus_full is not None:
+                    self.sustain = float(sus_full[start_idx])
+                if rel_full is not None:
+                    self.release_s = float(rel_full[start_idx])
 
-            m_seg = morph_full[start_idx : start_idx + voice_n] if morph_full is not None else None
-            c_seg = cutoff_full[start_idx : start_idx + voice_n] if cutoff_full is not None else None
-            pb_ch = _get_pb_curve(int(note.channel))
-            pb_seg = pb_ch[start_idx : start_idx + voice_n] if pb_ch is not None else None
+                rel_n = round(self.release_s * SAMPLE_RATE)
+                note_n = tl.beats_to_samples(note.duration_beats)
+                ch = int(note.channel)
+                if ch in sustain_by_ch:
+                    s_downs, s_ups = sustain_by_ch[ch]
+                    s_off = self._extend_for_sustain(start_idx + note_n, s_downs, s_ups, total_samples)
+                    note_n = max(note_n, s_off - start_idx)
+                voice_n = min(note_n + rel_n, total_samples - start_idx)
+                if voice_n <= 0:
+                    continue
+                freq = resolve_note_hz(note.pitch, note.fine_pitch_cents, tuning)
+                vel = float(np.clip(note.velocity, 1, 127)) / 127.0
 
-            voice = self._render_voice(
-                freq,
-                note_n,
-                voice_n,
-                morph_curve=m_seg,
-                cutoff_curve=c_seg,
-                pb_semis_curve=pb_seg,
-            ) * vel
+                m_seg = morph_full[start_idx : start_idx + voice_n] if morph_full is not None else None
+                c_seg = cutoff_full[start_idx : start_idx + voice_n] if cutoff_full is not None else None
+                pb_ch = _get_pb_curve(ch)
+                pb_seg = pb_ch[start_idx : start_idx + voice_n] if pb_ch is not None else None
 
-            if abs(note.pan) > 1e-3:
-                p_norm = float(np.clip(note.pan, -1.0, 1.0))
-                angle = (p_norm + 1.0) * (np.pi / 4.0)
-                voice[0] *= float(np.cos(angle)) * np.sqrt(2.0)
-                voice[1] *= float(np.sin(angle)) * np.sqrt(2.0)
+                voice = self._render_voice(
+                    freq,
+                    note_n,
+                    voice_n,
+                    morph_curve=m_seg,
+                    cutoff_curve=c_seg,
+                    pb_semis_curve=pb_seg,
+                ) * vel
 
-            out[:, start_idx : start_idx + voice_n] += voice
+                if abs(note.pan) > 1e-3:
+                    p_norm = float(np.clip(note.pan, -1.0, 1.0))
+                    angle = (p_norm + 1.0) * (np.pi / 4.0)
+                    voice[0] *= float(np.cos(angle)) * np.sqrt(2.0)
+                    voice[1] *= float(np.sin(angle)) * np.sqrt(2.0)
+
+                out[:, start_idx : start_idx + voice_n] += voice
+        finally:
+            self.resonance = orig_res
+            self.unison_detune_cents = orig_det
+            self.env_amount = orig_env
+            self.attack_s = orig_att
+            self.decay_s = orig_dec
+            self.sustain = orig_sus
+            self.release_s = orig_rel
+
+        if cc_events:
+            out = self._apply_expression_ccs(out, cc_events, tl, total_samples)
+        if "gain" in auto:
+            out = (out * auto["gain"][np.newaxis, :]).astype(np.float32)
 
         # Soft knee ceiling instead of hard clip: linear to +/-0.8, tanh-asymptotic
         # to +/-1.0. Single voices (peak <=0.45) are untouched; dense polyphony

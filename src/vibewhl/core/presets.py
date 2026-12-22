@@ -128,43 +128,40 @@ def _preset_path(preset: Preset) -> str | None:
 def build_instrument_from_preset(
     preset: Preset,
 ) -> Synth | DrumKit | SampleInstrument | BeatSlicer | WavetableSynth | SFZInstrument | SoundFont:
-    """Instantiate a vibewhl instrument from a `Preset` (synth/drum/sampler/wavetable/sfz/soundfont)."""
+    """Instantiate a vibewhl instrument from a `Preset` (lossless for all 7 playable engines)."""
     if preset.kind == "synth":
-        return Synth(preset.instrument or "supersaw", params=preset.params)
+        return Synth.from_preset(preset)
     if preset.kind == "drum_kit":
-        return DrumKit(dict(preset.pads) if preset.pads else None)
+        return DrumKit.from_preset(preset)
     if preset.kind == "sampler":
-        if not preset.instrument:
-            raise ValueError(f"Sampler preset '{preset.name}' requires `instrument` sample ID/path.")
-        return SampleInstrument(preset.instrument, **preset.params)
+        return SampleInstrument.from_preset(preset)
     if preset.kind == "beat_slicer":
-        source = _preset_path(preset)
-        if not source:
-            raise ValueError(f"BeatSlicer preset '{preset.name}' requires `instrument` sample ID/path.")
-        slicer_params = {
-            k: v for k, v in preset.params.items() if k not in ("path", "sfz_path", "sf2_path", "source")
-        }
-        return BeatSlicer(source, **slicer_params)
+        return BeatSlicer.from_preset(preset)
     if preset.kind == "wavetable":
-        return WavetableSynth(preset.instrument or "moog", **preset.params)
+        return WavetableSynth.from_preset(preset)
     if preset.kind in ("sfz", "sfz_instrument"):
-        path = _preset_path(preset)
-        if not path:
-            raise ValueError(
-                f"SFZ preset '{preset.name}' requires `instrument` (path to .sfz) or params['sfz_path']."
-            )
-        return SFZInstrument(path)
+        return SFZInstrument.from_preset(preset)
     if preset.kind == "soundfont":
-        path = _preset_path(preset)
-        if not path:
-            raise ValueError(
-                f"SoundFont preset '{preset.name}' requires `instrument` (path to .sf2) or params['path']."
-            )
-        return SoundFont(path, backend=str(preset.params.get("backend", "auto")))
+        return SoundFont.from_preset(preset)
     raise ValueError(
         f"Preset kind '{preset.kind}' does not define an instrument; "
         "use pattern_from_preset() for kind='pattern'."
     )
+
+
+def preset_from_instrument(
+    instrument: Synth | DrumKit | SampleInstrument | BeatSlicer | WavetableSynth | SFZInstrument | SoundFont,
+    name: str | None = None,
+    *,
+    tags: list[str] | None = None,
+) -> Preset:
+    """Serialize any playable vibewhl instrument into a lossless JSON-serializable `Preset`."""
+    to_preset_fn = getattr(instrument, "to_preset", None)
+    if not callable(to_preset_fn):
+        raise TypeError(
+            f"Instrument {type(instrument).__name__} does not implement to_preset()"
+        )
+    return to_preset_fn(name=name, tags=tags)
 
 
 def notes_from_preset(preset: Preset) -> list[NoteEvent]:
