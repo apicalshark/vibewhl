@@ -6,7 +6,8 @@ from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
-from scipy.signal import butter, fftconvolve, lfilter, lfilter_zi, sosfilt, sosfiltfilt
+from scipy.fft import irfft, next_fast_len, rfft
+from scipy.signal import butter, lfilter, lfilter_zi, sosfilt, sosfiltfilt
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 
@@ -89,6 +90,7 @@ def _generate_ir_cached(
         if ch_norm > 1e-9:
             ir[ch] = (ir[ch] / ch_norm).astype(np.float32)
     if not true_stereo:
+        ir.flags.writeable = False
         return ir
 
     # True-stereo 4-channel matrix [L->L, L->R, R->L, R->R]: the same-tune
@@ -118,6 +120,7 @@ def _generate_ir_cached(
     mat_norm = float(np.sqrt(np.sum(matrix.astype(np.float64) ** 2) / 2.0))
     if mat_norm > 1e-9:
         matrix = (matrix / mat_norm).astype(np.float32)
+    matrix.flags.writeable = False
     return matrix
 
 
@@ -139,12 +142,21 @@ def generate_ir(
     ).copy()
 
 
-def _load_ir_channels(ir_path: str | Path) -> np.ndarray:
-    """Load a 2-channel or 4-channel convolution IR as float32 ``(C, M)`` at 48 kHz."""
+def _ir_file_cache_key(ir_path: str | Path) -> tuple[str, int, int]:
+    """Return a cache key ``(resolved_path, mtime_ns, size)`` for an IR file."""
+    resolved = Path(ir_path).resolve()
+    st = resolved.stat()
+    return (str(resolved), st.st_mtime_ns, st.st_size)
+
+
+@lru_cache(maxsize=16)
+def _load_ir_channels_cached(resolved_path: str, mtime_ns: int, size: int) -> np.ndarray:
+    """Load, resample, and normalize an IR file with bounded caching."""
+    del mtime_ns, size
     import soundfile as sf
     from scipy.signal import resample_poly
 
-    frames, sr = sf.read(str(ir_path), dtype="float32", always_2d=True)
+    frames, sr = sf.read(resolved_path, dtype="float32", always_2d=True)
     arr = frames.T.astype(np.float32)  # (C, M)
     channels = arr.shape[0]
     if channels not in (2, 4):
@@ -167,7 +179,13 @@ def _load_ir_channels(ir_path: str | Path) -> np.ndarray:
         ch_norm = float(np.sqrt(np.sum(arr[ch].astype(np.float64) ** 2)))
         if ch_norm > 1e-12:
             arr[ch] = (arr[ch] / ch_norm).astype(np.float32)
+    arr.flags.writeable = False
     return arr
+
+
+def _load_ir_channels(ir_path: str | Path) -> np.ndarray:
+    """Load a 2-channel or 4-channel convolution IR as float32 ``(C, M)`` at 48 kHz."""
+    return _load_ir_channels_cached(*_ir_file_cache_key(ir_path))
 
 
 def stereo_ir_to_true_stereo(
@@ -209,12 +227,38 @@ def stereo_ir_to_true_stereo(
     return matrix
 
 
+@lru_cache(maxsize=16)
+def _ir_spectrum_cached(ir_cache_key: tuple[object, ...], n_fft: int) -> np.ndarray:
+    """Compute and cache ``rfft(ir, n=n_fft, axis=1)`` for a generated or file IR."""
+    kind = ir_cache_key[0]
+    if kind == "generated":
+        _, preset, rt60_sec, pre_delay_ms, damping_hz, true_stereo = ir_cache_key
+        ir = _generate_ir_cached(
+            preset,
+            rt60_sec=rt60_sec,
+            pre_delay_ms=pre_delay_ms,
+            damping_hz=damping_hz,
+            true_stereo=true_stereo,
+        )
+    elif kind == "file":
+        _, resolved_path, mtime_ns, size, promote_true_stereo = ir_cache_key
+        ir = _load_ir_channels_cached(resolved_path, mtime_ns, size)
+        if promote_true_stereo and ir.shape[0] == 2:
+            ir = stereo_ir_to_true_stereo(ir)
+    else:
+        raise ValueError(f"Unknown IR spectrum cache key kind: {kind!r}")
+    spec = rfft(ir, n=n_fft, axis=1)
+    spec.flags.writeable = False
+    return spec
+
+
 def _apply_ir(
     buf: AudioBuffer,
     ir: np.ndarray,
     *,
     hp_hz: float,
     lp_hz: float,
+    ir_cache_key: tuple[object, ...] | None = None,
 ) -> np.ndarray:
     """Convolve ``buf`` with a 2-channel dual-mono or 4-channel true-stereo IR.
 
@@ -222,25 +266,32 @@ def _apply_ir(
     preserved exactly); render extra tail room in `buf` if the full decay is needed.
     """
     n = buf.num_samples
-    if ir.ndim == 2 and ir.shape[0] == 4:
-        # [LL, LR, RL, RR]: L input -> LL to L + LR to R; R input -> RL to L + RR to R.
-        x_l = buf.data[0]
-        x_r = buf.data[1]
-        wet_l = fftconvolve(x_l, ir[0], mode="full")[:n] + fftconvolve(x_r, ir[2], mode="full")[:n]
-        wet_r = fftconvolve(x_l, ir[1], mode="full")[:n] + fftconvolve(x_r, ir[3], mode="full")[:n]
+    if n == 0 or ir.shape[1] == 0:
+        return np.zeros((2, n), dtype=np.float32)
+
+    n_fft = next_fast_len(n + ir.shape[1] - 1, real=True)
+    x_spec = rfft(buf.data, n=n_fft, axis=1)
+    if ir_cache_key is not None:
+        h_spec = _ir_spectrum_cached(ir_cache_key, n_fft)
     else:
-        wet_l = fftconvolve(buf.data[0], ir[0], mode="full")[:n]
-        wet_r = fftconvolve(buf.data[1], ir[1], mode="full")[:n]
-    wet_arr = np.vstack([wet_l, wet_r]).astype(np.float32)
+        h_spec = rfft(ir, n=n_fft, axis=1)
+
+    if h_spec.ndim == 2 and h_spec.shape[0] == 4:
+        # [LL, LR, RL, RR]: L input -> LL to L + LR to R; R input -> RL to L + RR to R.
+        y_spec = np.empty(x_spec.shape, dtype=np.result_type(x_spec, h_spec))
+        y_spec[0] = x_spec[0] * h_spec[0] + x_spec[1] * h_spec[2]
+        y_spec[1] = x_spec[0] * h_spec[1] + x_spec[1] * h_spec[3]
+    else:
+        y_spec = x_spec * h_spec[:2]
+
+    wet_arr = irfft(y_spec, n=n_fft, axis=1)[:, :n].astype(np.float32, copy=False)
 
     if hp_hz > 20.0:
         sos_hp = butter(2, min(hp_hz, SAMPLE_RATE * 0.45), btype="high", fs=SAMPLE_RATE, output="sos")
-        wet_arr[0] = sosfilt(sos_hp, wet_arr[0]).astype(np.float32)
-        wet_arr[1] = sosfilt(sos_hp, wet_arr[1]).astype(np.float32)
+        wet_arr = sosfilt(sos_hp, wet_arr, axis=1).astype(np.float32)
     if lp_hz < SAMPLE_RATE * 0.45:
         sos_lp = butter(2, lp_hz, btype="low", fs=SAMPLE_RATE, output="sos")
-        wet_arr[0] = sosfilt(sos_lp, wet_arr[0]).astype(np.float32)
-        wet_arr[1] = sosfilt(sos_lp, wet_arr[1]).astype(np.float32)
+        wet_arr = sosfilt(sos_lp, wet_arr, axis=1).astype(np.float32)
     return wet_arr
 
 
@@ -276,19 +327,22 @@ def convolve_reverb(
         resolved_ir_path = ensure_ir(ir_name)
 
     if resolved_ir_path is not None:
-        ir = _load_ir_channels(resolved_ir_path)
-        if ir_name is not None and true_stereo and ir.shape[0] == 2:
-            ir = stereo_ir_to_true_stereo(ir)
+        file_key = _ir_file_cache_key(resolved_ir_path)
+        ir = _load_ir_channels_cached(*file_key)
+        promote_true_stereo = bool(ir_name is not None and true_stereo and ir.shape[0] == 2)
+        ir_cache_key: tuple[object, ...] = ("file", *file_key, promote_true_stereo)
     else:
         # Generated IRs use the true-stereo matrix unless explicitly disabled.
-        ir = generate_ir(
-            preset=preset,
+        use_true_stereo = bool(true_stereo)
+        ir = _generate_ir_cached(
+            preset,
             rt60_sec=rt60_sec,
             pre_delay_ms=pre_delay_ms,
-            true_stereo=bool(true_stereo),
+            true_stereo=use_true_stereo,
         )
+        ir_cache_key = ("generated", preset, rt60_sec, pre_delay_ms, None, use_true_stereo)
 
-    wet_arr = _apply_ir(buf, ir, hp_hz=hp_hz, lp_hz=lp_hz)
+    wet_arr = _apply_ir(buf, ir, hp_hz=hp_hz, lp_hz=lp_hz, ir_cache_key=ir_cache_key)
     out = float(dry) * buf.data + float(wet) * wet_arr
     return AudioBuffer(out.astype(np.float32))
 

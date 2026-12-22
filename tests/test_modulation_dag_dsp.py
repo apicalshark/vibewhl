@@ -884,6 +884,129 @@ def test_true_stereo_ir_convolution_shimmer_and_chain(tmp_path: Path) -> None:
     assert chain[2].name == "convolution_reverb"
 
 
+def test_convolve_reverb_shared_rfft_matches_fftconvolve_and_edge_cases() -> None:
+    from scipy.signal import butter, fftconvolve, sosfilt
+
+    from vibewhl.fx.reverb import _apply_ir, _ir_spectrum_cached
+
+    rng = np.random.default_rng(1234)
+    n = SAMPLE_RATE // 2
+    buf = AudioBuffer(rng.standard_normal((2, n)).astype(np.float32) * 0.25)
+
+    def _ref_apply_ir(data: np.ndarray, ir: np.ndarray, hp_hz: float, lp_hz: float) -> np.ndarray:
+        if ir.ndim == 2 and ir.shape[0] == 4:
+            wet_l = fftconvolve(data[0], ir[0], mode="full")[:n] + fftconvolve(data[1], ir[2], mode="full")[:n]
+            wet_r = fftconvolve(data[0], ir[1], mode="full")[:n] + fftconvolve(data[1], ir[3], mode="full")[:n]
+        else:
+            wet_l = fftconvolve(data[0], ir[0], mode="full")[:n]
+            wet_r = fftconvolve(data[1], ir[1], mode="full")[:n]
+        wet_arr = np.vstack([wet_l, wet_r]).astype(np.float32)
+        if hp_hz > 20.0:
+            sos_hp = butter(2, min(hp_hz, SAMPLE_RATE * 0.45), btype="high", fs=SAMPLE_RATE, output="sos")
+            wet_arr[0] = sosfilt(sos_hp, wet_arr[0]).astype(np.float32)
+            wet_arr[1] = sosfilt(sos_hp, wet_arr[1]).astype(np.float32)
+        if lp_hz < SAMPLE_RATE * 0.45:
+            sos_lp = butter(2, lp_hz, btype="low", fs=SAMPLE_RATE, output="sos")
+            wet_arr[0] = sosfilt(sos_lp, wet_arr[0]).astype(np.float32)
+            wet_arr[1] = sosfilt(sos_lp, wet_arr[1]).astype(np.float32)
+        return wet_arr
+
+    # 1. 4-channel true-stereo preset matches fftconvolve reference within 1e-5 and caches spectrum.
+    ir4 = generate_ir("concert_hall", true_stereo=True)
+    ref4 = _ref_apply_ir(buf.data, ir4, hp_hz=250.0, lp_hz=7500.0)
+    _ir_spectrum_cached.cache_clear()
+    out4_first = convolve_reverb(buf, preset="concert_hall", wet=1.0, dry=0.0, hp_hz=250.0, lp_hz=7500.0, true_stereo=True)
+    hits_after_first = _ir_spectrum_cached.cache_info().hits
+    out4_second = convolve_reverb(buf, preset="concert_hall", wet=1.0, dry=0.0, hp_hz=250.0, lp_hz=7500.0, true_stereo=True)
+    assert _ir_spectrum_cached.cache_info().hits == hits_after_first + 1
+    assert np.array_equal(out4_first.data, out4_second.data)
+    assert float(np.max(np.abs(out4_first.data - ref4))) < 1e-5
+
+    # 2. 2-channel dual-mono preset matches fftconvolve reference within 1e-5.
+    ir2 = generate_ir("concert_hall", true_stereo=False)
+    ref2 = _ref_apply_ir(buf.data, ir2, hp_hz=250.0, lp_hz=7500.0)
+    out2 = convolve_reverb(buf, preset="concert_hall", wet=1.0, dry=0.0, hp_hz=250.0, lp_hz=7500.0, true_stereo=False)
+    assert float(np.max(np.abs(out2.data - ref2))) < 1e-5
+
+    # 3. Direct _apply_ir calls with arbitrary uncached NumPy arrays match fftconvolve.
+    custom_ir4 = rng.standard_normal((4, 256)).astype(np.float32) * 0.1
+    custom_out4 = _apply_ir(buf, custom_ir4, hp_hz=120.0, lp_hz=9000.0)
+    custom_ref4 = _ref_apply_ir(buf.data, custom_ir4, hp_hz=120.0, lp_hz=9000.0)
+    assert float(np.max(np.abs(custom_out4 - custom_ref4))) < 1e-5
+
+    custom_ir2 = rng.standard_normal((2, 256)).astype(np.float32) * 0.1
+    custom_out2 = _apply_ir(buf, custom_ir2, hp_hz=0.0, lp_hz=24000.0)
+    custom_ref2 = _ref_apply_ir(buf.data, custom_ir2, hp_hz=0.0, lp_hz=24000.0)
+    assert float(np.max(np.abs(custom_out2 - custom_ref2))) < 1e-5
+
+    # 4. Edge cases: zero-length input buffer and empty IRs.
+    empty_buf = AudioBuffer.silence(0)
+    assert convolve_reverb(empty_buf, preset="concert_hall").shape == (2, 0)
+    assert _apply_ir(empty_buf, custom_ir4, hp_hz=250.0, lp_hz=7500.0).shape == (2, 0)
+    empty_ir_out4 = _apply_ir(buf, np.zeros((4, 0), dtype=np.float32), hp_hz=250.0, lp_hz=7500.0)
+    empty_ir_out2 = _apply_ir(buf, np.zeros((2, 0), dtype=np.float32), hp_hz=250.0, lp_hz=7500.0)
+    assert empty_ir_out4.shape == (2, n) and np.all(empty_ir_out4 == 0.0)
+    assert empty_ir_out2.shape == (2, n) and np.all(empty_ir_out2 == 0.0)
+
+
+def test_load_ir_channels_caches_and_invalidates_on_disk_change(tmp_path: Path, monkeypatch) -> None:
+    import os
+
+    from vibewhl.fx.reverb import _load_ir_channels, _load_ir_channels_cached
+
+    _load_ir_channels_cached.cache_clear()
+    ir_path = tmp_path / "cached_ir.wav"
+
+    ir_a = np.zeros((128, 2), dtype=np.float32)
+    ir_a[0, 0] = 1.0
+    ir_a[4, 1] = 1.0
+    sf.write(ir_path, ir_a, SAMPLE_RATE)
+
+    read_calls = 0
+    real_read = sf.read
+
+    def _counting_read(*args, **kwargs):
+        nonlocal read_calls
+        read_calls += 1
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(sf, "read", _counting_read)
+
+    # Repeated reads reuse cached array without hitting soundfile.read again.
+    loaded_1 = _load_ir_channels(ir_path)
+    loaded_2 = _load_ir_channels(ir_path)
+    assert read_calls == 1
+    assert loaded_1 is loaded_2
+    assert not loaded_1.flags.writeable
+
+    # convolve_reverb reuses the same cached file IR.
+    src = _sine_buffer(440.0, 0.1, 0.25)
+    out_1 = convolve_reverb(src, ir_path=ir_path, wet=1.0, dry=0.0, hp_hz=0.0, lp_hz=20000.0)
+    out_2 = convolve_reverb(src, ir_path=ir_path, wet=1.0, dry=0.0, hp_hz=0.0, lp_hz=20000.0)
+    assert read_calls == 1
+    assert np.array_equal(out_1.data, out_2.data)
+
+    # Overwriting with a different size invalidates the cache.
+    ir_b = np.zeros((256, 2), dtype=np.float32)
+    ir_b[10, 0] = 1.0
+    ir_b[20, 1] = 1.0
+    sf.write(ir_path, ir_b, SAMPLE_RATE)
+    loaded_3 = _load_ir_channels(ir_path)
+    assert read_calls == 2
+    assert loaded_3.shape == (2, 256)
+
+    # Overwriting with the same size but updated mtime invalidates the cache.
+    prev_st = ir_path.stat()
+    ir_c = np.zeros((256, 2), dtype=np.float32)
+    ir_c[30, 0] = 1.0
+    ir_c[40, 1] = 1.0
+    sf.write(ir_path, ir_c, SAMPLE_RATE)
+    os.utime(ir_path, ns=(prev_st.st_atime_ns, prev_st.st_mtime_ns + 1_000_000_000))
+    loaded_4 = _load_ir_channels(ir_path)
+    assert read_calls == 3
+    assert not np.array_equal(loaded_3, loaded_4)
+
+
 def test_modulation_routes_inspect_and_render_bundle_defaults(tmp_path: Path) -> None:
     session = Session(bpm=120.0, bars=1.0)
     session.add_bus("sub", output_bus="master")
