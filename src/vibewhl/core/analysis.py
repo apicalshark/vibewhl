@@ -126,6 +126,9 @@ class AudioAnalysisReport:
     tail_length_sec: float
     is_silent: bool
 
+    # Export Metadata (optional; populated when exporting M4A via Session.render)
+    m4a_trim_db: float | None = None
+
     def to_dict(self) -> dict[str, Any]:
         return _sanitize_json_value(asdict(self))
 
@@ -167,6 +170,8 @@ class AudioAnalysisReport:
                 f"Silence(lead/trail)={self.leading_silence_sec:.2f}s/{self.trailing_silence_sec:.2f}s"
             ),
         ]
+        if self.m4a_trim_db is not None:
+            lines.append(f"  M4A Export: Trim={self.m4a_trim_db:+.2f} dB")
         return "\n".join(lines)
 
 
@@ -204,7 +209,7 @@ class AudioAnalyzer:
         rms = float(np.sqrt(np.mean(data * data)))
         rms_dbfs = _lin_to_db(rms)
         crest_factor_db = float(max(0.0, sample_peak_dbfs - rms_dbfs)) if sample_peak > 0.0 else 0.0
-        true_peak_dbtp = float(measure_true_peak_dbtp(clean_buf))
+        true_peak_dbtp = float(measure_true_peak_dbtp(clean_buf, oversample=8, quality="VHQ"))
         if not np.isfinite(true_peak_dbtp):
             true_peak_dbtp = _FLOOR_DB
 
