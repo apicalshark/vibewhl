@@ -9,7 +9,8 @@ from pydantic import BaseModel, Field
 
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.timeline import CCEvent, NoteEvent, NoteExpression, PitchBendEvent
-from vibewhl.fx.chain import FXChain
+from vibewhl.fx.chain import FX_STAGE_REGISTRY, FXChain
+from vibewhl.fx.master import MasterLook
 from vibewhl.instruments.drum_kit import DrumKit
 from vibewhl.instruments.faust_synths import Synth
 from vibewhl.instruments.sampler import BeatSlicer, SampleInstrument
@@ -33,10 +34,12 @@ PresetKind = Literal[
 
 
 class FXStageSpec(BaseModel):
-    """Single serializable FXChain method invocation."""
+    """Single serializable FXChain stage invocation."""
 
     type: str
     params: dict[str, Any] = Field(default_factory=dict)
+    enabled: bool = True
+    mix: float = Field(default=1.0, ge=0.0, le=1.0)
 
 
 class NoteSpec(BaseModel):
@@ -105,15 +108,117 @@ def load_preset(path: str | Path) -> Preset:
     return Preset.model_validate_json(Path(path).read_text(encoding="utf-8"))
 
 
-def build_fx_chain_from_preset(preset: Preset) -> FXChain:
-    """Instantiate an `FXChain` from a preset's `effects` list."""
+def _serialize_stage_value(value: Any, stage_name: str, key: str) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, MasterLook):
+        return value.name
+    if isinstance(value, FXChain):
+        return [spec.model_dump() for spec in _fx_chain_to_specs(value)]
+    if isinstance(value, (list, tuple)):
+        return [_serialize_stage_value(v, stage_name, key) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _serialize_stage_value(v, stage_name, key) for k, v in value.items()}
+    if hasattr(value, "item") and callable(value.item):
+        return value.item()
+    raise ValueError(
+        f"Cannot serialize parameter '{key}' of FXChain stage '{stage_name}' "
+        f"(unsupported type {type(value).__name__}) to JSON preset."
+    )
+
+
+def _fx_chain_to_specs(chain: FXChain) -> list[FXStageSpec]:
+    specs: list[FXStageSpec] = []
+    for stage in chain.stages:
+        stage_type = stage.method_name
+        if not stage_type or stage_type not in FX_STAGE_REGISTRY:
+            raise ValueError(
+                f"Cannot serialize unregistered FXChain stage '{stage.name}' to Preset. "
+                "Use registered declarative FXChain stage methods."
+            )
+        serialized_params = {
+            k: _serialize_stage_value(v, stage_type, k) for k, v in stage.params.items()
+        }
+        specs.append(
+            FXStageSpec(
+                type=stage_type,
+                params=serialized_params,
+                enabled=bool(stage.enabled),
+                mix=float(stage.mix),
+            )
+        )
+    return specs
+
+
+def preset_from_fx_chain(
+    chain: FXChain,
+    name: str = "fx_chain",
+    *,
+    tags: list[str] | None = None,
+) -> Preset:
+    """Capture an ``FXChain`` as a lossless, JSON round-trippable ``kind='fx_chain'`` Preset."""
+    return Preset(
+        name=name,
+        kind="fx_chain",
+        tags=list(tags or []),
+        effects=_fx_chain_to_specs(chain),
+    )
+
+
+def _build_chain_from_specs(specs: list[FXStageSpec], preset_name: str) -> FXChain:
     chain = FXChain()
-    for stage in preset.effects:
-        method = getattr(chain, stage.type, None)
-        if method is None or not callable(method):
-            raise ValueError(f"Unknown FXChain stage '{stage.type}' in preset '{preset.name}'.")
+    for stage in specs:
+        if stage.type == "parallel":
+            raw_chains = stage.params.get("chains", [])
+            rebuilt_branches: list[FXChain | None] = []
+            for branch in raw_chains:
+                if branch is None:
+                    rebuilt_branches.append(None)
+                elif isinstance(branch, FXChain):
+                    rebuilt_branches.append(branch)
+                elif isinstance(branch, list):
+                    branch_specs = [
+                        FXStageSpec.model_validate(item) if isinstance(item, dict) else item
+                        for item in branch
+                    ]
+                    rebuilt_branches.append(_build_chain_from_specs(branch_specs, preset_name))
+                else:
+                    raise ValueError(
+                        f"Unsupported parallel branch entry in preset '{preset_name}': {type(branch).__name__}"
+                    )
+            chain.parallel(
+                rebuilt_branches,
+                weights=stage.params.get("weights"),
+                enabled=stage.enabled,
+                mix=stage.mix,
+            )
+            continue
+
+        if stage.type not in FX_STAGE_REGISTRY:
+            method = getattr(chain, stage.type, None)
+            if method is None or not callable(method):
+                raise ValueError(f"Unknown FXChain stage '{stage.type}' in preset '{preset_name}'.")
+            before = len(chain.stages)
+            method(**stage.params)
+            for slot in chain.stages[before:]:
+                slot.enabled = bool(stage.enabled)
+                slot.mix = float(stage.mix)
+            continue
+
+        method = getattr(chain, stage.type)
+        before = len(chain.stages)
         method(**stage.params)
+        for slot in chain.stages[before:]:
+            slot.enabled = bool(stage.enabled)
+            slot.mix = float(stage.mix)
     return chain
+
+
+def build_fx_chain_from_preset(preset: Preset) -> FXChain:
+    """Instantiate an `FXChain` from a preset's `effects` list, preserving enabled and mix."""
+    return _build_chain_from_specs(preset.effects, preset.name)
 
 
 def _preset_path(preset: Preset) -> str | None:

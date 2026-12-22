@@ -213,145 +213,82 @@ def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     return entries
 
 
-_EFFECT_TAGS: dict[str, tuple[str, list[str]]] = {
-    "highpass": ("filter", ["eq", "filter"]),
-    "lowpass": ("filter", ["eq", "filter"]),
-    "peak_eq": ("eq", ["eq"]),
-    "low_shelf": ("eq", ["eq"]),
-    "high_shelf": ("eq", ["eq"]),
-    "eq3": ("eq", ["eq"]),
-    "resonant_filter": ("filter", ["filter"]),
-    "automated_filter": ("filter", ["filter", "automation"]),
-    "de_esser": ("dynamics", ["dynamics", "de-esser"]),
-    "dynamic_eq": ("eq", ["eq", "dynamics"]),
-    "compressor": ("dynamics", ["dynamics", "compressor"]),
-    "gain": ("utility", ["level"]),
-    "saturate": ("distortion", ["saturation"]),
-    "distortion": ("distortion", ["distortion"]),
-    "bitcrusher": ("distortion", ["lofi", "bitcrush"]),
-    "waveshaper": ("distortion", ["waveshaping"]),
-    "slew_distortion": ("distortion", ["slew"]),
-    "bass_booster": ("eq", ["eq", "bass"]),
-    "lofi": ("distortion", ["lofi"]),
-    "lomm": ("dynamics", ["loudness", "multiband"]),
-    "chorus": ("modulation", ["modulation"]),
-    "phaser": ("modulation", ["modulation"]),
-    "flanger": ("modulation", ["modulation"]),
-    "tremolo": ("modulation", ["modulation", "tremolo"]),
-    "auto_pan": ("modulation", ["pan", "automation"]),
-    "pitch_shift": ("pitch", ["pitch"]),
-    "frequency_shifter": ("pitch", ["pitch"]),
-    "dispersion": ("filter", ["allpass"]),
-    "delay": ("delay", ["delay", "echo"]),
-    "ping_pong_delay": ("delay", ["delay", "echo"]),
-    "tempo_delay": ("delay", ["delay", "echo", "tempo-synced"]),
-    "multitap_echo": ("delay", ["delay", "echo"]),
-    "reverb": ("reverb", ["reverb", "space"]),
-    "convolution_reverb": ("reverb", ["reverb", "space", "convolution"]),
-    "mono_below": ("stereo", ["mono", "bass"]),
-    "stereo_width": ("stereo", ["width"]),
-    "stereo_matrix": ("stereo", ["matrix"]),
-    "tape_stop": ("timing", ["tape", "pitch"]),
-    "stutter_glitch": ("timing", ["glitch", "stutter"]),
-    "trance_gate": ("timing", ["gate", "tempo-synced"]),
-    "hard_cut": ("timing", ["gate", "silence"]),
-    "windowed": ("utility", ["window", "timing"]),
-    "console_strip": ("channel-strip", ["console", "eq", "compressor", "warmth"]),
-    "optical_leveler": ("dynamics", ["compressor", "limiter", "optical", "program-dependent"]),
-    "multiband_saturator": ("distortion", ["multiband", "saturation", "crossover", "oversampling"]),
-    "shimmer_reverb": ("reverb", ["reverb", "shimmer", "supermassive", "pitch-shifted"]),
-    "supermassive_reverb": ("reverb", ["reverb", "supermassive", "shimmer"]),
-    "transient_shaper": ("dynamics", ["transient", "attack", "sustain"]),
-    "parallel": ("routing", ["parallel", "split", "patcher"]),
-}
+def _stage_param_meta(fn: Any, desc: Any) -> list[dict[str, Any]]:
+    raw = _param_meta(fn)
+    out: list[dict[str, Any]] = []
+    for item in raw:
+        pname = item["name"]
+        if pname in ("enabled", "stage_mix"):
+            continue
+        if pname == "mix" and not desc.has_internal_mix and desc.name != "parallel":
+            continue
+        if pname in desc.param_ranges:
+            item["range"] = desc.param_ranges[pname]
+        out.append(item)
+    return out
 
 
 def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
-    """Return structured metadata for every FXChain stage, keyed by stage method name."""
-    from vibewhl.fx.chain import FXChain
-    from vibewhl.fx.console import console_strip
-    from vibewhl.fx.dynamics import optical_leveler
-    from vibewhl.fx.master import MASTER_LOOKS, MasterLook, master_bus
-    from vibewhl.fx.reverb import (
-        convolve_reverb,
-        generate_ir,
-        shimmer_reverb,
-        supermassive_reverb,
+    """Return structured metadata for every registered FXChain stage and studio chain builder."""
+    from vibewhl.fx.chain import FX_STAGE_REGISTRY, FXChain
+    from vibewhl.fx.master import MASTER_LOOKS, MasterLook
+    from vibewhl.fx.reverb import generate_ir
+    from vibewhl.fx.studio_chains import (
+        CHANNEL_CHAIN_PRESETS,
+        GOAL_KNOB_NAMES,
+        get_channel_chain,
+        goal_knob,
     )
-    from vibewhl.fx.routing import (
-        dynamic_vocal_pocket,
-        parallel_saturate,
-        sidechain_duck,
-    )
-    from vibewhl.fx.saturation import multiband_saturator
-    from vibewhl.fx.studio_chains import transient_shaper
 
     entries: dict[str, dict[str, Any]] = {}
-    skip = {
-        "add_plugin",
-        "add_stage",
-        "process",
-        "stages",
-        "add_parallel",
-        "split_parallel",
-        "add_param_modulation",
-        "automate_param",
-        "configure_stage",
-        "get_stage",
-        "modulate",
-        "modulate_param",
-        "set_enabled",
-        "set_mix",
-        "set_stage",
-        "set_stage_enabled",
-        "set_stage_mix",
-        "set_stage_param",
-    }
-    for name in sorted(dir(FXChain)):
-        if name.startswith("_") or name in skip:
-            continue
+    for name in sorted(FX_STAGE_REGISTRY):
+        desc = FX_STAGE_REGISTRY[name]
         fn = getattr(FXChain, name)
-        if not callable(fn):
-            continue
-        category, tags = _EFFECT_TAGS.get(name, ("utility", []))
-        doc = (inspect.getdoc(fn) or "").splitlines()
+        params = _stage_param_meta(fn, desc)
+        presets = list(desc.presets)
+        if name == "master_bus" and not presets:
+            presets = sorted(MASTER_LOOKS)
         entries[name] = {
             "name": name,
             "kind": "fx_chain_stage",
-            "category": category,
-            "tags": tags,
-            "presets": [],
-            "parameters": _param_meta(fn),
-            "render_parameters": _param_meta(fn),
-            "description": doc[0] if doc else "",
+            "category": desc.category,
+            "tags": list(desc.tags),
+            "presets": presets,
+            "parameters": params,
+            "render_parameters": params,
+            "description": desc.description,
         }
-    extras: list[tuple[str, str, Any]] = [
-        ("master_bus", "mastering", master_bus),
-        ("transient_shaper", "dynamics", transient_shaper),
-        ("sidechain_duck", "routing", sidechain_duck),
-        ("parallel_saturate", "routing", parallel_saturate),
-        ("dynamic_vocal_pocket", "routing", dynamic_vocal_pocket),
-        ("console_strip", "channel-strip", console_strip),
-        ("optical_leveler", "dynamics", optical_leveler),
-        ("multiband_saturator", "distortion", multiband_saturator),
-        ("convolve_reverb", "reverb", convolve_reverb),
-        ("generate_ir", "reverb", generate_ir),
-        ("shimmer_reverb", "reverb", shimmer_reverb),
-        ("supermassive_reverb", "reverb", supermassive_reverb),
-    ]
-    for name, category, fn in extras:
-        doc = (inspect.getdoc(fn) or "").splitlines()
-        key = f"standalone:{name}" if name in entries else name
-        entries[key] = {
-            "name": key,
-            "kind": "standalone",
-            "category": category,
-            "tags": [category],
-            "presets": [],
-            "parameters": _param_meta(fn),
-            "render_parameters": _param_meta(fn),
-            "description": doc[0] if doc else "",
-        }
+
+    entries["goal_knob"] = {
+        "name": "goal_knob",
+        "kind": "studio_chain_builder",
+        "category": "macro",
+        "tags": ["macro", "goal-knob", "studio-chain"],
+        "presets": list(GOAL_KNOB_NAMES),
+        "parameters": _param_meta(goal_knob),
+        "render_parameters": [],
+        "description": "One-knob LYNX-inspired mixing macro returning a declarative FXChain.",
+    }
+    entries["get_channel_chain"] = {
+        "name": "get_channel_chain",
+        "kind": "studio_chain_builder",
+        "category": "channel-strip",
+        "tags": ["channel-strip", "preset", "studio-chain"],
+        "presets": sorted(CHANNEL_CHAIN_PRESETS),
+        "parameters": _param_meta(get_channel_chain),
+        "render_parameters": [],
+        "description": "Named anti-harshness channel/bus FXChain preset builder.",
+    }
+    entries["generate_ir"] = {
+        "name": "generate_ir",
+        "kind": "utility",
+        "category": "reverb",
+        "tags": ["reverb", "ir", "convolution"],
+        "presets": [],
+        "parameters": _param_meta(generate_ir),
+        "render_parameters": [],
+        "description": (inspect.getdoc(generate_ir) or "").splitlines()[0],
+    }
     entries["master_looks"] = {
         "name": "master_looks",
         "kind": "mastering_preset",

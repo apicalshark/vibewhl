@@ -1,6 +1,13 @@
 """Studio FX chains, sidechain routing, and mastering."""
 
-from vibewhl.fx.chain import FXChain, FXStage, ParallelFX
+from vibewhl.fx.chain import (
+    FX_STAGE_REGISTRY,
+    FXChain,
+    FXStage,
+    FXStageDescriptor,
+    ParallelFX,
+    register_fx_stage,
+)
 from vibewhl.fx.console import console_strip
 from vibewhl.fx.dynamics import optical_leveler
 from vibewhl.fx.effects import (
@@ -35,6 +42,7 @@ from vibewhl.fx.routing import (
 from vibewhl.fx.saturation import multiband_saturator
 from vibewhl.fx.studio_chains import (
     CHANNEL_CHAIN_PRESETS,
+    GOAL_KNOB_NAMES,
     de_harsh_eq,
     ducked_dark_echo,
     get_channel_chain,
@@ -44,9 +52,12 @@ from vibewhl.fx.studio_chains import (
 
 __all__ = [
     "CHANNEL_CHAIN_PRESETS",
+    "FX_STAGE_REGISTRY",
+    "GOAL_KNOB_NAMES",
     "MASTER_LOOKS",
     "FXChain",
     "FXStage",
+    "FXStageDescriptor",
     "MasterLook",
     "ParallelFX",
     "auto_pan",
@@ -68,6 +79,7 @@ __all__ = [
     "multiband_sidechain_duck",
     "optical_leveler",
     "parallel_saturate",
+    "register_fx_stage",
     "shimmer_reverb",
     "sidechain_duck",
     "stutter_glitch",

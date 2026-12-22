@@ -65,6 +65,7 @@ from vibewhl.core.presets import (
     load_preset,
     notes_from_preset,
     pattern_from_preset,
+    preset_from_fx_chain,
     preset_from_pattern,
     save_preset,
 )
@@ -113,7 +114,14 @@ from vibewhl.core.workflow import (
     humanize_notes,
     preset_for_role,
 )
-from vibewhl.fx.chain import FXChain, FXStage, ParallelFX
+from vibewhl.fx.chain import (
+    FX_STAGE_REGISTRY,
+    FXChain,
+    FXStage,
+    FXStageDescriptor,
+    ParallelFX,
+    register_fx_stage,
+)
 from vibewhl.fx.console import console_strip
 from vibewhl.fx.dynamics import optical_leveler
 from vibewhl.fx.effects import (
@@ -148,6 +156,7 @@ from vibewhl.fx.routing import (
 from vibewhl.fx.saturation import multiband_saturator
 from vibewhl.fx.studio_chains import (
     CHANNEL_CHAIN_PRESETS,
+    GOAL_KNOB_NAMES,
     de_harsh_eq,
     ducked_dark_echo,
     get_channel_chain,
@@ -256,7 +265,9 @@ __all__ = [
     "CHANNEL_CHAIN_PRESETS",
     "DRUM_PRESETS",
     "FOLEY_PRESETS",
+    "FX_STAGE_REGISTRY",
     "GENRE_PALETTES",
+    "GOAL_KNOB_NAMES",
     "IR_REGISTRY",
     "LFO",
     "MAQAM_QUARTER_TONE_CENTS",
@@ -288,6 +299,7 @@ __all__ = [
     "EnvelopeFollower",
     "FXChain",
     "FXStage",
+    "FXStageDescriptor",
     "FXStageSpec",
     "GenrePalette",
     "GrooveTemplate",
@@ -424,9 +436,11 @@ __all__ = [
     "polyrhythm_events",
     "power_down_glitch",
     "preset_for_role",
+    "preset_from_fx_chain",
     "preset_from_pattern",
     "quiz_correct",
     "quiz_wrong",
+    "register_fx_stage",
     "render_drum_preset",
     "render_drumsynth",
     "render_foley",

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import functools
-import inspect
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -225,7 +223,8 @@ class FXStage:
 
     def param_name(self, param: str) -> str:
         """Resolve convenient parameter aliases to this stage's real kwarg name."""
-        aliases = _PARAM_ALIASES.get(self.method_name or self.name, {})
+        desc = FX_STAGE_REGISTRY.get(self.method_name or self.name)
+        aliases = desc.param_aliases if desc is not None else {}
         raw = str(param)
         key = aliases.get(raw, raw)
         if self.params and key not in self.params:
@@ -257,8 +256,11 @@ class FXStage:
             )
         next_params = dict(self.params)
         next_params[key] = self._resolve_value(str(param), key, float(value))
-        if self.method_name is not None:
-            processor = _build_method_processor(self.method_name, next_params)
+        desc = FX_STAGE_REGISTRY.get(self.method_name or "")
+        if desc is not None:
+            processor, is_plugin = desc.build_processor(next_params)
+            self.is_plugin = is_plugin
+            self.plugin_config = _capture_plugin_config(processor) if is_plugin else {}
         elif self.is_plugin:
             processor = _rebuild_plugin(self.processor, self.plugin_config, next_params)
             self.plugin_config = _capture_plugin_config(processor)
@@ -272,7 +274,8 @@ class FXStage:
         """Return a processor rebuilt with ``overrides`` merged over stored params."""
         if not overrides:
             return self.processor
-        if self.method_name is not None and self.params:
+        desc = FX_STAGE_REGISTRY.get(self.method_name or "")
+        if desc is not None and self.params:
             new_params = dict(self.params)
             for raw_key, val in overrides.items():
                 key = self.param_name(raw_key)
@@ -282,7 +285,8 @@ class FXStage:
                         f"Available: {', '.join(new_params)}"
                     )
                 new_params[key] = self._resolve_value(str(raw_key), key, float(val))
-            return _build_method_processor(self.method_name, new_params)
+            processor, _is_plugin = desc.build_processor(new_params)
+            return processor
         if self.is_plugin:
             params = dict(self.params)
             for raw_key, val in overrides.items():
@@ -300,15 +304,23 @@ class FXStage:
             if key not in params:
                 raise KeyError(f"FX stage '{self.name}' has no parameter '{raw_key}'.")
             params[key] = self._resolve_value(str(raw_key), key, float(value))
+        desc = FX_STAGE_REGISTRY.get(self.method_name or "")
+        if desc is not None and overrides:
+            processor, is_plugin = desc.build_processor(params)
+            plugin_config = _capture_plugin_config(processor) if is_plugin else {}
+        else:
+            processor = self.make_processor(overrides)
+            is_plugin = self.is_plugin
+            plugin_config = dict(self.plugin_config)
         return FXStage(
-            processor=self.make_processor(overrides),
-            is_plugin=self.is_plugin,
+            processor=processor,
+            is_plugin=is_plugin,
             name=self.name,
             enabled=self.enabled,
             mix=self.mix,
             method_name=self.method_name,
             params=params,
-            plugin_config=dict(self.plugin_config),
+            plugin_config=plugin_config,
         )
 
 
@@ -372,110 +384,37 @@ class ParallelFX:
         return self.process(buf)
 
 
-# Common user-facing parameter aliases for built-in FX stages.
-_PARAM_ALIASES: dict[str, dict[str, str]] = {
-    "highpass": {
-        "cutoff": "cutoff_hz",
-        "freq": "cutoff_hz",
-        "frequency": "cutoff_hz",
-        "cutoff_frequency_hz": "cutoff_hz",
-    },
-    "lowpass": {
-        "cutoff": "cutoff_hz",
-        "freq": "cutoff_hz",
-        "frequency": "cutoff_hz",
-        "cutoff_frequency_hz": "cutoff_hz",
-    },
-    "peak_eq": {
-        "cutoff": "cutoff_hz",
-        "freq": "cutoff_hz",
-        "frequency": "cutoff_hz",
-        "cutoff_frequency_hz": "cutoff_hz",
-        "gain": "gain_db",
-    },
-    "low_shelf": {
-        "cutoff": "cutoff_hz",
-        "freq": "cutoff_hz",
-        "frequency": "cutoff_hz",
-        "cutoff_frequency_hz": "cutoff_hz",
-        "gain": "gain_db",
-    },
-    "high_shelf": {
-        "cutoff": "cutoff_hz",
-        "freq": "cutoff_hz",
-        "frequency": "cutoff_hz",
-        "cutoff_frequency_hz": "cutoff_hz",
-        "gain": "gain_db",
-    },
-    "compressor": {
-        "threshold": "threshold_db",
-        "ratio": "ratio",
-        "attack": "attack_ms",
-        "release": "release_ms",
-    },
-    "delay": {"time": "delay_seconds", "delay": "delay_seconds", "wet": "mix"},
-    "reverb": {
-        "wet": "wet_level",
-        "dry": "dry_level",
-        "room": "room_size",
-        "size": "room_size",
-        "damp": "damping",
-        "width": "width",
-    },
-    "distortion": {"drive": "drive_db", "gain": "drive_db"},
-    "gain": {"gain": "gain_db"},
-    "pitch_shift": {"pitch": "semitones"},
-    "de_esser": {"freq": "freq_hz", "threshold": "threshold_db"},
-    "convolution_reverb": {
-        "rt60": "rt60_sec",
-        "pre_delay": "pre_delay_ms",
-        "highpass": "hp_hz",
-        "lowpass": "lp_hz",
-        "ir": "ir_path",
-    },
-    "tempo_delay": {"fb": "feedback"},
-    "bitcrusher": {"bit_depth": "bits", "sample_rate": "sample_rate_div"},
-    "flanger": {"rate": "rate_hz"},
-    "phaser": {"rate": "rate_hz"},
-    "resonant_filter": {
-        "cutoff": "cutoff_hz",
-        "freq": "cutoff_hz",
-        "frequency": "cutoff_hz",
-        "cutoff_frequency_hz": "cutoff_hz",
-    },
-    "bass_booster": {"freq": "freq_hz", "gain": "gain_db"},
-    "dynamic_eq": {
-        "freq": "freq_hz",
-        "cutoff": "freq_hz",
-        "frequency": "freq_hz",
-        "threshold": "threshold_db",
-        "attack": "attack_ms",
-        "release": "release_ms",
-        "max_cut": "max_cut_db",
-    },
-    "shimmer_reverb": {
-        "wet": "wet",
-        "dry": "dry",
-        "rt60": "rt60_sec",
-        "shift": "shift_semitones",
-        "fb": "feedback",
-    },
-    "supermassive_reverb": {
-        "wet": "wet",
-        "dry": "dry",
-        "rt60": "rt60_sec",
-        "shift": "shift_semitones",
-        "fb": "feedback",
-    },
-    "console_strip": {
-        "hpf": "hpf_hz",
-        "lpf": "lpf_hz",
-        "threshold": "threshold_db",
-        "ratio": "ratio",
-    },
-    "optical_leveler": {"threshold": "threshold_db", "attack": "attack_ms", "release": "release_ms"},
-    "multiband_saturator": {"drive": "drive_db", "mode": "style"},
-}
+@dataclass(frozen=True)
+class FXStageDescriptor:
+    """Declarative metadata and processor factory for one registered FXChain stage."""
+
+    name: str
+    factory: Callable[[dict[str, Any]], tuple[Any, bool]]
+    defaults: dict[str, Any] = field(default_factory=dict)
+    param_ranges: dict[str, tuple[float | None, float | None]] = field(default_factory=dict)
+    param_aliases: dict[str, str] = field(default_factory=dict)
+    category: str = "utility"
+    tags: tuple[str, ...] = ()
+    description: str = ""
+    presets: tuple[str, ...] = ()
+    has_internal_mix: bool = False
+    supports_sidechain_context: bool = False
+    sidechain_param: str | None = None
+
+    def build_processor(self, params: dict[str, Any]) -> tuple[Any, bool]:
+        """Build ``(processor, is_plugin)`` from ``defaults`` overlaid with ``params``."""
+        merged = dict(self.defaults)
+        merged.update(params)
+        return self.factory(merged)
+
+
+FX_STAGE_REGISTRY: dict[str, FXStageDescriptor] = {}
+
+
+def register_fx_stage(descriptor: FXStageDescriptor) -> FXStageDescriptor:
+    """Register a declarative :class:`FXStageDescriptor` in ``FX_STAGE_REGISTRY``."""
+    FX_STAGE_REGISTRY[descriptor.name] = descriptor
+    return descriptor
 
 
 class FXChain:
@@ -684,6 +623,38 @@ class FXChain:
     add_param_modulation = modulate_param
     automate_param = modulate_param
 
+    def _add_registered_stage(
+        self,
+        name: str,
+        params: dict[str, Any],
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix_override: float | None = None,
+    ) -> FXChain:
+        desc = FX_STAGE_REGISTRY[name]
+        merged = dict(desc.defaults)
+        merged.update(params)
+        processor, is_plugin = desc.factory(merged)
+        eff_mix = 1.0
+        if stage_mix is not None:
+            eff_mix = float(np.clip(float(stage_mix), 0.0, 1.0))
+        elif mix_override is not None and not desc.has_internal_mix:
+            eff_mix = float(np.clip(float(mix_override), 0.0, 1.0))
+        self._stages.append(
+            FXStage(
+                processor=processor,
+                is_plugin=is_plugin,
+                name=desc.name,
+                enabled=bool(enabled),
+                mix=eff_mix,
+                method_name=desc.name,
+                params=merged,
+                plugin_config=_capture_plugin_config(processor) if is_plugin else {},
+            )
+        )
+        return self
+
     def _add_parallel_stage(
         self,
         chains: Sequence[FXChain | Callable[[AudioBuffer], AudioBuffer] | None] | None,
@@ -718,20 +689,96 @@ class FXChain:
     ) -> FXChain:
         return self._add_parallel_stage(chains, weights, enabled=enabled, mix=mix)
 
-    def highpass(self, cutoff_hz: float = 80.0) -> FXChain:
-        return self.add_plugin(HighpassFilter(cutoff_frequency_hz=cutoff_hz))
+    def highpass(
+        self,
+        cutoff_hz: float = 80.0,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
+    ) -> FXChain:
+        """High-pass filter removing sub-bass rumble below ``cutoff_hz``."""
+        return self._add_registered_stage(
+            "highpass",
+            {"cutoff_hz": cutoff_hz},
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
+        )
 
-    def lowpass(self, cutoff_hz: float = 16000.0) -> FXChain:
-        return self.add_plugin(LowpassFilter(cutoff_frequency_hz=cutoff_hz))
+    def lowpass(
+        self,
+        cutoff_hz: float = 16000.0,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
+    ) -> FXChain:
+        """Low-pass filter rolling off highs above ``cutoff_hz``."""
+        return self._add_registered_stage(
+            "lowpass",
+            {"cutoff_hz": cutoff_hz},
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
+        )
 
-    def peak_eq(self, cutoff_hz: float, gain_db: float, q: float = 1.0) -> FXChain:
-        return self.add_plugin(PeakFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q))
+    def peak_eq(
+        self,
+        cutoff_hz: float,
+        gain_db: float,
+        q: float = 1.0,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
+    ) -> FXChain:
+        """Parametric peaking EQ bell filter."""
+        return self._add_registered_stage(
+            "peak_eq",
+            {"cutoff_hz": cutoff_hz, "gain_db": gain_db, "q": q},
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
+        )
 
-    def low_shelf(self, cutoff_hz: float, gain_db: float, q: float = 0.707) -> FXChain:
-        return self.add_plugin(LowShelfFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q))
+    def low_shelf(
+        self,
+        cutoff_hz: float,
+        gain_db: float,
+        q: float = 0.707,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
+    ) -> FXChain:
+        """Low-shelving EQ filter."""
+        return self._add_registered_stage(
+            "low_shelf",
+            {"cutoff_hz": cutoff_hz, "gain_db": gain_db, "q": q},
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
+        )
 
-    def high_shelf(self, cutoff_hz: float, gain_db: float, q: float = 0.707) -> FXChain:
-        return self.add_plugin(HighShelfFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q))
+    def high_shelf(
+        self,
+        cutoff_hz: float,
+        gain_db: float,
+        q: float = 0.707,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
+    ) -> FXChain:
+        """High-shelving EQ filter."""
+        return self._add_registered_stage(
+            "high_shelf",
+            {"cutoff_hz": cutoff_hz, "gain_db": gain_db, "q": q},
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
+        )
 
     def compressor(
         self,
@@ -739,14 +786,23 @@ class FXChain:
         ratio: float = 3.5,
         attack_ms: float = 8.0,
         release_ms: float = 90.0,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
     ) -> FXChain:
-        return self.add_plugin(
-            Compressor(
-                threshold_db=threshold_db,
-                ratio=ratio,
-                attack_ms=attack_ms,
-                release_ms=release_ms,
-            )
+        """Dynamic range compressor."""
+        return self._add_registered_stage(
+            "compressor",
+            {
+                "threshold_db": threshold_db,
+                "ratio": ratio,
+                "attack_ms": attack_ms,
+                "release_ms": release_ms,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
         )
 
     def chorus(
@@ -754,16 +810,34 @@ class FXChain:
         rate_hz: float = 1.0,
         depth: float = 0.2,
         mix: float = 0.2,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
     ) -> FXChain:
-        return self.add_plugin(Chorus(rate_hz=rate_hz, depth=depth, mix=mix))
+        """Stereo modulated chorus."""
+        return self._add_registered_stage(
+            "chorus",
+            {"rate_hz": rate_hz, "depth": depth, "mix": mix},
+            enabled=enabled,
+            stage_mix=stage_mix,
+        )
 
     def delay(
         self,
         delay_seconds: float = 0.25,
         feedback: float = 0.25,
         mix: float = 0.15,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
     ) -> FXChain:
-        return self.add_plugin(Delay(delay_seconds=delay_seconds, feedback=feedback, mix=mix))
+        """Stereo feedback delay."""
+        return self._add_registered_stage(
+            "delay",
+            {"delay_seconds": delay_seconds, "feedback": feedback, "mix": mix},
+            enabled=enabled,
+            stage_mix=stage_mix,
+        )
 
     def reverb(
         self,
@@ -772,25 +846,76 @@ class FXChain:
         wet_level: float = 0.25,
         dry_level: float = 0.85,
         width: float = 1.0,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
     ) -> FXChain:
-        return self.add_plugin(
-            Reverb(
-                room_size=room_size,
-                damping=damping,
-                wet_level=wet_level,
-                dry_level=dry_level,
-                width=width,
-            )
+        """Algorithmic Freeverb-style stereo reverb."""
+        return self._add_registered_stage(
+            "reverb",
+            {
+                "room_size": room_size,
+                "damping": damping,
+                "wet_level": wet_level,
+                "dry_level": dry_level,
+                "width": width,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
         )
 
-    def distortion(self, drive_db: float = 12.0) -> FXChain:
-        return self.add_plugin(Distortion(drive_db=drive_db))
+    def distortion(
+        self,
+        drive_db: float = 12.0,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
+    ) -> FXChain:
+        """Hyperbolic tangent overdrive distortion."""
+        return self._add_registered_stage(
+            "distortion",
+            {"drive_db": drive_db},
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
+        )
 
-    def gain(self, gain_db: float = 0.0) -> FXChain:
-        return self.add_plugin(Gain(gain_db=gain_db))
+    def gain(
+        self,
+        gain_db: float = 0.0,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
+    ) -> FXChain:
+        """Linear output gain trim in dB."""
+        return self._add_registered_stage(
+            "gain",
+            {"gain_db": gain_db},
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
+        )
 
-    def pitch_shift(self, semitones: float = 0.0) -> FXChain:
-        return self.add_plugin(PitchShift(semitones=semitones))
+    def pitch_shift(
+        self,
+        semitones: float = 0.0,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
+    ) -> FXChain:
+        """Pitch shifter in semitones."""
+        return self._add_registered_stage(
+            "pitch_shift",
+            {"semitones": semitones},
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
+        )
 
     def de_esser(
         self,
@@ -799,17 +924,24 @@ class FXChain:
         ratio: float = 6.0,
         attack_ms: float = 2.0,
         release_ms: float = 40.0,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
     ) -> FXChain:
         """Split-band Faust de-esser attenuating sibilance while preserving low/mid body."""
-        return self.add_stage(
-            lambda b: _run_faust_de_esser(
-                b,
-                freq_hz=freq_hz,
-                threshold_db=threshold_db,
-                ratio=ratio,
-                attack_ms=attack_ms,
-                release_ms=release_ms,
-            )
+        return self._add_registered_stage(
+            "de_esser",
+            {
+                "freq_hz": freq_hz,
+                "threshold_db": threshold_db,
+                "ratio": ratio,
+                "attack_ms": attack_ms,
+                "release_ms": release_ms,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
         )
 
     def convolution_reverb(
@@ -824,34 +956,80 @@ class FXChain:
         lp_hz: float = 7500.0,
         ir_path: str | Path | None = None,
         ir_name: str | None = None,
+        true_stereo: bool = True,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
     ) -> FXChain:
         """True stereo convolution reverb with Abbey Road wet-return filtering."""
-        return self.add_stage(
-            lambda b: convolve_reverb(
-                b,
-                preset=preset,
-                wet=wet,
-                dry=dry,
-                rt60_sec=rt60_sec,
-                pre_delay_ms=pre_delay_ms,
-                hp_hz=hp_hz,
-                lp_hz=lp_hz,
-                ir_path=ir_path,
-                ir_name=ir_name,
-            )
+        return self._add_registered_stage(
+            "convolution_reverb",
+            {
+                "preset": preset,
+                "wet": wet,
+                "dry": dry,
+                "rt60_sec": rt60_sec,
+                "pre_delay_ms": pre_delay_ms,
+                "hp_hz": hp_hz,
+                "lp_hz": lp_hz,
+                "ir_path": ir_path,
+                "ir_name": ir_name,
+                "true_stereo": true_stereo,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
         )
 
-    def mono_below(self, cutoff_hz: float = 120.0) -> FXChain:
+    def mono_below(
+        self,
+        cutoff_hz: float = 120.0,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
+    ) -> FXChain:
         """Collapse low frequencies below `cutoff_hz` to mono for tight sub phase coherence."""
-        return self.add_stage(lambda b: mono_below_hz(b, cutoff_hz=cutoff_hz))
+        return self._add_registered_stage(
+            "mono_below",
+            {"cutoff_hz": cutoff_hz},
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
+        )
 
-    def stereo_width(self, width: float = 1.2) -> FXChain:
+    def stereo_width(
+        self,
+        width: float = 1.2,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
+    ) -> FXChain:
         """Adjust Mid/Side stereo width (`0.0`=mono, `1.0`=original, `1.5`=wide)."""
-        return self.add_stage(lambda b: b.apply_width(width))
+        return self._add_registered_stage(
+            "stereo_width",
+            {"width": width},
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
+        )
 
-    def saturate(self, drive_db: float = 6.0, mix: float = 0.35) -> FXChain:
+    def saturate(
+        self,
+        drive_db: float = 6.0,
+        mix: float = 0.35,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+    ) -> FXChain:
         """Warm analog soft-clipping saturation with dry/wet blend."""
-        return self.add_stage(lambda b: analog_saturate(b, drive_db=drive_db, mix=mix))
+        return self._add_registered_stage(
+            "saturate",
+            {"drive_db": drive_db, "mix": mix},
+            enabled=enabled,
+            stage_mix=stage_mix,
+        )
 
     def ping_pong_delay(
         self,
@@ -860,17 +1038,22 @@ class FXChain:
         mix: float = 0.22,
         hp_hz: float = 300.0,
         lp_hz: float = 5500.0,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
     ) -> FXChain:
         """Filtered stereo ping-pong delay."""
-        return self.add_stage(
-            lambda b: ping_pong_delay(
-                b,
-                delay_seconds=delay_seconds,
-                feedback=feedback,
-                mix=mix,
-                hp_hz=hp_hz,
-                lp_hz=lp_hz,
-            )
+        return self._add_registered_stage(
+            "ping_pong_delay",
+            {
+                "delay_seconds": delay_seconds,
+                "feedback": feedback,
+                "mix": mix,
+                "hp_hz": hp_hz,
+                "lp_hz": lp_hz,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
         )
 
     def tempo_delay(
@@ -881,12 +1064,22 @@ class FXChain:
         feedback: float = 0.35,
         ping_pong: bool = True,
         mix: float = 0.25,
+        enabled: bool = True,
+        stage_mix: float | None = None,
     ) -> FXChain:
         """Tempo-synced delay using vibewhl note notation (`'8n.'`, `'16n'`, `'4n'`)."""
-        sec = _ext_fx.note_value_to_seconds(note, bpm)
-        if ping_pong:
-            return self.ping_pong_delay(delay_seconds=sec, feedback=feedback, mix=mix)
-        return self.delay(delay_seconds=sec, feedback=feedback, mix=mix)
+        return self._add_registered_stage(
+            "tempo_delay",
+            {
+                "note": note,
+                "bpm": bpm,
+                "feedback": feedback,
+                "ping_pong": ping_pong,
+                "mix": mix,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
+        )
 
     def eq3(
         self,
@@ -896,13 +1089,23 @@ class FXChain:
         *,
         low_hz: float = 250.0,
         high_hz: float = 3500.0,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
     ) -> FXChain:
         """3-band EQ with adjustable crossover points (vibewhl `eq` / crossover EQ)."""
-        mid_hz = float(np.sqrt(max(20.0, low_hz) * max(100.0, high_hz)))
-        return (
-            self.low_shelf(low_hz, low_db)
-            .peak_eq(mid_hz, mid_db, q=0.7)
-            .high_shelf(high_hz, high_db)
+        return self._add_registered_stage(
+            "eq3",
+            {
+                "low_db": low_db,
+                "mid_db": mid_db,
+                "high_db": high_db,
+                "low_hz": low_hz,
+                "high_hz": high_hz,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
         )
 
     def phaser(
@@ -911,19 +1114,33 @@ class FXChain:
         depth: float = 0.6,
         feedback: float = 0.35,
         mix: float = 0.5,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
     ) -> FXChain:
         """Sweeping notch phaser (vibewhl `phaser`)."""
-        return self.add_plugin(Phaser(rate_hz=rate_hz, depth=depth, feedback=feedback, mix=mix))
+        return self._add_registered_stage(
+            "phaser",
+            {"rate_hz": rate_hz, "depth": depth, "feedback": feedback, "mix": mix},
+            enabled=enabled,
+            stage_mix=stage_mix,
+        )
 
     def bitcrusher(
         self,
         bits: float = 8.0,
         sample_rate_div: int = 1,
         mix: float = 0.5,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
     ) -> FXChain:
         """Bit-depth and sample-rate crusher (vibewhl `bitcrusher` / bitcrush)."""
-        return self.add_stage(
-            lambda b: _ext_fx.bitcrusher(b, bits=bits, sample_rate_div=sample_rate_div, mix=mix)
+        return self._add_registered_stage(
+            "bitcrusher",
+            {"bits": bits, "sample_rate_div": sample_rate_div, "mix": mix},
+            enabled=enabled,
+            stage_mix=stage_mix,
         )
 
     def tremolo(
@@ -931,12 +1148,18 @@ class FXChain:
         rate_hz: float = 4.0,
         depth: float = 0.5,
         stereo_phase_deg: float = 0.0,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
     ) -> FXChain:
         """Amplitude tremolo (vibewhl `tremolo`)."""
-        return self.add_stage(
-            lambda b: _ext_fx.tremolo(
-                b, rate_hz=rate_hz, depth=depth, stereo_phase_deg=stereo_phase_deg
-            )
+        return self._add_registered_stage(
+            "tremolo",
+            {"rate_hz": rate_hz, "depth": depth, "stereo_phase_deg": stereo_phase_deg},
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
         )
 
     def flanger(
@@ -946,17 +1169,22 @@ class FXChain:
         delay_ms: float = 2.0,
         feedback: float = 0.35,
         mix: float = 0.5,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
     ) -> FXChain:
         """Stereo flanger (stereo flanger)."""
-        return self.add_stage(
-            lambda b: _ext_fx.flanger(
-                b,
-                rate_hz=rate_hz,
-                depth_ms=depth_ms,
-                delay_ms=delay_ms,
-                feedback=feedback,
-                mix=mix,
-            )
+        return self._add_registered_stage(
+            "flanger",
+            {
+                "rate_hz": rate_hz,
+                "depth_ms": depth_ms,
+                "delay_ms": delay_ms,
+                "feedback": feedback,
+                "mix": mix,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
         )
 
     def lofi(
@@ -965,10 +1193,17 @@ class FXChain:
         tone: float = 0.45,
         noise: float = 0.15,
         mix: float = 1.0,
+        *,
+        seed: int = 0x5EED,
+        enabled: bool = True,
+        stage_mix: float | None = None,
     ) -> FXChain:
         """Vintage tape wobble + band-limiting + vinyl noise (vibewhl `lofi`)."""
-        return self.add_stage(
-            lambda b: _ext_fx.lofi(b, wow=wow, tone=tone, noise=noise, mix=mix)
+        return self._add_registered_stage(
+            "lofi",
+            {"wow": wow, "tone": tone, "noise": noise, "mix": mix, "seed": seed},
+            enabled=enabled,
+            stage_mix=stage_mix,
         )
 
     def resonant_filter(
@@ -976,10 +1211,18 @@ class FXChain:
         mode: Literal["lowpass", "highpass", "bandpass"] = "lowpass",
         cutoff_hz: float = 1200.0,
         q: float = 1.5,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
     ) -> FXChain:
         """Resonant LP/HP/BP filter (vibewhl `filter` / dual filter)."""
-        return self.add_stage(
-            lambda b: _ext_fx.resonant_filter(b, mode=mode, cutoff_hz=cutoff_hz, q=q)
+        return self._add_registered_stage(
+            "resonant_filter",
+            {"mode": mode, "cutoff_hz": cutoff_hz, "q": q},
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
         )
 
     def bass_booster(
@@ -987,10 +1230,18 @@ class FXChain:
         freq_hz: float = 100.0,
         gain_db: float = 6.0,
         ratio: float = 2.0,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
     ) -> FXChain:
         """Low-band harmonic bass booster (bass booster)."""
-        return self.add_stage(
-            lambda b: _ext_fx.bass_booster(b, freq_hz=freq_hz, gain_db=gain_db, ratio=ratio)
+        return self._add_registered_stage(
+            "bass_booster",
+            {"freq_hz": freq_hz, "gain_db": gain_db, "ratio": ratio},
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
         )
 
     def waveshaper(
@@ -998,10 +1249,16 @@ class FXChain:
         drive: float = 0.5,
         mode: Literal["tanh", "fold", "hard", "asym"] = "tanh",
         mix: float = 1.0,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
     ) -> FXChain:
         """Non-linear waveshaper distortion (waveshaper)."""
-        return self.add_stage(
-            lambda b: _ext_fx.waveshaper(b, drive=drive, mode=mode, mix=mix)
+        return self._add_registered_stage(
+            "waveshaper",
+            {"drive": drive, "mode": mode, "mix": mix},
+            enabled=enabled,
+            stage_mix=stage_mix,
         )
 
     def slew_distortion(
@@ -1009,10 +1266,16 @@ class FXChain:
         max_slew: float = 0.15,
         drive: float = 1.5,
         mix: float = 1.0,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
     ) -> FXChain:
         """Slew-rate limiter distortion (slew distortion)."""
-        return self.add_stage(
-            lambda b: _ext_fx.slew_distortion(b, max_slew=max_slew, drive=drive, mix=mix)
+        return self._add_registered_stage(
+            "slew_distortion",
+            {"max_slew": max_slew, "drive": drive, "mix": mix},
+            enabled=enabled,
+            stage_mix=stage_mix,
         )
 
     def lomm(
@@ -1022,17 +1285,24 @@ class FXChain:
         high_hz: float = 2500.0,
         up_ratio: float = 4.0,
         down_ratio: float = 4.0,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
     ) -> FXChain:
-        """upward/downward 3-band upward/downward multiband dynamics (multiband dynamics)."""
-        return self.add_stage(
-            lambda b: _ext_fx.lomm(
-                b,
-                depth=depth,
-                low_hz=low_hz,
-                high_hz=high_hz,
-                up_ratio=up_ratio,
-                down_ratio=down_ratio,
-            )
+        """3-band upward/downward multiband dynamics (OTT-style)."""
+        return self._add_registered_stage(
+            "lomm",
+            {
+                "depth": depth,
+                "low_hz": low_hz,
+                "high_hz": high_hz,
+                "up_ratio": up_ratio,
+                "down_ratio": down_ratio,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
         )
 
     def dispersion(
@@ -1040,20 +1310,34 @@ class FXChain:
         freq_hz: float = 800.0,
         stages: int = 8,
         amount: float = 0.7,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
     ) -> FXChain:
         """Cascaded allpass phase disperser (allpass dispersion)."""
-        return self.add_stage(
-            lambda b: _ext_fx.dispersion(b, freq_hz=freq_hz, stages=stages, amount=amount)
+        return self._add_registered_stage(
+            "dispersion",
+            {"freq_hz": freq_hz, "stages": stages, "amount": amount},
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
         )
 
     def frequency_shifter(
         self,
         shift_hz: float = 5.0,
         mix: float = 0.5,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
     ) -> FXChain:
         """Single-sideband Hilbert frequency shifter (SSB frequency shifter)."""
-        return self.add_stage(
-            lambda b: _ext_fx.frequency_shifter(b, shift_hz=shift_hz, mix=mix)
+        return self._add_registered_stage(
+            "frequency_shifter",
+            {"shift_hz": shift_hz, "mix": mix},
+            enabled=enabled,
+            stage_mix=stage_mix,
         )
 
     def stereo_matrix(
@@ -1062,10 +1346,18 @@ class FXChain:
         lr: float = 0.0,
         rl: float = 0.0,
         rr: float = 1.0,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
     ) -> FXChain:
         """2x2 stereo channel routing matrix (stereo matrix)."""
-        return self.add_stage(
-            lambda b: _ext_fx.stereo_matrix(b, ll=ll, lr=lr, rl=rl, rr=rr)
+        return self._add_registered_stage(
+            "stereo_matrix",
+            {"ll": ll, "lr": lr, "rl": rl, "rr": rr},
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
         )
 
     def multitap_echo(
@@ -1073,10 +1365,16 @@ class FXChain:
         taps_ms: Sequence[float] = (120.0, 240.0, 360.0),
         gains: Sequence[float] = (0.5, 0.35, 0.2),
         mix: float = 0.3,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
     ) -> FXChain:
         """Multi-tap stereo delay (multitap echo)."""
-        return self.add_stage(
-            lambda b: _ext_fx.multitap_echo(b, taps_ms=taps_ms, gains=gains, mix=mix)
+        return self._add_registered_stage(
+            "multitap_echo",
+            {"taps_ms": tuple(taps_ms), "gains": tuple(gains), "mix": mix},
+            enabled=enabled,
+            stage_mix=stage_mix,
         )
 
     def auto_pan(
@@ -1087,12 +1385,23 @@ class FXChain:
         rate_hz: float | None = None,
         depth: float = 0.85,
         phase_deg: float = 0.0,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
     ) -> FXChain:
         """Tempo-synced stereo pendulum auto-panner."""
-        return self.add_stage(
-            lambda b: _ext_fx.auto_pan(
-                b, bpm=bpm, note=note, rate_hz=rate_hz, depth=depth, phase_deg=phase_deg
-            )
+        return self._add_registered_stage(
+            "auto_pan",
+            {
+                "bpm": bpm,
+                "note": note,
+                "rate_hz": rate_hz,
+                "depth": depth,
+                "phase_deg": phase_deg,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
         )
 
     def tape_stop(
@@ -1107,21 +1416,27 @@ class FXChain:
         mute_after: bool = False,
         silence_after_beats: float = 0.0,
         silence_after_sec: float = 0.0,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
     ) -> FXChain:
         """Vinyl brake / tape power-off pitch-down halt."""
-        return self.add_stage(
-            lambda b: _ext_fx.tape_stop(
-                b,
-                start_sec=start_sec,
-                duration_sec=duration_sec,
-                start_beat=start_beat,
-                duration_beats=duration_beats,
-                timeline=timeline,
-                curve=curve,
-                mute_after=mute_after,
-                silence_after_beats=silence_after_beats,
-                silence_after_sec=silence_after_sec,
-            )
+        return self._add_registered_stage(
+            "tape_stop",
+            {
+                "start_sec": start_sec,
+                "duration_sec": duration_sec,
+                "start_beat": start_beat,
+                "duration_beats": duration_beats,
+                "timeline": timeline,
+                "curve": curve,
+                "mute_after": mute_after,
+                "silence_after_beats": silence_after_beats,
+                "silence_after_sec": silence_after_sec,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
         )
 
     def stutter_glitch(
@@ -1135,20 +1450,24 @@ class FXChain:
         bits: float = 6.0,
         sample_rate_div: int = 4,
         mix: float = 1.0,
+        enabled: bool = True,
+        stage_mix: float | None = None,
     ) -> FXChain:
         """Glitch / bitcrush stutter fill within a beat window."""
-        return self.add_stage(
-            lambda b: _ext_fx.stutter_glitch(
-                b,
-                start_beat=start_beat,
-                duration_beats=duration_beats,
-                timeline=timeline,
-                slice_note=slice_note,
-                accelerate=accelerate,
-                bits=bits,
-                sample_rate_div=sample_rate_div,
-                mix=mix,
-            )
+        return self._add_registered_stage(
+            "stutter_glitch",
+            {
+                "start_beat": start_beat,
+                "duration_beats": duration_beats,
+                "timeline": timeline,
+                "slice_note": slice_note,
+                "accelerate": accelerate,
+                "bits": bits,
+                "sample_rate_div": sample_rate_div,
+                "mix": mix,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
         )
 
     def trance_gate(
@@ -1161,19 +1480,25 @@ class FXChain:
         attack_ms: float = 1.5,
         release_ms: float = 3.5,
         pattern: Sequence[float] | None = None,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
     ) -> FXChain:
         """Tempo-synced rhythmic gate/chopper."""
-        return self.add_stage(
-            lambda b: _ext_fx.trance_gate(
-                b,
-                bpm=bpm,
-                note=note,
-                duty=duty,
-                depth=depth,
-                attack_ms=attack_ms,
-                release_ms=release_ms,
-                pattern=pattern,
-            )
+        return self._add_registered_stage(
+            "trance_gate",
+            {
+                "bpm": bpm,
+                "note": note,
+                "duty": duty,
+                "depth": depth,
+                "attack_ms": attack_ms,
+                "release_ms": release_ms,
+                "pattern": pattern,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
         )
 
     def automated_filter(
@@ -1187,20 +1512,26 @@ class FXChain:
         q: float = 1.6,
         order: int = 2,
         hop: int = 512,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
     ) -> FXChain:
         """Click-free time-varying LP/HP/BP filter sweep driven by AutomationLane(s)."""
-        return self.add_stage(
-            lambda b: _ext_fx.automated_filter(
-                b,
-                mode=mode,
-                cutoff_lane=cutoff_lane,
-                timeline=timeline,
-                high_cutoff_lane=high_cutoff_lane,
-                mix_lane=mix_lane,
-                q=q,
-                order=order,
-                hop=hop,
-            )
+        return self._add_registered_stage(
+            "automated_filter",
+            {
+                "mode": mode,
+                "cutoff_lane": cutoff_lane,
+                "timeline": timeline,
+                "high_cutoff_lane": high_cutoff_lane,
+                "mix_lane": mix_lane,
+                "q": q,
+                "order": order,
+                "hop": hop,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
         )
 
     def hard_cut(
@@ -1210,12 +1541,22 @@ class FXChain:
         cut_beat: float | None = None,
         timeline: Timeline | None = None,
         fade_ms: float = 15.0,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
     ) -> FXChain:
         """Abruptly mute audio (including all reverb/delay tails) to exact digital silence (0.0)."""
-        return self.add_stage(
-            lambda b: _ext_fx.hard_cut(
-                b, cut_sec=cut_sec, cut_beat=cut_beat, timeline=timeline, fade_ms=fade_ms
-            )
+        return self._add_registered_stage(
+            "hard_cut",
+            {
+                "cut_sec": cut_sec,
+                "cut_beat": cut_beat,
+                "timeline": timeline,
+                "fade_ms": fade_ms,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
         )
 
     def windowed(
@@ -1226,17 +1567,23 @@ class FXChain:
         timeline: Timeline,
         fn: Callable[[AudioBuffer], AudioBuffer],
         fade_ms: float = 10.0,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
     ) -> FXChain:
         """Apply `fn` (an FXChain or callable) only within `[start_beat, end_beat)`."""
-        return self.add_stage(
-            lambda b: _ext_fx.windowed_fx(
-                b,
-                start_beat=start_beat,
-                end_beat=end_beat,
-                timeline=timeline,
-                fn=fn,
-                fade_ms=fade_ms,
-            )
+        return self._add_registered_stage(
+            "windowed",
+            {
+                "start_beat": start_beat,
+                "end_beat": end_beat,
+                "timeline": timeline,
+                "fn": fn,
+                "fade_ms": fade_ms,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
         )
 
     def dynamic_eq(
@@ -1250,22 +1597,14 @@ class FXChain:
         attack_ms: float = 8.0,
         release_ms: float = 90.0,
         trigger: AudioBuffer | None = None,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
     ) -> FXChain:
         """Dynamic EQ: attenuates a target band only when `trigger`/input has band energy above `threshold_db`."""
-        return self.add_stage(
-            lambda b: _ext_fx.dynamic_eq(
-                b,
-                freq_hz=freq_hz,
-                q=q,
-                threshold_db=threshold_db,
-                max_cut_db=max_cut_db,
-                ratio=ratio,
-                attack_ms=attack_ms,
-                release_ms=release_ms,
-                trigger=trigger,
-            ),
-            name="dynamic_eq",
-            params={
+        return self._add_registered_stage(
+            "dynamic_eq",
+            {
                 "freq_hz": freq_hz,
                 "q": q,
                 "threshold_db": threshold_db,
@@ -1275,6 +1614,9 @@ class FXChain:
                 "release_ms": release_ms,
                 "trigger": trigger,
             },
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
         )
 
     def transient_shaper(
@@ -1282,13 +1624,18 @@ class FXChain:
         attack: float = 0.35,
         sustain: float = 0.0,
         ceiling_db: float | None = None,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
     ) -> FXChain:
         """Level-independent differential-envelope transient shaper."""
-        from vibewhl.fx.studio_chains import transient_shaper
-
-        return self.add_stage(
-            lambda b: transient_shaper(b, attack=attack, sustain=sustain, ceiling_db=ceiling_db),
-            name="transient_shaper",
+        return self._add_registered_stage(
+            "transient_shaper",
+            {"attack": attack, "sustain": sustain, "ceiling_db": ceiling_db},
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
         )
 
     def console_strip(
@@ -1313,34 +1660,37 @@ class FXChain:
         knee_db: float = 6.0,
         makeup_db: float = 0.0,
         warmth: float = 0.0,
+        mix: float = 1.0,
+        enabled: bool = True,
+        stage_mix: float | None = None,
     ) -> FXChain:
         """Clean-room SSL/Harrison-style channel/bus strip."""
-        from vibewhl.fx.console import console_strip
-
-        return self.add_stage(
-            lambda b: console_strip(
-                b,
-                hpf_hz=hpf_hz,
-                lpf_hz=lpf_hz,
-                low_db=low_db,
-                low_mid_db=low_mid_db,
-                high_mid_db=high_mid_db,
-                high_db=high_db,
-                low_hz=low_hz,
-                low_mid_hz=low_mid_hz,
-                high_mid_hz=high_mid_hz,
-                high_hz=high_hz,
-                low_mid_q=low_mid_q,
-                high_mid_q=high_mid_q,
-                threshold_db=threshold_db,
-                ratio=ratio,
-                attack_ms=attack_ms,
-                release_ms=release_ms,
-                knee_db=knee_db,
-                makeup_db=makeup_db,
-                warmth=warmth,
-            ),
-            name="console_strip",
+        return self._add_registered_stage(
+            "console_strip",
+            {
+                "hpf_hz": hpf_hz,
+                "lpf_hz": lpf_hz,
+                "low_db": low_db,
+                "low_mid_db": low_mid_db,
+                "high_mid_db": high_mid_db,
+                "high_db": high_db,
+                "low_hz": low_hz,
+                "low_mid_hz": low_mid_hz,
+                "high_mid_hz": high_mid_hz,
+                "high_hz": high_hz,
+                "low_mid_q": low_mid_q,
+                "high_mid_q": high_mid_q,
+                "threshold_db": threshold_db,
+                "ratio": ratio,
+                "attack_ms": attack_ms,
+                "release_ms": release_ms,
+                "knee_db": knee_db,
+                "makeup_db": makeup_db,
+                "warmth": warmth,
+                "mix": mix,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
         )
 
     def optical_leveler(
@@ -1355,24 +1705,25 @@ class FXChain:
         mode: Literal["compress", "limit"] = "compress",
         mix: float = 1.0,
         harmonics: float = 0.15,
+        enabled: bool = True,
+        stage_mix: float | None = None,
     ) -> FXChain:
         """Program-dependent LA-2A-style optical leveler."""
-        from vibewhl.fx.dynamics import optical_leveler
-
-        return self.add_stage(
-            lambda b: optical_leveler(
-                b,
-                threshold_db=threshold_db,
-                ratio=ratio,
-                attack_ms=attack_ms,
-                release_ms=release_ms,
-                slow_release_ms=slow_release_ms,
-                makeup_db=makeup_db,
-                mode=mode,
-                mix=mix,
-                harmonics=harmonics,
-            ),
-            name="optical_leveler",
+        return self._add_registered_stage(
+            "optical_leveler",
+            {
+                "threshold_db": threshold_db,
+                "ratio": ratio,
+                "attack_ms": attack_ms,
+                "release_ms": release_ms,
+                "slow_release_ms": slow_release_ms,
+                "makeup_db": makeup_db,
+                "mode": mode,
+                "mix": mix,
+                "harmonics": harmonics,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
         )
 
     def multiband_saturator(
@@ -1384,21 +1735,22 @@ class FXChain:
         mix: float = 1.0,
         oversample: int = 2,
         auto_gain: bool = True,
+        enabled: bool = True,
+        stage_mix: float | None = None,
     ) -> FXChain:
         """4-band Linkwitz-Riley crossover saturator with soxr oversampling."""
-        from vibewhl.fx.saturation import multiband_saturator
-
-        return self.add_stage(
-            lambda b: multiband_saturator(
-                b,
-                crossover_hz=crossover_hz,
-                style=style,
-                drive_db=drive_db,
-                mix=mix,
-                oversample=oversample,
-                auto_gain=auto_gain,
-            ),
-            name="multiband_saturator",
+        return self._add_registered_stage(
+            "multiband_saturator",
+            {
+                "crossover_hz": tuple(crossover_hz),
+                "style": style,
+                "drive_db": drive_db,
+                "mix": mix,
+                "oversample": oversample,
+                "auto_gain": auto_gain,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
         )
 
     def shimmer_reverb(
@@ -1412,23 +1764,26 @@ class FXChain:
         feedback: float = 0.55,
         hp_hz: float = 180.0,
         lp_hz: float = 8500.0,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
     ) -> FXChain:
         """Shimmer / supermassive lush pitch-shifted feedback reverb."""
-        from vibewhl.fx.reverb import shimmer_reverb
-
-        return self.add_stage(
-            lambda b: shimmer_reverb(
-                b,
-                preset=preset,
-                wet=wet,
-                dry=dry,
-                rt60_sec=rt60_sec,
-                shift_semitones=shift_semitones,
-                feedback=feedback,
-                hp_hz=hp_hz,
-                lp_hz=lp_hz,
-            ),
-            name="shimmer_reverb",
+        return self._add_registered_stage(
+            "shimmer_reverb",
+            {
+                "preset": preset,
+                "wet": wet,
+                "dry": dry,
+                "rt60_sec": rt60_sec,
+                "shift_semitones": shift_semitones,
+                "feedback": feedback,
+                "hp_hz": hp_hz,
+                "lp_hz": lp_hz,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
         )
 
     def supermassive_reverb(
@@ -1442,23 +1797,234 @@ class FXChain:
         feedback: float = 0.55,
         hp_hz: float = 180.0,
         lp_hz: float = 8500.0,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
     ) -> FXChain:
         """Supermassive wall-of-sound shimmer reverb."""
-        from vibewhl.fx.reverb import supermassive_reverb as _supermassive_reverb
+        return self._add_registered_stage(
+            "supermassive_reverb",
+            {
+                "preset": preset,
+                "wet": wet,
+                "dry": dry,
+                "rt60_sec": rt60_sec,
+                "shift_semitones": shift_semitones,
+                "feedback": feedback,
+                "hp_hz": hp_hz,
+                "lp_hz": lp_hz,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
+        )
 
-        return self.add_stage(
-            lambda b: _supermassive_reverb(
-                b,
-                preset=preset,
-                wet=wet,
-                dry=dry,
-                rt60_sec=rt60_sec,
-                shift_semitones=shift_semitones,
-                feedback=feedback,
-                hp_hz=hp_hz,
-                lp_hz=lp_hz,
-            ),
-            name="supermassive_reverb",
+    def future_bass_wobble(
+        self,
+        *,
+        segments: Sequence[tuple[float, float, float, str, float, float, float]],
+        timeline: Timeline,
+        q: float = 1.1,
+        hop: int = 64,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
+    ) -> FXChain:
+        """Tempo-synced future-bass LFO lowpass wobble filter."""
+        return self._add_registered_stage(
+            "future_bass_wobble",
+            {"segments": list(segments), "timeline": timeline, "q": q, "hop": hop},
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
+        )
+
+    def sidechain_duck(
+        self,
+        trigger: AudioBuffer | None = None,
+        *,
+        threshold_db: float = -24.0,
+        ratio: float = 6.0,
+        attack_ms: float = 5.0,
+        release_ms: float = 120.0,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
+    ) -> FXChain:
+        """Duck audio using an explicit ``trigger`` or ``process(..., sidechain_trigger=...)`` key."""
+        return self._add_registered_stage(
+            "sidechain_duck",
+            {
+                "trigger": trigger,
+                "threshold_db": threshold_db,
+                "ratio": ratio,
+                "attack_ms": attack_ms,
+                "release_ms": release_ms,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
+        )
+
+    def parallel_saturate(
+        self,
+        drive_db: float = 14.0,
+        mix: float = 0.25,
+        *,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+    ) -> FXChain:
+        """Blend unity-RMS soft-clipped parallel saturation back into the signal."""
+        return self._add_registered_stage(
+            "parallel_saturate",
+            {"drive_db": drive_db, "mix": mix},
+            enabled=enabled,
+            stage_mix=stage_mix,
+        )
+
+    def dynamic_vocal_pocket(
+        self,
+        vocal: AudioBuffer | None = None,
+        *,
+        threshold_db: float = -24.0,
+        ratio: float = 3.0,
+        attack_ms: float = 10.0,
+        release_ms: float = 140.0,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
+    ) -> FXChain:
+        """Gently duck an instrumental bus whenever a vocal key buffer is active."""
+        return self._add_registered_stage(
+            "dynamic_vocal_pocket",
+            {
+                "vocal": vocal,
+                "threshold_db": threshold_db,
+                "ratio": ratio,
+                "attack_ms": attack_ms,
+                "release_ms": release_ms,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
+        )
+
+    def multiband_sidechain_duck(
+        self,
+        trigger: AudioBuffer | None = None,
+        *,
+        threshold_db: float = -24.0,
+        ratio: float = 4.0,
+        max_depth_db: float = 9.0,
+        attack_ms: float = 3.0,
+        release_ms: float = 95.0,
+        low_hz: float | None = None,
+        high_hz: float | None = None,
+        key_hp_hz: float | None = None,
+        key_lp_hz: float | None = None,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
+    ) -> FXChain:
+        """Full-band or multiband envelope-follower sidechain ducker with optional key filtering."""
+        return self._add_registered_stage(
+            "multiband_sidechain_duck",
+            {
+                "trigger": trigger,
+                "threshold_db": threshold_db,
+                "ratio": ratio,
+                "max_depth_db": max_depth_db,
+                "attack_ms": attack_ms,
+                "release_ms": release_ms,
+                "low_hz": low_hz,
+                "high_hz": high_hz,
+                "key_hp_hz": key_hp_hz,
+                "key_lp_hz": key_lp_hz,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
+        )
+
+    def master_bus(
+        self,
+        *,
+        target_lufs: float = -10.5,
+        ceiling_dbtp: float = -1.0,
+        tolerance_lufs: float = 0.15,
+        max_iters: int = 16,
+        look: str | Any | None = None,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
+    ) -> FXChain:
+        """Iterative LUFS + 4x oversampled true-peak mastering bus."""
+        return self._add_registered_stage(
+            "master_bus",
+            {
+                "target_lufs": target_lufs,
+                "ceiling_dbtp": ceiling_dbtp,
+                "tolerance_lufs": tolerance_lufs,
+                "max_iters": max_iters,
+                "look": look,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
+        )
+
+    def ducked_dark_echo(
+        self,
+        *,
+        bpm: float = 120.0,
+        note: str = "4n",
+        feedback: float = 0.35,
+        mix: float = 0.25,
+        hp_hz: float = 280.0,
+        lp_hz: float = 6000.0,
+        duck_amount: float = 0.40,
+        wet_only: bool = False,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+    ) -> FXChain:
+        """Tempo-synced dark filtered ping-pong echo that ducks cleanly under the dry signal."""
+        return self._add_registered_stage(
+            "ducked_dark_echo",
+            {
+                "bpm": bpm,
+                "note": note,
+                "feedback": feedback,
+                "mix": mix,
+                "hp_hz": hp_hz,
+                "lp_hz": lp_hz,
+                "duck_amount": duck_amount,
+                "wet_only": wet_only,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
+        )
+
+    def de_harsh_eq(
+        self,
+        *,
+        harsh_cut_db: float = -3.0,
+        mud_cut_db: float = -1.8,
+        cymbal_tame_db: float = -2.0,
+        enabled: bool = True,
+        stage_mix: float | None = None,
+        mix: float | None = None,
+    ) -> FXChain:
+        """Studio anti-harshness EQ carving 300 Hz mud, 2.8 kHz fatigue, and 9.5 kHz fizz."""
+        return self._add_registered_stage(
+            "de_harsh_eq",
+            {
+                "harsh_cut_db": harsh_cut_db,
+                "mud_cut_db": mud_cut_db,
+                "cymbal_tame_db": cymbal_tame_db,
+            },
+            enabled=enabled,
+            stage_mix=stage_mix,
+            mix_override=mix,
         )
 
     @staticmethod
@@ -1481,22 +2047,27 @@ class FXChain:
     ) -> AudioBuffer:
         if not stage.enabled or stage.mix <= 0.0 or current.num_samples == 0:
             return current
+        desc = FX_STAGE_REGISTRY.get(stage.method_name or stage.name)
         if (
             sidechain_trigger is not None
-            and stage.name == "dynamic_eq"
-            and stage.params.get("trigger") is None
+            and desc is not None
+            and desc.supports_sidechain_context
+            and desc.sidechain_param is not None
+            and stage.params.get(desc.sidechain_param) is None
         ):
-            wet = _ext_fx.dynamic_eq(
-                current,
-                freq_hz=float(stage.params.get("freq_hz", 3200.0)),
-                q=float(stage.params.get("q", 1.4)),
-                threshold_db=float(stage.params.get("threshold_db", -24.0)),
-                max_cut_db=float(stage.params.get("max_cut_db", 5.0)),
-                ratio=float(stage.params.get("ratio", 3.0)),
-                attack_ms=float(stage.params.get("attack_ms", 8.0)),
-                release_ms=float(stage.params.get("release_ms", 90.0)),
-                trigger=sidechain_trigger,
+            bound_params = dict(stage.params)
+            bound_params[desc.sidechain_param] = sidechain_trigger
+            processor, is_plugin = desc.build_processor(bound_params)
+            temp = FXStage(
+                processor=processor,
+                is_plugin=is_plugin,
+                name=stage.name,
+                enabled=True,
+                mix=1.0,
+                method_name=stage.method_name,
+                params=bound_params,
             )
+            wet = temp.process_wet(current)
             return self._apply_stage_mix(stage, current, wet)
         return stage.process(current)
 
@@ -1505,6 +2076,8 @@ class FXChain:
         stage: FXStage,
         current: AudioBuffer,
         curves: dict[str, np.ndarray],
+        *,
+        sidechain_trigger: AudioBuffer | None = None,
     ) -> AudioBuffer:
         n = current.num_samples
         if n == 0 or not stage.enabled or stage.mix <= 0.0:
@@ -1531,12 +2104,12 @@ class FXChain:
             elif not varying:
                 try:
                     temp = stage.fresh_stage(const_overrides)
-                    wet = self._process_stage(temp, current)
+                    wet = self._process_stage(temp, current, sidechain_trigger=sidechain_trigger)
                     return self._apply_stage_mix(stage, current, wet)
                 except (KeyError, ValueError, TypeError, RuntimeError):
                     pass
         if not varying:
-            return self._process_stage(stage, current)
+            return self._process_stage(stage, current, sidechain_trigger=sidechain_trigger)
 
         # Pedalboard Delay is stateful. Rebuilding a processor for overlapping
         # modulation blocks resets its delay line and drops all feedback repeats.
@@ -1627,10 +2200,10 @@ class FXChain:
                 temp = stage.fresh_stage(overrides)
                 temp.enabled = True
                 temp.mix = 1.0  # original stage mix is applied once by _apply_stage_mix
-                wet = self._process_stage(temp, current)
+                wet = self._process_stage(temp, current, sidechain_trigger=sidechain_trigger)
                 return self._apply_stage_mix(stage, current, wet)
             except (KeyError, ValueError, TypeError, RuntimeError):
-                return self._process_stage(stage, current)
+                return self._process_stage(stage, current, sidechain_trigger=sidechain_trigger)
 
         block = 2 * hop
         pad_in = np.zeros((2, hop + n + hop), dtype=np.float32)
@@ -1667,7 +2240,9 @@ class FXChain:
                                 temp_stage.set_param(str(_rk), float(_val))
                         else:
                             temp_stage.set_param(str(_rk), float(_val))
-                wet_buf = self._process_stage(temp_stage, AudioBuffer(seg.copy()))
+                wet_buf = self._process_stage(
+                    temp_stage, AudioBuffer(seg.copy()), sidechain_trigger=sidechain_trigger
+                )
                 wet = wet_buf.data.astype(np.float32)
             except (KeyError, ValueError, TypeError, RuntimeError):
                 wet = (
@@ -1788,7 +2363,9 @@ class FXChain:
                 if stage.mix <= 0.0:
                     continue
                 _flush_pb()
-                current = self._process_stage_modulated(stage, current, compiled[idx])
+                current = self._process_stage_modulated(
+                    stage, current, compiled[idx], sidechain_trigger=sidechain_trigger
+                )
                 continue
             if stage.mix <= 0.0:
                 continue
@@ -1858,95 +2435,1527 @@ FXChain.add_parallel = _parallel_descriptor  # type: ignore[attr-defined]
 FXChain.split_parallel = _parallel_descriptor  # type: ignore[attr-defined]
 
 
-# Keep original unwrapped stage methods for rebuilding parameterized stage processors.
-_ORIGINAL_METHODS: dict[str, Callable[..., Any]] = {}
+# ------------------------------------------------------------------ Declarative Stage Registry
 
 
-def _build_method_processor(method_name: str, params: dict[str, Any]) -> Any:
-    fresh = FXChain()
-    if method_name == "parallel":
-        fresh._add_parallel_stage(
-            params.get("chains"),
-            params.get("weights"),
+def _make_eq3_processor(p: dict[str, Any]) -> tuple[Callable[[AudioBuffer], AudioBuffer], bool]:
+    low_hz = float(p["low_hz"])
+    high_hz = float(p["high_hz"])
+    mid_hz = float(np.sqrt(max(20.0, low_hz) * max(100.0, high_hz)))
+    board = Pedalboard(
+        [
+            LowShelfFilter(cutoff_frequency_hz=low_hz, gain_db=float(p["low_db"]), q=0.707),
+            PeakFilter(cutoff_frequency_hz=mid_hz, gain_db=float(p["mid_db"]), q=0.7),
+            HighShelfFilter(cutoff_frequency_hz=high_hz, gain_db=float(p["high_db"]), q=0.707),
+        ]
+    )
+
+    def _run_eq3(buf: AudioBuffer) -> AudioBuffer:
+        if buf.num_samples == 0:
+            return AudioBuffer.silence(0)
+        out = board(buf.data, SAMPLE_RATE).astype(np.float32)
+        return AudioBuffer(out).pad_or_trim(buf.num_samples)
+
+    return _run_eq3, False
+
+
+def _make_tempo_delay_processor(p: dict[str, Any]) -> tuple[Any, bool]:
+    sec = _ext_fx.note_value_to_seconds(str(p["note"]), float(p["bpm"]))
+    fb = float(p["feedback"])
+    mix_val = float(p["mix"])
+    if bool(p["ping_pong"]):
+        return (
+            lambda b: ping_pong_delay(b, delay_seconds=sec, feedback=fb, mix=mix_val),
+            False,
         )
-        return fresh._stages[0].processor
-    orig = _ORIGINAL_METHODS[method_name]
-    orig(fresh, **params)
-    if not fresh._stages:
-        raise RuntimeError(f"FXChain.{method_name} did not create a stage")
-    return fresh._stages[0].processor
+    return Delay(delay_seconds=sec, feedback=fb, mix=mix_val), True
 
 
-_NON_STAGE_METHODS = {
-    "add_plugin",
-    "add_stage",
-    "process",
-    "get_stage",
-    "set_stage",
-    "set_enabled",
-    "set_mix",
-    "set_stage_param",
-    "set_stage_enabled",
-    "set_stage_mix",
-    "configure_stage",
-    "modulate_param",
-    "modulate",
-    "add_param_modulation",
-    "automate_param",
-    "parallel",
-    "add_parallel",
-    "split_parallel",
-    "_parallel",
-    "_add_parallel_stage",
-    "stages",
-    "_resolve_stage_index",
-    "_infer_name",
-    "_process_stage",
-    "_process_stage_modulated",
-    "_compile_param_curves",
-}
+def _make_transient_shaper_processor(p: dict[str, Any]) -> tuple[Callable[[AudioBuffer], AudioBuffer], bool]:
+    from vibewhl.fx.studio_chains import transient_shaper as _transient_shaper
+
+    return (
+        lambda b: _transient_shaper(
+            b,
+            attack=float(p["attack"]),
+            sustain=float(p["sustain"]),
+            ceiling_db=p["ceiling_db"],
+        ),
+        False,
+    )
 
 
-def _wrap_stage_methods() -> None:
-    for name, attr in list(FXChain.__dict__.items()):
-        if name.startswith("_") or name in _NON_STAGE_METHODS:
-            continue
-        if not inspect.isfunction(attr):
-            continue
-        _ORIGINAL_METHODS[name] = attr
-        sig = inspect.signature(attr)
-        has_internal_mix = "mix" in sig.parameters
+def _make_console_strip_processor(p: dict[str, Any]) -> tuple[Callable[[AudioBuffer], AudioBuffer], bool]:
+    from vibewhl.fx.console import console_strip as _console_strip
 
-        def make_wrapper(method_name: str, original: Callable[..., Any], signature: inspect.Signature, has_mix: bool):
-            @functools.wraps(original)
-            def wrapped(self: FXChain, *args: Any, **kwargs: Any) -> Any:
-                enabled = bool(kwargs.pop("enabled", True))
-                stage_mix = kwargs.pop("stage_mix", None)
-                if "mix" in kwargs and not has_mix and stage_mix is None:
-                    stage_mix = kwargs.pop("mix")
-                try:
-                    bound = signature.bind(self, *args, **kwargs)
-                    bound.apply_defaults()
-                    params = dict(bound.arguments)
-                    params.pop("self", None)
-                except TypeError:
-                    params = {}
-                before = len(self._stages)
-                result = original(self, *args, **kwargs)
-                for slot in self._stages[before:]:
-                    if slot.method_name is None:
-                        slot.method_name = method_name
-                        slot.name = method_name
-                        slot.params = dict(params)
-                    if not enabled:
-                        slot.enabled = False
-                    if stage_mix is not None:
-                        slot.mix = float(np.clip(float(stage_mix), 0.0, 1.0))
-                return result
-
-            return wrapped
-
-        setattr(FXChain, name, make_wrapper(name, attr, sig, has_internal_mix))
+    return (
+        lambda b: _console_strip(
+            b,
+            hpf_hz=float(p["hpf_hz"]),
+            lpf_hz=float(p["lpf_hz"]),
+            low_db=float(p["low_db"]),
+            low_mid_db=float(p["low_mid_db"]),
+            high_mid_db=float(p["high_mid_db"]),
+            high_db=float(p["high_db"]),
+            low_hz=float(p["low_hz"]),
+            low_mid_hz=float(p["low_mid_hz"]),
+            high_mid_hz=float(p["high_mid_hz"]),
+            high_hz=float(p["high_hz"]),
+            low_mid_q=float(p["low_mid_q"]),
+            high_mid_q=float(p["high_mid_q"]),
+            threshold_db=float(p["threshold_db"]),
+            ratio=float(p["ratio"]),
+            attack_ms=float(p["attack_ms"]),
+            release_ms=float(p["release_ms"]),
+            knee_db=float(p["knee_db"]),
+            makeup_db=float(p["makeup_db"]),
+            warmth=float(p["warmth"]),
+            mix=float(p["mix"]),
+        ),
+        False,
+    )
 
 
-_wrap_stage_methods()
+def _make_optical_leveler_processor(p: dict[str, Any]) -> tuple[Callable[[AudioBuffer], AudioBuffer], bool]:
+    from vibewhl.fx.dynamics import optical_leveler as _optical_leveler
+
+    return (
+        lambda b: _optical_leveler(
+            b,
+            threshold_db=float(p["threshold_db"]),
+            ratio=float(p["ratio"]),
+            attack_ms=float(p["attack_ms"]),
+            release_ms=float(p["release_ms"]),
+            slow_release_ms=float(p["slow_release_ms"]),
+            makeup_db=float(p["makeup_db"]),
+            mode=p["mode"],
+            mix=float(p["mix"]),
+            harmonics=float(p["harmonics"]),
+        ),
+        False,
+    )
+
+
+def _make_multiband_saturator_processor(p: dict[str, Any]) -> tuple[Callable[[AudioBuffer], AudioBuffer], bool]:
+    from vibewhl.fx.saturation import multiband_saturator as _multiband_saturator
+
+    return (
+        lambda b: _multiband_saturator(
+            b,
+            crossover_hz=p["crossover_hz"],
+            style=p["style"],
+            drive_db=float(p["drive_db"]),
+            mix=float(p["mix"]),
+            oversample=int(p["oversample"]),
+            auto_gain=bool(p["auto_gain"]),
+        ),
+        False,
+    )
+
+
+def _make_shimmer_reverb_processor(p: dict[str, Any]) -> tuple[Callable[[AudioBuffer], AudioBuffer], bool]:
+    from vibewhl.fx.reverb import shimmer_reverb as _shimmer_reverb
+
+    return (
+        lambda b: _shimmer_reverb(
+            b,
+            preset=str(p["preset"]),
+            wet=float(p["wet"]),
+            dry=float(p["dry"]),
+            rt60_sec=float(p["rt60_sec"]),
+            shift_semitones=float(p["shift_semitones"]),
+            feedback=float(p["feedback"]),
+            hp_hz=float(p["hp_hz"]),
+            lp_hz=float(p["lp_hz"]),
+        ),
+        False,
+    )
+
+
+def _make_supermassive_reverb_processor(p: dict[str, Any]) -> tuple[Callable[[AudioBuffer], AudioBuffer], bool]:
+    from vibewhl.fx.reverb import supermassive_reverb as _supermassive_reverb
+
+    return (
+        lambda b: _supermassive_reverb(
+            b,
+            preset=str(p["preset"]),
+            wet=float(p["wet"]),
+            dry=float(p["dry"]),
+            rt60_sec=float(p["rt60_sec"]),
+            shift_semitones=float(p["shift_semitones"]),
+            feedback=float(p["feedback"]),
+            hp_hz=float(p["hp_hz"]),
+            lp_hz=float(p["lp_hz"]),
+        ),
+        False,
+    )
+
+
+def _make_sidechain_duck_processor(p: dict[str, Any]) -> tuple[Callable[[AudioBuffer], AudioBuffer], bool]:
+    from vibewhl.fx.routing import sidechain_duck as _sidechain_duck
+
+    def _run(buf: AudioBuffer) -> AudioBuffer:
+        trig = p.get("trigger")
+        if trig is None:
+            return AudioBuffer(buf.data.copy())
+        return _sidechain_duck(
+            buf,
+            trig,
+            threshold_db=float(p["threshold_db"]),
+            ratio=float(p["ratio"]),
+            attack_ms=float(p["attack_ms"]),
+            release_ms=float(p["release_ms"]),
+        )
+
+    return _run, False
+
+
+def _make_parallel_saturate_processor(p: dict[str, Any]) -> tuple[Callable[[AudioBuffer], AudioBuffer], bool]:
+    from vibewhl.fx.routing import parallel_saturate as _parallel_saturate
+
+    return (
+        lambda b: _parallel_saturate(b, drive_db=float(p["drive_db"]), mix=float(p["mix"])),
+        False,
+    )
+
+
+def _make_dynamic_vocal_pocket_processor(p: dict[str, Any]) -> tuple[Callable[[AudioBuffer], AudioBuffer], bool]:
+    from vibewhl.fx.routing import dynamic_vocal_pocket as _dynamic_vocal_pocket
+
+    def _run(buf: AudioBuffer) -> AudioBuffer:
+        vocal = p.get("vocal")
+        if vocal is None:
+            return AudioBuffer(buf.data.copy())
+        return _dynamic_vocal_pocket(
+            buf,
+            vocal,
+            threshold_db=float(p["threshold_db"]),
+            ratio=float(p["ratio"]),
+            attack_ms=float(p["attack_ms"]),
+            release_ms=float(p["release_ms"]),
+        )
+
+    return _run, False
+
+
+def _make_multiband_sidechain_duck_processor(
+    p: dict[str, Any],
+) -> tuple[Callable[[AudioBuffer], AudioBuffer], bool]:
+    from vibewhl.fx.routing import multiband_sidechain_duck as _multiband_sidechain_duck
+
+    def _run(buf: AudioBuffer) -> AudioBuffer:
+        trig = p.get("trigger")
+        if trig is None:
+            return AudioBuffer(buf.data.copy())
+        return _multiband_sidechain_duck(
+            buf,
+            trig,
+            threshold_db=float(p["threshold_db"]),
+            ratio=float(p["ratio"]),
+            max_depth_db=float(p["max_depth_db"]),
+            attack_ms=float(p["attack_ms"]),
+            release_ms=float(p["release_ms"]),
+            low_hz=p["low_hz"],
+            high_hz=p["high_hz"],
+            key_hp_hz=p["key_hp_hz"],
+            key_lp_hz=p["key_lp_hz"],
+        )
+
+    return _run, False
+
+
+def _make_master_bus_processor(p: dict[str, Any]) -> tuple[Callable[[AudioBuffer], AudioBuffer], bool]:
+    from vibewhl.fx.master import master_bus as _master_bus
+
+    return (
+        lambda b: _master_bus(
+            b,
+            target_lufs=float(p["target_lufs"]),
+            ceiling_dbtp=float(p["ceiling_dbtp"]),
+            tolerance_lufs=float(p["tolerance_lufs"]),
+            max_iters=int(p["max_iters"]),
+            look=p["look"],
+        ),
+        False,
+    )
+
+
+def _make_ducked_dark_echo_processor(p: dict[str, Any]) -> tuple[Callable[[AudioBuffer], AudioBuffer], bool]:
+    from vibewhl.fx.studio_chains import ducked_dark_echo as _ducked_dark_echo
+
+    return (
+        lambda b: _ducked_dark_echo(
+            b,
+            bpm=float(p["bpm"]),
+            note=str(p["note"]),
+            feedback=float(p["feedback"]),
+            mix=float(p["mix"]),
+            hp_hz=float(p["hp_hz"]),
+            lp_hz=float(p["lp_hz"]),
+            duck_amount=float(p["duck_amount"]),
+            wet_only=bool(p["wet_only"]),
+        ),
+        False,
+    )
+
+
+def _make_de_harsh_eq_processor(p: dict[str, Any]) -> tuple[Callable[[AudioBuffer], AudioBuffer], bool]:
+    from vibewhl.fx.studio_chains import de_harsh_eq as _de_harsh_eq
+
+    return (
+        lambda b: _de_harsh_eq(
+            b,
+            harsh_cut_db=float(p["harsh_cut_db"]),
+            mud_cut_db=float(p["mud_cut_db"]),
+            cymbal_tame_db=float(p["cymbal_tame_db"]),
+        ),
+        False,
+    )
+
+
+def _register_builtin_stages() -> None:
+    _cutoff_aliases = {
+        "cutoff": "cutoff_hz",
+        "freq": "cutoff_hz",
+        "frequency": "cutoff_hz",
+        "cutoff_frequency_hz": "cutoff_hz",
+    }
+    _eq_aliases = {**_cutoff_aliases, "gain": "gain_db"}
+
+    descriptors: list[FXStageDescriptor] = [
+        FXStageDescriptor(
+            name="highpass",
+            factory=lambda p: (HighpassFilter(cutoff_frequency_hz=float(p["cutoff_hz"])), True),
+            defaults={"cutoff_hz": 80.0},
+            param_ranges={"cutoff_hz": (10.0, 20000.0)},
+            param_aliases=_cutoff_aliases,
+            category="filter",
+            tags=("eq", "filter"),
+            description="High-pass filter removing sub-bass rumble below cutoff_hz.",
+        ),
+        FXStageDescriptor(
+            name="lowpass",
+            factory=lambda p: (LowpassFilter(cutoff_frequency_hz=float(p["cutoff_hz"])), True),
+            defaults={"cutoff_hz": 16000.0},
+            param_ranges={"cutoff_hz": (20.0, 22000.0)},
+            param_aliases=_cutoff_aliases,
+            category="filter",
+            tags=("eq", "filter"),
+            description="Low-pass filter rolling off highs above cutoff_hz.",
+        ),
+        FXStageDescriptor(
+            name="peak_eq",
+            factory=lambda p: (
+                PeakFilter(
+                    cutoff_frequency_hz=float(p["cutoff_hz"]),
+                    gain_db=float(p["gain_db"]),
+                    q=float(p["q"]),
+                ),
+                True,
+            ),
+            defaults={"q": 1.0},
+            param_ranges={"cutoff_hz": (20.0, 20000.0), "gain_db": (-24.0, 24.0), "q": (0.1, 20.0)},
+            param_aliases=_eq_aliases,
+            category="eq",
+            tags=("eq",),
+            description="Parametric peaking EQ bell filter.",
+        ),
+        FXStageDescriptor(
+            name="low_shelf",
+            factory=lambda p: (
+                LowShelfFilter(
+                    cutoff_frequency_hz=float(p["cutoff_hz"]),
+                    gain_db=float(p["gain_db"]),
+                    q=float(p["q"]),
+                ),
+                True,
+            ),
+            defaults={"q": 0.707},
+            param_ranges={"cutoff_hz": (20.0, 20000.0), "gain_db": (-24.0, 24.0), "q": (0.1, 10.0)},
+            param_aliases=_eq_aliases,
+            category="eq",
+            tags=("eq",),
+            description="Low-shelving EQ filter.",
+        ),
+        FXStageDescriptor(
+            name="high_shelf",
+            factory=lambda p: (
+                HighShelfFilter(
+                    cutoff_frequency_hz=float(p["cutoff_hz"]),
+                    gain_db=float(p["gain_db"]),
+                    q=float(p["q"]),
+                ),
+                True,
+            ),
+            defaults={"q": 0.707},
+            param_ranges={"cutoff_hz": (20.0, 20000.0), "gain_db": (-24.0, 24.0), "q": (0.1, 10.0)},
+            param_aliases=_eq_aliases,
+            category="eq",
+            tags=("eq",),
+            description="High-shelving EQ filter.",
+        ),
+        FXStageDescriptor(
+            name="eq3",
+            factory=_make_eq3_processor,
+            defaults={
+                "low_db": 0.0,
+                "mid_db": 0.0,
+                "high_db": 0.0,
+                "low_hz": 250.0,
+                "high_hz": 3500.0,
+            },
+            param_ranges={
+                "low_db": (-24.0, 24.0),
+                "mid_db": (-24.0, 24.0),
+                "high_db": (-24.0, 24.0),
+                "low_hz": (20.0, 2000.0),
+                "high_hz": (1000.0, 16000.0),
+            },
+            param_aliases={"low": "low_db", "mid": "mid_db", "high": "high_db"},
+            category="eq",
+            tags=("eq",),
+            description="3-band EQ with adjustable crossover points.",
+        ),
+        FXStageDescriptor(
+            name="compressor",
+            factory=lambda p: (
+                Compressor(
+                    threshold_db=float(p["threshold_db"]),
+                    ratio=float(p["ratio"]),
+                    attack_ms=float(p["attack_ms"]),
+                    release_ms=float(p["release_ms"]),
+                ),
+                True,
+            ),
+            defaults={"threshold_db": -18.0, "ratio": 3.5, "attack_ms": 8.0, "release_ms": 90.0},
+            param_ranges={
+                "threshold_db": (-60.0, 0.0),
+                "ratio": (1.0, 20.0),
+                "attack_ms": (0.1, 200.0),
+                "release_ms": (5.0, 2000.0),
+            },
+            param_aliases={
+                "threshold": "threshold_db",
+                "ratio": "ratio",
+                "attack": "attack_ms",
+                "release": "release_ms",
+            },
+            category="dynamics",
+            tags=("dynamics", "compressor"),
+            description="Dynamic range compressor.",
+        ),
+        FXStageDescriptor(
+            name="chorus",
+            factory=lambda p: (
+                Chorus(rate_hz=float(p["rate_hz"]), depth=float(p["depth"]), mix=float(p["mix"])),
+                True,
+            ),
+            defaults={"rate_hz": 1.0, "depth": 0.2, "mix": 0.2},
+            param_ranges={"rate_hz": (0.05, 10.0), "depth": (0.0, 1.0), "mix": (0.0, 1.0)},
+            category="modulation",
+            tags=("modulation",),
+            description="Stereo modulated chorus.",
+            has_internal_mix=True,
+        ),
+        FXStageDescriptor(
+            name="delay",
+            factory=lambda p: (
+                Delay(
+                    delay_seconds=float(p["delay_seconds"]),
+                    feedback=float(p["feedback"]),
+                    mix=float(p["mix"]),
+                ),
+                True,
+            ),
+            defaults={"delay_seconds": 0.25, "feedback": 0.25, "mix": 0.15},
+            param_ranges={"delay_seconds": (0.0, 10.0), "feedback": (0.0, 0.99), "mix": (0.0, 1.0)},
+            param_aliases={"time": "delay_seconds", "delay": "delay_seconds", "wet": "mix"},
+            category="delay",
+            tags=("delay", "echo"),
+            description="Stereo feedback delay.",
+            has_internal_mix=True,
+        ),
+        FXStageDescriptor(
+            name="reverb",
+            factory=lambda p: (
+                Reverb(
+                    room_size=float(p["room_size"]),
+                    damping=float(p["damping"]),
+                    wet_level=float(p["wet_level"]),
+                    dry_level=float(p["dry_level"]),
+                    width=float(p["width"]),
+                ),
+                True,
+            ),
+            defaults={"room_size": 0.5, "damping": 0.5, "wet_level": 0.25, "dry_level": 0.85, "width": 1.0},
+            param_ranges={
+                "room_size": (0.0, 1.0),
+                "damping": (0.0, 1.0),
+                "wet_level": (0.0, 1.0),
+                "dry_level": (0.0, 1.0),
+                "width": (0.0, 1.0),
+            },
+            param_aliases={
+                "wet": "wet_level",
+                "dry": "dry_level",
+                "room": "room_size",
+                "size": "room_size",
+                "damp": "damping",
+                "width": "width",
+            },
+            category="reverb",
+            tags=("reverb", "space"),
+            description="Algorithmic Freeverb-style stereo reverb.",
+        ),
+        FXStageDescriptor(
+            name="distortion",
+            factory=lambda p: (Distortion(drive_db=float(p["drive_db"])), True),
+            defaults={"drive_db": 12.0},
+            param_ranges={"drive_db": (0.0, 60.0)},
+            param_aliases={"drive": "drive_db", "gain": "drive_db"},
+            category="distortion",
+            tags=("distortion",),
+            description="Hyperbolic tangent overdrive distortion.",
+        ),
+        FXStageDescriptor(
+            name="gain",
+            factory=lambda p: (Gain(gain_db=float(p["gain_db"])), True),
+            defaults={"gain_db": 0.0},
+            param_ranges={"gain_db": (-60.0, 36.0)},
+            param_aliases={"gain": "gain_db"},
+            category="utility",
+            tags=("level",),
+            description="Linear output gain trim in dB.",
+        ),
+        FXStageDescriptor(
+            name="pitch_shift",
+            factory=lambda p: (PitchShift(semitones=float(p["semitones"])), True),
+            defaults={"semitones": 0.0},
+            param_ranges={"semitones": (-24.0, 24.0)},
+            param_aliases={"pitch": "semitones"},
+            category="pitch",
+            tags=("pitch",),
+            description="Pitch shifter in semitones.",
+        ),
+        FXStageDescriptor(
+            name="de_esser",
+            factory=lambda p: (
+                lambda b: _run_faust_de_esser(
+                    b,
+                    freq_hz=float(p["freq_hz"]),
+                    threshold_db=float(p["threshold_db"]),
+                    ratio=float(p["ratio"]),
+                    attack_ms=float(p["attack_ms"]),
+                    release_ms=float(p["release_ms"]),
+                ),
+                False,
+            ),
+            defaults={
+                "freq_hz": 6500.0,
+                "threshold_db": -24.0,
+                "ratio": 6.0,
+                "attack_ms": 2.0,
+                "release_ms": 40.0,
+            },
+            param_ranges={
+                "freq_hz": (2000.0, 12000.0),
+                "threshold_db": (-60.0, 0.0),
+                "ratio": (1.0, 20.0),
+                "attack_ms": (0.5, 50.0),
+                "release_ms": (5.0, 250.0),
+            },
+            param_aliases={"freq": "freq_hz", "threshold": "threshold_db"},
+            category="dynamics",
+            tags=("dynamics", "de-esser"),
+            description="Split-band Faust de-esser attenuating sibilance while preserving low/mid body.",
+        ),
+        FXStageDescriptor(
+            name="convolution_reverb",
+            factory=lambda p: (
+                lambda b: convolve_reverb(
+                    b,
+                    preset=str(p["preset"]),
+                    wet=float(p["wet"]),
+                    dry=float(p["dry"]),
+                    rt60_sec=p["rt60_sec"],
+                    pre_delay_ms=p["pre_delay_ms"],
+                    hp_hz=float(p["hp_hz"]),
+                    lp_hz=float(p["lp_hz"]),
+                    ir_path=p["ir_path"],
+                    ir_name=p["ir_name"],
+                    true_stereo=bool(p["true_stereo"]),
+                ),
+                False,
+            ),
+            defaults={
+                "preset": "concert_hall",
+                "wet": 0.28,
+                "dry": 1.0,
+                "rt60_sec": None,
+                "pre_delay_ms": None,
+                "hp_hz": 250.0,
+                "lp_hz": 7500.0,
+                "ir_path": None,
+                "ir_name": None,
+                "true_stereo": True,
+            },
+            param_ranges={
+                "wet": (0.0, 2.0),
+                "dry": (0.0, 2.0),
+                "rt60_sec": (0.1, 20.0),
+                "pre_delay_ms": (0.0, 250.0),
+                "hp_hz": (20.0, 20000.0),
+                "lp_hz": (100.0, 22000.0),
+            },
+            param_aliases={
+                "rt60": "rt60_sec",
+                "pre_delay": "pre_delay_ms",
+                "highpass": "hp_hz",
+                "lowpass": "lp_hz",
+                "ir": "ir_path",
+            },
+            category="reverb",
+            tags=("reverb", "space", "convolution"),
+            description="True stereo convolution reverb with Abbey Road wet-return filtering.",
+        ),
+        FXStageDescriptor(
+            name="mono_below",
+            factory=lambda p: (lambda b: mono_below_hz(b, cutoff_hz=float(p["cutoff_hz"])), False),
+            defaults={"cutoff_hz": 120.0},
+            param_ranges={"cutoff_hz": (20.0, 500.0)},
+            param_aliases=_cutoff_aliases,
+            category="stereo",
+            tags=("mono", "bass"),
+            description="Collapse low frequencies below cutoff_hz to mono for tight sub phase coherence.",
+        ),
+        FXStageDescriptor(
+            name="stereo_width",
+            factory=lambda p: (lambda b: b.apply_width(float(p["width"])), False),
+            defaults={"width": 1.2},
+            param_ranges={"width": (0.0, 2.5)},
+            category="stereo",
+            tags=("width",),
+            description="Adjust Mid/Side stereo width (0.0=mono, 1.0=original, 1.5=wide).",
+        ),
+        FXStageDescriptor(
+            name="saturate",
+            factory=lambda p: (
+                lambda b: analog_saturate(b, drive_db=float(p["drive_db"]), mix=float(p["mix"])),
+                False,
+            ),
+            defaults={"drive_db": 6.0, "mix": 0.35},
+            param_ranges={"drive_db": (0.0, 36.0), "mix": (0.0, 1.0)},
+            param_aliases={"drive": "drive_db"},
+            category="distortion",
+            tags=("saturation",),
+            description="Warm analog soft-clipping saturation with dry/wet blend.",
+            has_internal_mix=True,
+        ),
+        FXStageDescriptor(
+            name="ping_pong_delay",
+            factory=lambda p: (
+                lambda b: ping_pong_delay(
+                    b,
+                    delay_seconds=float(p["delay_seconds"]),
+                    feedback=float(p["feedback"]),
+                    mix=float(p["mix"]),
+                    hp_hz=float(p["hp_hz"]),
+                    lp_hz=float(p["lp_hz"]),
+                ),
+                False,
+            ),
+            defaults={
+                "delay_seconds": 0.375,
+                "feedback": 0.32,
+                "mix": 0.22,
+                "hp_hz": 300.0,
+                "lp_hz": 5500.0,
+            },
+            param_ranges={
+                "delay_seconds": (0.01, 4.0),
+                "feedback": (0.0, 0.95),
+                "mix": (0.0, 1.0),
+                "hp_hz": (20.0, 10000.0),
+                "lp_hz": (200.0, 22000.0),
+            },
+            param_aliases={"fb": "feedback", "time": "delay_seconds"},
+            category="delay",
+            tags=("delay", "echo"),
+            description="Filtered stereo ping-pong delay.",
+            has_internal_mix=True,
+        ),
+        FXStageDescriptor(
+            name="tempo_delay",
+            factory=_make_tempo_delay_processor,
+            defaults={"note": "8n.", "bpm": 120.0, "feedback": 0.35, "ping_pong": True, "mix": 0.25},
+            param_ranges={"bpm": (20.0, 300.0), "feedback": (0.0, 0.95), "mix": (0.0, 1.0)},
+            param_aliases={"fb": "feedback"},
+            category="delay",
+            tags=("delay", "echo", "tempo-synced"),
+            description="Tempo-synced delay using vibewhl note notation.",
+            has_internal_mix=True,
+        ),
+        FXStageDescriptor(
+            name="phaser",
+            factory=lambda p: (
+                Phaser(
+                    rate_hz=float(p["rate_hz"]),
+                    depth=float(p["depth"]),
+                    feedback=float(p["feedback"]),
+                    mix=float(p["mix"]),
+                ),
+                True,
+            ),
+            defaults={"rate_hz": 0.5, "depth": 0.6, "feedback": 0.35, "mix": 0.5},
+            param_ranges={
+                "rate_hz": (0.05, 10.0),
+                "depth": (0.0, 1.0),
+                "feedback": (-0.95, 0.95),
+                "mix": (0.0, 1.0),
+            },
+            param_aliases={"rate": "rate_hz"},
+            category="modulation",
+            tags=("modulation",),
+            description="Sweeping notch phaser.",
+            has_internal_mix=True,
+        ),
+        FXStageDescriptor(
+            name="bitcrusher",
+            factory=lambda p: (
+                lambda b: _ext_fx.bitcrusher(
+                    b,
+                    bits=float(p["bits"]),
+                    sample_rate_div=max(1, round(float(p["sample_rate_div"]))),
+                    mix=float(p["mix"]),
+                ),
+                False,
+            ),
+            defaults={"bits": 8.0, "sample_rate_div": 1, "mix": 0.5},
+            param_ranges={"bits": (1.0, 24.0), "sample_rate_div": (1.0, 64.0), "mix": (0.0, 1.0)},
+            param_aliases={"bit_depth": "bits", "sample_rate": "sample_rate_div"},
+            category="distortion",
+            tags=("lofi", "bitcrush"),
+            description="Bit-depth and sample-rate crusher.",
+            has_internal_mix=True,
+        ),
+        FXStageDescriptor(
+            name="tremolo",
+            factory=lambda p: (
+                lambda b: _ext_fx.tremolo(
+                    b,
+                    rate_hz=float(p["rate_hz"]),
+                    depth=float(p["depth"]),
+                    stereo_phase_deg=float(p["stereo_phase_deg"]),
+                ),
+                False,
+            ),
+            defaults={"rate_hz": 4.0, "depth": 0.5, "stereo_phase_deg": 0.0},
+            param_ranges={"rate_hz": (0.1, 30.0), "depth": (0.0, 1.0), "stereo_phase_deg": (0.0, 360.0)},
+            param_aliases={"rate": "rate_hz"},
+            category="modulation",
+            tags=("modulation", "tremolo"),
+            description="Amplitude tremolo.",
+        ),
+        FXStageDescriptor(
+            name="flanger",
+            factory=lambda p: (
+                lambda b: _ext_fx.flanger(
+                    b,
+                    rate_hz=float(p["rate_hz"]),
+                    depth_ms=float(p["depth_ms"]),
+                    delay_ms=float(p["delay_ms"]),
+                    feedback=float(p["feedback"]),
+                    mix=float(p["mix"]),
+                ),
+                False,
+            ),
+            defaults={"rate_hz": 0.4, "depth_ms": 3.0, "delay_ms": 2.0, "feedback": 0.35, "mix": 0.5},
+            param_ranges={
+                "rate_hz": (0.05, 10.0),
+                "depth_ms": (0.1, 15.0),
+                "delay_ms": (0.1, 20.0),
+                "feedback": (-0.95, 0.95),
+                "mix": (0.0, 1.0),
+            },
+            param_aliases={"rate": "rate_hz"},
+            category="modulation",
+            tags=("modulation",),
+            description="Stereo flanger.",
+            has_internal_mix=True,
+        ),
+        FXStageDescriptor(
+            name="lofi",
+            factory=lambda p: (
+                lambda b: _ext_fx.lofi(
+                    b,
+                    wow=float(p["wow"]),
+                    tone=float(p["tone"]),
+                    noise=float(p["noise"]),
+                    mix=float(p["mix"]),
+                    seed=int(p["seed"]),
+                ),
+                False,
+            ),
+            defaults={"wow": 0.35, "tone": 0.45, "noise": 0.15, "mix": 1.0, "seed": 0x5EED},
+            param_ranges={"wow": (0.0, 1.0), "tone": (0.0, 1.0), "noise": (0.0, 1.0), "mix": (0.0, 1.0)},
+            category="distortion",
+            tags=("lofi",),
+            description="Vintage tape wobble, band-limiting, and vinyl noise.",
+            has_internal_mix=True,
+        ),
+        FXStageDescriptor(
+            name="resonant_filter",
+            factory=lambda p: (
+                lambda b: _ext_fx.resonant_filter(
+                    b,
+                    mode=p["mode"],
+                    cutoff_hz=float(p["cutoff_hz"]),
+                    q=float(p["q"]),
+                ),
+                False,
+            ),
+            defaults={"mode": "lowpass", "cutoff_hz": 1200.0, "q": 1.5},
+            param_ranges={"cutoff_hz": (20.0, 20000.0), "q": (0.2, 20.0)},
+            param_aliases=_cutoff_aliases,
+            category="filter",
+            tags=("filter",),
+            description="Resonant LP/HP/BP filter.",
+        ),
+        FXStageDescriptor(
+            name="bass_booster",
+            factory=lambda p: (
+                lambda b: _ext_fx.bass_booster(
+                    b,
+                    freq_hz=float(p["freq_hz"]),
+                    gain_db=float(p["gain_db"]),
+                    ratio=float(p["ratio"]),
+                ),
+                False,
+            ),
+            defaults={"freq_hz": 100.0, "gain_db": 6.0, "ratio": 2.0},
+            param_ranges={"freq_hz": (30.0, 300.0), "gain_db": (0.0, 18.0), "ratio": (1.0, 10.0)},
+            param_aliases={"freq": "freq_hz", "gain": "gain_db"},
+            category="eq",
+            tags=("eq", "bass"),
+            description="Low-band harmonic bass booster.",
+        ),
+        FXStageDescriptor(
+            name="waveshaper",
+            factory=lambda p: (
+                lambda b: _ext_fx.waveshaper(
+                    b, drive=float(p["drive"]), mode=p["mode"], mix=float(p["mix"])
+                ),
+                False,
+            ),
+            defaults={"drive": 0.5, "mode": "tanh", "mix": 1.0},
+            param_ranges={"drive": (0.0, 10.0), "mix": (0.0, 1.0)},
+            category="distortion",
+            tags=("waveshaping",),
+            description="Non-linear waveshaper distortion.",
+            has_internal_mix=True,
+        ),
+        FXStageDescriptor(
+            name="slew_distortion",
+            factory=lambda p: (
+                lambda b: _ext_fx.slew_distortion(
+                    b,
+                    max_slew=float(p["max_slew"]),
+                    drive=float(p["drive"]),
+                    mix=float(p["mix"]),
+                ),
+                False,
+            ),
+            defaults={"max_slew": 0.15, "drive": 1.5, "mix": 1.0},
+            param_ranges={"max_slew": (0.005, 1.0), "drive": (0.1, 10.0), "mix": (0.0, 1.0)},
+            category="distortion",
+            tags=("slew",),
+            description="Slew-rate limiter distortion.",
+            has_internal_mix=True,
+        ),
+        FXStageDescriptor(
+            name="lomm",
+            factory=lambda p: (
+                lambda b: _ext_fx.lomm(
+                    b,
+                    depth=float(p["depth"]),
+                    low_hz=float(p["low_hz"]),
+                    high_hz=float(p["high_hz"]),
+                    up_ratio=float(p["up_ratio"]),
+                    down_ratio=float(p["down_ratio"]),
+                ),
+                False,
+            ),
+            defaults={
+                "depth": 0.5,
+                "low_hz": 200.0,
+                "high_hz": 2500.0,
+                "up_ratio": 4.0,
+                "down_ratio": 4.0,
+            },
+            param_ranges={
+                "depth": (0.0, 1.0),
+                "low_hz": (40.0, 1000.0),
+                "high_hz": (800.0, 12000.0),
+                "up_ratio": (1.0, 12.0),
+                "down_ratio": (1.0, 12.0),
+            },
+            category="dynamics",
+            tags=("loudness", "multiband"),
+            description="3-band upward/downward multiband dynamics (OTT-style).",
+        ),
+        FXStageDescriptor(
+            name="dispersion",
+            factory=lambda p: (
+                lambda b: _ext_fx.dispersion(
+                    b,
+                    freq_hz=float(p["freq_hz"]),
+                    stages=max(1, round(float(p["stages"]))),
+                    amount=float(p["amount"]),
+                ),
+                False,
+            ),
+            defaults={"freq_hz": 800.0, "stages": 8, "amount": 0.7},
+            param_ranges={"freq_hz": (40.0, 12000.0), "stages": (1.0, 32.0), "amount": (0.0, 1.0)},
+            category="filter",
+            tags=("allpass",),
+            description="Cascaded allpass phase disperser.",
+        ),
+        FXStageDescriptor(
+            name="frequency_shifter",
+            factory=lambda p: (
+                lambda b: _ext_fx.frequency_shifter(
+                    b, shift_hz=float(p["shift_hz"]), mix=float(p["mix"])
+                ),
+                False,
+            ),
+            defaults={"shift_hz": 5.0, "mix": 0.5},
+            param_ranges={"shift_hz": (-2000.0, 2000.0), "mix": (0.0, 1.0)},
+            category="pitch",
+            tags=("pitch",),
+            description="Single-sideband Hilbert frequency shifter.",
+            has_internal_mix=True,
+        ),
+        FXStageDescriptor(
+            name="stereo_matrix",
+            factory=lambda p: (
+                lambda b: _ext_fx.stereo_matrix(
+                    b,
+                    ll=float(p["ll"]),
+                    lr=float(p["lr"]),
+                    rl=float(p["rl"]),
+                    rr=float(p["rr"]),
+                ),
+                False,
+            ),
+            defaults={"ll": 1.0, "lr": 0.0, "rl": 0.0, "rr": 1.0},
+            param_ranges={"ll": (-2.0, 2.0), "lr": (-2.0, 2.0), "rl": (-2.0, 2.0), "rr": (-2.0, 2.0)},
+            category="stereo",
+            tags=("matrix",),
+            description="2x2 stereo channel routing matrix.",
+        ),
+        FXStageDescriptor(
+            name="multitap_echo",
+            factory=lambda p: (
+                lambda b: _ext_fx.multitap_echo(
+                    b, taps_ms=p["taps_ms"], gains=p["gains"], mix=float(p["mix"])
+                ),
+                False,
+            ),
+            defaults={"taps_ms": (120.0, 240.0, 360.0), "gains": (0.5, 0.35, 0.2), "mix": 0.3},
+            param_ranges={"mix": (0.0, 1.0)},
+            category="delay",
+            tags=("delay", "echo"),
+            description="Multi-tap stereo delay.",
+            has_internal_mix=True,
+        ),
+        FXStageDescriptor(
+            name="auto_pan",
+            factory=lambda p: (
+                lambda b: _ext_fx.auto_pan(
+                    b,
+                    bpm=p["bpm"],
+                    note=str(p["note"]),
+                    rate_hz=p["rate_hz"],
+                    depth=float(p["depth"]),
+                    phase_deg=float(p["phase_deg"]),
+                ),
+                False,
+            ),
+            defaults={"bpm": None, "note": "2n", "rate_hz": None, "depth": 0.85, "phase_deg": 0.0},
+            param_ranges={
+                "bpm": (20.0, 300.0),
+                "rate_hz": (0.05, 20.0),
+                "depth": (0.0, 1.0),
+                "phase_deg": (0.0, 360.0),
+            },
+            category="modulation",
+            tags=("pan", "automation"),
+            description="Tempo-synced stereo pendulum auto-panner.",
+        ),
+        FXStageDescriptor(
+            name="tape_stop",
+            factory=lambda p: (
+                lambda b: _ext_fx.tape_stop(
+                    b,
+                    start_sec=p["start_sec"],
+                    duration_sec=p["duration_sec"],
+                    start_beat=p["start_beat"],
+                    duration_beats=p["duration_beats"],
+                    timeline=p["timeline"],
+                    curve=float(p["curve"]),
+                    mute_after=bool(p["mute_after"]),
+                    silence_after_beats=float(p["silence_after_beats"]),
+                    silence_after_sec=float(p["silence_after_sec"]),
+                ),
+                False,
+            ),
+            defaults={
+                "start_sec": None,
+                "duration_sec": None,
+                "start_beat": None,
+                "duration_beats": None,
+                "timeline": None,
+                "curve": 2.0,
+                "mute_after": False,
+                "silence_after_beats": 0.0,
+                "silence_after_sec": 0.0,
+            },
+            param_ranges={"curve": (0.25, 8.0)},
+            category="timing",
+            tags=("tape", "pitch"),
+            description="Vinyl brake / tape power-off pitch-down halt.",
+        ),
+        FXStageDescriptor(
+            name="stutter_glitch",
+            factory=lambda p: (
+                lambda b: _ext_fx.stutter_glitch(
+                    b,
+                    start_beat=float(p["start_beat"]),
+                    duration_beats=float(p["duration_beats"]),
+                    timeline=p["timeline"],
+                    slice_note=str(p["slice_note"]),
+                    accelerate=bool(p["accelerate"]),
+                    bits=float(p["bits"]),
+                    sample_rate_div=max(1, round(float(p["sample_rate_div"]))),
+                    mix=float(p["mix"]),
+                ),
+                False,
+            ),
+            defaults={
+                "slice_note": "16n",
+                "accelerate": False,
+                "bits": 6.0,
+                "sample_rate_div": 4,
+                "mix": 1.0,
+            },
+            param_ranges={"bits": (1.0, 24.0), "sample_rate_div": (1.0, 64.0), "mix": (0.0, 1.0)},
+            category="timing",
+            tags=("glitch", "stutter"),
+            description="Glitch / bitcrush stutter fill within a beat window.",
+            has_internal_mix=True,
+        ),
+        FXStageDescriptor(
+            name="trance_gate",
+            factory=lambda p: (
+                lambda b: _ext_fx.trance_gate(
+                    b,
+                    bpm=float(p["bpm"]),
+                    note=str(p["note"]),
+                    duty=float(p["duty"]),
+                    depth=float(p["depth"]),
+                    attack_ms=float(p["attack_ms"]),
+                    release_ms=float(p["release_ms"]),
+                    pattern=p["pattern"],
+                ),
+                False,
+            ),
+            defaults={
+                "note": "16n",
+                "duty": 0.55,
+                "depth": 1.0,
+                "attack_ms": 1.5,
+                "release_ms": 3.5,
+                "pattern": None,
+            },
+            param_ranges={
+                "bpm": (20.0, 300.0),
+                "duty": (0.05, 1.0),
+                "depth": (0.0, 1.0),
+                "attack_ms": (0.1, 50.0),
+                "release_ms": (0.1, 100.0),
+            },
+            category="timing",
+            tags=("gate", "tempo-synced"),
+            description="Tempo-synced rhythmic gate/chopper.",
+        ),
+        FXStageDescriptor(
+            name="automated_filter",
+            factory=lambda p: (
+                lambda b: _ext_fx.automated_filter(
+                    b,
+                    mode=p["mode"],
+                    cutoff_lane=p["cutoff_lane"],
+                    timeline=p["timeline"],
+                    high_cutoff_lane=p["high_cutoff_lane"],
+                    mix_lane=p["mix_lane"],
+                    q=float(p["q"]),
+                    order=int(p["order"]),
+                    hop=int(p["hop"]),
+                ),
+                False,
+            ),
+            defaults={
+                "mode": "highpass",
+                "high_cutoff_lane": None,
+                "mix_lane": None,
+                "q": 1.6,
+                "order": 2,
+                "hop": 512,
+            },
+            param_ranges={"q": (0.2, 20.0), "order": (1.0, 8.0), "hop": (32.0, 4096.0)},
+            category="filter",
+            tags=("filter", "automation"),
+            description="Click-free time-varying LP/HP/BP filter sweep driven by AutomationLane(s).",
+        ),
+        FXStageDescriptor(
+            name="hard_cut",
+            factory=lambda p: (
+                lambda b: _ext_fx.hard_cut(
+                    b,
+                    cut_sec=p["cut_sec"],
+                    cut_beat=p["cut_beat"],
+                    timeline=p["timeline"],
+                    fade_ms=float(p["fade_ms"]),
+                ),
+                False,
+            ),
+            defaults={"cut_sec": None, "cut_beat": None, "timeline": None, "fade_ms": 15.0},
+            param_ranges={"fade_ms": (0.0, 500.0)},
+            category="timing",
+            tags=("gate", "silence"),
+            description="Abruptly mute audio (including all reverb/delay tails) to exact digital silence.",
+        ),
+        FXStageDescriptor(
+            name="windowed",
+            factory=lambda p: (
+                lambda b: _ext_fx.windowed_fx(
+                    b,
+                    start_beat=float(p["start_beat"]),
+                    end_beat=float(p["end_beat"]),
+                    timeline=p["timeline"],
+                    fn=p["fn"],
+                    fade_ms=float(p["fade_ms"]),
+                ),
+                False,
+            ),
+            defaults={"fade_ms": 10.0},
+            param_ranges={"fade_ms": (0.0, 500.0)},
+            category="utility",
+            tags=("window", "timing"),
+            description="Apply an FXChain or callable only within [start_beat, end_beat).",
+        ),
+        FXStageDescriptor(
+            name="dynamic_eq",
+            factory=lambda p: (
+                lambda b: _ext_fx.dynamic_eq(
+                    b,
+                    freq_hz=float(p["freq_hz"]),
+                    q=float(p["q"]),
+                    threshold_db=float(p["threshold_db"]),
+                    max_cut_db=float(p["max_cut_db"]),
+                    ratio=float(p["ratio"]),
+                    attack_ms=float(p["attack_ms"]),
+                    release_ms=float(p["release_ms"]),
+                    trigger=p["trigger"],
+                ),
+                False,
+            ),
+            defaults={
+                "freq_hz": 3200.0,
+                "q": 1.4,
+                "threshold_db": -24.0,
+                "max_cut_db": 5.0,
+                "ratio": 3.0,
+                "attack_ms": 8.0,
+                "release_ms": 90.0,
+                "trigger": None,
+            },
+            param_ranges={
+                "freq_hz": (20.0, 20000.0),
+                "q": (0.2, 16.0),
+                "threshold_db": (-60.0, 0.0),
+                "max_cut_db": (0.0, 24.0),
+                "ratio": (1.0, 20.0),
+                "attack_ms": (0.5, 200.0),
+                "release_ms": (5.0, 2000.0),
+            },
+            param_aliases={
+                "freq": "freq_hz",
+                "cutoff": "freq_hz",
+                "frequency": "freq_hz",
+                "threshold": "threshold_db",
+                "attack": "attack_ms",
+                "release": "release_ms",
+                "max_cut": "max_cut_db",
+            },
+            category="eq",
+            tags=("eq", "dynamics"),
+            description="Dynamic EQ attenuating a target band when energy exceeds threshold_db.",
+            supports_sidechain_context=True,
+            sidechain_param="trigger",
+        ),
+        FXStageDescriptor(
+            name="transient_shaper",
+            factory=_make_transient_shaper_processor,
+            defaults={"attack": 0.35, "sustain": 0.0, "ceiling_db": None},
+            param_ranges={"attack": (-1.0, 1.0), "sustain": (-1.0, 1.0), "ceiling_db": (-24.0, 0.0)},
+            category="dynamics",
+            tags=("transient", "attack", "sustain"),
+            description="Level-independent differential-envelope transient shaper.",
+        ),
+        FXStageDescriptor(
+            name="console_strip",
+            factory=_make_console_strip_processor,
+            defaults={
+                "hpf_hz": 20.0,
+                "lpf_hz": 20000.0,
+                "low_db": 0.0,
+                "low_mid_db": 0.0,
+                "high_mid_db": 0.0,
+                "high_db": 0.0,
+                "low_hz": 80.0,
+                "low_mid_hz": 250.0,
+                "high_mid_hz": 2500.0,
+                "high_hz": 10000.0,
+                "low_mid_q": 0.9,
+                "high_mid_q": 1.1,
+                "threshold_db": -18.0,
+                "ratio": 2.0,
+                "attack_ms": 10.0,
+                "release_ms": 100.0,
+                "knee_db": 6.0,
+                "makeup_db": 0.0,
+                "warmth": 0.0,
+                "mix": 1.0,
+            },
+            param_ranges={
+                "hpf_hz": (20.0, 2000.0),
+                "lpf_hz": (1000.0, 20000.0),
+                "low_db": (-18.0, 18.0),
+                "low_mid_db": (-18.0, 18.0),
+                "high_mid_db": (-18.0, 18.0),
+                "high_db": (-18.0, 18.0),
+                "threshold_db": (-60.0, 0.0),
+                "ratio": (1.0, 20.0),
+                "attack_ms": (0.1, 200.0),
+                "release_ms": (10.0, 2000.0),
+                "knee_db": (0.0, 24.0),
+                "makeup_db": (-12.0, 24.0),
+                "warmth": (-1.0, 1.0),
+                "mix": (0.0, 1.0),
+            },
+            param_aliases={"hpf": "hpf_hz", "lpf": "lpf_hz", "threshold": "threshold_db", "ratio": "ratio"},
+            category="channel-strip",
+            tags=("console", "eq", "compressor", "warmth"),
+            description="Clean-room SSL/Harrison-style channel/bus strip.",
+            has_internal_mix=True,
+        ),
+        FXStageDescriptor(
+            name="optical_leveler",
+            factory=_make_optical_leveler_processor,
+            defaults={
+                "threshold_db": -18.0,
+                "ratio": 3.0,
+                "attack_ms": 10.0,
+                "release_ms": 120.0,
+                "slow_release_ms": 1500.0,
+                "makeup_db": 0.0,
+                "mode": "compress",
+                "mix": 1.0,
+                "harmonics": 0.15,
+            },
+            param_ranges={
+                "threshold_db": (-60.0, 0.0),
+                "ratio": (1.0, 20.0),
+                "attack_ms": (1.0, 100.0),
+                "release_ms": (20.0, 1000.0),
+                "slow_release_ms": (200.0, 5000.0),
+                "makeup_db": (-12.0, 24.0),
+                "mix": (0.0, 1.0),
+                "harmonics": (0.0, 1.0),
+            },
+            param_aliases={"threshold": "threshold_db", "attack": "attack_ms", "release": "release_ms"},
+            category="dynamics",
+            tags=("compressor", "limiter", "optical", "program-dependent"),
+            description="Program-dependent LA-2A-style optical leveler.",
+            has_internal_mix=True,
+        ),
+        FXStageDescriptor(
+            name="multiband_saturator",
+            factory=_make_multiband_saturator_processor,
+            defaults={
+                "crossover_hz": (120.0, 800.0, 4000.0),
+                "style": "tube",
+                "drive_db": 6.0,
+                "mix": 1.0,
+                "oversample": 2,
+                "auto_gain": True,
+            },
+            param_ranges={"drive_db": (0.0, 36.0), "mix": (0.0, 1.0), "oversample": (1.0, 4.0)},
+            param_aliases={"drive": "drive_db", "mode": "style"},
+            category="distortion",
+            tags=("multiband", "saturation", "crossover", "oversampling"),
+            description="4-band Linkwitz-Riley crossover saturator with soxr oversampling.",
+            has_internal_mix=True,
+        ),
+        FXStageDescriptor(
+            name="shimmer_reverb",
+            factory=_make_shimmer_reverb_processor,
+            defaults={
+                "preset": "shimmer",
+                "wet": 0.35,
+                "dry": 1.0,
+                "rt60_sec": 4.0,
+                "shift_semitones": 12.0,
+                "feedback": 0.55,
+                "hp_hz": 180.0,
+                "lp_hz": 8500.0,
+            },
+            param_ranges={
+                "wet": (0.0, 2.0),
+                "dry": (0.0, 2.0),
+                "rt60_sec": (0.5, 20.0),
+                "shift_semitones": (-24.0, 24.0),
+                "feedback": (0.0, 0.95),
+                "hp_hz": (20.0, 10000.0),
+                "lp_hz": (200.0, 22000.0),
+            },
+            param_aliases={
+                "wet": "wet",
+                "dry": "dry",
+                "rt60": "rt60_sec",
+                "shift": "shift_semitones",
+                "fb": "feedback",
+            },
+            category="reverb",
+            tags=("reverb", "shimmer", "supermassive", "pitch-shifted"),
+            description="Shimmer / supermassive lush pitch-shifted feedback reverb.",
+        ),
+        FXStageDescriptor(
+            name="supermassive_reverb",
+            factory=_make_supermassive_reverb_processor,
+            defaults={
+                "preset": "supermassive",
+                "wet": 0.35,
+                "dry": 1.0,
+                "rt60_sec": 8.0,
+                "shift_semitones": 12.0,
+                "feedback": 0.55,
+                "hp_hz": 180.0,
+                "lp_hz": 8500.0,
+            },
+            param_ranges={
+                "wet": (0.0, 2.0),
+                "dry": (0.0, 2.0),
+                "rt60_sec": (0.5, 30.0),
+                "shift_semitones": (-24.0, 24.0),
+                "feedback": (0.0, 0.95),
+                "hp_hz": (20.0, 10000.0),
+                "lp_hz": (200.0, 22000.0),
+            },
+            param_aliases={
+                "wet": "wet",
+                "dry": "dry",
+                "rt60": "rt60_sec",
+                "shift": "shift_semitones",
+                "fb": "feedback",
+            },
+            category="reverb",
+            tags=("reverb", "supermassive", "shimmer"),
+            description="Supermassive wall-of-sound shimmer reverb.",
+        ),
+        FXStageDescriptor(
+            name="future_bass_wobble",
+            factory=lambda p: (
+                lambda b: _ext_fx.future_bass_wobble(
+                    b,
+                    segments=p["segments"],
+                    timeline=p["timeline"],
+                    q=float(p["q"]),
+                    hop=int(p["hop"]),
+                ),
+                False,
+            ),
+            defaults={"q": 1.1, "hop": 64},
+            param_ranges={"q": (0.2, 20.0), "hop": (16.0, 1024.0)},
+            category="filter",
+            tags=("filter", "wobble", "lfo", "future-bass"),
+            description="Tempo-synced future-bass LFO lowpass wobble filter.",
+        ),
+        FXStageDescriptor(
+            name="sidechain_duck",
+            factory=_make_sidechain_duck_processor,
+            defaults={
+                "trigger": None,
+                "threshold_db": -24.0,
+                "ratio": 6.0,
+                "attack_ms": 5.0,
+                "release_ms": 120.0,
+            },
+            param_ranges={
+                "threshold_db": (-60.0, 0.0),
+                "ratio": (1.0, 20.0),
+                "attack_ms": (0.5, 200.0),
+                "release_ms": (10.0, 1000.0),
+            },
+            param_aliases={"threshold": "threshold_db", "attack": "attack_ms", "release": "release_ms"},
+            category="routing",
+            tags=("routing", "sidechain", "ducking", "dynamics"),
+            description="Duck audio using an explicit trigger or sidechain_trigger context.",
+            supports_sidechain_context=True,
+            sidechain_param="trigger",
+        ),
+        FXStageDescriptor(
+            name="parallel_saturate",
+            factory=_make_parallel_saturate_processor,
+            defaults={"drive_db": 14.0, "mix": 0.25},
+            param_ranges={"drive_db": (0.0, 60.0), "mix": (0.0, 1.0)},
+            param_aliases={"drive": "drive_db"},
+            category="routing",
+            tags=("routing", "parallel", "saturation"),
+            description="Blend unity-RMS soft-clipped parallel saturation back into the signal.",
+            has_internal_mix=True,
+        ),
+        FXStageDescriptor(
+            name="dynamic_vocal_pocket",
+            factory=_make_dynamic_vocal_pocket_processor,
+            defaults={
+                "vocal": None,
+                "threshold_db": -24.0,
+                "ratio": 3.0,
+                "attack_ms": 10.0,
+                "release_ms": 140.0,
+            },
+            param_ranges={
+                "threshold_db": (-60.0, 0.0),
+                "ratio": (1.0, 20.0),
+                "attack_ms": (0.5, 200.0),
+                "release_ms": (10.0, 1000.0),
+            },
+            param_aliases={"threshold": "threshold_db", "attack": "attack_ms", "release": "release_ms"},
+            category="routing",
+            tags=("routing", "sidechain", "vocal", "ducking"),
+            description="Gently duck an instrumental bus whenever a vocal key buffer is active.",
+            supports_sidechain_context=True,
+            sidechain_param="vocal",
+        ),
+        FXStageDescriptor(
+            name="multiband_sidechain_duck",
+            factory=_make_multiband_sidechain_duck_processor,
+            defaults={
+                "trigger": None,
+                "threshold_db": -24.0,
+                "ratio": 4.0,
+                "max_depth_db": 9.0,
+                "attack_ms": 3.0,
+                "release_ms": 95.0,
+                "low_hz": None,
+                "high_hz": None,
+                "key_hp_hz": None,
+                "key_lp_hz": None,
+            },
+            param_ranges={
+                "threshold_db": (-60.0, 0.0),
+                "ratio": (1.0, 20.0),
+                "max_depth_db": (0.0, 36.0),
+                "attack_ms": (0.5, 200.0),
+                "release_ms": (10.0, 1000.0),
+                "low_hz": (20.0, 20000.0),
+                "high_hz": (20.0, 20000.0),
+                "key_hp_hz": (20.0, 20000.0),
+                "key_lp_hz": (20.0, 20000.0),
+            },
+            param_aliases={"threshold": "threshold_db", "attack": "attack_ms", "release": "release_ms"},
+            category="routing",
+            tags=("routing", "sidechain", "multiband", "ducking"),
+            description="Full-band or multiband envelope-follower sidechain ducker.",
+            supports_sidechain_context=True,
+            sidechain_param="trigger",
+        ),
+        FXStageDescriptor(
+            name="master_bus",
+            factory=_make_master_bus_processor,
+            defaults={
+                "target_lufs": -10.5,
+                "ceiling_dbtp": -1.0,
+                "tolerance_lufs": 0.15,
+                "max_iters": 16,
+                "look": None,
+            },
+            param_ranges={
+                "target_lufs": (-24.0, -3.0),
+                "ceiling_dbtp": (-6.0, 0.0),
+                "tolerance_lufs": (0.05, 1.0),
+                "max_iters": (1.0, 64.0),
+            },
+            category="mastering",
+            tags=("mastering", "loudness", "limiter"),
+            description="Iterative LUFS + 4x oversampled true-peak mastering bus.",
+        ),
+        FXStageDescriptor(
+            name="ducked_dark_echo",
+            factory=_make_ducked_dark_echo_processor,
+            defaults={
+                "bpm": 120.0,
+                "note": "4n",
+                "feedback": 0.35,
+                "mix": 0.25,
+                "hp_hz": 280.0,
+                "lp_hz": 6000.0,
+                "duck_amount": 0.40,
+                "wet_only": False,
+            },
+            param_ranges={
+                "bpm": (20.0, 300.0),
+                "feedback": (0.0, 0.95),
+                "mix": (0.0, 1.0),
+                "hp_hz": (20.0, 10000.0),
+                "lp_hz": (200.0, 22000.0),
+                "duck_amount": (0.0, 0.85),
+            },
+            param_aliases={"fb": "feedback", "duck": "duck_amount"},
+            category="delay",
+            tags=("delay", "echo", "ducked", "tempo-synced"),
+            description="Tempo-synced dark filtered ping-pong echo that ducks cleanly under the dry signal.",
+            has_internal_mix=True,
+        ),
+        FXStageDescriptor(
+            name="de_harsh_eq",
+            factory=_make_de_harsh_eq_processor,
+            defaults={"harsh_cut_db": -3.0, "mud_cut_db": -1.8, "cymbal_tame_db": -2.0},
+            param_ranges={
+                "harsh_cut_db": (-18.0, 6.0),
+                "mud_cut_db": (-18.0, 6.0),
+                "cymbal_tame_db": (-18.0, 6.0),
+            },
+            category="eq",
+            tags=("eq", "anti-harshness", "de-harsh"),
+            description="Studio anti-harshness EQ carving 300 Hz mud, 2.8 kHz fatigue, and 9.5 kHz fizz.",
+        ),
+        FXStageDescriptor(
+            name="parallel",
+            factory=lambda p: (
+                ParallelFX(p.get("chains") or [], p.get("weights"), enabled=True, mix=1.0),
+                False,
+            ),
+            defaults={"chains": (), "weights": None},
+            category="routing",
+            tags=("parallel", "split", "patcher"),
+            description="Parallel multi-chain FX container with linear branch weights.",
+        ),
+    ]
+    for desc in descriptors:
+        register_fx_stage(desc)
+
+
+_register_builtin_stages()
