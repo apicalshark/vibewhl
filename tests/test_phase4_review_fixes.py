@@ -108,6 +108,114 @@ class TestWavetableFixes:
         assert buf.num_samples > 0
         assert np.all(np.isfinite(buf.data))
 
+    def test_modulated_resonant_lowpass_matches_per_block_reference(self) -> None:
+        import numpy as np
+        from scipy import signal
+
+        from vibewhl.core.buffer import SAMPLE_RATE
+        from vibewhl.instruments.wavetable import (
+            _adsr_curve,
+            _apply_resonant_lowpass,
+            _rbj_lowpass_sos,
+            _rbj_lowpass_sos_batch,
+        )
+
+        def reference_per_block(
+            stereo: np.ndarray,
+            cutoff_curve_hz: np.ndarray,
+            resonance_q: float,
+        ) -> np.ndarray:
+            if cutoff_curve_hz.size == 0 or stereo.shape[1] == 0:
+                return stereo
+            n = stereo.shape[1]
+            block = 128
+            out = np.zeros_like(stereo)
+            zi = np.zeros((1, 2, 2), dtype=np.float64)
+            for pos in range(0, n, block):
+                end = min(n, pos + block)
+                fc = float(cutoff_curve_hz[min(pos + (end - pos) // 2, cutoff_curve_hz.size - 1)])
+                sos = _rbj_lowpass_sos(fc, resonance_q)
+                y_l, zi[:, 0, :] = signal.sosfilt(
+                    sos, stereo[0, pos:end].astype(np.float64), zi=zi[:, 0, :]
+                )
+                y_r, zi[:, 1, :] = signal.sosfilt(
+                    sos, stereo[1, pos:end].astype(np.float64), zi=zi[:, 1, :]
+                )
+                out[0, pos:end] = y_l.astype(np.float32)
+                out[1, pos:end] = y_r.astype(np.float32)
+            return out
+
+        # 1. Batch SOS matches scalar _rbj_lowpass_sos
+        test_fcs = np.array([10.0, 30.0, 440.0, 2500.0, 18000.0, 30000.0], dtype=np.float64)
+        for q_val in (0.1, 0.707, 4.5, 20.0):
+            batch = _rbj_lowpass_sos_batch(test_fcs, q_val)
+            assert batch.shape == (test_fcs.size, 1, 6)
+            for i, fc in enumerate(test_fcs):
+                np.testing.assert_allclose(batch[i], _rbj_lowpass_sos(float(fc), q_val), rtol=1e-12, atol=1e-12)
+
+        rng = np.random.default_rng(42)
+
+        # 2. Filter ADSR with constant sustain plateau + trailing partial block (< 128 samples)
+        n_adsr = 128 * 30 + 37
+        stereo_adsr = rng.uniform(-0.5, 0.5, size=(2, n_adsr)).astype(np.float32)
+        env = _adsr_curve(
+            128 * 22,
+            n_adsr,
+            attack_s=0.01,
+            decay_s=0.03,
+            sustain=0.25,
+            release_s=0.02,
+        ).astype(np.float64)
+        fc_adsr = 400.0 * np.power(2.0, 3.0 * env)
+        got_adsr = _apply_resonant_lowpass(stereo_adsr, fc_adsr, 3.5)
+        ref_adsr = reference_per_block(stereo_adsr, fc_adsr, 3.5)
+        assert got_adsr.dtype == np.float32
+        assert got_adsr.shape == stereo_adsr.shape
+        np.testing.assert_allclose(got_adsr, ref_adsr, atol=1e-4, rtol=1e-4)
+
+        # 3. Fast sweep with clamped endpoints and short trailing block
+        n_sweep = 128 * 10 + 19
+        stereo_sweep = rng.uniform(-0.5, 0.5, size=(2, n_sweep)).astype(np.float32)
+        fc_sweep = np.linspace(10.0, SAMPLE_RATE * 0.6, n_sweep, dtype=np.float64)
+        got_sweep = _apply_resonant_lowpass(stereo_sweep, fc_sweep, 6.0)
+        ref_sweep = reference_per_block(stereo_sweep, fc_sweep, 6.0)
+        np.testing.assert_allclose(got_sweep, ref_sweep, atol=1e-5, rtol=1e-5)
+
+        # 4. Slow ramp (< 1.0 Hz per block) must not drift cumulatively
+        n_slow = 128 * 40
+        stereo_slow = rng.uniform(-0.5, 0.5, size=(2, n_slow)).astype(np.float32)
+        fc_slow = np.linspace(800.0, 812.0, n_slow, dtype=np.float64)  # 0.3 Hz/block
+        got_slow = _apply_resonant_lowpass(stereo_slow, fc_slow, 2.0)
+        ref_slow = reference_per_block(stereo_slow, fc_slow, 2.0)
+        np.testing.assert_allclose(got_slow, ref_slow, atol=2e-3, rtol=2e-3)
+
+        # 5. Empty cutoff curve and empty stereo inputs return without error
+        empty_fc = np.array([], dtype=np.float64)
+        assert _apply_resonant_lowpass(stereo_sweep, empty_fc, 2.0) is stereo_sweep
+        empty_stereo = np.zeros((2, 0), dtype=np.float32)
+        assert _apply_resonant_lowpass(empty_stereo, fc_sweep, 2.0) is empty_stereo
+
+    def test_render_voice_reuses_center_oscillator_evaluation(self) -> None:
+        from vibewhl.instruments import wavetable as wt_mod
+
+        call_count = 0
+        orig_sample = wt_mod._sample_table
+
+        def spy_sample(table, phase):
+            nonlocal call_count
+            call_count += 1
+            return orig_sample(table, phase)
+
+        synth = wt_mod.WavetableSynth("saw", unison_detune_cents=12.0)
+        wt_mod._sample_table = spy_sample
+        try:
+            voice = synth._render_voice(440.0, 256, 256)
+        finally:
+            wt_mod._sample_table = orig_sample
+
+        assert call_count == 3
+        assert voice.shape == (2, 256)
+
 
 class TestDrumKitFixes:
     def test_downward_tuning_minus_36_semitones_not_clamped_to_8000hz(self) -> None:

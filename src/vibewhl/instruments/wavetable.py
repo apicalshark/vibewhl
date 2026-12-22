@@ -114,9 +114,10 @@ def _sample_table(table: np.ndarray, phase: np.ndarray) -> np.ndarray:
     """Linearly interpolate a periodic 1D wavetable at normalized phase in [0, 1)."""
     n = table.size
     pos = (phase % 1.0) * n
-    idx0 = np.floor(pos).astype(np.int64) % n
+    pos_floor = np.floor(pos)
+    idx0 = pos_floor.astype(np.int64) % n
     idx1 = (idx0 + 1) % n
-    frac = (pos - np.floor(pos)).astype(np.float32)
+    frac = (pos - pos_floor).astype(np.float32)
     return table[idx0] * (1.0 - frac) + table[idx1] * frac
 
 
@@ -164,13 +165,33 @@ def _rbj_lowpass_sos(cutoff_hz: float, q: float) -> np.ndarray:
     return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
 
 
+def _rbj_lowpass_sos_batch(cutoffs_hz: np.ndarray, q: float) -> np.ndarray:
+    fc = np.clip(np.asarray(cutoffs_hz, dtype=np.float64), 30.0, SAMPLE_RATE * 0.45)
+    q_val = float(np.clip(q, 0.5, 14.0))
+    w0 = (2.0 * np.pi / SAMPLE_RATE) * fc
+    cos_w0 = np.cos(w0)
+    sin_w0 = np.sin(w0)
+    alpha = sin_w0 / (2.0 * q_val)
+    one_minus_cos = 1.0 - cos_w0
+    inv_a0 = 1.0 / (1.0 + alpha)
+    b0 = (one_minus_cos * 0.5) * inv_a0
+    sos = np.empty((fc.size, 1, 6), dtype=np.float64)
+    sos[:, 0, 0] = b0
+    sos[:, 0, 1] = one_minus_cos * inv_a0
+    sos[:, 0, 2] = b0
+    sos[:, 0, 3] = 1.0
+    sos[:, 0, 4] = (-2.0 * cos_w0) * inv_a0
+    sos[:, 0, 5] = (1.0 - alpha) * inv_a0
+    return sos
+
+
 def _apply_resonant_lowpass(
     stereo: np.ndarray,
     cutoff_curve_hz: np.ndarray,
     resonance_q: float,
 ) -> np.ndarray:
     """Apply resonant 2-pole low-pass filter with static or smoothly block-varying cutoff."""
-    if cutoff_curve_hz.size == 0:
+    if cutoff_curve_hz.size == 0 or stereo.shape[1] == 0:
         return stereo
     if float(np.max(cutoff_curve_hz) - np.min(cutoff_curve_hz)) < 1.0:
         fc = float(cutoff_curve_hz[0])
@@ -181,16 +202,40 @@ def _apply_resonant_lowpass(
 
     n = stereo.shape[1]
     block = 128
-    out = np.zeros_like(stereo)
+    starts = np.arange(0, n, block, dtype=np.int64)
+    ends = np.minimum(starts + block, n)
+    mid_idx = np.minimum(starts + (ends - starts) // 2, cutoff_curve_hz.size - 1)
+    block_fcs = np.clip(
+        np.asarray(cutoff_curve_hz[mid_idx], dtype=np.float64),
+        30.0,
+        SAMPLE_RATE * 0.45,
+    )
+
+    fcs_list = block_fcs.tolist()
+    starts_list = starts.tolist()
+    ends_list = ends.tolist()
+
+    seg_starts: list[int] = [starts_list[0]]
+    seg_ends: list[int] = [ends_list[0]]
+    seg_fcs: list[float] = [fcs_list[0]]
+    cur_fc = fcs_list[0]
+    for i in range(1, len(fcs_list)):
+        fc = fcs_list[i]
+        if abs(fc - cur_fc) < 1.0:
+            seg_ends[-1] = ends_list[i]
+        else:
+            seg_starts.append(starts_list[i])
+            seg_ends.append(ends_list[i])
+            seg_fcs.append(fc)
+            cur_fc = fc
+
+    sos_batch = _rbj_lowpass_sos_batch(np.asarray(seg_fcs, dtype=np.float64), resonance_q)
+    stereo_f64 = np.asarray(stereo, dtype=np.float64)
+    out = np.empty_like(stereo)
     zi = np.zeros((1, 2, 2), dtype=np.float64)
-    for pos in range(0, n, block):
-        end = min(n, pos + block)
-        fc = float(cutoff_curve_hz[min(pos + (end - pos) // 2, cutoff_curve_hz.size - 1)])
-        sos = _rbj_lowpass_sos(fc, resonance_q)
-        y_l, zi[:, 0, :] = signal.sosfilt(sos, stereo[0, pos:end].astype(np.float64), zi=zi[:, 0, :])
-        y_r, zi[:, 1, :] = signal.sosfilt(sos, stereo[1, pos:end].astype(np.float64), zi=zi[:, 1, :])
-        out[0, pos:end] = y_l.astype(np.float32)
-        out[1, pos:end] = y_r.astype(np.float32)
+    for idx, (start, end) in enumerate(zip(seg_starts, seg_ends, strict=True)):
+        y, zi = signal.sosfilt(sos_batch[idx], stereo_f64[:, start:end], axis=-1, zi=zi)
+        out[:, start:end] = y
     return out
 
 
@@ -285,8 +330,9 @@ class WavetableSynth:
                     sig = sig * (1.0 - m_arr) + _sample_table(tbl_b, ph) * m_arr
             return sig
 
-        left = 0.6 * _osc(base_phase) + 0.4 * _osc(l_det_phase)
-        right = 0.6 * _osc(base_phase) + 0.4 * _osc(r_det_phase)
+        center = 0.6 * _osc(base_phase)
+        left = center + 0.4 * _osc(l_det_phase)
+        right = center + 0.4 * _osc(r_det_phase)
 
         amp_env = _adsr_curve(
             note_n,
