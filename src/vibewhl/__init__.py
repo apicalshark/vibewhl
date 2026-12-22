@@ -26,6 +26,7 @@ from vibewhl.core.analysis import AudioAnalysisReport, AudioAnalyzer, analyze_au
 from vibewhl.core.automation import AutomationLane, AutomationPoint
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import effect_catalog, instrument_catalog
+from vibewhl.core.dawproject import export_dawproject, import_dawproject
 from vibewhl.core.interchange import InterchangeIssue, InterchangeReport
 from vibewhl.core.midi_io import MidiData, export_midi, import_midi
 from vibewhl.core.modulation import (
@@ -378,6 +379,7 @@ __all__ = [
     "ensure_sfz_bank",
     "ensure_soundfont",
     "evaluate_modulator",
+    "export_dawproject",
     "export_midi",
     "expression_swell",
     "extract_groove",
@@ -391,6 +393,7 @@ __all__ = [
     "goal_knob",
     "hard_cut",
     "humanize_notes",
+    "import_dawproject",
     "import_midi",
     "insert_passing_diminished",
     "instrument_catalog",

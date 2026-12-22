@@ -34,6 +34,8 @@ from vibewhl.core.automation import (
     apply_width_curve,
 )
 from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.interchange import InterchangeReport
+from vibewhl.core.meter import MeterMap
 from vibewhl.core.modulation import MacroRouteDisabledError, evaluate_modulator
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.playlist import (
@@ -257,6 +259,7 @@ class Session:
     modulations: list[ModulationRoute] = field(default_factory=list)
     post_master_fx: FXChain | None = None
     playlist: Playlist = field(default_factory=Playlist)
+    meter_map: MeterMap | None = None
 
     @property
     def timeline(self) -> Timeline:
@@ -264,6 +267,7 @@ class Session:
             bpm=self.bpm,
             beats_per_bar=self.beats_per_bar,
             tempo_points=list(self.tempo_points),
+            meter_map=self.meter_map,
         )
 
     @property
@@ -2407,3 +2411,24 @@ class Session:
             report_path=final_report_path,
             mix_m4a_path=final_m4a_path,
         )
+
+    def export_dawproject(
+        self,
+        path: str | Path,
+        *,
+        metadata: Mapping[str, str] | None = None,
+    ) -> InterchangeReport:
+        """Export this Session to a ``.dawproject`` v1.0 archive and return an ``InterchangeReport``."""
+        from vibewhl.core.dawproject import export_dawproject
+
+        return export_dawproject(self, path, metadata=metadata)
+
+    @classmethod
+    def from_dawproject(
+        cls,
+        path: str | Path,
+    ) -> tuple[Session, InterchangeReport]:
+        """Import a ``.dawproject`` v1.0 archive into a new ``Session`` and ``InterchangeReport``."""
+        from vibewhl.core.dawproject import import_dawproject
+
+        return import_dawproject(path)

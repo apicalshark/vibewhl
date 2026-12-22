@@ -175,3 +175,107 @@ def analyze(
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(report.to_json() + "\n", encoding="utf-8")
     typer.echo(report.to_json() if json_out else report.summary_text())
+
+
+def _load_session_from_script(script_path: Path):
+    """Load a vibewhl.Session from a Python script defining `session` or `build_session()`."""
+    import importlib.util
+
+    from vibewhl.core.session import Session
+
+    spec = importlib.util.spec_from_file_location("_vibewhl_user_session", script_path)
+    if spec is None or spec.loader is None:
+        raise ValueError(f"Could not load Python module from: {script_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    for attr in ("session", "build_session", "create_session"):
+        obj = getattr(module, attr, None)
+        if isinstance(obj, Session):
+            return obj
+        if callable(obj):
+            result = obj()
+            if isinstance(result, Session):
+                return result
+    raise ValueError(
+        f"Script '{script_path}' must define a `session` Session instance or a "
+        "`build_session()` / `create_session()` function returning a Session."
+    )
+
+
+@app.command("export-dawproject")
+def export_dawproject_cmd(
+    source: Annotated[
+        Path,
+        typer.Argument(
+            help="Path to a Python script defining `session` or `build_session()`, or an existing .dawproject archive."
+        ),
+    ],
+    output: Annotated[
+        Path,
+        typer.Argument(help="Destination .dawproject file path."),
+    ],
+) -> None:
+    """Export a vibewhl Session to a .dawproject v1.0 archive."""
+    from vibewhl.core.dawproject import export_dawproject, import_dawproject
+
+    if not source.exists():
+        typer.echo(f"Source file not found: {source}", err=True)
+        raise typer.Exit(code=1)
+
+    try:
+        if source.suffix.lower() == ".dawproject":
+            session, _ = import_dawproject(source)
+        else:
+            session = _load_session_from_script(source)
+        report = export_dawproject(session, output)
+    except Exception as exc:
+        typer.echo(f"Export failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(f"Exported: {output}")
+    typer.echo(report.summary())
+
+
+@app.command("import-dawproject")
+def import_dawproject_cmd(
+    archive: Annotated[
+        Path,
+        typer.Argument(help="Path to a .dawproject archive to import."),
+    ],
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "-o",
+            "--output",
+            help="Optional path to write the imported Session inspection JSON.",
+        ),
+    ] = None,
+) -> None:
+    """Import a .dawproject v1.0 archive into a vibewhl Session and print compatibility summary."""
+    import json
+
+    from vibewhl.core.dawproject import import_dawproject
+
+    if not archive.exists():
+        typer.echo(f"Archive not found: {archive}", err=True)
+        raise typer.Exit(code=1)
+
+    try:
+        session, report = import_dawproject(archive)
+    except Exception as exc:
+        typer.echo(f"Import failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(
+            json.dumps(session.inspect(), indent=2) + "\n", encoding="utf-8"
+        )
+        typer.echo(f"Wrote session inspection: {output}")
+
+    typer.echo(
+        f"Imported '{session.title}': {len(session.tracks)} tracks, "
+        f"{len(session.buses)} buses, {session.bpm:g} BPM, {session.bars:g} bars"
+    )
+    typer.echo(report.summary())

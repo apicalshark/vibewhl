@@ -12,6 +12,7 @@ from vibewhl.core.automation import (
 )
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import effect_catalog, instrument_catalog
+from vibewhl.core.dawproject import export_dawproject, import_dawproject
 from vibewhl.core.interchange import InterchangeIssue, InterchangeReport
 from vibewhl.core.meter import (
     VALID_DENOMINATORS,
@@ -147,6 +148,8 @@ __all__ = [
     "default_accent_grouping",
     "effect_catalog",
     "evaluate_modulator",
+    "export_dawproject",
+    "import_dawproject",
     "instrument_catalog",
     "mrstft_mel_loss",
     "note_value_to_beats",
