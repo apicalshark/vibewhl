@@ -352,13 +352,17 @@ def slew_distortion(
 def lomm(
     buf: AudioBuffer,
     *,
-    depth: float = 0.5,
+    depth: float | None = None,
+    mix: float | None = None,
     low_hz: float = 200.0,
     high_hz: float = 2500.0,
     up_ratio: float = 4.0,
     down_ratio: float = 4.0,
 ) -> AudioBuffer:
     """multiband dynamics (upward/downward 3-band upward/downward multiband dynamics processor)."""
+    if mix is not None and depth is not None:
+        raise ValueError("lomm: cannot specify both 'mix' and legacy 'depth' parameters")
+    eff_depth = float(np.clip(mix, 0.0, 1.0)) if mix is not None else (0.5 if depth is None else float(depth))
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     x = buf.data.astype(np.float64)
@@ -399,7 +403,7 @@ def lomm(
         return band * gain[np.newaxis, :]
 
     wet = _ott_band(b_lo) + _ott_band(b_mid) + _ott_band(b_hi)
-    return _wet_dry(x, wet, depth)
+    return _wet_dry(x, wet, eff_depth)
 
 
 def dispersion(
@@ -407,12 +411,16 @@ def dispersion(
     *,
     freq_hz: float = 800.0,
     stages: int = 8,
-    amount: float = 0.7,
+    amount: float | None = None,
+    mix: float | None = None,
 ) -> AudioBuffer:
     """allpass dispersion: cascaded allpass phase disperser for punchy sci-fi/bass transients."""
+    if mix is not None and amount is not None:
+        raise ValueError("dispersion: cannot specify both 'mix' and legacy 'amount' parameters")
+    eff_amount = float(np.clip(mix, 0.0, 1.0)) if mix is not None else (0.7 if amount is None else float(amount))
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
-    amt = float(np.clip(amount, 0.0, 0.99))
+    amt = float(np.clip(eff_amount, 0.0, 0.99))
     if amt <= 1e-6:
         return AudioBuffer(np.clip(buf.data, -4.0, 4.0).astype(np.float32))
     fc = float(np.clip(freq_hz, 40.0, SAMPLE_RATE * 0.45))

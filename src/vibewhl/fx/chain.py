@@ -179,6 +179,12 @@ class FXStage:
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         if self.is_plugin:
+            if (
+                isinstance(self.processor, Reverb)
+                and self.params.get("mix") is not None
+                and float(self.params["mix"]) <= 0.0
+            ):
+                return AudioBuffer(buf.data.copy())
             board = Pedalboard([self.processor])
             out = board(buf.data, SAMPLE_RATE).astype(np.float32)
             return AudioBuffer(out).pad_or_trim(buf.num_samples)
@@ -246,7 +252,23 @@ class FXStage:
                 f"FX stage '{self.name}' (index method '{self.method_name}') has no parameter "
                 f"'{param}'. Available: {', '.join(self.params) or '(none)'}"
             )
-        return float(self.params[key])
+        val = self.params[key]
+        if val is None and key in self.plugin_config:
+            val = self.plugin_config[key]
+        if val is None:
+            val = _OPTIONAL_PARAM_DEFAULTS.get((self.method_name or self.name, key))
+        if val is None:
+            raise TypeError(f"FX stage '{self.name}' parameter '{param}' is unset (None)")
+        return float(val)
+
+    @staticmethod
+    def _clear_conflicting_blend_keys(params: dict[str, Any], updated_key: str) -> None:
+        if updated_key == "mix":
+            for legacy in ("wet", "dry", "wet_level", "dry_level", "depth", "amount"):
+                if legacy in params:
+                    params[legacy] = None
+        elif updated_key in ("wet", "dry", "wet_level", "dry_level", "depth", "amount") and "mix" in params:
+            params["mix"] = None
 
     def set_param(self, param: str, value: float) -> FXStage:
         key = self.param_name(param)
@@ -256,6 +278,7 @@ class FXStage:
                 f"Available: {', '.join(self.params) or '(none)'}"
             )
         next_params = dict(self.params)
+        self._clear_conflicting_blend_keys(next_params, key)
         next_params[key] = self._resolve_value(str(param), key, float(value))
         if self.method_name is not None:
             processor = _build_method_processor(self.method_name, next_params)
@@ -281,6 +304,7 @@ class FXStage:
                         f"FX stage '{self.name}' has no parameter '{raw_key}'. "
                         f"Available: {', '.join(new_params)}"
                     )
+                self._clear_conflicting_blend_keys(new_params, key)
                 new_params[key] = self._resolve_value(str(raw_key), key, float(val))
             return _build_method_processor(self.method_name, new_params)
         if self.is_plugin:
@@ -371,6 +395,19 @@ class ParallelFX:
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
         return self.process(buf)
 
+
+_OPTIONAL_PARAM_DEFAULTS: dict[tuple[str, str], float] = {
+    ("reverb", "wet_level"): 0.25,
+    ("reverb", "dry_level"): 0.85,
+    ("convolution_reverb", "wet"): 0.28,
+    ("convolution_reverb", "dry"): 1.0,
+    ("shimmer_reverb", "wet"): 0.35,
+    ("shimmer_reverb", "dry"): 1.0,
+    ("supermassive_reverb", "wet"): 0.35,
+    ("supermassive_reverb", "dry"): 1.0,
+    ("lomm", "depth"): 0.5,
+    ("dispersion", "amount"): 0.7,
+}
 
 # Common user-facing parameter aliases for built-in FX stages.
 _PARAM_ALIASES: dict[str, dict[str, str]] = {
@@ -633,6 +670,51 @@ class FXChain:
         self.get_stage(stage).set_param(param, value)
         return self
 
+    def remove_stage(self, stage: int | str | FXStage) -> FXChain:
+        """Remove a stage from the chain and synchronize parameter modulations."""
+        idx = self._resolve_stage_index(stage)
+        self._stages.pop(idx)
+        updated_mods: list[dict[str, Any]] = []
+        for entry in self._param_modulations:
+            mod_idx = int(entry["stage"])
+            if mod_idx == idx:
+                continue
+            if mod_idx > idx:
+                entry["stage"] = mod_idx - 1
+            updated_mods.append(entry)
+        self._param_modulations = updated_mods
+        return self
+
+    def reorder_stage(self, stage: int | str | FXStage, new_index: int) -> FXChain:
+        """Move a stage to ``new_index`` and remap parameter modulation stage indices."""
+        old_idx = self._resolve_stage_index(stage)
+        if isinstance(new_index, bool) or not isinstance(new_index, (int, np.integer)):
+            raise TypeError(f"FXChain.reorder_stage new_index must be an int, got {type(new_index).__name__}")
+        n = len(self._stages)
+        target = int(new_index)
+        if target < 0:
+            target += n
+        if not (0 <= target < n):
+            raise IndexError(f"FXChain target stage index {new_index} out of range (len={n})")
+        if target == old_idx:
+            return self
+        slot = self._stages.pop(old_idx)
+        self._stages.insert(target, slot)
+        for entry in self._param_modulations:
+            mod_idx = int(entry["stage"])
+            if mod_idx == old_idx:
+                entry["stage"] = target
+            elif old_idx < target and old_idx < mod_idx <= target:
+                entry["stage"] = mod_idx - 1
+            elif target < old_idx and target <= mod_idx < old_idx:
+                entry["stage"] = mod_idx + 1
+        return self
+
+    def bypass_stage(self, stage: int | str | FXStage, bypassed: bool = True) -> FXChain:
+        """Bypass (``bypassed=True``) or re-enable (``bypassed=False``) a stage."""
+        self.get_stage(stage).enabled = not bool(bypassed)
+        return self
+
     set_stage_enabled = set_enabled
     set_stage_mix = set_mix
     configure_stage = set_stage
@@ -769,16 +851,29 @@ class FXChain:
         self,
         room_size: float = 0.5,
         damping: float = 0.5,
-        wet_level: float = 0.25,
-        dry_level: float = 0.85,
+        wet_level: float | None = None,
+        dry_level: float | None = None,
         width: float = 1.0,
+        *,
+        mix: float | None = None,
     ) -> FXChain:
+        if mix is not None:
+            if wet_level is not None or dry_level is not None:
+                raise ValueError(
+                    "FXChain.reverb: cannot specify both 'mix' and legacy 'wet_level'/'dry_level' parameters"
+                )
+            m = float(np.clip(mix, 0.0, 1.0))
+            eff_wet = m
+            eff_dry = 1.0 - m
+        else:
+            eff_wet = 0.25 if wet_level is None else float(wet_level)
+            eff_dry = 0.85 if dry_level is None else float(dry_level)
         return self.add_plugin(
             Reverb(
                 room_size=room_size,
                 damping=damping,
-                wet_level=wet_level,
-                dry_level=dry_level,
+                wet_level=eff_wet,
+                dry_level=eff_dry,
                 width=width,
             )
         )
@@ -816,8 +911,9 @@ class FXChain:
         self,
         preset: str = "concert_hall",
         *,
-        wet: float = 0.28,
-        dry: float = 1.0,
+        wet: float | None = None,
+        dry: float | None = None,
+        mix: float | None = None,
         rt60_sec: float | None = None,
         pre_delay_ms: float | None = None,
         hp_hz: float = 250.0,
@@ -826,12 +922,17 @@ class FXChain:
         ir_name: str | None = None,
     ) -> FXChain:
         """True stereo convolution reverb with Abbey Road wet-return filtering."""
+        if mix is not None and (wet is not None or dry is not None):
+            raise ValueError(
+                "FXChain.convolution_reverb: cannot specify both 'mix' and legacy 'wet'/'dry' parameters"
+            )
         return self.add_stage(
             lambda b: convolve_reverb(
                 b,
                 preset=preset,
                 wet=wet,
                 dry=dry,
+                mix=mix,
                 rt60_sec=rt60_sec,
                 pre_delay_ms=pre_delay_ms,
                 hp_hz=hp_hz,
@@ -1017,17 +1118,22 @@ class FXChain:
 
     def lomm(
         self,
-        depth: float = 0.5,
+        depth: float | None = None,
         low_hz: float = 200.0,
         high_hz: float = 2500.0,
         up_ratio: float = 4.0,
         down_ratio: float = 4.0,
+        *,
+        mix: float | None = None,
     ) -> FXChain:
         """upward/downward 3-band upward/downward multiband dynamics (multiband dynamics)."""
+        if mix is not None and depth is not None:
+            raise ValueError("FXChain.lomm: cannot specify both 'mix' and legacy 'depth' parameters")
         return self.add_stage(
             lambda b: _ext_fx.lomm(
                 b,
                 depth=depth,
+                mix=mix,
                 low_hz=low_hz,
                 high_hz=high_hz,
                 up_ratio=up_ratio,
@@ -1039,11 +1145,17 @@ class FXChain:
         self,
         freq_hz: float = 800.0,
         stages: int = 8,
-        amount: float = 0.7,
+        amount: float | None = None,
+        *,
+        mix: float | None = None,
     ) -> FXChain:
         """Cascaded allpass phase disperser (allpass dispersion)."""
+        if mix is not None and amount is not None:
+            raise ValueError(
+                "FXChain.dispersion: cannot specify both 'mix' and legacy 'amount' parameters"
+            )
         return self.add_stage(
-            lambda b: _ext_fx.dispersion(b, freq_hz=freq_hz, stages=stages, amount=amount)
+            lambda b: _ext_fx.dispersion(b, freq_hz=freq_hz, stages=stages, amount=amount, mix=mix)
         )
 
     def frequency_shifter(
@@ -1313,6 +1425,7 @@ class FXChain:
         knee_db: float = 6.0,
         makeup_db: float = 0.0,
         warmth: float = 0.0,
+        mix: float = 1.0,
     ) -> FXChain:
         """Clean-room SSL/Harrison-style channel/bus strip."""
         from vibewhl.fx.console import console_strip
@@ -1339,6 +1452,7 @@ class FXChain:
                 knee_db=knee_db,
                 makeup_db=makeup_db,
                 warmth=warmth,
+                mix=mix,
             ),
             name="console_strip",
         )
@@ -1405,8 +1519,9 @@ class FXChain:
         self,
         *,
         preset: str = "shimmer",
-        wet: float = 0.35,
-        dry: float = 1.0,
+        wet: float | None = None,
+        dry: float | None = None,
+        mix: float | None = None,
         rt60_sec: float = 4.0,
         shift_semitones: float = 12.0,
         feedback: float = 0.55,
@@ -1416,12 +1531,17 @@ class FXChain:
         """Shimmer / supermassive lush pitch-shifted feedback reverb."""
         from vibewhl.fx.reverb import shimmer_reverb
 
+        if mix is not None and (wet is not None or dry is not None):
+            raise ValueError(
+                "FXChain.shimmer_reverb: cannot specify both 'mix' and legacy 'wet'/'dry' parameters"
+            )
         return self.add_stage(
             lambda b: shimmer_reverb(
                 b,
                 preset=preset,
                 wet=wet,
                 dry=dry,
+                mix=mix,
                 rt60_sec=rt60_sec,
                 shift_semitones=shift_semitones,
                 feedback=feedback,
@@ -1435,8 +1555,9 @@ class FXChain:
         self,
         *,
         preset: str = "supermassive",
-        wet: float = 0.35,
-        dry: float = 1.0,
+        wet: float | None = None,
+        dry: float | None = None,
+        mix: float | None = None,
         rt60_sec: float = 8.0,
         shift_semitones: float = 12.0,
         feedback: float = 0.55,
@@ -1446,12 +1567,17 @@ class FXChain:
         """Supermassive wall-of-sound shimmer reverb."""
         from vibewhl.fx.reverb import supermassive_reverb as _supermassive_reverb
 
+        if mix is not None and (wet is not None or dry is not None):
+            raise ValueError(
+                "FXChain.supermassive_reverb: cannot specify both 'mix' and legacy 'wet'/'dry' parameters"
+            )
         return self.add_stage(
             lambda b: _supermassive_reverb(
                 b,
                 preset=preset,
                 wet=wet,
                 dry=dry,
+                mix=mix,
                 rt60_sec=rt60_sec,
                 shift_semitones=shift_semitones,
                 feedback=feedback,
@@ -1792,6 +1918,13 @@ class FXChain:
                 continue
             if stage.mix <= 0.0:
                 continue
+            if (
+                stage.is_plugin
+                and isinstance(stage.processor, Reverb)
+                and stage.params.get("mix") is not None
+                and float(stage.params["mix"]) <= 0.0
+            ):
+                continue
             if stage.is_plugin and stage.mix >= 1.0:
                 pb_batch.append(stage.processor)
             else:
@@ -1886,6 +2019,9 @@ _NON_STAGE_METHODS = {
     "set_enabled",
     "set_mix",
     "set_stage_param",
+    "remove_stage",
+    "reorder_stage",
+    "bypass_stage",
     "set_stage_enabled",
     "set_stage_mix",
     "configure_stage",
