@@ -6,8 +6,11 @@ import hashlib
 import json
 import os
 import shutil
+import threading
 import uuid
 import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,6 +18,12 @@ import httpx
 from platformdirs import user_data_dir
 
 BANK_MANIFEST_FILENAME = ".vibewhl-bank.json"
+DEFAULT_MAX_WORKERS = 4
+DEFAULT_HTTP_MAX_CONNECTIONS = 16
+DEFAULT_HTTP_MAX_KEEPALIVE_CONNECTIONS = 8
+
+_ASSET_LOCKS_GUARD = threading.Lock()
+_ASSET_LOCKS: dict[Path, threading.Lock] = {}
 
 
 @dataclass(frozen=True)
@@ -729,6 +738,54 @@ def _sha256_file(path: Path) -> str:
         return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
+def create_http_client(
+    *,
+    timeout: float = 120.0,
+    max_connections: int = DEFAULT_HTTP_MAX_CONNECTIONS,
+    max_keepalive_connections: int = DEFAULT_HTTP_MAX_KEEPALIVE_CONNECTIONS,
+) -> httpx.Client:
+    """Create a connection-pooled `httpx.Client` for soundbank asset downloads."""
+    return httpx.Client(
+        follow_redirects=True,
+        timeout=timeout,
+        limits=httpx.Limits(
+            max_connections=max_connections,
+            max_keepalive_connections=max_keepalive_connections,
+        ),
+    )
+
+
+@contextmanager
+def _managed_http_client(
+    client: httpx.Client | None = None,
+    *,
+    timeout: float = 120.0,
+    max_connections: int = DEFAULT_HTTP_MAX_CONNECTIONS,
+    max_keepalive_connections: int = DEFAULT_HTTP_MAX_KEEPALIVE_CONNECTIONS,
+) -> Iterator[httpx.Client]:
+    """Yield an explicit `httpx.Client` or manage a connection-pooled default client."""
+    if client is not None:
+        yield client
+        return
+    with create_http_client(
+        timeout=timeout,
+        max_connections=max_connections,
+        max_keepalive_connections=max_keepalive_connections,
+    ) as managed_client:
+        yield managed_client
+
+
+def _get_path_lock(path: Path) -> threading.Lock:
+    """Return a process-wide reentrant-free lock scoped to a canonical target path."""
+    key = path.resolve()
+    with _ASSET_LOCKS_GUARD:
+        lock = _ASSET_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _ASSET_LOCKS[key] = lock
+        return lock
+
+
 def _download_atomic(
     url: str,
     dest: Path,
@@ -737,39 +794,48 @@ def _download_atomic(
     sha256: str | None = None,
     mirrors: tuple[str, ...] = (),
     timeout: float = 120.0,
+    client: httpx.Client | None = None,
 ) -> tuple[Path, str]:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_suffix(dest.suffix + ".part")
     candidates = (url, *mirrors)
     last_error: Exception | None = None
 
-    for candidate in candidates:
-        hasher = hashlib.sha256()
-        try:
-            with httpx.stream("GET", candidate, follow_redirects=True, timeout=timeout) as resp:
-                resp.raise_for_status()
-                written = 0
-                with tmp.open("wb") as fh:
-                    for chunk in resp.iter_bytes(chunk_size=65536):
-                        if chunk:
-                            fh.write(chunk)
-                            hasher.update(chunk)
-                            written += len(chunk)
-            if written < min_bytes:
-                raise RuntimeError(
-                    f"Downloaded asset from {candidate} is too small ({written} bytes < {min_bytes} bytes)."
-                )
-            digest = hasher.hexdigest()
-            if sha256 is not None and digest != sha256.lower():
-                raise RuntimeError(
-                    f"SHA-256 mismatch for {candidate}: expected {sha256.lower()}, got {digest}."
-                )
-            tmp.replace(dest)
-            return dest, digest
-        except (httpx.HTTPError, OSError, RuntimeError) as exc:
-            last_error = exc
-            if tmp.exists():
-                tmp.unlink()
+    with _managed_http_client(client, timeout=timeout) as active_client:
+        for candidate in candidates:
+            tmp = (
+                dest.parent
+                / f".{dest.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}.part"
+            )
+            hasher = hashlib.sha256()
+            try:
+                with active_client.stream(
+                    "GET", candidate, follow_redirects=True, timeout=timeout
+                ) as resp:
+                    resp.raise_for_status()
+                    written = 0
+                    with tmp.open("wb") as fh:
+                        for chunk in resp.iter_bytes(chunk_size=65536):
+                            if chunk:
+                                fh.write(chunk)
+                                hasher.update(chunk)
+                                written += len(chunk)
+                if written < min_bytes:
+                    raise RuntimeError(
+                        f"Downloaded asset from {candidate} is too small ({written} bytes < {min_bytes} bytes)."
+                    )
+                digest = hasher.hexdigest()
+                if sha256 is not None and digest != sha256.lower():
+                    raise RuntimeError(
+                        f"SHA-256 mismatch for {candidate}: expected {sha256.lower()}, got {digest}."
+                    )
+                tmp.replace(dest)
+                return dest, digest
+            except (httpx.HTTPError, OSError, RuntimeError) as exc:
+                last_error = exc
+                tmp.unlink(missing_ok=True)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
 
     assert last_error is not None
     raise last_error
@@ -815,6 +881,7 @@ def ensure_soundfont(
     *,
     cache_dir: str | Path | None = None,
     force: bool = False,
+    client: httpx.Client | None = None,
 ) -> Path:
     """Ensure a named General MIDI SoundFont is cached locally and verified."""
     if name not in SOUNDFONT_REGISTRY:
@@ -823,31 +890,34 @@ def ensure_soundfont(
 
     spec = SOUNDFONT_REGISTRY[name]
     dest = get_assets_dir(cache_dir, create=True) / "soundfonts" / spec.filename
-    if (
-        not force
-        and dest.exists()
-        and dest.stat().st_size >= spec.min_bytes
-        and (spec.sha256 is None or _sha256_file(dest) == spec.sha256.lower())
-    ):
-        return dest
+    with _get_path_lock(dest):
+        if (
+            not force
+            and dest.exists()
+            and dest.stat().st_size >= spec.min_bytes
+            and (spec.sha256 is None or _sha256_file(dest) == spec.sha256.lower())
+        ):
+            return dest
 
-    path, _ = _download_atomic(
-        spec.url,
-        dest,
-        min_bytes=spec.min_bytes,
-        sha256=spec.sha256,
-        mirrors=spec.mirrors,
-    )
-    return path
+        path, _ = _download_atomic(
+            spec.url,
+            dest,
+            min_bytes=spec.min_bytes,
+            sha256=spec.sha256,
+            mirrors=spec.mirrors,
+            client=client,
+        )
+        return path
 
 
 def ensure_studio_soundfont(
     *,
     cache_dir: str | Path | None = None,
     force: bool = False,
+    client: httpx.Client | None = None,
 ) -> Path:
     """Ensure the high-resolution studio SoundFont (`SGM-V2.01.sf2`) is cached locally."""
-    return ensure_soundfont(STUDIO_SOUNDFONT, cache_dir=cache_dir, force=force)
+    return ensure_soundfont(STUDIO_SOUNDFONT, cache_dir=cache_dir, force=force, client=client)
 
 
 def ensure_sfz_bank(
@@ -855,6 +925,7 @@ def ensure_sfz_bank(
     *,
     cache_dir: str | Path | None = None,
     force: bool = False,
+    client: httpx.Client | None = None,
 ) -> Path:
     """Ensure a curated, version-locked multi-sample SFZ bank is downloaded and extracted locally."""
     if name not in SFZ_BANK_REGISTRY:
@@ -864,13 +935,24 @@ def ensure_sfz_bank(
     spec = SFZ_BANK_REGISTRY[name]
     root = get_assets_dir(cache_dir, create=True)
     bank_dir = root / "sfz" / name
-    if not force and _is_sfz_bank_ready(bank_dir, spec):
-        return bank_dir
+    with _get_path_lock(bank_dir):
+        if not force and _is_sfz_bank_ready(bank_dir, spec):
+            return bank_dir
 
-    zip_path = root / "sfz" / spec.filename
-    if not force and zip_path.exists() and zip_path.stat().st_size >= spec.min_bytes:
-        digest = _sha256_file(zip_path)
-        if spec.sha256 is not None and digest != spec.sha256.lower():
+        zip_path = root / "sfz" / spec.filename
+        if not force and zip_path.exists() and zip_path.stat().st_size >= spec.min_bytes:
+            digest = _sha256_file(zip_path)
+            if spec.sha256 is not None and digest != spec.sha256.lower():
+                _, digest = _download_atomic(
+                    spec.url,
+                    zip_path,
+                    min_bytes=spec.min_bytes,
+                    sha256=spec.sha256,
+                    mirrors=spec.mirrors,
+                    timeout=300.0,
+                    client=client,
+                )
+        else:
             _, digest = _download_atomic(
                 spec.url,
                 zip_path,
@@ -878,33 +960,25 @@ def ensure_sfz_bank(
                 sha256=spec.sha256,
                 mirrors=spec.mirrors,
                 timeout=300.0,
+                client=client,
             )
-    else:
-        _, digest = _download_atomic(
-            spec.url,
-            zip_path,
-            min_bytes=spec.min_bytes,
-            sha256=spec.sha256,
-            mirrors=spec.mirrors,
-            timeout=300.0,
+
+        if bank_dir.exists():
+            shutil.rmtree(bank_dir)
+        _extract_zip_safe(zip_path, bank_dir)
+        if zip_path.exists():
+            zip_path.unlink()
+
+        manifest = {
+            "name": spec.name,
+            "version": spec.version,
+            "sha256": digest,
+            "url": spec.url,
+        }
+        (bank_dir / BANK_MANIFEST_FILENAME).write_text(
+            json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
         )
-
-    if bank_dir.exists():
-        shutil.rmtree(bank_dir)
-    _extract_zip_safe(zip_path, bank_dir)
-    if zip_path.exists():
-        zip_path.unlink()
-
-    manifest = {
-        "name": spec.name,
-        "version": spec.version,
-        "sha256": digest,
-        "url": spec.url,
-    }
-    (bank_dir / BANK_MANIFEST_FILENAME).write_text(
-        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
-    )
-    return bank_dir
+        return bank_dir
 
 
 def ensure_ir(
@@ -912,6 +986,7 @@ def ensure_ir(
     *,
     cache_dir: str | Path | None = None,
     force: bool = False,
+    client: httpx.Client | None = None,
 ) -> Path:
     """Ensure a curated on-demand OpenAIR convolution impulse response WAV is cached locally."""
     if name not in IR_REGISTRY:
@@ -929,30 +1004,32 @@ def ensure_ir(
         except (OSError, RuntimeError, ValueError):
             return False
 
-    if (
-        not force
-        and dest.exists()
-        and dest.stat().st_size >= spec.min_bytes
-        and (spec.sha256 is None or _sha256_file(dest) == spec.sha256.lower())
-        and valid_audio(dest)
-    ):
-        return dest
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    candidate = dest.parent / f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex}.candidate"
-    try:
-        _download_atomic(
-            spec.url,
-            candidate,
-            min_bytes=spec.min_bytes,
-            sha256=spec.sha256,
-            mirrors=spec.mirrors,
-        )
-        if not valid_audio(candidate):
-            raise RuntimeError(f"Downloaded OpenAIR IR '{name}' is not a decodable mono/stereo/true-stereo audio file.")
-        candidate.replace(dest)
-        return dest
-    finally:
-        candidate.unlink(missing_ok=True)
+    with _get_path_lock(dest):
+        if (
+            not force
+            and dest.exists()
+            and dest.stat().st_size >= spec.min_bytes
+            and (spec.sha256 is None or _sha256_file(dest) == spec.sha256.lower())
+            and valid_audio(dest)
+        ):
+            return dest
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        candidate = dest.parent / f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex}.candidate"
+        try:
+            _download_atomic(
+                spec.url,
+                candidate,
+                min_bytes=spec.min_bytes,
+                sha256=spec.sha256,
+                mirrors=spec.mirrors,
+                client=client,
+            )
+            if not valid_audio(candidate):
+                raise RuntimeError(f"Downloaded OpenAIR IR '{name}' is not a decodable mono/stereo/true-stereo audio file.")
+            candidate.replace(dest)
+            return dest
+        finally:
+            candidate.unlink(missing_ok=True)
 
 
 def list_soundbanks(cache_dir: str | Path | None = None) -> dict[str, dict[str, str | bool]]:

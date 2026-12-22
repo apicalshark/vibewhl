@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from vibewhl.assets import ensure_sfz_bank
+from vibewhl.assets import (
+    DEFAULT_HTTP_MAX_CONNECTIONS,
+    DEFAULT_HTTP_MAX_KEEPALIVE_CONNECTIONS,
+    DEFAULT_MAX_WORKERS,
+    _managed_http_client,
+    ensure_sfz_bank,
+)
 from vibewhl.core.session import Session
 from vibewhl.fx.chain import FXChain
+
+if TYPE_CHECKING:
+    import httpx
 
 
 @dataclass(frozen=True)
@@ -122,13 +133,57 @@ def ensure_genre_banks(
     *,
     cache_dir: str | Path | None = None,
     force: bool = False,
+    max_workers: int = DEFAULT_MAX_WORKERS,
+    client: httpx.Client | None = None,
 ) -> dict[str, Path]:
     """Download and cache all curated SFZ banks for `genre`."""
+    if max_workers < 1:
+        raise ValueError(f"max_workers must be >= 1, got {max_workers}")
+
     pal = get_genre_palette(genre)
-    return {
-        bank: ensure_sfz_bank(bank, cache_dir=cache_dir, force=force)
-        for bank in pal.sfz_banks
-    }
+    banks = pal.sfz_banks
+    if not banks:
+        return {}
+
+    worker_count = min(max_workers, len(banks))
+    max_connections = max(DEFAULT_HTTP_MAX_CONNECTIONS, worker_count * 2)
+    max_keepalive = max(DEFAULT_HTTP_MAX_KEEPALIVE_CONNECTIONS, worker_count)
+
+    if worker_count == 1:
+        with _managed_http_client(
+            client,
+            max_connections=max_connections,
+            max_keepalive_connections=max_keepalive,
+        ) as active_client:
+            return {
+                bank: ensure_sfz_bank(
+                    bank,
+                    cache_dir=cache_dir,
+                    force=force,
+                    client=active_client,
+                )
+                for bank in banks
+            }
+
+    with (
+        _managed_http_client(
+            client,
+            max_connections=max_connections,
+            max_keepalive_connections=max_keepalive,
+        ) as active_client,
+        ThreadPoolExecutor(max_workers=worker_count) as executor,
+    ):
+        futures = {
+            bank: executor.submit(
+                ensure_sfz_bank,
+                bank,
+                cache_dir=cache_dir,
+                force=force,
+                client=active_client,
+            )
+            for bank in dict.fromkeys(banks)
+        }
+        return {bank: futures[bank].result() for bank in banks}
 
 
 def configure_genre_console(session: Session, genre: str) -> GenrePalette:

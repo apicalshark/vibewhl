@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import platform
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Annotated
 
@@ -12,6 +13,7 @@ import typer
 
 from vibewhl.assets import (
     DEFAULT_SOUNDFONT,
+    create_http_client,
     ensure_sfz_bank,
     ensure_soundfont,
     get_assets_dir,
@@ -63,6 +65,31 @@ def fetch_assets(
     force: Annotated[bool, typer.Option(help="Force re-download even if already present.")] = False,
 ) -> None:
     """Download curated SF2 SoundFont and/or SFZ soundbanks into a local soundbanks directory."""
+    if sfz and soundfont:
+        with (
+            create_http_client() as client,
+            ThreadPoolExecutor(max_workers=2) as executor,
+        ):
+            sfz_future = executor.submit(
+                ensure_sfz_bank,
+                sfz,
+                cache_dir=directory,
+                force=force,
+                client=client,
+            )
+            sf2_future = executor.submit(
+                ensure_soundfont,
+                soundfont,
+                cache_dir=directory,
+                force=force,
+                client=client,
+            )
+            bank_dir = sfz_future.result()
+            path = sf2_future.result()
+        n_sfz = len(list(bank_dir.rglob("*.sfz")))
+        typer.echo(f"Ready SFZ bank '{sfz}': {bank_dir} ({n_sfz} .sfz patches)")
+        typer.echo(f"Ready SF2 '{soundfont}': {path} ({path.stat().st_size / 1e6:.2f} MB)")
+        return
     if sfz:
         bank_dir = ensure_sfz_bank(sfz, cache_dir=directory, force=force)
         n_sfz = len(list(bank_dir.rglob("*.sfz")))
