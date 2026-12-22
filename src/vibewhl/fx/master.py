@@ -160,6 +160,34 @@ MASTER_LOOKS: dict[str, MasterLook] = {
 }
 
 
+def _lr4_lp(x: np.ndarray, fc: float) -> np.ndarray:
+    """Causal 4th-order Linkwitz-Riley low-pass (two cascaded 2nd-order Butterworth)."""
+    sos = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+    return signal.sosfilt(sos, signal.sosfilt(sos, x, axis=1), axis=1)
+
+
+def _lr4_hp(x: np.ndarray, fc: float) -> np.ndarray:
+    """Causal 4th-order Linkwitz-Riley high-pass (two cascaded 2nd-order Butterworth)."""
+    sos = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
+    return signal.sosfilt(sos, signal.sosfilt(sos, x, axis=1), axis=1)
+
+
+def _lr4_allpass(x: np.ndarray, fc: float) -> np.ndarray:
+    """Causal LR4 all-pass phase compensator matching a split at ``fc``."""
+    return _lr4_lp(x, fc) + _lr4_hp(x, fc)
+
+
+def _causal_ar_envelope(
+    linked: np.ndarray, *, attack_ms: float, release_ms: float
+) -> np.ndarray:
+    """Strictly causal attack/release envelope follower using 1-pole IIR filters."""
+    a_att = float(np.exp(-1.0 / max(1.0, (attack_ms / 1000.0) * SAMPLE_RATE)))
+    a_rel = float(np.exp(-1.0 / max(1.0, (release_ms / 1000.0) * SAMPLE_RATE)))
+    env_att = signal.lfilter([1.0 - a_att], [1.0, -a_att], linked)
+    env_rel = signal.lfilter([1.0 - a_rel], [1.0, -a_rel], env_att)
+    return np.maximum(env_att, env_rel)
+
+
 def _apply_3band_mbc(
     data: np.ndarray,
     *,
@@ -167,52 +195,61 @@ def _apply_3band_mbc(
     ratio_mid: float,
     ratio_hi: float,
 ) -> np.ndarray:
-    """3-band multiband compression with a proper LR4 crossover tree (200/4000 Hz).
+    """3-band multiband compression with causal allpass-compensated LR4 crossovers (200/4000 Hz).
 
-    Zero-phase LR4 magnitudes (Butterworth-2 via filtfilt = |H|^2) in a telescoping
-    tree -- lo=LP4(200), lp4k=LP4(4000), mid=lp4k-lo, hi=x-lp4k -- sum exactly to x
-    (bit-exact identity when all ratios are 1) with flat magnitude at crossovers.
-    Envelopes are stereo-linked and zero-phase smoothed (offline lookahead by
-    construction), and gains are <=1 per band, so no crossover overshoot/dip.
+    Splits stereo audio causally using 4th-order Linkwitz-Riley crossovers with
+    all-pass phase compensation on the low band so the summed bands have exact
+    unity magnitude. Envelopes are stereo-linked and strictly causal
+    (zero pre-ringing or pre-ducking), and per-band thresholds are computed
+    relative to each band's measured RMS level so quiet and hot mixes receive
+    consistent multiband compression.
     """
+    if data.shape[1] == 0 or (
+        ratio_lo <= 1.01 and ratio_mid <= 1.01 and ratio_hi <= 1.01
+    ):
+        return data.astype(np.float32, copy=True)
+
     x = data.astype(np.float64)
 
-    def _lr4_lowpass(sig: np.ndarray, fc: float) -> np.ndarray:
-        sos = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-        if sig.shape[1] > 64:
-            return signal.sosfiltfilt(sos, sig, axis=1)
-        return signal.sosfilt(sos, sig, axis=1)
+    b_lo_raw = _lr4_lp(x, 200.0)
+    rest = _lr4_hp(x, 200.0)
+    b_mid = _lr4_lp(rest, 4000.0)
+    b_hi = _lr4_hp(rest, 4000.0)
+    b_lo = _lr4_allpass(b_lo_raw, 4000.0)
 
-    lp_hi = _lr4_lowpass(x, 4000.0)
-    b_lo = _lr4_lowpass(lp_hi, 200.0)
-    b_mid = lp_hi - b_lo
-    b_hi = x - lp_hi
-
-    def _comp_band(band: np.ndarray, ratio: float, thresh: float, att_hz: float) -> np.ndarray:
+    def _comp_band(
+        band: np.ndarray,
+        ratio: float,
+        rel_thresh_db: float,
+        attack_ms: float,
+        release_ms: float,
+    ) -> np.ndarray:
         if ratio <= 1.01:
             return band
-        env_sos = signal.butter(1, att_hz, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+        band_rms = float(np.sqrt(np.mean(band**2)))
+        if band_rms <= 1e-6:
+            return band
+        thresh = max(band_rms * float(10.0 ** (rel_thresh_db / 20.0)), 1e-4)
         linked = np.mean(np.abs(band), axis=0)
-        if band.shape[1] > 64:
-            env = signal.sosfiltfilt(env_sos, linked)
-        else:
-            env = signal.sosfilt(env_sos, linked)
-        env = np.maximum(env, 1e-5)
+        env = _causal_ar_envelope(linked, attack_ms=attack_ms, release_ms=release_ms)
+        safe_env = np.maximum(env, 1e-12)
         gain = np.where(
             env > thresh,
-            (thresh + (env - thresh) / float(ratio)) / env,
+            (safe_env / thresh) ** (1.0 / float(ratio) - 1.0),
             1.0,
         )
         return band * gain[np.newaxis, :]
 
-    out = _comp_band(b_lo, ratio_lo, thresh=0.22, att_hz=12.0)
-    out += _comp_band(b_mid, ratio_mid, thresh=0.18, att_hz=18.0)
-    out += _comp_band(b_hi, ratio_hi, thresh=0.12, att_hz=28.0)
+    out = _comp_band(b_lo, ratio_lo, rel_thresh_db=-4.0, attack_ms=15.0, release_ms=120.0)
+    out += _comp_band(b_mid, ratio_mid, rel_thresh_db=-5.0, attack_ms=10.0, release_ms=90.0)
+    out += _comp_band(b_hi, ratio_hi, rel_thresh_db=-6.0, attack_ms=5.0, release_ms=60.0)
     return out.astype(np.float32)
 
 
 def _apply_master_look(buf: AudioBuffer, look: MasterLook) -> AudioBuffer:
     """Apply 7-band EQ + 3-band Multiband Comp + optional warm tape & width."""
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
     eq_board = Pedalboard([
         HighpassFilter(cutoff_frequency_hz=25.0),
         LowShelfFilter(cutoff_frequency_hz=110.0, gain_db=look.low_110_db),
@@ -231,14 +268,19 @@ def _apply_master_look(buf: AudioBuffer, look: MasterLook) -> AudioBuffer:
     )
     res = AudioBuffer(mb_data).pad_or_trim(buf.num_samples)
     if look.tape_warmth > 1e-4:
-        # Gentle warm tape tilt + subtle even-harmonic warmth (15 kHz roll-off)
+        # Gentle warm tape tilt + subtle even-harmonic warmth (15 kHz roll-off).
+        # Blend dry and saturated signals before low-passing so the Butterworth
+        # phase shift cannot comb-filter against an unfiltered dry path.
         w = float(np.clip(look.tape_warmth, 0.0, 1.0))
         drive = 1.0 + 0.85 * w
-        d = res.data.astype(np.float64) * drive
+        dry = res.data.astype(np.float64)
+        d = dry * drive
         sat = np.tanh(d + 0.06 * (d**2)) / np.tanh(drive)
-        sos_lp = signal.butter(2, 15500.0 - 2000.0 * w, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-        sat = signal.sosfilt(sos_lp, sat, axis=1)
-        blended = (1.0 - 0.45 * w) * res.data.astype(np.float64) + (0.45 * w) * sat
+        blended = (1.0 - 0.45 * w) * dry + (0.45 * w) * sat
+        sos_lp = signal.butter(
+            2, 15500.0 - 2000.0 * w, btype="lowpass", fs=SAMPLE_RATE, output="sos"
+        )
+        blended = signal.sosfilt(sos_lp, blended, axis=1)
         # The asymmetric warmth term (d + 0.06d^2) creates power-proportional DC;
         # block it locally with a 5 Hz one-pole highpass (steady-state initialized).
         a_dc = float(np.exp(-2.0 * np.pi * 5.0 / SAMPLE_RATE))
@@ -249,8 +291,80 @@ def _apply_master_look(buf: AudioBuffer, look: MasterLook) -> AudioBuffer:
         blended = blended - lp_dc
         res = AudioBuffer(blended.astype(np.float32))
     if abs(look.stereo_width - 1.0) > 1e-4:
-        res = res.apply_width(look.stereo_width)
+        res = res.apply_width(look.stereo_width, mono_below_hz=120.0)
     return res
+
+
+def _oversampled_soft_clip(
+    data: np.ndarray,
+    ceil_db: float,
+    *,
+    oversample: int = 4,
+    quality: str = "VHQ",
+) -> np.ndarray:
+    """Oversampled tanh soft clipper with reflection edge padding to suppress aliasing."""
+    frames_ch = np.ascontiguousarray(data.T, dtype=np.float32)
+    n = frames_ch.shape[0]
+    if n == 0:
+        return data.astype(np.float32, copy=True)
+    os_factor = int(max(1, oversample))
+    pad = int(min(4096, max(0, n - 1))) if os_factor > 1 and n > 1 else 0
+    if pad:
+        frames_ch = np.pad(frames_ch, ((pad, pad), (0, 0)), mode="reflect")
+    if os_factor > 1:
+        os_frames = soxr.resample(
+            frames_ch,
+            SAMPLE_RATE,
+            SAMPLE_RATE * os_factor,
+            quality=quality,
+        )
+    else:
+        os_frames = frames_ch.copy()
+    ceil_lin = float(10.0 ** ((ceil_db + 0.25) / 20.0))
+    os_frames *= np.float32(1.0 / max(1e-6, ceil_lin))
+    np.tanh(os_frames, out=os_frames)
+    os_frames *= np.float32(ceil_lin)
+    if os_factor > 1:
+        down = soxr.resample(
+            os_frames,
+            SAMPLE_RATE * os_factor,
+            SAMPLE_RATE,
+            quality=quality,
+        )
+        if pad:
+            down = down[pad : pad + n]
+    else:
+        down = os_frames
+    if down.shape[0] < n:
+        down = np.pad(down, ((0, n - down.shape[0]), (0, 0)))
+    return np.ascontiguousarray(down[:n].T, dtype=np.float32)
+
+
+def _measure_integrated_lufs(
+    candidate: AudioBuffer, meter: pyln.Meter | None = None
+) -> float:
+    """Integrated LUFS tolerant of short (<400 ms) and sub-gate (<-70 LUFS) audio."""
+    if meter is None:
+        meter = pyln.Meter(SAMPLE_RATE, filter_class="DeMan")
+    frames = candidate.to_frames_channels()
+    if frames.shape[0] < 19200:  # pyloudnorm block size; pad with silence
+        frames = np.pad(frames, ((0, 19200 - frames.shape[0]), (0, 0)))
+    val = float(meter.integrated_loudness(frames))
+    if np.isfinite(val):
+        return val
+    peak = float(np.max(np.abs(candidate.data))) if candidate.num_samples else 0.0
+    if peak <= 1e-12:
+        return val  # true silence: -inf
+    # Sub-gate but non-silent: measure a gained-up copy and subtract the gain.
+    scale = 0.5 / peak
+    scaled = (candidate.data.astype(np.float64) * scale).astype(np.float32)
+    s_frames = AudioBuffer(scaled).to_frames_channels()
+    if s_frames.shape[0] < 19200:
+        s_frames = np.pad(s_frames, ((0, 19200 - s_frames.shape[0]), (0, 0)))
+    val2 = float(meter.integrated_loudness(s_frames))
+    if not np.isfinite(val2):
+        return val2
+    return val2 - 20.0 * float(np.log10(scale))
 
 
 def measure_true_peak_dbtp(
@@ -325,26 +439,7 @@ def master_bus(
     meter = pyln.Meter(SAMPLE_RATE, filter_class="DeMan")
 
     def _lufs_of(candidate: AudioBuffer) -> float:
-        """Integrated LUFS tolerant of short (<400 ms) and sub-gate (<-70 LUFS) audio."""
-        frames = candidate.to_frames_channels()
-        if frames.shape[0] < 19200:  # pyloudnorm block size; pad with silence
-            frames = np.pad(frames, ((0, 19200 - frames.shape[0]), (0, 0)))
-        val = float(meter.integrated_loudness(frames))
-        if np.isfinite(val):
-            return val
-        peak = float(np.max(np.abs(candidate.data))) if candidate.num_samples else 0.0
-        if peak <= 1e-12:
-            return val  # true silence: -inf
-        # Sub-gate but non-silent: measure a gained-up copy and subtract the gain.
-        scale = 0.5 / peak
-        scaled = (candidate.data.astype(np.float64) * scale).astype(np.float32)
-        s_frames = AudioBuffer(scaled).to_frames_channels()
-        if s_frames.shape[0] < 19200:
-            s_frames = np.pad(s_frames, ((0, 19200 - s_frames.shape[0]), (0, 0)))
-        val2 = float(meter.integrated_loudness(s_frames))
-        if not np.isfinite(val2):
-            return val2
-        return val2 - 20.0 * float(np.log10(scale))
+        return _measure_integrated_lufs(candidate, meter=meter)
 
     initial_lufs = _lufs_of(work_buf)
     if not np.isfinite(initial_lufs):
@@ -352,7 +447,7 @@ def master_bus(
 
     limiter_ceiling = ceiling_dbtp - 0.15
     # For hyper-loud wall-of-sound targets (> -8 LUFS), glue + ultrasonic clean before
-    # makeup gain, then 2x-oversampled soft-clipping before BrickwallLimiter(true_peak=True)
+    # makeup gain, then 4x VHQ oversampled soft-clipping before BrickwallLimiter(true_peak=True)
     # so dense HF climaxes (cymbal walls, risers) never trigger +3-4 dB ISP ducking.
     is_hyper_loud = target_lufs > -8.0
     pre_hyper_data: np.ndarray | None = None
@@ -371,19 +466,8 @@ def master_bus(
             assert pre_hyper_data is not None
             lin_gain = float(10.0 ** (gain_db / 20.0))
             driven = (pre_hyper_data * lin_gain).astype(np.float32)
-            # 2x oversampled soft clipper eliminates tanh aliasing & tames true-peak spikes
-            os_frames = soxr.resample(
-                np.ascontiguousarray(driven.T, dtype=np.float32),
-                SAMPLE_RATE,
-                SAMPLE_RATE * 2,
-                quality="MQ",
-            )
-            ceil_lin = float(10.0 ** ((ceil_db + 0.25) / 20.0))
-            os_frames *= np.float32(1.0 / max(1e-6, ceil_lin))
-            np.tanh(os_frames, out=os_frames)
-            os_frames *= np.float32(ceil_lin)
-            down = soxr.resample(os_frames, SAMPLE_RATE * 2, SAMPLE_RATE, quality="MQ")
-            cleaned = np.ascontiguousarray(down.T, dtype=np.float32)
+            # 4x VHQ oversampled soft clipper suppresses tanh aliasing & tames true-peak spikes
+            cleaned = _oversampled_soft_clip(driven, ceil_db, oversample=4, quality="VHQ")
             lim_board = Pedalboard([
                 BrickwallLimiter(
                     ceiling_db=float(ceil_db),
