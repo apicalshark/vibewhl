@@ -19,8 +19,8 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Sequence
-from dataclasses import dataclass, field
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -108,6 +108,19 @@ class SFZRegion:
     hirand: float = 1.0
     amp_random: float = 0.0  # dB
     rt_decay: float = 0.0  # dB per second for release triggers
+    # LFO modulation opcodes
+    pitchlfo_freq: float = 0.0  # Hz
+    pitchlfo_depth: float = 0.0  # cents
+    pitchlfo_delay: float = 0.0  # seconds
+    pitchlfo_fade: float = 0.0  # seconds
+    amplfo_freq: float = 0.0  # Hz
+    amplfo_depth: float = 0.0  # dB
+    amplfo_delay: float = 0.0  # seconds
+    amplfo_fade: float = 0.0  # seconds
+    fillfo_freq: float = 0.0  # Hz
+    fillfo_depth: float = 0.0  # cents
+    fillfo_delay: float = 0.0  # seconds
+    fillfo_fade: float = 0.0  # seconds
 
 
 def _expand_sfz_text(
@@ -349,6 +362,18 @@ def parse_sfz(sfz_path: str | Path) -> list[SFZRegion]:
                     hirand=float(np.clip(_safe_float("hirand", 1.0), 0.0, 1.0)),
                     amp_random=max(0.0, _safe_float("amp_random", 0.0)),
                     rt_decay=max(0.0, _safe_float("rt_decay", 0.0)),
+                    pitchlfo_freq=max(0.0, _safe_float("pitchlfo_freq", 0.0)),
+                    pitchlfo_depth=_safe_float("pitchlfo_depth", 0.0),
+                    pitchlfo_delay=max(0.0, _safe_float("pitchlfo_delay", 0.0)),
+                    pitchlfo_fade=max(0.0, _safe_float("pitchlfo_fade", 0.0)),
+                    amplfo_freq=max(0.0, _safe_float("amplfo_freq", 0.0)),
+                    amplfo_depth=_safe_float("amplfo_depth", 0.0),
+                    amplfo_delay=max(0.0, _safe_float("amplfo_delay", 0.0)),
+                    amplfo_fade=max(0.0, _safe_float("amplfo_fade", 0.0)),
+                    fillfo_freq=max(0.0, _safe_float("fillfo_freq", 0.0)),
+                    fillfo_depth=_safe_float("fillfo_depth", 0.0),
+                    fillfo_delay=max(0.0, _safe_float("fillfo_delay", 0.0)),
+                    fillfo_fade=max(0.0, _safe_float("fillfo_fade", 0.0)),
                 )
             )
     return regions
@@ -588,9 +613,51 @@ def _filter_eg_envelope(
     return env
 
 
+def _lfo_curve(
+    n_samples: int,
+    *,
+    freq_hz: float,
+    delay_s: float = 0.0,
+    fade_s: float = 0.0,
+) -> np.ndarray:
+    """Compute a sine LFO curve in [-1, 1] with optional delay and linear fade-in."""
+    if n_samples <= 0 or freq_hz <= 0.0:
+        return np.zeros(max(0, n_samples), dtype=np.float64)
+    t = np.arange(n_samples, dtype=np.float64) / float(SAMPLE_RATE)
+    delay = max(0.0, float(delay_s))
+    fade = max(0.0, float(fade_s))
+    active_t = np.maximum(0.0, t - delay)
+    wave = np.sin(2.0 * np.pi * float(freq_hz) * active_t)
+    if delay > 0.0:
+        wave = np.where(t >= delay, wave, 0.0)
+    if fade > 0.0:
+        ramp = np.clip((t - delay) / fade, 0.0, 1.0)
+        wave = wave * ramp
+    return wave
+
+
+def _normalize_stereo_array(buf: AudioBuffer | np.ndarray) -> np.ndarray:
+    """Convert an AudioBuffer or numpy array into canonical `(2, N)` float32."""
+    if isinstance(buf, AudioBuffer):
+        return np.ascontiguousarray(buf.data, dtype=np.float32)
+    arr = np.asarray(buf, dtype=np.float32)
+    if arr.ndim == 1:
+        return np.ascontiguousarray(np.vstack([arr, arr]), dtype=np.float32)
+    if arr.ndim == 2:
+        if arr.shape[0] == 2:
+            return np.ascontiguousarray(arr, dtype=np.float32)
+        if arr.shape[1] == 2:
+            return np.ascontiguousarray(arr.T, dtype=np.float32)
+        if arr.shape[0] == 1:
+            return np.ascontiguousarray(np.vstack([arr[0], arr[0]]), dtype=np.float32)
+        if arr.shape[1] == 1:
+            return np.ascontiguousarray(np.vstack([arr[:, 0], arr[:, 0]]), dtype=np.float32)
+    raise ValueError(f"Expected AudioBuffer or 1D/2D stereo/mono ndarray, got shape {arr.shape}")
+
+
 @dataclass
 class SFZInstrument:
-    """Pure-Python multi-sample SFZ renderer supporting velocity layers, round-robin, choke groups, filters, pitch bend, and microtonal tuning."""
+    """Pure-Python multi-sample SFZ renderer supporting velocity layers, round-robin, choke groups, filters, LFOs, pitch bend, and microtonal tuning."""
 
     sfz_path: Path
     regions: list[SFZRegion] = field(default_factory=list)
@@ -602,6 +669,74 @@ class SFZInstrument:
         self.regions = parse_sfz(self.sfz_path)
         self._sample_cache = {}
         self._pitched_cache = {}
+
+    @classmethod
+    def from_regions(
+        cls,
+        regions: Sequence[SFZRegion | Mapping[str, Any]],
+        *,
+        sample_buffers: Mapping[str | Path, AudioBuffer | np.ndarray] | None = None,
+        name: str = "<memory>",
+    ) -> SFZInstrument:
+        """Construct an in-memory `SFZInstrument` programmatically without disk `.sfz` files."""
+        inst = cls.__new__(cls)
+        inst.sfz_path = Path(name)
+        inst._sample_cache = {}
+        inst._pitched_cache = {}
+
+        if sample_buffers:
+            for key, buf in sample_buffers.items():
+                stereo = _normalize_stereo_array(buf)
+                p = Path(key)
+                inst._sample_cache[p] = stereo
+                # Also index resolved path if key looks like a real filesystem path
+                if p.is_absolute():
+                    inst._sample_cache[p.resolve()] = stereo
+
+        valid_fields = {f.name for f in fields(SFZRegion)}
+        note_fields = {"lokey", "hikey", "pitch_keycenter", "sw_lokey", "sw_hikey", "sw_last", "sw_default", "fil_keycenter"}
+        parsed_regions: list[SFZRegion] = []
+        for reg in regions:
+            if isinstance(reg, SFZRegion):
+                parsed_regions.append(reg)
+                continue
+            if not isinstance(reg, Mapping):
+                raise TypeError(
+                    f"from_regions() expects SFZRegion or Mapping entries, got {type(reg).__name__}"
+                )
+            d = dict(reg)
+            if "volume" in d and "volume_db" not in d:
+                d["volume_db"] = d.pop("volume")
+            if "tune" in d and "tune_cents" not in d:
+                d["tune_cents"] = d.pop("tune")
+            if "key" in d:
+                k_val = d.pop("key")
+                k_midi = _parse_sfz_note(str(k_val)) if isinstance(k_val, str) else int(k_val)
+                d.setdefault("lokey", k_midi)
+                d.setdefault("hikey", k_midi)
+                d.setdefault("pitch_keycenter", k_midi)
+            sample_val = d.get("sample")
+            if isinstance(sample_val, AudioBuffer):
+                auto_key = Path(f"__mem_sample_{len(inst._sample_cache)}")
+                inst._sample_cache[auto_key] = _normalize_stereo_array(sample_val)
+                d["sample"] = auto_key
+            elif sample_val is not None:
+                d["sample"] = Path(sample_val)
+            else:
+                raise ValueError("Region mapping in from_regions() must specify 'sample'.")
+
+            kwargs: dict[str, Any] = {}
+            for k, v in d.items():
+                if k not in valid_fields:
+                    continue
+                if k in note_fields and isinstance(v, str):
+                    kwargs[k] = _parse_sfz_note(v)
+                else:
+                    kwargs[k] = v
+            parsed_regions.append(SFZRegion(**kwargs))
+
+        inst.regions = parsed_regions
+        return inst
 
     def _load_sample(self, sample_path: Path, *, allow_ffmpeg: bool = True) -> np.ndarray:
         """Load audio file as `(2, N)` float32 @ 48 kHz and cache in memory."""
@@ -812,7 +947,7 @@ class SFZInstrument:
             is_release: bool = False,
             held_sec: float = 0.0,
         ) -> np.ndarray | None:
-            if not region.sample.exists() or s_start >= total_samples:
+            if (region.sample not in self._sample_cache and not region.sample.exists()) or s_start >= total_samples:
                 return None
             try:
                 raw = self._load_sample(region.sample, allow_ffmpeg=not is_release)
@@ -878,6 +1013,27 @@ class SFZInstrument:
                 pb_seg = ch_pb_curve[s_start : s_start + need]
                 voice_has_pb = pb_seg.size > 0 and float(np.max(np.abs(pb_seg))) > 1e-4
 
+            has_pitchlfo = (
+                not is_release
+                and region.pitchlfo_freq > 0.0
+                and abs(region.pitchlfo_depth) > 1e-4
+            )
+            if has_pitchlfo:
+                plfo_semis = (
+                    _lfo_curve(
+                        need,
+                        freq_hz=region.pitchlfo_freq,
+                        delay_s=region.pitchlfo_delay,
+                        fade_s=region.pitchlfo_fade,
+                    )
+                    * (float(region.pitchlfo_depth) / 100.0)
+                ).astype(np.float32)
+                if voice_has_pb and pb_seg is not None:
+                    pb_seg = pb_seg + plfo_semis[: pb_seg.size]
+                else:
+                    pb_seg = plfo_semis
+                    voice_has_pb = True
+
             if not is_release and region.loop_mode in ("loop_continuous", "loop_sustain"):
                 if voice_has_pb and pb_seg is not None:
                     pb_ratios = np.power(2.0, pb_seg.astype(np.float64) / 12.0)
@@ -906,9 +1062,14 @@ class SFZInstrument:
                 )
                 seg *= env[np.newaxis, :]
 
-            # Filter opcode (static, keytrack/veltrack, filter EG, and/or CC-modulated cutoff)
+            # Filter opcode (static, keytrack/veltrack, filter EG, filter LFO, and/or CC-modulated cutoff)
             has_fileg = abs(region.fileg_depth) > 1e-4
-            if region.cutoff is not None or region.cutoff_cc or has_fileg:
+            has_fillfo = (
+                not is_release
+                and region.fillfo_freq > 0.0
+                and abs(region.fillfo_depth) > 1e-4
+            )
+            if region.cutoff is not None or region.cutoff_cc or has_fileg or has_fillfo:
                 base_fc = region.cutoff if region.cutoff is not None else 18000.0
                 static_cents = (
                     region.fil_keytrack * float(note.pitch - region.fil_keycenter)
@@ -917,7 +1078,7 @@ class SFZInstrument:
                 note_fc = float(
                     np.clip(base_fc * (2.0 ** (static_cents / 1200.0)), 25.0, SAMPLE_RATE * 0.45)
                 )
-                if region.cutoff_cc or has_fileg:
+                if region.cutoff_cc or has_fileg or has_fillfo:
                     cents_mod = np.zeros(n_play, dtype=np.float64)
                     for cc_num, cents_depth in region.cutoff_cc.items():
                         cc_arr = _get_cutoff_cc_curve(int(note.channel), cc_num)[
@@ -934,6 +1095,14 @@ class SFZInstrument:
                             release_s=region.fileg_release,
                         )
                         cents_mod += feg * float(region.fileg_depth)
+                    if has_fillfo:
+                        flfo = _lfo_curve(
+                            n_play,
+                            freq_hz=region.fillfo_freq,
+                            delay_s=region.fillfo_delay,
+                            fade_s=region.fillfo_fade,
+                        )
+                        cents_mod += flfo * float(region.fillfo_depth)
                     fc_curve = np.clip(
                         note_fc * np.power(2.0, cents_mod / 1200.0), 25.0, SAMPLE_RATE * 0.45
                     )
@@ -951,6 +1120,19 @@ class SFZInstrument:
                         cutoff_hz=note_fc,
                         resonance_db=region.resonance,
                     )
+
+            # Amplitude LFO (tremolo in dB)
+            if not is_release and region.amplfo_freq > 0.0 and abs(region.amplfo_depth) > 1e-4:
+                alfo = _lfo_curve(
+                    n_play,
+                    freq_hz=region.amplfo_freq,
+                    delay_s=region.amplfo_delay,
+                    fade_s=region.amplfo_fade,
+                )
+                alfo_gain = np.power(10.0, (alfo * float(region.amplfo_depth)) / 20.0).astype(
+                    np.float32
+                )
+                seg *= alfo_gain[np.newaxis, :]
 
             # Velocity scaling (amp_velcurve_N or default veltrack) + velocity crossfades
             vel_norm = note.velocity / 127.0

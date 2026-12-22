@@ -4,6 +4,8 @@ from vibewhl.instruments.drum_kit import (
     DEFAULT_DRUM_MAP,
     DRUM_PRESETS,
     DrumKit,
+    DrumPad,
+    DrumPadLayer,
     design_sound,
     render_drum_preset,
     render_kicker,
@@ -33,6 +35,7 @@ from vibewhl.instruments.foley import (
     white_noise_downlifter,
     white_noise_riser,
 )
+from vibewhl.instruments.granular import GranularSynth
 from vibewhl.instruments.sample_library import (
     SoundEntry,
     list_sample_categories,
@@ -44,11 +47,13 @@ from vibewhl.instruments.sample_library import (
 )
 from vibewhl.instruments.sampler import (
     BeatSlicer,
+    MultiZoneSampler,
     SampleInstrument,
+    SampleZone,
     reverse_buffer,
     time_stretch,
 )
-from vibewhl.instruments.sfz import SFZInstrument, parse_sfz
+from vibewhl.instruments.sfz import SFZInstrument, SFZRegion, parse_sfz
 from vibewhl.instruments.soundfont import SoundFont
 from vibewhl.instruments.studio import StudioBundle
 from vibewhl.instruments.wavetable import WavetableSynth
@@ -63,8 +68,14 @@ __all__ = [
     "WORLD_SYNTH_PRESETS",
     "BeatSlicer",
     "DrumKit",
+    "DrumPad",
+    "DrumPadLayer",
+    "GranularSynth",
+    "MultiZoneSampler",
     "SFZInstrument",
+    "SFZRegion",
     "SampleInstrument",
+    "SampleZone",
     "SoundEntry",
     "SoundFont",
     "StudioBundle",

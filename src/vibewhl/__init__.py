@@ -157,6 +157,8 @@ from vibewhl.fx.studio_chains import (
 from vibewhl.instruments.drum_kit import (
     DRUM_PRESETS,
     DrumKit,
+    DrumPad,
+    DrumPadLayer,
     design_sound,
     render_drum_preset,
     render_kicker,
@@ -196,6 +198,7 @@ from vibewhl.instruments.genres import (
     ensure_genre_banks,
     get_genre_palette,
 )
+from vibewhl.instruments.granular import GranularSynth
 from vibewhl.instruments.sample_library import (
     SoundEntry,
     list_sample_categories,
@@ -206,11 +209,13 @@ from vibewhl.instruments.sample_library import (
 )
 from vibewhl.instruments.sampler import (
     BeatSlicer,
+    MultiZoneSampler,
     SampleInstrument,
+    SampleZone,
     reverse_buffer,
     time_stretch,
 )
-from vibewhl.instruments.sfz import SFZInstrument
+from vibewhl.instruments.sfz import SFZInstrument, SFZRegion
 from vibewhl.instruments.soundfont import SoundFont
 from vibewhl.instruments.studio import StudioBundle
 from vibewhl.instruments.wavetable import WavetableSynth
@@ -285,11 +290,14 @@ __all__ = [
     "ChordLane",
     "Clip",
     "DrumKit",
+    "DrumPad",
+    "DrumPadLayer",
     "EnvelopeFollower",
     "FXChain",
     "FXStage",
     "FXStageSpec",
     "GenrePalette",
+    "GranularSynth",
     "GrooveTemplate",
     "InterchangeIssue",
     "InterchangeReport",
@@ -306,6 +314,7 @@ __all__ = [
     "MidiData",
     "ModulationRoute",
     "MultiResSMSModel",
+    "MultiZoneSampler",
     "NoteEvent",
     "NoteExpression",
     "NoteSpec",
@@ -325,9 +334,11 @@ __all__ = [
     "RhythmPattern",
     "RoleSpec",
     "SFZInstrument",
+    "SFZRegion",
     "SMSChannelModel",
     "SMSModel",
     "SampleInstrument",
+    "SampleZone",
     "Section",
     "SectionLane",
     "SectionsLane",

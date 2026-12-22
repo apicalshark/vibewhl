@@ -389,6 +389,70 @@ class Session:
             **kwargs,
         )
 
+    def add_drum_kit(
+        self,
+        name: str,
+        kit: Any,
+        notes: Sequence[NoteEvent] | Pattern | None = None,
+        *,
+        default_bus: str | None = None,
+        parent_bus: str | None = None,
+        per_pad: bool = False,
+        create_buses: bool = True,
+        gain_db: float = 0.0,
+        pan: float = 0.0,
+        tail_seconds: float = 0.0,
+    ) -> dict[str, Track]:
+        """Render a multi-out `DrumKit` via `render_stems()` and route each stem into its `Session` Bus.
+
+        For each stem returned by ``kit.render_stems(...)``:
+        - Ensures a submix ``Bus`` with that name exists (unless ``create_buses=False`` or
+          ``bus_name == "master"``), optionally feeding ``parent_bus``.
+        - Adds a ``Track`` named ``f"{name}_{bus_name}"`` (or ``bus_name`` if ``name == bus_name``)
+          carrying the stem audio and routed to ``bus=bus_name``.
+        Returns a mapping of ``bus_name -> Track``.
+        """
+        render_stems = getattr(kit, "render_stems", None)
+        if not callable(render_stems):
+            raise TypeError(
+                f"add_drum_kit() expects a DrumKit with render_stems(), got {type(kit).__name__}"
+            )
+        if isinstance(notes, Pattern):
+            note_list: list[NoteEvent] = list(notes.notes)
+        elif notes is not None:
+            note_list = list(notes)
+        else:
+            note_list = []
+
+        tl = self.timeline
+        total_beats = float(self.bars) * float(tl.beats_per_bar)
+        stems: dict[str, AudioBuffer] = render_stems(
+            note_list,
+            timeline=tl,
+            duration_beats=total_beats,
+            tail_seconds=tail_seconds,
+            default_bus=default_bus or name,
+            per_pad=per_pad,
+        )
+
+        if create_buses and parent_bus and parent_bus != "master" and parent_bus not in self.buses:
+            self.add_bus(parent_bus)
+
+        created_tracks: dict[str, Track] = {}
+        for bus_name, stem_buf in stems.items():
+            if create_buses and bus_name != "master" and bus_name not in self.buses:
+                out_bus = parent_bus if (parent_bus and parent_bus != bus_name) else None
+                self.add_bus(bus_name, output_bus=out_bus)
+            track_name = bus_name if bus_name == name else f"{name}_{bus_name}"
+            created_tracks[bus_name] = self.add_track(
+                track_name,
+                stem_buf,
+                gain_db=gain_db,
+                pan=pan,
+                bus=bus_name,
+            )
+        return created_tracks
+
     def add_clip(self, track_name: str, clip: Clip) -> Clip:
         """Place a clip on a track's Playlist lane (track must exist)."""
         if track_name not in self.tracks:

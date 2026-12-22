@@ -68,11 +68,16 @@ def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     from vibewhl.instruments.faust_sfx import SFX, SFX_PRESETS
     from vibewhl.instruments.faust_synths import SYNTH_PRESETS, Synth
     from vibewhl.instruments.foley import FOLEY_PRESETS, render_foley
+    from vibewhl.instruments.granular import GranularSynth
     from vibewhl.instruments.sample_library import (
         list_sample_categories,
         list_wavetables,
     )
-    from vibewhl.instruments.sampler import BeatSlicer, SampleInstrument
+    from vibewhl.instruments.sampler import (
+        BeatSlicer,
+        MultiZoneSampler,
+        SampleInstrument,
+    )
     from vibewhl.instruments.sfz import SFZInstrument
     from vibewhl.instruments.soundfont import SoundFont
     from vibewhl.instruments.studio import StudioBundle
@@ -144,7 +149,33 @@ def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             "parameters": _param_meta(SampleInstrument.__init__),
             "render_parameters": _param_meta(SampleInstrument.render),
             "render_kind": "notes",
-            "description": "Pitched, trimmable, loopable sample playback.",
+            "description": "Pitched, trimmable, crossfade-loopable sample playback with filter and CC/pitch-bend.",
+        },
+        "MultiZoneSampler": {
+            "name": "MultiZoneSampler",
+            "kind": "instrument",
+            "engine": "sampler",
+            "category": "sampler",
+            "tags": ["sampler", "multi-zone", "sample", "round-robin"],
+            "presets": [],
+            "sample_categories": list_sample_categories(),
+            "parameters": _param_meta(MultiZoneSampler.__init__),
+            "render_parameters": _param_meta(MultiZoneSampler.render),
+            "render_kind": "notes",
+            "description": "Programmatic in-memory multi-zone sampler with key/velocity layers, round-robin, crossfaded loops, and multi-mode filter.",
+        },
+        "GranularSynth": {
+            "name": "GranularSynth",
+            "kind": "instrument",
+            "engine": "granular",
+            "category": "synth",
+            "tags": ["granular", "synth", "sampler", "pad", "texture"],
+            "presets": [],
+            "sample_categories": list_sample_categories(),
+            "parameters": _param_meta(GranularSynth.__init__),
+            "render_parameters": _param_meta(GranularSynth.render),
+            "render_kind": "notes",
+            "description": "Polyphonic deterministic granular synthesizer with scan position, spray, pitch jitter, stereo spread, and multi-mode filter.",
         },
         "BeatSlicer": {
             "name": "BeatSlicer",
