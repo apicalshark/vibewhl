@@ -307,13 +307,9 @@ def render_drumsynth(
         fc_t, _ = signal.lfilter([1.0 - a_sm], [1.0, -a_sm], fc_t, zi=zi_sm)
         q_res = 0.7 + float(np.clip(_get_float(gen, "resonance", 0.0), 0.0, 100.0)) / 100.0 * 7.3
         is_hp = _get_int(gen, "highpass", 0) == 1
-        filtered = np.empty_like(out)
-        blk = 64
-        zi_state = None
-        for start in range(0, length, blk):
-            end = min(length, start + blk)
-            fc_b = float(np.clip(fc_t[(start + end) // 2], 80.0, SAMPLE_RATE * 0.45))
-            w0 = 2.0 * np.pi * fc_b / SAMPLE_RATE
+        if float(np.max(fc_t) - np.min(fc_t)) < 1.0:
+            fc_static = float(np.clip(fc_t[0], 80.0, SAMPLE_RATE * 0.45))
+            w0 = 2.0 * np.pi * fc_static / SAMPLE_RATE
             cos_w0 = float(np.cos(w0))
             alpha = float(np.sin(w0) / (2.0 * q_res))
             a0 = 1.0 + alpha
@@ -322,11 +318,34 @@ def render_drumsynth(
             else:
                 b_coeff = np.array([(1.0 - cos_w0) * 0.5, 1.0 - cos_w0, (1.0 - cos_w0) * 0.5]) / a0
             a_coeff = np.array([1.0, -2.0 * cos_w0 / a0, (1.0 - alpha) / a0])
-            seg = out[start:end]
-            if zi_state is None:
-                zi_state = signal.lfilter_zi(b_coeff, a_coeff) * seg[0]
-            filtered[start:end], zi_state = signal.lfilter(b_coeff, a_coeff, seg, zi=zi_state)
-        out = filtered
+            zi_state = signal.lfilter_zi(b_coeff, a_coeff) * out[0]
+            out, _ = signal.lfilter(b_coeff, a_coeff, out, zi=zi_state)
+        else:
+            blk = 256
+            starts = np.arange(0, length, blk)
+            ends = np.minimum(length, starts + blk)
+            mids = (starts + ends) // 2
+            fc_blocks = np.clip(fc_t[mids], 80.0, SAMPLE_RATE * 0.45)
+            w0_arr = 2.0 * np.pi * fc_blocks / SAMPLE_RATE
+            cos_w0_arr = np.cos(w0_arr)
+            alpha_arr = np.sin(w0_arr) / (2.0 * q_res)
+            a0_arr = 1.0 + alpha_arr
+            if is_hp:
+                b0_arr = ((1.0 + cos_w0_arr) * 0.5) / a0_arr
+                b1_arr = -(1.0 + cos_w0_arr) / a0_arr
+            else:
+                b0_arr = ((1.0 - cos_w0_arr) * 0.5) / a0_arr
+                b1_arr = (1.0 - cos_w0_arr) / a0_arr
+            b_blocks = np.column_stack((b0_arr, b1_arr, b0_arr))
+            a_blocks = np.column_stack((np.ones_like(a0_arr), (-2.0 * cos_w0_arr) / a0_arr, (1.0 - alpha_arr) / a0_arr))
+
+            filtered = np.empty_like(out)
+            zi_state = signal.lfilter_zi(b_blocks[0], a_blocks[0]) * out[0]
+            for idx, (start, end) in enumerate(zip(starts.tolist(), ends.tolist(), strict=True)):
+                filtered[start:end], zi_state = signal.lfilter(
+                    b_blocks[idx], a_blocks[idx], out[start:end], zi=zi_state
+                )
+            out = filtered
 
     # 6. Distortion section (clipping + bit reduction + sample-rate reduction)
     if dist_on:

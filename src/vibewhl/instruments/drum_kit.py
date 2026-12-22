@@ -694,15 +694,18 @@ class DrumKit:
         choke_fade_ms: float = 4.0,
     ) -> None:
         self._pad_configs: dict[int, DrumPad] = {}
+        self._lazy_default_pads: dict[int, PadSource] = {}
         self.choke_groups: dict[int, list[int]] = (
             {int(k): [int(t) for t in v] for k, v in choke_groups.items()}
             if choke_groups is not None
             else {int(k): list(v) for k, v in DEFAULT_CHOKE_GROUPS.items()}
         )
         self.choke_fade_ms: float = max(0.5, float(choke_fade_ms))
-        mapping = pads if pads is not None else dict(DEFAULT_DRUM_MAP)
-        for midi_note, source in mapping.items():
-            self.set_pad(midi_note, source)
+        if pads is not None:
+            for midi_note, source in pads.items():
+                self.set_pad(midi_note, source)
+        else:
+            self._lazy_default_pads = {int(midi_note): source for midi_note, source in DEFAULT_DRUM_MAP.items()}
 
     def set_choke_group(self, trigger_note: int, target_notes: Sequence[int]) -> DrumKit:
         """Configure `trigger_note` to cleanly choke `target_notes` on hit."""
@@ -789,14 +792,29 @@ class DrumKit:
         if not pad_cfg.layers:
             raise ValueError(f"Pad configuration for note {note_id} must have at least one layer.")
         self._pad_configs[note_id] = pad_cfg
+        self._lazy_default_pads.pop(note_id, None)
         return self
+
+    def _get_pad_config(self, note_id: int) -> DrumPad | None:
+        cfg = self._pad_configs.get(note_id)
+        if cfg is None and note_id in self._lazy_default_pads:
+            source = self._lazy_default_pads.pop(note_id)
+            self.set_pad(note_id, source)
+            cfg = self._pad_configs.get(note_id)
+        return cfg
+
+    def _materialize_all_pads(self) -> None:
+        for note_id in list(self._lazy_default_pads):
+            self._get_pad_config(note_id)
 
     @property
     def pads(self) -> dict[int, AudioBuffer]:
+        self._materialize_all_pads()
         return {note_id: cfg.primary_buffer for note_id, cfg in self._pad_configs.items()}
 
     @property
     def pad_configs(self) -> dict[int, DrumPad]:
+        self._materialize_all_pads()
         return {
             note_id: DrumPad(
                 layers=[
@@ -889,7 +907,7 @@ class DrumKit:
                             if cut_offset + f_len < h_seg.shape[1]:
                                 hit[2] = h_seg[:, : cut_offset + f_len]
 
-            pad_cfg = self._pad_configs.get(pitch)
+            pad_cfg = self._get_pad_config(pitch)
             if pad_cfg is None:
                 continue
 

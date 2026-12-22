@@ -177,3 +177,118 @@ def test_sfz_fil_veltrack_and_fileg_envelope(tmp_path: Path) -> None:
     early_hf = _hf_ratio(eg_buf.data[0, : int(0.05 * sr)])
     late_hf = _hf_ratio(eg_buf.data[0, int(0.25 * sr) : int(0.40 * sr)])
     assert early_hf > late_hf * 3.0
+
+
+def test_sfz_modulated_filter_audio_parity() -> None:
+    from scipy import signal
+
+    from vibewhl.instruments.sfz import _apply_sfz_filter, _design_sfz_biquad
+
+    n = SAMPLE_RATE
+    t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
+    sig_l = sum((1.0 / k) * np.sin(2.0 * np.pi * 165.0 * k * t) for k in range(1, 25))
+    sig_r = sum((1.0 / k) * np.sin(2.0 * np.pi * 166.0 * k * t + 0.5) for k in range(1, 25))
+    seg = np.stack([sig_l, sig_r], axis=0).astype(np.float32) * 0.25
+
+    sweep_n = int(0.2 * SAMPLE_RATE)
+    cutoff_curve = np.concatenate([np.geomspace(5500.0, 400.0, sweep_n), np.full(n - sweep_n, 400.0)])
+
+    def _rms(x: np.ndarray) -> float:
+        return float(np.sqrt(np.mean(x.astype(np.float64) ** 2)))
+
+    def _centroid(x: np.ndarray) -> float:
+        spec = np.abs(np.fft.rfft(x.astype(np.float64)))
+        freqs = np.fft.rfftfreq(x.size, 1.0 / SAMPLE_RATE)
+        return float(np.sum(freqs * spec) / (np.sum(spec) + 1e-12))
+
+    for fil_type in ("lpf_2p", "lpf_4p"):
+        ref = np.zeros_like(seg)
+        sos_init = _design_sfz_biquad(fil_type, float(cutoff_curve[0]), 6.0)
+        zi_ref = np.zeros((sos_init.shape[0], 2, 2), dtype=np.float64)
+        for pos in range(0, n, 256):
+            end = min(n, pos + 256)
+            fc = float(cutoff_curve[min(pos + (end - pos) // 2, cutoff_curve.size - 1)])
+            sos = _design_sfz_biquad(fil_type, fc, 6.0)
+            y_l, zi_ref[:, 0, :] = signal.sosfilt(sos, seg[0, pos:end].astype(np.float64), zi=zi_ref[:, 0, :])
+            y_r, zi_ref[:, 1, :] = signal.sosfilt(sos, seg[1, pos:end].astype(np.float64), zi=zi_ref[:, 1, :])
+            ref[0, pos:end] = y_l.astype(np.float32)
+            ref[1, pos:end] = y_r.astype(np.float32)
+
+        actual = _apply_sfz_filter(
+            seg,
+            fil_type=fil_type,
+            cutoff_hz=400.0,
+            resonance_db=6.0,
+            cutoff_curve_hz=cutoff_curve,
+        )
+        assert actual.shape == seg.shape
+        assert actual.dtype == np.float32
+        assert np.all(np.isfinite(actual))
+        for ch in (0, 1):
+            assert 0.95 <= (_rms(actual[ch]) / _rms(ref[ch])) <= 1.05
+            assert 0.95 <= (_centroid(actual[ch]) / _centroid(ref[ch])) <= 1.05
+
+
+def test_sfz_shared_sample_cache_across_instances_and_mtime_invalidation(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    import os
+
+    from vibewhl.instruments import sfz as sfz_mod
+
+    sfz_mod._clear_sfz_sample_cache()
+    wav_path = tmp_path / "tone.wav"
+    _write_sine_wav(wav_path, 440.0, dur_sec=0.2, amp=0.5)
+    sfz_file = tmp_path / "tone.sfz"
+    sfz_file.write_text("<region> sample=tone.wav pitch_keycenter=69 lokey=0 hikey=127\n", encoding="utf-8")
+
+    read_calls = 0
+    orig_read = sf.read
+
+    def _counting_read(*args: object, **kwargs: object) -> object:
+        nonlocal read_calls
+        read_calls += 1
+        return orig_read(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(sfz_mod.sf, "read", _counting_read)  # type: ignore[attr-defined]
+
+    inst1 = SFZInstrument(sfz_file)
+    inst2 = SFZInstrument(sfz_file)
+
+    arr1 = inst1._load_sample(wav_path)
+    arr2 = inst2._load_sample(wav_path)
+    assert read_calls == 1
+    assert arr1 is arr2
+    assert not arr1.flags.writeable
+
+    # Modifying file content and bumping mtime invalidates cache entry
+    _write_sine_wav(wav_path, 880.0, dur_sec=0.2, amp=0.5)
+    st = wav_path.stat()
+    os.utime(wav_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+
+    arr3 = inst2._load_sample(wav_path)
+    assert read_calls == 2
+    assert arr3 is not arr1
+    assert not arr3.flags.writeable
+
+
+def test_sfz_missing_ffmpeg_raises_clear_runtime_error(tmp_path: Path, monkeypatch: object) -> None:
+    import pytest
+
+    from vibewhl.instruments import sfz as sfz_mod
+
+    sfz_mod._clear_sfz_sample_cache()
+    bad_sample = tmp_path / "unsupported.m4a"
+    bad_sample.write_bytes(b"not a valid libsndfile audio container")
+    sfz_file = tmp_path / "bad.sfz"
+    sfz_file.write_text("<region> sample=unsupported.m4a pitch_keycenter=60 lokey=0 hikey=127\n", encoding="utf-8")
+
+    monkeypatch.setattr(sfz_mod.shutil, "which", lambda _cmd: None)  # type: ignore[attr-defined]
+    inst = SFZInstrument(sfz_file)
+
+    with pytest.raises(RuntimeError, match="ffmpeg"):
+        inst._load_sample(bad_sample, allow_ffmpeg=True)
+
+    with pytest.raises(sf.LibsndfileError):
+        inst._load_sample(bad_sample, allow_ffmpeg=False)
+

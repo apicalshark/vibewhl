@@ -19,6 +19,10 @@ from __future__ import annotations
 
 import math
 import re
+import shutil
+import subprocess
+import threading
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,6 +43,16 @@ _OPCODE_RE = re.compile(r"([a-zA-Z0-9_$]+)\s*=")
 _INCLUDE_RE = re.compile(r'#include\s+"([^"]+)"')
 _AMP_VELCURVE_RE = re.compile(r"^amp_velcurve_(\d+)$")
 _CUTOFF_CC_RE = re.compile(r"^cutoff_(?:on)?cc(\d+)$")
+
+_SFZ_SAMPLE_CACHE_MAXSIZE = 256
+_SFZ_SAMPLE_CACHE: OrderedDict[tuple[Path, int], np.ndarray] = OrderedDict()
+_SFZ_SAMPLE_CACHE_LOCK = threading.Lock()
+
+
+def _clear_sfz_sample_cache() -> None:
+    """Clear the shared module-level SFZ decoded sample cache."""
+    with _SFZ_SAMPLE_CACHE_LOCK:
+        _SFZ_SAMPLE_CACHE.clear()
 
 
 def _parse_sfz_note(val: str) -> int:
@@ -488,24 +502,33 @@ def _apply_sfz_filter(
     cutoff_curve_hz: np.ndarray | None = None,
 ) -> np.ndarray:
     """Apply static or smoothly block-modulated SFZ filter to stereo `(2, N)` segment."""
-    if cutoff_curve_hz is None or (float(np.max(cutoff_curve_hz) - np.min(cutoff_curve_hz)) < 1.0):
+    if (
+        cutoff_curve_hz is None
+        or cutoff_curve_hz.size == 0
+        or (float(np.max(cutoff_curve_hz) - np.min(cutoff_curve_hz)) < 1.0)
+    ):
         fc = float(cutoff_curve_hz[0]) if cutoff_curve_hz is not None and cutoff_curve_hz.size > 0 else cutoff_hz
         sos = _design_sfz_biquad(fil_type, fc, resonance_db)
         return signal.sosfilt(sos, seg, axis=1).astype(np.float32)
 
     n = seg.shape[1]
-    block = 256
-    out = np.zeros_like(seg)
-    sos_init = _design_sfz_biquad(fil_type, float(cutoff_curve_hz[0]), resonance_db)
-    zi = np.zeros((sos_init.shape[0], 2, 2), dtype=np.float64)
+    block = 512
+    out = np.empty_like(seg)
+    if n == 0:
+        return out
+    seg_f64 = np.asarray(seg, dtype=np.float64)
+    curve_len = cutoff_curve_hz.size
+    last_fc = float(cutoff_curve_hz[min(min(n, block) // 2, curve_len - 1)])
+    sos = _design_sfz_biquad(fil_type, last_fc, resonance_db)
+    zi = np.zeros((sos.shape[0], seg.shape[0], 2), dtype=np.float64)
     for pos in range(0, n, block):
         end = min(n, pos + block)
-        fc = float(cutoff_curve_hz[min(pos + (end - pos) // 2, cutoff_curve_hz.size - 1)])
-        sos = _design_sfz_biquad(fil_type, fc, resonance_db)
-        y_l, zi[:, 0, :] = signal.sosfilt(sos, seg[0, pos:end].astype(np.float64), zi=zi[:, 0, :])
-        y_r, zi[:, 1, :] = signal.sosfilt(sos, seg[1, pos:end].astype(np.float64), zi=zi[:, 1, :])
-        out[0, pos:end] = y_l.astype(np.float32)
-        out[1, pos:end] = y_r.astype(np.float32)
+        fc = float(cutoff_curve_hz[min(pos + (end - pos) // 2, curve_len - 1)])
+        if abs(fc - last_fc) >= 0.5:
+            sos = _design_sfz_biquad(fil_type, fc, resonance_db)
+            last_fc = fc
+        y, zi = signal.sosfilt(sos, seg_f64[:, pos:end], axis=1, zi=zi)
+        out[:, pos:end] = y.astype(np.float32)
     return out
 
 
@@ -594,33 +617,41 @@ class SFZInstrument:
 
     sfz_path: Path
     regions: list[SFZRegion] = field(default_factory=list)
-    _sample_cache: dict[Path, np.ndarray] = field(default_factory=dict, repr=False)
     _pitched_cache: dict[tuple[Path, int, float], np.ndarray] = field(default_factory=dict, repr=False)
 
     def __init__(self, sfz_path: str | Path) -> None:
         self.sfz_path = Path(sfz_path).expanduser().resolve()
         self.regions = parse_sfz(self.sfz_path)
-        self._sample_cache = {}
         self._pitched_cache = {}
 
     def _load_sample(self, sample_path: Path, *, allow_ffmpeg: bool = True) -> np.ndarray:
-        """Load audio file as `(2, N)` float32 @ 48 kHz and cache in memory."""
-        if sample_path in self._sample_cache:
-            return self._sample_cache[sample_path]
+        """Load audio file as read-only `(2, N)` float32 @ 48 kHz and cache across instances."""
+        resolved = sample_path.expanduser().resolve()
+        mtime_ns = resolved.stat().st_mtime_ns
+        cache_key = (resolved, mtime_ns)
+        with _SFZ_SAMPLE_CACHE_LOCK:
+            cached = _SFZ_SAMPLE_CACHE.get(cache_key)
+            if cached is not None:
+                _SFZ_SAMPLE_CACHE.move_to_end(cache_key)
+                return cached
+
         try:
-            data, sr = sf.read(str(sample_path), dtype="float32", always_2d=True)
+            data, sr = sf.read(str(resolved), dtype="float32", always_2d=True)
         except sf.LibsndfileError:
             if not allow_ffmpeg:
                 raise
-            import subprocess
-
+            ffmpeg_bin = shutil.which("ffmpeg")
+            if ffmpeg_bin is None:
+                raise RuntimeError(
+                    f"Cannot decode SFZ sample '{resolved}' with soundfile and 'ffmpeg' was not found on PATH."
+                ) from None
             proc = subprocess.run(
                 [
-                    "ffmpeg",
+                    ffmpeg_bin,
                     "-v",
                     "error",
                     "-i",
-                    str(sample_path),
+                    str(resolved),
                     "-f",
                     "f32le",
                     "-acodec",
@@ -637,15 +668,20 @@ class SFZInstrument:
             raw = np.frombuffer(proc.stdout, dtype=np.float32)
             n_frames = len(raw) // 2
             stereo = np.ascontiguousarray(raw[: n_frames * 2].reshape(n_frames, 2).T, dtype=np.float32)
-            self._sample_cache[sample_path] = stereo
-            return stereo
-        if sr != SAMPLE_RATE:
-            data = soxr.resample(data, sr, SAMPLE_RATE, quality="HQ").astype(np.float32)
-        if data.shape[1] == 1:
-            stereo = np.vstack([data[:, 0], data[:, 0]])
         else:
-            stereo = np.ascontiguousarray(data[:, :2].T, dtype=np.float32)
-        self._sample_cache[sample_path] = stereo
+            if sr != SAMPLE_RATE:
+                data = soxr.resample(data, sr, SAMPLE_RATE, quality="HQ").astype(np.float32)
+            if data.shape[1] == 1:
+                stereo = np.vstack([data[:, 0], data[:, 0]])
+            else:
+                stereo = np.ascontiguousarray(data[:, :2].T, dtype=np.float32)
+
+        stereo.setflags(write=False)
+        with _SFZ_SAMPLE_CACHE_LOCK:
+            _SFZ_SAMPLE_CACHE[cache_key] = stereo
+            _SFZ_SAMPLE_CACHE.move_to_end(cache_key)
+            while len(_SFZ_SAMPLE_CACHE) > _SFZ_SAMPLE_CACHE_MAXSIZE:
+                _SFZ_SAMPLE_CACHE.popitem(last=False)
         return stereo
 
     def _pitch_shift_sample(self, stereo: np.ndarray, semitones: float) -> np.ndarray:

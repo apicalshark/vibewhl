@@ -180,17 +180,23 @@ def _apply_resonant_lowpass(
         return signal.sosfilt(sos, stereo, axis=1).astype(np.float32)
 
     n = stereo.shape[1]
-    block = 128
-    out = np.zeros_like(stereo)
-    zi = np.zeros((1, 2, 2), dtype=np.float64)
+    block = 512
+    out = np.empty_like(stereo)
+    if n == 0:
+        return out
+    stereo_f64 = np.asarray(stereo, dtype=np.float64)
+    zi = np.zeros((1, stereo.shape[0], 2), dtype=np.float64)
+    curve_len = cutoff_curve_hz.size
+    last_fc = -1.0
+    sos: np.ndarray | None = None
     for pos in range(0, n, block):
         end = min(n, pos + block)
-        fc = float(cutoff_curve_hz[min(pos + (end - pos) // 2, cutoff_curve_hz.size - 1)])
-        sos = _rbj_lowpass_sos(fc, resonance_q)
-        y_l, zi[:, 0, :] = signal.sosfilt(sos, stereo[0, pos:end].astype(np.float64), zi=zi[:, 0, :])
-        y_r, zi[:, 1, :] = signal.sosfilt(sos, stereo[1, pos:end].astype(np.float64), zi=zi[:, 1, :])
-        out[0, pos:end] = y_l.astype(np.float32)
-        out[1, pos:end] = y_r.astype(np.float32)
+        fc = float(cutoff_curve_hz[min(pos + (end - pos) // 2, curve_len - 1)])
+        if sos is None or abs(fc - last_fc) >= 0.5:
+            sos = _rbj_lowpass_sos(fc, resonance_q)
+            last_fc = fc
+        y, zi = signal.sosfilt(sos, stereo_f64[:, pos:end], axis=1, zi=zi)
+        out[:, pos:end] = y.astype(np.float32)
     return out
 
 

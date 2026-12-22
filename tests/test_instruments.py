@@ -190,5 +190,77 @@ def test_eight_bar_arrangement_mixes_sf2_drums_faust_synths_and_riser(tmp_path: 
     assert tp <= -1.0
 
 
+def test_wavetable_modulated_filter_audio_parity_and_coeff_reuse(monkeypatch: object) -> None:
+    import numpy as np
+    from scipy import signal
+
+    from vibewhl.core.buffer import SAMPLE_RATE
+    from vibewhl.instruments import wavetable as wt_mod
+    from vibewhl.instruments.wavetable import _apply_resonant_lowpass, _rbj_lowpass_sos
+
+    rng = np.random.default_rng(42)
+    n = SAMPLE_RATE  # 1 second stereo harmonic-rich signal
+    t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
+    saw_l = sum((1.0 / k) * np.sin(2.0 * np.pi * 110.0 * k * t) for k in range(1, 25))
+    saw_r = sum((1.0 / k) * np.sin(2.0 * np.pi * 110.5 * k * t + 0.3) for k in range(1, 25))
+    stereo = np.stack([saw_l, saw_r], axis=0).astype(np.float32) * 0.25
+    stereo += rng.normal(0.0, 0.01, size=stereo.shape).astype(np.float32)
+
+    # Fast 150ms sweep from 6000 Hz down to 350 Hz followed by flat sustain
+    sweep_n = int(0.15 * SAMPLE_RATE)
+    cutoff_curve = np.concatenate(
+        [
+            np.geomspace(6000.0, 350.0, sweep_n),
+            np.full(n - sweep_n, 350.0),
+        ]
+    )
+    q = 3.0
+
+    # Reference 128-sample per-channel 1D sosfilt implementation
+    ref = np.zeros_like(stereo)
+    zi_ref = np.zeros((1, 2, 2), dtype=np.float64)
+    for pos in range(0, n, 128):
+        end = min(n, pos + 128)
+        fc = float(cutoff_curve[min(pos + (end - pos) // 2, cutoff_curve.size - 1)])
+        sos = _rbj_lowpass_sos(fc, q)
+        y_l, zi_ref[:, 0, :] = signal.sosfilt(sos, stereo[0, pos:end].astype(np.float64), zi=zi_ref[:, 0, :])
+        y_r, zi_ref[:, 1, :] = signal.sosfilt(sos, stereo[1, pos:end].astype(np.float64), zi=zi_ref[:, 1, :])
+        ref[0, pos:end] = y_l.astype(np.float32)
+        ref[1, pos:end] = y_r.astype(np.float32)
+
+    # Count coefficient designs to confirm sustain blocks reuse SOS
+    design_calls = 0
+    orig_design = wt_mod._rbj_lowpass_sos
+
+    def _counting_design(fc: float, res_q: float) -> np.ndarray:
+        nonlocal design_calls
+        design_calls += 1
+        return orig_design(fc, res_q)
+
+    monkeypatch.setattr(wt_mod, "_rbj_lowpass_sos", _counting_design)  # type: ignore[attr-defined]
+    actual = _apply_resonant_lowpass(stereo, cutoff_curve, q)
+
+    assert actual.shape == stereo.shape
+    assert actual.dtype == np.float32
+    assert np.all(np.isfinite(actual))
+    # Total 512-sample blocks = ceil(48000 / 512) = 94; sustain is flat so far fewer designs run
+    assert design_calls < 30
+
+    def _rms(x: np.ndarray) -> float:
+        return float(np.sqrt(np.mean(x.astype(np.float64) ** 2)))
+
+    def _centroid(x: np.ndarray) -> float:
+        spec = np.abs(np.fft.rfft(x.astype(np.float64)))
+        freqs = np.fft.rfftfreq(x.size, 1.0 / SAMPLE_RATE)
+        return float(np.sum(freqs * spec) / (np.sum(spec) + 1e-12))
+
+    for ch in (0, 1):
+        rms_ratio = _rms(actual[ch]) / _rms(ref[ch])
+        assert 0.95 <= rms_ratio <= 1.05
+        cent_ratio = _centroid(actual[ch]) / _centroid(ref[ch])
+        assert 0.95 <= cent_ratio <= 1.05
+
+
+
 
 
