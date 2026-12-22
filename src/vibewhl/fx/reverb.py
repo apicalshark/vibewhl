@@ -372,16 +372,10 @@ def _run_faust_shimmer_reverb(
     lp_hz: float,
 ) -> np.ndarray:
     """Render Faust ``re.jpverb``/``re.greyhole`` + ``ef.transpose`` pitch-shifted feedback wet signal."""
-    import dawdreamer as daw
+    from vibewhl.core.faust_util import acquire_faust_engine
 
-    from vibewhl.core.faust_util import make_faust_processor_quiet
-
-    engine = daw.RenderEngine(SAMPLE_RATE, 512)
-    playback = engine.make_playback_processor("in", buf.data)
     proc_name = "supermassive_reverb" if supermassive else "shimmer_reverb"
-    fx = make_faust_processor_quiet(engine, proc_name)
-    fx.set_dsp_string(_FAUST_SUPERMASSIVE_DSP if supermassive else _FAUST_SHIMMER_DSP)
-    fx.compile()
+    dsp_code = _FAUST_SUPERMASSIVE_DSP if supermassive else _FAUST_SHIMMER_DSP
 
     hp = float(np.clip(hp_hz, 20.0, 2000.0))
     lp = float(np.clip(lp_hz, max(hp + 100.0, 500.0), 20000.0))
@@ -411,15 +405,28 @@ def _run_faust_shimmer_reverb(
             "lp_hz": lp,
             "size": float(np.clip(1.0 + 0.1 * t60_val, 0.8, 3.5)),
         }
-    for desc in fx.get_parameters_description():
-        name = desc["name"]
-        for key, val in params.items():
-            if name.endswith(f"/{key}"):
-                fx.set_parameter(name, val)
 
-    engine.load_graph([(playback, []), (fx, ["in"])])
-    engine.render(buf.duration_seconds)
-    out = engine.get_audio().astype(np.float32)
+    with acquire_faust_engine(
+        dsp_code,
+        sample_rate=SAMPLE_RATE,
+        block_size=512,
+        num_voices=0,
+        playback_names=("in",),
+        processor_name=proc_name,
+    ) as pooled:
+        engine = pooled.engine
+        fx = pooled.processor
+        playback = pooled.set_playback_data("in", buf.data)
+
+        for desc in pooled.params_desc:
+            name = desc["name"]
+            for key, val in params.items():
+                if name.endswith(f"/{key}"):
+                    fx.set_parameter(name, val)
+
+        engine.load_graph([(playback, []), (fx, ["in"])])
+        engine.render(buf.duration_seconds)
+        out = engine.get_audio().astype(np.float32)
     return AudioBuffer(out).pad_or_trim(buf.num_samples).data
 
 

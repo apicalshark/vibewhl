@@ -1900,7 +1900,7 @@ class Synth:
         available_param_names: set[str] | None = None,
     ) -> np.ndarray:
         """Render notes across monophonic voice lanes for exact microtonal/slide/bend/pan accuracy."""
-        from vibewhl.core.faust_util import make_faust_processor_quiet
+        from vibewhl.core.faust_util import acquire_faust_engine
 
         sorted_notes = sorted(notes, key=lambda n: (n.start_beat, n.pitch))
         max_lanes = max(1, self.num_voices)
@@ -1950,22 +1950,17 @@ class Synth:
         if not lanes:
             return out
 
-        for lane_idx, lane_notes in enumerate(lanes):
-            engine = daw.RenderEngine(render_sr, block_size)
-            proc = make_faust_processor_quiet(engine, f"{self.preset}_v{lane_idx}")
-            proc.set_dsp_string(self.dsp_code)
-            proc.num_voices = 0
-            proc.compile()
-
-            descs = proc.get_parameters_description()
+        with acquire_faust_engine(
+            self.dsp_code,
+            sample_rate=render_sr,
+            block_size=block_size,
+            num_voices=0,
+            processor_name=f"{self.preset}_expr",
+        ) as pooled:
+            engine = pooled.engine
+            proc = pooled.processor
+            descs = list(pooled.params_desc)
             short_to_desc = {str(d["name"]).rsplit("/", 1)[-1]: d for d in descs}
-
-            if self.params:
-                for desc in descs:
-                    name = str(desc["name"])
-                    for key, val in self.params.items():
-                        if name.endswith(f"/{key}") or name == key:
-                            proc.set_parameter(name, _clip_to_desc(desc, val))
 
             auto_map = self._resolve_param_automations(
                 descs,
@@ -1993,169 +1988,181 @@ class Synth:
                 if cand_desc is not None and str(cand_desc["name"]) not in auto_map:
                     timbre_desc = cand_desc
                     break
-            timbre_arr: np.ndarray | None = None
-            has_timbre = False
-            if timbre_desc is not None:
-                t_name = str(timbre_desc["name"])
-                t_default = float(timbre_desc.get("value", 0.0))
+
+            for lane_idx, lane_notes in enumerate(lanes):
+                if lane_idx > 0:
+                    pooled.reset()
+
                 if self.params:
-                    for key, val in self.params.items():
-                        if t_name.endswith(f"/{key}") or t_name == key:
-                            t_default = float(val)
-                timbre_arr = np.full(render_samples, t_default, dtype=np.float32)
+                    for desc in descs:
+                        name = str(desc["name"])
+                        for key, val in self.params.items():
+                            if name.endswith(f"/{key}") or name == key:
+                                proc.set_parameter(name, _clip_to_desc(desc, val))
 
-            first_hz = resolve_note_hz(lane_notes[0][0].pitch, lane_notes[0][0].fine_pitch_cents, tuning)
-            freq_arr = np.full(render_samples, first_hz, dtype=np.float64)
-            gate_arr = np.zeros(render_samples, dtype=np.float32)
-            gain_arr = np.full(render_samples, float(lane_notes[0][0].velocity) / 127.0, dtype=np.float32)
-            pan_arr = np.zeros(render_samples, dtype=np.float32)
-            has_pan = False
+                timbre_arr: np.ndarray | None = None
+                has_timbre = False
+                if timbre_desc is not None:
+                    t_name = str(timbre_desc["name"])
+                    t_default = float(timbre_desc.get("value", 0.0))
+                    if self.params:
+                        for key, val in self.params.items():
+                            if t_name.endswith(f"/{key}") or t_name == key:
+                                t_default = float(val)
+                    timbre_arr = np.full(render_samples, t_default, dtype=np.float32)
 
-            prev_hz = first_hz
-            prev_end_idx = -1
-            slide_samples_default = max(1, round((slide_time_ms / 1000.0) * render_sr))
+                first_hz = resolve_note_hz(lane_notes[0][0].pitch, lane_notes[0][0].fine_pitch_cents, tuning)
+                freq_arr = np.full(render_samples, first_hz, dtype=np.float64)
+                gate_arr = np.zeros(render_samples, dtype=np.float32)
+                gain_arr = np.full(render_samples, float(lane_notes[0][0].velocity) / 127.0, dtype=np.float32)
+                pan_arr = np.zeros(render_samples, dtype=np.float32)
+                has_pan = False
 
-            for idx_in_lane, (note, s_on, s_off) in enumerate(lane_notes):
-                raw_i0 = round(s_on * render_sr)
-                if raw_i0 >= render_samples:
-                    continue
-                i0 = max(0, raw_i0)
-                i1 = max(i0 + 1, min(render_samples, round(s_off * render_sr)))
-                target_hz = resolve_note_hz(note.pitch, note.fine_pitch_cents, tuning)
-                vel = float(np.clip(note.velocity, 0, 127)) / 127.0
+                prev_hz = first_hz
+                prev_end_idx = -1
+                slide_samples_default = max(1, round((slide_time_ms / 1000.0) * render_sr))
 
-                # Determine tail boundary until next note starts so pitch/gain hold cleanly during release
-                if idx_in_lane + 1 < len(lane_notes):
-                    next_i0 = max(i1, min(render_samples, round(lane_notes[idx_in_lane + 1][1] * render_sr)))
-                else:
-                    next_i0 = render_samples
+                for idx_in_lane, (note, s_on, s_off) in enumerate(lane_notes):
+                    raw_i0 = round(s_on * render_sr)
+                    if raw_i0 >= render_samples:
+                        continue
+                    i0 = max(0, raw_i0)
+                    i1 = max(i0 + 1, min(render_samples, round(s_off * render_sr)))
+                    target_hz = resolve_note_hz(note.pitch, note.fine_pitch_cents, tuning)
+                    vel = float(np.clip(note.velocity, 0, 127)) / 127.0
 
-                is_glide = (note.slide or note.porta) and idx_in_lane > 0
-                if is_glide:
-                    glide_len = (i1 - i0) if note.slide else min(i1 - i0, slide_samples_default)
-                    glide_len = max(1, glide_len)
-                    t_ramp = np.linspace(0.0, 1.0, glide_len, dtype=np.float64)
-                    glide_hz = prev_hz * np.power(target_hz / max(1e-3, prev_hz), t_ramp)
-                    freq_arr[i0 : i0 + glide_len] = glide_hz
-                    if i0 + glide_len < next_i0:
-                        freq_arr[i0 + glide_len : next_i0] = target_hz
-                else:
-                    # Insert a brief 1-block gate-off retrigger gap if touching/stealing previous note
-                    if prev_end_idx >= i0 >= block_size:
-                        gate_arr[max(0, i0 - block_size) : i0] = 0.0
-                    freq_arr[i0:next_i0] = target_hz
+                    # Determine tail boundary until next note starts so pitch/gain hold cleanly during release
+                    if idx_in_lane + 1 < len(lane_notes):
+                        next_i0 = max(i1, min(render_samples, round(lane_notes[idx_in_lane + 1][1] * render_sr)))
+                    else:
+                        next_i0 = render_samples
 
-                # Truncate any stolen/previous note's gate beyond this replacement note's release
-                if prev_end_idx > i1:
-                    gate_arr[i1:prev_end_idx] = 0.0
+                    is_glide = (note.slide or note.porta) and idx_in_lane > 0
+                    if is_glide:
+                        glide_len = (i1 - i0) if note.slide else min(i1 - i0, slide_samples_default)
+                        glide_len = max(1, glide_len)
+                        t_ramp = np.linspace(0.0, 1.0, glide_len, dtype=np.float64)
+                        glide_hz = prev_hz * np.power(target_hz / max(1e-3, prev_hz), t_ramp)
+                        freq_arr[i0 : i0 + glide_len] = glide_hz
+                        if i0 + glide_len < next_i0:
+                            freq_arr[i0 + glide_len : next_i0] = target_hz
+                    else:
+                        # Insert a brief 1-block gate-off retrigger gap if touching/stealing previous note
+                        if prev_end_idx >= i0 >= block_size:
+                            gate_arr[max(0, i0 - block_size) : i0] = 0.0
+                        freq_arr[i0:next_i0] = target_hz
 
-                # Reset this note's timbre span to default before applying optional expression
-                if timbre_arr is not None:
-                    timbre_arr[i0:next_i0] = t_default
+                    # Truncate any stolen/previous note's gate beyond this replacement note's release
+                    if prev_end_idx > i1:
+                        gate_arr[i1:prev_end_idx] = 0.0
 
-                # Per-note expression curves (pitch in cents, pressure 0..1, timbre 0..1)
-                if note.expression is not None:
-                    if note.expression.pitch:
-                        sorted_pitch = sorted(note.expression.pitch, key=lambda pt: pt[0])
-                        expr_xs = [
-                            i0 + round((tl.beats_to_seconds(note.start_beat + b_off) - s_on) * render_sr)
-                            for b_off, _ in sorted_pitch
-                        ]
-                        expr_ys = [float(c) for _, c in sorted_pitch]
-                        seg_idx = np.arange(i0, i1, dtype=np.float64)
-                        cents_curve = np.interp(seg_idx, expr_xs, expr_ys)
-                        freq_arr[i0:i1] *= np.power(2.0, cents_curve / 1200.0)
-                    if note.expression.pressure:
-                        sorted_pres = sorted(note.expression.pressure, key=lambda pt: pt[0])
-                        p_xs = [
-                            i0 + round((tl.beats_to_seconds(note.start_beat + b_off) - s_on) * render_sr)
-                            for b_off, _ in sorted_pres
-                        ]
-                        p_ys = [float(np.clip(v, 0.0, 1.0)) for _, v in sorted_pres]
-                        seg_idx = np.arange(i0, i1, dtype=np.float64)
-                        p_curve = (vel * np.interp(seg_idx, p_xs, p_ys)).astype(np.float32)
-                        gain_arr[i0:i1] = p_curve
-                        if i1 < next_i0:
-                            gain_arr[i1:next_i0] = float(p_curve[-1]) if p_curve.size > 0 else vel
+                    # Reset this note's timbre span to default before applying optional expression
+                    if timbre_arr is not None:
+                        timbre_arr[i0:next_i0] = t_default
+
+                    # Per-note expression curves (pitch in cents, pressure 0..1, timbre 0..1)
+                    if note.expression is not None:
+                        if note.expression.pitch:
+                            sorted_pitch = sorted(note.expression.pitch, key=lambda pt: pt[0])
+                            expr_xs = [
+                                i0 + round((tl.beats_to_seconds(note.start_beat + b_off) - s_on) * render_sr)
+                                for b_off, _ in sorted_pitch
+                            ]
+                            expr_ys = [float(c) for _, c in sorted_pitch]
+                            seg_idx = np.arange(i0, i1, dtype=np.float64)
+                            cents_curve = np.interp(seg_idx, expr_xs, expr_ys)
+                            freq_arr[i0:i1] *= np.power(2.0, cents_curve / 1200.0)
+                        if note.expression.pressure:
+                            sorted_pres = sorted(note.expression.pressure, key=lambda pt: pt[0])
+                            p_xs = [
+                                i0 + round((tl.beats_to_seconds(note.start_beat + b_off) - s_on) * render_sr)
+                                for b_off, _ in sorted_pres
+                            ]
+                            p_ys = [float(np.clip(v, 0.0, 1.0)) for _, v in sorted_pres]
+                            seg_idx = np.arange(i0, i1, dtype=np.float64)
+                            p_curve = (vel * np.interp(seg_idx, p_xs, p_ys)).astype(np.float32)
+                            gain_arr[i0:i1] = p_curve
+                            if i1 < next_i0:
+                                gain_arr[i1:next_i0] = float(p_curve[-1]) if p_curve.size > 0 else vel
+                        else:
+                            gain_arr[i0:next_i0] = vel
+                        if note.expression.timbre and timbre_desc is not None and timbre_arr is not None:
+                            sorted_timbre = sorted(note.expression.timbre, key=lambda pt: pt[0])
+                            t_xs = [
+                                i0 + round((tl.beats_to_seconds(note.start_beat + b_off) - s_on) * render_sr)
+                                for b_off, _ in sorted_timbre
+                            ]
+                            t_ys = [float(np.clip(v, 0.0, 1.0)) for _, v in sorted_timbre]
+                            seg_idx = np.arange(i0, i1, dtype=np.float64)
+                            t_norm = np.interp(seg_idx, t_xs, t_ys)
+                            lo = float(timbre_desc.get("min", 0.0))
+                            hi = float(timbre_desc.get("max", 1.0))
+                            t_short = str(timbre_desc["name"]).rsplit("/", 1)[-1]
+                            if t_short == "cutoff" and lo > 0.0 and hi / max(lo, 1e-6) > 20.0:
+                                t_vals = (lo * np.power(hi / lo, t_norm)).astype(np.float32)
+                            else:
+                                t_vals = (lo + t_norm * (hi - lo)).astype(np.float32)
+                            timbre_arr[i0:i1] = t_vals
+                            if i1 < next_i0:
+                                timbre_arr[i1:next_i0] = float(t_vals[-1])
+                            has_timbre = True
                     else:
                         gain_arr[i0:next_i0] = vel
-                    if note.expression.timbre and timbre_desc is not None and timbre_arr is not None:
-                        sorted_timbre = sorted(note.expression.timbre, key=lambda pt: pt[0])
-                        t_xs = [
-                            i0 + round((tl.beats_to_seconds(note.start_beat + b_off) - s_on) * render_sr)
-                            for b_off, _ in sorted_timbre
-                        ]
-                        t_ys = [float(np.clip(v, 0.0, 1.0)) for _, v in sorted_timbre]
-                        seg_idx = np.arange(i0, i1, dtype=np.float64)
-                        t_norm = np.interp(seg_idx, t_xs, t_ys)
-                        lo = float(timbre_desc.get("min", 0.0))
-                        hi = float(timbre_desc.get("max", 1.0))
-                        t_short = str(timbre_desc["name"]).rsplit("/", 1)[-1]
-                        if t_short == "cutoff" and lo > 0.0 and hi / max(lo, 1e-6) > 20.0:
-                            t_vals = (lo * np.power(hi / lo, t_norm)).astype(np.float32)
+
+                    # Ensure positive-duration notes wholly between block boundaries still reach a block boundary
+                    gate_end = i1
+                    b_hit = ((i0 + block_size - 1) // block_size) * block_size
+                    if b_hit >= i1:
+                        if b_hit < render_samples:
+                            gate_end = b_hit + 1
                         else:
-                            t_vals = (lo + t_norm * (hi - lo)).astype(np.float32)
-                        timbre_arr[i0:i1] = t_vals
-                        if i1 < next_i0:
-                            timbre_arr[i1:next_i0] = float(t_vals[-1])
-                        has_timbre = True
+                            b_prev = (i0 // block_size) * block_size
+                            gate_arr[b_prev:i1] = 1.0
+                            freq_arr[b_prev:i0] = freq_arr[i0]
+                            gain_arr[b_prev:i0] = gain_arr[i0]
+                            if timbre_arr is not None:
+                                timbre_arr[b_prev:i0] = timbre_arr[i0]
+                    gate_arr[i0:gate_end] = 1.0
+                    if abs(note.pan) > 1e-3:
+                        has_pan = True
+                    pan_arr[i0:next_i0] = float(np.clip(note.pan, -1.0, 1.0))
+
+                    prev_hz = target_hz
+                    prev_end_idx = max(i1, gate_end)
+
+                # Apply continuous pitch bend curve across the entire lane
+                if pitch_bends:
+                    freq_arr *= pb_ratio
+
+                freq_final = np.clip(freq_arr, freq_min, freq_max).astype(np.float32)
+
+                if freq_desc is not None and str(freq_desc["name"]) not in auto_map:
+                    proc.set_automation(str(freq_desc["name"]), freq_final)
+                if gate_desc is not None and str(gate_desc["name"]) not in auto_map:
+                    proc.set_automation(str(gate_desc["name"]), gate_arr)
+                if gain_desc is not None and str(gain_desc["name"]) not in auto_map:
+                    proc.set_automation(str(gain_desc["name"]), gain_arr)
+                if has_timbre and timbre_desc is not None and timbre_arr is not None:
+                    proc.set_automation(str(timbre_desc["name"]), timbre_arr)
+
+                for target_name, arr in auto_map.items():
+                    proc.set_automation(target_name, arr)
+
+                engine.load_graph([(proc, [])])
+                engine.render(total_sec)
+                lane_audio = engine.get_audio().astype(np.float32)
+                if lane_audio.shape[1] < render_samples:
+                    pad = np.zeros((2, render_samples - lane_audio.shape[1]), dtype=np.float32)
+                    lane_audio = np.concatenate([lane_audio, pad], axis=1)
                 else:
-                    gain_arr[i0:next_i0] = vel
+                    lane_audio = lane_audio[:, :render_samples]
 
-                # Ensure positive-duration notes wholly between block boundaries still reach a block boundary
-                gate_end = i1
-                b_hit = ((i0 + block_size - 1) // block_size) * block_size
-                if b_hit >= i1:
-                    if b_hit < render_samples:
-                        gate_end = b_hit + 1
-                    else:
-                        b_prev = (i0 // block_size) * block_size
-                        gate_arr[b_prev:i1] = 1.0
-                        freq_arr[b_prev:i0] = freq_arr[i0]
-                        gain_arr[b_prev:i0] = gain_arr[i0]
-                        if timbre_arr is not None:
-                            timbre_arr[b_prev:i0] = timbre_arr[i0]
-                gate_arr[i0:gate_end] = 1.0
-                if abs(note.pan) > 1e-3:
-                    has_pan = True
-                pan_arr[i0:next_i0] = float(np.clip(note.pan, -1.0, 1.0))
+                if has_pan:
+                    angle = (pan_arr + 1.0) * (np.pi / 4.0)
+                    lane_audio[0] *= np.cos(angle).astype(np.float32) * np.float32(np.sqrt(2.0))
+                    lane_audio[1] *= np.sin(angle).astype(np.float32) * np.float32(np.sqrt(2.0))
 
-                prev_hz = target_hz
-                prev_end_idx = max(i1, gate_end)
-
-            # Apply continuous pitch bend curve across the entire lane
-            if pitch_bends:
-                freq_arr *= pb_ratio
-
-            freq_final = np.clip(freq_arr, freq_min, freq_max).astype(np.float32)
-
-            if freq_desc is not None and str(freq_desc["name"]) not in auto_map:
-                proc.set_automation(str(freq_desc["name"]), freq_final)
-            if gate_desc is not None and str(gate_desc["name"]) not in auto_map:
-                proc.set_automation(str(gate_desc["name"]), gate_arr)
-            if gain_desc is not None and str(gain_desc["name"]) not in auto_map:
-                proc.set_automation(str(gain_desc["name"]), gain_arr)
-            if has_timbre and timbre_desc is not None and timbre_arr is not None:
-                proc.set_automation(str(timbre_desc["name"]), timbre_arr)
-
-            for target_name, arr in auto_map.items():
-                proc.set_automation(target_name, arr)
-
-            engine.load_graph([(proc, [])])
-            engine.render(total_sec)
-            lane_audio = engine.get_audio().astype(np.float32)
-            if lane_audio.shape[1] < render_samples:
-                pad = np.zeros((2, render_samples - lane_audio.shape[1]), dtype=np.float32)
-                lane_audio = np.concatenate([lane_audio, pad], axis=1)
-            else:
-                lane_audio = lane_audio[:, :render_samples]
-
-            if has_pan:
-                angle = (pan_arr + 1.0) * (np.pi / 4.0)
-                lane_audio[0] *= np.cos(angle).astype(np.float32) * np.float32(np.sqrt(2.0))
-                lane_audio[1] *= np.sin(angle).astype(np.float32) * np.float32(np.sqrt(2.0))
-
-            out += lane_audio
+                out += lane_audio
 
         return out
 
@@ -2177,75 +2184,82 @@ class Synth:
         voice_dsp: str,
     ) -> np.ndarray:
         """Apply the DSP's global `effect` once to the summed voice mix, with full param automation."""
-        from vibewhl.core.faust_util import make_faust_processor_quiet
+        from vibewhl.core.faust_util import acquire_faust_engine
 
         fx_dsp = _rewrite_dsp_for_effect(self.dsp_code)
-        fx_engine = daw.RenderEngine(render_sr, block_size)
-        pb_proc = fx_engine.make_playback_processor("summed_voices", summed_audio)
-        fx_proc = make_faust_processor_quiet(fx_engine, f"{self.preset}_fx")
-        fx_proc.set_dsp_string(fx_dsp)
-        fx_proc.num_voices = 0
-        fx_proc.compile()
+        with acquire_faust_engine(
+            fx_dsp,
+            sample_rate=render_sr,
+            block_size=block_size,
+            num_voices=0,
+            playback_names=("summed_voices",),
+            processor_name=f"{self.preset}_fx",
+        ) as pooled_fx:
+            fx_engine = pooled_fx.engine
+            fx_proc = pooled_fx.processor
+            pb_proc = pooled_fx.set_playback_data("summed_voices", summed_audio)
 
-        fx_descs = fx_proc.get_parameters_description()
-        if self.params and fx_descs:
-            for desc in fx_descs:
-                name = str(desc["name"])
-                for key, val in self.params.items():
-                    norm_key = _normalize_effect_param_key(str(key))
-                    if norm_key.startswith("/"):
-                        if name == norm_key:
+            fx_descs = list(pooled_fx.params_desc)
+            if self.params and fx_descs:
+                for desc in fx_descs:
+                    name = str(desc["name"])
+                    for key, val in self.params.items():
+                        norm_key = _normalize_effect_param_key(str(key))
+                        if norm_key.startswith("/"):
+                            if name == norm_key:
+                                fx_proc.set_parameter(name, _clip_to_desc(desc, val))
+                        elif name.endswith(f"/{norm_key}") or name == norm_key:
                             fx_proc.set_parameter(name, _clip_to_desc(desc, val))
-                    elif name.endswith(f"/{norm_key}") or name == norm_key:
-                        fx_proc.set_parameter(name, _clip_to_desc(desc, val))
 
-        fx_auto_map = self._resolve_param_automations(
-            fx_descs,
-            tl,
-            total_samples,
-            render_samples,
-            render_sr,
-            param_automation,
-            cc_events,
-            allow_missing=True,
-            matched_keys=matched_auto_keys,
-            available_names=available_param_names,
-            key_normalizer=_normalize_effect_param_key,
-        )
-        if param_automation:
-            unmatched = [str(k) for k in param_automation if str(k) not in matched_auto_keys]
-            if unmatched and not voice_descs_inspected:
-                probe_engine = daw.RenderEngine(render_sr, block_size)
-                probe_proc = make_faust_processor_quiet(probe_engine, f"{self.preset}_probe")
-                probe_proc.set_dsp_string(voice_dsp)
-                probe_proc.num_voices = 0
-                probe_proc.compile()
-                probe_descs = probe_proc.get_parameters_description()
-                self._resolve_param_automations(
-                    probe_descs,
-                    tl,
-                    total_samples,
-                    render_samples,
-                    render_sr,
-                    {k: param_automation[k] for k in unmatched},
-                    None,
-                    allow_missing=True,
-                    matched_keys=matched_auto_keys,
-                    available_names=available_param_names,
-                )
-            for key in param_automation:
-                if str(key) not in matched_auto_keys:
-                    available = ", ".join(sorted(available_param_names))
-                    raise ValueError(
-                        f"Synth '{self.preset}' has no Faust hslider parameter '{key}'. "
-                        f"Available: {available}"
+            fx_auto_map = self._resolve_param_automations(
+                fx_descs,
+                tl,
+                total_samples,
+                render_samples,
+                render_sr,
+                param_automation,
+                cc_events,
+                allow_missing=True,
+                matched_keys=matched_auto_keys,
+                available_names=available_param_names,
+                key_normalizer=_normalize_effect_param_key,
+            )
+            if param_automation:
+                unmatched = [str(k) for k in param_automation if str(k) not in matched_auto_keys]
+                if unmatched and not voice_descs_inspected:
+                    with acquire_faust_engine(
+                        voice_dsp,
+                        sample_rate=render_sr,
+                        block_size=block_size,
+                        num_voices=0,
+                        processor_name=f"{self.preset}_probe",
+                    ) as pooled_probe:
+                        probe_descs = list(pooled_probe.params_desc)
+                    self._resolve_param_automations(
+                        probe_descs,
+                        tl,
+                        total_samples,
+                        render_samples,
+                        render_sr,
+                        {k: param_automation[k] for k in unmatched},
+                        None,
+                        allow_missing=True,
+                        matched_keys=matched_auto_keys,
+                        available_names=available_param_names,
                     )
-        for target_name, arr in fx_auto_map.items():
-            fx_proc.set_automation(target_name, arr)
+                for key in param_automation:
+                    if str(key) not in matched_auto_keys:
+                        available = ", ".join(sorted(available_param_names))
+                        raise ValueError(
+                            f"Synth '{self.preset}' has no Faust hslider parameter '{key}'. "
+                            f"Available: {available}"
+                        )
+            for target_name, arr in fx_auto_map.items():
+                fx_proc.set_automation(target_name, arr)
 
-        fx_engine.load_graph([(pb_proc, []), (fx_proc, ["summed_voices"])])
-        fx_engine.render(total_sec)
-        fx_audio = fx_engine.get_audio().astype(np.float32)
+            fx_engine.load_graph([(pb_proc, []), (fx_proc, ["summed_voices"])])
+            fx_engine.render(total_sec)
+            fx_audio = fx_engine.get_audio().astype(np.float32)
         if fx_audio.shape[1] < render_samples:
             pad = np.zeros((2, render_samples - fx_audio.shape[1]), dtype=np.float32)
             return np.concatenate([fx_audio, pad], axis=1)
@@ -2376,57 +2390,61 @@ class Synth:
                     available_param_names=available_param_names if has_global_fx else None,
                 )
             else:
-                from vibewhl.core.faust_util import make_faust_processor_quiet
+                from vibewhl.core.faust_util import acquire_faust_engine
 
-                engine = daw.RenderEngine(render_sr, self.AUTOMATION_BLOCK_SIZE * os_factor)
-                proc = make_faust_processor_quiet(engine, self.preset)
-                proc.set_dsp_string(voice_poly_dsp)
-                proc.num_voices = self.num_voices
-                proc.group_voices = True
-                proc.release_length = _preset_release_seconds(voice_poly_dsp, self.params)
-                proc.compile()
+                with acquire_faust_engine(
+                    voice_poly_dsp,
+                    sample_rate=render_sr,
+                    block_size=self.AUTOMATION_BLOCK_SIZE * os_factor,
+                    num_voices=self.num_voices,
+                    group_voices=True,
+                    release_length=_preset_release_seconds(voice_poly_dsp, self.params),
+                    processor_name=self.preset,
+                ) as pooled:
+                    engine = pooled.engine
+                    proc = pooled.processor
 
-                descs = (
-                    proc.get_parameters_description()
-                    if (self.params or param_automation or ch_cc)
-                    else []
-                )
-                if descs:
-                    voice_descs_inspected = True
-                if self.params:
-                    for desc in descs:
-                        name = desc["name"]
-                        for key, val in self.params.items():
-                            if name.endswith(f"/{key}") or name == key:
-                                proc.set_parameter(name, _clip_to_desc(desc, val))
-
-                auto_map = self._resolve_param_automations(
-                    descs,
-                    tl,
-                    total_samples,
-                    render_samples,
-                    render_sr,
-                    param_automation,
-                    ch_cc or None,
-                    allow_missing=has_global_fx,
-                    matched_keys=matched_auto_keys if has_global_fx else None,
-                    available_names=available_param_names if has_global_fx else None,
-                )
-                for target_name, arr in auto_map.items():
-                    proc.set_automation(target_name, arr)
-
-                for note in ch_notes:
-                    start_s = tl.note_start_seconds(note)
-                    end_s = start_s + tl.note_duration_seconds(note)
-                    end_s = _apply_sustain_pedal_seconds(
-                        start_s, end_s, sustain_downs_s, sustain_ups_s, total_sec
+                    descs = (
+                        list(pooled.params_desc)
+                        if (self.params or param_automation or ch_cc)
+                        else []
                     )
-                    dur_s = max(1e-4, end_s - start_s)
-                    proc.add_midi_note(int(note.pitch), int(note.velocity), start_s, dur_s)
+                    if descs:
+                        voice_descs_inspected = True
+                    if self.params:
+                        for desc in descs:
+                            name = desc["name"]
+                            for key, val in self.params.items():
+                                if name.endswith(f"/{key}") or name == key:
+                                    proc.set_parameter(name, _clip_to_desc(desc, val))
 
-                engine.load_graph([(proc, [])])
-                engine.render(total_sec)
-                audio = engine.get_audio().astype(np.float32)
+                    auto_map = self._resolve_param_automations(
+                        descs,
+                        tl,
+                        total_samples,
+                        render_samples,
+                        render_sr,
+                        param_automation,
+                        ch_cc or None,
+                        allow_missing=has_global_fx,
+                        matched_keys=matched_auto_keys if has_global_fx else None,
+                        available_names=available_param_names if has_global_fx else None,
+                    )
+                    for target_name, arr in auto_map.items():
+                        proc.set_automation(target_name, arr)
+
+                    for note in ch_notes:
+                        start_s = tl.note_start_seconds(note)
+                        end_s = start_s + tl.note_duration_seconds(note)
+                        end_s = _apply_sustain_pedal_seconds(
+                            start_s, end_s, sustain_downs_s, sustain_ups_s, total_sec
+                        )
+                        dur_s = max(1e-4, end_s - start_s)
+                        proc.add_midi_note(int(note.pitch), int(note.velocity), start_s, dur_s)
+
+                    engine.load_graph([(proc, [])])
+                    engine.render(total_sec)
+                    audio = engine.get_audio().astype(np.float32)
 
             if audio.shape[1] < render_samples:
                 pad = np.zeros((2, render_samples - audio.shape[1]), dtype=np.float32)

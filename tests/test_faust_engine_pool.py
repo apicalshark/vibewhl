@@ -1,0 +1,319 @@
+"""Tests for the bounded LRU Faust engine pool and deterministic warm reuse."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import pytest
+
+from vibewhl import (
+    SAMPLE_RATE,
+    SFX,
+    AudioBuffer,
+    FXChain,
+    NoteEvent,
+    Synth,
+    shimmer_reverb,
+    sidechain_duck,
+)
+from vibewhl.core import faust_util
+from vibewhl.core.faust_util import (
+    FaustEnginePool,
+    clear_faust_engine_pool,
+    get_faust_engine_pool_stats,
+)
+
+
+@pytest.fixture(autouse=True)
+def _clean_pool():
+    clear_faust_engine_pool()
+    yield
+    clear_faust_engine_pool()
+
+
+def _make_noise(seed: int, n_samples: int, amp: float = 0.15) -> AudioBuffer:
+    rng = np.random.default_rng(seed)
+    return AudioBuffer((rng.standard_normal((2, n_samples)) * amp).astype(np.float32))
+
+
+def test_pool_lru_eviction_and_clear() -> None:
+    pool = FaustEnginePool(max_size=2)
+    dsp_a = 'declare name "a"; process = *(0.5), *(0.5);'
+    dsp_b = 'declare name "b"; process = *(0.25), *(0.25);'
+    dsp_c = 'declare name "c"; process = *(0.75), *(0.75);'
+
+    with pool.acquire(dsp_a, sample_rate=SAMPLE_RATE):
+        pass
+    with pool.acquire(dsp_b, sample_rate=SAMPLE_RATE):
+        pass
+    assert pool.stats() == {"size": 2, "max_size": 2, "hits": 0, "misses": 2}
+
+    # Touch A so B becomes least recently used.
+    with pool.acquire(dsp_a, sample_rate=SAMPLE_RATE):
+        pass
+    assert pool.stats() == {"size": 2, "max_size": 2, "hits": 1, "misses": 2}
+
+    # Insert C -> evicts B, keeping A and C.
+    with pool.acquire(dsp_c, sample_rate=SAMPLE_RATE):
+        pass
+    assert pool.stats() == {"size": 2, "max_size": 2, "hits": 1, "misses": 3}
+
+    # A should still hit; B should miss.
+    with pool.acquire(dsp_a, sample_rate=SAMPLE_RATE):
+        pass
+    assert pool.stats()["hits"] == 2
+    assert pool.stats()["misses"] == 3
+
+    with pool.acquire(dsp_b, sample_rate=SAMPLE_RATE):
+        pass
+    assert pool.stats()["misses"] == 4
+    assert pool.stats()["size"] == 2
+
+    pool.clear()
+    assert pool.stats() == {"size": 0, "max_size": 2, "hits": 0, "misses": 0}
+
+
+def test_consecutive_synth_renders_hit_cache_and_match_cold(monkeypatch: pytest.MonkeyPatch) -> None:
+    compile_calls = 0
+    orig_make = faust_util.make_faust_processor_quiet
+
+    def counting_make(engine, name):
+        nonlocal compile_calls
+        compile_calls += 1
+        return orig_make(engine, name)
+
+    monkeypatch.setattr(faust_util, "make_faust_processor_quiet", counting_make)
+
+    notes_a = [
+        NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=110),
+        NoteEvent(pitch=64, start_beat=0.0, duration_beats=0.5, velocity=100),
+    ]
+    notes_b = [
+        NoteEvent(pitch=67, start_beat=0.25, duration_beats=0.5, velocity=85),
+    ]
+
+    # Call 1 (cold): compiles voice DSP + global effect DSP.
+    synth_a = Synth("supersaw", params={"cutoff": 2200.0})
+    _ = synth_a.render(
+        notes_a,
+        duration_seconds=0.5,
+        param_automation={"cutoff": np.linspace(500.0, 5000.0, SAMPLE_RATE // 2, dtype=np.float32)},
+    )
+    cold_compiles = compile_calls
+    assert cold_compiles >= 1
+    misses_after_first = get_faust_engine_pool_stats()["misses"]
+
+    # Call 2 (warm, different notes, different scalar params, no automation): must hit cache!
+    synth_b = Synth("supersaw", params={"cutoff": 4800.0})
+    warm_b = synth_b.render(notes_b, duration_seconds=0.5)
+    assert compile_calls == cold_compiles, "Warm Synth.render should not recompile Faust DSP"
+    assert get_faust_engine_pool_stats()["misses"] == misses_after_first
+    assert get_faust_engine_pool_stats()["hits"] >= 1
+
+    # Compare against fresh cold render of notes_b.
+    clear_faust_engine_pool()
+    cold_b = synth_b.render(notes_b, duration_seconds=0.5)
+    np.testing.assert_allclose(warm_b.data, cold_b.data, atol=1e-6)
+
+
+def test_consecutive_sfx_renders_hit_cache_and_match_cold(monkeypatch: pytest.MonkeyPatch) -> None:
+    compile_calls = 0
+    orig_make = faust_util.make_faust_processor_quiet
+
+    def counting_make(engine, name):
+        nonlocal compile_calls
+        compile_calls += 1
+        return orig_make(engine, name)
+
+    monkeypatch.setattr(faust_util, "make_faust_processor_quiet", counting_make)
+
+    _ = SFX.render("riser", duration_seconds=0.5, params={"f_start": 300.0, "f_end": 8000.0})
+    assert compile_calls == 1
+
+    warm = SFX.render("riser", duration_seconds=0.4, params={"f_start": 180.0, "f_end": 12000.0})
+    assert compile_calls == 1, "Warm SFX.render should reuse compiled engine"
+    assert get_faust_engine_pool_stats()["hits"] == 1
+
+    clear_faust_engine_pool()
+    cold = SFX.render("riser", duration_seconds=0.4, params={"f_start": 180.0, "f_end": 12000.0})
+    np.testing.assert_allclose(warm.data, cold.data, atol=1e-6)
+
+
+def test_consecutive_sidechain_duck_hits_cache_and_matches_cold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    compile_calls = 0
+    orig_make = faust_util.make_faust_processor_quiet
+
+    def counting_make(engine, name):
+        nonlocal compile_calls
+        compile_calls += 1
+        return orig_make(engine, name)
+
+    monkeypatch.setattr(faust_util, "make_faust_processor_quiet", counting_make)
+
+    t1 = _make_noise(1, SAMPLE_RATE // 2)
+    k1 = AudioBuffer(np.zeros((2, SAMPLE_RATE // 2), dtype=np.float32))
+    k1.data[:, :4800] = 0.9
+
+    t2 = _make_noise(2, SAMPLE_RATE // 3)
+    k2 = AudioBuffer(np.zeros((2, SAMPLE_RATE // 3), dtype=np.float32))
+    k2.data[:, 2400:7200] = 0.7
+
+    _ = sidechain_duck(t1, k1, threshold_db=-20.0, ratio=8.0)
+    assert compile_calls == 1
+
+    warm = sidechain_duck(t2, k2, threshold_db=-28.0, ratio=4.0, attack_ms=8.0, release_ms=90.0)
+    assert compile_calls == 1, "Warm sidechain_duck should reuse compiled engine"
+    assert get_faust_engine_pool_stats()["hits"] == 1
+
+    clear_faust_engine_pool()
+    cold = sidechain_duck(t2, k2, threshold_db=-28.0, ratio=4.0, attack_ms=8.0, release_ms=90.0)
+    np.testing.assert_allclose(warm.data, cold.data, atol=1e-6)
+
+
+@pytest.mark.parametrize("preset", ["shimmer", "supermassive"])
+def test_consecutive_faust_reverb_hits_cache_matches_cold_and_zero_bleed(
+    preset: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    compile_calls = 0
+    orig_make = faust_util.make_faust_processor_quiet
+
+    def counting_make(engine, name):
+        nonlocal compile_calls
+        compile_calls += 1
+        return orig_make(engine, name)
+
+    monkeypatch.setattr(faust_util, "make_faust_processor_quiet", counting_make)
+
+    # First render with loud impulse so internal reverb delay tanks fill completely.
+    impulse = AudioBuffer(np.zeros((2, SAMPLE_RATE // 2), dtype=np.float32))
+    impulse.data[:, :128] = 0.9
+    _ = shimmer_reverb(impulse, preset=preset, wet=0.6, rt60_sec=5.0, feedback=0.7)
+    assert compile_calls == 1
+
+    # Second render with different input & params must reuse compiled engine and have zero tail bleed.
+    buf2 = _make_noise(7, SAMPLE_RATE // 4, amp=0.05)
+    warm = shimmer_reverb(buf2, preset=preset, wet=0.4, rt60_sec=3.0, feedback=0.45)
+    assert compile_calls == 1, f"Warm {preset}_reverb should reuse compiled engine"
+    assert get_faust_engine_pool_stats()["hits"] == 1
+
+    clear_faust_engine_pool()
+    cold = shimmer_reverb(buf2, preset=preset, wet=0.4, rt60_sec=3.0, feedback=0.45)
+    np.testing.assert_allclose(warm.data, cold.data, atol=1e-6)
+
+
+def test_consecutive_de_esser_hits_cache_and_matches_cold(monkeypatch: pytest.MonkeyPatch) -> None:
+    compile_calls = 0
+    orig_make = faust_util.make_faust_processor_quiet
+
+    def counting_make(engine, name):
+        nonlocal compile_calls
+        compile_calls += 1
+        return orig_make(engine, name)
+
+    monkeypatch.setattr(faust_util, "make_faust_processor_quiet", counting_make)
+
+    buf1 = _make_noise(10, SAMPLE_RATE // 2, amp=0.3)
+    buf2 = _make_noise(11, SAMPLE_RATE // 3, amp=0.1)
+
+    chain1 = FXChain().de_esser(freq_hz=6000.0, threshold_db=-24.0, ratio=6.0)
+    _ = chain1.process(buf1)
+    assert compile_calls == 1
+
+    chain2 = FXChain().de_esser(freq_hz=7500.0, threshold_db=-18.0, ratio=4.0)
+    warm = chain2.process(buf2)
+    assert compile_calls == 1, "Warm de_esser should reuse compiled engine"
+    assert get_faust_engine_pool_stats()["hits"] == 1
+
+    clear_faust_engine_pool()
+    cold = chain2.process(buf2)
+    np.testing.assert_allclose(warm.data, cold.data, atol=1e-6)
+
+
+def test_expressive_12_panned_lanes_compile_once_not_12_times(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created_names: list[str] = []
+    orig_make = faust_util.make_faust_processor_quiet
+
+    def tracking_make(engine, name):
+        created_names.append(name)
+        return orig_make(engine, name)
+
+    monkeypatch.setattr(faust_util, "make_faust_processor_quiet", tracking_make)
+
+    notes = [
+        NoteEvent(
+            pitch=48 + i,
+            start_beat=0.0,
+            duration_beats=0.5,
+            velocity=90,
+            pan=-0.9 + 1.8 * i / 11.0,
+        )
+        for i in range(12)
+    ]
+    synth = Synth("supersaw", num_voices=12)
+
+    first = synth.render(notes, duration_seconds=0.4)
+    voice_compiles = [n for n in created_names if n.endswith("_expr")]
+    fx_compiles = [n for n in created_names if n.endswith("_fx")]
+    assert len(voice_compiles) == 1, f"Expected 1 voice compile for 12 lanes, got {len(voice_compiles)}"
+    assert len(fx_compiles) <= 1
+
+    # Second identical expressive render should compile 0 additional processors.
+    second = synth.render(notes, duration_seconds=0.4)
+    assert len(created_names) == len(voice_compiles) + len(fx_compiles)
+    np.testing.assert_allclose(first.data, second.data, atol=1e-6)
+
+
+def test_pool_thread_safety() -> None:
+    """Verify FaustEnginePool locking under concurrent checkout/checkin/eviction."""
+
+    class _FakeProc:
+        def __init__(self, dsp: str) -> None:
+            self.dsp = dsp
+            self.reset_count = 0
+
+        def clear_midi(self) -> None:
+            self.reset_count += 1
+
+        def set_parameter(self, _name: str, _val: float) -> None:
+            pass
+
+    pool = FaustEnginePool(max_size=4)
+    compile_count = 0
+
+    def fake_compile(key, dsp_code, _proc_name):
+        nonlocal compile_count
+        compile_count += 1
+        return faust_util.PooledFaustEngine(
+            key=key,
+            engine=object(),
+            processor=_FakeProc(dsp_code),
+            playback_processors={},
+            params_desc=(),
+            default_params=(("/p/x", 1.0),),
+        )
+
+    pool._compile_entry = fake_compile  # type: ignore[method-assign]
+    dsps = [f'declare name "d{i}"; process = _;' for i in range(6)]
+    pattern = [0, 1, 2, 0, 1, 2, 3, 4, 0, 1, 5, 0]
+
+    def worker(idx: int) -> str:
+        dsp = dsps[pattern[idx % len(pattern)]]
+        with pool.acquire(dsp, sample_rate=SAMPLE_RATE) as pooled:
+            assert pooled.processor.dsp == dsp
+            return pooled.processor.dsp
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = list(executor.map(worker, range(64)))
+
+    assert len(results) == 64
+    stats = pool.stats()
+    assert stats["size"] <= 4
+    assert stats["hits"] + stats["misses"] == 64
+    assert stats["hits"] > 0
+    assert compile_count == stats["misses"]

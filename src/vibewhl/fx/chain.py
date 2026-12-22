@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-import dawdreamer as daw
+from vibewhl.core.faust_util import acquire_faust_engine
 
 if TYPE_CHECKING:
     from vibewhl.core.automation import AutomationLane
@@ -77,14 +77,6 @@ def _run_faust_de_esser(
     # Set crossover slightly below target sibilance frequency so target sits cleanly in high band.
     split_hz = float(np.clip(freq_hz * 0.65, 2000.0, 10000.0))
 
-    from vibewhl.core.faust_util import make_faust_processor_quiet
-
-    engine = daw.RenderEngine(SAMPLE_RATE, 512)
-    playback = engine.make_playback_processor("in", buf.data)
-    deess = make_faust_processor_quiet(engine, "deesser")
-    deess.set_dsp_string(_FAUST_DE_ESSER_DSP)
-    deess.compile()
-
     params = {
         "split_hz": split_hz,
         "thresh": float(threshold_db),
@@ -92,15 +84,27 @@ def _run_faust_de_esser(
         "attack": float(attack_ms) / 1000.0,
         "release": float(release_ms) / 1000.0,
     }
-    for desc in deess.get_parameters_description():
-        name = desc["name"]
-        for key, val in params.items():
-            if name.endswith(f"/{key}"):
-                deess.set_parameter(name, val)
+    with acquire_faust_engine(
+        _FAUST_DE_ESSER_DSP,
+        sample_rate=SAMPLE_RATE,
+        block_size=512,
+        num_voices=0,
+        playback_names=("in",),
+        processor_name="deesser",
+    ) as pooled:
+        engine = pooled.engine
+        deess = pooled.processor
+        playback = pooled.set_playback_data("in", buf.data)
 
-    engine.load_graph([(playback, []), (deess, ["in"])])
-    engine.render(buf.duration_seconds)
-    out = engine.get_audio().astype(np.float32)
+        for desc in pooled.params_desc:
+            name = desc["name"]
+            for key, val in params.items():
+                if name.endswith(f"/{key}"):
+                    deess.set_parameter(name, val)
+
+        engine.load_graph([(playback, []), (deess, ["in"])])
+        engine.render(buf.duration_seconds)
+        out = engine.get_audio().astype(np.float32)
     return AudioBuffer(out).pad_or_trim(buf.num_samples)
 
 

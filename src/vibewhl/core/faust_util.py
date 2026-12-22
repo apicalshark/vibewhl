@@ -1,22 +1,277 @@
-"""Utilities for DawDreamer Faust processor creation without stderr `which: no faust` spam."""
+"""Utilities and bounded LRU engine pool for DawDreamer Faust processors."""
 
 from __future__ import annotations
 
+import hashlib
 import os
+import threading
+from collections import OrderedDict
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import Any
+
+import dawdreamer as daw
+import numpy as np
+
+DEFAULT_POOL_MAX_SIZE: int = 32
+_EMPTY_STEREO: np.ndarray = np.zeros((2, 1), dtype=np.float32)
+_STDERR_LOCK = threading.Lock()
 
 
 def make_faust_processor_quiet(engine: Any, name: str) -> Any:
     """Create a DawDreamer FaustProcessor while silencing C-level `which: no faust` stderr spam."""
-    try:
-        saved_fd = os.dup(2)
-    except OSError:
-        return engine.make_faust_processor(name)
-
-    try:
-        with open(os.devnull, "w", encoding="utf-8") as devnull:
-            os.dup2(devnull.fileno(), 2)
+    with _STDERR_LOCK:
+        try:
+            saved_fd = os.dup(2)
+        except OSError:
             return engine.make_faust_processor(name)
-    finally:
-        os.dup2(saved_fd, 2)
-        os.close(saved_fd)
+
+        try:
+            with open(os.devnull, "w", encoding="utf-8") as devnull:
+                os.dup2(devnull.fileno(), 2)
+                return engine.make_faust_processor(name)
+        finally:
+            os.dup2(saved_fd, 2)
+            os.close(saved_fd)
+
+
+@dataclass(frozen=True)
+class FaustEngineKey:
+    """Cache key uniquely identifying a compiled DawDreamer RenderEngine + FaustProcessor."""
+
+    dsp_hash: str
+    sample_rate: int
+    block_size: int
+    num_voices: int
+    group_voices: bool
+    release_length: float
+    playback_names: tuple[str, ...] = ()
+
+
+@dataclass
+class PooledFaustEngine:
+    """Compiled DawDreamer RenderEngine, FaustProcessor, and cached parameter metadata."""
+
+    key: FaustEngineKey
+    engine: Any
+    processor: Any
+    playback_processors: dict[str, Any] = field(default_factory=dict)
+    params_desc: tuple[dict[str, Any], ...] = ()
+    default_params: tuple[tuple[str, float], ...] = ()
+
+    def reset(self) -> None:
+        """Reset MIDI events, automation arrays, and parameter values to compiled defaults."""
+        self.processor.clear_midi()
+        for name, default_val in self.default_params:
+            self.processor.set_parameter(name, default_val)
+
+    def clear_playback_buffers(self) -> None:
+        """Release references to large input audio buffers while idle in the pool."""
+        for pb in self.playback_processors.values():
+            pb.set_data(_EMPTY_STEREO)
+
+    def set_playback_data(self, name: str, data: np.ndarray) -> Any:
+        """Swap the audio buffer on a named PlaybackProcessor without recompiling."""
+        pb = self.playback_processors[name]
+        pb.set_data(np.ascontiguousarray(data, dtype=np.float32))
+        return pb
+
+
+class FaustEnginePool:
+    """Bounded, thread-safe LRU pool of compiled DawDreamer Faust engines."""
+
+    def __init__(self, max_size: int = DEFAULT_POOL_MAX_SIZE) -> None:
+        if max_size < 1:
+            raise ValueError(f"max_size must be >= 1, got {max_size}")
+        self._max_size = int(max_size)
+        self._pool_lock = threading.RLock()
+        self._idle: OrderedDict[FaustEngineKey, list[PooledFaustEngine]] = OrderedDict()
+        self._idle_count: int = 0
+        self._hits: int = 0
+        self._misses: int = 0
+
+    @property
+    def max_size(self) -> int:
+        return self._max_size
+
+    def clear(self) -> None:
+        """Remove all cached engines and reset hit/miss counters."""
+        with self._pool_lock:
+            self._idle.clear()
+            self._idle_count = 0
+            self._hits = 0
+            self._misses = 0
+
+    def stats(self) -> dict[str, int]:
+        """Return current pool size, capacity, hit count, and miss count."""
+        with self._pool_lock:
+            return {
+                "size": self._idle_count,
+                "max_size": self._max_size,
+                "hits": self._hits,
+                "misses": self._misses,
+            }
+
+    @staticmethod
+    def _make_key(
+        dsp_code: str,
+        *,
+        sample_rate: int,
+        block_size: int,
+        num_voices: int,
+        group_voices: bool,
+        release_length: float,
+        playback_names: tuple[str, ...],
+    ) -> FaustEngineKey:
+        voices = int(num_voices)
+        norm_group = bool(group_voices) if voices > 0 else False
+        norm_release = round(float(release_length), 6) if voices > 0 else 0.0
+        dsp_hash = hashlib.sha256(dsp_code.encode("utf-8")).hexdigest()
+        return FaustEngineKey(
+            dsp_hash=dsp_hash,
+            sample_rate=int(sample_rate),
+            block_size=int(block_size),
+            num_voices=voices,
+            group_voices=norm_group,
+            release_length=norm_release,
+            playback_names=tuple(playback_names),
+        )
+
+    def _compile_entry(
+        self,
+        key: FaustEngineKey,
+        dsp_code: str,
+        processor_name: str,
+    ) -> PooledFaustEngine:
+        engine = daw.RenderEngine(key.sample_rate, key.block_size)
+        playback_processors = {
+            pb_name: engine.make_playback_processor(pb_name, _EMPTY_STEREO)
+            for pb_name in key.playback_names
+        }
+        proc = make_faust_processor_quiet(engine, processor_name)
+        proc.set_dsp_string(dsp_code)
+        proc.num_voices = key.num_voices
+        if key.num_voices > 0:
+            proc.group_voices = key.group_voices
+            proc.release_length = key.release_length
+        proc.compile()
+        raw_descs = proc.get_parameters_description()
+        params_desc = tuple(dict(d) for d in raw_descs)
+        default_params = tuple((str(d["name"]), float(d["value"])) for d in params_desc)
+        return PooledFaustEngine(
+            key=key,
+            engine=engine,
+            processor=proc,
+            playback_processors=playback_processors,
+            params_desc=params_desc,
+            default_params=default_params,
+        )
+
+    def _checkout(self, key: FaustEngineKey) -> PooledFaustEngine | None:
+        with self._pool_lock:
+            bucket = self._idle.get(key)
+            if bucket:
+                entry = bucket.pop()
+                self._idle_count -= 1
+                if not bucket:
+                    del self._idle[key]
+                else:
+                    self._idle.move_to_end(key)
+                self._hits += 1
+                return entry
+            self._misses += 1
+            return None
+
+    def _checkin(self, entry: PooledFaustEngine) -> None:
+        entry.clear_playback_buffers()
+        with self._pool_lock:
+            bucket = self._idle.get(entry.key)
+            if bucket is None:
+                self._idle[entry.key] = [entry]
+            else:
+                bucket.append(entry)
+                self._idle.move_to_end(entry.key)
+            self._idle_count += 1
+            while self._idle_count > self._max_size:
+                oldest_key, oldest_bucket = next(iter(self._idle.items()))
+                oldest_bucket.pop(0)
+                self._idle_count -= 1
+                if not oldest_bucket:
+                    del self._idle[oldest_key]
+
+    @contextmanager
+    def acquire(
+        self,
+        dsp_code: str,
+        *,
+        sample_rate: int,
+        block_size: int = 512,
+        num_voices: int = 0,
+        group_voices: bool = False,
+        release_length: float = 0.0,
+        playback_names: tuple[str, ...] = (),
+        processor_name: str = "faust",
+    ) -> Iterator[PooledFaustEngine]:
+        """Acquire a compiled Faust engine from the pool, resetting state before reuse."""
+        key = self._make_key(
+            dsp_code,
+            sample_rate=sample_rate,
+            block_size=block_size,
+            num_voices=num_voices,
+            group_voices=group_voices,
+            release_length=release_length,
+            playback_names=playback_names,
+        )
+        # DawDreamer/JUCE RenderEngine is not safe for concurrent multi-thread rendering;
+        # holding the re-entrant pool lock across acquire prevents JUCE deadlocks while
+        # still permitting nested acquires (e.g. parameter probing) on the same thread.
+        with self._pool_lock:
+            entry = self._checkout(key)
+            if entry is None:
+                entry = self._compile_entry(key, dsp_code, processor_name)
+            else:
+                entry.reset()
+            try:
+                yield entry
+            finally:
+                self._checkin(entry)
+
+
+_DEFAULT_POOL = FaustEnginePool(max_size=DEFAULT_POOL_MAX_SIZE)
+
+
+@contextmanager
+def acquire_faust_engine(
+    dsp_code: str,
+    *,
+    sample_rate: int,
+    block_size: int = 512,
+    num_voices: int = 0,
+    group_voices: bool = False,
+    release_length: float = 0.0,
+    playback_names: tuple[str, ...] = (),
+    processor_name: str = "faust",
+) -> Iterator[PooledFaustEngine]:
+    """Acquire a compiled Faust engine from the shared process-wide LRU pool."""
+    with _DEFAULT_POOL.acquire(
+        dsp_code,
+        sample_rate=sample_rate,
+        block_size=block_size,
+        num_voices=num_voices,
+        group_voices=group_voices,
+        release_length=release_length,
+        playback_names=playback_names,
+        processor_name=processor_name,
+    ) as entry:
+        yield entry
+
+
+def clear_faust_engine_pool() -> None:
+    """Clear the shared process-wide Faust engine pool and reset its stats."""
+    _DEFAULT_POOL.clear()
+
+
+def get_faust_engine_pool_stats() -> dict[str, int]:
+    """Return size, capacity, hit count, and miss count for the shared Faust engine pool."""
+    return _DEFAULT_POOL.stats()
