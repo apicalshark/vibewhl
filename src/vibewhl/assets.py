@@ -14,6 +14,8 @@ from pathlib import Path
 import httpx
 from platformdirs import user_data_dir
 
+from vibewhl.core._suggestions import format_unknown_name_error
+
 BANK_MANIFEST_FILENAME = ".vibewhl-bank.json"
 
 
@@ -818,8 +820,9 @@ def ensure_soundfont(
 ) -> Path:
     """Ensure a named General MIDI SoundFont is cached locally and verified."""
     if name not in SOUNDFONT_REGISTRY:
-        valid = ", ".join(sorted(SOUNDFONT_REGISTRY))
-        raise ValueError(f"Unknown SoundFont '{name}'. Available: {valid}")
+        raise ValueError(
+            format_unknown_name_error("SoundFont", name, SOUNDFONT_REGISTRY)
+        )
 
     spec = SOUNDFONT_REGISTRY[name]
     dest = get_assets_dir(cache_dir, create=True) / "soundfonts" / spec.filename
@@ -858,8 +861,9 @@ def ensure_sfz_bank(
 ) -> Path:
     """Ensure a curated, version-locked multi-sample SFZ bank is downloaded and extracted locally."""
     if name not in SFZ_BANK_REGISTRY:
-        valid = ", ".join(sorted(SFZ_BANK_REGISTRY))
-        raise ValueError(f"Unknown SFZ bank '{name}'. Available: {valid}")
+        raise ValueError(
+            format_unknown_name_error("SFZ bank", name, SFZ_BANK_REGISTRY)
+        )
 
     spec = SFZ_BANK_REGISTRY[name]
     root = get_assets_dir(cache_dir, create=True)
@@ -915,8 +919,9 @@ def ensure_ir(
 ) -> Path:
     """Ensure a curated on-demand OpenAIR convolution impulse response WAV is cached locally."""
     if name not in IR_REGISTRY:
-        valid = ", ".join(sorted(IR_REGISTRY))
-        raise ValueError(f"Unknown OpenAIR IR '{name}'. Available: {valid}")
+        raise ValueError(
+            format_unknown_name_error("OpenAIR IR", name, IR_REGISTRY)
+        )
 
     spec = IR_REGISTRY[name]
     dest = get_assets_dir(cache_dir, create=True) / "irs" / spec.filename

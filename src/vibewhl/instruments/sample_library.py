@@ -129,12 +129,47 @@ def resolve_sample(name_or_id: str) -> SoundEntry:
         audio_first = [e for e in stem_matches if e.kind == "audio"]
         return audio_first[0] if audio_first else stem_matches[0]
     # 3. Substring match on ID
-    sub_matches = [e for e in entries if key_lower in e.id.lower()]
-    if sub_matches:
-        return sub_matches[0]
+    if key_lower:
+        sub_matches = [e for e in entries if key_lower in e.id.lower()]
+        if len(sub_matches) == 1:
+            return sub_matches[0]
+        if len(sub_matches) > 1:
+            preview_limit = 8
+            shown = ", ".join(e.id for e in sub_matches[:preview_limit])
+            more = (
+                f" (and {len(sub_matches) - preview_limit} more)"
+                if len(sub_matches) > preview_limit
+                else ""
+            )
+            raise ValueError(
+                f"Ambiguous bundled sample '{name_or_id}' matches {len(sub_matches)} sounds: "
+                f"{shown}{more}. Pass a full sample ID or use list_samples(query={key!r})."
+            )
 
+    from vibewhl.core._suggestions import close_matches
+
+    id_matches = close_matches(key, (e.id for e in entries), n=3, cutoff=0.5)
+    suggestions = list(id_matches)
+    if "/" not in key and len(suggestions) < 3:
+        stem_to_ids: dict[str, list[str]] = {}
+        for e in entries:
+            stem_to_ids.setdefault(e.name, []).append(e.id)
+        for stem in close_matches(key, stem_to_ids, n=3, cutoff=0.5):
+            for sample_id in stem_to_ids[stem]:
+                if sample_id not in suggestions:
+                    suggestions.append(sample_id)
+                    if len(suggestions) >= 3:
+                        break
+            if len(suggestions) >= 3:
+                break
+
+    hint = (
+        f" Did you mean: {', '.join(repr(s) for s in suggestions)}?"
+        if suggestions
+        else ""
+    )
     raise KeyError(
-        f"Bundled sample '{name_or_id}' not found. "
+        f"Bundled sample '{name_or_id}' not found.{hint} "
         f"Use list_samples(query=...) to browse {len(entries)} bundled sounds."
     )
 

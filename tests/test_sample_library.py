@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from vibewhl.core.buffer import SAMPLE_RATE
 from vibewhl.instruments.sample_library import (
@@ -52,3 +53,17 @@ def test_sample_wavetables_decode_cleanly() -> None:
         assert mipmaps[-1].shape == (6144,)
         assert np.all(np.isfinite(mipmaps[-1]))
         assert 0.5 < float(np.max(np.abs(mipmaps[-1]))) <= 1.05
+
+
+def test_resolve_sample_ambiguity_and_fuzzy_suggestions() -> None:
+    with pytest.raises(
+        ValueError, match=r"Ambiguous bundled sample 'drums/kick' matches \d+ sounds:"
+    ):
+        resolve_sample("drums/kick")
+
+    with pytest.raises(KeyError, match=r"Bundled sample 'drums/kik01' not found\..*Did you mean:.*'drums/kick01'"):
+        resolve_sample("drums/kik01")
+
+    with pytest.raises(KeyError, match=r"Bundled sample 'kik01' not found\..*Did you mean:.*'drums/kick01'"):
+        resolve_sample("kik01")
+

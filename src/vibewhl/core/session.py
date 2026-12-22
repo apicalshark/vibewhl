@@ -22,6 +22,7 @@ from typing import Any, ClassVar, Literal
 
 import numpy as np
 
+from vibewhl.core._suggestions import format_unknown_name_error
 from vibewhl.core.analysis import AudioAnalysisReport, analyze_audio
 from vibewhl.core.automation import (
     AutomationLane,
@@ -50,6 +51,28 @@ from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.master import master_bus, measure_true_peak_dbtp, resolve_master_look
 from vibewhl.fx.routing import sidechain_duck
+
+
+def _stem_filenames(
+    names: Sequence[str], *, fallback_prefix: str
+) -> dict[str, str]:
+    """Map stem names to safe, case-collision-free ``.wav`` filenames."""
+    prefix_lower = f"{fallback_prefix.lower()}-"
+    lower_counts: dict[str, int] = {}
+    for name in names:
+        lk = name.lower()
+        lower_counts[lk] = lower_counts.get(lk, 0) + 1
+    out: dict[str, str] = {}
+    for name in names:
+        if (
+            re.fullmatch(r"[A-Za-z0-9_-]+", name)
+            and not name.lower().startswith(prefix_lower)
+            and lower_counts[name.lower()] == 1
+        ):
+            out[name] = f"{name}.wav"
+        else:
+            out[name] = f"{fallback_prefix}-{name.encode('utf-8').hex()}.wav"
+    return out
 
 
 @dataclass
@@ -1486,6 +1509,140 @@ class Session:
                 param_curves[key] = arr.astype(np.float32)
         return param_curves, fx_curves
 
+    def _validate_routing(self) -> None:
+        """Fail fast on unknown or invalid track, bus, send, and sidechain routes."""
+        submix_buses = [b for b, bus in self.buses.items() if not bus.is_aux]
+        valid_track_buses = ["master", *submix_buses]
+        all_buses = list(self.buses)
+        all_tracks = list(self.tracks)
+        all_channels = [*all_tracks, *all_buses]
+
+        for name, track in self.tracks.items():
+            if track.bus != "master":
+                target_bus = self.buses.get(track.bus)
+                if target_bus is None:
+                    raise ValueError(
+                        format_unknown_name_error(
+                            "bus",
+                            track.bus,
+                            valid_track_buses,
+                            prefix=f"Track '{name}' routes to unknown bus '{track.bus}'.",
+                            extra_hint="Add it with add_bus() first.",
+                        )
+                    )
+                if target_bus.is_aux:
+                    raise ValueError(
+                        format_unknown_name_error(
+                            "submix bus",
+                            track.bus,
+                            valid_track_buses,
+                            prefix=(
+                                f"Track '{name}' routes to aux bus '{track.bus}', "
+                                "which can only be targeted via sends=."
+                            ),
+                            extra_hint=(
+                                f"Use sends={{'{track.bus}': -6.0}} or route to a submix bus or 'master'."
+                            ),
+                        )
+                    )
+            for send in _normalize_sends(track.sends).values():
+                if send.target not in self.buses:
+                    raise ValueError(
+                        format_unknown_name_error(
+                            "bus",
+                            send.target,
+                            all_buses,
+                            prefix=f"Track '{name}' sends to unknown bus '{send.target}'.",
+                            empty_hint="No buses are registered.",
+                            extra_hint="Add it with add_aux() or add_bus() first.",
+                        )
+                    )
+
+        for name, bus in self.buses.items():
+            if (
+                bus.output_bus is not None
+                and bus.output_bus != "master"
+                and str(bus.output_bus) not in self.buses
+            ):
+                raise ValueError(
+                    format_unknown_name_error(
+                        "bus",
+                        str(bus.output_bus),
+                        ["master", *all_buses],
+                        prefix=f"Bus '{name}' routes to unknown Bus '{bus.output_bus}'.",
+                        extra_hint="Add it with add_bus() first.",
+                    )
+                )
+            for send in _normalize_sends(bus.sends).values():
+                if send.target not in self.buses and send.target != "master":
+                    raise ValueError(
+                        format_unknown_name_error(
+                            "bus",
+                            send.target,
+                            ["master", *all_buses],
+                            prefix=f"Bus '{name}' sends to unknown Bus '{send.target}'.",
+                            extra_hint="Add it with add_aux()/add_bus() first.",
+                        )
+                    )
+
+        for route in self.sidechains:
+            target_is_track = route.target in self.tracks
+            target_is_bus = route.target in self.buses
+            if not target_is_track and not target_is_bus:
+                raise ValueError(
+                    format_unknown_name_error(
+                        "sidechain target",
+                        route.target,
+                        all_channels,
+                        prefix=f"Sidechain target '{route.target}' not found in tracks or buses.",
+                        empty_hint="No tracks or buses are registered.",
+                    )
+                )
+
+            trigger_is_track = route.trigger in self.tracks
+            trigger_is_bus = route.trigger in self.buses
+            if target_is_track and not target_is_bus:
+                if trigger_is_bus and not trigger_is_track:
+                    raise ValueError(
+                        format_unknown_name_error(
+                            "sidechain trigger track",
+                            route.trigger,
+                            all_tracks,
+                            prefix=(
+                                f"Track sidechain '{route.target}' cannot be triggered by bus "
+                                f"'{route.trigger}' because tracks render before buses."
+                            ),
+                            available_label="Available tracks",
+                            extra_hint="Use a track name as trigger or target a bus instead.",
+                        )
+                    )
+                if not trigger_is_track:
+                    raise ValueError(
+                        format_unknown_name_error(
+                            "sidechain trigger",
+                            route.trigger,
+                            all_tracks,
+                            prefix=(
+                                f"Sidechain trigger '{route.trigger}' for track '{route.target}' "
+                                "not found in tracks."
+                            ),
+                            available_label="Available tracks",
+                        )
+                    )
+            else:
+                if not trigger_is_track and not trigger_is_bus:
+                    raise ValueError(
+                        format_unknown_name_error(
+                            "sidechain trigger",
+                            route.trigger,
+                            all_channels,
+                            prefix=(
+                                f"Sidechain trigger '{route.trigger}' for bus '{route.target}' "
+                                "not found in tracks or buses."
+                            ),
+                        )
+                    )
+
     def _bus_order(self, tl: Timeline | None = None) -> list[str]:
         """Kahn topological sort with deterministic order and clear cycle ValueError."""
         names = list(self.buses)
@@ -1498,7 +1655,13 @@ class Session:
                 raise ValueError(f"Bus routing cycle detected: {src} -> {src}")
             if dst not in self.buses:
                 raise ValueError(
-                    f"Bus '{src}' routes to unknown Bus '{dst}'. Add it with add_bus() first."
+                    format_unknown_name_error(
+                        "bus",
+                        dst,
+                        ["master", *names],
+                        prefix=f"Bus '{src}' routes to unknown Bus '{dst}'.",
+                        extra_hint="Add it with add_bus() first.",
+                    )
                 )
             if dst not in adj[src]:
                 adj[src].add(dst)
@@ -1514,8 +1677,13 @@ class Session:
                     continue
                 else:
                     raise ValueError(
-                        f"Bus '{name}' sends to unknown Bus '{send.target}'. "
-                        "Add it with add_aux()/add_bus() first."
+                        format_unknown_name_error(
+                            "bus",
+                            send.target,
+                            ["master", *names],
+                            prefix=f"Bus '{name}' sends to unknown Bus '{send.target}'.",
+                            extra_hint="Add it with add_aux()/add_bus() first.",
+                        )
                     )
         # Every effective bus-to-bus send (session, track, bus routes, and AutomationClips)
         # must participate in bus ordering and cycle validation.
@@ -1906,9 +2074,10 @@ class Session:
         ``os.replace``-d into place, so an unprocessed mix never appears at the
         final path.
         """
-        # Validate master_look and bus DAG before mutating out_dir or writing stems
+        # Validate master_look, routing, and bus DAG before mutating out_dir or writing stems
         resolved_look = resolve_master_look(master_look)
         tl = self.timeline
+        self._validate_routing()
         bus_order = self._bus_order(tl)
 
         out_root = Path(out_dir)
@@ -2275,8 +2444,11 @@ class Session:
             stage_path = Path(staging_root)
             staged_stems_dir = stage_path / "stems"
             staged_stems_dir.mkdir()
+            track_filenames = _stem_filenames(
+                list(rendered_stems), fallback_prefix="track"
+            )
             for s_name, stem in rendered_stems.items():
-                stem.save_wav(staged_stems_dir / f"{s_name}.wav")
+                stem.save_wav(staged_stems_dir / track_filenames[s_name])
             if stems_dir.exists():
                 staged_stems_dir.chmod(stat.S_IMODE(stems_dir.stat().st_mode))
 
@@ -2293,21 +2465,12 @@ class Session:
                 selected_names = [
                     b_name for b_name in rendered_buses if b_name in selected
                 ]
-                lower_counts: dict[str, int] = {}
-                for b_name in selected_names:
-                    lk = b_name.lower()
-                    lower_counts[lk] = lower_counts.get(lk, 0) + 1
+                bus_filenames = _stem_filenames(
+                    selected_names, fallback_prefix="bus"
+                )
                 for b_name in selected_names:
                     b_buf = rendered_buses[b_name]
-                    if (
-                        re.fullmatch(r"[A-Za-z0-9_-]+", b_name)
-                        and not b_name.lower().startswith("bus-")
-                        and lower_counts[b_name.lower()] == 1
-                    ):
-                        filename = f"{b_name}.wav"
-                    else:
-                        filename = f"bus-{b_name.encode('utf-8').hex()}.wav"
-                    b_buf.save_wav(staged_bus_dir / filename)
+                    b_buf.save_wav(staged_bus_dir / bus_filenames[b_name])
                 if bus_stems_dir.exists():
                     staged_bus_dir.chmod(stat.S_IMODE(bus_stems_dir.stat().st_mode))
 

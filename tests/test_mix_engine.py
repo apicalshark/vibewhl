@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from vibewhl.core.automation import AutomationLane
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
@@ -81,3 +82,110 @@ def test_session_solo_in_place(tmp_path: Path) -> None:
     bundle = session.render(tmp_path / "solo", target_lufs=-14.0)
     assert "a" in bundle.stems
     assert "b" not in bundle.stems
+
+
+def test_session_render_fails_fast_on_invalid_routing(tmp_path: Path) -> None:
+    dur = 0.5
+    buf = _sine_buf(220.0, dur)
+
+    # 1. Unknown Track.bus raises ValueError with close match before creating out_dir
+    s_bus = Session(bpm=120.0, bars=0.25)
+    s_bus.add_bus("drums")
+    s_bus.add_track("kick", buf, bus="drims")
+    out_bus = tmp_path / "invalid_bus"
+    with pytest.raises(ValueError, match=r"unknown bus 'drims'.*Did you mean:.*'drums'"):
+        s_bus.render(out_bus)
+    assert not out_bus.exists()
+
+    # 2. Track.bus pointing to an aux bus raises ValueError advising sends=
+    s_aux = Session(bpm=120.0, bars=0.25)
+    s_aux.add_aux("hall")
+    s_aux.add_track("pad", buf, bus="hall")
+    with pytest.raises(ValueError, match=r"aux bus 'hall'.*sends="):
+        s_aux.render(tmp_path / "aux_as_bus")
+
+    # 3. Unknown Track.sends target raises ValueError with close match
+    s_tsend = Session(bpm=120.0, bars=0.25)
+    s_tsend.add_aux("reverb")
+    s_tsend.add_track("lead", buf, sends={"revrb": -6.0})
+    with pytest.raises(ValueError, match=r"unknown bus 'revrb'.*Did you mean:.*'reverb'"):
+        s_tsend.render(tmp_path / "bad_track_send")
+
+    # 4. Unknown Bus.sends target raises ValueError with close match
+    s_bsend = Session(bpm=120.0, bars=0.25)
+    s_bsend.add_aux("delay")
+    s_bsend.add_bus("inst", sends={"delai": -6.0})
+    s_bsend.add_track("lead", buf, bus="inst")
+    with pytest.raises(ValueError, match=r"unknown Bus 'delai'.*Did you mean:.*'delay'"):
+        s_bsend.render(tmp_path / "bad_bus_send")
+
+    # 5. Unknown SidechainRoute target and trigger raise ValueError with close matches
+    s_sc_target = Session(bpm=120.0, bars=0.25)
+    s_sc_target.add_track("kick", buf)
+    s_sc_target.add_track("bass", buf)
+    s_sc_target.add_sidechain(target="bas", trigger="kick")
+    with pytest.raises(ValueError, match=r"Sidechain target 'bas'.*Did you mean:.*'bass'"):
+        s_sc_target.render(tmp_path / "bad_sc_target")
+
+    s_sc_trig = Session(bpm=120.0, bars=0.25)
+    s_sc_trig.add_track("kick", buf)
+    s_sc_trig.add_track("bass", buf)
+    s_sc_trig.add_sidechain(target="bass", trigger="kic")
+    with pytest.raises(ValueError, match=r"Sidechain trigger 'kic'.*Did you mean:.*'kick'"):
+        s_sc_trig.render(tmp_path / "bad_sc_trig")
+
+    # 6. Track-level sidechain triggered by a bus is rejected (tracks render before buses)
+    s_sc_bus = Session(bpm=120.0, bars=0.25)
+    s_sc_bus.add_bus("drums")
+    s_sc_bus.add_track("kick", buf, bus="drums")
+    s_sc_bus.add_track("bass", buf)
+    s_sc_bus.add_sidechain(target="bass", trigger="drums")
+    with pytest.raises(ValueError, match=r"cannot be triggered by bus 'drums'"):
+        s_sc_bus.render(tmp_path / "track_sc_from_bus")
+
+
+def test_session_sidechain_allows_muted_or_non_soloed_tracks_and_bus_send_master(
+    tmp_path: Path,
+) -> None:
+    dur = 0.5
+    buf = _sine_buf(220.0, dur)
+
+    # Muted trigger track and non-soloed target track remain valid sidechain names
+    s_muted = Session(bpm=120.0, bars=0.25)
+    s_muted.add_track("kick", buf, mute=True)
+    s_muted.add_track("bass", buf, solo=True)
+    s_muted.add_track("pad", buf, solo=False)
+    s_muted.add_sidechain(target="bass", trigger="kick")
+    s_muted.add_sidechain(target="pad", trigger="bass")
+    # Bus send to "master" stays permitted
+    s_muted.add_bus("inst", sends={"master": -6.0})
+    bundle = s_muted.render(tmp_path / "muted_sc", target_lufs=-14.0)
+    assert "bass" in bundle.stems
+    assert "kick" not in bundle.stems
+    assert "pad" not in bundle.stems
+
+
+def test_session_sanitizes_track_stem_filenames_and_case_collisions(tmp_path: Path) -> None:
+    dur = 0.5
+    s = Session(bpm=120.0, bars=0.25)
+    hex_ab = b"a/b".hex()
+    s.add_track("a/b", _sine_buf(220.0, dur, 0.2))
+    s.add_track("../escape", _sine_buf(330.0, dur, 0.2))
+    s.add_track(f"track-{hex_ab}", _sine_buf(440.0, dur, 0.2))
+    s.add_track("Lead", _sine_buf(550.0, dur, 0.2))
+    s.add_track("lead", _sine_buf(660.0, dur, 0.2))
+    s.add_track("clean_kick", _sine_buf(110.0, dur, 0.2))
+
+    out_dir = tmp_path / "sanitized_tracks"
+    bundle = s.render(out_dir, target_lufs=-14.0)
+    stems_dir = out_dir / "stems"
+    wavs = sorted(p.name for p in stems_dir.glob("*.wav"))
+    assert len(wavs) == 6
+    assert "clean_kick.wav" in wavs
+    assert f"track-{hex_ab}.wav" in wavs
+    assert f"track-{b'../escape'.hex()}.wav" in wavs
+    assert f"track-{b'Lead'.hex()}.wav" in wavs
+    assert f"track-{b'lead'.hex()}.wav" in wavs
+    assert not (out_dir / "escape.wav").exists()
+    assert set(bundle.stems) == {"a/b", "../escape", f"track-{hex_ab}", "Lead", "lead", "clean_kick"}
+

@@ -1719,8 +1719,11 @@ class Synth:
             self.dsp_code = dsp_code
         else:
             if preset not in SYNTH_PRESETS:
-                valid = ", ".join(sorted(SYNTH_PRESETS))
-                raise ValueError(f"Unknown synth preset '{preset}'. Available: {valid}")
+                from vibewhl.core._suggestions import format_unknown_name_error
+
+                raise ValueError(
+                    format_unknown_name_error("synth preset", preset, SYNTH_PRESETS)
+                )
             self.preset = preset
             self.dsp_code = SYNTH_PRESETS[preset]
         self.params: dict[str, float] = dict(params or {})
