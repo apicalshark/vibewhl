@@ -29,6 +29,7 @@ class AssetSpec:
     sha256: str | None = None
     mirrors: tuple[str, ...] = ()
     min_bytes: int = 1024
+    max_bytes: int | None = None
 
 
 SOUNDFONT_REGISTRY: dict[str, AssetSpec] = {
@@ -729,11 +730,16 @@ def _sha256_file(path: Path) -> str:
         return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
+_DEFAULT_MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024
+_ZIP_RATIO_CHECK_MIN_BYTES = 1024 * 1024
+
+
 def _download_atomic(
     url: str,
     dest: Path,
     *,
     min_bytes: int = 1024,
+    max_bytes: int = _DEFAULT_MAX_DOWNLOAD_BYTES,
     sha256: str | None = None,
     mirrors: tuple[str, ...] = (),
     timeout: float = 120.0,
@@ -748,13 +754,29 @@ def _download_atomic(
         try:
             with httpx.stream("GET", candidate, follow_redirects=True, timeout=timeout) as resp:
                 resp.raise_for_status()
+                content_length_hdr = resp.headers.get("content-length")
+                if content_length_hdr is not None:
+                    try:
+                        content_length = int(content_length_hdr.strip())
+                    except ValueError:
+                        content_length = None
+                    if content_length is not None and content_length > max_bytes:
+                        raise RuntimeError(
+                            f"Asset at {candidate} exceeds maximum allowed size "
+                            f"({content_length} bytes > {max_bytes} bytes)."
+                        )
                 written = 0
                 with tmp.open("wb") as fh:
                     for chunk in resp.iter_bytes(chunk_size=65536):
                         if chunk:
+                            written += len(chunk)
+                            if written > max_bytes:
+                                raise RuntimeError(
+                                    f"Downloaded asset from {candidate} exceeds maximum allowed size "
+                                    f"({written} bytes > {max_bytes} bytes)."
+                                )
                             fh.write(chunk)
                             hasher.update(chunk)
-                            written += len(chunk)
             if written < min_bytes:
                 raise RuntimeError(
                     f"Downloaded asset from {candidate} is too small ({written} bytes < {min_bytes} bytes)."
@@ -775,16 +797,120 @@ def _download_atomic(
     raise last_error
 
 
-def _extract_zip_safe(zip_path: Path, dest_dir: Path) -> None:
-    """Extract a zip archive while rejecting path-traversal (zip-slip) entries."""
+def _ensure_dir_tracked(path: Path, root: Path, created_dirs: list[Path]) -> None:
+    """Create missing directories up to `path` (within `root`), recording newly created ones."""
+    missing: list[Path] = []
+    cur = path
+    while not cur.exists():
+        missing.append(cur)
+        if cur == root or cur.parent == cur:
+            break
+        cur = cur.parent
+    for directory in reversed(missing):
+        directory.mkdir(exist_ok=True)
+        created_dirs.append(directory)
+
+
+def _extract_zip_safe(
+    zip_path: Path,
+    dest_dir: Path,
+    *,
+    max_entries: int = 10_000,
+    max_total_bytes: int = 4 * 1024 * 1024 * 1024,
+    max_entry_bytes: int = 1 * 1024 * 1024 * 1024,
+    max_ratio: float = 100.0,
+) -> None:
+    """Extract a zip archive safely with zip-slip, entry-count, size, and ratio limits."""
+    dest_existed = dest_dir.exists()
     dest_dir.mkdir(parents=True, exist_ok=True)
     resolved_root = dest_dir.resolve()
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        for info in zf.infolist():
-            target = (resolved_root / info.filename).resolve()
-            if not target.is_relative_to(resolved_root):
-                raise RuntimeError(f"Unsafe path in zip archive '{zip_path.name}': {info.filename}")
-        zf.extractall(resolved_root)
+    created_files: list[Path] = []
+    created_dirs: list[Path] = [] if dest_existed else [resolved_root]
+
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > max_entries:
+                raise RuntimeError(
+                    f"Zip archive '{zip_path.name}' contains too many entries "
+                    f"({len(infos)} > {max_entries})."
+                )
+
+            declared_total = 0
+            resolved_entries: list[tuple[zipfile.ZipInfo, Path]] = []
+            for info in infos:
+                target = (resolved_root / info.filename).resolve()
+                if not target.is_relative_to(resolved_root) or (
+                    not info.is_dir() and target == resolved_root
+                ):
+                    raise RuntimeError(
+                        f"Unsafe path in zip archive '{zip_path.name}': {info.filename}"
+                    )
+                if not info.is_dir():
+                    if info.file_size > max_entry_bytes:
+                        raise RuntimeError(
+                            f"Zip entry '{info.filename}' in '{zip_path.name}' exceeds "
+                            f"maximum entry size ({info.file_size} bytes > {max_entry_bytes} bytes)."
+                        )
+                    declared_total += info.file_size
+                    if declared_total > max_total_bytes:
+                        raise RuntimeError(
+                            f"Zip archive '{zip_path.name}' exceeds maximum total extracted size "
+                            f"({declared_total} bytes > {max_total_bytes} bytes)."
+                        )
+                    if info.file_size >= _ZIP_RATIO_CHECK_MIN_BYTES and (
+                        info.compress_size <= 0
+                        or (info.file_size / info.compress_size) > max_ratio
+                    ):
+                        raise RuntimeError(
+                            f"Zip entry '{info.filename}' in '{zip_path.name}' exceeds "
+                            f"maximum compression ratio ({max_ratio:g}:1)."
+                        )
+                resolved_entries.append((info, target))
+
+            total_written = 0
+            for info, target in resolved_entries:
+                if info.is_dir():
+                    _ensure_dir_tracked(target, resolved_root, created_dirs)
+                    continue
+                _ensure_dir_tracked(target.parent, resolved_root, created_dirs)
+                entry_written = 0
+                with zf.open(info, "r") as src, target.open("wb") as dst:
+                    created_files.append(target)
+                    while True:
+                        chunk = src.read(65536)
+                        if not chunk:
+                            break
+                        entry_written += len(chunk)
+                        total_written += len(chunk)
+                        if entry_written > max_entry_bytes:
+                            raise RuntimeError(
+                                f"Zip entry '{info.filename}' in '{zip_path.name}' exceeds "
+                                f"maximum entry size ({entry_written} bytes > {max_entry_bytes} bytes)."
+                            )
+                        if total_written > max_total_bytes:
+                            raise RuntimeError(
+                                f"Zip archive '{zip_path.name}' exceeds maximum total extracted size "
+                                f"({total_written} bytes > {max_total_bytes} bytes)."
+                            )
+                        if entry_written >= _ZIP_RATIO_CHECK_MIN_BYTES and (
+                            info.compress_size <= 0
+                            or (entry_written / info.compress_size) > max_ratio
+                        ):
+                            raise RuntimeError(
+                                f"Zip entry '{info.filename}' in '{zip_path.name}' exceeds "
+                                f"maximum compression ratio ({max_ratio:g}:1)."
+                            )
+                        dst.write(chunk)
+    except Exception:
+        for file_path in created_files:
+            file_path.unlink(missing_ok=True)
+        for directory in reversed(created_dirs):
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+        raise
 
 
 def _read_bank_manifest(bank_dir: Path) -> dict[str, str] | None:
@@ -831,12 +957,14 @@ def ensure_soundfont(
     ):
         return dest
 
+    download_kwargs = {"max_bytes": spec.max_bytes} if spec.max_bytes is not None else {}
     path, _ = _download_atomic(
         spec.url,
         dest,
         min_bytes=spec.min_bytes,
         sha256=spec.sha256,
         mirrors=spec.mirrors,
+        **download_kwargs,
     )
     return path
 
@@ -867,6 +995,7 @@ def ensure_sfz_bank(
     if not force and _is_sfz_bank_ready(bank_dir, spec):
         return bank_dir
 
+    download_kwargs = {"max_bytes": spec.max_bytes} if spec.max_bytes is not None else {}
     zip_path = root / "sfz" / spec.filename
     if not force and zip_path.exists() and zip_path.stat().st_size >= spec.min_bytes:
         digest = _sha256_file(zip_path)
@@ -878,6 +1007,7 @@ def ensure_sfz_bank(
                 sha256=spec.sha256,
                 mirrors=spec.mirrors,
                 timeout=300.0,
+                **download_kwargs,
             )
     else:
         _, digest = _download_atomic(
@@ -887,6 +1017,7 @@ def ensure_sfz_bank(
             sha256=spec.sha256,
             mirrors=spec.mirrors,
             timeout=300.0,
+            **download_kwargs,
         )
 
     if bank_dir.exists():
@@ -939,6 +1070,7 @@ def ensure_ir(
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
     candidate = dest.parent / f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex}.candidate"
+    download_kwargs = {"max_bytes": spec.max_bytes} if spec.max_bytes is not None else {}
     try:
         _download_atomic(
             spec.url,
@@ -946,6 +1078,7 @@ def ensure_ir(
             min_bytes=spec.min_bytes,
             sha256=spec.sha256,
             mirrors=spec.mirrors,
+            **download_kwargs,
         )
         if not valid_audio(candidate):
             raise RuntimeError(f"Downloaded OpenAIR IR '{name}' is not a decodable mono/stereo/true-stereo audio file.")
