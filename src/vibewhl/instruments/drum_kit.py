@@ -663,12 +663,14 @@ def _process_pad_buffer(
     out = buf
     if abs(tune_semitones) > 1e-4:
         ratio = 2.0 ** (float(tune_semitones) / 12.0)
-        src_rate = round(SAMPLE_RATE * ratio)
-        if src_rate < 1:
+        src_rate = float(SAMPLE_RATE) * ratio
+        if src_rate < 1.0:
             raise ValueError(
                 f"Unsupported tune_semitones={tune_semitones}: computed source rate {src_rate} Hz < 1 Hz."
             )
-        shifted = soxr.resample(out.to_frames_channels(), src_rate, SAMPLE_RATE, quality="HQ").astype(np.float32)
+        shifted = soxr.resample(
+            out.to_frames_channels(), src_rate, float(SAMPLE_RATE), quality="VHQ"
+        ).astype(np.float32)
         out = AudioBuffer.from_frames_channels(shifted)
     if fx is not None:
         out = fx.process(out)

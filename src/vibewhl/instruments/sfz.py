@@ -27,7 +27,7 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 import soxr
-from scipy import signal
+from scipy import signal, special
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
@@ -63,9 +63,11 @@ class SFZRegion:
     seq_position: int = 1
     volume_db: float = 0.0
     pan: float = 0.0  # -100..+100
+    width: float = 100.0  # -100..+100 (100=full stereo, 0=mono, -100=swapped)
     tune_cents: float = 0.0
     transpose: int = 0
     amp_veltrack: float = 100.0
+    amp_veltrack_explicit: bool = False
     ampeg_attack: float = 0.005
     ampeg_decay: float = 0.0
     ampeg_sustain: float = 100.0  # 0..100 %
@@ -103,6 +105,8 @@ class SFZRegion:
     xfin_hivel: int = 0
     xfout_lovel: int = 127
     xfout_hivel: int = 127
+    xf_velcurve: str = "power"  # "power" (equal-power sqrt) or "gain" (linear)
+    xf_cccurve: str = "power"  # "power" (equal-power sqrt) or "gain" (linear)
     amp_velcurve: dict[int, float] = field(default_factory=dict)
     lorand: float = 0.0
     hirand: float = 1.0
@@ -303,9 +307,11 @@ def parse_sfz(sfz_path: str | Path) -> list[SFZRegion]:
                     seq_position=max(1, _safe_int("seq_position", 1)),
                     volume_db=_safe_float("volume", 0.0),
                     pan=_safe_float("pan", 0.0),
+                    width=float(np.clip(_safe_float("width", 100.0), -100.0, 100.0)),
                     tune_cents=_safe_float("tune", 0.0),
                     transpose=_safe_int("transpose", 0),
                     amp_veltrack=_safe_float("amp_veltrack", 100.0),
+                    amp_veltrack_explicit="amp_veltrack" in merged,
                     ampeg_attack=max(0.001, _safe_float("ampeg_attack", 0.005)),
                     ampeg_decay=max(0.0, _safe_float("ampeg_decay", 0.0)),
                     ampeg_sustain=float(np.clip(_safe_float("ampeg_sustain", 100.0), 0.0, 100.0)),
@@ -344,6 +350,8 @@ def parse_sfz(sfz_path: str | Path) -> list[SFZRegion]:
                     xfin_hivel=_safe_int("xfin_hivel", 0),
                     xfout_lovel=_safe_int("xfout_lovel", 127),
                     xfout_hivel=_safe_int("xfout_hivel", 127),
+                    xf_velcurve=merged.get("xf_velcurve", "power").lower(),
+                    xf_cccurve=merged.get("xf_cccurve", "power").lower(),
                     amp_velcurve=amp_velcurve,
                     lorand=float(np.clip(_safe_float("lorand", 0.0), 0.0, 1.0)),
                     hirand=float(np.clip(_safe_float("hirand", 1.0), 0.0, 1.0)),
@@ -410,23 +418,72 @@ def _build_pitch_bend_curve(
 
 
 def _apply_pitch_bend_resample(stereo: np.ndarray, pb_semitones: np.ndarray, out_len: int) -> np.ndarray:
-    """Resample `stereo` `(2, M)` with a time-varying pitch-bend curve `(out_len,)` in semitones."""
+    """Resample `stereo` `(2, M)` with a time-varying pitch-bend curve `(out_len,)` in semitones.
+
+    Uses `soxr` VHQ for constant pitch bends and anti-aliased Kaiser-windowed sinc
+    interpolation (32-tap, adaptive lowpass cutoff) for time-varying pitch bends.
+    """
     in_len = stereo.shape[1]
-    if in_len < 2 or out_len <= 0:
-        return stereo[:, :out_len].copy()
-    ratios = np.power(2.0, pb_semitones[:out_len].astype(np.float64) / 12.0)
+    n_req = min(out_len, pb_semitones.size)
+    if in_len < 2 or n_req <= 0:
+        return stereo[:, : max(0, n_req)].copy()
+
+    pb = pb_semitones[:n_req].astype(np.float64)
+    pb_min = float(np.min(pb))
+    pb_max = float(np.max(pb))
+
+    # Fast, exact studio-grade path for constant pitch bend
+    if (pb_max - pb_min) < 1e-4 and in_len >= 16:
+        ratio = float(2.0 ** (pb_min / 12.0))
+        if abs(ratio - 1.0) < 1e-6:
+            return stereo[:, : min(in_len, n_req)].copy()
+        src_rate = max(1.0, float(SAMPLE_RATE) * ratio)
+        shifted = soxr.resample(
+            np.ascontiguousarray(stereo.T, dtype=np.float32),
+            src_rate,
+            float(SAMPLE_RATE),
+            quality="VHQ",
+        )
+        n_out = min(shifted.shape[0], n_req)
+        return np.ascontiguousarray(shifted[:n_out].T, dtype=np.float32)
+
+    ratios = np.power(2.0, pb / 12.0)
     pos = np.cumsum(ratios) - ratios[0]
     valid_mask = pos < (in_len - 1)
     if not np.any(valid_mask):
-        return np.zeros((2, out_len), dtype=np.float32)
-    n_valid = int(np.argmax(~valid_mask)) if not np.all(valid_mask) else out_len
-    p = pos[:n_valid]
-    idx0 = np.floor(p).astype(np.int64)
-    frac = (p - idx0).astype(np.float32)
-    idx1 = np.minimum(idx0 + 1, in_len - 1)
+        return np.zeros((2, n_req), dtype=np.float32)
+    n_valid = int(np.argmax(~valid_mask)) if not np.all(valid_mask) else n_req
+
+    # Band-limited Kaiser-windowed sinc interpolation (half-width M=16 -> 32 taps, beta=8.0)
+    half_width = 16
+    beta = 8.0
+    inv_i0_beta = 1.0 / float(special.i0(beta))
+    offsets = np.arange(-half_width + 1, half_width + 1, dtype=np.int64)  # length 32
+
+    padded = np.pad(stereo.astype(np.float64), ((0, 0), (half_width, half_width)), mode="edge")
     out = np.zeros((2, n_valid), dtype=np.float32)
-    out[0] = stereo[0, idx0] * (1.0 - frac) + stereo[0, idx1] * frac
-    out[1] = stereo[1, idx0] * (1.0 - frac) + stereo[1, idx1] * frac
+
+    block = 2048
+    for start in range(0, n_valid, block):
+        end = min(n_valid, start + block)
+        p_blk = pos[start:end]
+        r_blk = ratios[start:end]
+        idx0 = np.floor(p_blk).astype(np.int64)
+        # Adaptive anti-aliasing cutoff for upward bends (ratio > 1.0)
+        fc = np.minimum(1.0, 0.96 / np.maximum(1.0, r_blk))[:, np.newaxis]
+        # Tap indices in padded array (shift by +half_width)
+        tap_idx = idx0[:, np.newaxis] + offsets[np.newaxis, :] + half_width
+        dt = p_blk[:, np.newaxis] - (idx0[:, np.newaxis] + offsets[np.newaxis, :])
+        # Kaiser window over |dt| <= half_width
+        u = np.clip(dt / float(half_width), -1.0, 1.0)
+        win = special.i0(beta * np.sqrt(np.maximum(0.0, 1.0 - u * u))) * inv_i0_beta
+        weights = fc * np.sinc(dt * fc) * win
+        w_sum = np.sum(weights, axis=1, keepdims=True)
+        weights = np.where(np.abs(w_sum) > 1e-12, weights / w_sum, weights)
+
+        out[0, start:end] = np.sum(padded[0, tap_idx] * weights, axis=1).astype(np.float32)
+        out[1, start:end] = np.sum(padded[1, tap_idx] * weights, axis=1).astype(np.float32)
+
     return out
 
 
@@ -595,12 +652,14 @@ class SFZInstrument:
     sfz_path: Path
     regions: list[SFZRegion] = field(default_factory=list)
     _sample_cache: dict[Path, np.ndarray] = field(default_factory=dict, repr=False)
+    _sample_sr_cache: dict[Path, int] = field(default_factory=dict, repr=False)
     _pitched_cache: dict[tuple[Path, int, float], np.ndarray] = field(default_factory=dict, repr=False)
 
     def __init__(self, sfz_path: str | Path) -> None:
         self.sfz_path = Path(sfz_path).expanduser().resolve()
         self.regions = parse_sfz(self.sfz_path)
         self._sample_cache = {}
+        self._sample_sr_cache = {}
         self._pitched_cache = {}
 
     def _load_sample(self, sample_path: Path, *, allow_ffmpeg: bool = True) -> np.ndarray:
@@ -638,30 +697,60 @@ class SFZInstrument:
             n_frames = len(raw) // 2
             stereo = np.ascontiguousarray(raw[: n_frames * 2].reshape(n_frames, 2).T, dtype=np.float32)
             self._sample_cache[sample_path] = stereo
+            self._sample_sr_cache[sample_path] = SAMPLE_RATE
             return stereo
-        if sr != SAMPLE_RATE:
-            data = soxr.resample(data, sr, SAMPLE_RATE, quality="HQ").astype(np.float32)
+        orig_sr = int(sr)
+        if orig_sr != SAMPLE_RATE:
+            data = soxr.resample(
+                np.ascontiguousarray(data, dtype=np.float32),
+                orig_sr,
+                SAMPLE_RATE,
+                quality="VHQ",
+            ).astype(np.float32)
         if data.shape[1] == 1:
             stereo = np.vstack([data[:, 0], data[:, 0]])
         else:
             stereo = np.ascontiguousarray(data[:, :2].T, dtype=np.float32)
         self._sample_cache[sample_path] = stereo
+        self._sample_sr_cache[sample_path] = orig_sr
         return stereo
 
     def _pitch_shift_sample(self, stereo: np.ndarray, semitones: float) -> np.ndarray:
         if abs(semitones) < 1e-4:
             return stereo
-        ratio = 2.0 ** (semitones / 12.0)
-        src_rate = max(1, round(SAMPLE_RATE * ratio))
-        shifted = soxr.resample(stereo.T, src_rate, SAMPLE_RATE, quality="HQ").astype(np.float32)
+        ratio = float(2.0 ** (semitones / 12.0))
+        src_rate = max(1.0, float(SAMPLE_RATE) * ratio)
+        shifted = soxr.resample(
+            np.ascontiguousarray(stereo.T, dtype=np.float32),
+            src_rate,
+            float(SAMPLE_RATE),
+            quality="VHQ",
+        ).astype(np.float32)
         return np.ascontiguousarray(shifted.T, dtype=np.float32)
 
-    def _extend_loop(self, stereo: np.ndarray, target_len: int, region: SFZRegion, ratio: float) -> np.ndarray:
+    def _extend_loop(
+        self,
+        stereo: np.ndarray,
+        target_len: int,
+        region: SFZRegion,
+        ratio: float,
+        *,
+        sr_scale: float = 1.0,
+        offset_48k: int = 0,
+    ) -> np.ndarray:
         cur_len = stereo.shape[1]
         if cur_len >= target_len or region.loop_mode not in ("loop_continuous", "loop_sustain"):
             return stereo
-        ls = round(region.loop_start / ratio) if region.loop_start > 0 else cur_len // 3
-        le = round(region.loop_end / ratio) if region.loop_end > region.loop_start else cur_len - 1
+        if region.loop_start > 0:
+            ls_48k = max(0, round(region.loop_start * sr_scale) - offset_48k)
+            ls = round(ls_48k / ratio)
+        else:
+            ls = cur_len // 3
+        if region.loop_end > region.loop_start:
+            le_48k = max(0, round(region.loop_end * sr_scale) - offset_48k)
+            le = round(le_48k / ratio)
+        else:
+            le = cur_len - 1
         ls = max(0, min(ls, cur_len - 2))
         le = max(ls + 16, min(le, cur_len))
         loop_seg = stereo[:, ls:le]
@@ -674,18 +763,23 @@ class SFZInstrument:
         out[:, :head] = stereo[:, :head]
         pos = head
         loop_len = loop_seg.shape[1]
-        fade = np.linspace(0.0, 1.0, xf, dtype=np.float32)
+        # Raised-cosine crossfade: zero slope at both ends and unit sum for correlated waveforms
+        fade_in = (0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, xf, dtype=np.float32)))) if xf > 0 else np.empty(0, dtype=np.float32)
+        fade_out = 1.0 - fade_in
         while pos < target_len:
-            take = min(loop_len, target_len - pos)
             if xf > 0 and pos >= xf:
-                seg = loop_seg[:, :take].copy()
-                c = min(xf, take)
-                out[:, pos - c : pos] = out[:, pos - c : pos] * (1.0 - fade[:c]) + seg[:, :c] * fade[:c]
-                rem = take - c
+                c = min(xf, loop_len)
+                out[:, pos - c : pos] = (
+                    out[:, pos - c : pos] * fade_out[:c] + loop_seg[:, :c] * fade_in[:c]
+                )
+                rem = min(loop_len - c, target_len - pos)
                 if rem > 0:
-                    out[:, pos : pos + rem] = seg[:, c : c + rem]
-                pos += max(1, rem)
+                    out[:, pos : pos + rem] = loop_seg[:, c : c + rem]
+                    pos += rem
+                else:
+                    break
             else:
+                take = min(loop_len, target_len - pos)
                 out[:, pos : pos + take] = loop_seg[:, :take]
                 pos += take
         return out
@@ -715,6 +809,10 @@ class SFZInstrument:
             total_sec = tl.beats_to_seconds(duration_beats) + float(tail_seconds)
         elif notes:
             end_beat = max(n.start_beat + n.duration_beats for n in notes)
+            if cc_events:
+                ped_ups = [c.beat for c in cc_events if c.controller == 64 and c.value < 64]
+                if ped_ups:
+                    end_beat = max(end_beat, max(ped_ups))
             total_sec = tl.beats_to_seconds(end_beat) + float(tail_seconds)
         else:
             return AudioBuffer.silence(0)
@@ -728,9 +826,15 @@ class SFZInstrument:
         if not attack_regions and not release_regions:
             return AudioBuffer.silence(total_samples)
 
-        cc1_curve = _build_cc_curve(cc_events, 1, 127, tl, total_samples)
-        cc11_curve = _build_cc_curve(cc_events, 11, 127, tl, total_samples)
+        cc1_cache: dict[int, np.ndarray] = {}
+        cc11_cache: dict[int, np.ndarray] = {}
         cutoff_cc_cache: dict[tuple[int, int], np.ndarray] = {}
+
+        def _get_cc_curve(cache: dict[int, np.ndarray], channel: int, controller: int, default_val: int) -> np.ndarray:
+            if channel not in cache:
+                ch_cc = [c for c in (cc_events or []) if int(c.channel) == channel]
+                cache[channel] = _build_cc_curve(ch_cc or None, controller, default_val, tl, total_samples)
+            return cache[channel]
 
         def _get_cutoff_cc_curve(channel: int, cc_num: int) -> np.ndarray:
             key = (channel, cc_num)
@@ -759,14 +863,18 @@ class SFZInstrument:
                         pb_cache[channel] = (curve if active else None, active, min_ratio)
             return pb_cache[channel]
 
-        sustain_releases: list[int] = sorted(
-            tl.beats_to_samples(c.beat) for c in (cc_events or []) if c.controller == 64 and c.value < 64
-        )
-        sustain_downs: list[int] = sorted(
-            tl.beats_to_samples(c.beat) for c in (cc_events or []) if c.controller == 64 and c.value >= 64
-        )
+        sustain_by_channel: dict[int, tuple[list[int], list[int]]] = {}
 
-        def _is_sustained(sample_idx: int) -> int | None:
+        def _get_channel_sustain(channel: int) -> tuple[list[int], list[int]]:
+            if channel not in sustain_by_channel:
+                ch_cc = [c for c in (cc_events or []) if int(c.channel) == channel and c.controller == 64]
+                downs = sorted(tl.beats_to_samples(c.beat) for c in ch_cc if c.value >= 64)
+                ups = sorted(tl.beats_to_samples(c.beat) for c in ch_cc if c.value < 64)
+                sustain_by_channel[channel] = (downs, ups)
+            return sustain_by_channel[channel]
+
+        def _is_sustained(channel: int, sample_idx: int) -> int | None:
+            sustain_downs, sustain_releases = _get_channel_sustain(channel)
             downs_before = [d for d in sustain_downs if d <= sample_idx]
             if not downs_before:
                 return None
@@ -795,8 +903,8 @@ class SFZInstrument:
 
         rng = np.random.default_rng(seed)
         rel_rng = np.random.default_rng(seed)
-        rr_counter: dict[int, int] = {}
-        rel_rr_counter: dict[int, int] = {}
+        rr_counter: dict[tuple[int, int | None, int, int, int], int] = {}
+        rel_rr_counter: dict[tuple[int, int | None, int, int, int], int] = {}
         sorted_notes = sorted(notes, key=lambda n: n.start_beat)
         out = np.zeros((2, total_samples), dtype=np.float32)
         # Retained voices that may still be choked: [group, off_by, off_mode, rel_s, start_idx, seg]
@@ -818,8 +926,11 @@ class SFZInstrument:
                 raw = self._load_sample(region.sample, allow_ffmpeg=not is_release)
             except sf.LibsndfileError:
                 return None
-            if region.offset > 0 and region.offset < raw.shape[1]:
-                raw = raw[:, region.offset :]
+            orig_sr = self._sample_sr_cache.get(region.sample, SAMPLE_RATE)
+            sr_scale = float(SAMPLE_RATE) / float(orig_sr)
+            offset_48k = round(region.offset * sr_scale) if region.offset > 0 else 0
+            if 0 < offset_48k < raw.shape[1]:
+                raw = raw[:, offset_48k:]
 
             if tuning is not None or abs(note.fine_pitch_cents) > 1e-4:
                 target_hz = resolve_note_hz(note.pitch, note.fine_pitch_cents, tuning)
@@ -832,7 +943,7 @@ class SFZInstrument:
             if abs(semis) < 1e-4:
                 pitched = raw
             else:
-                pkey = (region.sample, region.offset, round(semis, 3))
+                pkey = (region.sample, offset_48k, round(semis, 3))
                 pitched = self._pitched_cache.get(pkey)
                 if pitched is None:
                     pitched = self._pitch_shift_sample(raw, semis)
@@ -884,7 +995,14 @@ class SFZInstrument:
                     pb_headroom = max(2, math.ceil(float(np.sum(pb_ratios) - pb_ratios[0])) + 2)
                 else:
                     pb_headroom = need
-                pitched = self._extend_loop(pitched, pb_headroom, region, ratio)
+                pitched = self._extend_loop(
+                    pitched,
+                    pb_headroom,
+                    region,
+                    ratio,
+                    sr_scale=sr_scale,
+                    offset_48k=offset_48k,
+                )
 
             if voice_has_pb and pb_seg is not None:
                 seg = _apply_pitch_bend_resample(pitched, pb_seg, need)
@@ -905,6 +1023,18 @@ class SFZInstrument:
                     sustain_pct=region.ampeg_sustain,
                 )
                 seg *= env[np.newaxis, :]
+                # If truncated mid-hold by buffer end (no release phase ran), apply 2ms de-click fade-out
+                if n_play <= hold and n_play == max_frames and n_play > 4:
+                    declick_n = min(96, n_play // 4)
+                    if declick_n > 1:
+                        ramp = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, declick_n, dtype=np.float32)))
+                        seg[:, -declick_n:] *= ramp[np.newaxis, :]
+            elif n_play < pitched.shape[1] and n_play > 4:
+                # Truncated one-shot or release sample: apply 2ms raised-cosine de-click fade-out
+                declick_n = min(96, n_play // 4)
+                if declick_n > 1:
+                    ramp = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, declick_n, dtype=np.float32)))
+                    seg[:, -declick_n:] *= ramp[np.newaxis, :]
 
             # Filter opcode (static, keytrack/veltrack, filter EG, and/or CC-modulated cutoff)
             has_fileg = abs(region.fileg_depth) > 1e-4
@@ -952,49 +1082,67 @@ class SFZInstrument:
                         resonance_db=region.resonance,
                     )
 
-            # Velocity scaling (amp_velcurve_N or default veltrack) + velocity crossfades
+            # Velocity scaling (amp_velcurve_N or default/explicit veltrack) + velocity crossfades
             vel_norm = note.velocity / 127.0
             if region.amp_velcurve:
                 vel_gain = _eval_amp_velcurve(note.velocity, region.amp_velcurve)
-            elif (region.hivel - region.lovel) < 100:
+            elif not region.amp_veltrack_explicit and (region.hivel - region.lovel) < 100:
                 vel_gain = 0.45 + 0.55 * vel_norm
             else:
-                vt = float(np.clip(region.amp_veltrack / 100.0, 0.0, 1.0))
-                vel_gain = (1.0 - vt) + vt * (vel_norm**1.5)
+                vt = float(np.clip(region.amp_veltrack / 100.0, -1.0, 1.0))
+                if vt >= 0.0:
+                    vel_gain = (1.0 - vt) + vt * (vel_norm**1.5)
+                else:
+                    vel_gain = (1.0 + vt) + (-vt) * ((1.0 - vel_norm) ** 1.5)
 
+            vel_use_power = region.xf_velcurve != "gain"
             if region.xfin_hivel > region.xfin_lovel:
-                vel_gain *= float(
+                t_in = float(
                     np.clip((note.velocity - region.xfin_lovel) / (region.xfin_hivel - region.xfin_lovel), 0.0, 1.0)
                 )
+                vel_gain *= math.sqrt(t_in) if vel_use_power else t_in
             if region.xfout_hivel > region.xfout_lovel:
-                vel_gain *= float(
+                t_out = float(
                     np.clip((region.xfout_hivel - note.velocity) / (region.xfout_hivel - region.xfout_lovel), 0.0, 1.0)
                 )
+                vel_gain *= math.sqrt(t_out) if vel_use_power else t_out
 
             amp_rand_db = float(rng.uniform(0.0, region.amp_random)) if region.amp_random > 0.0 else 0.0
             rt_atten_db = -region.rt_decay * max(0.0, held_sec) if is_release and region.rt_decay > 0.0 else 0.0
             reg_gain = float(10.0 ** ((region.volume_db + amp_rand_db + rt_atten_db) / 20.0)) * vel_gain * gain
             seg *= reg_gain
 
-            expr = cc11_curve[s_start : s_start + n_play]
+            ch_cc11 = _get_cc_curve(cc11_cache, int(note.channel), 11, 127)
+            expr = ch_cc11[s_start : s_start + n_play]
             seg *= expr[np.newaxis, :]
 
             if region.xfin_hicc1 > region.xfin_locc1 or region.xfout_locc1 < region.xfout_hicc1:
-                cc1_val = cc1_curve[s_start : s_start + n_play] * 127.0
+                ch_cc1 = _get_cc_curve(cc1_cache, int(note.channel), 1, 127)
+                cc1_val = ch_cc1[s_start : s_start + n_play] * 127.0
                 xf_gain = np.ones(n_play, dtype=np.float32)
+                cc_use_power = region.xf_cccurve != "gain"
                 if region.xfin_hicc1 > region.xfin_locc1:
-                    xf_gain *= np.clip(
+                    t_cc_in = np.clip(
                         (cc1_val - region.xfin_locc1) / max(1.0, region.xfin_hicc1 - region.xfin_locc1),
                         0.0,
                         1.0,
                     )
+                    xf_gain *= np.sqrt(t_cc_in) if cc_use_power else t_cc_in
                 if region.xfout_hicc1 > region.xfout_locc1:
-                    xf_gain *= np.clip(
+                    t_cc_out = np.clip(
                         (region.xfout_hicc1 - cc1_val) / max(1.0, region.xfout_hicc1 - region.xfout_locc1),
                         0.0,
                         1.0,
                     )
+                    xf_gain *= np.sqrt(t_cc_out) if cc_use_power else t_cc_out
                 seg *= xf_gain[np.newaxis, :]
+
+            if abs(region.width - 100.0) > 1e-3:
+                w = float(region.width) / 100.0
+                mid = 0.5 * (seg[0] + seg[1])
+                side = 0.5 * (seg[0] - seg[1]) * w
+                seg[0] = mid + side
+                seg[1] = mid - side
 
             combined_pan = float(np.clip((region.pan / 100.0) + note.pan, -1.0, 1.0))
             if abs(combined_pan) > 1e-3:
@@ -1025,41 +1173,61 @@ class SFZInstrument:
             if s_on >= total_samples:
                 continue
 
-            ped_up = _is_sustained(s_off)
+            ped_up = _is_sustained(int(note.channel), s_off)
             if ped_up is not None:
                 s_off = max(s_off, ped_up)
 
-            rr_idx = rr_counter.get(note.pitch, 0)
-            rr_counter[note.pitch] = rr_idx + 1
             rand_u = float(rng.random())
-
-            matching = [
+            atk_candidates = [
                 r
                 for r in attack_regions
                 if r.lokey <= note.pitch <= r.hikey
                 and r.lovel <= note.velocity <= r.hivel
                 and (r.sw_last is None or current_atk_sw is None or r.sw_last == current_atk_sw)
-                and ((rr_idx % r.seq_length) + 1 == r.seq_position)
                 and (r.lorand <= rand_u < r.hirand or (r.hirand >= 1.0 and rand_u >= r.lorand))
             ]
+            # Track round-robin independently per (pitch, keyswitch, velocity layer, seq_length) pool
+            matching: list[SFZRegion] = []
+            pool_idx_map: dict[tuple[int, int | None, int, int, int], int] = {}
+            for r in atk_candidates:
+                if r.seq_length <= 1:
+                    matching.append(r)
+                    continue
+                pool_key = (note.pitch, current_atk_sw, r.lovel, r.hivel, r.seq_length)
+                if pool_key not in pool_idx_map:
+                    idx_val = rr_counter.get(pool_key, 0)
+                    rr_counter[pool_key] = idx_val + 1
+                    pool_idx_map[pool_key] = idx_val
+                if (pool_idx_map[pool_key] % r.seq_length) + 1 == r.seq_position:
+                    matching.append(r)
             if matching:
                 pending_events.append((s_on, 0, note, s_off, False, 0.0, matching))
 
             # Opt-in key-off / damper release triggers (`trigger=release`)
             if release_regions and s_off < total_samples:
                 held_sec = max(0.0, (s_off - s_on) / SAMPLE_RATE)
-                rel_rr_idx = rel_rr_counter.get(note.pitch, 0)
-                rel_rr_counter[note.pitch] = rel_rr_idx + 1
                 rel_rand_u = float(rel_rng.random())
-                rel_matches = [
+                rel_candidates = [
                     r
                     for r in release_regions
                     if r.lokey <= note.pitch <= r.hikey
                     and r.lovel <= note.velocity <= r.hivel
                     and (r.sw_last is None or current_rel_sw is None or r.sw_last == current_rel_sw)
-                    and ((rel_rr_idx % r.seq_length) + 1 == r.seq_position)
                     and (r.lorand <= rel_rand_u < r.hirand or (r.hirand >= 1.0 and rel_rand_u >= r.lorand))
                 ]
+                rel_matches: list[SFZRegion] = []
+                rel_pool_idx_map: dict[tuple[int, int | None, int, int, int], int] = {}
+                for r in rel_candidates:
+                    if r.seq_length <= 1:
+                        rel_matches.append(r)
+                        continue
+                    pool_key = (note.pitch, current_rel_sw, r.lovel, r.hivel, r.seq_length)
+                    if pool_key not in rel_pool_idx_map:
+                        idx_val = rel_rr_counter.get(pool_key, 0)
+                        rel_rr_counter[pool_key] = idx_val + 1
+                        rel_pool_idx_map[pool_key] = idx_val
+                    if (rel_pool_idx_map[pool_key] % r.seq_length) + 1 == r.seq_position:
+                        rel_matches.append(r)
                 if rel_matches:
                     pending_events.append((s_off, 1, note, total_samples, True, held_sec, rel_matches))
 

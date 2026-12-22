@@ -81,8 +81,47 @@ def _adsr_envelope(
     rel_start_val = float(env[gate_end - 1]) if gate_end > 0 else 0.0
     r_end = min(total_samples, gate_end + rel_n)
     if r_end > gate_end:
-        env[gate_end:r_end] = np.linspace(rel_start_val, 0.0, r_end - gate_end, dtype=np.float32)
+        env[gate_end:r_end] = (
+            rel_start_val * (np.linspace(1.0, 0.0, r_end - gate_end, dtype=np.float32) ** 1.5)
+        )
     return env
+
+
+def _tile_with_crossfade(src: np.ndarray, target_len: int) -> np.ndarray:
+    """Loop `src` `(2, M)` to `target_len` with smooth raised-cosine seam crossfades."""
+    src_len = src.shape[1]
+    if src_len >= target_len:
+        return src[:, :target_len].copy()
+    xf = min(256, src_len // 8)
+    if xf < 2:
+        reps = (target_len + src_len - 1) // src_len
+        return np.tile(src, (1, reps))[:, :target_len]
+
+    out = np.zeros((2, target_len), dtype=np.float32)
+    head = min(src_len, target_len)
+    out[:, :head] = src[:, :head]
+    pos = head
+    fade_in = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, xf, dtype=np.float32)))
+    fade_out = 1.0 - fade_in
+    while pos < target_len:
+        c = min(xf, src_len, pos)
+        out[:, pos - c : pos] = out[:, pos - c : pos] * fade_out[:c] + src[:, :c] * fade_in[:c]
+        rem = min(src_len - c, target_len - pos)
+        if rem > 0:
+            out[:, pos : pos + rem] = src[:, c : c + rem]
+            pos += rem
+        else:
+            break
+    return out
+
+
+def _apply_declick_fadeout(seg: np.ndarray, max_fade: int = 96) -> None:
+    """Apply a short in-place raised-cosine fade-out to prevent truncation clicks."""
+    n = seg.shape[1]
+    f = min(max_fade, n // 4)
+    if f > 1:
+        ramp = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, f, dtype=np.float32)))
+        seg[:, -f:] *= ramp[np.newaxis, :]
 
 
 class SampleInstrument:
@@ -117,15 +156,15 @@ class SampleInstrument:
         self.release_s = float(release_s)
         self.one_shot = bool(one_shot)
 
-    def _pitch_sample(self, pitch: int) -> np.ndarray:
-        semis = float(pitch - self.root_note)
+    def _pitch_sample(self, pitch: int, fine_pitch_cents: float = 0.0) -> np.ndarray:
+        semis = float(pitch - self.root_note) + (float(fine_pitch_cents) / 100.0)
         if abs(semis) < 1e-4:
             return self.buffer.data
         ratio = float(2.0 ** (semis / 12.0))
-        # Resample to effective rate `SAMPLE_RATE / ratio` -> plays faster (higher pitch)
+        # Resample from effective rate `SAMPLE_RATE * ratio` to `SAMPLE_RATE` -> plays faster (higher pitch)
         frames_ch = self.buffer.to_frames_channels()
-        out_sr = max(4000, round(SAMPLE_RATE / ratio))
-        pitched_fc = soxr.resample(frames_ch, SAMPLE_RATE, out_sr, quality="HQ")
+        src_rate = max(1.0, float(SAMPLE_RATE) * ratio)
+        pitched_fc = soxr.resample(frames_ch, src_rate, float(SAMPLE_RATE), quality="VHQ")
         return np.ascontiguousarray(pitched_fc.T, dtype=np.float32)
 
     def render(
@@ -154,30 +193,31 @@ class SampleInstrument:
             return AudioBuffer.silence(max(0, total_samples))
 
         out = np.zeros((2, total_samples), dtype=np.float32)
-        pitch_cache: dict[int, np.ndarray] = {}
+        pitch_cache: dict[tuple[int, float], np.ndarray] = {}
 
         for note in notes:
             start_idx = tl.beats_to_samples(note.start_beat)
             if start_idx >= total_samples:
                 continue
-            p = int(note.pitch)
-            if p not in pitch_cache:
-                pitch_cache[p] = self._pitch_sample(p)
-            src = pitch_cache[p]
+            pkey = (int(note.pitch), round(float(note.fine_pitch_cents), 3))
+            if pkey not in pitch_cache:
+                pitch_cache[pkey] = self._pitch_sample(pkey[0], pkey[1])
+            src = pitch_cache[pkey]
             src_len = src.shape[1]
             if src_len == 0:
                 continue
 
-            note_n = tl.beats_to_samples(note.duration_beats)
+            end_idx = tl.beats_to_samples(note.start_beat + note.duration_beats)
+            note_n = max(1, end_idx - start_idx)
             rel_n = round(self.release_s * SAMPLE_RATE)
+            max_frames = total_samples - start_idx
             voice_len = src_len if self.one_shot else (note_n + rel_n)
-            voice_len = min(voice_len, total_samples - start_idx)
+            voice_len = min(voice_len, max_frames)
             if voice_len <= 0:
                 continue
 
             if self.loop and voice_len > src_len:
-                reps = (voice_len + src_len - 1) // src_len
-                voice = np.tile(src, (1, reps))[:, :voice_len]
+                voice = _tile_with_crossfade(src, voice_len)
             else:
                 take = min(voice_len, src_len)
                 voice = src[:, :take].copy()
@@ -193,9 +233,20 @@ class SampleInstrument:
                     self.release_s,
                 )
                 voice = voice * env[np.newaxis, :]
+                if voice_len <= note_n and voice_len == max_frames:
+                    _apply_declick_fadeout(voice)
+            elif voice_len < src_len:
+                _apply_declick_fadeout(voice)
 
             vel_gain = float(np.clip(note.velocity, 1, 127)) / 127.0
-            out[:, start_idx : start_idx + voice_len] += voice * vel_gain
+            voice *= vel_gain
+            if abs(note.pan) > 1e-3:
+                p_norm = float(np.clip(note.pan, -1.0, 1.0))
+                angle = (p_norm + 1.0) * (np.pi / 4.0)
+                voice[0] *= float(np.cos(angle)) * np.sqrt(2.0)
+                voice[1] *= float(np.sin(angle)) * np.sqrt(2.0)
+
+            out[:, start_idx : start_idx + voice_len] += voice
 
         return AudioBuffer(out)
 
@@ -213,6 +264,7 @@ class BeatSlicer:
     ) -> None:
         self.buffer = _resolve_audio_source(source)
         self.base_note = int(base_note)
+        self._fade_n = max(1, round(fade_ms * 0.001 * SAMPLE_RATE))
         self.slices: list[AudioBuffer] = self._build_slices(num_slices, fade_ms)
 
     def _build_slices(self, num_slices: int | None, fade_ms: float) -> list[AudioBuffer]:
@@ -236,8 +288,9 @@ class BeatSlicer:
             seg = self.buffer.data[:, s:e].copy()
             f = min(fade_n, seg.shape[1] // 4)
             if f > 1:
-                seg[:, :f] *= np.linspace(0.0, 1.0, f, dtype=np.float32)
-                seg[:, -f:] *= np.linspace(1.0, 0.0, f, dtype=np.float32)
+                fade_in = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, f, dtype=np.float32)))
+                seg[:, :f] *= fade_in[np.newaxis, :]
+                seg[:, -f:] *= fade_in[::-1][np.newaxis, :]
             result.append(AudioBuffer(seg))
         return result
 
@@ -275,14 +328,25 @@ class BeatSlicer:
             start_idx = tl.beats_to_samples(note.start_beat)
             if start_idx >= total_samples:
                 continue
+            end_idx = tl.beats_to_samples(note.start_beat + note.duration_beats)
+            dur_n = max(1, end_idx - start_idx)
             max_len = min(
                 sl.num_samples,
-                tl.beats_to_samples(note.duration_beats),
+                dur_n,
                 total_samples - start_idx,
             )
             if max_len <= 0:
                 continue
+            seg = sl.data[:, :max_len].copy()
+            if max_len < sl.num_samples:
+                _apply_declick_fadeout(seg, max_fade=self._fade_n)
             vel_gain = float(np.clip(note.velocity, 1, 127)) / 127.0
-            out[:, start_idx : start_idx + max_len] += sl.data[:, :max_len] * vel_gain
+            seg *= vel_gain
+            if abs(note.pan) > 1e-3:
+                p_norm = float(np.clip(note.pan, -1.0, 1.0))
+                angle = (p_norm + 1.0) * (np.pi / 4.0)
+                seg[0] *= float(np.cos(angle)) * np.sqrt(2.0)
+                seg[1] *= float(np.sin(angle)) * np.sqrt(2.0)
+            out[:, start_idx : start_idx + max_len] += seg
 
         return AudioBuffer(out)
