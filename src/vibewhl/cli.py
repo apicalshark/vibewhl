@@ -115,7 +115,7 @@ def _format_fidelity(info: dict[str, object]) -> str:
     sr = info.get("sample_rate_hz")
     bits = info.get("bit_depth")
     fmt = info.get("audio_format")
-    if isinstance(vel, int) and vel > 1:
+    if isinstance(vel, int) and vel >= 1:
         parts.append(f"{vel}vel")
     if isinstance(rr, int) and rr > 1:
         parts.append(f"{rr}xRR")
@@ -133,8 +133,8 @@ def _format_fidelity(info: dict[str, object]) -> str:
 def banks(
     directory: Annotated[Path | None, typer.Option("--dir", help="Soundbanks directory to inspect.")] = None,
     tier: Annotated[
-        Literal["studio", "standard", "legacy"] | None,
-        typer.Option("--tier", help="Filter by quality tier (studio, standard, legacy)."),
+        Literal["studio", "standard", "starter", "legacy"] | None,
+        typer.Option("--tier", help="Filter by quality tier (studio, standard, starter, legacy)."),
     ] = None,
     kind: Annotated[
         Literal["sfz", "sf2", "ir"] | None,

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
+from typing import ClassVar
 
 import numpy as np
 
@@ -24,6 +25,7 @@ from vibewhl.assets import (
     ensure_sfz_bank,
     ensure_soundfont,
     get_assets_dir,
+    is_sfz_bank_cached,
 )
 from vibewhl.core.buffer import AudioBuffer
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
@@ -62,12 +64,39 @@ def _humanize_notes(
 class StudioBundle:
     """Studio & cinematic multi-sampled instrument palette with dry, bus-ready stems."""
 
-    def __init__(self, soundfont: str | Path = STUDIO_SOUNDFONT) -> None:
+    STUDIO_METHOD_ROLES: ClassVar[dict[str, str]] = {
+        "rock_drums": "acoustic_drums",
+        "timpani": "timpani",
+        "grand_piano": "grand_piano",
+        "bright_piano": "bright_piano",
+        "harp": "harp",
+        "strings": "strings",
+        "cello_section": "cello",
+        "french_horns": "brass",
+        "brass_section": "brass_section",
+        "choir": "choir",
+        "electric_guitar_power": "rock_guitar",
+        "electric_guitar_lead": "rock_guitar",
+        "electric_bass": "electric_bass",
+        "synth_lead": "synth_lead",
+    }
+
+    def __init__(
+        self,
+        soundfont: str | Path = STUDIO_SOUNDFONT,
+        *,
+        cache_dir: str | Path | None = None,
+        prefer_sfz: bool | None = None,
+    ) -> None:
         p = Path(soundfont)
-        if p.exists():
+        is_explicit_path = p.exists()
+        self.cache_dir: str | Path | None = cache_dir
+        self.prefer_sfz: bool = (not is_explicit_path) if prefer_sfz is None else bool(prefer_sfz)
+        self._sfz_cache: dict[str, SFZInstrument | None] = {}
+        if is_explicit_path:
             self.sf = SoundFont(p)
         else:
-            self.sf = SoundFont(ensure_soundfont(str(soundfont)))
+            self.sf = SoundFont(ensure_soundfont(str(soundfont), cache_dir=cache_dir))
 
     @staticmethod
     def _sfz_bank_dir(bank_name: str | Path, cache_dir: str | Path | None = None) -> Path:
@@ -208,6 +237,78 @@ class StudioBundle:
             raise FileNotFoundError(f"No SFZ matching '{pattern}' found in {bank_dir}")
         return SFZInstrument(matches[0])
 
+    def _try_load_cached_role_sfz(self, role: str) -> SFZInstrument | None:
+        """Load a cached studio SFZ patch for ``role`` without ever triggering downloads."""
+        if role in self._sfz_cache:
+            return self._sfz_cache[role]
+        spec = STUDIO_SFZ_DEFAULTS.get(role)
+        if spec is None:
+            self._sfz_cache[role] = None
+            return None
+        bank_dir = is_sfz_bank_cached(spec.bank, cache_dir=self.cache_dir)
+        if bank_dir is None:
+            self._sfz_cache[role] = None
+            return None
+        patch = StudioBundle.find_sfz_patch(bank_dir, spec.patch_query)
+        if patch is None:
+            matches = sorted(bank_dir.rglob("*.sfz"))
+            patch = matches[0] if matches else None
+        if patch is None:
+            self._sfz_cache[role] = None
+            return None
+        try:
+            inst = SFZInstrument(patch)
+        except (OSError, ValueError, RuntimeError):
+            self._sfz_cache[role] = None
+            return None
+        self._sfz_cache[role] = inst
+        return inst
+
+    def _render_role_or_prog(
+        self,
+        role: str,
+        notes: Sequence[NoteEvent],
+        *,
+        program: int,
+        default_program: int | None = None,
+        channel: int = 0,
+        bank: int | None = None,
+        timeline: Timeline | None = None,
+        duration_seconds: float | None = None,
+        tail_seconds: float = 0.5,
+        gain: float = 0.72,
+        fx: FXChain | None = None,
+        cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
+    ) -> AudioBuffer:
+        """Render via cached studio SFZ for ``role`` when available, else fall back to ``self.sf``."""
+        if self.prefer_sfz and (default_program is None or program == default_program):
+            inst = self._try_load_cached_role_sfz(role)
+            if inst is not None:
+                buf = inst.render(
+                    notes,
+                    timeline=timeline,
+                    duration_seconds=duration_seconds,
+                    tail_seconds=tail_seconds,
+                    gain=gain,
+                    cc_events=cc_events,
+                    pitch_bends=pitch_bends,
+                )
+                return fx.process(buf) if fx is not None else buf
+        return self._render_prog(
+            notes,
+            program=program,
+            channel=channel,
+            bank=bank,
+            timeline=timeline,
+            duration_seconds=duration_seconds,
+            tail_seconds=tail_seconds,
+            gain=gain,
+            fx=fx,
+            cc_events=cc_events,
+            pitch_bends=pitch_bends,
+        )
+
     def _render_prog(
         self,
         notes: Sequence[NoteEvent],
@@ -255,9 +356,11 @@ class StudioBundle:
             .peak_eq(4200.0, +2.0, q=0.9)
             .compressor(threshold_db=-14.0, ratio=3.2, attack_ms=10.0, release_ms=70.0)
         )
-        return self._render_prog(
+        return self._render_role_or_prog(
+            self.STUDIO_METHOD_ROLES["rock_drums"],
             notes,
             program=kit_program,
+            default_program=16,
             channel=9,
             bank=128,
             timeline=timeline,
@@ -282,7 +385,8 @@ class StudioBundle:
             .compressor(threshold_db=-16.0, ratio=2.8, attack_ms=12.0, release_ms=110.0)
             .mono_below(110.0)
         )
-        return self._render_prog(
+        return self._render_role_or_prog(
+            self.STUDIO_METHOD_ROLES["timpani"],
             notes,
             program=47,
             timeline=timeline,
@@ -307,7 +411,8 @@ class StudioBundle:
             .peak_eq(3200.0, +1.8, q=0.8)
             .compressor(threshold_db=-16.0, ratio=2.0, attack_ms=14.0, release_ms=110.0)
         )
-        return self._render_prog(
+        return self._render_role_or_prog(
+            self.STUDIO_METHOD_ROLES["grand_piano"],
             notes,
             program=0,
             timeline=timeline,
@@ -332,7 +437,8 @@ class StudioBundle:
             .peak_eq(3800.0, +2.0, q=0.9)
             .compressor(threshold_db=-16.0, ratio=2.4, attack_ms=8.0, release_ms=80.0)
         )
-        return self._render_prog(
+        return self._render_role_or_prog(
+            self.STUDIO_METHOD_ROLES["bright_piano"],
             notes,
             program=1,
             timeline=timeline,
@@ -351,7 +457,8 @@ class StudioBundle:
     ) -> AudioBuffer:
         """Orchestral Concert Harp (GM Program 46) for shimmering cinema arpeggios."""
         fx = FXChain().highpass(160.0).high_shelf(6500.0, +2.0)
-        return self._render_prog(
+        return self._render_role_or_prog(
+            self.STUDIO_METHOD_ROLES["harp"],
             notes,
             program=46,
             timeline=timeline,
@@ -378,9 +485,11 @@ class StudioBundle:
             .lowpass(12000.0)
             .stereo_width(1.25)
         )
-        return self._render_prog(
+        return self._render_role_or_prog(
+            self.STUDIO_METHOD_ROLES["strings"],
             notes,
             program=program,
+            default_program=48,
             timeline=timeline,
             duration_seconds=duration_seconds,
             gain=0.72,
@@ -405,7 +514,8 @@ class StudioBundle:
             .lowpass(5500.0)
             .mono_below(120.0)
         )
-        return self._render_prog(
+        return self._render_role_or_prog(
+            self.STUDIO_METHOD_ROLES["cello_section"],
             notes,
             program=42,
             timeline=timeline,
@@ -432,7 +542,8 @@ class StudioBundle:
             .saturate(drive_db=4.5, mix=0.25)
             .compressor(threshold_db=-16.0, ratio=2.5, attack_ms=18.0, release_ms=120.0)
         )
-        return self._render_prog(
+        return self._render_role_or_prog(
+            self.STUDIO_METHOD_ROLES["french_horns"],
             notes,
             program=60,
             timeline=timeline,
@@ -459,7 +570,8 @@ class StudioBundle:
             .saturate(drive_db=5.5, mix=0.28)
             .compressor(threshold_db=-15.0, ratio=3.0, attack_ms=12.0, release_ms=100.0)
         )
-        return self._render_prog(
+        return self._render_role_or_prog(
+            self.STUDIO_METHOD_ROLES["brass_section"],
             notes,
             program=61,
             timeline=timeline,
@@ -485,7 +597,8 @@ class StudioBundle:
             .lowpass(9500.0)
             .stereo_width(1.30)
         )
-        return self._render_prog(
+        return self._render_role_or_prog(
+            self.STUDIO_METHOD_ROLES["choir"],
             notes,
             program=52,
             timeline=timeline,
@@ -513,7 +626,8 @@ class StudioBundle:
             .lowpass(5800.0)
             .compressor(threshold_db=-15.0, ratio=3.0, attack_ms=6.0, release_ms=75.0)
         )
-        take_l = self._render_prog(
+        take_l = self._render_role_or_prog(
+            self.STUDIO_METHOD_ROLES["electric_guitar_power"],
             _humanize_notes(notes, seed=101, timing_jitter_beats=0.012),
             program=30,
             timeline=timeline,
@@ -521,7 +635,8 @@ class StudioBundle:
             gain=0.68,
             fx=cab_fx,
         )
-        take_r = self._render_prog(
+        take_r = self._render_role_or_prog(
+            self.STUDIO_METHOD_ROLES["electric_guitar_power"],
             _humanize_notes(notes, seed=202, timing_jitter_beats=0.012),
             program=29,
             timeline=timeline,
@@ -551,7 +666,8 @@ class StudioBundle:
             .peak_eq(2600.0, +3.0, q=0.9)
             .lowpass(6200.0)
         )
-        return self._render_prog(
+        return self._render_role_or_prog(
+            self.STUDIO_METHOD_ROLES["electric_guitar_lead"],
             notes,
             program=30,
             timeline=timeline,
@@ -580,9 +696,11 @@ class StudioBundle:
             .compressor(threshold_db=-16.0, ratio=4.0, attack_ms=6.0, release_ms=65.0)
             .mono_below(120.0)
         )
-        return self._render_prog(
+        return self._render_role_or_prog(
+            self.STUDIO_METHOD_ROLES["electric_bass"],
             notes,
             program=program,
+            default_program=34,
             timeline=timeline,
             duration_seconds=duration_seconds,
             gain=0.82,
@@ -604,9 +722,11 @@ class StudioBundle:
             .peak_eq(4200.0, +2.0, q=0.9)
             .lowpass(9500.0)
         )
-        return self._render_prog(
+        return self._render_role_or_prog(
+            self.STUDIO_METHOD_ROLES["synth_lead"],
             notes,
             program=program,
+            default_program=80,
             timeline=timeline,
             duration_seconds=duration_seconds,
             gain=0.68,

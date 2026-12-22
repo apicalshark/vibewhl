@@ -86,6 +86,7 @@ def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
 
     drum_tags = sorted({t for meta in DRUM_PRESETS.values() for t in (meta.tags or ())})
     _studio_helpers = {
+        "STUDIO_METHOD_ROLES",
         "load_sfz",
         "list_sfz_patches",
         "resolve_sfz_patch",

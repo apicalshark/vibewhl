@@ -5,7 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from vibewhl.assets import STUDIO_SOUNDFONT, ensure_ir, ensure_sfz_bank
+import httpx
+
+from vibewhl.assets import STUDIO_SOUNDFONT, ensure_ir, ensure_sfz_bank, is_ir_cached
 from vibewhl.core.session import Session
 from vibewhl.fx.chain import FXChain
 
@@ -47,7 +49,7 @@ GENRE_PALETTES: dict[str, GenrePalette] = {
         reverb_preset="tight_room",
         target_lufs=-10.5,
         target_lra_range=(3.5, 7.0),
-        ir_name="openair-terrys-typing-room",
+        ir_name="openair-genesis-drum-room",
     ),
     "jazz_lofi": GenrePalette(
         name="jazz_lofi",
@@ -58,7 +60,7 @@ GENRE_PALETTES: dict[str, GenrePalette] = {
         reverb_preset="studio_plate",
         target_lufs=-13.0,
         target_lra_range=(5.0, 10.0),
-        ir_name="openair-terrys-typing-room",
+        ir_name="openair-spokane-chamber",
     ),
     "acoustic_folk": GenrePalette(
         name="acoustic_folk",
@@ -69,7 +71,7 @@ GENRE_PALETTES: dict[str, GenrePalette] = {
         reverb_preset="tight_room",
         target_lufs=-14.0,
         target_lra_range=(6.0, 12.0),
-        ir_name="openair-st-albans-chapel",
+        ir_name="openair-spokane-chamber",
     ),
     "electronic": GenrePalette(
         name="electronic",
@@ -80,7 +82,7 @@ GENRE_PALETTES: dict[str, GenrePalette] = {
         reverb_preset="studio_plate",
         target_lufs=-9.5,
         target_lra_range=(3.0, 6.0),
-        ir_name="openair-terrys-typing-room",
+        ir_name="openair-dixon-studio-booth",
     ),
     "hiphop_rnb": GenrePalette(
         name="hiphop_rnb",
@@ -91,7 +93,7 @@ GENRE_PALETTES: dict[str, GenrePalette] = {
         reverb_preset="studio_plate",
         target_lufs=-10.0,
         target_lra_range=(3.5, 7.0),
-        ir_name="openair-terrys-typing-room",
+        ir_name="openair-dixon-studio-booth",
     ),
     "anime_pop": GenrePalette(
         name="anime_pop",
@@ -113,7 +115,7 @@ GENRE_PALETTES: dict[str, GenrePalette] = {
         reverb_preset="studio_plate",
         target_lufs=-7.5,
         target_lra_range=(2.0, 5.0),
-        ir_name="openair-terrys-typing-room",
+        ir_name="openair-genesis-drum-room",
     ),
 }
 
@@ -149,15 +151,33 @@ def configure_genre_console(
     session: Session,
     genre: str,
     *,
-    use_real_ir: bool = False,
+    use_real_ir: bool | None = None,
+    cache_dir: str | Path | None = None,
 ) -> GenrePalette:
     """Pre-wire standard Submix Buses & Abbey Road Aux Returns on `session` for `genre`.
 
-    Set ``use_real_ir=True`` to convolve with the palette's curated OpenAIR measured
-    acoustic space IR (fetched on demand) instead of the offline synthetic IR preset.
+    When ``use_real_ir is None`` (default), binds the genre's curated OpenAIR IR if
+    already cached locally (never triggering a network download) and falls back cleanly
+    to the synthetic ``reverb_preset`` when offline. Set ``use_real_ir=True`` to fetch
+    the OpenAIR IR on demand (still falling back to ``reverb_preset`` if offline), or
+    ``use_real_ir=False`` to force the synthetic ``reverb_preset``.
     """
     pal = get_genre_palette(genre)
-    ir_name = pal.ir_name if use_real_ir else None
+    ir_path: Path | None = None
+    ir_name: str | None = None
+    if pal.ir_name and use_real_ir is not False:
+        if use_real_ir is True:
+            try:
+                ir_path = ensure_ir(pal.ir_name, cache_dir=cache_dir)
+                ir_name = pal.ir_name
+            except (httpx.HTTPError, OSError, RuntimeError, ValueError):
+                ir_path = None
+                ir_name = None
+        else:
+            cached = is_ir_cached(pal.ir_name, cache_dir=cache_dir)
+            if cached is not None:
+                ir_path = cached
+                ir_name = pal.ir_name
     session.add_aux(
         "space",
         fx=FXChain().convolution_reverb(
@@ -166,6 +186,7 @@ def configure_genre_console(
             dry=0.0,
             hp_hz=280.0,
             lp_hz=6800.0,
+            ir_path=ir_path,
             ir_name=ir_name,
         ),
         gain_db=-5.5,

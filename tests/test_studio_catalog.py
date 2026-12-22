@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
+import re
 from pathlib import Path
 
 import httpx
@@ -11,7 +14,6 @@ import pytest
 import soundfile as sf
 from typer.testing import CliRunner
 
-import vibewhl
 from vibewhl import (
     IR_REGISTRY,
     SAMPLE_RATE,
@@ -19,6 +21,7 @@ from vibewhl import (
     STUDIO_SFZ_DEFAULTS,
     STUDIO_SOUNDFONT,
     STUDIO_STARTER_PACK,
+    AudioBuffer,
     NoteEvent,
     Session,
     StudioBundle,
@@ -37,9 +40,15 @@ from vibewhl.assets import (
 )
 from vibewhl.cli import app
 from vibewhl.instruments import genres as genres_mod
+from vibewhl.instruments import studio as studio_mod
 from vibewhl.instruments.genres import GENRE_PALETTES, ensure_genre_banks
 
 runner = CliRunner()
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text)
 
 
 def test_all_registered_asset_urls_use_https() -> None:
@@ -69,11 +78,48 @@ def test_download_atomic_rejects_plain_http(tmp_path: Path) -> None:
         )
 
 
+def test_download_atomic_rejects_sha256_mismatch_before_moving_part(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"x" * 2048
+
+    class _FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def iter_bytes(self, chunk_size: int = 65536):
+            yield payload
+
+    @contextlib.contextmanager
+    def _fake_stream(_method: str, _url: str, **_kw):
+        yield _FakeResp()
+
+    monkeypatch.setattr(httpx, "stream", _fake_stream)
+
+    dest = tmp_path / "verified.sf2"
+    bad_hash = "0" * 64
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        _download_atomic("https://example.com/verified.sf2", dest, min_bytes=1024, sha256=bad_hash)
+    assert not dest.exists()
+    assert not dest.with_suffix(".sf2.part").exists()
+
+    good_hash = hashlib.sha256(payload).hexdigest()
+    path, digest = _download_atomic(
+        "https://example.com/verified.sf2", dest, min_bytes=1024, sha256=good_hash
+    )
+    assert path == dest
+    assert dest.exists()
+    assert digest == good_hash
+
+
 def test_studio_defaults_and_backward_compatibility() -> None:
     assert DEFAULT_SOUNDFONT == "generaluser-gs"
     assert STUDIO_SOUNDFONT == "musescore-general"
-    assert SOUNDFONT_REGISTRY[STUDIO_SOUNDFONT].tier == "studio"
-    assert SOUNDFONT_REGISTRY[STUDIO_SOUNDFONT].license == "MIT"
+    ms_spec = SOUNDFONT_REGISTRY[STUDIO_SOUNDFONT]
+    assert ms_spec.tier == "studio"
+    assert ms_spec.license == "MIT"
+    assert ms_spec.version and ms_spec.version != "latest"
+    assert ms_spec.sha256 and len(ms_spec.sha256) == 64
     assert "sgm-v2.01" in SOUNDFONT_REGISTRY
     assert SOUNDFONT_REGISTRY["sgm-v2.01"].tier == "legacy"
 
@@ -88,9 +134,40 @@ def test_studio_defaults_and_backward_compatibility() -> None:
         assert ir_name in IR_REGISTRY
         assert IR_REGISTRY[ir_name].tier == "studio"
 
+    # Studio-scale spaces: drum room, small chamber, and vocal booth
+    assert "openair-genesis-drum-room" in IR_REGISTRY
+    assert "openair-spokane-chamber" in IR_REGISTRY
+    assert "openair-dixon-studio-booth" in IR_REGISTRY
+    assert len(IR_REGISTRY) >= 8
+    for ir_key, ir_spec in IR_REGISTRY.items():
+        assert ir_spec.sha256 and len(ir_spec.sha256) == 64, f"{ir_key} missing SHA-256"
+
     for bank in STUDIO_STARTER_PACK:
         assert bank in SFZ_BANK_REGISTRY
         assert SFZ_BANK_REGISTRY[bank].tier == "studio"
+        assert SFZ_BANK_REGISTRY[bank].sha256 and len(SFZ_BANK_REGISTRY[bank].sha256) == 64
+
+
+def test_all_registries_have_complete_fidelity_metadata_and_starter_tier() -> None:
+    for registry_name, registry in (
+        ("SOUNDFONT_REGISTRY", SOUNDFONT_REGISTRY),
+        ("SFZ_BANK_REGISTRY", SFZ_BANK_REGISTRY),
+        ("IR_REGISTRY", IR_REGISTRY),
+    ):
+        for key, spec in registry.items():
+            assert spec.tier in ("studio", "standard", "legacy"), f"{registry_name}[{key}]"
+            assert spec.category, f"{registry_name}[{key}] missing category"
+            assert spec.description, f"{registry_name}[{key}] missing description"
+            assert spec.sample_rate_hz and spec.sample_rate_hz >= 44100, f"{registry_name}[{key}]"
+            assert spec.bit_depth and spec.bit_depth >= 16, f"{registry_name}[{key}]"
+            assert spec.audio_format, f"{registry_name}[{key}] missing audio_format"
+
+    starter_entries = list_soundbanks(tier="starter")
+    assert len(starter_entries) >= 20
+    for key, info in starter_entries.items():
+        assert key.startswith("starter-sfz:")
+        assert info["tier"] == "starter"
+        assert info["cached"] is True
 
 
 def test_studio_tier_assets_have_complete_metadata() -> None:
@@ -146,7 +223,7 @@ def test_studiobundle_load_studio_instrument_offline(tmp_path: Path) -> None:
     )
     spec = SFZ_BANK_REGISTRY["salamander-piano"]
     (bank_dir / BANK_MANIFEST_FILENAME).write_text(
-        json.dumps({"name": spec.name, "version": spec.version, "sha256": "deadbeef"}),
+        json.dumps({"name": spec.name, "version": spec.version, "sha256": spec.sha256 or "deadbeef"}),
         encoding="utf-8",
     )
 
@@ -165,27 +242,154 @@ def test_studiobundle_load_studio_instrument_offline(tmp_path: Path) -> None:
         StudioBundle.load_studio_instrument("nonexistent_role", cache_dir=cache)
 
 
+def _write_fake_sfz_bank(cache: Path, bank_name: str, patch_filename: str) -> None:
+    bank_dir = cache / "sfz" / bank_name
+    bank_dir.mkdir(parents=True, exist_ok=True)
+    t = np.arange(SAMPLE_RATE // 8, dtype=np.float32) / SAMPLE_RATE
+    tone = (0.35 * np.sin(2.0 * np.pi * 261.63 * t)).astype(np.float32)
+    sf.write(bank_dir / "tone.wav", np.stack([tone, tone], axis=1), SAMPLE_RATE)
+    (bank_dir / patch_filename).write_text(
+        "<region> sample=tone.wav lokey=0 hikey=127 pitch_keycenter=60\n",
+        encoding="utf-8",
+    )
+    spec = SFZ_BANK_REGISTRY[bank_name]
+    (bank_dir / BANK_MANIFEST_FILENAME).write_text(
+        json.dumps({"name": spec.name, "version": spec.version, "sha256": spec.sha256 or "ok"}),
+        encoding="utf-8",
+    )
+
+
+def test_studiobundle_all_14_methods_route_to_sfz_when_cached_and_fallback_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sf2_calls: list[tuple[int, int]] = []
+
+    class _FakeSoundFont:
+        def __init__(self, _path: Path) -> None:
+            self.path = _path
+
+        def render(self, _notes, *, programs=None, **_kw) -> AudioBuffer:
+            prog = next(iter((programs or {0: 0}).values()))
+            ch = next(iter((programs or {0: 0}).keys()))
+            sf2_calls.append((ch, prog))
+            data = np.full((2, SAMPLE_RATE // 8), 0.1, dtype=np.float32)
+            return AudioBuffer(data)
+
+    dummy_sf2 = tmp_path / "MuseScore_General.sf2"
+    dummy_sf2.write_bytes(b"SF2")
+
+    ensured_sf2: list[str] = []
+    monkeypatch.setattr(studio_mod, "SoundFont", _FakeSoundFont)
+    monkeypatch.setattr(
+        studio_mod,
+        "ensure_soundfont",
+        lambda name, **_kw: ensured_sf2.append(name) or dummy_sf2,
+    )
+    monkeypatch.setattr(
+        studio_mod,
+        "ensure_sfz_bank",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("Unexpected network download!")),
+    )
+
+    notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.25, velocity=100)]
+    tl = Timeline(bpm=120.0)
+
+    # 1. Offline (empty cache): all 14 methods fall back cleanly to musescore-general SF2
+    empty_cache = tmp_path / "empty_cache"
+    bundle_offline = StudioBundle(cache_dir=empty_cache)
+    assert ensured_sf2 == [STUDIO_SOUNDFONT]
+    assert len(StudioBundle.STUDIO_METHOD_ROLES) == 14
+    for method_name in StudioBundle.STUDIO_METHOD_ROLES:
+        sf2_calls.clear()
+        buf = getattr(bundle_offline, method_name)(notes, timeline=tl)
+        assert buf.num_samples > 0
+        assert len(sf2_calls) >= 1, f"{method_name} did not fall back to SF2 when offline"
+
+    # 2. Cached SFZ banks: all 14 methods render via cached SFZ (zero SF2 fallback calls)
+    full_cache = tmp_path / "full_cache"
+    for role in set(StudioBundle.STUDIO_METHOD_ROLES.values()):
+        spec = STUDIO_SFZ_DEFAULTS[role]
+        _write_fake_sfz_bank(full_cache, spec.bank, f"{spec.patch_query}.sfz")
+
+    bundle_cached = StudioBundle(cache_dir=full_cache)
+    for method_name in StudioBundle.STUDIO_METHOD_ROLES:
+        sf2_calls.clear()
+        buf = getattr(bundle_cached, method_name)(notes, timeline=tl)
+        assert buf.num_samples > 0
+        assert sf2_calls == [], f"{method_name} fell back to SF2 despite cached SFZ"
+
+    # 3. Backward compatibility: custom program override, prefer_sfz=False, and explicit Path
+    sf2_calls.clear()
+    bundle_cached.strings(notes, timeline=tl, program=49)
+    assert sf2_calls == [(0, 49)]
+
+    sf2_calls.clear()
+    bundle_cached.rock_drums(notes, timeline=tl, kit_program=0)
+    assert sf2_calls == [(9, 0)]
+
+    sf2_calls.clear()
+    bundle_sf2_only = StudioBundle(cache_dir=full_cache, prefer_sfz=False)
+    bundle_sf2_only.grand_piano(notes, timeline=tl)
+    assert sf2_calls == [(0, 0)]
+
+    sf2_calls.clear()
+    bundle_explicit_path = StudioBundle(dummy_sf2, cache_dir=full_cache)
+    assert bundle_explicit_path.prefer_sfz is False
+    bundle_explicit_path.grand_piano(notes, timeline=tl)
+    assert sf2_calls == [(0, 0)]
+
+
 def test_genre_palettes_reference_valid_studio_banks_and_irs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    assert len(GENRE_PALETTES) == 8
     for name, pal in GENRE_PALETTES.items():
         assert pal.ir_name in IR_REGISTRY, f"Genre {name} has invalid IR {pal.ir_name}"
         assert pal.soundfont in SOUNDFONT_REGISTRY
+        assert "sso" not in pal.sfz_banks, f"Genre {name} still depends on legacy sso"
         for bank in pal.sfz_banks:
             assert SFZ_BANK_REGISTRY[bank].tier == "studio", (
                 f"Genre {name} references non-studio bank {bank}"
             )
 
-    # Offline-safe default: use_real_ir=False never calls ensure_ir
+    # Offline-safe default: empty cache never calls ensure_ir and falls back to synthetic preset
     called_ir: list[str] = []
     monkeypatch.setattr(
-        vibewhl.assets,
+        genres_mod,
         "ensure_ir",
         lambda name, **_kw: called_ir.append(name) or tmp_path / "ir.wav",
     )
     sess = Session(bpm=110.0, bars=1.0)
-    configure_genre_console(sess, "orchestral", use_real_ir=False)
+    configure_genre_console(sess, "orchestral", cache_dir=tmp_path)
     assert called_ir == []
+
+    # When use_real_ir=True fails offline, falls back cleanly to synthetic reverb_preset
+    def _fail_ir(_name: str, **_kw) -> Path:
+        raise httpx.ConnectError("offline")
+
+    monkeypatch.setattr(genres_mod, "ensure_ir", _fail_ir)
+    sess_fallback = Session(bpm=110.0, bars=1.0)
+    pal_fb = configure_genre_console(sess_fallback, "rock", use_real_ir=True, cache_dir=tmp_path)
+    assert pal_fb.ir_name == "openair-genesis-drum-room"
+    assert "space" in sess_fallback.inspect()["buses"]
+
+    # When cached on disk, configure_genre_console automatically binds the cached OpenAIR IR
+    bound_irs: list[tuple[Path | None, str | None]] = []
+    orig_conv = genres_mod.FXChain.convolution_reverb
+
+    def _spy_conv(self, preset="concert_hall", **kw):
+        bound_irs.append((kw.get("ir_path"), kw.get("ir_name")))
+        return orig_conv(self, preset, **kw)
+
+    monkeypatch.setattr(genres_mod.FXChain, "convolution_reverb", _spy_conv)
+    cached_ir = tmp_path / "irs" / IR_REGISTRY["openair-genesis-drum-room"].filename
+    cached_ir.parent.mkdir(parents=True, exist_ok=True)
+    cached_ir.write_bytes(b"RIFF" + b"0" * 16)
+    monkeypatch.setattr(genres_mod, "is_ir_cached", lambda name, **_kw: cached_ir if name == "openair-genesis-drum-room" else None)
+
+    sess_cached = Session(bpm=120.0, bars=1.0)
+    configure_genre_console(sess_cached, "rock", cache_dir=tmp_path)
+    assert bound_irs == [(cached_ir, "openair-genesis-drum-room")]
 
     # ensure_genre_banks(..., include_ir=True) fetches banks + IR via mocked helpers
     fetched_sfz: list[str] = []
@@ -291,14 +495,27 @@ def test_cli_fetch_assets_error_handling_and_discovery(monkeypatch: pytest.Monke
 
     # banks --tier studio surfaces studio tier & fidelity specs
     res_banks = runner.invoke(app, ["banks", "--tier", "studio"])
-    assert res_banks.exit_code == 0, res_banks.output
-    assert "sfz:salamander-piano" in res_banks.output
-    assert "[studio" in res_banks.output
-    assert "16vel" in res_banks.output
-    assert "10xRR" in res_banks.output
-    assert "sf2:sgm-v2.01" not in res_banks.output
+    out_banks = _strip_ansi(res_banks.output)
+    assert res_banks.exit_code == 0, out_banks
+    assert "sfz:salamander-piano" in out_banks
+    assert "[studio" in out_banks
+    assert "16vel" in out_banks
+    assert "10xRR" in out_banks
+    assert "sf2:sgm-v2.01" not in out_banks
 
-    # genres surfaces OpenAIR IRs
+    # banks --tier starter surfaces bundled starter patches
+    res_starter = runner.invoke(app, ["banks", "--tier", "starter"])
+    out_starter = _strip_ansi(res_starter.output)
+    assert res_starter.exit_code == 0, out_starter
+    assert "starter-sfz:" in out_starter
+    assert "[starter" in out_starter
+    assert "sfz:salamander-piano" not in out_starter
+
+    # genres surfaces OpenAIR IRs (including studio-scale drum room, chamber, vocal booth)
     res_genres = runner.invoke(app, ["genres"])
-    assert res_genres.exit_code == 0, res_genres.output
-    assert "openair-usina-symphony" in res_genres.output
+    out_genres = _strip_ansi(res_genres.output)
+    assert res_genres.exit_code == 0, out_genres
+    assert "openair-usina-symphony" in out_genres
+    assert "openair-genesis-drum-room" in out_genres
+    assert "openair-spokane-chamber" in out_genres
+    assert "openair-dixon-studio-booth" in out_genres
