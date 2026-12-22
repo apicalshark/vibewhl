@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import dawdreamer as daw
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.faust_util import lease_faust_processor
 
 _RISER_DSP = """
 declare name "riser";
@@ -171,27 +171,28 @@ class SFX:
                 raise ValueError(f"Unknown SFX kind '{kind}'. Available: {valid}")
             dsp_code = SFX_PRESETS[kind]
 
-        from vibewhl.core.faust_util import make_faust_processor_quiet
-
         total_samples = round(duration_seconds * SAMPLE_RATE)
-        engine = daw.RenderEngine(SAMPLE_RATE, 512)
-        proc = make_faust_processor_quiet(engine, kind)
-        proc.set_dsp_string(dsp_code)
-        proc.compile()
-
         merged_params: dict[str, float] = {"duration": float(duration_seconds)}
         if params:
             merged_params.update({k: float(v) for k, v in params.items()})
 
-        for desc in proc.get_parameters_description():
-            name = desc["name"]
-            for key, val in merged_params.items():
-                if name.endswith(f"/{key}"):
-                    proc.set_parameter(name, val)
+        with lease_faust_processor(
+            dsp_code,
+            name=kind,
+            sample_rate=SAMPLE_RATE,
+            block_size=512,
+        ) as lease:
+            engine = lease.engine
+            proc = lease.processor
+            for desc in lease.param_descriptions:
+                name = desc["name"]
+                for key, val in merged_params.items():
+                    if name.endswith(f"/{key}"):
+                        proc.set_parameter(name, val)
 
-        engine.load_graph([(proc, [])])
-        engine.render(duration_seconds)
-        audio = engine.get_audio().astype(np.float32)
+            engine.load_graph([(proc, [])])
+            engine.render(duration_seconds)
+            audio = engine.get_audio().astype(np.float32)
         out = AudioBuffer(audio).pad_or_trim(total_samples)
         # Edge fades for envelopes that are maximal at a buffer boundary
         # (riser ends at full level, downlifter starts at full level).

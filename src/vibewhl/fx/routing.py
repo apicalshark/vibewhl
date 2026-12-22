@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import dawdreamer as daw
 import numpy as np
 from pedalboard import Distortion, Pedalboard
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.faust_util import lease_faust_processor
 
 _FAUST_SIDECHAIN_DSP = """
 declare name "sidechain";
@@ -44,35 +44,35 @@ def sidechain_duck(
     t_buf = target.pad_or_trim(n)
     k_buf = trigger.pad_or_trim(n)
 
-    engine = daw.RenderEngine(SAMPLE_RATE, 512)
-    p_target = engine.make_playback_processor("target", t_buf.data)
-    p_trigger = engine.make_playback_processor("trigger", k_buf.data)
-
-    from vibewhl.core.faust_util import make_faust_processor_quiet
-
-    sc = make_faust_processor_quiet(engine, "sidechain")
-    sc.set_dsp_string(_FAUST_SIDECHAIN_DSP)
-    sc.compile()
-
     params = {
         "thresh": float(threshold_db),
         "ratio": float(ratio),
         "attack": float(attack_ms) / 1000.0,
         "release": float(release_ms) / 1000.0,
     }
-    for desc in sc.get_parameters_description():
-        name = desc["name"]
-        for key, val in params.items():
-            if name.endswith(f"/{key}"):
-                sc.set_parameter(name, val)
+    with lease_faust_processor(
+        _FAUST_SIDECHAIN_DSP,
+        name="sidechain",
+        sample_rate=SAMPLE_RATE,
+        block_size=512,
+    ) as lease:
+        engine = lease.engine
+        sc = lease.processor
+        p_target = lease.set_playback("target", t_buf.data)
+        p_trigger = lease.set_playback("trigger", k_buf.data)
+        for desc in lease.param_descriptions:
+            name = desc["name"]
+            for key, val in params.items():
+                if name.endswith(f"/{key}"):
+                    sc.set_parameter(name, val)
 
-    engine.load_graph([
-        (p_target, []),
-        (p_trigger, []),
-        (sc, ["target", "trigger"]),
-    ])
-    engine.render(n / float(SAMPLE_RATE))
-    out = engine.get_audio().astype(np.float32)
+        engine.load_graph([
+            (p_target, []),
+            (p_trigger, []),
+            (sc, ["target", "trigger"]),
+        ])
+        engine.render(n / float(SAMPLE_RATE))
+        out = engine.get_audio().astype(np.float32)
     return AudioBuffer(out).pad_or_trim(n)
 
 
