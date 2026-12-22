@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import pytest
 import soundfile as sf
 
 from vibewhl.core.buffer import SAMPLE_RATE
@@ -15,7 +16,11 @@ from vibewhl.core.timeline import (
     expression_swell,
     sustain_pedal_events,
 )
-from vibewhl.instruments.sfz import SFZInstrument, parse_sfz
+from vibewhl.instruments.sfz import (
+    _MAX_SFZ_INCLUDE_DEPTH,
+    SFZInstrument,
+    parse_sfz,
+)
 
 
 def _write_sine_wav(path: Path, freq_hz: float, dur_sec: float = 0.5, amp: float = 0.5) -> None:
@@ -177,3 +182,93 @@ def test_sfz_fil_veltrack_and_fileg_envelope(tmp_path: Path) -> None:
     early_hf = _hf_ratio(eg_buf.data[0, : int(0.05 * sr)])
     late_hf = _hf_ratio(eg_buf.data[0, int(0.25 * sr) : int(0.40 * sr)])
     assert early_hf > late_hf * 3.0
+
+
+def test_sfz_preprocessor_rejects_diamond_include_dag(tmp_path: Path) -> None:
+    """Acyclic diamond #include DAGs must fail fast instead of expanding exponentially."""
+    depth = 12
+    for i in range(depth):
+        (tmp_path / f"f{i}.sfz").write_text(
+            f'#include "f{i + 1}.sfz"\n#include "f{i + 1}.sfz"\n',
+            encoding="utf-8",
+        )
+    (tmp_path / f"f{depth}.sfz").write_text("<region> sample=marker.wav\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="#include count"):
+        parse_sfz(tmp_path / "f0.sfz")
+
+
+def test_sfz_preprocessor_rejects_deep_include_nesting(tmp_path: Path) -> None:
+    """Linear #include chains exceeding the maximum depth cap must raise ValueError."""
+    depth = _MAX_SFZ_INCLUDE_DEPTH + 1
+    for i in range(depth):
+        (tmp_path / f"level_{i}.sfz").write_text(
+            f'#include "level_{i + 1}.sfz"\n',
+            encoding="utf-8",
+        )
+    (tmp_path / f"level_{depth}.sfz").write_text("<region> sample=note.wav\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="#include depth"):
+        parse_sfz(tmp_path / "level_0.sfz")
+
+
+def test_sfz_preprocessor_rejects_chained_define_expansion(tmp_path: Path) -> None:
+    """Chained #define macros without #include must respect the expanded size cap."""
+    # Keys have descending lengths so sorted(defines, key=len, reverse=True) chains them.
+    lines = ["#define $m1 " + ("x" * 64)]
+    for idx in range(2, 10):
+        prev_key = "$" + ("m" * (idx - 1)) + str(idx - 1)
+        curr_key = "$" + ("m" * idx) + str(idx)
+        lines.append(f"#define {curr_key} {prev_key * 8}")
+    top_key = "$" + ("m" * 9) + "9"
+    lines.append(f"<region> sample={top_key}.wav")
+
+    sfz_file = tmp_path / "macro_bomb.sfz"
+    sfz_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="expanded size"):
+        parse_sfz(sfz_file)
+
+
+def test_sfz_preprocessor_allows_direct_cycle_and_valid_multifile_bank(tmp_path: Path) -> None:
+    """Direct #include cycles terminate safely and valid multi-file banks parse normally."""
+    # Direct cycle: a.sfz -> b.sfz -> a.sfz
+    (tmp_path / "a.sfz").write_text(
+        '<region> sample=a.wav key=60\n#include "b.sfz"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "b.sfz").write_text(
+        '<region> sample=b.wav key=62\n#include "a.sfz"\n',
+        encoding="utf-8",
+    )
+    cycle_regions = parse_sfz(tmp_path / "a.sfz")
+    assert [r.pitch_keycenter for r in cycle_regions] == [60, 62]
+
+    # Valid multi-file bank with shared macros and nested includes within limits
+    sub = tmp_path / "mappings"
+    sub.mkdir()
+    (sub / "common.sfz").write_text(
+        "#define $REL 0.25\n<global> ampeg_release=$REL\n",
+        encoding="utf-8",
+    )
+    (sub / "low.sfz").write_text(
+        "<region> sample=low.wav lokey=36 hikey=59 pitch_keycenter=48\n",
+        encoding="utf-8",
+    )
+    (sub / "high.sfz").write_text(
+        "<region> sample=high.wav lokey=60 hikey=84 pitch_keycenter=72\n",
+        encoding="utf-8",
+    )
+    root_sfz = tmp_path / "bank.sfz"
+    root_sfz.write_text(
+        '#include "mappings/common.sfz"\n'
+        '#include "mappings/low.sfz"\n'
+        '#include "mappings/high.sfz"\n',
+        encoding="utf-8",
+    )
+
+    regions = parse_sfz(root_sfz)
+    assert len(regions) == 2
+    assert regions[0].pitch_keycenter == 48
+    assert regions[1].pitch_keycenter == 72
+    assert all(r.ampeg_release == pytest.approx(0.25) for r in regions)
