@@ -6,10 +6,10 @@ from collections.abc import Sequence
 from typing import Literal
 
 import numpy as np
-import soxr
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.fx.oversample import oversampled_process, validate_oversample
 
 
 def _lr_sos(freq_hz: float, *, high: bool) -> list[np.ndarray]:
@@ -93,20 +93,15 @@ def _oversampled_saturate(
     in_rms = float(np.sqrt(np.mean(band.astype(np.float64) ** 2)))
     if in_rms <= 1e-12:
         return band.copy()
-    os_factor = int(max(1, min(8, oversample)))
+    os_factor = validate_oversample(oversample)
     drive = 10.0 ** (float(drive_db) / 20.0)
     # Limiter-esque input trim so high drive stays stable before waveshaping.
     pre = band.astype(np.float64) * drive
-    if os_factor > 1:
-        up = soxr.resample(np.ascontiguousarray(pre.T), SAMPLE_RATE, SAMPLE_RATE * os_factor, quality="HQ")
-        shaped = _saturate_curve(up.astype(np.float64), style)
-        down = soxr.resample(np.ascontiguousarray(shaped), SAMPLE_RATE * os_factor, SAMPLE_RATE, quality="HQ")
-        wet = down.T.astype(np.float64)
-        if wet.shape[1] < n:
-            wet = np.pad(wet, ((0, 0), (0, n - wet.shape[1])))
-        wet = wet[:, :n]
-    else:
-        wet = _saturate_curve(pre, style)
+    wet = oversampled_process(
+        pre,
+        lambda sig: _saturate_curve(sig, style),
+        oversample=os_factor,
+    )
 
     if auto_gain:
         out_rms = float(np.sqrt(np.mean(wet**2)))
@@ -132,6 +127,7 @@ def multiband_saturator(
     transistor/fuzz waveshaper at 2x-4x oversampling to suppress aliasing,
     then recombined and blended with ``mix``.
     """
+    factor = validate_oversample(oversample)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     style_key = str(style).strip().lower()
@@ -166,7 +162,7 @@ def multiband_saturator(
             band,
             style=style_key,
             drive_db=drive_db,
-            oversample=oversample,
+            oversample=factor,
             auto_gain=bool(auto_gain),
         ).astype(np.float64)
     # Remove DC from asymmetric waveshapers with a LOCAL causal 10 Hz highpass:

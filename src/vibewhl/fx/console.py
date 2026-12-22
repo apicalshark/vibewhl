@@ -11,6 +11,7 @@ import numpy as np
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.fx.oversample import oversampled_process, validate_oversample
 
 
 def _biquad_peak(freq_hz: float, q: float, gain_db: float) -> np.ndarray:
@@ -139,6 +140,7 @@ def console_strip(
     makeup_db: float = 0.0,
     warmth: float = 0.0,
     mix: float = 1.0,
+    oversample: int = 4,
 ) -> AudioBuffer:
     """Clean-room SSL/Harrison-style channel/bus strip.
 
@@ -148,6 +150,7 @@ def console_strip(
     ``makeup_db=0`` for a unity-gain configuration. Use ``mix=0`` for a
     guaranteed dry bypass.
     """
+    factor = validate_oversample(oversample)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     if float(mix) <= 0.0:
@@ -190,18 +193,17 @@ def console_strip(
     # Subtle transformer warmth: asymmetric soft saturation blended by SIGNED amount
     # (negative warmth extrapolates away from the saturated path, i.e. cooler/cleaner;
     # the old abs() made warmth=-1 identical to +1). Drive follows |amount|.
-    if abs(float(warmth)) > 1e-9:
+    has_warmth = abs(float(warmth)) > 1e-9
+    if has_warmth:
         amount = float(np.clip(float(warmth), -1.0, 1.0))
         drive = 1.0 + 2.0 * abs(amount)
-        driven = x * drive
-        # Keep small-signal slope unchanged while introducing 2nd/3rd harmonics.
-        wet = np.tanh(driven + 0.08 * abs(amount) * np.tanh(driven * driven)) / drive
-        # Remove DC introduced by asymmetric waveshaping with a LOCAL causal 10 Hz
-        # highpass on the wet path only (whole-buffer mean injected constant DC into
-        # silent regions), plus a capped (<=5e-4) trim of the blocker settling residue.
-        sos_hp = signal.butter(1, 10.0, btype="highpass", fs=SAMPLE_RATE, output="sos")
-        wet = signal.sosfilt(sos_hp, wet, axis=1)
-        wet = wet - np.clip(np.mean(wet, axis=1, keepdims=True), -5e-4, 5e-4)
+
+        def _warmth_curve(sig: np.ndarray) -> np.ndarray:
+            driven = sig * drive
+            # Keep small-signal slope unchanged while introducing 2nd/3rd harmonics.
+            return np.tanh(driven + 0.08 * abs(amount) * np.tanh(driven * driven)) / drive
+
+        wet = oversampled_process(x, _warmth_curve, oversample=factor)
         x = (1.0 - amount) * x + amount * wet
 
     if not np.all(np.isfinite(x)):
@@ -209,4 +211,11 @@ def console_strip(
     m = float(np.clip(float(mix), 0.0, 1.0))
     if m < 1.0:
         x = (1.0 - m) * dry + m * x
+    if has_warmth:
+        # Remove DC introduced by asymmetric waveshaping with a LOCAL causal 10 Hz
+        # highpass post-blend so dry/wet mixing stays phase-aligned at sub-bass
+        # frequencies, plus a capped (<=5e-4) trim of the blocker settling residue.
+        sos_hp = signal.butter(1, 10.0, btype="highpass", fs=SAMPLE_RATE, output="sos")
+        x = signal.sosfilt(sos_hp, x, axis=1)
+        x = x - np.clip(np.mean(x, axis=1, keepdims=True), -5e-4, 5e-4)
     return AudioBuffer(x.astype(np.float32))

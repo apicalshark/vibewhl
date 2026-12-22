@@ -9,6 +9,7 @@ import numpy as np
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.fx.oversample import oversampled_process, validate_oversample
 
 if TYPE_CHECKING:
     from vibewhl.core.automation import AutomationLane
@@ -287,27 +288,38 @@ def waveshaper(
     drive: float = 0.5,
     mode: Literal["tanh", "fold", "hard", "asym"] = "tanh",
     mix: float = 1.0,
+    oversample: int = 4,
 ) -> AudioBuffer:
     """waveshaper non-linear transfer function distortion."""
+    factor = validate_oversample(oversample)
+    if mode not in ("tanh", "fold", "hard", "asym"):
+        raise ValueError(f"Unknown waveshaper mode '{mode}'.")
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
+    m = float(np.clip(mix, 0.0, 1.0))
+    if m <= 0.0:
+        return AudioBuffer(buf.data.copy())
     x = buf.data.astype(np.float64)
     g = 1.0 + float(np.clip(drive, 0.0, 2.0)) * 8.0
-    if mode == "tanh":
-        wet = np.tanh(x * g) / np.tanh(g)
-    elif mode == "fold":
-        wet = np.sin(x * g * np.pi * 0.5)
-    elif mode == "hard":
-        wet = np.clip(x * g, -1.0, 1.0)
-    elif mode == "asym":
-        wet = np.where(x >= 0.0, np.tanh(x * g), np.tanh(x * g * 0.5) * 0.85)
-        # Asymmetric branches rectify to a DC offset; remove it locally (10 Hz one-pole
-        # DC blocker) rather than with a whole-buffer mean.
+
+    def _shape(sig: np.ndarray) -> np.ndarray:
+        if mode == "tanh":
+            return np.tanh(sig * g) / np.tanh(g)
+        if mode == "fold":
+            return np.sin(sig * g * np.pi * 0.5)
+        if mode == "hard":
+            return np.clip(sig * g, -1.0, 1.0)
+        return np.where(sig >= 0.0, np.tanh(sig * g), np.tanh(sig * g * 0.5) * 0.85)
+
+    wet = oversampled_process(x, _shape, oversample=factor)
+    if mode == "asym":
+        blended = x * (1.0 - m) + wet * m
+        # Asymmetric branches rectify to a DC offset; remove it post-blend (10 Hz one-pole
+        # DC blocker) so dry/wet mixing stays phase-aligned at sub-bass frequencies.
         lp_sos = signal.butter(1, 10.0, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-        wet = wet - signal.sosfilt(lp_sos, wet, axis=1)
-    else:
-        raise ValueError(f"Unknown waveshaper mode '{mode}'.")
-    return _wet_dry(x, wet, mix)
+        blended = blended - signal.sosfilt(lp_sos, blended, axis=1)
+        return _wet_dry(blended, blended, 1.0)
+    return _wet_dry(x, wet, m)
 
 
 def _slew_limit_kernel(x_in, lim_val):
@@ -338,15 +350,24 @@ def slew_distortion(
     max_slew: float = 0.15,
     drive: float = 1.5,
     mix: float = 1.0,
+    oversample: int = 4,
 ) -> AudioBuffer:
     """slew distortion: true slew-rate limiting (output slews toward driven input)."""
+    factor = validate_oversample(oversample)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
+    m = float(np.clip(mix, 0.0, 1.0))
+    if m <= 0.0:
+        return AudioBuffer(buf.data.copy())
     x = buf.data.astype(np.float64)
-    driven = x * float(max(0.1, drive))
-    lim = float(np.clip(max_slew, 0.002, 2.0))
-    wet = _slew_limit_run(driven, lim)
-    return _wet_dry(x, wet, mix)
+    drv = float(max(0.1, drive))
+    lim_os = float(np.clip(max_slew, 0.002, 2.0)) / float(factor)
+    wet = oversampled_process(
+        x,
+        lambda sig: _slew_limit_run(sig * drv, lim_os),
+        oversample=factor,
+    )
+    return _wet_dry(x, wet, m)
 
 
 def lomm(

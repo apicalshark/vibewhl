@@ -20,6 +20,7 @@ from vibewhl.fx.master import (
     master_bus,
     measure_true_peak_dbtp,
 )
+from vibewhl.fx.oversample import oversampled_process
 from vibewhl.fx.reverb import (
     convolve_reverb,
     generate_ir,
@@ -67,6 +68,7 @@ __all__ = [
     "multiband_saturator",
     "multiband_sidechain_duck",
     "optical_leveler",
+    "oversampled_process",
     "parallel_saturate",
     "shimmer_reverb",
     "sidechain_duck",

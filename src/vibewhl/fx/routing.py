@@ -7,6 +7,7 @@ import numpy as np
 from pedalboard import Distortion, Pedalboard
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.fx.oversample import oversampled_process, validate_oversample
 
 _FAUST_SIDECHAIN_DSP = """
 declare name "sidechain";
@@ -81,18 +82,30 @@ def parallel_saturate(
     *,
     drive_db: float = 14.0,
     mix: float = 0.25,
+    oversample: int = 4,
 ) -> AudioBuffer:
     """Blend soft-clipped parallel saturation back into `buf`."""
+    factor = validate_oversample(oversample)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     mix_clamped = float(np.clip(mix, 0.0, 1.0))
-    wet = Pedalboard([Distortion(drive_db=drive_db)])(buf.data, SAMPLE_RATE).astype(np.float64)
+    if mix_clamped <= 0.0:
+        return AudioBuffer(buf.data.copy())
+
+    dry = buf.data.astype(np.float64)
+    os_rate = SAMPLE_RATE * factor
+
+    def _distort(sig: np.ndarray) -> np.ndarray:
+        board = Pedalboard([Distortion(drive_db=drive_db)])
+        return board(sig.astype(np.float32), os_rate).astype(np.float64)
+
+    wet = oversampled_process(dry, _distort, oversample=factor)
     # Unity-RMS makeup: normalize wet to dry RMS so mix is a pure blend, not a gain knob.
-    dry_rms = float(np.sqrt(np.mean(buf.data.astype(np.float64) ** 2)))
+    dry_rms = float(np.sqrt(np.mean(dry**2)))
     wet_rms = float(np.sqrt(np.mean(wet**2)))
     if wet_rms > 1e-12 and dry_rms > 1e-12:
         wet = wet * (dry_rms / wet_rms)
-    blended = (1.0 - mix_clamped) * buf.data + mix_clamped * wet
+    blended = (1.0 - mix_clamped) * dry + mix_clamped * wet
     return AudioBuffer(blended.astype(np.float32))
 
 

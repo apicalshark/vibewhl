@@ -21,6 +21,7 @@ from pedalboard import (
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.fx.oversample import oversampled_process, validate_oversample
 
 
 @dataclass(frozen=True)
@@ -211,8 +212,14 @@ def _apply_3band_mbc(
     return out.astype(np.float32)
 
 
-def _apply_master_look(buf: AudioBuffer, look: MasterLook) -> AudioBuffer:
+def _apply_master_look(
+    buf: AudioBuffer,
+    look: MasterLook,
+    *,
+    oversample: int = 4,
+) -> AudioBuffer:
     """Apply 7-band EQ + 3-band Multiband Comp + optional warm tape & width."""
+    factor = validate_oversample(oversample)
     eq_board = Pedalboard([
         HighpassFilter(cutoff_frequency_hz=25.0),
         LowShelfFilter(cutoff_frequency_hz=110.0, gain_db=look.low_110_db),
@@ -234,11 +241,17 @@ def _apply_master_look(buf: AudioBuffer, look: MasterLook) -> AudioBuffer:
         # Gentle warm tape tilt + subtle even-harmonic warmth (15 kHz roll-off)
         w = float(np.clip(look.tape_warmth, 0.0, 1.0))
         drive = 1.0 + 0.85 * w
-        d = res.data.astype(np.float64) * drive
-        sat = np.tanh(d + 0.06 * (d**2)) / np.tanh(drive)
+        norm = float(np.tanh(drive))
+
+        def _tape_sat(sig: np.ndarray) -> np.ndarray:
+            d = sig * drive
+            return np.tanh(d + 0.06 * (d**2)) / norm
+
+        dry_tape = res.data.astype(np.float64)
+        sat = oversampled_process(dry_tape, _tape_sat, oversample=factor)
         sos_lp = signal.butter(2, 15500.0 - 2000.0 * w, btype="lowpass", fs=SAMPLE_RATE, output="sos")
         sat = signal.sosfilt(sos_lp, sat, axis=1)
-        blended = (1.0 - 0.45 * w) * res.data.astype(np.float64) + (0.45 * w) * sat
+        blended = (1.0 - 0.45 * w) * dry_tape + (0.45 * w) * sat
         # The asymmetric warmth term (d + 0.06d^2) creates power-proportional DC;
         # block it locally with a 5 Hz one-pole highpass (steady-state initialized).
         a_dc = float(np.exp(-2.0 * np.pi * 5.0 / SAMPLE_RATE))
