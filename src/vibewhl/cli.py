@@ -1,13 +1,21 @@
-"""Command-line interface for vibewhl (`doctor`, `fetch-assets`, `banks`, `genres`, `fetch-genre`, `sounds`)."""
+"""Command-line interface for vibewhl (`doctor`, `fetch-assets`, `banks`, `genres`, `fetch-genre`, `sounds`, `catalog`, `analyze`)."""
 
 from __future__ import annotations
 
+import functools
+import json
 import platform
+import shutil
+import zipfile
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal, ParamSpec, TypeVar
 
 import dawdreamer as daw
+import httpx
 import pedalboard as pb
+import soundfile as sf
 import typer
 
 from vibewhl.assets import (
@@ -26,36 +34,305 @@ from vibewhl.instruments.genres import (
     get_genre_palette,
 )
 
+P = ParamSpec("P")
+R = TypeVar("R")
+
+_CLI_STATE: dict[str, bool] = {"debug": False}
+
+_CLI_HANDLED_EXCEPTIONS: tuple[type[Exception], ...] = (
+    ValueError,
+    sf.LibsndfileError,
+    httpx.HTTPError,
+    zipfile.BadZipFile,
+    OSError,
+    RuntimeError,
+)
+
 app = typer.Typer(
     name="vibewhl",
     help="Headless pure-Python agentic DAW and procedural SFX engine.",
     no_args_is_help=True,
+    pretty_exceptions_enable=False,
 )
 
 
+@app.callback()
+def main(
+    ctx: typer.Context,
+    debug: Annotated[
+        bool,
+        typer.Option("--debug", help="Show full Python tracebacks on errors."),
+    ] = False,
+) -> None:
+    """Headless pure-Python agentic DAW and procedural SFX engine."""
+    _CLI_STATE["debug"] = debug
+    ctx.ensure_object(dict)
+    ctx.obj["debug"] = debug
+
+
+def _is_debug_enabled() -> bool:
+    return bool(_CLI_STATE.get("debug", False))
+
+
+def _hint_for_exception(exc: Exception) -> str:
+    msg_lower = str(exc).lower()
+    if isinstance(exc, sf.LibsndfileError):
+        return "Provide a valid WAV or other libsndfile-supported audio file (for example, .wav, .flac, or .ogg)."
+    if isinstance(exc, ValueError):
+        if "soundfont" in msg_lower or "sfz" in msg_lower:
+            return "Run 'vibewhl banks' to list available SoundFont and SFZ bank names."
+        if "genre" in msg_lower:
+            return "Run 'vibewhl genres' to list available genre palettes."
+        return "Check command arguments with '--help', or re-run with '--debug' for details."
+    if isinstance(exc, httpx.HTTPError):
+        return "Check your network connection and retry, or pass '--dir' to use a local soundbanks directory."
+    if isinstance(exc, zipfile.BadZipFile):
+        return "The downloaded archive appears corrupted. Re-run with '--force' to download a fresh copy."
+    if isinstance(exc, FileNotFoundError):
+        return "Check that the file or directory path exists and is spelled correctly."
+    if isinstance(exc, PermissionError):
+        return "Check read/write permissions for the target path or specify a writable '--dir'."
+    if isinstance(exc, OSError):
+        return "Verify the target path, permissions, and available disk space, or re-run with '--debug' for details."
+    if isinstance(exc, RuntimeError):
+        if "ffmpeg" in msg_lower:
+            return "Install ffmpeg and ensure it is available on your PATH."
+        return "Run 'vibewhl doctor' to verify your environment, or re-run with '--debug' for the full traceback."
+    return "Re-run with '--debug' to inspect the full traceback."
+
+
+def _cli_error_boundary(fn: Callable[P, R]) -> Callable[P, R]:
+    """Catch expected user/runtime exceptions at the CLI boundary with concise Error/Hint output."""
+
+    @functools.wraps(fn)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return fn(*args, **kwargs)
+        except _CLI_HANDLED_EXCEPTIONS as exc:
+            if _is_debug_enabled():
+                raise
+            message = str(exc).strip() or type(exc).__name__
+            hint = _hint_for_exception(exc)
+            typer.echo(f"Error: {message}", err=True)
+            typer.echo(f"Hint: {hint}", err=True)
+            raise typer.Exit(code=1) from None
+
+    return wrapper
+
+
+@dataclass(frozen=True)
+class DoctorCheck:
+    """Structured result for a single `vibewhl doctor` health check."""
+
+    name: str
+    required: bool
+    status: Literal["ok", "warn", "fail"]
+    detail: str
+    hint: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "name": self.name,
+            "required": self.required,
+            "status": self.status,
+            "detail": self.detail,
+            "hint": self.hint,
+        }
+
+
+def _check_python() -> DoctorCheck:
+    return DoctorCheck(
+        name="Python",
+        required=True,
+        status="ok",
+        detail=f"{platform.python_version()} ({platform.platform()}); canonical {SAMPLE_RATE} Hz stereo float32",
+    )
+
+
+def _check_pedalboard() -> DoctorCheck:
+    try:
+        has_limiter = hasattr(pb, "BrickwallLimiter")
+        detail = f"{pb.__version__} (BrickwallLimiter={has_limiter})"
+        if not has_limiter:
+            return DoctorCheck(
+                name="Pedalboard",
+                required=True,
+                status="fail",
+                detail=detail,
+                hint="Reinstall pedalboard>=0.9.20 so BrickwallLimiter is available.",
+            )
+        return DoctorCheck(name="Pedalboard", required=True, status="ok", detail=detail)
+    except Exception as exc:  # noqa: BLE001
+        return DoctorCheck(
+            name="Pedalboard",
+            required=True,
+            status="fail",
+            detail=f"Pedalboard check failed: {exc}",
+            hint="Reinstall pedalboard>=0.9.20 via 'uv sync'.",
+        )
+
+
+def _check_meltysynth() -> DoctorCheck:
+    try:
+        has_synth = hasattr(meltysynth, "Synthesizer")
+        detail = f"vendored MIT (Synthesizer={has_synth})"
+        if not has_synth:
+            return DoctorCheck(
+                name="MeltySynth",
+                required=True,
+                status="fail",
+                detail=detail,
+                hint="Reinstall vibewhl to restore the vendored py-meltysynth module.",
+            )
+        return DoctorCheck(name="MeltySynth", required=True, status="ok", detail=detail)
+    except Exception as exc:  # noqa: BLE001
+        return DoctorCheck(
+            name="MeltySynth",
+            required=True,
+            status="fail",
+            detail=f"MeltySynth check failed: {exc}",
+            hint="Reinstall vibewhl to restore the vendored py-meltysynth module.",
+        )
+
+
+def _check_dawdreamer() -> DoctorCheck:
+    try:
+        from vibewhl.core.faust_util import make_faust_processor_quiet
+
+        engine = daw.RenderEngine(SAMPLE_RATE, 512)
+        proc = make_faust_processor_quiet(engine, "doctor_check")
+        proc.set_dsp_string('import("stdfaust.lib"); process = os.osc(440.0) * 0.1 <: _, _; ')
+        proc.compile()
+        return DoctorCheck(
+            name="DawDreamer",
+            required=True,
+            status="ok",
+            detail="libfaust JIT compiled",
+        )
+    except Exception as exc:  # noqa: BLE001
+        return DoctorCheck(
+            name="DawDreamer",
+            required=True,
+            status="fail",
+            detail=f"Faust JIT compilation failed: {exc}",
+            hint="Verify your dawdreamer/libfaust installation (e.g. 'uv sync --reinstall-package dawdreamer').",
+        )
+
+
+def _check_soundbanks() -> DoctorCheck:
+    try:
+        assets_dir = get_assets_dir(create=False)
+        sf_path = assets_dir / "soundfonts" / "GeneralUser-GS.sf2"
+        sf_installed = sf_path.exists()
+        sf_status = f"installed ({sf_path.stat().st_size / 1e6:.1f} MB)" if sf_installed else "not downloaded"
+        starter_count = len(list_starter_sfz())
+        hint = (
+            None
+            if sf_installed
+            else "Run 'vibewhl fetch-assets' to download the default GeneralUser-GS SoundFont."
+        )
+        return DoctorCheck(
+            name="Soundbanks",
+            required=True,
+            status="ok",
+            detail=f"{assets_dir} (default SF2: {sf_status}, starter SFZ: {starter_count} offline)",
+            hint=hint,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return DoctorCheck(
+            name="Soundbanks",
+            required=True,
+            status="fail",
+            detail=f"Soundbanks inspection failed: {exc}",
+            hint="Check VIBEWHL_ASSETS_DIR and filesystem permissions.",
+        )
+
+
+def _check_ffmpeg() -> DoctorCheck:
+    ffmpeg_path = shutil.which("ffmpeg")
+    if ffmpeg_path:
+        return DoctorCheck(
+            name="ffmpeg",
+            required=False,
+            status="ok",
+            detail=f"available ({ffmpeg_path})",
+        )
+    return DoctorCheck(
+        name="ffmpeg",
+        required=False,
+        status="warn",
+        detail="not found on PATH (optional; required only for .m4a export)",
+        hint="Install ffmpeg and add it to PATH to enable AudioBuffer.save_m4a().",
+    )
+
+
+def _check_fluidsynth() -> DoctorCheck:
+    try:
+        from vibewhl.instruments import soundfont as soundfont_mod
+
+        if soundfont_mod._HAS_FLUIDSYNTH:
+            return DoctorCheck(
+                name="libfluidsynth",
+                required=False,
+                status="ok",
+                detail="available (C-speed SoundFont2 acceleration enabled)",
+            )
+        return DoctorCheck(
+            name="libfluidsynth",
+            required=False,
+            status="warn",
+            detail="not available (falling back to vendored py-meltysynth)",
+            hint="Install the system libfluidsynth library for ~50x faster SoundFont2 rendering.",
+        )
+    except Exception as exc:  # noqa: BLE001
+        return DoctorCheck(
+            name="libfluidsynth",
+            required=False,
+            status="warn",
+            detail=f"unavailable ({exc}; falling back to vendored py-meltysynth)",
+            hint="Install the system libfluidsynth library for ~50x faster SoundFont2 rendering.",
+        )
+
+
+def _run_doctor_checks() -> list[DoctorCheck]:
+    return [
+        _check_python(),
+        _check_pedalboard(),
+        _check_meltysynth(),
+        _check_dawdreamer(),
+        _check_soundbanks(),
+        _check_ffmpeg(),
+        _check_fluidsynth(),
+    ]
+
+
 @app.command()
-def doctor() -> None:
-    """Verify native DSP wheels, Faust JIT, and asset cache health."""
-    typer.echo(f"Python:       {platform.python_version()} ({platform.platform()})")
-    typer.echo(f"Sample Rate:  {SAMPLE_RATE} Hz (canonical stereo float32)")
-    typer.echo(f"Pedalboard:   {pb.__version__} (BrickwallLimiter={hasattr(pb, 'BrickwallLimiter')})")
-    typer.echo(f"MeltySynth:   vendored MIT (Synthesizer={hasattr(meltysynth, 'Synthesizer')})")
+def doctor(
+    json_out: Annotated[bool, typer.Option("--json", help="Print structured JSON health report.")] = False,
+) -> None:
+    """Verify native DSP wheels, Faust JIT, soundbanks, and optional accelerator health."""
+    checks = _run_doctor_checks()
+    has_required_failure = any(check.required and check.status == "fail" for check in checks)
 
-    from vibewhl.core.faust_util import make_faust_processor_quiet
+    if json_out:
+        payload = {
+            "ok": not has_required_failure,
+            "checks": [check.to_dict() for check in checks],
+        }
+        typer.echo(json.dumps(payload, indent=2))
+    else:
+        for check in checks:
+            tag = f"[{check.status.upper()}]"
+            typer.echo(f"{tag:6s} {check.name:14s} {check.detail}")
+            if check.hint:
+                typer.echo(f"       Hint: {check.hint}")
 
-    engine = daw.RenderEngine(SAMPLE_RATE, 512)
-    proc = make_faust_processor_quiet(engine, "doctor_check")
-    proc.set_dsp_string('import("stdfaust.lib"); process = os.osc(440.0) * 0.1 <: _, _; ')
-    proc.compile()
-    typer.echo("DawDreamer:   OK (libfaust JIT compiled)")
-
-    assets_dir = get_assets_dir(create=False)
-    sf_path = assets_dir / "soundfonts" / "GeneralUser-GS.sf2"
-    sf_status = f"installed ({sf_path.stat().st_size / 1e6:.1f} MB)" if sf_path.exists() else "not downloaded"
-    typer.echo(f"Soundbanks:   {assets_dir} (default SF2: {sf_status}, starter SFZ: {len(list_starter_sfz())} offline)")
+    if has_required_failure:
+        raise typer.Exit(code=1)
 
 
 @app.command("fetch-assets")
+@_cli_error_boundary
 def fetch_assets(
     soundfont: Annotated[str | None, typer.Option(help="Named SF2 SoundFont from registry.")] = DEFAULT_SOUNDFONT,
     sfz: Annotated[str | None, typer.Option(help="Named SFZ bank (sso, vsco2-ce, salamander-piano).")] = None,
@@ -73,6 +350,7 @@ def fetch_assets(
 
 
 @app.command()
+@_cli_error_boundary
 def banks(
     directory: Annotated[Path | None, typer.Option("--dir", help="Soundbanks directory to inspect.")] = None,
 ) -> None:
@@ -83,6 +361,7 @@ def banks(
 
 
 @app.command()
+@_cli_error_boundary
 def genres() -> None:
     """List curated music-genre soundbank & production palettes."""
     for name, g in GENRE_PALETTES.items():
@@ -91,6 +370,7 @@ def genres() -> None:
 
 
 @app.command("fetch-genre")
+@_cli_error_boundary
 def fetch_genre(
     genre: Annotated[str, typer.Argument(help="Genre palette name (e.g. orchestral, rock, jazz_lofi, acoustic_folk, electronic, hiphop_rnb).")],
     directory: Annotated[Path | None, typer.Option("--dir", help="Target soundbanks directory (default: ./soundbanks or VIBEWHL_ASSETS_DIR).")] = None,
@@ -105,6 +385,7 @@ def fetch_genre(
 
 
 @app.command()
+@_cli_error_boundary
 def sounds(
     query: Annotated[str | None, typer.Option(help="Filter sounds by substring.")] = None,
     category: Annotated[str | None, typer.Option(help="Sample category (drums, drumsynth, basses, instruments, etc.).")] = None,
@@ -137,6 +418,7 @@ def sounds(
 
 
 @app.command()
+@_cli_error_boundary
 def catalog(
     query: Annotated[str | None, typer.Argument(help="Filter by substring (name, tag, or preset).")] = None,
 ) -> None:
@@ -159,6 +441,7 @@ def catalog(
 
 
 @app.command()
+@_cli_error_boundary
 def analyze(
     wav_path: Annotated[Path, typer.Argument(help="Path to a WAV file to analyze.")],
     json_out: Annotated[bool, typer.Option("--json", help="Print JSON report instead of summary text.")] = False,
@@ -168,8 +451,7 @@ def analyze(
     from vibewhl.core.analysis import analyze_audio
 
     if not wav_path.exists():
-        typer.echo(f"File not found: {wav_path}", err=True)
-        raise typer.Exit(code=1)
+        raise FileNotFoundError(f"Audio file not found: {wav_path}")
     report = analyze_audio(wav_path)
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
