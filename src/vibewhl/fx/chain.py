@@ -1291,6 +1291,36 @@ class FXChain:
             name="transient_shaper",
         )
 
+    def ducked_dark_echo(
+        self,
+        *,
+        bpm: float = 120.0,
+        note: str = "4n",
+        feedback: float = 0.35,
+        mix: float = 0.25,
+        hp_hz: float = 280.0,
+        lp_hz: float = 6000.0,
+        duck_amount: float = 0.40,
+        wet_only: bool = False,
+    ) -> FXChain:
+        """Tempo-synced dark filtered ping-pong echo that ducks cleanly under the dry signal."""
+        from vibewhl.fx.studio_chains import ducked_dark_echo
+
+        return self.add_stage(
+            lambda b: ducked_dark_echo(
+                b,
+                bpm=bpm,
+                note=note,
+                feedback=feedback,
+                mix=mix,
+                hp_hz=hp_hz,
+                lp_hz=lp_hz,
+                duck_amount=duck_amount,
+                wet_only=wet_only,
+            ),
+            name="ducked_dark_echo",
+        )
+
     def console_strip(
         self,
         *,
@@ -1950,3 +1980,8 @@ def _wrap_stage_methods() -> None:
 
 
 _wrap_stage_methods()
+
+
+def valid_stage_methods() -> frozenset[str]:
+    """Return the canonical allowlist of fluent FXChain stage method names."""
+    return frozenset(_ORIGINAL_METHODS.keys()) | frozenset({"parallel"})

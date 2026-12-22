@@ -219,6 +219,10 @@ class WavetableSynth:
         cutoff_mod: Any | None = None,
     ) -> None:
         has_b = wavetable_b is not None and not (isinstance(wavetable_b, str) and not wavetable_b.strip())
+        self._source: str | None = str(wavetable) if isinstance(wavetable, (str, Path)) else None
+        self._source_b: str | None = (
+            str(wavetable_b) if (has_b and isinstance(wavetable_b, (str, Path))) else None
+        )
         self.wavetable = wavetable if isinstance(wavetable, str) else "custom"
         self.wavetable_b = (
             wavetable_b

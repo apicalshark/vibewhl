@@ -104,11 +104,15 @@ class SampleInstrument:
         one_shot: bool = False,
     ) -> None:
         buf = _resolve_audio_source(source)
-        s_idx = round(float(np.clip(start_frac, 0.0, 0.99)) * buf.num_samples)
-        e_idx = round(float(np.clip(end_frac, 0.01, 1.0)) * buf.num_samples)
+        self.source: str | None = None if isinstance(source, AudioBuffer) else str(source)
+        self.start_frac = float(np.clip(start_frac, 0.0, 0.99))
+        self.end_frac = float(np.clip(end_frac, 0.01, 1.0))
+        self.reverse = bool(reverse)
+        s_idx = round(self.start_frac * buf.num_samples)
+        e_idx = round(self.end_frac * buf.num_samples)
         e_idx = max(s_idx + 1, min(buf.num_samples, e_idx))
         trimmed = AudioBuffer(buf.data[:, s_idx:e_idx].copy())
-        self.buffer: AudioBuffer = reverse_buffer(trimmed) if reverse else trimmed
+        self.buffer: AudioBuffer = reverse_buffer(trimmed) if self.reverse else trimmed
         self.root_note = int(root_note)
         self.loop = bool(loop)
         self.attack_s = float(attack_s)
@@ -211,6 +215,9 @@ class BeatSlicer:
         base_note: int = 48,
         fade_ms: float = 4.0,
     ) -> None:
+        self.source: str | None = None if isinstance(source, AudioBuffer) else str(source)
+        self.num_slices: int | None = int(num_slices) if num_slices is not None else None
+        self.fade_ms: float = float(fade_ms)
         self.buffer = _resolve_audio_source(source)
         self.base_note = int(base_note)
         self.slices: list[AudioBuffer] = self._build_slices(num_slices, fade_ms)

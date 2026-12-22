@@ -1,7 +1,12 @@
 """vibewhl: Headless pure-Python agentic DAW and procedural SFX engine."""
 
+from __future__ import annotations
+
+import importlib
+import warnings
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
+from typing import Any
 
 # ADR 0005: Import dawdreamer before any module that loads numba/librosa
 # to prevent LLVM runtime symbol clashes (SIGSEGV) on Linux.
@@ -50,9 +55,7 @@ from vibewhl.core.playlist import (
     PatternClip,
     Playlist,
     Section,
-    SectionLane,
     SectionsLane,
-    build_anime_structure,
 )
 from vibewhl.core.presets import (
     CCSpec,
@@ -65,15 +68,10 @@ from vibewhl.core.presets import (
     load_preset,
     notes_from_preset,
     pattern_from_preset,
+    preset_from_fx_chain,
+    preset_from_instrument,
     preset_from_pattern,
     save_preset,
-)
-from vibewhl.core.reverse_engineer import (
-    ProcessorNode,
-    ReverseEngineerResult,
-    mrstft_mel_loss,
-    reverse_engineer_mix,
-    stereo_metrics,
 )
 from vibewhl.core.session import (
     Bus,
@@ -83,18 +81,6 @@ from vibewhl.core.session import (
     Session,
     SidechainRoute,
     Track,
-)
-from vibewhl.core.sms_synth import (
-    JointStereoSMSModel,
-    MultiResSMSModel,
-    SMSChannelModel,
-    SMSModel,
-    analyze_joint_stereo_sms,
-    analyze_multires_sms,
-    analyze_sms,
-    synthesize_joint_stereo_sms,
-    synthesize_multires_sms,
-    synthesize_sms,
 )
 from vibewhl.core.timeline import (
     CCEvent,
@@ -116,17 +102,7 @@ from vibewhl.core.workflow import (
 from vibewhl.fx.chain import FXChain, FXStage, ParallelFX
 from vibewhl.fx.console import console_strip
 from vibewhl.fx.dynamics import optical_leveler
-from vibewhl.fx.effects import (
-    auto_pan,
-    automated_filter,
-    dynamic_eq,
-    future_bass_wobble,
-    hard_cut,
-    stutter_glitch,
-    tape_stop,
-    trance_gate,
-    windowed_fx,
-)
+from vibewhl.fx.effects import dynamic_eq
 from vibewhl.fx.master import (
     MASTER_LOOKS,
     MasterLook,
@@ -154,41 +130,10 @@ from vibewhl.fx.studio_chains import (
     goal_knob,
     transient_shaper,
 )
-from vibewhl.instruments.drum_kit import (
-    DRUM_PRESETS,
-    DrumKit,
-    design_sound,
-    render_drum_preset,
-    render_kicker,
-    render_sfxr,
-    synth_hardcore_kick,
-)
-from vibewhl.instruments.drumsynth import render_drumsynth
+from vibewhl.instruments.drum_kit import DRUM_PRESETS, DrumKit
 from vibewhl.instruments.faust_sfx import SFX
 from vibewhl.instruments.faust_synths import SYNTH_PRESETS, Synth
 from vibewhl.instruments.faust_world import WORLD_SYNTH_PRESETS
-from vibewhl.instruments.foley import (
-    FOLEY_PRESETS,
-    bed_squeak,
-    boing,
-    cartoon_pop,
-    clock_tick,
-    coin_pendulum,
-    metal_friction_riser,
-    pitch_up_sweep,
-    power_down_glitch,
-    quiz_correct,
-    quiz_wrong,
-    render_foley,
-    reverse_crash,
-    reverse_suck,
-    slide_whistle,
-    sparkle_chime,
-    squeaky_toy,
-    water_drop,
-    white_noise_downlifter,
-    white_noise_riser,
-)
 from vibewhl.instruments.genres import (
     GENRE_PALETTES,
     GenrePalette,
@@ -215,51 +160,36 @@ from vibewhl.instruments.soundfont import SoundFont
 from vibewhl.instruments.studio import StudioBundle
 from vibewhl.instruments.wavetable import WavetableSynth
 from vibewhl.theory import (
-    MAQAM_QUARTER_TONE_CENTS,
     PROGRESSION_PRESETS,
     RHYTHM_PATTERNS,
     TUNING_PRESETS,
     Chord,
     GrooveTemplate,
     Key,
-    KeyboardMapping,
     MeterChange,
     MeterMap,
-    ParsedSCL,
     PolymeterOverlay,
     ProgressionPreset,
     RhythmPattern,
     TuningSystem,
-    anime_piano_comp,
     apply_groove,
     arpeggiate,
-    blackadder_chord,
     extract_groove,
-    insert_passing_diminished,
-    jrock_strum_16th,
     list_progressions,
     midi_to_note,
     note_to_midi,
-    octave_bass,
-    parse_kbm,
-    parse_scl,
-    polyrhythm_events,
     render_rhythm_pattern,
     shape_dynamics,
     strum_chord,
-    tritone_substitute,
-    tuplet_events,
     voice_lead,
 )
 
 __all__ = [
     "CHANNEL_CHAIN_PRESETS",
     "DRUM_PRESETS",
-    "FOLEY_PRESETS",
     "GENRE_PALETTES",
     "IR_REGISTRY",
     "LFO",
-    "MAQAM_QUARTER_TONE_CENTS",
     "MASTER_LOOKS",
     "PROGRESSION_PRESETS",
     "RHYTHM_PATTERNS",
@@ -293,11 +223,9 @@ __all__ = [
     "GrooveTemplate",
     "InterchangeIssue",
     "InterchangeReport",
-    "JointStereoSMSModel",
     "Key",
     "KeyMap",
     "KeyMarker",
-    "KeyboardMapping",
     "MacroKnob",
     "MacroRoute",
     "MasterLook",
@@ -305,12 +233,10 @@ __all__ = [
     "MeterMap",
     "MidiData",
     "ModulationRoute",
-    "MultiResSMSModel",
     "NoteEvent",
     "NoteExpression",
     "NoteSpec",
     "ParallelFX",
-    "ParsedSCL",
     "Pattern",
     "PatternClip",
     "PitchBendEvent",
@@ -318,18 +244,13 @@ __all__ = [
     "Playlist",
     "PolymeterOverlay",
     "Preset",
-    "ProcessorNode",
     "ProgressionPreset",
     "RenderBundle",
-    "ReverseEngineerResult",
     "RhythmPattern",
     "RoleSpec",
     "SFZInstrument",
-    "SMSChannelModel",
-    "SMSModel",
     "SampleInstrument",
     "Section",
-    "SectionLane",
     "SectionsLane",
     "SendRoute",
     "Session",
@@ -345,30 +266,16 @@ __all__ = [
     "WavetableSynth",
     "__version__",
     "analyze_audio",
-    "analyze_joint_stereo_sms",
-    "analyze_multires_sms",
-    "analyze_sms",
-    "anime_piano_comp",
     "apply_groove",
     "arpeggiate",
-    "auto_pan",
-    "automated_filter",
-    "bed_squeak",
-    "blackadder_chord",
-    "boing",
-    "build_anime_structure",
     "build_fx_chain_from_preset",
     "build_instrument_from_preset",
-    "cartoon_pop",
     "chop_notes",
-    "clock_tick",
-    "coin_pendulum",
     "configure_genre_console",
     "console_strip",
     "convolve_reverb",
     "create_studio_session",
     "de_harsh_eq",
-    "design_sound",
     "ducked_dark_echo",
     "dynamic_eq",
     "dynamic_vocal_pocket",
@@ -382,19 +289,15 @@ __all__ = [
     "expression_swell",
     "extract_groove",
     "flam_notes",
-    "future_bass_wobble",
     "generate_ir",
     "get_assets_dir",
     "get_channel_chain",
     "get_genre_palette",
     "get_starter_sfz",
     "goal_knob",
-    "hard_cut",
     "humanize_notes",
     "import_midi",
-    "insert_passing_diminished",
     "instrument_catalog",
-    "jrock_strum_16th",
     "list_progressions",
     "list_sample_categories",
     "list_samples",
@@ -406,62 +309,124 @@ __all__ = [
     "load_wavetable",
     "master_bus",
     "measure_true_peak_dbtp",
-    "metal_friction_riser",
     "midi_to_note",
-    "mrstft_mel_loss",
     "multiband_saturator",
     "multiband_sidechain_duck",
     "note_to_midi",
     "note_value_to_beats",
     "notes_from_preset",
-    "octave_bass",
     "optical_leveler",
     "parallel_saturate",
-    "parse_kbm",
-    "parse_scl",
     "pattern_from_preset",
-    "pitch_up_sweep",
-    "polyrhythm_events",
-    "power_down_glitch",
     "preset_for_role",
+    "preset_from_fx_chain",
+    "preset_from_instrument",
     "preset_from_pattern",
-    "quiz_correct",
-    "quiz_wrong",
-    "render_drum_preset",
-    "render_drumsynth",
-    "render_foley",
-    "render_kicker",
     "render_rhythm_pattern",
-    "render_sfxr",
     "reverse_buffer",
-    "reverse_crash",
-    "reverse_engineer_mix",
-    "reverse_suck",
     "save_preset",
     "shape_dynamics",
     "shimmer_reverb",
     "sidechain_duck",
-    "slide_whistle",
-    "sparkle_chime",
-    "squeaky_toy",
-    "stereo_metrics",
     "strum_chord",
-    "stutter_glitch",
     "supermassive_reverb",
     "sustain_pedal_events",
-    "synth_hardcore_kick",
-    "synthesize_joint_stereo_sms",
-    "synthesize_multires_sms",
-    "synthesize_sms",
-    "tape_stop",
     "time_stretch",
-    "trance_gate",
     "transient_shaper",
-    "tritone_substitute",
-    "tuplet_events",
     "voice_lead",
-    "water_drop",
-    "white_noise_downlifter",
-    "white_noise_riser",
-    "windowed_fx",
 ]
+
+# Legacy top-level symbols moved to explicit submodules (resolved with DeprecationWarning).
+_DEPRECATED_EXPORTS: dict[str, tuple[str, str]] = {
+    # Duplicate alias
+    "SectionLane": ("vibewhl.core.playlist", "SectionsLane"),
+    # Playlist genre helper
+    "build_anime_structure": ("vibewhl.core.playlist", "build_anime_structure"),
+    # Reverse-engineering internals
+    "ProcessorNode": ("vibewhl.core.reverse_engineer", "ProcessorNode"),
+    "ReverseEngineerResult": ("vibewhl.core.reverse_engineer", "ReverseEngineerResult"),
+    "mrstft_mel_loss": ("vibewhl.core.reverse_engineer", "mrstft_mel_loss"),
+    "reverse_engineer_mix": ("vibewhl.core.reverse_engineer", "reverse_engineer_mix"),
+    "stereo_metrics": ("vibewhl.core.reverse_engineer", "stereo_metrics"),
+    # SMS synthesis internals
+    "JointStereoSMSModel": ("vibewhl.core.sms_synth", "JointStereoSMSModel"),
+    "MultiResSMSModel": ("vibewhl.core.sms_synth", "MultiResSMSModel"),
+    "SMSChannelModel": ("vibewhl.core.sms_synth", "SMSChannelModel"),
+    "SMSModel": ("vibewhl.core.sms_synth", "SMSModel"),
+    "analyze_joint_stereo_sms": ("vibewhl.core.sms_synth", "analyze_joint_stereo_sms"),
+    "analyze_multires_sms": ("vibewhl.core.sms_synth", "analyze_multires_sms"),
+    "analyze_sms": ("vibewhl.core.sms_synth", "analyze_sms"),
+    "synthesize_joint_stereo_sms": ("vibewhl.core.sms_synth", "synthesize_joint_stereo_sms"),
+    "synthesize_multires_sms": ("vibewhl.core.sms_synth", "synthesize_multires_sms"),
+    "synthesize_sms": ("vibewhl.core.sms_synth", "synthesize_sms"),
+    # Foley one-shots
+    "FOLEY_PRESETS": ("vibewhl.instruments.foley", "FOLEY_PRESETS"),
+    "bed_squeak": ("vibewhl.instruments.foley", "bed_squeak"),
+    "boing": ("vibewhl.instruments.foley", "boing"),
+    "cartoon_pop": ("vibewhl.instruments.foley", "cartoon_pop"),
+    "clock_tick": ("vibewhl.instruments.foley", "clock_tick"),
+    "coin_pendulum": ("vibewhl.instruments.foley", "coin_pendulum"),
+    "metal_friction_riser": ("vibewhl.instruments.foley", "metal_friction_riser"),
+    "pitch_up_sweep": ("vibewhl.instruments.foley", "pitch_up_sweep"),
+    "power_down_glitch": ("vibewhl.instruments.foley", "power_down_glitch"),
+    "quiz_correct": ("vibewhl.instruments.foley", "quiz_correct"),
+    "quiz_wrong": ("vibewhl.instruments.foley", "quiz_wrong"),
+    "render_foley": ("vibewhl.instruments.foley", "render_foley"),
+    "reverse_crash": ("vibewhl.instruments.foley", "reverse_crash"),
+    "reverse_suck": ("vibewhl.instruments.foley", "reverse_suck"),
+    "slide_whistle": ("vibewhl.instruments.foley", "slide_whistle"),
+    "sparkle_chime": ("vibewhl.instruments.foley", "sparkle_chime"),
+    "squeaky_toy": ("vibewhl.instruments.foley", "squeaky_toy"),
+    "water_drop": ("vibewhl.instruments.foley", "water_drop"),
+    "white_noise_downlifter": ("vibewhl.instruments.foley", "white_noise_downlifter"),
+    "white_noise_riser": ("vibewhl.instruments.foley", "white_noise_riser"),
+    # Standalone FX helpers (also available via FXChain or vibewhl.fx)
+    "auto_pan": ("vibewhl.fx.effects", "auto_pan"),
+    "automated_filter": ("vibewhl.fx.effects", "automated_filter"),
+    "future_bass_wobble": ("vibewhl.fx.effects", "future_bass_wobble"),
+    "hard_cut": ("vibewhl.fx.effects", "hard_cut"),
+    "stutter_glitch": ("vibewhl.fx.effects", "stutter_glitch"),
+    "tape_stop": ("vibewhl.fx.effects", "tape_stop"),
+    "trance_gate": ("vibewhl.fx.effects", "trance_gate"),
+    "windowed_fx": ("vibewhl.fx.effects", "windowed_fx"),
+    # Low-level procedural drum/synth helpers
+    "design_sound": ("vibewhl.instruments.drum_kit", "design_sound"),
+    "render_drum_preset": ("vibewhl.instruments.drum_kit", "render_drum_preset"),
+    "render_drumsynth": ("vibewhl.instruments.drumsynth", "render_drumsynth"),
+    "render_kicker": ("vibewhl.instruments.drum_kit", "render_kicker"),
+    "render_sfxr": ("vibewhl.instruments.drum_kit", "render_sfxr"),
+    "synth_hardcore_kick": ("vibewhl.instruments.drum_kit", "synth_hardcore_kick"),
+    # Niche theory helpers
+    "MAQAM_QUARTER_TONE_CENTS": ("vibewhl.theory", "MAQAM_QUARTER_TONE_CENTS"),
+    "KeyboardMapping": ("vibewhl.theory", "KeyboardMapping"),
+    "ParsedSCL": ("vibewhl.theory", "ParsedSCL"),
+    "anime_piano_comp": ("vibewhl.theory", "anime_piano_comp"),
+    "blackadder_chord": ("vibewhl.theory", "blackadder_chord"),
+    "insert_passing_diminished": ("vibewhl.theory", "insert_passing_diminished"),
+    "jrock_strum_16th": ("vibewhl.theory", "jrock_strum_16th"),
+    "octave_bass": ("vibewhl.theory", "octave_bass"),
+    "parse_kbm": ("vibewhl.theory", "parse_kbm"),
+    "parse_scl": ("vibewhl.theory", "parse_scl"),
+    "polyrhythm_events": ("vibewhl.theory", "polyrhythm_events"),
+    "tritone_substitute": ("vibewhl.theory", "tritone_substitute"),
+    "tuplet_events": ("vibewhl.theory", "tuplet_events"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _DEPRECATED_EXPORTS.get(name)
+    if target is not None:
+        mod_path, attr_name = target
+        hint = (
+            f"Import '{attr_name}' from '{mod_path}' instead."
+            if attr_name != name
+            else f"Import '{name}' from '{mod_path}' instead."
+        )
+        warnings.warn(
+            f"'vibewhl.{name}' is deprecated at the package root and will be removed in a future release. {hint}",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        mod = importlib.import_module(mod_path)
+        return getattr(mod, attr_name)
+    raise AttributeError(f"module 'vibewhl' has no attribute {name!r}")

@@ -132,10 +132,10 @@ def ensure_genre_banks(
 
 
 def configure_genre_console(session: Session, genre: str) -> GenrePalette:
-    """Pre-wire standard Submix Buses & Abbey Road Aux Returns on `session` for `genre`."""
+    """Pre-wire canonical Submix Buses (`drums`, `bass`, `keys`, `leads`) and Aux Returns (`aux_room`, `aux_echo`) on `session` for `genre`."""
     pal = get_genre_palette(genre)
     session.add_aux(
-        "space",
+        "aux_room",
         fx=FXChain().convolution_reverb(
             pal.reverb_preset,
             wet=1.0,
@@ -145,15 +145,17 @@ def configure_genre_console(session: Session, genre: str) -> GenrePalette:
         ),
         gain_db=-5.5,
     )
-    dotted_8th = 0.75 * session.timeline.seconds_per_beat
     session.add_aux(
-        "delay",
-        fx=FXChain().ping_pong_delay(
-            delay_seconds=dotted_8th,
+        "aux_echo",
+        fx=FXChain().ducked_dark_echo(
+            bpm=session.bpm,
+            note="8n.",
             feedback=0.30,
             mix=1.0,
             hp_hz=350.0,
             lp_hz=5200.0,
+            duck_amount=0.40,
+            wet_only=True,
         ),
         gain_db=-8.5,
     )
@@ -166,8 +168,14 @@ def configure_genre_console(session: Session, genre: str) -> GenrePalette:
         fx=FXChain().highpass(28.0).mono_below(125.0).compressor(threshold_db=-14.0, ratio=3.5, attack_ms=8.0, release_ms=85.0),
     )
     session.add_bus(
-        "inst",
+        "keys",
         fx=FXChain().highpass(75.0).peak_eq(320.0, -1.5, q=1.0),
+        pan=-0.10,
+    )
+    session.add_bus(
+        "leads",
+        fx=FXChain().highpass(110.0).peak_eq(300.0, -1.5, q=1.1).peak_eq(2800.0, -1.5, q=1.8).stereo_width(1.15),
+        pan=0.12,
     )
     session.master_fx = FXChain().highpass(26.0).mono_below(120.0)
     return pal

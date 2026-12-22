@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
@@ -694,6 +695,7 @@ class DrumKit:
         choke_fade_ms: float = 4.0,
     ) -> None:
         self._pad_configs: dict[int, DrumPad] = {}
+        self._pad_sources: dict[int, str] = {}
         self.choke_groups: dict[int, list[int]] = (
             {int(k): [int(t) for t in v] for k, v in choke_groups.items()}
             if choke_groups is not None
@@ -789,7 +791,21 @@ class DrumKit:
         if not pad_cfg.layers:
             raise ValueError(f"Pad configuration for note {note_id} must have at least one layer.")
         self._pad_configs[note_id] = pad_cfg
+        if isinstance(source, (str, Path)) and (
+            abs(float(gain_db)) <= 1e-9
+            and abs(float(pan)) <= 1e-9
+            and abs(float(tune_semitones)) <= 1e-9
+            and fx is None
+        ):
+            self._pad_sources[note_id] = str(source)
+        else:
+            self._pad_sources.pop(note_id, None)
         return self
+
+    @property
+    def pad_sources(self) -> dict[int, str]:
+        """Serializable string/path sources for pads defined without custom buffers/FX."""
+        return dict(self._pad_sources)
 
     @property
     def pads(self) -> dict[int, AudioBuffer]:

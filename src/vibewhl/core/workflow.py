@@ -17,7 +17,11 @@ import numpy as np
 from vibewhl.core.session import Session
 from vibewhl.core.timeline import NoteEvent
 from vibewhl.fx.chain import FXChain
-from vibewhl.fx.studio_chains import ducked_dark_echo, get_channel_chain
+from vibewhl.fx.studio_chains import get_channel_chain
+
+CANONICAL_SUBMIX_BUSES: tuple[str, ...] = ("drums", "bass", "keys", "leads")
+CANONICAL_AUX_BUSES: tuple[str, ...] = ("aux_room", "aux_echo")
+CANONICAL_CONSOLE_BUSES: tuple[str, ...] = CANONICAL_SUBMIX_BUSES + CANONICAL_AUX_BUSES
 
 
 @dataclass(frozen=True)
@@ -120,18 +124,15 @@ def create_studio_session(
     )
     session.add_aux(
         "aux_echo",
-        fx=FXChain().add_stage(
-            lambda b: ducked_dark_echo(
-                b,
-                bpm=bpm,
-                note="4n",
-                feedback=0.35,
-                mix=1.0,
-                hp_hz=280.0,
-                lp_hz=5500.0,
-                duck_amount=0.45,
-                wet_only=True,
-            )
+        fx=FXChain().ducked_dark_echo(
+            bpm=bpm,
+            note="4n",
+            feedback=0.35,
+            mix=1.0,
+            hp_hz=280.0,
+            lp_hz=5500.0,
+            duck_amount=0.45,
+            wet_only=True,
         ),
         gain_db=-8.0,
     )

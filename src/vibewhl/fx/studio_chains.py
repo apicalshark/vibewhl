@@ -223,10 +223,14 @@ def goal_knob(
             )
         )
     elif key == "echo":
-        chain.add_stage(
-            lambda b, fb=0.20 + 0.35 * a, m=0.12 + 0.30 * a: ducked_dark_echo(
-                b, bpm=bpm, note="4n", feedback=fb, mix=m, hp_hz=280.0, lp_hz=6000.0, duck_amount=0.40
-            )
+        chain.ducked_dark_echo(
+            bpm=bpm,
+            note="4n",
+            feedback=0.20 + 0.35 * a,
+            mix=0.12 + 0.30 * a,
+            hp_hz=280.0,
+            lp_hz=6000.0,
+            duck_amount=0.40,
         )
     elif key == "de_harsh":
         chain.add_stage(
@@ -250,7 +254,7 @@ def _build_tight_kit(_bpm: float) -> FXChain:
     return (
         FXChain()
         .highpass(32.0)
-        .add_stage(lambda b: transient_shaper(b, attack=0.45, sustain=-0.20))
+        .transient_shaper(attack=0.45, sustain=-0.20)
         .peak_eq(300.0, -2.0, q=1.3)
         .peak_eq(2800.0, -1.8, q=2.0)
         .lowpass(15500.0)
@@ -332,10 +336,8 @@ def _build_wide_stage(bpm: float) -> FXChain:
         .peak_eq(2800.0, -3.0, q=2.0)
         .lowpass(12500.0)
         .stereo_width(1.30)
-        .add_stage(
-            lambda b: ducked_dark_echo(
-                b, bpm=bpm, note="8n.", feedback=0.28, mix=0.18, hp_hz=300.0, lp_hz=5500.0
-            )
+        .ducked_dark_echo(
+            bpm=bpm, note="8n.", feedback=0.28, mix=0.18, hp_hz=300.0, lp_hz=5500.0
         )
     )
 
@@ -357,10 +359,8 @@ def _build_clear_voice(bpm: float) -> FXChain:
         .peak_eq(2800.0, -2.2, q=2.2)
         .lowpass(13500.0)
         .compressor(threshold_db=-16.0, ratio=3.0, attack_ms=8.0, release_ms=90.0)
-        .add_stage(
-            lambda b: ducked_dark_echo(
-                b, bpm=bpm, note="4n", feedback=0.25, mix=0.16, hp_hz=320.0, lp_hz=5200.0
-            )
+        .ducked_dark_echo(
+            bpm=bpm, note="4n", feedback=0.25, mix=0.16, hp_hz=320.0, lp_hz=5200.0
         )
     )
 
@@ -371,10 +371,8 @@ def _build_canyon(bpm: float) -> FXChain:
         .highpass(180.0)
         .lowpass(6200.0)
         .convolution_reverb(preset="concert_hall", wet=0.42, dry=0.9, hp_hz=240.0, lp_hz=4800.0)
-        .add_stage(
-            lambda b: ducked_dark_echo(
-                b, bpm=bpm, note="4n", feedback=0.42, mix=0.26, hp_hz=300.0, lp_hz=5000.0
-            )
+        .ducked_dark_echo(
+            bpm=bpm, note="4n", feedback=0.42, mix=0.26, hp_hz=300.0, lp_hz=5000.0
         )
     )
 

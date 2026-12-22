@@ -1641,6 +1641,26 @@ class Session:
         return sends
 
     @staticmethod
+    def _sanitize_inspect_value(val: Any) -> Any:
+        if val is None or isinstance(val, (bool, int, float, str)):
+            return val
+        if isinstance(val, Path):
+            return str(val)
+        if isinstance(val, np.bool_):
+            return bool(val)
+        if isinstance(val, np.integer):
+            return int(val)
+        if isinstance(val, np.floating):
+            return float(val)
+        if isinstance(val, FXChain):
+            return Session._fx_stage_details(val)
+        if isinstance(val, Mapping):
+            return {str(k): Session._sanitize_inspect_value(v) for k, v in val.items()}
+        if isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+            return [Session._sanitize_inspect_value(v) for v in val]
+        return type(val).__name__
+
+    @staticmethod
     def _fx_stage_names(chain: FXChain | None) -> list[str]:
         if chain is None:
             return []
@@ -1652,6 +1672,116 @@ class Session:
                 nm = raw_nm if raw_nm and raw_nm != "<lambda>" else type(stage).__name__
             names.append(str(nm))
         return names
+
+    @staticmethod
+    def _fx_stage_details(chain: FXChain | None) -> list[dict[str, Any]]:
+        if chain is None:
+            return []
+        details: list[dict[str, Any]] = []
+        for stage in getattr(chain, "_stages", []):
+            nm = getattr(stage, "name", None)
+            if not nm:
+                raw_nm = getattr(stage, "__name__", None)
+                nm = raw_nm if raw_nm and raw_nm != "<lambda>" else type(stage).__name__
+            details.append(
+                {
+                    "name": str(nm),
+                    "method_name": getattr(stage, "method_name", None),
+                    "enabled": bool(getattr(stage, "enabled", True)),
+                    "mix": float(getattr(stage, "mix", 1.0)),
+                    "params": Session._sanitize_inspect_value(getattr(stage, "params", {})),
+                }
+            )
+        return details
+
+    @staticmethod
+    def _automation_summary(lane: Any) -> dict[str, Any] | None:
+        if lane is None:
+            return None
+        points = getattr(lane, "points", [])
+        return {
+            "curve": str(getattr(lane, "curve", "smooth")),
+            "num_points": len(points),
+            "points": [{"beat": float(p.beat), "value": float(p.value)} for p in points],
+        }
+
+    @staticmethod
+    def _instrument_details(inst: Any) -> dict[str, Any] | None:
+        if inst is None:
+            return None
+        cls_name = type(inst).__name__
+        if hasattr(inst, "preset") and hasattr(inst, "params") and hasattr(inst, "num_voices"):
+            return {
+                "type": cls_name,
+                "preset": str(inst.preset),
+                "params": Session._sanitize_inspect_value(inst.params),
+                "num_voices": int(inst.num_voices),
+                "oversample": int(getattr(inst, "oversample", 1)),
+            }
+        if hasattr(inst, "_pad_configs") and hasattr(inst, "choke_groups"):
+            return {
+                "type": cls_name,
+                "pads": {int(k): str(v) for k, v in getattr(inst, "pad_sources", {}).items()},
+                "pad_notes": sorted(int(k) for k in inst._pad_configs),
+                "choke_groups": {int(k): [int(t) for t in v] for k, v in inst.choke_groups.items()},
+                "choke_fade_ms": float(getattr(inst, "choke_fade_ms", 4.0)),
+            }
+        if cls_name == "SampleInstrument":
+            return {
+                "type": cls_name,
+                "source": getattr(inst, "source", None),
+                "root_note": int(inst.root_note),
+                "start_frac": float(getattr(inst, "start_frac", 0.0)),
+                "end_frac": float(getattr(inst, "end_frac", 1.0)),
+                "reverse": bool(getattr(inst, "reverse", False)),
+                "loop": bool(inst.loop),
+                "attack_s": float(inst.attack_s),
+                "decay_s": float(inst.decay_s),
+                "sustain": float(inst.sustain),
+                "release_s": float(inst.release_s),
+                "one_shot": bool(inst.one_shot),
+            }
+        if cls_name == "BeatSlicer":
+            return {
+                "type": cls_name,
+                "source": getattr(inst, "source", None),
+                "num_slices": getattr(inst, "num_slices", None),
+                "slice_count": len(getattr(inst, "slices", [])),
+                "base_note": int(inst.base_note),
+                "fade_ms": float(getattr(inst, "fade_ms", 4.0)),
+            }
+        if cls_name == "WavetableSynth":
+            return {
+                "type": cls_name,
+                "wavetable": getattr(inst, "_source", None) or getattr(inst, "wavetable", None),
+                "wavetable_b": getattr(inst, "_source_b", None) or getattr(inst, "wavetable_b", None),
+                "morph": float(inst.morph),
+                "unison_detune_cents": float(inst.unison_detune_cents),
+                "cutoff_hz": float(inst.cutoff_hz),
+                "resonance": float(inst.resonance),
+                "env_amount": float(inst.env_amount),
+                "attack_s": float(inst.attack_s),
+                "decay_s": float(inst.decay_s),
+                "sustain": float(inst.sustain),
+                "release_s": float(inst.release_s),
+                "flt_attack_s": float(inst.flt_attack_s),
+                "flt_decay_s": float(inst.flt_decay_s),
+                "flt_sustain": float(inst.flt_sustain),
+                "flt_release_s": float(inst.flt_release_s),
+            }
+        if cls_name == "SFZInstrument":
+            return {
+                "type": cls_name,
+                "sfz_path": str(inst.sfz_path),
+                "region_count": len(getattr(inst, "regions", [])),
+            }
+        if cls_name == "SoundFont":
+            return {
+                "type": cls_name,
+                "sf2_path": str(inst.sf2_path),
+                "backend": str(inst.backend),
+            }
+        return {"type": cls_name}
 
     def inspect(self) -> dict[str, Any]:
         """Return a structured, read-only session summary (ADR 0008 introspection).
@@ -1676,13 +1806,20 @@ class Session:
                 "has_volume_automation": t.volume_automation is not None,
                 "has_pan_automation": t.pan_automation is not None,
                 "has_width_automation": t.width_automation is not None,
+                "automation": {
+                    "volume": self._automation_summary(t.volume_automation),
+                    "pan": self._automation_summary(t.pan_automation),
+                    "width": self._automation_summary(t.width_automation),
+                },
                 "has_modulations": bool(t.modulations),
                 "offset_samples": t.offset_samples,
                 "phase_invert": t.phase_invert,
                 "fx_stages": self._fx_stage_names(t.fx),
+                "fx_stage_details": self._fx_stage_details(t.fx),
                 "instrument": type(t.instrument).__name__
                 if t.instrument is not None
                 else None,
+                "instrument_details": self._instrument_details(t.instrument),
                 "has_audio": t.audio is not None,
                 "follow_chords": t.follow_chords,
                 "clips": [clip_summary(c, tl) for c in self._merged_clips(t)],
@@ -1740,8 +1877,14 @@ class Session:
                     "has_volume_automation": b.volume_automation is not None,
                     "has_pan_automation": b.pan_automation is not None,
                     "has_width_automation": b.width_automation is not None,
+                    "automation": {
+                        "volume": self._automation_summary(b.volume_automation),
+                        "pan": self._automation_summary(b.pan_automation),
+                        "width": self._automation_summary(b.width_automation),
+                    },
                     "has_modulations": bool(b.modulations),
                     "fx_stages": self._fx_stage_names(b.fx),
+                    "fx_stage_details": self._fx_stage_details(b.fx),
                 }
                 for name, b in self.buses.items()
             },
@@ -1793,7 +1936,9 @@ class Session:
                 ],
             ],
             "master_fx_stages": self._fx_stage_names(self.master_fx),
+            "master_fx_stage_details": self._fx_stage_details(self.master_fx),
             "post_master_fx_stages": self._fx_stage_names(self.post_master_fx),
+            "post_master_fx_stage_details": self._fx_stage_details(self.post_master_fx),
             "playlist": {
                 "clips": playlist_clips,
                 "sections": [

@@ -245,6 +245,7 @@ _EFFECT_TAGS: dict[str, tuple[str, list[str]]] = {
     "delay": ("delay", ["delay", "echo"]),
     "ping_pong_delay": ("delay", ["delay", "echo"]),
     "tempo_delay": ("delay", ["delay", "echo", "tempo-synced"]),
+    "ducked_dark_echo": ("delay", ["delay", "echo", "tempo-synced", "ducked"]),
     "multitap_echo": ("delay", ["delay", "echo"]),
     "reverb": ("reverb", ["reverb", "space"]),
     "convolution_reverb": ("reverb", ["reverb", "space", "convolution"]),
@@ -268,7 +269,7 @@ _EFFECT_TAGS: dict[str, tuple[str, list[str]]] = {
 
 def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     """Return structured metadata for every FXChain stage, keyed by stage method name."""
-    from vibewhl.fx.chain import FXChain
+    from vibewhl.fx.chain import FXChain, valid_stage_methods
     from vibewhl.fx.console import console_strip
     from vibewhl.fx.dynamics import optical_leveler
     from vibewhl.fx.master import MASTER_LOOKS, MasterLook, master_bus
@@ -287,29 +288,7 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     from vibewhl.fx.studio_chains import transient_shaper
 
     entries: dict[str, dict[str, Any]] = {}
-    skip = {
-        "add_plugin",
-        "add_stage",
-        "process",
-        "stages",
-        "add_parallel",
-        "split_parallel",
-        "add_param_modulation",
-        "automate_param",
-        "configure_stage",
-        "get_stage",
-        "modulate",
-        "modulate_param",
-        "set_enabled",
-        "set_mix",
-        "set_stage",
-        "set_stage_enabled",
-        "set_stage_mix",
-        "set_stage_param",
-    }
-    for name in sorted(dir(FXChain)):
-        if name.startswith("_") or name in skip:
-            continue
+    for name in sorted(valid_stage_methods()):
         fn = getattr(FXChain, name)
         if not callable(fn):
             continue

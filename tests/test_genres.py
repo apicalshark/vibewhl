@@ -27,9 +27,10 @@ def test_configure_genre_console_wires_buses_and_auxes() -> None:
     pal = configure_genre_console(session, "jazz_lofi")
     assert pal.default_groove == "jazz_swing"
     info = session.inspect()
-    assert "space" in info["buses"] and info["buses"]["space"]["is_aux"] is True
-    assert "delay" in info["buses"] and info["buses"]["delay"]["is_aux"] is True
-    assert "drums" in info["buses"] and "bass" in info["buses"] and "inst" in info["buses"]
+    assert "aux_room" in info["buses"] and info["buses"]["aux_room"]["is_aux"] is True
+    assert "aux_echo" in info["buses"] and info["buses"]["aux_echo"]["is_aux"] is True
+    for bus_name in ("drums", "bass", "keys", "leads"):
+        assert bus_name in info["buses"] and info["buses"][bus_name]["is_aux"] is False
 
     with pytest.raises(ValueError):
         get_genre_palette("nonexistent_genre")
