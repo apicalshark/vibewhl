@@ -329,3 +329,97 @@ def test_midi_review_edge_cases(tmp_path: Path) -> None:
     # 250 beats @ 120 BPM (0.5s) + 250 beats @ 60 BPM (1.0s) = 375.0s
     assert big_tl.beats_to_seconds(500.0) == pytest.approx(375.0, abs=1e-6)
     assert big_tl.beats_to_seconds(2.0) == pytest.approx(1.5, abs=1e-6)
+
+
+def test_build_fx_chain_from_preset_enforces_stage_allowlist(tmp_path: Path) -> None:
+    import pytest
+
+    from vibewhl.fx.chain import ALLOWED_PRESET_STAGES
+
+    assert isinstance(ALLOWED_PRESET_STAGES, frozenset)
+    assert FXChain.stage_method_names() == ALLOWED_PRESET_STAGES
+    assert len(ALLOWED_PRESET_STAGES) == 48
+    assert "lofi" in ALLOWED_PRESET_STAGES
+    assert "lomm" in ALLOWED_PRESET_STAGES
+    assert "__init__" not in ALLOWED_PRESET_STAGES
+    assert "_add_parallel_stage" not in ALLOWED_PRESET_STAGES
+    assert "add_stage" not in ALLOWED_PRESET_STAGES
+    assert "stage_method_names" not in ALLOWED_PRESET_STAGES
+
+    disallowed_cases = [
+        ("__init__", {}),
+        ("__repr__", {}),
+        ("_add_parallel_stage", {"chains": [None]}),
+        ("_resolve_stage_index", {"stage": 0}),
+        ("add_stage", {"fn": "inert", "name": "injected"}),
+        ("add_plugin", {"plugin": None}),
+        ("process", {}),
+        ("set_enabled", {"stage": 0, "enabled": False}),
+        ("set_mix", {"stage": 0, "mix": 0.5}),
+        ("parallel", {}),
+        ("stage_method_names", {}),
+        ("nonexistent_fx_stage", {}),
+    ]
+    for stage_type, params in disallowed_cases:
+        preset = Preset(
+            name=f"bad-{stage_type}",
+            kind="fx_chain",
+            effects=[FXStageSpec(type=stage_type, params=params)],
+        )
+        with pytest.raises(ValueError, match=stage_type):
+            build_fx_chain_from_preset(preset)
+
+    # Also verify rejection when loaded from an untrusted JSON file via load_preset.
+    bad_json = tmp_path / "malicious_preset.json"
+    bad_json.write_text(
+        '{"name": "untrusted", "kind": "fx_chain", "effects": [{"type": "__init__", "params": {}}]}',
+        encoding="utf-8",
+    )
+    loaded_bad = load_preset(bad_json)
+    with pytest.raises(ValueError, match="__init__"):
+        build_fx_chain_from_preset(loaded_bad)
+
+    # Disallow arbitrary local filesystem paths via convolution_reverb(ir_path=...).
+    ir_path_preset = Preset(
+        name="bad-ir-path",
+        kind="fx_chain",
+        effects=[FXStageSpec(type="convolution_reverb", params={"ir_path": "/etc/passwd"})],
+    )
+    with pytest.raises(ValueError, match="ir_path"):
+        build_fx_chain_from_preset(ir_path_preset)
+
+    # Disallow non-JSON-safe arguments and unexpected keyword arguments.
+    non_json_preset = Preset(
+        name="bad-non-json",
+        kind="fx_chain",
+        effects=[FXStageSpec(type="gain", params={"gain_db": object()})],
+    )
+    with pytest.raises(ValueError, match="Non-JSON-safe"):
+        build_fx_chain_from_preset(non_json_preset)
+
+    bad_kw_preset = Preset(
+        name="bad-kwarg",
+        kind="fx_chain",
+        effects=[FXStageSpec(type="gain", params={"gain_db": 0.0, "unexpected": 1})],
+    )
+    with pytest.raises(ValueError, match="unexpected"):
+        build_fx_chain_from_preset(bad_kw_preset)
+
+    # Valid presets including wrapper-level enabled/stage_mix and safe convolution_reverb continue to work.
+    valid_preset = Preset(
+        name="valid-chain",
+        kind="fx_chain",
+        effects=[
+            FXStageSpec(type="lofi", params={"wow": 0.3, "tone": 0.5, "noise": 0.1}),
+            FXStageSpec(type="lomm", params={"depth": 0.4, "enabled": False, "stage_mix": 0.5}),
+            FXStageSpec(type="convolution_reverb", params={"preset": "concert_hall", "wet": 0.25}),
+        ],
+    )
+    chain = build_fx_chain_from_preset(valid_preset)
+    assert len(chain) == 3
+    assert chain.stages[0].name == "lofi"
+    assert chain.stages[1].name == "lomm"
+    assert chain.stages[1].enabled is False
+    assert chain.stages[1].mix == pytest.approx(0.5)
+    assert chain.stages[2].name == "convolution_reverb"
+
