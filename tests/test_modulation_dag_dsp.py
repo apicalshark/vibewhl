@@ -1261,6 +1261,82 @@ def test_multiband_saturator_lr4_phase_aligned_unity_recombination() -> None:
     assert float(np.max(np.abs(mag_db))) < 0.05
 
 
+def test_multiband_saturator_lr4_stacked_sos_matches_reference() -> None:
+    from scipy import signal
+
+    from vibewhl.fx.saturation import (
+        _lr_allpass_sos,
+        _lr_sos,
+        _oversampled_saturate,
+        _saturate_curve,
+        _split_lr4,
+    )
+
+    # Stacked LR4 SOS has 2 sections; direct Butterworth allpass SOS has 1 section.
+    lp_sos = _lr_sos(800.0, high=False)
+    hp_sos = _lr_sos(800.0, high=True)
+    ap_sos = _lr_allpass_sos(800.0)
+    assert lp_sos.shape == (2, 6)
+    assert hp_sos.shape == (2, 6)
+    assert np.array_equal(lp_sos[0], lp_sos[1])
+    assert np.array_equal(hp_sos[0], hp_sos[1])
+    assert ap_sos.shape == (1, 6)
+
+    def _reference_split_24_pass(
+        data: np.ndarray, crossover_hz: tuple[float, float, float]
+    ) -> list[np.ndarray]:
+        def _ref_lp(x: np.ndarray, fc: float) -> np.ndarray:
+            s = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+            return signal.sosfilt(s, signal.sosfilt(s, x, axis=1), axis=1)
+
+        def _ref_hp(x: np.ndarray, fc: float) -> np.ndarray:
+            s = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
+            return signal.sosfilt(s, signal.sosfilt(s, x, axis=1), axis=1)
+
+        def _ref_ap(x: np.ndarray, fc: float) -> np.ndarray:
+            return _ref_lp(x, fc) + _ref_hp(x, fc)
+
+        f0, f1, f2 = crossover_hz
+        b1 = _ref_lp(data, f0)
+        r1 = _ref_hp(data, f0)
+        b2 = _ref_lp(r1, f1)
+        r2 = _ref_hp(r1, f1)
+        b3 = _ref_lp(r2, f2)
+        b4 = _ref_hp(r2, f2)
+        b1 = _ref_ap(_ref_ap(b1, f1), f2)
+        b2 = _ref_ap(b2, f2)
+        return [b1, b2, b3, b4]
+
+    rng = np.random.default_rng(12345)
+    sig = rng.standard_normal((2, 16384)).astype(np.float64) * 0.3
+
+    for xover in ((120.0, 800.0, 4000.0), (900.0, 1000.0, 1100.0)):
+        got_bands = _split_lr4(sig, xover)
+        ref_bands = _reference_split_24_pass(sig, xover)
+        assert len(got_bands) == 4
+        for got, ref in zip(got_bands, ref_bands, strict=True):
+            assert got.dtype == np.float64
+            max_diff = float(np.max(np.abs(got - ref)))
+            assert max_diff < 1e-12, f"Band mismatch {max_diff:.3e} for crossovers {xover}"
+
+    # Float32 waveshaping stays float32 across all styles and handles edge cases cleanly.
+    sample_f32 = rng.standard_normal((2, 256)).astype(np.float32) * 0.25
+    for style in ("tube", "tape", "transistor", "fuzz"):
+        curved = _saturate_curve(sample_f32, style)
+        assert curved.dtype == np.float32
+        assert np.all(np.isfinite(curved))
+
+    empty = np.zeros((2, 0), dtype=np.float64)
+    assert _oversampled_saturate(empty, style="tube", drive_db=6.0, oversample=2, auto_gain=True).shape == (2, 0)
+    silent = np.zeros((2, 128), dtype=np.float64)
+    silent_out = _oversampled_saturate(silent, style="tube", drive_db=6.0, oversample=2, auto_gain=True)
+    assert silent_out.dtype == np.float32
+    assert float(np.max(np.abs(silent_out))) == 0.0
+    os1_out = _oversampled_saturate(sample_f32.astype(np.float64), style="tube", drive_db=6.0, oversample=1, auto_gain=True)
+    assert os1_out.dtype == np.float32
+    assert np.all(np.isfinite(os1_out))
+
+
 def test_automation_lane_slice_preserves_smooth_curve_and_step_breakpoint() -> None:
     tl = Timeline(bpm=120.0)
     # Smooth curve sliced mid-segment preserves original smoothstep domain/phase.
