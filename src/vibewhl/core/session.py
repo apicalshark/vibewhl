@@ -34,6 +34,9 @@ from vibewhl.core.automation import (
     apply_width_curve,
 )
 from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.meter import MeterMap
+from vibewhl.core.midi_io import KeySignatureEvent, ProgramChangeEvent
+from vibewhl.core.midi_io import export_midi as _export_midi_file
 from vibewhl.core.modulation import MacroRouteDisabledError, evaluate_modulator
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.playlist import (
@@ -257,6 +260,7 @@ class Session:
     modulations: list[ModulationRoute] = field(default_factory=list)
     post_master_fx: FXChain | None = None
     playlist: Playlist = field(default_factory=Playlist)
+    meter_map: MeterMap | None = None
 
     @property
     def timeline(self) -> Timeline:
@@ -264,6 +268,7 @@ class Session:
             bpm=self.bpm,
             beats_per_bar=self.beats_per_bar,
             tempo_points=list(self.tempo_points),
+            meter_map=self.meter_map,
         )
 
     @property
@@ -494,7 +499,7 @@ class Session:
         if track.audio is not None:
             _accumulate(track.audio, track.offset_samples)
 
-        total_beats = float(self.bars) * float(tl.beats_per_bar)
+        total_beats = tl._bars_to_beats(self.bars)
         live_pattern_clips = [
             c
             for c in pattern_clips
@@ -555,6 +560,125 @@ class Session:
             _accumulate(seg, start_sample)
 
         return AudioBuffer(acc)
+
+    def export_midi(
+        self,
+        path: str | Path,
+        *,
+        ticks_per_beat: int = 480,
+        tempo_step_beats: float = 0.25,
+        include_muted_tracks: bool = False,
+        key_signatures: Sequence[KeySignatureEvent | tuple[float, str]] | None = None,
+        program_changes: Mapping[
+            str,
+            Sequence[
+                ProgramChangeEvent | tuple[float, int] | tuple[float, int, int]
+            ],
+        ]
+        | None = None,
+    ) -> Path:
+        """Export active ``PatternClip`` tracks in this Session to a Type-1 MIDI file.
+
+        Expands non-muted ``PatternClip`` instances (respecting muted sections and
+        track mute/solo state unless ``include_muted_tracks=True``), preserving
+        ``NoteEvent``, ``CCEvent``, ``PitchBendEvent``, ``tempo_points``, and
+        ``meter_map``. Audio-only ``AudioClip`` tracks are omitted.
+        """
+        tl = self.timeline
+        total_beats = tl._bars_to_beats(self.bars)
+        any_solo = any(t.solo for t in self.tracks.values())
+
+        def _section_muted(clip: Clip) -> bool:
+            return self.playlist.sections.is_muted_at(float(clip.start_beat))
+
+        tracks_notes: dict[str, list[NoteEvent]] = {}
+        tracks_cc: dict[str, list[CCEvent]] = {}
+        tracks_bends: dict[str, list[PitchBendEvent]] = {}
+
+        for track in self.tracks.values():
+            if not include_muted_tracks and (
+                track.mute or (any_solo and not track.solo)
+            ):
+                continue
+            clips = self._merged_clips(track)
+            live_pattern_clips = [
+                c
+                for c in clips
+                if isinstance(c, PatternClip)
+                and not c.mute
+                and not _section_muted(c)
+                and float(c.start_beat) < total_beats
+            ]
+            if not live_pattern_clips:
+                continue
+
+            notes: list[NoteEvent] = []
+            cc_events: list[CCEvent] = []
+            pitch_bends: list[PitchBendEvent] = []
+            for pc in live_pattern_clips:
+                follow = bool(pc.follow_chords or track.follow_chords)
+                n, cc, bends = expand_pattern_clip(
+                    pc,
+                    chord_lane=self.playlist.chord_lane if follow else None,
+                    follow_chords=follow,
+                    track_name=track.name,
+                    meter_map=tl.meter_map,
+                )
+                notes.extend(e for e in n if float(e.start_beat) < total_beats)
+                cc_events.extend(e for e in cc if float(e.beat) < total_beats)
+                pitch_bends.extend(e for e in bends if float(e.beat) < total_beats)
+
+            if notes or cc_events or pitch_bends:
+                notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+                cc_events.sort(key=lambda e: (e.beat, e.channel, e.controller))
+                pitch_bends.sort(key=lambda e: (e.beat, e.channel))
+                tracks_notes[track.name] = notes
+                if cc_events:
+                    tracks_cc[track.name] = cc_events
+                if pitch_bends:
+                    tracks_bends[track.name] = pitch_bends
+
+        resolved_keys: list[KeySignatureEvent | tuple[float, str]] | None = (
+            list(key_signatures) if key_signatures is not None else None
+        )
+        if resolved_keys is None and self.playlist.key_map.markers:
+            import mido
+
+            derived_keys: list[KeySignatureEvent] = []
+            for marker in self.playlist.key_map.markers:
+                if float(marker.start_beat) >= total_beats:
+                    continue
+                mode_l = marker.mode.strip().lower()
+                if mode_l in ("major", "ionian"):
+                    key_str = marker.tonic
+                elif mode_l in ("minor", "aeolian", "natural_minor"):
+                    key_str = f"{marker.tonic}m"
+                else:
+                    continue
+                try:
+                    mido.MetaMessage("key_signature", key=key_str, time=0)
+                except ValueError:
+                    continue
+                derived_keys.append(
+                    KeySignatureEvent(key=key_str, beat=float(marker.start_beat))
+                )
+            if derived_keys:
+                resolved_keys = derived_keys
+
+        return _export_midi_file(
+            tracks_notes,
+            path,
+            bpm=self.bpm,
+            beats_per_bar=self.beats_per_bar,
+            ticks_per_beat=ticks_per_beat,
+            tempo_points=self.tempo_points or None,
+            tempo_step_beats=tempo_step_beats,
+            cc_events=tracks_cc or None,
+            pitch_bends=tracks_bends or None,
+            program_changes=program_changes,
+            key_signatures=resolved_keys,
+            meter_map=self.meter_map,
+        )
 
     def add_bus(
         self,

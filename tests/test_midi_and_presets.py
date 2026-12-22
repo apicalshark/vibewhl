@@ -329,3 +329,351 @@ def test_midi_review_edge_cases(tmp_path: Path) -> None:
     # 250 beats @ 120 BPM (0.5s) + 250 beats @ 60 BPM (1.0s) = 375.0s
     assert big_tl.beats_to_seconds(500.0) == pytest.approx(375.0, abs=1e-6)
     assert big_tl.beats_to_seconds(2.0) == pytest.approx(1.5, abs=1e-6)
+
+
+def test_midi_expression_and_multimeter_import_and_roundtrip(tmp_path: Path) -> None:
+    import mido
+    import pytest
+
+    from vibewhl import (
+        CCEvent,
+        KeySignatureEvent,
+        MeterChange,
+        MeterMap,
+        PitchBendEvent,
+        ProgramChangeEvent,
+    )
+
+    tpb = 480
+    mid = mido.MidiFile(type=1, ticks_per_beat=tpb)
+
+    # Conductor track: 7/8 at bar 0 (beat 0.0) -> 4/4 at bar 2 (beat 7.0),
+    # key signatures Am at beat 0.0 and C at beat 7.0, tempo 120 -> 140 at beat 7.0
+    meta = mido.MidiTrack()
+    meta.append(mido.MetaMessage("time_signature", numerator=7, denominator=8, time=0))
+    meta.append(mido.MetaMessage("key_signature", key="Am", time=0))
+    meta.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(120.0), time=0))
+    meta.append(
+        mido.MetaMessage("time_signature", numerator=4, denominator=4, time=7 * tpb)
+    )
+    meta.append(mido.MetaMessage("key_signature", key="C", time=0))
+    meta.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(140.0), time=0))
+    meta.append(mido.MetaMessage("end_of_track", time=0))
+    mid.tracks.append(meta)
+
+    # Track 1: notes + CC64 + CC11 + pitchwheel + program_change
+    piano = mido.MidiTrack()
+    piano.append(mido.MetaMessage("track_name", name="piano", time=0))
+    piano.append(mido.Message("program_change", channel=0, program=4, time=0))
+    piano.append(mido.Message("control_change", channel=0, control=64, value=127, time=0))
+    piano.append(mido.Message("control_change", channel=0, control=11, value=72, time=0))
+    piano.append(mido.Message("pitchwheel", channel=0, pitch=4096, time=0))
+    piano.append(mido.Message("note_on", channel=0, note=60, velocity=100, time=0))
+    piano.append(mido.Message("control_change", channel=0, control=11, value=118, time=2 * tpb))
+    piano.append(mido.Message("pitchwheel", channel=0, pitch=-4096, time=tpb))
+    piano.append(mido.Message("note_off", channel=0, note=60, velocity=0, time=tpb))
+    piano.append(mido.Message("control_change", channel=0, control=64, value=0, time=0))
+    piano.append(mido.MetaMessage("end_of_track", time=0))
+    mid.tracks.append(piano)
+
+    # Track 2: expression/program-change only (no notes) — must be retained
+    ctrl_only = mido.MidiTrack()
+    ctrl_only.append(mido.MetaMessage("track_name", name="automation_lane", time=0))
+    ctrl_only.append(mido.Message("program_change", channel=2, program=48, time=0))
+    ctrl_only.append(mido.Message("control_change", channel=2, control=11, value=90, time=tpb))
+    ctrl_only.append(mido.Message("pitchwheel", channel=2, pitch=2048, time=tpb))
+    ctrl_only.append(mido.MetaMessage("end_of_track", time=0))
+    mid.tracks.append(ctrl_only)
+
+    src_path = tmp_path / "expressive_78_44.mid"
+    mid.save(str(src_path))
+
+    parsed = import_midi(src_path, bend_range=2.0)
+    assert parsed.beats_per_bar == 7
+    assert parsed.meter_map is not None
+    assert parsed.meter_map.changes == (
+        MeterChange(bar=0, numerator=7, denominator=8),
+        MeterChange(bar=2, numerator=4, denominator=4),
+    )
+    assert parsed.key_signatures == [
+        KeySignatureEvent(key="Am", beat=0.0),
+        KeySignatureEvent(key="C", beat=7.0),
+    ]
+
+    tl = parsed.to_timeline()
+    assert tl.meter_map == parsed.meter_map
+    assert tl.bar_beat_to_beats(2, 0.0) == pytest.approx(7.0)
+    assert tl.bar_beat_to_beats(3, 0.0) == pytest.approx(11.0)
+
+    assert set(parsed.tracks) == {"piano", "automation_lane"}
+    assert parsed.tracks["automation_lane"] == []
+    assert len(parsed.tracks["piano"]) == 1
+    assert parsed.cc_events["piano"] == [
+        CCEvent(controller=11, value=72, beat=0.0, channel=0),
+        CCEvent(controller=64, value=127, beat=0.0, channel=0),
+        CCEvent(controller=11, value=118, beat=2.0, channel=0),
+        CCEvent(controller=64, value=0, beat=4.0, channel=0),
+    ]
+    assert parsed.program_changes["piano"] == [
+        ProgramChangeEvent(program=4, beat=0.0, channel=0)
+    ]
+    assert parsed.program_changes["automation_lane"] == [
+        ProgramChangeEvent(program=48, beat=0.0, channel=2)
+    ]
+    assert len(parsed.pitch_bends["piano"]) == 2
+    assert parsed.pitch_bends["piano"][0].semitones == pytest.approx(1.0, abs=1e-3)
+    assert parsed.pitch_bends["piano"][1].semitones == pytest.approx(-1.0, abs=1e-3)
+    assert parsed.pitch_bends["automation_lane"][0].semitones == pytest.approx(
+        0.5, abs=1e-3
+    )
+
+    # Full round-trip via export_midi -> import_midi (including out-of-range bend clamping)
+    clamped_bends = {
+        "piano": [
+            *parsed.pitch_bends["piano"],
+            PitchBendEvent(semitones=6.0, beat=5.0, channel=0, bend_range=2.0),
+            PitchBendEvent(semitones=-6.0, beat=6.0, channel=0, bend_range=2.0),
+        ],
+        "automation_lane": parsed.pitch_bends["automation_lane"],
+    }
+    rt_path = export_midi(
+        parsed.tracks,
+        tmp_path / "roundtrip.mid",
+        bpm=parsed.bpm,
+        beats_per_bar=parsed.beats_per_bar,
+        tempo_points=parsed.tempo_points,
+        cc_events=parsed.cc_events,
+        pitch_bends=clamped_bends,
+        program_changes=parsed.program_changes,
+        key_signatures=parsed.key_signatures,
+        meter_map=parsed.meter_map,
+    )
+    reimported = import_midi(rt_path, bend_range=2.0)
+
+    assert reimported.meter_map == MeterMap(
+        changes=(
+            MeterChange(bar=0, numerator=7, denominator=8),
+            MeterChange(bar=2, numerator=4, denominator=4),
+        )
+    )
+    assert reimported.key_signatures == parsed.key_signatures
+    assert reimported.program_changes == parsed.program_changes
+    assert reimported.cc_events == parsed.cc_events
+    assert set(reimported.tracks) == {"piano", "automation_lane"}
+    assert len(reimported.tracks["piano"]) == 1
+    assert reimported.tracks["piano"][0].start_beat == pytest.approx(0.0)
+    assert reimported.tracks["piano"][0].duration_beats == pytest.approx(4.0)
+    # Clamped pitch bends round-trip to +/- bend_range
+    assert reimported.pitch_bends["piano"][2].semitones == pytest.approx(2.0, abs=1e-3)
+    assert reimported.pitch_bends["piano"][3].semitones == pytest.approx(-2.0, abs=1e-3)
+
+
+def test_midi_deterministic_ordering_and_meter_guardrails(tmp_path: Path) -> None:
+    import mido
+    import pytest
+
+    from vibewhl import (
+        CCEvent,
+        KeySignatureEvent,
+        MeterChange,
+        MeterMap,
+        PitchBendEvent,
+        ProgramChangeEvent,
+    )
+
+    # 1. Deterministic ordering at identical tick (beat 1.0):
+    # note_off -> program_change -> control_change -> pitchwheel -> note_on
+    notes = [
+        NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100),
+        NoteEvent(pitch=64, start_beat=1.0, duration_beats=1.0, velocity=100),
+    ]
+    out_path = export_midi(
+        {"lead": notes},
+        tmp_path / "ordered.mid",
+        bpm=120.0,
+        tempo_points=[(0.0, 120.0), (4.0, 120.0), (4.0, 100.0)],
+        cc_events={"lead": [CCEvent(controller=11, value=100, beat=1.0, channel=0)]},
+        pitch_bends={
+            "lead": [PitchBendEvent(semitones=0.5, beat=1.0, channel=0, bend_range=2.0)]
+        },
+        program_changes={"lead": [ProgramChangeEvent(program=12, beat=1.0, channel=0)]},
+        key_signatures=[KeySignatureEvent(key="D", beat=4.0)],
+        meter_map=MeterMap(changes=[(0, 4, 4), (1, 3, 4)]),
+    )
+    mid = mido.MidiFile(str(out_path))
+    tpb = mid.ticks_per_beat
+
+    # Conductor track at beat 4.0 (bar 1 in 4/4): time_signature -> key_signature -> set_tempo
+    meta_at_4: list[str] = []
+    abs_tick = 0
+    for msg in mid.tracks[0]:
+        abs_tick += msg.time
+        if abs_tick == 4 * tpb and msg.type != "end_of_track":
+            meta_at_4.append(msg.type)
+    assert meta_at_4 == ["time_signature", "key_signature", "set_tempo"]
+
+    # Channel track at beat 1.0: note_off -> program_change -> control_change -> pitchwheel -> note_on
+    events_at_1: list[str] = []
+    abs_tick = 0
+    for msg in mid.tracks[1]:
+        abs_tick += msg.time
+        if not msg.is_meta and abs_tick == tpb:
+            events_at_1.append(msg.type)
+    assert events_at_1 == [
+        "note_off",
+        "program_change",
+        "control_change",
+        "pitchwheel",
+        "note_on",
+    ]
+
+    # 2. Unsupported MIDI denominator (64) raises ValueError in strict mode and falls back in non-strict mode
+    bad_mid = mido.MidiFile(type=1, ticks_per_beat=480)
+    bad_meta = mido.MidiTrack()
+    bad_meta.append(mido.MetaMessage("time_signature", numerator=5, denominator=64, time=0))
+    bad_meta.append(mido.MetaMessage("end_of_track", time=0))
+    bad_mid.tracks.append(bad_meta)
+    bad_path = tmp_path / "denom64.mid"
+    bad_mid.save(str(bad_path))
+
+    with pytest.raises(ValueError, match="Unsupported MIDI time signature"):
+        import_midi(bad_path, strict_meter=True)
+
+    fallback = import_midi(bad_path, strict_meter=False)
+    assert fallback.meter_map is not None
+    assert fallback.meter_map.changes == (MeterChange(bar=0, numerator=5, denominator=32),)
+
+    # 3. Mid-bar time signature maps deterministically without crashing MeterMap on duplicate bars
+    midbar = mido.MidiFile(type=1, ticks_per_beat=480)
+    mb_meta = mido.MidiTrack()
+    mb_meta.append(mido.MetaMessage("time_signature", numerator=4, denominator=4, time=0))
+    # Beat 1.0 (< half of 4/4 bar) snaps to bar 0 without duplicate-bar crash
+    mb_meta.append(mido.MetaMessage("time_signature", numerator=3, denominator=4, time=480))
+    # Beat 4.0 (3.0 beats later = 1 bar of 3/4) snaps to bar 1
+    mb_meta.append(mido.MetaMessage("time_signature", numerator=5, denominator=4, time=3 * 480))
+    mb_meta.append(mido.MetaMessage("end_of_track", time=0))
+    midbar.tracks.append(mb_meta)
+    mb_path = tmp_path / "midbar.mid"
+    midbar.save(str(mb_path))
+
+    parsed_mb = import_midi(mb_path)
+    assert parsed_mb.meter_map == MeterMap(
+        changes=(
+            MeterChange(bar=0, numerator=3, denominator=4),
+            MeterChange(bar=1, numerator=5, denominator=4),
+        )
+    )
+
+
+def test_session_meter_map_and_export_midi_roundtrip(tmp_path: Path) -> None:
+    import pytest
+
+    from vibewhl import (
+        AudioBuffer,
+        AudioClip,
+        CCEvent,
+        MeterChange,
+        MeterMap,
+        Pattern,
+        PatternClip,
+        PitchBendEvent,
+    )
+
+    mmap = MeterMap(
+        changes=(
+            MeterChange(bar=0, numerator=7, denominator=8),
+            MeterChange(bar=2, numerator=4, denominator=4),
+        )
+    )
+    sess = Session(
+        bpm=120.0,
+        bars=4.0,
+        beats_per_bar=7,
+        tempo_points=[(0.0, 120.0), (7.0, 120.0), (7.0, 132.0)],
+        meter_map=mmap,
+    )
+    assert sess.timeline.meter_map == mmap
+    # 2 bars of 7/8 (7.0 beats) + 2 bars of 4/4 (8.0 beats) = 15.0 beats
+    assert sess.timeline.bar_beat_to_beats(4, 0.0) == pytest.approx(15.0)
+
+    # Sections: active section 0..7, muted section 7..11, active section 11..15
+    sess.playlist.sections.add_section("part_a", start_beat=0.0, length_beats=7.0)
+    sess.playlist.sections.add_section(
+        "muted_bridge", start_beat=7.0, length_beats=4.0, mute=True
+    )
+    sess.playlist.sections.add_section("part_b", start_beat=11.0, length_beats=4.0)
+
+    lead_pat = Pattern(
+        name="lead_phrase",
+        notes=[
+            NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.5, velocity=100),
+            NoteEvent(pitch=67, start_beat=2.0, duration_beats=1.5, velocity=105),
+        ],
+        cc_events=[
+            CCEvent(controller=64, value=127, beat=0.0, channel=0),
+            CCEvent(controller=11, value=110, beat=1.0, channel=0),
+            CCEvent(controller=64, value=0, beat=3.0, channel=0),
+        ],
+        pitch_bends=[
+            PitchBendEvent(semitones=1.0, beat=0.5, channel=0, bend_range=2.0),
+            PitchBendEvent(semitones=0.0, beat=1.5, channel=0, bend_range=2.0),
+        ],
+    )
+    bass_pat = Pattern(
+        name="bass_line",
+        notes=[
+            NoteEvent(pitch=36, start_beat=0.0, duration_beats=2.0, velocity=112, channel=1)
+        ],
+    )
+
+    sess.add_track(
+        "lead",
+        clips=[
+            PatternClip(pattern=lead_pat, start_beat=0.0),
+            # Muted clip — must be omitted
+            PatternClip(pattern=lead_pat, start_beat=3.5, mute=True),
+            # Clip in muted section — must be omitted
+            PatternClip(pattern=lead_pat, start_beat=7.0),
+            # Active clip in part_b — must be included
+            PatternClip(pattern=lead_pat, start_beat=11.0),
+        ],
+    )
+    sess.add_track(
+        "bass",
+        clips=[PatternClip(pattern=bass_pat, start_beat=0.0)],
+    )
+    # Audio-only track — must be omitted from Standard MIDI export
+    sess.add_track(
+        "fx_audio",
+        clips=[AudioClip(source=AudioBuffer.silence(4800), start_beat=0.0)],
+    )
+
+    mid_path = sess.export_midi(tmp_path / "session_export.mid")
+    assert mid_path.exists()
+
+    parsed = import_midi(mid_path)
+    assert set(parsed.tracks) == {"lead", "bass"}
+    assert "fx_audio" not in parsed.tracks
+    assert parsed.meter_map == mmap
+    assert [b for b, _ in parsed.tempo_points] == [0.0, 7.0, 7.0]
+    assert [t for _, t in parsed.tempo_points] == pytest.approx(
+        [120.0, 120.0, 132.0], abs=0.1
+    )
+
+    # Lead should only have notes from clips at beat 0.0 and 11.0 (not 3.5 or 7.0)
+    lead_starts = [round(n.start_beat, 3) for n in parsed.tracks["lead"]]
+    assert lead_starts == [0.0, 2.0, 11.0, 13.0]
+    lead_cc_beats = [(cc.controller, cc.value, round(cc.beat, 3)) for cc in parsed.cc_events["lead"]]
+    assert lead_cc_beats == [
+        (64, 127, 0.0),
+        (11, 110, 1.0),
+        (64, 0, 3.0),
+        (64, 127, 11.0),
+        (11, 110, 12.0),
+        (64, 0, 14.0),
+    ]
+    assert len(parsed.pitch_bends["lead"]) == 4
+    assert parsed.pitch_bends["lead"][0].semitones == pytest.approx(1.0, abs=1e-3)
+    assert parsed.pitch_bends["lead"][2].beat == pytest.approx(11.5, abs=1e-3)
+    assert len(parsed.tracks["bass"]) == 1
+    assert parsed.tracks["bass"][0].channel == 1
