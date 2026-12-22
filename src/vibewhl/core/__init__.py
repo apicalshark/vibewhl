@@ -12,6 +12,12 @@ from vibewhl.core.automation import (
 )
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import effect_catalog, instrument_catalog
+from vibewhl.core.export import (
+    ExportConfig,
+    ExportFormat,
+    ExportMetadata,
+    read_audio_metadata,
+)
 from vibewhl.core.interchange import InterchangeIssue, InterchangeReport
 from vibewhl.core.meter import (
     VALID_DENOMINATORS,
@@ -101,6 +107,9 @@ __all__ = [
     "ChordLane",
     "Clip",
     "EnvelopeFollower",
+    "ExportConfig",
+    "ExportFormat",
+    "ExportMetadata",
     "InterchangeIssue",
     "InterchangeReport",
     "JointStereoSMSModel",
@@ -150,6 +159,7 @@ __all__ = [
     "instrument_catalog",
     "mrstft_mel_loss",
     "note_value_to_beats",
+    "read_audio_metadata",
     "reverse_engineer_mix",
     "stereo_metrics",
     "synthesize_joint_stereo_sms",

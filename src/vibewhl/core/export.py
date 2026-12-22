@@ -1,0 +1,1131 @@
+"""Unified multi-format audio export with resampling, TPDF dithering, and metadata."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import math
+import re
+import shutil
+import struct
+import subprocess
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import pedalboard.io as pb_io
+import soundfile as sf
+import soxr
+
+if TYPE_CHECKING:
+    from vibewhl.core.buffer import AudioBuffer
+
+SAMPLE_RATE: int = 48000
+CHANNELS: int = 2
+
+_MIN_SAMPLE_RATE: int = 8000
+_MAX_SAMPLE_RATE: int = 192000
+
+_MP3_VALID_SAMPLE_RATES: frozenset[int] = frozenset(
+    {8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000}
+)
+_MP3_VALID_CBR_KBPS: frozenset[int] = frozenset(
+    {32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320}
+)
+_OGG_VALID_KBPS: frozenset[int] = frozenset(
+    {64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 500}
+)
+_PEDALBOARD_NAMED_QUALITIES: frozenset[str] = frozenset(
+    {"best", "worst", "fastest", "slowest"}
+)
+_METADATA_KEYS: frozenset[str] = frozenset({"title", "artist", "album", "comment", "bpm"})
+
+_EXTENSION_TO_FORMAT: dict[str, str] = {
+    ".wav": "wav",
+    ".flac": "flac",
+    ".mp3": "mp3",
+    ".ogg": "ogg",
+    ".aif": "aiff",
+    ".aiff": "aiff",
+    ".m4a": "m4a",
+}
+
+_LOSSLESS_FORMATS: frozenset[str] = frozenset({"wav", "flac", "aiff"})
+_LOSSY_FORMATS: frozenset[str] = frozenset({"mp3", "ogg", "m4a"})
+
+_BITRATE_RE = re.compile(r"^\s*(\d+)\s*(?:k|kbps)?\s*$", re.IGNORECASE)
+_VBR_RE = re.compile(r"^\s*v([0-9])\s*$", re.IGNORECASE)
+
+
+class ExportFormat(str, Enum):
+    """Supported audio export container formats."""
+
+    WAV = "wav"
+    FLAC = "flac"
+    MP3 = "mp3"
+    OGG = "ogg"
+    AIFF = "aiff"
+    M4A = "m4a"
+
+    @classmethod
+    def parse(cls, value: ExportFormat | str) -> ExportFormat:
+        """Parse a format enum or case-insensitive string (e.g. 'wav', 'aif', 'MP3')."""
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, str):
+            raise TypeError(f"Unsupported export format: {value!r}")
+        norm = value.strip().lower().lstrip(".")
+        if norm == "aif":
+            norm = "aiff"
+        try:
+            return cls(norm)
+        except ValueError as exc:
+            supported = ", ".join(fmt.value for fmt in cls)
+            raise ValueError(
+                f"Unsupported export format {value!r}. Supported formats: {supported}."
+            ) from exc
+
+    @classmethod
+    def from_path(cls, path: str | Path) -> ExportFormat:
+        """Infer ExportFormat from a file path extension."""
+        suffix = Path(path).suffix.lower()
+        fmt_str = _EXTENSION_TO_FORMAT.get(suffix)
+        if fmt_str is None:
+            supported = ", ".join(sorted(_EXTENSION_TO_FORMAT))
+            raise ValueError(
+                f"Cannot infer export format from extension {suffix!r} on {str(path)!r}. "
+                f"Pass format=... explicitly or use a supported extension ({supported})."
+            )
+        return cls(fmt_str)
+
+
+@dataclass(frozen=True)
+class ExportMetadata:
+    """Container metadata tags written to exported audio files."""
+
+    title: str | None = None
+    artist: str | None = None
+    album: str | None = None
+    comment: str | None = None
+    bpm: float | int | str | None = None
+
+    def __post_init__(self) -> None:
+        for field_name in ("title", "artist", "album", "comment"):
+            val = getattr(self, field_name)
+            if val is not None and not isinstance(val, str):
+                raise ValueError(f"Metadata field {field_name!r} must be a string, got {type(val).__name__}")
+        if self.bpm is not None:
+            _format_bpm(self.bpm)
+
+    @classmethod
+    def coerce(cls, value: ExportMetadata | Mapping[str, Any] | None) -> ExportMetadata | None:
+        """Coerce an ExportMetadata instance or dict-like mapping into ExportMetadata."""
+        if value is None:
+            return None
+        if isinstance(value, cls):
+            return value
+        if isinstance(value, Mapping):
+            unknown = set(value.keys()) - _METADATA_KEYS
+            if unknown:
+                raise ValueError(
+                    f"Unsupported metadata field(s): {sorted(unknown)}. "
+                    f"Supported fields: {sorted(_METADATA_KEYS)}."
+                )
+            return cls(
+                title=value.get("title"),
+                artist=value.get("artist"),
+                album=value.get("album"),
+                comment=value.get("comment"),
+                bpm=value.get("bpm"),
+            )
+        raise ValueError(
+            f"metadata must be ExportMetadata, mapping, or None; got {type(value).__name__}"
+        )
+
+    def merged_with_defaults(
+        self,
+        *,
+        title: str | None = None,
+        bpm: float | str | None = None,
+    ) -> ExportMetadata:
+        """Return a copy filling in unset title/bpm from defaults."""
+        return ExportMetadata(
+            title=self.title if self.title is not None else title,
+            artist=self.artist,
+            album=self.album,
+            comment=self.comment,
+            bpm=self.bpm if self.bpm is not None else bpm,
+        )
+
+    def to_tag_dict(self) -> dict[str, str]:
+        """Return non-empty string tags keyed by lowercase field name."""
+        tags: dict[str, str] = {}
+        if self.title is not None:
+            tags["title"] = self.title
+        if self.artist is not None:
+            tags["artist"] = self.artist
+        if self.album is not None:
+            tags["album"] = self.album
+        if self.comment is not None:
+            tags["comment"] = self.comment
+        if self.bpm is not None:
+            tags["bpm"] = _format_bpm(self.bpm)
+        return tags
+
+
+def _format_bpm(bpm: float | str) -> str:
+    """Validate and format a BPM value as a clean numeric string."""
+    if isinstance(bpm, bool):
+        raise TypeError(f"Invalid BPM value: {bpm!r}")
+    try:
+        numeric = float(bpm)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid BPM value: {bpm!r}") from exc
+    if not math.isfinite(numeric) or numeric <= 0.0:
+        raise ValueError(f"BPM must be a positive finite number, got {bpm!r}")
+    if numeric.is_integer():
+        return str(int(numeric))
+    return f"{numeric:g}"
+
+
+def _validate_sample_rate(sample_rate: int, fmt: ExportFormat) -> int:
+    if isinstance(sample_rate, bool) or not isinstance(sample_rate, int):
+        raise TypeError(f"sample_rate must be an integer, got {sample_rate!r}")
+    if sample_rate < _MIN_SAMPLE_RATE or sample_rate > _MAX_SAMPLE_RATE:
+        raise ValueError(
+            f"sample_rate must be between {_MIN_SAMPLE_RATE} and {_MAX_SAMPLE_RATE} Hz, "
+            f"got {sample_rate}"
+        )
+    if fmt == ExportFormat.MP3 and sample_rate not in _MP3_VALID_SAMPLE_RATES:
+        valid = ", ".join(str(r) for r in sorted(_MP3_VALID_SAMPLE_RATES))
+        raise ValueError(
+            f"MP3 does not support sample_rate={sample_rate}. Supported MP3 rates: {valid}."
+        )
+    return sample_rate
+
+
+def _resolve_bit_depth_subtype(
+    bit_depth: int | str | None,
+    fmt: ExportFormat,
+) -> str | None:
+    """Validate bit_depth for `fmt` and return soundfile subtype (or None for lossy)."""
+    if fmt.value in _LOSSY_FORMATS:
+        if bit_depth is not None:
+            raise ValueError(
+                f"bit_depth={bit_depth!r} is not supported for lossy format {fmt.value!r}."
+            )
+        return None
+
+    if bit_depth is None:
+        return "PCM_24"
+
+    if isinstance(bit_depth, bool):
+        raise TypeError(f"Invalid bit_depth: {bit_depth!r}")
+
+    if isinstance(bit_depth, int):
+        mapping = {16: "PCM_16", 24: "PCM_24", 32: "FLOAT"}
+        subtype = mapping.get(bit_depth)
+    elif isinstance(bit_depth, str):
+        norm = bit_depth.strip().upper()
+        mapping_str = {
+            "16": "PCM_16",
+            "PCM_16": "PCM_16",
+            "INT16": "PCM_16",
+            "24": "PCM_24",
+            "PCM_24": "PCM_24",
+            "INT24": "PCM_24",
+            "32": "FLOAT",
+            "FLOAT": "FLOAT",
+            "FLOAT32": "FLOAT",
+            "32F": "FLOAT",
+        }
+        subtype = mapping_str.get(norm)
+    else:
+        subtype = None
+
+    if subtype is None:
+        raise ValueError(
+            f"Unsupported bit_depth={bit_depth!r} for format {fmt.value!r}. "
+            "Use 16 ('PCM_16'), 24 ('PCM_24'), or 32 ('FLOAT' / 'float32')."
+        )
+
+    if fmt == ExportFormat.FLAC and subtype == "FLOAT":
+        raise ValueError(
+            "FLAC only supports 16-bit ('PCM_16') and 24-bit ('PCM_24') integer PCM; "
+            "32-bit float is not supported."
+        )
+    return subtype
+
+
+def _resolve_lossy_quality(
+    quality: str | float | None,
+    fmt: ExportFormat,
+) -> str | int | None:
+    """Validate and normalize lossy quality/bitrate for MP3, OGG, or M4A."""
+    if fmt.value in _LOSSLESS_FORMATS:
+        if quality is not None:
+            raise ValueError(
+                f"quality/bitrate={quality!r} is not supported for lossless format {fmt.value!r}."
+            )
+        return None
+
+    if fmt == ExportFormat.MP3:
+        if quality is None:
+            return "320 kbps"
+        if isinstance(quality, bool):
+            raise ValueError(f"Invalid MP3 quality: {quality!r}")
+        if isinstance(quality, (int, float)):
+            kbps = int(quality)
+            if float(quality) != float(kbps) or kbps not in _MP3_VALID_CBR_KBPS:
+                valid = ", ".join(str(b) for b in sorted(_MP3_VALID_CBR_KBPS))
+                raise ValueError(
+                    f"Unsupported MP3 bitrate {quality!r}. Valid CBR bitrates (kbps): {valid}."
+                )
+            return f"{kbps} kbps"
+        if isinstance(quality, str):
+            low = quality.strip().lower()
+            if low in _PEDALBOARD_NAMED_QUALITIES:
+                return low
+            vbr_m = _VBR_RE.match(quality)
+            if vbr_m:
+                return f"V{vbr_m.group(1)}"
+            br_m = _BITRATE_RE.match(quality)
+            if br_m:
+                kbps = int(br_m.group(1))
+                if kbps not in _MP3_VALID_CBR_KBPS:
+                    valid = ", ".join(str(b) for b in sorted(_MP3_VALID_CBR_KBPS))
+                    raise ValueError(
+                        f"Unsupported MP3 bitrate {quality!r}. Valid CBR bitrates (kbps): {valid}."
+                    )
+                return f"{kbps} kbps"
+        raise ValueError(
+            f"Unsupported MP3 quality {quality!r}. Use a CBR bitrate (e.g. 128, 320, '320k'), "
+            "a VBR preset ('V0'-'V9'), or 'best'/'worst'/'fastest'/'slowest'."
+        )
+
+    if fmt == ExportFormat.OGG:
+        if quality is None:
+            return "192 kbps"
+        if isinstance(quality, bool):
+            raise ValueError(f"Invalid OGG quality: {quality!r}")
+        if isinstance(quality, (int, float)):
+            kbps = int(quality)
+            if float(quality) != float(kbps) or kbps not in _OGG_VALID_KBPS:
+                valid = ", ".join(str(b) for b in sorted(_OGG_VALID_KBPS))
+                raise ValueError(
+                    f"Unsupported OGG bitrate {quality!r}. Valid bitrates (kbps): {valid}."
+                )
+            return f"{kbps} kbps"
+        if isinstance(quality, str):
+            low = quality.strip().lower()
+            if low in _PEDALBOARD_NAMED_QUALITIES:
+                return low
+            br_m = _BITRATE_RE.match(quality)
+            if br_m:
+                kbps = int(br_m.group(1))
+                if kbps not in _OGG_VALID_KBPS:
+                    valid = ", ".join(str(b) for b in sorted(_OGG_VALID_KBPS))
+                    raise ValueError(
+                        f"Unsupported OGG bitrate {quality!r}. Valid bitrates (kbps): {valid}."
+                    )
+                return f"{kbps} kbps"
+        raise ValueError(
+            f"Unsupported OGG quality {quality!r}. Use a bitrate (e.g. 128, '192k', 320) "
+            "or 'best'/'worst'/'fastest'/'slowest'."
+        )
+
+    if fmt == ExportFormat.M4A:
+        if quality is None:
+            return "320k"
+        if isinstance(quality, bool):
+            raise ValueError(f"Invalid M4A bitrate: {quality!r}")
+        if isinstance(quality, (int, float)):
+            kbps = int(quality)
+            if kbps <= 0 or float(quality) != float(kbps):
+                raise ValueError(f"Invalid M4A bitrate: {quality!r}")
+            return f"{kbps}k"
+        if isinstance(quality, str):
+            stripped = quality.strip()
+            if not stripped or stripped.startswith("-"):
+                raise ValueError(f"Invalid M4A bitrate: {quality!r}")
+            br_m = _BITRATE_RE.match(stripped)
+            if br_m:
+                kbps = int(br_m.group(1))
+                if kbps <= 0:
+                    raise ValueError(f"Invalid M4A bitrate: {quality!r}")
+                return f"{kbps}k"
+        raise ValueError(
+            f"Invalid M4A bitrate {quality!r}. Use a positive bitrate like '192k', '320k', or 256."
+        )
+
+    raise ValueError(f"Unsupported export format: {fmt!r}")
+
+
+def _validate_filename(filename: str | None) -> str | None:
+    if filename is None:
+        return None
+    if not isinstance(filename, str) or not filename.strip():
+        raise ValueError(f"Invalid export filename: {filename!r}")
+    p = Path(filename)
+    if p.is_absolute() or p.name != filename or filename in (".", ".."):
+        raise ValueError(
+            f"Export filename must be a plain filename without directory components: {filename!r}"
+        )
+    return filename
+
+
+@dataclass(frozen=True)
+class ExportConfig:
+    """Configuration for exporting an audio file or Session.render() output."""
+
+    format: ExportFormat | str = ExportFormat.WAV
+    sample_rate: int = SAMPLE_RATE
+    bit_depth: int | str | None = None
+    quality: str | int | float | None = None
+    dither: bool = True
+    dither_seed: int | None = None
+    metadata: ExportMetadata | Mapping[str, Any] | None = None
+    filename: str | None = None
+    include_stems: bool = False
+    include_bus_stems: bool = False
+
+    def __post_init__(self) -> None:
+        fmt = ExportFormat.parse(self.format)
+        object.__setattr__(self, "format", fmt)
+        _validate_sample_rate(self.sample_rate, fmt)
+        _resolve_bit_depth_subtype(self.bit_depth, fmt)
+        _resolve_lossy_quality(self.quality, fmt)
+        if not isinstance(self.dither, bool):
+            raise TypeError(f"dither must be a bool, got {type(self.dither).__name__}")
+        if self.dither_seed is not None and (
+            isinstance(self.dither_seed, bool) or not isinstance(self.dither_seed, int)
+        ):
+            raise ValueError(f"dither_seed must be an int or None, got {self.dither_seed!r}")
+        coerced_meta = ExportMetadata.coerce(self.metadata)
+        object.__setattr__(self, "metadata", coerced_meta)
+        _validate_filename(self.filename)
+
+    @property
+    def resolved_subtype(self) -> str | None:
+        """Resolved soundfile subtype for lossless formats, or None for lossy formats."""
+        return _resolve_bit_depth_subtype(self.bit_depth, ExportFormat.parse(self.format))
+
+    @property
+    def resolved_quality(self) -> str | int | None:
+        """Resolved normalized quality/bitrate for lossy formats, or None for lossless."""
+        return _resolve_lossy_quality(self.quality, ExportFormat.parse(self.format))
+
+
+def apply_tpdf_dither(
+    frames: np.ndarray,
+    *,
+    bit_depth: int = 16,
+    seed: int | None = None,
+) -> np.ndarray:
+    """Apply Triangular PDF (TPDF) dither before integer PCM quantization."""
+    if frames.size == 0:
+        return frames.astype(np.float32, copy=True)
+    if bit_depth <= 0:
+        raise ValueError(f"bit_depth must be positive, got {bit_depth}")
+    scale = float(1 << (bit_depth - 1))
+    lsb = 1.0 / scale
+    max_val = (scale - 1.0) / scale
+    rng = np.random.default_rng(seed)
+    noise = (rng.random(frames.shape) - rng.random(frames.shape)) * lsb
+    dithered = np.clip(frames.astype(np.float64) + noise, -1.0, max_val)
+    return np.ascontiguousarray(dithered, dtype=np.float32)
+
+
+def _prepare_frames(
+    buffer: AudioBuffer,
+    *,
+    sample_rate: int,
+    subtype: str | None,
+    dither: bool,
+    dither_seed: int | None,
+) -> np.ndarray:
+    """Return (N, 2) float32 frames resampled to `sample_rate` and optionally TPDF-dithered."""
+    frames = buffer.to_frames_channels()
+    if sample_rate != buffer.sample_rate and frames.shape[0] > 0:
+        frames = np.ascontiguousarray(
+            soxr.resample(frames, buffer.sample_rate, sample_rate, quality="VHQ"),
+            dtype=np.float32,
+        )
+    if subtype == "PCM_16" and dither and frames.size > 0:
+        frames = apply_tpdf_dither(frames, bit_depth=16, seed=dither_seed)
+    return frames
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python container metadata helpers (ID3v2.3, FLAC Vorbis Comment, OGG)
+# ---------------------------------------------------------------------------
+
+def _build_id3v23(tags: Mapping[str, str]) -> bytes:
+    """Build a standards-compliant ID3v2.3 tag block from lowercase tag keys."""
+    frames = bytearray()
+
+    def _add_text_frame(frame_id: str, value: str) -> None:
+        payload = b"\x01" + value.encode("utf-16")
+        frames.extend(frame_id.encode("ascii"))
+        frames.extend(struct.pack(">I", len(payload)))
+        frames.extend(b"\x00\x00")
+        frames.extend(payload)
+
+    if "title" in tags:
+        _add_text_frame("TIT2", tags["title"])
+    if "artist" in tags:
+        _add_text_frame("TPE1", tags["artist"])
+    if "album" in tags:
+        _add_text_frame("TALB", tags["album"])
+    if "bpm" in tags:
+        _add_text_frame("TBPM", tags["bpm"])
+    if "comment" in tags:
+        # Encoding 0x01 (UTF-16 w/ BOM), language 'eng', empty short descriptor, value
+        payload = b"\x01eng\xff\xfe\x00\x00" + tags["comment"].encode("utf-16")
+        frames.extend(b"COMM")
+        frames.extend(struct.pack(">I", len(payload)))
+        frames.extend(b"\x00\x00")
+        frames.extend(payload)
+
+    if not frames:
+        return b""
+
+    size = len(frames)
+    syncsafe = bytes(
+        [
+            (size >> 21) & 0x7F,
+            (size >> 14) & 0x7F,
+            (size >> 7) & 0x7F,
+            size & 0x7F,
+        ]
+    )
+    return b"ID3\x03\x00\x00" + syncsafe + bytes(frames)
+
+
+def _append_wav_id3_chunk(path: Path, tags: Mapping[str, str]) -> None:
+    """Append an 'id3 ' RIFF chunk to a standard WAV file so TBPM and ID3 tags are preserved."""
+    id3 = _build_id3v23(tags)
+    if not id3:
+        return
+    raw = bytearray(path.read_bytes())
+    if len(raw) < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+        return
+    if len(raw) % 2 == 1:
+        raw.append(0)
+    raw.extend(b"id3 ")
+    raw.extend(struct.pack("<I", len(id3)))
+    raw.extend(id3)
+    if len(id3) % 2 == 1:
+        raw.append(0)
+    struct.pack_into("<I", raw, 4, len(raw) - 8)
+    path.write_bytes(raw)
+
+
+def _build_vorbis_comment_body(vendor: bytes, comments: list[tuple[str, str]]) -> bytes:
+    """Encode a Vorbis Comment payload (vendor string + KEY=VALUE list)."""
+    out = bytearray()
+    out.extend(struct.pack("<I", len(vendor)))
+    out.extend(vendor)
+    out.extend(struct.pack("<I", len(comments)))
+    for key, val in comments:
+        entry = f"{key.upper()}={val}".encode()
+        out.extend(struct.pack("<I", len(entry)))
+        out.extend(entry)
+    return bytes(out)
+
+
+def _inject_flac_vorbis_comments(path: Path, tags: Mapping[str, str]) -> None:
+    """Update or insert a FLAC VORBIS_COMMENT metadata block with all tags (including BPM)."""
+    if not tags:
+        return
+    raw = path.read_bytes()
+    if len(raw) < 8 or raw[:4] != b"fLaC":
+        return
+
+    tag_pairs = [(k.upper(), v) for k, v in tags.items()]
+    tag_keys = {k for k, _ in tag_pairs}
+
+    pos = 4
+    blocks: list[tuple[int, bytes]] = []
+    while pos + 4 <= len(raw):
+        header = raw[pos]
+        is_last = bool(header & 0x80)
+        block_type = header & 0x7F
+        length = int.from_bytes(raw[pos + 1 : pos + 4], "big")
+        pos += 4
+        payload = raw[pos : pos + length]
+        pos += length
+        blocks.append((block_type, payload))
+        if is_last:
+            break
+    audio_frames = raw[pos:]
+
+    found_vc = False
+    new_blocks: list[tuple[int, bytes]] = []
+    for block_type, payload in blocks:
+        if block_type == 4 and not found_vc:
+            found_vc = True
+            vendor = b"vibewhl"
+            existing: list[tuple[str, str]] = []
+            if len(payload) >= 8:
+                vlen = struct.unpack_from("<I", payload, 0)[0]
+                if 4 + vlen + 4 <= len(payload):
+                    vendor = payload[4 : 4 + vlen]
+                    cpos = 4 + vlen
+                    count = struct.unpack_from("<I", payload, cpos)[0]
+                    cpos += 4
+                    for _ in range(count):
+                        if cpos + 4 > len(payload):
+                            break
+                        clen = struct.unpack_from("<I", payload, cpos)[0]
+                        cpos += 4
+                        entry = payload[cpos : cpos + clen].decode("utf-8", errors="replace")
+                        cpos += clen
+                        if "=" in entry:
+                            k, v = entry.split("=", 1)
+                            if k.upper() not in tag_keys:
+                                existing.append((k.upper(), v))
+            new_payload = _build_vorbis_comment_body(vendor, existing + tag_pairs)
+            new_blocks.append((4, new_payload))
+        else:
+            new_blocks.append((block_type, payload))
+
+    if not found_vc:
+        vc_payload = _build_vorbis_comment_body(b"vibewhl", tag_pairs)
+        insert_at = 1 if new_blocks else 0
+        new_blocks.insert(insert_at, (4, vc_payload))
+
+    out = bytearray(b"fLaC")
+    for idx, (block_type, payload) in enumerate(new_blocks):
+        is_last_bit = 0x80 if idx == len(new_blocks) - 1 else 0x00
+        out.append(is_last_bit | (block_type & 0x7F))
+        out.extend(len(payload).to_bytes(3, "big"))
+        out.extend(payload)
+    out.extend(audio_frames)
+    path.write_bytes(out)
+
+
+def _ogg_crc32(data: bytes | bytearray) -> int:
+    """Compute Ogg CRC-32 (polynomial 0x04c11db7, non-reflected, init 0, no final xor)."""
+    crc = 0
+    for byte in data:
+        crc ^= byte << 24
+        for _ in range(8):
+            if crc & 0x80000000:
+                crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF
+            else:
+                crc = (crc << 1) & 0xFFFFFFFF
+    return crc
+
+
+def _lace_packet(length: int) -> list[int]:
+    """Encode an Ogg packet length as lacing values."""
+    full, rem = divmod(length, 255)
+    return [255] * full + [rem]
+
+
+def _build_ogg_page(
+    *,
+    header_type: int,
+    granule: int,
+    serial: int,
+    seqno: int,
+    segments: list[int],
+    body: bytes,
+) -> bytes:
+    header = bytearray(
+        struct.pack(
+            "<4sBBQIIIB",
+            b"OggS",
+            0,
+            header_type,
+            granule,
+            serial,
+            seqno,
+            0,
+            len(segments),
+        )
+    )
+    header.extend(segments)
+    page = header + body
+    crc = _ogg_crc32(page)
+    struct.pack_into("<I", page, 22, crc)
+    return bytes(page)
+
+
+def _inject_ogg_vorbis_comments(data: bytes, tags: Mapping[str, str]) -> bytes:
+    """Rewrite the Vorbis Comment header packet (\\x03vorbis) in an Ogg Vorbis bitstream."""
+    if not tags or len(data) < 27 or data[:4] != b"OggS":
+        return data
+
+    # Parse all Ogg pages
+    pages: list[dict[str, Any]] = []
+    pos = 0
+    while pos + 27 <= len(data) and data[pos : pos + 4] == b"OggS":
+        ver, htype, granule, serial, seqno, _crc, nsegs = struct.unpack_from(
+            "<BBQIIIB", data, pos + 4
+        )
+        if ver != 0:
+            return data
+        seg_start = pos + 27
+        seg_end = seg_start + nsegs
+        segs = list(data[seg_start:seg_end])
+        body_len = sum(segs)
+        body = data[seg_end : seg_end + body_len]
+        pages.append(
+            {
+                "htype": htype,
+                "granule": granule,
+                "serial": serial,
+                "seqno": seqno,
+                "segs": segs,
+                "body": body,
+            }
+        )
+        pos = seg_end + body_len
+
+    if len(pages) < 2:
+        return data
+
+    # Page 1 starts with the Vorbis comment packet (\x03vorbis)
+    p1 = pages[1]
+    body1: bytes = p1["body"]
+    if not body1.startswith(b"\x03vorbis"):
+        return data
+
+    # Find end of the first packet in page 1 using segment lacing
+    comment_pkt_len = 0
+    pkt1_seg_count = 0
+    for seg in p1["segs"]:
+        comment_pkt_len += seg
+        pkt1_seg_count += 1
+        if seg < 255:
+            break
+
+    old_comment_pkt = body1[:comment_pkt_len]
+    rest_body = body1[comment_pkt_len:]
+    rest_segs = p1["segs"][pkt1_seg_count:]
+
+    # Preserve vendor string from existing comment packet if present
+    vendor = b"vibewhl"
+    if len(old_comment_pkt) >= 11:
+        vlen = struct.unpack_from("<I", old_comment_pkt, 7)[0]
+        if 11 + vlen <= len(old_comment_pkt):
+            vendor = old_comment_pkt[11 : 11 + vlen]
+
+    tag_pairs = [(k.upper(), v) for k, v in tags.items()]
+    new_comment_pkt = (
+        b"\x03vorbis" + _build_vorbis_comment_body(vendor, tag_pairs) + b"\x01"
+    )
+    new_comment_segs = _lace_packet(len(new_comment_pkt))
+
+    rebuilt_pages: list[bytes] = []
+    # Page 0 unchanged
+    p0 = pages[0]
+    rebuilt_pages.append(
+        _build_ogg_page(
+            header_type=p0["htype"],
+            granule=p0["granule"],
+            serial=p0["serial"],
+            seqno=0,
+            segments=p0["segs"],
+            body=p0["body"],
+        )
+    )
+
+    next_seq = 1
+    if len(new_comment_segs) + len(rest_segs) <= 255:
+        rebuilt_pages.append(
+            _build_ogg_page(
+                header_type=p1["htype"],
+                granule=p1["granule"],
+                serial=p1["serial"],
+                seqno=next_seq,
+                segments=new_comment_segs + rest_segs,
+                body=new_comment_pkt + rest_body,
+            )
+        )
+        next_seq += 1
+    else:
+        # Split comment packet across one or more pages, then emit remaining setup packet
+        offset = 0
+        seg_idx = 0
+        first_chunk = True
+        while seg_idx < len(new_comment_segs):
+            chunk_segs = new_comment_segs[seg_idx : seg_idx + 255]
+            chunk_len = sum(chunk_segs)
+            chunk_body = new_comment_pkt[offset : offset + chunk_len]
+            htype = p1["htype"] if first_chunk else (p1["htype"] | 0x01)
+            rebuilt_pages.append(
+                _build_ogg_page(
+                    header_type=htype,
+                    granule=0,
+                    serial=p1["serial"],
+                    seqno=next_seq,
+                    segments=chunk_segs,
+                    body=chunk_body,
+                )
+            )
+            next_seq += 1
+            offset += chunk_len
+            seg_idx += len(chunk_segs)
+            first_chunk = False
+        if rest_segs:
+            rebuilt_pages.append(
+                _build_ogg_page(
+                    header_type=0,
+                    granule=0,
+                    serial=p1["serial"],
+                    seqno=next_seq,
+                    segments=rest_segs,
+                    body=rest_body,
+                )
+            )
+            next_seq += 1
+
+    # Re-emit remaining audio pages with updated seqno and CRC if seqno shifted
+    for page in pages[2:]:
+        rebuilt_pages.append(
+            _build_ogg_page(
+                header_type=page["htype"],
+                granule=page["granule"],
+                serial=page["serial"],
+                seqno=next_seq,
+                segments=page["segs"],
+                body=page["body"],
+            )
+        )
+        next_seq += 1
+
+    return b"".join(rebuilt_pages)
+
+
+def _parse_id3v2(raw: bytes) -> dict[str, str]:
+    """Parse common text and COMM frames from an ID3v2.3 or ID3v2.4 header."""
+    if len(raw) < 10 or raw[:3] != b"ID3":
+        return {}
+    major_ver = raw[3]
+    tag_size = (
+        ((raw[6] & 0x7F) << 21)
+        | ((raw[7] & 0x7F) << 14)
+        | ((raw[8] & 0x7F) << 7)
+        | (raw[9] & 0x7F)
+    )
+    end = min(len(raw), 10 + tag_size)
+    pos = 10
+    tags: dict[str, str] = {}
+    id_map = {"TIT2": "title", "TPE1": "artist", "TALB": "album", "TBPM": "bpm"}
+
+    def _decode_text(enc: int, payload: bytes) -> str:
+        if enc == 0:
+            return payload.decode("latin-1", errors="replace").rstrip("\x00")
+        if enc == 1:
+            return payload.decode("utf-16", errors="replace").rstrip("\x00")
+        if enc == 2:
+            return payload.decode("utf-16-be", errors="replace").rstrip("\x00")
+        return payload.decode("utf-8", errors="replace").rstrip("\x00")
+
+    while pos + 10 <= end:
+        fid_bytes = raw[pos : pos + 4]
+        if fid_bytes == b"\x00\x00\x00\x00":
+            break
+        fid = fid_bytes.decode("ascii", errors="replace")
+        if major_ver == 4:
+            fsize = (
+                ((raw[pos + 4] & 0x7F) << 21)
+                | ((raw[pos + 5] & 0x7F) << 14)
+                | ((raw[pos + 6] & 0x7F) << 7)
+                | (raw[pos + 7] & 0x7F)
+            )
+        else:
+            fsize = struct.unpack_from(">I", raw, pos + 4)[0]
+        pos += 10
+        if fsize <= 0 or pos + fsize > end:
+            break
+        fdata = raw[pos : pos + fsize]
+        pos += fsize
+        if fid in id_map and len(fdata) >= 1:
+            tags[id_map[fid]] = _decode_text(fdata[0], fdata[1:])
+        elif fid == "COMM" and len(fdata) >= 5:
+            enc = fdata[0]
+            body = fdata[4:]  # skip 3-byte language
+            if enc in (1, 2):
+                # Split on UTF-16 null terminator (2-byte aligned)
+                sep = -1
+                for i in range(0, len(body) - 1, 2):
+                    if body[i : i + 2] == b"\x00\x00":
+                        sep = i
+                        break
+                text_bytes = body[sep + 2 :] if sep >= 0 else body
+            else:
+                sep = body.find(b"\x00")
+                text_bytes = body[sep + 1 :] if sep >= 0 else body
+            tags["comment"] = _decode_text(enc, text_bytes)
+    return tags
+
+
+def _parse_vorbis_comments(payload: bytes) -> dict[str, str]:
+    """Parse a Vorbis Comment payload into lowercase key -> value dict."""
+    if len(payload) < 8:
+        return {}
+    vlen = struct.unpack_from("<I", payload, 0)[0]
+    pos = 4 + vlen
+    if pos + 4 > len(payload):
+        return {}
+    count = struct.unpack_from("<I", payload, pos)[0]
+    pos += 4
+    out: dict[str, str] = {}
+    for _ in range(count):
+        if pos + 4 > len(payload):
+            break
+        clen = struct.unpack_from("<I", payload, pos)[0]
+        pos += 4
+        entry = payload[pos : pos + clen].decode("utf-8", errors="replace")
+        pos += clen
+        if "=" in entry:
+            k, v = entry.split("=", 1)
+            out[k.lower()] = v
+    return out
+
+
+def read_audio_metadata(path: str | Path) -> dict[str, str]:
+    """Read standard metadata tags (title, artist, album, comment, bpm) from an audio file."""
+    p = Path(path)
+    tags: dict[str, str] = {}
+    with contextlib.suppress(sf.LibsndfileError, OSError), sf.SoundFile(str(p), "r") as f:
+        for k, v in f.copy_metadata().items():
+            if v:
+                tags[k.lower()] = v
+
+    raw = p.read_bytes()
+    if raw.startswith(b"ID3"):
+        tags.update(_parse_id3v2(raw))
+    elif raw.startswith(b"fLaC"):
+        pos = 4
+        while pos + 4 <= len(raw):
+            header = raw[pos]
+            is_last = bool(header & 0x80)
+            btype = header & 0x7F
+            length = int.from_bytes(raw[pos + 1 : pos + 4], "big")
+            pos += 4
+            if btype == 4:
+                tags.update(_parse_vorbis_comments(raw[pos : pos + length]))
+                break
+            pos += length
+            if is_last:
+                break
+    elif raw.startswith(b"OggS"):
+        idx = raw.find(b"\x03vorbis")
+        if idx >= 0:
+            tags.update(_parse_vorbis_comments(raw[idx + 7 :]))
+    elif len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
+        pos = 12
+        while pos + 8 <= len(raw):
+            cid = raw[pos : pos + 4]
+            csize = struct.unpack_from("<I", raw, pos + 4)[0]
+            pos += 8
+            if cid.lower() == b"id3 ":
+                tags.update(_parse_id3v2(raw[pos : pos + csize]))
+            pos += csize + (csize % 2)
+    return tags
+
+
+# ---------------------------------------------------------------------------
+# Main export entry point
+# ---------------------------------------------------------------------------
+
+def _export_m4a_ffmpeg(
+    frames: np.ndarray,
+    path: Path,
+    *,
+    sample_rate: int,
+    bitrate: str,
+    codec: str = "aac",
+    max_peak_dbfs: float | None = -2.8,
+    tags: Mapping[str, str] | None = None,
+) -> Path:
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
+        raise RuntimeError(
+            "ffmpeg executable not found on PATH; required for .m4a export"
+        )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    work = frames.astype(np.float32, copy=True)
+    if max_peak_dbfs is not None and work.size > 0:
+        peak = float(np.max(np.abs(work)))
+        ceil = float(10.0 ** (max_peak_dbfs / 20.0))
+        if peak > ceil and peak > 1e-9:
+            work *= ceil / peak
+    pcm = np.ascontiguousarray(work, dtype="<f4").tobytes()
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "f32le",
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        str(CHANNELS),
+        "-i",
+        "pipe:0",
+        "-c:a",
+        codec,
+        "-b:a",
+        bitrate,
+        *(["-aac_pns", "0", "-cutoff", "18000"] if codec == "aac" else []),
+    ]
+    if tags:
+        meta_key_map = {
+            "title": "title",
+            "artist": "artist",
+            "album": "album",
+            "comment": "comment",
+            "bpm": "TBPM",
+        }
+        for key, value in tags.items():
+            ff_key = meta_key_map.get(key)
+            if ff_key is not None:
+                cmd.extend(["-metadata", f"{ff_key}={value}"])
+    cmd.extend(["-movflags", "+faststart", "-f", "ipod", str(path)])
+    proc = subprocess.run(cmd, input=pcm, capture_output=True, check=False)
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"ffmpeg .m4a encoding failed (exit {proc.returncode}): {err}")
+    return path
+
+
+def export_buffer(
+    buffer: AudioBuffer,
+    path: str | Path,
+    *,
+    format: ExportFormat | str | None = None,
+    sample_rate: int = SAMPLE_RATE,
+    bit_depth: int | str | None = None,
+    quality: str | float | None = None,
+    bitrate: str | int | None = None,
+    dither: bool = True,
+    dither_seed: int | None = None,
+    metadata: ExportMetadata | Mapping[str, Any] | None = None,
+    config: ExportConfig | None = None,
+) -> Path:
+    """Export an AudioBuffer to WAV, FLAC, MP3, OGG, AIFF, or M4A.
+
+    Validates all parameters before creating parent directories or writing any file.
+    """
+    out = Path(path)
+
+    if config is not None:
+        if (
+            format is not None
+            or sample_rate != SAMPLE_RATE
+            or bit_depth is not None
+            or quality is not None
+            or bitrate is not None
+            or not dither
+            or dither_seed is not None
+        ):
+            raise ValueError(
+                "Pass either config=ExportConfig(...) or explicit format/sample_rate/"
+                "bit_depth/quality/bitrate/dither kwargs, not both."
+            )
+        fmt = ExportFormat.parse(config.format)
+        eff_sr = config.sample_rate
+        eff_bit_depth = config.bit_depth
+        eff_quality = config.quality
+        eff_dither = config.dither
+        eff_seed = config.dither_seed
+        eff_meta = ExportMetadata.coerce(metadata) if metadata is not None else config.metadata
+    else:
+        if quality is not None and bitrate is not None:
+            raise ValueError("Pass either quality or bitrate, not both.")
+        fmt = ExportFormat.parse(format) if format is not None else ExportFormat.from_path(out)
+        eff_sr = sample_rate
+        eff_bit_depth = bit_depth
+        eff_quality = bitrate if bitrate is not None else quality
+        eff_dither = dither
+        eff_seed = dither_seed
+        eff_meta = ExportMetadata.coerce(metadata)
+
+    if not isinstance(eff_dither, bool):
+        raise TypeError(f"dither must be a bool, got {type(eff_dither).__name__}")
+    if eff_seed is not None and (isinstance(eff_seed, bool) or not isinstance(eff_seed, int)):
+        raise ValueError(f"dither_seed must be an int or None, got {eff_seed!r}")
+
+    _validate_sample_rate(eff_sr, fmt)
+    subtype = _resolve_bit_depth_subtype(eff_bit_depth, fmt)
+    resolved_quality = _resolve_lossy_quality(eff_quality, fmt)
+    tags = eff_meta.to_tag_dict() if eff_meta is not None else {}
+
+    frames = _prepare_frames(
+        buffer,
+        sample_rate=eff_sr,
+        subtype=subtype,
+        dither=eff_dither,
+        dither_seed=eff_seed,
+    )
+
+    if fmt == ExportFormat.M4A:
+        return _export_m4a_ffmpeg(
+            frames,
+            out,
+            sample_rate=eff_sr,
+            bitrate=str(resolved_quality),
+            tags=tags,
+        )
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    if fmt in (ExportFormat.WAV, ExportFormat.FLAC, ExportFormat.AIFF):
+        sf_format = fmt.value.upper()
+        with sf.SoundFile(
+            str(out),
+            mode="w",
+            samplerate=eff_sr,
+            channels=CHANNELS,
+            format=sf_format,
+            subtype=subtype,
+        ) as f:
+            for attr in ("title", "artist", "album", "comment"):
+                val = tags.get(attr)
+                if val is not None:
+                    try:
+                        setattr(f, attr, val)
+                    except (sf.LibsndfileError, RuntimeError):
+                        # Container format does not support this metadata field (e.g., AIFF album)
+                        pass
+            f.write(frames)
+
+        if fmt == ExportFormat.WAV and tags:
+            _append_wav_id3_chunk(out, tags)
+        elif fmt == ExportFormat.FLAC and tags:
+            _inject_flac_vorbis_comments(out, tags)
+        return out
+
+    if fmt in (ExportFormat.MP3, ExportFormat.OGG):
+        buf = io.BytesIO()
+        ch_first = np.ascontiguousarray(frames.T, dtype=np.float32)
+        with pb_io.AudioFile(
+            buf,
+            "w",
+            samplerate=eff_sr,
+            num_channels=CHANNELS,
+            format=fmt.value,
+            quality=resolved_quality,
+        ) as f:
+            if ch_first.shape[1] > 0:
+                f.write(ch_first)
+        encoded = buf.getvalue()
+        if fmt == ExportFormat.MP3 and tags:
+            encoded = _build_id3v23(tags) + encoded
+        elif fmt == ExportFormat.OGG and tags:
+            encoded = _inject_ogg_vorbis_comments(encoded, tags)
+        out.write_bytes(encoded)
+        return out
+
+    raise ValueError(f"Unsupported export format: {fmt!r}")

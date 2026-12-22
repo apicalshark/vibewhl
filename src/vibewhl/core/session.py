@@ -34,6 +34,7 @@ from vibewhl.core.automation import (
     apply_width_curve,
 )
 from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.export import ExportConfig, ExportFormat, ExportMetadata
 from vibewhl.core.modulation import MacroRouteDisabledError, evaluate_modulator
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.playlist import (
@@ -239,6 +240,8 @@ class RenderBundle:
     report: AudioAnalysisReport | None = None
     report_path: Path | None = None
     mix_m4a_path: Path | None = None
+    exports: dict[str, Path] = field(default_factory=dict)
+    stem_exports: dict[str, dict[str, Path]] = field(default_factory=dict)
 
 
 @dataclass
@@ -1894,6 +1897,9 @@ class Session:
         write_report: bool = False,
         export_m4a: bool = False,
         m4a_bitrate: str = "320k",
+        exports: ExportConfig | Sequence[ExportConfig] | None = None,
+        metadata: ExportMetadata | Mapping[str, Any] | None = None,
+        include_metadata: bool = True,
     ) -> RenderBundle:
         """Render all tracks, buses, aux returns, automation, sidechains, and master bus.
 
@@ -1902,11 +1908,22 @@ class Session:
         reverb/limiter tails to exact digital silence. The final mix is checked again
         and attenuated if a post-master stage raises the true peak above the ceiling.
         ``save_bus_stems`` writes submix/aux returns to ``<out_dir>/bus_stems/``.
-        ``mix.wav`` is staged to a temp file in the output dir and atomically
-        ``os.replace``-d into place, so an unprocessed mix never appears at the
-        final path.
+        ``exports`` accepts one or more :class:`ExportConfig` instances to emit
+        multi-format masters (WAV, FLAC, MP3, OGG, AIFF, M4A) with optional resampling,
+        16-bit TPDF dithering, and container metadata. When ``include_metadata=True``,
+        ``Session.title`` and ``Session.bpm`` are populated automatically unless
+        overridden via ``metadata`` or ``ExportConfig.metadata``.
+        All outputs are staged in a temporary directory and atomically ``os.replace``-d
+        into place with rollback on failure.
         """
-        # Validate master_look and bus DAG before mutating out_dir or writing stems
+        # Validate export configs, metadata, master_look, and bus DAG before mutating out_dir
+        resolved_exports, stem_export_specs, bus_export_specs = self._resolve_export_plan(
+            exports=exports,
+            export_m4a=export_m4a,
+            m4a_bitrate=m4a_bitrate,
+            metadata=metadata,
+            include_metadata=include_metadata,
+        )
         resolved_look = resolve_master_look(master_look)
         tl = self.timeline
         bus_order = self._bus_order(tl)
@@ -2264,11 +2281,14 @@ class Session:
         )
         out_root.mkdir(parents=True, exist_ok=True)
         bus_stems_dir: Path | None = out_root / "bus_stems" if save_bus_stems else None
-        final_mix_path = out_root / "mix.wav"
-        final_m4a_path: Path | None = out_root / "mix.m4a" if export_m4a else None
         final_report_path: Path | None = (
             out_root / "report.json" if write_report else None
         )
+        final_exports: dict[str, Path] = {
+            key: out_root / filename for key, filename, _cfg, _meta in resolved_exports
+        }
+        final_stem_exports: dict[str, dict[str, Path]] = {}
+
         with tempfile.TemporaryDirectory(
             prefix=".render-stage-", dir=out_root
         ) as staging_root:
@@ -2276,7 +2296,16 @@ class Session:
             staged_stems_dir = stage_path / "stems"
             staged_stems_dir.mkdir()
             for s_name, stem in rendered_stems.items():
-                stem.save_wav(staged_stems_dir / f"{s_name}.wav")
+                stem_map: dict[str, Path] = {}
+                for s_key, s_suffix, s_cfg, s_meta in stem_export_specs:
+                    s_filename = f"{s_name}{s_suffix}"
+                    stem.export(
+                        staged_stems_dir / s_filename,
+                        config=s_cfg,
+                        metadata=s_meta,
+                    )
+                    stem_map[s_key] = stems_dir / s_filename
+                final_stem_exports[s_name] = stem_map
             if stems_dir.exists():
                 staged_stems_dir.chmod(stat.S_IMODE(stems_dir.stat().st_mode))
 
@@ -2304,97 +2333,105 @@ class Session:
                         and not b_name.lower().startswith("bus-")
                         and lower_counts[b_name.lower()] == 1
                     ):
-                        filename = f"{b_name}.wav"
+                        base_name = b_name
                     else:
-                        filename = f"bus-{b_name.encode('utf-8').hex()}.wav"
-                    b_buf.save_wav(staged_bus_dir / filename)
+                        base_name = f"bus-{b_name.encode('utf-8').hex()}"
+                    for _b_key, b_suffix, b_cfg, b_meta in bus_export_specs:
+                        b_buf.export(
+                            staged_bus_dir / f"{base_name}{b_suffix}",
+                            config=b_cfg,
+                            metadata=b_meta,
+                        )
                 if bus_stems_dir.exists():
                     staged_bus_dir.chmod(stat.S_IMODE(bus_stems_dir.stat().st_mode))
 
-            tmp_fd, tmp_name = tempfile.mkstemp(
-                prefix=".mix-", suffix=".wav", dir=str(out_root)
-            )
-            os.close(tmp_fd)
-            tmp_mix_path = Path(tmp_name)
+            # Stage all mix exports before publishing any file
+            staged_mix_files: list[tuple[Path, Path]] = []
+            for _key, filename, cfg, eff_meta in resolved_exports:
+                staged_file = stage_path / filename
+                final_file = out_root / filename
+                mix_mastered.export(staged_file, config=cfg, metadata=eff_meta)
+                # Preserve existing permissions when replacing; otherwise keep
+                # restrictive 0o600 mode rather than forcing world-readable 0644.
+                if final_file.exists():
+                    staged_file.chmod(stat.S_IMODE(final_file.stat().st_mode))
+                else:
+                    staged_file.chmod(0o600)
+                staged_mix_files.append((staged_file, final_file))
+
+            staged_report: Path | None = None
+            if report_obj is not None and final_report_path is not None:
+                staged_report = stage_path / "report.json"
+                staged_report.write_text(
+                    report_obj.to_json() + "\n", encoding="utf-8"
+                )
+                if final_report_path.exists():
+                    staged_report.chmod(stat.S_IMODE(final_report_path.stat().st_mode))
+
+            backups: list[tuple[Path, Path | None]] = []
             try:
-                mix_mastered.save_wav(tmp_mix_path)
-                # Preserve existing mix permissions when replacing; otherwise keep
-                # mkstemp's restrictive mode rather than forcing world-readable 0644.
-                if final_mix_path.exists():
-                    tmp_mix_path.chmod(stat.S_IMODE(final_mix_path.stat().st_mode))
+                # 1. Publish track stems
+                old_stems = stage_path / "previous_stems"
+                if stems_dir.exists():
+                    os.replace(stems_dir, old_stems)
+                    backups.append((stems_dir, old_stems))
+                else:
+                    backups.append((stems_dir, None))
+                os.replace(staged_stems_dir, stems_dir)
 
-                backups: list[tuple[Path, Path | None]] = []
-                try:
-                    # 1. Publish track stems
-                    old_stems = stage_path / "previous_stems"
-                    if stems_dir.exists():
-                        os.replace(stems_dir, old_stems)
-                        backups.append((stems_dir, old_stems))
+                # 2. Publish bus stems (if requested)
+                if staged_bus_dir is not None and bus_stems_dir is not None:
+                    old_bus = stage_path / "previous_bus_stems"
+                    if bus_stems_dir.exists():
+                        os.replace(bus_stems_dir, old_bus)
+                        backups.append((bus_stems_dir, old_bus))
                     else:
-                        backups.append((stems_dir, None))
-                    os.replace(staged_stems_dir, stems_dir)
+                        backups.append((bus_stems_dir, None))
+                    os.replace(staged_bus_dir, bus_stems_dir)
 
-                    # 2. Publish bus stems (if requested)
-                    if staged_bus_dir is not None and bus_stems_dir is not None:
-                        old_bus = stage_path / "previous_bus_stems"
-                        if bus_stems_dir.exists():
-                            os.replace(bus_stems_dir, old_bus)
-                            backups.append((bus_stems_dir, old_bus))
-                        else:
-                            backups.append((bus_stems_dir, None))
-                        os.replace(staged_bus_dir, bus_stems_dir)
-
-                    # 3. Publish mix.wav
-                    old_mix = stage_path / "previous_mix.wav"
-                    if final_mix_path.exists():
-                        os.replace(final_mix_path, old_mix)
-                        backups.append((final_mix_path, old_mix))
+                # 3. Publish all mix exports atomically
+                for idx, (staged_file, final_file) in enumerate(staged_mix_files):
+                    old_file = stage_path / f"previous_export_{idx}_{final_file.name}"
+                    if final_file.exists():
+                        os.replace(final_file, old_file)
+                        backups.append((final_file, old_file))
                     else:
-                        backups.append((final_mix_path, None))
-                    os.replace(tmp_mix_path, final_mix_path)
+                        backups.append((final_file, None))
+                    os.replace(staged_file, final_file)
 
-                    # 3b. Publish mix.m4a (if requested)
-                    if final_m4a_path is not None:
-                        staged_m4a = stage_path / "mix.m4a"
-                        mix_mastered.save_m4a(staged_m4a, bitrate=m4a_bitrate)
-                        if final_m4a_path.exists():
-                            staged_m4a.chmod(
-                                stat.S_IMODE(final_m4a_path.stat().st_mode)
-                            )
-                        old_m4a = stage_path / "previous_mix.m4a"
-                        if final_m4a_path.exists():
-                            os.replace(final_m4a_path, old_m4a)
-                            backups.append((final_m4a_path, old_m4a))
+                # 4. Publish report.json (if requested)
+                if staged_report is not None and final_report_path is not None:
+                    old_report = stage_path / "previous_report.json"
+                    if final_report_path.exists():
+                        os.replace(final_report_path, old_report)
+                        backups.append((final_report_path, old_report))
+                    else:
+                        backups.append((final_report_path, None))
+                    os.replace(staged_report, final_report_path)
+            except BaseException:
+                for dst, bkp in reversed(backups):
+                    if dst.exists():
+                        if dst.is_dir():
+                            shutil.rmtree(dst, ignore_errors=True)
                         else:
-                            backups.append((final_m4a_path, None))
-                        os.replace(staged_m4a, final_m4a_path)
+                            dst.unlink(missing_ok=True)
+                    if bkp is not None and bkp.exists():
+                        os.replace(bkp, dst)
+                raise
 
-                    # 4. Publish report.json (if requested)
-                    if report_obj is not None and final_report_path is not None:
-                        staged_report = stage_path / "report.json"
-                        staged_report.write_text(
-                            report_obj.to_json() + "\n", encoding="utf-8"
-                        )
-                        old_report = stage_path / "previous_report.json"
-                        if final_report_path.exists():
-                            os.replace(final_report_path, old_report)
-                            backups.append((final_report_path, old_report))
-                        else:
-                            backups.append((final_report_path, None))
-                        os.replace(staged_report, final_report_path)
-                except BaseException:
-                    for dst, bkp in reversed(backups):
-                        if dst.exists():
-                            if dst.is_dir():
-                                shutil.rmtree(dst, ignore_errors=True)
-                            else:
-                                dst.unlink(missing_ok=True)
-                        if bkp is not None and bkp.exists():
-                            os.replace(bkp, dst)
-                    raise
-            finally:
-                tmp_mix_path.unlink(missing_ok=True)
-        mix_path = final_mix_path
+        # Primary mix_path prefers mix.wav when present, else first requested mix export
+        mix_path = next(
+            (p for p in final_exports.values() if p.name == "mix.wav"),
+            next(iter(final_exports.values())),
+        )
+        final_m4a_path = next(
+            (
+                out_root / filename
+                for _k, filename, cfg, _m in resolved_exports
+                if cfg.format == ExportFormat.M4A
+            ),
+            None,
+        )
 
         return RenderBundle(
             mix=mix_mastered,
@@ -2406,4 +2443,150 @@ class Session:
             report=report_obj,
             report_path=final_report_path,
             mix_m4a_path=final_m4a_path,
+            exports=final_exports,
+            stem_exports=final_stem_exports,
         )
+
+    def _resolve_export_plan(
+        self,
+        *,
+        exports: ExportConfig | Sequence[ExportConfig] | None,
+        export_m4a: bool,
+        m4a_bitrate: str,
+        metadata: ExportMetadata | Mapping[str, Any] | None,
+        include_metadata: bool,
+    ) -> tuple[
+        list[tuple[str, str, ExportConfig, ExportMetadata | None]],
+        list[tuple[str, str, ExportConfig, ExportMetadata | None]],
+        list[tuple[str, str, ExportConfig, ExportMetadata | None]],
+    ]:
+        """Validate and resolve mix, stem, and bus export plans fail-fast."""
+        base_meta = ExportMetadata.coerce(metadata)
+        if include_metadata:
+            base_meta = (
+                base_meta.merged_with_defaults(title=self.title, bpm=self.bpm)
+                if base_meta is not None
+                else ExportMetadata(title=self.title, bpm=self.bpm)
+            )
+
+        def _merge_cfg_meta(cfg: ExportConfig) -> ExportMetadata | None:
+            if cfg.metadata is None:
+                return base_meta
+            if base_meta is None:
+                return cfg.metadata
+            return ExportMetadata(
+                title=cfg.metadata.title if cfg.metadata.title is not None else base_meta.title,
+                artist=cfg.metadata.artist if cfg.metadata.artist is not None else base_meta.artist,
+                album=cfg.metadata.album if cfg.metadata.album is not None else base_meta.album,
+                comment=cfg.metadata.comment
+                if cfg.metadata.comment is not None
+                else base_meta.comment,
+                bpm=cfg.metadata.bpm if cfg.metadata.bpm is not None else base_meta.bpm,
+            )
+
+        if exports is None:
+            configs: list[ExportConfig] = [ExportConfig(format=ExportFormat.WAV)]
+        elif isinstance(exports, ExportConfig):
+            configs = [exports]
+        elif isinstance(exports, Sequence) and not isinstance(exports, (str, bytes)):
+            if len(exports) == 0:
+                raise ValueError("exports must contain at least one ExportConfig.")
+            configs = []
+            for item in exports:
+                if not isinstance(item, ExportConfig):
+                    raise TypeError(
+                        f"Each item in exports must be an ExportConfig, got {type(item).__name__}."
+                    )
+                configs.append(item)
+        else:
+            raise ValueError(
+                f"exports must be an ExportConfig, sequence of ExportConfig, or None; "
+                f"got {type(exports).__name__}."
+            )
+
+        if export_m4a:
+            has_default_m4a = any(
+                c.format == ExportFormat.M4A and (c.filename is None or c.filename == "mix.m4a")
+                for c in configs
+            )
+            if not has_default_m4a:
+                configs.append(ExportConfig(format=ExportFormat.M4A, quality=m4a_bitrate))
+
+        def _disambig_tag(cfg: ExportConfig) -> str:
+            parts = [f"{cfg.sample_rate}hz"]
+            if cfg.resolved_subtype is not None:
+                parts.append(cfg.resolved_subtype.lower())
+            elif cfg.resolved_quality is not None:
+                parts.append(re.sub(r"[^a-z0-9]+", "", str(cfg.resolved_quality).lower()))
+            return "_".join(parts)
+
+        unnamed_fmt_counts: dict[ExportFormat, int] = {}
+        for cfg in configs:
+            if cfg.filename is None:
+                fmt = ExportFormat.parse(cfg.format)
+                unnamed_fmt_counts[fmt] = unnamed_fmt_counts.get(fmt, 0) + 1
+
+        reserved_names = {"stems", "bus_stems", "report.json"}
+        seen_filenames: set[str] = set()
+        seen_keys: set[str] = set()
+        mix_plan: list[tuple[str, str, ExportConfig, ExportMetadata | None]] = []
+
+        for cfg in configs:
+            fmt = ExportFormat.parse(cfg.format)
+            if cfg.filename is not None:
+                filename = cfg.filename
+                key = filename
+            elif unnamed_fmt_counts[fmt] == 1:
+                filename = f"mix.{fmt.value}"
+                key = fmt.value
+            else:
+                tag = _disambig_tag(cfg)
+                filename = f"mix_{tag}.{fmt.value}"
+                key = filename
+
+            if filename in reserved_names:
+                raise ValueError(
+                    f"Export filename {filename!r} collides with a reserved render output."
+                )
+            if filename in seen_filenames:
+                raise ValueError(
+                    f"Duplicate export filename {filename!r}. Specify distinct filename=... values."
+                )
+            seen_filenames.add(filename)
+            if key in seen_keys:
+                key = filename
+            seen_keys.add(key)
+            mix_plan.append((key, filename, cfg, _merge_cfg_meta(cfg)))
+
+        def _build_stem_plan(
+            selected_cfgs: list[ExportConfig],
+        ) -> list[tuple[str, str, ExportConfig, ExportMetadata | None]]:
+            if not selected_cfgs:
+                default_cfg = ExportConfig(format=ExportFormat.WAV)
+                return [("wav", ".wav", default_cfg, None)]
+            fmt_counts: dict[ExportFormat, int] = {}
+            for c in selected_cfgs:
+                fmt = ExportFormat.parse(c.format)
+                fmt_counts[fmt] = fmt_counts.get(fmt, 0) + 1
+            plan: list[tuple[str, str, ExportConfig, ExportMetadata | None]] = []
+            seen_suffixes: set[str] = set()
+            for c in selected_cfgs:
+                fmt = ExportFormat.parse(c.format)
+                if fmt_counts[fmt] == 1:
+                    suffix = f".{fmt.value}"
+                    key = fmt.value
+                else:
+                    tag = _disambig_tag(c)
+                    suffix = f"_{tag}.{fmt.value}"
+                    key = f"{fmt.value}_{tag}"
+                if suffix in seen_suffixes:
+                    raise ValueError(
+                        f"Duplicate stem export suffix {suffix!r} in exports configuration."
+                    )
+                seen_suffixes.add(suffix)
+                plan.append((key, suffix, c, _merge_cfg_meta(c)))
+            return plan
+
+        stem_cfgs = [c for c in configs if c.include_stems]
+        bus_cfgs = [c for c in configs if c.include_bus_stems or c.include_stems]
+        return mix_plan, _build_stem_plan(stem_cfgs), _build_stem_plan(bus_cfgs)

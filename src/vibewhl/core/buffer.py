@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import soundfile as sf
 import soxr
+
+if TYPE_CHECKING:
+    from vibewhl.core.export import ExportConfig, ExportFormat, ExportMetadata
 
 SAMPLE_RATE: int = 48000
 CHANNELS: int = 2
@@ -120,6 +125,42 @@ class AudioBuffer:
         out.parent.mkdir(parents=True, exist_ok=True)
         sf.write(str(out), self.to_frames_channels(), self.sample_rate, subtype=subtype)
         return out
+
+    def export(
+        self,
+        path: str | Path,
+        *,
+        format: ExportFormat | str | None = None,
+        sample_rate: int = SAMPLE_RATE,
+        bit_depth: int | str | None = None,
+        quality: str | float | None = None,
+        bitrate: str | int | None = None,
+        dither: bool = True,
+        dither_seed: int | None = None,
+        metadata: ExportMetadata | Mapping[str, Any] | None = None,
+        config: ExportConfig | None = None,
+    ) -> Path:
+        """Export stereo audio to WAV, FLAC, MP3, OGG, AIFF, or M4A.
+
+        WAV, FLAC, MP3, OGG, and AIFF are written natively via ``soundfile``,
+        ``pedalboard``, and ``soxr`` without requiring external binaries.
+        M4A (AAC) remains optional via ``ffmpeg``.
+        """
+        from vibewhl.core.export import export_buffer
+
+        return export_buffer(
+            self,
+            path,
+            format=format,
+            sample_rate=sample_rate,
+            bit_depth=bit_depth,
+            quality=quality,
+            bitrate=bitrate,
+            dither=dither,
+            dither_seed=dither_seed,
+            metadata=metadata,
+            config=config,
+        )
 
     def save_m4a(
         self,
