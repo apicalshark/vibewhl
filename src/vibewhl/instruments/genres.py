@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from vibewhl.assets import ensure_sfz_bank
-from vibewhl.core.session import Session
-from vibewhl.fx.chain import FXChain
+if TYPE_CHECKING:
+    from vibewhl.core.session import Session
 
 
 @dataclass(frozen=True)
@@ -124,6 +124,8 @@ def ensure_genre_banks(
     force: bool = False,
 ) -> dict[str, Path]:
     """Download and cache all curated SFZ banks for `genre`."""
+    from vibewhl.assets import ensure_sfz_bank
+
     pal = get_genre_palette(genre)
     return {
         bank: ensure_sfz_bank(bank, cache_dir=cache_dir, force=force)
@@ -133,6 +135,8 @@ def ensure_genre_banks(
 
 def configure_genre_console(session: Session, genre: str) -> GenrePalette:
     """Pre-wire standard Submix Buses & Abbey Road Aux Returns on `session` for `genre`."""
+    from vibewhl.fx.chain import FXChain
+
     pal = get_genre_palette(genre)
     session.add_aux(
         "space",

@@ -11,7 +11,6 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
-import httpx
 from platformdirs import user_data_dir
 
 BANK_MANIFEST_FILENAME = ".vibewhl-bank.json"
@@ -738,6 +737,8 @@ def _download_atomic(
     mirrors: tuple[str, ...] = (),
     timeout: float = 120.0,
 ) -> tuple[Path, str]:
+    import httpx
+
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
     candidates = (url, *mirrors)

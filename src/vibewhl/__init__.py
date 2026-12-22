@@ -1,7 +1,11 @@
 """vibewhl: Headless pure-Python agentic DAW and procedural SFX engine."""
 
+from __future__ import annotations
+
+import importlib
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
+from typing import TYPE_CHECKING, Any
 
 # ADR 0005: Import dawdreamer before any module that loads numba/librosa
 # to prevent LLVM runtime symbol clashes (SIGSEGV) on Linux.
@@ -12,245 +16,464 @@ try:
 except PackageNotFoundError:  # pragma: no cover - editable/uninstalled fallback
     __version__ = "0.1.0"
 
-from vibewhl.assets import (
-    IR_REGISTRY,
-    ensure_ir,
-    ensure_sfz_bank,
-    ensure_soundfont,
-    get_assets_dir,
-    get_starter_sfz,
-    list_soundbanks,
-    list_starter_sfz,
-)
-from vibewhl.core.analysis import AudioAnalysisReport, AudioAnalyzer, analyze_audio
-from vibewhl.core.automation import AutomationLane, AutomationPoint
-from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.catalog import effect_catalog, instrument_catalog
-from vibewhl.core.interchange import InterchangeIssue, InterchangeReport
-from vibewhl.core.midi_io import MidiData, export_midi, import_midi
-from vibewhl.core.modulation import (
-    LFO,
-    ADSRModulator,
-    EnvelopeFollower,
-    MacroKnob,
-    MacroRoute,
-    StepModulator,
-    evaluate_modulator,
-    note_value_to_beats,
-)
-from vibewhl.core.pattern import Pattern
-from vibewhl.core.playlist import (
-    AudioClip,
-    AutomationClip,
-    ChordBlock,
-    ChordLane,
-    Clip,
-    KeyMap,
-    KeyMarker,
-    PatternClip,
-    Playlist,
-    Section,
-    SectionLane,
-    SectionsLane,
-    build_anime_structure,
-)
-from vibewhl.core.presets import (
-    CCSpec,
-    FXStageSpec,
-    NoteSpec,
-    PitchBendSpec,
-    Preset,
-    build_fx_chain_from_preset,
-    build_instrument_from_preset,
-    load_preset,
-    notes_from_preset,
-    pattern_from_preset,
-    preset_from_pattern,
-    save_preset,
-)
-from vibewhl.core.reverse_engineer import (
-    ProcessorNode,
-    ReverseEngineerResult,
-    mrstft_mel_loss,
-    reverse_engineer_mix,
-    stereo_metrics,
-)
-from vibewhl.core.session import (
-    Bus,
-    ModulationRoute,
-    RenderBundle,
-    SendRoute,
-    Session,
-    SidechainRoute,
-    Track,
-)
-from vibewhl.core.sms_synth import (
-    JointStereoSMSModel,
-    MultiResSMSModel,
-    SMSChannelModel,
-    SMSModel,
-    analyze_joint_stereo_sms,
-    analyze_multires_sms,
-    analyze_sms,
-    synthesize_joint_stereo_sms,
-    synthesize_multires_sms,
-    synthesize_sms,
-)
-from vibewhl.core.timeline import (
-    CCEvent,
-    NoteEvent,
-    NoteExpression,
-    PitchBendEvent,
-    Timeline,
-    expression_swell,
-    sustain_pedal_events,
-)
-from vibewhl.core.workflow import (
-    RoleSpec,
-    chop_notes,
-    create_studio_session,
-    flam_notes,
-    humanize_notes,
-    preset_for_role,
-)
-from vibewhl.fx.chain import FXChain, FXStage, ParallelFX
-from vibewhl.fx.console import console_strip
-from vibewhl.fx.dynamics import optical_leveler
-from vibewhl.fx.effects import (
-    auto_pan,
-    automated_filter,
-    dynamic_eq,
-    future_bass_wobble,
-    hard_cut,
-    stutter_glitch,
-    tape_stop,
-    trance_gate,
-    windowed_fx,
-)
-from vibewhl.fx.master import (
-    MASTER_LOOKS,
-    MasterLook,
-    master_bus,
-    measure_true_peak_dbtp,
-)
-from vibewhl.fx.reverb import (
-    convolve_reverb,
-    generate_ir,
-    shimmer_reverb,
-    supermassive_reverb,
-)
-from vibewhl.fx.routing import (
-    dynamic_vocal_pocket,
-    multiband_sidechain_duck,
-    parallel_saturate,
-    sidechain_duck,
-)
-from vibewhl.fx.saturation import multiband_saturator
-from vibewhl.fx.studio_chains import (
-    CHANNEL_CHAIN_PRESETS,
-    de_harsh_eq,
-    ducked_dark_echo,
-    get_channel_chain,
-    goal_knob,
-    transient_shaper,
-)
-from vibewhl.instruments.drum_kit import (
-    DRUM_PRESETS,
-    DrumKit,
-    design_sound,
-    render_drum_preset,
-    render_kicker,
-    render_sfxr,
-    synth_hardcore_kick,
-)
-from vibewhl.instruments.drumsynth import render_drumsynth
-from vibewhl.instruments.faust_sfx import SFX
-from vibewhl.instruments.faust_synths import SYNTH_PRESETS, Synth
-from vibewhl.instruments.faust_world import WORLD_SYNTH_PRESETS
-from vibewhl.instruments.foley import (
-    FOLEY_PRESETS,
-    bed_squeak,
-    boing,
-    cartoon_pop,
-    clock_tick,
-    coin_pendulum,
-    metal_friction_riser,
-    pitch_up_sweep,
-    power_down_glitch,
-    quiz_correct,
-    quiz_wrong,
-    render_foley,
-    reverse_crash,
-    reverse_suck,
-    slide_whistle,
-    sparkle_chime,
-    squeaky_toy,
-    water_drop,
-    white_noise_downlifter,
-    white_noise_riser,
-)
-from vibewhl.instruments.genres import (
-    GENRE_PALETTES,
-    GenrePalette,
-    configure_genre_console,
-    ensure_genre_banks,
-    get_genre_palette,
-)
-from vibewhl.instruments.sample_library import (
-    SoundEntry,
-    list_sample_categories,
-    list_samples,
-    list_wavetables,
-    load_sample,
-    load_wavetable,
-)
-from vibewhl.instruments.sampler import (
-    BeatSlicer,
-    SampleInstrument,
-    reverse_buffer,
-    time_stretch,
-)
-from vibewhl.instruments.sfz import SFZInstrument
-from vibewhl.instruments.soundfont import SoundFont
-from vibewhl.instruments.studio import StudioBundle
-from vibewhl.instruments.wavetable import WavetableSynth
-from vibewhl.theory import (
-    MAQAM_QUARTER_TONE_CENTS,
-    PROGRESSION_PRESETS,
-    RHYTHM_PATTERNS,
-    TUNING_PRESETS,
-    Chord,
-    GrooveTemplate,
-    Key,
-    KeyboardMapping,
-    MeterChange,
-    MeterMap,
-    ParsedSCL,
-    PolymeterOverlay,
-    ProgressionPreset,
-    RhythmPattern,
-    TuningSystem,
-    anime_piano_comp,
-    apply_groove,
-    arpeggiate,
-    blackadder_chord,
-    extract_groove,
-    insert_passing_diminished,
-    jrock_strum_16th,
-    list_progressions,
-    midi_to_note,
-    note_to_midi,
-    octave_bass,
-    parse_kbm,
-    parse_scl,
-    polyrhythm_events,
-    render_rhythm_pattern,
-    shape_dynamics,
-    strum_chord,
-    tritone_substitute,
-    tuplet_events,
-    voice_lead,
-)
+if TYPE_CHECKING:
+    from vibewhl.assets import (
+        IR_REGISTRY,
+        ensure_ir,
+        ensure_sfz_bank,
+        ensure_soundfont,
+        get_assets_dir,
+        get_starter_sfz,
+        list_soundbanks,
+        list_starter_sfz,
+    )
+    from vibewhl.core.analysis import AudioAnalysisReport, AudioAnalyzer, analyze_audio
+    from vibewhl.core.automation import AutomationLane, AutomationPoint
+    from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+    from vibewhl.core.catalog import effect_catalog, instrument_catalog
+    from vibewhl.core.interchange import InterchangeIssue, InterchangeReport
+    from vibewhl.core.midi_io import MidiData, export_midi, import_midi
+    from vibewhl.core.modulation import (
+        LFO,
+        ADSRModulator,
+        EnvelopeFollower,
+        MacroKnob,
+        MacroRoute,
+        StepModulator,
+        evaluate_modulator,
+        note_value_to_beats,
+    )
+    from vibewhl.core.pattern import Pattern
+    from vibewhl.core.playlist import (
+        AudioClip,
+        AutomationClip,
+        ChordBlock,
+        ChordLane,
+        Clip,
+        KeyMap,
+        KeyMarker,
+        PatternClip,
+        Playlist,
+        Section,
+        SectionLane,
+        SectionsLane,
+        build_anime_structure,
+    )
+    from vibewhl.core.presets import (
+        CCSpec,
+        FXStageSpec,
+        NoteSpec,
+        PitchBendSpec,
+        Preset,
+        build_fx_chain_from_preset,
+        build_instrument_from_preset,
+        load_preset,
+        notes_from_preset,
+        pattern_from_preset,
+        preset_from_pattern,
+        save_preset,
+    )
+    from vibewhl.core.reverse_engineer import (
+        ProcessorNode,
+        ReverseEngineerResult,
+        mrstft_mel_loss,
+        reverse_engineer_mix,
+        stereo_metrics,
+    )
+    from vibewhl.core.session import (
+        Bus,
+        ModulationRoute,
+        RenderBundle,
+        SendRoute,
+        Session,
+        SidechainRoute,
+        Track,
+    )
+    from vibewhl.core.sms_synth import (
+        JointStereoSMSModel,
+        MultiResSMSModel,
+        SMSChannelModel,
+        SMSModel,
+        analyze_joint_stereo_sms,
+        analyze_multires_sms,
+        analyze_sms,
+        synthesize_joint_stereo_sms,
+        synthesize_multires_sms,
+        synthesize_sms,
+    )
+    from vibewhl.core.timeline import (
+        CCEvent,
+        NoteEvent,
+        NoteExpression,
+        PitchBendEvent,
+        Timeline,
+        expression_swell,
+        sustain_pedal_events,
+    )
+    from vibewhl.core.workflow import (
+        RoleSpec,
+        chop_notes,
+        create_studio_session,
+        flam_notes,
+        humanize_notes,
+        preset_for_role,
+    )
+    from vibewhl.fx.chain import FXChain, FXStage, ParallelFX
+    from vibewhl.fx.console import console_strip
+    from vibewhl.fx.dynamics import optical_leveler
+    from vibewhl.fx.effects import (
+        auto_pan,
+        automated_filter,
+        dynamic_eq,
+        future_bass_wobble,
+        hard_cut,
+        stutter_glitch,
+        tape_stop,
+        trance_gate,
+        windowed_fx,
+    )
+    from vibewhl.fx.master import (
+        MASTER_LOOKS,
+        MasterLook,
+        master_bus,
+        measure_true_peak_dbtp,
+    )
+    from vibewhl.fx.reverb import (
+        convolve_reverb,
+        generate_ir,
+        shimmer_reverb,
+        supermassive_reverb,
+    )
+    from vibewhl.fx.routing import (
+        dynamic_vocal_pocket,
+        multiband_sidechain_duck,
+        parallel_saturate,
+        sidechain_duck,
+    )
+    from vibewhl.fx.saturation import multiband_saturator
+    from vibewhl.fx.studio_chains import (
+        CHANNEL_CHAIN_PRESETS,
+        de_harsh_eq,
+        ducked_dark_echo,
+        get_channel_chain,
+        goal_knob,
+        transient_shaper,
+    )
+    from vibewhl.instruments.drum_kit import (
+        DRUM_PRESETS,
+        DrumKit,
+        design_sound,
+        render_drum_preset,
+        render_kicker,
+        render_sfxr,
+        synth_hardcore_kick,
+    )
+    from vibewhl.instruments.drumsynth import render_drumsynth
+    from vibewhl.instruments.faust_sfx import SFX
+    from vibewhl.instruments.faust_synths import SYNTH_PRESETS, Synth
+    from vibewhl.instruments.faust_world import WORLD_SYNTH_PRESETS
+    from vibewhl.instruments.foley import (
+        FOLEY_PRESETS,
+        bed_squeak,
+        boing,
+        cartoon_pop,
+        clock_tick,
+        coin_pendulum,
+        metal_friction_riser,
+        pitch_up_sweep,
+        power_down_glitch,
+        quiz_correct,
+        quiz_wrong,
+        render_foley,
+        reverse_crash,
+        reverse_suck,
+        slide_whistle,
+        sparkle_chime,
+        squeaky_toy,
+        water_drop,
+        white_noise_downlifter,
+        white_noise_riser,
+    )
+    from vibewhl.instruments.genres import (
+        GENRE_PALETTES,
+        GenrePalette,
+        configure_genre_console,
+        ensure_genre_banks,
+        get_genre_palette,
+    )
+    from vibewhl.instruments.sample_library import (
+        SoundEntry,
+        list_sample_categories,
+        list_samples,
+        list_wavetables,
+        load_sample,
+        load_wavetable,
+    )
+    from vibewhl.instruments.sampler import (
+        BeatSlicer,
+        SampleInstrument,
+        reverse_buffer,
+        time_stretch,
+    )
+    from vibewhl.instruments.sfz import SFZInstrument
+    from vibewhl.instruments.soundfont import SoundFont
+    from vibewhl.instruments.studio import StudioBundle
+    from vibewhl.instruments.wavetable import WavetableSynth
+    from vibewhl.theory import (
+        MAQAM_QUARTER_TONE_CENTS,
+        PROGRESSION_PRESETS,
+        RHYTHM_PATTERNS,
+        TUNING_PRESETS,
+        Chord,
+        GrooveTemplate,
+        Key,
+        KeyboardMapping,
+        MeterChange,
+        MeterMap,
+        ParsedSCL,
+        PolymeterOverlay,
+        ProgressionPreset,
+        RhythmPattern,
+        TuningSystem,
+        anime_piano_comp,
+        apply_groove,
+        arpeggiate,
+        blackadder_chord,
+        extract_groove,
+        insert_passing_diminished,
+        jrock_strum_16th,
+        list_progressions,
+        midi_to_note,
+        note_to_midi,
+        octave_bass,
+        parse_kbm,
+        parse_scl,
+        polyrhythm_events,
+        render_rhythm_pattern,
+        shape_dynamics,
+        strum_chord,
+        tritone_substitute,
+        tuplet_events,
+        voice_lead,
+    )
+
+_LAZY_IMPORTS: dict[str, str] = {
+    # vibewhl.assets
+    "IR_REGISTRY": "vibewhl.assets",
+    "ensure_ir": "vibewhl.assets",
+    "ensure_sfz_bank": "vibewhl.assets",
+    "ensure_soundfont": "vibewhl.assets",
+    "get_assets_dir": "vibewhl.assets",
+    "get_starter_sfz": "vibewhl.assets",
+    "list_soundbanks": "vibewhl.assets",
+    "list_starter_sfz": "vibewhl.assets",
+    # vibewhl.core
+    "AudioAnalysisReport": "vibewhl.core.analysis",
+    "AudioAnalyzer": "vibewhl.core.analysis",
+    "analyze_audio": "vibewhl.core.analysis",
+    "AutomationLane": "vibewhl.core.automation",
+    "AutomationPoint": "vibewhl.core.automation",
+    "SAMPLE_RATE": "vibewhl.core.buffer",
+    "AudioBuffer": "vibewhl.core.buffer",
+    "effect_catalog": "vibewhl.core.catalog",
+    "instrument_catalog": "vibewhl.core.catalog",
+    "InterchangeIssue": "vibewhl.core.interchange",
+    "InterchangeReport": "vibewhl.core.interchange",
+    "MidiData": "vibewhl.core.midi_io",
+    "export_midi": "vibewhl.core.midi_io",
+    "import_midi": "vibewhl.core.midi_io",
+    "LFO": "vibewhl.core.modulation",
+    "ADSRModulator": "vibewhl.core.modulation",
+    "EnvelopeFollower": "vibewhl.core.modulation",
+    "MacroKnob": "vibewhl.core.modulation",
+    "MacroRoute": "vibewhl.core.modulation",
+    "StepModulator": "vibewhl.core.modulation",
+    "evaluate_modulator": "vibewhl.core.modulation",
+    "note_value_to_beats": "vibewhl.core.modulation",
+    "Pattern": "vibewhl.core.pattern",
+    "AudioClip": "vibewhl.core.playlist",
+    "AutomationClip": "vibewhl.core.playlist",
+    "ChordBlock": "vibewhl.core.playlist",
+    "ChordLane": "vibewhl.core.playlist",
+    "Clip": "vibewhl.core.playlist",
+    "KeyMap": "vibewhl.core.playlist",
+    "KeyMarker": "vibewhl.core.playlist",
+    "PatternClip": "vibewhl.core.playlist",
+    "Playlist": "vibewhl.core.playlist",
+    "Section": "vibewhl.core.playlist",
+    "SectionLane": "vibewhl.core.playlist",
+    "SectionsLane": "vibewhl.core.playlist",
+    "build_anime_structure": "vibewhl.core.playlist",
+    "CCSpec": "vibewhl.core.presets",
+    "FXStageSpec": "vibewhl.core.presets",
+    "NoteSpec": "vibewhl.core.presets",
+    "PitchBendSpec": "vibewhl.core.presets",
+    "Preset": "vibewhl.core.presets",
+    "build_fx_chain_from_preset": "vibewhl.core.presets",
+    "build_instrument_from_preset": "vibewhl.core.presets",
+    "load_preset": "vibewhl.core.presets",
+    "notes_from_preset": "vibewhl.core.presets",
+    "pattern_from_preset": "vibewhl.core.presets",
+    "preset_from_pattern": "vibewhl.core.presets",
+    "save_preset": "vibewhl.core.presets",
+    "ProcessorNode": "vibewhl.core.reverse_engineer",
+    "ReverseEngineerResult": "vibewhl.core.reverse_engineer",
+    "mrstft_mel_loss": "vibewhl.core.reverse_engineer",
+    "reverse_engineer_mix": "vibewhl.core.reverse_engineer",
+    "stereo_metrics": "vibewhl.core.reverse_engineer",
+    "Bus": "vibewhl.core.session",
+    "ModulationRoute": "vibewhl.core.session",
+    "RenderBundle": "vibewhl.core.session",
+    "SendRoute": "vibewhl.core.session",
+    "Session": "vibewhl.core.session",
+    "SidechainRoute": "vibewhl.core.session",
+    "Track": "vibewhl.core.session",
+    "JointStereoSMSModel": "vibewhl.core.sms_synth",
+    "MultiResSMSModel": "vibewhl.core.sms_synth",
+    "SMSChannelModel": "vibewhl.core.sms_synth",
+    "SMSModel": "vibewhl.core.sms_synth",
+    "analyze_joint_stereo_sms": "vibewhl.core.sms_synth",
+    "analyze_multires_sms": "vibewhl.core.sms_synth",
+    "analyze_sms": "vibewhl.core.sms_synth",
+    "synthesize_joint_stereo_sms": "vibewhl.core.sms_synth",
+    "synthesize_multires_sms": "vibewhl.core.sms_synth",
+    "synthesize_sms": "vibewhl.core.sms_synth",
+    "CCEvent": "vibewhl.core.timeline",
+    "NoteEvent": "vibewhl.core.timeline",
+    "NoteExpression": "vibewhl.core.timeline",
+    "PitchBendEvent": "vibewhl.core.timeline",
+    "Timeline": "vibewhl.core.timeline",
+    "expression_swell": "vibewhl.core.timeline",
+    "sustain_pedal_events": "vibewhl.core.timeline",
+    "RoleSpec": "vibewhl.core.workflow",
+    "chop_notes": "vibewhl.core.workflow",
+    "create_studio_session": "vibewhl.core.workflow",
+    "flam_notes": "vibewhl.core.workflow",
+    "humanize_notes": "vibewhl.core.workflow",
+    "preset_for_role": "vibewhl.core.workflow",
+    # vibewhl.fx
+    "FXChain": "vibewhl.fx.chain",
+    "FXStage": "vibewhl.fx.chain",
+    "ParallelFX": "vibewhl.fx.chain",
+    "console_strip": "vibewhl.fx.console",
+    "optical_leveler": "vibewhl.fx.dynamics",
+    "auto_pan": "vibewhl.fx.effects",
+    "automated_filter": "vibewhl.fx.effects",
+    "dynamic_eq": "vibewhl.fx.effects",
+    "future_bass_wobble": "vibewhl.fx.effects",
+    "hard_cut": "vibewhl.fx.effects",
+    "stutter_glitch": "vibewhl.fx.effects",
+    "tape_stop": "vibewhl.fx.effects",
+    "trance_gate": "vibewhl.fx.effects",
+    "windowed_fx": "vibewhl.fx.effects",
+    "MASTER_LOOKS": "vibewhl.fx.master",
+    "MasterLook": "vibewhl.fx.master",
+    "master_bus": "vibewhl.fx.master",
+    "measure_true_peak_dbtp": "vibewhl.fx.master",
+    "convolve_reverb": "vibewhl.fx.reverb",
+    "generate_ir": "vibewhl.fx.reverb",
+    "shimmer_reverb": "vibewhl.fx.reverb",
+    "supermassive_reverb": "vibewhl.fx.reverb",
+    "dynamic_vocal_pocket": "vibewhl.fx.routing",
+    "multiband_sidechain_duck": "vibewhl.fx.routing",
+    "parallel_saturate": "vibewhl.fx.routing",
+    "sidechain_duck": "vibewhl.fx.routing",
+    "multiband_saturator": "vibewhl.fx.saturation",
+    "CHANNEL_CHAIN_PRESETS": "vibewhl.fx.studio_chains",
+    "de_harsh_eq": "vibewhl.fx.studio_chains",
+    "ducked_dark_echo": "vibewhl.fx.studio_chains",
+    "get_channel_chain": "vibewhl.fx.studio_chains",
+    "goal_knob": "vibewhl.fx.studio_chains",
+    "transient_shaper": "vibewhl.fx.studio_chains",
+    # vibewhl.instruments
+    "DRUM_PRESETS": "vibewhl.instruments.drum_kit",
+    "DrumKit": "vibewhl.instruments.drum_kit",
+    "design_sound": "vibewhl.instruments.drum_kit",
+    "render_drum_preset": "vibewhl.instruments.drum_kit",
+    "render_kicker": "vibewhl.instruments.drum_kit",
+    "render_sfxr": "vibewhl.instruments.drum_kit",
+    "synth_hardcore_kick": "vibewhl.instruments.drum_kit",
+    "render_drumsynth": "vibewhl.instruments.drumsynth",
+    "SFX": "vibewhl.instruments.faust_sfx",
+    "SYNTH_PRESETS": "vibewhl.instruments.faust_synths",
+    "Synth": "vibewhl.instruments.faust_synths",
+    "WORLD_SYNTH_PRESETS": "vibewhl.instruments.faust_world",
+    "FOLEY_PRESETS": "vibewhl.instruments.foley",
+    "bed_squeak": "vibewhl.instruments.foley",
+    "boing": "vibewhl.instruments.foley",
+    "cartoon_pop": "vibewhl.instruments.foley",
+    "clock_tick": "vibewhl.instruments.foley",
+    "coin_pendulum": "vibewhl.instruments.foley",
+    "metal_friction_riser": "vibewhl.instruments.foley",
+    "pitch_up_sweep": "vibewhl.instruments.foley",
+    "power_down_glitch": "vibewhl.instruments.foley",
+    "quiz_correct": "vibewhl.instruments.foley",
+    "quiz_wrong": "vibewhl.instruments.foley",
+    "render_foley": "vibewhl.instruments.foley",
+    "reverse_crash": "vibewhl.instruments.foley",
+    "reverse_suck": "vibewhl.instruments.foley",
+    "slide_whistle": "vibewhl.instruments.foley",
+    "sparkle_chime": "vibewhl.instruments.foley",
+    "squeaky_toy": "vibewhl.instruments.foley",
+    "water_drop": "vibewhl.instruments.foley",
+    "white_noise_downlifter": "vibewhl.instruments.foley",
+    "white_noise_riser": "vibewhl.instruments.foley",
+    "GENRE_PALETTES": "vibewhl.instruments.genres",
+    "GenrePalette": "vibewhl.instruments.genres",
+    "configure_genre_console": "vibewhl.instruments.genres",
+    "ensure_genre_banks": "vibewhl.instruments.genres",
+    "get_genre_palette": "vibewhl.instruments.genres",
+    "SoundEntry": "vibewhl.instruments.sample_library",
+    "list_sample_categories": "vibewhl.instruments.sample_library",
+    "list_samples": "vibewhl.instruments.sample_library",
+    "list_wavetables": "vibewhl.instruments.sample_library",
+    "load_sample": "vibewhl.instruments.sample_library",
+    "load_wavetable": "vibewhl.instruments.sample_library",
+    "BeatSlicer": "vibewhl.instruments.sampler",
+    "SampleInstrument": "vibewhl.instruments.sampler",
+    "reverse_buffer": "vibewhl.instruments.sampler",
+    "time_stretch": "vibewhl.instruments.sampler",
+    "SFZInstrument": "vibewhl.instruments.sfz",
+    "SoundFont": "vibewhl.instruments.soundfont",
+    "StudioBundle": "vibewhl.instruments.studio",
+    "WavetableSynth": "vibewhl.instruments.wavetable",
+    # vibewhl.theory
+    "MAQAM_QUARTER_TONE_CENTS": "vibewhl.theory",
+    "PROGRESSION_PRESETS": "vibewhl.theory",
+    "RHYTHM_PATTERNS": "vibewhl.theory",
+    "TUNING_PRESETS": "vibewhl.theory",
+    "Chord": "vibewhl.theory",
+    "GrooveTemplate": "vibewhl.theory",
+    "Key": "vibewhl.theory",
+    "KeyboardMapping": "vibewhl.theory",
+    "MeterChange": "vibewhl.theory",
+    "MeterMap": "vibewhl.theory",
+    "ParsedSCL": "vibewhl.theory",
+    "PolymeterOverlay": "vibewhl.theory",
+    "ProgressionPreset": "vibewhl.theory",
+    "RhythmPattern": "vibewhl.theory",
+    "TuningSystem": "vibewhl.theory",
+    "anime_piano_comp": "vibewhl.theory",
+    "apply_groove": "vibewhl.theory",
+    "arpeggiate": "vibewhl.theory",
+    "blackadder_chord": "vibewhl.theory",
+    "extract_groove": "vibewhl.theory",
+    "insert_passing_diminished": "vibewhl.theory",
+    "jrock_strum_16th": "vibewhl.theory",
+    "list_progressions": "vibewhl.theory",
+    "midi_to_note": "vibewhl.theory",
+    "note_to_midi": "vibewhl.theory",
+    "octave_bass": "vibewhl.theory",
+    "parse_kbm": "vibewhl.theory",
+    "parse_scl": "vibewhl.theory",
+    "polyrhythm_events": "vibewhl.theory",
+    "render_rhythm_pattern": "vibewhl.theory",
+    "shape_dynamics": "vibewhl.theory",
+    "strum_chord": "vibewhl.theory",
+    "tritone_substitute": "vibewhl.theory",
+    "tuplet_events": "vibewhl.theory",
+    "voice_lead": "vibewhl.theory",
+}
 
 __all__ = [
     "CHANNEL_CHAIN_PRESETS",
@@ -465,3 +688,17 @@ __all__ = [
     "white_noise_riser",
     "windowed_fx",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    module_name = _LAZY_IMPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = importlib.import_module(module_name)
+    value = getattr(module, name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
