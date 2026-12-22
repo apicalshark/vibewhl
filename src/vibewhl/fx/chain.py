@@ -51,12 +51,9 @@ ratio    = hslider("ratio", 6.0, 1.0, 20.0, 0.1);
 att      = hslider("attack", 0.002, 0.0005, 0.05, 0.0005);
 rel      = hslider("release", 0.04, 0.005, 0.25, 0.005);
 
-deess_ch(x) = low + high_comp
+deess_ch(x) = x : fi.crossover2LR4(split_hz) : (_, compress_high) : +
 with {
-    low = x : fi.lowpass(2, split_hz);
-    high = x - low;
-    gain = high : co.compression_gain_mono(ratio, thresh, att, rel);
-    high_comp = high * gain;
+    compress_high(h) = h * (h : co.compression_gain_mono(ratio, thresh, att, rel));
 };
 
 process = deess_ch, deess_ch;

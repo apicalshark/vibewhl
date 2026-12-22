@@ -5,6 +5,7 @@ from __future__ import annotations
 import dawdreamer as daw
 import numpy as np
 from pedalboard import Distortion, Pedalboard
+from scipy.fft import irfft, next_fast_len, rfft, rfftfreq
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 
@@ -133,6 +134,24 @@ def _smooth_band_mask(
     return mask
 
 
+def _fft_band_filter(
+    data: np.ndarray,
+    low_hz: float | None,
+    high_hz: float | None,
+    *,
+    width_oct: float,
+) -> np.ndarray:
+    """Zero-padded linear-convolution FFT band filter preventing circular wrap-around."""
+    n = data.shape[-1]
+    cutoffs = [float(fc) for fc in (low_hz, high_hz) if fc is not None and fc > 0.0]
+    min_fc = min(cutoffs) if cutoffs else 200.0
+    pad = min(SAMPLE_RATE, max(8192, round(SAMPLE_RATE * 20.0 / max(min_fc, 1.0))))
+    n_fft = next_fast_len(n + pad, real=True)
+    freqs = rfftfreq(n_fft, 1.0 / float(SAMPLE_RATE))
+    mask = _smooth_band_mask(freqs, low_hz, high_hz, width_oct=width_oct)
+    return irfft(rfft(data, n=n_fft, axis=-1) * mask, n=n_fft, axis=-1)[..., :n]
+
+
 def multiband_sidechain_duck(
     target: AudioBuffer,
     trigger: AudioBuffer,
@@ -163,11 +182,7 @@ def multiband_sidechain_duck(
     k_data = trigger.pad_or_trim(n).data.astype(np.float64)
 
     if key_hp_hz is not None or key_lp_hz is not None:
-        freqs = np.fft.rfftfreq(n, 1.0 / float(SAMPLE_RATE))
-        k_mask = _smooth_band_mask(freqs, key_hp_hz, key_lp_hz, width_oct=0.25)
-        k_filt = np.vstack([
-            np.fft.irfft(np.fft.rfft(k_data[ch]) * k_mask, n=n) for ch in range(2)
-        ])
+        k_filt = _fft_band_filter(k_data, key_hp_hz, key_lp_hz, width_oct=0.25)
     else:
         k_filt = k_data
     # Rectify per channel BEFORE summing: a signed mono sum cancels antiphase triggers.
@@ -207,12 +222,7 @@ def multiband_sidechain_duck(
     if low_hz is None and high_hz is None:
         out = t_data * gain_lin[np.newaxis, :]
     else:
-        freqs = np.fft.rfftfreq(n, 1.0 / float(SAMPLE_RATE))
-        b_mask = _smooth_band_mask(freqs, low_hz, high_hz, width_oct=0.22)
-        out = np.empty_like(t_data)
-        for ch in range(2):
-            spec = np.fft.rfft(t_data[ch])
-            in_band = np.fft.irfft(spec * b_mask, n=n)
-            out_band = t_data[ch] - in_band
-            out[ch] = out_band + in_band * gain_lin
+        in_band = _fft_band_filter(t_data, low_hz, high_hz, width_oct=0.22)
+        out_band = t_data - in_band
+        out = out_band + in_band * gain_lin[np.newaxis, :]
     return AudioBuffer(out.astype(np.float32))
