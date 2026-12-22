@@ -14,9 +14,9 @@
 ## Features
 
 - **Canonical 48 kHz Stereo Float32 Engine (`AudioBuffer`)** — Every module operates deterministically on `(2, N)` `float32` stereo buffers at `48,000 Hz` with automatic boundary resampling (`soxr`) and channel normalization.
-- **38 Faust DSP Synths & 8 Procedural SFX** — Polyphonic JIT-compiled Faust synthesizers (`supersaw`, `reese_bass`, `acid_303`, `fm_bell`, `pluck`, `rhodes_ep`, `cinema_braaam`, `choir_pad`, etc.) and parameterized SFX (`riser`, `downlifter`, `sub_drop`, `impact`, `laser`, `wind`, `vinyl_crackle`, `shimmer`).
+- **86 Faust DSP Synths & 8 Procedural SFX** — Polyphonic JIT-compiled Faust synthesizers (`supersaw`, `reese_bass`, `acid_303`, `fm_bell`, `pluck`, `rhodes_ep`, `cinema_braaam`, `choir_pad`, etc.) and parameterized SFX (`riser`, `downlifter`, `sub_drop`, `impact`, `laser`, `wind`, `vinyl_crackle`, `shimmer`).
 - **SoundFont2 (`.sf2`) & Multi-Sample SFZ (`.sfz`)** — Offline `.sf2` playback via vendored MIT `py-meltysynth` (with automatic `fluidsynth` C-speed acceleration when `libfluidsynth` is present) plus a native pure-Python `.sfz` engine supporting velocity layers, round-robins, loop points, keyswitches, and CC1/CC11 expression.
-- **Bundled Offline Sound Library** — Ships with **1,004** ready-to-use bundled samples & 764 DrumSynth patches, **32** procedural drum presets, **4** bandlimited mipmap wavetables (`moog`, `saw`, `sqr`, `tri`), and **11** offline starter `.sfz` patches—plus CLI downloaders for 4 GM SoundFonts and 14 curated CC0/CC-BY SFZ banks.
+- **Bundled Offline Sound Library** — Ships with **1,014** ready-to-use bundled sounds (including 764 DrumSynth patches), **35** procedural drum presets, **4** bandlimited mipmap wavetables (`moog`, `saw`, `sqr`, `tri`), and **21** offline starter `.sfz` patches—plus CLI downloaders for **4** GM SoundFonts, **69** curated CC0/CC-BY SFZ banks, and **5** OpenAIR impulse responses (IRs).
 - **Console-Style Mixing & Mastering (`Session`)** — Full channel strips (gain, constant-power pan, M/S width, phase invert), submix `Bus`es, shared send/return Aux `Bus`es, breakpoint `AutomationLane`s, `FXChain` (Pedalboard studio FX + Faust split-band de-esser + true-stereo `fftconvolve` convolution reverb), DawDreamer DAG `SidechainRoute` ducking, and 2-pass ITU-R BS.1770 mastering (`±0.2 LUFS` with `BrickwallLimiter(true_peak=True)` verified via 4× `soxr` oversampling `<= -1.0 dBTP`).
 - **Music Theory, Groove & MIDI I/O** — `Key`, `Chord`, `voice_lead`, `strum_chord`, `arpeggiate`, `GrooveTemplate` (`apply_groove`), `shape_dynamics`, `.mid` import/export, and validated JSON `Preset` snapshots.
 
@@ -49,11 +49,10 @@ Render a 4-bar stereo mix (`mix.wav`) and isolated stems (`stems/*.wav`) complet
 ```python
 from pathlib import Path
 from vibewhl import (
-    Chord,
+    SFX,
     DrumKit,
     FXChain,
     NoteEvent,
-    SFX,
     Session,
     Synth,
     note_to_midi,
@@ -64,7 +63,7 @@ session = Session(bpm=124.0, bars=4.0, title="Quickstart Groove")
 tl = session.timeline
 
 # 1. Procedural four-on-the-floor drums
-kit = DrumKit.preset("house")
+kit = DrumKit()
 drum_notes = []
 for bar in range(4):
     base = bar * 4.0
@@ -75,16 +74,16 @@ for bar in range(4):
     for step in range(8):
         drum_notes.append(NoteEvent(pitch=42, start_beat=base + step * 0.5, duration_beats=0.25, velocity=76))
 
-drums_buf = kit.render(drum_notes, tl, total_samples=tl.bars_to_samples(4.0))
+drums_buf = kit.render(drum_notes, timeline=tl, duration_beats=16.0)
 
 # 2. Voice-led supersaw chords
-prog = voice_lead([Chord("Am9"), Chord("Fmaj7"), Chord("Cmaj7"), Chord("G6")], octave=4)
+prog = voice_lead(["Am9", "Fmaj7", "Cmaj7", "G6"], register=(57, 76))
 pad_notes = [
     NoteEvent(pitch=midi, start_beat=i * 4.0, duration_beats=3.8, velocity=86)
     for i, voicing in enumerate(prog)
     for midi in voicing
 ]
-pad_buf = Synth("supersaw").render(pad_notes, tl, total_samples=tl.bars_to_samples(4.0))
+pad_buf = Synth("supersaw").render(pad_notes, timeline=tl, duration_beats=16.0)
 
 # 3. Sub bass
 bass_roots = ["A1", "F1", "C2", "G1"]
@@ -92,10 +91,10 @@ bass_notes = [
     NoteEvent(pitch=note_to_midi(root), start_beat=i * 4.0, duration_beats=3.75, velocity=100)
     for i, root in enumerate(bass_roots)
 ]
-bass_buf = Synth("reese_bass").render(bass_notes, tl, total_samples=tl.bars_to_samples(4.0))
+bass_buf = Synth("reese_bass").render(bass_notes, timeline=tl, duration_beats=16.0)
 
 # 4. Procedural transition riser on bar 4
-riser_buf = SFX.riser(duration_sec=tl.beats_to_seconds(4.0))
+riser_buf = SFX.render("riser", duration_seconds=tl.beats_to_seconds(4.0))
 
 # 5. Mix, sidechain-duck pad & bass to drums, and master to -14 LUFS / -1.0 dBTP
 session.add_track("drums", drums_buf, gain_db=-1.0)
@@ -106,14 +105,16 @@ session.add_track(
     fx=FXChain().highpass(160.0).reverb(room_size=0.6, wet_level=0.25),
 )
 session.add_track("bass", bass_buf, gain_db=-6.0, fx=FXChain().lowpass(240.0))
-session.add_track("riser", riser_buf, gain_db=-10.0, offset_samples=tl.bars_to_samples(3.0))
+session.add_track("riser", riser_buf, gain_db=-10.0, offset_beats=12.0)
 session.add_sidechain(target="pad", trigger="drums", threshold_db=-24.0, ratio=4.0)
 session.add_sidechain(target="bass", trigger="drums", threshold_db=-22.0, ratio=5.0)
 
-bundle = session.render(Path("outputs/quickstart"), target_lufs=-14.0, true_peak_db=-1.0)
+bundle = session.render(Path("outputs/quickstart"), target_lufs=-14.0, ceiling_dbtp=-1.0)
 print(f"Mastered mix: {bundle.mix_path}")
 print(f"Stems:        {sorted(bundle.stems.keys())}")
 ```
+
+For a ready-to-run offline script, run `uv run python examples/quickstart_offline.py` or browse [`examples/README.md`](examples/README.md).
 
 ---
 
@@ -139,6 +140,14 @@ vibewhl fetch-assets --sfz sso
 
 # Download all curated SFZ banks for a genre palette
 vibewhl fetch-genre orchestral
+
+# List built-in instrument engines and FXChain stages with parameters and presets
+vibewhl catalog
+vibewhl catalog reverb
+
+# Run deterministic AudioAnalyzer metering on a rendered WAV file
+vibewhl analyze outputs/quickstart/mix.wav
+vibewhl analyze outputs/quickstart/mix.wav --json -o outputs/quickstart/report.json
 ```
 
 ### Soundbank Storage & Version Locking

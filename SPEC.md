@@ -47,7 +47,7 @@ vibewhl/
 ├── pyproject.toml
 ├── src/vibewhl/
 │   ├── __init__.py                 # Imports dawdreamer first; exports Session, Synth, SoundFont, SFX, FXChain
-│   ├── cli.py                      # `vibewhl doctor`, `vibewhl fetch-assets`, `vibewhl banks`, `vibewhl genres`, `vibewhl sounds`
+│   ├── cli.py                      # `vibewhl doctor`, `vibewhl fetch-assets`, `vibewhl banks`, `vibewhl genres`, `vibewhl fetch-genre`, `vibewhl sounds`, `vibewhl catalog`, `vibewhl analyze`
 │   ├── assets.py                   # Manages ./soundbanks/ (VIBEWHL_ASSETS_DIR) & bundled offline starter SFZ patches
 │   ├── core/
 │   │   ├── buffer.py               # AudioBuffer validating (2, N) float32 @ 48000 Hz + resampling/channel helpers
@@ -56,7 +56,7 @@ vibewhl/
 │   ├── instruments/
 │   │   ├── _vendor/meltysynth.py   # Vendored sinshu/py-meltysynth (MIT)
 │   │   ├── soundfont.py            # SF2 engine (array("f") zero-copy bridge + optional fast-sf2 backend)
-│   │   ├── faust_synths.py         # 5 Faust synths: supersaw, reese_bass, fm_bell, pluck (pm.ks), acid_303
+│   │   ├── faust_synths.py         # 86 Faust synths (supersaw, reese_bass, fm_bell, pluck, acid_303, world & studio synths, etc.)
 │   │   └── faust_sfx.py            # 8 Faust SFX: riser, downlifter, sub_drop, impact, laser, wind, vinyl_crackle, shimmer
 │   └── fx/
 │       ├── chain.py                # Chainable Pedalboard wrapper + Faust split-band de-esser
@@ -79,4 +79,4 @@ vibewhl/
    - Vendored `py-meltysynth` SF2 renderer (`array("f")` zero-copy bridge), 5 polyphonic Faust synths (`supersaw`, `reese_bass`, `fm_bell`, `pluck`, `acid_303`), and 8 procedural Faust SFX (`riser`, `downlifter`, `sub_drop`, `impact`, `laser`, `wind`, `vinyl_crackle`, `shimmer`).
    - Gate: `uv run pytest tests/test_instruments.py` rendering an 8-bar arrangement mixing SF2 drums, Faust bass/lead, and a 4-bar riser.
 3. **Milestone 3 — CLI (`cli.py`):**
-   - CLI: `uv run vibewhl doctor`, `uv run vibewhl fetch-assets`, `uv run vibewhl banks`, `uv run vibewhl genres`, `uv run vibewhl fetch-genre`, `uv run vibewhl sounds`.
+   - CLI: `uv run vibewhl doctor`, `uv run vibewhl fetch-assets`, `uv run vibewhl banks`, `uv run vibewhl genres`, `uv run vibewhl fetch-genre`, `uv run vibewhl sounds`, `uv run vibewhl catalog`, `uv run vibewhl analyze`.
