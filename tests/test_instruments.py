@@ -190,5 +190,267 @@ def test_eight_bar_arrangement_mixes_sf2_drums_faust_synths_and_riser(tmp_path: 
     assert tp <= -1.0
 
 
+def test_soundfont_fluidsynth_reuses_instance_and_matches_fresh_renders() -> None:
+    import numpy as np
+    import pytest
+
+    from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
+    from vibewhl.instruments.soundfont import _HAS_FLUIDSYNTH, SoundFont
+
+    if not _HAS_FLUIDSYNTH:
+        pytest.skip("libfluidsynth not installed")
+
+    sf2_path = ensure_soundfont(DEFAULT_SOUNDFONT)
+    tl = Timeline(bpm=120.0, beats_per_bar=4)
+
+    scenarios: list[dict[str, object]] = [
+        {
+            "name": "drums_ch9_bank128_non_aligned",
+            "notes": [
+                NoteEvent(pitch=36, start_beat=0.0, duration_beats=0.5, velocity=115, channel=9),
+                NoteEvent(pitch=38, start_beat=0.5, duration_beats=0.5, velocity=110, channel=9),
+            ],
+            "duration_seconds": 0.401,  # non-multiple of 64 samples
+            "programs": {9: 0},
+            "banks": {9: 128},
+            "gain": 0.85,
+            "cc_events": None,
+            "pitch_bends": None,
+        },
+        {
+            "name": "piano_with_sustain_and_pitch_bend_no_release",
+            "notes": [
+                NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=110, channel=0),
+                NoteEvent(pitch=64, start_beat=0.0, duration_beats=1.0, velocity=105, channel=0),
+            ],
+            "duration_seconds": 0.503,  # non-multiple of 64 samples, notes/pedal held past end
+            "programs": {0: 0},
+            "banks": {0: 0},
+            "gain": 0.35,
+            "cc_events": [CCEvent(beat=0.0, controller=64, value=127, channel=0)],
+            "pitch_bends": [PitchBendEvent(beat=0.0, semitones=2.0, channel=0)],
+        },
+        {
+            "name": "strings_clean_after_sustain_and_bend",
+            "notes": [
+                NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=95, channel=0),
+            ],
+            "duration_seconds": 0.4,
+            "programs": {0: 48},
+            "banks": {0: 0},
+            "gain": 0.75,
+            "cc_events": None,
+            "pitch_bends": None,
+        },
+        {
+            "name": "bass_ch1_different_gain",
+            "notes": [
+                NoteEvent(pitch=40, start_beat=0.05, duration_beats=0.5, velocity=100, channel=1),
+            ],
+            "duration_seconds": 0.417,
+            "programs": {1: 33},
+            "banks": {1: 0},
+            "gain": 0.50,
+            "cc_events": None,
+            "pitch_bends": None,
+        },
+        {
+            "name": "silent_render_has_zero_voice_bleed",
+            "notes": [],
+            "duration_seconds": 0.2,
+            "programs": {0: 0},
+            "banks": {0: 0},
+            "gain": 0.85,
+            "cc_events": None,
+            "pitch_bends": None,
+        },
+    ]
+
+    with SoundFont(sf2_path, backend="fluidsynth") as shared_sf:
+        for sc in scenarios:
+            reused = shared_sf.render(
+                sc["notes"],  # type: ignore[arg-type]
+                timeline=tl,
+                duration_seconds=sc["duration_seconds"],  # type: ignore[arg-type]
+                programs=sc["programs"],  # type: ignore[arg-type]
+                banks=sc["banks"],  # type: ignore[arg-type]
+                gain=sc["gain"],  # type: ignore[arg-type]
+                cc_events=sc["cc_events"],  # type: ignore[arg-type]
+                pitch_bends=sc["pitch_bends"],  # type: ignore[arg-type]
+            )
+            with SoundFont(sf2_path, backend="fluidsynth") as fresh_sf:
+                fresh = fresh_sf.render(
+                    sc["notes"],  # type: ignore[arg-type]
+                    timeline=tl,
+                    duration_seconds=sc["duration_seconds"],  # type: ignore[arg-type]
+                    programs=sc["programs"],  # type: ignore[arg-type]
+                    banks=sc["banks"],  # type: ignore[arg-type]
+                    gain=sc["gain"],  # type: ignore[arg-type]
+                    cc_events=sc["cc_events"],  # type: ignore[arg-type]
+                    pitch_bends=sc["pitch_bends"],  # type: ignore[arg-type]
+                )
+
+            assert reused.shape == fresh.shape, sc["name"]
+            diff = np.abs(reused.data - fresh.data)
+            rms_diff = float(np.sqrt(np.mean(diff**2)))
+            max_diff = float(np.max(diff))
+            assert rms_diff < 5e-4, f"{sc['name']}: rms_diff={rms_diff}"
+            assert max_diff < 5e-3, f"{sc['name']}: max_diff={max_diff}"
+
+
+def test_soundfont_fluidsynth_calls_sfload_once_across_five_renders(monkeypatch) -> None:
+    import pytest
+
+    from vibewhl.core.timeline import NoteEvent, Timeline
+    from vibewhl.instruments.soundfont import _HAS_FLUIDSYNTH, SoundFont, _fs
+
+    if not _HAS_FLUIDSYNTH:
+        pytest.skip("libfluidsynth not installed")
+
+    sfload_calls = 0
+    orig_sfload = _fs.Synth.sfload
+
+    def counting_sfload(self, *args, **kwargs):
+        nonlocal sfload_calls
+        sfload_calls += 1
+        return orig_sfload(self, *args, **kwargs)
+
+    monkeypatch.setattr(_fs.Synth, "sfload", counting_sfload)
+
+    tl = Timeline(bpm=120.0)
+    notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100)]
+
+    with SoundFont.default() as sf:
+        for prog in range(5):
+            buf = sf.render(notes, timeline=tl, duration_beats=1.0, programs={0: prog})
+            assert buf.num_samples > 0
+
+    assert sfload_calls == 1
+
+
+def test_soundfont_close_context_manager_and_lazy_reinit(monkeypatch) -> None:
+    import gc
+
+    import numpy as np
+    import pytest
+
+    from vibewhl.core.timeline import NoteEvent, Timeline
+    from vibewhl.instruments.soundfont import _HAS_FLUIDSYNTH, SoundFont, _fs
+
+    if not _HAS_FLUIDSYNTH:
+        pytest.skip("libfluidsynth not installed")
+
+    delete_calls = 0
+    sfload_calls = 0
+    orig_delete = _fs.Synth.delete
+    orig_sfload = _fs.Synth.sfload
+
+    def counting_delete(self, *args, **kwargs):
+        nonlocal delete_calls
+        delete_calls += 1
+        return orig_delete(self, *args, **kwargs)
+
+    def counting_sfload(self, *args, **kwargs):
+        nonlocal sfload_calls
+        sfload_calls += 1
+        return orig_sfload(self, *args, **kwargs)
+
+    monkeypatch.setattr(_fs.Synth, "delete", counting_delete)
+    monkeypatch.setattr(_fs.Synth, "sfload", counting_sfload)
+
+    tl = Timeline(bpm=120.0)
+    notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100)]
+
+    sf = SoundFont.default()
+    # Lazy: no synth created until first render
+    assert sf._fs_synth is None
+    assert sfload_calls == 0
+
+    buf1 = sf.render(notes, timeline=tl, duration_beats=1.0)
+    assert sf._fs_synth is not None
+    assert sfload_calls == 1
+    assert delete_calls == 0
+
+    # Explicit close deletes native synth and is idempotent
+    sf.close()
+    assert sf._fs_synth is None
+    assert delete_calls == 1
+    sf.close()
+    assert delete_calls == 1
+
+    # Subsequent render lazily re-initializes cleanly
+    buf2 = sf.render(notes, timeline=tl, duration_beats=1.0)
+    assert sf._fs_synth is not None
+    assert sfload_calls == 2
+    assert float(np.max(np.abs(buf2.data))) > 0.01
+    assert float(np.max(np.abs(buf2.data - buf1.data))) < 1e-4
+
+    # Dropping references triggers weakref.finalize cleanup on GC
+    del sf
+    gc.collect()
+    assert delete_calls == 2
+
+
+def test_soundfont_recovers_after_render_exception_and_is_thread_safe(monkeypatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    import numpy as np
+    import pytest
+
+    from vibewhl.core.timeline import NoteEvent, Timeline
+    from vibewhl.instruments.soundfont import _HAS_FLUIDSYNTH, SoundFont, _fs
+
+    if not _HAS_FLUIDSYNTH:
+        pytest.skip("libfluidsynth not installed")
+
+    tl = Timeline(bpm=120.0)
+    notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100)]
+
+    # 1. Exception during render tears down cached synth so next render succeeds cleanly
+    with SoundFont.default() as sf:
+        sf.render(notes, timeline=tl, duration_beats=0.5)
+        first_synth = sf._fs_synth
+        assert first_synth is not None
+
+        orig_noteon = _fs.Synth.noteon
+
+        def failing_noteon(self, *args, **kwargs):
+            raise RuntimeError("injected synth failure")
+
+        monkeypatch.setattr(_fs.Synth, "noteon", failing_noteon)
+        with pytest.raises(RuntimeError, match="injected synth failure"):
+            sf.render(notes, timeline=tl, duration_beats=0.5)
+        assert sf._fs_synth is None
+
+        monkeypatch.setattr(_fs.Synth, "noteon", orig_noteon)
+        recovered = sf.render(notes, timeline=tl, duration_beats=0.5)
+        assert sf._fs_synth is not None
+        assert sf._fs_synth is not first_synth
+        assert float(np.max(np.abs(recovered.data))) > 0.01
+
+    # 2. Concurrent renders on one shared SoundFont serialize safely via per-instance lock
+    sfload_calls = 0
+    orig_sfload = _fs.Synth.sfload
+
+    def counting_sfload(self, *args, **kwargs):
+        nonlocal sfload_calls
+        sfload_calls += 1
+        return orig_sfload(self, *args, **kwargs)
+
+    monkeypatch.setattr(_fs.Synth, "sfload", counting_sfload)
+
+    with SoundFont.default() as shared_sf:
+        def _worker(prog: int) -> float:
+            buf = shared_sf.render(notes, timeline=tl, duration_beats=0.5, programs={0: prog})
+            return float(np.max(np.abs(buf.data)))
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            peaks = list(pool.map(_worker, range(8)))
+
+    assert all(p > 0.01 for p in peaks)
+    assert sfload_calls == 1
+
+
+
 
 

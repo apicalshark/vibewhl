@@ -8,10 +8,13 @@ SoundFonts in <0.5s), and falls back seamlessly to vendored pure-Python
 
 from __future__ import annotations
 
+import threading
+import weakref
 from array import array
 from collections.abc import Sequence
 from functools import lru_cache
 from pathlib import Path
+from typing import Any, Self
 
 import numpy as np
 
@@ -27,6 +30,13 @@ try:
 except (ImportError, OSError):
     _fs = None
     _HAS_FLUIDSYNTH = False
+
+_FLUIDSYNTH_BLOCK_SIZE = 64
+
+
+def _delete_fluidsynth(synth: Any) -> None:
+    """Release a native FluidSynth handle without holding a reference to SoundFont."""
+    synth.delete()
 
 
 @lru_cache(maxsize=4)
@@ -53,6 +63,59 @@ class SoundFont:
         else:
             self.backend = backend
         self._sf: ms.SoundFont | None = None
+        self._fs_lock = threading.Lock()
+        self._fs_synth: Any | None = None
+        self._fs_sfid: int | None = None
+        self._fs_finalizer: weakref.finalize | None = None
+        self._fs_block_offset: int = 0
+        self._fs_dirty: bool = False
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Release any cached native FluidSynth instance held by this SoundFont."""
+        with self._fs_lock:
+            self._close_fluidsynth_locked()
+
+    def _close_fluidsynth_locked(self) -> None:
+        finalizer = self._fs_finalizer
+        synth = self._fs_synth
+        self._fs_finalizer = None
+        self._fs_synth = None
+        self._fs_sfid = None
+        self._fs_block_offset = 0
+        self._fs_dirty = False
+        if finalizer is not None:
+            finalizer()
+        elif synth is not None:
+            _delete_fluidsynth(synth)
+
+    def _get_or_create_fluidsynth_locked(self, gain: float) -> tuple[Any, int]:
+        if self._fs_synth is not None and self._fs_sfid is not None:
+            return self._fs_synth, self._fs_sfid
+
+        synth = _fs.Synth(gain=float(gain), samplerate=float(SAMPLE_RATE))
+        try:
+            synth.setting("synth.reverb.active", 0)
+            synth.setting("synth.chorus.active", 0)
+            synth.setting("synth.polyphony", 256)
+            sfid = synth.sfload(str(self.sf2_path))
+            if sfid < 0:
+                raise RuntimeError(f"FluidSynth failed to load {self.sf2_path}")
+        except Exception:
+            synth.delete()
+            raise
+
+        self._fs_synth = synth
+        self._fs_sfid = sfid
+        self._fs_block_offset = 0
+        self._fs_dirty = False
+        self._fs_finalizer = weakref.finalize(self, _delete_fluidsynth, synth)
+        return synth, sfid
 
     @classmethod
     def default(cls, name: str = DEFAULT_SOUNDFONT) -> SoundFont:
@@ -99,59 +162,74 @@ class SoundFont:
         banks: dict[int, int] | None,
         gain: float,
     ) -> AudioBuffer:
-        synth = _fs.Synth(gain=float(gain), samplerate=float(SAMPLE_RATE))
-        try:
-            synth.setting("synth.reverb.active", 0)
-            synth.setting("synth.chorus.active", 0)
-            synth.setting("synth.polyphony", 256)
-            sfid = synth.sfload(str(self.sf2_path))
-            if sfid < 0:
-                raise RuntimeError(f"FluidSynth failed to load {self.sf2_path}")
+        with self._fs_lock:
+            try:
+                synth, sfid = self._get_or_create_fluidsynth_locked(gain)
+                synth.system_reset()
+                if self._fs_dirty:
+                    if hasattr(synth, "all_sounds_off"):
+                        synth.all_sounds_off(-1)
+                    flush = (
+                        (_FLUIDSYNTH_BLOCK_SIZE - self._fs_block_offset)
+                        % _FLUIDSYNTH_BLOCK_SIZE
+                    ) + _FLUIDSYNTH_BLOCK_SIZE
+                    synth.get_samples(flush)
+                    self._fs_block_offset = 0
+                    self._fs_dirty = False
 
-            # Configure drum channel (ch 9 -> bank 128) and melodic programs
-            used_channels = {e[3] for e in events}
-            if programs:
-                used_channels.update(programs.keys())
-            for ch in used_channels:
-                default_bank = 128 if ch == 9 else 0
-                bank = int((banks or {}).get(ch, default_bank))
-                prog = int((programs or {}).get(ch, 0))
-                synth.program_select(int(ch), sfid, bank, prog)
+                synth.setting("synth.gain", float(gain))
+                synth.setting("synth.reverb.active", 0)
+                synth.setting("synth.chorus.active", 0)
+                synth.setting("synth.polyphony", 256)
 
-            left = np.zeros(total_samples, dtype=np.float32)
-            right = np.zeros(total_samples, dtype=np.float32)
+                # Configure drum channel (ch 9 -> bank 128) and melodic programs
+                used_channels = {e[3] for e in events}
+                if programs:
+                    used_channels.update(programs.keys())
+                for ch in used_channels:
+                    default_bank = 128 if ch == 9 else 0
+                    bank = int((banks or {}).get(ch, default_bank))
+                    prog = int((programs or {}).get(ch, 0))
+                    synth.program_select(int(ch), sfid, bank, prog)
 
-            def _render_span(start: int, end: int) -> None:
-                chunk = end - start
-                if chunk <= 0:
-                    return
-                # get_samples returns int16 stereo interleaved
-                raw = synth.get_samples(chunk)
-                stereo = raw.astype(np.float32).reshape(-1, 2) * (1.0 / 32768.0)
-                left[start:end] = stereo[:chunk, 0]
-                right[start:end] = stereo[:chunk, 1]
+                left = np.zeros(total_samples, dtype=np.float32)
+                right = np.zeros(total_samples, dtype=np.float32)
 
-            cursor = 0
-            for sample_idx, _, kind, ch, pitch, vel in events:
-                clamped = min(sample_idx, total_samples)
-                if clamped > cursor:
-                    _render_span(cursor, clamped)
-                    cursor = clamped
-                if kind == "on":
-                    synth.noteon(ch, pitch, vel)
-                elif kind == "off":
-                    synth.noteoff(ch, pitch)
-                elif kind == "cc":
-                    synth.cc(ch, pitch, vel)
-                elif kind == "bend":
-                    synth.pitch_bend(ch, pitch)
+                self._fs_dirty = True
 
-            if cursor < total_samples:
-                _render_span(cursor, total_samples)
+                def _render_span(start: int, end: int) -> None:
+                    chunk = end - start
+                    if chunk <= 0:
+                        return
+                    # get_samples returns int16 stereo interleaved
+                    raw = synth.get_samples(chunk)
+                    self._fs_block_offset = (self._fs_block_offset + chunk) % _FLUIDSYNTH_BLOCK_SIZE
+                    stereo = raw.astype(np.float32).reshape(-1, 2) * (1.0 / 32768.0)
+                    left[start:end] = stereo[:chunk, 0]
+                    right[start:end] = stereo[:chunk, 1]
 
-            return AudioBuffer(np.vstack([left, right]))
-        finally:
-            synth.delete()
+                cursor = 0
+                for sample_idx, _, kind, ch, pitch, vel in events:
+                    clamped = min(sample_idx, total_samples)
+                    if clamped > cursor:
+                        _render_span(cursor, clamped)
+                        cursor = clamped
+                    if kind == "on":
+                        synth.noteon(ch, pitch, vel)
+                    elif kind == "off":
+                        synth.noteoff(ch, pitch)
+                    elif kind == "cc":
+                        synth.cc(ch, pitch, vel)
+                    elif kind == "bend":
+                        synth.pitch_bend(ch, pitch)
+
+                if cursor < total_samples:
+                    _render_span(cursor, total_samples)
+
+                return AudioBuffer(np.vstack([left, right]))
+            except Exception:
+                self._close_fluidsynth_locked()
+                raise
 
     def _render_meltysynth(
         self,
