@@ -18,7 +18,7 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import numpy as np
 
@@ -34,6 +34,7 @@ from vibewhl.core.automation import (
     apply_width_curve,
 )
 from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.meter import MeterMap
 from vibewhl.core.modulation import MacroRouteDisabledError, evaluate_modulator
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.playlist import (
@@ -50,6 +51,9 @@ from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.master import master_bus, measure_true_peak_dbtp, resolve_master_look
 from vibewhl.fx.routing import sidechain_duck
+
+if TYPE_CHECKING:
+    from vibewhl.instruments._tuning import TuningProtocol
 
 
 @dataclass
@@ -257,6 +261,8 @@ class Session:
     modulations: list[ModulationRoute] = field(default_factory=list)
     post_master_fx: FXChain | None = None
     playlist: Playlist = field(default_factory=Playlist)
+    meter_map: MeterMap | None = None
+    tuning_system: TuningProtocol | None = None
 
     @property
     def timeline(self) -> Timeline:
@@ -264,6 +270,7 @@ class Session:
             bpm=self.bpm,
             beats_per_bar=self.beats_per_bar,
             tempo_points=list(self.tempo_points),
+            meter_map=self.meter_map,
         )
 
     @property
@@ -494,7 +501,7 @@ class Session:
         if track.audio is not None:
             _accumulate(track.audio, track.offset_samples)
 
-        total_beats = float(self.bars) * float(tl.beats_per_bar)
+        total_beats = tl.bars_to_beats(self.bars)
         live_pattern_clips = [
             c
             for c in pattern_clips
@@ -1656,12 +1663,27 @@ class Session:
     def inspect(self) -> dict[str, Any]:
         """Return a structured, read-only session summary (ADR 0008 introspection).
 
-        Covers Timeline/tempo, Meter Map (current beats_per_bar; changes land
-        in Phase 5), Tuning System (12-TET default until Phase 5), Tracks with
-        instruments/clips/FX stages, Playlist clips/Sections/Chord Lane, and
-        Bus/Aux routing with sidechains. Existing keys are preserved.
+        Covers Timeline/tempo, Meter Map (active beats_per_bar and meter
+        changes), Tuning System (12-TET default or configured TuningProtocol),
+        Tracks with instruments/clips/FX stages, Playlist clips/Sections/Chord
+        Lane, and Bus/Aux routing with sidechains. Existing keys are preserved.
         """
         tl = self.timeline
+        effective_beats_per_bar: int | float = (
+            tl.meter_map.meter_at_bar(0).beats_per_bar
+            if tl.meter_map is not None
+            else self.beats_per_bar
+        )
+        if self.tuning_system is not None:
+            raw_tuning_name = getattr(self.tuning_system, "name", None)
+            tuning_name = (
+                str(raw_tuning_name)
+                if raw_tuning_name
+                else type(self.tuning_system).__name__
+            )
+            tuning_info = {"name": tuning_name, "status": "custom"}
+        else:
+            tuning_info = {"name": "12-TET", "status": "default"}
         tracks: dict[str, Any] = {}
         for name, t in self.tracks.items():
             tracks[name] = {
@@ -1700,25 +1722,30 @@ class Session:
             "title": self.title,
             "bpm": self.bpm,
             "bars": self.bars,
-            "beats_per_bar": self.beats_per_bar,
+            "beats_per_bar": effective_beats_per_bar,
             "duration_seconds": tl.bars_to_seconds(self.bars),
             "tempo_points": [list(p) for p in self.tempo_points],
             "total_samples": self.total_samples,
             "timeline": {
                 "bpm": self.bpm,
-                "beats_per_bar": self.beats_per_bar,
+                "beats_per_bar": effective_beats_per_bar,
                 "tempo_points": [list(p) for p in self.tempo_points],
                 "duration_seconds": tl.bars_to_seconds(self.bars),
                 "total_samples": self.total_samples,
             },
             "meter_map": (
                 {
-                    "beats_per_bar": self.beats_per_bar,
+                    "beats_per_bar": effective_beats_per_bar,
                     "changes": [
                         {
                             "bar": mc.bar,
                             "numerator": mc.numerator,
                             "denominator": mc.denominator,
+                            **(
+                                {"accent_grouping": list(mc.accent_grouping)}
+                                if mc.accent_grouping is not None
+                                else {}
+                            ),
                         }
                         for mc in tl.meter_map.changes
                     ],
@@ -1726,7 +1753,7 @@ class Session:
                 if tl.meter_map is not None
                 else {"beats_per_bar": self.beats_per_bar, "changes": []}
             ),
-            "tuning_system": {"name": "12-TET", "status": "default"},
+            "tuning_system": tuning_info,
             "tracks": tracks,
             "buses": {
                 name: {
@@ -1823,12 +1850,21 @@ class Session:
     def inspect_text(self) -> str:
         """Return a compact, human-readable text summary of ``self.inspect()``."""
         info = self.inspect()
+        meter_changes = info["meter_map"]["changes"]
+        if meter_changes:
+            meter_label = " -> ".join(
+                f"{mc['numerator']}/{mc['denominator']}" for mc in meter_changes
+            )
+        else:
+            meter_label = f"{info['beats_per_bar']}/4"
         lines = [
             (
                 f"Session '{info['title']}' | {info['bpm']:.1f} BPM | {info['bars']} bars "
-                f"({info['beats_per_bar']}/4, {info['duration_seconds']:.2f}s)"
+                f"({meter_label}, {info['duration_seconds']:.2f}s)"
             )
         ]
+        if info["tuning_system"]["status"] != "default":
+            lines.append(f"Tuning: {info['tuning_system']['name']}")
         if info["tracks"]:
             lines.append(f"Tracks ({len(info['tracks'])}):")
             for name, t in info["tracks"].items():
