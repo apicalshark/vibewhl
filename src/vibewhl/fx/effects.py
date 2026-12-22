@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Literal
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
+import soxr
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
@@ -1225,3 +1227,364 @@ def future_bass_wobble(
     wet = _wobble_lp_run(x, fc, q_val)
     out = (x * (1.0 - wet_mask[np.newaxis, :]) + wet * wet_mask[np.newaxis, :]) * amp_env[np.newaxis, :]
     return AudioBuffer(out.astype(np.float32, copy=False))
+
+
+_VALID_CLIPPER_OVERSAMPLE = (1, 2, 4)
+
+
+def _validate_soft_clipper_params(
+    *,
+    ceiling_db: float,
+    drive_db: float,
+    oversample: int,
+    mix: float,
+) -> tuple[float, float, int, float]:
+    if isinstance(oversample, bool) or not isinstance(oversample, (int, np.integer)):
+        raise TypeError(f"soft_clipper oversample must be 1, 2, or 4, got {oversample!r}")
+    os_factor = int(oversample)
+    if os_factor not in _VALID_CLIPPER_OVERSAMPLE:
+        raise ValueError(f"soft_clipper oversample must be 1, 2, or 4, got {oversample!r}")
+    ceil_val = float(ceiling_db)
+    drive_val = float(drive_db)
+    mix_val = float(mix)
+    if not (np.isfinite(ceil_val) and np.isfinite(drive_val) and np.isfinite(mix_val)):
+        raise ValueError("soft_clipper parameters ceiling_db, drive_db, and mix must be finite")
+    return ceil_val, drive_val, os_factor, mix_val
+
+
+def soft_clipper(
+    buf: AudioBuffer,
+    *,
+    ceiling_db: float = -1.0,
+    drive_db: float = 0.0,
+    oversample: int = 2,
+    mix: float = 1.0,
+) -> AudioBuffer:
+    """Oversampled tanh soft clipper with configurable ceiling, drive, and wet/dry mix.
+
+    Supports ``oversample`` factors of ``1`` (un-oversampled), ``2`` (2x ``soxr``),
+    or ``4`` (4x ``soxr``) to suppress harmonic aliasing above Nyquist.
+    """
+    ceil_val, drive_val, os_factor, mix_val = _validate_soft_clipper_params(
+        ceiling_db=ceiling_db,
+        drive_db=drive_db,
+        oversample=oversample,
+        mix=mix,
+    )
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+    m = float(np.clip(mix_val, 0.0, 1.0))
+    if m <= 0.0:
+        return AudioBuffer(buf.data.copy())
+
+    lin_gain = float(10.0 ** (drive_val / 20.0))
+    driven = (buf.data * lin_gain).astype(np.float32)
+    ceil_lin = float(10.0 ** (ceil_val / 20.0))
+    inv_ceil = np.float32(1.0 / max(1e-6, ceil_lin))
+    ceil_f32 = np.float32(ceil_lin)
+
+    if os_factor > 1:
+        os_frames = soxr.resample(
+            np.ascontiguousarray(driven.T, dtype=np.float32),
+            SAMPLE_RATE,
+            SAMPLE_RATE * os_factor,
+            quality="MQ",
+        )
+        os_frames *= inv_ceil
+        np.tanh(os_frames, out=os_frames)
+        os_frames *= ceil_f32
+        down = soxr.resample(os_frames, SAMPLE_RATE * os_factor, SAMPLE_RATE, quality="MQ")
+        wet_buf = AudioBuffer(np.ascontiguousarray(down.T, dtype=np.float32)).pad_or_trim(
+            buf.num_samples
+        )
+    else:
+        wet_arr = driven.copy()
+        wet_arr *= inv_ceil
+        np.tanh(wet_arr, out=wet_arr)
+        wet_arr *= ceil_f32
+        wet_buf = AudioBuffer(wet_arr)
+
+    if m >= 1.0:
+        return wet_buf
+    blended = (
+        buf.data.astype(np.float32) * np.float32(1.0 - m)
+        + wet_buf.data.astype(np.float32) * np.float32(m)
+    )
+    return AudioBuffer(blended.astype(np.float32))
+
+
+@dataclass(frozen=True)
+class MultibandBand:
+    """Per-band dynamics configuration for :func:`multiband_compressor`."""
+
+    threshold_db: float = -18.0
+    ratio: float = 2.0
+    attack_ms: float = 10.0
+    release_ms: float = 100.0
+    makeup_db: float = 0.0
+    bypass: bool = False
+
+
+_MB_BAND_FIELDS = frozenset(
+    {"threshold_db", "ratio", "attack_ms", "release_ms", "makeup_db", "bypass"}
+)
+
+
+def _expand_mbc_param(
+    value: Any,
+    num_bands: int,
+    name: str,
+    *,
+    is_bool: bool = False,
+) -> list[Any]:
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        items = list(value)
+        if len(items) != num_bands:
+            raise ValueError(
+                f"multiband_compressor '{name}' must have {num_bands} values for {num_bands} bands, "
+                f"got {len(items)}"
+            )
+        return [bool(v) if is_bool else float(v) for v in items]
+    scalar = bool(value) if is_bool else float(value)
+    return [scalar] * num_bands
+
+
+def _resolve_mbc_config(
+    *,
+    crossover_hz: Sequence[float],
+    bands: Sequence[MultibandBand | Mapping[str, Any]] | None,
+    threshold_db: float | Sequence[float],
+    ratio: float | Sequence[float],
+    attack_ms: float | Sequence[float],
+    release_ms: float | Sequence[float],
+    makeup_db: float | Sequence[float],
+    bypass: bool | Sequence[bool],
+    mix: float,
+) -> tuple[list[float], list[MultibandBand], float]:
+    if isinstance(crossover_hz, (str, bytes)) or not isinstance(crossover_hz, Sequence):
+        raise TypeError("multiband_compressor crossover_hz must be a sequence of 1 to 3 frequencies")
+    freqs = [float(f) for f in crossover_hz]
+    if len(freqs) not in (1, 2, 3):
+        raise ValueError(
+            f"multiband_compressor supports 2 to 4 bands (1 to 3 crossover frequencies), "
+            f"got {len(freqs)} crossover frequencies"
+        )
+    nyquist = SAMPLE_RATE * 0.5
+    for idx, fc in enumerate(freqs):
+        if not np.isfinite(fc) or fc <= 0.0 or fc >= nyquist:
+            raise ValueError(
+                f"multiband_compressor crossover frequencies must be strictly within "
+                f"(0, {nyquist:.1f}) Hz, got {freqs}"
+            )
+        if idx > 0 and fc <= freqs[idx - 1]:
+            raise ValueError(
+                f"multiband_compressor crossover frequencies must be strictly increasing, got {freqs}"
+            )
+
+    mix_val = float(mix)
+    if not np.isfinite(mix_val):
+        raise ValueError("multiband_compressor mix must be finite")
+
+    num_bands = len(freqs) + 1
+    resolved: list[MultibandBand] = []
+    if bands is not None:
+        if isinstance(bands, (str, bytes)) or not isinstance(bands, Sequence):
+            raise TypeError("multiband_compressor bands must be a sequence of band configurations")
+        if len(bands) != num_bands:
+            raise ValueError(
+                f"multiband_compressor expected {num_bands} bands for {len(freqs)} crossovers, "
+                f"got {len(bands)}"
+            )
+        for idx, spec in enumerate(bands):
+            if isinstance(spec, MultibandBand):
+                band_cfg = spec
+            elif isinstance(spec, Mapping):
+                unknown = set(spec) - _MB_BAND_FIELDS
+                if unknown:
+                    raise ValueError(
+                        f"multiband_compressor band {idx} has unknown keys: {sorted(unknown)}"
+                    )
+                band_cfg = MultibandBand(
+                    threshold_db=float(spec.get("threshold_db", -18.0)),
+                    ratio=float(spec.get("ratio", 2.0)),
+                    attack_ms=float(spec.get("attack_ms", 10.0)),
+                    release_ms=float(spec.get("release_ms", 100.0)),
+                    makeup_db=float(spec.get("makeup_db", 0.0)),
+                    bypass=bool(spec.get("bypass", False)),
+                )
+            else:
+                raise TypeError(
+                    f"multiband_compressor band {idx} must be a MultibandBand or mapping, "
+                    f"got {type(spec).__name__}"
+                )
+            resolved.append(band_cfg)
+    else:
+        thresholds = _expand_mbc_param(threshold_db, num_bands, "threshold_db")
+        ratios = _expand_mbc_param(ratio, num_bands, "ratio")
+        attacks = _expand_mbc_param(attack_ms, num_bands, "attack_ms")
+        releases = _expand_mbc_param(release_ms, num_bands, "release_ms")
+        makeups = _expand_mbc_param(makeup_db, num_bands, "makeup_db")
+        bypasses = _expand_mbc_param(bypass, num_bands, "bypass", is_bool=True)
+        for idx in range(num_bands):
+            resolved.append(
+                MultibandBand(
+                    threshold_db=thresholds[idx],
+                    ratio=ratios[idx],
+                    attack_ms=attacks[idx],
+                    release_ms=releases[idx],
+                    makeup_db=makeups[idx],
+                    bypass=bypasses[idx],
+                )
+            )
+
+    for idx, b in enumerate(resolved):
+        if not (
+            np.isfinite(b.threshold_db)
+            and np.isfinite(b.ratio)
+            and np.isfinite(b.attack_ms)
+            and np.isfinite(b.release_ms)
+            and np.isfinite(b.makeup_db)
+        ):
+            raise ValueError(f"multiband_compressor band {idx} has non-finite parameter values")
+        if b.ratio < 1.0:
+            raise ValueError(f"multiband_compressor band {idx} ratio must be >= 1.0, got {b.ratio}")
+        if b.attack_ms <= 0.0:
+            raise ValueError(
+                f"multiband_compressor band {idx} attack_ms must be > 0, got {b.attack_ms}"
+            )
+        if b.release_ms <= 0.0:
+            raise ValueError(
+                f"multiband_compressor band {idx} release_ms must be > 0, got {b.release_ms}"
+            )
+
+    return freqs, resolved, mix_val
+
+
+def _lr4_split_bands(x: np.ndarray, crossover_hz: Sequence[float]) -> list[np.ndarray]:
+    """Split ``x`` into ``len(crossover_hz) + 1`` bands via a telescoping zero-phase LR4 tree.
+
+    Because each split is ``hi = rem - LP4(rem, fc)`` and ``rem = LP4(rem, fc)``,
+    the returned bands sum identically to ``x`` with flat magnitude at every crossover.
+    """
+
+    def _lr4_lowpass(sig: np.ndarray, fc: float) -> np.ndarray:
+        sos = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+        if sig.shape[1] > 64:
+            return signal.sosfiltfilt(sos, sig, axis=1)
+        return signal.sosfilt(sos, sig, axis=1)
+
+    bands_rev: list[np.ndarray] = []
+    rem = x
+    for fc in reversed(crossover_hz):
+        lp = _lr4_lowpass(rem, fc)
+        bands_rev.append(rem - lp)
+        rem = lp
+    bands_rev.append(rem)
+    bands_rev.reverse()
+    return bands_rev
+
+
+def _compress_mbc_band(band: np.ndarray, cfg: MultibandBand) -> np.ndarray:
+    """Apply stereo-linked downward compression and makeup gain to a single band."""
+    if cfg.bypass:
+        return band
+    has_comp = cfg.ratio > 1.0
+    has_makeup = abs(cfg.makeup_db) > 0.0
+    if not has_comp and not has_makeup:
+        return band
+
+    n = band.shape[1]
+    if not has_comp:
+        makeup_lin = float(10.0 ** (cfg.makeup_db / 20.0))
+        return band * makeup_lin
+
+    # Stereo-linked 1 ms block envelope follower with asymmetric attack/release ballistics.
+    hop = 48  # 1.0 ms @ 48 kHz
+    n_blocks = (n + hop - 1) // hop
+    full_blocks = n // hop
+    rem = n - full_blocks * hop
+    blk_level = np.empty(n_blocks, dtype=np.float64)
+    if full_blocks > 0:
+        head = np.abs(band[:, : full_blocks * hop]).reshape(2, full_blocks, hop)
+        blk_level[:full_blocks] = head.mean(axis=0).max(axis=1)
+    if rem > 0:
+        tail = np.abs(band[:, full_blocks * hop :])
+        blk_level[full_blocks] = float(tail.mean(axis=0).max())
+
+    dt = hop / float(SAMPLE_RATE)
+    att_c = float(np.exp(-dt / max(1e-5, cfg.attack_ms * 0.001)))
+    rel_c = float(np.exp(-dt / max(1e-5, cfg.release_ms * 0.001)))
+    env_blk = np.empty(n_blocks, dtype=np.float64)
+    cur = 0.0
+    for i in range(n_blocks):
+        v = float(blk_level[i])
+        if v > cur:
+            cur = att_c * cur + (1.0 - att_c) * v
+        else:
+            cur = rel_c * cur + (1.0 - rel_c) * v
+        env_blk[i] = cur
+
+    env_db = 20.0 * np.log10(np.maximum(env_blk, 1e-12))
+    over_db = np.maximum(0.0, env_db - cfg.threshold_db)
+    gr_db_blk = -over_db * (1.0 - 1.0 / cfg.ratio) + cfg.makeup_db
+
+    if n_blocks == 1:
+        gain = np.full(n, float(10.0 ** (gr_db_blk[0] / 20.0)), dtype=np.float64)
+    else:
+        centers = (np.arange(n_blocks, dtype=np.float64) + 0.5) * hop
+        gr_db = np.interp(np.arange(n, dtype=np.float64), centers, gr_db_blk)
+        gain = np.power(10.0, gr_db / 20.0)
+    return band * gain[np.newaxis, :]
+
+
+def multiband_compressor(
+    buf: AudioBuffer,
+    *,
+    crossover_hz: Sequence[float] = (200.0, 4000.0),
+    bands: Sequence[MultibandBand | Mapping[str, Any]] | None = None,
+    threshold_db: float | Sequence[float] = -18.0,
+    ratio: float | Sequence[float] = 2.0,
+    attack_ms: float | Sequence[float] = 10.0,
+    release_ms: float | Sequence[float] = 100.0,
+    makeup_db: float | Sequence[float] = 0.0,
+    bypass: bool | Sequence[bool] = False,
+    mix: float = 1.0,
+) -> AudioBuffer:
+    """Parametric 2-to-4-band Linkwitz-Riley (LR4) multiband compressor.
+
+    Splits the input with a telescoping zero-phase LR4 crossover tree at
+    ``crossover_hz`` (1 to 3 strictly increasing frequencies below Nyquist),
+    compresses each band independently with stereo-linked attack/release
+    ballistics and makeup gain, and sums the bands back together.
+
+    When all bands have ``ratio=1.0`` and ``makeup_db=0.0`` (or ``bypass=True``),
+    the processor acts as a transparent identity.
+    """
+    freqs, band_cfgs, mix_val = _resolve_mbc_config(
+        crossover_hz=crossover_hz,
+        bands=bands,
+        threshold_db=threshold_db,
+        ratio=ratio,
+        attack_ms=attack_ms,
+        release_ms=release_ms,
+        makeup_db=makeup_db,
+        bypass=bypass,
+        mix=mix,
+    )
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+    m = float(np.clip(mix_val, 0.0, 1.0))
+    if m <= 0.0:
+        return AudioBuffer(buf.data.copy())
+
+    x = buf.data.astype(np.float64)
+    split = _lr4_split_bands(x, freqs)
+    wet = np.zeros_like(x)
+    for band, cfg in zip(split, band_cfgs, strict=True):
+        wet += _compress_mbc_band(band, cfg)
+
+    if m >= 1.0:
+        return AudioBuffer(wet.astype(np.float32))
+    out = x * (1.0 - m) + wet * m
+    return AudioBuffer(out.astype(np.float32))
+

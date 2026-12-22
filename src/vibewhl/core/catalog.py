@@ -225,6 +225,10 @@ _EFFECT_TAGS: dict[str, tuple[str, list[str]]] = {
     "de_esser": ("dynamics", ["dynamics", "de-esser"]),
     "dynamic_eq": ("eq", ["eq", "dynamics"]),
     "compressor": ("dynamics", ["dynamics", "compressor"]),
+    "noise_gate": ("dynamics", ["dynamics", "gate", "noise-gate"]),
+    "limiter": ("dynamics", ["dynamics", "limiter", "brickwall", "true-peak"]),
+    "clipper": ("dynamics", ["dynamics", "clipper", "soft-clipper", "oversampling"]),
+    "multiband_compressor": ("dynamics", ["dynamics", "multiband", "compressor", "crossover"]),
     "gain": ("utility", ["level"]),
     "saturate": ("distortion", ["saturation"]),
     "distortion": ("distortion", ["distortion"]),
@@ -271,6 +275,7 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     from vibewhl.fx.chain import FXChain
     from vibewhl.fx.console import console_strip
     from vibewhl.fx.dynamics import optical_leveler
+    from vibewhl.fx.effects import multiband_compressor, soft_clipper
     from vibewhl.fx.master import MASTER_LOOKS, MasterLook, master_bus
     from vibewhl.fx.reverb import (
         convolve_reverb,
@@ -333,6 +338,8 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
         ("dynamic_vocal_pocket", "routing", dynamic_vocal_pocket),
         ("console_strip", "channel-strip", console_strip),
         ("optical_leveler", "dynamics", optical_leveler),
+        ("soft_clipper", "dynamics", soft_clipper),
+        ("multiband_compressor", "dynamics", multiband_compressor),
         ("multiband_saturator", "distortion", multiband_saturator),
         ("convolve_reverb", "reverb", convolve_reverb),
         ("generate_ir", "reverb", generate_ir),

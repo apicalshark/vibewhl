@@ -21,6 +21,7 @@ from pedalboard import (
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.fx.effects import multiband_compressor, soft_clipper
 
 
 @dataclass(frozen=True)
@@ -169,46 +170,23 @@ def _apply_3band_mbc(
 ) -> np.ndarray:
     """3-band multiband compression with a proper LR4 crossover tree (200/4000 Hz).
 
-    Zero-phase LR4 magnitudes (Butterworth-2 via filtfilt = |H|^2) in a telescoping
-    tree -- lo=LP4(200), lp4k=LP4(4000), mid=lp4k-lo, hi=x-lp4k -- sum exactly to x
-    (bit-exact identity when all ratios are 1) with flat magnitude at crossovers.
-    Envelopes are stereo-linked and zero-phase smoothed (offline lookahead by
-    construction), and gains are <=1 per band, so no crossover overshoot/dip.
+    Delegates to :func:`vibewhl.fx.effects.multiband_compressor` while preserving
+    the existing ``MasterLook`` 3-band mastering preset curves.
     """
-    x = data.astype(np.float64)
-
-    def _lr4_lowpass(sig: np.ndarray, fc: float) -> np.ndarray:
-        sos = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-        if sig.shape[1] > 64:
-            return signal.sosfiltfilt(sos, sig, axis=1)
-        return signal.sosfilt(sos, sig, axis=1)
-
-    lp_hi = _lr4_lowpass(x, 4000.0)
-    b_lo = _lr4_lowpass(lp_hi, 200.0)
-    b_mid = lp_hi - b_lo
-    b_hi = x - lp_hi
-
-    def _comp_band(band: np.ndarray, ratio: float, thresh: float, att_hz: float) -> np.ndarray:
-        if ratio <= 1.01:
-            return band
-        env_sos = signal.butter(1, att_hz, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-        linked = np.mean(np.abs(band), axis=0)
-        if band.shape[1] > 64:
-            env = signal.sosfiltfilt(env_sos, linked)
-        else:
-            env = signal.sosfilt(env_sos, linked)
-        env = np.maximum(env, 1e-5)
-        gain = np.where(
-            env > thresh,
-            (thresh + (env - thresh) / float(ratio)) / env,
-            1.0,
-        )
-        return band * gain[np.newaxis, :]
-
-    out = _comp_band(b_lo, ratio_lo, thresh=0.22, att_hz=12.0)
-    out += _comp_band(b_mid, ratio_mid, thresh=0.18, att_hz=18.0)
-    out += _comp_band(b_hi, ratio_hi, thresh=0.12, att_hz=28.0)
-    return out.astype(np.float32)
+    res = multiband_compressor(
+        AudioBuffer(data.astype(np.float32, copy=False)),
+        crossover_hz=(200.0, 4000.0),
+        threshold_db=(
+            float(20.0 * np.log10(0.22)),
+            float(20.0 * np.log10(0.18)),
+            float(20.0 * np.log10(0.12)),
+        ),
+        ratio=(float(ratio_lo), float(ratio_mid), float(ratio_hi)),
+        attack_ms=(13.3, 8.8, 5.7),
+        release_ms=(120.0, 90.0, 60.0),
+        makeup_db=(0.0, 0.0, 0.0),
+    )
+    return res.data
 
 
 def _apply_master_look(buf: AudioBuffer, look: MasterLook) -> AudioBuffer:
@@ -369,21 +347,14 @@ def master_bus(
     def _apply(gain_db: float, ceil_db: float) -> tuple[AudioBuffer, float]:
         if is_hyper_loud:
             assert pre_hyper_data is not None
-            lin_gain = float(10.0 ** (gain_db / 20.0))
-            driven = (pre_hyper_data * lin_gain).astype(np.float32)
             # 2x oversampled soft clipper eliminates tanh aliasing & tames true-peak spikes
-            os_frames = soxr.resample(
-                np.ascontiguousarray(driven.T, dtype=np.float32),
-                SAMPLE_RATE,
-                SAMPLE_RATE * 2,
-                quality="MQ",
-            )
-            ceil_lin = float(10.0 ** ((ceil_db + 0.25) / 20.0))
-            os_frames *= np.float32(1.0 / max(1e-6, ceil_lin))
-            np.tanh(os_frames, out=os_frames)
-            os_frames *= np.float32(ceil_lin)
-            down = soxr.resample(os_frames, SAMPLE_RATE * 2, SAMPLE_RATE, quality="MQ")
-            cleaned = np.ascontiguousarray(down.T, dtype=np.float32)
+            cleaned = soft_clipper(
+                AudioBuffer(pre_hyper_data),
+                ceiling_db=float(ceil_db) + 0.25,
+                drive_db=float(gain_db),
+                oversample=2,
+                mix=1.0,
+            ).data
             lim_board = Pedalboard([
                 BrickwallLimiter(
                     ceiling_db=float(ceil_db),
