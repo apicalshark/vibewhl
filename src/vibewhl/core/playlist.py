@@ -1084,6 +1084,7 @@ class Playlist:
                         clip,
                         chord_lane=self.chord_lane,  # type: ignore[arg-type]
                         follow_chords=clip.follow_chords,
+                        track_name=track,
                         meter_map=tl.meter_map,
                     )
                     sliced = slice_notes_to_window(notes, lo, hi)
@@ -1116,10 +1117,35 @@ class Playlist:
                     )
                 elif isinstance(clip, AudioClip):
                     if clip.warp_markers:
-                        raise ValueError(
-                            "Playlist.slice_range() does not support warped AudioClips; "
-                            "render/bounce the clip first or slice without warp"
+                        seg = clip.render_segment(tl)
+                        pre_sec = tl.beats_to_seconds(lo) - tl.beats_to_seconds(cs)
+                        win_sec = tl.beats_to_seconds(hi) - tl.beats_to_seconds(lo)
+                        s0 = max(0, round(pre_sec * SAMPLE_RATE))
+                        s1 = min(
+                            seg.num_samples, round((pre_sec + win_sec) * SAMPLE_RATE)
                         )
+                        if s1 <= s0:
+                            continue
+                        trimmed = AudioBuffer(seg.data[:, s0:s1].copy())
+                        out.add_clip(
+                            track,
+                            AudioClip(
+                                source=trimmed,
+                                start_beat=lo - ws,
+                                trim_start_sec=0.0,
+                                trim_end_sec=None,
+                                gain_db=0.0,
+                                pan=0.0,
+                                fade_in_ms=0.0,
+                                fade_out_ms=0.0,
+                                declick=False,
+                                stretch_rate=1.0,
+                                reverse=False,
+                                warp_markers=None,
+                                length_beats=hi - lo,
+                            ),
+                        )
+                        continue
                     assert isinstance(clip.source, AudioBuffer)
                     source_end_sec = float(clip.trim_start_sec) + clip._trimmed_seconds
                     audible_end_sec = tl.beats_to_seconds(

@@ -10,15 +10,16 @@ Inspired by professional studio consoles and studio console's mix engine:
 from __future__ import annotations
 
 import copy
+import math
 import os
 import re
 import shutil
 import stat
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal, overload
 
 import numpy as np
 
@@ -42,6 +43,7 @@ from vibewhl.core.playlist import (
     Clip,
     PatternClip,
     Playlist,
+    SectionsLane,
     clip_summary,
     expand_pattern_clip,
     render_instrument_notes,
@@ -226,6 +228,117 @@ class SidechainRoute:
     release_ms: float = 120.0
 
 
+@dataclass(frozen=True)
+class RenderProgress:
+    """Structured progress event emitted during Session.render()."""
+
+    stage: str
+    completed: int
+    total: int
+    item: str | None = None
+
+    @property
+    def fraction(self) -> float:
+        return (
+            1.0
+            if self.total <= 0
+            else min(1.0, max(0.0, self.completed / self.total))
+        )
+
+
+ProgressCallback = Callable[[RenderProgress], None]
+
+
+@dataclass
+class RenderOptions:
+    """Bundled render controls for Session.render() and Session.validate()."""
+
+    start_bar: float | None = None
+    end_bar: float | None = None
+    section: str | None = None
+    save_track_stems: bool | Sequence[str] | None = None
+    save_bus_stems: bool | Sequence[str] | None = None
+    skip_mastering: bool | None = None
+    draft: bool = False
+    dry_run: bool = False
+    on_progress: ProgressCallback | None = None
+    target_lufs: float | None = None
+    ceiling_dbtp: float | None = None
+    master_look: str | None = None
+    post_master_fx: FXChain | None = None
+    write_report: bool | None = None
+    export_m4a: bool | None = None
+    m4a_bitrate: str | None = None
+
+
+@dataclass
+class ValidationReport:
+    """Pre-flight validation summary returned by Session.validate() and dry-run renders."""
+
+    ok: bool
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    bus_order: list[str] = field(default_factory=list)
+    active_tracks: list[str] = field(default_factory=list)
+    start_beat: float = 0.0
+    end_beat: float = 0.0
+    num_samples: int = 0
+    section: str | None = None
+
+
+def _fast_peak_guard(buf: AudioBuffer, ceiling_dbtp: float) -> AudioBuffer:
+    """Fast O(N) sample-peak ceiling guard used when skip_mastering=True."""
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+    peak = float(np.max(np.abs(buf.data)))
+    ceil_lin = float(10.0 ** (float(ceiling_dbtp) / 20.0))
+    if np.isfinite(peak) and peak > ceil_lin and peak > 0.0:
+        scale = np.float32(ceil_lin / peak)
+        return AudioBuffer((buf.data * scale).astype(np.float32))
+    return AudioBuffer(buf.data.copy())
+
+
+def _slice_timeline(tl: Timeline, start_beat: float, end_beat: float) -> Timeline:
+    """Rebase a Timeline onto [start_beat, end_beat) starting at beat 0."""
+    if not tl.tempo_points:
+        return Timeline(
+            bpm=tl.bpm,
+            beats_per_bar=tl.beats_per_bar,
+            sample_rate=tl.sample_rate,
+        )
+    beat_knots, bpm_knots, _ = tl._get_tempo_cache()
+
+    def _bpm_at(beat: float) -> float:
+        if beat <= beat_knots[0]:
+            return bpm_knots[0]
+        if beat >= beat_knots[-1]:
+            return bpm_knots[-1]
+        for i in range(len(beat_knots) - 1):
+            b0, b1 = beat_knots[i], beat_knots[i + 1]
+            if b0 <= beat <= b1:
+                if b1 <= b0:
+                    return bpm_knots[i]
+                frac = (beat - b0) / (b1 - b0)
+                return bpm_knots[i] + frac * (bpm_knots[i + 1] - bpm_knots[i])
+        return bpm_knots[-1]
+
+    bpm0 = _bpm_at(start_beat)
+    sliced_pts: list[tuple[float, float]] = [(0.0, bpm0)]
+    for b, bpm_v in zip(beat_knots, bpm_knots, strict=True):
+        if start_beat < b < end_beat:
+            sliced_pts.append((b - start_beat, bpm_v))
+    if end_beat > start_beat:
+        bpm_end = _bpm_at(end_beat)
+        if abs(bpm_end - sliced_pts[-1][1]) > 1e-9:
+            sliced_pts.append((end_beat - start_beat, bpm_end))
+    return Timeline(
+        bpm=bpm0,
+        beats_per_bar=tl.beats_per_bar,
+        sample_rate=tl.sample_rate,
+        tempo_points=sliced_pts,
+    )
+
+
 @dataclass
 class RenderBundle:
     """Audio output emitted by Session.render()."""
@@ -233,7 +346,7 @@ class RenderBundle:
     mix: AudioBuffer
     stems: dict[str, AudioBuffer]
     mix_path: Path
-    stems_dir: Path
+    stems_dir: Path | None
     bus_stems: dict[str, AudioBuffer] = field(default_factory=dict)
     bus_stems_dir: Path | None = None
     report: AudioAnalysisReport | None = None
@@ -463,17 +576,25 @@ class Session:
         tl: Timeline,
         total: int,
         param_curves: dict[tuple[Any, ...], np.ndarray] | None = None,
+        *,
+        clips_override: list[Clip] | None = None,
+        sections_override: SectionsLane | None = None,
+        total_beats_override: float | None = None,
+        audio_offset_delta: int = 0,
     ) -> AudioBuffer:
         """Sum legacy audio + instrument PatternClips + AudioClips into one fixed-size buffer."""
         if total <= 0:
             return AudioBuffer.silence(0)
 
-        clips = self._merged_clips(track)
+        clips = self._merged_clips(track) if clips_override is None else clips_override
+        sections = (
+            self.playlist.sections if sections_override is None else sections_override
+        )
         pattern_clips = [c for c in clips if isinstance(c, PatternClip)]
         audio_clips = [c for c in clips if isinstance(c, AudioClip)]
 
         def _section_muted(clip: Clip) -> bool:
-            return self.playlist.sections.is_muted_at(float(clip.start_beat))
+            return sections.is_muted_at(float(clip.start_beat))
 
         acc = np.zeros((2, total), dtype=np.float32)
 
@@ -492,9 +613,13 @@ class Session:
                 ]
 
         if track.audio is not None:
-            _accumulate(track.audio, track.offset_samples)
+            _accumulate(track.audio, track.offset_samples - int(audio_offset_delta))
 
-        total_beats = float(self.bars) * float(tl.beats_per_bar)
+        total_beats = (
+            float(self.bars) * float(tl.beats_per_bar)
+            if total_beats_override is None
+            else float(total_beats_override)
+        )
         live_pattern_clips = [
             c
             for c in pattern_clips
@@ -512,7 +637,11 @@ class Session:
             cc_events: list[CCEvent] = []
             pitch_bends: list[PitchBendEvent] = []
             for pc in live_pattern_clips:
-                follow = bool(pc.follow_chords or track.follow_chords)
+                follow = (
+                    bool(pc.follow_chords)
+                    if clips_override is not None
+                    else bool(pc.follow_chords or track.follow_chords)
+                )
                 n, cc, bends = expand_pattern_clip(
                     pc,
                     chord_lane=self.playlist.chord_lane if follow else None,
@@ -1270,23 +1399,51 @@ class Session:
                 return "pan"
         return None
 
-    def _trigger_buffer(self, trigger: Any, total: int) -> AudioBuffer | None:
+    def _trigger_buffer(
+        self,
+        trigger: Any,
+        total: int,
+        *,
+        tl: Timeline | None = None,
+        start_sample: int = 0,
+        sliced_playlist: Playlist | None = None,
+        window_beats: float | None = None,
+    ) -> AudioBuffer | None:
         if trigger is None:
             return None
         if isinstance(trigger, AudioBuffer):
+            if start_sample > 0:
+                s0 = min(start_sample, trigger.num_samples)
+                s1 = min(start_sample + total, trigger.num_samples)
+                return AudioBuffer(trigger.data[:, s0:s1].copy()).pad_or_trim(total)
             return trigger.pad_or_trim(total)
         if isinstance(trigger, str):
             if trigger in self.tracks:
                 track = self.tracks[trigger]
-                tl = self.timeline
-                return self._assemble_track_source(track, tl, int(total)).pad_or_trim(
+                use_tl = tl if tl is not None else self.timeline
+                if sliced_playlist is not None:
+                    return self._assemble_track_source(
+                        track,
+                        use_tl,
+                        int(total),
+                        clips_override=list(
+                            sliced_playlist.clips_by_track.get(track.name, [])
+                        ),
+                        sections_override=sliced_playlist.sections,
+                        total_beats_override=window_beats,
+                        audio_offset_delta=start_sample,
+                    ).pad_or_trim(total)
+                return self._assemble_track_source(track, use_tl, int(total)).pad_or_trim(
                     total
                 )
             return None
         return None
 
     def _collect_modulation_entries(
-        self, tl: Timeline
+        self,
+        tl: Timeline,
+        *,
+        sliced_playlist: Playlist | None = None,
     ) -> list[tuple[str | None, str | None, ModulationRoute]]:
         """Collect all session/Track/Bus modulation routes and universal AutomationClips."""
         entries: list[tuple[str | None, str | None, ModulationRoute]] = []
@@ -1299,11 +1456,21 @@ class Session:
             for route in bus.modulations:
                 entries.append(("bus", bus.name, route))
         # Universal AutomationClip targets (legacy volume/pan handled in track loop).
+        sections = (
+            sliced_playlist.sections
+            if sliced_playlist is not None
+            else self.playlist.sections
+        )
         for tname, track in self.tracks.items():
-            for ac in self._merged_clips(track):
+            track_clips = (
+                list(sliced_playlist.clips_by_track.get(tname, []))
+                if sliced_playlist is not None
+                else self._merged_clips(track)
+            )
+            for ac in track_clips:
                 if not isinstance(ac, AutomationClip) or ac.mute:
                     continue
-                if self.playlist.sections.is_muted_at(float(ac.start_beat)):
+                if sections.is_muted_at(float(ac.start_beat)):
                     continue
                 target_raw = ac.target.strip()
                 if self._legacy_clip_category(tname, target_raw) is not None:
@@ -1343,16 +1510,30 @@ class Session:
         return entries
 
     def _build_curves(
-        self, tl: Timeline, total: int
+        self,
+        tl: Timeline,
+        total: int,
+        *,
+        full_tl: Timeline | None = None,
+        window_beats: tuple[float, float] | None = None,
+        window_samples: tuple[int, int] | None = None,
+        sliced_playlist: Playlist | None = None,
     ) -> tuple[
         dict[tuple[Any, ...], np.ndarray],
         dict[tuple[str, str, int], dict[str, np.ndarray]],
     ]:
         """Evaluate all session/Track/Bus modulation and AutomationClip routes."""
-        entries = self._collect_modulation_entries(tl)
+        base_route_count = (
+            len(self.modulations)
+            + sum(len(t.modulations) for t in self.tracks.values())
+            + sum(len(b.modulations) for b in self.buses.values())
+        )
+        entries = self._collect_modulation_entries(
+            tl, sliced_playlist=sliced_playlist
+        )
 
         curves: dict[tuple[Any, ...], np.ndarray] = {}
-        for ctx_kind, ctx_owner, route in entries:
+        for entry_idx, (ctx_kind, ctx_owner, route) in enumerate(entries):
             if not route.enabled:
                 continue
             if route.source is None:
@@ -1377,7 +1558,7 @@ class Session:
                 ):
                     continue
             key = (owner_kind, owner, category, extra)
-            trigger_buf = self._trigger_buffer(route.trigger, total)
+            is_sliced_route = window_samples is not None and entry_idx < base_route_count
             mode = route.mode
             if mode is None:
                 from vibewhl.core.automation import AutomationLane as _AL
@@ -1388,11 +1569,49 @@ class Session:
                 raise ValueError(
                     f"Unknown modulation mode '{mode}'. Valid: add, replace, multiply"
                 )
+
+            if is_sliced_route:
+                assert window_samples is not None and window_beats is not None
+                s_samp, e_samp = window_samples
+                s_beat, e_beat = window_beats
+                eval_tl = full_tl if full_tl is not None else tl
+                if isinstance(route.source, AutomationLane):
+                    mod_source: Any = route.source.slice(s_beat, e_beat, eval_tl)
+                    trigger_buf = None
+                    eval_timeline = tl
+                    eval_samples = total
+                    slice_result = False
+                elif route.trigger is not None:
+                    mod_source = route.source
+                    trigger_buf = self._trigger_buffer(
+                        route.trigger,
+                        total,
+                        tl=tl,
+                        start_sample=s_samp,
+                        sliced_playlist=sliced_playlist,
+                        window_beats=e_beat - s_beat,
+                    )
+                    eval_timeline = tl
+                    eval_samples = total
+                    slice_result = False
+                else:
+                    mod_source = route.source
+                    trigger_buf = None
+                    eval_timeline = eval_tl
+                    eval_samples = e_samp
+                    slice_result = True
+            else:
+                mod_source = route.source
+                trigger_buf = self._trigger_buffer(route.trigger, total)
+                eval_timeline = tl
+                eval_samples = total
+                slice_result = False
+
             try:
                 ctrl = evaluate_modulator(
-                    route.source,
-                    tl,
-                    total,
+                    mod_source,
+                    eval_timeline,
+                    eval_samples,
                     trigger=trigger_buf,
                     target=route.target,
                 )
@@ -1402,14 +1621,29 @@ class Session:
             except KeyError:
                 # MacroKnob route string may differ from the session target string.
                 ctrl = evaluate_modulator(
-                    route.source, tl, total, trigger=trigger_buf, target=None
+                    mod_source,
+                    eval_timeline,
+                    eval_samples,
+                    trigger=trigger_buf,
+                    target=None,
                 )
             ctrl_arr = np.asarray(ctrl, dtype=np.float64).reshape(-1)
+            if slice_result and window_samples is not None:
+                s_samp, e_samp = window_samples
+                if ctrl_arr.size < e_samp:
+                    ctrl_arr = np.pad(ctrl_arr, (0, e_samp - ctrl_arr.size))
+                ctrl_arr = ctrl_arr[s_samp:e_samp]
             if ctrl_arr.size < total:
                 ctrl_arr = np.pad(ctrl_arr, (0, total - ctrl_arr.size))
             ctrl_arr = ctrl_arr[:total]
             sample_range = route.sample_range
             if sample_range is not None:
+                if is_sliced_route and window_samples is not None:
+                    s_off = window_samples[0]
+                    sample_range = (
+                        int(sample_range[0]) - s_off,
+                        int(sample_range[1]) - s_off,
+                    )
                 start, end = (max(0, min(total, int(x))) for x in sample_range)
                 clip_mask = np.zeros(total, dtype=bool)
                 clip_mask[start:end] = True
@@ -1882,6 +2116,282 @@ class Session:
             lines.append(f"Post-Master FX: {info['post_master_fx_stages']}")
         return "\n".join(lines)
 
+    def _resolve_render_range(
+        self,
+        tl: Timeline,
+        *,
+        start_bar: float | None = None,
+        end_bar: float | None = None,
+        section: str | None = None,
+    ) -> tuple[bool, float, float, int, int, str | None]:
+        """Resolve section or bar range to (is_sliced, start_beat, end_beat, start_sample, end_sample, section_name)."""
+        total_beats = float(tl._bars_to_beats(self.bars))
+        full_samples = self.total_samples
+        if section is not None and (start_bar is not None or end_bar is not None):
+            raise ValueError(
+                "Cannot specify both 'section' and 'start_bar'/'end_bar'; choose one range selector"
+            )
+        if section is not None:
+            sec = self.playlist.sections.get(section)
+            s_beat = float(sec.start_beat)
+            e_beat = float(sec.end_beat)
+            if s_beat < 0.0 or e_beat <= s_beat:
+                raise ValueError(
+                    f"Section '{section}' has invalid beat bounds [{s_beat}, {e_beat})"
+                )
+            if e_beat > total_beats + 1e-9:
+                raise ValueError(
+                    f"Section '{section}' end beat ({e_beat}) exceeds session length ({total_beats} beats)"
+                )
+            e_beat = min(e_beat, total_beats)
+            s_samp = tl.beats_to_samples(s_beat)
+            e_samp = tl.beats_to_samples(e_beat)
+            is_sliced = not (abs(s_beat) <= 1e-9 and abs(e_beat - total_beats) <= 1e-9)
+            return is_sliced, s_beat, e_beat, s_samp, e_samp, sec.name
+
+        if start_bar is not None or end_bar is not None:
+            s_bar = 0.0 if start_bar is None else float(start_bar)
+            e_bar = float(self.bars) if end_bar is None else float(end_bar)
+            if not math.isfinite(s_bar) or not math.isfinite(e_bar):
+                raise ValueError(
+                    f"start_bar and end_bar must be finite numbers, got [{s_bar}, {e_bar})"
+                )
+            if s_bar < 0.0:
+                raise ValueError(f"start_bar must be >= 0, got {s_bar}")
+            if e_bar <= s_bar:
+                raise ValueError(
+                    f"end_bar ({e_bar}) must be greater than start_bar ({s_bar})"
+                )
+            if e_bar > float(self.bars) + 1e-9:
+                raise ValueError(
+                    f"end_bar ({e_bar}) exceeds session length ({self.bars} bars)"
+                )
+            e_bar = min(e_bar, float(self.bars))
+            s_beat = float(tl._bars_to_beats(s_bar))
+            e_beat = float(tl._bars_to_beats(e_bar))
+            s_samp = tl.beats_to_samples(s_beat)
+            e_samp = tl.beats_to_samples(e_beat)
+            is_sliced = not (abs(s_beat) <= 1e-9 and abs(e_beat - total_beats) <= 1e-9)
+            return is_sliced, s_beat, e_beat, s_samp, e_samp, None
+
+        return False, 0.0, total_beats, 0, full_samples, None
+
+    def _build_sliced_playlist(
+        self, tl: Timeline, start_beat: float, end_beat: float
+    ) -> Playlist:
+        """Build a merged Playlist across all tracks and slice it to [start_beat, end_beat)."""
+        merged = Playlist(
+            sections=self.playlist.sections,
+            chord_lane=self.playlist.chord_lane,
+            key_map=self.playlist.key_map,
+        )
+        for name, track in self.tracks.items():
+            for clip in self._merged_clips(track):
+                if (
+                    isinstance(clip, PatternClip)
+                    and track.follow_chords
+                    and not clip.follow_chords
+                ):
+                    clip = copy.copy(clip)
+                    clip.follow_chords = True
+                merged.add_clip(name, clip)
+        return merged.slice_range(start_beat, end_beat, tl)
+
+    def validate(
+        self,
+        *,
+        master_look: str | None = None,
+        start_bar: float | None = None,
+        end_bar: float | None = None,
+        section: str | None = None,
+        options: RenderOptions | None = None,
+        raise_on_error: bool = False,
+    ) -> ValidationReport:
+        """Validate routing, master look, instruments, modulation targets, and range bounds.
+
+        Performs zero audio synthesis and zero filesystem writes.
+        """
+        if options is not None:
+            if master_look is None:
+                master_look = options.master_look
+            if start_bar is None:
+                start_bar = options.start_bar
+            if end_bar is None:
+                end_bar = options.end_bar
+            if section is None:
+                section = options.section
+
+        errors: list[str] = []
+        warnings: list[str] = []
+        tl = self.timeline
+        total_beats = float(tl._bars_to_beats(self.bars))
+
+        # 1. Master look
+        try:
+            resolve_master_look(master_look)
+        except ValueError as exc:
+            errors.append(str(exc))
+
+        # 2. Range bounds / section resolution
+        s_beat, e_beat = 0.0, total_beats
+        s_samp, e_samp = 0, self.total_samples
+        resolved_section: str | None = None
+        try:
+            _, s_beat, e_beat, s_samp, e_samp, resolved_section = (
+                self._resolve_render_range(
+                    tl, start_bar=start_bar, end_bar=end_bar, section=section
+                )
+            )
+        except (ValueError, KeyError) as exc:
+            errors.append(str(exc))
+
+        # 3. Bus DAG order & cycle detection
+        bus_order: list[str] = []
+        try:
+            bus_order = self._bus_order(tl)
+        except ValueError as exc:
+            errors.append(str(exc))
+
+        # 4. Active tracks, missing instruments for PatternClips, and unknown track bus
+        any_solo = any(t.solo for t in self.tracks.values())
+        active_tracks: list[str] = []
+        for name, track in self.tracks.items():
+            if track.mute or (any_solo and not track.solo):
+                continue
+            active_tracks.append(name)
+            if track.bus != "master" and track.bus not in self.buses:
+                warnings.append(
+                    f"Track '{name}' references unknown bus '{track.bus}'; will route to master"
+                )
+            live_pattern_clips = [
+                c
+                for c in self._merged_clips(track)
+                if isinstance(c, PatternClip)
+                and not c.mute
+                and not self.playlist.sections.is_muted_at(float(c.start_beat))
+                and float(c.start_beat) < e_beat
+                and float(c.end_beat) > s_beat
+            ]
+            if live_pattern_clips and track.instrument is None:
+                errors.append(
+                    f"Track '{name}' has PatternClips but no instrument; "
+                    "pass instrument= to add_track()/add_instrument_track()"
+                )
+
+        # 5. Modulation routes (session, track, bus)
+        route_entries: list[tuple[str | None, str | None, ModulationRoute]] = []
+        for route in self.modulations:
+            route_entries.append((None, None, route))
+        for track in self.tracks.values():
+            for route in track.modulations:
+                route_entries.append(("track", track.name, route))
+        for bus in self.buses.values():
+            for route in bus.modulations:
+                route_entries.append(("bus", bus.name, route))
+        for ctx_kind, ctx_owner, route in route_entries:
+            if not route.enabled:
+                continue
+            if route.source is None:
+                errors.append(f"Modulation route for '{route.target}' has no source")
+                continue
+            if route.mode is not None and route.mode not in (
+                "add",
+                "replace",
+                "multiply",
+            ):
+                errors.append(
+                    f"Unknown modulation mode '{route.mode}' on target '{route.target}'. "
+                    "Valid: add, replace, multiply"
+                )
+            try:
+                self._resolve_target(
+                    route.target,
+                    default_owner_kind=ctx_kind,
+                    default_owner=ctx_owner,
+                )
+            except ValueError as exc:
+                errors.append(str(exc))
+
+        # 6. Universal AutomationClip targets
+        for tname, track in self.tracks.items():
+            for ac in self._merged_clips(track):
+                if not isinstance(ac, AutomationClip) or ac.mute:
+                    continue
+                if self.playlist.sections.is_muted_at(float(ac.start_beat)):
+                    continue
+                target_raw = ac.target.strip()
+                if self._legacy_clip_category(tname, target_raw) is not None:
+                    continue
+                try:
+                    self._resolve_target(
+                        target_raw, default_owner_kind="track", default_owner=tname
+                    )
+                except ValueError as exc:
+                    errors.append(str(exc))
+
+        report = ValidationReport(
+            ok=len(errors) == 0,
+            errors=errors,
+            warnings=warnings,
+            bus_order=bus_order,
+            active_tracks=active_tracks,
+            start_beat=s_beat,
+            end_beat=e_beat,
+            num_samples=max(0, e_samp - s_samp),
+            section=resolved_section,
+        )
+        if raise_on_error and not report.ok:
+            raise ValueError("; ".join(report.errors))
+        return report
+
+    @overload
+    def render(
+        self,
+        out_dir: str | Path,
+        *,
+        target_lufs: float = ...,
+        ceiling_dbtp: float = ...,
+        master_look: str | None = ...,
+        post_master_fx: FXChain | None = ...,
+        save_bus_stems: bool | Sequence[str] = ...,
+        save_track_stems: bool | Sequence[str] | None = ...,
+        write_report: bool = ...,
+        export_m4a: bool = ...,
+        m4a_bitrate: str = ...,
+        start_bar: float | None = ...,
+        end_bar: float | None = ...,
+        section: str | None = ...,
+        skip_mastering: bool | None = ...,
+        draft: bool = ...,
+        dry_run: Literal[False] = ...,
+        on_progress: ProgressCallback | None = ...,
+        options: RenderOptions | None = ...,
+    ) -> RenderBundle: ...
+
+    @overload
+    def render(
+        self,
+        out_dir: str | Path,
+        *,
+        target_lufs: float = ...,
+        ceiling_dbtp: float = ...,
+        master_look: str | None = ...,
+        post_master_fx: FXChain | None = ...,
+        save_bus_stems: bool | Sequence[str] = ...,
+        save_track_stems: bool | Sequence[str] | None = ...,
+        write_report: bool = ...,
+        export_m4a: bool = ...,
+        m4a_bitrate: str = ...,
+        start_bar: float | None = ...,
+        end_bar: float | None = ...,
+        section: str | None = ...,
+        skip_mastering: bool | None = ...,
+        draft: bool = ...,
+        dry_run: Literal[True],
+        on_progress: ProgressCallback | None = ...,
+        options: RenderOptions | None = ...,
+    ) -> ValidationReport: ...
+
     def render(
         self,
         out_dir: str | Path,
@@ -1891,10 +2401,19 @@ class Session:
         master_look: str | None = None,
         post_master_fx: FXChain | None = None,
         save_bus_stems: bool | Sequence[str] = False,
+        save_track_stems: bool | Sequence[str] | None = None,
         write_report: bool = False,
         export_m4a: bool = False,
         m4a_bitrate: str = "320k",
-    ) -> RenderBundle:
+        start_bar: float | None = None,
+        end_bar: float | None = None,
+        section: str | None = None,
+        skip_mastering: bool | None = None,
+        draft: bool = False,
+        dry_run: bool = False,
+        on_progress: ProgressCallback | None = None,
+        options: RenderOptions | None = None,
+    ) -> RenderBundle | ValidationReport:
         """Render all tracks, buses, aux returns, automation, sidechains, and master bus.
 
         ``post_master_fx`` (kwarg overrides the ``Session.post_master_fx`` field) runs
@@ -1902,22 +2421,123 @@ class Session:
         reverb/limiter tails to exact digital silence. The final mix is checked again
         and attenuated if a post-master stage raises the true peak above the ceiling.
         ``save_bus_stems`` writes submix/aux returns to ``<out_dir>/bus_stems/``.
+        ``save_track_stems`` controls track stem export to ``<out_dir>/stems/``
+        (``True`` writes all tracks, ``False`` skips writing stems, or a track name /
+        sequence of names writes only those stems).
+        ``start_bar``/``end_bar`` or ``section`` slice the session before synthesis.
+        ``draft=True`` defaults to ``skip_mastering=True`` and ``save_track_stems=False``.
+        ``dry_run=True`` validates the session and returns a ``ValidationReport``
+        without synthesizing audio or creating ``out_dir``.
+        ``on_progress`` receives ``RenderProgress`` events as each stage progresses.
         ``mix.wav`` is staged to a temp file in the output dir and atomically
         ``os.replace``-d into place, so an unprocessed mix never appears at the
         final path.
         """
-        # Validate master_look and bus DAG before mutating out_dir or writing stems
+        if options is not None:
+            if start_bar is None:
+                start_bar = options.start_bar
+            if end_bar is None:
+                end_bar = options.end_bar
+            if section is None:
+                section = options.section
+            if save_track_stems is None:
+                save_track_stems = options.save_track_stems
+            if save_bus_stems is False and options.save_bus_stems is not None:
+                save_bus_stems = options.save_bus_stems
+            if skip_mastering is None:
+                skip_mastering = options.skip_mastering
+            if not draft:
+                draft = bool(options.draft)
+            if not dry_run:
+                dry_run = bool(options.dry_run)
+            if on_progress is None:
+                on_progress = options.on_progress
+            if target_lufs == -10.5 and options.target_lufs is not None:
+                target_lufs = options.target_lufs
+            if ceiling_dbtp == -1.0 and options.ceiling_dbtp is not None:
+                ceiling_dbtp = options.ceiling_dbtp
+            if master_look is None:
+                master_look = options.master_look
+            if post_master_fx is None:
+                post_master_fx = options.post_master_fx
+            if not write_report and options.write_report is not None:
+                write_report = bool(options.write_report)
+            if not export_m4a and options.export_m4a is not None:
+                export_m4a = bool(options.export_m4a)
+            if m4a_bitrate == "320k" and options.m4a_bitrate is not None:
+                m4a_bitrate = options.m4a_bitrate
+
+        effective_skip_mastering = (
+            bool(draft) if skip_mastering is None else bool(skip_mastering)
+        )
+        effective_save_track_stems: bool | Sequence[str] = (
+            (not draft) if save_track_stems is None else save_track_stems
+        )
+
+        if dry_run:
+            return self.validate(
+                master_look=master_look,
+                start_bar=start_bar,
+                end_bar=end_bar,
+                section=section,
+            )
+
+        def _emit(
+            stage: str, completed: int, total_units: int, item: str | None = None
+        ) -> None:
+            if on_progress is not None:
+                on_progress(
+                    RenderProgress(
+                        stage=stage,
+                        completed=completed,
+                        total=total_units,
+                        item=item,
+                    )
+                )
+
+        # Validate master_look, range, and bus DAG before mutating out_dir or writing stems
         resolved_look = resolve_master_look(master_look)
-        tl = self.timeline
-        bus_order = self._bus_order(tl)
+        full_tl = self.timeline
+        is_sliced, start_beat, end_beat, start_sample, end_sample, _ = (
+            self._resolve_render_range(
+                full_tl, start_bar=start_bar, end_bar=end_bar, section=section
+            )
+        )
+        bus_order = self._bus_order(full_tl)
+
+        if is_sliced:
+            tl = _slice_timeline(full_tl, start_beat, end_beat)
+            sliced_playlist: Playlist | None = self._build_sliced_playlist(
+                full_tl, start_beat, end_beat
+            )
+            total = max(0, end_sample - start_sample)
+            window_beats_len: float | None = end_beat - start_beat
+        else:
+            tl = full_tl
+            sliced_playlist = None
+            total = self.total_samples
+            window_beats_len = None
 
         out_root = Path(out_dir)
-        stems_dir = out_root / "stems"
-        total = self.total_samples
+        stems_dir: Path | None = (
+            out_root / "stems" if effective_save_track_stems else None
+        )
         any_solo = any(t.solo for t in self.tracks.values())
         rendered_stems: dict[str, AudioBuffer] = {}
         rendered_prefader: dict[str, AudioBuffer] = {}
-        param_curves, fx_curves = self._build_curves(tl, total)
+        param_curves, fx_curves = self._build_curves(
+            tl,
+            total,
+            full_tl=full_tl if is_sliced else None,
+            window_beats=(start_beat, end_beat) if is_sliced else None,
+            window_samples=(start_sample, end_sample) if is_sliced else None,
+            sliced_playlist=sliced_playlist,
+        )
+
+        def _window_lane(lane: AutomationLane | None) -> AutomationLane | None:
+            if lane is None or not is_sliced:
+                return lane
+            return lane.slice(start_beat, end_beat, full_tl)
 
         def _param_curve(
             owner_kind: str, owner: str, category: str, extra: Any = None
@@ -2028,10 +2648,32 @@ class Session:
             return buf
 
         # 1. Process each Track channel strip (assemble -> input trim -> FX -> phase -> fader -> width/pan -> automation)
-        for name, track in self.tracks.items():
-            if track.mute or (any_solo and not track.solo):
-                continue
-            aligned = self._assemble_track_source(track, tl, total, param_curves)
+        active_track_items = [
+            (name, track)
+            for name, track in self.tracks.items()
+            if not (track.mute or (any_solo and not track.solo))
+        ]
+        active_sections = (
+            sliced_playlist.sections
+            if sliced_playlist is not None
+            else self.playlist.sections
+        )
+        for track_idx, (name, track) in enumerate(active_track_items, start=1):
+            track_clips = (
+                list(sliced_playlist.clips_by_track.get(name, []))
+                if sliced_playlist is not None
+                else None
+            )
+            aligned = self._assemble_track_source(
+                track,
+                tl,
+                total,
+                param_curves,
+                clips_override=track_clips,
+                sections_override=active_sections if is_sliced else None,
+                total_beats_override=window_beats_len,
+                audio_offset_delta=start_sample if is_sliced else 0,
+            )
             # Legacy pre-insert input trim (gain_db) runs before nonlinear insert FX.
             aligned = _apply_gain_param(aligned, "track", name, track.gain_db)
             if track.fx is not None:
@@ -2051,16 +2693,20 @@ class Session:
                 name,
                 track.width,
                 track.pan,
-                pan_automation=track.pan_automation,
-                width_automation=track.width_automation,
+                pan_automation=_window_lane(track.pan_automation),
+                width_automation=_window_lane(track.width_automation),
             )
-            if track.volume_automation is not None:
-                aligned = apply_volume_automation(aligned, track.volume_automation, tl)
+            vol_lane = _window_lane(track.volume_automation)
+            if vol_lane is not None:
+                aligned = apply_volume_automation(aligned, vol_lane, tl)
             # Legacy Playlist AutomationClips (volume/pan) applied per track.
-            for ac in self._merged_clips(track):
+            legacy_clips = (
+                track_clips if track_clips is not None else self._merged_clips(track)
+            )
+            for ac in legacy_clips:
                 if not isinstance(ac, AutomationClip) or ac.mute:
                     continue
-                if self.playlist.sections.is_muted_at(float(ac.start_beat)):
+                if active_sections.is_muted_at(float(ac.start_beat)):
                     continue
                 lane = AutomationLane(
                     points=[
@@ -2087,27 +2733,38 @@ class Session:
                 for s in _effective_sends("track", name, track.sends).values()
             ):
                 rendered_prefader[name] = pre_fader.pad_or_trim(total)
+            _emit("tracks", track_idx, len(active_track_items), name)
 
         # 2. Track-level Sidechain Routes (applies to both post-fader stem and pre-fader tap)
-        for route in self.sidechains:
-            if route.target in rendered_stems and route.trigger in rendered_stems:
-                rendered_stems[route.target] = sidechain_duck(
-                    target=rendered_stems[route.target],
+        active_track_sidechains = [
+            route
+            for route in self.sidechains
+            if route.target in rendered_stems and route.trigger in rendered_stems
+        ]
+        for sc_idx, route in enumerate(active_track_sidechains, start=1):
+            rendered_stems[route.target] = sidechain_duck(
+                target=rendered_stems[route.target],
+                trigger=rendered_stems[route.trigger],
+                threshold_db=route.threshold_db,
+                ratio=route.ratio,
+                attack_ms=route.attack_ms,
+                release_ms=route.release_ms,
+            ).pad_or_trim(total)
+            if route.target in rendered_prefader:
+                rendered_prefader[route.target] = sidechain_duck(
+                    target=rendered_prefader[route.target],
                     trigger=rendered_stems[route.trigger],
                     threshold_db=route.threshold_db,
                     ratio=route.ratio,
                     attack_ms=route.attack_ms,
                     release_ms=route.release_ms,
                 ).pad_or_trim(total)
-                if route.target in rendered_prefader:
-                    rendered_prefader[route.target] = sidechain_duck(
-                        target=rendered_prefader[route.target],
-                        trigger=rendered_stems[route.trigger],
-                        threshold_db=route.threshold_db,
-                        ratio=route.ratio,
-                        attack_ms=route.attack_ms,
-                        release_ms=route.release_ms,
-                    ).pad_or_trim(total)
+            _emit(
+                "sidechains",
+                sc_idx,
+                len(active_track_sidechains),
+                f"{route.trigger}->{route.target}",
+            )
 
         # 3. Save isolated Track stems & accumulate into Submix Buses / Aux Sends / Master
         bus_accum: dict[str, AudioBuffer] = {
@@ -2162,6 +2819,8 @@ class Session:
                 return rendered_buses[name]
             return None
 
+        active_buses = [b_name for b_name in bus_order if not self.buses[b_name].mute]
+        bus_done = 0
         for b_name in bus_order:
             bus = self.buses[b_name]
             b_buf = bus_accum.pop(b_name)
@@ -2182,12 +2841,13 @@ class Session:
                 b_name,
                 bus.width,
                 bus.pan,
-                pan_automation=bus.pan_automation,
-                width_automation=bus.width_automation,
+                pan_automation=_window_lane(bus.pan_automation),
+                width_automation=_window_lane(bus.width_automation),
             )
             b_buf = _apply_gain_param(b_buf, "bus", b_name, bus.gain_db)
-            if bus.volume_automation is not None:
-                b_buf = apply_volume_automation(b_buf, bus.volume_automation, tl)
+            bus_vol_lane = _window_lane(bus.volume_automation)
+            if bus_vol_lane is not None:
+                b_buf = apply_volume_automation(b_buf, bus_vol_lane, tl)
 
             # Bus-level Sidechain Routes (e.g. duck entire "inst" bus against "drums")
             for route in self.sidechains:
@@ -2228,33 +2888,58 @@ class Session:
             else:
                 _accum_inplace(bus_accum[out_target], b_buf)
 
-        # 5. Optional Pre-Master Bus FX + Iterative LUFS & 4x True-Peak Mastering
+            bus_done += 1
+            _emit("buses", bus_done, len(active_buses), b_name)
+
+        # 5. Optional Pre-Master Bus FX + Iterative LUFS & 4x True-Peak Mastering (or Fast Peak Guard)
+        effective_post = (
+            post_master_fx if post_master_fx is not None else self.post_master_fx
+        )
+        master_steps = (
+            (1 if self.master_fx is not None else 0)
+            + 1
+            + (1 if effective_post is not None else 0)
+        )
+        master_done = 0
+
         if self.master_fx is not None:
             mix_raw = self.master_fx.process(
                 mix_raw,
                 param_curves=self._fx_curves_for(fx_curves, "master", "master"),
                 timeline=tl,
             ).pad_or_trim(total)
+            master_done += 1
+            _emit("mastering", master_done, master_steps, "master_fx")
 
-        mix_mastered = master_bus(
-            mix_raw,
-            target_lufs=target_lufs,
-            ceiling_dbtp=ceiling_dbtp,
-            look=resolved_look,
-        )
-        effective_post = (
-            post_master_fx if post_master_fx is not None else self.post_master_fx
-        )
+        if effective_skip_mastering:
+            mix_mastered = _fast_peak_guard(mix_raw, ceiling_dbtp)
+            master_done += 1
+            _emit("mastering", master_done, master_steps, "peak_guard")
+        else:
+            mix_mastered = master_bus(
+                mix_raw,
+                target_lufs=target_lufs,
+                ceiling_dbtp=ceiling_dbtp,
+                look=resolved_look,
+            )
+            master_done += 1
+            _emit("mastering", master_done, master_steps, "master_bus")
+
         if effective_post is not None:
             mix_mastered = effective_post.process(
                 mix_mastered, timeline=tl
             ).pad_or_trim(total)
-            post_peak = measure_true_peak_dbtp(mix_mastered)
-            if post_peak > ceiling_dbtp:
-                attenuation = 10.0 ** ((ceiling_dbtp - post_peak) / 20.0)
-                mix_mastered = AudioBuffer(
-                    (mix_mastered.data * attenuation).astype(np.float32)
-                )
+            if effective_skip_mastering:
+                mix_mastered = _fast_peak_guard(mix_mastered, ceiling_dbtp)
+            else:
+                post_peak = measure_true_peak_dbtp(mix_mastered)
+                if post_peak > ceiling_dbtp:
+                    attenuation = 10.0 ** ((ceiling_dbtp - post_peak) / 20.0)
+                    mix_mastered = AudioBuffer(
+                        (mix_mastered.data * attenuation).astype(np.float32)
+                    )
+            master_done += 1
+            _emit("mastering", master_done, master_steps, "post_master_fx")
 
         # Stage track stems, optional bus stems, and mix.wav together after
         # mastering and post-master checks succeed, keeping backups until all
@@ -2269,35 +2954,65 @@ class Session:
         final_report_path: Path | None = (
             out_root / "report.json" if write_report else None
         )
+
+        # Resolve which track stems and bus stems will be exported for progress counting
+        selected_track_names: list[str] = []
+        if effective_save_track_stems and stems_dir is not None:
+            if isinstance(effective_save_track_stems, str):
+                selected_tracks = {effective_save_track_stems}
+            elif isinstance(effective_save_track_stems, Sequence):
+                selected_tracks = {str(n) for n in effective_save_track_stems}
+            else:
+                selected_tracks = set(rendered_stems)
+            selected_track_names = [
+                s_name for s_name in rendered_stems if s_name in selected_tracks
+            ]
+
+        selected_bus_names: list[str] = []
+        if save_bus_stems and bus_stems_dir is not None:
+            if isinstance(save_bus_stems, str):
+                selected_buses = {save_bus_stems}
+            elif isinstance(save_bus_stems, Sequence):
+                selected_buses = {str(n) for n in save_bus_stems}
+            else:
+                selected_buses = set(rendered_buses)
+            selected_bus_names = [
+                b_name for b_name in rendered_buses if b_name in selected_buses
+            ]
+
+        export_total = (
+            len(selected_track_names)
+            + len(selected_bus_names)
+            + 1  # mix.wav
+            + (1 if final_m4a_path is not None else 0)
+            + (1 if report_obj is not None and final_report_path is not None else 0)
+        )
+        export_done = 0
+
         with tempfile.TemporaryDirectory(
             prefix=".render-stage-", dir=out_root
         ) as staging_root:
             stage_path = Path(staging_root)
-            staged_stems_dir = stage_path / "stems"
-            staged_stems_dir.mkdir()
-            for s_name, stem in rendered_stems.items():
-                stem.save_wav(staged_stems_dir / f"{s_name}.wav")
-            if stems_dir.exists():
-                staged_stems_dir.chmod(stat.S_IMODE(stems_dir.stat().st_mode))
+            staged_stems_dir: Path | None = None
+            if effective_save_track_stems and stems_dir is not None:
+                staged_stems_dir = stage_path / "stems"
+                staged_stems_dir.mkdir()
+                for s_name in selected_track_names:
+                    rendered_stems[s_name].save_wav(staged_stems_dir / f"{s_name}.wav")
+                    export_done += 1
+                    _emit("export", export_done, export_total, f"stems/{s_name}.wav")
+                if stems_dir.exists():
+                    staged_stems_dir.chmod(stat.S_IMODE(stems_dir.stat().st_mode))
 
             staged_bus_dir: Path | None = None
             if save_bus_stems and bus_stems_dir is not None:
-                if isinstance(save_bus_stems, str):
-                    selected = {save_bus_stems}
-                elif isinstance(save_bus_stems, Sequence):
-                    selected = {str(n) for n in save_bus_stems}
-                else:
-                    selected = set(rendered_buses)
                 staged_bus_dir = stage_path / "bus_stems"
                 staged_bus_dir.mkdir()
-                selected_names = [
-                    b_name for b_name in rendered_buses if b_name in selected
-                ]
                 lower_counts: dict[str, int] = {}
-                for b_name in selected_names:
+                for b_name in selected_bus_names:
                     lk = b_name.lower()
                     lower_counts[lk] = lower_counts.get(lk, 0) + 1
-                for b_name in selected_names:
+                for b_name in selected_bus_names:
                     b_buf = rendered_buses[b_name]
                     if (
                         re.fullmatch(r"[A-Za-z0-9_-]+", b_name)
@@ -2308,6 +3023,8 @@ class Session:
                     else:
                         filename = f"bus-{b_name.encode('utf-8').hex()}.wav"
                     b_buf.save_wav(staged_bus_dir / filename)
+                    export_done += 1
+                    _emit("export", export_done, export_total, f"bus_stems/{filename}")
                 if bus_stems_dir.exists():
                     staged_bus_dir.chmod(stat.S_IMODE(bus_stems_dir.stat().st_mode))
 
@@ -2325,14 +3042,15 @@ class Session:
 
                 backups: list[tuple[Path, Path | None]] = []
                 try:
-                    # 1. Publish track stems
-                    old_stems = stage_path / "previous_stems"
-                    if stems_dir.exists():
-                        os.replace(stems_dir, old_stems)
-                        backups.append((stems_dir, old_stems))
-                    else:
-                        backups.append((stems_dir, None))
-                    os.replace(staged_stems_dir, stems_dir)
+                    # 1. Publish track stems (only when save_track_stems is enabled)
+                    if staged_stems_dir is not None and stems_dir is not None:
+                        old_stems = stage_path / "previous_stems"
+                        if stems_dir.exists():
+                            os.replace(stems_dir, old_stems)
+                            backups.append((stems_dir, old_stems))
+                        else:
+                            backups.append((stems_dir, None))
+                        os.replace(staged_stems_dir, stems_dir)
 
                     # 2. Publish bus stems (if requested)
                     if staged_bus_dir is not None and bus_stems_dir is not None:
@@ -2352,6 +3070,8 @@ class Session:
                     else:
                         backups.append((final_mix_path, None))
                     os.replace(tmp_mix_path, final_mix_path)
+                    export_done += 1
+                    _emit("export", export_done, export_total, "mix.wav")
 
                     # 3b. Publish mix.m4a (if requested)
                     if final_m4a_path is not None:
@@ -2368,6 +3088,8 @@ class Session:
                         else:
                             backups.append((final_m4a_path, None))
                         os.replace(staged_m4a, final_m4a_path)
+                        export_done += 1
+                        _emit("export", export_done, export_total, "mix.m4a")
 
                     # 4. Publish report.json (if requested)
                     if report_obj is not None and final_report_path is not None:
@@ -2382,6 +3104,8 @@ class Session:
                         else:
                             backups.append((final_report_path, None))
                         os.replace(staged_report, final_report_path)
+                        export_done += 1
+                        _emit("export", export_done, export_total, "report.json")
                 except BaseException:
                     for dst, bkp in reversed(backups):
                         if dst.exists():
