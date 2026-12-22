@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -132,7 +133,19 @@ def ensure_genre_banks(
 
 
 def configure_genre_console(session: Session, genre: str) -> GenrePalette:
-    """Pre-wire standard Submix Buses & Abbey Road Aux Returns on `session` for `genre`."""
+    """Deprecated wrapper: use ``create_studio_session(..., genre=...)`` instead.
+
+    Retains legacy 0.3.1 bus names (``space``, ``delay``, ``drums``, ``bass``,
+    ``inst``) for backward compatibility. New projects should use
+    ``create_studio_session`` and its canonical console buses
+    (``drums``, ``bass``, ``keys``, ``leads``, ``aux_room``, ``aux_echo``).
+    """
+    warnings.warn(
+        "configure_genre_console() is deprecated; use create_studio_session(..., genre=...) "
+        "with canonical buses ('drums', 'bass', 'keys', 'leads', 'aux_room', 'aux_echo') instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     pal = get_genre_palette(genre)
     session.add_aux(
         "space",
@@ -143,7 +156,7 @@ def configure_genre_console(session: Session, genre: str) -> GenrePalette:
             hp_hz=280.0,
             lp_hz=6800.0,
         ),
-        gain_db=-5.5,
+        fader_db=-5.5,
     )
     dotted_8th = 0.75 * session.timeline.seconds_per_beat
     session.add_aux(
@@ -155,7 +168,7 @@ def configure_genre_console(session: Session, genre: str) -> GenrePalette:
             hp_hz=350.0,
             lp_hz=5200.0,
         ),
-        gain_db=-8.5,
+        fader_db=-8.5,
     )
     session.add_bus(
         "drums",

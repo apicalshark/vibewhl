@@ -78,7 +78,7 @@ def test_phase2_exports_and_catalog_metadata() -> None:
         "SendRoute",
     ):
         assert hasattr(vibewhl, name), name
-        assert name in vibewhl.__all__, name
+        assert name in vibewhl.__all__ or name in vibewhl._DEPRECATED_EXPORTS, name
     for name in (
         "ParallelFX",
         "FXStage",
@@ -91,7 +91,7 @@ def test_phase2_exports_and_catalog_metadata() -> None:
         "transient_shaper",
     ):
         assert hasattr(vibewhl, name), name
-        assert name in vibewhl.__all__, name
+        assert name in vibewhl.__all__ or name in vibewhl._DEPRECATED_EXPORTS, name
         assert hasattr(fx, name), name
     catalog = effect_catalog()
     for name in (

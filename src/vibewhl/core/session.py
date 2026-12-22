@@ -15,8 +15,9 @@ import re
 import shutil
 import stat
 import tempfile
+import warnings
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
@@ -175,7 +176,7 @@ class Track:
 
     name: str
     audio: AudioBuffer | None = None
-    gain_db: float = 0.0
+    trim_db: float = 0.0
     pan: float = 0.0
     width: float = 1.0
     phase_invert: bool = False
@@ -193,6 +194,41 @@ class Track:
     clips: list[Clip] = field(default_factory=list)
     follow_chords: bool = False
     fader_db: float = 0.0
+    gain_db: InitVar[float | None] = None
+
+    def __post_init__(self, gain_db: float | None) -> None:
+        if gain_db is not None:
+            warnings.warn(
+                "Track 'gain_db' is deprecated and applies pre-FX (input trim). "
+                "Use 'trim_db' for pre-FX input trim or 'fader_db' for post-FX level.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            if (
+                abs(float(self.trim_db)) > 1e-12
+                and abs(float(self.trim_db) - float(gain_db)) > 1e-12
+            ):
+                raise ValueError(
+                    "Track() received both 'trim_db' and deprecated 'gain_db' with different values."
+                )
+            self.trim_db = float(gain_db)
+
+
+def _track_get_gain_db(self: Track) -> float:
+    return self.trim_db
+
+
+def _track_set_gain_db(self: Track, value: float) -> None:
+    warnings.warn(
+        "Track.gain_db is deprecated and applies pre-FX (input trim). "
+        "Use 'trim_db' for pre-FX input trim or 'fader_db' for post-FX level.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    self.trim_db = float(value)
+
+
+Track.gain_db = property(_track_get_gain_db, _track_set_gain_db)  # type: ignore[assignment]
 
 
 @dataclass
@@ -201,7 +237,8 @@ class Bus:
 
     name: str
     fx: FXChain | None = None
-    gain_db: float = 0.0
+    trim_db: float = 0.0
+    fader_db: float = 0.0
     pan: float = 0.0
     width: float = 1.0
     sends: dict[str, float | SendRoute] | list[SendRoute] = field(default_factory=dict)
@@ -212,6 +249,41 @@ class Bus:
     width_automation: AutomationLane | None = None
     output_bus: str | None = None
     modulations: list[ModulationRoute] = field(default_factory=list)
+    gain_db: InitVar[float | None] = None
+
+    def __post_init__(self, gain_db: float | None) -> None:
+        if gain_db is not None:
+            warnings.warn(
+                "Bus 'gain_db' is deprecated and applies post-FX (output fader). "
+                "Use 'fader_db' for post-FX level or 'trim_db' for pre-FX input trim.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            if (
+                abs(float(self.fader_db)) > 1e-12
+                and abs(float(self.fader_db) - float(gain_db)) > 1e-12
+            ):
+                raise ValueError(
+                    "Bus() received both 'fader_db' and deprecated 'gain_db' with different values."
+                )
+            self.fader_db = float(gain_db)
+
+
+def _bus_get_gain_db(self: Bus) -> float:
+    return self.fader_db
+
+
+def _bus_set_gain_db(self: Bus, value: float) -> None:
+    warnings.warn(
+        "Bus.gain_db is deprecated and applies post-FX (output fader). "
+        "Use 'fader_db' for post-FX level or 'trim_db' for pre-FX input trim.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    self.fader_db = float(value)
+
+
+Bus.gain_db = property(_bus_get_gain_db, _bus_set_gain_db)  # type: ignore[assignment]
 
 
 @dataclass
@@ -279,8 +351,9 @@ class Session:
         clips: list[Clip] | None = None,
         pattern: Pattern | list[NoteEvent] | None = None,
         follow_chords: bool = False,
-        gain_db: float = 0.0,
+        trim_db: float = 0.0,
         fader_db: float = 0.0,
+        gain_db: float | None = None,
         pan: float = 0.0,
         width: float = 1.0,
         phase_invert: bool = False,
@@ -340,11 +413,26 @@ class Session:
             clip_list = list(existing) + [
                 clip for clip in clip_list if all(clip is not old for old in existing)
             ]
+        if gain_db is not None:
+            warnings.warn(
+                "Session.add_track() argument 'gain_db' is deprecated and applies pre-FX "
+                "(input trim). Use 'trim_db' for pre-FX input trim or 'fader_db' for post-FX level.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            if (
+                abs(float(trim_db)) > 1e-12
+                and abs(float(trim_db) - float(gain_db)) > 1e-12
+            ):
+                raise ValueError(
+                    "add_track() received both 'trim_db' and deprecated 'gain_db' with different values."
+                )
+            trim_db = float(gain_db)
         offset_samples = self.timeline.beats_to_samples(offset_beats)
         track = Track(
             name=name,
             audio=audio,
-            gain_db=gain_db,
+            trim_db=trim_db,
             pan=pan,
             width=width,
             phase_invert=phase_invert,
@@ -561,7 +649,9 @@ class Session:
         name: str,
         *,
         fx: FXChain | None = None,
-        gain_db: float = 0.0,
+        trim_db: float = 0.0,
+        fader_db: float = 0.0,
+        gain_db: float | None = None,
         pan: float = 0.0,
         width: float = 1.0,
         sends: SendsSpec = None,
@@ -577,10 +667,26 @@ class Session:
         ``output_bus`` routes this bus into another Bus (forming a DAG) or to
         ``"master"``/``None`` for the master mix.
         """
+        if gain_db is not None:
+            warnings.warn(
+                "Session.add_bus() argument 'gain_db' is deprecated and applies post-FX "
+                "(output fader). Use 'fader_db' for post-FX level or 'trim_db' for pre-FX input trim.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            if (
+                abs(float(fader_db)) > 1e-12
+                and abs(float(fader_db) - float(gain_db)) > 1e-12
+            ):
+                raise ValueError(
+                    "add_bus() received both 'fader_db' and deprecated 'gain_db' with different values."
+                )
+            fader_db = float(gain_db)
         bus = Bus(
             name=name,
             fx=fx,
-            gain_db=gain_db,
+            trim_db=trim_db,
+            fader_db=fader_db,
             pan=pan,
             width=width,
             sends=_snapshot_sends(sends),
@@ -600,7 +706,9 @@ class Session:
         name: str,
         *,
         fx: FXChain | None = None,
-        gain_db: float = 0.0,
+        trim_db: float = 0.0,
+        fader_db: float = 0.0,
+        gain_db: float | None = None,
         pan: float = 0.0,
         width: float = 1.0,
         sends: SendsSpec = None,
@@ -612,10 +720,26 @@ class Session:
         mute: bool = False,
     ) -> Bus:
         """Create a shared Send/Return Aux Bus (e.g., Concert Hall Reverb, Ping-Pong Delay)."""
+        if gain_db is not None:
+            warnings.warn(
+                "Session.add_aux() argument 'gain_db' is deprecated and applies post-FX "
+                "(output fader). Use 'fader_db' for post-FX level or 'trim_db' for pre-FX input trim.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            if (
+                abs(float(fader_db)) > 1e-12
+                and abs(float(fader_db) - float(gain_db)) > 1e-12
+            ):
+                raise ValueError(
+                    "add_aux() received both 'fader_db' and deprecated 'gain_db' with different values."
+                )
+            fader_db = float(gain_db)
         aux = Bus(
             name=name,
             fx=fx,
-            gain_db=gain_db,
+            trim_db=trim_db,
+            fader_db=fader_db,
             pan=pan,
             width=width,
             sends=_snapshot_sends(sends),
@@ -863,6 +987,7 @@ class Session:
     _PARAM_GAIN: ClassVar[frozenset[str]] = frozenset(
         {"gain_db", "gain", "volume", "volume_db", "level"}
     )
+    _PARAM_TRIM: ClassVar[frozenset[str]] = frozenset({"trim_db", "trim"})
     _PARAM_FADER: ClassVar[frozenset[str]] = frozenset({"fader_db", "fader"})
     _PARAM_PAN: ClassVar[frozenset[str]] = frozenset({"pan"})
     _PARAM_WIDTH: ClassVar[frozenset[str]] = frozenset({"width", "stereo_width"})
@@ -1030,6 +1155,8 @@ class Session:
                 "sends",
                 "gain_db",
                 "gain",
+                "trim_db",
+                "trim",
                 "fader_db",
                 "fader",
                 "volume",
@@ -1074,6 +1201,7 @@ class Session:
             if (
                 low == ""
                 or low in self._PARAM_GAIN
+                or low in self._PARAM_TRIM
                 or low in self._PARAM_FADER
                 or low in self._PARAM_PAN
                 or low in self._PARAM_WIDTH
@@ -1096,11 +1224,9 @@ class Session:
                 )
         elif low == "" or low in self._PARAM_GAIN:
             return owner_kind, owner, "gain_db", None
+        if low in self._PARAM_TRIM:
+            return owner_kind, owner, "trim_db", None
         if low in self._PARAM_FADER:
-            if owner_kind != "track":
-                raise ValueError(
-                    f"Fader target '{raw_target}' is only supported on Tracks"
-                )
             return owner_kind, owner, "fader_db", None
         if low in self._PARAM_PAN:
             return owner_kind, owner, "pan", None
@@ -1205,7 +1331,7 @@ class Session:
         obj = self.tracks.get(owner) if owner_kind == "track" else self.buses.get(owner)
         if obj is None:
             raise ValueError(f"Unknown {owner_kind} '{owner}'")
-        if category in ("gain_db", "fader_db", "pan", "width"):
+        if category in ("gain_db", "trim_db", "fader_db", "pan", "width"):
             return float(getattr(obj, category))
         if category == "send":
             sends = _normalize_sends(obj.sends)
@@ -1320,7 +1446,7 @@ class Session:
                     target_raw, default_owner_kind="track", default_owner=tname
                 )
                 clip_mode: Literal["add", "replace"] = (
-                    "add" if cat in ("gain_db", "fader_db") else "replace"
+                    "add" if cat in ("gain_db", "trim_db", "fader_db") else "replace"
                 )
                 entries.append(
                     (
@@ -1665,6 +1791,7 @@ class Session:
         tracks: dict[str, Any] = {}
         for name, t in self.tracks.items():
             tracks[name] = {
+                "trim_db": t.trim_db,
                 "gain_db": t.gain_db,
                 "fader_db": t.fader_db,
                 "pan": t.pan,
@@ -1731,7 +1858,9 @@ class Session:
             "buses": {
                 name: {
                     "is_aux": b.is_aux,
+                    "trim_db": b.trim_db,
                     "gain_db": b.gain_db,
+                    "fader_db": b.fader_db,
                     "pan": b.pan,
                     "width": b.width,
                     "sends": self._sends_for_inspect(b.sends),
@@ -1840,7 +1969,7 @@ class Session:
                 flag_s = f" [{','.join(flags)}]" if flags else ""
                 fx_s = f" fx={t['fx_stages']}" if t["fx_stages"] else ""
                 lines.append(
-                    f"  - {name}: bus={t['bus']} gain={t['gain_db']:+.1f}dB "
+                    f"  - {name}: bus={t['bus']} trim={t['trim_db']:+.1f}dB "
                     f"fader={t['fader_db']:+.1f}dB pan={t['pan']:+.2f}{flag_s}{fx_s}"
                 )
         if info["buses"]:
@@ -1850,8 +1979,8 @@ class Session:
                 out_b = b["output_bus"] or "master"
                 fx_s = f" fx={b['fx_stages']}" if b["fx_stages"] else ""
                 lines.append(
-                    f"  - {name} ({kind} -> {out_b}): gain={b['gain_db']:+.1f}dB "
-                    f"pan={b['pan']:+.2f}{fx_s}"
+                    f"  - {name} ({kind} -> {out_b}): trim={b['trim_db']:+.1f}dB "
+                    f"fader={b['fader_db']:+.1f}dB pan={b['pan']:+.2f}{fx_s}"
                 )
         if info["sidechains"]:
             lines.append(
@@ -1923,19 +2052,6 @@ class Session:
             owner_kind: str, owner: str, category: str, extra: Any = None
         ) -> np.ndarray | None:
             return param_curves.get((owner_kind, owner, category, extra))
-
-        def _apply_gain_param(
-            buf: AudioBuffer,
-            owner_kind: str,
-            owner: str,
-            static_gain_db: float,
-        ) -> AudioBuffer:
-            curve = _param_curve(owner_kind, owner, "gain_db")
-            if curve is not None:
-                return apply_gain_db_curve(buf, curve)
-            if abs(float(static_gain_db)) > 1e-12:
-                return buf.apply_gain_db(float(static_gain_db))
-            return buf
 
         def _apply_width_pan(
             buf: AudioBuffer,
@@ -2015,12 +2131,30 @@ class Session:
                         existing_lower[target.lower()] = target
             return out
 
+        def _apply_trim_param(
+            buf: AudioBuffer,
+            owner_kind: str,
+            owner: str,
+            static_trim_db: float,
+        ) -> AudioBuffer:
+            curve = _param_curve(owner_kind, owner, "trim_db")
+            if curve is None and owner_kind == "track":
+                curve = _param_curve("track", owner, "gain_db")
+            if curve is not None:
+                return apply_gain_db_curve(buf, curve)
+            if abs(float(static_trim_db)) > 1e-12:
+                return buf.apply_gain_db(float(static_trim_db))
+            return buf
+
         def _apply_fader_param(
             buf: AudioBuffer,
+            owner_kind: str,
             owner: str,
             static_fader_db: float,
         ) -> AudioBuffer:
-            curve = _param_curve("track", owner, "fader_db")
+            curve = _param_curve(owner_kind, owner, "fader_db")
+            if curve is None and owner_kind == "bus":
+                curve = _param_curve("bus", owner, "gain_db")
             if curve is not None:
                 return apply_gain_db_curve(buf, curve)
             if abs(float(static_fader_db)) > 1e-12:
@@ -2032,8 +2166,8 @@ class Session:
             if track.mute or (any_solo and not track.solo):
                 continue
             aligned = self._assemble_track_source(track, tl, total, param_curves)
-            # Legacy pre-insert input trim (gain_db) runs before nonlinear insert FX.
-            aligned = _apply_gain_param(aligned, "track", name, track.gain_db)
+            # Pre-insert input trim (trim_db; legacy track gain_db aliases here).
+            aligned = _apply_trim_param(aligned, "track", name, track.trim_db)
             if track.fx is not None:
                 aligned = track.fx.process(
                     aligned,
@@ -2044,7 +2178,7 @@ class Session:
                 aligned = AudioBuffer(-aligned.data)
             # Pre-fader tap: post-inserts/FX/phase, before post-insert fader/width/pan/volume.
             pre_fader = aligned
-            aligned = _apply_fader_param(aligned, name, track.fader_db)
+            aligned = _apply_fader_param(aligned, "track", name, track.fader_db)
             aligned = _apply_width_pan(
                 aligned,
                 "track",
@@ -2167,6 +2301,8 @@ class Session:
             b_buf = bus_accum.pop(b_name)
             if bus.mute:
                 continue
+            # Pre-insert input trim (trim_db) runs before nonlinear bus FX.
+            b_buf = _apply_trim_param(b_buf, "bus", b_name, bus.trim_db)
             if bus.fx is not None:
                 b_buf = bus.fx.process(
                     b_buf,
@@ -2174,7 +2310,7 @@ class Session:
                     timeline=tl,
                     sidechain_trigger=sidechain_trigger_accum.get(b_name),
                 ).pad_or_trim(total)
-            # Bus pre-fader tap (post-FX, before width/pan/gain/volume automation).
+            # Bus pre-fader tap (post-FX, before width/pan/fader/volume automation).
             bus_pre_fader = b_buf
             b_buf = _apply_width_pan(
                 b_buf,
@@ -2185,7 +2321,7 @@ class Session:
                 pan_automation=bus.pan_automation,
                 width_automation=bus.width_automation,
             )
-            b_buf = _apply_gain_param(b_buf, "bus", b_name, bus.gain_db)
+            b_buf = _apply_fader_param(b_buf, "bus", b_name, bus.fader_db)
             if bus.volume_automation is not None:
                 b_buf = apply_volume_automation(b_buf, bus.volume_automation, tl)
 
