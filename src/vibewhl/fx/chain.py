@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -633,9 +634,36 @@ class FXChain:
         self.get_stage(stage).set_param(param, value)
         return self
 
-    set_stage_enabled = set_enabled
-    set_stage_mix = set_mix
-    configure_stage = set_stage
+    def set_stage_enabled(self, stage: int | str | FXStage, enabled: bool) -> FXChain:
+        warnings.warn(
+            "FXChain.set_stage_enabled() is deprecated; use FXChain.set_enabled() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.set_enabled(stage, enabled)
+
+    def set_stage_mix(self, stage: int | str | FXStage, mix: float) -> FXChain:
+        warnings.warn(
+            "FXChain.set_stage_mix() is deprecated; use FXChain.set_mix() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.set_mix(stage, mix)
+
+    def configure_stage(
+        self,
+        stage: int | str | FXStage,
+        *,
+        enabled: bool | None = None,
+        mix: float | None = None,
+        params: dict[str, float] | None = None,
+    ) -> FXChain:
+        warnings.warn(
+            "FXChain.configure_stage() is deprecated; use FXChain.set_stage() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.set_stage(stage, enabled=enabled, mix=mix, params=params)
 
     def modulate_param(
         self,
@@ -680,9 +708,101 @@ class FXChain:
         )
         return self
 
-    modulate = modulate_param
-    add_param_modulation = modulate_param
-    automate_param = modulate_param
+    def modulate(
+        self,
+        stage: int | str | FXStage,
+        param: str,
+        source: Any,
+        *,
+        depth: float = 1.0,
+        base: float | None = None,
+        mode: Literal["add", "replace", "multiply"] = "add",
+        timeline: Timeline | None = None,
+        trigger: AudioBuffer | None = None,
+        min_value: float | None = None,
+        max_value: float | None = None,
+    ) -> FXChain:
+        warnings.warn(
+            "FXChain.modulate() is deprecated; use FXChain.modulate_param() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.modulate_param(
+            stage,
+            param,
+            source,
+            depth=depth,
+            base=base,
+            mode=mode,
+            timeline=timeline,
+            trigger=trigger,
+            min_value=min_value,
+            max_value=max_value,
+        )
+
+    def add_param_modulation(
+        self,
+        stage: int | str | FXStage,
+        param: str,
+        source: Any,
+        *,
+        depth: float = 1.0,
+        base: float | None = None,
+        mode: Literal["add", "replace", "multiply"] = "add",
+        timeline: Timeline | None = None,
+        trigger: AudioBuffer | None = None,
+        min_value: float | None = None,
+        max_value: float | None = None,
+    ) -> FXChain:
+        warnings.warn(
+            "FXChain.add_param_modulation() is deprecated; use FXChain.modulate_param() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.modulate_param(
+            stage,
+            param,
+            source,
+            depth=depth,
+            base=base,
+            mode=mode,
+            timeline=timeline,
+            trigger=trigger,
+            min_value=min_value,
+            max_value=max_value,
+        )
+
+    def automate_param(
+        self,
+        stage: int | str | FXStage,
+        param: str,
+        source: Any,
+        *,
+        depth: float = 1.0,
+        base: float | None = None,
+        mode: Literal["add", "replace", "multiply"] = "add",
+        timeline: Timeline | None = None,
+        trigger: AudioBuffer | None = None,
+        min_value: float | None = None,
+        max_value: float | None = None,
+    ) -> FXChain:
+        warnings.warn(
+            "FXChain.automate_param() is deprecated; use FXChain.modulate_param() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.modulate_param(
+            stage,
+            param,
+            source,
+            depth=depth,
+            base=base,
+            mode=mode,
+            timeline=timeline,
+            trigger=trigger,
+            min_value=min_value,
+            max_value=max_value,
+        )
 
     def _add_parallel_stage(
         self,

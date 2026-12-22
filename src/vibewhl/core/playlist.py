@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -880,6 +881,89 @@ class KeyMap:
 # --------------------------------------------------------------------- Playlist
 
 
+def _resolve_add_clip_args(
+    track_name: str | Clip | None,
+    clip: Clip | str | None,
+    track: str | None,
+    *,
+    method_name: str = "add_clip",
+) -> tuple[str, Clip]:
+    """Normalize `(track_name, clip)` and `(clip, track=...)` arguments for `add_clip`.
+
+    Deprecates reversed positional `(clip, track_name)` and rejects conflicting
+    or mistyped inputs with clear `TypeError` messages.
+    """
+    resolved_track: str | None = None
+    resolved_clip: Clip | None = None
+
+    if isinstance(track_name, Clip):
+        resolved_clip = track_name
+        if clip is not None and track is not None:
+            raise TypeError(
+                f"{method_name}() received multiple values for track name "
+                "(both positional and keyword 'track=')"
+            )
+        if track is not None:
+            if not isinstance(track, str):
+                raise TypeError(
+                    f"{method_name}() expected 'track' to be a str, got {type(track).__name__}"
+                )
+            resolved_track = track
+        elif isinstance(clip, str):
+            warnings.warn(
+                f"Passing (clip, track_name) positionally to {method_name}() is deprecated; "
+                f"use {method_name}(track_name, clip) or {method_name}(clip, track=...) instead.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
+            resolved_track = clip
+        elif clip is None:
+            raise TypeError(
+                f"{method_name}(clip, track=...) requires a track name via 'track=' "
+                f"or {method_name}(track_name, clip)"
+            )
+        else:
+            raise TypeError(
+                f"{method_name}() expected track name (str) or 'track=' keyword, "
+                f"got {type(clip).__name__}"
+            )
+    elif track_name is None:
+        if track is None:
+            raise TypeError(
+                f"{method_name}() requires a track name via {method_name}(track_name, clip) "
+                f"or {method_name}(clip, track=...)"
+            )
+        if not isinstance(track, str):
+            raise TypeError(
+                f"{method_name}() expected 'track' to be a str, got {type(track).__name__}"
+            )
+        if not isinstance(clip, Clip):
+            raise TypeError(
+                f"{method_name}() expected a Clip, got {type(clip).__name__}"
+            )
+        resolved_track = track
+        resolved_clip = clip
+    elif isinstance(track_name, str):
+        if track is not None:
+            raise TypeError(
+                f"{method_name}() received multiple values for track name "
+                "(both positional 'track_name' and keyword 'track=')"
+            )
+        if not isinstance(clip, Clip):
+            raise TypeError(
+                f"{method_name}() expected a Clip, got {type(clip).__name__}"
+            )
+        resolved_track = track_name
+        resolved_clip = clip
+    else:
+        raise TypeError(
+            f"{method_name}() expected 'track_name' (str) or Clip as first argument, "
+            f"got {type(track_name).__name__}"
+        )
+
+    return resolved_track, resolved_clip
+
+
 @dataclass
 class Playlist:
     """Arrangement container: clips per Track, a Sections lane, and a Chord Lane."""
@@ -900,28 +984,45 @@ class Playlist:
             self.clips_by_track[name].sort(key=lambda c: float(c.start_beat))
 
     @property
-    def chordlane(self) -> ChordLane:  # alias spelling
+    def chordlane(self) -> ChordLane:  # deprecated alias spelling
+        warnings.warn(
+            "Playlist.chordlane is deprecated; use Playlist.chord_lane instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         return self.chord_lane  # type: ignore[return-value]
 
     @chordlane.setter
     def chordlane(self, value: ChordLane) -> None:
+        warnings.warn(
+            "Playlist.chordlane is deprecated; use Playlist.chord_lane instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self.chord_lane = value
 
     # -- clips ------------------------------------------------------------
-    def add_clip(self, track_name: str | Clip, clip: Clip | str | None = None) -> Clip:
-        """Place `clip` on `track_name`'s lane. ``add_clip(clip, track=...)`` is also accepted."""
-        if isinstance(track_name, Clip):
-            if not isinstance(clip, str):
-                raise TypeError(
-                    "add_clip(clip, track_name) requires the track name as second argument"
-                )
-            track_name, clip = clip, track_name  # type: ignore[assignment]
-        if not isinstance(clip, Clip):
-            raise TypeError(f"add_clip expected a Clip, got {type(clip).__name__}")
-        lst = self.clips_by_track.setdefault(str(track_name), [])
-        lst.append(clip)
+    def add_clip(
+        self,
+        track_name: str | Clip | None = None,
+        clip: Clip | str | None = None,
+        *,
+        track: str | None = None,
+    ) -> Clip:
+        """Place `clip` on `track_name`'s lane.
+
+        Canonical forms::
+
+            playlist.add_clip("lead", clip)
+            playlist.add_clip(clip, track="lead")
+        """
+        resolved_track, resolved_clip = _resolve_add_clip_args(
+            track_name, clip, track, method_name="Playlist.add_clip"
+        )
+        lst = self.clips_by_track.setdefault(resolved_track, [])
+        lst.append(resolved_clip)
         lst.sort(key=lambda c: float(c.start_beat))
-        return clip
+        return resolved_clip
 
     def clips_for(self, track_name: str) -> list[Clip]:
         return list(self.clips_by_track.get(track_name, []))

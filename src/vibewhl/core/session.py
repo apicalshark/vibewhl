@@ -15,6 +15,7 @@ import re
 import shutil
 import stat
 import tempfile
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,6 +43,7 @@ from vibewhl.core.playlist import (
     Clip,
     PatternClip,
     Playlist,
+    _resolve_add_clip_args,
     clip_summary,
     expand_pattern_clip,
     render_instrument_notes,
@@ -212,6 +214,7 @@ class Bus:
     width_automation: AutomationLane | None = None
     output_bus: str | None = None
     modulations: list[ModulationRoute] = field(default_factory=list)
+    fader_db: float = 0.0
 
 
 @dataclass
@@ -389,13 +392,28 @@ class Session:
             **kwargs,
         )
 
-    def add_clip(self, track_name: str, clip: Clip) -> Clip:
-        """Place a clip on a track's Playlist lane (track must exist)."""
-        if track_name not in self.tracks:
+    def add_clip(
+        self,
+        track_name: str | Clip | None = None,
+        clip: Clip | str | None = None,
+        *,
+        track: str | None = None,
+    ) -> Clip:
+        """Place a clip on a track's Playlist lane (track must exist).
+
+        Canonical forms::
+
+            session.add_clip("lead", clip)
+            session.add_clip(clip, track="lead")
+        """
+        resolved_track, resolved_clip = _resolve_add_clip_args(
+            track_name, clip, track, method_name="Session.add_clip"
+        )
+        if resolved_track not in self.tracks:
             raise KeyError(
-                f"Unknown track '{track_name}'. Add it with add_track() first."
+                f"Unknown track '{resolved_track}'. Add it with add_track() first."
             )
-        return self.playlist.add_clip(track_name, clip)
+        return self.playlist.add_clip(resolved_track, resolved_clip)
 
     def place_pattern(
         self,
@@ -562,6 +580,7 @@ class Session:
         *,
         fx: FXChain | None = None,
         gain_db: float = 0.0,
+        fader_db: float = 0.0,
         pan: float = 0.0,
         width: float = 1.0,
         sends: SendsSpec = None,
@@ -581,6 +600,7 @@ class Session:
             name=name,
             fx=fx,
             gain_db=gain_db,
+            fader_db=fader_db,
             pan=pan,
             width=width,
             sends=_snapshot_sends(sends),
@@ -601,6 +621,7 @@ class Session:
         *,
         fx: FXChain | None = None,
         gain_db: float = 0.0,
+        fader_db: float = 0.0,
         pan: float = 0.0,
         width: float = 1.0,
         sends: SendsSpec = None,
@@ -616,6 +637,7 @@ class Session:
             name=name,
             fx=fx,
             gain_db=gain_db,
+            fader_db=fader_db,
             pan=pan,
             width=width,
             sends=_snapshot_sends(sends),
@@ -632,8 +654,10 @@ class Session:
 
     def add_modulation(
         self,
-        *args: Any,
         target: str | None = None,
+        param_or_source: Any = None,
+        source_arg: Any = None,
+        *,
         param: str | None = None,
         source: Any = None,
         track: str | None = None,
@@ -648,66 +672,72 @@ class Session:
     ) -> ModulationRoute:
         """Attach an AutomationLane/Modulator to any Track, Bus, Send, or FX stage parameter.
 
-        Flexible forms::
+        Supported forms::
 
             session.add_modulation("bass.pan", LFO("sine", rate_hz=0.5), depth=0.4)
             session.add_modulation("bass", "fx:0.feedback", lfo, depth=0.3)
+            session.add_modulation("bass", "send:hall", source=lane)
             session.add_modulation(track="bass", param="send:hall", source=lane)
         """
         owner_kind: str | None = None
         owner_name: str | None = None
+        if track is not None and bus is not None:
+            raise TypeError(
+                "add_modulation() accepts at most one of 'track=' or 'bus=', not both"
+            )
         if track is not None:
             owner_kind, owner_name = "track", str(track)
         elif bus is not None:
             owner_kind, owner_name = "bus", str(bus)
 
-        pos = list(args)
-        # Positional forms (with or without an explicit ``source=``):
-        #   (owner, param, source), (target, source), (source, target), (source,)
-        if (
-            len(pos) == 3
-            and isinstance(pos[0], str)
-            and isinstance(pos[1], str)
-            and source is None
-        ):
-            target = str(pos[0]) if target is None else target
-            param = str(pos[1]) if param is None else param
-            source = pos[2]
-            pos = []
-        elif (
-            len(pos) == 3
-            and isinstance(pos[0], str)
-            and isinstance(pos[1], str)
-            and source is not None
-        ):
-            target = str(pos[0]) if target is None else target
-            param = str(pos[1]) if param is None else param
-            pos = []
-        elif len(pos) == 2:
-            if source is None:
-                if isinstance(pos[0], str) and not isinstance(pos[1], str):
-                    target = str(pos[0]) if target is None else target
-                    source = pos[1]
-                elif not isinstance(pos[0], str) and isinstance(pos[1], str):
-                    source = pos[0]
-                    target = str(pos[1]) if target is None else target
-                elif isinstance(pos[0], str) and isinstance(pos[1], str):
-                    target = str(pos[0]) if target is None else target
-                    param = str(pos[1]) if param is None else param
-                    pos = []
-            elif isinstance(pos[0], str) and isinstance(pos[1], str):
-                target = str(pos[0]) if target is None else target
-                param = str(pos[1]) if param is None else param
-                pos = []
-        elif len(pos) == 1:
-            if source is None:
-                source = pos[0]
-            elif target is None and isinstance(pos[0], str):
-                target = str(pos[0])
-            pos = []
+        if target is not None and not isinstance(target, str):
+            raise TypeError(
+                f"add_modulation() expected 'target' to be a str, got {type(target).__name__}. "
+                "Use add_modulation(target, source) or add_modulation(target, param, source)."
+            )
+
+        if param_or_source is not None:
+            if isinstance(param_or_source, str):
+                if param is not None:
+                    raise TypeError(
+                        "add_modulation() received multiple values for 'param' "
+                        "(both positional and keyword 'param=')"
+                    )
+                param = param_or_source
+                if source_arg is not None:
+                    if source is not None:
+                        raise TypeError(
+                            "add_modulation() received multiple values for 'source' "
+                            "(both positional and keyword 'source=')"
+                        )
+                    source = source_arg
+            else:
+                if source_arg is not None:
+                    raise TypeError(
+                        "add_modulation() expected a parameter name (str) as the second argument "
+                        "when three positional arguments are given; use add_modulation(target, param, source)"
+                    )
+                if source is not None:
+                    raise TypeError(
+                        "add_modulation() received multiple values for 'source' "
+                        "(both positional and keyword 'source=')"
+                    )
+                source = param_or_source
+        elif source_arg is not None:
+            if source is not None:
+                raise TypeError(
+                    "add_modulation() received multiple values for 'source' "
+                    "(both positional and keyword 'source=')"
+                )
+            source = source_arg
+
         if source is None:
             raise ValueError(
                 "add_modulation() requires a source (Modulator or AutomationLane)"
+            )
+        if isinstance(source, str):
+            raise TypeError(
+                "add_modulation() expected a Modulator or AutomationLane for 'source', got str"
             )
         if mode is not None and mode not in ("add", "replace", "multiply"):
             raise ValueError(
@@ -762,7 +792,46 @@ class Session:
         self.modulations.append(route)
         return route
 
-    modulate = add_modulation
+    def modulate(
+        self,
+        target: str | None = None,
+        param_or_source: Any = None,
+        source_arg: Any = None,
+        *,
+        param: str | None = None,
+        source: Any = None,
+        track: str | None = None,
+        bus: str | None = None,
+        depth: float = 1.0,
+        base: float | None = None,
+        mode: Literal["add", "replace", "multiply"] | None = None,
+        enabled: bool = True,
+        min_value: float | None = None,
+        max_value: float | None = None,
+        trigger: Any = None,
+    ) -> ModulationRoute:
+        """Deprecated alias for :meth:`add_modulation`."""
+        warnings.warn(
+            "Session.modulate() is deprecated; use Session.add_modulation() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.add_modulation(
+            target,
+            param_or_source,
+            source_arg,
+            param=param,
+            source=source,
+            track=track,
+            bus=bus,
+            depth=depth,
+            base=base,
+            mode=mode,
+            enabled=enabled,
+            min_value=min_value,
+            max_value=max_value,
+            trigger=trigger,
+        )
 
     def add_macro(
         self,
@@ -807,35 +876,96 @@ class Session:
 
     def add_automation(
         self,
-        *args: Any,
         target: str | None = None,
+        param_or_lane: str | AutomationLane | None = None,
+        lane_arg: AutomationLane | None = None,
+        *,
         param: str | None = None,
         lane: AutomationLane | None = None,
         source: AutomationLane | None = None,
+        track: str | None = None,
+        bus: str | None = None,
         depth: float = 1.0,
+        base: float | None = None,
         mode: Literal["add", "replace", "multiply"] | None = None,
-        **kwargs: Any,
+        enabled: bool = True,
+        min_value: float | None = None,
+        max_value: float | None = None,
+        trigger: Any = None,
     ) -> ModulationRoute:
-        """Attach an AutomationLane to any universal target (alias of add_modulation)."""
-        if lane is not None:
-            source = lane
-        if source is None and args:
-            if len(args) >= 3 and isinstance(args[2], AutomationLane):
-                source = args[2]
-            elif len(args) >= 2 and isinstance(args[1], AutomationLane):
-                source = args[1]
-                args = args[:1]
-            elif isinstance(args[0], AutomationLane) and len(args) >= 2:
-                source = args[0]
-                args = args[1:]
+        """Attach an :class:`AutomationLane` to any universal target."""
+        if target is not None and not isinstance(target, str):
+            raise TypeError(
+                f"add_automation() expected 'target' to be a str, got {type(target).__name__}. "
+                "Use add_automation(target, lane) or add_automation(target, param, lane)."
+            )
+        if lane is not None and source is not None:
+            raise TypeError(
+                "add_automation() received both 'lane=' and 'source='; pass only 'lane='"
+            )
+        kw_lane: Any = lane if lane is not None else source
+
+        resolved_lane: Any = None
+        if param_or_lane is not None:
+            if isinstance(param_or_lane, str):
+                if param is not None:
+                    raise TypeError(
+                        "add_automation() received multiple values for 'param' "
+                        "(both positional and keyword 'param=')"
+                    )
+                param = param_or_lane
+                if lane_arg is not None:
+                    if kw_lane is not None:
+                        raise TypeError(
+                            "add_automation() received multiple values for 'lane' "
+                            "(both positional and keyword)"
+                        )
+                    resolved_lane = lane_arg
+                else:
+                    resolved_lane = kw_lane
+            else:
+                if lane_arg is not None:
+                    raise TypeError(
+                        "add_automation() expected a parameter name (str) as the second argument "
+                        "when three positional arguments are given; use add_automation(target, param, lane)"
+                    )
+                if kw_lane is not None:
+                    raise TypeError(
+                        "add_automation() received multiple values for 'lane' "
+                        "(both positional and keyword)"
+                    )
+                resolved_lane = param_or_lane
+        elif lane_arg is not None:
+            if kw_lane is not None:
+                raise TypeError(
+                    "add_automation() received multiple values for 'lane' "
+                    "(both positional and keyword)"
+                )
+            resolved_lane = lane_arg
+        else:
+            resolved_lane = kw_lane
+
+        if resolved_lane is None:
+            raise ValueError("add_automation() requires an AutomationLane")
+        if not isinstance(resolved_lane, AutomationLane):
+            raise TypeError(
+                f"add_automation() expects an AutomationLane, got {type(resolved_lane).__name__}. "
+                "Use add_modulation() for modulators such as LFO or EnvelopeFollower."
+            )
+
         return self.add_modulation(
-            *args,
             target=target,
             param=param,
-            source=source,
+            source=resolved_lane,
+            track=track,
+            bus=bus,
             depth=depth,
+            base=base,
             mode=mode,
-            **kwargs,
+            enabled=enabled,
+            min_value=min_value,
+            max_value=max_value,
+            trigger=trigger,
         )
 
     def add_sidechain(
@@ -860,10 +990,10 @@ class Session:
         return route
 
     # ------------------------------------------------------------------ Universal routing helpers
-    _PARAM_GAIN: ClassVar[frozenset[str]] = frozenset(
-        {"gain_db", "gain", "volume", "volume_db", "level"}
+    _PARAM_GAIN: ClassVar[frozenset[str]] = frozenset({"gain_db", "gain"})
+    _PARAM_FADER: ClassVar[frozenset[str]] = frozenset(
+        {"fader_db", "fader", "volume", "volume_db", "level"}
     )
-    _PARAM_FADER: ClassVar[frozenset[str]] = frozenset({"fader_db", "fader"})
     _PARAM_PAN: ClassVar[frozenset[str]] = frozenset({"pan"})
     _PARAM_WIDTH: ClassVar[frozenset[str]] = frozenset({"width", "stereo_width"})
 
@@ -1097,10 +1227,6 @@ class Session:
         elif low == "" or low in self._PARAM_GAIN:
             return owner_kind, owner, "gain_db", None
         if low in self._PARAM_FADER:
-            if owner_kind != "track":
-                raise ValueError(
-                    f"Fader target '{raw_target}' is only supported on Tracks"
-                )
             return owner_kind, owner, "fader_db", None
         if low in self._PARAM_PAN:
             return owner_kind, owner, "pan", None
@@ -1732,6 +1858,7 @@ class Session:
                 name: {
                     "is_aux": b.is_aux,
                     "gain_db": b.gain_db,
+                    "fader_db": b.fader_db,
                     "pan": b.pan,
                     "width": b.width,
                     "sends": self._sends_for_inspect(b.sends),
@@ -1851,7 +1978,7 @@ class Session:
                 fx_s = f" fx={b['fx_stages']}" if b["fx_stages"] else ""
                 lines.append(
                     f"  - {name} ({kind} -> {out_b}): gain={b['gain_db']:+.1f}dB "
-                    f"pan={b['pan']:+.2f}{fx_s}"
+                    f"fader={b['fader_db']:+.1f}dB pan={b['pan']:+.2f}{fx_s}"
                 )
         if info["sidechains"]:
             lines.append(
@@ -2017,10 +2144,11 @@ class Session:
 
         def _apply_fader_param(
             buf: AudioBuffer,
+            owner_kind: str,
             owner: str,
             static_fader_db: float,
         ) -> AudioBuffer:
-            curve = _param_curve("track", owner, "fader_db")
+            curve = _param_curve(owner_kind, owner, "fader_db")
             if curve is not None:
                 return apply_gain_db_curve(buf, curve)
             if abs(float(static_fader_db)) > 1e-12:
@@ -2044,7 +2172,7 @@ class Session:
                 aligned = AudioBuffer(-aligned.data)
             # Pre-fader tap: post-inserts/FX/phase, before post-insert fader/width/pan/volume.
             pre_fader = aligned
-            aligned = _apply_fader_param(aligned, name, track.fader_db)
+            aligned = _apply_fader_param(aligned, "track", name, track.fader_db)
             aligned = _apply_width_pan(
                 aligned,
                 "track",
@@ -2167,6 +2295,8 @@ class Session:
             b_buf = bus_accum.pop(b_name)
             if bus.mute:
                 continue
+            # Pre-insert input trim (gain_db) runs before nonlinear insert FX, matching Track.
+            b_buf = _apply_gain_param(b_buf, "bus", b_name, bus.gain_db)
             if bus.fx is not None:
                 b_buf = bus.fx.process(
                     b_buf,
@@ -2174,8 +2304,9 @@ class Session:
                     timeline=tl,
                     sidechain_trigger=sidechain_trigger_accum.get(b_name),
                 ).pad_or_trim(total)
-            # Bus pre-fader tap (post-FX, before width/pan/gain/volume automation).
+            # Bus pre-fader tap (post-FX, before fader/width/pan/volume automation).
             bus_pre_fader = b_buf
+            b_buf = _apply_fader_param(b_buf, "bus", b_name, bus.fader_db)
             b_buf = _apply_width_pan(
                 b_buf,
                 "bus",
@@ -2185,7 +2316,6 @@ class Session:
                 pan_automation=bus.pan_automation,
                 width_automation=bus.width_automation,
             )
-            b_buf = _apply_gain_param(b_buf, "bus", b_name, bus.gain_db)
             if bus.volume_automation is not None:
                 b_buf = apply_volume_automation(b_buf, bus.volume_automation, tl)
 
