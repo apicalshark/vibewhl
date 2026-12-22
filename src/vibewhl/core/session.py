@@ -98,6 +98,51 @@ class ModulationRoute:
 
 SendsSpec = Mapping[str, float | SendRoute] | Sequence[SendRoute] | None
 
+_SAFE_STEM_NAME_RE = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _safe_stem_filename_map(
+    names: Sequence[str], fallback_prefix: str
+) -> dict[str, str]:
+    """Map arbitrary stem or bus names to safe, collision-free ``.wav`` filenames.
+
+    Names matching ``[A-Za-z0-9_-]+`` that do not collide case-insensitively and
+    do not start with ``fallback_prefix`` keep their readable ``<name>.wav``
+    filename. All other names are encoded as ``<fallback_prefix><utf8_hex>.wav``.
+    """
+    if not _SAFE_STEM_NAME_RE.fullmatch(fallback_prefix):
+        raise ValueError(f"Invalid stem fallback_prefix: {fallback_prefix!r}")
+    unique_names = list(dict.fromkeys(names))
+    prefix_lower = fallback_prefix.lower()
+    lower_counts: dict[str, int] = {}
+    for name in unique_names:
+        lk = name.lower()
+        lower_counts[lk] = lower_counts.get(lk, 0) + 1
+
+    mapping: dict[str, str] = {}
+    for name in unique_names:
+        lk = name.lower()
+        if (
+            _SAFE_STEM_NAME_RE.fullmatch(name)
+            and not lk.startswith(prefix_lower)
+            and lower_counts[lk] == 1
+        ):
+            mapping[name] = f"{name}.wav"
+        else:
+            mapping[name] = f"{fallback_prefix}{name.encode('utf-8').hex()}.wav"
+    return mapping
+
+
+def _resolve_contained_stem_path(base_dir: Path, filename: str) -> Path:
+    """Resolve ``base_dir / filename`` and verify it stays strictly inside ``base_dir``."""
+    base_resolved = base_dir.resolve()
+    target = (base_dir / filename).resolve()
+    if not target.is_relative_to(base_resolved) or target == base_resolved:
+        raise ValueError(
+            f"Stem output path {target!r} escapes staging directory {base_resolved!r}"
+        )
+    return target
+
 
 def _normalize_sends(sends: SendsSpec) -> dict[str, SendRoute]:
     """Normalize dict/sequence send specifications into ordered SendRoutes."""
@@ -2275,8 +2320,12 @@ class Session:
             stage_path = Path(staging_root)
             staged_stems_dir = stage_path / "stems"
             staged_stems_dir.mkdir()
+            stem_filenames = _safe_stem_filename_map(list(rendered_stems), "stem-")
             for s_name, stem in rendered_stems.items():
-                stem.save_wav(staged_stems_dir / f"{s_name}.wav")
+                stem_target = _resolve_contained_stem_path(
+                    staged_stems_dir, stem_filenames[s_name]
+                )
+                stem.save_wav(stem_target)
             if stems_dir.exists():
                 staged_stems_dir.chmod(stat.S_IMODE(stems_dir.stat().st_mode))
 
@@ -2293,21 +2342,13 @@ class Session:
                 selected_names = [
                     b_name for b_name in rendered_buses if b_name in selected
                 ]
-                lower_counts: dict[str, int] = {}
-                for b_name in selected_names:
-                    lk = b_name.lower()
-                    lower_counts[lk] = lower_counts.get(lk, 0) + 1
+                bus_filenames = _safe_stem_filename_map(selected_names, "bus-")
                 for b_name in selected_names:
                     b_buf = rendered_buses[b_name]
-                    if (
-                        re.fullmatch(r"[A-Za-z0-9_-]+", b_name)
-                        and not b_name.lower().startswith("bus-")
-                        and lower_counts[b_name.lower()] == 1
-                    ):
-                        filename = f"{b_name}.wav"
-                    else:
-                        filename = f"bus-{b_name.encode('utf-8').hex()}.wav"
-                    b_buf.save_wav(staged_bus_dir / filename)
+                    bus_target = _resolve_contained_stem_path(
+                        staged_bus_dir, bus_filenames[b_name]
+                    )
+                    b_buf.save_wav(bus_target)
                 if bus_stems_dir.exists():
                     staged_bus_dir.chmod(stat.S_IMODE(bus_stems_dir.stat().st_mode))
 
