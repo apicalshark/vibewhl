@@ -1397,6 +1397,92 @@ def test_multiband_saturator_partial_mix_phase_aligned() -> None:
     assert abs(out_rms - in_rms) < 1.0
 
 
+def test_multiband_saturator_stacked_sos_parity_and_float32_waveshaping(monkeypatch) -> None:
+    from vibewhl.fx import saturation
+
+    def _reference_split_lr4(data: np.ndarray, crossover_hz: tuple[float, float, float]) -> list[np.ndarray]:
+        def _ref_lp(x: np.ndarray, fc: float) -> np.ndarray:
+            sos = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+            return signal.sosfilt(sos, signal.sosfilt(sos, x, axis=1), axis=1)
+
+        def _ref_hp(x: np.ndarray, fc: float) -> np.ndarray:
+            sos = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
+            return signal.sosfilt(sos, signal.sosfilt(sos, x, axis=1), axis=1)
+
+        def _ref_ap(x: np.ndarray, fc: float) -> np.ndarray:
+            return _ref_lp(x, fc) + _ref_hp(x, fc)
+
+        f0, f1, f2 = crossover_hz
+        bone = _ref_lp(data, f0)
+        rest1 = _ref_hp(data, f0)
+        btwo = _ref_lp(rest1, f1)
+        rest2 = _ref_hp(rest1, f1)
+        bthree = _ref_lp(rest2, f2)
+        bfour = _ref_hp(rest2, f2)
+        bone = _ref_ap(_ref_ap(bone, f1), f2)
+        btwo = _ref_ap(btwo, f2)
+        return [bone, btwo, bthree, bfour]
+
+    rng = np.random.default_rng(42)
+    stereo = rng.standard_normal((2, 8192)).astype(np.float64) * 0.25
+    for crossovers in ((120.0, 800.0, 4000.0), (900.0, 1000.0, 1100.0)):
+        ref_bands = _reference_split_lr4(stereo, crossovers)
+        calls = 0
+        orig_sosfilt = saturation.signal.sosfilt
+
+        def _counting_sosfilt(*args, _orig=orig_sosfilt, **kwargs):
+            nonlocal calls
+            calls += 1
+            return _orig(*args, **kwargs)
+
+        monkeypatch.setattr(saturation.signal, "sosfilt", _counting_sosfilt)
+        got_bands = saturation._split_lr4(stereo, crossovers)
+        monkeypatch.setattr(saturation.signal, "sosfilt", orig_sosfilt)
+
+        assert calls == 9
+        for got, ref in zip(got_bands, ref_bands, strict=True):
+            assert float(np.max(np.abs(got - ref))) < 1e-12
+
+    # Float32 waveshaping stays float32 and finite even under extreme drive.
+    probe = np.linspace(-1.0, 1.0, 2048, dtype=np.float32) * np.float32(1000.0)
+    for style in ("tube", "tape", "transistor", "fuzz"):
+        shaped = saturation._saturate_curve(probe, style)
+        assert shaped.dtype == np.float32
+        assert np.all(np.isfinite(shaped))
+
+    # Full multiband_saturator across styles, oversample=1/2, partial mix, closely spaced crossovers.
+    tone = _sine_buffer(1000.0, 0.25, 0.3)
+    for style in ("tube", "tape", "transistor", "fuzz"):
+        for oversample in (1, 2):
+            for crossovers, mix in (
+                ((120.0, 800.0, 4000.0), 1.0),
+                ((900.0, 1000.0, 1100.0), 0.5),
+            ):
+                out = multiband_saturator(
+                    tone,
+                    crossover_hz=crossovers,
+                    style=style,
+                    drive_db=18.0 if style == "fuzz" else 12.0,
+                    mix=mix,
+                    oversample=oversample,
+                    auto_gain=True,
+                )
+                assert out.shape == tone.shape
+                assert out.data.dtype == np.float32
+                assert np.all(np.isfinite(out.data))
+                if mix == 0.5:
+                    in_rms = AudioBuffer(tone.data[:, 2048:]).rms_dbfs()
+                    out_rms = AudioBuffer(out.data[:, 2048:]).rms_dbfs()
+                    assert abs(out_rms - in_rms) < 3.0
+
+    # Zero-length and near-silent buffers remain exact/finite.
+    empty = multiband_saturator(AudioBuffer.silence(0))
+    assert empty.num_samples == 0 and empty.data.dtype == np.float32
+    quiet = AudioBuffer(np.full((2, 1024), 1e-14, dtype=np.float32))
+    quiet_out = multiband_saturator(quiet, style="fuzz", drive_db=24.0, oversample=2)
+    assert quiet_out.shape == quiet.shape and np.all(np.isfinite(quiet_out.data))
+
+
 def test_delay_varying_delay_seconds_preserves_history_and_mix_feedback() -> None:
     # Impulse at sample 10 in a 0.25 s (12,000-sample) buffer.
     # Delay starts at 0.0625 s (3,000 samples > 2,048-sample OLA block) and jumps

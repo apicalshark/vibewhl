@@ -12,11 +12,20 @@ from scipy import signal
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 
 
-def _lr_sos(freq_hz: float, *, high: bool) -> list[np.ndarray]:
-    """Fourth-order Linkwitz-Riley (two cascaded 2nd-order Butterworth sections)."""
+def _lr_sos(freq_hz: float, *, high: bool) -> np.ndarray:
+    """Fourth-order Linkwitz-Riley (two stacked 2nd-order Butterworth sections)."""
     fc = float(np.clip(freq_hz, 20.0, SAMPLE_RATE * 0.45))
     btype = "highpass" if high else "lowpass"
-    return signal.butter(2, fc, btype=btype, fs=SAMPLE_RATE, output="sos")
+    sec = signal.butter(2, fc, btype=btype, fs=SAMPLE_RATE, output="sos")
+    return np.vstack((sec, sec))
+
+
+def _lr_allpass_sos(freq_hz: float) -> np.ndarray:
+    """Second-order allpass SOS matching the phase of a 4th-order Linkwitz-Riley split."""
+    fc = float(np.clip(freq_hz, 20.0, SAMPLE_RATE * 0.45))
+    sec = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")[0]
+    a0, a1, a2 = sec[3], sec[4], sec[5]
+    return np.array([[a2, a1, a0, a0, a1, a2]], dtype=np.float64)
 
 
 def _split_lr4(data: np.ndarray, crossover_hz: Sequence[float]) -> list[np.ndarray]:
@@ -27,17 +36,15 @@ def _split_lr4(data: np.ndarray, crossover_hz: Sequence[float]) -> list[np.ndarr
         raise ValueError(f"crossover_hz must be strictly ascending in 20 Hz..Nyquist, got {freqs}")
 
     def _lp(x: np.ndarray, fc: float) -> np.ndarray:
-        sos = _lr_sos(fc, high=False)
-        return signal.sosfilt(sos, signal.sosfilt(sos, x, axis=1), axis=1)
+        return signal.sosfilt(_lr_sos(fc, high=False), x, axis=1)
 
     def _hp(x: np.ndarray, fc: float) -> np.ndarray:
-        sos = _lr_sos(fc, high=True)
-        return signal.sosfilt(sos, signal.sosfilt(sos, x, axis=1), axis=1)
+        return signal.sosfilt(_lr_sos(fc, high=True), x, axis=1)
 
     def _allpass(x: np.ndarray, fc: float) -> np.ndarray:
-        # Complementary LR4 low/high outputs have unity magnitude and the
-        # matching phase response needed for branches that skipped this split.
-        return _lp(x, fc) + _hp(x, fc)
+        # 2nd-order allpass matches the exact phase of complementary LR4 low/high
+        # outputs for branches that skipped this split, in a single SOS pass.
+        return signal.sosfilt(_lr_allpass_sos(fc), x, axis=1)
 
     bone = _lp(data, freqs[0])
     rest1 = _hp(data, freqs[0])
@@ -54,7 +61,7 @@ def _saturate_curve(x: np.ndarray, style: str) -> np.ndarray:
     """Band waveshaper for tube / tape / transistor / fuzz styles."""
     if style == "tube":
         # Asymmetric triode-like soft saturation with subtle even harmonics.
-        driven = x + 0.16 * (x * x) * np.sign(1.0)
+        driven = x + 0.16 * (x * x)
         return np.tanh(driven) + 0.04 * np.tanh(x * 0.5)
     if style == "tape":
         # Symmetric soft magnetic compression with gentle head saturation.
@@ -94,14 +101,14 @@ def _oversampled_saturate(
     if in_rms <= 1e-12:
         return band.copy()
     os_factor = int(max(1, min(8, oversample)))
-    drive = 10.0 ** (float(drive_db) / 20.0)
+    drive = np.float32(10.0 ** (float(drive_db) / 20.0))
     # Limiter-esque input trim so high drive stays stable before waveshaping.
-    pre = band.astype(np.float64) * drive
+    pre = band.astype(np.float32) * drive
     if os_factor > 1:
         up = soxr.resample(np.ascontiguousarray(pre.T), SAMPLE_RATE, SAMPLE_RATE * os_factor, quality="HQ")
-        shaped = _saturate_curve(up.astype(np.float64), style)
+        shaped = _saturate_curve(up.astype(np.float32, copy=False), style)
         down = soxr.resample(np.ascontiguousarray(shaped), SAMPLE_RATE * os_factor, SAMPLE_RATE, quality="HQ")
-        wet = down.T.astype(np.float64)
+        wet = down.T.astype(np.float32, copy=False)
         if wet.shape[1] < n:
             wet = np.pad(wet, ((0, 0), (0, n - wet.shape[1])))
         wet = wet[:, :n]
@@ -109,10 +116,10 @@ def _oversampled_saturate(
         wet = _saturate_curve(pre, style)
 
     if auto_gain:
-        out_rms = float(np.sqrt(np.mean(wet**2)))
+        out_rms = float(np.sqrt(np.mean(wet.astype(np.float64) ** 2)))
         if out_rms > 1e-12:
-            wet = wet * (in_rms / out_rms)
-    return wet.astype(np.float32)
+            wet = wet * np.float32(in_rms / out_rms)
+    return wet.astype(np.float32, copy=False)
 
 
 def multiband_saturator(
