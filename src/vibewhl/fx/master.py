@@ -266,12 +266,20 @@ def measure_true_peak_dbtp(
     """
     if buf.num_samples == 0:
         return -np.inf
-    frames_ch = buf.to_frames_channels()
-    n = frames_ch.shape[0]
-    pad = int(min(8192, max(0, n - 1))) if oversample > 1 and n > 1 else 0
-    if pad:
-        frames_ch = np.pad(frames_ch, ((pad, pad), (0, 0)), mode="reflect")
+    raw = buf.data
+    n = raw.shape[1]
+    pad = int(min(512, max(0, n - 1))) if oversample > 1 and n > 1 else 0
     if oversample > 1:
+        if pad:
+            frames_ch = np.empty((n + 2 * pad, 2), dtype=np.float32)
+            frames_ch[pad : pad + n, 0] = raw[0]
+            frames_ch[pad : pad + n, 1] = raw[1]
+            frames_ch[:pad, 0] = raw[0, pad:0:-1]
+            frames_ch[:pad, 1] = raw[1, pad:0:-1]
+            frames_ch[pad + n :, 0] = raw[0, n - 2 : n - 2 - pad : -1] if n - 2 - pad >= 0 else raw[0, n - 2 :: -1]
+            frames_ch[pad + n :, 1] = raw[1, n - 2 : n - 2 - pad : -1] if n - 2 - pad >= 0 else raw[1, n - 2 :: -1]
+        else:
+            frames_ch = buf.to_frames_channels()
         os_audio = soxr.resample(
             frames_ch,
             SAMPLE_RATE,
@@ -281,7 +289,7 @@ def measure_true_peak_dbtp(
         if pad:
             os_audio = os_audio[pad * oversample : len(os_audio) - pad * oversample]
     else:
-        os_audio = frames_ch
+        os_audio = raw
     peak = max(float(os_audio.max()), float(-os_audio.min()))
     if peak <= 1e-12:
         return -120.0
