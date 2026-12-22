@@ -14,6 +14,7 @@ except PackageNotFoundError:  # pragma: no cover - editable/uninstalled fallback
 
 from vibewhl.assets import (
     IR_REGISTRY,
+    AssetPlanItem,
     ensure_ir,
     ensure_sfz_bank,
     ensure_soundfont,
@@ -21,6 +22,7 @@ from vibewhl.assets import (
     get_starter_sfz,
     list_soundbanks,
     list_starter_sfz,
+    plan_assets,
 )
 from vibewhl.core.analysis import AudioAnalysisReport, AudioAnalyzer, analyze_audio
 from vibewhl.core.automation import AutomationLane, AutomationPoint
@@ -195,6 +197,7 @@ from vibewhl.instruments.genres import (
     configure_genre_console,
     ensure_genre_banks,
     get_genre_palette,
+    plan_genre_banks,
 )
 from vibewhl.instruments.sample_library import (
     SoundEntry,
@@ -269,6 +272,7 @@ __all__ = [
     "TUNING_PRESETS",
     "WORLD_SYNTH_PRESETS",
     "ADSRModulator",
+    "AssetPlanItem",
     "AudioAnalysisReport",
     "AudioAnalyzer",
     "AudioBuffer",
@@ -421,6 +425,8 @@ __all__ = [
     "parse_scl",
     "pattern_from_preset",
     "pitch_up_sweep",
+    "plan_assets",
+    "plan_genre_banks",
     "polyrhythm_events",
     "power_down_glitch",
     "preset_for_role",

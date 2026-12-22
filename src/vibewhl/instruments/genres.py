@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from vibewhl.assets import ensure_sfz_bank
+from vibewhl.assets import AssetPlanItem, ensure_sfz_bank, plan_assets
 from vibewhl.core.session import Session
 from vibewhl.fx.chain import FXChain
 
@@ -115,6 +115,17 @@ def get_genre_palette(genre: str) -> GenrePalette:
         valid = ", ".join(sorted(GENRE_PALETTES))
         raise ValueError(f"Unknown genre '{genre}'. Available: {valid}")
     return GENRE_PALETTES[key]
+
+
+def plan_genre_banks(
+    genre: str,
+    *,
+    cache_dir: str | Path | None = None,
+    force: bool = False,
+) -> list[AssetPlanItem]:
+    """Build an offline download plan for all curated SFZ banks in `genre`."""
+    pal = get_genre_palette(genre)
+    return plan_assets(sfz_banks=pal.sfz_banks, cache_dir=cache_dir, force=force)
 
 
 def ensure_genre_banks(
