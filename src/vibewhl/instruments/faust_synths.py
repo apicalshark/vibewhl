@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -1426,6 +1427,115 @@ def _preset_release_seconds(dsp_code: str, params: dict[str, float] | None = Non
 
 _COMPILED_PARAM_DEFAULTS_CACHE: dict[tuple[str, int], dict[str, float]] = {}
 
+# Bounded LRU caches for compiled DawDreamer Faust processors so repeated renders
+# with identical DSP topologies (including slider-only parameter changes) skip JIT compilation.
+_MAX_COMPILED_PROCESSOR_CACHE = 64
+_COMPILED_PROCESSOR_CACHE: OrderedDict[
+    tuple[str, int, int, int, bool],
+    tuple[daw.RenderEngine, Any, list[dict[str, Any]]],
+] = OrderedDict()
+_COMPILED_FX_PROCESSOR_CACHE: OrderedDict[
+    tuple[str, int, int],
+    tuple[daw.RenderEngine, Any, Any, list[dict[str, Any]]],
+] = OrderedDict()
+_FAUST_CACHE_STATS: dict[str, int] = {"hits": 0, "misses": 0}
+
+
+def clear_faust_compile_cache() -> None:
+    """Clear compiled Faust processor caches and reset hit/miss counters."""
+    _COMPILED_PROCESSOR_CACHE.clear()
+    _COMPILED_FX_PROCESSOR_CACHE.clear()
+    _FAUST_CACHE_STATS["hits"] = 0
+    _FAUST_CACHE_STATS["misses"] = 0
+
+
+def faust_compile_cache_stats() -> dict[str, int]:
+    """Return a snapshot of compiled Faust processor cache statistics."""
+    return {
+        "hits": _FAUST_CACHE_STATS["hits"],
+        "misses": _FAUST_CACHE_STATS["misses"],
+        "voice_entries": len(_COMPILED_PROCESSOR_CACHE),
+        "fx_entries": len(_COMPILED_FX_PROCESSOR_CACHE),
+    }
+
+
+def _reset_faust_processor_params(proc: Any, descs: list[dict[str, Any]]) -> None:
+    """Reset all slider parameters on a cached FaustProcessor to their compiled defaults."""
+    for desc in descs:
+        proc.set_parameter(str(desc["name"]), float(desc["value"]))
+
+
+def _get_or_compile_faust_processor(
+    dsp_code: str,
+    *,
+    name: str,
+    render_sr: int,
+    block_size: int,
+    num_voices: int,
+    group_voices: bool,
+) -> tuple[daw.RenderEngine, Any, list[dict[str, Any]]]:
+    """Return a cached (or newly compiled) DawDreamer RenderEngine + FaustProcessor."""
+    key = (dsp_code, int(render_sr), int(block_size), int(num_voices), bool(group_voices))
+    cached = _COMPILED_PROCESSOR_CACHE.get(key)
+    if cached is not None:
+        _COMPILED_PROCESSOR_CACHE.move_to_end(key)
+        _FAUST_CACHE_STATS["hits"] += 1
+        engine, proc, descs = cached
+        proc.clear_midi()
+        _reset_faust_processor_params(proc, descs)
+        return engine, proc, descs
+
+    from vibewhl.core.faust_util import make_faust_processor_quiet
+
+    _FAUST_CACHE_STATS["misses"] += 1
+    engine = daw.RenderEngine(int(render_sr), int(block_size))
+    proc = make_faust_processor_quiet(engine, name)
+    proc.set_dsp_string(dsp_code)
+    proc.num_voices = int(num_voices)
+    if int(num_voices) > 0:
+        proc.group_voices = bool(group_voices)
+    proc.compile()
+    descs = list(proc.get_parameters_description())
+    _COMPILED_PROCESSOR_CACHE[key] = (engine, proc, descs)
+    while len(_COMPILED_PROCESSOR_CACHE) > _MAX_COMPILED_PROCESSOR_CACHE:
+        _COMPILED_PROCESSOR_CACHE.popitem(last=False)
+    return engine, proc, descs
+
+
+def _get_or_compile_fx_processor(
+    fx_dsp: str,
+    *,
+    name: str,
+    render_sr: int,
+    block_size: int,
+    summed_audio: np.ndarray,
+) -> tuple[daw.RenderEngine, Any, Any, list[dict[str, Any]]]:
+    """Return a cached (or newly compiled) RenderEngine + PlaybackProcessor + Faust effect."""
+    key = (fx_dsp, int(render_sr), int(block_size))
+    cached = _COMPILED_FX_PROCESSOR_CACHE.get(key)
+    if cached is not None:
+        _COMPILED_FX_PROCESSOR_CACHE.move_to_end(key)
+        _FAUST_CACHE_STATS["hits"] += 1
+        fx_engine, pb_proc, fx_proc, fx_descs = cached
+        pb_proc.set_data(summed_audio)
+        _reset_faust_processor_params(fx_proc, fx_descs)
+        return fx_engine, pb_proc, fx_proc, fx_descs
+
+    from vibewhl.core.faust_util import make_faust_processor_quiet
+
+    _FAUST_CACHE_STATS["misses"] += 1
+    fx_engine = daw.RenderEngine(int(render_sr), int(block_size))
+    pb_proc = fx_engine.make_playback_processor("summed_voices", summed_audio)
+    fx_proc = make_faust_processor_quiet(fx_engine, name)
+    fx_proc.set_dsp_string(fx_dsp)
+    fx_proc.num_voices = 0
+    fx_proc.compile()
+    fx_descs = list(fx_proc.get_parameters_description())
+    _COMPILED_FX_PROCESSOR_CACHE[key] = (fx_engine, pb_proc, fx_proc, fx_descs)
+    while len(_COMPILED_FX_PROCESSOR_CACHE) > _MAX_COMPILED_PROCESSOR_CACHE:
+        _COMPILED_FX_PROCESSOR_CACHE.popitem(last=False)
+    return fx_engine, pb_proc, fx_proc, fx_descs
+
 
 def _build_cc_curve_sr(
     cc_events: Sequence[CCEvent] | None,
@@ -1843,16 +1953,31 @@ class Synth:
             has_cc74 = any(c.controller == 74 for c in cc_events)
             if has_cc74:
                 cc74 = _build_cc_curve_sr(cc_events, 74, 64, tl, render_samples, render_sr)
-                desc = short_to_desc.get("cutoff")
-                if desc is not None and str(desc["name"]) not in resolved:
-                    lo = float(desc.get("min", 100.0))
-                    hi = float(desc.get("max", 10000.0))
-                    if lo > 0.0 and hi / max(lo, 1e-6) > 20.0:
-                        # Log-scaled frequency sweep for Hz cutoffs
-                        curve = lo * np.power(hi / lo, cc74.astype(np.float64))
-                        resolved[str(desc["name"])] = curve.astype(np.float32)
-                    else:
-                        resolved[str(desc["name"])] = (lo + cc74 * (hi - lo)).astype(np.float32)
+                cc74_desc = short_to_desc.get("cc74")
+                if cc74_desc is not None and str(cc74_desc["name"]) not in resolved:
+                    lo = float(cc74_desc.get("min", 0.0))
+                    hi = float(cc74_desc.get("max", 1.0))
+                    resolved[str(cc74_desc["name"])] = (lo + cc74 * (hi - lo)).astype(np.float32)
+                else:
+                    desc = short_to_desc.get("cutoff")
+                    if desc is not None and str(desc["name"]) not in resolved:
+                        lo = float(desc.get("min", 100.0))
+                        hi = float(desc.get("max", 10000.0))
+                        if lo > 0.0 and hi / max(lo, 1e-6) > 20.0:
+                            # Log-scaled frequency sweep for Hz cutoffs
+                            curve = lo * np.power(hi / lo, cc74.astype(np.float64))
+                            resolved[str(desc["name"])] = curve.astype(np.float32)
+                        else:
+                            resolved[str(desc["name"])] = (lo + cc74 * (hi - lo)).astype(np.float32)
+
+            has_cc11 = any(c.controller == 11 for c in cc_events)
+            if has_cc11:
+                cc11_desc = short_to_desc.get("cc11")
+                if cc11_desc is not None and str(cc11_desc["name"]) not in resolved:
+                    cc11 = _build_cc_curve_sr(cc_events, 11, 127, tl, render_samples, render_sr)
+                    lo = float(cc11_desc.get("min", 0.0))
+                    hi = float(cc11_desc.get("max", 1.0))
+                    resolved[str(cc11_desc["name"])] = (lo + cc11 * (hi - lo)).astype(np.float32)
 
         return resolved
 
@@ -1900,7 +2025,6 @@ class Synth:
         available_param_names: set[str] | None = None,
     ) -> np.ndarray:
         """Render notes across monophonic voice lanes for exact microtonal/slide/bend/pan accuracy."""
-        from vibewhl.core.faust_util import make_faust_processor_quiet
 
         sorted_notes = sorted(notes, key=lambda n: (n.start_beat, n.pitch))
         max_lanes = max(1, self.num_voices)
@@ -1951,13 +2075,14 @@ class Synth:
             return out
 
         for lane_idx, lane_notes in enumerate(lanes):
-            engine = daw.RenderEngine(render_sr, block_size)
-            proc = make_faust_processor_quiet(engine, f"{self.preset}_v{lane_idx}")
-            proc.set_dsp_string(self.dsp_code)
-            proc.num_voices = 0
-            proc.compile()
-
-            descs = proc.get_parameters_description()
+            engine, proc, descs = _get_or_compile_faust_processor(
+                self.dsp_code,
+                name=f"{self.preset}_mono",
+                render_sr=render_sr,
+                block_size=block_size,
+                num_voices=0,
+                group_voices=False,
+            )
             short_to_desc = {str(d["name"]).rsplit("/", 1)[-1]: d for d in descs}
 
             if self.params:
@@ -2180,14 +2305,13 @@ class Synth:
         from vibewhl.core.faust_util import make_faust_processor_quiet
 
         fx_dsp = _rewrite_dsp_for_effect(self.dsp_code)
-        fx_engine = daw.RenderEngine(render_sr, block_size)
-        pb_proc = fx_engine.make_playback_processor("summed_voices", summed_audio)
-        fx_proc = make_faust_processor_quiet(fx_engine, f"{self.preset}_fx")
-        fx_proc.set_dsp_string(fx_dsp)
-        fx_proc.num_voices = 0
-        fx_proc.compile()
-
-        fx_descs = fx_proc.get_parameters_description()
+        fx_engine, pb_proc, fx_proc, fx_descs = _get_or_compile_fx_processor(
+            fx_dsp,
+            name=f"{self.preset}_fx",
+            render_sr=render_sr,
+            block_size=block_size,
+            summed_audio=summed_audio,
+        )
         if self.params and fx_descs:
             for desc in fx_descs:
                 name = str(desc["name"])
@@ -2376,21 +2500,15 @@ class Synth:
                     available_param_names=available_param_names if has_global_fx else None,
                 )
             else:
-                from vibewhl.core.faust_util import make_faust_processor_quiet
-
-                engine = daw.RenderEngine(render_sr, self.AUTOMATION_BLOCK_SIZE * os_factor)
-                proc = make_faust_processor_quiet(engine, self.preset)
-                proc.set_dsp_string(voice_poly_dsp)
-                proc.num_voices = self.num_voices
-                proc.group_voices = True
-                proc.release_length = _preset_release_seconds(voice_poly_dsp, self.params)
-                proc.compile()
-
-                descs = (
-                    proc.get_parameters_description()
-                    if (self.params or param_automation or ch_cc)
-                    else []
+                engine, proc, descs = _get_or_compile_faust_processor(
+                    voice_poly_dsp,
+                    name=self.preset,
+                    render_sr=render_sr,
+                    block_size=self.AUTOMATION_BLOCK_SIZE * os_factor,
+                    num_voices=self.num_voices,
+                    group_voices=True,
                 )
+                proc.release_length = _preset_release_seconds(voice_poly_dsp, self.params)
                 if descs:
                     voice_descs_inspected = True
                 if self.params:

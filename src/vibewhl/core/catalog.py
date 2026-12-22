@@ -68,6 +68,14 @@ def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     from vibewhl.instruments.faust_sfx import SFX, SFX_PRESETS
     from vibewhl.instruments.faust_synths import SYNTH_PRESETS, Synth
     from vibewhl.instruments.foley import FOLEY_PRESETS, render_foley
+    from vibewhl.instruments.parameterized_synths import (
+        FM_PRESETS,
+        ORGAN_PRESETS,
+        SUBTRACTIVE_PRESETS,
+        DrawbarOrgan,
+        FMSynth,
+        SubtractiveSynth,
+    )
     from vibewhl.instruments.sample_library import (
         list_sample_categories,
         list_wavetables,
@@ -95,6 +103,42 @@ def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             "render_parameters": _param_meta(Synth.render),
             "render_kind": "notes",
             "description": "Polyphonic Faust synthesizer (preset DSP or custom dsp_code).",
+        },
+        "SubtractiveSynth": {
+            "name": "SubtractiveSynth",
+            "kind": "instrument",
+            "engine": "faust",
+            "category": "synth",
+            "tags": ["faust", "polyphonic", "synth", "subtractive", "analog"],
+            "presets": sorted(SUBTRACTIVE_PRESETS),
+            "parameters": _param_meta(SubtractiveSynth.__init__),
+            "render_parameters": _param_meta(SubtractiveSynth.render),
+            "render_kind": "notes",
+            "description": "Parameterized dual-oscillator + sub + noise analog subtractive Faust synthesizer with multi-mode filter and modulation matrix.",
+        },
+        "FMSynth": {
+            "name": "FMSynth",
+            "kind": "instrument",
+            "engine": "faust",
+            "category": "synth",
+            "tags": ["faust", "polyphonic", "synth", "fm", "4op"],
+            "presets": sorted(FM_PRESETS),
+            "parameters": _param_meta(FMSynth.__init__),
+            "render_parameters": _param_meta(FMSynth.render),
+            "render_kind": "notes",
+            "description": "Parameterized 4-operator phase-modulation FM Faust synthesizer with 8 routing algorithms and modulation matrix.",
+        },
+        "DrawbarOrgan": {
+            "name": "DrawbarOrgan",
+            "kind": "instrument",
+            "engine": "faust",
+            "category": "organ",
+            "tags": ["faust", "polyphonic", "organ", "drawbar", "tonewheel"],
+            "presets": sorted(ORGAN_PRESETS),
+            "parameters": _param_meta(DrawbarOrgan.__init__),
+            "render_parameters": _param_meta(DrawbarOrgan.render),
+            "render_kind": "notes",
+            "description": "Parameterized 9-drawbar tonewheel organ Faust synthesizer with key click, 2nd/3rd percussion, vibrato/chorus, and rotary speaker.",
         },
         "SoundFont": {
             "name": "SoundFont",

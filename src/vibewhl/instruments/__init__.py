@@ -12,7 +12,12 @@ from vibewhl.instruments.drum_kit import (
 )
 from vibewhl.instruments.drumsynth import render_drumsynth
 from vibewhl.instruments.faust_sfx import SFX, SFX_PRESETS
-from vibewhl.instruments.faust_synths import SYNTH_PRESETS, Synth
+from vibewhl.instruments.faust_synths import (
+    SYNTH_PRESETS,
+    Synth,
+    clear_faust_compile_cache,
+    faust_compile_cache_stats,
+)
 from vibewhl.instruments.faust_world import WORLD_SYNTH_PRESETS
 from vibewhl.instruments.foley import (
     FOLEY_PRESETS,
@@ -32,6 +37,19 @@ from vibewhl.instruments.foley import (
     squeaky_toy,
     white_noise_downlifter,
     white_noise_riser,
+)
+from vibewhl.instruments.parameterized_synths import (
+    DRAWBAR_NAMES,
+    DRAWBAR_RATIOS,
+    FM_ALGORITHMS,
+    FM_PRESETS,
+    ORGAN_PRESETS,
+    SUBTRACTIVE_PRESETS,
+    DrawbarOrgan,
+    FMOperator,
+    FMSynth,
+    SubtractiveSynth,
+    SynthModRoute,
 )
 from vibewhl.instruments.sample_library import (
     SoundEntry,
@@ -55,26 +73,39 @@ from vibewhl.instruments.wavetable import WavetableSynth
 
 __all__ = [
     "DEFAULT_DRUM_MAP",
+    "DRAWBAR_NAMES",
+    "DRAWBAR_RATIOS",
     "DRUM_PRESETS",
+    "FM_ALGORITHMS",
+    "FM_PRESETS",
     "FOLEY_PRESETS",
+    "ORGAN_PRESETS",
     "SFX",
     "SFX_PRESETS",
+    "SUBTRACTIVE_PRESETS",
     "SYNTH_PRESETS",
     "WORLD_SYNTH_PRESETS",
     "BeatSlicer",
+    "DrawbarOrgan",
     "DrumKit",
+    "FMOperator",
+    "FMSynth",
     "SFZInstrument",
     "SampleInstrument",
     "SoundEntry",
     "SoundFont",
     "StudioBundle",
+    "SubtractiveSynth",
     "Synth",
+    "SynthModRoute",
     "WavetableSynth",
     "boing",
     "cartoon_pop",
+    "clear_faust_compile_cache",
     "clock_tick",
     "coin_pendulum",
     "design_sound",
+    "faust_compile_cache_stats",
     "list_sample_categories",
     "list_samples",
     "list_wavetables",
