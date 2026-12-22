@@ -33,7 +33,12 @@ from vibewhl.core.automation import (
     apply_width_automation,
     apply_width_curve,
 )
-from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.buffer import (
+    AudioBuffer,
+    ClipGuard,
+    DitherMode,
+    _validate_wav_export_options,
+)
 from vibewhl.core.modulation import MacroRouteDisabledError, evaluate_modulator
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.playlist import (
@@ -1894,6 +1899,10 @@ class Session:
         write_report: bool = False,
         export_m4a: bool = False,
         m4a_bitrate: str = "320k",
+        mix_subtype: str = "PCM_24",
+        stem_subtype: str = "PCM_24",
+        dither: DitherMode = "auto",
+        clip_guard: ClipGuard = "warn",
     ) -> RenderBundle:
         """Render all tracks, buses, aux returns, automation, sidechains, and master bus.
 
@@ -1902,11 +1911,15 @@ class Session:
         reverb/limiter tails to exact digital silence. The final mix is checked again
         and attenuated if a post-master stage raises the true peak above the ceiling.
         ``save_bus_stems`` writes submix/aux returns to ``<out_dir>/bus_stems/``.
+        ``mix_subtype`` and ``stem_subtype`` control the WAV encoding subtype for
+        ``mix.wav`` and track/bus stems (e.g. ``"PCM_24"``, ``"PCM_16"``, ``"FLOAT"``),
+        while ``dither`` and ``clip_guard`` are forwarded to each ``save_wav`` write.
         ``mix.wav`` is staged to a temp file in the output dir and atomically
         ``os.replace``-d into place, so an unprocessed mix never appears at the
         final path.
         """
-        # Validate master_look and bus DAG before mutating out_dir or writing stems
+        # Validate export options, master_look, and bus DAG before mutating out_dir or writing stems
+        _validate_wav_export_options(clip_guard, dither)
         resolved_look = resolve_master_look(master_look)
         tl = self.timeline
         bus_order = self._bus_order(tl)
@@ -2276,7 +2289,12 @@ class Session:
             staged_stems_dir = stage_path / "stems"
             staged_stems_dir.mkdir()
             for s_name, stem in rendered_stems.items():
-                stem.save_wav(staged_stems_dir / f"{s_name}.wav")
+                stem.save_wav(
+                    staged_stems_dir / f"{s_name}.wav",
+                    subtype=stem_subtype,
+                    clip_guard=clip_guard,
+                    dither=dither,
+                )
             if stems_dir.exists():
                 staged_stems_dir.chmod(stat.S_IMODE(stems_dir.stat().st_mode))
 
@@ -2307,7 +2325,12 @@ class Session:
                         filename = f"{b_name}.wav"
                     else:
                         filename = f"bus-{b_name.encode('utf-8').hex()}.wav"
-                    b_buf.save_wav(staged_bus_dir / filename)
+                    b_buf.save_wav(
+                        staged_bus_dir / filename,
+                        subtype=stem_subtype,
+                        clip_guard=clip_guard,
+                        dither=dither,
+                    )
                 if bus_stems_dir.exists():
                     staged_bus_dir.chmod(stat.S_IMODE(bus_stems_dir.stat().st_mode))
 
@@ -2317,7 +2340,12 @@ class Session:
             os.close(tmp_fd)
             tmp_mix_path = Path(tmp_name)
             try:
-                mix_mastered.save_wav(tmp_mix_path)
+                mix_mastered.save_wav(
+                    tmp_mix_path,
+                    subtype=mix_subtype,
+                    clip_guard=clip_guard,
+                    dither=dither,
+                )
                 # Preserve existing mix permissions when replacing; otherwise keep
                 # mkstemp's restrictive mode rather than forcing world-readable 0644.
                 if final_mix_path.exists():

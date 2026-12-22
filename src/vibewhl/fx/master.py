@@ -20,7 +20,7 @@ from pedalboard import (
 )
 from scipy import signal
 
-from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer, _measure_true_peak_linear
 
 
 @dataclass(frozen=True)
@@ -264,23 +264,12 @@ def measure_true_peak_dbtp(
     """
     if buf.num_samples == 0:
         return -np.inf
-    frames_ch = buf.to_frames_channels()
-    n = frames_ch.shape[0]
-    pad = int(min(8192, max(0, n - 1))) if oversample > 1 and n > 1 else 0
-    if pad:
-        frames_ch = np.pad(frames_ch, ((pad, pad), (0, 0)), mode="reflect")
-    if oversample > 1:
-        os_audio = soxr.resample(
-            frames_ch,
-            SAMPLE_RATE,
-            SAMPLE_RATE * oversample,
-            quality=quality,
-        )
-        if pad:
-            os_audio = os_audio[pad * oversample : len(os_audio) - pad * oversample]
-    else:
-        os_audio = frames_ch
-    peak = max(float(os_audio.max()), float(-os_audio.min()))
+    peak = _measure_true_peak_linear(
+        buf.to_frames_channels(),
+        sample_rate=SAMPLE_RATE,
+        oversample=oversample,
+        quality=quality,
+    )
     if peak <= 1e-12:
         return -120.0
     return float(20.0 * np.log10(peak))

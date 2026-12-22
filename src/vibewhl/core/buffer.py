@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
+import warnings
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import soundfile as sf
@@ -12,6 +15,90 @@ import soxr
 
 SAMPLE_RATE: int = 48000
 CHANNELS: int = 2
+
+ClipGuard = Literal["warn", "limit", "raise", "none"]
+DitherMode = Literal["auto", "tpdf", "none"]
+
+_FLOAT_WAV_SUBTYPES: frozenset[str] = frozenset({"FLOAT", "DOUBLE"})
+_PCM_SUBTYPE_BITS: dict[str, int] = {
+    "PCM_S8": 8,
+    "PCM_U8": 8,
+    "PCM_16": 16,
+    "PCM_24": 24,
+    "PCM_32": 32,
+}
+_VALID_CLIP_GUARDS: frozenset[str] = frozenset({"warn", "limit", "raise", "none"})
+_VALID_DITHER_MODES: frozenset[str] = frozenset({"auto", "tpdf", "none"})
+_BITRATE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kKmM])?\s*$")
+
+
+def _validate_wav_export_options(clip_guard: str, dither: str) -> None:
+    if clip_guard not in _VALID_CLIP_GUARDS:
+        valid = ", ".join(sorted(_VALID_CLIP_GUARDS))
+        raise ValueError(f"Invalid clip_guard {clip_guard!r}; expected one of: {valid}")
+    if dither not in _VALID_DITHER_MODES:
+        valid = ", ".join(sorted(_VALID_DITHER_MODES))
+        raise ValueError(f"Invalid dither {dither!r}; expected one of: {valid}")
+
+
+def _measure_true_peak_linear(
+    frames_ch: np.ndarray,
+    sample_rate: int = SAMPLE_RATE,
+    oversample: int = 4,
+    quality: str = "VHQ",
+) -> float:
+    """Return linear oversampled true peak of a channel-last (N, C) array.
+
+    The signal is reflection-padded before resampling (and the pad trimmed after)
+    so soxr's zero-boundary step cannot manufacture spurious edge peaks.
+    """
+    n = frames_ch.shape[0]
+    if n == 0 or frames_ch.size == 0:
+        return 0.0
+    pad = int(min(8192, max(0, n - 1))) if oversample > 1 and n > 1 else 0
+    work = (
+        np.pad(frames_ch, ((pad, pad), (0, 0)), mode="reflect")
+        if pad
+        else frames_ch
+    )
+    if oversample > 1:
+        os_audio = soxr.resample(
+            np.ascontiguousarray(work, dtype=np.float32),
+            sample_rate,
+            sample_rate * oversample,
+            quality=quality,
+        )
+        if pad:
+            os_audio = os_audio[pad * oversample : len(os_audio) - pad * oversample]
+    else:
+        os_audio = work
+    return max(float(os_audio.max()), float(-os_audio.min()))
+
+
+def _parse_bitrate_kbps(bitrate: str) -> float | None:
+    match = _BITRATE_RE.match(bitrate)
+    if match is None:
+        return None
+    value = float(match.group(1))
+    unit = match.group(2)
+    if unit in ("k", "K"):
+        return value
+    if unit in ("m", "M"):
+        return value * 1000.0
+    return value / 1000.0
+
+
+def _resolve_aac_cutoff_hz(bitrate: str, cutoff_hz: int | None) -> int | None:
+    if cutoff_hz is not None:
+        if isinstance(cutoff_hz, bool) or cutoff_hz <= 0:
+            raise ValueError(f"cutoff_hz must be a positive integer, got {cutoff_hz!r}")
+        return int(cutoff_hz)
+    kbps = _parse_bitrate_kbps(bitrate)
+    if kbps is None or kbps >= 256.0:
+        return None
+    if kbps >= 160.0:
+        return 18000
+    return 16000
 
 
 class AudioBuffer:
@@ -114,11 +201,60 @@ class AudioBuffer:
         frames_ch, sr = sf.read(str(path), dtype="float32", always_2d=True)
         return cls.from_frames_channels(frames_ch, sample_rate=int(sr))
 
-    def save_wav(self, path: str | Path, subtype: str = "PCM_24") -> Path:
-        """Write stereo WAV via soundfile."""
+    def save_wav(
+        self,
+        path: str | Path,
+        subtype: str = "PCM_24",
+        *,
+        clip_guard: ClipGuard = "warn",
+        dither: DitherMode = "auto",
+        dither_seed: int | None = None,
+    ) -> Path:
+        """Write stereo WAV via soundfile with optional integer clip guard and TPDF dither."""
+        _validate_wav_export_options(clip_guard, dither)
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        sf.write(str(out), self.to_frames_channels(), self.sample_rate, subtype=subtype)
+
+        subtype_upper = subtype.upper()
+        is_float_subtype = subtype_upper in _FLOAT_WAV_SUBTYPES
+        frames = np.array(self.to_frames_channels(), dtype=np.float32, copy=True)
+
+        if not is_float_subtype and frames.size > 0:
+            bits = _PCM_SUBTYPE_BITS.get(subtype_upper)
+            lsb = (1.0 / float(1 << (bits - 1))) if bits is not None else 0.0
+            apply_dither = (
+                (dither == "tpdf" and bits is not None)
+                or (dither == "auto" and subtype_upper == "PCM_16")
+            )
+
+            abs_frames = np.abs(frames)
+            clipped_count = int(np.count_nonzero(abs_frames > 1.0))
+            if clipped_count > 0:
+                peak = float(np.max(abs_frames))
+                peak_dbfs = float(20.0 * np.log10(peak))
+                msg = (
+                    f"AudioBuffer.save_wav({out.name!r}, subtype={subtype!r}): "
+                    f"peak {peak_dbfs:+.2f} dBFS exceeds 0 dBFS "
+                    f"({clipped_count} clipped samples)"
+                )
+                if clip_guard == "warn":
+                    warnings.warn(msg, UserWarning, stacklevel=2)
+                elif clip_guard == "raise":
+                    raise ValueError(msg)
+                elif clip_guard == "limit":
+                    ceil = min(1.0 - 2.0 * lsb, 1.0 - 1e-5) if lsb > 0.0 else 1.0 - 1e-5
+                    frames = (frames.astype(np.float64) * (ceil / peak)).astype(np.float32)
+
+            if apply_dither and lsb > 0.0:
+                rng = np.random.default_rng(dither_seed)
+                u1 = rng.random(frames.shape, dtype=np.float64)
+                u2 = rng.random(frames.shape, dtype=np.float64)
+                dithered = frames.astype(np.float64) + (u1 - u2) * lsb
+                np.clip(dithered, -1.0, 1.0, out=dithered)
+                sf.write(str(out), dithered, self.sample_rate, subtype=subtype)
+                return out
+
+        sf.write(str(out), frames, self.sample_rate, subtype=subtype)
         return out
 
     def save_m4a(
@@ -128,12 +264,18 @@ class AudioBuffer:
         bitrate: str = "320k",
         codec: str = "aac",
         max_peak_dbfs: float | None = -2.8,
+        cutoff_hz: int | None = None,
     ) -> Path:
-        """Write stereo M4A (AAC) via ffmpeg with optional AAC-safe headroom trim."""
+        """Write stereo M4A (AAC) via ffmpeg with optional true-peak headroom trim."""
         if not bitrate or bitrate.startswith("-"):
             raise ValueError(f"Invalid bitrate: {bitrate!r}")
         if not codec or codec.startswith("-"):
             raise ValueError(f"Invalid codec: {codec!r}")
+        resolved_cutoff_hz = (
+            _resolve_aac_cutoff_hz(bitrate, cutoff_hz)
+            if (codec == "aac" or cutoff_hz is not None)
+            else None
+        )
         ffmpeg_bin = shutil.which("ffmpeg")
         if ffmpeg_bin is None:
             raise RuntimeError(
@@ -143,11 +285,19 @@ class AudioBuffer:
         out.parent.mkdir(parents=True, exist_ok=True)
         frames = self.to_frames_channels().astype(np.float32, copy=True)
         if max_peak_dbfs is not None and frames.size > 0:
-            peak = float(np.max(np.abs(frames)))
+            peak = _measure_true_peak_linear(
+                frames, sample_rate=self.sample_rate, oversample=4, quality="VHQ"
+            )
             ceil = float(10.0 ** (max_peak_dbfs / 20.0))
             if peak > ceil and peak > 1e-9:
-                frames *= ceil / peak
+                scale = (ceil * (1.0 - 1e-6)) / peak
+                frames = (frames.astype(np.float64) * scale).astype(np.float32)
         pcm = np.ascontiguousarray(frames, dtype="<f4").tobytes()
+        codec_flags: list[str] = []
+        if codec == "aac":
+            codec_flags.extend(["-aac_pns", "0"])
+        if resolved_cutoff_hz is not None:
+            codec_flags.extend(["-cutoff", str(resolved_cutoff_hz)])
         cmd = [
             ffmpeg_bin,
             "-y",
@@ -166,7 +316,7 @@ class AudioBuffer:
             codec,
             "-b:a",
             bitrate,
-            *(["-aac_pns", "0", "-cutoff", "18000"] if codec == "aac" else []),
+            *codec_flags,
             "-movflags",
             "+faststart",
             "-f",
