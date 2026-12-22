@@ -263,6 +263,12 @@ _EFFECT_TAGS: dict[str, tuple[str, list[str]]] = {
     "supermassive_reverb": ("reverb", ["reverb", "supermassive", "shimmer"]),
     "transient_shaper": ("dynamics", ["transient", "attack", "sustain"]),
     "parallel": ("routing", ["parallel", "split", "patcher"]),
+    "frequency_split": ("routing", ["multiband", "crossover", "split", "lr4", "linear-phase"]),
+    "mid_side": ("routing", ["mid-side", "stereo", "split"]),
+    "mid_side_eq": ("eq", ["eq", "mid-side", "stereo", "mastering"]),
+    "multiband_imager": ("stereo", ["multiband", "width", "stereo", "imager"]),
+    "haas_delay": ("stereo", ["haas", "delay", "width", "stereo"]),
+    "channel_utility": ("utility", ["dc-block", "phase", "mono", "swap", "gain", "utility"]),
 }
 
 
