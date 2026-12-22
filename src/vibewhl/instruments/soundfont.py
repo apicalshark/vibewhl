@@ -8,10 +8,13 @@ SoundFonts in <0.5s), and falls back seamlessly to vendored pure-Python
 
 from __future__ import annotations
 
+import threading
+import weakref
 from array import array
 from collections.abc import Sequence
 from functools import lru_cache
 from pathlib import Path
+from typing import Any, Self
 
 import numpy as np
 
@@ -27,6 +30,14 @@ try:
 except (ImportError, OSError):
     _fs = None
     _HAS_FLUIDSYNTH = False
+
+# FluidSynth renders audio internally in 64-sample blocks (FLUID_BUFSIZE).
+_FLUID_BUFSIZE = 64
+
+
+def _delete_fluidsynth(synth: Any) -> None:
+    """Safely release a native FluidSynth synthesizer handle."""
+    synth.delete()
 
 
 @lru_cache(maxsize=4)
@@ -53,6 +64,31 @@ class SoundFont:
         else:
             self.backend = backend
         self._sf: ms.SoundFont | None = None
+        self._fs_lock = threading.Lock()
+        self._fs_synth: Any | None = None
+        self._fs_sfid: int | None = None
+        self._fs_samples_mod: int = 0
+        self._fs_finalizer: weakref.finalize | None = None
+        self._closed: bool = False
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Release any cached native FluidSynth synthesizer handle."""
+        with self._fs_lock:
+            self._closed = True
+            finalizer = self._fs_finalizer
+            self._fs_finalizer = None
+            self._fs_synth = None
+            self._fs_sfid = None
+            self._fs_samples_mod = 0
+            self._sf = None
+            if finalizer is not None:
+                finalizer()
 
     @classmethod
     def default(cls, name: str = DEFAULT_SOUNDFONT) -> SoundFont:
@@ -99,19 +135,50 @@ class SoundFont:
         banks: dict[int, int] | None,
         gain: float,
     ) -> AudioBuffer:
-        synth = _fs.Synth(gain=float(gain), samplerate=float(SAMPLE_RATE))
-        try:
+        with self._fs_lock:
+            if self._closed:
+                raise RuntimeError("SoundFont has been closed")
+
+            if self._fs_synth is None or self._fs_sfid is None:
+                synth = _fs.Synth(gain=float(gain), samplerate=float(SAMPLE_RATE))
+                try:
+                    synth.setting("synth.reverb.active", 0)
+                    synth.setting("synth.chorus.active", 0)
+                    synth.setting("synth.polyphony", 256)
+                    sfid = synth.sfload(str(self.sf2_path))
+                    if sfid < 0:
+                        raise RuntimeError(f"FluidSynth failed to load {self.sf2_path}")
+                except BaseException:
+                    synth.delete()
+                    raise
+                self._fs_synth = synth
+                self._fs_sfid = sfid
+                self._fs_samples_mod = 0
+                self._fs_finalizer = weakref.finalize(self, _delete_fluidsynth, synth)
+            else:
+                synth = self._fs_synth
+                sfid = self._fs_sfid
+
+            # Reset all MIDI channel state and immediately silence any lingering voices.
+            synth.system_reset()
+            synth.all_sounds_off(-1)
+            # Drain any partial 64-sample block remaining from a prior render so
+            # the new render begins at sample 0 of a fresh FluidSynth audio block.
+            if self._fs_samples_mod:
+                synth.get_samples(_FLUID_BUFSIZE - self._fs_samples_mod)
+                self._fs_samples_mod = 0
+
+            synth.setting("synth.gain", float(gain))
             synth.setting("synth.reverb.active", 0)
             synth.setting("synth.chorus.active", 0)
             synth.setting("synth.polyphony", 256)
-            sfid = synth.sfload(str(self.sf2_path))
-            if sfid < 0:
-                raise RuntimeError(f"FluidSynth failed to load {self.sf2_path}")
 
             # Configure drum channel (ch 9 -> bank 128) and melodic programs
             used_channels = {e[3] for e in events}
             if programs:
                 used_channels.update(programs.keys())
+            if banks:
+                used_channels.update(banks.keys())
             for ch in used_channels:
                 default_bank = 128 if ch == 9 else 0
                 bank = int((banks or {}).get(ch, default_bank))
@@ -127,6 +194,7 @@ class SoundFont:
                     return
                 # get_samples returns int16 stereo interleaved
                 raw = synth.get_samples(chunk)
+                self._fs_samples_mod = (self._fs_samples_mod + chunk) % _FLUID_BUFSIZE
                 stereo = raw.astype(np.float32).reshape(-1, 2) * (1.0 / 32768.0)
                 left[start:end] = stereo[:chunk, 0]
                 right[start:end] = stereo[:chunk, 1]
@@ -150,8 +218,6 @@ class SoundFont:
                 _render_span(cursor, total_samples)
 
             return AudioBuffer(np.vstack([left, right]))
-        finally:
-            synth.delete()
 
     def _render_meltysynth(
         self,
@@ -221,6 +287,8 @@ class SoundFont:
         pitch_bends: Sequence[PitchBendEvent] | None = None,
     ) -> AudioBuffer:
         """Render `notes` to a canonical (2, N) float32 @ 48 kHz AudioBuffer."""
+        if self._closed:
+            raise RuntimeError("SoundFont has been closed")
         tl = timeline or Timeline()
 
         if duration_seconds is not None:
