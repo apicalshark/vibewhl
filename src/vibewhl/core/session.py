@@ -34,6 +34,7 @@ from vibewhl.core.automation import (
     apply_width_curve,
 )
 from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.dither import DitherMode, normalize_dither_mode
 from vibewhl.core.modulation import MacroRouteDisabledError, evaluate_modulator
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.playlist import (
@@ -48,7 +49,12 @@ from vibewhl.core.playlist import (
 )
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.fx.chain import FXChain
-from vibewhl.fx.master import master_bus, measure_true_peak_dbtp, resolve_master_look
+from vibewhl.fx.master import (
+    MasterLook,
+    master_bus,
+    measure_true_peak_dbtp,
+    resolve_master_look,
+)
 from vibewhl.fx.routing import sidechain_duck
 
 
@@ -254,6 +260,8 @@ class Session:
     buses: dict[str, Bus] = field(default_factory=dict)
     sidechains: list[SidechainRoute] = field(default_factory=list)
     master_fx: FXChain | None = None
+    master_gain_db: float = 0.0
+    master_width: float = 1.0
     modulations: list[ModulationRoute] = field(default_factory=list)
     post_master_fx: FXChain | None = None
     playlist: Playlist = field(default_factory=Playlist)
@@ -867,9 +875,17 @@ class Session:
     _PARAM_PAN: ClassVar[frozenset[str]] = frozenset({"pan"})
     _PARAM_WIDTH: ClassVar[frozenset[str]] = frozenset({"width", "stereo_width"})
 
-    def _stage_names(self, owner_kind: str, owner: str) -> list[str]:
+    def _stage_names(
+        self,
+        owner_kind: str,
+        owner: str,
+        *,
+        post_master_fx: FXChain | None = None,
+    ) -> list[str]:
         if owner_kind == "master":
             chain = self.master_fx
+        elif owner_kind == "post_master":
+            chain = post_master_fx if post_master_fx is not None else self.post_master_fx
         else:
             obj = (
                 self.tracks.get(owner)
@@ -920,12 +936,19 @@ class Session:
         *,
         stage_spec: str | None,
         param: str | None,
+        post_master_fx: FXChain | None = None,
     ) -> tuple[int, str]:
         if owner_kind == "master":
             chain = self.master_fx
             if chain is None:
                 raise ValueError(
                     "Target owner 'master' has no master_fx FXChain to target"
+                )
+        elif owner_kind == "post_master":
+            chain = post_master_fx if post_master_fx is not None else self.post_master_fx
+            if chain is None:
+                raise ValueError(
+                    "Target owner 'post_master' has no post_master_fx FXChain to target"
                 )
         else:
             obj = (
@@ -979,6 +1002,7 @@ class Session:
         *,
         default_owner_kind: str | None = None,
         default_owner: str | None = None,
+        post_master_fx: FXChain | None = None,
     ) -> tuple[str, str, str, Any]:
         """Resolve a universal target string to ``(owner_kind, owner, category, extra)``.
 
@@ -992,11 +1016,17 @@ class Session:
         owner_kind: str | None = None
         owner: str | None = None
         rest = raw
-        m = re.match(r"^(track|bus|aux|master):", raw, flags=re.IGNORECASE)
+        m = re.match(
+            r"^(track|bus|aux|post_master_fx|post_master|master):",
+            raw,
+            flags=re.IGNORECASE,
+        )
         if m:
             tag = m.group(1).lower()
             if tag == "master":
                 owner_kind, owner, rest = "master", "master", raw[m.end() :]
+            elif tag in ("post_master", "post_master_fx"):
+                owner_kind, owner, rest = "post_master", "post_master", raw[m.end() :]
             else:
                 forced = "bus" if tag == "aux" else tag
                 raw = raw[m.end() :]
@@ -1015,13 +1045,20 @@ class Session:
                 if raw.startswith((nm + ".", nm + ":")):
                     owner_kind, owner, rest = kind, nm, raw[len(nm) + 1 :]
                     break
-            if (
-                owner is None
-                and forced is None
-                and re.match(r"^master(\.|:|$)", raw, flags=re.IGNORECASE)
-            ):
-                owner_kind, owner = "master", "master"
-                rest = raw[7:] if len(raw) > 6 else ""
+            if owner is None and forced is None:
+                m_pm = re.match(
+                    r"^(post_master_fx|post_master)(\.|:|$)",
+                    raw,
+                    flags=re.IGNORECASE,
+                )
+                if m_pm:
+                    owner_kind, owner = "post_master", "post_master"
+                    rest = raw[m_pm.end() :]
+                else:
+                    m_m = re.match(r"^master(\.|:|$)", raw, flags=re.IGNORECASE)
+                    if m_m:
+                        owner_kind, owner = "master", "master"
+                        rest = raw[m_m.end() :]
         if owner is None:
             first = re.split(r"[.:]", raw, maxsplit=1)[0].lower()
             param_tokens = {
@@ -1040,7 +1077,13 @@ class Session:
                 "stereo_width",
             }
             default_stage_names = (
-                set(self._stage_names(default_owner_kind or "track", default_owner))
+                set(
+                    self._stage_names(
+                        default_owner_kind or "track",
+                        default_owner,
+                        post_master_fx=post_master_fx,
+                    )
+                )
                 if default_owner is not None
                 else set()
             )
@@ -1069,8 +1112,44 @@ class Session:
             raise ValueError(f"Unknown Bus '{owner}' in target '{raw_target}'")
 
         r = rest.strip()
+        if owner_kind == "master":
+            m_post = re.match(
+                r"^(post_master_fx|post_master|post_fx|post)[.:]",
+                r,
+                flags=re.IGNORECASE,
+            )
+            if m_post:
+                owner_kind, owner = "post_master", "post_master"
+                r = r[m_post.end() :].strip()
         low = r.lower()
         if owner_kind == "master":
+            if low == "" or low in self._PARAM_GAIN:
+                return owner_kind, owner, "gain_db", None
+            if low in self._PARAM_WIDTH:
+                return owner_kind, owner, "width", None
+            if (
+                low in self._PARAM_FADER
+                or low in self._PARAM_PAN
+                or low.startswith(
+                    (
+                        "send:",
+                        "send.",
+                        "sends:",
+                        "synth:",
+                        "synth.",
+                        "inst:",
+                        "inst.",
+                        "instrument:",
+                        "instrument.",
+                    )
+                )
+            ):
+                raise ValueError(
+                    f"Master target '{raw_target}' supports master gain_db, width, "
+                    "master_fx, or post_master_fx stage parameters, e.g. 'master.gain_db', "
+                    "'master.width', 'master.fx:0.gain_db', or 'post_master.fx:0.cutoff_hz'"
+                )
+        elif owner_kind == "post_master":
             if (
                 low == ""
                 or low in self._PARAM_GAIN
@@ -1092,7 +1171,8 @@ class Session:
                 )
             ):
                 raise ValueError(
-                    f"Master target '{raw_target}' only supports master_fx stage parameters, e.g. 'master.fx:0.gain_db'"
+                    f"Post-master target '{raw_target}' requires a post_master_fx stage "
+                    "parameter, e.g. 'post_master.fx:0.cutoff_hz'"
                 )
         elif low == "" or low in self._PARAM_GAIN:
             return owner_kind, owner, "gain_db", None
@@ -1141,7 +1221,9 @@ class Session:
             return owner_kind, owner, "synth", synth_param
 
         # FX stage parameter target.
-        chain_names = set(self._stage_names(owner_kind, owner))
+        chain_names = set(
+            self._stage_names(owner_kind, owner, post_master_fx=post_master_fx)
+        )
         stage_spec: str | None = None
         param: str | None = None
         if low.startswith("fx"):
@@ -1174,7 +1256,11 @@ class Session:
                 stage_spec, param = None, r
         try:
             stage_idx, canon = self._resolve_fx_target(
-                owner_kind, owner, stage_spec=stage_spec, param=param
+                owner_kind,
+                owner,
+                stage_spec=stage_spec,
+                param=param,
+                post_master_fx=post_master_fx,
             )
         except ValueError as exc:
             # Unprefixed ``bass.cutoff`` may target a Faust Synth hslider when
@@ -1194,14 +1280,30 @@ class Session:
         owner: str,
         category: str,
         extra: Any,
+        *,
+        post_master_fx: FXChain | None = None,
     ) -> float:
         if owner_kind == "master":
+            if category == "gain_db":
+                return float(self.master_gain_db)
+            if category == "width":
+                return float(self.master_width)
             if category != "fx" or self.master_fx is None:
                 raise ValueError(
-                    "Master target requires master_fx and an FX stage parameter"
+                    "Master target requires master gain_db/width or master_fx stage parameter"
                 )
             stage_idx, param = extra
             return float(self.master_fx.get_stage(int(stage_idx)).get_param(str(param)))
+        if owner_kind == "post_master":
+            post_chain = (
+                post_master_fx if post_master_fx is not None else self.post_master_fx
+            )
+            if category != "fx" or post_chain is None:
+                raise ValueError(
+                    "Post-master target requires post_master_fx and an FX stage parameter"
+                )
+            stage_idx, param = extra
+            return float(post_chain.get_stage(int(stage_idx)).get_param(str(param)))
         obj = self.tracks.get(owner) if owner_kind == "track" else self.buses.get(owner)
         if obj is None:
             raise ValueError(f"Unknown {owner_kind} '{owner}'")
@@ -1262,7 +1364,17 @@ class Session:
         if low == f"track:{tname}.pan":
             return "pan"
         if not low.startswith(
-            ("track:", "bus:", "aux:", "master:", "fx:", "send:", "sends:")
+            (
+                "track:",
+                "bus:",
+                "aux:",
+                "master:",
+                "post_master:",
+                "post_master_fx:",
+                "fx:",
+                "send:",
+                "sends:",
+            )
         ):
             if low.endswith("_volume"):
                 return "volume"
@@ -1286,7 +1398,10 @@ class Session:
         return None
 
     def _collect_modulation_entries(
-        self, tl: Timeline
+        self,
+        tl: Timeline,
+        *,
+        post_master_fx: FXChain | None = None,
     ) -> list[tuple[str | None, str | None, ModulationRoute]]:
         """Collect all session/Track/Bus modulation routes and universal AutomationClips."""
         entries: list[tuple[str | None, str | None, ModulationRoute]] = []
@@ -1317,7 +1432,10 @@ class Session:
                     continue
                 # Validate target early and choose additive dB semantics for gain_db/fader_db.
                 _, _, cat, _ = self._resolve_target(
-                    target_raw, default_owner_kind="track", default_owner=tname
+                    target_raw,
+                    default_owner_kind="track",
+                    default_owner=tname,
+                    post_master_fx=post_master_fx,
                 )
                 clip_mode: Literal["add", "replace"] = (
                     "add" if cat in ("gain_db", "fader_db") else "replace"
@@ -1343,13 +1461,17 @@ class Session:
         return entries
 
     def _build_curves(
-        self, tl: Timeline, total: int
+        self,
+        tl: Timeline,
+        total: int,
+        *,
+        post_master_fx: FXChain | None = None,
     ) -> tuple[
         dict[tuple[Any, ...], np.ndarray],
         dict[tuple[str, str, int], dict[str, np.ndarray]],
     ]:
         """Evaluate all session/Track/Bus modulation and AutomationClip routes."""
-        entries = self._collect_modulation_entries(tl)
+        entries = self._collect_modulation_entries(tl, post_master_fx=post_master_fx)
 
         curves: dict[tuple[Any, ...], np.ndarray] = {}
         for ctx_kind, ctx_owner, route in entries:
@@ -1361,12 +1483,19 @@ class Session:
                 route.target,
                 default_owner_kind=ctx_kind,
                 default_owner=ctx_owner,
+                post_master_fx=post_master_fx,
             )
             if category == "fx":
                 if owner_kind == "track":
                     fx_chain = self.tracks[owner].fx
                 elif owner_kind == "bus":
                     fx_chain = self.buses[owner].fx
+                elif owner_kind == "post_master":
+                    fx_chain = (
+                        post_master_fx
+                        if post_master_fx is not None
+                        else self.post_master_fx
+                    )
                 else:
                     fx_chain = self.master_fx
                 stage_index = int(extra[0])
@@ -1416,7 +1545,13 @@ class Session:
             else:
                 clip_mask = None
             depth = float(route.depth)
-            base_default = self._target_base(owner_kind, owner, category, extra)
+            base_default = self._target_base(
+                owner_kind,
+                owner,
+                category,
+                extra,
+                post_master_fx=post_master_fx,
+            )
             if mode == "replace":
                 if route.base is not None:
                     vals = float(route.base) + depth * ctrl_arr
@@ -1888,26 +2023,49 @@ class Session:
         *,
         target_lufs: float = -10.5,
         ceiling_dbtp: float = -1.0,
-        master_look: str | None = None,
+        master_look: str | MasterLook | FXChain | None = None,
+        master_chain: FXChain | None = None,
+        bypass_mastering: bool = False,
         post_master_fx: FXChain | None = None,
         save_bus_stems: bool | Sequence[str] = False,
         write_report: bool = False,
         export_m4a: bool = False,
         m4a_bitrate: str = "320k",
+        wav_subtype: str = "PCM_24",
+        dither: DitherMode = "none",
+        dither_seed: int = 0,
     ) -> RenderBundle:
         """Render all tracks, buses, aux returns, automation, sidechains, and master bus.
 
+        ``master_chain`` (or passing an ``FXChain`` via ``master_look``) supplies a
+        custom pre-limiter mastering chain (e.g. from ``build_master_look_chain`` or
+        ``build_master_chain``). ``bypass_mastering=True`` skips ``master_bus``
+        completely while keeping ``master_fx``, stems, reports, and atomic staging.
         ``post_master_fx`` (kwarg overrides the ``Session.post_master_fx`` field) runs
         *after* LUFS/true-peak mastering -- e.g. ``FXChain().hard_cut(...)`` to gate
         reverb/limiter tails to exact digital silence. The final mix is checked again
-        and attenuated if a post-master stage raises the true peak above the ceiling.
+        and attenuated if a post-master stage or master strip modulation raises the
+        true peak above the ceiling (unless ``bypass_mastering=True``).
+        ``wav_subtype``, ``dither`` (``"none"``, ``"tpdf"``, ``"noise_shaped"``), and
+        ``dither_seed`` control deterministic PCM export dithering for ``mix.wav``.
         ``save_bus_stems`` writes submix/aux returns to ``<out_dir>/bus_stems/``.
         ``mix.wav`` is staged to a temp file in the output dir and atomically
         ``os.replace``-d into place, so an unprocessed mix never appears at the
         final path.
         """
-        # Validate master_look and bus DAG before mutating out_dir or writing stems
-        resolved_look = resolve_master_look(master_look)
+        # Validate dither, master_look/master_chain, and bus DAG before mutating out_dir
+        norm_dither = normalize_dither_mode(dither)
+        if master_chain is not None and master_look is not None:
+            raise ValueError("Pass either 'master_look' or 'master_chain', not both")
+        if isinstance(master_look, FXChain):
+            resolved_look: MasterLook | None = None
+            effective_master_chain: FXChain | None = master_look
+        else:
+            resolved_look = resolve_master_look(master_look)
+            effective_master_chain = master_chain
+        effective_post = (
+            post_master_fx if post_master_fx is not None else self.post_master_fx
+        )
         tl = self.timeline
         bus_order = self._bus_order(tl)
 
@@ -1917,7 +2075,9 @@ class Session:
         any_solo = any(t.solo for t in self.tracks.values())
         rendered_stems: dict[str, AudioBuffer] = {}
         rendered_prefader: dict[str, AudioBuffer] = {}
-        param_curves, fx_curves = self._build_curves(tl, total)
+        param_curves, fx_curves = self._build_curves(
+            tl, total, post_master_fx=effective_post
+        )
 
         def _param_curve(
             owner_kind: str, owner: str, category: str, extra: Any = None
@@ -2236,22 +2396,51 @@ class Session:
                 timeline=tl,
             ).pad_or_trim(total)
 
-        mix_mastered = master_bus(
-            mix_raw,
-            target_lufs=target_lufs,
-            ceiling_dbtp=ceiling_dbtp,
-            look=resolved_look,
-        )
-        effective_post = (
-            post_master_fx if post_master_fx is not None else self.post_master_fx
-        )
+        if bypass_mastering:
+            mix_mastered = mix_raw
+        else:
+            mix_mastered = master_bus(
+                mix_raw,
+                target_lufs=target_lufs,
+                ceiling_dbtp=ceiling_dbtp,
+                look=resolved_look,
+                master_chain=effective_master_chain,
+            )
+
+        # Master strip width/gain modulation + optional post_master_fx with modulation
+        post_modified = False
+        master_w_curve = _param_curve("master", "master", "width")
+        if master_w_curve is not None:
+            mix_mastered = apply_width_curve(mix_mastered, master_w_curve)
+            post_modified = True
+        elif abs(float(self.master_width) - 1.0) > 1e-6:
+            mix_mastered = mix_mastered.apply_width(self.master_width)
+            post_modified = True
+
+        master_g_curve = _param_curve("master", "master", "gain_db")
+        if master_g_curve is not None:
+            mix_mastered = apply_gain_db_curve(mix_mastered, master_g_curve)
+            post_modified = True
+        elif abs(float(self.master_gain_db)) > 1e-12:
+            mix_mastered = mix_mastered.apply_gain_db(self.master_gain_db)
+            post_modified = True
+
         if effective_post is not None:
             mix_mastered = effective_post.process(
-                mix_mastered, timeline=tl
+                mix_mastered,
+                param_curves=self._fx_curves_for(
+                    fx_curves, "post_master", "post_master"
+                ),
+                timeline=tl,
             ).pad_or_trim(total)
-            post_peak = measure_true_peak_dbtp(mix_mastered)
+            post_modified = True
+
+        if not bypass_mastering and post_modified:
+            post_peak = measure_true_peak_dbtp(
+                mix_mastered, oversample=4, quality="VHQ"
+            )
             if post_peak > ceiling_dbtp:
-                attenuation = 10.0 ** ((ceiling_dbtp - post_peak) / 20.0)
+                attenuation = 10.0 ** (((ceiling_dbtp - 0.02) - post_peak) / 20.0)
                 mix_mastered = AudioBuffer(
                     (mix_mastered.data * attenuation).astype(np.float32)
                 )
@@ -2317,7 +2506,12 @@ class Session:
             os.close(tmp_fd)
             tmp_mix_path = Path(tmp_name)
             try:
-                mix_mastered.save_wav(tmp_mix_path)
+                mix_mastered.save_wav(
+                    tmp_mix_path,
+                    subtype=wav_subtype,
+                    dither=norm_dither,
+                    dither_seed=dither_seed,
+                )
                 # Preserve existing mix permissions when replacing; otherwise keep
                 # mkstemp's restrictive mode rather than forcing world-readable 0644.
                 if final_mix_path.exists():

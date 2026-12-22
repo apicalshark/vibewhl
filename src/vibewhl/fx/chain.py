@@ -475,6 +475,18 @@ _PARAM_ALIASES: dict[str, dict[str, str]] = {
     },
     "optical_leveler": {"threshold": "threshold_db", "attack": "attack_ms", "release": "release_ms"},
     "multiband_saturator": {"drive": "drive_db", "mode": "style"},
+    "eq_highpass": {"cutoff": "cutoff_frequency_hz", "cutoff_hz": "cutoff_frequency_hz", "freq": "cutoff_frequency_hz"},
+    "eq_low_shelf": {"cutoff": "cutoff_frequency_hz", "cutoff_hz": "cutoff_frequency_hz", "freq": "cutoff_frequency_hz", "gain": "gain_db"},
+    "eq_mud_peak": {"cutoff": "cutoff_frequency_hz", "cutoff_hz": "cutoff_frequency_hz", "freq": "cutoff_frequency_hz", "gain": "gain_db"},
+    "eq_mid_peak": {"cutoff": "cutoff_frequency_hz", "cutoff_hz": "cutoff_frequency_hz", "freq": "cutoff_frequency_hz", "gain": "gain_db"},
+    "eq_deharsh_peak": {"cutoff": "cutoff_frequency_hz", "cutoff_hz": "cutoff_frequency_hz", "freq": "cutoff_frequency_hz", "gain": "gain_db"},
+    "eq_presence_peak": {"cutoff": "cutoff_frequency_hz", "cutoff_hz": "cutoff_frequency_hz", "freq": "cutoff_frequency_hz", "gain": "gain_db"},
+    "eq_air_shelf": {"cutoff": "cutoff_frequency_hz", "cutoff_hz": "cutoff_frequency_hz", "freq": "cutoff_frequency_hz", "gain": "gain_db"},
+    "glue_compressor": {"threshold": "threshold_db", "attack": "attack_ms", "release": "release_ms"},
+    "ultrasonic_lowpass": {"cutoff": "cutoff_hz", "freq": "cutoff_hz", "frequency": "cutoff_hz"},
+    "soft_clipper": {"ceiling": "ceiling_db", "drive": "drive_db"},
+    "stereo_width": {"stereo_width": "width"},
+    "tape_warmth": {"tape_warmth": "warmth", "drive": "warmth"},
 }
 
 
@@ -1459,6 +1471,73 @@ class FXChain:
                 lp_hz=lp_hz,
             ),
             name="supermassive_reverb",
+        )
+
+    def multiband_comp(
+        self,
+        *,
+        ratio_lo: float = 2.0,
+        ratio_mid: float = 2.2,
+        ratio_hi: float = 2.5,
+        thresh_lo: float = 0.22,
+        thresh_mid: float = 0.18,
+        thresh_hi: float = 0.12,
+        low_hz: float = 200.0,
+        high_hz: float = 4000.0,
+    ) -> FXChain:
+        """3-band LR4 mastering multiband compressor."""
+        from vibewhl.fx.master import apply_3band_mbc
+
+        return self.add_stage(
+            lambda b: apply_3band_mbc(
+                b,
+                ratio_lo=ratio_lo,
+                ratio_mid=ratio_mid,
+                ratio_hi=ratio_hi,
+                thresh_lo=thresh_lo,
+                thresh_mid=thresh_mid,
+                thresh_hi=thresh_hi,
+                low_hz=low_hz,
+                high_hz=high_hz,
+            ),
+            name="multiband_comp",
+        )
+
+    def tape_warmth(self, warmth: float = 0.0) -> FXChain:
+        """Gentle even-harmonic warm tape saturation with HF roll-off and DC blocker."""
+        from vibewhl.fx.master import apply_tape_warmth
+
+        return self.add_stage(
+            lambda b: apply_tape_warmth(b, warmth=warmth),
+            name="tape_warmth",
+        )
+
+    def ultrasonic_lowpass(self, cutoff_hz: float = 18500.0, order: int = 4) -> FXChain:
+        """Butterworth ultrasonic lowpass filter to clean dense HF peaks before limiting."""
+        from vibewhl.fx.master import apply_ultrasonic_lowpass
+
+        return self.add_stage(
+            lambda b: apply_ultrasonic_lowpass(b, cutoff_hz=cutoff_hz, order=order),
+            name="ultrasonic_lowpass",
+        )
+
+    def soft_clipper(
+        self,
+        ceiling_db: float = -0.9,
+        oversample: int = 2,
+        drive_db: float = 0.0,
+    ) -> FXChain:
+        """Oversampled tanh soft-clipper to tame transients without aliasing."""
+        from vibewhl.fx.master import apply_soft_clipper
+
+        return self.add_stage(
+            lambda b: apply_soft_clipper(
+                b,
+                ceiling_db=ceiling_db,
+                oversample=oversample,
+                drive_db=drive_db,
+            ),
+            name="soft_clipper",
         )
 
     @staticmethod

@@ -17,6 +17,8 @@ from vibewhl.fx.effects import (
 from vibewhl.fx.master import (
     MASTER_LOOKS,
     MasterLook,
+    build_master_chain,
+    build_master_look_chain,
     master_bus,
     measure_true_peak_dbtp,
 )
@@ -51,6 +53,8 @@ __all__ = [
     "ParallelFX",
     "auto_pan",
     "automated_filter",
+    "build_master_chain",
+    "build_master_look_chain",
     "console_strip",
     "convolve_reverb",
     "de_harsh_eq",

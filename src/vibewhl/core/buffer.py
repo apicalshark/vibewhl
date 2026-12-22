@@ -10,6 +10,8 @@ import numpy as np
 import soundfile as sf
 import soxr
 
+from vibewhl.core.dither import DitherMode, dither_for_subtype
+
 SAMPLE_RATE: int = 48000
 CHANNELS: int = 2
 
@@ -114,11 +116,24 @@ class AudioBuffer:
         frames_ch, sr = sf.read(str(path), dtype="float32", always_2d=True)
         return cls.from_frames_channels(frames_ch, sample_rate=int(sr))
 
-    def save_wav(self, path: str | Path, subtype: str = "PCM_24") -> Path:
-        """Write stereo WAV via soundfile."""
+    def save_wav(
+        self,
+        path: str | Path,
+        subtype: str = "PCM_24",
+        *,
+        dither: DitherMode = "none",
+        dither_seed: int = 0,
+    ) -> Path:
+        """Write stereo WAV via soundfile with optional deterministic TPDF/noise-shaped dither."""
+        frames = dither_for_subtype(
+            self.to_frames_channels(),
+            subtype=subtype,
+            mode=dither,
+            seed=dither_seed,
+        )
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        sf.write(str(out), self.to_frames_channels(), self.sample_rate, subtype=subtype)
+        sf.write(str(out), frames, self.sample_rate, subtype=subtype)
         return out
 
     def save_m4a(

@@ -26,6 +26,7 @@ from vibewhl.core.analysis import AudioAnalysisReport, AudioAnalyzer, analyze_au
 from vibewhl.core.automation import AutomationLane, AutomationPoint
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import effect_catalog, instrument_catalog
+from vibewhl.core.dither import DitherMode, apply_dither
 from vibewhl.core.interchange import InterchangeIssue, InterchangeReport
 from vibewhl.core.midi_io import MidiData, export_midi, import_midi
 from vibewhl.core.modulation import (
@@ -130,6 +131,8 @@ from vibewhl.fx.effects import (
 from vibewhl.fx.master import (
     MASTER_LOOKS,
     MasterLook,
+    build_master_chain,
+    build_master_look_chain,
     master_bus,
     measure_true_peak_dbtp,
 )
@@ -284,6 +287,7 @@ __all__ = [
     "ChordBlock",
     "ChordLane",
     "Clip",
+    "DitherMode",
     "DrumKit",
     "EnvelopeFollower",
     "FXChain",
@@ -349,6 +353,7 @@ __all__ = [
     "analyze_multires_sms",
     "analyze_sms",
     "anime_piano_comp",
+    "apply_dither",
     "apply_groove",
     "arpeggiate",
     "auto_pan",
@@ -359,6 +364,8 @@ __all__ = [
     "build_anime_structure",
     "build_fx_chain_from_preset",
     "build_instrument_from_preset",
+    "build_master_chain",
+    "build_master_look_chain",
     "cartoon_pop",
     "chop_notes",
     "clock_tick",
