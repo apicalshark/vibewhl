@@ -31,6 +31,7 @@ from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
+from vibewhl.fx.effects import _rbj_section_coeffs, _timevarying_biquad_run
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
 from vibewhl.theory.harmony import note_to_midi
 
@@ -479,6 +480,18 @@ def _design_sfz_biquad(fil_type: str, cutoff_hz: float, resonance_db: float) -> 
     return np.vstack([sos, sos]) if ft == "lpf_4p" else sos
 
 
+_SFZ_FILTER_SPEC: dict[str, tuple[int, int]] = {
+    "lpf_1p": (3, 1),
+    "hpf_1p": (4, 1),
+    "lpf_2p": (0, 1),
+    "lpf_4p": (0, 2),
+    "hpf_2p": (1, 1),
+    "hpf_4p": (1, 2),
+    "bpf_2p": (2, 1),
+    "brf_2p": (5, 1),
+}
+
+
 def _apply_sfz_filter(
     seg: np.ndarray,
     *,
@@ -487,26 +500,34 @@ def _apply_sfz_filter(
     resonance_db: float,
     cutoff_curve_hz: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Apply static or smoothly block-modulated SFZ filter to stereo `(2, N)` segment."""
-    if cutoff_curve_hz is None or (float(np.max(cutoff_curve_hz) - np.min(cutoff_curve_hz)) < 1.0):
+    """Apply static or per-sample time-varying SFZ filter to stereo `(2, N)` segment."""
+    if seg.shape[1] == 0:
+        return seg
+    if (
+        cutoff_curve_hz is None
+        or cutoff_curve_hz.size == 0
+        or (float(np.max(cutoff_curve_hz) - np.min(cutoff_curve_hz)) < 1.0)
+    ):
         fc = float(cutoff_curve_hz[0]) if cutoff_curve_hz is not None and cutoff_curve_hz.size > 0 else cutoff_hz
         sos = _design_sfz_biquad(fil_type, fc, resonance_db)
         return signal.sosfilt(sos, seg, axis=1).astype(np.float32)
 
     n = seg.shape[1]
-    block = 256
-    out = np.zeros_like(seg)
-    sos_init = _design_sfz_biquad(fil_type, float(cutoff_curve_hz[0]), resonance_db)
-    zi = np.zeros((sos_init.shape[0], 2, 2), dtype=np.float64)
-    for pos in range(0, n, block):
-        end = min(n, pos + block)
-        fc = float(cutoff_curve_hz[min(pos + (end - pos) // 2, cutoff_curve_hz.size - 1)])
-        sos = _design_sfz_biquad(fil_type, fc, resonance_db)
-        y_l, zi[:, 0, :] = signal.sosfilt(sos, seg[0, pos:end].astype(np.float64), zi=zi[:, 0, :])
-        y_r, zi[:, 1, :] = signal.sosfilt(sos, seg[1, pos:end].astype(np.float64), zi=zi[:, 1, :])
-        out[0, pos:end] = y_l.astype(np.float32)
-        out[1, pos:end] = y_r.astype(np.float32)
-    return out
+    fc_curve = np.asarray(cutoff_curve_hz, dtype=np.float64).reshape(-1)
+    if fc_curve.size < n:
+        fc_curve = np.pad(fc_curve, (0, n - fc_curve.size), mode="edge")
+    elif fc_curve.size > n:
+        fc_curve = fc_curve[:n]
+    fc_curve = np.clip(fc_curve, 25.0, SAMPLE_RATE * 0.45)
+    q_val = float(np.clip(0.7071 * (10.0 ** (max(0.0, resonance_db) / 20.0)), 0.5, 12.0))
+
+    kind, nsec = _SFZ_FILTER_SPEC.get(fil_type.lower(), (0, 1))
+    coeffs = _rbj_section_coeffs(fc_curve, kind, q_val)
+    if nsec == 2:
+        stacked = tuple(np.vstack([c, c]) for c in coeffs)
+    else:
+        stacked = tuple(c[np.newaxis, :] for c in coeffs)
+    return _timevarying_biquad_run(seg, stacked).astype(np.float32)
 
 
 def _eval_amp_velcurve(vel: int, velcurve: dict[int, float]) -> float:
