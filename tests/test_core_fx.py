@@ -1,3 +1,6 @@
+import importlib
+import logging
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -209,3 +212,45 @@ def test_multiband_sidechain_duck_preserves_out_of_band() -> None:
     # Low band must be noticeably ducked while 4 kHz band stays intact
     assert sub_after < sub_before * 0.6
     assert abs(hi_after - hi_before) / hi_before < 0.05
+
+
+def test_package_attaches_single_null_handler() -> None:
+    import vibewhl
+
+    pkg_logger = logging.getLogger("vibewhl")
+    null_handlers = [h for h in pkg_logger.handlers if isinstance(h, logging.NullHandler)]
+    assert len(null_handlers) >= 1
+
+    before_count = len(null_handlers)
+    importlib.reload(vibewhl)
+    after_count = sum(1 for h in pkg_logger.handlers if isinstance(h, logging.NullHandler))
+    assert after_count == before_count
+
+
+def test_master_bus_logs_tolerance_notice_at_debug_without_user_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from vibewhl.fx.master import master_bus
+
+    # Quiet 1.0s stereo tone with an unachievable target_lufs above ceiling_dbtp
+    t = np.arange(SAMPLE_RATE, dtype=np.float32) / SAMPLE_RATE
+    quiet = 1e-3 * np.sin(2.0 * np.pi * 440.0 * t)
+    buf = AudioBuffer(np.vstack([quiet, quiet]))
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="vibewhl.fx.master"),
+        warnings.catch_warnings(record=True) as caught,
+    ):
+        warnings.simplefilter("always")
+        out = master_bus(buf, target_lufs=-10.0, ceiling_dbtp=-20.0)
+
+    assert out.shape == buf.shape
+    user_warnings = [w for w in caught if issubclass(w.category, UserWarning)]
+    assert user_warnings == []
+
+    debug_records = [
+        r
+        for r in caplog.records
+        if r.name == "vibewhl.fx.master" and r.levelno == logging.DEBUG
+    ]
+    assert any("master_bus could not reach target" in r.getMessage() for r in debug_records)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import warnings
+import logging
 from dataclasses import dataclass
 
 import numpy as np
@@ -21,6 +21,8 @@ from pedalboard import (
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -454,11 +456,12 @@ def master_bus(
         best_err = abs(target_lufs - _lufs_of(best_buf))
 
     if best_err > tolerance_lufs:
-        warnings.warn(
-            f"master_bus could not reach target {target_lufs} LUFS within "
-            f"{tolerance_lufs} LU (best err {best_err:.2f} LU) under ceiling "
-            f"{ceiling_dbtp} dBTP; returning closest achievable result",
-            UserWarning,
-            stacklevel=2,
+        logger.debug(
+            "master_bus could not reach target %s LUFS within %s LU "
+            "(best err %.2f LU) under ceiling %s dBTP; returning closest achievable result",
+            target_lufs,
+            tolerance_lufs,
+            best_err,
+            ceiling_dbtp,
         )
     return best_buf

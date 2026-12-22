@@ -1,7 +1,12 @@
 """vibewhl: Headless pure-Python agentic DAW and procedural SFX engine."""
 
+import logging
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
+
+_logger = logging.getLogger("vibewhl")
+if not any(isinstance(h, logging.NullHandler) for h in _logger.handlers):
+    _logger.addHandler(logging.NullHandler())
 
 # ADR 0005: Import dawdreamer before any module that loads numba/librosa
 # to prevent LLVM runtime symbol clashes (SIGSEGV) on Linux.
