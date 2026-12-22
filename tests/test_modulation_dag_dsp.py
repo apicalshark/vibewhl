@@ -1463,3 +1463,102 @@ def test_delay_varying_delay_seconds_preserves_history_and_mix_feedback() -> Non
     assert float(out_cd.data[0, 10]) == pytest.approx(0.4, abs=1e-5)
     assert float(out_cd.data[0, 3010]) == pytest.approx(0.6, abs=1e-5)
     assert float(out_cd.data[0, 6010]) == pytest.approx(0.4 * 0.25, abs=1e-5)
+
+
+def test_timeline_beats_to_seconds_array_parity_and_sliced_smooth_automation() -> None:
+    timelines = [
+        # Constant BPM fast path
+        Timeline(bpm=128.0),
+        # Linear tempo ramps (accelerando, flat, near-flat < 1e-6, ritardando)
+        Timeline(
+            bpm=100.0,
+            tempo_points=[
+                (0.0, 100.0),
+                (4.0, 140.0),
+                (8.0, 140.0),
+                (12.0, 140.0 + 5e-7),
+                (16.0, 90.0),
+            ],
+        ),
+        # Tempo steps (coincident knots)
+        Timeline(
+            bpm=120.0,
+            tempo_points=[
+                (0.0, 120.0),
+                (4.0, 120.0),
+                (4.0, 150.0),
+                (8.0, 150.0),
+                (8.0, 96.0),
+                (12.0, 96.0),
+            ],
+        ),
+        # Tempo points starting after beat 0.0 (implicit initial knot)
+        Timeline(bpm=110.0, tempo_points=[(4.0, 130.0), (10.0, 105.0)]),
+        # Single tempo point at beat 0.0
+        Timeline(bpm=120.0, tempo_points=[(0.0, 135.0)]),
+    ]
+
+    sample_beats = np.concatenate(
+        [
+            np.array([-2.5, -1e-6, 0.0, 1e-9, 4.0, 8.0, 12.0, 16.0, 20.0, 32.5]),
+            np.linspace(-1.0, 24.0, 513, dtype=np.float64),
+        ]
+    )
+
+    for tl in timelines:
+        # Empty array handling
+        empty = tl.beats_to_seconds_array(np.array([], dtype=np.float64))
+        assert empty.dtype == np.float64
+        assert empty.shape == (0,)
+
+        vec = tl.beats_to_seconds_array(sample_beats)
+        ref = np.array([tl.beats_to_seconds(float(b)) for b in sample_beats], dtype=np.float64)
+        assert vec.dtype == np.float64
+        assert vec.shape == sample_beats.shape
+        assert np.allclose(vec, ref, rtol=0.0, atol=1e-12)
+
+        # Round-trip consistency with seconds_to_beats_array for non-negative beats
+        pos_beats = sample_beats[sample_beats >= 0.0]
+        roundtrip = tl.seconds_to_beats_array(tl.beats_to_seconds_array(pos_beats))
+        assert np.allclose(roundtrip, pos_beats, rtol=1e-11, atol=1e-11)
+
+    # Sliced (and shifted) smooth AutomationLane.evaluate parity on tempo-ramped and stepped timelines
+    for tl_base in timelines[1:3]:
+        tl = tl_base.model_copy(update={"sample_rate": 2000})
+        lane = AutomationLane.from_pairs(
+            [(0.0, -12.0), (3.5, 0.0), (9.0, -6.0), (16.0, 3.0)],
+            curve="smooth",
+        )
+        sliced = lane.slice(2.0, 14.0, timeline=tl)
+        # Also shift the sliced lane to exercise non-zero shift in _uniform_smooth_shift()
+        shifted = AutomationLane(
+            points=[
+                type(p)(beat=p.beat + 1.5, value=p.value)
+                for p in sliced.points
+            ],
+            curve=sliced.curve,
+            _smooth_source=sliced._smooth_source,
+            _smooth_points_snapshot=sliced._smooth_points_snapshot,
+        )
+
+        for candidate, expected_shift in ((sliced, 0.0), (shifted, 1.5)):
+            n = tl.beats_to_samples(16.0)
+            actual = candidate.evaluate(tl, n)
+
+            # Scalar reference matching the original per-sample implementation
+            assert candidate._smooth_source is not None
+            orig_pts, win_start, win_end = candidate._smooth_source
+            sr = float(tl.sample_rate)
+            idx = np.arange(n, dtype=np.float64)
+            b_local = tl.seconds_to_beats_array(idx / sr)
+            b_orig = np.clip(b_local - expected_shift + win_start, win_start, win_end)
+            x_orig_ref = np.array(
+                [tl.beats_to_seconds(float(b)) * sr for b in b_orig],
+                dtype=np.float64,
+            )
+            expected = AutomationLane._eval_smooth_at_positions(orig_pts, tl, x_orig_ref)
+
+            assert actual.dtype == np.float32
+            assert actual.shape == (n,)
+            assert np.allclose(actual, expected, rtol=0.0, atol=1e-6)
+

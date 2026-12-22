@@ -107,10 +107,7 @@ class AutomationLane:
                 else:
                     b_local = timeline.seconds_to_beats_array(idx / sr)
                     b_orig = np.clip(b_local - shift + win_start, win_start, win_end)
-                    x_orig = np.array(
-                        [timeline.beats_to_seconds(float(b)) * sr for b in b_orig],
-                        dtype=np.float64,
-                    )
+                    x_orig = timeline.beats_to_seconds_array(b_orig) * sr
                 return self._eval_smooth_at_positions(orig_pts, timeline, x_orig)
 
         pts = sorted(self.points, key=lambda p: p.beat)

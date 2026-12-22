@@ -321,6 +321,51 @@ class Timeline(BaseModel):
             out[pos] = res
         return out
 
+    def beats_to_seconds_array(self, beats: np.ndarray) -> np.ndarray:
+        """Vectorized :meth:`beats_to_seconds` returning ``float64`` seconds."""
+        b = np.asarray(beats, dtype=np.float64)
+        if not self.tempo_points:
+            return b * self.seconds_per_beat
+        beat_knots, bpm_knots, cum_sec = self._get_tempo_cache()
+        bk = np.asarray(beat_knots, dtype=np.float64)
+        bp = np.asarray(bpm_knots, dtype=np.float64)
+        cs = np.asarray(cum_sec, dtype=np.float64)
+        out = np.empty_like(b, dtype=np.float64)
+        neg = b <= 0.0
+        if np.any(neg):
+            out[neg] = b[neg] * self.seconds_per_beat
+        pos = ~neg
+        if np.any(pos):
+            bp_in = b[pos]
+            idx = np.maximum(np.searchsorted(bk, bp_in, side="right") - 1, 0)
+            b0 = bk[idx]
+            bpm0 = bp[idx]
+            sec = cs[idx]
+            seg_len = bp_in - b0
+            res = sec + seg_len * (60.0 / bpm0)
+            has_next = (idx + 1 < len(bk)) & (seg_len > 0.0)
+            if np.any(has_next):
+                hi = idx[has_next] + 1
+                b0_h = b0[has_next]
+                bpm0_h = bpm0[has_next]
+                seg_h = seg_len[has_next]
+                frac = seg_h / np.maximum(1e-9, bk[hi] - b0_h)
+                bpm_end = bpm0_h + frac * (bp[hi] - bpm0_h)
+                is_ramp = np.abs(bpm_end - bpm0_h) >= 1e-6
+                if np.any(is_ramp):
+                    ramp_idx = np.flatnonzero(has_next)[is_ramp]
+                    bpm0_r = bpm0_h[is_ramp]
+                    bpm_end_r = bpm_end[is_ramp]
+                    res[ramp_idx] = (
+                        sec[ramp_idx]
+                        + seg_h[is_ramp]
+                        * 60.0
+                        * np.log(bpm_end_r / bpm0_r)
+                        / (bpm_end_r - bpm0_r)
+                    )
+            out[pos] = res
+        return out
+
     def samples_to_beats(self, samples: float) -> float:
         return self.seconds_to_beats(float(samples) / float(self.sample_rate))
 
