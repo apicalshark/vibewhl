@@ -8,13 +8,29 @@ import os
 import shutil
 import uuid
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import httpx
 from platformdirs import user_data_dir
 
 BANK_MANIFEST_FILENAME = ".vibewhl-bank.json"
+
+
+@dataclass(frozen=True)
+class ProgressEvent:
+    """Progress update emitted during asset download or archive extraction."""
+
+    phase: Literal["download", "extract"]
+    asset: str
+    completed: int
+    total: int | None = None
+    done: bool = False
+
+
+ProgressCallback = Callable[[ProgressEvent], None]
 
 
 @dataclass(frozen=True)
@@ -737,17 +753,39 @@ def _download_atomic(
     sha256: str | None = None,
     mirrors: tuple[str, ...] = (),
     timeout: float = 120.0,
+    on_progress: ProgressCallback | None = None,
+    asset_name: str | None = None,
 ) -> tuple[Path, str]:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
     candidates = (url, *mirrors)
     last_error: Exception | None = None
+    label = asset_name or dest.name
 
     for candidate in candidates:
         hasher = hashlib.sha256()
         try:
             with httpx.stream("GET", candidate, follow_redirects=True, timeout=timeout) as resp:
                 resp.raise_for_status()
+                total: int | None = None
+                raw_len = resp.headers.get("content-length")
+                if raw_len is not None:
+                    try:
+                        parsed = int(raw_len)
+                        if parsed > 0:
+                            total = parsed
+                    except ValueError:
+                        total = None
+                if on_progress is not None:
+                    on_progress(
+                        ProgressEvent(
+                            phase="download",
+                            asset=label,
+                            completed=0,
+                            total=total,
+                            done=False,
+                        )
+                    )
                 written = 0
                 with tmp.open("wb") as fh:
                     for chunk in resp.iter_bytes(chunk_size=65536):
@@ -755,6 +793,16 @@ def _download_atomic(
                             fh.write(chunk)
                             hasher.update(chunk)
                             written += len(chunk)
+                            if on_progress is not None:
+                                on_progress(
+                                    ProgressEvent(
+                                        phase="download",
+                                        asset=label,
+                                        completed=written,
+                                        total=total,
+                                        done=False,
+                                    )
+                                )
             if written < min_bytes:
                 raise RuntimeError(
                     f"Downloaded asset from {candidate} is too small ({written} bytes < {min_bytes} bytes)."
@@ -765,6 +813,16 @@ def _download_atomic(
                     f"SHA-256 mismatch for {candidate}: expected {sha256.lower()}, got {digest}."
                 )
             tmp.replace(dest)
+            if on_progress is not None:
+                on_progress(
+                    ProgressEvent(
+                        phase="download",
+                        asset=label,
+                        completed=written,
+                        total=total,
+                        done=True,
+                    )
+                )
             return dest, digest
         except (httpx.HTTPError, OSError, RuntimeError) as exc:
             last_error = exc
@@ -775,16 +833,32 @@ def _download_atomic(
     raise last_error
 
 
-def _extract_zip_safe(zip_path: Path, dest_dir: Path) -> None:
+def _extract_zip_safe(
+    zip_path: Path,
+    dest_dir: Path,
+    *,
+    on_progress: ProgressCallback | None = None,
+    asset_name: str | None = None,
+) -> None:
     """Extract a zip archive while rejecting path-traversal (zip-slip) entries."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     resolved_root = dest_dir.resolve()
+    label = asset_name or zip_path.name
     with zipfile.ZipFile(zip_path, "r") as zf:
-        for info in zf.infolist():
+        members = zf.infolist()
+        for info in members:
             target = (resolved_root / info.filename).resolve()
             if not target.is_relative_to(resolved_root):
                 raise RuntimeError(f"Unsafe path in zip archive '{zip_path.name}': {info.filename}")
-        zf.extractall(resolved_root)
+        if on_progress is None:
+            zf.extractall(resolved_root)
+            return
+        total = len(members)
+        on_progress(ProgressEvent(phase="extract", asset=label, completed=0, total=total, done=False))
+        for idx, info in enumerate(members, start=1):
+            zf.extract(info, resolved_root)
+            on_progress(ProgressEvent(phase="extract", asset=label, completed=idx, total=total, done=False))
+        on_progress(ProgressEvent(phase="extract", asset=label, completed=total, total=total, done=True))
 
 
 def _read_bank_manifest(bank_dir: Path) -> dict[str, str] | None:
@@ -815,6 +889,7 @@ def ensure_soundfont(
     *,
     cache_dir: str | Path | None = None,
     force: bool = False,
+    on_progress: ProgressCallback | None = None,
 ) -> Path:
     """Ensure a named General MIDI SoundFont is cached locally and verified."""
     if name not in SOUNDFONT_REGISTRY:
@@ -837,6 +912,8 @@ def ensure_soundfont(
         min_bytes=spec.min_bytes,
         sha256=spec.sha256,
         mirrors=spec.mirrors,
+        on_progress=on_progress,
+        asset_name=name,
     )
     return path
 
@@ -845,9 +922,15 @@ def ensure_studio_soundfont(
     *,
     cache_dir: str | Path | None = None,
     force: bool = False,
+    on_progress: ProgressCallback | None = None,
 ) -> Path:
     """Ensure the high-resolution studio SoundFont (`SGM-V2.01.sf2`) is cached locally."""
-    return ensure_soundfont(STUDIO_SOUNDFONT, cache_dir=cache_dir, force=force)
+    return ensure_soundfont(
+        STUDIO_SOUNDFONT,
+        cache_dir=cache_dir,
+        force=force,
+        on_progress=on_progress,
+    )
 
 
 def ensure_sfz_bank(
@@ -855,6 +938,7 @@ def ensure_sfz_bank(
     *,
     cache_dir: str | Path | None = None,
     force: bool = False,
+    on_progress: ProgressCallback | None = None,
 ) -> Path:
     """Ensure a curated, version-locked multi-sample SFZ bank is downloaded and extracted locally."""
     if name not in SFZ_BANK_REGISTRY:
@@ -878,6 +962,8 @@ def ensure_sfz_bank(
                 sha256=spec.sha256,
                 mirrors=spec.mirrors,
                 timeout=300.0,
+                on_progress=on_progress,
+                asset_name=name,
             )
     else:
         _, digest = _download_atomic(
@@ -887,11 +973,13 @@ def ensure_sfz_bank(
             sha256=spec.sha256,
             mirrors=spec.mirrors,
             timeout=300.0,
+            on_progress=on_progress,
+            asset_name=name,
         )
 
     if bank_dir.exists():
         shutil.rmtree(bank_dir)
-    _extract_zip_safe(zip_path, bank_dir)
+    _extract_zip_safe(zip_path, bank_dir, on_progress=on_progress, asset_name=name)
     if zip_path.exists():
         zip_path.unlink()
 
@@ -912,6 +1000,7 @@ def ensure_ir(
     *,
     cache_dir: str | Path | None = None,
     force: bool = False,
+    on_progress: ProgressCallback | None = None,
 ) -> Path:
     """Ensure a curated on-demand OpenAIR convolution impulse response WAV is cached locally."""
     if name not in IR_REGISTRY:
@@ -946,6 +1035,8 @@ def ensure_ir(
             min_bytes=spec.min_bytes,
             sha256=spec.sha256,
             mirrors=spec.mirrors,
+            on_progress=on_progress,
+            asset_name=name,
         )
         if not valid_audio(candidate):
             raise RuntimeError(f"Downloaded OpenAIR IR '{name}' is not a decodable mono/stereo/true-stereo audio file.")

@@ -133,9 +133,12 @@ vibewhl banks
 # List curated genre production palettes (orchestral, rock, jazz_lofi, electronic, etc.)
 vibewhl genres
 
-# Download a SoundFont2 or multi-sample SFZ bank into ./soundbanks/
+# Download a SoundFont2, multi-sample SFZ bank, or OpenAIR IR into the resolved soundbanks directory
+# (precedence: --dir > VIBEWHL_ASSETS_DIR > existing ./soundbanks/ > OS user data dir)
+vibewhl fetch-assets                              # defaults to generaluser-gs
 vibewhl fetch-assets --soundfont generaluser-gs
 vibewhl fetch-assets --sfz sso
+vibewhl fetch-assets --ir openair-york-minster
 
 # Download all curated SFZ banks for a genre palette
 vibewhl fetch-genre orchestral
@@ -143,7 +146,7 @@ vibewhl fetch-genre orchestral
 
 ### Soundbank Storage & Version Locking
 
-Downloaded SF2 and SFZ soundbanks are pinned to immutable commit SHAs / release tags with SHA-256 verification and versioned `.vibewhl-bank.json` manifests. Storage follows a predictable precedence chain (and never uses `~/.cache/`):
+Downloaded SF2, SFZ, and OpenAIR IR assets are pinned to immutable commit SHAs / release tags with SHA-256 verification and versioned `.vibewhl-bank.json` manifests. Storage follows a predictable precedence chain (and never uses `~/.cache/`):
 
 1. Explicit `--dir` / `assets_dir=` argument
 2. `VIBEWHL_ASSETS_DIR` environment variable

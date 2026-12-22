@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from vibewhl.assets import ensure_sfz_bank
+from vibewhl.assets import ProgressCallback, ensure_sfz_bank
 from vibewhl.core.session import Session
 from vibewhl.fx.chain import FXChain
 
@@ -122,11 +122,17 @@ def ensure_genre_banks(
     *,
     cache_dir: str | Path | None = None,
     force: bool = False,
+    on_progress: ProgressCallback | None = None,
 ) -> dict[str, Path]:
     """Download and cache all curated SFZ banks for `genre`."""
     pal = get_genre_palette(genre)
     return {
-        bank: ensure_sfz_bank(bank, cache_dir=cache_dir, force=force)
+        bank: ensure_sfz_bank(
+            bank,
+            cache_dir=cache_dir,
+            force=force,
+            on_progress=on_progress,
+        )
         for bank in pal.sfz_banks
     }
 
