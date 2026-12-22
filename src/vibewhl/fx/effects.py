@@ -104,6 +104,8 @@ def _get_jit_kernel(fn):
     if cached is not None:
         return cached
     try:
+        # ADR 0005: Import dawdreamer before numba to prevent Linux LLVM SIGSEGV.
+        import dawdreamer as _dawdreamer  # noqa: F401
         import numba
     except ImportError:
         _JIT_KERNEL_CACHE[key] = fn

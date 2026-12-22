@@ -7,11 +7,9 @@ import json
 import os
 import shutil
 import uuid
-import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
-import httpx
 from platformdirs import user_data_dir
 
 BANK_MANIFEST_FILENAME = ".vibewhl-bank.json"
@@ -739,6 +737,8 @@ def _download_atomic(
     timeout: float = 120.0,
 ) -> tuple[Path, str]:
     dest.parent.mkdir(parents=True, exist_ok=True)
+    import httpx
+
     tmp = dest.with_suffix(dest.suffix + ".part")
     candidates = (url, *mirrors)
     last_error: Exception | None = None
@@ -777,6 +777,8 @@ def _download_atomic(
 
 def _extract_zip_safe(zip_path: Path, dest_dir: Path) -> None:
     """Extract a zip archive while rejecting path-traversal (zip-slip) entries."""
+    import zipfile
+
     dest_dir.mkdir(parents=True, exist_ok=True)
     resolved_root = dest_dir.resolve()
     with zipfile.ZipFile(zip_path, "r") as zf:

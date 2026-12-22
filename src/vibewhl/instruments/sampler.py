@@ -6,6 +6,8 @@ from collections.abc import Sequence
 from itertools import pairwise
 from pathlib import Path
 
+# ADR 0005: Import dawdreamer before librosa/numba to prevent Linux LLVM SIGSEGV.
+import dawdreamer as _dawdreamer  # noqa: F401
 import librosa
 import numpy as np
 import soxr

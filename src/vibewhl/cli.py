@@ -6,25 +6,7 @@ import platform
 from pathlib import Path
 from typing import Annotated
 
-import dawdreamer as daw
-import pedalboard as pb
 import typer
-
-from vibewhl.assets import (
-    DEFAULT_SOUNDFONT,
-    ensure_sfz_bank,
-    ensure_soundfont,
-    get_assets_dir,
-    list_soundbanks,
-    list_starter_sfz,
-)
-from vibewhl.core.buffer import SAMPLE_RATE
-from vibewhl.instruments._vendor import meltysynth
-from vibewhl.instruments.genres import (
-    GENRE_PALETTES,
-    ensure_genre_banks,
-    get_genre_palette,
-)
 
 app = typer.Typer(
     name="vibewhl",
@@ -36,12 +18,18 @@ app = typer.Typer(
 @app.command()
 def doctor() -> None:
     """Verify native DSP wheels, Faust JIT, and asset cache health."""
+    import dawdreamer as daw
+    import pedalboard as pb
+
+    from vibewhl.assets import get_assets_dir, list_starter_sfz
+    from vibewhl.core.buffer import SAMPLE_RATE
+    from vibewhl.core.faust_util import make_faust_processor_quiet
+    from vibewhl.instruments._vendor import meltysynth
+
     typer.echo(f"Python:       {platform.python_version()} ({platform.platform()})")
     typer.echo(f"Sample Rate:  {SAMPLE_RATE} Hz (canonical stereo float32)")
     typer.echo(f"Pedalboard:   {pb.__version__} (BrickwallLimiter={hasattr(pb, 'BrickwallLimiter')})")
     typer.echo(f"MeltySynth:   vendored MIT (Synthesizer={hasattr(meltysynth, 'Synthesizer')})")
-
-    from vibewhl.core.faust_util import make_faust_processor_quiet
 
     engine = daw.RenderEngine(SAMPLE_RATE, 512)
     proc = make_faust_processor_quiet(engine, "doctor_check")
@@ -57,12 +45,14 @@ def doctor() -> None:
 
 @app.command("fetch-assets")
 def fetch_assets(
-    soundfont: Annotated[str | None, typer.Option(help="Named SF2 SoundFont from registry.")] = DEFAULT_SOUNDFONT,
+    soundfont: Annotated[str | None, typer.Option(help="Named SF2 SoundFont from registry.")] = "generaluser-gs",
     sfz: Annotated[str | None, typer.Option(help="Named SFZ bank (sso, vsco2-ce, salamander-piano).")] = None,
     directory: Annotated[Path | None, typer.Option("--dir", help="Target soundbanks directory (default: ./soundbanks or VIBEWHL_ASSETS_DIR).")] = None,
     force: Annotated[bool, typer.Option(help="Force re-download even if already present.")] = False,
 ) -> None:
     """Download curated SF2 SoundFont and/or SFZ soundbanks into a local soundbanks directory."""
+    from vibewhl.assets import ensure_sfz_bank, ensure_soundfont
+
     if sfz:
         bank_dir = ensure_sfz_bank(sfz, cache_dir=directory, force=force)
         n_sfz = len(list(bank_dir.rglob("*.sfz")))
@@ -77,6 +67,8 @@ def banks(
     directory: Annotated[Path | None, typer.Option("--dir", help="Soundbanks directory to inspect.")] = None,
 ) -> None:
     """List bundled starter SFZ patches and registered downloadable SF2/SFZ soundbanks."""
+    from vibewhl.assets import list_soundbanks
+
     for key, info in list_soundbanks(cache_dir=directory).items():
         status = "READY" if info["cached"] else "available"
         typer.echo(f"{key:32s} [{status:9s}] {info['license']}")
@@ -85,6 +77,8 @@ def banks(
 @app.command()
 def genres() -> None:
     """List curated music-genre soundbank & production palettes."""
+    from vibewhl.instruments.genres import GENRE_PALETTES
+
     for name, g in GENRE_PALETTES.items():
         typer.echo(f"{name:15s} | SFZ: {', '.join(g.sfz_banks)} | Synths: {', '.join(g.synths) or 'none'}")
         typer.echo(f"{'':15s} | Target: {g.target_lufs} LUFS, Groove: {g.default_groove} — {g.description}")
@@ -97,6 +91,8 @@ def fetch_genre(
     force: Annotated[bool, typer.Option(help="Force re-download even if already present.")] = False,
 ) -> None:
     """Download all curated SFZ soundbanks for a music genre into the local soundbanks directory."""
+    from vibewhl.instruments.genres import ensure_genre_banks, get_genre_palette
+
     pal = get_genre_palette(genre)
     paths = ensure_genre_banks(genre, cache_dir=directory, force=force)
     typer.echo(f"Ready genre '{pal.name}' ({len(paths)} SFZ banks):")

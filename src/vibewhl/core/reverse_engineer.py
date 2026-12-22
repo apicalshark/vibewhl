@@ -31,6 +31,8 @@ def analyze_reference_timbre(buf: AudioBuffer | np.ndarray, *, sample_rate: int 
     `librosa` is imported lazily inside this function to respect vibewhl's import-order
     guardrail (`dawdreamer` must be imported before `numba`/`librosa`).
     """
+    # ADR 0005: Import dawdreamer before librosa/numba to prevent Linux LLVM SIGSEGV.
+    import dawdreamer as _dawdreamer  # noqa: F401
     import librosa
 
     data = (buf.data if isinstance(buf, AudioBuffer) else np.asarray(buf, dtype=np.float32)).astype(np.float32, copy=False)
