@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import re
 import zipfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -400,21 +401,26 @@ def test_cli_progress_reporter_tty_and_non_tty_modes() -> None:
     ]
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
 def test_help_text_matches_get_assets_dir_precedence() -> None:
     help_assets = runner.invoke(cli.app, ["fetch-assets", "--help"])
     assert help_assets.exit_code == 0
-    assert "--ir" in help_assets.output
-    assert "--quiet" in help_assets.output
-    assert "-q" in help_assets.output
-    assert "[default: generaluser-gs]" not in help_assets.output
-    assert "VIBEWHL_ASSETS_DIR" in help_assets.output
-    assert "./soundbanks" in help_assets.output
-    assert "OS user data dir" in help_assets.output
+    assets_out = _ANSI_RE.sub("", help_assets.output)
+    assert "--ir" in assets_out
+    assert "--quiet" in assets_out
+    assert "-q" in assets_out
+    assert "[default: generaluser-gs]" not in assets_out
+    assert "VIBEWHL_ASSETS_DIR" in assets_out
+    assert "./soundbanks" in assets_out
+    assert "OS user data dir" in assets_out
 
     help_genre = runner.invoke(cli.app, ["fetch-genre", "--help"])
     assert help_genre.exit_code == 0
-    assert "--quiet" in help_genre.output
-    assert "-q" in help_genre.output
-    assert "VIBEWHL_ASSETS_DIR" in help_genre.output
-    assert "./soundbanks" in help_genre.output
-    assert "OS user data dir" in help_genre.output
+    genre_out = _ANSI_RE.sub("", help_genre.output)
+    assert "--quiet" in genre_out
+    assert "-q" in genre_out
+    assert "VIBEWHL_ASSETS_DIR" in genre_out
+    assert "./soundbanks" in genre_out
+    assert "OS user data dir" in genre_out
