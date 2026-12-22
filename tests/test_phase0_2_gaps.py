@@ -270,3 +270,143 @@ def test_circus_rave_benchmark_uses_native_audioclip_and_atomic_render() -> None
     assert "TemporaryDirectory" not in src
     assert "sfx_front: list[AudioClip]" in src
     assert "clips=sfx_front" in src
+
+
+def _reference_apply_ir_fftconvolve(
+    buf: AudioBuffer,
+    ir: np.ndarray,
+    *,
+    hp_hz: float,
+    lp_hz: float,
+) -> np.ndarray:
+    from scipy.signal import butter, fftconvolve, sosfilt
+
+    n = buf.num_samples
+    if n == 0 or ir.shape[1] == 0:
+        return np.zeros((2, n), dtype=np.float32)
+    if ir.ndim == 2 and ir.shape[0] == 4:
+        wet_l = fftconvolve(buf.data[0], ir[0], mode="full")[:n] + fftconvolve(buf.data[1], ir[2], mode="full")[:n]
+        wet_r = fftconvolve(buf.data[0], ir[1], mode="full")[:n] + fftconvolve(buf.data[1], ir[3], mode="full")[:n]
+    else:
+        wet_l = fftconvolve(buf.data[0], ir[0], mode="full")[:n]
+        wet_r = fftconvolve(buf.data[1], ir[1], mode="full")[:n]
+    wet_arr = np.vstack([wet_l, wet_r]).astype(np.float32)
+    if hp_hz > 20.0:
+        sos_hp = butter(2, min(hp_hz, SAMPLE_RATE * 0.45), btype="high", fs=SAMPLE_RATE, output="sos")
+        wet_arr[0] = sosfilt(sos_hp, wet_arr[0]).astype(np.float32)
+        wet_arr[1] = sosfilt(sos_hp, wet_arr[1]).astype(np.float32)
+    if lp_hz < SAMPLE_RATE * 0.45:
+        sos_lp = butter(2, lp_hz, btype="low", fs=SAMPLE_RATE, output="sos")
+        wet_arr[0] = sosfilt(sos_lp, wet_arr[0]).astype(np.float32)
+        wet_arr[1] = sosfilt(sos_lp, wet_arr[1]).astype(np.float32)
+    return wet_arr
+
+
+def test_convolve_reverb_batched_fft_parity_presets_and_filters() -> None:
+    from vibewhl.fx.reverb import _apply_ir, convolve_reverb, generate_ir
+
+    rng = np.random.default_rng(42)
+
+    # Zero-length input edge case for both convolve_reverb and _apply_ir.
+    empty = AudioBuffer.silence(0)
+    assert convolve_reverb(empty, preset="tight_room").num_samples == 0
+    assert _apply_ir(empty, generate_ir("tight_room", true_stereo=True), hp_hz=250.0, lp_hz=7500.0).shape == (2, 0)
+
+    # Built-in presets across 4ch true-stereo / 2ch dual-mono, varying lengths, and filter bypass thresholds.
+    cases = [
+        ("tight_room", True, 1009, 250.0, 7500.0),
+        ("tight_room", False, 1009, 20.0, SAMPLE_RATE * 0.45),
+        ("concert_hall", True, 4096, 20.0, 7500.0),
+        ("concert_hall", False, 2048, 250.0, SAMPLE_RATE * 0.45),
+    ]
+    for preset, true_stereo, n_samples, hp_hz, lp_hz in cases:
+        buf = AudioBuffer((rng.standard_normal((2, n_samples)) * 0.25).astype(np.float32))
+        ir = generate_ir(preset, true_stereo=true_stereo)
+        ref_wet = _reference_apply_ir_fftconvolve(buf, ir, hp_hz=hp_hz, lp_hz=lp_hz)
+        ref_out = (0.8 * buf.data + 0.35 * ref_wet).astype(np.float32)
+
+        actual = convolve_reverb(
+            buf,
+            preset=preset,
+            wet=0.35,
+            dry=0.8,
+            hp_hz=hp_hz,
+            lp_hz=lp_hz,
+            true_stereo=true_stereo,
+        )
+        assert actual.shape == (2, n_samples)
+        max_diff = float(np.max(np.abs(actual.data - ref_out)))
+        assert max_diff < 1e-5, (
+            f"Parity mismatch for preset={preset}, true_stereo={true_stereo}, "
+            f"n={n_samples}, hp={hp_hz}, lp={lp_hz}: max_abs_diff={max_diff:.3e}"
+        )
+
+
+def test_convolve_reverb_batched_fft_parity_custom_ir_files(tmp_path: Path) -> None:
+    import soundfile as sf
+
+    from vibewhl.fx.reverb import _load_ir_channels, convolve_reverb
+
+    rng = np.random.default_rng(99)
+    buf = AudioBuffer((rng.standard_normal((2, 3001)) * 0.3).astype(np.float32))
+
+    for channels in (2, 4):
+        ir_len = 2500
+        t = np.arange(ir_len, dtype=np.float32) / SAMPLE_RATE
+        env = np.exp(-t * 25.0).astype(np.float32)
+        ir_raw = (rng.standard_normal((ir_len, channels)).astype(np.float32)) * env[:, np.newaxis]
+        ir_file = tmp_path / f"custom_{channels}ch.wav"
+        sf.write(ir_file, ir_raw, SAMPLE_RATE)
+
+        ir_loaded = _load_ir_channels(ir_file)
+        ref_wet = _reference_apply_ir_fftconvolve(buf, ir_loaded, hp_hz=180.0, lp_hz=9000.0)
+        actual = convolve_reverb(buf, ir_path=ir_file, wet=1.0, dry=0.0, hp_hz=180.0, lp_hz=9000.0)
+        max_diff = float(np.max(np.abs(actual.data - ref_wet)))
+        assert max_diff < 1e-5, f"Custom {channels}ch IR mismatch: max_abs_diff={max_diff:.3e}"
+
+
+def test_convolve_reverb_ir_spectrum_cache_and_copy_semantics(monkeypatch) -> None:
+    from vibewhl.fx import reverb
+
+    reverb._generated_ir_spectrum_cached.cache_clear()
+    info0 = reverb._generated_ir_spectrum_cached.cache_info()
+    assert info0.maxsize is not None and info0.maxsize > 0
+
+    rng = np.random.default_rng(123)
+    buf_a = AudioBuffer((rng.standard_normal((2, 2048)) * 0.2).astype(np.float32))
+    buf_b = AudioBuffer((rng.standard_normal((2, 2048)) * 0.2).astype(np.float32))
+    buf_long = AudioBuffer((rng.standard_normal((2, 32768)) * 0.2).astype(np.float32))
+
+    # Ensure convolve_reverb reads _generate_ir_cached directly rather than copying via generate_ir.
+    def _fail_generate_ir(*_args, **_kwargs):
+        raise AssertionError("convolve_reverb should not copy cached IR via generate_ir")
+
+    monkeypatch.setattr(reverb, "generate_ir", _fail_generate_ir)
+
+    out1 = reverb.convolve_reverb(buf_a, preset="tight_room", true_stereo=True)
+    info1 = reverb._generated_ir_spectrum_cached.cache_info()
+    assert info1.misses == 1 and info1.hits == 0
+
+    # Same IR params and buffer length -> spectrum cache hit.
+    out2 = reverb.convolve_reverb(buf_b, preset="tight_room", true_stereo=True)
+    info2 = reverb._generated_ir_spectrum_cached.cache_info()
+    assert info2.misses == 1 and info2.hits == 1
+    assert out1.shape == buf_a.shape and out2.shape == buf_b.shape
+
+    # Different buffer length (new fft_len) -> spectrum cache miss.
+    reverb.convolve_reverb(buf_long, preset="tight_room", true_stereo=True)
+    info3 = reverb._generated_ir_spectrum_cached.cache_info()
+    assert info3.misses == 2 and info3.hits == 1
+
+    # Different preset -> spectrum cache miss.
+    reverb.convolve_reverb(buf_a, preset="studio_plate", true_stereo=True)
+    info4 = reverb._generated_ir_spectrum_cached.cache_info()
+    assert info4.misses == 3 and info4.hits == 1
+
+    # Restore generate_ir and verify caller mutation does not affect cached IR or reverb output.
+    monkeypatch.undo()
+    ir_copy = reverb.generate_ir("tight_room", true_stereo=True)
+    ir_copy[:] = 0.0
+    out1_again = reverb.convolve_reverb(buf_a, preset="tight_room", true_stereo=True)
+    assert np.array_equal(out1.data, out1_again.data)
+
