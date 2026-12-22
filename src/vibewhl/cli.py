@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import platform
+import sys
+import time
 from pathlib import Path
 from typing import Annotated
 
@@ -55,20 +57,90 @@ def doctor() -> None:
     typer.echo(f"Soundbanks:   {assets_dir} (default SF2: {sf_status}, starter SFZ: {len(list_starter_sfz())} offline)")
 
 
+class _TerminalProgress:
+    """Minimal TTY progress renderer for asset downloads."""
+
+    def __init__(self, label: str, *, enabled: bool) -> None:
+        self.label = label
+        self.enabled = enabled
+        self._last_render = 0.0
+        self._rendered = False
+
+    def __call__(self, downloaded: int, total: int | None) -> None:
+        if not self.enabled:
+            return
+        now = time.monotonic()
+        done = total is not None and downloaded >= total
+        if not done and self._rendered and (now - self._last_render) < 0.05:
+            return
+        self._last_render = now
+        self._rendered = True
+        if total and total > 0:
+            pct = min(100.0, (downloaded / total) * 100.0)
+            line = (
+                f"\rDownloading {self.label}: "
+                f"{downloaded / 1e6:.2f} / {total / 1e6:.2f} MB ({pct:5.1f}%)"
+            )
+        else:
+            line = f"\rDownloading {self.label}: {downloaded / 1e6:.2f} MB"
+        sys.stderr.write(line)
+        sys.stderr.flush()
+
+    def finish(self) -> None:
+        if self._rendered:
+            sys.stderr.write("\n")
+            sys.stderr.flush()
+            self._rendered = False
+
+
+def _should_show_progress(quiet: bool) -> bool:
+    if quiet:
+        return False
+    return bool(getattr(sys.stderr, "isatty", lambda: False)())
+
+
 @app.command("fetch-assets")
 def fetch_assets(
-    soundfont: Annotated[str | None, typer.Option(help="Named SF2 SoundFont from registry.")] = DEFAULT_SOUNDFONT,
+    soundfont: Annotated[str | None, typer.Option(help="Named SF2 SoundFont from registry.")] = None,
     sfz: Annotated[str | None, typer.Option(help="Named SFZ bank (sso, vsco2-ce, salamander-piano).")] = None,
     directory: Annotated[Path | None, typer.Option("--dir", help="Target soundbanks directory (default: ./soundbanks or VIBEWHL_ASSETS_DIR).")] = None,
     force: Annotated[bool, typer.Option(help="Force re-download even if already present.")] = False,
+    offline: Annotated[bool, typer.Option("--offline", help="Use cached assets only; fail if a requested asset is missing.")] = False,
+    quiet: Annotated[bool, typer.Option("--quiet", "-q", help="Suppress terminal download progress output.")] = False,
 ) -> None:
     """Download curated SF2 SoundFont and/or SFZ soundbanks into a local soundbanks directory."""
+    if soundfont is None and sfz is None:
+        soundfont = DEFAULT_SOUNDFONT
+
+    offline_opt: bool | None = True if offline else None
+    show_progress = _should_show_progress(quiet)
+
     if sfz:
-        bank_dir = ensure_sfz_bank(sfz, cache_dir=directory, force=force)
+        progress = _TerminalProgress(f"SFZ '{sfz}'", enabled=show_progress)
+        try:
+            bank_dir = ensure_sfz_bank(
+                sfz,
+                cache_dir=directory,
+                force=force,
+                offline=offline_opt,
+                progress_callback=progress if show_progress else None,
+            )
+        finally:
+            progress.finish()
         n_sfz = len(list(bank_dir.rglob("*.sfz")))
         typer.echo(f"Ready SFZ bank '{sfz}': {bank_dir} ({n_sfz} .sfz patches)")
     if soundfont:
-        path = ensure_soundfont(soundfont, cache_dir=directory, force=force)
+        progress = _TerminalProgress(f"SF2 '{soundfont}'", enabled=show_progress)
+        try:
+            path = ensure_soundfont(
+                soundfont,
+                cache_dir=directory,
+                force=force,
+                offline=offline_opt,
+                progress_callback=progress if show_progress else None,
+            )
+        finally:
+            progress.finish()
         typer.echo(f"Ready SF2 '{soundfont}': {path} ({path.stat().st_size / 1e6:.2f} MB)")
 
 
@@ -95,10 +167,24 @@ def fetch_genre(
     genre: Annotated[str, typer.Argument(help="Genre palette name (e.g. orchestral, rock, jazz_lofi, acoustic_folk, electronic, hiphop_rnb).")],
     directory: Annotated[Path | None, typer.Option("--dir", help="Target soundbanks directory (default: ./soundbanks or VIBEWHL_ASSETS_DIR).")] = None,
     force: Annotated[bool, typer.Option(help="Force re-download even if already present.")] = False,
+    offline: Annotated[bool, typer.Option("--offline", help="Use cached assets only; fail if a requested asset is missing.")] = False,
+    quiet: Annotated[bool, typer.Option("--quiet", "-q", help="Suppress terminal download progress output.")] = False,
 ) -> None:
     """Download all curated SFZ soundbanks for a music genre into the local soundbanks directory."""
     pal = get_genre_palette(genre)
-    paths = ensure_genre_banks(genre, cache_dir=directory, force=force)
+    offline_opt: bool | None = True if offline else None
+    show_progress = _should_show_progress(quiet)
+    progress = _TerminalProgress(f"genre '{pal.name}'", enabled=show_progress)
+    try:
+        paths = ensure_genre_banks(
+            genre,
+            cache_dir=directory,
+            force=force,
+            offline=offline_opt,
+            progress_callback=progress if show_progress else None,
+        )
+    finally:
+        progress.finish()
     typer.echo(f"Ready genre '{pal.name}' ({len(paths)} SFZ banks):")
     for bank_name, p in paths.items():
         typer.echo(f"  - {bank_name}: {p}")

@@ -1,0 +1,473 @@
+{
+  "schema_version": 1,
+  "assets": {
+    "ir:openair-hamilton-mausoleum": {
+      "version": "openair-v1",
+      "url": "https://webfiles.york.ac.uk/OPENAIR/IRs/hamilton-mausoleum/stereo/hm2_000_ortf_48k.wav",
+      "bytes": 4320044,
+      "sha256": "395dc0ba9003aeaaa52a66f425c5d0316748805ab9fc1af4f9936503f1e22a92"
+    },
+    "ir:openair-st-albans-chapel": {
+      "version": "openair-v1",
+      "url": "https://webfiles.york.ac.uk/OPENAIR/IRs/lady-chapel-st-albans-cathedral/stereo/stalbans_a_ortf.wav",
+      "bytes": 1587706,
+      "sha256": "be670d833feaf274e601ad026b4f32f126c71fa8eb9b386e855ed9f0035410aa"
+    },
+    "ir:openair-terrys-typing-room": {
+      "version": "openair-v1",
+      "url": "https://webfiles.york.ac.uk/OPENAIR/IRs/terrys-typing-room/stereo/terrys_typing_ortf.wav",
+      "bytes": 3341002,
+      "sha256": "7067e9dd04938cd32d56a92c59afc7696a7fdac325ffb44e1c095f5da1031b3e"
+    },
+    "ir:openair-usina-symphony": {
+      "version": "openair-v1",
+      "url": "https://webfiles.york.ac.uk/OPENAIR/IRs/usina-del-arte-symphony-hall/stereo/usina_main_s1_p1.wav",
+      "bytes": 357214,
+      "sha256": "c441b6aa44043edf281585f3de86e166ecaf9cfe7ebacb157558ceadd2b3c901"
+    },
+    "ir:openair-york-minster": {
+      "version": "openair-v1",
+      "url": "https://webfiles.york.ac.uk/OPENAIR/IRs/york-minster/stereo/minster1_000_ortf_48k.wav",
+      "bytes": 2880044,
+      "sha256": "2fbf0285a8d4bb083b32d052d2e0359e1bc59cc426ec93098ad4e322862afb63"
+    },
+    "sf2:fluidr3-gm": {
+      "version": "v3.1",
+      "url": "https://github.com/pianobooster/fluid-soundfont/releases/download/v3.1/FluidR3_GM.sf2",
+      "bytes": 148398306,
+      "sha256": "74594e8f4250680adf590507a306655a299935343583256f3b722c48a1bc1cb0"
+    },
+    "sf2:generaluser-gs": {
+      "version": "684543d5e5ef",
+      "url": "https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/684543d5e5efaef08d02be50dcda8d552478fa60/GeneralUser-GS.sf2",
+      "bytes": 32319396,
+      "sha256": "9575028c7a1f589f5770fccc8cff2734566af40cd26ed836944e9a5152688cfe"
+    },
+    "sf2:musescore-general": {
+      "version": "latest",
+      "url": "https://ftp.osuosl.org/pub/musescore/soundfont/MuseScore_General/MuseScore_General.sf2",
+      "bytes": 215614036,
+      "sha256": "ee51d2c4b1525e70f19a45909c4fd7a2e26d91d115fa89dbf5a6bc413d8b9bf3"
+    },
+    "sf2:sgm-v2.01": {
+      "version": "2.01",
+      "url": "https://archive.org/download/SGM-V2.01/SGM-V2.01.sf2",
+      "bytes": 247406594,
+      "sha256": "86f2dc4b6983257ce7f983e62afedd22ea35e6e53e3f391360d9f125ce1ea088"
+    },
+    "sfz:aliexpress-erhu": {
+      "version": "6615047b2fd0",
+      "url": "https://github.com/sfzinstruments/aliexpress-erhu/archive/6615047b2fd06126877483e97b8bb4af9d00b080.zip",
+      "bytes": 81622720,
+      "sha256": "89b038a738e5babde9303331f24b8b923ddb5b5b37905ddd5be7024bc43216fa"
+    },
+    "sfz:body-percussion": {
+      "version": "4ac9d8966679",
+      "url": "https://github.com/sfzinstruments/body_percussion/archive/4ac9d8966679c648b62fa10a188179e186b97f24.zip",
+      "bytes": 39120945,
+      "sha256": "5a4a9dbf23c4f499c8a113e1be7f3a4128d8968c9ca279e192a8724ddd200c9f"
+    },
+    "sfz:cithara-barbarica": {
+      "version": "a47c10dc4a26",
+      "url": "https://github.com/sfzinstruments/cithara-barbarica/archive/a47c10dc4a26538a8a56d31d3436488138292ca2.zip",
+      "bytes": 176613895,
+      "sha256": "fe2d645befa03c69346a2b18f5e43f23ec20e35736d061e100b39bfdfe193c83"
+    },
+    "sfz:discord-sfz-gm": {
+      "version": "7a9c478fe331",
+      "url": "https://github.com/sfzinstruments/Discord-SFZ-GM-Bank/archive/7a9c478fe331f94f246d33332f0adedb25bbbe27.zip",
+      "bytes": 183694196,
+      "sha256": "7f298c8275ab67ec0e2021a5a1c0d50c376a5d011729ac46d3dd46f632d478dd"
+    },
+    "sfz:drumgizmo-drskit": {
+      "version": "b01448990a31",
+      "url": "https://github.com/sfzinstruments/DrumGizmo.DRSKit/archive/b01448990a31f722542f1812e56159a97a6a2a82.zip",
+      "bytes": 755269776,
+      "sha256": "43e3b0798c076dd3707e72e6289841a3a10388cf6cda425719065f199975e398"
+    },
+    "sfz:drumgizmo-muldjordkit": {
+      "version": "fc165714974a",
+      "url": "https://github.com/sfzinstruments/DrumGizmo.MuldjordKit/archive/fc165714974aa843125ce88597f341b31376e1d5.zip",
+      "bytes": 346255411,
+      "sha256": "98ed34f4d5fbb47c72cd760c458db0528aa71f28d7dd219652a145d5d8ce3259"
+    },
+    "sfz:dsmolken-double-bass": {
+      "version": "c2985eb64710",
+      "url": "https://github.com/sfzinstruments/dsmolken.double-bass/archive/c2985eb647109d2a8f30a70071e3e163339d7396.zip",
+      "bytes": 265268655,
+      "sha256": "c0797f6a09b0148148542f630ba7024cab4fc1020be8beb502aae3174f4056ae"
+    },
+    "sfz:ethan-winer-collection": {
+      "version": "173e3f897a92",
+      "url": "https://github.com/sfzinstruments/EthanWiner.Soundfonts/archive/173e3f897a922dc9fb9b96ae743f82c9d5ad1e19.zip",
+      "bytes": 15201317,
+      "sha256": "f8b97815bd262e05e9fbd38ae64f2e5916c15f547fd710c349842ae138011879"
+    },
+    "sfz:flamestudios-banjo": {
+      "version": "a773f1625db5",
+      "url": "https://github.com/sfzinstruments/FlameStudios.Kay5StringBanjo/archive/a773f1625db53a8a4d1bc10098d867561e21fd09.zip",
+      "bytes": 342116681,
+      "sha256": "53cfecbfe6c28239b6e9baf6c864d9b580c21ca9b6de0cae9cc8aae3983c2d55"
+    },
+    "sfz:freepats-button-accordion": {
+      "version": "d70d16456fd9",
+      "url": "https://github.com/freepats/button-accordion-HN/archive/d70d16456fd99305d1c24c612b205ab38846eb0f.zip",
+      "bytes": 5057851,
+      "sha256": "d2fe7c2e726ef2f638f5be1973cec336ddc9997dcf1a75a38b15548cce982b29"
+    },
+    "sfz:freepats-clean-guitar": {
+      "version": "192cf0d9bf2c",
+      "url": "https://github.com/freepats/electric-guitar-FSBS-clean/archive/192cf0d9bf2c4ba6ead8e3524ba3f78818e4fe91.zip",
+      "bytes": 128254247,
+      "sha256": "b4c4cf44aa930c9693f6a8ff54b49dbfcd3c3ef8a9ead84599c38092cb3be453"
+    },
+    "sfz:freepats-spanish-guitar": {
+      "version": "6f4eb1b092ac",
+      "url": "https://github.com/freepats/spanish-classical-guitar/archive/6f4eb1b092acc88f5448cea1a0001bd07b971af8.zip",
+      "bytes": 4949654,
+      "sha256": "1674843edd574c1627f214949e0c21e3704005922d6810ed36f278d1e645c1d9"
+    },
+    "sfz:freepats-synth-perc": {
+      "version": "39bbabce8e0e",
+      "url": "https://github.com/freepats/synthesizer-percussion/archive/39bbabce8e0e10aa259d5d94fca329f668733185.zip",
+      "bytes": 1665976,
+      "sha256": "8475d71fce20555237c7cb46404b769baa7699375d4f6021d8dcff2292356b17"
+    },
+    "sfz:ganjo": {
+      "version": "ccff5cd5cd3b",
+      "url": "https://github.com/sfzinstruments/ganjo/archive/ccff5cd5cd3b513873a48994c07724d9d3c39e1c.zip",
+      "bytes": 24320939,
+      "sha256": "192f381bd5e19330afc5c203ab5aa348361fb97ee4890f96b62f395ca0fd90be"
+    },
+    "sfz:greg-sullivan-epianos": {
+      "version": "8c3e581acda3",
+      "url": "https://github.com/sfzinstruments/GregSullivan.E-Pianos/archive/8c3e581acda3594b553948ff0222d4f84a698376.zip",
+      "bytes": 19263422,
+      "sha256": "c36a5c9092688b9419d7d3ab330d9b317856c3752c3696bdc7e0b65dd4d79bdf"
+    },
+    "sfz:gtown-church": {
+      "version": "6a1454ad43c2",
+      "url": "https://github.com/sfzinstruments/GTownChurchSamplingProject/archive/6a1454ad43c24a91b1a55ae053dd8b0e148969e4.zip",
+      "bytes": 457516857,
+      "sha256": "890c9edebe6fbecfa87390e29f9bdba1809022a581ac982c4ec996299edb12c7"
+    },
+    "sfz:headroom-piano": {
+      "version": "2a7df3f72522",
+      "url": "https://github.com/sfzinstruments/BengtNilsson.HeadroomPiano/archive/2a7df3f7252227a3484202c1d61bc1bfe352a971.zip",
+      "bytes": 140565416,
+      "sha256": "13ca4be08891e630ef5df8a19969287070451a361260f4ce921af5fa37de8f22"
+    },
+    "sfz:hungarian-zither": {
+      "version": "973d9445ba89",
+      "url": "https://github.com/sfzinstruments/hungarian_zither/archive/973d9445ba890661a4f4cd8e417d36134fb5f337.zip",
+      "bytes": 176666953,
+      "sha256": "7e9c76474a4fb19611414243489a0b04497a081e9ef7ade716d1b23daf484dec"
+    },
+    "sfz:ixox-flute": {
+      "version": "0cc54468bb0d",
+      "url": "https://github.com/sfzinstruments/Ixox.Flute/archive/0cc54468bb0d2d9b32921958585caad65ba8df21.zip",
+      "bytes": 9538321,
+      "sha256": "60a0f8f0514ce0de920853433c05fcb3524bab435d5822c3c95caa0cf0d1da5a"
+    },
+    "sfz:jlearman-steeldrum": {
+      "version": "dc15a36ad69a",
+      "url": "https://github.com/sfzinstruments/jlearman.SteelDrum/archive/dc15a36ad69a43b0d240fcbd0cc78fbc61b2b47e.zip",
+      "bytes": 39763772,
+      "sha256": "ae65eeba3971ef910ac138c0221cef3f86a4de7578eedeb381f05e1050e085f6"
+    },
+    "sfz:jrhodes3c": {
+      "version": "a61459a0cbf9",
+      "url": "https://github.com/sfzinstruments/jlearman.jRhodes3c/archive/a61459a0cbf9c8f20d269b68693c656ff352de78.zip",
+      "bytes": 18121231,
+      "sha256": "73aa5bb965fb893a5098c01ec2f177a5c9bea49e7cb515f58fa47d43daab5dda"
+    },
+    "sfz:jrhodes3d": {
+      "version": "4508215a0ec6",
+      "url": "https://github.com/sfzinstruments/jlearman.jRhodes3d/archive/4508215a0ec6613a2af19d6f4dc7b329e0e7bba0.zip",
+      "bytes": 94663022,
+      "sha256": "0835dc211b53a943b01fadeb18e2f15ee660db82c82e817f35a016537e52ac53"
+    },
+    "sfz:karoryfer-272-merry-orks": {
+      "version": "a437e2c02014",
+      "url": "https://github.com/sfzinstruments/karoryfer.272-merry-orks/archive/a437e2c02014e02710a104a6692193eab8672d0a.zip",
+      "bytes": 40465846,
+      "sha256": "d8551750346f1aaacdeccedcd4e2e8f0442697291181cdaf23f59e40633b59ce"
+    },
+    "sfz:karoryfer-bear-sax": {
+      "version": "7abb3c652525",
+      "url": "https://github.com/sfzinstruments/karoryfer.bear-sax/archive/7abb3c652525a15dfac80e1b5dfbba9964ee568f.zip",
+      "bytes": 130145224,
+      "sha256": "db588fdc41dfe7fea91ef0b058dc53a0b950d6a4501a932d2769540cd314e6e0"
+    },
+    "sfz:karoryfer-big-little-bass": {
+      "version": "4e92bdf54dcd",
+      "url": "https://github.com/sfzinstruments/karoryfer.big-little-bass/archive/4e92bdf54dcd2d6cfad968cc90542d5461c9b9fc.zip",
+      "bytes": 263619505,
+      "sha256": "d01227750fd6aa8bb89e6a29d3bd6fa720fd09c2af8b4cf2e34fee6564e57474"
+    },
+    "sfz:karoryfer-big-rusty-drums": {
+      "version": "f07ce00df34a",
+      "url": "https://github.com/sfzinstruments/karoryfer.big-rusty-drums/archive/f07ce00df34a46b6b08375be56fe116cf15782bc.zip",
+      "bytes": 619428922,
+      "sha256": "e1f9944f43570ffe0c4d1d57750805c605e3df63dc943b622f5d6dc7b35e2781"
+    },
+    "sfz:karoryfer-bigcat-cello": {
+      "version": "6fd75fbfc1db",
+      "url": "https://github.com/sfzinstruments/karoryfer-bigcat.cello/archive/6fd75fbfc1dbb3109bf26220ba1adea46188a18b.zip",
+      "bytes": 132656905,
+      "sha256": "bfa5774cc7c37cfed90060668f50f48ce8baca8f9947979efb43d24d84924bb9"
+    },
+    "sfz:karoryfer-black-blue-basses": {
+      "version": "6e7d674cdb41",
+      "url": "https://github.com/sfzinstruments/karoryfer.black-and-blue-basses/archive/6e7d674cdb41be7a54dbccb15472401ad01099b9.zip",
+      "bytes": 1009055691,
+      "sha256": "6607b1d697a8a19f2f07826ebc6f0435f80a769d76c03f044a64a6b8f34dd562"
+    },
+    "sfz:karoryfer-black-green-guitars": {
+      "version": "b3b3249d37dc",
+      "url": "https://github.com/sfzinstruments/karoryfer.black-and-green-guitars/archive/b3b3249d37dc977a1a297bd2dc053e6d9b6b805c.zip",
+      "bytes": 483816134,
+      "sha256": "22de5cb8a5ab7a3d6bb2b6690f17349db237a1c1281ee07acfbf8b2d4b265233"
+    },
+    "sfz:karoryfer-caveman-cosmonaut": {
+      "version": "9de9bcfcbc6d",
+      "url": "https://github.com/sfzinstruments/karoryfer.caveman-cosmonaut/archive/9de9bcfcbc6d2b20bea5c1116cd07a310febc339.zip",
+      "bytes": 97597168,
+      "sha256": "df90e20f714cd6b70214702a004c8811e04218f5aeb655ce8d5dc8b323d4c78b"
+    },
+    "sfz:karoryfer-cowsynth": {
+      "version": "5a5b5afc2dab",
+      "url": "https://github.com/sfzinstruments/karoryfer.cowsynth/archive/5a5b5afc2dabbe54cf9d75ab64711ce01862b42c.zip",
+      "bytes": 14079321,
+      "sha256": "7406ae9c39cbc0a6d072d6fc8676f910096faec84e1325eda777c936d7e198cb"
+    },
+    "sfz:karoryfer-emilyguitar": {
+      "version": "b4920dc662fd",
+      "url": "https://github.com/sfzinstruments/karoryfer.emilyguitar/archive/b4920dc662fd9cad6dcaccdeecffdd91c8725d8c.zip",
+      "bytes": 103511075,
+      "sha256": "66d8bdf802842df23ee56edb265b8a1e5f8ac2686616b5d0a22eb5e85e5183f1"
+    },
+    "sfz:karoryfer-ergo": {
+      "version": "c3232f03608e",
+      "url": "https://github.com/sfzinstruments/karoryfer.ergo/archive/c3232f03608e07e4e274c8ad9a1a4c32885f75c4.zip",
+      "bytes": 200771780,
+      "sha256": "52553284afec587057516f4301527fef56f73a77668d6faf5617a7efe7baba9a"
+    },
+    "sfz:karoryfer-fashionbass": {
+      "version": "0703973b300a",
+      "url": "https://github.com/sfzinstruments/karoryfer.fashionbass/archive/0703973b300a6bacb837602be9b588ab64732a72.zip",
+      "bytes": 316375164,
+      "sha256": "14aebbf78d7ba5d03c734a6dfddd24167676d39eb7a52ed0ab9ed5a77a426656"
+    },
+    "sfz:karoryfer-frankensnare": {
+      "version": "9151c2d79fcb",
+      "url": "https://github.com/sfzinstruments/karoryfer.frankensnare/archive/9151c2d79fcbb73c65d63f78918d4ba7abc91a81.zip",
+      "bytes": 365997097,
+      "sha256": "b5bf548cebd99689f91a2c543b2ede66e0484a3b982cabd8de9f6f4adf5a77ae"
+    },
+    "sfz:karoryfer-gogodze-phu-1": {
+      "version": "7452f62060cd",
+      "url": "https://github.com/sfzinstruments/karoryfer.gogodze-phu-vol-i/archive/7452f62060cd3a468c78bc361d96a4dfb30879c9.zip",
+      "bytes": 30952329,
+      "sha256": "58bb3b75fd9d58de18aae2d192e75a5e87cbf555c895f181b9f5010ea2ad5ef0"
+    },
+    "sfz:karoryfer-gogodze-phu-2": {
+      "version": "69a0274cdc39",
+      "url": "https://github.com/sfzinstruments/karoryfer.gogodze-phu-vol-ii/archive/69a0274cdc39c99c3098cde1bc3789690de86d62.zip",
+      "bytes": 137241993,
+      "sha256": "c90a1711bfcf5651ef0b6855ab59f32ab16e5a4debe89cd63229b306a950a509"
+    },
+    "sfz:karoryfer-growlybass": {
+      "version": "4f483268fc66",
+      "url": "https://github.com/sfzinstruments/karoryfer.growlybass/archive/4f483268fc66b5a6d5781d421c0d11b8d08d3fc6.zip",
+      "bytes": 167493692,
+      "sha256": "3571f2132189b0ab1f526f18d79b92c2cbc6774bb3dbd910b15f77ef1b5a53fe"
+    },
+    "sfz:karoryfer-hat-with-the-phat": {
+      "version": "afa76f2c9c88",
+      "url": "https://github.com/sfzinstruments/Karoryfer.TheHatWithThePhat/archive/afa76f2c9c88e2e27d72a0c2216b1eae3c47b835.zip",
+      "bytes": 665714889,
+      "sha256": "3b30d45fac5e13037dcd57585ffa80f216cb5a1071ce4c8383185f227a7002ee"
+    },
+    "sfz:karoryfer-horse-pulse": {
+      "version": "6f4749d54512",
+      "url": "https://github.com/sfzinstruments/Karoryfer.HorsePulse/archive/6f4749d54512d762098ca726a3cbd13444562904.zip",
+      "bytes": 142945988,
+      "sha256": "849ab8815cdb3cc7a3f82ca459e08ebb23fcbe4fa9e62af239462ee2a961dade"
+    },
+    "sfz:karoryfer-meatbass": {
+      "version": "ac9e859564bd",
+      "url": "https://github.com/sfzinstruments/karoryfer.meatbass/archive/ac9e859564bda286ab5ec672d00ff1aa2fef2895.zip",
+      "bytes": 255476765,
+      "sha256": "d65218770d786535812ddabff7626e300c0159d2e48b0167ffbaaed41216ed32"
+    },
+    "sfz:karoryfer-pastabass": {
+      "version": "90135cd026db",
+      "url": "https://github.com/sfzinstruments/karoryfer.pastabass/archive/90135cd026db5d4fa0fe538240b4203f085f5244.zip",
+      "bytes": 315105569,
+      "sha256": "5b779e3ba1276dfb022bd4dea190555ab818918feb559ae3b131c3ef81a85c1f"
+    },
+    "sfz:karoryfer-scarypiano": {
+      "version": "46305e8cb712",
+      "url": "https://github.com/sfzinstruments/karoryfer.scarypiano/archive/46305e8cb71239bfa861fbe8487dd12b8d8de40c.zip",
+      "bytes": 357645099,
+      "sha256": "b876c2f4d8bdacbf59a069de5342f88e977bceb53a637dbd1fda0b81c6b4474b"
+    },
+    "sfz:karoryfer-shinyguitar": {
+      "version": "57243cca8527",
+      "url": "https://github.com/sfzinstruments/karoryfer.shinyguitar/archive/57243cca85277dbcc120ce17c6178032f93c80f3.zip",
+      "bytes": 368449333,
+      "sha256": "33770fa740eb306dd8ef2cc863604e45c99dc296b135786a39563683ea8f10fa"
+    },
+    "sfz:karoryfer-sneakybass": {
+      "version": "cc1a67e5c913",
+      "url": "https://github.com/sfzinstruments/karoryfer.sneakybass/archive/cc1a67e5c913678b85eaad1a3b5cb180d3be3e2d.zip",
+      "bytes": 340538426,
+      "sha256": "0bf79e489216c977817c0eb904b3073fec5bacd6bb30f1fc7367b4cb7d344f80"
+    },
+    "sfz:karoryfer-squidpipes": {
+      "version": "b258528c8f49",
+      "url": "https://github.com/sfzinstruments/karoryfer.squidpipes/archive/b258528c8f49d6389ec2b4ec04a8b10013169dd9.zip",
+      "bytes": 44219853,
+      "sha256": "2a17b80a6af14f516f6706e704b57591ed463d6659f1aa31999ddbe8103b933e"
+    },
+    "sfz:karoryfer-string-cyborgs": {
+      "version": "f2238b3e36ae",
+      "url": "https://github.com/sfzinstruments/karoryfer.string-cyborgs/archive/f2238b3e36ae64c6383356221dc89c9c476c7b11.zip",
+      "bytes": 63799780,
+      "sha256": "fe09fee9c5793c68ed9a6fbc74ee12a760e0dde301660a69ebc9d7d11cb3b2ce"
+    },
+    "sfz:karoryfer-swagbass": {
+      "version": "9d10fcae71af",
+      "url": "https://github.com/sfzinstruments/karoryfer.swagbass/archive/9d10fcae71af1975988ddecd5af1c95d372c7355.zip",
+      "bytes": 144613909,
+      "sha256": "e09ca246b3328ad6e6e4ffde9824f5ed5c34e40f7d09537f01e43a1f94e26a3f"
+    },
+    "sfz:karoryfer-swirly-drums": {
+      "version": "c40dafe0011c",
+      "url": "https://github.com/sfzinstruments/karoryfer.swirly-drums/archive/c40dafe0011cb2e54c0c220ff0fa308a11fc60f5.zip",
+      "bytes": 861594706,
+      "sha256": "63dc956d62bc5fd21f83a340b264b0868fb301221b3e0639712cf39d5816cdce"
+    },
+    "sfz:karoryfer-unruly-drums": {
+      "version": "9bf75c2a1392",
+      "url": "https://github.com/sfzinstruments/karoryfer.unruly-drums/archive/9bf75c2a1392f190cd1c264645653629f0b3a097.zip",
+      "bytes": 676699626,
+      "sha256": "de4b013be7b8913977ade2ff523e2ff9efb00ff199e38125d62ee63fe88402f7"
+    },
+    "sfz:karoryfer-war-tuba": {
+      "version": "5b62dd6ef6b0",
+      "url": "https://github.com/sfzinstruments/karoryfer.war-tuba/archive/5b62dd6ef6b00281bb734769e44a63f5e013018a.zip",
+      "bytes": 109291440,
+      "sha256": "811ed58faada591f82559fcb25914d1b4a70c292f3dd116cd4865a14db98e588"
+    },
+    "sfz:karoryfer-weresax": {
+      "version": "a4d756b21d2a",
+      "url": "https://github.com/sfzinstruments/karoryfer.weresax/archive/a4d756b21d2a573aca0d840cce7e71ba5effd4c6.zip",
+      "bytes": 197596366,
+      "sha256": "9176013e04c34e3363c1b25e323377c36626a0638f94f5a87e6f53b0579daef1"
+    },
+    "sfz:kinwie-dim-cabasa": {
+      "version": "016457e51a3e",
+      "url": "https://github.com/sfzinstruments/kinwie.dim-cabasa/archive/016457e51a3e6558ab49676789260b54ff52ff1b.zip",
+      "bytes": 10825373,
+      "sha256": "499bbff879165cac8f562826c5bb8369ce5bbd95f5764bdc71aadb69a03219d5"
+    },
+    "sfz:legato-vocal-tutorial": {
+      "version": "fac6461ee4c7",
+      "url": "https://github.com/sfzinstruments/legato_vocal_tutorial/archive/fac6461ee4c7f498b23246eced644616fa58d2ec.zip",
+      "bytes": 163809042,
+      "sha256": "87553561fbd969365dd37a0c58b9452fa2ee54dc5a262ba88f8d1c215d770d8a"
+    },
+    "sfz:mf-tin-whistle": {
+      "version": "2.0",
+      "url": "https://www.fiedler-audio.de/cc-sounds/mf-tin-whistle2-ogg.zip",
+      "bytes": 10212701,
+      "sha256": "6ebac7d1d77c579167e5a3b1534e6bdceb732cf11f587a33376f7a932fb40c21"
+    },
+    "sfz:mslp-vibes": {
+      "version": "1.0",
+      "url": "https://www.bandshed.net/sounds/sfz/vibes.zip",
+      "bytes": 19867513,
+      "sha256": "01c7da3dc7702bd6712cd00a2f76cfbc0b09f0dd2d3c04b9b5a01baf2d3db4dc"
+    },
+    "sfz:mtg-solo-sax": {
+      "version": "b494d256549b",
+      "url": "https://github.com/sfzinstruments/MTG.SoloSax/archive/b494d256549b3d088fdec176ce82867f8a1f58b2.zip",
+      "bytes": 105062187,
+      "sha256": "ea91b5b7ac3199701155a49a22fc4f221bd7c74865ebdad5f12a917352b6d291"
+    },
+    "sfz:osiris-piano": {
+      "version": "18c6afccb60c",
+      "url": "https://github.com/sfzinstruments/Osiris_Piano/archive/18c6afccb60cff458edbf7c394571783e074e1e9.zip",
+      "bytes": 458698206,
+      "sha256": "da17b6837bb1227dcf629297701686aef99df37169ba2c57ea276750f630428c"
+    },
+    "sfz:rickenbacker-4001": {
+      "version": "9049f4d88a8c",
+      "url": "https://github.com/sfzinstruments/Project16Rickenbacker4001/archive/9049f4d88a8ce8b9e5d5a9a71f03e7bcfbf88f08.zip",
+      "bytes": 356596398,
+      "sha256": "f8f2b9af50be1db2e94e335d0c08401fbe86c5e9bfd9d764a409968733ed98f0"
+    },
+    "sfz:salamander-piano": {
+      "version": "3382bf9496bb",
+      "url": "https://github.com/sfzinstruments/SalamanderGrandPiano/archive/3382bf9496bba2486f5ab0de55a264d1dfc38404.zip",
+      "bytes": 748522601,
+      "sha256": "4f64bc2dadf2eb893e7fb824c2982c03962025e1c82ab9e593e2f7269c50a476"
+    },
+    "sfz:sams-sonor": {
+      "version": "ef3e32058924",
+      "url": "https://github.com/sfzinstruments/SamsSonor/archive/ef3e32058924ed1c3335e86d03094d3f310a9104.zip",
+      "bytes": 36203868,
+      "sha256": "fcbca4dd398666f2908995218394c3af938817580304316f618dead41eaaff2c"
+    },
+    "sfz:sm-drums": {
+      "version": "32cfbff5df7f",
+      "url": "https://github.com/sfzinstruments/SMDrums/archive/32cfbff5df7f33226dfd64d021a58beed8c71ba6.zip",
+      "bytes": 2407602749,
+      "sha256": "ed91580104f2c5b95f31987f48d0549503f075cb05c07946562a88a669848176"
+    },
+    "sfz:splendid-piano": {
+      "version": "1c595d827b7f",
+      "url": "https://github.com/sfzinstruments/SplendidGrandPiano/archive/1c595d827b7fd7f0be3134aaed0f90b3662a09cf.zip",
+      "bytes": 74524633,
+      "sha256": "41119612d311ef8e3b3d0ddef72a9bba4e549baf63ba2b63481a3ff97f66b683"
+    },
+    "sfz:sso": {
+      "version": "825e240ee518",
+      "url": "https://github.com/peastman/sso/archive/825e240ee518103e11903c49f42983914ed713cc.zip",
+      "bytes": 1377516930,
+      "sha256": "add9d7774c2ec42cdd4a4f4e96d67eec6299e0cd07268e9fb00cb2d52bde081e"
+    },
+    "sfz:vcsl": {
+      "version": "v1.2.2-RC",
+      "url": "https://github.com/sgossner/VCSL/archive/v1.2.2-RC.zip",
+      "bytes": 4047406738,
+      "sha256": "d7bd399a124ad36f40233a1288c1ec2499567d67ae34745b1c9c107fbe081698"
+    },
+    "sfz:virtuosity-drums": {
+      "version": "9f04cf9a7345",
+      "url": "https://github.com/sfzinstruments/virtuosity_drums/archive/9f04cf9a734527edfbb0a4eee1f674e45bbf71bc.zip",
+      "bytes": 1226781472,
+      "sha256": "40f14a0ebabfabfe0852f3938dd9660c3f3104dcc2c4da945e20f862ac3de5dc"
+    },
+    "sfz:vsco2-ce": {
+      "version": "440300901dfe",
+      "url": "https://github.com/sgossner/VSCO-2-CE/archive/440300901dfe9275fd84e0b7763af1f8443ae62e.zip",
+      "bytes": 2297764794,
+      "sha256": "9c92356b50e417e392b764e8ed760a653a1e0275117e83e026c0ddce6f89568f"
+    },
+    "sfz:wilkinson-naked-drums": {
+      "version": "407732a54860",
+      "url": "https://github.com/sfzinstruments/WilkinsonAudio.NakedDrums/archive/407732a548606ac715ad8f3fbac63d9f4df77c0d.zip",
+      "bytes": 1283095413,
+      "sha256": "a58f73d1c143f77809e45395965895b513890fa2cc7f902172e407862fcc7f11"
+    },
+    "sfz:zamenhof-stickmusterstuch": {
+      "version": "338133ee7fe6",
+      "url": "https://github.com/sfzinstruments/zamenhof_stickmusterstuch_error/archive/338133ee7fe6a429576c0dea3edfa1b9270201b6.zip",
+      "bytes": 78585276,
+      "sha256": "900aeec72be154d22b854165135ede3a7dc1a5952e16eadb18462b4f422fe067"
+    }
+  }
+}

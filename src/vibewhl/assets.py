@@ -5,16 +5,28 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
 import shutil
+import time
 import uuid
 import zipfile
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 from platformdirs import user_data_dir
 
 BANK_MANIFEST_FILENAME = ".vibewhl-bank.json"
+ASSET_CHECKSUMS_PATH: Path = Path(__file__).resolve().parent / "data" / "asset_checksums.json"
+DEFAULT_USER_AGENT = "vibewhl/0.3.1 (+https://github.com/apicalshark/vibewhl)"
+
+ProgressCallback = Callable[[int, int | None], None]
+
+
+class OfflineAssetError(RuntimeError):
+    """Raised when offline mode is enabled and a requested asset is not cached locally."""
 
 
 @dataclass(frozen=True)
@@ -544,7 +556,7 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
     "mf-tin-whistle": AssetSpec(
         name="mf-tin-whistle",
         filename="mf-tin-whistle2-ogg.zip",
-        url="http://www.fiedler-audio.de/cc-sounds/mf-tin-whistle2-ogg.zip",
+        url="https://www.fiedler-audio.de/cc-sounds/mf-tin-whistle2-ogg.zip",
         license="CC BY-NC-SA 3.0 (Markus Fiedler Tin Whistle in D v2.0)",
         version="2.0",
         min_bytes=2_000_000,
@@ -552,7 +564,7 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
     "mslp-vibes": AssetSpec(
         name="mslp-vibes",
         filename="mslp-vibes.zip",
-        url="http://www.bandshed.net/sounds/sfz/vibes.zip",
+        url="https://www.bandshed.net/sounds/sfz/vibes.zip",
         license="CC-BY-3.0 (Bandshed Records MSLP Vibraphone)",
         version="1.0",
         min_bytes=2_000_000,
@@ -671,6 +683,33 @@ STUDIO_SOUNDFONT = "sgm-v2.01"
 BUNDLED_SFZ_DIR: Path = Path(__file__).resolve().parent / "data" / "sfz"
 
 
+def _apply_pinned_checksums() -> None:
+    """Populate pinned SHA-256 digests from the bundled JSON manifest onto all registries."""
+    if not ASSET_CHECKSUMS_PATH.exists():
+        return
+    try:
+        payload = json.loads(ASSET_CHECKSUMS_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    entries = payload.get("assets") if isinstance(payload, dict) else None
+    if not isinstance(entries, dict):
+        return
+    for kind, registry in (
+        ("sf2", SOUNDFONT_REGISTRY),
+        ("sfz", SFZ_BANK_REGISTRY),
+        ("ir", IR_REGISTRY),
+    ):
+        for name, spec in list(registry.items()):
+            record = entries.get(f"{kind}:{name}")
+            if isinstance(record, dict):
+                digest = record.get("sha256")
+                if isinstance(digest, str) and digest:
+                    registry[name] = replace(spec, sha256=digest.lower())
+
+
+_apply_pinned_checksums()
+
+
 def list_starter_sfz() -> dict[str, Path]:
     """Return bundled offline starter `.sfz` patches shipped inside vibewhl."""
     if not BUNDLED_SFZ_DIR.exists():
@@ -729,6 +768,67 @@ def _sha256_file(path: Path) -> str:
         return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
+def _is_offline(offline: bool | None) -> bool:
+    if offline is not None:
+        return bool(offline)
+    raw = os.environ.get("VIBEWHL_OFFLINE", "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _validate_download_url(url: str, *, allow_http: bool) -> None:
+    scheme = urlsplit(url).scheme.lower()
+    if scheme == "https":
+        return
+    if allow_http and scheme == "http":
+        return
+    raise ValueError(
+        f"Refusing insecure URL '{url}': HTTPS is required (pass allow_http=True to override)."
+    )
+
+
+def _is_retryable_status(status_code: int) -> bool:
+    return status_code in (408, 429) or 500 <= status_code < 600
+
+
+def _retry_delay(
+    attempt: int,
+    *,
+    backoff_base: float,
+    backoff_max: float,
+    retry_after: str | None = None,
+) -> float:
+    if backoff_base <= 0.0:
+        return 0.0
+    if retry_after:
+        try:
+            parsed = float(retry_after.strip())
+            if parsed >= 0.0:
+                return min(backoff_max, parsed)
+        except ValueError:
+            pass
+    base = min(backoff_max, backoff_base * (2**attempt))
+    return base + random.uniform(0.0, 0.25 * base)
+
+
+def _parse_content_range(header: str | None) -> tuple[int, int | None] | None:
+    """Parse ``Content-Range: bytes <start>-<end>/<total|*>`` -> ``(start, total)``."""
+    if not header:
+        return None
+    text = header.strip()
+    if not text.lower().startswith("bytes "):
+        return None
+    body = text[6:].strip()
+    if "/" not in body or "-" not in body:
+        return None
+    range_part, total_part = body.split("/", 1)
+    start_str, _end_str = range_part.split("-", 1)
+    if not start_str.isdigit():
+        return None
+    start = int(start_str)
+    total = int(total_part) if total_part.isdigit() else None
+    return start, total
+
+
 def _download_atomic(
     url: str,
     dest: Path,
@@ -737,39 +837,127 @@ def _download_atomic(
     sha256: str | None = None,
     mirrors: tuple[str, ...] = (),
     timeout: float = 120.0,
+    progress_callback: ProgressCallback | None = None,
+    allow_http: bool = False,
+    max_retries: int = 3,
+    backoff_base: float = 0.5,
+    backoff_max: float = 30.0,
 ) -> tuple[Path, str]:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
     candidates = (url, *mirrors)
+    for candidate in candidates:
+        _validate_download_url(candidate, allow_http=allow_http)
+
     last_error: Exception | None = None
 
     for candidate in candidates:
-        hasher = hashlib.sha256()
-        try:
-            with httpx.stream("GET", candidate, follow_redirects=True, timeout=timeout) as resp:
-                resp.raise_for_status()
-                written = 0
-                with tmp.open("wb") as fh:
-                    for chunk in resp.iter_bytes(chunk_size=65536):
-                        if chunk:
-                            fh.write(chunk)
-                            hasher.update(chunk)
-                            written += len(chunk)
-            if written < min_bytes:
-                raise RuntimeError(
-                    f"Downloaded asset from {candidate} is too small ({written} bytes < {min_bytes} bytes)."
-                )
-            digest = hasher.hexdigest()
-            if sha256 is not None and digest != sha256.lower():
-                raise RuntimeError(
-                    f"SHA-256 mismatch for {candidate}: expected {sha256.lower()}, got {digest}."
-                )
-            tmp.replace(dest)
-            return dest, digest
-        except (httpx.HTTPError, OSError, RuntimeError) as exc:
-            last_error = exc
-            if tmp.exists():
-                tmp.unlink()
+        restarted_for_range = False
+        attempt = 0
+        while attempt <= max_retries:
+            offset = tmp.stat().st_size if tmp.exists() else 0
+            headers = {"User-Agent": DEFAULT_USER_AGENT}
+            if offset > 0:
+                headers["Range"] = f"bytes={offset}-"
+
+            try:
+                restart_cleanly = False
+                with httpx.stream(
+                    "GET",
+                    candidate,
+                    headers=headers,
+                    follow_redirects=True,
+                    timeout=timeout,
+                ) as resp:
+                    _validate_download_url(str(resp.url), allow_http=allow_http)
+
+                    if resp.status_code == 416 and offset > 0 and not restarted_for_range:
+                        tmp.unlink(missing_ok=True)
+                        restarted_for_range = True
+                        restart_cleanly = True
+                    else:
+                        resp.raise_for_status()
+
+                        if resp.status_code == 206 and offset > 0:
+                            parsed_range = _parse_content_range(resp.headers.get("content-range"))
+                            if parsed_range is not None and parsed_range[0] != offset:
+                                tmp.unlink(missing_ok=True)
+                                restarted_for_range = True
+                                restart_cleanly = True
+                            else:
+                                mode = "ab"
+                                written = offset
+                                if parsed_range is not None and parsed_range[1] is not None:
+                                    total_bytes: int | None = parsed_range[1]
+                                else:
+                                    cl = resp.headers.get("content-length")
+                                    total_bytes = offset + int(cl) if cl and cl.isdigit() else None
+                        else:
+                            # HTTP 200 OK (or server ignored Range): restart cleanly from byte 0.
+                            mode = "wb"
+                            written = 0
+                            cl = resp.headers.get("content-length")
+                            total_bytes = int(cl) if cl and cl.isdigit() else None
+
+                        if not restart_cleanly:
+                            if progress_callback is not None:
+                                progress_callback(written, total_bytes)
+                            with tmp.open(mode) as fh:
+                                for chunk in resp.iter_bytes(chunk_size=65536):
+                                    if chunk:
+                                        fh.write(chunk)
+                                        written += len(chunk)
+                                        if progress_callback is not None:
+                                            progress_callback(written, total_bytes)
+
+                if restart_cleanly:
+                    continue
+
+                final_size = tmp.stat().st_size if tmp.exists() else 0
+                if final_size < min_bytes:
+                    tmp.unlink(missing_ok=True)
+                    raise RuntimeError(
+                        f"Downloaded asset from {candidate} is too small ({final_size} bytes < {min_bytes} bytes)."
+                    )
+                digest = _sha256_file(tmp)
+                if sha256 is not None and digest != sha256.lower():
+                    tmp.unlink(missing_ok=True)
+                    raise RuntimeError(
+                        f"SHA-256 mismatch for {candidate}: expected {sha256.lower()}, got {digest}."
+                    )
+                tmp.replace(dest)
+                return dest, digest
+            except httpx.HTTPStatusError as exc:
+                last_error = exc
+                status = exc.response.status_code
+                if _is_retryable_status(status) and attempt < max_retries:
+                    delay = _retry_delay(
+                        attempt,
+                        backoff_base=backoff_base,
+                        backoff_max=backoff_max,
+                        retry_after=exc.response.headers.get("retry-after"),
+                    )
+                    if delay > 0.0:
+                        time.sleep(delay)
+                    attempt += 1
+                    continue
+                break
+            except httpx.HTTPError as exc:
+                last_error = exc
+                if attempt < max_retries:
+                    delay = _retry_delay(
+                        attempt,
+                        backoff_base=backoff_base,
+                        backoff_max=backoff_max,
+                    )
+                    if delay > 0.0:
+                        time.sleep(delay)
+                    attempt += 1
+                    continue
+                break
+            except (OSError, RuntimeError) as exc:
+                last_error = exc
+                break
 
     assert last_error is not None
     raise last_error
@@ -815,6 +1003,8 @@ def ensure_soundfont(
     *,
     cache_dir: str | Path | None = None,
     force: bool = False,
+    offline: bool | None = None,
+    progress_callback: ProgressCallback | None = None,
 ) -> Path:
     """Ensure a named General MIDI SoundFont is cached locally and verified."""
     if name not in SOUNDFONT_REGISTRY:
@@ -822,7 +1012,8 @@ def ensure_soundfont(
         raise ValueError(f"Unknown SoundFont '{name}'. Available: {valid}")
 
     spec = SOUNDFONT_REGISTRY[name]
-    dest = get_assets_dir(cache_dir, create=True) / "soundfonts" / spec.filename
+    offline_mode = _is_offline(offline)
+    dest = get_assets_dir(cache_dir, create=not offline_mode) / "soundfonts" / spec.filename
     if (
         not force
         and dest.exists()
@@ -831,12 +1022,19 @@ def ensure_soundfont(
     ):
         return dest
 
+    if offline_mode:
+        raise OfflineAssetError(
+            f"Offline mode is enabled and SoundFont '{name}' is not cached at {dest}. "
+            f"Disable VIBEWHL_OFFLINE / --offline or run 'vibewhl fetch-assets --soundfont {name}' online."
+        )
+
     path, _ = _download_atomic(
         spec.url,
         dest,
         min_bytes=spec.min_bytes,
         sha256=spec.sha256,
         mirrors=spec.mirrors,
+        progress_callback=progress_callback,
     )
     return path
 
@@ -845,9 +1043,17 @@ def ensure_studio_soundfont(
     *,
     cache_dir: str | Path | None = None,
     force: bool = False,
+    offline: bool | None = None,
+    progress_callback: ProgressCallback | None = None,
 ) -> Path:
     """Ensure the high-resolution studio SoundFont (`SGM-V2.01.sf2`) is cached locally."""
-    return ensure_soundfont(STUDIO_SOUNDFONT, cache_dir=cache_dir, force=force)
+    return ensure_soundfont(
+        STUDIO_SOUNDFONT,
+        cache_dir=cache_dir,
+        force=force,
+        offline=offline,
+        progress_callback=progress_callback,
+    )
 
 
 def ensure_sfz_bank(
@@ -855,6 +1061,8 @@ def ensure_sfz_bank(
     *,
     cache_dir: str | Path | None = None,
     force: bool = False,
+    offline: bool | None = None,
+    progress_callback: ProgressCallback | None = None,
 ) -> Path:
     """Ensure a curated, version-locked multi-sample SFZ bank is downloaded and extracted locally."""
     if name not in SFZ_BANK_REGISTRY:
@@ -862,24 +1070,26 @@ def ensure_sfz_bank(
         raise ValueError(f"Unknown SFZ bank '{name}'. Available: {valid}")
 
     spec = SFZ_BANK_REGISTRY[name]
-    root = get_assets_dir(cache_dir, create=True)
+    offline_mode = _is_offline(offline)
+    root = get_assets_dir(cache_dir, create=not offline_mode)
     bank_dir = root / "sfz" / name
     if not force and _is_sfz_bank_ready(bank_dir, spec):
         return bank_dir
 
     zip_path = root / "sfz" / spec.filename
+    need_download = True
+    digest = ""
     if not force and zip_path.exists() and zip_path.stat().st_size >= spec.min_bytes:
         digest = _sha256_file(zip_path)
-        if spec.sha256 is not None and digest != spec.sha256.lower():
-            _, digest = _download_atomic(
-                spec.url,
-                zip_path,
-                min_bytes=spec.min_bytes,
-                sha256=spec.sha256,
-                mirrors=spec.mirrors,
-                timeout=300.0,
+        if spec.sha256 is None or digest == spec.sha256.lower():
+            need_download = False
+
+    if need_download:
+        if offline_mode:
+            raise OfflineAssetError(
+                f"Offline mode is enabled and SFZ bank '{name}' is not cached at {bank_dir}. "
+                f"Disable VIBEWHL_OFFLINE / --offline or run 'vibewhl fetch-assets --sfz {name}' online."
             )
-    else:
         _, digest = _download_atomic(
             spec.url,
             zip_path,
@@ -887,6 +1097,7 @@ def ensure_sfz_bank(
             sha256=spec.sha256,
             mirrors=spec.mirrors,
             timeout=300.0,
+            progress_callback=progress_callback,
         )
 
     if bank_dir.exists():
@@ -912,6 +1123,8 @@ def ensure_ir(
     *,
     cache_dir: str | Path | None = None,
     force: bool = False,
+    offline: bool | None = None,
+    progress_callback: ProgressCallback | None = None,
 ) -> Path:
     """Ensure a curated on-demand OpenAIR convolution impulse response WAV is cached locally."""
     if name not in IR_REGISTRY:
@@ -919,7 +1132,9 @@ def ensure_ir(
         raise ValueError(f"Unknown OpenAIR IR '{name}'. Available: {valid}")
 
     spec = IR_REGISTRY[name]
-    dest = get_assets_dir(cache_dir, create=True) / "irs" / spec.filename
+    offline_mode = _is_offline(offline)
+    dest = get_assets_dir(cache_dir, create=not offline_mode) / "irs" / spec.filename
+
     def valid_audio(path: Path) -> bool:
         try:
             import soundfile as sf
@@ -937,6 +1152,13 @@ def ensure_ir(
         and valid_audio(dest)
     ):
         return dest
+
+    if offline_mode:
+        raise OfflineAssetError(
+            f"Offline mode is enabled and OpenAIR IR '{name}' is not cached at {dest}. "
+            f"Disable VIBEWHL_OFFLINE / --offline to download it."
+        )
+
     dest.parent.mkdir(parents=True, exist_ok=True)
     candidate = dest.parent / f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex}.candidate"
     try:
@@ -946,6 +1168,7 @@ def ensure_ir(
             min_bytes=spec.min_bytes,
             sha256=spec.sha256,
             mirrors=spec.mirrors,
+            progress_callback=progress_callback,
         )
         if not valid_audio(candidate):
             raise RuntimeError(f"Downloaded OpenAIR IR '{name}' is not a decodable mono/stereo/true-stereo audio file.")
