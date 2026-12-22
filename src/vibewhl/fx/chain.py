@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import functools
 import inspect
-from collections.abc import Callable, Sequence
+import re
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -223,15 +224,39 @@ class FXStage:
             return float(SAMPLE_RATE) / v if v > 0 else 1.0
         return float(value)
 
+    def _parse_parallel_weight_index(self, param: str) -> int | None:
+        if not isinstance(self.processor, ParallelFX):
+            return None
+        m = re.match(
+            r"^(?:weight_?|branch_?|w|weights[.:])(\d+)$",
+            str(param).strip(),
+            flags=re.IGNORECASE,
+        )
+        if m is None:
+            return None
+        return int(m.group(1))
+
+    def _is_stage_mix_param(self, key: str) -> bool:
+        return key == "stage_mix" or (key == "mix" and "mix" not in self.params)
+
     def param_name(self, param: str) -> str:
         """Resolve convenient parameter aliases to this stage's real kwarg name."""
+        raw = str(param).strip()
+        low = raw.lower()
+        if low == "enabled":
+            return "enabled"
+        if low == "stage_mix":
+            return "stage_mix"
+        w_idx = self._parse_parallel_weight_index(raw)
+        if w_idx is not None:
+            return f"weight_{w_idx}"
         aliases = _PARAM_ALIASES.get(self.method_name or self.name, {})
-        raw = str(param)
         key = aliases.get(raw, raw)
+        if key == "mix" and "mix" not in self.params:
+            return "mix"
         if self.params and key not in self.params:
             if raw in self.params:
                 return raw
-            low = raw.lower()
             for candidate in self.params:
                 if candidate.lower() == low:
                     return str(candidate)
@@ -241,6 +266,19 @@ class FXStage:
 
     def get_param(self, param: str) -> float:
         key = self.param_name(param)
+        if key == "enabled":
+            return 1.0 if self.enabled else 0.0
+        if self._is_stage_mix_param(key):
+            return float(self.mix)
+        w_idx = self._parse_parallel_weight_index(key)
+        if w_idx is not None:
+            assert isinstance(self.processor, ParallelFX)
+            if not (0 <= w_idx < len(self.processor.weights)):
+                raise KeyError(
+                    f"ParallelFX stage '{self.name}' weight index {w_idx} out of range "
+                    f"(0..{len(self.processor.weights) - 1})"
+                )
+            return float(self.processor.weights[w_idx])
         if key not in self.params:
             raise KeyError(
                 f"FX stage '{self.name}' (index method '{self.method_name}') has no parameter "
@@ -250,6 +288,24 @@ class FXStage:
 
     def set_param(self, param: str, value: float) -> FXStage:
         key = self.param_name(param)
+        if key == "enabled":
+            self.enabled = bool(float(value) >= 0.5)
+            return self
+        if self._is_stage_mix_param(key):
+            self.mix = float(np.clip(float(value), 0.0, 1.0))
+            return self
+        w_idx = self._parse_parallel_weight_index(key)
+        if w_idx is not None:
+            assert isinstance(self.processor, ParallelFX)
+            if not (0 <= w_idx < len(self.processor.weights)):
+                raise KeyError(
+                    f"ParallelFX stage '{self.name}' weight index {w_idx} out of range "
+                    f"(0..{len(self.processor.weights) - 1})"
+                )
+            self.processor.weights[w_idx] = float(value)
+            if isinstance(self.params.get("weights"), list) and w_idx < len(self.params["weights"]):
+                self.params["weights"][w_idx] = float(value)
+            return self
         if key not in self.params:
             raise KeyError(
                 f"FX stage '{self.name}' has no parameter '{param}'. "
@@ -272,9 +328,38 @@ class FXStage:
         """Return a processor rebuilt with ``overrides`` merged over stored params."""
         if not overrides:
             return self.processor
+        inner_overrides: dict[str, float] = {}
+        weight_overrides: dict[int, float] = {}
+        for raw_key, val in overrides.items():
+            key = self.param_name(raw_key)
+            if key == "enabled" or self._is_stage_mix_param(key):
+                continue
+            w_idx = self._parse_parallel_weight_index(key)
+            if w_idx is not None:
+                assert isinstance(self.processor, ParallelFX)
+                if not (0 <= w_idx < len(self.processor.weights)):
+                    raise KeyError(
+                        f"ParallelFX stage '{self.name}' weight index {w_idx} out of range"
+                    )
+                weight_overrides[w_idx] = float(val)
+                continue
+            inner_overrides[raw_key] = float(val)
+        if weight_overrides:
+            assert isinstance(self.processor, ParallelFX)
+            new_weights = list(self.processor.weights)
+            for idx, wval in weight_overrides.items():
+                new_weights[idx] = wval
+            return ParallelFX(
+                self.processor.chains,
+                new_weights,
+                enabled=self.processor.enabled,
+                mix=self.processor.mix,
+            )
+        if not inner_overrides:
+            return self.processor
         if self.method_name is not None and self.params:
             new_params = dict(self.params)
-            for raw_key, val in overrides.items():
+            for raw_key, val in inner_overrides.items():
                 key = self.param_name(raw_key)
                 if key not in new_params:
                     raise KeyError(
@@ -285,7 +370,7 @@ class FXStage:
             return _build_method_processor(self.method_name, new_params)
         if self.is_plugin:
             params = dict(self.params)
-            for raw_key, val in overrides.items():
+            for raw_key, val in inner_overrides.items():
                 key = self.param_name(raw_key)
                 if key not in params:
                     raise KeyError(f"FX stage '{self.name}' has no parameter '{raw_key}'.")
@@ -295,8 +380,28 @@ class FXStage:
 
     def fresh_stage(self, overrides: dict[str, float] | None = None) -> FXStage:
         params = dict(self.params)
+        next_enabled = self.enabled
+        next_mix = self.mix
+        if isinstance(params.get("weights"), list):
+            params["weights"] = list(params["weights"])
         for raw_key, value in (overrides or {}).items():
             key = self.param_name(raw_key)
+            if key == "enabled":
+                next_enabled = bool(float(value) >= 0.5)
+                continue
+            if self._is_stage_mix_param(key):
+                next_mix = float(np.clip(float(value), 0.0, 1.0))
+                continue
+            w_idx = self._parse_parallel_weight_index(key)
+            if w_idx is not None:
+                assert isinstance(self.processor, ParallelFX)
+                if not (0 <= w_idx < len(self.processor.weights)):
+                    raise KeyError(
+                        f"ParallelFX stage '{self.name}' weight index {w_idx} out of range"
+                    )
+                if isinstance(params.get("weights"), list) and w_idx < len(params["weights"]):
+                    params["weights"][w_idx] = float(value)
+                continue
             if key not in params:
                 raise KeyError(f"FX stage '{self.name}' has no parameter '{raw_key}'.")
             params[key] = self._resolve_value(str(raw_key), key, float(value))
@@ -304,8 +409,8 @@ class FXStage:
             processor=self.make_processor(overrides),
             is_plugin=self.is_plugin,
             name=self.name,
-            enabled=self.enabled,
-            mix=self.mix,
+            enabled=next_enabled,
+            mix=next_mix,
             method_name=self.method_name,
             params=params,
             plugin_config=dict(self.plugin_config),
@@ -344,14 +449,19 @@ class ParallelFX:
         self.enabled = bool(enabled)
         self.mix = float(np.clip(float(mix), 0.0, 1.0))
 
-    def process(self, buf: AudioBuffer) -> AudioBuffer:
+    def process(
+        self,
+        buf: AudioBuffer,
+        *,
+        weight_curves: Mapping[int, np.ndarray] | None = None,
+    ) -> AudioBuffer:
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         if not self.enabled or self.mix <= 0.0:
             return AudioBuffer(buf.data.copy())
         n = buf.num_samples
         out = np.zeros((2, n), dtype=np.float64)
-        for branch, weight in zip(self.chains, self.weights, strict=True):
+        for idx, (branch, weight) in enumerate(zip(self.chains, self.weights, strict=True)):
             if branch is None:
                 branch_out = buf.data
             elif hasattr(branch, "process") and callable(branch.process):
@@ -363,7 +473,17 @@ class ParallelFX:
                 branch_out = branch_out.pad_or_trim(n).data
             else:
                 raise TypeError(f"ParallelFX branch {type(branch).__name__} is not processible")
-            out += float(weight) * np.asarray(branch_out, dtype=np.float64)
+            if weight_curves is not None and idx in weight_curves:
+                w_arr = np.asarray(weight_curves[idx], dtype=np.float64).reshape(-1)
+                if w_arr.size == 0:
+                    w_arr = np.full(n, float(weight), dtype=np.float64)
+                elif w_arr.size < n:
+                    w_arr = np.pad(w_arr, (0, n - w_arr.size), mode="edge")
+                else:
+                    w_arr = w_arr[:n]
+                out += w_arr[np.newaxis, :] * np.asarray(branch_out, dtype=np.float64)
+            else:
+                out += float(weight) * np.asarray(branch_out, dtype=np.float64)
         if self.mix < 1.0:
             out = (1.0 - self.mix) * buf.data.astype(np.float64) + self.mix * out
         return AudioBuffer(out.astype(np.float32))
@@ -1500,17 +1620,90 @@ class FXChain:
             return self._apply_stage_mix(stage, current, wet)
         return stage.process(current)
 
+    @staticmethod
+    def _smooth_enabled_mask(on_mask: np.ndarray, ramp_samples: int = 32) -> np.ndarray:
+        """Convert a boolean enable curve into a click-free [0, 1] float32 blend mask."""
+        mask = on_mask.astype(np.float32)
+        n = mask.size
+        r = min(max(0, int(ramp_samples)), n // 2)
+        if r <= 1 or n < 4 or bool(np.all(on_mask)) or not bool(np.any(on_mask)):
+            return mask
+        # Apply a short linear crossfade across 0->1 and 1->0 transitions.
+        transitions = np.flatnonzero(on_mask[1:] != on_mask[:-1]) + 1
+        out = mask.copy()
+        for t in transitions:
+            start = max(0, int(t) - r // 2)
+            end = min(n, start + r)
+            span = end - start
+            if span <= 1:
+                continue
+            if on_mask[t]:
+                out[start:end] = np.linspace(0.0, 1.0, span, dtype=np.float32)
+            else:
+                out[start:end] = np.linspace(1.0, 0.0, span, dtype=np.float32)
+        return out
+
+    @staticmethod
+    def _apply_stage_mix_curve(
+        dry: AudioBuffer, wet: AudioBuffer, mix_curve: np.ndarray
+    ) -> AudioBuffer:
+        length = max(dry.num_samples, wet.num_samples)
+        dry_aligned = dry.pad_or_trim(length)
+        wet_aligned = wet.pad_or_trim(length)
+        m = np.asarray(mix_curve, dtype=np.float32).reshape(-1)
+        if m.size < length:
+            m = np.pad(m, (0, length - m.size), mode="edge")
+        else:
+            m = m[:length]
+        m = np.clip(m, 0.0, 1.0)[np.newaxis, :]
+        out = dry_aligned.data.astype(np.float32) * (1.0 - m) + wet_aligned.data.astype(np.float32) * m
+        return AudioBuffer(out.astype(np.float32))
+
+    def _process_stage_wet(
+        self,
+        stage: FXStage,
+        current: AudioBuffer,
+        *,
+        sidechain_trigger: AudioBuffer | None = None,
+    ) -> AudioBuffer:
+        if current.num_samples == 0:
+            return current
+        if (
+            sidechain_trigger is not None
+            and stage.name == "dynamic_eq"
+            and stage.params.get("trigger") is None
+        ):
+            return _ext_fx.dynamic_eq(
+                current,
+                freq_hz=float(stage.params.get("freq_hz", 3200.0)),
+                q=float(stage.params.get("q", 1.4)),
+                threshold_db=float(stage.params.get("threshold_db", -24.0)),
+                max_cut_db=float(stage.params.get("max_cut_db", 5.0)),
+                ratio=float(stage.params.get("ratio", 3.0)),
+                attack_ms=float(stage.params.get("attack_ms", 8.0)),
+                release_ms=float(stage.params.get("release_ms", 90.0)),
+                trigger=sidechain_trigger,
+            )
+        return stage.process_wet(current)
+
     def _process_stage_modulated(
         self,
         stage: FXStage,
         current: AudioBuffer,
         curves: dict[str, np.ndarray],
+        *,
+        sidechain_trigger: AudioBuffer | None = None,
     ) -> AudioBuffer:
         n = current.num_samples
-        if n == 0 or not stage.enabled or stage.mix <= 0.0:
+        if n == 0:
             return current
+
+        stage_mix_curve: np.ndarray | None = None
+        enabled_curve: np.ndarray | None = None
+        parallel_weight_curves: dict[int, np.ndarray] = {}
         const_overrides: dict[str, float] = {}
         varying: dict[str, np.ndarray] = {}
+
         for raw_param, raw_curve in curves.items():
             param = stage.param_name(raw_param)
             arr = np.asarray(raw_curve, dtype=np.float32).reshape(-1)
@@ -1520,10 +1713,51 @@ class FXChain:
                 arr = np.pad(arr, (0, n - arr.size), mode="edge")
             else:
                 arr = arr[:n]
+            if param == "enabled":
+                enabled_curve = arr
+                continue
+            if stage._is_stage_mix_param(param):
+                stage_mix_curve = arr
+                continue
+            w_idx = stage._parse_parallel_weight_index(param)
+            if w_idx is not None:
+                parallel_weight_curves[w_idx] = arr
+                continue
             if float(np.ptp(arr)) < 1e-9:
                 const_overrides[param] = float(arr[0])
             else:
                 varying[param] = arr
+
+        has_meta_mod = stage_mix_curve is not None or enabled_curve is not None
+        if not stage.enabled and enabled_curve is None:
+            return AudioBuffer(current.data.copy())
+        if stage.mix <= 0.0 and stage_mix_curve is None:
+            return AudioBuffer(current.data.copy())
+
+        eff_mix: np.ndarray | None = None
+        if has_meta_mod:
+            mix_arr = (
+                np.clip(stage_mix_curve, 0.0, 1.0).astype(np.float32)
+                if stage_mix_curve is not None
+                else np.full(n, float(np.clip(stage.mix, 0.0, 1.0)), dtype=np.float32)
+            )
+            if enabled_curve is not None:
+                en_mask = self._smooth_enabled_mask(enabled_curve >= 0.5)
+                eff_mix = mix_arr * en_mask
+            else:
+                eff_mix = mix_arr
+            if float(np.max(eff_mix)) <= 0.0:
+                return AudioBuffer(current.data.copy())
+
+        def _finalize(wet_buf: AudioBuffer) -> AudioBuffer:
+            if eff_mix is not None:
+                return self._apply_stage_mix_curve(current, wet_buf, eff_mix)
+            return self._apply_stage_mix(stage, current, wet_buf)
+
+        if parallel_weight_curves and isinstance(stage.processor, ParallelFX):
+            wet = stage.processor.process(current, weight_curves=parallel_weight_curves)
+            return _finalize(wet)
+
         if const_overrides and stage.params:
             # If all modulation is constant, render exactly like a static stage.
             if all(abs(const_overrides[p] - stage.get_param(p)) < 1e-7 for p in const_overrides):
@@ -1531,12 +1765,17 @@ class FXChain:
             elif not varying:
                 try:
                     temp = stage.fresh_stage(const_overrides)
-                    wet = self._process_stage(temp, current)
-                    return self._apply_stage_mix(stage, current, wet)
+                    temp.enabled = True
+                    temp.mix = 1.0
+                    wet = self._process_stage_wet(temp, current, sidechain_trigger=sidechain_trigger)
+                    return _finalize(wet)
                 except (KeyError, ValueError, TypeError, RuntimeError):
                     pass
         if not varying:
-            return self._process_stage(stage, current)
+            if eff_mix is not None:
+                wet = self._process_stage_wet(stage, current, sidechain_trigger=sidechain_trigger)
+                return _finalize(wet)
+            return self._process_stage(stage, current, sidechain_trigger=sidechain_trigger)
 
         # Pedalboard Delay is stateful. Rebuilding a processor for overlapping
         # modulation blocks resets its delay line and drops all feedback repeats.
@@ -1617,7 +1856,7 @@ class FXChain:
                 current.data.astype(np.float32) * (1.0 - internal_mix)
                 + delayed.astype(np.float32) * internal_mix
             )
-            return self._apply_stage_mix(stage, current, AudioBuffer(plugin_out))
+            return _finalize(AudioBuffer(plugin_out))
 
         hop = min(1024, max(64, n // 4 if n >= 256 else 64))
         if n <= 64:
@@ -1626,9 +1865,9 @@ class FXChain:
             try:
                 temp = stage.fresh_stage(overrides)
                 temp.enabled = True
-                temp.mix = 1.0  # original stage mix is applied once by _apply_stage_mix
+                temp.mix = 1.0  # original stage mix is applied once by _finalize
                 wet = self._process_stage(temp, current)
-                return self._apply_stage_mix(stage, current, wet)
+                return _finalize(wet)
             except (KeyError, ValueError, TypeError, RuntimeError):
                 return self._process_stage(stage, current)
 
@@ -1684,7 +1923,7 @@ class FXChain:
             center += hop
         denom = np.maximum(win_acc[hop : hop + n], 1e-6)
         result = out_pad[:, hop : hop + n] / denom[np.newaxis, :]
-        return self._apply_stage_mix(stage, current, AudioBuffer(result.astype(np.float32)))
+        return _finalize(AudioBuffer(result.astype(np.float32)))
 
     def _compile_param_curves(
         self,
@@ -1714,7 +1953,7 @@ class FXChain:
                 tl = timeline or entry.get("timeline") or _TL(bpm=120.0)
                 idx = int(entry["stage"])
                 stage = self._stages[idx]
-                if not stage.enabled:
+                if not stage.enabled and stage.param_name(entry["param"]) != "enabled":
                     continue
                 source = entry["source"]
                 trigger = entry.get("trigger")
@@ -1782,13 +2021,23 @@ class FXChain:
                 pb_batch = []
 
         for idx, stage in enumerate(self._stages):
-            if not stage.enabled:
+            stage_curves = compiled.get(idx)
+            has_enabled_mod = bool(
+                stage_curves and any(stage.param_name(k) == "enabled" for k in stage_curves)
+            )
+            has_mix_mod = bool(
+                stage_curves
+                and any(stage._is_stage_mix_param(stage.param_name(k)) for k in stage_curves)
+            )
+            if not stage.enabled and not has_enabled_mod:
                 continue
-            if idx in compiled:
-                if stage.mix <= 0.0:
+            if stage_curves:
+                if stage.mix <= 0.0 and not has_mix_mod:
                     continue
                 _flush_pb()
-                current = self._process_stage_modulated(stage, current, compiled[idx])
+                current = self._process_stage_modulated(
+                    stage, current, stage_curves, sidechain_trigger=sidechain_trigger
+                )
                 continue
             if stage.mix <= 0.0:
                 continue
