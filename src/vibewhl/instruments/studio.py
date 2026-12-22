@@ -158,7 +158,7 @@ class StudioBundle:
 
     @staticmethod
     def load_sfz(
-        bank_name: str,
+        bank_name: str | Path,
         pattern: str = "*.sfz",
         *,
         cache_dir: str | Path | None = None,
@@ -169,13 +169,16 @@ class StudioBundle:
         non-glob string is treated as a friendly substring query instead,
         e.g. ``load_sfz("sso", "1st Violins")``.
         """
-        if pattern != "*.sfz" and not any(ch in pattern for ch in "*?["):
-            return SFZInstrument(StudioBundle.resolve_sfz_patch(bank_name, pattern, cache_dir=cache_dir))
         bank_dir = StudioBundle._sfz_bank_dir(bank_name, cache_dir=cache_dir)
+        if pattern != "*.sfz" and not any(ch in pattern for ch in "*?["):
+            return SFZInstrument(
+                StudioBundle.resolve_sfz_patch(bank_name, pattern, cache_dir=cache_dir),
+                root_dir=bank_dir,
+            )
         matches = sorted(bank_dir.rglob(pattern))
         if not matches:
             raise FileNotFoundError(f"No SFZ matching '{pattern}' found in {bank_dir}")
-        return SFZInstrument(matches[0])
+        return SFZInstrument(matches[0], root_dir=bank_dir)
 
     def _render_prog(
         self,
