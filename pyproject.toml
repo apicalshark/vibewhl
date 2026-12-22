@@ -60,6 +60,7 @@ Issues = "https://github.com/apicalshark/vibewhl/issues"
 [dependency-groups]
 dev = [
     "pytest>=8.0.0",
+    "pytest-xdist>=3.6.0",
     "ruff>=0.8.0",
 ]
 
@@ -67,14 +68,15 @@ dev = [
 vibewhl = "vibewhl.cli:app"
 
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["uv_build>=0.9.0,<1.0"]
+build-backend = "uv_build"
 
-[tool.hatch.build.targets.sdist]
-exclude = ["/.agents", "/outputs", "/soundbanks"]
-
-[tool.hatch.build.targets.wheel]
-packages = ["src/vibewhl"]
+[tool.uv.build-backend]
+source-exclude = [
+    ".agents/**",
+    "outputs/**",
+    "soundbanks/**",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
