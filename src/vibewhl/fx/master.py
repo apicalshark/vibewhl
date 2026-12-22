@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 import pyloudnorm as pyln
@@ -160,6 +161,62 @@ MASTER_LOOKS: dict[str, MasterLook] = {
 }
 
 
+_ANTI_DENORMAL_F32 = np.float32(1e-20)
+_MIN_GAIN_DB = -36.0
+_MAX_GAIN_DB = 54.0
+_GAIN_EPS_DB = 1e-3
+_ENV_DECIMATION = 16
+
+
+@lru_cache(maxsize=64)
+def _butter_lowpass_sos(order: int, cutoff_hz: float, fs: float) -> np.ndarray:
+    """Cached float32 Butterworth lowpass SOS coefficients."""
+    return np.ascontiguousarray(
+        signal.butter(order, cutoff_hz, btype="lowpass", fs=fs, output="sos"),
+        dtype=np.float32,
+    )
+
+
+@lru_cache(maxsize=16)
+def _dc_blocker_coeffs(cutoff_hz: float = 5.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Cached float32 one-pole DC-blocker (b, a, zi) coefficients."""
+    a_dc = float(np.exp(-2.0 * np.pi * cutoff_hz / SAMPLE_RATE))
+    b = np.array([1.0 - a_dc], dtype=np.float32)
+    a = np.array([1.0, -a_dc], dtype=np.float32)
+    zi = np.asarray(signal.lfilter_zi([1.0 - a_dc], [1.0, -a_dc]), dtype=np.float32)
+    return b, a, zi
+
+
+def _smooth_envelope(linked: np.ndarray, att_hz: float) -> np.ndarray:
+    """Zero-phase stereo-linked envelope smoothing with decimation for long buffers."""
+    n = linked.shape[0]
+    dec = _ENV_DECIMATION
+    if n >= 512:
+        n_blocks = n // dec
+        rem = n % dec
+        blocks = linked[: n_blocks * dec].reshape(n_blocks, dec).mean(axis=1)
+        if rem:
+            blocks = np.append(blocks, np.float32(linked[n_blocks * dec :].mean()))
+        env_sos_d = _butter_lowpass_sos(1, att_hz, SAMPLE_RATE / dec)
+        env_d = signal.sosfiltfilt(env_sos_d, blocks + _ANTI_DENORMAL_F32) - _ANTI_DENORMAL_F32
+        frac = (np.arange(dec, dtype=np.float32) / np.float32(dec))[np.newaxis, :]
+        left_vals = env_d[:n_blocks, np.newaxis]
+        if rem:
+            right_vals = env_d[1 : n_blocks + 1, np.newaxis]
+        else:
+            right_vals = np.empty_like(left_vals)
+            right_vals[:-1, 0] = env_d[1:n_blocks]
+            right_vals[-1, 0] = env_d[-1]
+        env = (left_vals + (right_vals - left_vals) * frac).reshape(-1)
+        if rem:
+            env = np.concatenate([env, np.full(rem, env_d[-1], dtype=np.float32)])
+        return env
+    env_sos = _butter_lowpass_sos(1, att_hz, SAMPLE_RATE)
+    if n > 64:
+        return signal.sosfiltfilt(env_sos, linked + _ANTI_DENORMAL_F32) - _ANTI_DENORMAL_F32
+    return signal.sosfilt(env_sos, linked + _ANTI_DENORMAL_F32) - _ANTI_DENORMAL_F32
+
+
 def _apply_3band_mbc(
     data: np.ndarray,
     *,
@@ -175,13 +232,15 @@ def _apply_3band_mbc(
     Envelopes are stereo-linked and zero-phase smoothed (offline lookahead by
     construction), and gains are <=1 per band, so no crossover overshoot/dip.
     """
-    x = data.astype(np.float64)
+    x = np.ascontiguousarray(data, dtype=np.float32)
+    if ratio_lo <= 1.01 and ratio_mid <= 1.01 and ratio_hi <= 1.01:
+        return x.copy()
 
     def _lr4_lowpass(sig: np.ndarray, fc: float) -> np.ndarray:
-        sos = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+        sos = _butter_lowpass_sos(2, fc, SAMPLE_RATE)
         if sig.shape[1] > 64:
-            return signal.sosfiltfilt(sos, sig, axis=1)
-        return signal.sosfilt(sos, sig, axis=1)
+            return signal.sosfiltfilt(sos, sig + _ANTI_DENORMAL_F32, axis=1) - _ANTI_DENORMAL_F32
+        return signal.sosfilt(sos, sig + _ANTI_DENORMAL_F32, axis=1) - _ANTI_DENORMAL_F32
 
     lp_hi = _lr4_lowpass(x, 4000.0)
     b_lo = _lr4_lowpass(lp_hi, 200.0)
@@ -191,24 +250,21 @@ def _apply_3band_mbc(
     def _comp_band(band: np.ndarray, ratio: float, thresh: float, att_hz: float) -> np.ndarray:
         if ratio <= 1.01:
             return band
-        env_sos = signal.butter(1, att_hz, btype="lowpass", fs=SAMPLE_RATE, output="sos")
         linked = np.mean(np.abs(band), axis=0)
-        if band.shape[1] > 64:
-            env = signal.sosfiltfilt(env_sos, linked)
-        else:
-            env = signal.sosfilt(env_sos, linked)
-        env = np.maximum(env, 1e-5)
+        env = np.maximum(_smooth_envelope(linked, att_hz), np.float32(1e-5))
+        thresh_f = np.float32(thresh)
+        inv_ratio = np.float32(1.0 / float(ratio))
         gain = np.where(
-            env > thresh,
-            (thresh + (env - thresh) / float(ratio)) / env,
-            1.0,
+            env > thresh_f,
+            (thresh_f + (env - thresh_f) * inv_ratio) / env,
+            np.float32(1.0),
         )
         return band * gain[np.newaxis, :]
 
     out = _comp_band(b_lo, ratio_lo, thresh=0.22, att_hz=12.0)
-    out += _comp_band(b_mid, ratio_mid, thresh=0.18, att_hz=18.0)
-    out += _comp_band(b_hi, ratio_hi, thresh=0.12, att_hz=28.0)
-    return out.astype(np.float32)
+    out = out + _comp_band(b_mid, ratio_mid, thresh=0.18, att_hz=18.0)
+    out = out + _comp_band(b_hi, ratio_hi, thresh=0.12, att_hz=28.0)
+    return np.ascontiguousarray(out, dtype=np.float32)
 
 
 def _apply_master_look(buf: AudioBuffer, look: MasterLook) -> AudioBuffer:
@@ -234,20 +290,25 @@ def _apply_master_look(buf: AudioBuffer, look: MasterLook) -> AudioBuffer:
         # Gentle warm tape tilt + subtle even-harmonic warmth (15 kHz roll-off)
         w = float(np.clip(look.tape_warmth, 0.0, 1.0))
         drive = 1.0 + 0.85 * w
-        d = res.data.astype(np.float64) * drive
-        sat = np.tanh(d + 0.06 * (d**2)) / np.tanh(drive)
-        sos_lp = signal.butter(2, 15500.0 - 2000.0 * w, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-        sat = signal.sosfilt(sos_lp, sat, axis=1)
-        blended = (1.0 - 0.45 * w) * res.data.astype(np.float64) + (0.45 * w) * sat
+        d = res.data * np.float32(drive)
+        sat = np.tanh(d + np.float32(0.06) * (d * d)) / np.float32(np.tanh(drive))
+        sos_lp = _butter_lowpass_sos(2, round(15500.0 - 2000.0 * w, 6), SAMPLE_RATE)
+        sat = signal.sosfilt(sos_lp, sat + _ANTI_DENORMAL_F32, axis=1) - _ANTI_DENORMAL_F32
+        wet_mix = np.float32(0.45 * w)
+        blended = np.float32(1.0 - 0.45 * w) * res.data + wet_mix * sat
         # The asymmetric warmth term (d + 0.06d^2) creates power-proportional DC;
         # block it locally with a 5 Hz one-pole highpass (steady-state initialized).
-        a_dc = float(np.exp(-2.0 * np.pi * 5.0 / SAMPLE_RATE))
-        zi_dc = signal.lfilter_zi([1.0 - a_dc], [1.0, -a_dc])
+        b_dc, a_dc, zi_dc = _dc_blocker_coeffs(5.0)
+        blended_safe = blended + _ANTI_DENORMAL_F32
         lp_dc, _ = signal.lfilter(
-            [1.0 - a_dc], [1.0, -a_dc], blended, axis=1, zi=zi_dc[:, np.newaxis] * blended[:, :1]
+            b_dc,
+            a_dc,
+            blended_safe,
+            axis=1,
+            zi=zi_dc[:, np.newaxis] * blended_safe[:, :1],
         )
-        blended = blended - lp_dc
-        res = AudioBuffer(blended.astype(np.float32))
+        blended = blended_safe - lp_dc
+        res = AudioBuffer(np.ascontiguousarray(blended, dtype=np.float32))
     if abs(look.stereo_width - 1.0) > 1e-4:
         res = res.apply_width(look.stereo_width)
     return res
@@ -357,9 +418,10 @@ def master_bus(
     is_hyper_loud = target_lufs > -8.0
     pre_hyper_data: np.ndarray | None = None
     if is_hyper_loud:
-        ultrasonic_sos = signal.butter(4, 18500.0, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-        pre_cleaned = signal.sosfilt(
-            ultrasonic_sos, work_buf.data.astype(np.float64), axis=1
+        ultrasonic_sos = _butter_lowpass_sos(4, 18500.0, SAMPLE_RATE)
+        pre_cleaned = (
+            signal.sosfilt(ultrasonic_sos, work_buf.data + _ANTI_DENORMAL_F32, axis=1)
+            - _ANTI_DENORMAL_F32
         ).astype(np.float32)
         glue_board = Pedalboard([
             Compressor(threshold_db=-14.0, ratio=2.5, attack_ms=8.0, release_ms=55.0),
@@ -406,20 +468,17 @@ def master_bus(
             ])
             out = board(work_buf.data, SAMPLE_RATE).astype(np.float32)
         cand = AudioBuffer(out).pad_or_trim(buf.num_samples)
-        # Same VHQ padded measurement as the final check (the old LQ in-loop check
-        # under-read HF peaks by >10 dB and let the post-loop trim break LUFS).
-        tp = measure_true_peak_dbtp(cand, oversample=4, quality="VHQ")
-        if tp > ceiling_dbtp:
-            cand = cand.apply_gain_db((ceiling_dbtp - 0.05) - tp)
         lufs = _lufs_of(cand)
         return cand, lufs
 
     # Start at the linear gain estimate and bracket/bisect monotonically
-    g = float(np.clip(target_lufs - initial_lufs, -36.0, 54.0))
+    g = float(np.clip(target_lufs - initial_lufs, _MIN_GAIN_DB, _MAX_GAIN_DB))
     lo_g: float | None = None
     hi_g: float | None = None
     best_buf: AudioBuffer | None = None
+    best_g = g
     best_err = float("inf")
+    clamped = False
 
     for _ in range(max_iters):
         cand, measured = _apply(g, limiter_ceiling)
@@ -430,28 +489,62 @@ def master_bus(
         if abs(err) < best_err:
             best_err = abs(err)
             best_buf = cand
+            best_g = g
         if abs(err) <= tolerance_lufs:
             break
 
         if err > 0:
+            if g >= _MAX_GAIN_DB - _GAIN_EPS_DB:
+                clamped = True
+                break
             lo_g = g
-            g = (lo_g + hi_g) * 0.5 if hi_g is not None else min(54.0, g + max(err * 2.5, 2.0))
+            next_g = (
+                (lo_g + hi_g) * 0.5
+                if hi_g is not None
+                else min(_MAX_GAIN_DB, g + max(err * 2.5, 2.0))
+            )
         else:
+            if g <= _MIN_GAIN_DB + _GAIN_EPS_DB:
+                clamped = True
+                break
             hi_g = g
-            g = (lo_g + hi_g) * 0.5 if lo_g is not None else max(-36.0, g + min(err * 1.5, -1.5))
+            next_g = (
+                (lo_g + hi_g) * 0.5
+                if lo_g is not None
+                else max(_MIN_GAIN_DB, g + min(err * 1.5, -1.5))
+            )
+
+        if lo_g is not None and hi_g is not None and (hi_g - lo_g) <= _GAIN_EPS_DB:
+            break
+        if abs(next_g - g) <= 1e-6:
+            break
+        g = next_g
 
     if best_buf is None:
         raise RuntimeError(
             "master_bus failed to produce a finite loudness measurement for non-silent audio"
         )
 
-    # Final strict 8x oversampled true-peak safety verification (BS.1770 Annex 2:
-    # 4x can under-read peaks near Nyquist; 8x closes most of that gap).
-    tp = measure_true_peak_dbtp(best_buf, oversample=8, quality="VHQ")
+    # Single post-convergence 4x VHQ oversampled true-peak verification (ADR 0003).
+    # Only if a non-zero trim breaks tolerance_lufs do we run at most one corrective pass.
+    tp = measure_true_peak_dbtp(best_buf, oversample=4, quality="VHQ")
     if tp > ceiling_dbtp:
         trim_db = (ceiling_dbtp - 0.05) - tp
         best_buf = best_buf.apply_gain_db(trim_db)
-        best_err = abs(target_lufs - _lufs_of(best_buf))
+        trimmed_lufs = _lufs_of(best_buf)
+        best_err = abs(target_lufs - trimmed_lufs) if np.isfinite(trimmed_lufs) else float("inf")
+
+        if best_err > tolerance_lufs and not clamped and np.isfinite(trimmed_lufs):
+            corrected_ceil = limiter_ceiling + trim_db
+            cand, cand_lufs = _apply(best_g, corrected_ceil)
+            if np.isfinite(cand_lufs):
+                cand_tp = measure_true_peak_dbtp(cand, oversample=4, quality="VHQ")
+                if cand_tp > ceiling_dbtp:
+                    cand = cand.apply_gain_db((ceiling_dbtp - 0.05) - cand_tp)
+                    cand_lufs = _lufs_of(cand)
+                if np.isfinite(cand_lufs) and abs(target_lufs - cand_lufs) < best_err:
+                    best_buf = cand
+                    best_err = abs(target_lufs - cand_lufs)
 
     if best_err > tolerance_lufs:
         warnings.warn(
