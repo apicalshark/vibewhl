@@ -131,6 +131,29 @@ def test_build_master_chain_glue_and_hyper_loud_stages_optional_and_inspectable(
     assert measure_true_peak_dbtp(out_with_clipper) <= -1.0
     assert measure_true_peak_dbtp(out_no_clipper) <= -1.0
 
+    # Quiet dynamic mix: trailing glue_compressor must run after makeup gain inside the
+    # LUFS solver so threshold-dependent bus compression engages and hits target LUFS.
+    quiet_dynamic = src.apply_gain_db(-18.0)
+    out_glue_full = master_bus(
+        quiet_dynamic, target_lufs=-10.5, ceiling_dbtp=-1.0, master_chain=std_chain
+    )
+    out_glue_off = master_bus(
+        quiet_dynamic, target_lufs=-10.5, ceiling_dbtp=-1.0, master_chain=no_glue
+    )
+    std_half_glue = build_master_chain("balanced", target_lufs=-10.5, ceiling_dbtp=-1.0)
+    std_half_glue.set_mix("glue_compressor", 0.5)
+    out_glue_half = master_bus(
+        quiet_dynamic, target_lufs=-10.5, ceiling_dbtp=-1.0, master_chain=std_half_glue
+    )
+    lufs_full = float(
+        pyln.Meter(SAMPLE_RATE).integrated_loudness(out_glue_full.to_frames_channels())
+    )
+    assert abs(lufs_full - (-10.5)) <= 0.2
+    assert measure_true_peak_dbtp(out_glue_full) <= -1.0
+    assert measure_true_peak_dbtp(out_glue_half) <= -1.0
+    assert not np.allclose(out_glue_full.data, out_glue_off.data)
+    assert not np.allclose(out_glue_full.data, out_glue_half.data)
+
     with pytest.raises(ValueError, match="either 'look' or 'master_chain'"):
         master_bus(src, look="balanced", master_chain=std_chain)
 

@@ -508,21 +508,28 @@ def master_bus(
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
 
-    # Split out an active trailing soft_clipper stage so it can run directly after
-    # makeup gain and before BrickwallLimiter inside the LUFS solver loop (preventing
-    # ISP ducking on hyper-loud targets while remaining inspectable/bypassable in the chain).
+    # Split out an active trailing soft_clipper or glue_compressor stage so it can run
+    # directly after makeup gain and before BrickwallLimiter inside the LUFS solver loop:
+    # - soft_clipper after Gain prevents ISP ducking on hyper-loud targets (> -8 LUFS);
+    # - glue_compressor after Gain ensures threshold-dependent bus compression engages
+    #   at mastered loudness even on quiet pre-mastered mixes (matching legacy behavior).
     active_indices = [
         idx
         for idx, st in enumerate(effective_chain.stages)
         if st.enabled and st.mix > 0.0
     ]
     trailing_clipper: FXStage | None = None
+    trailing_glue: FXStage | None = None
     pre_chain = effective_chain
     if active_indices:
         last_idx = active_indices[-1]
         last_stage = effective_chain.stages[last_idx]
         if last_stage.name == "soft_clipper" or last_stage.method_name == "soft_clipper":
             trailing_clipper = last_stage
+            pre_chain = FXChain()
+            pre_chain._stages = list(effective_chain.stages[:last_idx])
+        elif last_stage.name == "glue_compressor":
+            trailing_glue = last_stage
             pre_chain = FXChain()
             pre_chain._stages = list(effective_chain.stages[:last_idx])
 
@@ -574,6 +581,31 @@ def master_bus(
                 ),
             ])
             out = lim_board(clipped.data, SAMPLE_RATE).astype(np.float32)
+        elif trailing_glue is not None:
+            if trailing_glue.is_plugin and trailing_glue.mix >= 1.0 - 1e-6:
+                board = Pedalboard([
+                    Gain(gain_db=float(gain_db)),
+                    trailing_glue.processor,
+                    BrickwallLimiter(
+                        ceiling_db=float(ceil_db),
+                        release_ms=35.0 if use_fast_release else 80.0,
+                        lookahead_ms=4.0 if use_fast_release else 5.0,
+                        true_peak=True,
+                    ),
+                ])
+                out = board(work_buf.data, SAMPLE_RATE).astype(np.float32)
+            else:
+                driven = work_buf.apply_gain_db(float(gain_db))
+                glued = trailing_glue.process(driven).pad_or_trim(buf.num_samples)
+                lim_board = Pedalboard([
+                    BrickwallLimiter(
+                        ceiling_db=float(ceil_db),
+                        release_ms=35.0 if use_fast_release else 80.0,
+                        lookahead_ms=4.0 if use_fast_release else 5.0,
+                        true_peak=True,
+                    ),
+                ])
+                out = lim_board(glued.data, SAMPLE_RATE).astype(np.float32)
         else:
             board = Pedalboard([
                 Gain(gain_db=float(gain_db)),
