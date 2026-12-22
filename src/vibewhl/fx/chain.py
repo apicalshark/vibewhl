@@ -719,18 +719,23 @@ class FXChain:
         return self._add_parallel_stage(chains, weights, enabled=enabled, mix=mix)
 
     def highpass(self, cutoff_hz: float = 80.0) -> FXChain:
+        """High-pass filter removing frequencies below cutoff_hz."""
         return self.add_plugin(HighpassFilter(cutoff_frequency_hz=cutoff_hz))
 
     def lowpass(self, cutoff_hz: float = 16000.0) -> FXChain:
+        """Low-pass filter attenuating frequencies above cutoff_hz."""
         return self.add_plugin(LowpassFilter(cutoff_frequency_hz=cutoff_hz))
 
     def peak_eq(self, cutoff_hz: float, gain_db: float, q: float = 1.0) -> FXChain:
+        """Parametric bell EQ boost or cut centered at cutoff_hz."""
         return self.add_plugin(PeakFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q))
 
     def low_shelf(self, cutoff_hz: float, gain_db: float, q: float = 0.707) -> FXChain:
+        """Low-shelf EQ filter boosting or cutting frequencies below cutoff_hz."""
         return self.add_plugin(LowShelfFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q))
 
     def high_shelf(self, cutoff_hz: float, gain_db: float, q: float = 0.707) -> FXChain:
+        """High-shelf EQ filter boosting or cutting frequencies above cutoff_hz."""
         return self.add_plugin(HighShelfFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q))
 
     def compressor(
@@ -740,6 +745,7 @@ class FXChain:
         attack_ms: float = 8.0,
         release_ms: float = 90.0,
     ) -> FXChain:
+        """Dynamic range compressor attenuating peaks above threshold_db."""
         return self.add_plugin(
             Compressor(
                 threshold_db=threshold_db,
@@ -755,6 +761,7 @@ class FXChain:
         depth: float = 0.2,
         mix: float = 0.2,
     ) -> FXChain:
+        """Modulated stereo chorus for width and thickening."""
         return self.add_plugin(Chorus(rate_hz=rate_hz, depth=depth, mix=mix))
 
     def delay(
@@ -763,6 +770,7 @@ class FXChain:
         feedback: float = 0.25,
         mix: float = 0.15,
     ) -> FXChain:
+        """Stereo feedback delay line."""
         return self.add_plugin(Delay(delay_seconds=delay_seconds, feedback=feedback, mix=mix))
 
     def reverb(
@@ -773,6 +781,7 @@ class FXChain:
         dry_level: float = 0.85,
         width: float = 1.0,
     ) -> FXChain:
+        """Algorithmic Freeverb-style stereo room reverb."""
         return self.add_plugin(
             Reverb(
                 room_size=room_size,
@@ -784,12 +793,15 @@ class FXChain:
         )
 
     def distortion(self, drive_db: float = 12.0) -> FXChain:
+        """Soft-clipping overdrive/distortion stage."""
         return self.add_plugin(Distortion(drive_db=drive_db))
 
     def gain(self, gain_db: float = 0.0) -> FXChain:
+        """Clean linear gain adjustment in decibels."""
         return self.add_plugin(Gain(gain_db=gain_db))
 
     def pitch_shift(self, semitones: float = 0.0) -> FXChain:
+        """Pitch shifter transposing audio by semitones without changing duration."""
         return self.add_plugin(PitchShift(semitones=semitones))
 
     def de_esser(

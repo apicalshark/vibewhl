@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import platform
 from pathlib import Path
 from typing import Annotated
@@ -72,12 +73,52 @@ def fetch_assets(
         typer.echo(f"Ready SF2 '{soundfont}': {path} ({path.stat().st_size / 1e6:.2f} MB)")
 
 
+_VALID_BANK_KINDS: tuple[str, ...] = ("starter-sfz", "sf2", "sfz", "ir")
+_SOUND_FAMILY_CATEGORIES: tuple[str, ...] = ("synths", "kits", "wavetables")
+
+
 @app.command()
 def banks(
     directory: Annotated[Path | None, typer.Option("--dir", help="Soundbanks directory to inspect.")] = None,
+    kind: Annotated[str | None, typer.Option(help="Filter by bank kind (starter-sfz, sf2, sfz, ir).")] = None,
+    query: Annotated[str | None, typer.Option(help="Filter soundbanks by substring.")] = None,
+    ready_only: Annotated[bool, typer.Option("--ready-only", help="Show only ready/cached soundbanks.")] = False,
+    json_out: Annotated[bool, typer.Option("--json", help="Print JSON instead of summary text.")] = False,
 ) -> None:
     """List bundled starter SFZ patches and registered downloadable SF2/SFZ soundbanks."""
-    for key, info in list_soundbanks(cache_dir=directory).items():
+    kind_norm: str | None = None
+    if kind is not None:
+        kind_norm = kind.strip().lower()
+        if kind_norm not in _VALID_BANK_KINDS:
+            typer.echo(
+                f"Unknown kind '{kind}'. Valid kinds: {', '.join(_VALID_BANK_KINDS)}",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+
+    q = query.strip().lower() if query and query.strip() else None
+    all_banks = list_soundbanks(cache_dir=directory)
+    filtered: dict[str, dict[str, str | bool]] = {}
+    for key, info in all_banks.items():
+        if kind_norm is not None and key.split(":", 1)[0] != kind_norm:
+            continue
+        if ready_only and not info["cached"]:
+            continue
+        if q is not None:
+            haystack = f"{key} {info.get('license', '')} {info.get('version', '')}".lower()
+            if q not in haystack:
+                continue
+        filtered[key] = info
+
+    if json_out:
+        typer.echo(json.dumps(filtered, indent=2))
+        return
+
+    if not filtered:
+        typer.echo("No matching soundbanks (0 matches).")
+        return
+
+    for key, info in filtered.items():
         status = "READY" if info["cached"] else "available"
         typer.echo(f"{key:32s} [{status:9s}] {info['license']}")
 
@@ -107,8 +148,14 @@ def fetch_genre(
 @app.command()
 def sounds(
     query: Annotated[str | None, typer.Option(help="Filter sounds by substring.")] = None,
-    category: Annotated[str | None, typer.Option(help="Sample category (drums, drumsynth, basses, instruments, etc.).")] = None,
+    category: Annotated[
+        str | None,
+        typer.Option(
+            help="Sound family (synths, kits, wavetables) or sample category (drums, drumsynth, basses, instruments, etc.)."
+        ),
+    ] = None,
     limit: Annotated[int, typer.Option(min=1, max=200, help="Maximum Sample matches to print.")] = 25,
+    json_out: Annotated[bool, typer.Option("--json", help="Print JSON instead of summary text.")] = False,
 ) -> None:
     """Browse bundled samples/DrumSynth patches, vibewhl kits, synths, and wavetables."""
     from vibewhl.instruments.drum_kit import DRUM_PRESETS
@@ -119,8 +166,21 @@ def sounds(
         list_wavetables,
     )
 
-    if not query and not category:
-        cats = list_sample_categories()
+    cats = list_sample_categories()
+    valid_categories = [*_SOUND_FAMILY_CATEGORIES, *cats.keys()]
+    cat_norm: str | None = None
+    if category is not None:
+        cat_norm = category.strip().lower()
+        if cat_norm not in valid_categories:
+            typer.echo(
+                f"Unknown category '{category}'. Valid categories: {', '.join(valid_categories)}",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+
+    q = query.strip().lower() if query and query.strip() else None
+
+    if q is None and cat_norm is None and not json_out:
         total_bundled = sum(cats.values())
         typer.echo(f"Synths ({len(SYNTH_PRESETS)}): {', '.join(sorted(SYNTH_PRESETS))}")
         typer.echo(f"vibewhl Procedural Kits ({len(DRUM_PRESETS)}): {', '.join(sorted(DRUM_PRESETS))}")
@@ -130,27 +190,92 @@ def sounds(
             typer.echo(f"  - {cat:16s} {cnt:4d}")
         return
 
-    matches = list_samples(category=category, query=query)
-    typer.echo(f"Sample matches ({len(matches)} total, showing up to {limit}):")
-    for entry in matches[:limit]:
-        typer.echo(f"  [{entry.kind:9s}] {entry.id}")
+    include_synths = cat_norm in (None, "synths")
+    include_kits = cat_norm in (None, "kits")
+    include_wavetables = cat_norm in (None, "wavetables")
+    include_samples = cat_norm is None or cat_norm in cats
+
+    synths = (
+        sorted(name for name in SYNTH_PRESETS if q is None or q in name.lower())
+        if include_synths
+        else []
+    )
+    kits = (
+        sorted(
+            name
+            for name, meta in DRUM_PRESETS.items()
+            if q is None
+            or q in f"{name} {meta.name} {meta.category} {' '.join(meta.tags)}".lower()
+        )
+        if include_kits
+        else []
+    )
+    wavetables = (
+        sorted(wt for wt in list_wavetables() if q is None or q in wt.lower())
+        if include_wavetables
+        else []
+    )
+    sample_category = cat_norm if cat_norm in cats else None
+    matches = list_samples(category=sample_category, query=q) if include_samples else []
+
+    if json_out:
+        payload: dict[str, object] = {
+            "synths": synths,
+            "kits": kits,
+            "wavetables": wavetables,
+            "samples": [
+                {
+                    "id": entry.id,
+                    "name": entry.name,
+                    "category": entry.category,
+                    "kind": entry.kind,
+                }
+                for entry in matches[:limit]
+            ],
+            "samples_total": len(matches),
+        }
+        if q is None and cat_norm is None:
+            payload["sample_categories"] = cats
+        typer.echo(json.dumps(payload, indent=2))
+        return
+
+    if include_synths:
+        typer.echo(f"Synths ({len(synths)}): {', '.join(synths) if synths else 'none'}")
+    if include_kits:
+        typer.echo(f"vibewhl Procedural Kits ({len(kits)}): {', '.join(kits) if kits else 'none'}")
+    if include_wavetables:
+        typer.echo(f"Bundled Wavetables ({len(wavetables)}): {', '.join(wavetables) if wavetables else 'none'}")
+    if include_samples:
+        typer.echo(f"Sample matches ({len(matches)} total, showing up to {limit}):")
+        for entry in matches[:limit]:
+            typer.echo(f"  [{entry.kind:9s}] {entry.id}")
 
 
 @app.command()
 def catalog(
     query: Annotated[str | None, typer.Argument(help="Filter by substring (name, tag, or preset).")] = None,
+    json_out: Annotated[bool, typer.Option("--json", help="Print JSON catalog instead of summary text.")] = False,
 ) -> None:
     """List built-in instrument engines and FXChain stages with parameters and presets."""
     from vibewhl.core.catalog import effect_catalog, instrument_catalog
 
     instruments = instrument_catalog(query)
+    effects = effect_catalog(query)
+
+    if json_out:
+        typer.echo(json.dumps({"instruments": instruments, "effects": effects}, indent=2))
+        return
+
     typer.echo(f"Instruments ({len(instruments)}):")
     for name, entry in instruments.items():
         presets = entry.get("presets") or []
-        preset_txt = f" | presets: {', '.join(presets[:12])}" + (f" (+{len(presets) - 12} more)" if len(presets) > 12 else "")
+        preset_txt = (
+            f" | presets: {', '.join(presets[:12])}" + (f" (+{len(presets) - 12} more)" if len(presets) > 12 else "")
+            if presets
+            else ""
+        )
         typer.echo(f"  {name:20s} [{entry.get('render_kind', '?')}] {entry.get('description', '')}{preset_txt}")
 
-    effects = effect_catalog(query)
     typer.echo(f"Effects ({len(effects)}):")
     for name, entry in effects.items():
         req = [p["name"] for p in entry.get("parameters", []) if p.get("required")]
