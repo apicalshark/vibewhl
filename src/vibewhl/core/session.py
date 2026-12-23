@@ -9334,11 +9334,6 @@ class Session:
                 parts.append(re.sub(r"[^a-z0-9]+", "", str(cfg.resolved_quality).lower()))
             return "_".join(parts)
 
-        mix_configs = [
-            _apply_session_defaults(cfg, wav_default_subtype=effective_mix_subtype)
-            for cfg in configs
-        ]
-
         unnamed_fmt_counts: dict[ExportFormat, int] = {}
         for cfg in mix_configs:
             if cfg.filename is None:
