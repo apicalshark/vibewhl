@@ -58,8 +58,11 @@ def test_deprecated_root_exports_only_target_canonical_facades() -> None:
     for symbol, target_mod_name in vibewhl._DEPRECATED_EXPORTS.items():
         target_mod = importlib.import_module(target_mod_name)
         if target_mod_name in CANONICAL_SUBPACKAGES:
-            assert symbol in target_mod.__all__, (
-                f"{symbol!r} redirected to {target_mod_name!r} but missing from its __all__"
+            declared = set(target_mod.__all__) | set(
+                getattr(target_mod, "_DEPRECATED_ALIASES", ())
+            )
+            assert symbol in declared, (
+                f"{symbol!r} redirected to {target_mod_name!r} but missing from its __all__ or _DEPRECATED_ALIASES"
             )
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)

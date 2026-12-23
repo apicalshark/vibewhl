@@ -152,7 +152,6 @@ _LAZY_IMPORTS: dict[str, str] = {
     "oversampled_process": "vibewhl.fx.oversample",
     "FrequencySplitFX": "vibewhl.fx.modular",
     "MidSideFX": "vibewhl.fx.modular",
-    "channel_utility": "vibewhl.fx.modular",
     "haas_delay": "vibewhl.fx.modular",
     "mid_side_eq": "vibewhl.fx.modular",
     "multiband_imager": "vibewhl.fx.modular",
@@ -174,11 +173,9 @@ _LAZY_IMPORTS: dict[str, str] = {
     "parallel_saturate": "vibewhl.fx.routing",
     "sidechain_duck": "vibewhl.fx.routing",
     "multiband_saturator": "vibewhl.fx.saturation",
-    "CHANNEL_CHAIN_PRESETS": "vibewhl.fx.studio_chains",
     "TRACK_CHAIN_PRESETS": "vibewhl.fx.studio_chains",
     "de_harsh_eq": "vibewhl.fx.studio_chains",
     "ducked_dark_echo": "vibewhl.fx.studio_chains",
-    "get_channel_chain": "vibewhl.fx.studio_chains",
     "get_track_chain": "vibewhl.fx.studio_chains",
     "goal_knob": "vibewhl.fx.studio_chains",
     "transient_shaper": "vibewhl.fx.studio_chains",
@@ -262,13 +259,11 @@ __all__ = [
 ]
 
 
-_DEPRECATED_ALIASES: frozenset[str] = frozenset(
-    {
-        "CHANNEL_CHAIN_PRESETS",
-        "channel_utility",
-        "get_channel_chain",
-    }
-)
+_DEPRECATED_ALIASES: dict[str, str] = {
+    "CHANNEL_CHAIN_PRESETS": "vibewhl.fx.studio_chains",
+    "channel_utility": "vibewhl.fx.modular",
+    "get_channel_chain": "vibewhl.fx.studio_chains",
+}
 
 _DEPRECATED_EXPORTS: dict[str, str] = {
     "MidiFXChain": "vibewhl.core",
@@ -281,9 +276,12 @@ def __getattr__(name: str) -> Any:
     if module_name is not None:
         module = importlib.import_module(module_name)
         value = getattr(module, name)
-        if name not in _DEPRECATED_ALIASES:
-            globals()[name] = value
+        globals()[name] = value
         return value
+    alias_module = _DEPRECATED_ALIASES.get(name)
+    if alias_module is not None:
+        module = importlib.import_module(alias_module)
+        return getattr(module, name)
     target_module = _DEPRECATED_EXPORTS.get(name)
     if target_module is not None:
         warnings.warn(
