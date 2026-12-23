@@ -42,7 +42,9 @@ def _format_interval(
 def _coerce_finite_float(name: str, value: Any, range_desc: str | None = None) -> float:
     if isinstance(value, bool):
         if range_desc:
-            raise ValueError(f"{name} must be a finite number in {range_desc}, got {value!r}")
+            raise ValueError(
+                f"{name} must be a finite number in {range_desc}, got {value!r}"
+            )
         raise ValueError(f"{name} must be a finite number, got {value!r}")  # noqa: TRY004
     try:
         val = float(value)
@@ -54,7 +56,9 @@ def _coerce_finite_float(name: str, value: Any, range_desc: str | None = None) -
         raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
     if not math.isfinite(val):
         if range_desc:
-            raise ValueError(f"{name} must be a finite number in {range_desc}, got {value!r}")
+            raise ValueError(
+                f"{name} must be a finite number in {range_desc}, got {value!r}"
+            )
         raise ValueError(f"{name} must be a finite number, got {value!r}")
     return val
 

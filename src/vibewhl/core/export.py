@@ -5,24 +5,32 @@ from __future__ import annotations
 import contextlib
 import io
 import math
+import os
 import re
 import struct
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pedalboard.io as pb_io
 import soundfile as sf
-import soxr
+
+from vibewhl.core.buffer import (
+    ClipGuard,
+    _validate_wav_export_options,
+    prepare_export_frames,
+)
+from vibewhl.core.dither import DitherMode, normalize_dither_mode
 
 if TYPE_CHECKING:
     from vibewhl.core.buffer import AudioBuffer
 
 SAMPLE_RATE: int = 48000
 CHANNELS: int = 2
+_UNSET: Any = object()
 
 _MIN_SAMPLE_RATE: int = 8000
 _MAX_SAMPLE_RATE: int = 192000
@@ -39,7 +47,9 @@ _OGG_VALID_KBPS: frozenset[int] = frozenset(
 _PEDALBOARD_NAMED_QUALITIES: frozenset[str] = frozenset(
     {"best", "worst", "fastest", "slowest"}
 )
-_METADATA_KEYS: frozenset[str] = frozenset({"title", "artist", "album", "comment", "bpm"})
+_METADATA_KEYS: frozenset[str] = frozenset(
+    {"title", "artist", "album", "comment", "bpm"}
+)
 
 _EXTENSION_TO_FORMAT: dict[str, str] = {
     ".wav": "wav",
@@ -101,6 +111,39 @@ class ExportFormat(str, Enum):
 
 
 @dataclass(frozen=True)
+class ExportResult(os.PathLike[str]):
+    """Structured result returned by ``export_buffer()`` and ``AudioBuffer.export()``."""
+
+    path: Path
+    format: ExportFormat
+    written_tags: tuple[str, ...] = ()
+    dropped_tags: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+    def __fspath__(self) -> str:
+        return os.fspath(self.path)
+
+    def __str__(self) -> str:
+        return str(self.path)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, ExportResult):
+            return (
+                self.path == other.path
+                and self.format == other.format
+                and self.written_tags == other.written_tags
+                and self.dropped_tags == other.dropped_tags
+                and self.warnings == other.warnings
+            )
+        if isinstance(other, PurePath):
+            return self.path == other
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(self.path)
+
+
+@dataclass(frozen=True)
 class ExportMetadata:
     """Container metadata tags written to exported audio files."""
 
@@ -114,12 +157,16 @@ class ExportMetadata:
         for field_name in ("title", "artist", "album", "comment"):
             val = getattr(self, field_name)
             if val is not None and not isinstance(val, str):
-                raise ValueError(f"Metadata field {field_name!r} must be a string, got {type(val).__name__}")
+                raise ValueError(
+                    f"Metadata field {field_name!r} must be a string, got {type(val).__name__}"
+                )
         if self.bpm is not None:
             _format_bpm(self.bpm)
 
     @classmethod
-    def coerce(cls, value: ExportMetadata | Mapping[str, Any] | None) -> ExportMetadata | None:
+    def coerce(
+        cls, value: ExportMetadata | Mapping[str, Any] | None
+    ) -> ExportMetadata | None:
         """Coerce an ExportMetadata instance or dict-like mapping into ExportMetadata."""
         if value is None:
             return None
@@ -235,25 +282,40 @@ def _resolve_bit_depth_subtype(
             "24": "PCM_24",
             "PCM_24": "PCM_24",
             "INT24": "PCM_24",
+            "PCM_32": "PCM_32",
+            "INT32": "PCM_32",
             "32": "FLOAT",
             "FLOAT": "FLOAT",
             "FLOAT32": "FLOAT",
             "32F": "FLOAT",
+            "64": "DOUBLE",
+            "DOUBLE": "DOUBLE",
+            "FLOAT64": "DOUBLE",
+            "64F": "DOUBLE",
+            "PCM_U8": "PCM_U8",
+            "PCM_S8": "PCM_S8",
         }
         subtype = mapping_str.get(norm)
+        if subtype is None and fmt == ExportFormat.WAV and sf.check_format("WAV", norm):
+            subtype = norm
     else:
         subtype = None
 
     if subtype is None:
         raise ValueError(
             f"Unsupported bit_depth={bit_depth!r} for format {fmt.value!r}. "
-            "Use 16 ('PCM_16'), 24 ('PCM_24'), or 32 ('FLOAT' / 'float32')."
+            "Use 16 ('PCM_16'), 24 ('PCM_24'), 32 ('FLOAT' / 'float32'), "
+            "'PCM_32', or 'DOUBLE'."
         )
 
-    if fmt == ExportFormat.FLAC and subtype == "FLOAT":
+    if fmt == ExportFormat.FLAC and subtype not in {"PCM_16", "PCM_24", "PCM_S8"}:
         raise ValueError(
             "FLAC only supports 16-bit ('PCM_16') and 24-bit ('PCM_24') integer PCM; "
-            "32-bit float is not supported."
+            f"{subtype!r} is not supported."
+        )
+    if not sf.check_format(fmt.value.upper(), subtype):
+        raise ValueError(
+            f"Unsupported bit_depth/subtype {bit_depth!r} ({subtype!r}) for format {fmt.value!r}."
         )
     return subtype
 
@@ -375,6 +437,65 @@ def _validate_filename(filename: str | None) -> str | None:
     return filename
 
 
+def _coerce_dither_mode(
+    value: DitherMode | bool | None,
+    *,
+    default: DitherMode = "auto",
+) -> DitherMode:
+    """Coerce bool, DitherMode string, or None into a validated DitherMode."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return "auto" if value else "none"
+    if isinstance(value, str):
+        return normalize_dither_mode(value)
+    raise TypeError(
+        f"dither must be a DitherMode string, bool, or None, got {type(value).__name__}"
+    )
+
+
+def _validate_clip_guard(
+    value: ClipGuard | None,
+    *,
+    default: ClipGuard = "warn",
+) -> ClipGuard:
+    """Validate clip_guard against allowed modes, applying `default` when None."""
+    from vibewhl.core.buffer import _VALID_CLIP_GUARDS
+
+    if value is None:
+        return default
+    if not isinstance(value, str) or value not in _VALID_CLIP_GUARDS:
+        valid = ", ".join(sorted(_VALID_CLIP_GUARDS))
+        raise ValueError(f"Invalid clip_guard {value!r}; expected one of: {valid}")
+    return value  # type: ignore[return-value]
+
+
+def _validate_m4a_fields(
+    fmt: ExportFormat,
+    *,
+    m4a_codec: str | None,
+    m4a_max_peak_dbfs: float | None,
+) -> None:
+    """Validate M4A-only fields and reject them when configured on non-M4A formats."""
+    from vibewhl.core._m4a import _validate_m4a_codec_and_peak
+
+    if fmt != ExportFormat.M4A:
+        if m4a_codec is not None:
+            raise ValueError(
+                f"m4a_codec={m4a_codec!r} is only supported for format 'm4a', got {fmt.value!r}."
+            )
+        if m4a_max_peak_dbfs is not None:
+            raise ValueError(
+                f"m4a_max_peak_dbfs={m4a_max_peak_dbfs!r} is only supported for format 'm4a', "
+                f"got {fmt.value!r}."
+            )
+        return
+    _validate_m4a_codec_and_peak(
+        codec="aac" if m4a_codec is None else m4a_codec,
+        max_peak_dbfs=m4a_max_peak_dbfs,
+    )
+
+
 @dataclass(frozen=True)
 class ExportConfig:
     """Configuration for exporting an audio file or Session.render() output."""
@@ -383,12 +504,34 @@ class ExportConfig:
     sample_rate: int = SAMPLE_RATE
     bit_depth: int | str | None = None
     quality: str | int | float | None = None
-    dither: bool = True
-    dither_seed: int | None = None
-    metadata: ExportMetadata | Mapping[str, Any] | None = None
+    dither: DitherMode | bool | None = None
+    dither_seed: int | None = 0
+    clip_guard: ClipGuard | None = None
+    m4a_codec: str | None = None
+    m4a_max_peak_dbfs: float | None = None
+    metadata: ExportMetadata | None = None
     filename: str | None = None
     include_stems: bool = False
     include_bus_stems: bool = False
+
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            format: ExportFormat | str = ExportFormat.WAV,
+            sample_rate: int = SAMPLE_RATE,
+            bit_depth: int | str | None = None,
+            quality: str | float | None = None,
+            dither: DitherMode | bool | None = None,
+            dither_seed: int | None = 0,
+            clip_guard: ClipGuard | None = None,
+            m4a_codec: str | None = None,
+            m4a_max_peak_dbfs: float | None = None,
+            metadata: ExportMetadata | Mapping[str, Any] | None = None,
+            filename: str | None = None,
+            include_stems: bool = False,
+            include_bus_stems: bool = False,
+        ) -> None: ...
 
     def __post_init__(self) -> None:
         fmt = ExportFormat.parse(self.format)
@@ -396,12 +539,22 @@ class ExportConfig:
         _validate_sample_rate(self.sample_rate, fmt)
         _resolve_bit_depth_subtype(self.bit_depth, fmt)
         _resolve_lossy_quality(self.quality, fmt)
-        if not isinstance(self.dither, bool):
-            raise TypeError(f"dither must be a bool, got {type(self.dither).__name__}")
+        if self.clip_guard is not None:
+            _validate_clip_guard(self.clip_guard)
+        if self.dither is not None:
+            norm_dither = _coerce_dither_mode(self.dither, default="auto")
+            object.__setattr__(self, "dither", norm_dither)
         if self.dither_seed is not None and (
             isinstance(self.dither_seed, bool) or not isinstance(self.dither_seed, int)
         ):
-            raise ValueError(f"dither_seed must be an int or None, got {self.dither_seed!r}")
+            raise ValueError(
+                f"dither_seed must be an int or None, got {self.dither_seed!r}"
+            )
+        _validate_m4a_fields(
+            fmt,
+            m4a_codec=self.m4a_codec,
+            m4a_max_peak_dbfs=self.m4a_max_peak_dbfs,
+        )
         coerced_meta = ExportMetadata.coerce(self.metadata)
         object.__setattr__(self, "metadata", coerced_meta)
         _validate_filename(self.filename)
@@ -409,25 +562,41 @@ class ExportConfig:
     @property
     def resolved_subtype(self) -> str | None:
         """Resolved soundfile subtype for lossless formats, or None for lossy formats."""
-        return _resolve_bit_depth_subtype(self.bit_depth, ExportFormat.parse(self.format))
+        return _resolve_bit_depth_subtype(
+            self.bit_depth, ExportFormat.parse(self.format)
+        )
 
     @property
     def resolved_quality(self) -> str | int | None:
         """Resolved normalized quality/bitrate for lossy formats, or None for lossless."""
         return _resolve_lossy_quality(self.quality, ExportFormat.parse(self.format))
 
+    @property
+    def resolved_dither(self) -> DitherMode:
+        """Resolved DitherMode (defaulting to ``'auto'`` when unset)."""
+        return _coerce_dither_mode(self.dither, default="auto")
+
+    @property
+    def resolved_clip_guard(self) -> ClipGuard:
+        """Resolved ClipGuard (defaulting to ``'warn'`` when unset)."""
+        return _validate_clip_guard(self.clip_guard, default="warn")
+
 
 def apply_tpdf_dither(
     frames: np.ndarray,
     *,
     bit_depth: int = 16,
-    seed: int | None = None,
+    seed: int | None = 0,
 ) -> np.ndarray:
-    """Apply Triangular PDF (TPDF) dither before integer PCM quantization."""
+    """Apply Triangular PDF (TPDF) dither before integer PCM quantization.
+
+    Returns ``float64`` quantized to the exact ``bit_depth`` integer PCM grid so
+    24-bit writes via ``soundfile`` incur zero LSB rounding error.
+    """
     from vibewhl.core.dither import apply_dither
 
     if frames.size == 0:
-        return frames.astype(np.float32, copy=True)
+        return frames.astype(np.float64, copy=True)
     if bit_depth <= 0:
         raise ValueError(f"bit_depth must be positive, got {bit_depth}")
     dithered = apply_dither(
@@ -437,7 +606,7 @@ def apply_tpdf_dither(
         seed=seed,
         sample_axis=0,
     )
-    return np.ascontiguousarray(dithered, dtype=np.float32)
+    return np.ascontiguousarray(dithered, dtype=np.float64)
 
 
 def _prepare_frames(
@@ -445,24 +614,29 @@ def _prepare_frames(
     *,
     sample_rate: int,
     subtype: str | None,
-    dither: bool,
+    dither: DitherMode | bool,
     dither_seed: int | None,
+    clip_guard: ClipGuard = "warn",
+    context: str = "export_buffer",
+    warn_stacklevel: int = 4,
 ) -> np.ndarray:
-    """Return (N, 2) float32 frames resampled to `sample_rate` and optionally TPDF-dithered."""
-    frames = buffer.to_frames_channels()
-    if sample_rate != buffer.sample_rate and frames.shape[0] > 0:
-        frames = np.ascontiguousarray(
-            soxr.resample(frames, buffer.sample_rate, sample_rate, quality="VHQ"),
-            dtype=np.float32,
-        )
-    if subtype == "PCM_16" and dither and frames.size > 0:
-        frames = apply_tpdf_dither(frames, bit_depth=16, seed=dither_seed)
-    return frames
+    """Return (N, 2) frames prepared via the shared resample -> clip_guard -> dither pipeline."""
+    return prepare_export_frames(
+        buffer,
+        sample_rate=sample_rate,
+        subtype=subtype,
+        clip_guard=clip_guard,
+        dither=dither,
+        dither_seed=dither_seed,
+        context=context,
+        warn_stacklevel=warn_stacklevel,
+    )
 
 
 # ---------------------------------------------------------------------------
 # Pure-Python container metadata helpers (ID3v2.3, FLAC Vorbis Comment, OGG)
 # ---------------------------------------------------------------------------
+
 
 def _build_id3v23(tags: Mapping[str, str]) -> bytes:
     """Build a standards-compliant ID3v2.3 tag block from lowercase tag keys."""
@@ -506,14 +680,19 @@ def _build_id3v23(tags: Mapping[str, str]) -> bytes:
     return b"ID3\x03\x00\x00" + syncsafe + bytes(frames)
 
 
-def _append_wav_id3_chunk(path: Path, tags: Mapping[str, str]) -> None:
+_ID3V23_TAG_KEYS: frozenset[str] = frozenset(
+    {"title", "artist", "album", "comment", "bpm"}
+)
+
+
+def _append_wav_id3_chunk(path: Path, tags: Mapping[str, str]) -> set[str]:
     """Append an 'id3 ' RIFF chunk to a standard WAV file so TBPM and ID3 tags are preserved."""
     id3 = _build_id3v23(tags)
     if not id3:
-        return
+        return set()
     raw = bytearray(path.read_bytes())
     if len(raw) < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
-        return
+        return set()
     if len(raw) % 2 == 1:
         raw.append(0)
     raw.extend(b"id3 ")
@@ -523,6 +702,27 @@ def _append_wav_id3_chunk(path: Path, tags: Mapping[str, str]) -> None:
         raw.append(0)
     struct.pack_into("<I", raw, 4, len(raw) - 8)
     path.write_bytes(raw)
+    return {k for k in tags if k in _ID3V23_TAG_KEYS}
+
+
+def _append_aiff_id3_chunk(path: Path, tags: Mapping[str, str]) -> set[str]:
+    """Append an 'ID3 ' IFF chunk to an AIFF or AIFC file so all ID3 tags (including album and BPM) persist."""
+    id3 = _build_id3v23(tags)
+    if not id3:
+        return set()
+    raw = bytearray(path.read_bytes())
+    if len(raw) < 12 or raw[:4] != b"FORM" or raw[8:12] not in (b"AIFF", b"AIFC"):
+        return set()
+    if len(raw) % 2 == 1:
+        raw.append(0)
+    raw.extend(b"ID3 ")
+    raw.extend(struct.pack(">I", len(id3)))
+    raw.extend(id3)
+    if len(id3) % 2 == 1:
+        raw.append(0)
+    struct.pack_into(">I", raw, 4, len(raw) - 8)
+    path.write_bytes(raw)
+    return {k for k in tags if k in _ID3V23_TAG_KEYS}
 
 
 def _build_vorbis_comment_body(vendor: bytes, comments: list[tuple[str, str]]) -> bytes:
@@ -538,13 +738,13 @@ def _build_vorbis_comment_body(vendor: bytes, comments: list[tuple[str, str]]) -
     return bytes(out)
 
 
-def _inject_flac_vorbis_comments(path: Path, tags: Mapping[str, str]) -> None:
+def _inject_flac_vorbis_comments(path: Path, tags: Mapping[str, str]) -> set[str]:
     """Update or insert a FLAC VORBIS_COMMENT metadata block with all tags (including BPM)."""
     if not tags:
-        return
+        return set()
     raw = path.read_bytes()
     if len(raw) < 8 or raw[:4] != b"fLaC":
-        return
+        return set()
 
     tag_pairs = [(k.upper(), v) for k, v in tags.items()]
     tag_keys = {k for k, _ in tag_pairs}
@@ -583,7 +783,9 @@ def _inject_flac_vorbis_comments(path: Path, tags: Mapping[str, str]) -> None:
                             break
                         clen = struct.unpack_from("<I", payload, cpos)[0]
                         cpos += 4
-                        entry = payload[cpos : cpos + clen].decode("utf-8", errors="replace")
+                        entry = payload[cpos : cpos + clen].decode(
+                            "utf-8", errors="replace"
+                        )
                         cpos += clen
                         if "=" in entry:
                             k, v = entry.split("=", 1)
@@ -607,6 +809,7 @@ def _inject_flac_vorbis_comments(path: Path, tags: Mapping[str, str]) -> None:
         out.extend(payload)
     out.extend(audio_frames)
     path.write_bytes(out)
+    return set(tags.keys())
 
 
 def _build_ogg_crc32_table() -> tuple[int, ...]:
@@ -908,7 +1111,10 @@ def read_audio_metadata(path: str | Path) -> dict[str, str]:
     """Read standard metadata tags (title, artist, album, comment, bpm) from an audio file."""
     p = Path(path)
     tags: dict[str, str] = {}
-    with contextlib.suppress(sf.LibsndfileError, OSError), sf.SoundFile(str(p), "r") as f:
+    with (
+        contextlib.suppress(sf.LibsndfileError, OSError),
+        sf.SoundFile(str(p), "r") as f,
+    ):
         for k, v in f.copy_metadata().items():
             if v:
                 tags[k.lower()] = v
@@ -943,12 +1149,22 @@ def read_audio_metadata(path: str | Path) -> dict[str, str]:
             if cid.lower() == b"id3 ":
                 tags.update(_parse_id3v2(raw[pos : pos + csize]))
             pos += csize + (csize % 2)
+    elif len(raw) >= 12 and raw[:4] == b"FORM" and raw[8:12] in (b"AIFF", b"AIFC"):
+        pos = 12
+        while pos + 8 <= len(raw):
+            cid = raw[pos : pos + 4]
+            csize = struct.unpack_from(">I", raw, pos + 4)[0]
+            pos += 8
+            if cid.lower() == b"id3 ":
+                tags.update(_parse_id3v2(raw[pos : pos + csize]))
+            pos += csize + (csize % 2)
     return tags
 
 
 # ---------------------------------------------------------------------------
 # Main export entry point
 # ---------------------------------------------------------------------------
+
 
 def _export_m4a_ffmpeg(
     frames: np.ndarray,
@@ -959,8 +1175,9 @@ def _export_m4a_ffmpeg(
     codec: str = "aac",
     max_peak_dbfs: float | None = None,
     tags: Mapping[str, str] | None = None,
+    warn_on_trim: bool = True,
 ) -> Path:
-    from vibewhl.core.buffer import _encode_m4a_frames
+    from vibewhl.core._m4a import _encode_m4a_frames
 
     return _encode_m4a_frames(
         frames,
@@ -970,7 +1187,38 @@ def _export_m4a_ffmpeg(
         codec=codec,
         max_peak_dbfs=max_peak_dbfs,
         tags=tags,
-        warn_on_trim=False,
+        warn_on_trim=warn_on_trim,
+    )
+
+
+def _build_export_result(
+    out: Path,
+    fmt: ExportFormat,
+    tags: Mapping[str, str],
+    written_set: set[str],
+    native_errors: Mapping[str, str] | None = None,
+    extra_warnings: Sequence[str] = (),
+) -> ExportResult:
+    written = tuple(k for k in tags if k in written_set)
+    dropped = tuple(k for k in tags if k not in written_set)
+    warn_list: list[str] = list(extra_warnings)
+    errs = native_errors or {}
+    for key in dropped:
+        detail = errs.get(key)
+        if detail:
+            warn_list.append(
+                f"Container format '{fmt.value}' rejected metadata tag '{key}': {detail}"
+            )
+        else:
+            warn_list.append(
+                f"Container format '{fmt.value}' did not persist metadata tag '{key}'."
+            )
+    return ExportResult(
+        path=out,
+        format=fmt,
+        written_tags=written,
+        dropped_tags=dropped,
+        warnings=tuple(warn_list),
     )
 
 
@@ -983,14 +1231,19 @@ def export_buffer(
     bit_depth: int | str | None = None,
     quality: str | float | None = None,
     bitrate: str | int | None = None,
-    dither: bool = True,
-    dither_seed: int | None = None,
+    dither: DitherMode | bool | None = None,
+    dither_seed: int | None = _UNSET,
+    clip_guard: ClipGuard | None = None,
+    m4a_codec: str | None = None,
+    m4a_max_peak_dbfs: float | None = None,
     metadata: ExportMetadata | Mapping[str, Any] | None = None,
     config: ExportConfig | None = None,
-) -> Path:
+) -> ExportResult:
     """Export an AudioBuffer to WAV, FLAC, MP3, OGG, AIFF, or M4A.
 
-    Validates all parameters before creating parent directories or writing any file.
+    Validates all parameters before creating parent directories or writing any file,
+    and returns a ``PathLike`` ``ExportResult`` with written/dropped metadata tags
+    and any diagnostic warnings.
     """
     out = Path(path)
 
@@ -1001,35 +1254,57 @@ def export_buffer(
             or bit_depth is not None
             or quality is not None
             or bitrate is not None
-            or not dither
-            or dither_seed is not None
+            or dither is not None
+            or dither_seed is not _UNSET
+            or clip_guard is not None
+            or m4a_codec is not None
+            or m4a_max_peak_dbfs is not None
         ):
             raise ValueError(
                 "Pass either config=ExportConfig(...) or explicit format/sample_rate/"
-                "bit_depth/quality/bitrate/dither kwargs, not both."
+                "bit_depth/quality/bitrate/dither/clip_guard/m4a_* kwargs, not both."
             )
         fmt = ExportFormat.parse(config.format)
         eff_sr = config.sample_rate
         eff_bit_depth = config.bit_depth
         eff_quality = config.quality
-        eff_dither = config.dither
-        eff_seed = config.dither_seed
-        eff_meta = ExportMetadata.coerce(metadata) if metadata is not None else config.metadata
+        eff_dither = config.resolved_dither
+        eff_seed: int | None = 0 if config.dither_seed is None else config.dither_seed
+        eff_clip_guard = config.resolved_clip_guard
+        eff_m4a_codec = config.m4a_codec
+        eff_m4a_max_peak_dbfs = config.m4a_max_peak_dbfs
+        eff_meta = (
+            ExportMetadata.coerce(metadata) if metadata is not None else config.metadata
+        )
     else:
         if quality is not None and bitrate is not None:
             raise ValueError("Pass either quality or bitrate, not both.")
-        fmt = ExportFormat.parse(format) if format is not None else ExportFormat.from_path(out)
+        fmt = (
+            ExportFormat.parse(format)
+            if format is not None
+            else ExportFormat.from_path(out)
+        )
         eff_sr = sample_rate
         eff_bit_depth = bit_depth
         eff_quality = bitrate if bitrate is not None else quality
-        eff_dither = dither
-        eff_seed = dither_seed
+        eff_dither = _coerce_dither_mode(dither, default="auto")
+        eff_seed = 0 if dither_seed is _UNSET else dither_seed
+        eff_clip_guard = _validate_clip_guard(clip_guard, default="warn")
+        eff_m4a_codec = m4a_codec
+        eff_m4a_max_peak_dbfs = m4a_max_peak_dbfs
         eff_meta = ExportMetadata.coerce(metadata)
 
-    if not isinstance(eff_dither, bool):
-        raise TypeError(f"dither must be a bool, got {type(eff_dither).__name__}")
-    if eff_seed is not None and (isinstance(eff_seed, bool) or not isinstance(eff_seed, int)):
+    _validate_wav_export_options(eff_clip_guard, eff_dither)
+    norm_dither = normalize_dither_mode(eff_dither)
+    if eff_seed is not None and (
+        isinstance(eff_seed, bool) or not isinstance(eff_seed, int)
+    ):
         raise ValueError(f"dither_seed must be an int or None, got {eff_seed!r}")
+    _validate_m4a_fields(
+        fmt,
+        m4a_codec=eff_m4a_codec,
+        m4a_max_peak_dbfs=eff_m4a_max_peak_dbfs,
+    )
 
     _validate_sample_rate(eff_sr, fmt)
     subtype = _resolve_bit_depth_subtype(eff_bit_depth, fmt)
@@ -1040,23 +1315,32 @@ def export_buffer(
         buffer,
         sample_rate=eff_sr,
         subtype=subtype,
-        dither=eff_dither,
+        dither=norm_dither,
         dither_seed=eff_seed,
+        clip_guard=eff_clip_guard,
+        context=f"export_buffer({out.name!r}, format={fmt.value!r})",
+        warn_stacklevel=4,
     )
 
     if fmt == ExportFormat.M4A:
-        return _export_m4a_ffmpeg(
+        written_path = _export_m4a_ffmpeg(
             frames,
             out,
             sample_rate=eff_sr,
             bitrate=str(resolved_quality),
+            codec=eff_m4a_codec or "aac",
+            max_peak_dbfs=eff_m4a_max_peak_dbfs,
             tags=tags,
         )
+        m4a_written = {k for k in tags if k in _ID3V23_TAG_KEYS}
+        return _build_export_result(written_path, fmt, tags, m4a_written)
 
     out.parent.mkdir(parents=True, exist_ok=True)
 
     if fmt in (ExportFormat.WAV, ExportFormat.FLAC, ExportFormat.AIFF):
         sf_format = fmt.value.upper()
+        native_attempted: set[str] = set()
+        native_errors: dict[str, str] = {}
         with sf.SoundFile(
             str(out),
             mode="w",
@@ -1070,16 +1354,36 @@ def export_buffer(
                 if val is not None:
                     try:
                         setattr(f, attr, val)
-                    except (sf.LibsndfileError, RuntimeError):
-                        # Container format does not support this metadata field (e.g., AIFF album)
-                        pass
+                        native_attempted.add(attr)
+                    except (sf.LibsndfileError, RuntimeError) as exc:
+                        native_errors[attr] = str(exc) or type(exc).__name__
             f.write(frames)
 
+        native_written: set[str] = set()
+        if native_attempted:
+            with (
+                contextlib.suppress(sf.LibsndfileError, OSError),
+                sf.SoundFile(str(out), "r") as rf,
+            ):
+                persisted = {k.lower(): v for k, v in rf.copy_metadata().items() if v}
+                native_written = {
+                    attr for attr in native_attempted if attr in persisted
+                }
+
+        chunk_written: set[str] = set()
         if fmt == ExportFormat.WAV and tags:
-            _append_wav_id3_chunk(out, tags)
+            chunk_written = _append_wav_id3_chunk(out, tags)
         elif fmt == ExportFormat.FLAC and tags:
-            _inject_flac_vorbis_comments(out, tags)
-        return out
+            chunk_written = _inject_flac_vorbis_comments(out, tags)
+        elif fmt == ExportFormat.AIFF and tags:
+            chunk_written = _append_aiff_id3_chunk(out, tags)
+        return _build_export_result(
+            out,
+            fmt,
+            tags,
+            native_written | chunk_written,
+            native_errors=native_errors,
+        )
 
     if fmt in (ExportFormat.MP3, ExportFormat.OGG):
         buf = io.BytesIO()
@@ -1095,11 +1399,18 @@ def export_buffer(
             if ch_first.shape[1] > 0:
                 f.write(ch_first)
         encoded = buf.getvalue()
+        written_set: set[str] = set()
         if fmt == ExportFormat.MP3 and tags:
-            encoded = _build_id3v23(tags) + encoded
+            id3 = _build_id3v23(tags)
+            if id3:
+                encoded = id3 + encoded
+                written_set = {k for k in tags if k in _ID3V23_TAG_KEYS}
         elif fmt == ExportFormat.OGG and tags:
-            encoded = _inject_ogg_vorbis_comments(encoded, tags)
+            injected = _inject_ogg_vorbis_comments(encoded, tags)
+            if injected is not encoded:
+                encoded = injected
+                written_set = set(tags.keys())
         out.write_bytes(encoded)
-        return out
+        return _build_export_result(out, fmt, tags, written_set)
 
     raise ValueError(f"Unsupported export format: {fmt!r}")

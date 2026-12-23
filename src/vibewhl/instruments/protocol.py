@@ -11,57 +11,17 @@ All seven playable instruments (`Synth`, `WavetableSynth`, `SFZInstrument`,
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
-from scipy import signal
 
+from vibewhl.core._biquad import coeffs_to_sos, rbj_biquad_coeffs
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.params import ParameterSpec
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
-
-
-@dataclass(frozen=True)
-class ParameterSpec:
-    """Metadata for a single automatable instrument parameter.
-
-    ``min_value`` and ``max_value`` are emitted as ``None`` whenever an upstream
-    DSP parameter has no physical limit (never invented).
-    """
-
-    name: str
-    default: float
-    min_value: float | None = None
-    max_value: float | None = None
-    step: float | None = None
-    unit: str | None = None
-    description: str | None = None
-
-    @property
-    def range(self) -> tuple[float | None, float | None] | None:
-        """Return ``(min_value, max_value)`` if at least one bound exists, else ``None``."""
-        if self.min_value is None and self.max_value is None:
-            return None
-        return (self.min_value, self.max_value)
-
-    def __getitem__(self, key: str) -> Any:
-        if key == "default":
-            return self.default
-        if key == "min":
-            return self.min_value
-        if key == "max":
-            return self.max_value
-        if key == "step":
-            return self.step
-        if key == "name":
-            return self.name
-        if key == "unit":
-            return self.unit
-        if key == "description":
-            return self.description
-        raise KeyError(key)
 
 
 @runtime_checkable
@@ -117,11 +77,19 @@ def build_cc_curve(
         return np.full(total_samples, default_norm, dtype=np.float32)
 
     if hold_default_before_first and pts[0][0] > 0:
-        xs = np.array([0, max(0, pts[0][0] - 1)] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
-        ys = np.array([default_norm, default_norm] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
+        xs = np.array(
+            [0, max(0, pts[0][0] - 1)] + [p[0] for p in pts] + [total_samples],
+            dtype=np.float64,
+        )
+        ys = np.array(
+            [default_norm, default_norm] + [p[1] for p in pts] + [pts[-1][1]],
+            dtype=np.float64,
+        )
     else:
         xs = np.array([0] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
-        ys = np.array([pts[0][1]] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
+        ys = np.array(
+            [pts[0][1]] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64
+        )
     idx = np.arange(total_samples, dtype=np.float64)
     return np.interp(idx, xs, ys).astype(np.float32)
 
@@ -170,6 +138,139 @@ def extend_for_sustain(
     return max(s_off, next_up) if next_up > s_off else s_off
 
 
+def extend_for_sustain_seconds(
+    note_end_s: float,
+    sustain_downs_s: Sequence[float],
+    sustain_ups_s: Sequence[float],
+    total_sec: float,
+) -> float:
+    """Extend ``note_end_s`` in seconds when CC64 sustain pedal is held down at note-off."""
+    downs_before = [d for d in sustain_downs_s if d <= note_end_s]
+    if not downs_before:
+        return note_end_s
+    last_down = downs_before[-1]
+    ups_after = [u for u in sustain_ups_s if u > last_down]
+    if not ups_after:
+        return max(note_end_s, total_sec)
+    next_up = ups_after[0]
+    return max(note_end_s, next_up) if next_up > note_end_s else note_end_s
+
+
+def resolve_render_timeline(
+    notes: Sequence[NoteEvent],
+    *,
+    timeline: Timeline | None = None,
+    duration_beats: float | None = None,
+    duration_seconds: float | None = None,
+    tail_seconds: float = 0.0,
+    release_seconds: float = 0.0,
+) -> tuple[Timeline, int]:
+    """Resolve ``(timeline, total_samples)`` from explicit duration arguments or note span."""
+    tl = timeline or Timeline()
+    if duration_seconds is not None:
+        total_sec = float(duration_seconds) + float(tail_seconds)
+    elif duration_beats is not None:
+        total_sec = tl.beats_to_seconds(duration_beats) + float(tail_seconds)
+    elif notes:
+        end_beat = max(n.start_beat + n.duration_beats for n in notes)
+        total_sec = tl.beats_to_seconds(end_beat) + max(
+            float(release_seconds), float(tail_seconds)
+        )
+    else:
+        return tl, 0
+    return tl, tl.seconds_to_samples(total_sec)
+
+
+class ChannelMidiCache:
+    """Lazy per-channel cache for MIDI CC curves, CC64 sustain windows, and pitch bends."""
+
+    def __init__(
+        self,
+        cc_events: Sequence[CCEvent] | None,
+        pitch_bends: Sequence[PitchBendEvent] | None,
+        tl: Timeline,
+        total_samples: int,
+    ) -> None:
+        self._cc_events = cc_events
+        self._pitch_bends = pitch_bends
+        self._tl = tl
+        self._total_samples = total_samples
+        self._cc_cache: dict[tuple[int, int, int, bool], np.ndarray | None] = {}
+        self._sustain_cache: dict[int, tuple[list[int], list[int]]] = {}
+        self._pb_cache: dict[int, tuple[np.ndarray | None, float]] = {}
+
+    def cc_curve(
+        self,
+        channel: int,
+        controller: int,
+        default_val: int,
+        *,
+        hold_default_before_first: bool = False,
+    ) -> np.ndarray | None:
+        """Return a cached normalized CC curve for ``channel``, or ``None`` if no events exist."""
+        if not self._cc_events:
+            return None
+        key = (channel, controller, default_val, hold_default_before_first)
+        if key not in self._cc_cache:
+            ch_ev = [
+                c
+                for c in self._cc_events
+                if int(c.controller) == int(controller) and int(c.channel) == channel
+            ]
+            self._cc_cache[key] = (
+                build_cc_curve(
+                    ch_ev,
+                    controller,
+                    default_val,
+                    self._tl,
+                    self._total_samples,
+                    hold_default_before_first=hold_default_before_first,
+                )
+                if ch_ev
+                else None
+            )
+        return self._cc_cache[key]
+
+    def cc1(self, channel: int) -> np.ndarray | None:
+        """Return cached CC1 (Mod Wheel) curve for ``channel``, or ``None``."""
+        return self.cc_curve(channel, 1, 0)
+
+    def cc11(self, channel: int) -> np.ndarray | None:
+        """Return cached CC11 (Expression) curve for ``channel``, or ``None``."""
+        return self.cc_curve(channel, 11, 127)
+
+    def cc74(self, channel: int) -> np.ndarray | None:
+        """Return cached CC74 (Filter Cutoff) curve for ``channel``, or ``None``."""
+        return self.cc_curve(channel, 74, 64, hold_default_before_first=True)
+
+    def sustain(self, channel: int) -> tuple[list[int], list[int]]:
+        """Return cached ``(sustain_downs, sustain_ups)`` sample indices for ``channel``."""
+        if not self._cc_events:
+            return [], []
+        if channel not in self._sustain_cache:
+            self._sustain_cache[channel] = extract_sustain_windows(
+                self._cc_events, self._tl, channel=channel
+            )
+        return self._sustain_cache[channel]
+
+    def pitch_bend(self, channel: int) -> tuple[np.ndarray | None, float]:
+        """Return cached ``(pb_curve_or_none, min_ratio)`` for ``channel``."""
+        if not self._pitch_bends:
+            return None, 1.0
+        if channel not in self._pb_cache:
+            ch_pbs = [pb for pb in self._pitch_bends if int(pb.channel) == channel]
+            if ch_pbs:
+                curve = build_pitch_bend_curve(ch_pbs, self._tl, self._total_samples)
+                if float(np.max(np.abs(curve))) > 1e-4:
+                    min_ratio = float(2.0 ** (float(np.min(curve)) / 12.0))
+                    self._pb_cache[channel] = (curve, min_ratio)
+                else:
+                    self._pb_cache[channel] = (None, 1.0)
+            else:
+                self._pb_cache[channel] = (None, 1.0)
+        return self._pb_cache[channel]
+
+
 def build_pitch_bend_curve(
     pitch_bends: Sequence[PitchBendEvent] | None,
     tl: Timeline,
@@ -195,13 +296,43 @@ def build_pitch_bend_curve(
         return np.zeros(total_samples, dtype=np.float32)
 
     if pts[0][0] > 0:
-        xs = np.array([0, max(0, pts[0][0] - 1)] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
+        xs = np.array(
+            [0, max(0, pts[0][0] - 1)] + [p[0] for p in pts] + [total_samples],
+            dtype=np.float64,
+        )
         ys = np.array([0.0, 0.0] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
     else:
         xs = np.array([0] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
-        ys = np.array([pts[0][1]] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
+        ys = np.array(
+            [pts[0][1]] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64
+        )
     idx = np.arange(total_samples, dtype=np.float64)
     return np.interp(idx, xs, ys).astype(np.float32)
+
+
+_SINC_HALF_WIDTH = 16  # 32-tap Kaiser-windowed sinc kernel
+_SINC_OVERSAMPLE = 512
+_SINC_BETA = 10.5  # >100 dB stopband attenuation
+_SINC_LUT_MAX = _SINC_HALF_WIDTH * _SINC_OVERSAMPLE
+_SINC_LUT: np.ndarray | None = None
+
+
+def _get_kaiser_sinc_lut() -> np.ndarray:
+    """Lazily precompute an oversampled 1D Kaiser-windowed sinc LUT for ``x in [0, 16]``."""
+    global _SINC_LUT
+    if _SINC_LUT is None:
+        from scipy import special
+
+        n = _SINC_LUT_MAX + 2
+        x = np.arange(n, dtype=np.float64) / float(_SINC_OVERSAMPLE)
+        u = np.clip(x / float(_SINC_HALF_WIDTH), 0.0, 1.0)
+        win = special.i0(_SINC_BETA * np.sqrt(np.maximum(0.0, 1.0 - u * u))) / float(
+            special.i0(_SINC_BETA)
+        )
+        lut = np.sinc(x) * win
+        lut[_SINC_LUT_MAX:] = 0.0
+        _SINC_LUT = lut
+    return _SINC_LUT
 
 
 def apply_pitch_bend_resample(
@@ -209,44 +340,104 @@ def apply_pitch_bend_resample(
     pb_semitones: np.ndarray,
     out_len: int,
 ) -> np.ndarray:
-    """Resample ``stereo`` ``(2, M)`` using a time-varying pitch-bend curve in semitones."""
+    """Resample ``stereo`` ``(2, M)`` using a time-varying pitch-bend curve in semitones.
+
+    Uses ``soxr`` VHQ for constant pitch bends and a vectorized 32-tap Kaiser-windowed sinc
+    lookup table with adaptive low-pass cutoff for time-varying pitch bends.
+    """
     in_len = stereo.shape[1]
     if in_len < 2 or out_len <= 0:
         return stereo[:, : max(0, out_len)].copy()
-    if pb_semitones.size < out_len:
-        pb = np.pad(pb_semitones, (0, out_len - pb_semitones.size), mode="edge")
+
+    pb_raw = np.asarray(pb_semitones, dtype=np.float64).reshape(-1)
+    if pb_raw.size == 0:
+        pb = np.zeros(out_len, dtype=np.float64)
+    elif pb_raw.size < out_len:
+        pb = np.pad(pb_raw, (0, out_len - pb_raw.size), mode="edge")
     else:
-        pb = pb_semitones[:out_len]
-    ratios = np.power(2.0, pb.astype(np.float64) / 12.0)
+        pb = pb_raw[:out_len]
+
+    pb_min = float(np.min(pb))
+    pb_max = float(np.max(pb))
+
+    # Fast studio-grade path for constant pitch bend
+    if (pb_max - pb_min) < 1e-4 and in_len >= 16:
+        ratio = float(2.0 ** (pb_min / 12.0))
+        if abs(ratio - 1.0) < 1e-6:
+            return stereo[:, : min(in_len, out_len)].copy()
+        import soxr
+
+        src_rate = max(1.0, float(SAMPLE_RATE) * ratio)
+        shifted = soxr.resample(
+            np.ascontiguousarray(stereo.T, dtype=np.float32),
+            src_rate,
+            float(SAMPLE_RATE),
+            quality="VHQ",
+        )
+        n_out = min(shifted.shape[0], out_len)
+        return np.ascontiguousarray(shifted[:n_out].T, dtype=np.float32)
+
+    ratios = np.power(2.0, pb / 12.0)
     pos = np.cumsum(ratios) - ratios[0]
     valid_mask = pos < (in_len - 1)
     if not np.any(valid_mask):
         return np.zeros((2, out_len), dtype=np.float32)
     n_valid = int(np.argmax(~valid_mask)) if not np.all(valid_mask) else out_len
-    p = pos[:n_valid]
-    idx0 = np.floor(p).astype(np.int64)
-    frac = (p - idx0).astype(np.float32)
-    idx1 = np.minimum(idx0 + 1, in_len - 1)
+
+    sinc_lut = _get_kaiser_sinc_lut()
+    fc_scale = 0.90
+    max_ratio = float(np.max(ratios[:n_valid]))
+    min_fc = min(1.0, fc_scale / max(1.0, max_ratio))
+    eff_half = math.ceil(_SINC_HALF_WIDTH / max(min_fc, 0.25))
+    offsets = np.arange(-eff_half + 1, eff_half + 1, dtype=np.int64)
+
+    padded = np.pad(
+        stereo.astype(np.float64), ((0, 0), (eff_half, eff_half)), mode="edge"
+    )
     out = np.zeros((2, n_valid), dtype=np.float32)
-    out[0] = stereo[0, idx0] * (1.0 - frac) + stereo[0, idx1] * frac
-    out[1] = stereo[1, idx0] * (1.0 - frac) + stereo[1, idx1] * frac
+
+    block = 2048
+    for start in range(0, n_valid, block):
+        end = min(n_valid, start + block)
+        p_blk = pos[start:end]
+        r_blk = ratios[start:end]
+        idx0 = np.floor(p_blk).astype(np.int64)
+        # Scale low-pass cutoff inversely with upward pitch-bend ratio to suppress foldback
+        fc = np.minimum(1.0, fc_scale / np.maximum(1.0, r_blk))[:, np.newaxis]
+        tap_idx = idx0[:, np.newaxis] + offsets[np.newaxis, :] + eff_half
+        dt = (
+            np.abs(
+                p_blk[:, np.newaxis] - (idx0[:, np.newaxis] + offsets[np.newaxis, :])
+            )
+            * fc
+        )
+        scaled = dt * float(_SINC_OVERSAMPLE)
+        li = np.minimum(scaled.astype(np.int64), _SINC_LUT_MAX)
+        lf = scaled - li
+        in_range = scaled < _SINC_LUT_MAX
+        weights = (
+            np.where(
+                in_range, sinc_lut[li] + lf * (sinc_lut[li + 1] - sinc_lut[li]), 0.0
+            )
+            * fc
+        )
+        w_sum = np.sum(weights, axis=1, keepdims=True)
+        weights = np.where(np.abs(w_sum) > 1e-12, weights / w_sum, weights)
+
+        out[0, start:end] = np.sum(padded[0, tap_idx] * weights, axis=1).astype(
+            np.float32
+        )
+        out[1, start:end] = np.sum(padded[1, tap_idx] * weights, axis=1).astype(
+            np.float32
+        )
+
     return out
 
 
 def _rbj_lowpass_sos(cutoff_hz: float, q: float = 0.707) -> np.ndarray:
-    fc = float(np.clip(cutoff_hz, 25.0, SAMPLE_RATE * 0.45))
-    q_val = float(np.clip(q, 0.5, 14.0))
-    w0 = 2.0 * np.pi * fc / SAMPLE_RATE
-    cos_w0 = float(np.cos(w0))
-    sin_w0 = float(np.sin(w0))
-    alpha = sin_w0 / (2.0 * q_val)
-    b0 = (1.0 - cos_w0) * 0.5
-    b1 = 1.0 - cos_w0
-    b2 = (1.0 - cos_w0) * 0.5
-    a0 = 1.0 + alpha
-    a1 = -2.0 * cos_w0
-    a2 = 1.0 - alpha
-    return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
+    return coeffs_to_sos(
+        rbj_biquad_coeffs("lowpass", cutoff_hz, q=q, fc_min=25.0, q_min=0.5, q_max=14.0)
+    )
 
 
 def apply_block_lowpass(
@@ -256,29 +447,44 @@ def apply_block_lowpass(
     *,
     block_size: int = 128,
 ) -> np.ndarray:
-    """Apply a static or block-varying 2-pole RBJ low-pass filter to ``(2, N)`` stereo audio."""
+    """Apply a static or per-sample time-varying 2-pole RBJ low-pass filter to ``(2, N)`` stereo audio.
+
+    ``block_size`` is retained for backward compatibility; modulated curves are filtered
+    per-sample via time-varying DF-I biquad coefficients to prevent block-boundary zipper noise.
+    """
+    from scipy import signal
+
+    _ = block_size
     n = stereo.shape[1]
     if n == 0 or cutoff_curve_hz.size == 0:
         return stereo
-    lo_fc = float(np.min(cutoff_curve_hz))
-    hi_fc = float(np.max(cutoff_curve_hz))
+    fc_curve = np.asarray(cutoff_curve_hz, dtype=np.float64).reshape(-1)
+    if fc_curve.size < n:
+        fc_curve = np.pad(fc_curve, (0, n - fc_curve.size), mode="edge")
+    elif fc_curve.size > n:
+        fc_curve = fc_curve[:n]
+
+    lo_fc = float(np.min(fc_curve))
+    hi_fc = float(np.max(fc_curve))
     if hi_fc - lo_fc < 1.0:
         if lo_fc >= SAMPLE_RATE * 0.44 and resonance_q <= 0.75:
             return stereo
         sos = _rbj_lowpass_sos(lo_fc, resonance_q)
         return signal.sosfilt(sos, stereo, axis=1).astype(np.float32)
 
-    out = np.zeros_like(stereo, dtype=np.float32)
-    zi = np.zeros((1, 2, 2), dtype=np.float64)
-    for pos in range(0, n, block_size):
-        end = min(n, pos + block_size)
-        mid = min(pos + (end - pos) // 2, cutoff_curve_hz.size - 1)
-        sos = _rbj_lowpass_sos(float(cutoff_curve_hz[mid]), resonance_q)
-        y_l, zi[:, 0, :] = signal.sosfilt(sos, stereo[0, pos:end].astype(np.float64), zi=zi[:, 0, :])
-        y_r, zi[:, 1, :] = signal.sosfilt(sos, stereo[1, pos:end].astype(np.float64), zi=zi[:, 1, :])
-        out[0, pos:end] = y_l.astype(np.float32)
-        out[1, pos:end] = y_r.astype(np.float32)
-    return out
+    from vibewhl.core.dsp import _rbj_section_coeffs, _timevarying_biquad_run
+
+    fc_clipped = np.clip(fc_curve, 25.0, SAMPLE_RATE * 0.45)
+    q_val = float(np.clip(resonance_q, 0.5, 14.0))
+    b0, b1, b2, a1, a2 = _rbj_section_coeffs(fc_clipped, 0, q_val)
+    coeffs = (
+        b0[np.newaxis, :],
+        b1[np.newaxis, :],
+        b2[np.newaxis, :],
+        a1[np.newaxis, :],
+        a2[np.newaxis, :],
+    )
+    return _timevarying_biquad_run(stereo, coeffs).astype(np.float32)
 
 
 class ExpressiveInstrumentMixin:
@@ -289,7 +495,13 @@ class ExpressiveInstrumentMixin:
 
     def parameter_defaults(self) -> dict[str, float]:
         """Return ``{param_name: default_value}`` derived from :meth:`parameter_specs`."""
-        return {name: float(spec.default) for name, spec in self.parameter_specs().items()}
+        return {
+            name: float(spec.default) for name, spec in self.parameter_specs().items()
+        }
+
+    def inspect(self) -> dict[str, Any]:
+        """Return optional read-only structural metadata for session inspection."""
+        return {}
 
     @staticmethod
     def _resolve_semitone_offset(
@@ -373,7 +585,9 @@ class ExpressiveInstrumentMixin:
         """Apply MIDI CC11 (Expression) and CC7 (Channel Volume) smoothly to ``(2, N)`` audio."""
         if not cc_events or total_samples <= 0:
             return stereo
-        scoped = [c for c in cc_events if channel is None or int(c.channel) == int(channel)]
+        scoped = [
+            c for c in cc_events if channel is None or int(c.channel) == int(channel)
+        ]
         if not scoped:
             return stereo
         out = stereo
@@ -445,7 +659,9 @@ class ExpressiveInstrumentMixin:
                     f"Available: {avail}"
                 )
             spec = specs[canon_name]
-            arr = self._evaluate_control_source(source, tl, total_samples, target=canon_name)
+            arr = self._evaluate_control_source(
+                source, tl, total_samples, target=canon_name
+            )
             lo = -np.inf if spec.min_value is None else float(spec.min_value)
             hi = np.inf if spec.max_value is None else float(spec.max_value)
             if np.isfinite(lo) or np.isfinite(hi):

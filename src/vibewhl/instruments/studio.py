@@ -69,7 +69,9 @@ class StudioBundle:
         p = Path(soundfont)
         is_explicit_path = p.exists()
         self.cache_dir: str | Path | None = cache_dir
-        self.prefer_sfz: bool = (not is_explicit_path) if prefer_sfz is None else bool(prefer_sfz)
+        self.prefer_sfz: bool = (
+            (not is_explicit_path) if prefer_sfz is None else bool(prefer_sfz)
+        )
         self._sfz_cache: dict[str, SFZInstrument | None] = {}
         if is_explicit_path:
             self.sf = SoundFont(p)
@@ -77,7 +79,9 @@ class StudioBundle:
             self.sf = SoundFont(ensure_soundfont(str(soundfont), cache_dir=cache_dir))
 
     @staticmethod
-    def _sfz_bank_dir(bank_name: str | Path, cache_dir: str | Path | None = None) -> Path:
+    def _sfz_bank_dir(
+        bank_name: str | Path, cache_dir: str | Path | None = None
+    ) -> Path:
         """Resolve a bank directory without downloading when it already exists on disk."""
         candidate = Path(bank_name)
         name = str(bank_name)
@@ -90,7 +94,9 @@ class StudioBundle:
         sfz_root = (get_assets_dir(cache_dir, create=False) / "sfz").resolve()
         local = (sfz_root / name).resolve()
         if not local.is_relative_to(sfz_root) or local == sfz_root:
-            raise ValueError(f"Invalid SFZ bank name '{bank_name}': escapes SFZ cache directory.")
+            raise ValueError(
+                f"Invalid SFZ bank name '{bank_name}': escapes SFZ cache directory."
+            )
         if local.is_dir() and any(local.rglob("*.sfz")):
             return local
         return ensure_sfz_bank(name, cache_dir=cache_dir)
@@ -627,7 +633,9 @@ class StudioBundle:
         n = min(take_l.num_samples, take_r.num_samples)
         l_mono = 0.5 * (take_l.data[0, :n] + take_l.data[1, :n])
         r_mono = 0.5 * (take_r.data[0, :n] + take_r.data[1, :n])
-        stereo = np.stack([0.92 * l_mono + 0.14 * r_mono, 0.92 * r_mono + 0.14 * l_mono], axis=0)
+        stereo = np.stack(
+            [0.92 * l_mono + 0.14 * r_mono, 0.92 * r_mono + 0.14 * l_mono], axis=0
+        )
         return AudioBuffer(stereo)
 
     def electric_guitar_lead(
@@ -696,12 +704,7 @@ class StudioBundle:
         program: int = 80,
     ) -> AudioBuffer:
         """Dry studio square/saw synth lead ready for Aux delay & reverb."""
-        fx = (
-            FXChain()
-            .highpass(260.0)
-            .peak_eq(4200.0, +2.0, q=0.9)
-            .lowpass(9500.0)
-        )
+        fx = FXChain().highpass(260.0).peak_eq(4200.0, +2.0, q=0.9).lowpass(9500.0)
         return self._render_role_or_prog(
             self.STUDIO_METHOD_ROLES["synth_lead"],
             notes,

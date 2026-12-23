@@ -35,7 +35,9 @@ def test_sfz_registry_expanded_and_valid() -> None:
     for key, spec in SFZ_BANK_REGISTRY.items():
         assert spec.name == key
         assert spec.filename.endswith(".zip")
-        assert spec.filename not in seen_filenames, f"Duplicate filename: {spec.filename}"
+        assert spec.filename not in seen_filenames, (
+            f"Duplicate filename: {spec.filename}"
+        )
         seen_filenames.add(spec.filename)
         assert spec.url.startswith("https://")
         assert spec.url.endswith(".zip")
@@ -43,4 +45,6 @@ def test_sfz_registry_expanded_and_valid() -> None:
         assert spec.min_bytes >= 1024
         lic_lower = spec.license.lower()
         for bad in FORBIDDEN_LICENSE_TOKENS:
-            assert bad not in lic_lower, f"Non-FOSS license token '{bad}' in {key}: {spec.license}"
+            assert bad not in lic_lower, (
+                f"Non-FOSS license token '{bad}' in {key}: {spec.license}"
+            )

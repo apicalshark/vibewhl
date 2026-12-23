@@ -8,11 +8,10 @@ from pathlib import Path
 from typing import Annotated
 
 import numpy as np
-from scipy.fft import irfft, next_fast_len, rfft
-from scipy.signal import butter, lfilter, lfilter_zi, sosfilt, sosfiltfilt
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.catalog import Param
+from vibewhl.core.dsp import safe_lfilter, safe_sosfilt, safe_sosfiltfilt
+from vibewhl.core.params import Param
 from vibewhl.fx.oversample import oversampled_process, validate_oversample
 from vibewhl.fx.validation import (
     validate_drive_db,
@@ -42,9 +41,7 @@ def validate_shimmer_reverb_preset(preset: str) -> str:
     key = str(preset).strip().lower()
     if key not in SHIMMER_REVERB_PRESETS:
         valid = ", ".join(sorted(SHIMMER_REVERB_PRESETS))
-        raise ValueError(
-            f"Unknown shimmer_reverb preset '{preset}'. Valid: {valid}"
-        )
+        raise ValueError(f"Unknown shimmer_reverb preset '{preset}'. Valid: {valid}")
     return key
 
 
@@ -73,23 +70,17 @@ def validate_convolution_reverb_params(
     if ir_path is not None:
         resolved = Path(ir_path)
         if not resolved.is_file():
-            raise FileNotFoundError(
-                f"Impulse response file not found: {ir_path}"
-            )
+            raise FileNotFoundError(f"Impulse response file not found: {ir_path}")
     elif ir_name is not None:
         from vibewhl.assets import IR_REGISTRY
 
         if ir_name not in IR_REGISTRY:
             valid = ", ".join(sorted(IR_REGISTRY))
-            raise ValueError(
-                f"Unknown IR name '{ir_name}'. Available: {valid}"
-            )
+            raise ValueError(f"Unknown IR name '{ir_name}'. Available: {valid}")
     else:
         if preset not in REVERB_PRESETS:
             valid = ", ".join(sorted(REVERB_PRESETS))
-            raise ValueError(
-                f"Unknown reverb preset '{preset}'. Available: {valid}"
-            )
+            raise ValueError(f"Unknown reverb preset '{preset}'. Available: {valid}")
 
 
 @lru_cache(maxsize=16)
@@ -107,6 +98,8 @@ def _generate_ir_cached(
     ``[L->L, L->R, R->L, R->R]`` for true-stereo convolution.  The default
     ``(2, N)`` result is preserved for backward compatibility.
     """
+    from scipy.signal import butter
+
     if preset not in REVERB_PRESETS:
         valid = ", ".join(sorted(REVERB_PRESETS))
         raise ValueError(f"Unknown reverb preset '{preset}'. Available: {valid}")
@@ -141,16 +134,20 @@ def _generate_ir_cached(
     decay_low = np.exp(-6.907755 * t / max(0.1, rt60)) * onset
     decay_high = np.exp(-6.907755 * t / max(0.08, rt60 * 0.42)) * onset
 
-    sos_lp = butter(2, min(damp, SAMPLE_RATE * 0.45), btype="low", fs=SAMPLE_RATE, output="sos")
-    sos_hp = butter(2, min(damp, SAMPLE_RATE * 0.45), btype="high", fs=SAMPLE_RATE, output="sos")
+    sos_lp = butter(
+        2, min(damp, SAMPLE_RATE * 0.45), btype="low", fs=SAMPLE_RATE, output="sos"
+    )
+    sos_hp = butter(
+        2, min(damp, SAMPLE_RATE * 0.45), btype="high", fs=SAMPLE_RATE, output="sos"
+    )
 
     # Blend a coherent hall core with decorrelated stereo diffusion for lush, phase-safe width
     common_noise = rng.standard_normal(tail_samps)
     for ch in range(2):
         side_noise = rng.standard_normal(tail_samps)
         noise = 0.55 * common_noise + 0.83 * side_noise
-        low_band = sosfilt(sos_lp, noise) * decay_low
-        high_band = sosfilt(sos_hp, noise) * decay_high * 0.55
+        low_band = safe_sosfilt(sos_lp, noise) * decay_low
+        high_band = safe_sosfilt(sos_hp, noise) * decay_high * 0.55
         ir[ch, pre_samps:] += (low_band + high_band).astype(np.float32)
 
     # Normalize EACH channel to unit L2 energy (pooled normalization left a
@@ -174,18 +171,20 @@ def _generate_ir_cached(
     cross = np.zeros((2, total), dtype=np.float32)
     for ch in range(2):
         nz = rng_cross.standard_normal(tail_len)
-        nz = sosfilt(sos_lp, nz) * decay_cross
+        nz = safe_sosfilt(sos_lp, nz) * decay_cross
         cross[ch, pre_samps:] = nz.astype(np.float32)
     cross_energy = float(np.sqrt(np.sum(cross.astype(np.float64) ** 2) / 2.0))
     if cross_energy > 1e-9:
         # Cross terms sit ~-6 dB relative to the already-normalized main diagonal (l2_norm == 1.0).
         cross = (cross * (0.5 / cross_energy)).astype(np.float32)
-    matrix = np.vstack([
-        ir[0:1],
-        cross[0:1],
-        cross[1:2],
-        ir[1:2],
-    ]).astype(np.float32)
+    matrix = np.vstack(
+        [
+            ir[0:1],
+            cross[0:1],
+            cross[1:2],
+            ir[1:2],
+        ]
+    ).astype(np.float32)
     # Normalize overall matrix energy to keep wet gain comparable to 2ch IR.
     mat_norm = float(np.sqrt(np.sum(matrix.astype(np.float64) ** 2) / 2.0))
     if mat_norm > 1e-9:
@@ -197,10 +196,22 @@ def _generate_ir_cached(
 def generate_ir(
     preset: str = "concert_hall",
     *,
-    rt60_sec: Annotated[float | None, Param(min=0.05, unit="s", description="Optional reverb decay time (RT60)")] = None,
-    pre_delay_ms: Annotated[float | None, Param(min=0.0, unit="ms", description="Optional pre-delay before wet onset")] = None,
+    rt60_sec: Annotated[
+        float | None,
+        Param(min=0.05, unit="s", description="Optional reverb decay time (RT60)"),
+    ] = None,
+    pre_delay_ms: Annotated[
+        float | None,
+        Param(min=0.0, unit="ms", description="Optional pre-delay before wet onset"),
+    ] = None,
     damping_hz: Annotated[
-        float | None, Param(min=20.0, max=21600.0, unit="Hz", description="Optional high-frequency damping cutoff")
+        float | None,
+        Param(
+            min=20.0,
+            max=21600.0,
+            unit="Hz",
+            description="Optional high-frequency damping cutoff",
+        ),
     ] = None,
     true_stereo: bool = False,
 ) -> np.ndarray:
@@ -222,7 +233,9 @@ def _ir_file_cache_key(ir_path: str | Path) -> tuple[str, int, int]:
 
 
 @lru_cache(maxsize=16)
-def _load_ir_channels_cached(resolved_path: str, mtime_ns: int, size: int) -> np.ndarray:
+def _load_ir_channels_cached(
+    resolved_path: str, mtime_ns: int, size: int
+) -> np.ndarray:
     """Load, resample, and normalize an IR file with bounded caching."""
     del mtime_ns, size
     import soundfile as sf
@@ -284,7 +297,9 @@ def stereo_ir_to_true_stereo(
     if arr.ndim == 2 and arr.shape[0] == 4:
         return arr
     if arr.ndim != 2 or arr.shape[0] != 2:
-        raise ValueError(f"stereo_ir_to_true_stereo expects shape (2, M) or (4, M), got {arr.shape}")
+        raise ValueError(
+            f"stereo_ir_to_true_stereo expects shape (2, M) or (4, M), got {arr.shape}"
+        )
     m = arr.shape[1]
     if m == 0:
         return np.zeros((4, 0), dtype=np.float32)
@@ -310,6 +325,8 @@ def stereo_ir_to_true_stereo(
 @lru_cache(maxsize=16)
 def _ir_spectrum_cached(ir_cache_key: tuple[object, ...], n_fft: int) -> np.ndarray:
     """Compute and cache ``rfft(ir, n=n_fft, axis=1)`` for a generated or file IR."""
+    from scipy.fft import rfft
+
     kind = ir_cache_key[0]
     if kind == "generated":
         _, preset, rt60_sec, pre_delay_ms, damping_hz, true_stereo = ir_cache_key
@@ -338,7 +355,9 @@ def _validate_tail_sec(tail_sec: float | None) -> float | None:
         return None
     val = float(tail_sec)
     if not np.isfinite(val) or val < 0.0:
-        raise ValueError(f"tail_sec must be a non-negative finite duration in seconds; got {tail_sec}")
+        raise ValueError(
+            f"tail_sec must be a non-negative finite duration in seconds; got {tail_sec}"
+        )
     return val
 
 
@@ -360,6 +379,9 @@ def _apply_ir(
     to ``min(n + m - 1, n + round(tail_sec * SAMPLE_RATE))`` with a smooth
     cosine fade-out when truncated before ``n + m - 1``.
     """
+    from scipy.fft import irfft, next_fast_len, rfft
+    from scipy.signal import butter
+
     validated_tail = _validate_tail_sec(tail_sec)
     n = buf.num_samples
     m = ir.shape[1]
@@ -396,18 +418,26 @@ def _apply_ir(
     wet_arr = irfft(y_spec, n=n_fft, axis=1)[:, :out_len].astype(np.float32, copy=False)
 
     if hp_hz > 20.0:
-        sos_hp = butter(2, min(hp_hz, SAMPLE_RATE * 0.45), btype="high", fs=SAMPLE_RATE, output="sos")
-        wet_arr = sosfilt(sos_hp, wet_arr, axis=1).astype(np.float32)
+        sos_hp = butter(
+            2,
+            min(hp_hz, SAMPLE_RATE * 0.45),
+            btype="high",
+            fs=SAMPLE_RATE,
+            output="sos",
+        )
+        wet_arr = safe_sosfilt(sos_hp, wet_arr, axis=1).astype(np.float32)
     if lp_hz < SAMPLE_RATE * 0.45:
         sos_lp = butter(2, lp_hz, btype="low", fs=SAMPLE_RATE, output="sos")
-        wet_arr = sosfilt(sos_lp, wet_arr, axis=1).astype(np.float32)
+        wet_arr = safe_sosfilt(sos_lp, wet_arr, axis=1).astype(np.float32)
 
     if apply_fade:
         fade_len = min(round(0.015 * SAMPLE_RATE), out_len - n)
         if fade_len == 1:
             wet_arr[:, -1] = 0.0
         elif fade_len > 1:
-            fade = 0.5 * (1.0 + np.cos(np.pi * np.linspace(0.0, 1.0, fade_len, dtype=np.float64)))
+            fade = 0.5 * (
+                1.0 + np.cos(np.pi * np.linspace(0.0, 1.0, fade_len, dtype=np.float64))
+            )
             fade[-1] = 0.0
             wet_arr[:, -fade_len:] *= fade.astype(np.float32)[np.newaxis, :]
     return wet_arr
@@ -442,13 +472,42 @@ def convolve_reverb(
     buf: AudioBuffer,
     *,
     preset: str = "concert_hall",
-    wet: Annotated[float | None, Param(min=0.0, unit="ratio", description="Wet reverb send level")] = None,
-    dry: Annotated[float | None, Param(min=0.0, unit="ratio", description="Dry pass-through level")] = None,
-    mix: Annotated[float | None, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix blend")] = None,
-    rt60_sec: Annotated[float | None, Param(min=0.05, unit="s", description="Optional reverb decay time (RT60)")] = None,
-    pre_delay_ms: Annotated[float | None, Param(min=0.0, unit="ms", description="Optional pre-delay before wet onset")] = None,
-    hp_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="Wet-return high-pass frequency")] = 250.0,
-    lp_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="Wet-return low-pass frequency")] = 7500.0,
+    wet: Annotated[
+        float | None, Param(min=0.0, unit="ratio", description="Wet reverb send level")
+    ] = None,
+    dry: Annotated[
+        float | None, Param(min=0.0, unit="ratio", description="Dry pass-through level")
+    ] = None,
+    mix: Annotated[
+        float | None,
+        Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix blend"),
+    ] = None,
+    rt60_sec: Annotated[
+        float | None,
+        Param(min=0.05, unit="s", description="Optional reverb decay time (RT60)"),
+    ] = None,
+    pre_delay_ms: Annotated[
+        float | None,
+        Param(min=0.0, unit="ms", description="Optional pre-delay before wet onset"),
+    ] = None,
+    hp_hz: Annotated[
+        float,
+        Param(
+            min=20.0,
+            max=21600.0,
+            unit="Hz",
+            description="Wet-return high-pass frequency",
+        ),
+    ] = 250.0,
+    lp_hz: Annotated[
+        float,
+        Param(
+            min=20.0,
+            max=21600.0,
+            unit="Hz",
+            description="Wet-return low-pass frequency",
+        ),
+    ] = 7500.0,
     ir_path: str | Path | None = None,
     ir_name: str | None = None,
     true_stereo: bool = True,
@@ -479,7 +538,9 @@ def convolve_reverb(
     if rt60_sec is not None:
         rt60_sec = validate_time("rt60_sec", rt60_sec, allow_zero=False, unit="s")
     if pre_delay_ms is not None:
-        pre_delay_ms = validate_time("pre_delay_ms", pre_delay_ms, allow_zero=True, unit="ms")
+        pre_delay_ms = validate_time(
+            "pre_delay_ms", pre_delay_ms, allow_zero=True, unit="ms"
+        )
     wet_eff, dry_eff = _resolve_wet_dry_mix(
         mix, wet, dry, default_wet=0.28, default_dry=1.0, fn_name="convolve_reverb"
     )
@@ -498,7 +559,9 @@ def convolve_reverb(
     if resolved_ir_path is not None:
         file_key = _ir_file_cache_key(resolved_ir_path)
         ir = _load_ir_channels_cached(*file_key)
-        promote_true_stereo = bool(ir_name is not None and true_stereo and ir.shape[0] == 2)
+        promote_true_stereo = bool(
+            ir_name is not None and true_stereo and ir.shape[0] == 2
+        )
         ir_cache_key: tuple[object, ...] = ("file", *file_key, promote_true_stereo)
     else:
         # Generated IRs use the true-stereo matrix unless explicitly disabled.
@@ -509,7 +572,14 @@ def convolve_reverb(
             pre_delay_ms=pre_delay_ms,
             true_stereo=use_true_stereo,
         )
-        ir_cache_key = ("generated", preset, rt60_sec, pre_delay_ms, None, use_true_stereo)
+        ir_cache_key = (
+            "generated",
+            preset,
+            rt60_sec,
+            pre_delay_ms,
+            None,
+            use_true_stereo,
+        )
 
     wet_arr = _apply_ir(
         buf,
@@ -642,16 +712,46 @@ def shimmer_reverb(
     buf: AudioBuffer,
     *,
     preset: str = "shimmer",
-    wet: Annotated[float | None, Param(min=0.0, unit="ratio", description="Wet shimmer reverb level")] = None,
-    dry: Annotated[float | None, Param(min=0.0, unit="ratio", description="Dry pass-through level")] = None,
-    mix: Annotated[float | None, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix blend")] = None,
-    rt60_sec: Annotated[float, Param(min=0.5, max=30.0, unit="s", description="Reverb decay time (RT60)")] = 4.0,
+    wet: Annotated[
+        float | None,
+        Param(min=0.0, unit="ratio", description="Wet shimmer reverb level"),
+    ] = None,
+    dry: Annotated[
+        float | None, Param(min=0.0, unit="ratio", description="Dry pass-through level")
+    ] = None,
+    mix: Annotated[
+        float | None,
+        Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix blend"),
+    ] = None,
+    rt60_sec: Annotated[
+        float,
+        Param(min=0.5, max=30.0, unit="s", description="Reverb decay time (RT60)"),
+    ] = 4.0,
     shift_semitones: Annotated[
-        float, Param(min=-24.0, max=24.0, unit="semitones", description="Feedback pitch shift interval")
+        float,
+        Param(
+            min=-24.0,
+            max=24.0,
+            unit="semitones",
+            description="Feedback pitch shift interval",
+        ),
     ] = 12.0,
-    feedback: Annotated[float, Param(min=0.0, max=0.78, unit="ratio", description="Shimmer feedback amount")] = 0.55,
-    hp_hz: Annotated[float, Param(min=20.0, max=2000.0, unit="Hz", description="Wet high-pass filter cutoff")] = 180.0,
-    lp_hz: Annotated[float, Param(min=500.0, max=20000.0, unit="Hz", description="Wet low-pass filter cutoff")] = 8500.0,
+    feedback: Annotated[
+        float,
+        Param(min=0.0, max=0.78, unit="ratio", description="Shimmer feedback amount"),
+    ] = 0.55,
+    hp_hz: Annotated[
+        float,
+        Param(
+            min=20.0, max=2000.0, unit="Hz", description="Wet high-pass filter cutoff"
+        ),
+    ] = 180.0,
+    lp_hz: Annotated[
+        float,
+        Param(
+            min=500.0, max=20000.0, unit="Hz", description="Wet low-pass filter cutoff"
+        ),
+    ] = 8500.0,
 ) -> AudioBuffer:
     """Faust-backed shimmer / supermassive lush reverb with pitch-shifted feedback.
 
@@ -702,16 +802,45 @@ def supermassive_reverb(
     buf: AudioBuffer,
     *,
     preset: str = "supermassive",
-    wet: Annotated[float | None, Param(min=0.0, unit="ratio", description="Wet reverb level")] = None,
-    dry: Annotated[float | None, Param(min=0.0, unit="ratio", description="Dry pass-through level")] = None,
-    mix: Annotated[float | None, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix blend")] = None,
-    rt60_sec: Annotated[float, Param(min=0.5, max=30.0, unit="s", description="Reverb decay time (RT60)")] = 8.0,
+    wet: Annotated[
+        float | None, Param(min=0.0, unit="ratio", description="Wet reverb level")
+    ] = None,
+    dry: Annotated[
+        float | None, Param(min=0.0, unit="ratio", description="Dry pass-through level")
+    ] = None,
+    mix: Annotated[
+        float | None,
+        Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix blend"),
+    ] = None,
+    rt60_sec: Annotated[
+        float,
+        Param(min=0.5, max=30.0, unit="s", description="Reverb decay time (RT60)"),
+    ] = 8.0,
     shift_semitones: Annotated[
-        float, Param(min=-24.0, max=24.0, unit="semitones", description="Feedback pitch shift interval")
+        float,
+        Param(
+            min=-24.0,
+            max=24.0,
+            unit="semitones",
+            description="Feedback pitch shift interval",
+        ),
     ] = 12.0,
-    feedback: Annotated[float, Param(min=0.0, max=0.85, unit="ratio", description="Feedback density amount")] = 0.55,
-    hp_hz: Annotated[float, Param(min=20.0, max=2000.0, unit="Hz", description="Wet high-pass filter cutoff")] = 180.0,
-    lp_hz: Annotated[float, Param(min=500.0, max=20000.0, unit="Hz", description="Wet low-pass filter cutoff")] = 8500.0,
+    feedback: Annotated[
+        float,
+        Param(min=0.0, max=0.85, unit="ratio", description="Feedback density amount"),
+    ] = 0.55,
+    hp_hz: Annotated[
+        float,
+        Param(
+            min=20.0, max=2000.0, unit="Hz", description="Wet high-pass filter cutoff"
+        ),
+    ] = 180.0,
+    lp_hz: Annotated[
+        float,
+        Param(
+            min=500.0, max=20000.0, unit="Hz", description="Wet low-pass filter cutoff"
+        ),
+    ] = 8500.0,
 ) -> AudioBuffer:
     """Supermassive wall-of-sound preset (shimmer reverb with long true-stereo decay)."""
     return shimmer_reverb(
@@ -730,6 +859,8 @@ def supermassive_reverb(
 
 def mono_below_hz(buf: AudioBuffer, cutoff_hz: float = 120.0) -> AudioBuffer:
     """Sum frequencies below `cutoff_hz` to rock-solid mono while preserving stereo highs."""
+    from scipy.signal import butter
+
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     fc = float(np.clip(cutoff_hz, 30.0, 500.0))
@@ -741,9 +872,9 @@ def mono_below_hz(buf: AudioBuffer, cutoff_hz: float = 120.0) -> AudioBuffer:
     side = 0.5 * (x[0] - x[1])
     sos_lp = butter(2, fc, btype="low", fs=SAMPLE_RATE, output="sos")
     if side.shape[0] > 64:
-        side_low = sosfiltfilt(sos_lp, side)
+        side_low = safe_sosfiltfilt(sos_lp, side)
     else:
-        side_low = sosfilt(sos_lp, side)
+        side_low = safe_sosfilt(sos_lp, side)
     side_high = side - side_low
     out = np.vstack([mid + side_high, mid - side_high])
     return AudioBuffer(out.astype(np.float32))
@@ -759,7 +890,11 @@ def ping_pong_delay(
     lp_hz: float = 5500.0,
 ) -> AudioBuffer:
     """Filtered stereo ping-pong delay (L -> R -> L bouncing echoes)."""
-    delay_seconds = validate_time("delay_seconds", delay_seconds, allow_zero=False, unit="s")
+    from scipy.signal import butter
+
+    delay_seconds = validate_time(
+        "delay_seconds", delay_seconds, allow_zero=False, unit="s"
+    )
     feedback = validate_range("feedback", feedback, min_value=0.0, max_value=1.0)
     mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
     hp_hz = validate_hz("hp_hz", hp_hz, allow_zero=True)
@@ -778,8 +913,14 @@ def ping_pong_delay(
         hp_cut = max(20.0, lp_cut * 0.85)
         use_hp = hp_cut > 20.0 and hp_cut < lp_cut
 
-    sos_hp = butter(2, hp_cut, btype="high", fs=SAMPLE_RATE, output="sos") if use_hp else None
-    sos_lp = butter(2, lp_cut, btype="low", fs=SAMPLE_RATE, output="sos") if use_lp else None
+    sos_hp = (
+        butter(2, hp_cut, btype="high", fs=SAMPLE_RATE, output="sos")
+        if use_hp
+        else None
+    )
+    sos_lp = (
+        butter(2, lp_cut, btype="low", fs=SAMPLE_RATE, output="sos") if use_lp else None
+    )
 
     wet_l = np.zeros(n, dtype=np.float64)
     wet_r = np.zeros(n, dtype=np.float64)
@@ -792,9 +933,9 @@ def ping_pong_delay(
         offset = tap_idx * d_samps
         tap_sig = tap_sig[: n - offset]
         if sos_hp is not None:
-            tap_sig = sosfilt(sos_hp, tap_sig)
+            tap_sig = safe_sosfilt(sos_hp, tap_sig)
         if sos_lp is not None:
-            tap_sig = sosfilt(sos_lp, tap_sig)
+            tap_sig = safe_sosfilt(sos_lp, tap_sig)
         if tap_idx % 2 == 1:
             wet_l[offset:] += tap_sig
         else:
@@ -816,29 +957,35 @@ def analog_saturate(
     oversample: int = 4,
 ) -> AudioBuffer:
     """Warm analog soft-clipping saturation with automatic level compensation."""
+    from scipy.signal import lfilter_zi
+
     factor = validate_oversample(oversample)
     drive_db = validate_drive_db("drive_db", drive_db)
     mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
     if buf.num_samples == 0 or mix <= 0.0:
         return AudioBuffer(buf.data.copy())
     drive = float(10.0 ** (drive_db / 20.0))
+    drive32 = np.float32(drive)
     # Subtle asymmetric even+odd harmonic warmth. Divide by `drive` for unity
     # small-signal slope (the old max(1, tanh(drive)) denominator left +2.6 dB at
     # small levels); block the asymmetric term's DC post-blend so dry/wet mixing
     # remains phase-aligned at sub-bass frequencies.
-    dry = buf.data.astype(np.float64)
 
     def _sat(sig: np.ndarray) -> np.ndarray:
-        driven = sig * drive
-        return np.tanh(driven + 0.08 * (driven**2)) / drive
+        driven = sig * drive32
+        return np.tanh(driven + np.float32(0.08) * (driven * driven)) / drive32
 
-    wet = oversampled_process(dry, _sat, oversample=factor)
+    wet = oversampled_process(buf.data, _sat, oversample=factor, frames_first=True)
     m = float(np.clip(mix, 0.0, 1.0))
-    blended = (1.0 - m) * dry + m * wet
+    blended = (1.0 - m) * buf.data.astype(np.float64) + m * wet.astype(np.float64)
     a_dc = float(np.exp(-2.0 * np.pi * 10.0 / SAMPLE_RATE))
     zi_dc = lfilter_zi([1.0 - a_dc], [1.0, -a_dc])
-    lp_out, _ = lfilter(
-        [1.0 - a_dc], [1.0, -a_dc], blended, axis=1, zi=zi_dc[:, np.newaxis] * blended[:, :1]
+    lp_out, _ = safe_lfilter(
+        [1.0 - a_dc],
+        [1.0, -a_dc],
+        blended,
+        axis=1,
+        zi=zi_dc[:, np.newaxis] * blended[:, :1],
     )
     out = blended - lp_out
     return AudioBuffer(out.astype(np.float32))

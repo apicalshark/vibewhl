@@ -23,7 +23,9 @@ def _ramp_timeline() -> Timeline:
     return Timeline(bpm=60.0, tempo_points=[(0.0, 60.0), (4.0, 120.0)])
 
 
-def _active_sample_count(buf: AudioBuffer, start_idx: int, threshold: float = 1e-4) -> int:
+def _active_sample_count(
+    buf: AudioBuffer, start_idx: int, threshold: float = 1e-4
+) -> int:
     tail = np.max(np.abs(buf.data[:, start_idx:]), axis=0)
     nz = np.flatnonzero(tail > threshold)
     return int(nz[-1]) + 1 if nz.size > 0 else 0
@@ -91,8 +93,21 @@ def test_wavetable_synth_tempo_ramp_duration() -> None:
     expected = tl.seconds_to_samples(tl.note_duration_seconds(note))
     assert expected == 48000
     # Energy should be strong right before expected end and silent well after
-    before_rms = float(np.sqrt(np.mean(buf.data[:, start_idx + expected - 2000 : start_idx + expected] ** 2)))
-    after_rms = float(np.sqrt(np.mean(buf.data[:, start_idx + expected + 512 : start_idx + expected + 4096] ** 2)))
+    before_rms = float(
+        np.sqrt(
+            np.mean(
+                buf.data[:, start_idx + expected - 2000 : start_idx + expected] ** 2
+            )
+        )
+    )
+    after_rms = float(
+        np.sqrt(
+            np.mean(
+                buf.data[:, start_idx + expected + 512 : start_idx + expected + 4096]
+                ** 2
+            )
+        )
+    )
     assert before_rms > 0.05
     assert after_rms < 1e-4
 
@@ -107,7 +122,9 @@ def test_wavetable_synth_tempo_ramp_duration() -> None:
 
 def test_wavetable_synth_cc64_sustain_via_render_instrument_notes() -> None:
     tl = Timeline(bpm=120.0)
-    synth = WavetableSynth("saw", attack_s=0.005, decay_s=0.0, sustain=1.0, release_s=0.02)
+    synth = WavetableSynth(
+        "saw", attack_s=0.005, decay_s=0.0, sustain=1.0, release_s=0.02
+    )
     notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=110)]
     cc_sustain = [
         CCEvent(controller=64, value=127, beat=0.0, channel=0),
@@ -117,9 +134,13 @@ def test_wavetable_synth_cc64_sustain_via_render_instrument_notes() -> None:
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         dry = render_instrument_notes(synth, notes, tl, total_beats=3.0)
-        wet = render_instrument_notes(synth, notes, tl, total_beats=3.0, cc_events=cc_sustain)
+        wet = render_instrument_notes(
+            synth, notes, tl, total_beats=3.0, cc_events=cc_sustain
+        )
 
-    assert len(caught) == 0, f"Unexpected warnings for WavetableSynth cc_events: {caught}"
+    assert len(caught) == 0, (
+        f"Unexpected warnings for WavetableSynth cc_events: {caught}"
+    )
     max_abs_diff = float(np.max(np.abs(wet.data - dry.data)))
     assert max_abs_diff > 0.05
 
@@ -140,7 +161,9 @@ def test_wavetable_synth_cc64_sustain_via_render_instrument_notes() -> None:
 
 def test_wavetable_synth_cc11_expression_and_cc7_volume() -> None:
     tl = Timeline(bpm=120.0)
-    synth = WavetableSynth("saw", attack_s=0.005, decay_s=0.0, sustain=1.0, release_s=0.02)
+    synth = WavetableSynth(
+        "saw", attack_s=0.005, decay_s=0.0, sustain=1.0, release_s=0.02
+    )
     notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=2.0, velocity=100)]
 
     dry = synth.render(notes, timeline=tl, duration_beats=2.0)
@@ -164,16 +187,18 @@ def test_wavetable_synth_cc11_expression_and_cc7_volume() -> None:
         cc_events=[CCEvent(controller=11, value=0, beat=0.0, channel=1)],
     )
 
-    dry_rms = float(np.sqrt(np.mean(dry.data ** 2)))
-    cc11_rms = float(np.sqrt(np.mean(half_cc11.data ** 2)))
-    cc7_rms = float(np.sqrt(np.mean(half_cc7.data ** 2)))
+    dry_rms = float(np.sqrt(np.mean(dry.data**2)))
+    cc11_rms = float(np.sqrt(np.mean(half_cc11.data**2)))
+    cc7_rms = float(np.sqrt(np.mean(half_cc7.data**2)))
 
     assert cc11_rms / dry_rms == pytest.approx(64.0 / 127.0, rel=1e-2)
     assert cc7_rms / dry_rms == pytest.approx(64.0 / 127.0, rel=1e-2)
     assert np.allclose(dry.data, other_ch.data, atol=1e-6)
 
 
-def test_soundfont_meltysynth_sends_bank_select_before_program_change(tmp_path: Path) -> None:
+def test_soundfont_meltysynth_sends_bank_select_before_program_change(
+    tmp_path: Path,
+) -> None:
     fake_sf2 = tmp_path / "dummy.sf2"
     fake_sf2.write_bytes(b"RIFF")
 
@@ -186,7 +211,9 @@ def test_soundfont_meltysynth_sends_bank_select_before_program_change(tmp_path: 
         def __init__(self, soundfont: object, settings: object) -> None:
             pass
 
-        def process_midi_message(self, channel: int, command: int, data1: int, data2: int) -> None:
+        def process_midi_message(
+            self, channel: int, command: int, data1: int, data2: int
+        ) -> None:
             recorded_midi.append((channel, command, data1, data2))
 
         def note_on(self, channel: int, key: int, velocity: int) -> None:
@@ -199,7 +226,9 @@ def test_soundfont_meltysynth_sends_bank_select_before_program_change(tmp_path: 
             pass
 
     tl = Timeline(bpm=120.0)
-    notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100, channel=0)]
+    notes = [
+        NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100, channel=0)
+    ]
 
     with patch("vibewhl.instruments.soundfont.ms.Synthesizer", _FakeSynth):
         # Test banks={0: 1} without explicit programs (CC0 MSB + CC32 LSB + Program Change)
@@ -207,7 +236,7 @@ def test_soundfont_meltysynth_sends_bank_select_before_program_change(tmp_path: 
         assert recorded_midi[:3] == [
             (0, 0xB0, 0x00, 1),  # CC0 Bank Select MSB = 1
             (0, 0xB0, 0x20, 0),  # CC32 Bank Select LSB = 0
-            (0, 0xC0, 0, 0),     # Program Change = 0
+            (0, 0xC0, 0, 0),  # Program Change = 0
         ]
 
         # Test banks + programs together, including drum channel 9 bank 128
@@ -223,7 +252,12 @@ def test_soundfont_meltysynth_sends_bank_select_before_program_change(tmp_path: 
             (0, 0xB0, 0x00, 2),
             (0, 0xB0, 0x20, 0),
             (0, 0xC0, 5, 0),
-            (9, 0xB0, 0x00, 0),  # 128 - 128 = 0 because MeltySynth adds 128 on percussion ch 9
+            (
+                9,
+                0xB0,
+                0x00,
+                0,
+            ),  # 128 - 128 = 0 because MeltySynth adds 128 on percussion ch 9
             (9, 0xB0, 0x20, 0),
             (9, 0xC0, 0, 0),
         ]
@@ -242,7 +276,15 @@ def test_render_instrument_notes_warns_and_strict_mode() -> None:
 
     class _MinimalInstrument:
         def render(self, notes, *, timeline=None, duration_beats=None):
-            n = max(1, round((duration_beats or 1.0) * 60.0 / (timeline.bpm if timeline else 120.0) * SAMPLE_RATE))
+            n = max(
+                1,
+                round(
+                    (duration_beats or 1.0)
+                    * 60.0
+                    / (timeline.bpm if timeline else 120.0)
+                    * SAMPLE_RATE
+                ),
+            )
             return AudioBuffer(np.zeros((2, n), dtype=np.float32))
 
     minimal = _MinimalInstrument()
@@ -252,7 +294,10 @@ def test_render_instrument_notes_warns_and_strict_mode() -> None:
         render_instrument_notes(minimal, notes, tl, total_beats=1.0, cc_events=cc)
 
     # Multiple unsupported expressive args all named in warning
-    with pytest.warns(UserWarning, match=r"_MinimalInstrument.*cc_events.*pitch_bends.*param_automation"):
+    with pytest.warns(
+        UserWarning,
+        match=r"_MinimalInstrument.*cc_events.*pitch_bends.*param_automation",
+    ):
         render_instrument_notes(
             minimal,
             notes,

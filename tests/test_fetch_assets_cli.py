@@ -70,20 +70,33 @@ def test_fetch_assets_sfz_only_does_not_download_soundfont(
         force: bool = False,
         on_progress=None,
     ) -> Path:
-        sfz_calls.append({"name": name, "cache_dir": cache_dir, "force": force, "on_progress": on_progress})
+        sfz_calls.append(
+            {
+                "name": name,
+                "cache_dir": cache_dir,
+                "force": force,
+                "on_progress": on_progress,
+            }
+        )
         bank_dir = Path(cache_dir or tmp_path) / "sfz" / name
         bank_dir.mkdir(parents=True, exist_ok=True)
-        (bank_dir / "violin.sfz").write_text("<region> sample=a.wav\n", encoding="utf-8")
+        (bank_dir / "violin.sfz").write_text(
+            "<region> sample=a.wav\n", encoding="utf-8"
+        )
         return bank_dir
 
     def fake_ensure_sf(*args, **kwargs) -> Path:
         sf_calls.append((args, kwargs))
-        raise AssertionError("ensure_soundfont must not be called when only --sfz is passed")
+        raise AssertionError(
+            "ensure_soundfont must not be called when only --sfz is passed"
+        )
 
     monkeypatch.setattr(cli, "ensure_sfz_bank", fake_ensure_sfz)
     monkeypatch.setattr(cli, "ensure_soundfont", fake_ensure_sf)
 
-    result = runner.invoke(cli.app, ["fetch-assets", "--sfz", "sso", "--dir", str(tmp_path)])
+    result = runner.invoke(
+        cli.app, ["fetch-assets", "--sfz", "sso", "--dir", str(tmp_path)]
+    )
     assert result.exit_code == 0, result.output
     assert len(sfz_calls) == 1
     assert sfz_calls[0]["name"] == "sso"
@@ -105,14 +118,23 @@ def test_fetch_assets_ir_downloads_and_prints_saved_path(
         force: bool = False,
         on_progress=None,
     ) -> Path:
-        ir_calls.append({"name": name, "cache_dir": cache_dir, "force": force, "on_progress": on_progress})
+        ir_calls.append(
+            {
+                "name": name,
+                "cache_dir": cache_dir,
+                "force": force,
+                "on_progress": on_progress,
+            }
+        )
         out = Path(cache_dir or tmp_path) / "irs" / IR_REGISTRY[name].filename
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(b"RIFF" + b"\x00" * 2048)
         return out
 
     def fail_sf(*args, **kwargs):
-        raise AssertionError("ensure_soundfont must not be called when only --ir is passed")
+        raise AssertionError(
+            "ensure_soundfont must not be called when only --ir is passed"
+        )
 
     monkeypatch.setattr(cli, "ensure_ir", fake_ensure_ir)
     monkeypatch.setattr(cli, "ensure_soundfont", fail_sf)
@@ -129,7 +151,9 @@ def test_fetch_assets_ir_downloads_and_prints_saved_path(
     assert "Ready IR 'openair-york-minster'" in result.output
 
 
-def test_fetch_assets_unknown_ir_prints_valid_names_and_exits_nonzero(tmp_path: Path) -> None:
+def test_fetch_assets_unknown_ir_prints_valid_names_and_exits_nonzero(
+    tmp_path: Path,
+) -> None:
     result = runner.invoke(
         cli.app,
         ["fetch-assets", "--ir", "does-not-exist", "--dir", str(tmp_path)],
@@ -202,11 +226,15 @@ def test_fetch_assets_and_fetch_genre_quiet_suppresses_output(
     monkeypatch.setattr(cli, "ensure_soundfont", fake_ensure_sf)
     monkeypatch.setattr(cli, "ensure_genre_banks", fake_ensure_genre)
 
-    res_assets = runner.invoke(cli.app, ["fetch-assets", "--quiet", "--dir", str(tmp_path)])
+    res_assets = runner.invoke(
+        cli.app, ["fetch-assets", "--quiet", "--dir", str(tmp_path)]
+    )
     assert res_assets.exit_code == 0
     assert res_assets.output == ""
 
-    res_genre = runner.invoke(cli.app, ["fetch-genre", "orchestral", "-q", "--dir", str(tmp_path)])
+    res_genre = runner.invoke(
+        cli.app, ["fetch-genre", "orchestral", "-q", "--dir", str(tmp_path)]
+    )
     assert res_genre.exit_code == 0
     assert res_genre.output == ""
     assert seen_callbacks == [None, None]
@@ -252,9 +280,15 @@ def test_download_atomic_progress_with_and_without_content_length_and_mirror_fal
     assert dest.read_bytes() == payload
     assert not dest.with_suffix(dest.suffix + ".part").exists()
     assert events[0] == ProgressEvent("download", "test-asset", 0, len(payload), False)
-    assert events[1] == ProgressEvent("download", "test-asset", 600, len(payload), False)
-    assert events[2] == ProgressEvent("download", "test-asset", len(payload), len(payload), False)
-    assert events[-1] == ProgressEvent("download", "test-asset", len(payload), len(payload), True)
+    assert events[1] == ProgressEvent(
+        "download", "test-asset", 600, len(payload), False
+    )
+    assert events[2] == ProgressEvent(
+        "download", "test-asset", len(payload), len(payload), False
+    )
+    assert events[-1] == ProgressEvent(
+        "download", "test-asset", len(payload), len(payload), True
+    )
 
     # 2. Without Content-Length
     def fake_stream_no_len(_self: object, _method: str, _url: str, **_kwargs):
@@ -276,11 +310,15 @@ def test_download_atomic_progress_with_and_without_content_length_and_mirror_fal
         asset_name="unknown-len",
     )
     assert no_len_events[0] == ProgressEvent("download", "unknown-len", 0, None, False)
-    assert no_len_events[-1] == ProgressEvent("download", "unknown-len", len(payload), None, True)
+    assert no_len_events[-1] == ProgressEvent(
+        "download", "unknown-len", len(payload), None, True
+    )
 
     # 3. Silent when on_progress is None
     dest3 = tmp_path / "dl" / "asset3.bin"
-    _download_atomic("https://example.com/asset3.bin", dest3, min_bytes=1024, sha256=expected_sha)
+    _download_atomic(
+        "https://example.com/asset3.bin", dest3, min_bytes=1024, sha256=expected_sha
+    )
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == ""
@@ -339,8 +377,10 @@ def test_ensure_genre_banks_forwards_on_progress(
         return tmp_path / bank
 
     monkeypatch.setattr(genres, "ensure_sfz_bank", fake_ensure_sfz)
+
     def cb(_event: ProgressEvent) -> None:
         return None
+
     result = genres.ensure_genre_banks("orchestral", cache_dir=tmp_path, on_progress=cb)
     assert set(result.keys()) == set(genres.get_genre_palette("orchestral").sfz_banks)
     assert all(passed_cb is cb for _, passed_cb in forwarded)
@@ -409,7 +449,9 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 def test_help_text_matches_get_assets_dir_precedence() -> None:
     help_assets = runner.invoke(cli.app, ["fetch-assets", "--help"])
     assert help_assets.exit_code == 0
-    assets_out = re.sub(r"\s+", " ", _ANSI_RE.sub("", help_assets.output).replace("│", " "))
+    assets_out = re.sub(
+        r"\s+", " ", _ANSI_RE.sub("", help_assets.output).replace("│", " ")
+    )
     assert "--ir" in assets_out
     assert "--quiet" in assets_out
     assert "-q" in assets_out
@@ -420,7 +462,9 @@ def test_help_text_matches_get_assets_dir_precedence() -> None:
 
     help_genre = runner.invoke(cli.app, ["fetch-genre", "--help"])
     assert help_genre.exit_code == 0
-    genre_out = re.sub(r"\s+", " ", _ANSI_RE.sub("", help_genre.output).replace("│", " "))
+    genre_out = re.sub(
+        r"\s+", " ", _ANSI_RE.sub("", help_genre.output).replace("│", " ")
+    )
     assert "--quiet" in genre_out
     assert "-q" in genre_out
     assert "VIBEWHL_ASSETS_DIR" in genre_out
