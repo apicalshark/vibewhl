@@ -178,17 +178,17 @@ class SFX:
         if cached is not None:
             return {k: dict(v) for k, v in cached.items()}
 
-        import dawdreamer as daw
-
-        from vibewhl.core.faust_util import make_faust_processor_quiet
-
-        engine = daw.RenderEngine(SAMPLE_RATE, 512)
-        proc = make_faust_processor_quiet(engine, kind or "custom_sfx")
-        proc.set_dsp_string(dsp_code)
-        proc.compile()
+        with acquire_faust_engine(
+            dsp_code,
+            sample_rate=SAMPLE_RATE,
+            block_size=512,
+            num_voices=0,
+            processor_name=kind or "custom_sfx",
+        ) as pooled:
+            params_desc = pooled.params_desc
 
         out: dict[str, dict[str, float]] = {}
-        for desc in proc.get_parameters_description():
+        for desc in params_desc:
             short_name = str(desc["name"]).rsplit("/", 1)[-1]
             out[short_name] = {
                 "default": float(desc["value"]),

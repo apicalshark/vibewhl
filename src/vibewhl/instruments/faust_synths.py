@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Annotated, Any
 
-import dawdreamer as daw
 import numpy as np
 import soxr
 
@@ -1767,18 +1766,21 @@ class Synth(ExpressiveInstrumentMixin):
         if cached is not None:
             return dict(cached)
 
-        from vibewhl.core.faust_util import make_faust_processor_quiet
+        from vibewhl.core.faust_util import acquire_faust_engine
 
-        engine = daw.RenderEngine(SAMPLE_RATE, self.AUTOMATION_BLOCK_SIZE)
-        proc = make_faust_processor_quiet(engine, self.preset)
-        proc.set_dsp_string(dsp)
-        proc.num_voices = self.num_voices
-        proc.group_voices = True
-        proc.compile()
+        with acquire_faust_engine(
+            dsp,
+            sample_rate=SAMPLE_RATE,
+            block_size=self.AUTOMATION_BLOCK_SIZE,
+            num_voices=self.num_voices,
+            group_voices=True,
+            processor_name=self.preset,
+        ) as pooled:
+            params_desc = pooled.params_desc
 
         out: dict[str, ParameterSpec] = {}
         defaults: dict[str, float] = {}
-        for desc in proc.get_parameters_description():
+        for desc in params_desc:
             short_name = str(desc["name"]).rsplit("/", 1)[-1]
             val = float(desc["value"])
             lo = float(desc["min"]) if desc.get("min") is not None else None
@@ -1885,6 +1887,10 @@ class Synth(ExpressiveInstrumentMixin):
             short = full_name.rsplit("/", 1)[-1]
             short_to_desc[short] = d
             full_to_desc[full_name] = d
+            if key_normalizer is not None:
+                norm_full = key_normalizer(full_name)
+                if norm_full != full_name and norm_full not in full_to_desc:
+                    full_to_desc[norm_full] = d
             if available_names is not None:
                 available_names.add(short)
 
@@ -2490,7 +2496,23 @@ class Synth(ExpressiveInstrumentMixin):
         render_samples = total_samples * os_factor
 
         has_global_fx = _has_non_identity_effect(self.dsp_code)
-        voice_poly_dsp = _rewrite_dsp_bypass_effect(self.dsp_code) if has_global_fx else self.dsp_code
+        use_unified_engine = False
+        if has_global_fx and len(channels_present) == 1:
+            only_ch = channels_present[0]
+            only_notes = [n for n in notes if int(n.channel) == only_ch] if notes else []
+            only_cc = ch_cc_map[only_ch]
+            only_pb = ch_pb_map[only_ch]
+            needs_expr = bool(only_notes and self._needs_expressive_lanes(only_notes, only_pb, tuning))
+            has_post_cc7 = any(c.controller == 7 for c in only_cc)
+            has_post_cc11 = any(c.controller == 11 for c in only_cc)
+            if has_post_cc11:
+                from vibewhl.core.catalog import parse_faust_hsliders
+
+                has_post_cc11 = "cc11" not in parse_faust_hsliders(self.dsp_code)
+            use_unified_engine = not needs_expr and not has_post_cc7 and not has_post_cc11
+
+        run_global_fx = has_global_fx and not use_unified_engine
+        voice_poly_dsp = _rewrite_dsp_bypass_effect(self.dsp_code) if run_global_fx else self.dsp_code
         matched_auto_keys: set[str] = set()
         available_param_names: set[str] = set()
         used_expressive = False
@@ -2522,9 +2544,9 @@ class Synth(ExpressiveInstrumentMixin):
                     sustain_downs_s=sustain_downs_s,
                     sustain_ups_s=sustain_ups_s,
                     slide_time_ms=slide_time_ms,
-                    allow_missing_auto=has_global_fx,
-                    matched_auto_keys=matched_auto_keys if has_global_fx else None,
-                    available_param_names=available_param_names if has_global_fx else None,
+                    allow_missing_auto=run_global_fx,
+                    matched_auto_keys=matched_auto_keys if run_global_fx else None,
+                    available_param_names=available_param_names if run_global_fx else None,
                 )
             else:
                 from vibewhl.core.faust_util import acquire_faust_engine
@@ -2550,9 +2572,15 @@ class Synth(ExpressiveInstrumentMixin):
                         voice_descs_inspected = True
                     if self.params:
                         for desc in descs:
-                            name = desc["name"]
+                            name = str(desc["name"])
+                            norm_name = _normalize_effect_param_key(name) if use_unified_engine else name
                             for key, val in self.params.items():
-                                if name.endswith(f"/{key}") or name == key:
+                                raw_key = str(key)
+                                norm_key = _normalize_effect_param_key(raw_key) if use_unified_engine else raw_key
+                                if use_unified_engine and norm_key.startswith("/"):
+                                    if name == raw_key or norm_name == norm_key:
+                                        proc.set_parameter(name, _clip_to_desc(desc, val))
+                                elif name.endswith(f"/{norm_key}") or name == norm_key:
                                     proc.set_parameter(name, _clip_to_desc(desc, val))
 
                     auto_map = self._resolve_param_automations(
@@ -2563,9 +2591,10 @@ class Synth(ExpressiveInstrumentMixin):
                         render_sr,
                         param_automation,
                         ch_cc or None,
-                        allow_missing=has_global_fx,
-                        matched_keys=matched_auto_keys if has_global_fx else None,
-                        available_names=available_param_names if has_global_fx else None,
+                        allow_missing=run_global_fx,
+                        matched_keys=matched_auto_keys if run_global_fx else None,
+                        available_names=available_param_names if run_global_fx else None,
+                        key_normalizer=_normalize_effect_param_key if use_unified_engine else None,
                     )
                     for target_name, arr in auto_map.items():
                         proc.set_automation(target_name, arr)
@@ -2606,7 +2635,7 @@ class Synth(ExpressiveInstrumentMixin):
             mixed_render += ch_data
 
         # Apply global Faust `effect` once to the summed mix across all channels
-        if has_global_fx:
+        if run_global_fx:
             fx_block = (self.EXPRESSIVE_BLOCK_SIZE if used_expressive else self.AUTOMATION_BLOCK_SIZE) * os_factor
             fx_cc = ch_cc_map[channels_present[0]] or None if len(channels_present) == 1 else None
             if available_param_names:
