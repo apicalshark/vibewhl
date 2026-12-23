@@ -260,14 +260,42 @@ class AudioBuffer:
         out[1] *= gain_r
         return AudioBuffer(out)
 
-    def apply_width(self, width: float) -> AudioBuffer:
-        """Adjust Mid/Side stereo width (`0.0` = mono, `1.0` = original, `2.0` = wide)."""
+    def apply_width(
+        self, width: float, *, mono_below_hz: float | None = None
+    ) -> AudioBuffer:
+        """Adjust Mid/Side stereo width (`0.0` = mono, `1.0` = original, `2.0` = wide).
+
+        When ``mono_below_hz`` is specified, splits the signal with a causal
+        4th-order Linkwitz-Riley (LR4) crossover at ``mono_below_hz``, sums the
+        low band to mono so sub-bass remains phase-coherent, and applies stereo
+        width scaling only to the high band.
+        """
         w = float(np.clip(width, 0.0, 2.5))
-        if abs(w - 1.0) < 1e-6:
+        if self.num_samples == 0:
             return AudioBuffer(self._data.copy())
-        mid = 0.5 * (self._data[0] + self._data[1])
-        side = 0.5 * (self._data[0] - self._data[1]) * w
-        return AudioBuffer(np.vstack([mid + side, mid - side]))
+        if mono_below_hz is None:
+            if abs(w - 1.0) < 1e-6:
+                return AudioBuffer(self._data.copy())
+            mid = 0.5 * (self._data[0] + self._data[1])
+            side = 0.5 * (self._data[0] - self._data[1]) * w
+            return AudioBuffer(np.vstack([mid + side, mid - side]))
+
+        from scipy import signal
+
+        fc = float(np.clip(mono_below_hz, 20.0, SAMPLE_RATE * 0.45))
+        x = self._data.astype(np.float64)
+        sos_lp = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+        sos_hp = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
+        low = signal.sosfilt(sos_lp, signal.sosfilt(sos_lp, x, axis=1), axis=1)
+        high = signal.sosfilt(sos_hp, signal.sosfilt(sos_hp, x, axis=1), axis=1)
+
+        low_mid = 0.5 * (low[0] + low[1])
+        low_mono = np.vstack([low_mid, low_mid])
+
+        hi_mid = 0.5 * (high[0] + high[1])
+        hi_side = 0.5 * (high[0] - high[1]) * w
+        hi_wide = np.vstack([hi_mid + hi_side, hi_mid - hi_side])
+        return AudioBuffer((low_mono + hi_wide).astype(np.float32))
 
     def pad_or_trim(self, num_samples: int) -> AudioBuffer:
         """Return a buffer of exact length `num_samples` (zero-padded or trimmed)."""

@@ -64,7 +64,12 @@ from vibewhl.core.playlist import (
 )
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.fx.chain import FXChain
-from vibewhl.fx.master import master_bus, measure_true_peak_dbtp, resolve_master_look
+from vibewhl.fx.master import (
+    _measure_integrated_lufs,
+    master_bus,
+    measure_true_peak_dbtp,
+    resolve_master_look,
+)
 from vibewhl.fx.routing import sidechain_duck
 
 if TYPE_CHECKING:
@@ -2554,14 +2559,25 @@ class Session:
             mix_mastered = effective_post.process(
                 mix_mastered, timeline=tl
             ).pad_or_trim(total)
-            post_peak = measure_true_peak_dbtp(
-                mix_mastered, oversample=8, quality="VHQ"
-            )
-            if post_peak > ceiling_dbtp:
-                attenuation = 10.0 ** ((ceiling_dbtp - post_peak) / 20.0)
-                mix_mastered = AudioBuffer(
-                    (mix_mastered.data * attenuation).astype(np.float32)
+            nonzero_frames = np.flatnonzero(np.any(mix_mastered.data != 0.0, axis=0))
+            tail_start = int(nonzero_frames[-1]) + 1 if nonzero_frames.size > 0 else 0
+            if tail_start > 0:
+                post_peak = measure_true_peak_dbtp(
+                    mix_mastered, oversample=8, quality="VHQ"
                 )
+                post_lufs = _measure_integrated_lufs(mix_mastered)
+                needs_relimit = post_peak > ceiling_dbtp or (
+                    np.isfinite(post_lufs) and abs(post_lufs - target_lufs) > 0.15
+                )
+                if needs_relimit:
+                    mix_mastered = master_bus(
+                        mix_mastered,
+                        target_lufs=target_lufs,
+                        ceiling_dbtp=ceiling_dbtp,
+                        look=None,
+                    ).pad_or_trim(total)
+                    if tail_start < total:
+                        mix_mastered.data[:, tail_start:] = 0.0
 
         # Stage track stems, optional bus stems, and mix.wav together after
         # mastering and post-master checks succeed, keeping backups until all
