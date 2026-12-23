@@ -770,6 +770,9 @@ def test_instrument_catalog_triggers_zero_faust_jit(monkeypatch: pytest.MonkeyPa
     assert "rotary_speed" in DrawbarOrgan.default_parameter_specs()
     cat = instrument_catalog()
     assert "Synth" in cat
+    assert "SubtractiveSynth" in cat
+    assert "FMSynth" in cat
+    assert "DrawbarOrgan" in cat
 
 
 def test_instrument_presets_block_external_paths_by_default(tmp_path: Path) -> None:
@@ -1006,11 +1009,6 @@ def test_instrument_presets_allow_external_paths_and_bundled_without_cwd_probe(
         ),
         WavetableSynth,
     )
-
-
-assert "SubtractiveSynth" in cat
-    assert "FMSynth" in cat
-    assert "DrawbarOrgan" in cat
 
 
 # ---------------------------------------------------------------------------
