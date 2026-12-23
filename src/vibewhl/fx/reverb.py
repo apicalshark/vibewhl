@@ -591,34 +591,43 @@ def ping_pong_delay(
     n = buf.num_samples
     d_samps = max(1, round(delay_seconds * SAMPLE_RATE))
     fb = float(np.clip(feedback, 0.0, 0.85))
-    mono_in = 0.5 * (buf.data[0] + buf.data[1])
+    nyq_limit = SAMPLE_RATE * 0.45
+    hp_cut = float(np.clip(hp_hz, 0.0, nyq_limit))
+    lp_cut = float(np.clip(lp_hz, 20.0, nyq_limit))
+    use_hp = hp_cut > 20.0
+    use_lp = lp_hz < nyq_limit
+    if use_hp and use_lp and hp_cut >= lp_cut:
+        hp_cut = max(20.0, lp_cut * 0.85)
+        use_hp = hp_cut > 20.0 and hp_cut < lp_cut
 
-    wet_l = np.zeros(n, dtype=np.float32)
-    wet_r = np.zeros(n, dtype=np.float32)
-    # Unroll taps (fast vectorized accumulation — zero Python sample loop!)
+    sos_hp = butter(2, hp_cut, btype="high", fs=SAMPLE_RATE, output="sos") if use_hp else None
+    sos_lp = butter(2, lp_cut, btype="low", fs=SAMPLE_RATE, output="sos") if use_lp else None
+
+    wet_l = np.zeros(n, dtype=np.float64)
+    wet_r = np.zeros(n, dtype=np.float64)
+    tap_sig = 0.5 * (buf.data[0].astype(np.float64) + buf.data[1].astype(np.float64))
+
+    # Filter the running feedback signal on each repeat so echoes darken progressively.
     tap_gain = 1.0
     tap_idx = 1
     while tap_idx * d_samps < n and tap_gain > 1e-4:
         offset = tap_idx * d_samps
+        tap_sig = tap_sig[: n - offset]
+        if sos_hp is not None:
+            tap_sig = sosfilt(sos_hp, tap_sig)
+        if sos_lp is not None:
+            tap_sig = sosfilt(sos_lp, tap_sig)
         if tap_idx % 2 == 1:
-            wet_l[offset:] += mono_in[: n - offset] * tap_gain
+            wet_l[offset:] += tap_sig
         else:
-            wet_r[offset:] += mono_in[: n - offset] * tap_gain
+            wet_r[offset:] += tap_sig
+        tap_sig = tap_sig * fb
         tap_gain *= fb
         tap_idx += 1
 
-    if hp_hz > 20.0:
-        sos_hp = butter(2, min(hp_hz, SAMPLE_RATE * 0.45), btype="high", fs=SAMPLE_RATE, output="sos")
-        wet_l = sosfilt(sos_hp, wet_l).astype(np.float32)
-        wet_r = sosfilt(sos_hp, wet_r).astype(np.float32)
-    if lp_hz < SAMPLE_RATE * 0.45:
-        sos_lp = butter(2, lp_hz, btype="low", fs=SAMPLE_RATE, output="sos")
-        wet_l = sosfilt(sos_lp, wet_l).astype(np.float32)
-        wet_r = sosfilt(sos_lp, wet_r).astype(np.float32)
-
     m = float(np.clip(mix, 0.0, 1.0))
-    out = buf.data * (1.0 - 0.35 * m) + np.vstack([wet_l, wet_r]) * m
-    return AudioBuffer(out)
+    out = (1.0 - m) * buf.data.astype(np.float64) + m * np.vstack([wet_l, wet_r])
+    return AudioBuffer(out.astype(np.float32))
 
 
 def analog_saturate(buf: AudioBuffer, *, drive_db: float = 6.0, mix: float = 0.35) -> AudioBuffer:

@@ -117,8 +117,7 @@ def ducked_dark_echo(
         hp_hz=hp_hz,
         lp_hz=lp_hz,
     )
-    # Remove dry residual from ping_pong_delay (which keeps 0.65 dry at mix=1.0)
-    wet_sig = (wet_full.data - 0.65 * buf.data).astype(np.float64)
+    wet_sig = wet_full.data.astype(np.float64)
 
     # Envelope follower on dry signal ducks the echo return so leads stay crystal clear.
     # Level-normalized: duck depth is relative to program RMS, not an absolute threshold

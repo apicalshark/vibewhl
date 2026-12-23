@@ -347,3 +347,155 @@ def test_short_stereo_buffers_safe_across_pedalboard_call_sites(num_samples: int
         assert out.data.dtype == np.float32, f"{label} dtype {out.data.dtype}"
         assert np.all(np.isfinite(out.data)), f"{label} produced non-finite samples"
 
+
+def test_ping_pong_delay_true_wet_mix_progressive_darkening_and_edge_cutoffs() -> None:
+    """ping_pong_delay has zero dry bleed at mix=1.0 and darkens progressively per repeat."""
+    from vibewhl.fx.reverb import ping_pong_delay
+
+    n = SAMPLE_RATE * 2
+    burst_len = 2048
+    t_b = np.arange(burst_len, dtype=np.float32) / SAMPLE_RATE
+    win = np.hanning(burst_len).astype(np.float32)
+    burst = win * (0.4 * np.sin(2.0 * np.pi * 1000.0 * t_b) + 0.4 * np.sin(2.0 * np.pi * 8000.0 * t_b))
+    sig = np.zeros(n, dtype=np.float32)
+    sig[:burst_len] = burst
+    src = AudioBuffer(np.vstack([sig, sig]))
+
+    delay_sec = 0.25  # 12000 samples
+    d_samps = round(delay_sec * SAMPLE_RATE)
+    wet = ping_pong_delay(
+        src,
+        delay_seconds=delay_sec,
+        feedback=0.65,
+        mix=1.0,
+        hp_hz=250.0,
+        lp_hz=3500.0,
+    )
+    assert wet.shape == src.shape
+    assert wet.data.dtype == np.float32
+    # Zero dry bleed at mix=1.0 before the first tap arrives
+    assert float(np.max(np.abs(wet.data[:, :burst_len]))) < 1e-6
+
+    def _hf_lf_ratio(x: np.ndarray) -> float:
+        spec = np.abs(np.fft.rfft(x.astype(np.float64)))
+        freqs = np.fft.rfftfreq(len(x), 1.0 / SAMPLE_RATE)
+        lf = float(np.sqrt(np.mean(spec[(freqs >= 700.0) & (freqs <= 1300.0)] ** 2))) + 1e-15
+        hf = float(np.sqrt(np.mean(spec[(freqs >= 7000.0) & (freqs <= 9000.0)] ** 2)))
+        return hf / lf
+
+    # Tap 1 on Left, Tap 2 on Right, Tap 3 on Left — each repeat must be darker than the last
+    tap1 = wet.data[0, d_samps : d_samps + burst_len]
+    tap2 = wet.data[1, 2 * d_samps : 2 * d_samps + burst_len]
+    tap3 = wet.data[0, 3 * d_samps : 3 * d_samps + burst_len]
+    r1, r2, r3 = _hf_lf_ratio(tap1), _hf_lf_ratio(tap2), _hf_lf_ratio(tap3)
+    assert r2 < r1 * 0.5, f"Expected progressive HF darkening from tap 1 to 2: r1={r1:.4f}, r2={r2:.4f}"
+    assert r3 < r2 * 0.5, f"Expected progressive HF darkening from tap 2 to 3: r2={r2:.4f}, r3={r3:.4f}"
+
+    # Edge-case cutoffs (hp_hz >= lp_hz, near-Nyquist, very low lp_hz) must not crash or emit NaNs
+    for hp_hz, lp_hz in ((6000.0, 4000.0), (5000.0, 5000.0), (23000.0, 24000.0), (300.0, 10.0)):
+        edge = ping_pong_delay(src, delay_seconds=0.1, feedback=0.4, mix=0.5, hp_hz=hp_hz, lp_hz=lp_hz)
+        assert edge.shape == src.shape
+        assert np.all(np.isfinite(edge.data))
+
+
+def test_multiband_sidechain_duck_no_fft_wraparound_or_false_initial_ducking() -> None:
+    """Zero-padded FFT splits prevent sample-0 wrap-around and false initial ducking."""
+    from vibewhl.fx.routing import multiband_sidechain_duck
+
+    n = SAMPLE_RATE
+    tail_len = 4800  # 100 ms at end of buffer
+    t_tail = np.arange(tail_len, dtype=np.float32) / SAMPLE_RATE
+
+    # 1. Target silent at start, loud at the very end; trigger loud only at the very end
+    t_silent_start = np.zeros(n, dtype=np.float32)
+    t_silent_start[-tail_len:] = 0.8 * np.sin(2.0 * np.pi * 120.0 * t_tail)
+    trig_end = np.zeros(n, dtype=np.float32)
+    trig_end[-tail_len:] = 0.9 * np.sin(2.0 * np.pi * 80.0 * t_tail)
+
+    out_wrap = multiband_sidechain_duck(
+        AudioBuffer(np.vstack([t_silent_start, t_silent_start])),
+        AudioBuffer(np.vstack([trig_end, trig_end])),
+        threshold_db=-24.0,
+        ratio=8.0,
+        max_depth_db=12.0,
+        low_hz=None,
+        high_hz=250.0,
+        key_lp_hz=180.0,
+    )
+    start_peak = float(np.max(np.abs(out_wrap.data[:, :2400])))
+    start_dbfs = 20.0 * np.log10(max(start_peak, 1e-12))
+    assert start_dbfs < -100.0, f"Unexpected FFT wrap-around at start: {start_dbfs:.2f} dBFS"
+
+    # 2. Steady target with trigger burst only at the very end must not duck at sample 0
+    t_all = np.arange(n, dtype=np.float32) / SAMPLE_RATE
+    steady = 0.4 * np.sin(2.0 * np.pi * 120.0 * t_all)
+    steady_buf = AudioBuffer(np.vstack([steady, steady]))
+    out_steady = multiband_sidechain_duck(
+        steady_buf,
+        AudioBuffer(np.vstack([trig_end, trig_end])),
+        threshold_db=-24.0,
+        ratio=8.0,
+        max_depth_db=12.0,
+        low_hz=None,
+        high_hz=250.0,
+        key_lp_hz=180.0,
+    )
+    rms_in_start = float(np.sqrt(np.mean(steady_buf.data[:, :4800] ** 2)))
+    rms_out_start = float(np.sqrt(np.mean(out_steady.data[:, :4800] ** 2)))
+    initial_delta_db = 20.0 * np.log10(rms_out_start / rms_in_start)
+    assert abs(initial_delta_db) < 0.1, f"False initial ducking detected: {initial_delta_db:+.2f} dB"
+
+    # 3. Short buffers (n < 64) and full-band mode (low_hz=None, high_hz=None) work cleanly
+    short_t = AudioBuffer(np.full((2, 32), 0.25, dtype=np.float32))
+    short_k = AudioBuffer(np.full((2, 32), 0.5, dtype=np.float32))
+    res_mb = multiband_sidechain_duck(short_t, short_k, low_hz=100.0, high_hz=2000.0, key_lp_hz=250.0)
+    res_fb = multiband_sidechain_duck(short_t, short_k, low_hz=None, high_hz=None)
+    assert res_mb.shape == (2, 32) and np.all(np.isfinite(res_mb.data))
+    assert res_fb.shape == (2, 32) and np.all(np.isfinite(res_fb.data))
+
+
+def test_fx_chain_faust_de_esser_flat_passband_and_no_crossover_phase_notch() -> None:
+    """LR4 crossover in de_esser sums flat at 0 dB GR and avoids phase notches under GR."""
+    from vibewhl.fx.chain import FXChain
+
+    # 1. Flat magnitude response at 0 dB gain reduction across 2000..10000 Hz crossovers
+    imp = np.zeros((2, SAMPLE_RATE), dtype=np.float32)
+    imp[:, 128] = 1.0
+    imp_buf = AudioBuffer(imp)
+
+    for split_hz in (2000.0, 4500.0, 10000.0):
+        # _run_faust_de_esser sets split_hz = clip(freq_hz * 0.65, 2000, 10000)
+        freq_hz = split_hz / 0.65
+        out = FXChain().de_esser(freq_hz=freq_hz, threshold_db=0.0, ratio=1.0).process(imp_buf)
+        spec = np.abs(np.fft.rfft(out.data[0].astype(np.float64)))
+        freqs = np.fft.rfftfreq(out.num_samples, 1.0 / SAMPLE_RATE)
+        band = (freqs >= 100.0) & (freqs <= 18000.0)
+        mag_db = 20.0 * np.log10(np.maximum(spec[band], 1e-12))
+        assert float(np.max(np.abs(mag_db))) < 0.1, (
+            f"Non-flat de-esser passband at split={split_hz} Hz: "
+            f"[{float(mag_db.min()):+.3f}, {float(mag_db.max()):+.3f}] dB"
+        )
+
+    # 2. Under heavy gain reduction, crossover frequency must not suffer a deep phase notch
+    t = np.arange(SAMPLE_RATE, dtype=np.float32) / SAMPLE_RATE
+    chain = FXChain().de_esser(freq_hz=7000.0, threshold_db=-24.0, ratio=8.0)
+    split_hz = 7000.0 * 0.65  # 4550 Hz
+    sl = slice(SAMPLE_RATE // 4, SAMPLE_RATE)
+
+    def _gain_db(freq: float) -> float:
+        sig = 0.6 * np.sin(2.0 * np.pi * freq * t)
+        out = chain.process(AudioBuffer(np.vstack([sig, sig])))
+        rms_in = float(np.sqrt(np.mean(sig[sl] ** 2)))
+        rms_out = float(np.sqrt(np.mean(out.data[0, sl] ** 2)))
+        return 20.0 * np.log10(rms_out / rms_in)
+
+    g_low = _gain_db(350.0)
+    g_split = _gain_db(split_hz)
+    g_high = _gain_db(7000.0)
+    assert abs(g_low) < 0.2
+    assert g_high < -6.0
+    # Phase-aligned LR4 crossover stays monotonically between low and high band gains
+    assert g_high < g_split < g_low + 0.1, (
+        f"Unexpected crossover response: low={g_low:+.2f} dB, split={g_split:+.2f} dB, high={g_high:+.2f} dB"
+    )
+
