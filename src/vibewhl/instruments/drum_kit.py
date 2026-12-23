@@ -179,9 +179,19 @@ def synth_bass808(
     f_curve = f + (f * punch * 2.5) * np.exp(-t / max(0.005, p_dec * 0.35))
     phase = 2.0 * np.pi * np.cumsum(f_curve) / SAMPLE_RATE
 
-    hold_n = min(n, round(0.05 * SAMPLE_RATE))
-    env = _exp_env(n, 0.003, max(0.05, decay - 0.05))
-    env[int(0.003 * SAMPLE_RATE) : hold_n] = 1.0
+    att_n = max(1, round(0.003 * SAMPLE_RATE))
+    att_end = min(n, att_n)
+    hold_n = min(n, max(att_end, round(0.05 * SAMPLE_RATE)))
+    dec_n = max(1, round(max(0.05, decay - 0.05) * SAMPLE_RATE))
+    dec_end = min(n, hold_n + dec_n)
+    floor = 1e-4
+    env = np.zeros(n, dtype=np.float64)
+    if att_end > 0:
+        env[:att_end] = np.linspace(floor, 1.0, att_end)
+    if hold_n > att_end:
+        env[att_end:hold_n] = 1.0
+    if dec_end > hold_n:
+        env[hold_n:dec_end] = np.power(floor, np.linspace(0.0, 1.0, dec_end - hold_n))
 
     sig = _waveshape(np.sin(phase) * env, drive * 0.6)
     sig = signal.sosfilt(_biquad_sos("lowpass", 900.0 + drive * 3000.0), sig)
