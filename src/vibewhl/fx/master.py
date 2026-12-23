@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import warnings
+import logging
 from dataclasses import dataclass
 
 import numpy as np
@@ -21,6 +21,8 @@ from pedalboard import (
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -264,12 +266,20 @@ def measure_true_peak_dbtp(
     """
     if buf.num_samples == 0:
         return -np.inf
-    frames_ch = buf.to_frames_channels()
-    n = frames_ch.shape[0]
-    pad = int(min(8192, max(0, n - 1))) if oversample > 1 and n > 1 else 0
-    if pad:
-        frames_ch = np.pad(frames_ch, ((pad, pad), (0, 0)), mode="reflect")
+    raw = buf.data
+    n = raw.shape[1]
+    pad = int(min(512, max(0, n - 1))) if oversample > 1 and n > 1 else 0
     if oversample > 1:
+        if pad:
+            frames_ch = np.empty((n + 2 * pad, 2), dtype=np.float32)
+            frames_ch[pad : pad + n, 0] = raw[0]
+            frames_ch[pad : pad + n, 1] = raw[1]
+            frames_ch[:pad, 0] = raw[0, pad:0:-1]
+            frames_ch[:pad, 1] = raw[1, pad:0:-1]
+            frames_ch[pad + n :, 0] = raw[0, n - 2 : n - 2 - pad : -1] if n - 2 - pad >= 0 else raw[0, n - 2 :: -1]
+            frames_ch[pad + n :, 1] = raw[1, n - 2 : n - 2 - pad : -1] if n - 2 - pad >= 0 else raw[1, n - 2 :: -1]
+        else:
+            frames_ch = buf.to_frames_channels()
         os_audio = soxr.resample(
             frames_ch,
             SAMPLE_RATE,
@@ -279,7 +289,7 @@ def measure_true_peak_dbtp(
         if pad:
             os_audio = os_audio[pad * oversample : len(os_audio) - pad * oversample]
     else:
-        os_audio = frames_ch
+        os_audio = raw
     peak = max(float(os_audio.max()), float(-os_audio.min()))
     if peak <= 1e-12:
         return -120.0
@@ -454,11 +464,12 @@ def master_bus(
         best_err = abs(target_lufs - _lufs_of(best_buf))
 
     if best_err > tolerance_lufs:
-        warnings.warn(
-            f"master_bus could not reach target {target_lufs} LUFS within "
-            f"{tolerance_lufs} LU (best err {best_err:.2f} LU) under ceiling "
-            f"{ceiling_dbtp} dBTP; returning closest achievable result",
-            UserWarning,
-            stacklevel=2,
+        logger.debug(
+            "master_bus could not reach target %s LUFS within %s LU "
+            "(best err %.2f LU) under ceiling %s dBTP; returning closest achievable result",
+            target_lufs,
+            tolerance_lufs,
+            best_err,
+            ceiling_dbtp,
         )
     return best_buf

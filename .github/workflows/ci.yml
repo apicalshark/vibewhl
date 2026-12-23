@@ -27,11 +27,11 @@ jobs:
       - name: Install Python 3.12
         run: uv python install 3.12
 
-      - name: Sync dependencies
-        run: uv sync --locked --group dev
+      - name: Sync lint dependencies
+        run: uv sync --locked --only-group dev --no-install-project --quiet
 
       - name: Run Ruff
-        run: uv run ruff check src tests
+        run: uv run --no-sync ruff check src tests
 
   test:
     name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
@@ -52,7 +52,7 @@ jobs:
         run: uv python install ${{ matrix.python-version }}
 
       - name: Sync dependencies
-        run: uv sync --locked --python ${{ matrix.python-version }} --group dev
+        run: uv sync --locked --python ${{ matrix.python-version }} --group dev --quiet
 
       - name: Cache default SoundFont
         uses: actions/cache@v4
@@ -63,12 +63,15 @@ jobs:
       - name: Run doctor check
         env:
           VIBEWHL_ASSETS_DIR: ${{ github.workspace }}/soundbanks
-        run: uv run --python ${{ matrix.python-version }} vibewhl doctor
+        run: uv run --no-sync --python ${{ matrix.python-version }} vibewhl doctor
 
       - name: Run pytest
         env:
           VIBEWHL_ASSETS_DIR: ${{ github.workspace }}/soundbanks
-        run: uv run --python ${{ matrix.python-version }} pytest
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          NUMBA_NUM_THREADS: "1"
+        run: uv run --no-sync --python ${{ matrix.python-version }} pytest -n auto
 
   build:
     name: Build & Verify Distributions
@@ -84,14 +87,12 @@ jobs:
         run: uv python install 3.12
 
       - name: Build sdist and wheel
-        run: uv build
+        run: uv build --no-build-logs
 
       - name: Validate distributions with twine
-        run: uvx twine check --strict dist/*
+        run: uvx --quiet twine check --strict dist/*
 
       - name: Smoke-test installed wheel
         run: |
-          uv run --isolated --no-project --python 3.12 --with dist/*.whl \
-            python -c "import vibewhl; print('vibewhl', vibewhl.__version__)"
-          uv run --isolated --no-project --python 3.12 --with dist/*.whl \
-            vibewhl doctor
+          uv run --quiet --isolated --no-project --python 3.12 --with dist/*.whl \
+            python -c "import vibewhl; from vibewhl.cli import doctor; print('vibewhl', vibewhl.__version__); doctor()"

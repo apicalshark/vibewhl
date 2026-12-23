@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from scipy import fft as sp_fft
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
@@ -47,6 +48,13 @@ _SPECTRAL_BANDS: tuple[tuple[str, float, float], ...] = (
 )
 
 _SUB_LP_SOS_48K = signal.butter(4, 120.0, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+_SUB_DECIM_FACTOR = 16
+_SUB_LP_SOS_3K = signal.butter(
+    4, 120.0, btype="lowpass", fs=SAMPLE_RATE // _SUB_DECIM_FACTOR, output="sos"
+)
+_HANN_WIN_4096 = signal.windows.hann(4096, sym=False).astype(np.float32)
+_HANN_SCALE_4096 = 1.0 / float(np.sum(_HANN_WIN_4096) ** 2)
+_RFFT_FREQS_4096 = np.fft.rfftfreq(4096, d=1.0 / SAMPLE_RATE)
 _FLOOR_DB = -120.0
 
 
@@ -194,17 +202,25 @@ class AudioAnalyzer:
         if n == 0:
             return self._empty_report(has_nan_or_inf=has_nan_or_inf)
 
-        data = np.nan_to_num(raw, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float64, copy=False)
-        clean_buf = AudioBuffer(data.astype(np.float32)) if has_nan_or_inf else buf
+        if has_nan_or_inf:
+            clean_f32 = np.nan_to_num(raw, nan=0.0, posinf=0.0, neginf=0.0).astype(
+                np.float32, copy=False
+            )
+            clean_buf = AudioBuffer(clean_f32)
+        else:
+            clean_f32 = raw
+            clean_buf = buf
 
         # 1. Level & Dynamics
-        abs_data = np.abs(data)
+        abs_data = np.abs(clean_f32)
         sample_peak = float(np.max(abs_data))
         sample_peak_dbfs = _lin_to_db(sample_peak)
-        rms = float(np.sqrt(np.mean(data * data)))
+        e_l = float(np.dot(clean_f32[0], clean_f32[0]))
+        e_r = float(np.dot(clean_f32[1], clean_f32[1]))
+        rms = float(np.sqrt(max(0.0, e_l + e_r) / float(2 * n)))
         rms_dbfs = _lin_to_db(rms)
         crest_factor_db = float(max(0.0, sample_peak_dbfs - rms_dbfs)) if sample_peak > 0.0 else 0.0
-        true_peak_dbtp = float(measure_true_peak_dbtp(clean_buf))
+        true_peak_dbtp = float(measure_true_peak_dbtp(clean_buf, quality="MQ"))
         if not np.isfinite(true_peak_dbtp):
             true_peak_dbtp = _FLOOR_DB
 
@@ -216,19 +232,21 @@ class AudioAnalyzer:
             st_curve,
             mom_max,
             lra_lu,
-        ) = self._compute_loudness(data)
+        ) = self._compute_loudness(clean_f32)
 
         # 3. Stereo Metrics
-        phase_corr, sm_ratio_db, sub_width, sub_corr = self._compute_stereo(data)
+        phase_corr, sm_ratio_db, sub_width, sub_corr = self._compute_stereo(
+            clean_f32, e_l=e_l, e_r=e_r
+        )
 
         # 4. Spectral Metrics
-        band_db, band_ratio, centroid_hz, tilt_db_oct, harsh_db = self._compute_spectral(data)
+        band_db, band_ratio, centroid_hz, tilt_db_oct, harsh_db = self._compute_spectral(clean_f32)
 
         # 5. Artifact Detectors
-        dc_l = float(np.mean(data[0]))
-        dc_r = float(np.mean(data[1]))
+        dc_l = float(np.mean(clean_f32[0], dtype=np.float64))
+        dc_r = float(np.mean(clean_f32[1], dtype=np.float64))
         dc_max = float(max(abs(dc_l), abs(dc_r)))
-        max_jump, click_count = self._detect_clicks(data)
+        max_jump, click_count = self._detect_clicks(clean_f32)
         lead_sil, trail_sil, tail_len, is_silent = self._detect_silence(abs_data)
 
         return AudioAnalysisReport(
@@ -305,20 +323,30 @@ class AudioAnalyzer:
         )
 
     @staticmethod
-    def _window_lufs(cs: np.ndarray, n: int, win: int, hop: int) -> np.ndarray:
+    def _window_lufs_hops(
+        cs_hop: np.ndarray,
+        total_energy: float,
+        n: int,
+        win_hops: int,
+        win_samples: int,
+    ) -> np.ndarray:
         if n == 0:
             return np.array([], dtype=np.float64)
-        if n < win:
+        if n < win_samples:
             # Single window zero-padded to the full window length (silence counts
             # toward the window energy), not a whole-file average that fabricates
             # up to +6 dB on short programmes.
-            mean_sq = float(cs[n]) / float(win)
+            mean_sq = total_energy / float(win_samples)
             val = -0.691 + 10.0 * np.log10(mean_sq) if mean_sq > 1e-18 else _FLOOR_DB
             return np.array([max(_FLOOR_DB, val)], dtype=np.float64)
-        starts = np.arange(0, n - win + 1, hop, dtype=np.int64)
-        mean_sq = (cs[starts + win] - cs[starts]) / float(win)
+        n_windows = cs_hop.size - win_hops
+        mean_sq = (cs_hop[win_hops : win_hops + n_windows] - cs_hop[:n_windows]) / float(win_samples)
         with np.errstate(divide="ignore"):
-            lufs = np.where(mean_sq > 1e-18, -0.691 + 10.0 * np.log10(np.maximum(mean_sq, 1e-18)), _FLOOR_DB)
+            lufs = np.where(
+                mean_sq > 1e-18,
+                -0.691 + 10.0 * np.log10(np.maximum(mean_sq, 1e-18)),
+                _FLOOR_DB,
+            )
         return np.maximum(lufs, _FLOOR_DB)
 
     def _compute_loudness(
@@ -326,17 +354,26 @@ class AudioAnalyzer:
     ) -> tuple[float, float, float, list[float], float, float]:
         n = data.shape[1]
         kw = signal.sosfilt(_K_WEIGHT_SOS_48K, data, axis=1)
-        z_pow = kw[0] * kw[0] + kw[1] * kw[1]
-        cs = np.empty(n + 1, dtype=np.float64)
-        cs[0] = 0.0
-        np.cumsum(z_pow, out=cs[1:])
 
         hop_100ms = round(0.1 * SAMPLE_RATE)
         win_400ms = round(0.4 * SAMPLE_RATE)
         win_3s = round(3.0 * SAMPLE_RATE)
+        win_400ms_hops = win_400ms // hop_100ms
+        win_3s_hops = win_3s // hop_100ms
+
+        n_full_hops = n // hop_100ms
+        cs_hop = np.empty(n_full_hops + 1, dtype=np.float64)
+        cs_hop[0] = 0.0
+        if n_full_hops > 0:
+            kw_blk = kw[:, : n_full_hops * hop_100ms].reshape(2, n_full_hops, hop_100ms)
+            hop_e = np.einsum("ijk,ijk->j", kw_blk, kw_blk)
+            np.cumsum(hop_e, out=cs_hop[1:])
+        rem = n - n_full_hops * hop_100ms
+        rem_e = float(np.sum(kw[:, n_full_hops * hop_100ms :] ** 2)) if rem > 0 else 0.0
+        total_e = float(cs_hop[-1]) + rem_e
 
         # Momentary (400 ms, 100 ms hop = 75% overlap per BS.1770-4)
-        mom_blocks = self._window_lufs(cs, n, win_400ms, hop_100ms)
+        mom_blocks = self._window_lufs_hops(cs_hop, total_e, n, win_400ms_hops, win_400ms)
         mom_max = float(np.max(mom_blocks)) if mom_blocks.size else _FLOOR_DB
 
         # Integrated LUFS (BS.1770-4 dual-gate on 400 ms / 75% overlap blocks;
@@ -358,7 +395,7 @@ class AudioAnalyzer:
         # LRA appends 1.5 s of silence before the short-term windows (Tech 3342 /
         # pyloudnorm), so programme endings decay through the window instead of
         # truncating; the reported ST curve/max/min use the unpadded blocks.
-        st_blocks = self._window_lufs(cs, n, win_3s, hop_100ms)
+        st_blocks = self._window_lufs_hops(cs_hop, total_e, n, win_3s_hops, win_3s)
         if st_blocks.size == 0:
             st_max, st_min, lra_lu = _FLOOR_DB, _FLOOR_DB, 0.0
         else:
@@ -366,8 +403,12 @@ class AudioAnalyzer:
             st_gated = st_blocks[st_blocks > -70.0]
             st_min = float(np.min(st_gated)) if st_gated.size else _FLOOR_DB
             pad_silence = round(1.5 * SAMPLE_RATE)
-            cs_ext = np.concatenate([cs, np.full(pad_silence, cs[-1], dtype=np.float64)])
-            st_lra_blocks = self._window_lufs(cs_ext, n + pad_silence, win_3s, hop_100ms)
+            n_ext = n + pad_silence
+            n_ext_hops = n_ext // hop_100ms
+            cs_hop_ext = np.concatenate(
+                [cs_hop, np.full(n_ext_hops - n_full_hops, total_e, dtype=np.float64)]
+            )
+            st_lra_blocks = self._window_lufs_hops(cs_hop_ext, total_e, n_ext, win_3s_hops, win_3s)
             st_abs = st_lra_blocks[st_lra_blocks > -70.0]
             if st_abs.size < 2:
                 lra_lu = 0.0
@@ -384,15 +425,22 @@ class AudioAnalyzer:
         return integrated_lufs, st_max, st_min, st_curve, mom_max, lra_lu
 
     @staticmethod
-    def _compute_stereo(data: np.ndarray) -> tuple[float, float, float, float]:
+    def _compute_stereo(
+        data: np.ndarray, *, e_l: float | None = None, e_r: float | None = None
+    ) -> tuple[float, float, float, float]:
         left, right = data[0], data[1]
-        denom = float(np.sqrt(np.sum(left * left) * np.sum(right * right)))
-        phase_corr = float(np.clip(np.sum(left * right) / denom, -1.0, 1.0)) if denom > 1e-18 else 0.0
+        n_int = left.size
+        n = float(n_int)
+        if e_l is None:
+            e_l = float(np.dot(left, left))
+        if e_r is None:
+            e_r = float(np.dot(right, right))
+        dot_lr = float(np.dot(left, right))
+        denom = float(np.sqrt(e_l * e_r))
+        phase_corr = float(np.clip(dot_lr / denom, -1.0, 1.0)) if denom > 1e-18 else 0.0
 
-        mid = 0.5 * (left + right)
-        side = 0.5 * (left - right)
-        mid_rms = float(np.sqrt(np.mean(mid * mid)))
-        side_rms = float(np.sqrt(np.mean(side * side)))
+        mid_rms = float(np.sqrt(max(0.0, 0.25 * (e_l + e_r + 2.0 * dot_lr)) / n))
+        side_rms = float(np.sqrt(max(0.0, 0.25 * (e_l + e_r - 2.0 * dot_lr)) / n))
         if mid_rms <= 1e-12 and side_rms <= 1e-12:
             sm_ratio_db = _FLOOR_DB
         elif mid_rms <= 1e-12:
@@ -402,19 +450,27 @@ class AudioAnalyzer:
         else:
             sm_ratio_db = float(np.clip(20.0 * np.log10(side_rms / mid_rms), _FLOOR_DB, 60.0))
 
-        # Sub-bass (<120 Hz) stereo width & phase correlation
-        sub = signal.sosfilt(_SUB_LP_SOS_48K, data, axis=1)
+        # Sub-bass (<120 Hz) stereo width & phase correlation.
+        # Decimate 16x (48 kHz -> 3 kHz, Nyquist 1.5 kHz >> 120 Hz) before 4th-order
+        # Butterworth lowpass for 16x fewer IIR samples with < 0.02 dB passband droop.
+        if n_int >= _SUB_DECIM_FACTOR * 4:
+            m = (n_int // _SUB_DECIM_FACTOR) * _SUB_DECIM_FACTOR
+            dec = data[:, :m].reshape(2, -1, _SUB_DECIM_FACTOR).mean(axis=2, dtype=np.float64)
+            sub = signal.sosfilt(_SUB_LP_SOS_3K, dec, axis=1)
+        else:
+            sub = signal.sosfilt(_SUB_LP_SOS_48K, data.astype(np.float64, copy=False), axis=1)
         sub_l, sub_r = sub[0], sub[1]
-        sub_denom = float(np.sqrt(np.sum(sub_l * sub_l) * np.sum(sub_r * sub_r)))
+        sub_el = float(np.dot(sub_l, sub_l))
+        sub_er = float(np.dot(sub_r, sub_r))
+        sub_dot = float(np.dot(sub_l, sub_r))
+        sub_denom = float(np.sqrt(sub_el * sub_er))
         sub_corr = (
-            float(np.clip(np.sum(sub_l * sub_r) / sub_denom, -1.0, 1.0))
+            float(np.clip(sub_dot / sub_denom, -1.0, 1.0))
             if sub_denom > 1e-18
             else 0.0
         )
-        sub_m = 0.5 * (sub_l + sub_r)
-        sub_s = 0.5 * (sub_l - sub_r)
-        e_m = float(np.sum(sub_m * sub_m))
-        e_s = float(np.sum(sub_s * sub_s))
+        e_m = max(0.0, 0.25 * (sub_el + sub_er + 2.0 * sub_dot))
+        e_s = max(0.0, 0.25 * (sub_el + sub_er - 2.0 * sub_dot))
         sub_width = float(np.clip(e_s / (e_m + e_s), 0.0, 1.0)) if (e_m + e_s) > 1e-18 else 0.0
 
         return phase_corr, sm_ratio_db, sub_width, sub_corr
@@ -435,15 +491,28 @@ class AudioAnalyzer:
                 _FLOOR_DB,
             )
 
-        freqs, pxx = signal.welch(
-            mono,
-            fs=SAMPLE_RATE,
-            window="hann",
-            nperseg=nperseg,
-            noverlap=nperseg // 2,
-            scaling="spectrum",
-            detrend=False,
+        hop = max(1, nperseg // 2)
+        n_frames = 1 + (n - nperseg) // hop
+        mono_c = np.ascontiguousarray(mono, dtype=np.float32)
+        frames = np.lib.stride_tricks.as_strided(
+            mono_c,
+            shape=(n_frames, nperseg),
+            strides=(mono_c.strides[0] * hop, mono_c.strides[0]),
         )
+        if nperseg == 4096:
+            win = _HANN_WIN_4096
+            scale = _HANN_SCALE_4096
+            freqs = _RFFT_FREQS_4096
+        else:
+            win = signal.windows.hann(nperseg, sym=False).astype(np.float32)
+            scale = 1.0 / float(np.sum(win) ** 2)
+            freqs = np.fft.rfftfreq(nperseg, d=1.0 / SAMPLE_RATE)
+        spec = sp_fft.rfft(frames * win, axis=1, overwrite_x=True)
+        pxx = np.mean(spec.real * spec.real + spec.imag * spec.imag, axis=0, dtype=np.float64) * scale
+        if nperseg % 2 == 0:
+            pxx[1:-1] *= 2.0
+        else:
+            pxx[1:] *= 2.0
         pxx = np.maximum(pxx, 0.0)
         broad_mask = (freqs >= 20.0) & (freqs <= 20000.0)
         total_energy = float(np.sum(pxx[broad_mask]))
@@ -489,13 +558,15 @@ class AudioAnalyzer:
                 return float(np.max(np.abs(data[:, 1] - data[:, 0]))), 0
             return 0.0, 0
 
-        d1 = np.abs(np.diff(data, axis=1))
+        d1_signed = np.diff(data, axis=1)
+        d1 = np.abs(d1_signed)
         max_jump = float(np.max(d1))
         # Second-order difference isolates sharp impulses/step clicks from smooth waveforms.
-        d2 = np.abs(np.diff(data, n=2, axis=1))
+        d2 = np.abs(np.diff(d1_signed, axis=1))
         click_count = 0
+        stride = max(1, d2.shape[1] // 32768)
         for ch in range(2):
-            med_d2 = float(np.median(d2[ch]))
+            med_d2 = float(np.median(d2[ch, ::stride]))
             # Threshold requires both an absolute jump floor and strong outlier status vs local signal
             thresh = max(self.click_jump_threshold * 1.5, 12.0 * med_d2)
             hits = np.flatnonzero((d2[ch] > thresh) & (d1[ch, :-1] > self.click_jump_threshold))
