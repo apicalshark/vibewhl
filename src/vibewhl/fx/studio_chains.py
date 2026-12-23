@@ -404,6 +404,30 @@ def _build_night_hall(_bpm: float) -> FXChain:
     )
 
 
+def _build_vocal_cleanup(_bpm: float) -> FXChain:
+    return (
+        FXChain()
+        .de_hum(base_hz=60.0, harmonics=4, q=35.0, depth_db=24.0)
+        .de_plosive(cutoff_hz=120.0, threshold_db=-18.0, max_cut_db=12.0)
+        .spectral_denoise(reduction_db=10.0, floor_db=-24.0, smoothing=0.65)
+        .de_reverb(amount=0.35, decay_ms=220.0, floor_db=-16.0)
+        .highpass(80.0)
+        .de_esser(freq_hz=6500.0, threshold_db=-24.0, ratio=5.0)
+        .compressor(threshold_db=-18.0, ratio=3.0, attack_ms=8.0, release_ms=90.0)
+    )
+
+
+def _build_field_restore(_bpm: float) -> FXChain:
+    return (
+        FXChain()
+        .de_hum(base_hz=60.0, harmonics=5, q=40.0, depth_db=24.0)
+        .de_click(sensitivity=0.55, max_click_ms=2.0)
+        .spectral_denoise(reduction_db=12.0, floor_db=-24.0, smoothing=0.6)
+        .de_reverb(amount=0.25, decay_ms=250.0, floor_db=-18.0)
+        .highpass(40.0)
+    )
+
+
 CHANNEL_CHAIN_PRESETS: dict[str, Callable[[float], FXChain]] = {
     "tight_kit": _build_tight_kit,
     "smash_room": _build_smash_room,
@@ -417,6 +441,8 @@ CHANNEL_CHAIN_PRESETS: dict[str, Callable[[float], FXChain]] = {
     "clear_voice": _build_clear_voice,
     "canyon": _build_canyon,
     "night_hall": _build_night_hall,
+    "vocal_cleanup": _build_vocal_cleanup,
+    "field_restore": _build_field_restore,
 }
 
 
@@ -425,7 +451,7 @@ def get_channel_chain(
     *,
     bpm: Annotated[float, Param(min=1.0, unit="BPM", description="Tempo for tempo-synced stages in the preset")] = 120.0,
 ) -> FXChain:
-    """Build one of the 12 LYNX-inspired anti-harshness channel/bus FX chains."""
+    """Build one of the built-in LYNX-inspired anti-harshness and restoration channel/bus FX chains."""
     key = name.strip().lower().replace(" ", "_")
     if key not in CHANNEL_CHAIN_PRESETS:
         valid = ", ".join(sorted(CHANNEL_CHAIN_PRESETS))

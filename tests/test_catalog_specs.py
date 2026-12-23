@@ -152,7 +152,7 @@ def test_effect_catalog_descriptions_ranges_no_duplication_and_subsystems() -> N
         assert name in ec, f"{name} missing from effect_catalog()"
         assert ec[name]["parameters"], f"{name} missing parameters"
 
-    assert len(ec["CHANNEL_CHAIN_PRESETS"]["presets"]) == 12
+    assert len(ec["CHANNEL_CHAIN_PRESETS"]["presets"]) == 14
     assert len(ec["goal_knob"]["presets"]) == 9
 
     # Spot-check verified ranges, units, descriptions, and clean annotations.
