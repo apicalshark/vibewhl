@@ -1,4 +1,4 @@
-"""Audio analysis, SMS spectral modeling, and mix reverse-engineering utilities."""
+"""Audio analysis, musical analysis, SMS spectral modeling, and mix reverse-engineering utilities."""
 
 from vibewhl.core.analysis import (
     AudioAnalysisReport,
@@ -6,6 +6,20 @@ from vibewhl.core.analysis import (
     ReportDiff,
     analyze_audio,
     compare_reports,
+)
+from vibewhl.core.musical_analysis import (
+    KeyEstimate,
+    MusicalAnalysisReport,
+    OnsetResult,
+    TempoResult,
+    analyze_musical,
+    audio_to_midi,
+    detect_key,
+    detect_onsets,
+    detect_tempo,
+    transcribe_drums,
+    transcribe_harmony,
+    transcribe_melody,
 )
 from vibewhl.core.reverse_engineer import (
     ProcessorNode,
@@ -31,21 +45,33 @@ __all__ = [
     "AudioAnalysisReport",
     "AudioAnalyzer",
     "JointStereoSMSModel",
+    "KeyEstimate",
     "MultiResSMSModel",
+    "MusicalAnalysisReport",
+    "OnsetResult",
     "ProcessorNode",
     "ReportDiff",
     "ReverseEngineerResult",
     "SMSChannelModel",
     "SMSModel",
+    "TempoResult",
     "analyze_audio",
     "analyze_joint_stereo_sms",
     "analyze_multires_sms",
+    "analyze_musical",
     "analyze_sms",
+    "audio_to_midi",
     "compare_reports",
+    "detect_key",
+    "detect_onsets",
+    "detect_tempo",
     "mrstft_mel_loss",
     "reverse_engineer_mix",
     "stereo_metrics",
     "synthesize_joint_stereo_sms",
     "synthesize_multires_sms",
     "synthesize_sms",
+    "transcribe_drums",
+    "transcribe_harmony",
+    "transcribe_melody",
 ]
