@@ -14,7 +14,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -781,6 +781,12 @@ def _export_pattern_clip(
             f"{track_name}:PatternClip@{clip.start_beat}",
             "Clip follow_chords dynamic re-pitching is not exported to .dawproject.",
         )
+    if clip.midi_fx is not None and len(clip.midi_fx) > 0:
+        report.add_dropped(
+            "midi_fx",
+            f"{track_name}:PatternClip@{clip.start_beat}.midi_fx",
+            f"Clip MidiFXChain ({len(clip.midi_fx)} stage(s)) is not supported in .dawproject v1.0.",
+        )
 
     duration = clip_len
     if duration <= 0.0:
@@ -1130,8 +1136,18 @@ def export_dawproject(
     ET.SubElement(
         master_ch_el,
         "Volume",
-        {"id": ids.next("vol"), "unit": "decibel", "value": "0"},
+        {
+            "id": ids.next("vol"),
+            "unit": "decibel",
+            "value": _fmt_float(session.master_gain_db),
+        },
     )
+    if abs(float(session.master_width) - 1.0) > 1e-6:
+        report.add_dropped(
+            "mixer",
+            "master.master_width",
+            f"Master stereo M/S width ({session.master_width}) has no .dawproject v1.0 channel attribute.",
+        )
 
     # Buses (submix and aux/effect)
     for bus_name, bus in session.buses.items():
@@ -1159,6 +1175,7 @@ def export_dawproject(
                 "role": role,
                 "audioChannels": "2",
                 "destination": dest_id,
+                "solo": _fmt_bool(bus.solo),
             },
         )
         # Project.xsd Channel sequence: Devices, Mute, Pan, Sends, Volume
@@ -1182,13 +1199,23 @@ def export_dawproject(
             },
         )
         _export_sends(bus_ch_el, bus.sends, f"bus:{bus_name}", bus_ch_ids, ids, report)
+        total_bus_gain_db = float(bus.trim_db) + float(bus.fader_db)
+        if abs(float(bus.trim_db)) > 1e-6:
+            report.add_approximated(
+                "mixer",
+                f"bus:{bus_name}.trim_db",
+                (
+                    f"Pre-FX trim_db ({bus.trim_db:+.2f} dB) and post-FX fader_db ({bus.fader_db:+.2f} dB) "
+                    f"merged into post-FX <Volume> ({total_bus_gain_db:+.2f} dB)."
+                ),
+            )
         ET.SubElement(
             bus_ch_el,
             "Volume",
             {
                 "id": bus_vol_ids[bus_name],
                 "unit": "decibel",
-                "value": _fmt_float(float(bus.trim_db) + float(bus.fader_db)),
+                "value": _fmt_float(total_bus_gain_db),
             },
         )
 
@@ -1197,6 +1224,12 @@ def export_dawproject(
                 "mixer",
                 f"bus:{bus_name}.width",
                 f"Stereo M/S width ({bus.width}) has no .dawproject v1.0 channel attribute.",
+            )
+        if bus.phase_invert:
+            report.add_dropped(
+                "mixer",
+                f"bus:{bus_name}.phase_invert",
+                "Bus phase invert flag has no .dawproject v1.0 channel attribute.",
             )
         if bus.width_automation is not None and bus.width_automation.points:
             report.add_dropped(
@@ -1286,6 +1319,15 @@ def export_dawproject(
         )
         _export_sends(ch_el, track.sends, track_name, bus_ch_ids, ids, report)
         total_gain_db = float(track.trim_db) + float(track.fader_db)
+        if abs(float(track.trim_db)) > 1e-6:
+            report.add_approximated(
+                "mixer",
+                f"{track_name}.trim_db",
+                (
+                    f"Pre-FX trim_db ({track.trim_db:+.2f} dB) and post-FX fader_db ({track.fader_db:+.2f} dB) "
+                    f"merged into post-FX <Volume> ({total_gain_db:+.2f} dB)."
+                ),
+            )
         ET.SubElement(
             ch_el,
             "Volume",
@@ -1307,6 +1349,12 @@ def export_dawproject(
                 "mixer",
                 f"{track_name}.phase_invert",
                 "Channel phase invert flag has no .dawproject v1.0 channel attribute.",
+            )
+        if track.midi_fx is not None and len(track.midi_fx) > 0:
+            report.add_dropped(
+                "midi_fx",
+                f"{track_name}.midi_fx",
+                f"Track MidiFXChain ({len(track.midi_fx)} stage(s)) is not supported in .dawproject v1.0.",
             )
         if track.width_automation is not None and track.width_automation.points:
             report.add_dropped(
@@ -1792,14 +1840,36 @@ def _parse_notes_and_expressions(
     return notes, ccs, bends
 
 
-def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
+def _default_placeholder_instrument() -> Any:
+    """Default deterministic built-in Synth preset attached to imported note tracks lacking an instrument."""
+    from vibewhl.instruments.faust_synths import Synth
+
+    return Synth("epiano")
+
+
+def import_dawproject(
+    path: str | Path,
+    placeholder_instrument: Callable[[], Any] | None = None,
+) -> tuple[Session, InterchangeReport]:
     """Import a ``.dawproject`` v1.0 ZIP archive into a ``vibewhl.Session``.
 
     Validates all archive entry paths against directory traversal and absolute paths
     before reading, resamples embedded audio to canonical 48 kHz stereo float32 via
-    ``AudioBuffer.load_wav``, and returns ``(session, report)``.
+    ``AudioBuffer.load_wav``, attaches a fallback instrument (defaulting to a
+    deterministic built-in ``Synth("epiano")`` preset) to imported tracks with live
+    ``PatternClip`` notes and no instrument, and returns ``(session, report)``.
     """
     from vibewhl.core.session import Bus, SendRoute, Session, Track
+
+    if placeholder_instrument is not None and not callable(placeholder_instrument):
+        raise TypeError(
+            f"placeholder_instrument must be a callable factory or None, got {type(placeholder_instrument).__name__}"
+        )
+    inst_factory = (
+        placeholder_instrument
+        if placeholder_instrument is not None
+        else _default_placeholder_instrument
+    )
 
     archive_path = Path(path)
     if not archive_path.exists():
@@ -2032,6 +2102,19 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
 
             return vol_db, pan_val, mute, solo
 
+        def _parse_channel_volume_db(ch_el: ET.Element) -> float | None:
+            vol_el = ch_el.find("Volume")
+            if vol_el is None:
+                return None
+            v_unit = vol_el.attrib.get("unit")
+            return _volume_to_db(
+                _parse_float(
+                    vol_el.attrib.get("value"),
+                    0.0 if v_unit == "decibel" else 1.0,
+                ),
+                v_unit,
+            )
+
         def _visit_structure_node(
             el: ET.Element, parent_bus_name: str | None = None
         ) -> None:
@@ -2043,13 +2126,16 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
                 if role == "master":
                     if ch_id:
                         channel_id_to_target[ch_id] = ("master", "master")
+                    master_vol_db = _parse_channel_volume_db(ch_el)
+                    if master_vol_db is not None:
+                        session.master_gain_db = master_vol_db
                     session.master_fx = _import_fx_chain(
                         ch_el.find("Devices"), "master", report
                     )
                     return
                 if role in ("submix", "effect"):
                     bname = _unique_name(raw_name, used_bus_names)
-                    vol_db, pan_val, mute, _ = _register_channel_params(ch_el, "bus", bname)
+                    vol_db, pan_val, mute, solo = _register_channel_params(ch_el, "bus", bname)
                     fx = _import_fx_chain(ch_el.find("Devices"), f"bus:{bname}", report)
                     session.buses[bname] = Bus(
                         name=bname,
@@ -2058,6 +2144,7 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
                         pan=pan_val,
                         is_aux=(role == "effect"),
                         mute=mute,
+                        solo=solo,
                     )
                     if ch_id:
                         channel_id_to_target[ch_id] = ("bus", bname)
@@ -2086,6 +2173,9 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
                 if t_id:
                     track_id_to_target[t_id] = ("master", "master")
                 if ch_el is not None:
+                    master_vol_db = _parse_channel_volume_db(ch_el)
+                    if master_vol_db is not None:
+                        session.master_gain_db = master_vol_db
                     session.master_fx = _import_fx_chain(
                         ch_el.find("Devices"), "master", report
                     )
@@ -2095,7 +2185,7 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
 
             if role in ("submix", "effect"):
                 bname = _unique_name(raw_name, used_bus_names)
-                vol_db, pan_val, mute, _ = (
+                vol_db, pan_val, mute, solo = (
                     _register_channel_params(ch_el, "bus", bname)
                     if ch_el is not None
                     else (0.0, 0.0, False, False)
@@ -2112,6 +2202,7 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
                     pan=pan_val,
                     is_aux=(role == "effect"),
                     mute=mute,
+                    solo=solo,
                 )
                 if ch_id:
                     channel_id_to_target[ch_id] = ("bus", bname)
@@ -2495,5 +2586,38 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
             else:
                 session.bars = float(math.ceil(max_beat / float(beats_per_bar)))
             session.bars = max(1.0, session.bars)
+
+        # Attach fallback placeholder instrument to tracks with live PatternClip notes
+        total_beats = float(session.bars) * float(session.timeline.beats_per_bar)
+        for track_name, track in session.tracks.items():
+            if track.instrument is not None:
+                continue
+            clips = session._merged_clips(track)
+            has_live_pattern_notes = any(
+                isinstance(c, PatternClip)
+                and not c.mute
+                and not session.playlist.sections.is_muted_at(float(c.start_beat))
+                and float(c.start_beat) < total_beats
+                and bool(c.pattern.notes)
+                for c in clips
+            )
+            if has_live_pattern_notes:
+                inst = inst_factory()
+                if inst is not None:
+                    track.instrument = inst
+                    inst_desc = type(inst).__name__
+                    preset_name = getattr(inst, "preset", None) or getattr(
+                        inst, "name", None
+                    )
+                    if preset_name:
+                        inst_desc = f"{inst_desc}({preset_name})"
+                    report.add_approximated(
+                        "instrument",
+                        f"{track_name}:{inst_desc}",
+                        (
+                            "No instrument was defined in .dawproject for note track; "
+                            f"assigned fallback placeholder instrument {inst_desc}."
+                        ),
+                    )
 
     return session, report

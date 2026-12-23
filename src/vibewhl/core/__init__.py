@@ -38,6 +38,7 @@ if TYPE_CHECKING:
         ExportConfig,
         ExportFormat,
         ExportMetadata,
+        ExportResult,
         read_audio_metadata,
     )
     from vibewhl.core.interchange import (
@@ -145,6 +146,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     'ExportConfig': 'vibewhl.core.export',
     'ExportFormat': 'vibewhl.core.export',
     'ExportMetadata': 'vibewhl.core.export',
+    'ExportResult': 'vibewhl.core.export',
     'read_audio_metadata': 'vibewhl.core.export',
     'InterchangeIssue': 'vibewhl.core.interchange',
     'InterchangeReport': 'vibewhl.core.interchange',
@@ -231,6 +233,7 @@ __all__ = [
     'ExportConfig',
     'ExportFormat',
     'ExportMetadata',
+    'ExportResult',
     'InstrumentRegistry',
     'InterchangeIssue',
     'InterchangeReport',

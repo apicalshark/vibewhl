@@ -7511,8 +7511,10 @@ class Session:
     def from_dawproject(
         cls,
         path: str | Path,
+        *,
+        placeholder_instrument: Callable[[], Any] | None = None,
     ) -> tuple[Session, Any]:
         """Import a ``.dawproject`` v1.0 archive into a new ``Session`` and ``InterchangeReport``."""
         from vibewhl.core.dawproject import import_dawproject
 
-        return import_dawproject(path)
+        return import_dawproject(path, placeholder_instrument=placeholder_instrument)
