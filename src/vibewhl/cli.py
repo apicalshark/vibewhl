@@ -36,6 +36,7 @@ from vibewhl.assets import (
     plan_assets,
     summarize_asset_plan,
 )
+from vibewhl.core.buffer import AudioBuffer
 from vibewhl.core.playback import play_audio
 from vibewhl.instruments.genres import (
     GENRE_PALETTES,
@@ -390,9 +391,22 @@ def _format_param(param: dict[str, Any]) -> str:
     return sig
 
 
-def _default_preview_path(sound_id: str) -> Path:
+def _save_default_preview(buf: AudioBuffer, sound_id: str) -> Path:
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", sound_id).strip("_") or "preview"
-    return Path(tempfile.gettempdir()) / f"vibewhl-preview-{safe}.wav"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix=f"vibewhl-preview-{safe}-",
+            suffix=".wav",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            buf.save_wav_file(fh, name=tmp_path.name)
+        return tmp_path
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _execute_preview(
@@ -479,7 +493,7 @@ def _execute_preview(
             return
 
         fallback_path = (
-            saved_path if saved_path is not None else buf.save_wav(_default_preview_path(result.sound_id))
+            saved_path if saved_path is not None else _save_default_preview(buf, result.sound_id)
         )
         reason = pb_res.error or "no local audio playback backend available"
         if use_json:
@@ -499,7 +513,7 @@ def _execute_preview(
             typer.echo(f"{info}\nPlayback unavailable ({reason}); wrote WAV preview to: {fallback_path}")
         return
 
-    target = saved_path if saved_path is not None else buf.save_wav(_default_preview_path(result.sound_id))
+    target = saved_path if saved_path is not None else _save_default_preview(buf, result.sound_id)
     if use_json:
         _emit_json(
             {

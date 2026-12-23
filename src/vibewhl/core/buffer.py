@@ -8,7 +8,7 @@ import subprocess
 import warnings
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, BinaryIO, Literal
 
 import numpy as np
 import soundfile as sf
@@ -364,19 +364,16 @@ class AudioBuffer:
         frames_ch, sr = sf.read(str(path), dtype="float32", always_2d=True)
         return cls.from_frames_channels(frames_ch, sample_rate=int(sr))
 
-    def save_wav(
+    def _prepare_wav_frames(
         self,
-        path: str | Path,
+        label: str,
         subtype: str = "PCM_24",
         *,
         clip_guard: ClipGuard = "warn",
         dither: DitherMode = "auto",
         dither_seed: int | None = 0,
-    ) -> Path:
-        """Write stereo WAV via soundfile with optional clip guard and TPDF/noise-shaped dither."""
+    ) -> np.ndarray:
         _validate_wav_export_options(clip_guard, dither)
-        out = Path(path)
-        out.parent.mkdir(parents=True, exist_ok=True)
 
         subtype_upper = subtype.upper()
         is_float_subtype = subtype_upper in _FLOAT_WAV_SUBTYPES
@@ -392,12 +389,12 @@ class AudioBuffer:
                 peak = float(np.max(abs_frames))
                 peak_dbfs = float(20.0 * np.log10(peak))
                 msg = (
-                    f"AudioBuffer.save_wav({out.name!r}, subtype={subtype!r}): "
+                    f"AudioBuffer.save_wav({label!r}, subtype={subtype!r}): "
                     f"peak {peak_dbfs:+.2f} dBFS exceeds 0 dBFS "
                     f"({clipped_count} clipped samples)"
                 )
                 if clip_guard == "warn":
-                    warnings.warn(msg, UserWarning, stacklevel=2)
+                    warnings.warn(msg, UserWarning, stacklevel=3)
                 elif clip_guard == "raise":
                     raise ValueError(msg)
                 elif clip_guard == "limit":
@@ -411,6 +408,47 @@ class AudioBuffer:
                 seed=dither_seed,
             )
 
+        return frames
+
+    def save_wav_file(
+        self,
+        file: BinaryIO,
+        subtype: str = "PCM_24",
+        *,
+        name: str = "<stream>",
+        clip_guard: ClipGuard = "warn",
+        dither: DitherMode = "auto",
+        dither_seed: int | None = 0,
+    ) -> None:
+        """Write stereo WAV directly to an open binary file object via soundfile."""
+        frames = self._prepare_wav_frames(
+            name,
+            subtype=subtype,
+            clip_guard=clip_guard,
+            dither=dither,
+            dither_seed=dither_seed,
+        )
+        sf.write(file, frames, self.sample_rate, subtype=subtype, format="WAV")
+
+    def save_wav(
+        self,
+        path: str | Path,
+        subtype: str = "PCM_24",
+        *,
+        clip_guard: ClipGuard = "warn",
+        dither: DitherMode = "auto",
+        dither_seed: int | None = 0,
+    ) -> Path:
+        """Write stereo WAV via soundfile with optional clip guard and TPDF/noise-shaped dither."""
+        out = Path(path)
+        frames = self._prepare_wav_frames(
+            out.name,
+            subtype=subtype,
+            clip_guard=clip_guard,
+            dither=dither,
+            dither_seed=dither_seed,
+        )
+        out.parent.mkdir(parents=True, exist_ok=True)
         sf.write(str(out), frames, self.sample_rate, subtype=subtype)
         return out
 
