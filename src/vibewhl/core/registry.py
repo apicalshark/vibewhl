@@ -19,15 +19,30 @@ bounds.
 
 from __future__ import annotations
 
-import inspect
-import re
 from collections.abc import Mapping
 from typing import Any
 
 from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.catalog import (
+    _POLY_VOICE_PARAMS,
+    _derive_capabilities,
+    param_meta,
+    parse_faust_hsliders,
+)
 from vibewhl.instruments.protocol import ParameterSpec
 
-_LITERAL_RE = re.compile(r"Literal\[(.+)\]")
+_STUDIO_BUNDLE_EXCLUDED_ATTRS: frozenset[str] = frozenset(
+    {
+        "STUDIO_METHOD_ROLES",
+        "load_sfz",
+        "list_sfz_patches",
+        "resolve_sfz_patch",
+        "find_sfz_patch",
+        "get_sfz_patch",
+        "studio_roles",
+        "load_studio_instrument",
+    }
+)
 
 _DESIGN_SOUND_KINDS: tuple[str, ...] = (
     "808",
@@ -65,64 +80,11 @@ _SMS_FUNCTIONS: tuple[str, ...] = (
 )
 
 
-def param_meta(
-    fn: Any,
-    *,
-    specs: Mapping[str, ParameterSpec] | None = None,
-    extra_ranges: Mapping[str, tuple[float | None, float | None]] | None = None,
-) -> list[dict[str, Any]]:
-    """Extract structured parameter metadata from a callable signature and optional ParameterSpecs."""
-    out: list[dict[str, Any]] = []
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return out
-    spec_map = dict(specs or {})
-    range_map = dict(extra_ranges or {})
-    for name, param in sig.parameters.items():
-        if name in ("self", "cls"):
-            continue
-        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
-            continue
-        ann = "" if param.annotation is inspect.Parameter.empty else str(param.annotation)
-        choices: list[str] | None = None
-        m = _LITERAL_RE.search(ann)
-        if m:
-            choices = [c.strip().strip("'\"") for c in m.group(1).split(",")]
-        required = param.default is inspect.Parameter.empty
-        default: Any = None if required else param.default
-        if type(default).__name__ == "_UnsetType":
-            default = None
-        elif callable(default) and not isinstance(default, (str, int, float, bool, type(None))):
-            default = f"<{getattr(default, '__name__', type(default).__name__)}>"
-        elif isinstance(default, tuple):
-            default = list(default)
-
-        param_range: tuple[float | None, float | None] | None = None
-        if name in spec_map:
-            param_range = spec_map[name].range
-        elif name in range_map:
-            lo, hi = range_map[name]
-            param_range = None if (lo is None and hi is None) else (lo, hi)
-
-        out.append(
-            {
-                "name": name,
-                "annotation": ann or None,
-                "default": default,
-                "required": required,
-                "range": param_range,
-                "choices": choices,
-            }
-        )
-    return out
-
-
 def _serialize_specs(specs: Mapping[str, ParameterSpec]) -> dict[str, dict[str, Any]]:
     return {
         name: {
             "default": float(spec.default),
-            "range": spec.range,
+            "range": list(spec.range) if spec.range is not None else None,
             "step": spec.step,
             "unit": spec.unit,
         }
@@ -132,11 +94,17 @@ def _serialize_specs(specs: Mapping[str, ParameterSpec]) -> dict[str, dict[str, 
 
 def _matches(entry: dict[str, Any], query: str) -> bool:
     q = query.lower()
+    preset_tag_tokens = [
+        str(t)
+        for tags in (entry.get("preset_tags") or {}).values()
+        for t in tags
+    ]
     hay = " ".join(
         [
             str(entry.get("name", "")),
             str(entry.get("namespace", "")),
             " ".join(str(t) for t in entry.get("tags", [])),
+            " ".join(preset_tag_tokens),
             " ".join(str(p) for p in entry.get("presets", [])),
             str(entry.get("category", "")),
             str(entry.get("description", "")),
@@ -230,6 +198,8 @@ class InstrumentRegistry:
         from vibewhl.assets import (
             SFZ_BANK_REGISTRY,
             SOUNDFONT_REGISTRY,
+            STUDIO_SFZ_DEFAULTS,
+            STUDIO_SOUNDFONT,
             list_starter_sfz,
         )
         from vibewhl.core.sms_synth import synthesize_sms
@@ -243,6 +213,7 @@ class InstrumentRegistry:
         from vibewhl.instruments.drumsynth import render_drumsynth
         from vibewhl.instruments.faust_sfx import SFX, SFX_PRESETS
         from vibewhl.instruments.faust_synths import SYNTH_PRESETS, Synth
+        from vibewhl.instruments.faust_world import WORLD_SYNTH_PRESETS
         from vibewhl.instruments.foley import FOLEY_PRESETS, render_foley
         from vibewhl.instruments.granular import GranularSynth
         from vibewhl.instruments.parameterized_synths import (
@@ -276,7 +247,7 @@ class InstrumentRegistry:
         sfz_specs = SFZInstrument.default_parameter_specs()
         drum_specs = DrumKit.default_parameter_specs()
         sampler_specs = SampleInstrument.default_parameter_specs()
-        mz_specs = MultiZoneSampler.default_parameter_specs()
+        multizone_specs = MultiZoneSampler.default_parameter_specs()
         granular_specs = GranularSynth.default_parameter_specs()
         slicer_specs = BeatSlicer.default_parameter_specs()
         wt_specs = WavetableSynth.default_parameter_specs()
@@ -286,16 +257,22 @@ class InstrumentRegistry:
             f"drum_kit:{pid}" if meta.category in ("fx", "texture") else pid
             for pid, meta in sorted(DRUM_PRESETS.items())
         ]
-        _studio_helpers = {
-            "load_sfz",
-            "list_sfz_patches",
-            "resolve_sfz_patch",
-            "find_sfz_patch",
-            "get_sfz_patch",
-        }
         studio_methods = sorted(
-            m for m in dir(StudioBundle) if not m.startswith("_") and m not in _studio_helpers
+            m
+            for m in dir(StudioBundle)
+            if not m.startswith("_") and m not in _STUDIO_BUNDLE_EXCLUDED_ATTRS
         )
+        studio_sfz_banks = sorted(k for k, spec in SFZ_BANK_REGISTRY.items() if spec.tier == "studio")
+        studio_sf2_banks = sorted(k for k, spec in SOUNDFONT_REGISTRY.items() if spec.tier == "studio")
+        synth_preset_params = {
+            preset: parse_faust_hsliders(dsp, exclude=_POLY_VOICE_PARAMS)
+            for preset, dsp in sorted(SYNTH_PRESETS.items())
+        }
+        sfx_preset_params = {
+            f"faust_sfx:{preset}": parse_faust_hsliders(dsp)
+            for preset, dsp in sorted(SFX_PRESETS.items())
+        }
+        world_preset_tags = {preset: ["world"] for preset in sorted(WORLD_SYNTH_PRESETS)}
         drumsynth_patches = sorted(s.id for s in list_samples(category="drumsynth"))
 
         entries: dict[str, dict[str, Any]] = {
@@ -304,8 +281,11 @@ class InstrumentRegistry:
                 "kind": "instrument",
                 "engine": "faust",
                 "category": "synth",
-                "tags": ["faust", "polyphonic", "synth"],
+                "tags": ["faust", "polyphonic", "synth", "world"],
                 "presets": sorted(SYNTH_PRESETS),
+                "preset_tags": world_preset_tags,
+                "preset_parameters": synth_preset_params,
+                "capabilities": _derive_capabilities(Synth.render),
                 "parameters": param_meta(
                     Synth.__init__,
                     specs=synth_specs,
@@ -333,6 +313,7 @@ class InstrumentRegistry:
                 "category": "synth",
                 "tags": ["faust", "polyphonic", "synth", "subtractive", "analog"],
                 "presets": sorted(SUBTRACTIVE_PRESETS),
+                "capabilities": _derive_capabilities(SubtractiveSynth.render),
                 "parameters": param_meta(
                     SubtractiveSynth.__init__,
                     specs=sub_specs,
@@ -364,6 +345,7 @@ class InstrumentRegistry:
                 "category": "synth",
                 "tags": ["faust", "polyphonic", "synth", "fm", "4op"],
                 "presets": sorted(FM_PRESETS),
+                "capabilities": _derive_capabilities(FMSynth.render),
                 "parameters": param_meta(
                     FMSynth.__init__,
                     specs=fm_specs,
@@ -395,6 +377,7 @@ class InstrumentRegistry:
                 "category": "organ",
                 "tags": ["faust", "polyphonic", "organ", "drawbar", "tonewheel"],
                 "presets": sorted(ORGAN_PRESETS),
+                "capabilities": _derive_capabilities(DrawbarOrgan.render),
                 "parameters": param_meta(
                     DrawbarOrgan.__init__,
                     specs=organ_specs,
@@ -423,8 +406,11 @@ class InstrumentRegistry:
                 "kind": "instrument",
                 "engine": "sf2",
                 "category": "soundfont",
-                "tags": ["sf2", "soundfont", "gm"],
+                "tags": ["sf2", "soundfont", "gm", "studio"],
                 "presets": sorted(SOUNDFONT_REGISTRY),
+                "studio_presets": studio_sf2_banks,
+                "default_studio_soundfont": STUDIO_SOUNDFONT,
+                "capabilities": _derive_capabilities(SoundFont.render),
                 "parameters": param_meta(SoundFont.__init__, specs=sf2_specs),
                 "render_parameters": param_meta(
                     SoundFont.render,
@@ -437,16 +423,18 @@ class InstrumentRegistry:
                 ),
                 "parameter_specs": _serialize_specs(sf2_specs),
                 "render_kind": "notes",
-                "description": "General MIDI SF2 playback (vendored meltysynth / optional fluidsynth).",
+                "description": "General MIDI & studio SF2 playback (vendored meltysynth / optional fluidsynth).",
             },
             "SFZInstrument": {
                 "name": "SFZInstrument",
                 "kind": "instrument",
                 "engine": "sfz",
                 "category": "sfz",
-                "tags": ["sfz", "multi-sample"],
+                "tags": ["sfz", "multi-sample", "studio", "velocity-layered", "round-robin"],
                 "presets": sorted(list_starter_sfz()),
                 "banks": sorted(SFZ_BANK_REGISTRY),
+                "studio_banks": studio_sfz_banks,
+                "capabilities": _derive_capabilities(SFZInstrument.render),
                 "parameters": param_meta(
                     SFZInstrument.__init__,
                     specs=sfz_specs,
@@ -464,7 +452,7 @@ class InstrumentRegistry:
                 ),
                 "parameter_specs": _serialize_specs(sfz_specs),
                 "render_kind": "notes",
-                "description": "Pure-Python multi-sample SFZ playback.",
+                "description": "Pure-Python multi-sample SFZ playback with velocity layers, round-robins, and keyswitches.",
             },
             "DrumKit": {
                 "name": "DrumKit",
@@ -474,6 +462,7 @@ class InstrumentRegistry:
                 "namespace": "drum_kit",
                 "tags": ["drums", *drum_tags],
                 "presets": drum_presets_qualified,
+                "capabilities": _derive_capabilities(DrumKit.render),
                 "parameters": param_meta(DrumKit.__init__, specs=drum_specs),
                 "render_parameters": param_meta(
                     DrumKit.render,
@@ -496,6 +485,7 @@ class InstrumentRegistry:
                 "tags": ["sampler", "sample"],
                 "presets": [],
                 "sample_categories": list_sample_categories(),
+                "capabilities": _derive_capabilities(SampleInstrument.render),
                 "parameters": param_meta(
                     SampleInstrument.__init__,
                     specs=sampler_specs,
@@ -516,7 +506,7 @@ class InstrumentRegistry:
                 ),
                 "parameter_specs": _serialize_specs(sampler_specs),
                 "render_kind": "notes",
-                "description": "Pitched, trimmable, loopable sample playback.",
+                "description": "Pitched, trimmable, crossfade-loopable sample playback with filter and CC/pitch-bend.",
             },
             "MultiZoneSampler": {
                 "name": "MultiZoneSampler",
@@ -526,21 +516,22 @@ class InstrumentRegistry:
                 "tags": ["sampler", "multi-zone", "sample", "round-robin"],
                 "presets": [],
                 "sample_categories": list_sample_categories(),
+                "capabilities": _derive_capabilities(MultiZoneSampler.render),
                 "parameters": param_meta(
                     MultiZoneSampler.__init__,
-                    specs=mz_specs,
+                    specs=multizone_specs,
                     extra_ranges={"resonance_db": (0.0, None)},
                 ),
                 "render_parameters": param_meta(
                     MultiZoneSampler.render,
-                    specs=mz_specs,
+                    specs=multizone_specs,
                     extra_ranges={
                         "duration_beats": (0.0, None),
                         "duration_seconds": (0.0, None),
                         "tail_seconds": (0.0, None),
                     },
                 ),
-                "parameter_specs": _serialize_specs(mz_specs),
+                "parameter_specs": _serialize_specs(multizone_specs),
                 "render_kind": "notes",
                 "description": "Programmatic in-memory multi-zone sampler with key/velocity layers, round-robin, crossfaded loops, and multi-mode filter.",
             },
@@ -552,6 +543,7 @@ class InstrumentRegistry:
                 "tags": ["granular", "synth", "sampler", "pad", "texture"],
                 "presets": [],
                 "sample_categories": list_sample_categories(),
+                "capabilities": _derive_capabilities(GranularSynth.render),
                 "parameters": param_meta(
                     GranularSynth.__init__,
                     specs=granular_specs,
@@ -586,6 +578,7 @@ class InstrumentRegistry:
                 "tags": ["slicer", "sample", "loop"],
                 "presets": [],
                 "sample_categories": list_sample_categories(),
+                "capabilities": _derive_capabilities(BeatSlicer.render),
                 "parameters": param_meta(
                     BeatSlicer.__init__,
                     specs=slicer_specs,
@@ -615,6 +608,7 @@ class InstrumentRegistry:
                 "category": "synth",
                 "tags": ["wavetable", "synth"],
                 "presets": list_wavetables(),
+                "capabilities": _derive_capabilities(WavetableSynth.render),
                 "parameters": param_meta(
                     WavetableSynth.__init__,
                     specs=wt_specs,
@@ -646,6 +640,8 @@ class InstrumentRegistry:
                 "namespace": "faust_sfx",
                 "tags": ["faust", "one-shot", "sfx"],
                 "presets": [f"faust_sfx:{p}" for p in sorted(SFX_PRESETS)],
+                "preset_parameters": sfx_preset_params,
+                "capabilities": _derive_capabilities(SFX.render),
                 "parameters": param_meta(
                     SFX.render,
                     extra_ranges={"duration_seconds": (0.0, None)},
@@ -665,6 +661,7 @@ class InstrumentRegistry:
                 "namespace": "foley",
                 "tags": ["one-shot", "foley", "sfx"],
                 "presets": [f"foley:{p}" for p in sorted(FOLEY_PRESETS)],
+                "capabilities": _derive_capabilities(render_foley),
                 "parameters": [],
                 "render_parameters": param_meta(render_foley),
                 "render_kind": "one_shot",
@@ -675,20 +672,23 @@ class InstrumentRegistry:
                 "kind": "instrument",
                 "engine": "sf2",
                 "category": "studio",
-                "tags": ["sf2", "studio", "cinematic"],
+                "tags": ["sf2", "sfz", "studio", "cinematic"],
                 "presets": studio_methods,
+                "studio_roles": sorted(STUDIO_SFZ_DEFAULTS),
+                "capabilities": _derive_capabilities(None),
                 "parameters": param_meta(StudioBundle.__init__),
                 "render_parameters": [],
                 "render_kind": "named_methods",
-                "description": "Dry studio/cinematic SF2 & SFZ instruments (named methods; pair with FXChain/configure_genre_console).",
+                "description": "Dry studio/cinematic SF2 & multi-sample SFZ instruments (named methods & studio roles; pair with FXChain/configure_genre_console).",
             },
             "render_drumsynth": {
                 "name": "render_drumsynth",
-                "kind": "generator",
+                "kind": "instrument",
                 "engine": "drumsynth",
                 "category": "drums",
                 "tags": ["drums", "drumsynth", "one-shot", "procedural"],
                 "presets": drumsynth_patches,
+                "capabilities": _derive_capabilities(render_drumsynth),
                 "parameters": param_meta(
                     render_drumsynth,
                     extra_ranges={"stretch": (0.2, 10.0), "normalize_peak": (0.0, 1.0)},
@@ -702,12 +702,13 @@ class InstrumentRegistry:
             },
             "design_sound": {
                 "name": "design_sound",
-                "kind": "generator",
+                "kind": "instrument",
                 "engine": "procedural",
                 "category": "sfx",
                 "namespace": "drum_kit",
                 "tags": ["drums", "sfx", "one-shot", "procedural"],
                 "presets": [f"drum_kit:{k}" for k in _DESIGN_SOUND_KINDS],
+                "capabilities": _derive_capabilities(design_sound),
                 "parameters": param_meta(design_sound),
                 "render_parameters": param_meta(design_sound),
                 "render_kind": "one_shot",
@@ -715,11 +716,12 @@ class InstrumentRegistry:
             },
             "render_kicker": {
                 "name": "render_kicker",
-                "kind": "generator",
+                "kind": "instrument",
                 "engine": "procedural",
                 "category": "drums",
                 "tags": ["drums", "kick", "one-shot", "procedural"],
                 "presets": [],
+                "capabilities": _derive_capabilities(render_kicker),
                 "parameters": param_meta(
                     render_kicker,
                     extra_ranges={
@@ -749,12 +751,13 @@ class InstrumentRegistry:
             },
             "render_sfxr": {
                 "name": "render_sfxr",
-                "kind": "generator",
+                "kind": "instrument",
                 "engine": "procedural",
                 "category": "sfx",
                 "namespace": "sfxr",
                 "tags": ["sfx", "retro", "8-bit", "one-shot", "procedural"],
                 "presets": [f"sfxr:{p}" for p in _SFXR_PRESETS],
+                "capabilities": _derive_capabilities(render_sfxr),
                 "parameters": param_meta(
                     render_sfxr,
                     extra_ranges={"duration_seconds": (0.0, None)},
@@ -773,6 +776,7 @@ class InstrumentRegistry:
                 "category": "synth",
                 "tags": ["sms", "spectral", "resynthesis", "synth"],
                 "presets": list(_SMS_FUNCTIONS),
+                "capabilities": _derive_capabilities(synthesize_sms),
                 "parameters": param_meta(
                     synthesize_sms,
                     extra_ranges={"harmonic_gain": (0.0, None), "noise_gain": (0.0, None)},

@@ -12,13 +12,14 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import numpy as np
 import soxr
 from scipy.signal.windows import gaussian, tukey
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.fx.oversample import oversampled_process
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
@@ -45,6 +46,16 @@ if TYPE_CHECKING:
     from vibewhl.core.presets import Preset
 
 WindowType = Literal["hann", "tukey", "gaussian"]
+_VALID_FILTER_TYPES: tuple[str, ...] = (
+    "lpf_1p",
+    "hpf_1p",
+    "lpf_2p",
+    "lpf_4p",
+    "hpf_2p",
+    "hpf_4p",
+    "bpf_2p",
+    "brf_2p",
+)
 _OLA_WEIGHT_FLOOR: float = 0.01
 _SINC_FC_SCALE: float = 0.85
 _SINC_BLOCK_SIZE: int = 2048
@@ -185,23 +196,23 @@ class GranularSynth(ExpressiveInstrumentMixin):
         self,
         source: str | Path | AudioBuffer,
         *,
-        root_note: int = 60,
-        grain_ms: float = 65.0,
-        density: float = 18.0,
-        position: float = 0.0,
-        scan_rate: float = 0.0,
-        spray: float = 0.0,
-        pitch_jitter: float = 0.0,
-        window: WindowType = "hann",
-        stereo_spread: float = 0.0,
-        filter_type: str = "lpf_2p",
-        cutoff_hz: float | None = None,
-        resonance_db: float = 0.0,
-        attack_s: float = 0.02,
-        decay_s: float = 0.15,
-        sustain: float = 0.85,
-        release_s: float = 0.25,
-        seed: int = 42,
+        root_note: Annotated[int, Param(min=0, max=127, step=1, unit="MIDI note", description="Unity-pitch MIDI root note")] = 60,
+        grain_ms: Annotated[float, Param(min=2.0, max=1000.0, unit="ms", description="Grain duration in milliseconds")] = 65.0,
+        density: Annotated[float, Param(min=0.5, max=200.0, unit="grains/s", description="Grain trigger density per second")] = 18.0,
+        position: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Normalized playback position in source buffer")] = 0.0,
+        scan_rate: Annotated[float, Param(min=-4.0, max=4.0, unit="ratio/s", description="Normalized scan velocity through source buffer")] = 0.0,
+        spray: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Random grain position jitter amount")] = 0.0,
+        pitch_jitter: Annotated[float, Param(min=0.0, max=24.0, unit="semitones", description="Random per-grain pitch deviation")] = 0.0,
+        window: Annotated[WindowType, Param(description="Grain envelope window shape")] = "hann",
+        stereo_spread: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Random per-grain stereo pan spread")] = 0.0,
+        filter_type: Annotated[str, Param(choices=_VALID_FILTER_TYPES, description="Voice biquad filter topology")] = "lpf_2p",
+        cutoff_hz: Annotated[float | None, Param(min=25.0, max=21600.0, unit="Hz", description="Optional voice filter cutoff frequency")] = None,
+        resonance_db: Annotated[float, Param(min=0.0, max=24.0, unit="dB", description="Voice filter resonance gain")] = 0.0,
+        attack_s: Annotated[float, Param(min=0.001, max=10.0, unit="s", description="Voice envelope attack time")] = 0.02,
+        decay_s: Annotated[float, Param(min=0.0, max=10.0, unit="s", description="Voice envelope decay time")] = 0.15,
+        sustain: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Voice envelope sustain level")] = 0.85,
+        release_s: Annotated[float, Param(min=0.005, max=10.0, unit="s", description="Voice envelope release time")] = 0.25,
+        seed: Annotated[int, Param(min=0, unit="seed", description="Deterministic PRNG seed for grain scatter")] = 42,
     ) -> None:
         wt = str(window).lower()
         if wt not in ("hann", "tukey", "gaussian"):
@@ -232,11 +243,11 @@ class GranularSynth(ExpressiveInstrumentMixin):
     def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
         return {
             "gain": ParameterSpec("gain", 1.0, min_value=0.0, max_value=None),
-            "position": ParameterSpec("position", 0.0, min_value=0.0, max_value=1.0),
-            "grain_ms": ParameterSpec("grain_ms", 65.0, min_value=2.0, max_value=None, unit="ms"),
-            "density": ParameterSpec("density", 18.0, min_value=0.5, max_value=None, unit="Hz"),
-            "spray": ParameterSpec("spray", 0.0, min_value=0.0, max_value=1.0),
-            "stereo_spread": ParameterSpec("stereo_spread", 0.0, min_value=0.0, max_value=1.0),
+            "position": ParameterSpec("position", 0.0, min_value=0.0, max_value=1.0, unit="ratio"),
+            "grain_ms": ParameterSpec("grain_ms", 65.0, min_value=2.0, max_value=1000.0, unit="ms"),
+            "density": ParameterSpec("density", 18.0, min_value=0.5, max_value=200.0, unit="grains/s"),
+            "spray": ParameterSpec("spray", 0.0, min_value=0.0, max_value=1.0, unit="ratio"),
+            "stereo_spread": ParameterSpec("stereo_spread", 0.0, min_value=0.0, max_value=1.0, unit="ratio"),
             "cutoff_hz": ParameterSpec(
                 "cutoff_hz",
                 SAMPLE_RATE * 0.45,
@@ -309,7 +320,6 @@ class GranularSynth(ExpressiveInstrumentMixin):
         if not preset.instrument:
             raise ValueError(f"Granular preset '{preset.name}' requires `instrument` sample ID/path.")
         return cls(preset.instrument, **preset.params)
-
     def _render_voice(
         self,
         *,
