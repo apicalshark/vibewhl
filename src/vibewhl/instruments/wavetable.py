@@ -72,7 +72,11 @@ def build_bandlimited_mipmaps(waveform: np.ndarray) -> tuple[np.ndarray, ...]:
     return tuple(mipmaps)
 
 
-def _load_wavetable_source(source: WavetableSource) -> tuple[np.ndarray, ...]:
+def _load_wavetable_source(
+    source: WavetableSource,
+    *,
+    allow_filesystem: bool = True,
+) -> tuple[np.ndarray, ...]:
     """Load built-in mipmaps, 1D numpy array, or single-cycle `.wav`/`.flac`/`.ogg` file."""
     if isinstance(source, np.ndarray):
         return build_bandlimited_mipmaps(source)
@@ -80,20 +84,28 @@ def _load_wavetable_source(source: WavetableSource) -> tuple[np.ndarray, ...]:
     if isinstance(source, str) and source.lower() in list_wavetables():
         return load_wavetable(source)
 
-    cand = Path(source).expanduser()
-    if not cand.exists() and isinstance(source, str):
-        # Try resolving against bundled sample library (e.g. "shapes/additive.wav")
+    cand: Path | None = None
+    if allow_filesystem:
+        cand = Path(source).expanduser()
+        if not cand.exists() and isinstance(source, str):
+            # Try resolving against bundled sample library (e.g. "shapes/additive.wav")
+            try:
+                cand = resolve_sample(source).path
+            except (FileNotFoundError, KeyError, ValueError):
+                pass
+    elif isinstance(source, str):
+        # Registry/bundled lookup only without probing arbitrary filesystem paths
         try:
             cand = resolve_sample(source).path
         except (FileNotFoundError, KeyError, ValueError):
-            pass
+            cand = None
 
-    if cand.exists() and cand.is_file():
+    if cand is not None and cand.exists() and cand.is_file():
         data, _ = sf.read(str(cand), dtype="float32", always_2d=True)
         mono = data[:, 0] if data.shape[1] == 1 else np.mean(data[:, :2], axis=1)
         return build_bandlimited_mipmaps(mono)
 
-    if isinstance(source, str) and source.strip():
+    if allow_filesystem and isinstance(source, str) and source.strip():
         try:
             return load_wavetable(source)
         except (FileNotFoundError, ValueError):
@@ -343,9 +355,60 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         )
 
     @classmethod
-    def from_preset(cls, preset: Preset) -> WavetableSynth:
+    def from_preset(
+        cls,
+        preset: Preset,
+        *,
+        allow_external_paths: bool = False,
+        allowed_root: str | Path | None = None,
+    ) -> WavetableSynth:
         """Reconstruct a ``WavetableSynth`` from a ``Preset`` preserving all engine settings."""
-        return cls(preset.instrument or "moog", **preset.params)
+        from vibewhl.core.presets import _validate_preset_paths, _validate_preset_source
+
+        _validate_preset_paths(
+            preset,
+            allow_external_paths=allow_external_paths,
+            allowed_root=allowed_root,
+        )
+        raw_a = preset.instrument or "moog"
+        validated_a, is_bundled_a = _validate_preset_source(
+            raw_a,
+            kind=preset.kind,
+            preset_name=preset.name,
+            field_name="instrument",
+            allow_external_paths=allow_external_paths,
+            allowed_root=allowed_root,
+        )
+        params = dict(preset.params)
+        raw_b = params.pop("wavetable_b", None)
+        has_b = raw_b is not None and not (isinstance(raw_b, str) and not raw_b.strip())
+        validated_b: str | None = None
+        is_bundled_b = False
+        if has_b:
+            validated_b, is_bundled_b = _validate_preset_source(
+                str(raw_b),
+                kind=preset.kind,
+                preset_name=preset.name,
+                field_name="params.wavetable_b",
+                allow_external_paths=allow_external_paths,
+                allowed_root=allowed_root,
+            )
+
+        mipmaps_a = _load_wavetable_source(validated_a, allow_filesystem=not is_bundled_a)
+        mipmaps_b = (
+            _load_wavetable_source(validated_b, allow_filesystem=not is_bundled_b)
+            if validated_b is not None
+            else None
+        )
+        inst = cls("moog", **params)
+        inst.wavetable = validated_a
+        inst._wavetable_source = validated_a
+        inst._mipmaps_a = mipmaps_a
+        if validated_b is not None:
+            inst.wavetable_b = validated_b
+            inst._wavetable_b_source = validated_b
+            inst._mipmaps_b = mipmaps_b
+        return inst
 
     def _render_voice(
         self,

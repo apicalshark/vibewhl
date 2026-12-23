@@ -752,12 +752,17 @@ def _render_live_pad_hit(
     return proc, handles_velocity
 
 
-def _resolve_pad_buffer(source: str | Path | AudioBuffer) -> AudioBuffer:
+def _resolve_pad_buffer(
+    source: str | Path | AudioBuffer,
+    *,
+    allow_filesystem: bool = True,
+) -> AudioBuffer:
     if isinstance(source, AudioBuffer):
         return source
-    p = Path(source)
-    if p.exists() and p.is_file():
-        return AudioBuffer.load_wav(p)
+    if allow_filesystem:
+        p = Path(source)
+        if p.exists() and p.is_file():
+            return AudioBuffer.load_wav(p)
     key = str(source)
     if key in DRUM_PRESETS:
         return render_drum_preset(key)
@@ -913,9 +918,27 @@ class DrumKit(ExpressiveInstrumentMixin):
         )
 
     @classmethod
-    def from_preset(cls, preset: Preset) -> DrumKit:
+    def from_preset(
+        cls,
+        preset: Preset,
+        *,
+        allow_external_paths: bool = False,
+        allowed_root: str | Path | None = None,
+    ) -> DrumKit:
         """Reconstruct a ``DrumKit`` from a ``Preset`` preserving pad configs, velocity layers, and choke groups."""
-        from vibewhl.core.presets import FXStageSpec, Preset, build_fx_chain_from_preset
+        from vibewhl.core.presets import (
+            FXStageSpec,
+            Preset,
+            _validate_preset_paths,
+            _validate_preset_source,
+            build_fx_chain_from_preset,
+        )
+
+        _validate_preset_paths(
+            preset,
+            allow_external_paths=allow_external_paths,
+            allowed_root=allowed_root,
+        )
 
         raw_chokes = preset.params.get("choke_groups")
         choke_groups: dict[int, list[int]] | None = None
@@ -929,17 +952,6 @@ class DrumKit(ExpressiveInstrumentMixin):
             for note_key, cfg in pad_configs_data.items():
                 note_id = int(note_key)
                 layers_raw = cfg.get("layers") or []
-                if (
-                    len(layers_raw) == 1
-                    and int(layers_raw[0].get("lovel", 0)) == 0
-                    and int(layers_raw[0].get("hivel", 127)) == 127
-                ):
-                    source: PadSource = str(layers_raw[0]["source"])
-                else:
-                    source = [
-                        (int(ly.get("lovel", 0)), int(ly.get("hivel", 127)), str(ly["source"]))
-                        for ly in layers_raw
-                    ]
                 fx_chain = None
                 fx_stages = cfg.get("fx")
                 if fx_stages:
@@ -951,20 +963,79 @@ class DrumKit(ExpressiveInstrumentMixin):
                             effects=stage_specs,
                         )
                     )
+                gain_db = float(cfg.get("gain_db", 0.0))
+                pan = float(cfg.get("pan", 0.0))
+                tune_semitones = float(cfg.get("tune_semitones", 0.0))
+                output_bus = cfg.get("output_bus")
+                pad_layers: list[DrumPadLayer] = []
+                for idx, ly in enumerate(layers_raw):
+                    validated_src, is_bundled = _validate_preset_source(
+                        str(ly["source"]),
+                        kind=preset.kind,
+                        preset_name=preset.name,
+                        field_name=f"params.pad_configs[{note_key}].layers[{idx}].source",
+                        allow_external_paths=allow_external_paths,
+                        allowed_root=allowed_root,
+                    )
+                    raw_buf = _resolve_pad_buffer(
+                        validated_src,
+                        allow_filesystem=not is_bundled,
+                    )
+                    proc = _process_pad_buffer(
+                        raw_buf,
+                        gain_db=gain_db,
+                        pan=pan,
+                        tune_semitones=tune_semitones,
+                        fx=fx_chain,
+                    )
+                    pad_layers.append(
+                        DrumPadLayer(
+                            buffer=proc,
+                            lovel=int(ly.get("lovel", 0)),
+                            hivel=int(ly.get("hivel", 127)),
+                            source=validated_src,
+                        )
+                    )
                 kit.set_pad(
                     note_id,
-                    source,
-                    gain_db=float(cfg.get("gain_db", 0.0)),
-                    pan=float(cfg.get("pan", 0.0)),
-                    tune_semitones=float(cfg.get("tune_semitones", 0.0)),
-                    fx=fx_chain,
-                    output_bus=cfg.get("output_bus"),
+                    DrumPad(
+                        layers=pad_layers,
+                        gain_db=gain_db,
+                        pan=pan,
+                        tune_semitones=tune_semitones,
+                        fx=fx_chain,
+                        output_bus=str(output_bus) if output_bus is not None else None,
+                    ),
                 )
             return kit
 
         # Legacy DrumKit preset with plain `pads: dict[int, str]`
+        if preset.pads:
+            kit = cls(pads={}, choke_groups=choke_groups, choke_fade_ms=choke_fade_ms)
+            for note_id, src in preset.pads.items():
+                validated_src, is_bundled = _validate_preset_source(
+                    str(src),
+                    kind=preset.kind,
+                    preset_name=preset.name,
+                    field_name=f"pads[{note_id}]",
+                    allow_external_paths=allow_external_paths,
+                    allowed_root=allowed_root,
+                )
+                raw_buf = _resolve_pad_buffer(
+                    validated_src,
+                    allow_filesystem=not is_bundled,
+                )
+                proc = _process_pad_buffer(raw_buf)
+                kit.set_pad(
+                    int(note_id),
+                    DrumPad(
+                        layers=[DrumPadLayer(buffer=proc, lovel=0, hivel=127, source=validated_src)],
+                    ),
+                )
+            return kit
+
         return cls(
-            dict(preset.pads) if preset.pads else None,
+            None,
             choke_groups=choke_groups,
             choke_fade_ms=choke_fade_ms,
         )

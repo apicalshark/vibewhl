@@ -176,18 +176,47 @@ class SoundFont(ExpressiveInstrumentMixin):
         )
 
     @classmethod
-    def from_preset(cls, preset: Preset) -> SoundFont:
+    def from_preset(
+        cls,
+        preset: Preset,
+        *,
+        allow_external_paths: bool = False,
+        allowed_root: str | Path | None = None,
+    ) -> SoundFont:
         """Reconstruct a ``SoundFont`` from a ``Preset`` preserving programs, banks, gain, and backend."""
+        from vibewhl.assets import SOUNDFONT_REGISTRY
+        from vibewhl.core.presets import _validate_preset_paths, _validate_preset_source
+
+        _validate_preset_paths(
+            preset,
+            allow_external_paths=allow_external_paths,
+            allowed_root=allowed_root,
+        )
         path = preset.instrument
+        source_field = "instrument"
         if not path:
             for key in ("path", "sf2_path", "source"):
                 if preset.params.get(key):
                     path = str(preset.params[key])
+                    source_field = f"params.{key}"
                     break
         if not path:
             raise ValueError(
                 f"SoundFont preset '{preset.name}' requires `instrument` (path to .sf2) or params['path']."
             )
+        validated_path, is_bundled = _validate_preset_source(
+            path,
+            kind=preset.kind,
+            preset_name=preset.name,
+            field_name=source_field,
+            allow_external_paths=allow_external_paths,
+            allowed_root=allowed_root,
+        )
+        sf2_target: str | Path = (
+            ensure_soundfont(validated_path)
+            if (is_bundled and validated_path in SOUNDFONT_REGISTRY)
+            else validated_path
+        )
         raw_programs = preset.params.get("programs") or {}
         raw_banks = preset.params.get("banks") or {}
         programs = (
@@ -199,7 +228,7 @@ class SoundFont(ExpressiveInstrumentMixin):
             {int(k): int(v) for k, v in raw_banks.items()} if isinstance(raw_banks, Mapping) else {}
         )
         return cls(
-            path,
+            sf2_target,
             backend=str(preset.params.get("backend", "auto")),  # type: ignore[arg-type]
             programs=programs or None,
             banks=banks or None,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Mapping
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
@@ -340,10 +340,193 @@ def build_fx_chain_from_preset(preset: Preset) -> FXChain:
     return _build_chain_from_specs(preset.effects, preset.name)
 
 
+_FALLBACK_PATH_KEYS: tuple[str, ...] = ("path", "sfz_path", "sf2_path", "source")
+
+
+def _looks_like_filesystem_path(source: str) -> bool:
+    """Return True if ``source`` uses filesystem path syntax rather than a registry/bundled ID."""
+    stripped = source.strip()
+    if not stripped:
+        return True
+    if stripped in (".", ".."):
+        return True
+    if stripped.startswith(("/", "\\", "~", "./", "../", ".\\", "..\\")):
+        return True
+    if "\\" in stripped:
+        return True
+    if PurePosixPath(stripped).is_absolute() or PureWindowsPath(stripped).drive:
+        return True
+    parts = stripped.split("/")
+    return any(part in ("", ".", "..") for part in parts)
+
+
+def _is_known_bundled_source(source: str, *, kind: PresetKind) -> bool:
+    """Return True if ``source`` is a known bundled or registry identifier for ``kind``.
+
+    Does not probe arbitrary filesystem paths with ``Path.exists()``.
+    """
+    from vibewhl.assets import SOUNDFONT_REGISTRY, list_starter_sfz
+    from vibewhl.instruments.drum_kit import DRUM_PRESETS
+    from vibewhl.instruments.sample_library import list_wavetables, resolve_sample
+
+    if kind in ("sampler", "beat_slicer", "drum_kit"):
+        if _looks_like_filesystem_path(source):
+            return False
+        if source in DRUM_PRESETS:
+            return True
+        try:
+            resolve_sample(source)
+            return True
+        except (KeyError, ValueError):
+            return False
+
+    if kind == "wavetable":
+        if _looks_like_filesystem_path(source):
+            return False
+        if source.lower() in list_wavetables():
+            return True
+        try:
+            resolve_sample(source)
+            return True
+        except (KeyError, ValueError):
+            return False
+
+    if kind in ("sfz", "sfz_instrument"):
+        starter_patches = list_starter_sfz()
+        if not _looks_like_filesystem_path(source) and "/" not in source:
+            starter_key = source.strip().lower().removesuffix(".sfz")
+            if starter_key in starter_patches:
+                return True
+        bundled_paths = {p.resolve() for p in starter_patches.values()}
+        return Path(source).expanduser().resolve() in bundled_paths
+
+    if kind == "soundfont":
+        if _looks_like_filesystem_path(source):
+            return False
+        return source in SOUNDFONT_REGISTRY
+
+    return False
+
+
+def _validate_preset_source(
+    source: str,
+    *,
+    kind: PresetKind,
+    preset_name: str,
+    field_name: str,
+    allow_external_paths: bool = False,
+    allowed_root: str | Path | None = None,
+) -> tuple[str, bool]:
+    """Validate a single preset source string against path-gate and root-containment rules.
+
+    Returns ``(validated_source, is_bundled)``.
+    """
+    is_bundled = _is_known_bundled_source(source, kind=kind)
+    if is_bundled:
+        if allow_external_paths and kind in ("sampler", "beat_slicer", "drum_kit", "wavetable"):
+            return source, False
+        return source, True
+
+    if allow_external_paths:
+        return source, False
+
+    if allowed_root is not None:
+        root = Path(allowed_root).expanduser().resolve()
+        candidate = Path(source).expanduser().resolve()
+        if not candidate.is_relative_to(root):
+            raise ValueError(
+                f"Preset '{preset_name}' ({kind}) field '{field_name}' references path "
+                f"'{source}' outside allowed_root '{root}'; pass a path inside allowed_root "
+                "or allow_external_paths=True for trusted presets."
+            )
+        return str(candidate), False
+
+    raise ValueError(
+        f"Preset '{preset_name}' ({kind}) field '{field_name}' references external or unknown "
+        f"source '{source}'; only bundled/registry identifiers are permitted by default. "
+        "Pass allowed_root=<dir> to confine local files to a directory, or "
+        "allow_external_paths=True for trusted presets."
+    )
+
+
+def _validate_preset_paths(
+    preset: Preset,
+    *,
+    allow_external_paths: bool = False,
+    allowed_root: str | Path | None = None,
+) -> None:
+    """Validate every source/path field on a file-backed instrument ``Preset`` before any I/O."""
+    kind = preset.kind
+    if kind not in ("drum_kit", "sampler", "beat_slicer", "wavetable", "sfz", "sfz_instrument", "soundfont"):
+        return
+
+    if kind != "drum_kit" and preset.instrument:
+        _validate_preset_source(
+            preset.instrument,
+            kind=kind,
+            preset_name=preset.name,
+            field_name="instrument",
+            allow_external_paths=allow_external_paths,
+            allowed_root=allowed_root,
+        )
+
+    for key in _FALLBACK_PATH_KEYS:
+        val = preset.params.get(key)
+        if val is not None and str(val).strip():
+            _validate_preset_source(
+                str(val),
+                kind=kind,
+                preset_name=preset.name,
+                field_name=f"params.{key}",
+                allow_external_paths=allow_external_paths,
+                allowed_root=allowed_root,
+            )
+
+    if kind == "wavetable":
+        wt_b = preset.params.get("wavetable_b")
+        if wt_b is not None and (not isinstance(wt_b, str) or wt_b.strip()):
+            _validate_preset_source(
+                str(wt_b),
+                kind=kind,
+                preset_name=preset.name,
+                field_name="params.wavetable_b",
+                allow_external_paths=allow_external_paths,
+                allowed_root=allowed_root,
+            )
+
+    if kind == "drum_kit":
+        for note_id, src in preset.pads.items():
+            if src:
+                _validate_preset_source(
+                    str(src),
+                    kind=kind,
+                    preset_name=preset.name,
+                    field_name=f"pads[{note_id}]",
+                    allow_external_paths=allow_external_paths,
+                    allowed_root=allowed_root,
+                )
+        pad_configs_data = preset.params.get("pad_configs")
+        if isinstance(pad_configs_data, Mapping):
+            for note_key, cfg in pad_configs_data.items():
+                if not isinstance(cfg, Mapping):
+                    continue
+                layers_raw = cfg.get("layers") or []
+                for idx, ly in enumerate(layers_raw):
+                    if isinstance(ly, Mapping) and ly.get("source") is not None:
+                        _validate_preset_source(
+                            str(ly["source"]),
+                            kind=kind,
+                            preset_name=preset.name,
+                            field_name=f"params.pad_configs[{note_key}].layers[{idx}].source",
+                            allow_external_paths=allow_external_paths,
+                            allowed_root=allowed_root,
+                        )
+
+
 def _preset_path(preset: Preset) -> str | None:
     if preset.instrument:
         return preset.instrument
-    for key in ("path", "sfz_path", "sf2_path", "source"):
+    for key in _FALLBACK_PATH_KEYS:
         if preset.params.get(key):
             return str(preset.params[key])
     return None
@@ -353,22 +536,48 @@ def build_instrument_from_preset(
     preset: Preset,
     *,
     allow_custom_dsp: bool = False,
+    allow_external_paths: bool = False,
+    allowed_root: str | Path | None = None,
 ) -> Synth | DrumKit | SampleInstrument | BeatSlicer | WavetableSynth | SFZInstrument | SoundFont:
     """Instantiate a vibewhl instrument from a `Preset` (lossless for all 7 playable engines)."""
     if preset.kind == "synth":
         return Synth.from_preset(preset, allow_custom_dsp=allow_custom_dsp)
     if preset.kind == "drum_kit":
-        return DrumKit.from_preset(preset)
+        return DrumKit.from_preset(
+            preset,
+            allow_external_paths=allow_external_paths,
+            allowed_root=allowed_root,
+        )
     if preset.kind == "sampler":
-        return SampleInstrument.from_preset(preset)
+        return SampleInstrument.from_preset(
+            preset,
+            allow_external_paths=allow_external_paths,
+            allowed_root=allowed_root,
+        )
     if preset.kind == "beat_slicer":
-        return BeatSlicer.from_preset(preset)
+        return BeatSlicer.from_preset(
+            preset,
+            allow_external_paths=allow_external_paths,
+            allowed_root=allowed_root,
+        )
     if preset.kind == "wavetable":
-        return WavetableSynth.from_preset(preset)
+        return WavetableSynth.from_preset(
+            preset,
+            allow_external_paths=allow_external_paths,
+            allowed_root=allowed_root,
+        )
     if preset.kind in ("sfz", "sfz_instrument"):
-        return SFZInstrument.from_preset(preset)
+        return SFZInstrument.from_preset(
+            preset,
+            allow_external_paths=allow_external_paths,
+            allowed_root=allowed_root,
+        )
     if preset.kind == "soundfont":
-        return SoundFont.from_preset(preset)
+        return SoundFont.from_preset(
+            preset,
+            allow_external_paths=allow_external_paths,
+            allowed_root=allowed_root,
+        )
     raise ValueError(
         f"Preset kind '{preset.kind}' does not define an instrument; "
         "use pattern_from_preset() for kind='pattern'."
