@@ -47,7 +47,7 @@ vibewhl/
 ├── pyproject.toml
 ├── src/vibewhl/
 │   ├── __init__.py                 # Imports dawdreamer first; exports Session, Synth, SoundFont, SFX, FXChain, Playlist, Pattern, Section
-│   ├── cli.py                      # `vibewhl doctor`, `init`, `preview`, `fetch-assets`, `banks`, `genres`, `fetch-genre`, `sounds`, `catalog`, `analyze`, `export-dawproject`, `import-dawproject`
+│   ├── cli.py                      # `vibewhl doctor`, `init`, `render`, `preview`, `fetch-assets`, `banks`, `genres`, `fetch-genre`, `sounds`, `catalog`, `analyze`, `export-dawproject`, `import-dawproject`
 │   ├── assets.py                   # 4-step `get_assets_dir()` (`assets_dir` -> `VIBEWHL_ASSETS_DIR` -> existing `./soundbanks/` -> `platformdirs`, never `~/.cache/`) + 21 starter SFZ, 4 SF2, 69 SFZ banks
 │   ├── core/
 │   │   ├── buffer.py               # AudioBuffer validating (2, N) float32 @ 48000 Hz + resampling/channel helpers
@@ -65,9 +65,9 @@ vibewhl/
 │   │   ├── faust_synths.py         # 86 Faust synths (`SYNTH_PRESETS`: `supersaw`, `reese_bass`, `fm_bell`, `pluck`, `acid_303`, etc.; browse via `vibewhl sounds` / `vibewhl catalog`)
 │   │   └── faust_sfx.py            # 8 Faust SFX: riser, downlifter, sub_drop, impact, laser, wind, vinyl_crackle, shimmer
 │   └── fx/
-│       ├── chain.py                # Chainable Pedalboard wrapper + Faust split-band de-esser (62 cataloged FX stages)
+│       ├── chain.py                # Chainable Pedalboard wrapper + Faust split-band de-esser (110 cataloged FX stages)
 │       ├── routing.py              # DawDreamer DAG sidechain ducking, parallel saturation, dynamic vocal pocket
-│       └── master.py               # Iterative pyloudnorm LUFS + BrickwallLimiter(true_peak=True) + 4x soxr dBTP verify + 10 `MASTER_LOOKS`
+│       └── master.py               # Iterative pyloudnorm LUFS + BrickwallLimiter(true_peak=True) + 8x soxr dBTP verify + 10 `MASTER_LOOKS`
 └── tests/
     ├── test_core_fx.py
     └── test_instruments.py
@@ -78,11 +78,11 @@ vibewhl/
 ## 4. Phased Execution Plan
 
 1. **Milestone 1 — Core, FX & Session (`core/`, `fx/`):**
-   - `AudioBuffer`, `Timeline`, `NoteEvent`, `FXChain` (Pedalboard + Faust de-esser), `routing.py` (DawDreamer 4-in/2-out sidechain ducking), `master_bus` (iterative LUFS `±0.2` + `BrickwallLimiter(true_peak=True)` + `soxr` 4× `<= -1.0 dBTP`), and `Session.render()` emitting the **Render Bundle**.
+   - `AudioBuffer`, `Timeline`, `NoteEvent`, `FXChain` (Pedalboard + Faust de-esser), `routing.py` (DawDreamer 4-in/2-out sidechain ducking), `master_bus` (iterative LUFS `±0.2` + `BrickwallLimiter(true_peak=True)` + `soxr` 8× `<= -1.0 dBTP`), and `Session.render()` emitting the **Render Bundle**.
    - Gate: `uv run pytest tests/test_core_fx.py` + `uv run ruff check src tests`.
 2. **Milestone 2 — Instruments, SoundFont & Procedural SFX (`instruments/`, `assets.py`):**
    - `assets.py` resolving soundbanks via 4-step `get_assets_dir()` precedence (`assets_dir` -> `VIBEWHL_ASSETS_DIR` -> existing project-local `./soundbanks/` -> OS-standard `platformdirs` user data directory, never `~/.cache/`) plus 21 bundled offline starter `.sfz` patches, 4 GM SoundFonts, and 69 downloadable SFZ banks.
    - Vendored `py-meltysynth` SF2 renderer (`array("f")` zero-copy bridge), 86 polyphonic Faust synths (`SYNTH_PRESETS`, e.g. `supersaw`, `reese_bass`, `fm_bell`, `pluck`, `acid_303`), 35 procedural drum presets (`DRUM_PRESETS`), 10 mastering looks (`MASTER_LOOKS`), 8 genre palettes (`GENRE_PALETTES`), and 8 procedural Faust SFX (`riser`, `downlifter`, `sub_drop`, `impact`, `laser`, `wind`, `vinyl_crackle`, `shimmer`).
    - Gate: `uv run pytest tests/test_instruments.py` rendering an 8-bar arrangement mixing SF2 drums, Faust bass/lead, and a 4-bar riser.
 3. **Milestone 3 — CLI (`cli.py`):**
-   - CLI: `uv run vibewhl doctor`, `uv run vibewhl init`, `uv run vibewhl preview`, `uv run vibewhl fetch-assets`, `uv run vibewhl banks`, `uv run vibewhl genres`, `uv run vibewhl fetch-genre`, `uv run vibewhl sounds`, `uv run vibewhl catalog`, `uv run vibewhl analyze`, `uv run vibewhl export-dawproject`, `uv run vibewhl import-dawproject`.
+   - CLI: `uv run vibewhl doctor`, `uv run vibewhl init`, `uv run vibewhl render`, `uv run vibewhl preview`, `uv run vibewhl fetch-assets`, `uv run vibewhl banks`, `uv run vibewhl genres`, `uv run vibewhl fetch-genre`, `uv run vibewhl sounds`, `uv run vibewhl catalog`, `uv run vibewhl analyze`, `uv run vibewhl export-dawproject`, `uv run vibewhl import-dawproject`.

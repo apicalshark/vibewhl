@@ -17,7 +17,7 @@
 - **86 Faust DSP Synths & 8 Procedural SFX** — Polyphonic JIT-compiled Faust synthesizers (`supersaw`, `reese_bass`, `acid_303`, `fm_bell`, `pluck`, `rhodes_ep`, `cinema_braaam`, `choir_pad`, etc.) and parameterized SFX (`riser`, `downlifter`, `sub_drop`, `impact`, `laser`, `wind`, `vinyl_crackle`, `shimmer`). Browse all presets with `vibewhl sounds` or `vibewhl catalog`.
 - **SoundFont2 (`.sf2`) & Multi-Sample SFZ (`.sfz`)** — Offline `.sf2` playback via vendored MIT `py-meltysynth` (with automatic `fluidsynth` C-speed acceleration when `libfluidsynth` is present) plus a native pure-Python `.sfz` engine supporting velocity layers, round-robins, loop points, keyswitches, and CC1/CC11 expression.
 - **Bundled Offline Sound Library** — Ships with **1,014** ready-to-use bundled samples (including 764 DrumSynth `.ds` patches), **35** procedural drum presets, **4** bandlimited mipmap wavetables (`moog`, `saw`, `sqr`, `tri`), and **21** offline starter `.sfz` patches—plus CLI downloaders for **4** GM SoundFonts, **69** curated CC0/CC-BY SFZ banks, and **8** genre palettes (`vibewhl banks`, `vibewhl genres`).
-- **Console-Style Mixing, Arrangement & Mastering (`Session`)** — Full channel strips (gain, constant-power pan, M/S width, phase invert), submix `Bus`es, shared send/return Aux `Bus`es, breakpoint `AutomationLane`s, `Playlist` / `Pattern` / `Section` arrangement, `Session.inspect_text()` topology summaries, `FXChain` (62 studio FX stages across Pedalboard + Faust split-band de-esser + true-stereo `fftconvolve` convolution reverb), DawDreamer DAG `SidechainRoute` ducking, and 2-pass ITU-R BS.1770 mastering with **10** mastering looks (`±0.2 LUFS` with `BrickwallLimiter(true_peak=True)` verified via 4× `soxr` oversampling `<= -1.0 dBTP`).
+- **Console-Style Mixing, Arrangement & Mastering (`Session`)** — Full channel strips (gain, constant-power pan, M/S width, phase invert), submix `Bus`es, shared send/return Aux `Bus`es, breakpoint `AutomationLane`s, `Playlist` / `Pattern` / `Section` arrangement, `Session.inspect_text()` topology summaries, `FXChain` (110 studio FX stages across Pedalboard + Faust split-band de-esser + true-stereo `fftconvolve` convolution reverb), DawDreamer DAG `SidechainRoute` ducking, and 2-pass ITU-R BS.1770 mastering with **10** mastering looks (`±0.2 LUFS` with `BrickwallLimiter(true_peak=True)` verified via 8× `soxr` oversampling `<= -1.0 dBTP`).
 - **Music Theory, Groove & MIDI I/O** — `Key`, `Chord`, `voice_lead`, `strum_chord`, `arpeggiate`, `GrooveTemplate` (`apply_groove`), `shape_dynamics`, `.mid` import/export, and validated JSON `Preset` snapshots.
 
 ---
@@ -101,15 +101,15 @@ bass_buf = Synth("reese_bass").render(bass_notes, timeline=tl, duration_beats=16
 riser_buf = SFX.render("riser", duration_seconds=tl.beats_to_seconds(4.0))
 
 # 5. Mix, sidechain-duck pad & bass to drums, and master to -14 LUFS / -1.0 dBTP
-session.add_track("drums", drums_buf, gain_db=-1.0)
+session.add_track("drums", drums_buf, fader_db=-6.0)
 session.add_track(
     "pad",
     pad_buf,
-    gain_db=-8.0,
+    fader_db=-8.0,
     fx=FXChain().highpass(160.0).reverb(room_size=0.6, wet_level=0.25),
 )
-session.add_track("bass", bass_buf, gain_db=-6.0, fx=FXChain().lowpass(240.0))
-session.add_track("riser", riser_buf, gain_db=-10.0, offset_beats=12.0)
+session.add_track("bass", bass_buf, fader_db=-6.0, fx=FXChain().lowpass(240.0))
+session.add_track("riser", riser_buf, fader_db=-10.0, offset_beats=12.0)
 session.add_sidechain(target="pad", trigger="drums", threshold_db=-24.0, ratio=4.0)
 session.add_sidechain(target="bass", trigger="drums", threshold_db=-22.0, ratio=5.0)
 
@@ -140,17 +140,18 @@ vibewhl genres
 vibewhl catalog
 vibewhl catalog reverb
 
-# Scaffold a new project or preview/render an existing session script
-vibewhl init my_track.py
-vibewhl preview my_track.py --bars 4
+# Scaffold a starter project, render it to audio, and audition a bundled sound
+vibewhl init my_track
+vibewhl render my_track/song.py
+vibewhl preview supersaw -o preview.wav
 
-# Export or import DAWproject (.dawproject) interchange archives
-vibewhl export-dawproject my_track.py -o my_track.dawproject
-vibewhl import-dawproject my_track.dawproject -o imported_track.py
+# Export a song script to .dawproject, or import an archive and write Session inspection JSON
+vibewhl export-dawproject my_track/song.py my_track.dawproject
+vibewhl import-dawproject my_track.dawproject -o imported_session.json
 
 # Run deterministic AudioAnalyzer metering on a rendered WAV file
-vibewhl analyze outputs/quickstart/mix.wav
-vibewhl analyze outputs/quickstart/mix.wav --json -o outputs/quickstart/report.json
+vibewhl analyze my_track/outputs/mix.wav
+vibewhl analyze my_track/outputs/mix.wav --json -o my_track/outputs/report.json
 
 # Download a SoundFont2 or multi-sample SFZ bank into the resolved soundbanks directory
 vibewhl fetch-assets --soundfont generaluser-gs
@@ -178,7 +179,7 @@ Downloaded SF2 and SFZ soundbanks are pinned to immutable commit SHAs / release 
 
 - **LLVM Import Order (Linux):** `import vibewhl` imports `dawdreamer` before `librosa`/`numba` to avoid LLVM runtime symbol clashes (`SIGSEGV`) on Linux. Always import `vibewhl` (or `dawdreamer`) first when combining with `librosa`/`numba`.
 - **Buffer Contract:** Internal DSP operates on `AudioBuffer` wrapping `(2, N)` `float32` NumPy arrays at `48,000 Hz`. Use `buf.to_frames_channels()` / `AudioBuffer.from_frames_channels()` when interfacing with `(N, 2)` libraries (`soundfile`, `pyloudnorm`, `soxr`).
-- **True-Peak Mastering:** `master_bus` uses `pedalboard.BrickwallLimiter(ceiling_db=..., true_peak=True)` with an iterative `pyloudnorm` loudness loop and 4× `soxr` oversampled true-peak verification.
+- **True-Peak Mastering:** `master_bus` uses `pedalboard.BrickwallLimiter(ceiling_db=..., true_peak=True)` with an iterative `pyloudnorm` loudness loop and 8× `soxr` oversampled true-peak verification.
 
 See [`GLOSSARY.md`](GLOSSARY.md), [`SPEC.md`](SPEC.md), and [`docs/adr/`](docs/adr/) for detailed design records.
 
