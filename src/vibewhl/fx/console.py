@@ -12,6 +12,18 @@ from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.fx.oversample import oversampled_process, validate_oversample
+from vibewhl.fx.validation import (
+    MAX_THRESHOLD_DB,
+    MIN_THRESHOLD_DB,
+    validate_db,
+    validate_finite,
+    validate_hz,
+    validate_non_negative,
+    validate_positive,
+    validate_range,
+    validate_ratio,
+    validate_time,
+)
 
 
 def _biquad_peak(freq_hz: float, q: float, gain_db: float) -> np.ndarray:
@@ -151,9 +163,31 @@ def console_strip(
     guaranteed dry bypass.
     """
     factor = validate_oversample(oversample)
+    hpf_hz = validate_hz("hpf_hz", hpf_hz, allow_zero=True)
+    lpf_hz = validate_hz("lpf_hz", lpf_hz, allow_zero=False)
+    low_db = validate_db("low_db", low_db)
+    low_mid_db = validate_db("low_mid_db", low_mid_db)
+    high_mid_db = validate_db("high_mid_db", high_mid_db)
+    high_db = validate_db("high_db", high_db)
+    low_hz = validate_hz("low_hz", low_hz)
+    low_mid_hz = validate_hz("low_mid_hz", low_mid_hz)
+    high_mid_hz = validate_hz("high_mid_hz", high_mid_hz)
+    high_hz = validate_hz("high_hz", high_hz)
+    low_mid_q = validate_positive("low_mid_q", low_mid_q)
+    high_mid_q = validate_positive("high_mid_q", high_mid_q)
+    threshold_db = validate_db(
+        "threshold_db", threshold_db, min_db=MIN_THRESHOLD_DB, max_db=MAX_THRESHOLD_DB
+    )
+    ratio = validate_ratio("ratio", ratio)
+    attack_ms = validate_time("attack_ms", attack_ms, allow_zero=False, unit="ms")
+    release_ms = validate_time("release_ms", release_ms, allow_zero=False, unit="ms")
+    knee_db = validate_non_negative("knee_db", knee_db, unit="dB")
+    makeup_db = validate_db("makeup_db", makeup_db)
+    warmth = validate_finite("warmth", warmth)
+    mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
-    if float(mix) <= 0.0:
+    if mix <= 0.0:
         return AudioBuffer(buf.data.copy())
     dry = buf.data.astype(np.float64)
     x = dry.copy()

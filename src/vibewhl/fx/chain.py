@@ -43,6 +43,25 @@ from vibewhl.fx.reverb import (
     mono_below_hz,
     ping_pong_delay,
 )
+from vibewhl.fx.validation import (
+    MAX_GAIN_DB,
+    MAX_OVERSAMPLE,
+    MAX_THRESHOLD_DB,
+    MIN_GAIN_DB,
+    MIN_OVERSAMPLE,
+    MIN_THRESHOLD_DB,
+    validate_bpm,
+    validate_db,
+    validate_drive_db,
+    validate_finite,
+    validate_hz,
+    validate_int_range,
+    validate_non_negative,
+    validate_positive,
+    validate_range,
+    validate_ratio,
+    validate_time,
+)
 
 _FAUST_DE_ESSER_DSP = """
 declare name "deesser";
@@ -129,6 +148,56 @@ def _capture_plugin_config(plugin: Any) -> dict[str, Any]:
             if not attr.startswith("_") and attr not in ("is_effect", "is_instrument") and not callable(val):
                 config[attr] = val
     return config
+
+
+def _validate_plugin_param(plugin: Any, key: str, value: float) -> float:
+    """Validate a single numeric parameter update for a raw Pedalboard plugin stage."""
+    if isinstance(plugin, (HighpassFilter, LowpassFilter)):
+        if key == "cutoff_frequency_hz":
+            return validate_hz(key, value)
+    elif isinstance(plugin, (PeakFilter, LowShelfFilter, HighShelfFilter)):
+        if key == "cutoff_frequency_hz":
+            return validate_hz(key, value)
+        if key == "gain_db":
+            return validate_db(key, value)
+        if key == "q":
+            return validate_positive(key, value)
+    elif isinstance(plugin, Compressor):
+        if key == "threshold_db":
+            return validate_db(key, value, min_db=MIN_THRESHOLD_DB, max_db=MAX_THRESHOLD_DB)
+        if key == "ratio":
+            return validate_ratio(key, value)
+        if key in ("attack_ms", "release_ms"):
+            return validate_time(key, value, allow_zero=False, unit="ms")
+    elif isinstance(plugin, Distortion):
+        if key == "drive_db":
+            return validate_drive_db(key, value)
+    elif isinstance(plugin, Gain):
+        if key == "gain_db":
+            return validate_db(key, value, min_db=MIN_GAIN_DB, max_db=MAX_GAIN_DB)
+    elif isinstance(plugin, Delay):
+        if key == "delay_seconds":
+            return validate_time(key, value, allow_zero=True, unit="s")
+        if key in ("feedback", "mix"):
+            return validate_range(key, value, min_value=0.0, max_value=1.0)
+    elif isinstance(plugin, Reverb):
+        if key in ("room_size", "damping", "wet_level", "dry_level", "width"):
+            return validate_range(key, value, min_value=0.0, max_value=1.0)
+    elif isinstance(plugin, Chorus):
+        if key == "rate_hz":
+            return validate_hz(key, value, allow_zero=True)
+        if key in ("depth", "mix"):
+            return validate_range(key, value, min_value=0.0, max_value=1.0)
+    elif isinstance(plugin, Phaser):
+        if key == "rate_hz":
+            return validate_hz(key, value, allow_zero=True)
+        if key in ("depth", "mix"):
+            return validate_range(key, value, min_value=0.0, max_value=1.0)
+        if key == "feedback":
+            return validate_range(key, value, min_value=-1.0, max_value=1.0)
+    elif isinstance(plugin, PitchShift) and key == "semitones":
+        return validate_range(key, value, min_value=-72.0, max_value=72.0, unit="semitones")
+    return validate_finite(key, value)
 
 
 def _rebuild_plugin(plugin: Any, base_config: dict[str, Any], overrides: dict[str, float]) -> Any:
@@ -280,12 +349,23 @@ class FXStage:
                 f"FX stage '{self.name}' has no parameter '{param}'. "
                 f"Available: {', '.join(self.params) or '(none)'}"
             )
+        val_f = validate_finite(str(param), value)
         next_params = dict(self.params)
         self._clear_conflicting_blend_keys(next_params, key)
-        next_params[key] = self._resolve_value(str(param), key, float(value))
+        if (
+            isinstance(self.params[key], int)
+            and not isinstance(self.params[key], bool)
+            and isinstance(value, (int, np.integer))
+            and not isinstance(value, bool)
+            and not (str(param) == "sample_rate" and key == "sample_rate_div")
+        ):
+            next_params[key] = int(value)
+        else:
+            next_params[key] = self._resolve_value(str(param), key, val_f)
         if self.method_name is not None:
             processor = _build_method_processor(self.method_name, next_params)
         elif self.is_plugin:
+            _validate_plugin_param(self.processor, key, next_params[key])
             processor = _rebuild_plugin(self.processor, self.plugin_config, next_params)
             self.plugin_config = _capture_plugin_config(processor)
         else:
@@ -840,18 +920,29 @@ class FXChain:
         return self._add_parallel_stage(chains, weights, enabled=enabled, mix=mix)
 
     def highpass(self, cutoff_hz: float = 80.0) -> FXChain:
+        cutoff_hz = validate_hz("cutoff_hz", cutoff_hz)
         return self.add_plugin(HighpassFilter(cutoff_frequency_hz=cutoff_hz))
 
     def lowpass(self, cutoff_hz: float = 16000.0) -> FXChain:
+        cutoff_hz = validate_hz("cutoff_hz", cutoff_hz)
         return self.add_plugin(LowpassFilter(cutoff_frequency_hz=cutoff_hz))
 
     def peak_eq(self, cutoff_hz: float, gain_db: float, q: float = 1.0) -> FXChain:
+        cutoff_hz = validate_hz("cutoff_hz", cutoff_hz)
+        gain_db = validate_db("gain_db", gain_db)
+        q = validate_positive("q", q)
         return self.add_plugin(PeakFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q))
 
     def low_shelf(self, cutoff_hz: float, gain_db: float, q: float = 0.707) -> FXChain:
+        cutoff_hz = validate_hz("cutoff_hz", cutoff_hz)
+        gain_db = validate_db("gain_db", gain_db)
+        q = validate_positive("q", q)
         return self.add_plugin(LowShelfFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q))
 
     def high_shelf(self, cutoff_hz: float, gain_db: float, q: float = 0.707) -> FXChain:
+        cutoff_hz = validate_hz("cutoff_hz", cutoff_hz)
+        gain_db = validate_db("gain_db", gain_db)
+        q = validate_positive("q", q)
         return self.add_plugin(HighShelfFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q))
 
     def compressor(
@@ -861,6 +952,12 @@ class FXChain:
         attack_ms: float = 8.0,
         release_ms: float = 90.0,
     ) -> FXChain:
+        threshold_db = validate_db(
+            "threshold_db", threshold_db, min_db=MIN_THRESHOLD_DB, max_db=MAX_THRESHOLD_DB
+        )
+        ratio = validate_ratio("ratio", ratio)
+        attack_ms = validate_time("attack_ms", attack_ms, allow_zero=False, unit="ms")
+        release_ms = validate_time("release_ms", release_ms, allow_zero=False, unit="ms")
         return self.add_plugin(
             Compressor(
                 threshold_db=threshold_db,
@@ -974,6 +1071,9 @@ class FXChain:
         depth: float = 0.2,
         mix: float = 0.2,
     ) -> FXChain:
+        rate_hz = validate_hz("rate_hz", rate_hz, allow_zero=True)
+        depth = validate_range("depth", depth, min_value=0.0, max_value=1.0)
+        mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
         return self.add_plugin(Chorus(rate_hz=rate_hz, depth=depth, mix=mix))
 
     def delay(
@@ -982,6 +1082,9 @@ class FXChain:
         feedback: float = 0.25,
         mix: float = 0.15,
     ) -> FXChain:
+        delay_seconds = validate_time("delay_seconds", delay_seconds, allow_zero=True, unit="s")
+        feedback = validate_range("feedback", feedback, min_value=0.0, max_value=1.0)
+        mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
         return self.add_plugin(Delay(delay_seconds=delay_seconds, feedback=feedback, mix=mix))
 
     def reverb(
@@ -994,17 +1097,24 @@ class FXChain:
         *,
         mix: float | None = None,
     ) -> FXChain:
+        room_size = validate_range("room_size", room_size, min_value=0.0, max_value=1.0)
+        damping = validate_range("damping", damping, min_value=0.0, max_value=1.0)
+        width = validate_range("width", width, min_value=0.0, max_value=1.0)
         if mix is not None:
             if wet_level is not None or dry_level is not None:
                 raise ValueError(
                     "FXChain.reverb: cannot specify both 'mix' and legacy 'wet_level'/'dry_level' parameters"
                 )
-            m = float(np.clip(mix, 0.0, 1.0))
+            m = validate_range("mix", mix, min_value=0.0, max_value=1.0)
             eff_wet = m
             eff_dry = 1.0 - m
         else:
-            eff_wet = 0.25 if wet_level is None else float(wet_level)
-            eff_dry = 0.85 if dry_level is None else float(dry_level)
+            eff_wet = 0.25 if wet_level is None else validate_range(
+                "wet_level", wet_level, min_value=0.0, max_value=1.0
+            )
+            eff_dry = 0.85 if dry_level is None else validate_range(
+                "dry_level", dry_level, min_value=0.0, max_value=1.0
+            )
         return self.add_plugin(
             Reverb(
                 room_size=room_size,
@@ -1016,12 +1126,17 @@ class FXChain:
         )
 
     def distortion(self, drive_db: float = 12.0) -> FXChain:
+        drive_db = validate_drive_db("drive_db", drive_db)
         return self.add_plugin(Distortion(drive_db=drive_db))
 
     def gain(self, gain_db: float = 0.0) -> FXChain:
+        gain_db = validate_db("gain_db", gain_db, min_db=MIN_GAIN_DB, max_db=MAX_GAIN_DB)
         return self.add_plugin(Gain(gain_db=gain_db))
 
     def pitch_shift(self, semitones: float = 0.0) -> FXChain:
+        semitones = validate_range(
+            "semitones", semitones, min_value=-72.0, max_value=72.0, unit="semitones"
+        )
         return self.add_plugin(PitchShift(semitones=semitones))
 
     def de_esser(
@@ -1033,6 +1148,13 @@ class FXChain:
         release_ms: float = 40.0,
     ) -> FXChain:
         """Split-band Faust de-esser attenuating sibilance while preserving low/mid body."""
+        freq_hz = validate_hz("freq_hz", freq_hz)
+        threshold_db = validate_db(
+            "threshold_db", threshold_db, min_db=MIN_THRESHOLD_DB, max_db=MAX_THRESHOLD_DB
+        )
+        ratio = validate_ratio("ratio", ratio)
+        attack_ms = validate_time("attack_ms", attack_ms, allow_zero=False, unit="ms")
+        release_ms = validate_time("release_ms", release_ms, allow_zero=False, unit="ms")
         return self.add_stage(
             lambda b: _run_faust_de_esser(
                 b,
@@ -1065,6 +1187,18 @@ class FXChain:
             raise ValueError(
                 "FXChain.convolution_reverb: cannot specify both 'mix' and legacy 'wet'/'dry' parameters"
             )
+        hp_hz = validate_hz("hp_hz", hp_hz, allow_zero=True)
+        lp_hz = validate_hz("lp_hz", lp_hz, allow_zero=False)
+        if wet is not None:
+            wet = validate_finite("wet", wet)
+        if dry is not None:
+            dry = validate_finite("dry", dry)
+        if mix is not None:
+            mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
+        if rt60_sec is not None:
+            rt60_sec = validate_time("rt60_sec", rt60_sec, allow_zero=False, unit="s")
+        if pre_delay_ms is not None:
+            pre_delay_ms = validate_time("pre_delay_ms", pre_delay_ms, allow_zero=True, unit="ms")
         if tail_sec is not None:
             val = float(tail_sec)
             if not np.isfinite(val) or val < 0.0:
@@ -1089,10 +1223,12 @@ class FXChain:
 
     def mono_below(self, cutoff_hz: float = 120.0) -> FXChain:
         """Collapse low frequencies below `cutoff_hz` to mono for tight sub phase coherence."""
+        cutoff_hz = validate_hz("cutoff_hz", cutoff_hz)
         return self.add_stage(lambda b: mono_below_hz(b, cutoff_hz=cutoff_hz))
 
     def stereo_width(self, width: float = 1.2) -> FXChain:
         """Adjust Mid/Side stereo width (`0.0`=mono, `1.0`=original, `1.5`=wide)."""
+        width = validate_non_negative("width", width)
         return self.add_stage(lambda b: b.apply_width(width))
 
     def saturate(
@@ -1102,6 +1238,8 @@ class FXChain:
         oversample: int = 4,
     ) -> FXChain:
         """Warm analog soft-clipping saturation with dry/wet blend."""
+        drive_db = validate_drive_db("drive_db", drive_db)
+        mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
         return self.add_stage(
             lambda b: analog_saturate(b, drive_db=drive_db, mix=mix, oversample=oversample)
         )
@@ -1115,6 +1253,11 @@ class FXChain:
         lp_hz: float = 5500.0,
     ) -> FXChain:
         """Filtered stereo ping-pong delay."""
+        delay_seconds = validate_time("delay_seconds", delay_seconds, allow_zero=False, unit="s")
+        feedback = validate_range("feedback", feedback, min_value=0.0, max_value=1.0)
+        mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
+        hp_hz = validate_hz("hp_hz", hp_hz, allow_zero=True)
+        lp_hz = validate_hz("lp_hz", lp_hz, allow_zero=False)
         return self.add_stage(
             lambda b: ping_pong_delay(
                 b,
@@ -1166,6 +1309,10 @@ class FXChain:
         mix: float = 0.5,
     ) -> FXChain:
         """Sweeping notch phaser (vibewhl `phaser`)."""
+        rate_hz = validate_hz("rate_hz", rate_hz, allow_zero=True)
+        depth = validate_range("depth", depth, min_value=0.0, max_value=1.0)
+        feedback = validate_range("feedback", feedback, min_value=-1.0, max_value=1.0)
+        mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
         return self.add_plugin(Phaser(rate_hz=rate_hz, depth=depth, feedback=feedback, mix=mix))
 
     def bitcrusher(
@@ -1433,6 +1580,14 @@ class FXChain:
         pattern: Sequence[float] | None = None,
     ) -> FXChain:
         """Tempo-synced rhythmic gate/chopper."""
+        bpm = validate_bpm("bpm", bpm)
+        duty = validate_range(
+            "duty", duty, min_value=0.0, max_value=1.0, min_inclusive=False, max_inclusive=True
+        )
+        depth = validate_range("depth", depth, min_value=0.0, max_value=1.0)
+        attack_ms = validate_time("attack_ms", attack_ms, allow_zero=True, unit="ms")
+        release_ms = validate_time("release_ms", release_ms, allow_zero=True, unit="ms")
+        _ext_fx.note_value_to_seconds(note, bpm)
         return self.add_stage(
             lambda b: _ext_fx.trance_gate(
                 b,
@@ -1589,6 +1744,28 @@ class FXChain:
         """Clean-room SSL/Harrison-style channel/bus strip."""
         from vibewhl.fx.console import console_strip
 
+        hpf_hz = validate_hz("hpf_hz", hpf_hz, allow_zero=True)
+        lpf_hz = validate_hz("lpf_hz", lpf_hz, allow_zero=False)
+        low_db = validate_db("low_db", low_db)
+        low_mid_db = validate_db("low_mid_db", low_mid_db)
+        high_mid_db = validate_db("high_mid_db", high_mid_db)
+        high_db = validate_db("high_db", high_db)
+        low_hz = validate_hz("low_hz", low_hz)
+        low_mid_hz = validate_hz("low_mid_hz", low_mid_hz)
+        high_mid_hz = validate_hz("high_mid_hz", high_mid_hz)
+        high_hz = validate_hz("high_hz", high_hz)
+        low_mid_q = validate_positive("low_mid_q", low_mid_q)
+        high_mid_q = validate_positive("high_mid_q", high_mid_q)
+        threshold_db = validate_db(
+            "threshold_db", threshold_db, min_db=MIN_THRESHOLD_DB, max_db=MAX_THRESHOLD_DB
+        )
+        ratio = validate_ratio("ratio", ratio)
+        attack_ms = validate_time("attack_ms", attack_ms, allow_zero=False, unit="ms")
+        release_ms = validate_time("release_ms", release_ms, allow_zero=False, unit="ms")
+        knee_db = validate_non_negative("knee_db", knee_db, unit="dB")
+        makeup_db = validate_db("makeup_db", makeup_db)
+        warmth = validate_finite("warmth", warmth)
+
         return self.add_stage(
             lambda b: console_strip(
                 b,
@@ -1663,6 +1840,24 @@ class FXChain:
     ) -> FXChain:
         """4-band Linkwitz-Riley crossover saturator with soxr oversampling."""
         from vibewhl.fx.saturation import multiband_saturator
+
+        drive_db = validate_drive_db("drive_db", drive_db)
+        oversample = validate_int_range(
+            "oversample", oversample, min_value=MIN_OVERSAMPLE, max_value=MAX_OVERSAMPLE
+        )
+        mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
+        freqs = [
+            validate_finite(f"crossover_hz[{i}]", f, unit="Hz")
+            for i, f in enumerate(crossover_hz)
+        ]
+        if len(freqs) != 3:
+            raise ValueError(
+                f"multiband_saturator requires exactly 3 crossover frequencies, got {len(freqs)}"
+            )
+        if not (0.0 < freqs[0] < freqs[1] < freqs[2] < SAMPLE_RATE * 0.45):
+            raise ValueError(
+                f"crossover_hz must be strictly ascending below Nyquist, got {freqs}"
+            )
 
         return self.add_stage(
             lambda b: multiband_saturator(

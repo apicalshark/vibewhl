@@ -10,6 +10,13 @@ from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.faust_util import acquire_faust_engine
 from vibewhl.fx._pedalboard import run_pedalboard
 from vibewhl.fx.oversample import oversampled_process, validate_oversample
+from vibewhl.fx.validation import (
+    MAX_THRESHOLD_DB,
+    MIN_THRESHOLD_DB,
+    validate_db,
+    validate_ratio,
+    validate_time,
+)
 
 _FAUST_SIDECHAIN_DSP = """
 declare name "sidechain";
@@ -40,6 +47,12 @@ def sidechain_duck(
     release_ms: float = 120.0,
 ) -> AudioBuffer:
     """Duck `target` stereo audio using `trigger` stereo audio via a 4-in/2-out Faust DAG."""
+    threshold_db = validate_db(
+        "threshold_db", threshold_db, min_db=MIN_THRESHOLD_DB, max_db=MAX_THRESHOLD_DB
+    )
+    ratio = validate_ratio("ratio", ratio)
+    attack_ms = validate_time("attack_ms", attack_ms, allow_zero=False, unit="ms")
+    release_ms = validate_time("release_ms", release_ms, allow_zero=False, unit="ms")
     n = max(target.num_samples, trigger.num_samples)
     if n == 0:
         return AudioBuffer.silence(0)

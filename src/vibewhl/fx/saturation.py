@@ -10,6 +10,11 @@ from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.fx.oversample import oversampled_process, validate_oversample
+from vibewhl.fx.validation import (
+    validate_drive_db,
+    validate_finite,
+    validate_range,
+)
 
 
 def _lr_sos(freq_hz: float, *, high: bool) -> np.ndarray:
@@ -94,6 +99,10 @@ def _oversampled_saturate(
     oversample: int,
     auto_gain: bool,
 ) -> np.ndarray:
+    drive_db = validate_drive_db("drive_db", drive_db)
+    os_factor = validate_int_range(
+        "oversample", oversample, min_value=MIN_OVERSAMPLE, max_value=MAX_OVERSAMPLE
+    )
     n = band.shape[1]
     if n == 0:
         return band.astype(np.float32, copy=False)
@@ -134,7 +143,9 @@ def multiband_saturator(
     transistor/fuzz waveshaper at 2x-4x oversampling to suppress aliasing,
     then recombined and blended with ``mix``.
     """
+    drive_db = validate_drive_db("drive_db", drive_db)
     factor = validate_oversample(oversample)
+    mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     style_key = str(style).strip().lower()
@@ -143,7 +154,7 @@ def multiband_saturator(
         raise ValueError(
             f"Unknown multiband_saturator style '{style}'. Valid: tube, tape, transistor, fuzz"
         )
-    freqs = [float(f) for f in crossover_hz]
+    freqs = [validate_finite(f"crossover_hz[{i}]", f, unit="Hz") for i, f in enumerate(crossover_hz)]
     if len(freqs) != 3:
         raise ValueError(
             f"multiband_saturator requires exactly 3 crossover frequencies, got {len(freqs)}"
@@ -152,8 +163,10 @@ def multiband_saturator(
         raise ValueError(
             f"crossover_hz must be strictly ascending below Nyquist, got {freqs}"
         )
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
     # Explicit boundary: mix <= 0.0 is an unfiltered dry bypass.
-    if float(mix) <= 0.0:
+    if mix <= 0.0:
         return AudioBuffer(buf.data.copy())
     x = buf.data.astype(np.float64)
     bands = _split_lr4(x, crossover_hz)

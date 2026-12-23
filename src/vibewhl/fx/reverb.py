@@ -12,6 +12,13 @@ from scipy.signal import butter, lfilter, lfilter_zi, sosfilt, sosfiltfilt
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.fx.oversample import oversampled_process, validate_oversample
+from vibewhl.fx.validation import (
+    validate_drive_db,
+    validate_finite,
+    validate_hz,
+    validate_range,
+    validate_time,
+)
 
 # (rt60_sec, pre_delay_ms, er_level, damping_hz, seed)
 REVERB_PRESETS: dict[str, tuple[float, float, float, float, int]] = {
@@ -398,6 +405,18 @@ def convolve_reverb(
     zero-padded dry audio, or ``tail_sec`` to extend output by up to
     ``tail_sec`` seconds with a smooth cosine fade-out when truncated.
     """
+    hp_hz = validate_hz("hp_hz", hp_hz, allow_zero=True)
+    lp_hz = validate_hz("lp_hz", lp_hz, allow_zero=False)
+    if wet is not None:
+        wet = validate_finite("wet", wet)
+    if dry is not None:
+        dry = validate_finite("dry", dry)
+    if mix is not None:
+        mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
+    if rt60_sec is not None:
+        rt60_sec = validate_time("rt60_sec", rt60_sec, allow_zero=False, unit="s")
+    if pre_delay_ms is not None:
+        pre_delay_ms = validate_time("pre_delay_ms", pre_delay_ms, allow_zero=True, unit="ms")
     wet_eff, dry_eff = _resolve_wet_dry_mix(
         mix, wet, dry, default_wet=0.28, default_dry=1.0, fn_name="convolve_reverb"
     )
@@ -673,6 +692,11 @@ def ping_pong_delay(
     lp_hz: float = 5500.0,
 ) -> AudioBuffer:
     """Filtered stereo ping-pong delay (L -> R -> L bouncing echoes)."""
+    delay_seconds = validate_time("delay_seconds", delay_seconds, allow_zero=False, unit="s")
+    feedback = validate_range("feedback", feedback, min_value=0.0, max_value=1.0)
+    mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
+    hp_hz = validate_hz("hp_hz", hp_hz, allow_zero=True)
+    lp_hz = validate_hz("lp_hz", lp_hz, allow_zero=False)
     if buf.num_samples == 0 or mix <= 0.0:
         return AudioBuffer(buf.data.copy())
     n = buf.num_samples
@@ -726,6 +750,8 @@ def analog_saturate(
 ) -> AudioBuffer:
     """Warm analog soft-clipping saturation with automatic level compensation."""
     factor = validate_oversample(oversample)
+    drive_db = validate_drive_db("drive_db", drive_db)
+    mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
     if buf.num_samples == 0 or mix <= 0.0:
         return AudioBuffer(buf.data.copy())
     drive = float(10.0 ** (drive_db / 20.0))
