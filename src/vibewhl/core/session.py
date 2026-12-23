@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, overload
 import numpy as np
 from pydantic import BaseModel, Field, computed_field
 
+from vibewhl.core._suggestions import format_unknown_name_error
 from vibewhl.core.analysis import (
     AudioAnalysisReport,
     CurveMode,
@@ -1859,7 +1860,13 @@ class Session:
                 raise ValueError(f"Bus routing cycle detected: {src} -> {src}")
             if dst not in self.buses:
                 raise ValueError(
-                    f"Bus '{src}' routes to unknown Bus '{dst}'. Add it with add_bus() first."
+                    format_unknown_name_error(
+                        "bus",
+                        dst,
+                        ["master", *names],
+                        prefix=f"Bus '{src}' routes to unknown Bus '{dst}'.",
+                        extra_hint="Add it with add_bus() first.",
+                    )
                 )
             if dst not in adj[src]:
                 adj[src].add(dst)
@@ -1875,8 +1882,13 @@ class Session:
                     continue
                 else:
                     raise ValueError(
-                        f"Bus '{name}' sends to unknown Bus '{send.target}'. "
-                        "Add it with add_aux()/add_bus() first."
+                        format_unknown_name_error(
+                            "bus",
+                            send.target,
+                            ["master", *names],
+                            prefix=f"Bus '{name}' sends to unknown Bus '{send.target}'.",
+                            extra_hint="Add it with add_aux()/add_bus() first.",
+                        )
                     )
         # Every effective bus-to-bus send (session, track, bus routes, and AutomationClips)
         # must participate in bus ordering and cycle validation.
@@ -2339,7 +2351,11 @@ class Session:
                     report.add_error(
                         code="unknown_track_bus",
                         location=f"track:{name}.bus",
-                        message=f"Track '{name}' routes to unknown Bus '{track.bus}'.",
+                        message=format_unknown_name_error(
+                            f"Track '{name}' routes to unknown bus",
+                            track.bus,
+                            ["master", *non_aux_buses],
+                        ),
                         hint=f"Call add_bus('{track.bus}') or route to one of: {avail}.",
                     )
                 elif self.buses[track.bus].is_aux:
@@ -2348,7 +2364,7 @@ class Session:
                         code="aux_track_bus_target",
                         location=f"track:{name}.bus",
                         message=(
-                            f"Track '{name}' cannot route its main output to Aux bus "
+                            f"Track '{name}' cannot route its main output to aux bus "
                             f"'{track.bus}'."
                         ),
                         hint=(
@@ -2373,8 +2389,10 @@ class Session:
                     report.add_error(
                         code="unknown_track_send",
                         location=f"track:{name}.sends.{send.target}",
-                        message=(
-                            f"Track '{name}' sends to unknown Bus '{send.target}'."
+                        message=format_unknown_name_error(
+                            f"Track '{name}' sends to unknown bus",
+                            send.target,
+                            all_buses,
                         ),
                         hint=(
                             f"Call add_aux('{send.target}') / add_bus('{send.target}') "
@@ -2434,8 +2452,10 @@ class Session:
                     report.add_error(
                         code="unknown_bus_send",
                         location=f"bus:{b_name}.sends.{send.target}",
-                        message=(
-                            f"Bus '{b_name}' sends to unknown Bus '{send.target}'."
+                        message=format_unknown_name_error(
+                            f"Bus '{b_name}' sends to unknown Bus",
+                            send.target,
+                            ["master", *all_buses],
                         ),
                         hint=(
                             f"Call add_aux('{send.target}') / add_bus('{send.target}') "
@@ -2444,7 +2464,8 @@ class Session:
                     )
 
         # 4. Sidechain routes (unknown targets/triggers and bus-to-track sidechains)
-        valid_sc_names = ", ".join(sorted(set(all_tracks) | set(all_buses))) or "(none)"
+        sc_candidates = sorted(set(all_tracks) | set(all_buses))
+        valid_sc_names = ", ".join(sc_candidates) or "(none)"
         for idx, route in enumerate(self.sidechains):
             target_is_track = route.target in self.tracks
             target_is_bus = route.target in self.buses
@@ -2455,8 +2476,10 @@ class Session:
                 report.add_error(
                     code="unknown_sidechain_target",
                     location=f"sidechain[{idx}].target",
-                    message=(
-                        f"Sidechain route targets unknown Track/Bus '{route.target}'."
+                    message=format_unknown_name_error(
+                        "Sidechain target",
+                        route.target,
+                        sc_candidates,
                     ),
                     hint=f"Use an existing Track or Bus name: {valid_sc_names}.",
                 )
@@ -2464,8 +2487,10 @@ class Session:
                 report.add_error(
                     code="unknown_sidechain_trigger",
                     location=f"sidechain[{idx}].trigger",
-                    message=(
-                        f"Sidechain route uses unknown trigger Track/Bus '{route.trigger}'."
+                    message=format_unknown_name_error(
+                        "Sidechain trigger",
+                        route.trigger,
+                        sc_candidates,
                     ),
                     hint=f"Use an existing Track or Bus name: {valid_sc_names}.",
                 )
@@ -2474,7 +2499,7 @@ class Session:
                     code="bus_to_track_sidechain",
                     location=f"sidechain[{idx}]",
                     message=(
-                        f"Sidechain route cannot trigger Track '{route.target}' from Bus "
+                        f"Sidechain target Track '{route.target}' cannot be triggered by bus "
                         f"'{route.trigger}' because Tracks are rendered before Buses."
                     ),
                     hint=(

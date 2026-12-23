@@ -106,3 +106,16 @@ def test_load_wavetable_rejects_symlink_escaping_wavetables_dir(
     finally:
         load_wavetable.cache_clear()
 
+
+def test_resolve_sample_ambiguity_and_fuzzy_suggestions() -> None:
+    with pytest.raises(
+        ValueError, match=r"Ambiguous bundled sample 'drums/kick' matches \d+ sounds:"
+    ):
+        resolve_sample("drums/kick")
+
+    with pytest.raises(KeyError, match=r"Bundled sample 'drums/kik01' not found\..*Did you mean:.*'drums/kick01'"):
+        resolve_sample("drums/kik01")
+
+    with pytest.raises(KeyError, match=r"Bundled sample 'kik01' not found\..*Did you mean:.*'drums/kick01'"):
+        resolve_sample("kik01")
+

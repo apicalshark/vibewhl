@@ -245,3 +245,33 @@ def test_harte_lab_import_and_anime_song_structure() -> None:
     sections_full, chords_full = build_anime_structure(Key("C", "major"), form="full", modulation="pr")
     assert "ochisabi" in sections_full and "last_sabi" in sections_full
     assert len(chords_full) == 116
+
+
+def test_harmony_lookup_and_parse_error_hints() -> None:
+    from vibewhl.theory.harmony import pitch_class
+
+    with pytest.raises(ValueError, match=r"Invalid note name: 'H4'.*'C4'"):
+        note_to_midi("H4")
+
+    with pytest.raises(ValueError, match=r"Unknown pitch class: 'H'.*'C'"):
+        pitch_class("H")
+
+    with pytest.raises(ValueError, match=r"Cannot parse chord symbol: '123'.*'Cmaj7'"):
+        Chord.parse("123")
+
+    with pytest.raises(ValueError, match=r"Unsupported chord quality 'maj77'.*Did you mean:.*'maj7'"):
+        Chord.parse("Cmaj77")
+
+    with pytest.raises(ValueError, match=r"Cannot parse Harte chord symbol: 'C:'.*'C:maj'"):
+        Chord.parse("C:")
+
+    with pytest.raises(
+        ValueError, match=r"Unsupported Harte chord quality 'min77'.*Did you mean:.*'min7'"
+    ):
+        Chord.parse("C:min77")
+
+    with pytest.raises(
+        ValueError, match=r"Unsupported Harte bass degree 'b77'.*Did you mean:.*'b7'"
+    ):
+        Chord.parse("C:maj/b77")
+
