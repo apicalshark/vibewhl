@@ -7,7 +7,7 @@ from typing import Literal
 
 import numpy as np
 
-from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.timeline import Timeline
 
 CurveType = Literal["linear", "smooth", "step", "exp", "log"]
@@ -504,8 +504,19 @@ def apply_pan_curve(buf: AudioBuffer, pan_curve: np.ndarray) -> AudioBuffer:
     return AudioBuffer(np.vstack([buf.data[0] * gl, buf.data[1] * gr]).astype(np.float32))
 
 
-def apply_width_curve(buf: AudioBuffer, width_curve: np.ndarray) -> AudioBuffer:
-    """Apply a sample-rate mid/side width curve to `buf`."""
+def apply_width_curve(
+    buf: AudioBuffer,
+    width_curve: np.ndarray,
+    *,
+    mono_below_hz: float | None = None,
+) -> AudioBuffer:
+    """Apply a sample-rate mid/side width curve to `buf`.
+
+    When ``mono_below_hz`` is specified, splits the signal with a causal
+    4th-order Linkwitz-Riley (LR4) crossover at ``mono_below_hz``, sums the
+    low band to mono so sub-bass remains phase-coherent, and applies the
+    sample-rate stereo width curve only to the high band.
+    """
     if buf.num_samples == 0:
         return AudioBuffer(buf.data.copy())
     curve = np.asarray(width_curve, dtype=np.float64).reshape(-1)
@@ -514,6 +525,24 @@ def apply_width_curve(buf: AudioBuffer, width_curve: np.ndarray) -> AudioBuffer:
     if curve.size < buf.num_samples:
         curve = np.pad(curve, (0, buf.num_samples - curve.size), mode="edge")
     width = np.clip(curve[: buf.num_samples], 0.0, 2.5)
-    mid = 0.5 * (buf.data[0] + buf.data[1])
-    side = 0.5 * (buf.data[0] - buf.data[1]) * width.astype(np.float32)
-    return AudioBuffer(np.vstack([mid + side, mid - side]).astype(np.float32))
+    if mono_below_hz is None:
+        mid = 0.5 * (buf.data[0] + buf.data[1])
+        side = 0.5 * (buf.data[0] - buf.data[1]) * width.astype(np.float32)
+        return AudioBuffer(np.vstack([mid + side, mid - side]).astype(np.float32))
+
+    from scipy import signal
+
+    fc = float(np.clip(mono_below_hz, 20.0, SAMPLE_RATE * 0.45))
+    x = buf.data.astype(np.float64)
+    sos_lp = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+    sos_hp = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
+    low = signal.sosfilt(sos_lp, signal.sosfilt(sos_lp, x, axis=1), axis=1)
+    high = signal.sosfilt(sos_hp, signal.sosfilt(sos_hp, x, axis=1), axis=1)
+
+    low_mid = 0.5 * (low[0] + low[1])
+    low_mono = np.vstack([low_mid, low_mid])
+
+    hi_mid = 0.5 * (high[0] + high[1])
+    hi_side = 0.5 * (high[0] - high[1]) * width
+    hi_wide = np.vstack([hi_mid + hi_side, hi_mid - hi_side])
+    return AudioBuffer((low_mono + hi_wide).astype(np.float32))

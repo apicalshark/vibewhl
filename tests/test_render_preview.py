@@ -527,3 +527,172 @@ def test_render_preview_master_chain_and_master_look_parity(tmp_path: Path) -> N
             master=True,
             master_chain="not_a_chain",  # type: ignore[arg-type]
         )
+
+
+def test_render_preview_master_parity_with_session_render(tmp_path: Path) -> None:
+    """render_preview(master=True) matches Session.render loudness, 8x TP, and sub-bass width."""
+    from scipy import signal
+
+    from vibewhl.fx.master import (
+        MASTER_LOOKS,
+        _measure_integrated_lufs,
+        build_master_look_chain,
+    )
+
+    def _sub_width(buf: AudioBuffer) -> float:
+        sos = signal.butter(4, 120.0, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+        low = signal.sosfiltfilt(sos, buf.data.astype(np.float64), axis=1)
+        seg = low[:, 2048:-2048]
+        mid = 0.5 * (seg[0] + seg[1])
+        side = 0.5 * (seg[0] - seg[1])
+        return float(np.sqrt(np.mean(side**2))) / (float(np.sqrt(np.mean(mid**2))) + 1e-12)
+
+    session = Session(bpm=120.0, bars=2.0, master_width=1.4, master_gain_db=2.5)
+    n = session.total_samples
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    left = (
+        0.24 * np.sin(2.0 * np.pi * 55.0 * t)
+        + 0.14 * np.sin(2.0 * np.pi * 330.0 * t)
+        + 0.10 * np.sin(2.0 * np.pi * 3200.0 * t)
+    ).astype(np.float32)
+    right = (
+        0.24 * np.sin(2.0 * np.pi * 55.0 * t + 0.5)
+        + 0.14 * np.sin(2.0 * np.pi * 392.0 * t)
+        + 0.10 * np.sin(2.0 * np.pi * 3600.0 * t)
+    ).astype(np.float32)
+    session.add_track("mix", AudioBuffer(np.vstack([left, right])))
+    post_fx = FXChain().gain(1.5)
+
+    # 1. Parity with master_look="warm_tape" + master_width + master_gain_db + post_master_fx
+    bundle = session.render(
+        tmp_path / "full_look",
+        target_lufs=-10.5,
+        ceiling_dbtp=-1.0,
+        master_look="warm_tape",
+        post_master_fx=post_fx,
+    )
+    prev = session.render_preview(
+        master=True,
+        preroll_beats=0.0,
+        target_lufs=-10.5,
+        ceiling_dbtp=-1.0,
+        master_look="warm_tape",
+        post_master_fx=post_fx,
+    )
+
+    lufs_render = _measure_integrated_lufs(bundle.mix)
+    lufs_prev = _measure_integrated_lufs(prev.audio)
+    tp_render = measure_true_peak_dbtp(bundle.mix, oversample=8, quality="VHQ")
+    tp_prev = measure_true_peak_dbtp(prev.audio, oversample=8, quality="VHQ")
+
+    assert abs(lufs_prev - (-10.5)) <= 0.15
+    assert tp_prev <= -1.0
+    assert abs(lufs_prev - lufs_render) <= 1e-3
+    assert abs(tp_prev - tp_render) <= 1e-3
+    assert abs(_sub_width(prev.audio) - _sub_width(bundle.mix)) <= 1e-3
+    assert _sub_width(prev.audio) < 0.05
+
+    # 2. Parity with master_chain=FXChain and master_look=FXChain / MasterLook
+    custom_chain = build_master_look_chain(MASTER_LOOKS["punchy"])
+    bundle_chain = session.render(
+        tmp_path / "full_chain",
+        target_lufs=-11.0,
+        ceiling_dbtp=-1.0,
+        master_chain=custom_chain,
+        post_master_fx=post_fx,
+    )
+    prev_chain = session.render_preview(
+        master=True,
+        preroll_beats=0.0,
+        target_lufs=-11.0,
+        ceiling_dbtp=-1.0,
+        master_chain=custom_chain,
+        post_master_fx=post_fx,
+    )
+    prev_look_chain = session.render_preview(
+        master=True,
+        preroll_beats=0.0,
+        target_lufs=-11.0,
+        ceiling_dbtp=-1.0,
+        master_look=custom_chain,
+        post_master_fx=post_fx,
+    )
+    prev_look_obj = session.render_preview(
+        master=True,
+        preroll_beats=0.0,
+        target_lufs=-11.0,
+        ceiling_dbtp=-1.0,
+        master_look=MASTER_LOOKS["punchy"],
+        post_master_fx=post_fx,
+    )
+
+    assert np.allclose(prev_chain.audio.data, bundle_chain.mix.data, atol=1e-5)
+    assert np.allclose(prev_look_chain.audio.data, bundle_chain.mix.data, atol=1e-5)
+    assert abs(_measure_integrated_lufs(prev_look_obj.audio) - (-11.0)) <= 0.15
+    assert measure_true_peak_dbtp(prev_look_obj.audio, oversample=8, quality="VHQ") <= -1.0
+
+    # Passing both master_look and master_chain raises ValueError
+    with pytest.raises(ValueError, match="not both"):
+        session.render_preview(
+            master=True,
+            master_look="warm_tape",
+            master_chain=custom_chain,
+        )
+
+
+def test_render_preview_master_window_sliced_modulations() -> None:
+    """render_preview(master=True) applies window-sliced master.gain_db, master.width, and post_master FX modulations."""
+    from vibewhl.fx.master import _measure_integrated_lufs
+
+    sess = Session(bpm=120.0, bars=4.0)
+    n = sess.total_samples
+    t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
+    left = (
+        0.22 * np.sin(2.0 * np.pi * 300.0 * t) + 0.18 * np.sin(2.0 * np.pi * 5000.0 * t)
+    ).astype(np.float32)
+    right = (
+        0.22 * np.sin(2.0 * np.pi * 360.0 * t) + 0.18 * np.sin(2.0 * np.pi * 5500.0 * t)
+    ).astype(np.float32)
+    sess.add_track("synth", AudioBuffer(np.vstack([left, right])))
+    sess.post_master_fx = FXChain().lowpass(8000.0)
+
+    # Modulations span bars 1..3 (beats 4..12)
+    sess.add_modulation(
+        "master.gain_db",
+        AutomationLane.from_pairs([(4.0, -8.0), (12.0, 4.0)]),
+        mode="replace",
+    )
+    sess.add_modulation(
+        "master.width",
+        AutomationLane.from_pairs([(4.0, 0.0), (12.0, 1.8)]),
+        mode="replace",
+    )
+    sess.add_modulation(
+        "post_master.fx:0.cutoff_hz",
+        AutomationLane.from_pairs([(4.0, 600.0), (12.0, 12000.0)]),
+        mode="replace",
+    )
+
+    prev = sess.render_preview(
+        bars=(1, 3),
+        preroll_beats=2.0,
+        master=True,
+        target_lufs=-11.0,
+        ceiling_dbtp=-1.0,
+    )
+    assert measure_true_peak_dbtp(prev.audio, oversample=8, quality="VHQ") <= -1.0
+    assert abs(_measure_integrated_lufs(prev.audio) - (-11.0)) <= 0.15
+
+    m = prev.audio.num_samples
+    q1 = prev.audio.data[:, int(0.05 * m) : int(0.25 * m)]
+    q4 = prev.audio.data[:, int(0.75 * m) : int(0.95 * m)]
+
+    rms_q1 = float(np.sqrt(np.mean(q1**2)))
+    rms_q4 = float(np.sqrt(np.mean(q4**2)))
+    assert rms_q4 > rms_q1 * 1.8
+
+    side_q1 = float(np.sqrt(np.mean((0.5 * (q1[0] - q1[1])) ** 2)))
+    mid_q1 = float(np.sqrt(np.mean((0.5 * (q1[0] + q1[1])) ** 2))) + 1e-12
+    side_q4 = float(np.sqrt(np.mean((0.5 * (q4[0] - q4[1])) ** 2)))
+    mid_q4 = float(np.sqrt(np.mean((0.5 * (q4[0] + q4[1])) ** 2))) + 1e-12
+    assert (side_q4 / mid_q4) > (side_q1 / mid_q1) * 3.0
