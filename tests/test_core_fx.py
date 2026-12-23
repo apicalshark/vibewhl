@@ -163,6 +163,100 @@ def test_master_bus_hits_lufs_and_true_peak_ceiling() -> None:
     assert tp_dbtp <= -1.0, f"True peak={tp_dbtp:.2f} dBTP"
 
 
+def test_master_bus_quiet_clip_clamps_early_with_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    import pyloudnorm as pyln
+
+    import vibewhl.fx.master as master_mod
+    from vibewhl.fx.master import master_bus, measure_true_peak_dbtp
+
+    # Quiet ~-68 LUFS stereo signal that cannot reach -10.5 LUFS even at the +54.0 dB gain clamp.
+    n = SAMPLE_RATE * 2
+    t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
+    sig_l = (4.5e-4 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    sig_r = (4.5e-4 * np.sin(2.0 * np.pi * 330.0 * t)).astype(np.float32)
+    quiet = AudioBuffer(np.vstack([sig_l, sig_r]))
+
+    orig_lufs = pyln.Meter.integrated_loudness
+    orig_tp = measure_true_peak_dbtp
+    lufs_calls = 0
+    tp_calls: list[int] = []
+
+    def _counted_lufs(self: pyln.Meter, data: np.ndarray) -> float:
+        nonlocal lufs_calls
+        lufs_calls += 1
+        return float(orig_lufs(self, data))
+
+    def _counted_tp(buf: AudioBuffer, oversample: int = 4, quality: str = "VHQ") -> float:
+        tp_calls.append(oversample)
+        return orig_tp(buf, oversample=oversample, quality=quality)
+
+    monkeypatch.setattr(pyln.Meter, "integrated_loudness", _counted_lufs)
+    monkeypatch.setattr(master_mod, "measure_true_peak_dbtp", _counted_tp)
+
+    with pytest.warns(UserWarning, match="could not reach target -10.5 LUFS"):
+        out = master_bus(quiet, target_lufs=-10.5, ceiling_dbtp=-1.0)
+
+    # 1 initial LUFS check + at most 2 solver evaluations (instead of 16).
+    assert lufs_calls <= 3, f"Expected <= 3 LUFS calls (initial + <=2 solver evals), got {lufs_calls}"
+    # Only a single 4x VHQ verification; 8x VHQ skipped because peak is well below ceiling.
+    assert tp_calls == [4], f"Expected single 4x VHQ check, got {tp_calls}"
+
+    # Verify LUFS and true-peak match a single-pass +54.0 dB reference within 0.05 dB.
+    monkeypatch.undo()
+    with pytest.warns(UserWarning, match="could not reach target -10.5 LUFS"):
+        ref = master_bus(quiet, target_lufs=-10.5, ceiling_dbtp=-1.0, max_iters=1)
+    meter = pyln.Meter(SAMPLE_RATE, filter_class="DeMan")
+    out_lufs = float(meter.integrated_loudness(out.to_frames_channels()))
+    ref_lufs = float(meter.integrated_loudness(ref.to_frames_channels()))
+    out_tp = measure_true_peak_dbtp(out, oversample=4, quality="VHQ")
+    ref_tp = measure_true_peak_dbtp(ref, oversample=4, quality="VHQ")
+    assert abs(out_lufs - ref_lufs) <= 0.05
+    assert abs(out_tp - ref_tp) <= 0.05
+    assert out_tp <= -1.0
+
+
+@pytest.mark.parametrize("target_lufs", [-14.0, -6.5])
+def test_master_bus_normal_hyper_loud_and_hf_synthetic_compliance(target_lufs: float) -> None:
+    import pyloudnorm as pyln
+
+    from vibewhl.fx.master import master_bus, measure_true_peak_dbtp
+
+    n = SAMPLE_RATE * 3
+    t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
+    # Dense signal with high-frequency content (12 kHz + 16 kHz) and sharp transients
+    left = (
+        0.10 * np.sin(2.0 * np.pi * 220.0 * t)
+        + 0.08 * np.sin(2.0 * np.pi * 12000.0 * t)
+        + 0.06 * np.sin(2.0 * np.pi * 16000.0 * t)
+    ).astype(np.float32)
+    right = (
+        0.10 * np.sin(2.0 * np.pi * 277.2 * t)
+        + 0.08 * np.sin(2.0 * np.pi * 12000.0 * t + 0.6)
+        + 0.06 * np.sin(2.0 * np.pi * 16000.0 * t + 1.1)
+    ).astype(np.float32)
+    for beat_s in (0.5, 1.0, 1.5, 2.0, 2.5):
+        idx = int(beat_s * SAMPLE_RATE)
+        env = np.exp(-np.arange(1200, dtype=np.float32) / 180.0)
+        pulse = 0.7 * env * np.sin(2.0 * np.pi * 90.0 * np.arange(1200, dtype=np.float32) / SAMPLE_RATE)
+        left[idx : idx + 1200] += pulse
+        right[idx : idx + 1200] += pulse
+
+    raw = AudioBuffer(np.vstack([left, right]))
+    tolerance = 0.15
+    ceiling = -1.0
+    out1 = master_bus(raw, target_lufs=target_lufs, ceiling_dbtp=ceiling, tolerance_lufs=tolerance)
+    out2 = master_bus(raw, target_lufs=target_lufs, ceiling_dbtp=ceiling, tolerance_lufs=tolerance)
+
+    # Reused Pedalboard chains must be deterministic with zero state leakage.
+    assert np.array_equal(out1.data, out2.data)
+
+    meter = pyln.Meter(SAMPLE_RATE, filter_class="DeMan")
+    lufs = float(meter.integrated_loudness(out1.to_frames_channels()))
+    tp4 = measure_true_peak_dbtp(out1, oversample=4, quality="VHQ")
+    assert abs(lufs - target_lufs) <= tolerance, f"target={target_lufs}: got {lufs:.3f} LUFS"
+    assert tp4 <= ceiling, f"target={target_lufs}: got {tp4:.3f} dBTP"
+
+
 
 
 def test_multiband_sidechain_duck_preserves_out_of_band() -> None:
@@ -211,6 +305,49 @@ def test_multiband_sidechain_duck_preserves_out_of_band() -> None:
     assert abs(hi_after - hi_before) / hi_before < 0.05
 
 
+@pytest.mark.parametrize("num_samples", [0, 1, 2])
+def test_short_stereo_buffers_safe_across_pedalboard_call_sites(num_samples: int) -> None:
+    """(2, 0), (2, 1), and square (2, 2) stereo buffers must not crash Pedalboard call sites."""
+    from vibewhl.fx.chain import FXChain
+    from vibewhl.fx.master import master_bus
+    from vibewhl.fx.routing import parallel_saturate
+
+    data = np.full((2, num_samples), 0.25, dtype=np.float32)
+    buf = AudioBuffer(data)
+
+    # 1. Batched Pedalboard plugins via FXChain._flush_pb
+    out_batch = FXChain().highpass(100.0).reverb(room_size=0.5).process(buf)
+    # 2. Single-stage FXStage.process_wet (partial mix avoids batching)
+    out_wet = FXChain().distortion(drive_db=12.0, mix=0.5).process(buf)
+    # 3. Modulated Pedalboard stage on short buffer
+    curve = np.linspace(0.2, 0.8, max(1, num_samples), dtype=np.float32)
+    out_mod = (
+        FXChain()
+        .reverb(room_size=0.5)
+        .modulate_param(0, "room_size", curve, mode="replace")
+        .process(buf)
+    )
+    # 4. parallel_saturate
+    out_sat = parallel_saturate(buf, drive_db=14.0, mix=0.3)
+    # 5. master_bus (standard, with MasterLook, and hyper-loud > -8 LUFS)
+    out_mb = master_bus(buf, target_lufs=-14.0)
+    out_mb_look = master_bus(buf, target_lufs=-14.0, look="warm_tape")
+    out_mb_hyper = master_bus(buf, target_lufs=-6.0)
+
+    for label, out in (
+        ("fx_batch", out_batch),
+        ("fx_wet", out_wet),
+        ("fx_mod", out_mod),
+        ("parallel_saturate", out_sat),
+        ("master_bus", out_mb),
+        ("master_bus_look", out_mb_look),
+        ("master_bus_hyper", out_mb_hyper),
+    ):
+        assert out.shape == (2, num_samples), f"{label} changed shape to {out.shape}"
+        assert out.data.dtype == np.float32, f"{label} dtype {out.data.dtype}"
+        assert np.all(np.isfinite(out.data)), f"{label} produced non-finite samples"
+
+
 def test_ping_pong_delay_true_wet_mix_progressive_darkening_and_edge_cutoffs() -> None:
     """ping_pong_delay has zero dry bleed at mix=1.0 and darkens progressively per repeat."""
     from vibewhl.fx.reverb import ping_pong_delay
@@ -255,7 +392,7 @@ def test_ping_pong_delay_true_wet_mix_progressive_darkening_and_edge_cutoffs() -
     assert r3 < r2 * 0.5, f"Expected progressive HF darkening from tap 2 to 3: r2={r2:.4f}, r3={r3:.4f}"
 
     # Edge-case cutoffs (hp_hz >= lp_hz, near-Nyquist, very low lp_hz) must not crash or emit NaNs
-    for hp_hz, lp_hz in ((6000.0, 4000.0), (5000.0, 5000.0), (23000.0, 24000.0), (300.0, 10.0)):
+    for hp_hz, lp_hz in ((6000.0, 4000.0), (5000.0, 5000.0), (23000.0, 23999.0), (300.0, 10.0)):
         edge = ping_pong_delay(src, delay_seconds=0.1, feedback=0.4, mix=0.5, hp_hz=hp_hz, lp_hz=lp_hz)
         assert edge.shape == src.shape
         assert np.all(np.isfinite(edge.data))

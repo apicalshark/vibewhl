@@ -9,11 +9,61 @@ from pathlib import Path
 
 import mido
 
-from vibewhl.core.timeline import NoteEvent, Timeline
+from vibewhl.core.meter import VALID_DENOMINATORS, MeterChange, MeterMap
+from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 
 _MIDI_TEMPO_MIN_US = 1
 _MIDI_TEMPO_MAX_US = 0xFFFFFF  # 24-bit Standard MIDI set_tempo max (~3.576 BPM)
 _MAX_MIDI_TEMPO_EVENTS = 100_000
+_SORTED_VALID_DENOMINATORS = tuple(sorted(VALID_DENOMINATORS))
+_PITCHWHEEL_MIN = -8192
+_PITCHWHEEL_MAX = 8191
+
+
+@dataclass(frozen=True)
+class ProgramChangeEvent:
+    """A timed MIDI Program Change event (patch/instrument selection)."""
+
+    program: int
+    beat: float = 0.0
+    channel: int = 0
+
+    def __post_init__(self) -> None:
+        program = int(self.program)
+        beat = float(self.beat)
+        channel = int(self.channel)
+        if not (0 <= program <= 127):
+            raise ValueError(f"MIDI program must be in 0..127, got {self.program!r}")
+        if not math.isfinite(beat) or beat < 0.0:
+            raise ValueError(
+                f"ProgramChangeEvent beat must be finite and >= 0, got {self.beat!r}"
+            )
+        if not (0 <= channel <= 15):
+            raise ValueError(f"MIDI channel must be in 0..15, got {self.channel!r}")
+        object.__setattr__(self, "program", program)
+        object.__setattr__(self, "beat", beat)
+        object.__setattr__(self, "channel", channel)
+
+
+@dataclass(frozen=True)
+class KeySignatureEvent:
+    """A timed MIDI Key Signature meta-event (e.g. ``'C'``, ``'Am'``, ``'F#m'``)."""
+
+    key: str
+    beat: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.key, str) or not self.key.strip():
+            raise ValueError(
+                f"KeySignatureEvent key must be a non-empty string, got {self.key!r}"
+            )
+        beat = float(self.beat)
+        if not math.isfinite(beat) or beat < 0.0:
+            raise ValueError(
+                f"KeySignatureEvent beat must be finite and >= 0, got {self.beat!r}"
+            )
+        object.__setattr__(self, "key", self.key.strip())
+        object.__setattr__(self, "beat", beat)
 
 
 def _bpm_to_midi_tempo(bpm: float) -> int:
@@ -41,6 +91,141 @@ def _bpm_to_midi_tempo(bpm: float) -> int:
     return tempo_us
 
 
+def _midi_pitchwheel_to_semitones(pitch: int, bend_range: float) -> float:
+    """Convert signed 14-bit MIDI pitchwheel value [-8192, 8191] to semitones."""
+    p = max(_PITCHWHEEL_MIN, min(_PITCHWHEEL_MAX, int(pitch)))
+    norm = p / 8191.0 if p >= 0 else p / 8192.0
+    return norm * bend_range
+
+
+def _semitones_to_midi_pitchwheel(semitones: float, bend_range: float) -> int:
+    """Convert semitones to signed 14-bit MIDI pitchwheel value clamped to [-8192, 8191]."""
+    if not math.isfinite(semitones):
+        raise ValueError(f"PitchBendEvent semitones must be finite, got {semitones!r}")
+    if not math.isfinite(bend_range) or bend_range <= 0.0:
+        raise ValueError(
+            f"PitchBendEvent bend_range must be finite and > 0, got {bend_range!r}"
+        )
+    norm = semitones / bend_range
+    raw = round(norm * 8191.0) if norm >= 0.0 else round(norm * 8192.0)
+    return max(_PITCHWHEEL_MIN, min(_PITCHWHEEL_MAX, int(raw)))
+
+
+def _normalize_meter_pair(
+    numerator: int,
+    denominator: int,
+    *,
+    beat: float,
+    strict_meter: bool,
+) -> tuple[int, int]:
+    """Validate (or safely fall back) a MIDI time signature numerator/denominator pair."""
+    num = int(numerator)
+    den = int(denominator)
+    if num < 1 or den not in VALID_DENOMINATORS:
+        if strict_meter:
+            raise ValueError(
+                f"Unsupported MIDI time signature {num}/{den} at beat {beat:.3f}; "
+                f"numerator must be >= 1 and denominator must be in {list(_SORTED_VALID_DENOMINATORS)}"
+            )
+        num = max(1, num)
+        if den <= 0:
+            den = 4
+        else:
+            den = min(_SORTED_VALID_DENOMINATORS, key=lambda d: abs(d - den))
+    return num, den
+
+
+def _midi_time_signatures_to_meter_map(
+    raw_meters: list[tuple[int, int, float, int, int]],
+    *,
+    strict_meter: bool = True,
+) -> tuple[int, MeterMap | None]:
+    """Reconstruct `(initial_beats_per_bar, MeterMap)` from MIDI `time_signature` messages.
+
+    Mid-bar `time_signature` meta-messages snap deterministically to the nearest bar
+    boundary; if multiple changes snap to the same bar, the later message wins without
+    raising duplicate-bar `MeterMap` validation errors.
+    """
+    if not raw_meters:
+        return 4, None
+
+    raw_meters.sort(key=lambda item: (item[0], item[1]))
+    deduped: list[tuple[int, float, int, int]] = []
+    for tick, _, beat, num, den in raw_meters:
+        v_num, v_den = _normalize_meter_pair(
+            num, den, beat=beat, strict_meter=strict_meter
+        )
+        if deduped and deduped[-1][0] == tick:
+            deduped[-1] = (tick, beat, v_num, v_den)
+        else:
+            deduped.append((tick, beat, v_num, v_den))
+
+    first_tick, _first_beat, first_num, first_den = deduped[0]
+    changes_by_bar: dict[int, MeterChange] = {}
+    if first_tick == 0:
+        initial_numerator = first_num
+        current_bar = 0
+        current_beat = 0.0
+        current_bpb = first_num * (4.0 / first_den)
+        changes_by_bar[0] = MeterChange(bar=0, numerator=first_num, denominator=first_den)
+        remaining = deduped[1:]
+    else:
+        initial_numerator = 4
+        current_bar = 0
+        current_beat = 0.0
+        current_bpb = 4.0
+        changes_by_bar[0] = MeterChange(bar=0, numerator=4, denominator=4)
+        remaining = deduped
+
+    for _, beat, num, den in remaining:
+        delta_beats = max(0.0, beat - current_beat)
+        bars_elapsed = max(0, round(delta_beats / current_bpb))
+        target_bar = current_bar + bars_elapsed
+        changes_by_bar[target_bar] = MeterChange(
+            bar=target_bar, numerator=num, denominator=den
+        )
+        if target_bar == 0:
+            initial_numerator = num
+        current_bar = target_bar
+        current_beat = beat
+        current_bpb = num * (4.0 / den)
+
+    ordered = tuple(changes_by_bar[b] for b in sorted(changes_by_bar))
+    return initial_numerator, MeterMap(changes=ordered)
+
+
+def _coerce_program_change(
+    item: ProgramChangeEvent | tuple[float, int] | tuple[float, int, int],
+) -> ProgramChangeEvent:
+    if isinstance(item, ProgramChangeEvent):
+        return item
+    if isinstance(item, tuple):
+        if len(item) == 2:
+            beat, program = item
+            return ProgramChangeEvent(program=int(program), beat=float(beat), channel=0)
+        if len(item) == 3:
+            beat, program, channel = item
+            return ProgramChangeEvent(
+                program=int(program), beat=float(beat), channel=int(channel)
+            )
+    raise TypeError(
+        f"Expected ProgramChangeEvent or (beat, program[, channel]) tuple, got {item!r}"
+    )
+
+
+def _coerce_key_signature(
+    item: KeySignatureEvent | tuple[float, str],
+) -> KeySignatureEvent:
+    if isinstance(item, KeySignatureEvent):
+        return item
+    if isinstance(item, tuple) and len(item) == 2:
+        beat, key = item
+        return KeySignatureEvent(key=str(key), beat=float(beat))
+    raise TypeError(
+        f"Expected KeySignatureEvent or (beat, key) tuple, got {item!r}"
+    )
+
+
 @dataclass(frozen=True)
 class MidiData:
     """Parsed MIDI file content mapped to vibewhl musical beats."""
@@ -49,13 +234,19 @@ class MidiData:
     beats_per_bar: int
     tracks: dict[str, list[NoteEvent]]
     tempo_points: list[tuple[float, float]] = field(default_factory=list)
+    cc_events: dict[str, list[CCEvent]] = field(default_factory=dict)
+    pitch_bends: dict[str, list[PitchBendEvent]] = field(default_factory=dict)
+    program_changes: dict[str, list[ProgramChangeEvent]] = field(default_factory=dict)
+    key_signatures: list[KeySignatureEvent] = field(default_factory=list)
+    meter_map: MeterMap | None = None
 
     def to_timeline(self) -> Timeline:
-        """Build a `Timeline` preserving imported stepwise tempo changes."""
+        """Build a `Timeline` preserving imported stepwise tempo and meter changes."""
         return Timeline(
             bpm=self.bpm,
             beats_per_bar=self.beats_per_bar,
             tempo_points=list(self.tempo_points),
+            meter_map=self.meter_map,
         )
 
 
@@ -157,30 +348,76 @@ def _timeline_points_to_midi_tempos(
     return discrete
 
 
-def import_midi(path: str | Path) -> MidiData:
-    """Import a Standard MIDI File (`.mid`) into per-track `NoteEvent` lists."""
+def import_midi(
+    path: str | Path,
+    *,
+    bend_range: float = 2.0,
+    strict_meter: bool = True,
+) -> MidiData:
+    """Import a Standard MIDI File (`.mid`) into per-track note, expression, and meter data.
+
+    Parameters
+    ----------
+    path:
+        Path to the `.mid` file.
+    bend_range:
+        Pitch-bend range in semitones used to convert 14-bit MIDI `pitchwheel` values
+        into `PitchBendEvent.semitones` (default ``2.0``).
+    strict_meter:
+        When ``True`` (default), unsupported MIDI time-signature denominators outside
+        ``{1, 2, 4, 8, 16, 32}`` raise ``ValueError``. When ``False``, invalid values
+        fall back safely to the nearest supported denominator.
+    """
+    bend_range_f = float(bend_range)
+    if not math.isfinite(bend_range_f) or bend_range_f <= 0.0:
+        raise ValueError(f"bend_range must be finite and positive, got {bend_range!r}")
+
     mid = mido.MidiFile(str(path))
     tpb = max(1, int(mid.ticks_per_beat))
-    beats_per_bar = 4
     raw_tempos: list[tuple[int, int, float, float]] = []
+    raw_meters: list[tuple[int, int, float, int, int]] = []
+    raw_keys: list[tuple[int, int, float, str]] = []
     tempo_seq = 0
+    meter_seq = 0
+    key_seq = 0
+
     tracks: dict[str, list[NoteEvent]] = {}
+    cc_events: dict[str, list[CCEvent]] = {}
+    pitch_bends: dict[str, list[PitchBendEvent]] = {}
+    program_changes: dict[str, list[ProgramChangeEvent]] = {}
 
     for idx, track in enumerate(mid.tracks):
         abs_ticks = 0
         track_name = f"track_{idx}"
         active: dict[tuple[int, int], tuple[float, int]] = {}
         notes: list[NoteEvent] = []
+        track_cc: list[CCEvent] = []
+        track_bends: list[PitchBendEvent] = []
+        track_programs: list[ProgramChangeEvent] = []
 
         for msg in track:
             abs_ticks += int(msg.time)
             beat = abs_ticks / float(tpb)
             if msg.is_meta:
                 if msg.type == "set_tempo":
-                    raw_tempos.append((abs_ticks, tempo_seq, beat, float(mido.tempo2bpm(msg.tempo))))
+                    raw_tempos.append(
+                        (abs_ticks, tempo_seq, beat, float(mido.tempo2bpm(msg.tempo)))
+                    )
                     tempo_seq += 1
                 elif msg.type == "time_signature":
-                    beats_per_bar = int(msg.numerator)
+                    raw_meters.append(
+                        (
+                            abs_ticks,
+                            meter_seq,
+                            beat,
+                            int(msg.numerator),
+                            int(msg.denominator),
+                        )
+                    )
+                    meter_seq += 1
+                elif msg.type == "key_signature":
+                    raw_keys.append((abs_ticks, key_seq, beat, str(msg.key)))
+                    key_seq += 1
                 elif msg.type == "track_name" and msg.name.strip():
                     track_name = msg.name.strip()
                 continue
@@ -201,18 +438,89 @@ def import_midi(path: str | Path) -> MidiData:
                             channel=key[0],
                         )
                     )
+            elif msg.type == "control_change":
+                track_cc.append(
+                    CCEvent(
+                        controller=int(msg.control),
+                        value=int(msg.value),
+                        beat=beat,
+                        channel=int(msg.channel),
+                    )
+                )
+            elif msg.type == "pitchwheel":
+                track_bends.append(
+                    PitchBendEvent(
+                        semitones=_midi_pitchwheel_to_semitones(
+                            int(msg.pitch), bend_range_f
+                        ),
+                        beat=beat,
+                        channel=int(msg.channel),
+                        bend_range=bend_range_f,
+                    )
+                )
+            elif msg.type == "program_change":
+                track_programs.append(
+                    ProgramChangeEvent(
+                        program=int(msg.program),
+                        beat=beat,
+                        channel=int(msg.channel),
+                    )
+                )
 
-        if notes:
-            notes.sort(key=lambda n: (n.start_beat, n.pitch))
+        if notes or track_cc or track_bends or track_programs:
+            notes.sort(key=lambda n: (n.start_beat, n.pitch, n.channel))
             final_name = track_name
             suffix = 1
             while final_name in tracks:
                 suffix += 1
                 final_name = f"{track_name}_{suffix}"
             tracks[final_name] = notes
+            if track_cc:
+                track_cc.sort(key=lambda e: (e.beat, e.channel, e.controller))
+                cc_events[final_name] = track_cc
+            if track_bends:
+                track_bends.sort(key=lambda e: (e.beat, e.channel))
+                pitch_bends[final_name] = track_bends
+            if track_programs:
+                track_programs.sort(key=lambda e: (e.beat, e.channel, e.program))
+                program_changes[final_name] = track_programs
 
     bpm, tempo_points = _midi_tempo_steps_to_timeline_points(raw_tempos)
-    return MidiData(bpm=bpm, beats_per_bar=beats_per_bar, tracks=tracks, tempo_points=tempo_points)
+    beats_per_bar, meter_map = _midi_time_signatures_to_meter_map(
+        raw_meters, strict_meter=strict_meter
+    )
+
+    raw_keys.sort(key=lambda item: (item[0], item[1]))
+    deduped_keys: list[tuple[int, float, str]] = []
+    for tick, _, beat, key_str in raw_keys:
+        if deduped_keys and deduped_keys[-1][0] == tick:
+            deduped_keys[-1] = (tick, beat, key_str)
+        else:
+            deduped_keys.append((tick, beat, key_str))
+    key_signatures = [KeySignatureEvent(key=k, beat=b) for _, b, k in deduped_keys]
+
+    return MidiData(
+        bpm=bpm,
+        beats_per_bar=beats_per_bar,
+        tracks=tracks,
+        tempo_points=tempo_points,
+        cc_events=cc_events,
+        pitch_bends=pitch_bends,
+        program_changes=program_changes,
+        key_signatures=key_signatures,
+        meter_map=meter_map,
+    )
+
+
+def _normalize_per_track_events(
+    events: Mapping[str, Sequence] | Sequence | None,
+    default_track: str,
+) -> dict[str, list]:
+    if events is None:
+        return {}
+    if isinstance(events, Mapping):
+        return {str(k): list(v) for k, v in events.items()}
+    return {default_track: list(events)}
 
 
 def export_midi(
@@ -224,24 +532,98 @@ def export_midi(
     ticks_per_beat: int = 480,
     tempo_points: Sequence[tuple[float, float]] | None = None,
     tempo_step_beats: float = 0.25,
+    cc_events: Mapping[str, Sequence[CCEvent]] | Sequence[CCEvent] | None = None,
+    pitch_bends: Mapping[str, Sequence[PitchBendEvent]]
+    | Sequence[PitchBendEvent]
+    | None = None,
+    program_changes: Mapping[
+        str,
+        Sequence[ProgramChangeEvent | tuple[float, int] | tuple[float, int, int]],
+    ]
+    | Sequence[ProgramChangeEvent | tuple[float, int] | tuple[float, int, int]]
+    | None = None,
+    key_signatures: Sequence[KeySignatureEvent | tuple[float, str]] | None = None,
+    meter_map: MeterMap | None = None,
 ) -> Path:
-    """Export one or more `NoteEvent` tracks to a Type-1 Standard MIDI File (`.mid`)."""
+    """Export one or more tracks with notes, expression, and meter metadata to a Type-1 MIDI file."""
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     tpb = max(24, int(ticks_per_beat))
 
     if isinstance(tracks, Mapping):
-        track_items = list(tracks.items())
+        track_notes: dict[str, list[NoteEvent]] = {
+            str(k): list(v) for k, v in tracks.items()
+        }
+        default_track = next(iter(track_notes), "track_0")
     else:
-        track_items = [("track_0", list(tracks))]
+        default_track = "track_0"
+        track_notes = {default_track: list(tracks)}
+
+    cc_by_track = _normalize_per_track_events(cc_events, default_track)
+    bends_by_track = _normalize_per_track_events(pitch_bends, default_track)
+    programs_by_track = _normalize_per_track_events(program_changes, default_track)
+
+    ordered_track_names: list[str] = list(track_notes.keys())
+    for extra_map in (cc_by_track, bends_by_track, programs_by_track):
+        for name in extra_map:
+            if name not in track_notes:
+                track_notes[name] = []
+                ordered_track_names.append(name)
 
     mid = mido.MidiFile(type=1, ticks_per_beat=tpb)
 
-    # Conductor track for tempo and time signature
+    # Conductor track: merge time_signature (prio 0), key_signature (prio 1), set_tempo (prio 2)
     meta_track = mido.MidiTrack()
-    meta_track.append(
-        mido.MetaMessage("time_signature", numerator=int(beats_per_bar), denominator=4, time=0)
-    )
+    meta_events: list[tuple[int, int, int, mido.MetaMessage]] = []
+    meta_seq = 0
+
+    if meter_map is not None:
+        for mc in meter_map.changes:
+            tick = max(0, round(meter_map.bar_start_beat(mc.bar) * tpb))
+            meta_events.append(
+                (
+                    tick,
+                    0,
+                    meta_seq,
+                    mido.MetaMessage(
+                        "time_signature",
+                        numerator=int(mc.numerator),
+                        denominator=int(mc.denominator),
+                        time=0,
+                    ),
+                )
+            )
+            meta_seq += 1
+    else:
+        meta_events.append(
+            (
+                0,
+                0,
+                meta_seq,
+                mido.MetaMessage(
+                    "time_signature",
+                    numerator=int(beats_per_bar),
+                    denominator=4,
+                    time=0,
+                ),
+            )
+        )
+        meta_seq += 1
+
+    if key_signatures:
+        for item in key_signatures:
+            ks = _coerce_key_signature(item)
+            tick = max(0, round(ks.beat * tpb))
+            meta_events.append(
+                (
+                    tick,
+                    1,
+                    meta_seq,
+                    mido.MetaMessage("key_signature", key=ks.key, time=0),
+                )
+            )
+            meta_seq += 1
+
     discrete_tempos = _timeline_points_to_midi_tempos(
         bpm, tempo_points, tempo_step_beats=tempo_step_beats
     )
@@ -254,31 +636,117 @@ def export_midi(
         elif not tick_tempos or tick_tempos[-1][1] != tempo_us:
             tick_tempos.append((tick, tempo_us))
 
-    prev_meta_tick = 0
     for tick, tempo_us in tick_tempos:
+        meta_events.append(
+            (
+                tick,
+                2,
+                meta_seq,
+                mido.MetaMessage("set_tempo", tempo=tempo_us, time=0),
+            )
+        )
+        meta_seq += 1
+
+    meta_events.sort(key=lambda item: (item[0], item[1], item[2]))
+    prev_meta_tick = 0
+    for tick, _, _, msg in meta_events:
         delta = max(0, tick - prev_meta_tick)
-        meta_track.append(mido.MetaMessage("set_tempo", tempo=tempo_us, time=delta))
+        meta_track.append(msg.copy(time=delta))
         prev_meta_tick = tick
     meta_track.append(mido.MetaMessage("end_of_track", time=0))
     mid.tracks.append(meta_track)
 
-    for name, notes in track_items:
+    # Channel tracks: deterministic priority at identical ticks:
+    # 0: note_off, 1: program_change, 2: control_change, 3: pitchwheel, 4: note_on
+    for name in ordered_track_names:
         tr = mido.MidiTrack()
         tr.append(mido.MetaMessage("track_name", name=str(name), time=0))
-        events: list[tuple[int, int, mido.Message]] = []
-        for note in notes:
+        events: list[tuple[int, int, int, mido.Message]] = []
+        ev_seq = 0
+
+        for raw_pc in programs_by_track.get(name, ()):
+            pc = _coerce_program_change(raw_pc)
+            tick = max(0, round(pc.beat * tpb))
+            events.append(
+                (
+                    tick,
+                    1,
+                    ev_seq,
+                    mido.Message(
+                        "program_change",
+                        channel=pc.channel & 0x0F,
+                        program=max(0, min(127, pc.program)),
+                    ),
+                )
+            )
+            ev_seq += 1
+
+        for cc in cc_by_track.get(name, ()):
+            tick = max(0, round(float(cc.beat) * tpb))
+            events.append(
+                (
+                    tick,
+                    2,
+                    ev_seq,
+                    mido.Message(
+                        "control_change",
+                        channel=int(cc.channel) & 0x0F,
+                        control=max(0, min(127, int(cc.controller))),
+                        value=max(0, min(127, int(cc.value))),
+                    ),
+                )
+            )
+            ev_seq += 1
+
+        for pb in bends_by_track.get(name, ()):
+            tick = max(0, round(float(pb.beat) * tpb))
+            pitch_val = _semitones_to_midi_pitchwheel(
+                float(pb.semitones), float(pb.bend_range)
+            )
+            events.append(
+                (
+                    tick,
+                    3,
+                    ev_seq,
+                    mido.Message(
+                        "pitchwheel",
+                        channel=int(pb.channel) & 0x0F,
+                        pitch=pitch_val,
+                    ),
+                )
+            )
+            ev_seq += 1
+
+        for note in track_notes.get(name, ()):
             s_tick = max(0, round(note.start_beat * tpb))
-            e_tick = max(s_tick + 1, round((note.start_beat + note.duration_beats) * tpb))
+            e_tick = max(
+                s_tick + 1, round((note.start_beat + note.duration_beats) * tpb)
+            )
             ch = int(note.channel) & 0x0F
             pitch = max(0, min(127, int(note.pitch)))
             vel = max(1, min(127, int(note.velocity)))
-            # Sort note_off (priority 0) before note_on (priority 1) at identical ticks
-            events.append((s_tick, 1, mido.Message("note_on", channel=ch, note=pitch, velocity=vel)))
-            events.append((e_tick, 0, mido.Message("note_off", channel=ch, note=pitch, velocity=0)))
+            events.append(
+                (
+                    s_tick,
+                    4,
+                    ev_seq,
+                    mido.Message("note_on", channel=ch, note=pitch, velocity=vel),
+                )
+            )
+            ev_seq += 1
+            events.append(
+                (
+                    e_tick,
+                    0,
+                    ev_seq,
+                    mido.Message("note_off", channel=ch, note=pitch, velocity=0),
+                )
+            )
+            ev_seq += 1
 
-        events.sort(key=lambda item: (item[0], item[1]))
+        events.sort(key=lambda item: (item[0], item[1], item[2]))
         prev_tick = 0
-        for tick, _, msg in events:
+        for tick, _, _, msg in events:
             delta = max(0, tick - prev_tick)
             tr.append(msg.copy(time=delta))
             prev_tick = tick

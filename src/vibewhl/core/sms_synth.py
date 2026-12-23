@@ -18,9 +18,120 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+from scipy import fft as sp_fft
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+
+
+class _Float32STFTPlan:
+    """Precomputed float32/complex64 STFT & ISTFT plan matching scipy.signal.stft conventions.
+
+    Matches `scipy.signal.stft(..., window="hann", boundary="zeros", padded=True, scaling="spectrum")`
+    with zero-padding for short buffers (`n_samples < n_fft`) and clamped `hop_length`.
+    Supports both 1-D mono `(n_samples,)` / `(n_bins, n_frames)` and batched `(..., n_samples)` /
+    `(..., n_bins, n_frames)` arrays.
+    """
+
+    def __init__(self, *, n_fft: int, hop_length: int, n_samples: int) -> None:
+        self.n_fft = int(n_fft)
+        self.hop_length = int(min(max(1, hop_length), self.n_fft))
+        self.n_samples = int(max(0, n_samples))
+        self.effective_samples = max(self.n_samples, self.n_fft)
+        self.pad_left = self.n_fft // 2
+        self.pad_right = self.n_fft // 2
+        n_ext = self.effective_samples + self.pad_left + self.pad_right
+        self.n_add = (-(n_ext - self.n_fft)) % self.hop_length
+        self.padded_len = n_ext + self.n_add
+        self.n_frames = 1 + (self.padded_len - self.n_fft) // self.hop_length
+        self.n_bins = self.n_fft // 2 + 1
+
+        self.win = signal.get_window("hann", self.n_fft, fftbins=True).astype(np.float32)
+        win_sum = float(np.sum(self.win, dtype=np.float64))
+        self.scale = np.float32(1.0 / win_sum)
+        self.synth_win = (self.win * np.float32(win_sum)).astype(np.float32)
+        self._win2 = (self.win * self.win).astype(np.float32)
+
+        self._blocks_per_frame = (self.n_fft + self.hop_length - 1) // self.hop_length
+        self._pad_extra = self._blocks_per_frame * self.hop_length - self.n_fft
+        self.out_len = self.n_fft + (self.n_frames - 1) * self.hop_length
+        self.inv_norm = self._build_inv_norm(self.n_frames)
+
+    def _build_inv_norm(self, n_frames: int) -> np.ndarray:
+        k = self._blocks_per_frame
+        hop = self.hop_length
+        out_len = self.n_fft + (n_frames - 1) * hop
+        alloc_len = (n_frames + k - 1) * hop
+        norm = np.zeros(alloc_len, dtype=np.float32)
+        win2_padded = (
+            self._win2
+            if self._pad_extra == 0
+            else np.pad(self._win2, (0, self._pad_extra))
+        )
+        norm_blocks = norm.reshape(n_frames + k - 1, hop)
+        win2_blocks = win2_padded.reshape(k, hop)
+        for j in range(k):
+            norm_blocks[j : j + n_frames, :] += win2_blocks[j]
+        norm_valid = norm[:out_len]
+        return np.where(
+            norm_valid > np.float32(1e-10),
+            np.float32(1.0) / np.maximum(norm_valid, np.float32(1e-10)),
+            np.float32(0.0),
+        ).astype(np.float32)
+
+    def stft_frames(self, x: np.ndarray) -> np.ndarray:
+        """Compute float32->complex64 STFT in C-contiguous `(..., n_frames, n_bins)` layout."""
+        arr = np.asarray(x, dtype=np.float32)
+        batch_shape = arr.shape[:-1]
+        n_in = min(arr.shape[-1], self.effective_samples)
+        x_pad = np.zeros((*batch_shape, self.padded_len), dtype=np.float32)
+        if n_in > 0:
+            x_pad[..., self.pad_left : self.pad_left + n_in] = arr[..., :n_in]
+        frames = np.lib.stride_tricks.sliding_window_view(x_pad, self.n_fft, axis=-1)[
+            ..., :: self.hop_length, :
+        ]
+        z = sp_fft.rfft(frames * self.win, n=self.n_fft, axis=-1)
+        z *= self.scale
+        return z.astype(np.complex64, copy=False)
+
+    def stft(self, x: np.ndarray) -> np.ndarray:
+        """Compute float32->complex64 STFT in C-contiguous `(..., n_bins, n_frames)` layout."""
+        return np.ascontiguousarray(np.swapaxes(self.stft_frames(x), -1, -2), dtype=np.complex64)
+
+    def istft_frames(self, spec_frames: np.ndarray) -> np.ndarray:
+        """Compute complex64->float32 ISTFT from `(..., n_frames, n_bins)` to `(..., n_samples)`."""
+        z = np.asarray(spec_frames, dtype=np.complex64)
+        batch_shape = z.shape[:-2]
+        n_frames = z.shape[-2]
+        inv_frames = sp_fft.irfft(z, n=self.n_fft, axis=-1).astype(np.float32, copy=False)
+        inv_frames *= self.synth_win
+        if self._pad_extra > 0:
+            pad_width = [(0, 0)] * (inv_frames.ndim - 1) + [(0, self._pad_extra)]
+            inv_frames = np.pad(inv_frames, pad_width)
+
+        k = self._blocks_per_frame
+        hop = self.hop_length
+        out_len = self.n_fft + (n_frames - 1) * hop
+        alloc_len = (n_frames + k - 1) * hop
+        y_acc = np.zeros((*batch_shape, alloc_len), dtype=np.float32)
+        y_blocks = y_acc.reshape(*batch_shape, n_frames + k - 1, hop)
+        inv_blocks = inv_frames.reshape(*batch_shape, n_frames, k, hop)
+        for j in range(k):
+            y_blocks[..., j : j + n_frames, :] += inv_blocks[..., :, j, :]
+
+        y_valid = y_acc[..., :out_len]
+        inv_norm = self.inv_norm if n_frames == self.n_frames else self._build_inv_norm(n_frames)
+        y_valid *= inv_norm
+        end = min(self.pad_left + self.n_samples, out_len)
+        out = y_valid[..., self.pad_left : end]
+        if out.shape[-1] < self.n_samples:
+            pad_width = [(0, 0)] * (out.ndim - 1) + [(0, self.n_samples - out.shape[-1])]
+            out = np.pad(out, pad_width)
+        return out
+
+    def istft(self, spec: np.ndarray) -> np.ndarray:
+        """Compute complex64->float32 ISTFT from `(..., n_bins, n_frames)` to `(..., n_samples)`."""
+        return self.istft_frames(np.swapaxes(spec, -1, -2))
 
 
 @dataclass
@@ -119,22 +230,17 @@ def _analyze_channel(
     sample_rate: int,
     f_min_hz: float = 20.0,
     f_max_hz: float | None = None,
+    zxx: np.ndarray | None = None,
 ) -> SMSChannelModel:
     n_samples = mono.size
     target_rms = float(np.sqrt(np.mean(mono.astype(np.float64) ** 2)))
-    # Buffers shorter than one FFT (or hop > n_fft) crashed obscurely in scipy;
-    # zero-pad to one frame and clamp the hop so analysis always proceeds.
-    if n_samples < n_fft:
-        mono = np.pad(mono, (0, n_fft - n_samples))
+    # Buffers shorter than one FFT (or hop > n_fft) are zero-padded to one frame
+    # and hop is clamped so analysis always proceeds.
     hop_length = int(min(max(1, hop_length), n_fft))
-    _, _, zxx = signal.stft(
-        mono.astype(np.float32, copy=False),
-        fs=sample_rate,
-        window="hann",
-        nperseg=n_fft,
-        noverlap=n_fft - hop_length,
-    )
-    mag = np.abs(zxx).astype(np.float32)
+    if zxx is None:
+        plan = _Float32STFTPlan(n_fft=n_fft, hop_length=hop_length, n_samples=n_samples)
+        zxx = plan.stft(mono.astype(np.float32, copy=False))
+    mag = np.abs(zxx).astype(np.float32, copy=False)
     n_bins, n_frames = mag.shape
 
     # Local spectral peak detection on total magnitude (Serra SMS sinusoidal analysis),
@@ -222,25 +328,28 @@ def _fast_griffin_lim(
     momentum: float = 0.99,
 ) -> np.ndarray:
     """Fast Griffin-Lim (Perraudin et al., 2013) in float32 from fresh PRNG initial phase."""
+    _ = sample_rate
     rng = np.random.default_rng(seed)
-    n_overlap = n_fft - hop_length
+    plan = _Float32STFTPlan(n_fft=n_fft, hop_length=hop_length, n_samples=n_samples)
     mag32 = target_mag.astype(np.float32, copy=False)
     angles = np.exp(1j * rng.uniform(-np.pi, np.pi, size=mag32.shape).astype(np.float32)).astype(np.complex64)
-    t_prev = np.zeros_like(mag32, dtype=np.complex64)
+    mag_tf = np.ascontiguousarray(mag32.T, dtype=np.float32)
+    spec_tf = np.ascontiguousarray((mag32 * angles).T, dtype=np.complex64)
+    t_prev = np.zeros_like(spec_tf)
+    mom = np.float32(momentum)
+    eps = np.float32(1e-10)
 
-    spec = (mag32 * angles).astype(np.complex64)
     for _ in range(max(1, n_iter)):
-        _, y = signal.istft(spec, fs=sample_rate, window="hann", nperseg=n_fft, noverlap=n_overlap)
-        _, _, rebuilt = signal.stft(y[:n_samples], fs=sample_rate, window="hann", nperseg=n_fft, noverlap=n_overlap)
-        min_t = min(rebuilt.shape[1], mag32.shape[1])
-        r = rebuilt[:, :min_t].astype(np.complex64, copy=False)
-        tp = t_prev[:, :min_t]
-        c = r + np.float32(momentum) * (r - tp)
-        angles = c / (np.abs(c) + np.float32(1e-10))
-        spec = mag32[:, :min_t] * angles
-        t_prev[:, :min_t] = r
+        y = plan.istft_frames(spec_tf)
+        rebuilt = plan.stft_frames(y)
+        min_t = min(rebuilt.shape[0], mag_tf.shape[0])
+        r = rebuilt[:min_t, :]
+        tp = t_prev[:min_t, :]
+        c = r + mom * (r - tp)
+        spec_tf = c * (mag_tf[:min_t, :] / (np.abs(c) + eps))
+        t_prev[:min_t, :] = r
 
-    _, y_out = signal.istft(spec, fs=sample_rate, window="hann", nperseg=n_fft, noverlap=n_overlap)
+    y_out = plan.istft_frames(spec_tf)
     return y_out[:n_samples].astype(np.float64)
 
 
@@ -493,14 +602,19 @@ def analyze_joint_stereo_sms(
     m_sig = 0.5 * (l_sig + r_sig)
     s_sig = 0.5 * (l_sig - r_sig)
 
-    left_m = _analyze_channel(l_sig, n_fft=n_fft, hop_length=hop_length, n_partials=n_partials, n_noise_bands=n_noise_bands, sample_rate=sample_rate)
-    right_m = _analyze_channel(r_sig, n_fft=n_fft, hop_length=hop_length, n_partials=n_partials, n_noise_bands=n_noise_bands, sample_rate=sample_rate)
-    mid_m = _analyze_channel(m_sig, n_fft=n_fft, hop_length=hop_length, n_partials=n_partials, n_noise_bands=n_noise_bands, sample_rate=sample_rate)
-    side_m = _analyze_channel(s_sig, n_fft=n_fft, hop_length=hop_length, n_partials=n_partials, n_noise_bands=n_noise_bands, sample_rate=sample_rate)
+    hop_clamped = int(min(max(1, hop_length), n_fft))
+    plan = _Float32STFTPlan(n_fft=n_fft, hop_length=hop_clamped, n_samples=l_sig.size)
+    z_lr = plan.stft(np.stack([l_sig, r_sig], axis=0).astype(np.float32, copy=False))
+    zl, zr = z_lr[0], z_lr[1]
+    zm = np.float32(0.5) * (zl + zr)
+    zs = np.float32(0.5) * (zl - zr)
+
+    left_m = _analyze_channel(l_sig, n_fft=n_fft, hop_length=hop_clamped, n_partials=n_partials, n_noise_bands=n_noise_bands, sample_rate=sample_rate, zxx=zl)
+    right_m = _analyze_channel(r_sig, n_fft=n_fft, hop_length=hop_clamped, n_partials=n_partials, n_noise_bands=n_noise_bands, sample_rate=sample_rate, zxx=zr)
+    mid_m = _analyze_channel(m_sig, n_fft=n_fft, hop_length=hop_clamped, n_partials=n_partials, n_noise_bands=n_noise_bands, sample_rate=sample_rate, zxx=zm)
+    side_m = _analyze_channel(s_sig, n_fft=n_fft, hop_length=hop_clamped, n_partials=n_partials, n_noise_bands=n_noise_bands, sample_rate=sample_rate, zxx=zs)
 
     # Compact band-level Inter-channel Phase Difference (unit phasor per log band, zero absolute phase)
-    _, _, zl = signal.stft(l_sig.astype(np.float32), fs=sample_rate, window="hann", nperseg=n_fft, noverlap=n_fft - hop_length)
-    _, _, zr = signal.stft(r_sig.astype(np.float32), fs=sample_rate, window="hann", nperseg=n_fft, noverlap=n_fft - hop_length)
     cross = np.conj(zl) * zr
     n_frames = zl.shape[1]
     bin_freqs = np.fft.rfftfreq(n_fft, 1.0 / sample_rate)
@@ -535,10 +649,10 @@ def synthesize_joint_stereo_sms(
     sr = model.sample_rate
     n_fft = model.left.n_fft
     hop = model.left.hop_length
-    n_overlap = n_fft - hop
     n_samples = model.left.n_samples
     n_bins = n_fft // 2 + 1
     n_frames = model.left.peak_bins.shape[0]
+    plan = _Float32STFTPlan(n_fft=n_fft, hop_length=hop, n_samples=n_samples)
 
     mag_l = _build_channel_mag(model.left, sample_rate=sr)
     mag_r = _build_channel_mag(model.right, sample_rate=sr)
@@ -556,10 +670,16 @@ def synthesize_joint_stereo_sms(
 
     rng = np.random.default_rng(seed)
     ang_l = np.exp(1j * rng.uniform(-np.pi, np.pi, size=(n_bins, n_frames)).astype(np.float32)).astype(np.complex64)
-    spec_l = (mag_l * ang_l).astype(np.complex64)
-    spec_r = (mag_r * (ang_l * ipd_full)).astype(np.complex64)
-    tp_l = np.zeros_like(spec_l)
-    tp_r = np.zeros_like(spec_r)
+    mag_l_tf = np.ascontiguousarray(mag_l.T, dtype=np.float32)
+    mag_r_tf = np.ascontiguousarray(mag_r.T, dtype=np.float32)
+    mag_m_tf = np.ascontiguousarray(mag_m.T, dtype=np.float32)
+    mag_s_tf = np.ascontiguousarray(mag_s.T, dtype=np.float32)
+
+    spec_lr = np.empty((2, n_frames, n_bins), dtype=np.complex64)
+    spec_lr[0] = (mag_l * ang_l).T
+    spec_lr[1] = (mag_r * (ang_l * ipd_full)).T
+    tp_l = np.zeros((n_frames, n_bins), dtype=np.complex64)
+    tp_r = np.zeros((n_frames, n_bins), dtype=np.complex64)
     mom = np.float32(momentum)
     a_ms = np.float32(ms_alpha)
     one_m_a = np.float32(1.0 - ms_alpha)
@@ -567,36 +687,35 @@ def synthesize_joint_stereo_sms(
     eps = np.float32(1e-10)
 
     for _ in range(max(1, gl_iters)):
-        _, yl = signal.istft(spec_l, fs=sr, window="hann", nperseg=n_fft, noverlap=n_overlap)
-        _, yr = signal.istft(spec_r, fs=sr, window="hann", nperseg=n_fft, noverlap=n_overlap)
-        _, _, rl = signal.stft(yl[:n_samples], fs=sr, window="hann", nperseg=n_fft, noverlap=n_overlap)
-        _, _, rr = signal.stft(yr[:n_samples], fs=sr, window="hann", nperseg=n_fft, noverlap=n_overlap)
-        mt = min(rl.shape[1], n_frames)
-        rl32 = rl[:, :mt].astype(np.complex64, copy=False)
-        rr32 = rr[:, :mt].astype(np.complex64, copy=False)
+        y_lr = plan.istft_frames(spec_lr)
+        r_lr = plan.stft_frames(y_lr)
+        mt = min(r_lr.shape[1], n_frames)
+        rl32 = r_lr[0, :mt, :]
+        rr32 = r_lr[1, :mt, :]
 
-        cl = rl32 + mom * (rl32 - tp_l[:, :mt])
-        cr = rr32 + mom * (rr32 - tp_r[:, :mt])
+        cl = rl32 + mom * (rl32 - tp_l[:mt, :])
+        cr = rr32 + mom * (rr32 - tp_r[:mt, :])
 
         # Projection 1: L/R SMS magnitudes
-        zl_p = mag_l[:, :mt] * (cl / (np.abs(cl) + eps))
-        zr_p = mag_r[:, :mt] * (cr / (np.abs(cr) + eps))
+        zl_p = cl * (mag_l_tf[:mt, :] / (np.abs(cl) + eps))
+        zr_p = cr * (mag_r_tf[:mt, :] / (np.abs(cr) + eps))
 
         # Projection 2: Mid/Side SMS magnitudes (enforces Law of Cosines stereo width & panning)
         zm = half * (zl_p + zr_p)
         zs = half * (zl_p - zr_p)
-        zm_p = mag_m[:, :mt] * (zm / (np.abs(zm) + eps))
-        zs_p = mag_s[:, :mt] * (zs / (np.abs(zs) + eps))
+        zm_p = zm * (mag_m_tf[:mt, :] / (np.abs(zm) + eps))
+        zs_p = zs * (mag_s_tf[:mt, :] / (np.abs(zs) + eps))
 
-        spec_l = one_m_a * zl_p + a_ms * (zm_p + zs_p)
-        spec_r = one_m_a * zr_p + a_ms * (zm_p - zs_p)
-        tp_l[:, :mt] = rl32
-        tp_r[:, :mt] = rr32
+        if mt != spec_lr.shape[1]:
+            spec_lr = np.empty((2, mt, n_bins), dtype=np.complex64)
+        spec_lr[0] = one_m_a * zl_p + a_ms * (zm_p + zs_p)
+        spec_lr[1] = one_m_a * zr_p + a_ms * (zm_p - zs_p)
+        tp_l[:mt, :] = rl32
+        tp_r[:mt, :] = rr32
 
-    _, yl_out = signal.istft(spec_l, fs=sr, window="hann", nperseg=n_fft, noverlap=n_overlap)
-    _, yr_out = signal.istft(spec_r, fs=sr, window="hann", nperseg=n_fft, noverlap=n_overlap)
-    yl_out = yl_out[:n_samples].astype(np.float64)
-    yr_out = yr_out[:n_samples].astype(np.float64)
+    y_out_lr = plan.istft_frames(spec_lr)
+    yl_out = y_out_lr[0, :n_samples].astype(np.float64)
+    yr_out = y_out_lr[1, :n_samples].astype(np.float64)
 
     ym_out = 0.5 * (yl_out + yr_out)
     ys_out = 0.5 * (yl_out - yr_out)

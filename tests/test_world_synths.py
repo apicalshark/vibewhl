@@ -11,6 +11,7 @@ import soundfile as sf
 from vibewhl import (
     LFO,
     SAMPLE_RATE,
+    SYNTH_PRESETS,
     WORLD_SYNTH_PRESETS,
     AudioBuffer,
     AutomationLane,
@@ -187,6 +188,54 @@ def test_world_synth_compiles_and_renders_clean_audio(preset: str) -> None:
     assert 0.005 < peak < 2.0, f"{preset} peak out of ear-safe range: {peak}"
 
 
+_WORLD_PLUCKED_PRESETS = (
+    "oud",
+    "sitar",
+    "koto",
+    "guzheng",
+    "harp",
+    "acoustic_guitar",
+    "santoor",
+    "yangqin",
+)
+
+
+def _fundamental_freq_hz(mono: np.ndarray, expected_hz: float, sr: int = SAMPLE_RATE) -> float:
+    win = np.hanning(mono.size)
+    nfft = 1 << 18
+    spec = np.abs(np.fft.rfft(mono * win, n=nfft))
+    freqs = np.fft.rfftfreq(nfft, 1.0 / sr)
+    mask = (freqs >= expected_hz * 0.85) & (freqs <= expected_hz * 1.15)
+    indices = np.flatnonzero(mask)
+    idx = int(indices[int(np.argmax(spec[indices]))])
+    if 0 < idx < spec.size - 1:
+        y0 = float(np.log(spec[idx - 1] + 1e-12))
+        y1 = float(np.log(spec[idx] + 1e-12))
+        y2 = float(np.log(spec[idx + 1] + 1e-12))
+        denom = y0 - 2.0 * y1 + y2
+        delta = 0.5 * (y0 - y2) / denom if denom != 0.0 else 0.0
+        return float((idx + delta) * (sr / nfft))
+    return float(freqs[idx])
+
+
+@pytest.mark.parametrize("preset", _WORLD_PLUCKED_PRESETS)
+def test_world_plucked_strings_pitch_accuracy(preset: str) -> None:
+    tl = Timeline(bpm=120.0)
+    params = {"drone_level": 0.0} if preset == "sitar" else None
+    synth = Synth(preset, params=params)
+    for midi_pitch, label in ((60, "C4"), (69, "A4"), (72, "C5"), (84, "C6")):
+        expected_hz = 440.0 * (2.0 ** ((midi_pitch - 69) / 12.0))
+        notes = [NoteEvent(pitch=midi_pitch, start_beat=0.0, duration_beats=2.0, velocity=110)]
+        buf = synth.render(notes, timeline=tl, duration_beats=2.0)
+        steady = buf.data[0, int(0.08 * SAMPLE_RATE) : int(0.58 * SAMPLE_RATE)]
+        measured_hz = _fundamental_freq_hz(steady, expected_hz)
+        cents_err = 1200.0 * float(np.log2(measured_hz / expected_hz))
+        assert abs(cents_err) <= 5.0, (
+            f"{preset} {label} ({expected_hz:.2f} Hz) measured {measured_hz:.2f} Hz "
+            f"({cents_err:+.2f} cents, exceeds +/-5 cents)"
+        )
+
+
 def test_vocal_formant_vowel_morphing() -> None:
     tl = Timeline(bpm=120.0)
     notes = [NoteEvent(pitch=57, start_beat=0.0, duration_beats=2.0, velocity=110)]
@@ -196,6 +245,139 @@ def test_vocal_formant_vowel_morphing() -> None:
     c_i = _spectral_centroid_hz(buf_i.data[0, 10000:40000])
     c_u = _spectral_centroid_hz(buf_u.data[0, 10000:40000])
     assert c_i > c_u * 1.25, f"Expected vowel 'i' brighter than 'u': i={c_i:.1f}, u={c_u:.1f}"
+
+
+# All 28 presets previously widened with fixed right-channel de.delay(N, D)
+# mapped to their former delay D (samples @ 48 kHz) whose first mono comb notch
+# sat at SR / (2 * D) Hz.
+_FORMER_HAAS_DELAY_PRESETS: dict[str, int] = {
+    "oud": 19,
+    "sitar": 23,
+    "koto": 15,
+    "harp": 29,
+    "acoustic_guitar": 17,
+    "erhu": 13,
+    "violin_bowed": 21,
+    "cello_bowed": 27,
+    "shakuhachi": 17,
+    "bansuri": 15,
+    "ney": 19,
+    "flute_physical": 11,
+    "gamelan_gong": 47,
+    "tabla": 13,
+    "mridangam": 17,
+    "taiko": 23,
+    "frame_drum": 15,
+    "djembe": 11,
+    "vocal_formant": 23,
+    "pluck": 17,
+    "pluck_guitar": 17,
+    "music_box": 11,
+    "marimba": 7,
+    "kalimba": 9,
+    "rave_piano": 11,
+    "eerie_music_box": 15,
+    "lynx_pluck": 9,
+    "modal_mallet": 9,
+}
+
+# Drums whose freq slider max is below SR / (2 * D); use a high in-range pitch
+# whose upper modes / harmonics excite the former comb-notch region.
+_MONO_TEST_PITCH_OVERRIDES: dict[str, int] = {
+    "taiko": 60,
+    "frame_drum": 72,
+    "djembe": 75,
+    "mridangam": 77,
+    "tabla": 82,
+}
+
+
+@pytest.mark.parametrize("preset", sorted(_FORMER_HAAS_DELAY_PRESETS))
+def test_widened_synth_presets_are_mono_compatible(preset: str) -> None:
+    dsp_code = SYNTH_PRESETS[preset]
+    assert "de.delay" not in dsp_code, f"{preset} still contains a fixed Haas de.delay"
+    assert "_ms_widen" in dsp_code, f"{preset} should use shared _ms_widen helper"
+
+    former_delay = _FORMER_HAAS_DELAY_PRESETS[preset]
+    notch_hz = SAMPLE_RATE / (2.0 * former_delay)
+    midi = _MONO_TEST_PITCH_OVERRIDES.get(
+        preset,
+        round(69.0 + 12.0 * float(np.log2(notch_hz / 440.0))),
+    )
+    f0_hz = 440.0 * (2.0 ** ((midi - 69) / 12.0))
+
+    tl = Timeline(bpm=120.0)
+    buf = Synth(preset).render(
+        [NoteEvent(pitch=midi, start_beat=0.0, duration_beats=1.0, velocity=100)],
+        timeline=tl,
+        duration_beats=1.2,
+    )
+    assert buf.sample_rate == SAMPLE_RATE
+    assert buf.data.dtype == np.float32
+    assert buf.data.shape[0] == 2
+    assert np.all(np.isfinite(buf.data)), f"{preset} produced NaN/Inf"
+    peak = float(np.max(np.abs(buf.data)))
+    assert 0.005 < peak < 2.0, f"{preset} peak out of ear-safe range: {peak}"
+
+    left = buf.data[0]
+    right = buf.data[1]
+    mono = 0.5 * (left + right)
+    side = 0.5 * (left - right)
+
+    win = np.hanning(left.size)
+    spec_l = np.abs(np.fft.rfft(left * win))
+    spec_m = np.abs(np.fft.rfft(mono * win))
+    freqs = np.fft.rfftfreq(left.size, 1.0 / SAMPLE_RATE)
+
+    fund_mask = (freqs >= f0_hz * 0.95) & (freqs <= f0_hz * 1.05)
+    fund_diff_db = float(
+        10.0 * np.log10((np.sum(spec_m[fund_mask] ** 2) + 1e-20) / (np.sum(spec_l[fund_mask] ** 2) + 1e-20))
+    )
+    assert abs(fund_diff_db) <= 3.0, (
+        f"{preset} mono fundamental drifted {fund_diff_db:+.2f} dB vs L at {f0_hz:.1f} Hz"
+    )
+
+    band_mask = (freqs >= 100.0) & (freqs <= 8000.0)
+    band_diff_db = float(
+        10.0 * np.log10((np.sum(spec_m[band_mask] ** 2) + 1e-20) / (np.sum(spec_l[band_mask] ** 2) + 1e-20))
+    )
+    assert abs(band_diff_db) <= 3.0, f"{preset} mono band energy drifted {band_diff_db:+.2f} dB vs L"
+
+    mid_rms = float(np.sqrt(np.mean(mono**2)))
+    side_rms = float(np.sqrt(np.mean(side**2)))
+    assert side_rms > mid_rms * 0.05, (
+        f"{preset} lost stereo width: side_rms={side_rms:.6f}, mid_rms={mid_rms:.6f}"
+    )
+
+
+def test_widened_synth_top_level_parser_and_oversampling() -> None:
+    from vibewhl.instruments.faust_synths import (
+        _find_top_level_defs,
+        _has_non_identity_effect,
+        _rewrite_dsp_bypass_effect,
+    )
+
+    for preset in ("harp", "gamelan_gong", "pluck", "rave_piano", "vocal_formant"):
+        dsp = SYNTH_PRESETS[preset]
+        assert len(_find_top_level_defs(dsp, "process")) == 1
+        assert len(_find_top_level_defs(dsp, "effect")) == 1
+        assert _has_non_identity_effect(dsp)
+        bypassed = _rewrite_dsp_bypass_effect(dsp)
+        assert not _has_non_identity_effect(bypassed)
+
+    tl = Timeline(bpm=120.0)
+    for preset in ("harp", "pluck", "gamelan_gong"):
+        for os_factor in (2, 4):
+            buf = Synth(preset, oversample=os_factor).render(
+                [NoteEvent(pitch=64, start_beat=0.0, duration_beats=0.5, velocity=100)],
+                timeline=tl,
+                duration_beats=0.75,
+            )
+            assert buf.sample_rate == SAMPLE_RATE
+            assert buf.num_samples == tl.beats_to_samples(0.75)
+            assert np.all(np.isfinite(buf.data)), f"{preset} oversample={os_factor} produced NaN/Inf"
+            peak = float(np.max(np.abs(buf.data)))
+            assert 0.005 < peak < 2.0, f"{preset} oversample={os_factor} peak={peak}"
 
 
 # ---------------------------------------------------------------------------

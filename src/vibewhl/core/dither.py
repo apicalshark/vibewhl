@@ -1,0 +1,227 @@
+"""Deterministic TPDF dithering and Numba-accelerated error-feedback noise shaping."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Literal
+
+import numpy as np
+
+DitherMode = Literal["none", "auto", "tpdf", "noise_shaped"]
+ResolvedDitherMode = Literal["none", "tpdf", "noise_shaped"]
+
+_VALID_DITHER_MODES: frozenset[str] = frozenset({"none", "auto", "tpdf", "noise_shaped"})
+
+_SUBTYPE_BIT_DEPTHS: dict[str, int] = {
+    "PCM_S8": 8,
+    "PCM_U8": 8,
+    "PCM_16": 16,
+    "PCM_24": 24,
+    "PCM_32": 32,
+}
+
+_FLOAT_SUBTYPES: frozenset[str] = frozenset({"FLOAT", "DOUBLE"})
+
+_NOISE_SHAPE_IMPL: Callable[[np.ndarray, np.ndarray, float, float], np.ndarray] | None = None
+
+
+def normalize_dither_mode(mode: str | None) -> DitherMode:
+    """Validate and normalize a dither mode string."""
+    if mode is None:
+        return "none"
+    key = str(mode).strip().lower()
+    if key not in _VALID_DITHER_MODES:
+        valid = ", ".join(sorted(_VALID_DITHER_MODES))
+        raise ValueError(f"Unknown dither mode '{mode}'. Valid modes: {valid}")
+    return key  # type: ignore[return-value]
+
+
+def subtype_bit_depth(subtype: str) -> int | None:
+    """Return integer PCM bit depth for ``subtype``, or ``None`` for float/non-PCM subtypes."""
+    key = str(subtype).strip().upper()
+    if key in _FLOAT_SUBTYPES:
+        return None
+    return _SUBTYPE_BIT_DEPTHS.get(key)
+
+
+def resolve_dither_mode(mode: str | None, subtype: str) -> ResolvedDitherMode:
+    """Resolve ``"auto"`` to ``"tpdf"`` for ``PCM_16`` and ``"none"`` otherwise."""
+    norm = normalize_dither_mode(mode)
+    if norm == "auto":
+        return "tpdf" if str(subtype).strip().upper() == "PCM_16" else "none"
+    return norm
+
+
+def _noise_shape_channel_py(
+    scaled_x: np.ndarray,
+    tpdf_lsb: np.ndarray,
+    lo_int: float,
+    hi_int: float,
+) -> np.ndarray:
+    """Pure-Python fallback for 2nd-order high-pass error-feedback noise shaping."""
+    n = int(scaled_x.shape[0])
+    out = np.empty(n, dtype=np.float64)
+    e1 = 0.0
+    e2 = 0.0
+    x_list = scaled_x.tolist()
+    d_list = tpdf_lsb.tolist()
+    out_list = [0.0] * n
+    for i in range(n):
+        v = x_list[i] - (1.5 * e1 - 0.5 * e2)
+        q = float(round(v + d_list[i]))
+        if q < lo_int:
+            q = lo_int
+        elif q > hi_int:
+            q = hi_int
+        out_list[i] = q
+        err = q - v
+        if err > 2.0:
+            err = 2.0
+        elif err < -2.0:
+            err = -2.0
+        e2 = e1
+        e1 = err
+    out[:] = out_list
+    return out
+
+
+def _get_noise_shape_impl() -> Callable[[np.ndarray, np.ndarray, float, float], np.ndarray]:
+    """Lazily compile the Numba-accelerated noise shaper (ADR 0005 safe)."""
+    global _NOISE_SHAPE_IMPL
+    if _NOISE_SHAPE_IMPL is not None:
+        return _NOISE_SHAPE_IMPL
+    try:
+        from numba import njit
+
+        @njit(cache=True)
+        def _noise_shape_njit(
+            scaled_x: np.ndarray,
+            tpdf_lsb: np.ndarray,
+            lo_int: float,
+            hi_int: float,
+        ) -> np.ndarray:
+            n = scaled_x.shape[0]
+            out = np.empty(n, dtype=np.float64)
+            e1 = 0.0
+            e2 = 0.0
+            for i in range(n):
+                v = scaled_x[i] - (1.5 * e1 - 0.5 * e2)
+                q = np.rint(v + tpdf_lsb[i])
+                if q < lo_int:
+                    q = lo_int
+                elif q > hi_int:
+                    q = hi_int
+                out[i] = q
+                err = q - v
+                if err > 2.0:
+                    err = 2.0
+                elif err < -2.0:
+                    err = -2.0
+                e2 = e1
+                e1 = err
+            return out
+
+        _NOISE_SHAPE_IMPL = _noise_shape_njit
+    except (
+        ImportError,
+        OSError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+    ):  # pragma: no cover - fallback when numba is unavailable
+        _NOISE_SHAPE_IMPL = _noise_shape_channel_py
+    return _NOISE_SHAPE_IMPL
+
+
+def _noise_shape_channel(
+    scaled_x: np.ndarray,
+    tpdf_lsb: np.ndarray,
+    lo_int: float,
+    hi_int: float,
+) -> np.ndarray:
+    """Apply 2nd-order high-pass error-feedback noise shaping in LSB units.
+
+    Uses NTF(z) = (1 - z^-1)(1 - 0.5 z^-1) = 1 - 1.5 z^-1 + 0.5 z^-2, which
+    places a double zero at DC/low-mid frequencies and pushes quantization noise
+    toward Nyquist while remaining unconditionally stable.
+    """
+    impl = _get_noise_shape_impl()
+    return impl(
+        np.ascontiguousarray(scaled_x, dtype=np.float64),
+        np.ascontiguousarray(tpdf_lsb, dtype=np.float64),
+        float(lo_int),
+        float(hi_int),
+    )
+
+
+def apply_dither(
+    data: np.ndarray,
+    *,
+    bit_depth: int = 16,
+    mode: DitherMode = "tpdf",
+    seed: int | None = 0,
+    sample_axis: int = -1,
+) -> np.ndarray:
+    """Apply deterministic TPDF dither or 2nd-order noise shaping to ``data``.
+
+    Returns a ``float64`` array quantized to the exact ``bit_depth`` signed PCM
+    grid ``[-1.0, (2^(bit_depth-1) - 1) / 2^(bit_depth-1)]`` so downstream
+    integer encoders (e.g. ``soundfile.write``) reproduce the dithered integer
+    samples without double-quantization or positive full-scale wrap.
+    """
+    norm_mode = normalize_dither_mode(mode)
+    if norm_mode == "auto":
+        norm_mode = "tpdf" if bit_depth == 16 else "none"
+    if bit_depth < 2 or bit_depth > 32:
+        raise ValueError(f"bit_depth must be between 2 and 32, got {bit_depth}")
+
+    arr = np.asarray(data, dtype=np.float64)
+    if norm_mode == "none" or arr.size == 0:
+        return arr.copy()
+
+    scale = float(1 << (bit_depth - 1))
+    lo_int = -scale
+    hi_int = scale - 1.0
+    rng = np.random.default_rng(seed)
+
+    # Move sample axis to the last dimension for uniform channel iteration.
+    work = np.moveaxis(arr, sample_axis, -1)
+    orig_shape = work.shape
+    flat = work.reshape(-1, orig_shape[-1])
+    scaled = flat * scale
+
+    # TPDF noise in [-1.0, +1.0] LSB (sum of two independent U(-0.5, 0.5)).
+    tpdf_lsb = rng.uniform(-0.5, 0.5, size=scaled.shape) + rng.uniform(
+        -0.5, 0.5, size=scaled.shape
+    )
+
+    if norm_mode == "tpdf":
+        quantized = np.clip(np.rint(scaled + tpdf_lsb), lo_int, hi_int)
+    else:
+        quantized = np.empty_like(scaled)
+        for ch in range(scaled.shape[0]):
+            quantized[ch] = _noise_shape_channel(scaled[ch], tpdf_lsb[ch], lo_int, hi_int)
+
+    result = (quantized / scale).reshape(orig_shape)
+    return np.ascontiguousarray(np.moveaxis(result, -1, sample_axis), dtype=np.float64)
+
+
+def dither_for_subtype(
+    frames_ch: np.ndarray,
+    *,
+    subtype: str = "PCM_24",
+    mode: DitherMode = "none",
+    seed: int | None = 0,
+) -> np.ndarray:
+    """Apply dither to ``(N, C)`` frames for integer PCM subtypes; skip float subtypes."""
+    resolved = resolve_dither_mode(mode, subtype)
+    bits = subtype_bit_depth(subtype)
+    if resolved == "none" or bits is None:
+        return frames_ch
+    return apply_dither(
+        frames_ch,
+        bit_depth=bits,
+        mode=resolved,
+        seed=seed,
+        sample_axis=0,
+    )
