@@ -346,3 +346,13 @@ def test_deprecated_musical_analysis_audio_to_midi_warns_and_delegates() -> None
         pat = ma.audio_to_midi(silent, mode="melody", bpm=120.0)
     assert isinstance(pat, Pattern)
     assert pat.notes == []
+
+
+def test_deprecated_musical_analysis_audio_to_midi_accepts_1d_ndarray() -> None:
+    from vibewhl.core import musical_analysis as ma
+
+    mono = np.zeros(SAMPLE_RATE // 4, dtype=np.float32)
+    with pytest.warns(DeprecationWarning, match="transcription"):
+        pat = ma.audio_to_midi(mono, mode="melody", bpm=120.0)
+    assert isinstance(pat, Pattern)
+    assert pat.notes == []

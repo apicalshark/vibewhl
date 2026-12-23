@@ -1006,6 +1006,9 @@ def audio_to_midi(
         arr = np.asarray(audio, dtype=np.float32)
         if arr.ndim == 1:
             arr = np.vstack([arr, arr])
+            source = AudioBuffer.from_frames_channels(
+                arr.T, sample_rate=int(sample_rate)
+            )
         elif arr.ndim == 2 and arr.shape[0] != 2 and arr.shape[1] in (1, 2):
             source = AudioBuffer.from_frames_channels(arr, sample_rate=int(sample_rate))
         else:
@@ -1014,10 +1017,6 @@ def audio_to_midi(
                 source = AudioBuffer.from_frames_channels(
                     arr.T, sample_rate=int(sample_rate)
                 )
-        if not isinstance(audio, AudioBuffer) and arr.ndim == 1:
-            source = AudioBuffer.from_frames_channels(
-                arr.T, sample_rate=int(sample_rate)
-            )
     else:
         source = audio
 
