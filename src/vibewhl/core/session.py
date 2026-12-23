@@ -30,11 +30,15 @@ from pydantic import BaseModel, Field, computed_field
 
 from vibewhl.core._suggestions import format_unknown_name_error
 from vibewhl.core.analysis import (
+    ISO_THIRD_OCTAVE_CENTERS_HZ,
     AudioAnalysisReport,
     CurveMode,
     ReportDiff,
+    StemDiagnostics,
+    StemMaskingEntry,
     _validate_curve_options,
     analyze_audio,
+    analyze_stems,
     compare_reports,
 )
 from vibewhl.core.automation import (
@@ -527,6 +531,9 @@ class RenderBundle:
     report_diff_path: Path | None = None
     exports: dict[str, Path] = field(default_factory=dict)
     stem_exports: dict[str, dict[str, Path]] = field(default_factory=dict)
+    stem_reports: dict[str, StemDiagnostics] = field(default_factory=dict)
+    masking_matrix: list[StemMaskingEntry] = field(default_factory=list)
+    stem_diagnostics_path: Path | None = None
 
 
 class ValidationIssue(BaseModel):
@@ -6666,6 +6673,7 @@ class Session:
         post_master_fx: FXChain | None = None,
         save_bus_stems: bool | Sequence[str] = False,
         write_report: bool = False,
+        write_stem_diagnostics: bool = False,
         report_curve_mode: CurveMode = "full",
         export_m4a: bool = False,
         m4a_bitrate: str = "320k",
@@ -6696,6 +6704,7 @@ class Session:
         post_master_fx: FXChain | None = None,
         save_bus_stems: bool | Sequence[str] = False,
         write_report: bool = False,
+        write_stem_diagnostics: bool = False,
         report_curve_mode: CurveMode = "full",
         export_m4a: bool = False,
         m4a_bitrate: str = "320k",
@@ -6725,6 +6734,7 @@ class Session:
         post_master_fx: FXChain | None = None,
         save_bus_stems: bool | Sequence[str] = False,
         write_report: bool = False,
+        write_stem_diagnostics: bool = False,
         report_curve_mode: CurveMode = "full",
         export_m4a: bool = False,
         m4a_bitrate: str = "320k",
@@ -7008,6 +7018,11 @@ class Session:
         report_diff_obj: ReportDiff | None = None
         final_report_diff_path: Path | None = None
         final_stem_exports: dict[str, dict[str, Path]] = {}
+        stem_reports_obj: dict[str, StemDiagnostics] = {}
+        masking_matrix_obj: list[StemMaskingEntry] = []
+        final_stem_diag_path: Path | None = (
+            out_root / "stem_diagnostics.json" if write_stem_diagnostics else None
+        )
 
         with tempfile.TemporaryDirectory(
             prefix=".render-stage-", dir=out_root
@@ -7038,6 +7053,11 @@ class Session:
                 stage_path / "report.json" if final_report_path is not None else None
             )
             staged_report_diff: Path | None = None
+            staged_stem_diag: Path | None = (
+                stage_path / "stem_diagnostics.json"
+                if final_stem_diag_path is not None
+                else None
+            )
 
             export_tasks: list[Callable[[], Any]] = []
             # Mix files to publish: list of (staged_path, final_path)
@@ -7189,9 +7209,27 @@ class Session:
                         diff_stage_path = None
                 return rep, diff_obj, diff_stage_path
 
+            def _stage_stem_diagnostics() -> tuple[
+                dict[str, StemDiagnostics], list[StemMaskingEntry]
+            ]:
+                s_reps, m_mat = analyze_stems(rendered_stems, bus_stems=rendered_buses)
+                payload = {
+                    "third_octave_centers_hz": list(ISO_THIRD_OCTAVE_CENTERS_HZ),
+                    "stems": {k: v.to_dict() for k, v in s_reps.items()},
+                    "masking_matrix": [m.to_dict() for m in m_mat],
+                }
+                assert staged_stem_diag is not None
+                staged_stem_diag.write_text(
+                    json.dumps(payload, indent=2, allow_nan=False) + "\n",
+                    encoding="utf-8",
+                )
+                return s_reps, m_mat
+
             try:
-                total_tasks = len(export_tasks) + (
-                    1 if staged_report is not None else 0
+                total_tasks = (
+                    len(export_tasks)
+                    + (1 if staged_report is not None else 0)
+                    + (1 if staged_stem_diag is not None else 0)
                 )
                 if total_tasks <= 1:
                     for task in export_tasks:
@@ -7200,6 +7238,8 @@ class Session:
                         report_obj, report_diff_obj, staged_report_diff = (
                             _stage_report()
                         )
+                    if staged_stem_diag is not None:
+                        stem_reports_obj, masking_matrix_obj = _stage_stem_diagnostics()
                 else:
                     max_workers = min(total_tasks, min(8, os.cpu_count() or 4))
                     with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -7220,9 +7260,24 @@ class Session:
                             if staged_report is not None
                             else None
                         )
+                        stem_diag_future: (
+                            Future[
+                                tuple[
+                                    dict[str, StemDiagnostics],
+                                    list[StemMaskingEntry],
+                                ]
+                            ]
+                            | None
+                        ) = (
+                            pool.submit(_stage_stem_diagnostics)
+                            if staged_stem_diag is not None
+                            else None
+                        )
                         all_futures: list[Future[Any]] = list(futures)
                         if report_future is not None:
                             all_futures.append(report_future)
+                        if stem_diag_future is not None:
+                            all_futures.append(stem_diag_future)
                         try:
                             for fut in futures:
                                 fut.result()
@@ -7232,6 +7287,11 @@ class Session:
                                     report_diff_obj,
                                     staged_report_diff,
                                 ) = report_future.result()
+                            if stem_diag_future is not None:
+                                (
+                                    stem_reports_obj,
+                                    masking_matrix_obj,
+                                ) = stem_diag_future.result()
                         except BaseException:
                             for fut in all_futures:
                                 fut.cancel()
@@ -7259,6 +7319,14 @@ class Session:
                     and final_report_path.exists()
                 ):
                     staged_report.chmod(stat.S_IMODE(final_report_path.stat().st_mode))
+                if (
+                    staged_stem_diag is not None
+                    and final_stem_diag_path is not None
+                    and final_stem_diag_path.exists()
+                ):
+                    staged_stem_diag.chmod(
+                        stat.S_IMODE(final_stem_diag_path.stat().st_mode)
+                    )
 
                 backups: list[tuple[Path, Path | None]] = []
                 try:
@@ -7314,6 +7382,19 @@ class Session:
                             else:
                                 backups.append((final_report_diff_path, None))
                             os.replace(staged_report_diff, final_report_diff_path)
+
+                    # 5. Publish stem_diagnostics.json (if requested)
+                    if (
+                        staged_stem_diag is not None
+                        and final_stem_diag_path is not None
+                    ):
+                        old_stem_diag = stage_path / "previous_stem_diagnostics.json"
+                        if final_stem_diag_path.exists():
+                            os.replace(final_stem_diag_path, old_stem_diag)
+                            backups.append((final_stem_diag_path, old_stem_diag))
+                        else:
+                            backups.append((final_stem_diag_path, None))
+                        os.replace(staged_stem_diag, final_stem_diag_path)
                 except BaseException:
                     for dst, bkp in reversed(backups):
                         if dst.exists():
@@ -7343,6 +7424,9 @@ class Session:
             report_diff_path=final_report_diff_path,
             exports=final_exports,
             stem_exports=final_stem_exports,
+            stem_reports=stem_reports_obj,
+            masking_matrix=masking_matrix_obj,
+            stem_diagnostics_path=final_stem_diag_path,
         )
 
     def _resolve_export_plan(

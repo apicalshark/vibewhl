@@ -1739,12 +1739,34 @@ def analyze(
             help="Baseline WAV file or JSON report to diff against.",
         ),
     ] = None,
+    reference: Annotated[
+        Path | None,
+        typer.Option(
+            "--reference",
+            help="Reference WAV file to compare tonal balance, loudness, and stereo against.",
+        ),
+    ] = None,
+    genre: Annotated[
+        str | None,
+        typer.Option(
+            "--genre",
+            help="Genre palette name (e.g. rock, electronic, orchestral) to compare against.",
+        ),
+    ] = None,
+    pitch: Annotated[
+        bool,
+        typer.Option(
+            "--pitch",
+            help="Enable opt-in pitch/tuner, musical key, and BPM analysis.",
+        ),
+    ] = False,
 ) -> None:
     """Run deterministic AudioAnalyzer metering on a WAV file."""
     from vibewhl.core.analysis import (
         _validate_curve_options,
         analyze_audio,
         compare_reports,
+        compare_to_reference,
     )
 
     use_json = _enable_json_if_requested(ctx, json_out)
@@ -1757,12 +1779,57 @@ def analyze(
             valid_values=["full", "downsampled", "none"],
         ) from exc
 
+    active_modes = sum(x is not None for x in (compare, reference, genre))
+    if active_modes > 1:
+        raise CLIInvalidArgumentError(
+            "Options --compare, --reference, and --genre are mutually exclusive.",
+            hint="Pass at most one of --compare, --reference, or --genre.",
+        )
+
     if not wav_path.exists():
         raise FileNotFoundError(f"Audio file not found: {wav_path}")
 
     if compare is not None and not compare.exists():
         raise FileNotFoundError(f"Baseline file not found: {compare}")
-    report = analyze_audio(wav_path)
+    if reference is not None and not reference.exists():
+        raise FileNotFoundError(f"Reference file not found: {reference}")
+
+    report = analyze_audio(wav_path, include_pitch=pitch)
+
+    if reference is not None or genre is not None:
+        comp = compare_to_reference(report, reference=reference, genre=genre)
+        comp_dict = comp.to_dict()
+        if pitch:
+            comp_dict["pitch"] = {
+                "f0_hz": report.f0_hz,
+                "nearest_midi_note": report.nearest_midi_note,
+                "cents_deviation": report.cents_deviation,
+                "pitch_confidence": report.pitch_confidence,
+                "musical_key": report.musical_key,
+                "estimated_bpm": report.estimated_bpm,
+            }
+        comp_json = json.dumps(comp_dict, indent=2, allow_nan=False)
+        if output is not None:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(comp_json + "\n", encoding="utf-8")
+        if use_json:
+            typer.echo(comp_json)
+        else:
+            text = comp.summary_text()
+            if pitch and (
+                report.f0_hz is not None
+                or report.musical_key is not None
+                or report.estimated_bpm is not None
+            ):
+                pitch_line = [
+                    line
+                    for line in report.summary_text().splitlines()
+                    if line.startswith("  Pitch/Key:")
+                ]
+                if pitch_line:
+                    text = text + "\n" + pitch_line[0]
+            typer.echo(text)
+        return
 
     if compare is not None:
         if compare.suffix.lower() == ".json":

@@ -27,6 +27,43 @@ if TYPE_CHECKING:
     from vibewhl.core.session import Session
 
 
+def _build_genre_third_octave_target(
+    tilt_db_per_oct: float,
+    *,
+    sub_boost_db: float = 0.0,
+    bass_boost_db: float = 0.0,
+    low_mid_cut_db: float = 0.0,
+    presence_boost_db: float = 0.0,
+    air_boost_db: float = 0.0,
+) -> tuple[float, ...]:
+    """Generate a deterministic, zero-mean 31-band ISO 1/3-octave tonal target (dB)."""
+    import math
+
+    centers = (
+        20.0, 25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0,
+        200.0, 250.0, 315.0, 400.0, 500.0, 630.0, 800.0, 1000.0, 1250.0, 1600.0,
+        2000.0, 2500.0, 3150.0, 4000.0, 5000.0, 6300.0, 8000.0, 10000.0, 12500.0, 16000.0,
+        20000.0,
+    )
+    raw: list[float] = []
+    for f in centers:
+        oct_from_1k = math.log2(f / 1000.0)
+        val = tilt_db_per_oct * oct_from_1k
+        if f < 60.0:
+            val += sub_boost_db
+        elif f < 250.0:
+            val += bass_boost_db
+        elif f < 500.0:
+            val += low_mid_cut_db
+        elif 2000.0 <= f < 6000.0:
+            val += presence_boost_db
+        elif f >= 6000.0:
+            val += air_boost_db
+        raw.append(val)
+    mean_val = sum(raw) / float(len(raw))
+    return tuple(round(v - mean_val, 2) for v in raw)
+
+
 @dataclass(frozen=True)
 class GenrePalette:
     """Curated multi-engine palette tailored to a specific music genre."""
@@ -41,6 +78,9 @@ class GenrePalette:
     target_lra_range: tuple[float, float]
     ir_name: str | None = None
     soundfont: str = STUDIO_SOUNDFONT
+    target_spectral_tilt_db_per_oct: float = -3.0
+    target_stereo_width_range: tuple[float, float] = (-14.0, -4.0)
+    target_third_octave_db: tuple[float, ...] = ()
 
 
 GENRE_PALETTES: dict[str, GenrePalette] = {
@@ -54,6 +94,11 @@ GENRE_PALETTES: dict[str, GenrePalette] = {
         target_lufs=-15.0,
         target_lra_range=(7.0, 15.0),
         ir_name="openair-usina-symphony",
+        target_spectral_tilt_db_per_oct=-3.6,
+        target_stereo_width_range=(-12.0, -3.0),
+        target_third_octave_db=_build_genre_third_octave_target(
+            -3.6, sub_boost_db=-2.0, bass_boost_db=0.5, low_mid_cut_db=0.5, presence_boost_db=-0.5, air_boost_db=-1.0
+        ),
     ),
     "rock": GenrePalette(
         name="rock",
@@ -65,6 +110,11 @@ GENRE_PALETTES: dict[str, GenrePalette] = {
         target_lufs=-10.5,
         target_lra_range=(3.5, 7.0),
         ir_name="openair-genesis-drum-room",
+        target_spectral_tilt_db_per_oct=-2.8,
+        target_stereo_width_range=(-12.0, -4.0),
+        target_third_octave_db=_build_genre_third_octave_target(
+            -2.8, sub_boost_db=-1.5, bass_boost_db=1.0, low_mid_cut_db=-1.0, presence_boost_db=1.5, air_boost_db=0.5
+        ),
     ),
     "jazz_lofi": GenrePalette(
         name="jazz_lofi",
@@ -76,6 +126,11 @@ GENRE_PALETTES: dict[str, GenrePalette] = {
         target_lufs=-13.0,
         target_lra_range=(5.0, 10.0),
         ir_name="openair-spokane-chamber",
+        target_spectral_tilt_db_per_oct=-4.2,
+        target_stereo_width_range=(-14.0, -5.0),
+        target_third_octave_db=_build_genre_third_octave_target(
+            -4.2, sub_boost_db=-1.0, bass_boost_db=1.5, low_mid_cut_db=0.5, presence_boost_db=-1.5, air_boost_db=-2.5
+        ),
     ),
     "acoustic_folk": GenrePalette(
         name="acoustic_folk",
@@ -87,6 +142,11 @@ GENRE_PALETTES: dict[str, GenrePalette] = {
         target_lufs=-14.0,
         target_lra_range=(6.0, 12.0),
         ir_name="openair-spokane-chamber",
+        target_spectral_tilt_db_per_oct=-3.5,
+        target_stereo_width_range=(-15.0, -5.0),
+        target_third_octave_db=_build_genre_third_octave_target(
+            -3.5, sub_boost_db=-3.0, bass_boost_db=0.5, low_mid_cut_db=0.0, presence_boost_db=0.5, air_boost_db=0.5
+        ),
     ),
     "electronic": GenrePalette(
         name="electronic",
@@ -98,6 +158,11 @@ GENRE_PALETTES: dict[str, GenrePalette] = {
         target_lufs=-9.5,
         target_lra_range=(3.0, 6.0),
         ir_name="openair-dixon-studio-booth",
+        target_spectral_tilt_db_per_oct=-3.0,
+        target_stereo_width_range=(-10.0, -2.5),
+        target_third_octave_db=_build_genre_third_octave_target(
+            -3.0, sub_boost_db=2.5, bass_boost_db=1.5, low_mid_cut_db=-1.5, presence_boost_db=1.0, air_boost_db=1.5
+        ),
     ),
     "hiphop_rnb": GenrePalette(
         name="hiphop_rnb",
@@ -109,6 +174,11 @@ GENRE_PALETTES: dict[str, GenrePalette] = {
         target_lufs=-10.0,
         target_lra_range=(3.5, 7.0),
         ir_name="openair-dixon-studio-booth",
+        target_spectral_tilt_db_per_oct=-3.5,
+        target_stereo_width_range=(-14.0, -4.5),
+        target_third_octave_db=_build_genre_third_octave_target(
+            -3.5, sub_boost_db=3.5, bass_boost_db=2.0, low_mid_cut_db=-1.5, presence_boost_db=0.5, air_boost_db=0.5
+        ),
     ),
     "anime_pop": GenrePalette(
         name="anime_pop",
@@ -120,6 +190,11 @@ GENRE_PALETTES: dict[str, GenrePalette] = {
         target_lufs=-8.0,
         target_lra_range=(2.5, 5.5),
         ir_name="openair-usina-symphony",
+        target_spectral_tilt_db_per_oct=-2.4,
+        target_stereo_width_range=(-10.0, -3.0),
+        target_third_octave_db=_build_genre_third_octave_target(
+            -2.4, sub_boost_db=0.5, bass_boost_db=1.0, low_mid_cut_db=-1.5, presence_boost_db=2.0, air_boost_db=1.5
+        ),
     ),
     "jcore": GenrePalette(
         name="jcore",
@@ -131,6 +206,11 @@ GENRE_PALETTES: dict[str, GenrePalette] = {
         target_lufs=-7.5,
         target_lra_range=(2.0, 5.0),
         ir_name="openair-genesis-drum-room",
+        target_spectral_tilt_db_per_oct=-2.2,
+        target_stereo_width_range=(-9.0, -2.0),
+        target_third_octave_db=_build_genre_third_octave_target(
+            -2.2, sub_boost_db=2.5, bass_boost_db=1.5, low_mid_cut_db=-1.5, presence_boost_db=1.5, air_boost_db=2.0
+        ),
     ),
 }
 
