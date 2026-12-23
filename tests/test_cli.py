@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -390,4 +393,107 @@ def test_play_audio_iterates_all_available_backends_on_failure(
     assert res.played is True
     assert res.backend == "aplay"
     assert tried == ["sounddevice", "ffplay", "aplay"]
+
+
+def test_preview_without_out_uses_unique_temp_file_and_ignores_symlink(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    tmp_dir = tmp_path / "tmp"
+    tmp_dir.mkdir()
+    monkeypatch.setenv("TMPDIR", str(tmp_dir))
+    monkeypatch.setenv("TEMP", str(tmp_dir))
+    monkeypatch.setenv("TMP", str(tmp_dir))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+
+    canary = tmp_path / "canary.txt"
+    canary.write_text("CANARY_UNTOUCHED\n", encoding="utf-8")
+    symlink_path = tmp_dir / "vibewhl-preview-sub_bass.wav"
+    symlink_path.symlink_to(canary)
+
+    res1 = runner.invoke(app, ["preview", "sub_bass", "-d", "0.1", "--json"])
+    assert res1.exit_code == 0, res1.output
+    payload1 = json.loads(res1.stdout)
+    path1 = Path(payload1["path"])
+
+    assert canary.read_text(encoding="utf-8") == "CANARY_UNTOUCHED\n"
+    assert path1 != symlink_path
+    assert path1.parent == tmp_dir
+    assert path1.name.startswith("vibewhl-preview-sub_bass-")
+    assert path1.suffix == ".wav"
+    assert path1.is_file()
+    assert not path1.is_symlink()
+    assert sf.info(str(path1)).format == "WAV"
+    if os.name == "posix":
+        assert stat.S_IMODE(path1.stat().st_mode) == 0o600
+
+    # A second preview creates a distinct file and prints the actual path in text output.
+    res2 = runner.invoke(app, ["preview", "sub_bass", "-d", "0.1"])
+    assert res2.exit_code == 0, res2.output
+    marker = "Saved WAV preview: "
+    assert marker in res2.stdout
+    path2 = Path(res2.stdout.split(marker, 1)[1].strip())
+    assert path2 != path1
+    assert path2 != symlink_path
+    assert path2.parent == tmp_dir
+    assert path2.is_file()
+    assert canary.read_text(encoding="utf-8") == "CANARY_UNTOUCHED\n"
+
+
+def test_preview_play_fallback_uses_unique_temp_file_and_ignores_symlink(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from vibewhl.core.playback import PlaybackResult
+
+    tmp_dir = tmp_path / "tmp"
+    tmp_dir.mkdir()
+    monkeypatch.setenv("TMPDIR", str(tmp_dir))
+    monkeypatch.setenv("TEMP", str(tmp_dir))
+    monkeypatch.setenv("TMP", str(tmp_dir))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    monkeypatch.setattr(
+        cli,
+        "play_audio",
+        lambda _buf, wav_path=None: PlaybackResult(played=False, error="no audio device"),
+    )
+
+    canary = tmp_path / "canary.txt"
+    canary.write_text("CANARY_UNTOUCHED\n", encoding="utf-8")
+    symlink_path = tmp_dir / "vibewhl-preview-sub_bass.wav"
+    symlink_path.symlink_to(canary)
+
+    res = runner.invoke(app, ["preview", "sub_bass", "-d", "0.1", "--play", "--json"])
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.stdout)
+    fallback_path = Path(payload["path"])
+
+    assert payload["played"] is False
+    assert canary.read_text(encoding="utf-8") == "CANARY_UNTOUCHED\n"
+    assert fallback_path != symlink_path
+    assert fallback_path.parent == tmp_dir
+    assert fallback_path.is_file()
+    assert sf.info(str(fallback_path)).format == "WAV"
+
+
+def test_save_default_preview_cleans_up_temp_file_on_write_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from vibewhl.core.buffer import AudioBuffer
+
+    tmp_dir = tmp_path / "tmp"
+    tmp_dir.mkdir()
+    monkeypatch.setenv("TMPDIR", str(tmp_dir))
+    monkeypatch.setenv("TEMP", str(tmp_dir))
+    monkeypatch.setenv("TMP", str(tmp_dir))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+
+    def _boom(*args, **kwargs) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(AudioBuffer, "save_wav_file", _boom)
+
+    with pytest.raises(OSError, match="disk full"):
+        cli._save_default_preview(AudioBuffer.silence(1024), "sub_bass")
+
+    assert list(tmp_dir.iterdir()) == []
+
 
