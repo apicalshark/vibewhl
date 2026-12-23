@@ -231,7 +231,7 @@ def _faust_lfo_expr(waveform: str, rate_var: str) -> str:
     if waveform == "saw":
         return f"(2.0 * os.phasor(1.0, {rate_var}) - 1.0)"
     if waveform == "square":
-        return f"select2(os.phasor(1.0, {rate_var}) < 0.5, -1.0, 1.0)"
+        return f"(select2(os.phasor(1.0, {rate_var}) < 0.5, -1.0, 1.0) : si.smooth(ba.tau2pole(0.003)))"
     raise ValueError(f"Unsupported LFO waveform '{waveform}'. Valid: {VALID_LFO_WAVEFORMS}")
 
 
@@ -275,7 +275,9 @@ def _build_mod_matrix_faust(
     cc_sliders: list[str] = []
     for cc_name in sorted(cc_used):
         default_val = 1.0 if cc_name == "cc11" else (0.5 if cc_name == "cc74" else 0.0)
-        cc_sliders.append(f'{cc_name} = hslider("{cc_name}", {default_val}, 0.0, 1.0, 0.001);')
+        cc_sliders.append(
+            f'{cc_name} = hslider("{cc_name}", {default_val}, 0.0, 1.0, 0.001) : si.smooth(ba.tau2pole(0.005));'
+        )
 
     expr_lines: list[str] = []
     for tgt in targets:
@@ -421,18 +423,18 @@ def _build_subtractive_dsp(topology_key: tuple[Any, ...]) -> str:
         'osc2_level = hslider("osc2_level", 0.5, 0.0, 1.5, 0.001);',
         'osc2_semitones = hslider("osc2_semitones", 0.0, -24.0, 24.0, 0.01);',
         'osc2_detune_cents = hslider("osc2_detune_cents", 7.0, -100.0, 100.0, 0.1);',
-        'osc1_pw = hslider("osc1_pw", 0.5, 0.05, 0.95, 0.001);',
-        'osc2_pw = hslider("osc2_pw", 0.5, 0.05, 0.95, 0.001);',
+        'osc1_pw = hslider("osc1_pw", 0.5, 0.05, 0.95, 0.001) : si.smooth(ba.tau2pole(0.005));',
+        'osc2_pw = hslider("osc2_pw", 0.5, 0.05, 0.95, 0.001) : si.smooth(ba.tau2pole(0.005));',
         'sub_level = hslider("sub_level", 0.25, 0.0, 1.5, 0.001);',
         'noise_level = hslider("noise_level", 0.0, 0.0, 1.0, 0.001);',
         'unison_detune_cents = hslider("unison_detune_cents", 10.0, 0.0, 60.0, 0.1);',
         'unison_spread = hslider("unison_spread", 0.6, 0.0, 1.0, 0.01);',
         "",
-        'cutoff = hslider("cutoff", 2400.0, 40.0, 16000.0, 1.0);',
-        'resonance = hslider("resonance", 0.2, 0.0, 0.92, 0.001);',
+        'cutoff = hslider("cutoff", 2400.0, 40.0, 16000.0, 1.0) : si.smooth(ba.tau2pole(0.005));',
+        'resonance = hslider("resonance", 0.2, 0.0, 0.92, 0.001) : si.smooth(ba.tau2pole(0.005));',
         'filter_env_amount = hslider("filter_env_amount", 0.35, -1.0, 1.0, 0.001);',
         'filter_keytrack = hslider("filter_keytrack", 0.25, 0.0, 1.0, 0.01);',
-        'drive = hslider("drive", 1.0, 1.0, 4.0, 0.01);',
+        'drive = max(1.0, hslider("drive", 1.0, 1.0, 4.0, 0.01) : si.smooth(ba.tau2pole(0.005)));',
         "",
         'amp_attack = hslider("amp_attack", 0.008, 0.001, 4.0, 0.001);',
         'amp_decay = hslider("amp_decay", 0.18, 0.001, 4.0, 0.001);',
@@ -471,8 +473,9 @@ def _build_subtractive_dsp(topology_key: tuple[Any, ...]) -> str:
         f"raw_r = {mix_r};",
         "",
         "cutoff_oct = filter_env * filter_env_amount * 4.0 + keytrack * filter_keytrack * 4.0 + mod_cutoff * 4.0;",
-        "fc_clamped = max(35.0, min(16000.0, cutoff * pow(2.0, max(-6.0, min(6.0, cutoff_oct)))));",
-        "res_clamped = max(0.0, min(0.92, resonance + mod_resonance * 0.85));",
+        "fc_target = max(35.0, min(16000.0, cutoff * pow(2.0, max(-6.0, min(6.0, cutoff_oct)))));",
+        "fc_clamped = max(35.0, min(16000.0, fc_target : si.smooth(ba.tau2pole(0.003))));",
+        "res_clamped = max(0.0, min(0.92, (resonance + mod_resonance * 0.85) : si.smooth(ba.tau2pole(0.003))));",
         "q_val = 0.707 + res_clamped * 7.2;",
         "q_lp24 = 0.707 + res_clamped * 3.2;",
         "_sat(x) = ma.tanh(x * drive) / max(0.001, ma.tanh(drive));",
@@ -480,7 +483,7 @@ def _build_subtractive_dsp(topology_key: tuple[Any, ...]) -> str:
         f"filt_r = raw_r : {filt_fn} : _sat;",
         "amp_mod = max(0.0, min(2.0, 1.0 + mod_amp));",
         "out_gain = amp_env * gain * master_level * amp_mod;",
-        "process = (filt_l * out_gain), (filt_r * out_gain);",
+        "process = (filt_l * out_gain : fi.dcblocker), (filt_r * out_gain : fi.dcblocker);",
         _SOFT_LIM_FAUST,
         "effect = _soft_lim, _soft_lim;",
     ]
@@ -681,7 +684,7 @@ class SubtractiveSynth(_ParameterizedFaustSynth):
         master_level: float = _UNSET,
         mod_routes: Sequence[SynthModRoute | Mapping[str, Any]] | None = _UNSET,
         num_voices: int = 12,
-        oversample: int = 1,
+        oversample: int = 4,
     ) -> None:
         raw_cfg: dict[str, Any] = {
             "osc1_waveform": osc1_waveform,
