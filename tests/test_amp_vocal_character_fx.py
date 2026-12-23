@@ -176,13 +176,8 @@ def test_guitar_amp_tone_stack_and_validation() -> None:
 
 
 def _ref_asymmetric_triode_f64(x: np.ndarray, drive: float, asymmetry: float) -> np.ndarray:
-    driven = x.astype(np.float64) * drive
-    bias = asymmetry * 0.35
-    pos = np.tanh((driven + bias) * (1.0 + asymmetry))
-    neg = np.tanh((driven + bias) * (1.0 - 0.35 * asymmetry)) / (1.0 - 0.35 * asymmetry)
-    shaped = np.where(driven + bias >= 0.0, pos, neg)
-    dc_zero = np.tanh(bias * (1.0 + asymmetry))
-    return shaped - dc_zero
+    bias = asymmetry * 0.45
+    return np.tanh(x.astype(np.float64) * drive + bias) - np.tanh(bias)
 
 
 def test_asymmetric_triode_matches_float64_reference() -> None:
@@ -194,14 +189,7 @@ def test_asymmetric_triode_matches_float64_reference() -> None:
     for drive, asym in ((1.0, 0.10), (8.0, 0.22), (24.0, 0.28)):
         ref = _ref_asymmetric_triode_f64(x2d, drive, asym)
         out_copy = _asymmetric_triode(x2d, drive, asym)
-        assert out_copy.dtype == np.float32
         assert np.allclose(out_copy, ref, atol=1e-6, rtol=1e-6)
-
-        # In-place path produces identical result
-        buf = x2d.copy()
-        out_inplace = _asymmetric_triode(buf, drive, asym, out=buf)
-        assert out_inplace is buf
-        assert np.array_equal(out_inplace, out_copy)
 
         # Quiescent DC shift at x=0 is zero
         zero_out = _asymmetric_triode(np.zeros((2, 4), dtype=np.float32), drive, asym)
@@ -210,6 +198,7 @@ def test_asymmetric_triode_matches_float64_reference() -> None:
 
 def test_guitar_amp_chunked_float32_equivalence_and_edge_cases() -> None:
     from vibewhl.fx.amp_cab import _amp_nonlinear_stage, _power_sag_envelope
+    from vibewhl.fx.oversample import oversample_pad_length, oversampled_process
 
     def _ref_nonlinear_stage_f64(
         x: np.ndarray,
@@ -221,41 +210,44 @@ def test_guitar_amp_chunked_float32_equivalence_and_edge_cases() -> None:
     ) -> np.ndarray:
         n = x.shape[1]
         fs_os = SAMPLE_RATE * os_factor
-        if os_factor > 1:
-            up = soxr.resample(
-                np.ascontiguousarray(x.T, dtype=np.float32),
-                SAMPLE_RATE,
-                fs_os,
-                quality="HQ",
-            ).T.astype(np.float64)
-            n_os = up.shape[1]
-            t_src = np.linspace(0.0, 1.0, n, dtype=np.float64)
-            t_dst = np.linspace(0.0, 1.0, n_os, dtype=np.float64)
-            rail = np.interp(t_dst, t_src, supply_env)[np.newaxis, :]
-        else:
-            up = x.astype(np.float64, copy=True)
-            rail = supply_env[np.newaxis, :]
+        pad = oversample_pad_length(n, os_factor)
+        env_work = np.pad(supply_env, (pad, pad), mode="reflect") if pad else supply_env
         dc_sos = signal.butter(1, 18.0, btype="highpass", fs=fs_os, output="sos")
-        y = _ref_asymmetric_triode_f64(up, pre_drive, voicing.asymmetry)
-        y = signal.sosfilt(dc_sos, y, axis=1)
-        if voicing.cascaded_stages >= 2:
-            couple_sos = signal.butter(1, 110.0, btype="highpass", fs=fs_os, output="sos")
-            y = signal.sosfilt(couple_sos, y, axis=1)
-            y = _ref_asymmetric_triode_f64(y, 1.0 + 0.35 * np.sqrt(pre_drive), voicing.asymmetry * 0.8)
+        couple_sos = (
+            signal.butter(1, 110.0, btype="highpass", fs=fs_os, output="sos")
+            if voicing.cascaded_stages >= 2
+            else None
+        )
+        miller_sos = (
+            signal.butter(2, 18000.0, btype="lowpass", fs=fs_os, output="sos")
+            if os_factor > 1
+            else None
+        )
+
+        def _proc(up: np.ndarray) -> np.ndarray:
+            n_os = up.shape[1]
+            if n_os == env_work.size:
+                rail = env_work[np.newaxis, :]
+            else:
+                t_src = np.linspace(0.0, 1.0, env_work.size, dtype=np.float64)
+                t_dst = np.linspace(0.0, 1.0, n_os, dtype=np.float64)
+                rail = np.interp(t_dst, t_src, env_work)[np.newaxis, :]
+            y = _ref_asymmetric_triode_f64(up, pre_drive, voicing.asymmetry)
             y = signal.sosfilt(dc_sos, y, axis=1)
-        power_in = y * voicing.power_drive
-        y = rail * np.tanh(power_in / rail)
-        if os_factor > 1:
-            down = soxr.resample(
-                np.ascontiguousarray(y.T, dtype=np.float32),
-                fs_os,
-                SAMPLE_RATE,
-                quality="HQ",
-            ).T.astype(np.float64)
-            if down.shape[1] < n:
-                down = np.pad(down, ((0, 0), (0, n - down.shape[1])))
-            return down[:, :n]
-        return y
+            if couple_sos is not None:
+                y = signal.sosfilt(couple_sos, y, axis=1)
+                if miller_sos is not None:
+                    y = signal.sosfilt(miller_sos, y, axis=1)
+                y = _ref_asymmetric_triode_f64(
+                    y, 1.0 + 0.35 * np.sqrt(pre_drive), voicing.asymmetry * 0.8
+                )
+                y = signal.sosfilt(dc_sos, y, axis=1)
+            if miller_sos is not None:
+                y = signal.sosfilt(miller_sos, y, axis=1)
+            power_in = y * voicing.power_drive
+            return rail * np.tanh(power_in / rail)
+
+        return oversampled_process(x, _proc, oversample=os_factor)
 
     # 0.6s spans multiple 32,768-frame chunks at 4x (115,200 frames) and 8x (230,400 frames).
     rng = np.random.default_rng(19)

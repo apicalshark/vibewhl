@@ -152,6 +152,8 @@ def _lr4_vocoder_bands(x: np.ndarray, edges: np.ndarray) -> list[np.ndarray]:
     each interior split is ``band = rem - LP4(rem, fc); rem = LP4(rem, fc)`` so the returned bands
     sum identically to the bandlimited signal across ``[edges[0], edges[-1]]`` with flat passband.
     """
+    from scipy import signal
+
     use_filtfilt = x.shape[1] > 27
 
     def _apply_sos(sig: np.ndarray, sos: np.ndarray) -> np.ndarray:

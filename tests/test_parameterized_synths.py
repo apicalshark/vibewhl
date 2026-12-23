@@ -345,8 +345,8 @@ def test_fm_defaults_to_4x_oversampling_and_preserves_overrides() -> None:
         assert FMSynth.from_preset(preset).oversample == 4
         assert FMSynth(preset=preset).oversample == 4
 
-    # Other parameterized synths keep their existing default oversample=1
-    assert SubtractiveSynth().oversample == 1
+    # SubtractiveSynth also defaults to 4x oversampling (#174); DrawbarOrgan stays 1x
+    assert SubtractiveSynth().oversample == 4
     assert DrawbarOrgan().oversample == 1
 
     # Explicit overrides in constructor, from_preset, and render remain supported

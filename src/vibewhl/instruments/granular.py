@@ -35,10 +35,10 @@ from vibewhl.instruments.sampler import (
 )
 from vibewhl.instruments.sfz import (
     _SINC_HALF_WIDTH,
-    _SINC_LUT,
     _SINC_LUT_MAX,
     _SINC_OVERSAMPLE,
     _apply_sfz_filter,
+    _get_kaiser_sinc_lut,
 )
 
 if TYPE_CHECKING:
@@ -116,6 +116,7 @@ def _sinc_resample_grain(
 
     base_offset = slice_start - pad_left
     out = np.zeros((2, n_out), dtype=np.float32)
+    sinc_lut = _get_kaiser_sinc_lut()
 
     for start in range(0, n_out, _SINC_BLOCK_SIZE):
         end = min(n_out, start + _SINC_BLOCK_SIZE)
@@ -128,7 +129,7 @@ def _sinc_resample_grain(
         lf = scaled - li
         in_range = scaled < _SINC_LUT_MAX
         weights = (
-            np.where(in_range, _SINC_LUT[li] + lf * (_SINC_LUT[li + 1] - _SINC_LUT[li]), 0.0) * fc
+            np.where(in_range, sinc_lut[li] + lf * (sinc_lut[li + 1] - sinc_lut[li]), 0.0) * fc
         )
         w_sum = np.sum(weights, axis=1, keepdims=True)
         weights = np.where(np.abs(w_sum) > 1e-12, weights / w_sum, weights)

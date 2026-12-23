@@ -376,16 +376,14 @@ def test_3band_mbc_dense_and_sparse_match_float64_reference() -> None:
         b_lo = _lr4_allpass(b_lo_raw, 4000.0)
 
         def _comp(band: np.ndarray, ratio: float, rel_db: float, att: float, rel: float) -> np.ndarray:
-            rms = float(np.sqrt(np.mean(band**2)))
+            from vibewhl.fx.master import _gated_band_rms
+
+            rms = _gated_band_rms(band)
             if rms <= 1e-6:
                 return band
             thresh = max(rms * float(10.0 ** (rel_db / 20.0)), 1e-4)
             linked = np.mean(np.abs(band), axis=0)
-            a_att = float(np.exp(-1.0 / max(1.0, (att / 1000.0) * SAMPLE_RATE)))
-            a_rel = float(np.exp(-1.0 / max(1.0, (rel / 1000.0) * SAMPLE_RATE)))
-            e_att = signal.lfilter([1.0 - a_att], [1.0, -a_att], linked)
-            e_rel = signal.lfilter([1.0 - a_rel], [1.0, -a_rel], e_att)
-            env = np.maximum(e_att, e_rel)
+            env = _causal_ar_envelope(linked, attack_ms=att, release_ms=rel)
             safe_env = np.maximum(env, 1e-12)
             gain = np.where(env > thresh, (safe_env / thresh) ** (1.0 / ratio - 1.0), 1.0)
             return band * gain[np.newaxis, :]
