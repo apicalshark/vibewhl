@@ -2,12 +2,29 @@
 
 from __future__ import annotations
 
+import inspect
+import warnings
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from vibewhl.assets import ensure_sfz_bank
-from vibewhl.core.session import Session
-from vibewhl.fx.chain import FXChain
+from vibewhl.assets import (
+    DEFAULT_HTTP_MAX_CONNECTIONS,
+    DEFAULT_HTTP_MAX_KEEPALIVE_CONNECTIONS,
+    DEFAULT_MAX_WORKERS,
+    STUDIO_SOUNDFONT,
+    _managed_http_client,
+    ensure_ir,
+    ensure_sfz_bank,
+    is_ir_cached,
+)
+
+if TYPE_CHECKING:
+    import httpx
+
+    from vibewhl.assets import AssetPlanItem, ProgressCallback
+    from vibewhl.core.session import Session
 
 
 @dataclass(frozen=True)
@@ -22,88 +39,98 @@ class GenrePalette:
     reverb_preset: str
     target_lufs: float
     target_lra_range: tuple[float, float]
+    ir_name: str | None = None
+    soundfont: str = STUDIO_SOUNDFONT
 
 
 GENRE_PALETTES: dict[str, GenrePalette] = {
     "orchestral": GenrePalette(
         name="orchestral",
-        description="Film score, classical, anime OST — real concert-hall strings, winds, brass, and Yamaha C5 piano.",
-        sfz_banks=("salamander-piano", "sso", "vsco2-ce"),
+        description="Film score, classical, anime OST — studio multi-velocity chamber orchestra (VSCO 2 CE + VCSL), solo cello, and 16-layer Yamaha C5 grand piano.",
+        sfz_banks=("salamander-piano", "vsco2-ce", "vcsl", "karoryfer-bigcat-cello"),
         synths=(),
         default_groove="cinematic_rubato",
         reverb_preset="concert_hall",
         target_lufs=-15.0,
         target_lra_range=(7.0, 15.0),
+        ir_name="openair-usina-symphony",
     ),
     "rock": GenrePalette(
         name="rock",
-        description="Rock, J-Rock, Indie, Pop-Punk — real acoustic studio drums, electric guitars, Squier Jazz bass, grand piano.",
-        sfz_banks=("virtuosity-drums", "karoryfer-black-green-guitars", "karoryfer-growlybass", "salamander-piano"),
+        description="Rock, J-Rock, Indie, Pop-Punk — deeply sampled acoustic studio drums, electric guitars, Squier Jazz bass, and Yamaha C5 grand piano.",
+        sfz_banks=("sm-drums", "virtuosity-drums", "karoryfer-black-green-guitars", "karoryfer-growlybass", "salamander-piano"),
         synths=("warm_lead", "lush_pad"),
         default_groove="tight_studio",
         reverb_preset="tight_room",
         target_lufs=-10.5,
         target_lra_range=(3.5, 7.0),
+        ir_name="openair-genesis-drum-room",
     ),
     "jazz_lofi": GenrePalette(
         name="jazz_lofi",
-        description="Jazz, Lo-Fi, Neo-Soul, City Pop, R&B — 1977 Fender Rhodes Mk I, upright double bass, hollowbody archtop, warm kit.",
-        sfz_banks=("jrhodes3c", "karoryfer-meatbass", "karoryfer-shinyguitar", "virtuosity-drums", "salamander-piano"),
+        description="Jazz, Lo-Fi, Neo-Soul, City Pop, R&B — 1977 Fender Rhodes Mk I, upright double bass, hollowbody archtop, solo saxophones, warm studio kit.",
+        sfz_banks=("jrhodes3c", "karoryfer-meatbass", "karoryfer-shinyguitar", "virtuosity-drums", "salamander-piano", "mtg-solo-sax"),
         synths=("rhodes_ep", "lush_pad"),
         default_groove="jazz_swing",
         reverb_preset="studio_plate",
         target_lufs=-13.0,
         target_lra_range=(5.0, 10.0),
+        ir_name="openair-spokane-chamber",
     ),
     "acoustic_folk": GenrePalette(
         name="acoustic_folk",
-        description="Acoustic singer-songwriter, Bossa Nova, chamber folk — nylon classical guitar, upright bass, solo cello & flute.",
-        sfz_banks=("freepats-spanish-guitar", "karoryfer-meatbass", "salamander-piano", "sso"),
+        description="Acoustic singer-songwriter, Bossa Nova, chamber folk — nylon classical guitar, upright bass, solo cello, concert flute & chamber strings.",
+        sfz_banks=("freepats-spanish-guitar", "karoryfer-meatbass", "salamander-piano", "vsco2-ce", "karoryfer-bigcat-cello", "ixox-flute"),
         synths=(),
         default_groove="cinematic_rubato",
         reverb_preset="tight_room",
         target_lufs=-14.0,
         target_lra_range=(6.0, 12.0),
+        ir_name="openair-spokane-chamber",
     ),
     "electronic": GenrePalette(
         name="electronic",
-        description="Synthwave, House, Techno, Cyberpunk, Future Bass — vintage analog synth percussion + 12 Faust synths + real acoustic layers.",
+        description="Synthwave, House, Techno, Cyberpunk, Future Bass — vintage analog synth percussion + 12 Faust synths + studio Rhodes & grand piano layers.",
         sfz_banks=("freepats-synth-perc", "jrhodes3c", "salamander-piano"),
         synths=("supersaw", "reese_bass", "sub_808", "acid_303", "lush_pad", "warm_lead", "arp_pluck", "fm_bell"),
         default_groove="tight_studio",
         reverb_preset="studio_plate",
         target_lufs=-9.5,
         target_lra_range=(3.0, 6.0),
+        ir_name="openair-dixon-studio-booth",
     ),
     "hiphop_rnb": GenrePalette(
         name="hiphop_rnb",
-        description="Hip-Hop, Boom-Bap, Trap, Modern R&B — punchy acoustic/electronic drums, pitch-envelope 808s, Rhodes & jazz samples.",
+        description="Hip-Hop, Boom-Bap, Trap, Modern R&B — punchy acoustic/electronic drums, pitch-envelope 808s, 1977 Rhodes & upright bass.",
         sfz_banks=("virtuosity-drums", "freepats-synth-perc", "jrhodes3c", "karoryfer-meatbass"),
         synths=("sub_808", "rhodes_ep", "lush_pad", "warm_lead"),
         default_groove="mpc_swing",
         reverb_preset="studio_plate",
         target_lufs=-10.0,
         target_lra_range=(3.5, 7.0),
+        ir_name="openair-dixon-studio-booth",
     ),
     "anime_pop": GenrePalette(
         name="anime_pop",
-        description="Anime OP/ED, Japanese Idol & Vocaloid Pop — bright piano, tight rock drums, high-gain guitars, lush strings, commercial -8 LUFS loudness.",
-        sfz_banks=("salamander-piano", "virtuosity-drums", "karoryfer-black-green-guitars", "karoryfer-growlybass", "sso"),
+        description="Anime OP/ED, Japanese Idol & Vocaloid Pop — 16-layer Yamaha C5 piano, studio rock drums, electric guitars, VSCO 2 CE strings, -8 LUFS loudness.",
+        sfz_banks=("salamander-piano", "virtuosity-drums", "karoryfer-black-green-guitars", "karoryfer-growlybass", "vsco2-ce"),
         synths=("supersaw", "arp_pluck", "lush_pad", "fm_bell"),
         default_groove="tight_studio",
         reverb_preset="studio_plate",
         target_lufs=-8.0,
         target_lra_range=(2.5, 5.5),
+        ir_name="openair-usina-symphony",
     ),
     "jcore": GenrePalette(
         name="jcore",
-        description="J-Core, Happy Hardcore & Kawaii Future Bass — 170-190 BPM hyper-supersaws, reese/sub bass, rave piano, bright orchestral hits.",
-        sfz_banks=("freepats-synth-perc", "salamander-piano", "sso"),
+        description="J-Core, Happy Hardcore & Kawaii Future Bass — 170-190 BPM hyper-supersaws, reese/sub bass, rave piano, studio orchestral hits.",
+        sfz_banks=("freepats-synth-perc", "salamander-piano", "vsco2-ce"),
         synths=("hyper_supersaw", "supersaw", "reese_bass", "sub_bass", "rave_piano", "arp_pluck", "chiptune_arp", "fm_bell"),
         default_groove="tight_studio",
         reverb_preset="studio_plate",
         target_lufs=-7.5,
         target_lra_range=(2.0, 5.0),
+        ir_name="openair-genesis-drum-room",
     ),
 }
 
@@ -117,23 +144,168 @@ def get_genre_palette(genre: str) -> GenrePalette:
     return GENRE_PALETTES[key]
 
 
+def plan_genre_banks(
+    genre: str,
+    *,
+    cache_dir: str | Path | None = None,
+    force: bool = False,
+    include_ir: bool = False,
+) -> list[AssetPlanItem]:
+    """Build an offline download plan for all curated SFZ banks (and optional IR) in `genre`."""
+    from vibewhl.assets import plan_assets
+
+    pal = get_genre_palette(genre)
+    irs = (pal.ir_name,) if include_ir and pal.ir_name else ()
+    return plan_assets(sfz_banks=pal.sfz_banks, irs=irs, cache_dir=cache_dir, force=force)
+
+
 def ensure_genre_banks(
     genre: str,
     *,
     cache_dir: str | Path | None = None,
     force: bool = False,
+    include_ir: bool = False,
+    max_workers: int = DEFAULT_MAX_WORKERS,
+    client: httpx.Client | None = None,
+    offline: bool | None = None,
+    on_progress: ProgressCallback | None = None,
 ) -> dict[str, Path]:
-    """Download and cache all curated SFZ banks for `genre`."""
+    """Download and cache all curated SFZ banks (and optionally OpenAIR IR) for `genre`."""
+    if max_workers < 1:
+        raise ValueError(f"max_workers must be >= 1, got {max_workers}")
+
     pal = get_genre_palette(genre)
-    return {
-        bank: ensure_sfz_bank(bank, cache_dir=cache_dir, force=force)
-        for bank in pal.sfz_banks
-    }
+    banks = pal.sfz_banks
+    want_ir = bool(include_ir and pal.ir_name)
+    if not banks and not want_ir:
+        return {}
+
+    total_tasks = len(banks) + (1 if want_ir else 0)
+    worker_count = min(max_workers, max(1, total_tasks))
+    max_connections = max(DEFAULT_HTTP_MAX_CONNECTIONS, worker_count * 2)
+    max_keepalive = max(DEFAULT_HTTP_MAX_KEEPALIVE_CONNECTIONS, worker_count)
+
+    if worker_count == 1:
+        with _managed_http_client(
+            client,
+            max_connections=max_connections,
+            max_keepalive_connections=max_keepalive,
+        ) as active_client:
+            paths = {
+                bank: ensure_sfz_bank(
+                    bank,
+                    cache_dir=cache_dir,
+                    force=force,
+                    on_progress=on_progress,
+                    client=active_client,
+                    offline=offline,
+                )
+                for bank in banks
+            }
+            if want_ir and pal.ir_name:
+                paths[f"ir:{pal.ir_name}"] = ensure_ir(
+                    pal.ir_name,
+                    cache_dir=cache_dir,
+                    force=force,
+                    on_progress=on_progress,
+                    client=active_client,
+                    offline=offline,
+                )
+            return paths
+
+    def _call_sfz(bank_name: str, active_client: Any) -> Path:
+        sig = inspect.signature(ensure_sfz_bank).parameters
+        accepts_var = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.values())
+        kw: dict[str, Any] = {"cache_dir": cache_dir, "force": force}
+        if accepts_var or "on_progress" in sig:
+            kw["on_progress"] = on_progress
+        if accepts_var or "client" in sig:
+            kw["client"] = active_client
+        if (accepts_var or "offline" in sig) and offline is not None:
+            kw["offline"] = offline
+        return ensure_sfz_bank(bank_name, **kw)
+
+    def _call_ir(ir_name: str, active_client: Any) -> Path:
+        sig = inspect.signature(ensure_ir).parameters
+        accepts_var = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.values())
+        kw: dict[str, Any] = {"cache_dir": cache_dir, "force": force}
+        if accepts_var or "on_progress" in sig:
+            kw["on_progress"] = on_progress
+        if accepts_var or "client" in sig:
+            kw["client"] = active_client
+        if (accepts_var or "offline" in sig) and offline is not None:
+            kw["offline"] = offline
+        return ensure_ir(ir_name, **kw)
+
+    with (
+        _managed_http_client(
+            client,
+            max_connections=max_connections,
+            max_keepalive_connections=max_keepalive,
+        ) as active_client,
+        ThreadPoolExecutor(max_workers=worker_count) as executor,
+    ):
+        futures = {
+            bank: executor.submit(_call_sfz, bank, active_client)
+            for bank in dict.fromkeys(banks)
+        }
+        ir_future = (
+            executor.submit(_call_ir, pal.ir_name, active_client)
+            if want_ir and pal.ir_name
+            else None
+        )
+        paths = {bank: futures[bank].result() for bank in banks}
+        if ir_future is not None and pal.ir_name:
+            paths[f"ir:{pal.ir_name}"] = ir_future.result()
+        return paths
 
 
-def configure_genre_console(session: Session, genre: str) -> GenrePalette:
-    """Pre-wire standard Submix Buses & Abbey Road Aux Returns on `session` for `genre`."""
+def configure_genre_console(
+    session: Session,
+    genre: str,
+    *,
+    use_real_ir: bool | None = None,
+    cache_dir: str | Path | None = None,
+) -> GenrePalette:
+    """Pre-wire standard Submix Buses & Abbey Road Aux Returns on `session` for `genre`.
+
+    When ``use_real_ir is None`` (default), binds the genre's curated OpenAIR IR if
+    already cached locally (never triggering a network download) and falls back cleanly
+    to the synthetic ``reverb_preset`` when offline. Set ``use_real_ir=True`` to fetch
+    the OpenAIR IR on demand (still falling back to ``reverb_preset`` if offline), or
+    ``use_real_ir=False`` to force the synthetic ``reverb_preset``.
+    """
+    from vibewhl.fx.chain import FXChain
+
+    warnings.warn(
+        "configure_genre_console() is deprecated; use create_studio_session(..., genre=...) "
+        "with canonical buses ('drums', 'bass', 'keys', 'leads', 'aux_room', 'aux_echo') instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+
     pal = get_genre_palette(genre)
+    ir_path: Path | None = None
+    ir_name: str | None = None
+    if pal.ir_name and use_real_ir is not False:
+        if use_real_ir is True:
+            try:
+                ir_path = ensure_ir(pal.ir_name, cache_dir=cache_dir)
+                ir_name = pal.ir_name
+            except Exception as exc:
+                import sys
+
+                httpx_mod = sys.modules.get("httpx")
+                httpx_err = getattr(httpx_mod, "HTTPError", ()) if httpx_mod is not None else ()
+                if not isinstance(exc, (OSError, RuntimeError, ValueError, httpx_err)):
+                    raise
+                ir_path = None
+                ir_name = None
+        else:
+            cached = is_ir_cached(pal.ir_name, cache_dir=cache_dir)
+            if cached is not None:
+                ir_path = cached
+                ir_name = pal.ir_name
     session.add_aux(
         "space",
         fx=FXChain().convolution_reverb(
@@ -142,8 +314,10 @@ def configure_genre_console(session: Session, genre: str) -> GenrePalette:
             dry=0.0,
             hp_hz=280.0,
             lp_hz=6800.0,
+            ir_path=ir_path,
+            ir_name=ir_name,
         ),
-        gain_db=-5.5,
+        fader_db=-5.5,
     )
     dotted_8th = 0.75 * session.timeline.seconds_per_beat
     session.add_aux(
@@ -155,7 +329,7 @@ def configure_genre_console(session: Session, genre: str) -> GenrePalette:
             hp_hz=350.0,
             lp_hz=5200.0,
         ),
-        gain_db=-8.5,
+        fader_db=-8.5,
     )
     session.add_bus(
         "drums",

@@ -2,22 +2,237 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
+import warnings
+from collections.abc import Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import soundfile as sf
 import soxr
 
+from vibewhl.core.dither import (
+    DitherMode,
+    dither_for_subtype,
+    normalize_dither_mode,
+    subtype_bit_depth,
+)
+
+if TYPE_CHECKING:
+    from vibewhl.core.export import ExportConfig, ExportFormat, ExportMetadata
+
 SAMPLE_RATE: int = 48000
 CHANNELS: int = 2
 
+ClipGuard = Literal["warn", "limit", "raise", "none"]
+_VALID_CLIP_GUARDS: frozenset[str] = frozenset({"warn", "limit", "raise", "none"})
+_FLOAT_WAV_SUBTYPES: frozenset[str] = frozenset({"FLOAT", "DOUBLE"})
+_BITRATE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kKmM])?\s*$")
 
+
+def _validate_wav_export_options(clip_guard: str, dither: str) -> None:
+    if clip_guard not in _VALID_CLIP_GUARDS:
+        valid = ", ".join(sorted(_VALID_CLIP_GUARDS))
+        raise ValueError(f"Invalid clip_guard {clip_guard!r}; expected one of: {valid}")
+    normalize_dither_mode(dither)
+
+
+def _measure_true_peak_linear(
+    frames_ch: np.ndarray,
+    sample_rate: int = SAMPLE_RATE,
+    oversample: int = 8,
+    quality: str = "VHQ",
+) -> float:
+    """Return linear oversampled true peak of a channel-last (N, C) array."""
+    n = frames_ch.shape[0]
+    if n == 0 or frames_ch.size == 0:
+        return 0.0
+    pad = int(min(8192, max(0, n - 1))) if oversample > 1 and n > 1 else 0
+    work = (
+        np.pad(frames_ch, ((pad, pad), (0, 0)), mode="reflect")
+        if pad
+        else frames_ch
+    )
+    if oversample > 1:
+        os_audio = soxr.resample(
+            np.ascontiguousarray(work, dtype=np.float32),
+            sample_rate,
+            sample_rate * oversample,
+            quality=quality,
+        )
+        if pad:
+            os_audio = os_audio[pad * oversample : len(os_audio) - pad * oversample]
+    else:
+        os_audio = work
+    return max(float(os_audio.max()), float(-os_audio.min()))
+
+
+def _parse_bitrate_kbps(bitrate: str) -> float | None:
+    match = _BITRATE_RE.match(bitrate)
+    if match is None:
+        return None
+    value = float(match.group(1))
+    unit = match.group(2)
+    if unit in ("k", "K"):
+        return value
+    if unit in ("m", "M"):
+        return value * 1000.0
+    return value / 1000.0
+
+
+def _resolve_aac_cutoff_hz(bitrate: str, cutoff_hz: int | None) -> int | None:
+    if cutoff_hz is not None:
+        if isinstance(cutoff_hz, bool) or cutoff_hz <= 0:
+            raise ValueError(f"cutoff_hz must be a positive integer, got {cutoff_hz!r}")
+        return int(cutoff_hz)
+    kbps = _parse_bitrate_kbps(bitrate)
+    if kbps is None or kbps >= 256.0:
+        return None
+    if kbps >= 160.0:
+        return 18000
+    return 16000
+
+
+def _encode_m4a_frames(
+    frames: np.ndarray,
+    path: str | Path,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+    bitrate: str = "320k",
+    codec: str = "aac",
+    max_peak_dbfs: float | None = None,
+    cutoff_hz: int | None = None,
+    tags: Mapping[str, str] | None = None,
+    warn_on_trim: bool = True,
+) -> Path:
+    """Shared ffmpeg M4A encoder used by AudioBuffer.save_m4a and core.export."""
+    resolved_cutoff_hz = (
+        _resolve_aac_cutoff_hz(bitrate, cutoff_hz)
+        if (codec == "aac" or cutoff_hz is not None)
+        else None
+    )
+    ffmpeg_bin = validate_m4a_export(
+        bitrate=bitrate,
+        codec=codec,
+        max_peak_dbfs=max_peak_dbfs,
+    )
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    work = frames
+    if max_peak_dbfs is not None and work.size > 0:
+        peak = _measure_true_peak_linear(
+            work, sample_rate=sample_rate, oversample=8, quality="VHQ"
+        )
+        ceil = float(10.0 ** (float(max_peak_dbfs) / 20.0))
+        if peak > ceil and peak > 1e-9:
+            scale = (ceil * (1.0 - 1e-6)) / peak
+            trim_db = float(20.0 * np.log10(scale))
+            peak_db = float(20.0 * np.log10(peak))
+            work = (work.astype(np.float64) * scale).astype(np.float32)
+            if warn_on_trim:
+                warnings.warn(
+                    f"AudioBuffer.save_m4a trimmed true peak from {peak_db:.2f} dBTP "
+                    f"to {float(max_peak_dbfs):.2f} dBFS ({trim_db:.2f} dB attenuation).",
+                    UserWarning,
+                    stacklevel=3,
+                )
+    pcm = np.ascontiguousarray(work, dtype="<f4").tobytes()
+    codec_flags: list[str] = []
+    if codec == "aac":
+        codec_flags.extend(["-aac_pns", "0"])
+    if resolved_cutoff_hz is not None:
+        codec_flags.extend(["-cutoff", str(resolved_cutoff_hz)])
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "f32le",
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        str(CHANNELS),
+        "-i",
+        "pipe:0",
+        "-c:a",
+        codec,
+        "-b:a",
+        bitrate,
+        *codec_flags,
+    ]
+    if tags:
+        meta_key_map = {
+            "title": "title",
+            "artist": "artist",
+            "album": "album",
+            "comment": "comment",
+            "bpm": "TBPM",
+        }
+        for key, value in tags.items():
+            ff_key = meta_key_map.get(key)
+            if ff_key is not None:
+                cmd.extend(["-metadata", f"{ff_key}={value}"])
+    cmd.extend(["-movflags", "+faststart", "-f", "ipod", str(out)])
+    proc = subprocess.run(cmd, input=pcm, capture_output=True, check=False)
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"ffmpeg .m4a encoding failed (exit {proc.returncode}): {err}")
+    return out
+
+
+def validate_m4a_export(
+    *,
+    bitrate: str = "320k",
+    codec: str = "aac",
+    max_peak_dbfs: float | None = None,
+) -> str:
+    """Validate M4A export arguments and ffmpeg availability, returning the ffmpeg path."""
+    if not isinstance(bitrate, str) or not bitrate.strip() or bitrate.strip().startswith("-"):
+        raise ValueError(f"Invalid bitrate: {bitrate!r}")
+    if not isinstance(codec, str) or not codec.strip() or codec.strip().startswith("-"):
+        raise ValueError(f"Invalid codec: {codec!r}")
+    if max_peak_dbfs is not None:
+        if isinstance(max_peak_dbfs, bool) or not isinstance(
+            max_peak_dbfs, (int, float, np.floating)
+        ):
+            raise ValueError(f"Invalid max_peak_dbfs: {max_peak_dbfs!r}")
+        if not np.isfinite(float(max_peak_dbfs)):
+            raise ValueError(f"Invalid max_peak_dbfs: {max_peak_dbfs!r}")
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
+        raise RuntimeError(
+            "ffmpeg executable not found on PATH; required for .m4a export. "
+            "Install ffmpeg (e.g., 'brew install ffmpeg' or 'apt install ffmpeg') "
+            "or disable M4A export with export_m4a=False."
+        )
+    return ffmpeg_bin
+
+
+validate_m4a_export_options = validate_m4a_export
+
+
+def compute_m4a_peak_trim_db(
+    buf: AudioBuffer, max_peak_dbfs: float | None
+) -> float:
+    """Return attenuation in dB (<= 0.0) required to cap `buf` sample peak at `max_peak_dbfs`."""
+    if max_peak_dbfs is None or buf.num_samples == 0:
+        return 0.0
+    peak = float(np.max(np.abs(buf.data)))
+    if peak <= 1e-9:
+        return 0.0
+    ceil = float(10.0 ** (float(max_peak_dbfs) / 20.0))
+    if peak <= ceil:
+        return 0.0
+    return float(20.0 * np.log10(ceil / peak))
 class AudioBuffer:
     """Canonical stereo audio buffer enforcing shape (2, N), float32, and 48000 Hz."""
 
-    __slots__ = ("_data", "sample_rate")
+    __slots__ = ("_data", "_frames_channels", "sample_rate")
 
     def __init__(self, data: np.ndarray, sample_rate: int = SAMPLE_RATE) -> None:
         if sample_rate != SAMPLE_RATE:
@@ -35,6 +250,28 @@ class AudioBuffer:
             raise ValueError("AudioBuffer contains NaN or Inf samples.")
         self._data: np.ndarray = np.ascontiguousarray(arr, dtype=np.float32)
         self.sample_rate: int = SAMPLE_RATE
+        self._frames_channels: np.ndarray | None = None
+
+    @classmethod
+    def _from_trusted(cls, data: np.ndarray) -> AudioBuffer:
+        """Internal fast-path constructor for validated finite float32 (2, N) arrays."""
+        arr = np.asarray(data, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[0] != CHANNELS:
+            raise ValueError(
+                f"AudioBuffer requires shape (2, N), got {arr.shape}. "
+                "Use AudioBuffer.from_array() or from_frames_channels()."
+            )
+        obj = cls.__new__(cls)
+        obj._data = np.ascontiguousarray(arr, dtype=np.float32)
+        obj.sample_rate = SAMPLE_RATE
+        obj._frames_channels = None
+        return obj
+
+    def as_readonly(self) -> AudioBuffer:
+        """Mark this buffer read-only in-place and return self for zero-copy sharing."""
+        if self._data.flags.writeable:
+            self._data.setflags(write=False)
+        return self
 
     @property
     def data(self) -> np.ndarray:
@@ -53,16 +290,29 @@ class AudioBuffer:
     def duration_seconds(self) -> float:
         return self.num_samples / float(self.sample_rate)
 
-    def to_frames_channels(self) -> np.ndarray:
-        """Return (N, 2) float32 view/copy for soundfile, pyloudnorm, and soxr."""
-        return np.ascontiguousarray(self._data.T, dtype=np.float32)
+    def to_frames_channels(self, *, contiguous: bool = True) -> np.ndarray:
+        """Return (N, 2) float32 view or C-contiguous copy for soundfile, pyloudnorm, and soxr.
+
+        When ``contiguous=False``, returns a zero-copy transposed view ``self._data.T``.
+        When ``contiguous=True`` (default) and the buffer is read-only, caches the
+        contiguous transposed array so repeated exports and metering reuse it.
+        """
+        if not contiguous:
+            return self._data.T
+        if not self._data.flags.writeable and self._frames_channels is not None:
+            return self._frames_channels
+        arr = np.ascontiguousarray(self._data.T, dtype=np.float32)
+        if not self._data.flags.writeable:
+            arr.setflags(write=False)
+            self._frames_channels = arr
+        return arr
 
     @classmethod
     def silence(cls, num_samples: int) -> AudioBuffer:
         """Create a silent stereo buffer of length `num_samples`."""
         if num_samples < 0:
             raise ValueError(f"num_samples must be >= 0, got {num_samples}")
-        return cls(np.zeros((CHANNELS, num_samples), dtype=np.float32))
+        return cls._from_trusted(np.zeros((CHANNELS, num_samples), dtype=np.float32))
 
     @classmethod
     def from_array(
@@ -114,12 +364,91 @@ class AudioBuffer:
         frames_ch, sr = sf.read(str(path), dtype="float32", always_2d=True)
         return cls.from_frames_channels(frames_ch, sample_rate=int(sr))
 
-    def save_wav(self, path: str | Path, subtype: str = "PCM_24") -> Path:
-        """Write stereo WAV via soundfile."""
+    def save_wav(
+        self,
+        path: str | Path,
+        subtype: str = "PCM_24",
+        *,
+        clip_guard: ClipGuard = "warn",
+        dither: DitherMode = "auto",
+        dither_seed: int | None = 0,
+    ) -> Path:
+        """Write stereo WAV via soundfile with optional clip guard and TPDF/noise-shaped dither."""
+        _validate_wav_export_options(clip_guard, dither)
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        sf.write(str(out), self.to_frames_channels(), self.sample_rate, subtype=subtype)
+
+        subtype_upper = subtype.upper()
+        is_float_subtype = subtype_upper in _FLOAT_WAV_SUBTYPES
+        frames = self.to_frames_channels()
+
+        if not is_float_subtype and frames.size > 0:
+            bits = subtype_bit_depth(subtype_upper)
+            lsb = (1.0 / float(1 << (bits - 1))) if bits is not None else 0.0
+
+            abs_frames = np.abs(frames)
+            clipped_count = int(np.count_nonzero(abs_frames > 1.0))
+            if clipped_count > 0:
+                peak = float(np.max(abs_frames))
+                peak_dbfs = float(20.0 * np.log10(peak))
+                msg = (
+                    f"AudioBuffer.save_wav({out.name!r}, subtype={subtype!r}): "
+                    f"peak {peak_dbfs:+.2f} dBFS exceeds 0 dBFS "
+                    f"({clipped_count} clipped samples)"
+                )
+                if clip_guard == "warn":
+                    warnings.warn(msg, UserWarning, stacklevel=2)
+                elif clip_guard == "raise":
+                    raise ValueError(msg)
+                elif clip_guard == "limit":
+                    ceil = min(1.0 - 2.0 * lsb, 1.0 - 1e-5) if lsb > 0.0 else 1.0 - 1e-5
+                    frames = (frames.astype(np.float64) * (ceil / peak)).astype(np.float32)
+
+            frames = dither_for_subtype(
+                frames,
+                subtype=subtype_upper,
+                mode=dither,
+                seed=dither_seed,
+            )
+
+        sf.write(str(out), frames, self.sample_rate, subtype=subtype)
         return out
+
+    def export(
+        self,
+        path: str | Path,
+        *,
+        format: ExportFormat | str | None = None,
+        sample_rate: int = SAMPLE_RATE,
+        bit_depth: int | str | None = None,
+        quality: str | float | None = None,
+        bitrate: str | int | None = None,
+        dither: bool = True,
+        dither_seed: int | None = None,
+        metadata: ExportMetadata | Mapping[str, Any] | None = None,
+        config: ExportConfig | None = None,
+    ) -> Path:
+        """Export stereo audio to WAV, FLAC, MP3, OGG, AIFF, or M4A.
+
+        WAV, FLAC, MP3, OGG, and AIFF are written natively via ``soundfile``,
+        ``pedalboard``, and ``soxr`` without requiring external binaries.
+        M4A (AAC) remains optional via ``ffmpeg``.
+        """
+        from vibewhl.core.export import export_buffer
+
+        return export_buffer(
+            self,
+            path,
+            format=format,
+            sample_rate=sample_rate,
+            bit_depth=bit_depth,
+            quality=quality,
+            bitrate=bitrate,
+            dither=dither,
+            dither_seed=dither_seed,
+            metadata=metadata,
+            config=config,
+        )
 
     def save_m4a(
         self,
@@ -127,62 +456,30 @@ class AudioBuffer:
         *,
         bitrate: str = "320k",
         codec: str = "aac",
-        max_peak_dbfs: float | None = -2.8,
+        max_peak_dbfs: float | None = None,
+        cutoff_hz: int | None = None,
+        tags: Mapping[str, str] | None = None,
     ) -> Path:
-        """Write stereo M4A (AAC) via ffmpeg with optional AAC-safe headroom trim."""
-        if not bitrate or bitrate.startswith("-"):
-            raise ValueError(f"Invalid bitrate: {bitrate!r}")
-        if not codec or codec.startswith("-"):
-            raise ValueError(f"Invalid codec: {codec!r}")
-        ffmpeg_bin = shutil.which("ffmpeg")
-        if ffmpeg_bin is None:
-            raise RuntimeError(
-                "ffmpeg executable not found on PATH; required for .m4a export"
-            )
-        out = Path(path)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        frames = self.to_frames_channels().astype(np.float32, copy=True)
-        if max_peak_dbfs is not None and frames.size > 0:
-            peak = float(np.max(np.abs(frames)))
-            ceil = float(10.0 ** (max_peak_dbfs / 20.0))
-            if peak > ceil and peak > 1e-9:
-                frames *= ceil / peak
-        pcm = np.ascontiguousarray(frames, dtype="<f4").tobytes()
-        cmd = [
-            ffmpeg_bin,
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "f32le",
-            "-ar",
-            str(self.sample_rate),
-            "-ac",
-            str(CHANNELS),
-            "-i",
-            "pipe:0",
-            "-c:a",
-            codec,
-            "-b:a",
-            bitrate,
-            *(["-aac_pns", "0", "-cutoff", "18000"] if codec == "aac" else []),
-            "-movflags",
-            "+faststart",
-            "-f",
-            "ipod",
-            str(out),
-        ]
-        proc = subprocess.run(cmd, input=pcm, capture_output=True, check=False)
-        if proc.returncode != 0:
-            err = proc.stderr.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"ffmpeg .m4a encoding failed (exit {proc.returncode}): {err}")
-        return out
+        """Write stereo M4A (AAC) via ffmpeg with optional 8x true-peak headroom trim."""
+        return _encode_m4a_frames(
+            self.to_frames_channels(),
+            path,
+            sample_rate=self.sample_rate,
+            bitrate=bitrate,
+            codec=codec,
+            max_peak_dbfs=max_peak_dbfs,
+            cutoff_hz=cutoff_hz,
+            tags=tags,
+            warn_on_trim=True,
+        )
 
     def apply_gain_db(self, gain_db: float) -> AudioBuffer:
         """Return a new AudioBuffer scaled by `gain_db`."""
         linear = float(10.0 ** (gain_db / 20.0))
-        return AudioBuffer(self._data * linear)
+        scaled = self._data * np.float32(linear)
+        if np.isfinite(gain_db) and linear <= 1.0:
+            return AudioBuffer._from_trusted(scaled)
+        return AudioBuffer(scaled)
 
     def peak_dbfs(self) -> float:
         """Return sample peak level in dBFS (`-120.0` for digital silence)."""
@@ -202,7 +499,7 @@ class AudioBuffer:
         """Apply constant-power stereo panning (`-1.0` = hard L, `0.0` = center, `+1.0` = hard R)."""
         p = float(np.clip(pan, -1.0, 1.0))
         if abs(p) < 1e-6:
-            return AudioBuffer(self._data.copy())
+            return AudioBuffer._from_trusted(self._data.copy())
         angle = (p + 1.0) * (np.pi / 4.0)
         gain_l = float(np.cos(angle) * np.sqrt(2.0))
         gain_r = float(np.sin(angle) * np.sqrt(2.0))
@@ -211,26 +508,56 @@ class AudioBuffer:
         out[1] *= gain_r
         return AudioBuffer(out)
 
-    def apply_width(self, width: float) -> AudioBuffer:
-        """Adjust Mid/Side stereo width (`0.0` = mono, `1.0` = original, `2.0` = wide)."""
+    def apply_width(
+        self, width: float, *, mono_below_hz: float | None = None
+    ) -> AudioBuffer:
+        """Adjust Mid/Side stereo width (`0.0` = mono, `1.0` = original, `2.0` = wide).
+
+        When ``mono_below_hz`` is specified, splits the signal with a causal
+        4th-order Linkwitz-Riley (LR4) crossover at ``mono_below_hz``, sums the
+        low band to mono so sub-bass remains phase-coherent, and applies stereo
+        width scaling only to the high band.
+        """
         w = float(np.clip(width, 0.0, 2.5))
-        if abs(w - 1.0) < 1e-6:
-            return AudioBuffer(self._data.copy())
-        mid = 0.5 * (self._data[0] + self._data[1])
-        side = 0.5 * (self._data[0] - self._data[1]) * w
-        return AudioBuffer(np.vstack([mid + side, mid - side]))
+        if self.num_samples == 0:
+            return AudioBuffer._from_trusted(self._data.copy())
+        if mono_below_hz is None:
+            if abs(w - 1.0) < 1e-6:
+                return AudioBuffer._from_trusted(self._data.copy())
+            mid = 0.5 * (self._data[0] + self._data[1])
+            side = 0.5 * (self._data[0] - self._data[1]) * w
+            return AudioBuffer(np.vstack([mid + side, mid - side]))
+
+        from scipy import signal
+
+        fc = float(np.clip(mono_below_hz, 20.0, SAMPLE_RATE * 0.45))
+        x = self._data.astype(np.float64)
+        sos_lp = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+        sos_hp = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
+        low = signal.sosfilt(sos_lp, signal.sosfilt(sos_lp, x, axis=1), axis=1)
+        high = signal.sosfilt(sos_hp, signal.sosfilt(sos_hp, x, axis=1), axis=1)
+
+        low_mid = 0.5 * (low[0] + low[1])
+        low_mono = np.vstack([low_mid, low_mid])
+
+        hi_mid = 0.5 * (high[0] + high[1])
+        hi_side = 0.5 * (high[0] - high[1]) * w
+        hi_wide = np.vstack([hi_mid + hi_side, hi_mid - hi_side])
+        return AudioBuffer((low_mono + hi_wide).astype(np.float32))
 
     def pad_or_trim(self, num_samples: int) -> AudioBuffer:
         """Return a buffer of exact length `num_samples` (zero-padded or trimmed)."""
         if num_samples < 0:
             raise ValueError(f"num_samples must be >= 0, got {num_samples}")
         if self.num_samples == num_samples:
-            return AudioBuffer(self._data.copy())
+            if not self._data.flags.writeable:
+                return self
+            return AudioBuffer._from_trusted(self._data.copy())
         if self.num_samples > num_samples:
-            return AudioBuffer(self._data[:, :num_samples].copy())
+            return AudioBuffer._from_trusted(self._data[:, :num_samples].copy())
         out = np.zeros((CHANNELS, num_samples), dtype=np.float32)
         out[:, : self.num_samples] = self._data
-        return AudioBuffer(out)
+        return AudioBuffer._from_trusted(out)
 
     def layer(
         self: AudioBuffer | list[AudioBuffer] | tuple[AudioBuffer, ...],
