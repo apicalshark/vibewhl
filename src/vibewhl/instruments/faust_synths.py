@@ -2657,8 +2657,20 @@ class Synth(ExpressiveInstrumentMixin):
             )
 
         if os_factor > 1:
+            pre_peak = float(np.max(np.abs(mixed_render))) if mixed_render.size else 0.0
             down = soxr.resample(mixed_render.T, render_sr, SAMPLE_RATE, quality="HQ").astype(np.float32)
             mixed_out = np.ascontiguousarray(down.T, dtype=np.float32)
+            if pre_peak <= 1.0 and mixed_out.size and float(np.max(np.abs(mixed_out))) > 1.0:
+                # Guard against brickwall FIR Gibbs overshoot from soxr downsampling
+                # when the oversampled synth output was already limited to <= 1.0.
+                abs_x = np.abs(mixed_out)
+                knee = 0.95
+                headroom = 1.0 - knee
+                mixed_out = np.where(
+                    abs_x > knee,
+                    np.sign(mixed_out) * (knee + headroom * np.tanh((abs_x - knee) / headroom)),
+                    mixed_out,
+                ).astype(np.float32)
         else:
             mixed_out = mixed_render
 
