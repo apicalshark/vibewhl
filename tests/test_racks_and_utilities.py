@@ -1,4 +1,4 @@
-"""Tests for FrequencySplitFX, MidSideFX, mid_side_eq, multiband_imager, haas_delay, channel_utility."""
+"""Tests for FrequencySplitFX, MidSideFX, mid_side_eq, multiband_imager, haas_delay, track_utility."""
 
 from __future__ import annotations
 
@@ -7,10 +7,10 @@ import pytest
 
 from vibewhl import SAMPLE_RATE, AudioBuffer, FXChain
 from vibewhl.core.catalog import effect_catalog
-from vibewhl.fx.racks import (
+from vibewhl.fx.modular import (
     FrequencySplitFX,
     MidSideFX,
-    channel_utility,
+    track_utility,
     haas_delay,
     mid_side_eq,
     multiband_imager,
@@ -383,15 +383,15 @@ def test_haas_delay_integer_fractional_channels_and_mix() -> None:
 
 
 # ---------------------------------------------------------------------------
-# FXChain.channel_utility
+# FXChain.track_utility
 # ---------------------------------------------------------------------------
 
 
-def test_channel_utility_dc_block_swap_phase_cancel_mono_and_gain() -> None:
+def test_track_utility_dc_block_swap_phase_cancel_mono_and_gain() -> None:
     # 1. DC offset removal
     tone = _sine(200.0, 1.0, 0.25)
     dc_buf = AudioBuffer(np.vstack([tone + 0.3, tone - 0.2]).astype(np.float32))
-    dc_out = FXChain().channel_utility(dc_block=True).process(dc_buf)
+    dc_out = FXChain().track_utility(dc_block=True).process(dc_buf)
     _assert_canonical(dc_out, dc_buf.num_samples)
     # Second half is steady-state; DC mean must be removed while 200 Hz tone survives
     assert abs(float(np.mean(dc_out.data[0, SAMPLE_RATE // 2 :]))) < 1e-3
@@ -402,33 +402,33 @@ def test_channel_utility_dc_block_swap_phase_cancel_mono_and_gain() -> None:
     left = _sine(330.0, 0.1, 0.4).astype(np.float32)
     right = _sine(660.0, 0.1, 0.2).astype(np.float32)
     stereo = AudioBuffer(np.vstack([left, right]))
-    swapped = FXChain().channel_utility(swap_lr=True).process(stereo)
+    swapped = FXChain().track_utility(swap_lr=True).process(stereo)
     assert np.array_equal(swapped.data[0], right)
     assert np.array_equal(swapped.data[1], left)
 
     # 3. L/R phase inversion and phase cancellation on mono input
     mono_buf = AudioBuffer(np.vstack([left, left]))
-    inv_r = FXChain().channel_utility(invert_right=True).process(mono_buf)
+    inv_r = FXChain().track_utility(invert_right=True).process(mono_buf)
     assert np.allclose(inv_r.data[0] + inv_r.data[1], 0.0, atol=1e-6)
 
     cancelled = (
-        FXChain().channel_utility(invert_right=True, mono=True).process(mono_buf)
+        FXChain().track_utility(invert_right=True, mono=True).process(mono_buf)
     )
     assert np.max(np.abs(cancelled.data)) < 1e-6
 
-    inv_l = channel_utility(mono_buf, invert_left=True)
+    inv_l = track_utility(mono_buf, invert_left=True)
     assert np.allclose(inv_l.data[0], -left, atol=1e-6)
     assert np.allclose(inv_l.data[1], left, atol=1e-6)
 
     # 4. Mono sum and stereo trim gain
-    summed = FXChain().channel_utility(mono=True, gain_db=-6.0206).process(stereo)
+    summed = FXChain().track_utility(mono=True, gain_db=-6.0206).process(stereo)
     expected_mono = 0.5 * (left + right) * (10.0 ** (-6.0206 / 20.0))
     assert np.allclose(summed.data[0], expected_mono, atol=1e-5)
     assert np.allclose(summed.data[1], expected_mono, atol=1e-5)
 
     # 5. Empty buffer
     _assert_canonical(
-        channel_utility(AudioBuffer.silence(0), dc_block=True, mono=True), 0
+        track_utility(AudioBuffer.silence(0), dc_block=True, mono=True), 0
     )
 
 
@@ -441,7 +441,7 @@ def test_new_stages_fxchain_stage_controls_and_catalog() -> None:
     buf = _stereo_noise(0.1, seed=5)
 
     # Parameter updates, bypass, and stage_mix via FXChain stage API
-    chain = FXChain().haas_delay(delay_ms=5.0, mix=1.0).channel_utility(gain_db=0.0)
+    chain = FXChain().haas_delay(delay_ms=5.0, mix=1.0).track_utility(gain_db=0.0)
     chain.set_stage_param(0, "delay", 15.0)
     assert chain[0].get_param("delay_ms") == 15.0
     chain.set_stage_param(1, "gain", -6.0)
@@ -452,7 +452,7 @@ def test_new_stages_fxchain_stage_controls_and_catalog() -> None:
     assert np.array_equal(chain.process(buf).data, buf.data)
 
     # stage_mix=0.0 bypasses stage cleanly
-    mix_zero = FXChain().channel_utility(gain_db=-12.0, stage_mix=0.0)
+    mix_zero = FXChain().track_utility(gain_db=-12.0, stage_mix=0.0)
     assert np.array_equal(mix_zero.process(buf).data, buf.data)
 
     # Catalog includes all 6 new stages
@@ -463,7 +463,7 @@ def test_new_stages_fxchain_stage_controls_and_catalog() -> None:
         "mid_side_eq",
         "multiband_imager",
         "haas_delay",
-        "channel_utility",
+        "track_utility",
     ):
         assert name in cat, f"Missing {name} in effect_catalog()"
 

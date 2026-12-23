@@ -43,7 +43,7 @@ from vibewhl.assets import (
     list_starter_sfz,
 )
 from vibewhl.cli import app as cli_app
-from vibewhl.cli_templates import STARTER_TEMPLATES, scaffold_project
+from vibewhl.cli_templates import STARTER_TEMPLATES, scaffold_session
 from vibewhl.core.catalog import effect_catalog, instrument_catalog
 from vibewhl.fx.master import MASTER_LOOKS
 from vibewhl.genres import GENRE_PALETTES
@@ -232,7 +232,7 @@ def test_init_templates_execute_offline_without_warnings_or_clipping(
 ) -> None:
     """Every ``vibewhl init`` template renders offline with zero warnings and unclipped stems."""
     project_dir = tmp_path / template_name
-    script_path = scaffold_project(project_dir, template=template_name)
+    script_path = scaffold_session(project_dir, template=template_name)
     monkeypatch.chdir(project_dir)
 
     with warnings.catch_warnings(record=True) as caught:

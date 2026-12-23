@@ -23,10 +23,10 @@ from vibewhl import (
 from vibewhl.core.workflow import chop_notes, flam_notes, preset_for_role
 from vibewhl.fx.master import MASTER_LOOKS
 from vibewhl.fx.studio_chains import (
-    CHANNEL_CHAIN_PRESETS,
+    TRACK_CHAIN_PRESETS,
     de_harsh_eq,
     ducked_dark_echo,
-    get_channel_chain,
+    get_track_chain,
     goal_knob,
     transient_shaper,
 )
@@ -82,7 +82,7 @@ def test_all_goal_knobs(knob: str) -> None:
     assert out.rms_dbfs() > -40.0
 
 
-@pytest.mark.parametrize("chain_name", sorted(CHANNEL_CHAIN_PRESETS))
+@pytest.mark.parametrize("chain_name", sorted(TRACK_CHAIN_PRESETS))
 def test_all_12_channel_chain_presets(chain_name: str) -> None:
     n = SAMPLE_RATE
     t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
@@ -90,7 +90,7 @@ def test_all_12_channel_chain_presets(chain_name: str) -> None:
         0.25 * np.sin(2.0 * np.pi * 110.0 * t) + 0.2 * np.sin(2.0 * np.pi * 880.0 * t)
     ).astype(np.float32)
     src = AudioBuffer(np.vstack([sig, sig]))
-    out = get_channel_chain(chain_name, bpm=185.0).process(src)
+    out = get_track_chain(chain_name, bpm=185.0).process(src)
     assert out.shape == src.shape
     assert out.rms_dbfs() > -45.0
 

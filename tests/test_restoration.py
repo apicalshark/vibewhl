@@ -13,14 +13,14 @@ from vibewhl.core.catalog import effect_catalog
 from vibewhl.core.presets import build_fx_chain_from_preset, preset_from_fx_chain
 from vibewhl.fx import (
     ALLOWED_PRESET_STAGES,
-    CHANNEL_CHAIN_PRESETS,
+    TRACK_CHAIN_PRESETS,
     FX_STAGE_REGISTRY,
     FXChain,
     de_click,
     de_hum,
     de_plosive,
     de_reverb,
-    get_channel_chain,
+    get_track_chain,
     spectral_denoise,
 )
 
@@ -394,13 +394,13 @@ def test_restoration_registry_catalog_and_preset_roundtrip() -> None:
 
 
 def test_studio_chain_restoration_presets_and_clear_voice_compat() -> None:
-    assert "vocal_cleanup" in CHANNEL_CHAIN_PRESETS
-    assert "field_restore" in CHANNEL_CHAIN_PRESETS
-    assert "clear_voice" in CHANNEL_CHAIN_PRESETS
+    assert "vocal_cleanup" in TRACK_CHAIN_PRESETS
+    assert "field_restore" in TRACK_CHAIN_PRESETS
+    assert "clear_voice" in TRACK_CHAIN_PRESETS
 
     src = _sine_buf(440.0, duration_sec=0.35, amp=0.3)
     for preset_name in ("vocal_cleanup", "field_restore"):
-        chain = get_channel_chain(preset_name, bpm=120.0)
+        chain = get_track_chain(preset_name, bpm=120.0)
         assert isinstance(chain, FXChain)
         out = chain.process(src)
         assert out.shape == src.shape
@@ -409,7 +409,7 @@ def test_studio_chain_restoration_presets_and_clear_voice_compat() -> None:
         assert out.rms_dbfs() > -45.0
 
     # Ensure clear_voice stage names remain unchanged for backward compatibility
-    clear_voice_names = [s.name for s in get_channel_chain("clear_voice", bpm=120.0)]
+    clear_voice_names = [s.name for s in get_track_chain("clear_voice", bpm=120.0)]
     assert clear_voice_names == [
         "highpass",
         "peak_eq",

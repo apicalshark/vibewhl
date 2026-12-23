@@ -26,9 +26,9 @@ from vibewhl.core.presets import (
 from vibewhl.fx import chain as chain_mod
 from vibewhl.fx.chain import FX_STAGE_REGISTRY, FXStage, FXStageDescriptor
 from vibewhl.fx.studio_chains import (
-    CHANNEL_CHAIN_PRESETS,
+    TRACK_CHAIN_PRESETS,
     GOAL_KNOB_NAMES,
-    get_channel_chain,
+    get_track_chain,
     goal_knob,
 )
 
@@ -342,12 +342,12 @@ def test_goal_knobs_and_channel_chains_have_zero_lambdas_and_export_cleanly() ->
             s.method_name for s in ch.stages
         ]
 
-    for preset_name in sorted(CHANNEL_CHAIN_PRESETS):
-        ch = get_channel_chain(preset_name, bpm=128.0)
+    for preset_name in sorted(TRACK_CHAIN_PRESETS):
+        ch = get_track_chain(preset_name, bpm=128.0)
         assert len(ch.stages) > 0
         for st in ch.stages:
             assert st.name != "<lambda>", (
-                f"get_channel_chain('{preset_name}') emitted opaque lambda"
+                f"get_track_chain('{preset_name}') emitted opaque lambda"
             )
             assert st.method_name in FX_STAGE_REGISTRY, (
                 f"{st.method_name} not registered"
@@ -380,9 +380,9 @@ def test_effect_catalog_has_all_56_processors_builders_and_zero_duplicates() -> 
     assert cat["goal_knob"]["kind"] == "studio_chain_builder"
     assert set(cat["goal_knob"]["presets"]) == set(GOAL_KNOB_NAMES)
 
-    assert "get_channel_chain" in cat
-    assert cat["get_channel_chain"]["kind"] == "studio_chain_builder"
-    assert set(cat["get_channel_chain"]["presets"]) == set(CHANNEL_CHAIN_PRESETS)
+    assert "get_track_chain" in cat
+    assert cat["get_track_chain"]["kind"] == "studio_chain_builder"
+    assert set(cat["get_track_chain"]["presets"]) == set(TRACK_CHAIN_PRESETS)
 
     # Parameter ranges from FXStageDescriptor are surfaced
     comp_params = {p["name"]: p for p in cat["compressor"]["parameters"]}

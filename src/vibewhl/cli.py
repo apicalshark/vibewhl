@@ -1199,7 +1199,7 @@ def doctor(
 def init(
     ctx: typer.Context,
     directory: Annotated[
-        Path, typer.Argument(help="Directory to create the starter project in.")
+        Path, typer.Argument(help="Directory to create the starter Session in.")
     ] = Path("."),
     template: Annotated[
         str,
@@ -1214,15 +1214,17 @@ def init(
         bool, typer.Option("--json", help="Print structured JSON output.")
     ] = False,
 ) -> None:
-    """Scaffold an offline starter song project."""
-    from vibewhl.cli_templates import scaffold_project
+    """Scaffold an offline starter Session script."""
+    from vibewhl.cli_templates import scaffold_session
 
     use_json = _enable_json_if_requested(ctx, json_out)
-    script_path = scaffold_project(directory, template=template, force=force)
+    script_path = scaffold_session(
+        directory, template=template, force=force, filename="song.py"
+    )
     if use_json:
         _emit_json({"template": template, "script_path": str(script_path)})
         return
-    typer.echo(f"Created starter project ({template}): {script_path}")
+    typer.echo(f"Created starter Session ({template}): {script_path}")
     typer.echo(f"Next step: vibewhl render {script_path}")
 
 
@@ -1290,7 +1292,8 @@ def _discover_session_from_namespace(ns: Mapping[str, Any]) -> Any | None:
 def render(
     ctx: typer.Context,
     script: Annotated[
-        Path, typer.Argument(help="Path to a Python song script to execute and render.")
+        Path,
+        typer.Argument(help="Path to a Python Session script to execute and render."),
     ],
     out: Annotated[
         Path | None,
@@ -1328,7 +1331,7 @@ def render(
         bool, typer.Option("--json", help="Print structured JSON output.")
     ] = False,
 ) -> None:
-    """Execute a vibewhl song script and report rendered audio outputs."""
+    """Execute a vibewhl Session script and report rendered audio outputs."""
     from vibewhl.assembly.session import RenderBundle, Session, ValidationReport
     from vibewhl.core.buffer import AudioBuffer
     from vibewhl.core.export import _EXTENSION_TO_FORMAT, ExportFormat, export_buffer

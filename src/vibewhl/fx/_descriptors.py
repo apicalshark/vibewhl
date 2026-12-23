@@ -101,6 +101,7 @@ _ORIGINAL_METHODS: dict[str, Callable[..., Any]] = {}
 
 _NON_STAGE_METHODS = {
     "add_plugin",
+    "add_processor",
     "add_stage",
     "process",
     "validate",

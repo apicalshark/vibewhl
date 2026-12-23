@@ -25,7 +25,7 @@ from pedalboard import (
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.validation import ValidationIssue
-from vibewhl.fx import racks as _racks
+from vibewhl.fx import modular as _modular
 from vibewhl.fx._descriptors import (
     _ORIGINAL_METHODS,
     FX_STAGE_REGISTRY,
@@ -505,7 +505,7 @@ class FXStage:
 
         if method == "haas_delay":
             try:
-                _racks._validate_haas_delay_params(
+                _modular._validate_haas_delay_params(
                     delay_ms=p.get("delay_ms", 12.0),
                     channel=p.get("channel", "right"),
                     mix=p.get("mix", 1.0),
@@ -522,7 +522,7 @@ class FXStage:
                 )
         elif method == "multiband_imager":
             try:
-                _racks._validate_multiband_imager_params(
+                _modular._validate_multiband_imager_params(
                     crossovers=p.get("crossovers", (140.0, 3500.0)),
                     widths=p.get("widths", (0.0, 1.0, 1.25)),
                 )
@@ -536,7 +536,7 @@ class FXStage:
                         hint="Provide strictly ascending crossovers in (20.0, 20000.0) Hz and len(crossovers)+1 finite widths.",
                     )
                 )
-        elif method == "channel_utility":
+        elif method in ("channel_utility", "track_utility"):
             try:
                 validate_finite("gain_db", p.get("gain_db", 0.0))
             except (ValueError, TypeError) as exc:

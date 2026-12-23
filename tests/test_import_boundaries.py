@@ -216,16 +216,16 @@ def _tarjan_sccs(nodes: list[str], adj: dict[str, set[str]]) -> list[list[str]]:
 
 
 def test_from_pkg_import_sub_resolution() -> None:
-    """Ensure `from vibewhl.fx import racks as _racks` resolves to `vibewhl.fx.racks`."""
+    """Ensure `from vibewhl.fx import modular as _modular` resolves to `vibewhl.fx.modular`."""
     known, edges = _collect_graph()
     assert "vibewhl.fx.chain" in known
-    assert "vibewhl.fx.racks" in known
+    assert "vibewhl.fx.modular" in known
     chain_targets = {
         e.dst
         for e in edges
         if e.src == "vibewhl.fx.chain" or e.src.startswith("vibewhl.fx._builders_")
     }
-    assert "vibewhl.fx.racks" in chain_targets
+    assert "vibewhl.fx.modular" in chain_targets
     assert "vibewhl.fx.effects" in chain_targets
 
 

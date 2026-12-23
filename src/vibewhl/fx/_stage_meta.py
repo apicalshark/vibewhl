@@ -9,7 +9,7 @@ import numpy as np
 
 from vibewhl.core.buffer import AudioBuffer
 from vibewhl.core.validation import ValidationIssue
-from vibewhl.fx import racks as _racks
+from vibewhl.fx import modular as _modular
 
 if TYPE_CHECKING:
     from vibewhl.fx.chain import FXChain
@@ -105,7 +105,7 @@ class ParallelFX:
             )
         for idx, branch in enumerate(self.chains):
             issues.extend(
-                _racks._validate_branch_issues(branch, f"{location}.chains[{idx}]")
+                _modular._validate_branch_issues(branch, f"{location}.chains[{idx}]")
             )
         return issues
 
@@ -165,7 +165,7 @@ class ParallelFX:
                 {
                     "index": idx,
                     "weight": float(w),
-                    **_racks._serialize_fx_branch(branch),
+                    **_modular._serialize_fx_branch(branch),
                 }
                 for idx, (branch, w) in enumerate(
                     zip(self.chains, self.weights, strict=True)
@@ -282,6 +282,7 @@ _PARAM_ALIASES: dict[str, dict[str, str]] = {
     "tempo_delay": {"fb": "feedback"},
     "haas_delay": {"delay": "delay_ms", "wet": "mix"},
     "channel_utility": {"gain": "gain_db"},
+    "track_utility": {"gain": "gain_db"},
     "bitcrusher": {"bit_depth": "bits", "sample_rate": "sample_rate_div"},
     "flanger": {"rate": "rate_hz"},
     "phaser": {"rate": "rate_hz"},

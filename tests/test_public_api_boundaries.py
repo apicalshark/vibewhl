@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tomllib
+import warnings
 from pathlib import Path
 
 import pytest
@@ -60,7 +61,10 @@ def test_deprecated_root_exports_only_target_canonical_facades() -> None:
             assert symbol in target_mod.__all__, (
                 f"{symbol!r} redirected to {target_mod_name!r} but missing from its __all__"
             )
-        assert hasattr(target_mod, symbol), (
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            resolved = hasattr(target_mod, symbol)
+        assert resolved, (
             f"{symbol!r} redirected to {target_mod_name!r} but not resolvable there"
         )
 

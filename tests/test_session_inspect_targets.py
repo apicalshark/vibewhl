@@ -25,7 +25,7 @@ from vibewhl.core.playlist import PatternClip, clip_summary
 from vibewhl.core.session import SendRoute, Session
 from vibewhl.core.timeline import NoteEvent
 from vibewhl.fx.chain import FXChain, FXStage, ParallelFX
-from vibewhl.fx.racks import FrequencySplitFX, MidSideFX
+from vibewhl.fx.modular import FrequencySplitFX, MidSideFX
 from vibewhl.instruments.faust_synths import Synth
 from vibewhl.instruments.granular import GranularSynth
 from vibewhl.instruments.parameterized_synths import (

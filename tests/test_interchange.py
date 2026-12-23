@@ -1211,9 +1211,9 @@ def test_house_starter_roundtrip_preserves_exact_bars_with_and_without_sidecar(
 ) -> None:
     """Built-in House Starter template (124 BPM, 4.0 bars) round-trips to 4.0 bars with and without sidecar."""
     from vibewhl.cli import _load_session_from_script
-    from vibewhl.cli_templates import scaffold_project
+    from vibewhl.cli_templates import scaffold_session
 
-    script_path = scaffold_project(tmp_path / "house_starter", template="house")
+    script_path = scaffold_session(tmp_path / "house_starter", template="house")
     session = _load_session_from_script(script_path)
     assert session.bpm == pytest.approx(124.0)
     assert session.bars == pytest.approx(4.0)

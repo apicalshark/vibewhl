@@ -200,7 +200,22 @@ _BUILTIN_STAGE_SPECS_C: tuple[dict[str, Any], ...] = (
         "param_ranges": {"gain_db": (-60.0, 36.0)},
         "category": "utility",
         "tags": ("utility", "gain", "phase", "mono"),
-        "description": "Channel utility: 10 Hz DC blocker, L/R swap, phase invert, mono sum, and trim gain.",
+        "description": "Deprecated alias for track_utility.",
+    },
+    {
+        "name": "track_utility",
+        "defaults": {
+            "dc_block": False,
+            "swap_lr": False,
+            "mono": False,
+            "invert_left": False,
+            "invert_right": False,
+            "gain_db": 0.0,
+        },
+        "param_ranges": {"gain_db": (-60.0, 36.0)},
+        "category": "utility",
+        "tags": ("utility", "gain", "phase", "mono"),
+        "description": "Track stereo utility: 10 Hz DC blocker, L/R swap, phase invert, mono sum, and trim gain.",
     },
     {
         "name": "clipper",

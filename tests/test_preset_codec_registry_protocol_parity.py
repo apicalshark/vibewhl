@@ -32,7 +32,7 @@ from vibewhl.core.presets import (
     save_preset,
 )
 from vibewhl.core.timeline import NoteExpression
-from vibewhl.fx.racks import FrequencySplitFX, MidSideFX
+from vibewhl.fx.modular import FrequencySplitFX, MidSideFX
 from vibewhl.instruments.granular import GranularSynth
 from vibewhl.instruments.parameterized_synths import (
     DrawbarOrgan,

@@ -149,7 +149,7 @@ def test_fxstage_set_param_validates_fluent_and_raw_plugin_stages() -> None:
     _assert_validation_error(exc_info, "ratio", 0.5)
 
     # Raw add_plugin stage (method_name is None)
-    raw = FXChain().add_plugin(pedalboard.HighpassFilter(cutoff_frequency_hz=100.0))
+    raw = FXChain().add_processor(pedalboard.HighpassFilter(cutoff_frequency_hz=100.0))
     with pytest.raises(ValueError) as exc_info:
         raw[0].set_param("cutoff_frequency_hz", -5.0)
     _assert_validation_error(exc_info, "cutoff_frequency_hz", -5.0)

@@ -127,7 +127,7 @@ class _FXBuilders0Mixin:
     ) -> FXChain:
         """Apply a Pedalboard high-pass filter removing frequencies below `cutoff_hz`."""
         cutoff_hz = validate_hz("cutoff_hz", cutoff_hz)
-        return self.add_plugin(HighpassFilter(cutoff_frequency_hz=cutoff_hz))
+        return self.add_processor(HighpassFilter(cutoff_frequency_hz=cutoff_hz))
 
     def lowpass(
         self,
@@ -138,7 +138,7 @@ class _FXBuilders0Mixin:
     ) -> FXChain:
         """Apply a Pedalboard low-pass filter removing frequencies above `cutoff_hz`."""
         cutoff_hz = validate_hz("cutoff_hz", cutoff_hz)
-        return self.add_plugin(LowpassFilter(cutoff_frequency_hz=cutoff_hz))
+        return self.add_processor(LowpassFilter(cutoff_frequency_hz=cutoff_hz))
 
     def peak_eq(
         self,
@@ -162,7 +162,7 @@ class _FXBuilders0Mixin:
         cutoff_hz = validate_hz("cutoff_hz", cutoff_hz)
         gain_db = validate_db("gain_db", gain_db)
         q = validate_positive("q", q)
-        return self.add_plugin(
+        return self.add_processor(
             PeakFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q)
         )
 
@@ -182,7 +182,7 @@ class _FXBuilders0Mixin:
         cutoff_hz = validate_hz("cutoff_hz", cutoff_hz)
         gain_db = validate_db("gain_db", gain_db)
         q = validate_positive("q", q)
-        return self.add_plugin(
+        return self.add_processor(
             LowShelfFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q)
         )
 
@@ -202,7 +202,7 @@ class _FXBuilders0Mixin:
         cutoff_hz = validate_hz("cutoff_hz", cutoff_hz)
         gain_db = validate_db("gain_db", gain_db)
         q = validate_positive("q", q)
-        return self.add_plugin(
+        return self.add_processor(
             HighShelfFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q)
         )
 
@@ -234,7 +234,7 @@ class _FXBuilders0Mixin:
         release_ms = validate_time(
             "release_ms", release_ms, allow_zero=False, unit="ms"
         )
-        return self.add_plugin(
+        return self.add_processor(
             Compressor(
                 threshold_db=threshold_db,
                 ratio=ratio,
@@ -251,7 +251,7 @@ class _FXBuilders0Mixin:
         release_ms: float = 100.0,
     ) -> FXChain:
         """Pedalboard NoiseGate attenuating signal segments below ``threshold_db``."""
-        return self.add_plugin(
+        return self.add_processor(
             NoiseGate(
                 threshold_db=threshold_db,
                 ratio=ratio,
@@ -268,7 +268,7 @@ class _FXBuilders0Mixin:
         true_peak: bool = True,
     ) -> FXChain:
         """Pedalboard BrickwallLimiter enforcing a peak or true-peak ceiling."""
-        return self.add_plugin(
+        return self.add_processor(
             BrickwallLimiter(
                 ceiling_db=ceiling_db,
                 release_ms=release_ms,
@@ -364,7 +364,7 @@ class _FXBuilders0Mixin:
         rate_hz = validate_hz("rate_hz", rate_hz, allow_zero=True)
         depth = validate_range("depth", depth, min_value=0.0, max_value=1.0)
         mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
-        return self.add_plugin(Chorus(rate_hz=rate_hz, depth=depth, mix=mix))
+        return self.add_processor(Chorus(rate_hz=rate_hz, depth=depth, mix=mix))
 
     def delay(
         self,
@@ -387,7 +387,7 @@ class _FXBuilders0Mixin:
         )
         feedback = validate_range("feedback", feedback, min_value=0.0, max_value=1.0)
         mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
-        return self.add_plugin(
+        return self.add_processor(
             Delay(delay_seconds=delay_seconds, feedback=feedback, mix=mix)
         )
 
@@ -458,7 +458,7 @@ class _FXBuilders0Mixin:
                     "dry_level", dry_level, min_value=0.0, max_value=1.0
                 )
             )
-        return self.add_plugin(
+        return self.add_processor(
             Reverb(
                 room_size=room_size,
                 damping=damping,
@@ -505,7 +505,7 @@ class _FXBuilders0Mixin:
         gain_db = validate_db(
             "gain_db", gain_db, min_db=MIN_GAIN_DB, max_db=MAX_GAIN_DB
         )
-        return self.add_plugin(Gain(gain_db=gain_db))
+        return self.add_processor(Gain(gain_db=gain_db))
 
     def pitch_shift(
         self,
@@ -551,7 +551,7 @@ class _FXBuilders0Mixin:
                 unit="semitones",
             )
         if algo == "pedalboard" and formant_shift is None:
-            return self.add_plugin(PitchShift(semitones=semitones))
+            return self.add_processor(PitchShift(semitones=semitones))
 
         warp_mode = "complex" if algo in ("pedalboard", "elastic") else algo
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Annotated, Literal
 
@@ -17,7 +18,7 @@ from pedalboard import (
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.params import Param
 from vibewhl.fx import effects as _ext_fx
-from vibewhl.fx import racks as _racks
+from vibewhl.fx import modular as _modular
 from vibewhl.fx._pedalboard import run_pedalboard
 from vibewhl.fx.reverb import (
     analog_saturate,
@@ -46,7 +47,32 @@ class _FXBuilders1Mixin:
     ) -> FXChain:
         """Haas stereo widening delay (0.1..40.0 ms) with fractional-sample interpolation."""
         return self.add_stage(
-            lambda b: _racks.haas_delay(b, delay_ms=delay_ms, channel=channel, mix=mix)
+            lambda b: _modular.haas_delay(
+                b, delay_ms=delay_ms, channel=channel, mix=mix
+            )
+        )
+
+    def track_utility(
+        self,
+        *,
+        dc_block: bool = False,
+        swap_lr: bool = False,
+        mono: bool = False,
+        invert_left: bool = False,
+        invert_right: bool = False,
+        gain_db: float = 0.0,
+    ) -> FXChain:
+        """Track stereo utility: 10 Hz DC blocker, L/R swap, phase invert, mono sum, and trim gain."""
+        return self.add_stage(
+            lambda b: _modular.track_utility(
+                b,
+                dc_block=dc_block,
+                swap_lr=swap_lr,
+                mono=mono,
+                invert_left=invert_left,
+                invert_right=invert_right,
+                gain_db=gain_db,
+            )
         )
 
     def channel_utility(
@@ -59,9 +85,14 @@ class _FXBuilders1Mixin:
         invert_right: bool = False,
         gain_db: float = 0.0,
     ) -> FXChain:
-        """Channel utility: 10 Hz DC blocker, L/R swap, phase invert, mono sum, and trim gain."""
+        """Deprecated alias for :meth:`track_utility`."""
+        warnings.warn(
+            "FXChain.channel_utility() is deprecated; use FXChain.track_utility() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         return self.add_stage(
-            lambda b: _racks.channel_utility(
+            lambda b: _modular.track_utility(
                 b,
                 dc_block=dc_block,
                 swap_lr=swap_lr,
@@ -177,7 +208,7 @@ class _FXBuilders1Mixin:
                 ),
                 name="tempo_delay",
             )
-        return self.add_plugin(
+        return self.add_processor(
             Delay(delay_seconds=sec, feedback=feedback, mix=mix),
             name="tempo_delay",
         )
@@ -252,7 +283,7 @@ class _FXBuilders1Mixin:
         depth = validate_range("depth", depth, min_value=0.0, max_value=1.0)
         feedback = validate_range("feedback", feedback, min_value=-1.0, max_value=1.0)
         mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
-        return self.add_plugin(
+        return self.add_processor(
             Phaser(rate_hz=rate_hz, depth=depth, feedback=feedback, mix=mix)
         )
 

@@ -647,7 +647,7 @@ def test_validate_catches_mutated_midi_fx_stage_params_on_track_and_clip() -> No
 
 def test_validate_catches_mutated_fx_stages_racks_and_nested_chains() -> None:
     from vibewhl.fx.chain import ParallelFX
-    from vibewhl.fx.racks import FrequencySplitFX, MidSideFX
+    from vibewhl.fx.modular import FrequencySplitFX, MidSideFX
 
     assert "validate" not in SUPPORTED_FX_STAGES
 

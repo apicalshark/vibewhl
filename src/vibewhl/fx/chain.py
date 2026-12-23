@@ -111,7 +111,7 @@ class FXChain(
                             f"FXChain stage[{idx}] must be an FXStage, "
                             f"got {type(stage).__name__}."
                         ),
-                        hint="Add stages via FXChain fluent methods, add_plugin(), or add_stage().",
+                        hint="Add stages via FXChain fluent methods, add_processor(), or add_stage().",
                     )
                 )
                 continue
@@ -146,20 +146,21 @@ class FXChain(
             return str(nm)
         return type(processor).__name__
 
-    def add_plugin(
+    def add_processor(
         self,
-        plugin: Any,
+        processor: Any,
         *,
         enabled: bool = True,
         mix: float = 1.0,
         name: str | None = None,
     ) -> FXChain:
+        """Append an external ``pedalboard`` DSP processor to this FX Chain."""
         params: dict[str, Any] = {}
-        for attr in dir(plugin):
+        for attr in dir(processor):
             if attr.startswith("_") or attr in ("is_effect", "is_instrument"):
                 continue
             try:
-                value = getattr(plugin, attr)
+                value = getattr(processor, attr)
             except Exception:  # noqa: BLE001 - properties may raise on probe
                 value = None
             if isinstance(
@@ -168,16 +169,32 @@ class FXChain(
                 params[attr] = float(value)
         self._stages.append(
             FXStage(
-                processor=plugin,
+                processor=processor,
                 is_plugin=True,
-                name=name or self._infer_name(plugin),
+                name=name or self._infer_name(processor),
                 enabled=enabled,
                 mix=mix,
                 params=params,
-                plugin_config=_capture_plugin_config(plugin),
+                plugin_config=_capture_plugin_config(processor),
             )
         )
         return self
+
+    def add_plugin(
+        self,
+        plugin: Any,
+        *,
+        enabled: bool = True,
+        mix: float = 1.0,
+        name: str | None = None,
+    ) -> FXChain:
+        """Deprecated alias for :meth:`add_processor`."""
+        warnings.warn(
+            "FXChain.add_plugin() is deprecated; use FXChain.add_processor() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.add_processor(plugin, enabled=enabled, mix=mix, name=name)
 
     def add_stage(
         self,

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Annotated, Literal
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.params import Param
 from vibewhl.fx import effects as _ext_fx
-from vibewhl.fx import racks as _racks
+from vibewhl.fx import modular as _modular
 from vibewhl.fx.reverb import mono_below_hz
 from vibewhl.fx.validation import (
     validate_hz,
@@ -327,7 +327,7 @@ class _FXBuilders3Mixin:
     ) -> FXChain:
         """Independent Mid/Side EQ with high-pass, low-shelf, peak, and high-shelf filters."""
         return self.add_stage(
-            lambda b: _racks.mid_side_eq(
+            lambda b: _modular.mid_side_eq(
                 b,
                 mid_hp_hz=mid_hp_hz,
                 mid_low_hz=mid_low_hz,
@@ -357,7 +357,7 @@ class _FXBuilders3Mixin:
     ) -> FXChain:
         """Multiband stereo imager applying per-band width across configurable crossovers."""
         return self.add_stage(
-            lambda b: _racks.multiband_imager(
+            lambda b: _modular.multiband_imager(
                 b, crossovers=crossovers, widths=widths, linear_phase=linear_phase
             )
         )

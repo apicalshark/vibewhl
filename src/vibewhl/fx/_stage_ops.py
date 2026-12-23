@@ -9,7 +9,7 @@ import numpy as np
 
 from vibewhl.core.buffer import AudioBuffer
 from vibewhl.core.params import Param
-from vibewhl.fx import racks as _racks
+from vibewhl.fx import modular as _modular
 from vibewhl.fx._stage import FXStage
 from vibewhl.fx._stage_meta import ParallelFX
 
@@ -73,7 +73,7 @@ class _FXChainStageOpsMixin:
             return slot, extra_mods
         if hasattr(stage, "is_effect") or hasattr(stage, "is_instrument"):
             tmp = type(self)()
-            tmp.add_plugin(
+            tmp.add_processor(
                 stage,
                 enabled=True if enabled is None else bool(enabled),
                 mix=1.0 if mix is None else float(np.clip(float(mix), 0.0, 1.0)),
@@ -242,7 +242,7 @@ class _FXChainStageOpsMixin:
             ),
         ] = None,
     ) -> Self:
-        container = _racks.FrequencySplitFX(
+        container = _modular.FrequencySplitFX(
             crossovers,
             chains,
             weights=weights,
@@ -300,7 +300,7 @@ class _FXChainStageOpsMixin:
             ),
         ] = None,
     ) -> Self:
-        container = _racks.MidSideFX(
+        container = _modular.MidSideFX(
             mid_chain,
             side_chain,
             mid_gain_db=mid_gain_db,

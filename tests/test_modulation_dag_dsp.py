@@ -600,7 +600,7 @@ def test_fxchain_per_slot_null_mix_enabled_and_parameter_metadata() -> None:
     fresh = chain2.get_stage(1).fresh_stage({"delay_seconds": 0.05})
     assert float(fresh.processor.delay_seconds) == pytest.approx(0.05, abs=1e-5)
     assert fresh.enabled is True and fresh.mix == 1.0
-    plugin_param = FXChain().add_plugin(
+    plugin_param = FXChain().add_processor(
         __import__("pedalboard").Compressor(threshold_db=-21.0)
     )
     assert plugin_param[0].get_param("threshold_db") == pytest.approx(-21.0)
@@ -1794,7 +1794,7 @@ def test_chain_plugin_config_preserved_and_delay_zero_and_mix_modulation() -> No
     res = pedalboard.Resample(
         target_sample_rate=8000.0, quality=pedalboard.Resample.Quality.ZeroOrderHold
     )
-    ch = FXChain().add_plugin(res, name="resample")
+    ch = FXChain().add_processor(res, name="resample")
     ch.set_stage_param(0, "target_sample_rate", 12000.0)
     assert ch[0].processor.quality == pedalboard.Resample.Quality.ZeroOrderHold
     rebuilt = ch[0].make_processor({"target_sample_rate": 6000.0})

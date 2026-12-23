@@ -63,15 +63,16 @@ if TYPE_CHECKING:
         master_bus,
         measure_true_peak_dbtp,
     )
-    from vibewhl.fx.oversample import oversampled_process
-    from vibewhl.fx.racks import (
+    from vibewhl.fx.modular import (
         FrequencySplitFX,
         MidSideFX,
         channel_utility,
         haas_delay,
         mid_side_eq,
         multiband_imager,
+        track_utility,
     )
+    from vibewhl.fx.oversample import oversampled_process
     from vibewhl.fx.restoration import (
         de_click,
         de_hum,
@@ -98,9 +99,11 @@ if TYPE_CHECKING:
     from vibewhl.fx.studio_chains import (
         CHANNEL_CHAIN_PRESETS,
         GOAL_KNOB_NAMES,
+        TRACK_CHAIN_PRESETS,
         de_harsh_eq,
         ducked_dark_echo,
         get_channel_chain,
+        get_track_chain,
         goal_knob,
         transient_shaper,
     )
@@ -150,12 +153,13 @@ _LAZY_IMPORTS: dict[str, str] = {
     "master_bus": "vibewhl.fx.master",
     "measure_true_peak_dbtp": "vibewhl.fx.master",
     "oversampled_process": "vibewhl.fx.oversample",
-    "FrequencySplitFX": "vibewhl.fx.racks",
-    "MidSideFX": "vibewhl.fx.racks",
-    "channel_utility": "vibewhl.fx.racks",
-    "haas_delay": "vibewhl.fx.racks",
-    "mid_side_eq": "vibewhl.fx.racks",
-    "multiband_imager": "vibewhl.fx.racks",
+    "FrequencySplitFX": "vibewhl.fx.modular",
+    "MidSideFX": "vibewhl.fx.modular",
+    "channel_utility": "vibewhl.fx.modular",
+    "haas_delay": "vibewhl.fx.modular",
+    "mid_side_eq": "vibewhl.fx.modular",
+    "multiband_imager": "vibewhl.fx.modular",
+    "track_utility": "vibewhl.fx.modular",
     "de_click": "vibewhl.fx.restoration",
     "de_hum": "vibewhl.fx.restoration",
     "de_plosive": "vibewhl.fx.restoration",
@@ -174,9 +178,11 @@ _LAZY_IMPORTS: dict[str, str] = {
     "sidechain_duck": "vibewhl.fx.routing",
     "multiband_saturator": "vibewhl.fx.saturation",
     "CHANNEL_CHAIN_PRESETS": "vibewhl.fx.studio_chains",
+    "TRACK_CHAIN_PRESETS": "vibewhl.fx.studio_chains",
     "de_harsh_eq": "vibewhl.fx.studio_chains",
     "ducked_dark_echo": "vibewhl.fx.studio_chains",
     "get_channel_chain": "vibewhl.fx.studio_chains",
+    "get_track_chain": "vibewhl.fx.studio_chains",
     "goal_knob": "vibewhl.fx.studio_chains",
     "transient_shaper": "vibewhl.fx.studio_chains",
     "formant_shift": "vibewhl.fx.vocal_dsp",
@@ -193,6 +199,7 @@ __all__ = [
     "GOAL_KNOB_NAMES",
     "MASTER_LOOKS",
     "SUPPORTED_FX_STAGES",
+    "TRACK_CHAIN_PRESETS",
     "FXChain",
     "FXStage",
     "FXStageDescriptor",
@@ -224,6 +231,7 @@ __all__ = [
     "generate_cabinet_ir",
     "generate_ir",
     "get_channel_chain",
+    "get_track_chain",
     "goal_knob",
     "guitar_amp",
     "haas_delay",
@@ -251,6 +259,7 @@ __all__ = [
     "supermassive_reverb",
     "tape_delay",
     "tape_stop",
+    "track_utility",
     "trance_gate",
     "transient_shaper",
     "vibrato",
@@ -258,6 +267,14 @@ __all__ = [
     "windowed_fx",
 ]
 
+
+_DEPRECATED_ALIASES: frozenset[str] = frozenset(
+    {
+        "CHANNEL_CHAIN_PRESETS",
+        "channel_utility",
+        "get_channel_chain",
+    }
+)
 
 _DEPRECATED_EXPORTS: dict[str, str] = {
     "MidiFXChain": "vibewhl.core",
@@ -270,7 +287,8 @@ def __getattr__(name: str) -> Any:
     if module_name is not None:
         module = importlib.import_module(module_name)
         value = getattr(module, name)
-        globals()[name] = value
+        if name not in _DEPRECATED_ALIASES:
+            globals()[name] = value
         return value
     target_module = _DEPRECATED_EXPORTS.get(name)
     if target_module is not None:
