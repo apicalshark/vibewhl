@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 if TYPE_CHECKING:
     from vibewhl.core.timeline import Timeline
 
-from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.buffer import AudioBuffer
 from vibewhl.core.params import Param
 from vibewhl.fx import effects as _ext_fx
 from vibewhl.fx.oversample import validate_oversample
@@ -23,7 +23,6 @@ from vibewhl.fx.validation import (
     validate_drive_db,
     validate_finite,
     validate_hz,
-    validate_int_range,
     validate_non_negative,
     validate_positive,
     validate_range,
@@ -710,159 +709,4 @@ class _FXBuilders2Mixin:
                 output_db=output_db,
             ),
             name="cabinet_ir",
-        )
-
-    def vocoder(
-        self,
-        *,
-        carrier: AudioBuffer | Literal["saw", "noise", "saw_noise"] = "saw",
-        bands: int = 24,
-        low_hz: float = 80.0,
-        high_hz: float = 8000.0,
-        attack_ms: float = 5.0,
-        release_ms: float = 30.0,
-        formant_shift_bands: float = 0.0,
-        carrier_freq_hz: float = 110.0,
-        mix: float = 1.0,
-    ) -> FXChain:
-        """16-to-32-band Linkwitz-Riley (LR4) channel vocoder with external or internal carrier."""
-        from vibewhl.fx.vocal_dsp import vocoder as _vocoder
-
-        return self.add_stage(
-            lambda b: _vocoder(
-                b,
-                carrier=carrier,
-                bands=bands,
-                low_hz=low_hz,
-                high_hz=high_hz,
-                attack_ms=attack_ms,
-                release_ms=release_ms,
-                formant_shift_bands=formant_shift_bands,
-                carrier_freq_hz=carrier_freq_hz,
-                mix=mix,
-            ),
-            name="vocoder",
-        )
-
-    def pitch_correct(
-        self,
-        *,
-        key: str = "C",
-        scale: str = "major",
-        retune_speed: float = 0.8,
-        humanize: float = 0.0,
-        fmin: float = 65.0,
-        fmax: float = 1000.0,
-        mix: float = 1.0,
-    ) -> FXChain:
-        """Scale-quantized vocal pitch correction using `librosa.pyin` F0 tracking."""
-        from vibewhl.fx.vocal_dsp import pitch_correct as _pitch_correct
-
-        return self.add_stage(
-            lambda b: _pitch_correct(
-                b,
-                key=key,
-                scale=scale,
-                retune_speed=retune_speed,
-                humanize=humanize,
-                fmin=fmin,
-                fmax=fmax,
-                mix=mix,
-            ),
-            name="pitch_correct",
-        )
-
-    def formant_shift(
-        self,
-        semitones: float = 0.0,
-        *,
-        n_fft: int = 2048,
-        hop_length: int = 512,
-        cepstral_order: int = max(32, round(SAMPLE_RATE / 480.0)),
-        mix: float = 1.0,
-    ) -> FXChain:
-        """Cepstral spectral-envelope formant shifter preserving fundamental pitch."""
-        from vibewhl.fx.vocal_dsp import formant_shift as _formant_shift
-
-        return self.add_stage(
-            lambda b: _formant_shift(
-                b,
-                semitones=semitones,
-                n_fft=n_fft,
-                hop_length=hop_length,
-                cepstral_order=cepstral_order,
-                mix=mix,
-            ),
-            name="formant_shift",
-        )
-
-    def spectral_denoise(
-        self,
-        *,
-        noise_profile: AudioBuffer | None = None,
-        reduction_db: float = 12.0,
-        floor_db: float = -24.0,
-        smoothing: float = 0.6,
-        n_fft: int = 2048,
-        hop_length: int = 512,
-        mix: float = 1.0,
-    ) -> FXChain:
-        """STFT Wiener-style broadband spectral denoiser with explicit or automatic noise-floor estimation."""
-        from vibewhl.fx.restoration import spectral_denoise as _spectral_denoise
-
-        red_db = validate_range(
-            "reduction_db", reduction_db, min_value=0.0, max_value=48.0, unit="dB"
-        )
-        fl_db = validate_range(
-            "floor_db", floor_db, min_value=-60.0, max_value=0.0, unit="dB"
-        )
-        smooth = validate_range("smoothing", smoothing, min_value=0.0, max_value=0.98)
-        fft_size = validate_int_range("n_fft", n_fft, min_value=256, max_value=16384)
-        hop = validate_int_range(
-            "hop_length", hop_length, min_value=32, max_value=fft_size // 2
-        )
-        m = validate_range("mix", mix, min_value=0.0, max_value=1.0)
-        return self.add_stage(
-            lambda b: _spectral_denoise(
-                b,
-                noise_profile=noise_profile,
-                reduction_db=red_db,
-                floor_db=fl_db,
-                smoothing=smooth,
-                n_fft=fft_size,
-                hop_length=hop,
-                mix=m,
-            ),
-            name="spectral_denoise",
-        )
-
-    def de_hum(
-        self,
-        *,
-        base_hz: float = 60.0,
-        harmonics: int = 5,
-        q: float = 35.0,
-        depth_db: float = 24.0,
-        mix: float = 1.0,
-    ) -> FXChain:
-        """Cascaded narrow-Q IIR notch filter bank removing 50/60 Hz mains hum and harmonics."""
-        from vibewhl.fx.restoration import de_hum as _de_hum
-
-        f0 = validate_hz("base_hz", base_hz, min_hz=20.0, max_hz=500.0)
-        n_harm = validate_int_range("harmonics", harmonics, min_value=1, max_value=16)
-        q_val = validate_range("q", q, min_value=2.0, max_value=120.0)
-        depth = validate_range(
-            "depth_db", depth_db, min_value=0.0, max_value=60.0, unit="dB"
-        )
-        m = validate_range("mix", mix, min_value=0.0, max_value=1.0)
-        return self.add_stage(
-            lambda b: _de_hum(
-                b,
-                base_hz=f0,
-                harmonics=n_harm,
-                q=q_val,
-                depth_db=depth,
-                mix=m,
-            ),
-            name="de_hum",
         )

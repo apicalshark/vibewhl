@@ -71,8 +71,33 @@ class PooledFaustEngine:
     params_desc: tuple[dict[str, Any], ...] = ()
     default_params: tuple[tuple[str, float], ...] = ()
 
+    def _reset_static_voices(self) -> None:
+        """Reset static polyphonic voice-table frequencies to a canonical state.
+
+        When ``dynamic_voices`` is disabled (required at >96 kHz to prevent
+        DawDreamer's premature dynamic-voice release cutoff), ``mydsp_poly``
+        retains each voice's last MIDI frequency across ``render()`` calls.
+        Priming every voice with a deterministic 1-block sequence guarantees
+        bit-for-bit identical output across repeated renders.
+        """
+        if not (self.key.num_voices > 0 and self.key.sample_rate > 96000):
+            return
+        if not (
+            hasattr(self.processor, "add_midi_note")
+            and hasattr(self.engine, "load_graph")
+            and hasattr(self.engine, "render")
+        ):
+            return
+        self.processor.clear_midi()
+        for i in range(self.key.num_voices):
+            self.processor.add_midi_note(60 + (i % 48), 1, 0.0, 1e-5)
+        self.engine.load_graph([(self.processor, [])])
+        self.engine.render(self.key.block_size / self.key.sample_rate)
+        self.processor.clear_midi()
+
     def reset(self) -> None:
         """Reset MIDI events, automation arrays, and parameter values to compiled defaults."""
+        self._reset_static_voices()
         self.processor.clear_midi()
         for name, default_val in self.default_params:
             self.processor.set_parameter(name, default_val)
@@ -171,7 +196,7 @@ class FaustEnginePool:
         raw_descs = proc.get_parameters_description()
         params_desc = tuple(dict(d) for d in raw_descs)
         default_params = tuple((str(d["name"]), float(d["value"])) for d in params_desc)
-        return PooledFaustEngine(
+        entry = PooledFaustEngine(
             key=key,
             engine=engine,
             processor=proc,
@@ -179,6 +204,8 @@ class FaustEnginePool:
             params_desc=params_desc,
             default_params=default_params,
         )
+        entry._reset_static_voices()
+        return entry
 
     def _checkout(self, key: FaustEngineKey) -> PooledFaustEngine | None:
         with self._pool_lock:

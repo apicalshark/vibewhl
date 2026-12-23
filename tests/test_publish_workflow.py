@@ -88,7 +88,7 @@ def test_publish_build_job_runs_twine_and_wheel_smoke_test_before_upload() -> No
     workflow = _load_publish_workflow()
     build_job = workflow["jobs"]["build"]
 
-    ruff_idx, ruff_step = _get_step(build_job, "Run Ruff")
+    ruff_idx, ruff_step = _get_step(build_job, "Run Ruff lint check")
     pytest_idx, pytest_step = _get_step(build_job, "Run pytest")
     build_idx, build_step = _get_step(build_job, "Build sdist and wheel")
     twine_idx, twine_step = _get_step(build_job, "Validate distributions with twine")

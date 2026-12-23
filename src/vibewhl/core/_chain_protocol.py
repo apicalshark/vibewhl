@@ -111,8 +111,8 @@ class StageChainMixin(Generic[StageT]):
         return self
 
     def bypass(self, stage: int | str | StageT, bypassed: bool = True) -> Self:
-        """Backward-compatible alias for :meth:`bypass_stage`."""
-        return self.bypass_stage(stage, bypassed)
+        """Backward-compatible alias for :meth:`set_enabled`."""
+        return self.set_enabled(stage, not bool(bypassed))
 
     def set_stage_param(
         self, stage: int | str | StageT, param: str, value: Any
@@ -148,8 +148,8 @@ class StageChainMixin(Generic[StageT]):
         return self.move_stage(stage, to_index)
 
     def reorder(self, stage: int | str | StageT, to_index: int) -> Self:
-        """Backward-compatible alias for :meth:`reorder_stage`."""
-        return self.reorder_stage(stage, to_index)
+        """Backward-compatible alias for :meth:`move_stage`."""
+        return self.move_stage(stage, to_index)
 
     def clear_stages(self) -> Self:
         """Remove all stages from the chain."""

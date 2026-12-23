@@ -881,7 +881,13 @@ def test_master_lufs_warning_points_to_caller_frame(tmp_path: Path) -> None:
 
     with warnings.catch_warnings(record=True) as rec_direct:
         warnings.simplefilter("always")
-        master_bus(buf, target_lufs=0.0, ceiling_dbtp=-6.0, max_iters=2)
+        master_bus(
+            buf,
+            target_lufs=0.0,
+            ceiling_dbtp=-6.0,
+            max_iters=2,
+            warn_on_tolerance_miss=True,
+        )
 
     direct_lufs = [
         w
@@ -904,5 +910,4 @@ def test_master_lufs_warning_points_to_caller_frame(tmp_path: Path) -> None:
         if issubclass(w.category, UserWarning)
         and "master_bus could not reach target" in str(w.message)
     ]
-    assert len(render_lufs) == 1
-    assert Path(render_lufs[0].filename).resolve() == expected_file
+    assert render_lufs == []

@@ -56,7 +56,7 @@ def test_session_meter_map_and_tuning_system_inspect_and_timeline() -> None:
         bpm=120.0,
         bars=4.0,
         meter_map=meter_map,
-        tuning_system=tuning,
+        tuning=tuning,
     )
 
     tl = session.timeline

@@ -191,8 +191,10 @@ def test_analyze_reference_timbre_aligned_and_exported() -> None:
     assert "analyze_reference_timbre" in analysis_mod.__all__
     assert "compare_to_reference" in analysis_mod.__all__
     assert "analyze_stems" in analysis_mod.__all__
-    assert hasattr(vibewhl, "analyze_reference_timbre")
-    assert hasattr(vibewhl, "compare_to_reference")
+    with pytest.warns(DeprecationWarning, match=r"vibewhl\.analysis"):
+        assert hasattr(vibewhl, "analyze_reference_timbre")
+    with pytest.warns(DeprecationWarning, match=r"vibewhl\.analysis"):
+        assert hasattr(vibewhl, "compare_to_reference")
 
     a4 = _sine(440.0, 2.0, amp=0.25)
     profile = analyze_reference_timbre(a4)

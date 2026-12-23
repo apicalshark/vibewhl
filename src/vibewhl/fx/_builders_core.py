@@ -27,11 +27,9 @@ from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.faust_util import acquire_faust_engine
 from vibewhl.core.params import Param
 from vibewhl.fx import effects as _ext_fx
-from vibewhl.fx import racks as _racks
 from vibewhl.fx.oversample import oversampled_process
 from vibewhl.fx.reverb import (
     convolve_reverb,
-    mono_below_hz,
     validate_convolution_reverb_params,
 )
 from vibewhl.fx.validation import (
@@ -43,7 +41,6 @@ from vibewhl.fx.validation import (
     validate_drive_db,
     validate_finite,
     validate_hz,
-    validate_non_negative,
     validate_positive,
     validate_range,
     validate_ratio,
@@ -731,164 +728,5 @@ class _FXBuilders0Mixin:
                 ir_name=ir_name,
                 preserve_tail=preserve_tail,
                 tail_sec=tail_sec,
-            )
-        )
-
-    def mono_below(
-        self,
-        cutoff_hz: Annotated[
-            float,
-            Param(
-                min=30.0,
-                max=500.0,
-                unit="Hz",
-                description="Frequency below which stereo is collapsed to mono",
-            ),
-        ] = 120.0,
-    ) -> FXChain:
-        """Collapse low frequencies below `cutoff_hz` to mono for tight sub phase coherence."""
-        cutoff_hz = validate_hz("cutoff_hz", cutoff_hz)
-        return self.add_stage(lambda b: mono_below_hz(b, cutoff_hz=cutoff_hz))
-
-    def stereo_width(
-        self,
-        width: Annotated[
-            float,
-            Param(
-                min=0.0,
-                unit="ratio",
-                description="Mid/Side stereo width (0.0=mono, 1.0=original)",
-            ),
-        ] = 1.2,
-        *,
-        mono_below_hz: float | None = None,
-    ) -> FXChain:
-        """Adjust Mid/Side stereo width (`0.0`=mono, `1.0`=original, `1.5`=wide)."""
-        width = validate_non_negative("width", width)
-        return self.add_stage(
-            lambda b: b.apply_width(width, mono_below_hz=mono_below_hz)
-        )
-
-    def multiband_comp(
-        self,
-        *,
-        ratio_lo: float = 2.0,
-        ratio_mid: float = 2.2,
-        ratio_hi: float = 2.5,
-        thresh_lo: float = 0.22,
-        thresh_mid: float = 0.18,
-        thresh_hi: float = 0.12,
-        low_hz: float = 200.0,
-        high_hz: float = 4000.0,
-    ) -> FXChain:
-        """3-band LR4 mastering multiband compressor."""
-        from vibewhl.fx._master_dsp import apply_3band_mbc
-
-        return self.add_stage(
-            lambda b: apply_3band_mbc(
-                b,
-                ratio_lo=ratio_lo,
-                ratio_mid=ratio_mid,
-                ratio_hi=ratio_hi,
-                thresh_lo=thresh_lo,
-                thresh_mid=thresh_mid,
-                thresh_hi=thresh_hi,
-                low_hz=low_hz,
-                high_hz=high_hz,
-            ),
-            name="multiband_comp",
-        )
-
-    def tape_warmth(self, warmth: float = 0.0, *, oversample: int = 4) -> FXChain:
-        """Gentle even-harmonic warm tape saturation with HF roll-off and DC blocker."""
-        from vibewhl.fx._master_dsp import apply_tape_warmth
-
-        return self.add_stage(
-            lambda b: apply_tape_warmth(b, warmth=warmth, oversample=oversample),
-            name="tape_warmth",
-        )
-
-    def ultrasonic_lowpass(self, cutoff_hz: float = 18500.0, order: int = 4) -> FXChain:
-        """Butterworth ultrasonic lowpass filter to clean dense HF peaks before limiting."""
-        from vibewhl.fx._master_dsp import apply_ultrasonic_lowpass
-
-        return self.add_stage(
-            lambda b: apply_ultrasonic_lowpass(b, cutoff_hz=cutoff_hz, order=order),
-            name="ultrasonic_lowpass",
-        )
-
-    def soft_clipper(
-        self,
-        ceiling_db: float = -0.9,
-        oversample: int = 4,
-        drive_db: float = 0.0,
-    ) -> FXChain:
-        """Oversampled tanh soft-clipper to tame transients without aliasing."""
-        from vibewhl.fx._master_dsp import apply_soft_clipper
-
-        return self.add_stage(
-            lambda b: apply_soft_clipper(
-                b,
-                ceiling_db=ceiling_db,
-                oversample=oversample,
-                drive_db=drive_db,
-            ),
-            name="soft_clipper",
-        )
-
-    def mid_side_eq(
-        self,
-        *,
-        mid_hp_hz: float | None = None,
-        mid_low_hz: float = 120.0,
-        mid_low_db: float = 0.0,
-        mid_peak_hz: float = 1000.0,
-        mid_peak_db: float = 0.0,
-        mid_peak_q: float = 1.0,
-        mid_high_hz: float = 8000.0,
-        mid_high_db: float = 0.0,
-        side_hp_hz: float | None = None,
-        side_low_hz: float = 120.0,
-        side_low_db: float = 0.0,
-        side_peak_hz: float = 2500.0,
-        side_peak_db: float = 0.0,
-        side_peak_q: float = 1.0,
-        side_high_hz: float = 8000.0,
-        side_high_db: float = 0.0,
-    ) -> FXChain:
-        """Independent Mid/Side EQ with high-pass, low-shelf, peak, and high-shelf filters."""
-        return self.add_stage(
-            lambda b: _racks.mid_side_eq(
-                b,
-                mid_hp_hz=mid_hp_hz,
-                mid_low_hz=mid_low_hz,
-                mid_low_db=mid_low_db,
-                mid_peak_hz=mid_peak_hz,
-                mid_peak_db=mid_peak_db,
-                mid_peak_q=mid_peak_q,
-                mid_high_hz=mid_high_hz,
-                mid_high_db=mid_high_db,
-                side_hp_hz=side_hp_hz,
-                side_low_hz=side_low_hz,
-                side_low_db=side_low_db,
-                side_peak_hz=side_peak_hz,
-                side_peak_db=side_peak_db,
-                side_peak_q=side_peak_q,
-                side_high_hz=side_high_hz,
-                side_high_db=side_high_db,
-            )
-        )
-
-    def multiband_imager(
-        self,
-        crossovers: Sequence[float] = (140.0, 3500.0),
-        widths: Sequence[float] = (0.0, 1.0, 1.25),
-        *,
-        linear_phase: bool = False,
-    ) -> FXChain:
-        """Multiband stereo imager applying per-band width across configurable crossovers."""
-        return self.add_stage(
-            lambda b: _racks.multiband_imager(
-                b, crossovers=crossovers, widths=widths, linear_phase=linear_phase
             )
         )
