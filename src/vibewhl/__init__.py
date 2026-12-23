@@ -4,22 +4,48 @@ from __future__ import annotations
 
 import importlib
 import logging
+import sys
 import warnings
-from importlib.metadata import PackageNotFoundError
-from importlib.metadata import version as _pkg_version
 from typing import TYPE_CHECKING, Any
 
-# ADR 0005: Import dawdreamer BEFORE numba/librosa so LLVM initializes safely.
-import dawdreamer  # noqa: F401
+_LLVM_SENSITIVE_ROOTS = frozenset({"numba", "llvmlite", "librosa"})
+
+
+class _DawdreamerLLVMImportGuard:
+    """ADR 0005 import guard: load dawdreamer before numba/llvmlite/librosa."""
+
+    _vibewhl_llvm_guard = True
+
+    def __init__(self) -> None:
+        self._active = False
+
+    def find_spec(
+        self,
+        fullname: str,
+        path: Any,
+        target: Any = None,
+    ) -> None:
+        if self._active or "dawdreamer" in sys.modules:
+            return
+        if fullname.partition(".")[0] in _LLVM_SENSITIVE_ROOTS:
+            self._active = True
+            try:
+                importlib.import_module("dawdreamer")
+            finally:
+                self._active = False
+
+
+def _install_llvm_import_guard() -> None:
+    if not any(getattr(finder, "_vibewhl_llvm_guard", False) for finder in sys.meta_path):
+        sys.meta_path.insert(0, _DawdreamerLLVMImportGuard())
+
+
+_install_llvm_import_guard()
 
 logging.getLogger("vibewhl").addHandler(logging.NullHandler())
 
-try:
-    __version__: str = _pkg_version("vibewhl")
-except PackageNotFoundError:  # pragma: no cover - editable/uninstalled fallback
-    __version__ = "0.1.0"
-
 if TYPE_CHECKING:
+    __version__: str
     from vibewhl.core.automation import AutomationLane
     from vibewhl.core.buffer import (
         SAMPLE_RATE,
@@ -420,6 +446,16 @@ _DEPRECATED_EXPORTS: dict[str, str] = {
 
 
 def __getattr__(name: str) -> Any:
+    if name == "__version__":
+        from importlib.metadata import PackageNotFoundError
+        from importlib.metadata import version as _pkg_version
+
+        try:
+            value = _pkg_version("vibewhl")
+        except PackageNotFoundError:  # pragma: no cover - editable/uninstalled fallback
+            value = "0.1.0"
+        globals()["__version__"] = value
+        return value
     module_name = _LAZY_IMPORTS.get(name)
     if module_name is not None:
         module = importlib.import_module(module_name)

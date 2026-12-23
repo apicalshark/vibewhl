@@ -19,7 +19,6 @@ from types import TracebackType
 from typing import Annotated, Any, Literal, Self, TextIO
 
 import typer
-from pydantic import BaseModel, Field
 from typer.core import TyperGroup
 
 from vibewhl.assets import (
@@ -36,8 +35,6 @@ from vibewhl.assets import (
     plan_assets,
     summarize_asset_plan,
 )
-from vibewhl.core.buffer import AudioBuffer
-from vibewhl.core.playback import play_audio
 from vibewhl.instruments.genres import (
     GENRE_PALETTES,
     ensure_genre_banks,
@@ -63,35 +60,25 @@ class CLIExitCode(IntEnum):
     CORRUPT_AUDIO = 4
 
 
-class CLIError(BaseModel):
+@dataclass
+class CLIError:
     """Structured machine-readable error envelope emitted by the vibewhl CLI."""
 
-    error_code: str = Field(
-        description=(
-            "Stable machine-readable error identifier, e.g. 'INVALID_ARGUMENT', "
-            "'FILE_NOT_FOUND', 'CORRUPT_AUDIO', 'IO_ERROR', or 'RUNTIME_ERROR'."
-        )
-    )
+    error_code: str
     category: Literal[
         "invalid_argument",
         "file_not_found",
         "corrupt_audio",
         "io_error",
         "runtime_error",
-    ] = Field(description="High-level failure category aligned with CLI exit codes.")
-    message: str = Field(description="Concise single-line error description.")
-    hint: str = Field(
-        default="",
-        description="Actionable recovery suggestion for users or AI agents.",
-    )
-    valid_values: list[str] | None = Field(
-        default=None,
-        description="Optional sorted list of valid values when an argument is invalid.",
-    )
+    ]
+    message: str
+    hint: str = ""
+    valid_values: list[str] | None = None
 
     def to_json(self) -> str:
         """Serialize the error envelope to a compact JSON string."""
-        return self.model_dump_json()
+        return json.dumps(asdict(self), separators=(",", ":"))
 
     def to_plain_text(self) -> str:
         """Format the error as a concise single-line summary for stderr."""
@@ -430,6 +417,8 @@ def _execute_preview(
         saved_path = buf.save_wav(out)
 
     if play:
+        from vibewhl.core.playback import play_audio
+
         try:
             pb_res = play_audio(buf, wav_path=saved_path)
         except KeyboardInterrupt:

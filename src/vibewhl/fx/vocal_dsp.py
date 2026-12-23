@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import Literal
 
 import numpy as np
-from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import safe_sosfilt
@@ -119,6 +118,8 @@ def vocoder(
         carrier_freq_hz: Fundamental frequency for internal `"saw"` / `"saw_noise"` carriers.
         mix: Dry/wet blend in `0.0..1.0`.
     """
+    from scipy import signal
+
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
 
@@ -221,6 +222,8 @@ def _phase_vocoder_frame_shift(
     hop_length: int = 512,
 ) -> np.ndarray:
     """Shift voiced STFT frames by per-frame pitch ratio while bypassing unvoiced frames verbatim."""
+    from scipy import signal
+
     n = ch_data.size
     _, _, stft_mat = signal.stft(
         ch_data,
@@ -437,6 +440,8 @@ def formant_shift(
         cepstral_order: Low-quefrency lifter cutoff separating formants from pitch harmonics.
         mix: Dry/wet blend in `0.0..1.0`.
     """
+    from scipy import signal
+
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
 

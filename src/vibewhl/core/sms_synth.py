@@ -18,8 +18,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-from scipy import fft as sp_fft
-from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 
@@ -45,6 +43,8 @@ class _Float32STFTPlan:
         self.padded_len = n_ext + self.n_add
         self.n_frames = 1 + (self.padded_len - self.n_fft) // self.hop_length
         self.n_bins = self.n_fft // 2 + 1
+
+        from scipy import signal
 
         self.win = signal.get_window("hann", self.n_fft, fftbins=True).astype(np.float32)
         win_sum = float(np.sum(self.win, dtype=np.float64))
@@ -81,6 +81,8 @@ class _Float32STFTPlan:
 
     def stft_frames(self, x: np.ndarray) -> np.ndarray:
         """Compute float32->complex64 STFT in C-contiguous `(..., n_frames, n_bins)` layout."""
+        from scipy import fft as sp_fft
+
         arr = np.asarray(x, dtype=np.float32)
         batch_shape = arr.shape[:-1]
         n_in = min(arr.shape[-1], self.effective_samples)
@@ -100,6 +102,8 @@ class _Float32STFTPlan:
 
     def istft_frames(self, spec_frames: np.ndarray) -> np.ndarray:
         """Compute complex64->float32 ISTFT from `(..., n_frames, n_bins)` to `(..., n_samples)`."""
+        from scipy import fft as sp_fft
+
         z = np.asarray(spec_frames, dtype=np.complex64)
         batch_shape = z.shape[:-2]
         n_frames = z.shape[-2]
@@ -495,6 +499,8 @@ def analyze_multires_sms(
     sample_rate: int = SAMPLE_RATE,
 ) -> MultiResSMSModel:
     """Analyze a stereo clip into a 2-band Multi-Resolution SMS model."""
+    from scipy import signal
+
     data = (buf.data if isinstance(buf, AudioBuffer) else np.asarray(buf, dtype=np.float32)).astype(np.float64, copy=False)
     if data.ndim == 1:
         data = np.vstack([data, data])
@@ -534,6 +540,8 @@ def synthesize_multires_sms(
     high_gl_iters: int = 24,
 ) -> AudioBuffer:
     """Resynthesize a stereo 48 kHz `AudioBuffer` from a 2-band `MultiResSMSModel`."""
+    from scipy import signal
+
     low_buf = synthesize_sms(model.low, seed=seed, gl_iters=low_gl_iters, normalize_peak=False)
     high_buf = synthesize_sms(model.high, seed=seed + 503, gl_iters=high_gl_iters, normalize_peak=False)
     n = min(low_buf.num_samples, high_buf.num_samples)

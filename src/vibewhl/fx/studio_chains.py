@@ -10,7 +10,6 @@ from collections.abc import Callable
 from typing import Annotated, Literal
 
 import numpy as np
-from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
@@ -71,6 +70,8 @@ def transient_shaper(
     and ``-3 dBFS`` receive the same attack/tail gain (within numerical noise).
     A neutral setting (``attack=0, sustain=0``) passes the input bit-identically.
     """
+    from scipy import signal
+
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     x = buf.data.astype(np.float64)
@@ -125,6 +126,8 @@ def ducked_dark_echo(
 
     Set `wet_only=True` for shared Send/Return Aux buses so zero dry signal bleeds through.
     """
+    from scipy import signal
+
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     if mix <= 0.0:

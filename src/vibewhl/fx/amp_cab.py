@@ -9,7 +9,6 @@ from typing import Literal
 
 import numpy as np
 import soxr
-from scipy import signal
 
 from vibewhl.core._biquad import coeffs_to_ba, rbj_biquad_coeffs
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
@@ -126,6 +125,8 @@ def _biquad_peak(fc: float, gain_db: float, q: float = 1.0, fs: float = SAMPLE_R
 
 def _power_sag_envelope(x: np.ndarray, sag: float) -> np.ndarray:
     """Compute a smooth power-supply rail voltage multiplier in `(0.55, 1.0]`."""
+    from scipy import signal
+
     n = x.shape[1]
     if sag <= 1e-4 or n == 0:
         return np.ones(n, dtype=np.float64)
@@ -184,6 +185,8 @@ def _amp_nonlinear_stage(
     os_factor: int,
 ) -> np.ndarray:
     """Apply oversampled asymmetric preamp + sag-modulated power-amp saturation."""
+    from scipy import signal
+
     n = x.shape[1]
     if n == 0:
         return x.astype(np.float64, copy=True)
@@ -323,6 +326,8 @@ def guitar_amp(
         mix: Dry/wet blend in `0.0..1.0`.
         oversample: Oversampling factor around nonlinear waveshaping (default `4`).
     """
+    from scipy import signal
+
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
 
@@ -510,6 +515,8 @@ def cabinet_ir(
         mix: Dry/wet blend in `0.0..1.0`.
         output_db: Output trim in dB.
     """
+    from scipy import signal
+
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
 

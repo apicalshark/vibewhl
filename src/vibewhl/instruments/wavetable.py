@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 import numpy as np
 import soundfile as sf
-from scipy import signal
 
 from vibewhl.core._biquad import _rbj_section_coeffs, coeffs_to_sos, rbj_biquad_coeffs
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
@@ -223,6 +222,8 @@ def _apply_resonant_lowpass(
         fc = float(cutoff_curve_hz[0])
         if fc >= SAMPLE_RATE * 0.44 and resonance_q <= 0.75:
             return stereo
+        from scipy import signal
+
         sos = _rbj_lowpass_sos(fc, resonance_q)
         return signal.sosfilt(sos, stereo, axis=1).astype(np.float32)
 

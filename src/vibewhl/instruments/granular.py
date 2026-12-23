@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
-from scipy.signal.windows import gaussian, tukey
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
@@ -41,8 +40,12 @@ def _make_grain_window(length: int, window_type: WindowType) -> np.ndarray:
     if wt == "hann":
         win = 0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(n, dtype=np.float64) / float(n))
     elif wt == "tukey":
+        from scipy.signal.windows import tukey
+
         win = tukey(n, alpha=0.5, sym=False)
     elif wt == "gaussian":
+        from scipy.signal.windows import gaussian
+
         std = max(1.0, 0.2 * n)
         win = gaussian(n, std=std, sym=False)
         # Ensure endpoints taper cleanly to zero

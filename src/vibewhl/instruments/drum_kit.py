@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import numpy as np
 import soxr
-from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
@@ -83,6 +82,8 @@ def _biquad_sos(
     cutoff_hz: float,
     q: float = 0.707,
 ) -> np.ndarray:
+    from scipy import signal
+
     fc = float(np.clip(cutoff_hz, 25.0, SAMPLE_RATE * 0.46))
     if btype == "bandpass":
         bw = fc / max(0.3, q)
@@ -90,6 +91,12 @@ def _biquad_sos(
         high = float(np.clip(fc + bw * 0.5, low + 20.0, SAMPLE_RATE * 0.48))
         return signal.butter(2, [low, high], btype="bandpass", fs=SAMPLE_RATE, output="sos")
     return signal.butter(2, fc, btype=btype, fs=SAMPLE_RATE, output="sos")
+
+
+def _sosfilt(sos: np.ndarray, x: np.ndarray) -> np.ndarray:
+    from scipy import signal
+
+    return signal.sosfilt(sos, x)
 
 
 # ------------------------------------------------------------------ vibewhl procedural generators
@@ -118,7 +125,7 @@ def synth_kick(
         rng = np.random.default_rng(seed)
         c_n = min(n, round(0.025 * SAMPLE_RATE))
         nz = rng.uniform(-1.0, 1.0, size=c_n)
-        nz = signal.sosfilt(_biquad_sos("highpass", 2500.0), nz)
+        nz = _sosfilt(_biquad_sos("highpass", 2500.0), nz)
         body[:c_n] += nz * _exp_env(c_n, 0.0005, 0.012) * (click * 0.6)
 
     return _normalize_mono(body)
@@ -145,7 +152,7 @@ def synth_hardcore_kick(
     phase = 2.0 * np.pi * np.cumsum(f_curve) / SAMPLE_RATE
     amp_env = _exp_env(n, 0.0005, decay, floor=5e-4)
     body = _waveshape(np.sin(phase) * amp_env, drive)
-    body = signal.sosfilt(_biquad_sos("highpass", 32.0), body)
+    body = _sosfilt(_biquad_sos("highpass", 32.0), body)
 
     if click > 0.0:
         rng = np.random.default_rng(seed)
@@ -154,7 +161,7 @@ def synth_hardcore_kick(
         # Crisp 3-5kHz tonal beater + filtered noise burst
         beater = np.sin(2.0 * np.pi * click_hz * tc) * np.exp(-tc / 0.0022)
         nz = rng.uniform(-1.0, 1.0, size=c_n)
-        nz = signal.sosfilt(_biquad_sos("bandpass", click_hz, q=1.4), nz)
+        nz = _sosfilt(_biquad_sos("bandpass", click_hz, q=1.4), nz)
         nz *= _exp_env(c_n, 0.0002, 0.007)
         body[:c_n] += (beater * 0.45 + nz * 0.85) * click
 
@@ -184,7 +191,7 @@ def synth_bass808(
     env[int(0.003 * SAMPLE_RATE) : hold_n] = 1.0
 
     sig = _waveshape(np.sin(phase) * env, drive * 0.6)
-    sig = signal.sosfilt(_biquad_sos("lowpass", 900.0 + drive * 3000.0), sig)
+    sig = _sosfilt(_biquad_sos("lowpass", 900.0 + drive * 3000.0), sig)
 
     if click > 0.0:
         c_n = min(n, round(0.06 * SAMPLE_RATE))
@@ -221,8 +228,8 @@ def synth_snare(
 
     rng = np.random.default_rng(seed)
     nz = rng.uniform(-1.0, 1.0, size=n)
-    nz = signal.sosfilt(_biquad_sos("highpass", 1200.0 + brightness * 3000.0), nz)
-    nz_bright = signal.sosfilt(_biquad_sos("bandpass", 5000.0 + brightness * 3000.0, q=1.2), nz)
+    nz = _sosfilt(_biquad_sos("highpass", 1200.0 + brightness * 3000.0), nz)
+    nz_bright = _sosfilt(_biquad_sos("bandpass", 5000.0 + brightness * 3000.0, q=1.2), nz)
     nz = nz + nz_bright * (snap * 0.8)
     nz *= _exp_env(n, 0.001, noise_decay) * 0.9
 
@@ -241,7 +248,7 @@ def synth_clap(
     n = round(dur * SAMPLE_RATE)
     rng = np.random.default_rng(seed)
     nz = rng.uniform(-1.0, 1.0, size=n)
-    nz = signal.sosfilt(_biquad_sos("bandpass", 1000.0 + brightness * 1500.0, q=1.1), nz)
+    nz = _sosfilt(_biquad_sos("bandpass", 1000.0 + brightness * 1500.0, q=1.1), nz)
 
     env = np.zeros(n, dtype=np.float64)
     for i in range(3):
@@ -279,8 +286,8 @@ def synth_hat(
     rng = np.random.default_rng(seed)
     nz = rng.uniform(-1.0, 1.0, size=n) * (1.0 - metal * 0.6)
     sig = metallic + nz
-    sig = signal.sosfilt(_biquad_sos("bandpass", 9000.0 + brightness * 3000.0, q=0.8), sig)
-    sig = signal.sosfilt(_biquad_sos("highpass", 6000.0 + brightness * 2000.0), sig)
+    sig = _sosfilt(_biquad_sos("bandpass", 9000.0 + brightness * 3000.0, q=0.8), sig)
+    sig = _sosfilt(_biquad_sos("highpass", 6000.0 + brightness * 2000.0), sig)
     sig *= _exp_env(n, 0.0008, decay)
     return _normalize_mono(sig)
 
@@ -297,7 +304,7 @@ def synth_cymbal(*, decay: float = 1.6, brightness: float = 0.6, seed: int = 53)
 
     rng = np.random.default_rng(seed)
     sig = metallic + rng.uniform(-1.0, 1.0, size=n) * 0.7
-    sig = signal.sosfilt(_biquad_sos("highpass", 3500.0 + brightness * 2500.0), sig)
+    sig = _sosfilt(_biquad_sos("highpass", 3500.0 + brightness * 2500.0), sig)
     sig *= _exp_env(n, 0.002, decay)
     return _normalize_mono(sig)
 
@@ -320,7 +327,7 @@ def synth_tonal_perc(
     if noise > 0.0:
         rng = np.random.default_rng(seed)
         c_n = min(n, round(0.05 * SAMPLE_RATE))
-        nz = signal.sosfilt(_biquad_sos("highpass", 3000.0), rng.uniform(-1.0, 1.0, size=c_n))
+        nz = _sosfilt(_biquad_sos("highpass", 3000.0), rng.uniform(-1.0, 1.0, size=c_n))
         sig[:c_n] += nz * _exp_env(c_n, 0.0005, 0.02) * noise
     return _normalize_mono(sig)
 
@@ -330,7 +337,7 @@ def synth_shaker(*, decay: float = 0.09, seed: int = 71) -> AudioBuffer:
     dur = decay + 0.08
     n = round(dur * SAMPLE_RATE)
     rng = np.random.default_rng(seed)
-    nz = signal.sosfilt(_biquad_sos("bandpass", 7000.0, q=1.5), rng.uniform(-1.0, 1.0, size=n))
+    nz = _sosfilt(_biquad_sos("bandpass", 7000.0, q=1.5), rng.uniform(-1.0, 1.0, size=n))
     sig = nz * _exp_env(n, decay * 0.4, decay * 0.6)
     return _normalize_mono(sig)
 
@@ -348,7 +355,7 @@ def synth_riser(*, seconds: float = 3.4, seed: int = 83) -> AudioBuffer:
     for i in range(chunks):
         s, e = int(edges[i]), int(edges[i + 1])
         if e > s:
-            out[s:e] = signal.sosfilt(_biquad_sos("bandpass", float(freqs[i]), q=2.5), nz[s:e])
+            out[s:e] = _sosfilt(_biquad_sos("bandpass", float(freqs[i]), q=2.5), nz[s:e])
     env = np.power(1e-4, np.linspace(1.0, 0.0, n))
     fade = min(int(0.03 * SAMPLE_RATE), n // 8)
     if fade > 1:
@@ -368,7 +375,7 @@ def synth_downlifter(*, seconds: float = 2.5, seed: int = 89) -> AudioBuffer:
     for i in range(chunks):
         s, e = int(edges[i]), int(edges[i + 1])
         if e > s:
-            out[s:e] = signal.sosfilt(_biquad_sos("bandpass", float(freqs[i]), q=2.0), nz[s:e])
+            out[s:e] = _sosfilt(_biquad_sos("bandpass", float(freqs[i]), q=2.0), nz[s:e])
     out *= _exp_env(n, 0.01, seconds)
 
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
@@ -386,7 +393,7 @@ def synth_impact(*, seconds: float = 3.0, seed: int = 101) -> AudioBuffer:
         np.sin(2.0 * np.pi * np.cumsum(f_sub) / SAMPLE_RATE) * _exp_env(n, 0.001, 2.2), 0.3
     )
     rng = np.random.default_rng(seed)
-    nz = signal.sosfilt(_biquad_sos("lowpass", 1200.0), rng.uniform(-1.0, 1.0, size=n))
+    nz = _sosfilt(_biquad_sos("lowpass", 1200.0), rng.uniform(-1.0, 1.0, size=n))
     return _normalize_mono(sub + nz * _exp_env(n, 0.001, 2.5) * 0.5)
 
 
@@ -404,8 +411,8 @@ def synth_vinyl_crackle(
         pop_len = int(rng.integers(4, 34))
         k = np.arange(pop_len, dtype=np.float64)
         buf[pos : pos + pop_len] += amp * np.exp(-k / 4.0)
-    buf = signal.sosfilt(_biquad_sos("highpass", 400.0), buf)
-    buf = signal.sosfilt(_biquad_sos("lowpass", 6500.0), buf)
+    buf = _sosfilt(_biquad_sos("highpass", 400.0), buf)
+    buf = _sosfilt(_biquad_sos("lowpass", 6500.0), buf)
     return _normalize_mono(buf)
 
 
@@ -564,7 +571,7 @@ def render_sfxr(
         # Retro low-rate stepped noise
         step = int(rng.integers(8, 22))
         stepped = np.repeat(raw[::step], step)[:n]
-        sig = signal.sosfilt(_biquad_sos("lowpass", 1800.0), stepped) * _exp_env(n, 0.002, dur)
+        sig = _sosfilt(_biquad_sos("lowpass", 1800.0), stepped) * _exp_env(n, 0.002, dur)
     elif preset == "powerup":
         dur = duration_seconds or 0.42
         n = round(dur * SAMPLE_RATE)

@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import Annotated, Literal
 
 import numpy as np
-from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
@@ -54,6 +53,8 @@ def optical_leveler(
     - Small feedback-waveform asymmetry adds gentle even/odd harmonics before
       the make-up stage, and ``mix`` blends dry/wet parallel compression.
     """
+    from scipy import signal
+
     factor = validate_oversample(oversample)
     mode_key = validate_optical_leveler_params(mode=mode)
     if buf.num_samples == 0:

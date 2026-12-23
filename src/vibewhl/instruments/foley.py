@@ -10,7 +10,6 @@ from collections.abc import Callable
 from typing import Any, Literal
 
 import numpy as np
-from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.fx.effects import _rbj_section_coeffs, _timevarying_biquad_run
@@ -89,6 +88,8 @@ def metal_friction_riser(
     seed: int = 101,
 ) -> AudioBuffer:
     """Warm, cinematic low-pitched metallic whoosh/scrape riser (zero shrill 3-9kHz screech)."""
+    from scipy import signal
+
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     ramp = t / max(1e-6, duration_seconds)
@@ -133,6 +134,8 @@ def white_noise_riser(
     seed: int = 102,
 ) -> AudioBuffer:
     """Smooth stereo airy noise riser (warm broad Q, zero whistling resonance)."""
+    from scipy import signal
+
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     rng = np.random.default_rng(seed)
     nz = rng.uniform(-1.0, 1.0, size=(2, n))
@@ -154,6 +157,8 @@ def white_noise_downlifter(
     seed: int = 103,
 ) -> AudioBuffer:
     """Smooth stereo airy noise downlifter sweep."""
+    from scipy import signal
+
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     rng = np.random.default_rng(seed)
     nz = rng.uniform(-1.0, 1.0, size=(2, n))
@@ -174,6 +179,8 @@ def pitch_up_sweep(
     vibrato_depth: float = 0.010,
 ) -> AudioBuffer:
     """Warm exponential rave synth pitch-up sweep (capped at comfortable C6 ceiling)."""
+    from scipy import signal
+
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     ramp = t / max(1e-6, duration_seconds)
@@ -206,6 +213,8 @@ def reverse_crash(
     seed: int = 105,
 ) -> AudioBuffer:
     """Smooth reverse crash cymbal crescendo with warm HF roll-off and clean cut at peak."""
+    from scipy import signal
+
     cym = synth_cymbal(decay=max(0.3, duration_seconds), brightness=brightness, seed=seed)
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     trimmed = cym.pad_or_trim(n).data.astype(np.float64)
@@ -261,6 +270,8 @@ def slide_whistle(
     seed: int = 107,
 ) -> AudioBuffer:
     """Warm, playful breathy slide whistle (pitched comfortably below piercing 2-4 kHz zone)."""
+    from scipy import signal
+
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     u = np.clip(t / max(1e-6, duration_seconds), 0.0, 1.0)
@@ -309,6 +320,8 @@ def boing(
     wobble_hz: float = 15.5,
 ) -> AudioBuffer:
     """Classic cartoon spring / jaw-harp boing bounce."""
+    from scipy import signal
+
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     u = t / max(1e-6, duration_seconds)
@@ -364,6 +377,8 @@ def squeaky_toy(
     base_freq: float = 540.0,
 ) -> AudioBuffer:
     """Warm playful rubber-duck / clown-nose squeaky toy honk (non-piercing register)."""
+    from scipy import signal
+
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     u = np.clip(t / max(1e-6, duration_seconds), 0.0, 1.0)
@@ -394,6 +409,8 @@ def clock_tick(
     seed: int = 111,
 ) -> AudioBuffer:
     """Crisp warm mechanical stopwatch tick (or lower tock)."""
+    from scipy import signal
+
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     rng = np.random.default_rng(seed + (1 if is_tock else 0))
@@ -430,6 +447,8 @@ def quiz_correct(
     gap_seconds: float = 0.17,
 ) -> AudioBuffer:
     """Warm, joyful two-tone game-show Ding-Dong! chime (E5 -> C5, zero shrill ring)."""
+    from scipy import signal
+
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
 
@@ -466,6 +485,8 @@ def quiz_wrong(
     mode: Literal["buzzer", "siren"] = "buzzer",
 ) -> AudioBuffer:
     """Warm retro game-show wrong buzzer or low-pitched warning siren (non-piercing)."""
+    from scipy import signal
+
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
 
@@ -510,6 +531,8 @@ def power_down_glitch(
     seed: int = 114,
 ) -> AudioBuffer:
     """Chunky retro system power-down glitch with warm LPF after bitcrushing."""
+    from scipy import signal
+
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     u = t / max(1e-6, duration_seconds)
@@ -556,6 +579,8 @@ def coin_pendulum(
     seed: int = 115,
 ) -> AudioBuffer:
     """Warm metallic coin clink with stereo pendulum-panned decaying echoes."""
+    from scipy import signal
+
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     rng = np.random.default_rng(seed)
@@ -641,6 +666,8 @@ def bed_squeak(
     seed: int = 0,
 ) -> AudioBuffer:
     """Classic Future Bass / Kawaii Bass twin-chirp rhythmic bed squeak."""
+    from scipy import signal
+
     rng = np.random.default_rng(seed)
     if duration is not None:
         duration_seconds = duration

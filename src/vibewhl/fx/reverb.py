@@ -8,8 +8,6 @@ from pathlib import Path
 from typing import Annotated
 
 import numpy as np
-from scipy.fft import irfft, next_fast_len, rfft
-from scipy.signal import butter, lfilter_zi
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
@@ -108,6 +106,8 @@ def _generate_ir_cached(
     ``[L->L, L->R, R->L, R->R]`` for true-stereo convolution.  The default
     ``(2, N)`` result is preserved for backward compatibility.
     """
+    from scipy.signal import butter, sosfilt
+
     if preset not in REVERB_PRESETS:
         valid = ", ".join(sorted(REVERB_PRESETS))
         raise ValueError(f"Unknown reverb preset '{preset}'. Available: {valid}")
@@ -311,6 +311,8 @@ def stereo_ir_to_true_stereo(
 @lru_cache(maxsize=16)
 def _ir_spectrum_cached(ir_cache_key: tuple[object, ...], n_fft: int) -> np.ndarray:
     """Compute and cache ``rfft(ir, n=n_fft, axis=1)`` for a generated or file IR."""
+    from scipy.fft import rfft
+
     kind = ir_cache_key[0]
     if kind == "generated":
         _, preset, rt60_sec, pre_delay_ms, damping_hz, true_stereo = ir_cache_key
@@ -361,6 +363,9 @@ def _apply_ir(
     to ``min(n + m - 1, n + round(tail_sec * SAMPLE_RATE))`` with a smooth
     cosine fade-out when truncated before ``n + m - 1``.
     """
+    from scipy.fft import irfft, next_fast_len, rfft
+    from scipy.signal import butter, sosfilt
+
     validated_tail = _validate_tail_sec(tail_sec)
     n = buf.num_samples
     m = ir.shape[1]
@@ -731,6 +736,8 @@ def supermassive_reverb(
 
 def mono_below_hz(buf: AudioBuffer, cutoff_hz: float = 120.0) -> AudioBuffer:
     """Sum frequencies below `cutoff_hz` to rock-solid mono while preserving stereo highs."""
+    from scipy.signal import butter, sosfilt, sosfiltfilt
+
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     fc = float(np.clip(cutoff_hz, 30.0, 500.0))
@@ -760,6 +767,8 @@ def ping_pong_delay(
     lp_hz: float = 5500.0,
 ) -> AudioBuffer:
     """Filtered stereo ping-pong delay (L -> R -> L bouncing echoes)."""
+    from scipy.signal import butter, sosfilt
+
     delay_seconds = validate_time("delay_seconds", delay_seconds, allow_zero=False, unit="s")
     feedback = validate_range("feedback", feedback, min_value=0.0, max_value=1.0)
     mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
@@ -817,6 +826,8 @@ def analog_saturate(
     oversample: int = 4,
 ) -> AudioBuffer:
     """Warm analog soft-clipping saturation with automatic level compensation."""
+    from scipy.signal import lfilter, lfilter_zi
+
     factor = validate_oversample(oversample)
     drive_db = validate_drive_db("drive_db", drive_db)
     mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)

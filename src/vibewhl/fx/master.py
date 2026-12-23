@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated
 
 import numpy as np
-import pyloudnorm as pyln
 import soxr
 from pedalboard import (
     BrickwallLimiter,
@@ -20,7 +19,6 @@ from pedalboard import (
     PeakFilter,
     Pedalboard,
 )
-from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
@@ -29,6 +27,8 @@ from vibewhl.fx._pedalboard import run_pedalboard
 from vibewhl.fx.oversample import oversampled_process, validate_oversample
 
 if TYPE_CHECKING:
+    import pyloudnorm as pyln
+
     from vibewhl.fx.chain import FXChain, FXStage
 
 logger = logging.getLogger(__name__)
@@ -177,12 +177,16 @@ MASTER_LOOKS: dict[str, MasterLook] = {
 
 def _lr4_lp(x: np.ndarray, fc: float) -> np.ndarray:
     """Causal 4th-order Linkwitz-Riley low-pass (two cascaded 2nd-order Butterworth)."""
+    from scipy import signal
+
     sos = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
     return safe_sosfilt(np.vstack((sos, sos)), x, axis=1)
 
 
 def _lr4_hp(x: np.ndarray, fc: float) -> np.ndarray:
     """Causal 4th-order Linkwitz-Riley high-pass (two cascaded 2nd-order Butterworth)."""
+    from scipy import signal
+
     sos = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
     return safe_sosfilt(np.vstack((sos, sos)), x, axis=1)
 
@@ -196,6 +200,8 @@ def _causal_ar_envelope(
     linked: np.ndarray, *, attack_ms: float, release_ms: float
 ) -> np.ndarray:
     """Strictly causal attack/release envelope follower using 1-pole IIR filters."""
+    from scipy import signal
+
     a_att = float(np.exp(-1.0 / max(1.0, (attack_ms / 1000.0) * SAMPLE_RATE)))
     a_rel = float(np.exp(-1.0 / max(1.0, (release_ms / 1000.0) * SAMPLE_RATE)))
     env_att = safe_lfilter([1.0 - a_att], [1.0, -a_att], linked)
@@ -305,6 +311,8 @@ def apply_tape_warmth(
     buf: AudioBuffer, *, warmth: float = 0.0, oversample: int = 4
 ) -> AudioBuffer:
     """Apply oversampled even-harmonic warm tape saturation with HF roll-off and DC blocker."""
+    from scipy import signal
+
     factor = validate_oversample(oversample)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
@@ -350,6 +358,8 @@ def apply_ultrasonic_lowpass(
     order: int = 4,
 ) -> AudioBuffer:
     """Apply a Butterworth ultrasonic lowpass filter to clean dense HF peaks."""
+    from scipy import signal
+
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     fc = float(np.clip(cutoff_hz, 1000.0, SAMPLE_RATE * 0.49))
@@ -526,6 +536,8 @@ def _measure_integrated_lufs(
     if peak <= 1e-12:
         return float("-inf")  # true silence: -inf
     if meter is None:
+        import pyloudnorm as pyln
+
         meter = pyln.Meter(SAMPLE_RATE, filter_class="DeMan")
     frames = prepare_loudness_frames(candidate.to_frames_channels())
     val = float(meter.integrated_loudness(frames))
@@ -654,6 +666,8 @@ def _master_bus_with_true_peak(
 
     # DeMan filter class = exact BS.1770 K-weighting (the "K-weighting" default is an
     # RBJ approximation with a ~-0.04 LU systematic offset).
+    import pyloudnorm as pyln
+
     meter = pyln.Meter(SAMPLE_RATE, filter_class="DeMan")
 
     def _lufs_of(candidate: AudioBuffer) -> float:

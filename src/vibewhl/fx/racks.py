@@ -14,8 +14,6 @@ from pedalboard import (
     PeakFilter,
     Pedalboard,
 )
-from scipy import signal
-from scipy.fft import next_fast_len
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import safe_sosfilt
@@ -144,6 +142,8 @@ def _run_branch(branch: Any, buf: AudioBuffer, n: int) -> np.ndarray:
 
 def _lr4_sos(fc: float, *, high: bool) -> np.ndarray:
     """2nd-order Butterworth SOS; cascading twice forms 4th-order Linkwitz-Riley (LR4)."""
+    from scipy import signal
+
     btype = "highpass" if high else "lowpass"
     return signal.butter(2, float(fc), btype=btype, fs=SAMPLE_RATE, output="sos")
 
@@ -181,6 +181,8 @@ def _split_linear_phase_bands(
     width_oct: float = 0.22,
 ) -> list[np.ndarray]:
     """Split (2, N) float64 audio into N >= 2 zero-phase FFT bands summing to unity."""
+    from scipy.fft import next_fast_len
+
     n = data.shape[1]
     if n == 0:
         return [np.zeros((2, 0), dtype=np.float64) for _ in range(len(crossovers) + 1)]
@@ -688,6 +690,8 @@ def channel_utility(
     gain_db: float = 0.0,
 ) -> AudioBuffer:
     """Studio channel utility: 10 Hz DC blocker, L/R swap, phase invert, mono sum, trim gain."""
+    from scipy import signal
+
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
 
