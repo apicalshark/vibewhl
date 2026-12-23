@@ -49,6 +49,10 @@ dependencies = [
     "platformdirs>=4.2.0",
     "mido>=1.3.3",
     "setuptools<85",
+]
+
+[project.optional-dependencies]
+fluidsynth = [
     "pyfluidsynth>=1.4.0",
 ]
 

@@ -4,7 +4,7 @@ Read `GLOSSARY.md`, `SPEC.md`, and `reference/README.md` before designing or mod
 
 ## Non-Negotiable Architecture Rules
 
-1. **Pure `uv` Packaging Only:** Every command runs via `uv run ...`. Zero Docker, zero `apt`/`brew`, zero VST3/AU/DLL, zero X11/`Xvfb`, zero text-to-audio diffusion APIs.
+1. **Pure `uv` Packaging Only (Core):** Every command runs via `uv run ...`. Zero Docker, zero `apt`/`brew`, zero VST3/AU/DLL, zero X11/`Xvfb`, zero text-to-audio diffusion APIs for the headless core. Opt-in workstation integrations (`--extra fluidsynth`, `ffmpeg` for opt-in `.m4a`/SFZ decoding, and `vibewhl preview --play`) are strictly isolated per `docs/adr/0010-optional-host-binaries-and-local-preview.md`.
 2. **Canonical Buffer Contract:** Every internal module accepts and returns `AudioBuffer` wrapping `np.ndarray` of shape **`(2, N)`**, dtype **`float32`**, sample rate **`48000` Hz**.
    - `pedalboard` and `dawdreamer` use `(2, N)` natively.
    - `soundfile`, `pyloudnorm`, and `soxr` require `(N, 2)` — always transpose via `buf.to_frames_channels()` / `AudioBuffer.from_frames_channels(...)` at module boundaries.

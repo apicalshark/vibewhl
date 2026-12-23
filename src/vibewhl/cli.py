@@ -545,7 +545,7 @@ class DoctorCheck:
 
     name: str
     required: bool
-    status: Literal["ok", "warn", "fail"]
+    status: Literal["ok", "info", "warn", "fail"]
     detail: str
     hint: str | None = None
 
@@ -685,14 +685,14 @@ def _check_ffmpeg() -> DoctorCheck:
             name="ffmpeg",
             required=False,
             status="ok",
-            detail=f"FFmpeg: found at {ffmpeg_path} (.m4a export: ready)",
+            detail=f"FFmpeg: found at {ffmpeg_path} (optional; .m4a export: ready)",
         )
     return DoctorCheck(
         name="ffmpeg",
         required=False,
-        status="warn",
-        detail="FFmpeg: missing on PATH (.m4a export: unavailable)",
-        hint="Install ffmpeg and add it to PATH to enable AudioBuffer.save_m4a().",
+        status="info",
+        detail="FFmpeg: missing on PATH (optional; .m4a export: unavailable)",
+        hint="Optional: add 'ffmpeg' to PATH only if you need opt-in .m4a export or SFZ allow_ffmpeg=True.",
     )
 
 
@@ -705,22 +705,22 @@ def _check_fluidsynth() -> DoctorCheck:
                 name="libfluidsynth",
                 required=False,
                 status="ok",
-                detail="available (C-speed SoundFont2 acceleration enabled)",
+                detail="optional accelerator available (opt-in backend='fluidsynth' ready; default remains vendored py-meltysynth)",
             )
         return DoctorCheck(
             name="libfluidsynth",
             required=False,
-            status="warn",
-            detail="not available (falling back to vendored py-meltysynth)",
-            hint="Install the system libfluidsynth library for ~50x faster SoundFont2 rendering.",
+            status="info",
+            detail="optional accelerator not installed (default vendored py-meltysynth active)",
+            hint="Optional: install '--extra fluidsynth' with a host libfluidsynth only if you need opt-in backend='fluidsynth'.",
         )
     except Exception as exc:  # noqa: BLE001
         return DoctorCheck(
             name="libfluidsynth",
             required=False,
-            status="warn",
-            detail=f"unavailable ({exc}; falling back to vendored py-meltysynth)",
-            hint="Install the system libfluidsynth library for ~50x faster SoundFont2 rendering.",
+            status="info",
+            detail=f"optional accelerator unavailable ({exc}; default vendored py-meltysynth active)",
+            hint="Optional: install '--extra fluidsynth' with a host libfluidsynth only if you need opt-in backend='fluidsynth'.",
         )
 
 

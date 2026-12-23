@@ -1,9 +1,9 @@
 """SoundFont2 (.sf2) multi-channel renderer.
 
-Automatically uses C-speed `fluidsynth` (`pyfluidsynth` + `libfluidsynth`) when
-available (~50x faster, 7th-order sinc interpolation, handles 235 MB studio
-SoundFonts in <0.5s), and falls back seamlessly to vendored pure-Python
-`py-meltysynth` when `libfluidsynth` is not present.
+Uses vendored pure-Python `py-meltysynth` by default for deterministic,
+zero-system-library rendering across all hosts. Optional C-speed `fluidsynth`
+acceleration (`--extra fluidsynth` + host `libfluidsynth`) is available via
+explicit opt-in (`backend="fluidsynth"` or `backend="auto"`).
 """
 
 from __future__ import annotations
@@ -62,7 +62,7 @@ class SoundFont(ExpressiveInstrumentMixin):
         self,
         sf2_path: str | Path,
         *,
-        backend: Literal["auto", "fluidsynth", "meltysynth"] = "auto",
+        backend: Literal["auto", "fluidsynth", "meltysynth"] = "meltysynth",
         programs: dict[int, int] | None = None,
         banks: dict[int, int] | None = None,
         gain: float = 0.65,
@@ -74,6 +74,14 @@ class SoundFont(ExpressiveInstrumentMixin):
             raise ValueError(f"Unknown SoundFont backend '{backend}'")
         if backend == "auto":
             self.backend = "fluidsynth" if _HAS_FLUIDSYNTH else "meltysynth"
+        elif backend == "fluidsynth":
+            if not _HAS_FLUIDSYNTH:
+                raise RuntimeError(
+                    "SoundFont backend='fluidsynth' requires the optional 'fluidsynth' extra "
+                    "(e.g. 'uv sync --extra fluidsynth') and a host libfluidsynth shared library. "
+                    "Use the default backend='meltysynth' for deterministic zero-system-lib rendering."
+                )
+            self.backend = "fluidsynth"
         else:
             self.backend = backend
         self.programs: dict[int, int] = {int(k): int(v) for k, v in (programs or {}).items()}
@@ -135,9 +143,14 @@ class SoundFont(ExpressiveInstrumentMixin):
         return synth, sfid
 
     @classmethod
-    def default(cls, name: str = DEFAULT_SOUNDFONT) -> SoundFont:
+    def default(
+        cls,
+        name: str = DEFAULT_SOUNDFONT,
+        *,
+        backend: Literal["auto", "fluidsynth", "meltysynth"] = "meltysynth",
+    ) -> SoundFont:
         """Load an auto-cached General MIDI SoundFont by registry name."""
-        return cls(ensure_soundfont(name))
+        return cls(ensure_soundfont(name), backend=backend)
 
     @classmethod
     def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
@@ -200,7 +213,7 @@ class SoundFont(ExpressiveInstrumentMixin):
         )
         return cls(
             path,
-            backend=str(preset.params.get("backend", "auto")),  # type: ignore[arg-type]
+            backend=str(preset.params.get("backend", "meltysynth")),  # type: ignore[arg-type]
             programs=programs or None,
             banks=banks or None,
             gain=float(preset.params.get("gain", 0.65)),
@@ -486,7 +499,13 @@ class SoundFont(ExpressiveInstrumentMixin):
         gain: float,
         bend_ranges: dict[int, float] | None = None,
     ) -> AudioBuffer:
-        if self.backend == "fluidsynth" and _HAS_FLUIDSYNTH:
+        if self.backend == "fluidsynth":
+            if not _HAS_FLUIDSYNTH:
+                raise RuntimeError(
+                    "SoundFont backend='fluidsynth' requires the optional 'fluidsynth' extra "
+                    "(e.g. 'uv sync --extra fluidsynth') and a host libfluidsynth shared library. "
+                    "Use the default backend='meltysynth' for deterministic zero-system-lib rendering."
+                )
             return self._render_fluidsynth(
                 events, total_samples, programs, banks, gain, bend_ranges=bend_ranges
             )

@@ -249,7 +249,7 @@ Informed by our audit of `research/LYNX-SHARE/`, the following are **explicitly 
 
 - **No AGPL-3.0 Code Copying:** `LYNX-SHARE` is AGPL-3.0; all `vibewhl` DSP, data models, and schemas are clean-room Python/NumPy/SciPy/Faust implementations.
 - **No GUI / Desktop App / Windowing:** Zero JUCE, Direct2D, X11, `Xvfb`, or interactive editors.
-- **No Real-Time Audio Engine / Hardware I/O:** Zero ASIO, CoreAudio, PipeWire, JACK, live audio recording/comping, or Ableton Link.
+- **No Real-Time Audio Engine / Hardware I/O:** Zero ASIO, CoreAudio, PipeWire, JACK, live audio recording/comping, or Ableton Link (best-effort offline buffer auditioning via `vibewhl preview --play` in `core/playback.py` is an explicit opt-in local-workstation convenience governed by [ADR 0010](docs/adr/0010-optional-host-binaries-and-local-preview.md)).
 - **No Third-Party Binary Plugin Hosting:** Zero VST2/VST3, AU, CLAP, ARA2, or out-of-process plugin sandboxing, and no third-party VST parameter-substitution tables (`PluginSubstitutes`).
 - **No Proprietary Binary Format Reverse-Engineering:** Zero `.flp`, `.als`, `.nki`, `.gig`, `.dwp` binary parsers or bit-exact FL Studio DLL clones (use standard MIDI + open `.dawproject` XML + `.sf2`/`.sfz` + `.scl` instead).
 - **No Full-Session JSON Schema or Loopback TCP RPC Daemon:** Python scripts are the single source of truth for projects (avoiding double-schema/deserializer/patch maintenance); external DAW interchange uses open `.dawproject` XML + Full MIDI (Phase 6), and agents inspect state via read-only `session.inspect()` and `AudioAnalyzer` reports.

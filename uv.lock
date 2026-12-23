@@ -1286,7 +1286,6 @@ dependencies = [
     { name = "pedalboard" },
     { name = "platformdirs" },
     { name = "pydantic" },
-    { name = "pyfluidsynth" },
     { name = "pyloudnorm" },
     { name = "pyyaml" },
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
@@ -1295,6 +1294,11 @@ dependencies = [
     { name = "soundfile" },
     { name = "soxr" },
     { name = "typer" },
+]
+
+[package.optional-dependencies]
+fluidsynth = [
+    { name = "pyfluidsynth" },
 ]
 
 [package.dev-dependencies]
@@ -1315,7 +1319,7 @@ requires-dist = [
     { name = "pedalboard", specifier = ">=0.9.20" },
     { name = "platformdirs", specifier = ">=4.2.0" },
     { name = "pydantic", specifier = ">=2.7.0" },
-    { name = "pyfluidsynth", specifier = ">=1.4.0" },
+    { name = "pyfluidsynth", marker = "extra == 'fluidsynth'", specifier = ">=1.4.0" },
     { name = "pyloudnorm", specifier = ">=0.2.0" },
     { name = "pyyaml", specifier = ">=6.0.1" },
     { name = "scipy", specifier = ">=1.12.0" },
@@ -1324,6 +1328,7 @@ requires-dist = [
     { name = "soxr", specifier = ">=1.0.0" },
     { name = "typer", specifier = ">=0.12.0" },
 ]
+provides-extras = ["fluidsynth"]
 
 [package.metadata.requires-dev]
 dev = [

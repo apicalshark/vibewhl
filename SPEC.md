@@ -7,11 +7,11 @@
 Build **`vibewhl`**, a self-contained, pure-Python headless Digital Audio Workstation (DAW) and procedural sound effects engine managed strictly via **`uv`**.
 
 ### Hard Architectural Rules
-1. **Pure `uv` Packaging Only:** Initialize and manage everything with `uv` (`pyproject.toml` + `uv.lock`). Zero Docker, zero system package managers (`apt`/`brew`), and zero manual post-install steps. All commands run via `uv run ...`.
+1. **Pure `uv` Packaging Only (Core):** Initialize and manage the headless core strictly with `uv` (`pyproject.toml` + `uv.lock`). Zero Docker, zero system package managers (`apt`/`brew`), and zero manual post-install steps for core rendering and export (`WAV`/`FLAC`/`AIFF`/`OGG`/`MP3`). All commands run via `uv run ...`. Optional workstation integrations (`--extra fluidsynth`, `ffmpeg` for opt-in `.m4a`/SFZ decoding, and `preview --play`) are strictly isolated behind explicit opt-in boundaries per [ADR 0010](docs/adr/0010-optional-host-binaries-and-local-preview.md).
 2. **Zero External VST3 / GUI Binaries:** Do NOT use `.vst3`, `.au`, `.dll`, X11, or `Xvfb`. Rely strictly on pure PyPI wheels and vendored pure-Python MIT modules:
    - **`pedalboard`** (Spotify's native C++ studio FX: parametric EQ via `PeakFilter`/`LowShelfFilter`/`HighShelfFilter`, filters, `Compressor`, `BrickwallLimiter`, `Reverb`, `Chorus`, `Distortion`, `Delay`, `PitchShift`, `Gain`).
    - **`dawdreamer`** (bundled `libfaust` DSP compiler for custom synths, SFX, de-esser, and DAG audio graph routing for sidechain compression).
-   - **Vendored `py-meltysynth`** (`sinshu/py-meltysynth`, MIT — NOT on PyPI) for SoundFont2 `.sf2` drums, pianos, strings, and guitars, with optional `pyTinySoundFont` fast-path behind a shared renderer interface.
+   - **Vendored `py-meltysynth`** (`sinshu/py-meltysynth`, MIT — NOT on PyPI) as the deterministic default for SoundFont2 `.sf2` drums, pianos, strings, and guitars, with optional `--extra fluidsynth` (`pyfluidsynth` + host `libfluidsynth`) behind explicit `backend="fluidsynth"` opt-in ([ADR 0002](docs/adr/0002-vendored-meltysynth-over-pypi-sf2.md), [ADR 0010](docs/adr/0010-optional-host-binaries-and-local-preview.md)).
 3. **Zero Text-to-Audio Diffusion:** Never use text-to-audio diffusion APIs. Every sound must be deterministically synthesized via Faust DSP or SF2/SFZ/sample playback.
 4. **Standardized Memory Buffer (`AudioBuffer`):** Every internal audio module MUST operate at **48,000 Hz**, **`float32`**, stereo NumPy arrays of shape **`(2, num_samples)`**. Resample (via `soxr`) and upmix mono buffers at module boundaries; transpose via explicit helpers when calling `(N, 2)` libraries (`soundfile`, `pyloudnorm`, `soxr`).
 5. **LLVM Import Safety:** `vibewhl/__init__.py` MUST import `dawdreamer` before any module that imports `librosa` or `numba` to avoid LLVM symbol-clash `SIGSEGV` on Linux.
@@ -24,9 +24,9 @@ Build **`vibewhl`**, a self-contained, pure-Python headless Digital Audio Workst
 ## 2. Verified Dependency Contract (`pyproject.toml`)
 
 - Python: `>=3.11,<3.13` (pinned to `3.12` in `.python-version`).
-- Core runtime: `numpy>=1.26.0`, `scipy>=1.12.0`, `soxr>=1.0.0`, `soundfile>=0.12.1`, `pydantic>=2.7.0`, `pyyaml>=6.0.1`, `pedalboard>=0.9.20`, `dawdreamer>=0.9.0`, `librosa>=0.11.0,<1.0`, `pyloudnorm>=0.2.0`, `typer>=0.12.0`, `httpx>=0.27.0`, `mido>=1.3.3`, `pyfluidsynth>=1.4.0`.
+- Core runtime: `numpy>=1.26.0`, `scipy>=1.12.0`, `soxr>=1.0.0`, `soundfile>=0.12.1`, `pydantic>=2.7.0`, `pyyaml>=6.0.1`, `pedalboard>=0.9.20`, `dawdreamer>=0.9.0`, `librosa>=0.11.0,<1.0`, `pyloudnorm>=0.2.0`, `typer>=0.12.0`, `httpx>=0.27.0`, `platformdirs>=4.2.0`, `mido>=1.3.3`, `setuptools<85`.
 - Optional extras:
-  - `fast-sf2`: `pyTinySoundFont>=0.0.1`
+  - `fluidsynth`: `pyfluidsynth>=1.4.0` (opt-in C-speed SF2 backend requiring host `libfluidsynth`; see [ADR 0010](docs/adr/0010-optional-host-binaries-and-local-preview.md))
 - Dev group: `pytest>=8.0.0`, `ruff>=0.8.0`.
 - Licensing note: `dawdreamer` and `pedalboard` are GPLv3; vendored `py-meltysynth` is MIT.
 
@@ -59,7 +59,7 @@ vibewhl/
 │   │   └── session.py              # Session, Track, Bus orchestration, `Session.inspect_text()` -> Render Bundle
 │   ├── instruments/
 │   │   ├── _vendor/meltysynth.py   # Vendored sinshu/py-meltysynth (MIT)
-│   │   ├── soundfont.py            # SF2 engine (array("f") zero-copy bridge + optional fast-sf2 backend)
+│   │   ├── soundfont.py            # SF2 engine (vendored py-meltysynth default + opt-in fluidsynth backend)
 │   │   ├── drum_kit.py             # `DrumKit` + 35 procedural `DRUM_PRESETS`
 │   │   ├── genres.py               # 8 curated `GENRE_PALETTES` (`vibewhl genres`)
 │   │   ├── faust_synths.py         # 86 Faust synths (`SYNTH_PRESETS`: `supersaw`, `reese_bass`, `fm_bell`, `pluck`, `acid_303`, etc.; browse via `vibewhl sounds` / `vibewhl catalog`)

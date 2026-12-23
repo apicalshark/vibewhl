@@ -5240,7 +5240,10 @@ class Session:
                     code="missing_ffmpeg",
                     location="export.m4a",
                     message=str(exc),
-                    hint="Install ffmpeg and ensure it is available on PATH, or set export_m4a=False.",
+                    hint=(
+                        "Provide an optional host 'ffmpeg' binary on PATH for opt-in M4A export, "
+                        "or set export_m4a=False to use zero-dependency WAV/FLAC/AIFF/OGG/MP3 export."
+                    ),
                 )
 
         return report
