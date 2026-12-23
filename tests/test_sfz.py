@@ -5,8 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import pytest
 import soundfile as sf
 
+from vibewhl.assets import get_starter_sfz
 from vibewhl.core.buffer import SAMPLE_RATE
 from vibewhl.core.timeline import (
     CCEvent,
@@ -16,6 +18,7 @@ from vibewhl.core.timeline import (
     sustain_pedal_events,
 )
 from vibewhl.instruments.sfz import SFZInstrument, parse_sfz
+from vibewhl.instruments.studio import StudioBundle
 
 
 def _write_sine_wav(path: Path, freq_hz: float, dur_sec: float = 0.5, amp: float = 0.5) -> None:
@@ -177,3 +180,154 @@ def test_sfz_fil_veltrack_and_fileg_envelope(tmp_path: Path) -> None:
     early_hf = _hf_ratio(eg_buf.data[0, : int(0.05 * sr)])
     late_hf = _hf_ratio(eg_buf.data[0, int(0.25 * sr) : int(0.40 * sr)])
     assert early_hf > late_hf * 3.0
+
+
+def test_sfz_rejects_escaped_includes_samples_and_default_path(tmp_path: Path) -> None:
+    outside_inc = tmp_path / "outside_marker.sfz"
+    outside_inc.write_text("<region> sample=from_outside.wav key=61\n", encoding="utf-8")
+    outside_wav = tmp_path / "outside_marker.wav"
+    _write_sine_wav(outside_wav, 440.0, dur_sec=0.1, amp=0.5)
+
+    bank_dir = tmp_path / "bank"
+    bank_dir.mkdir()
+
+    # 1. Combined relative #include and sample escape (boundary check)
+    sfz_both = bank_dir / "instrument.sfz"
+    sfz_both.write_text(
+        '#include "../outside_marker.sfz"\n<region> sample=../outside_marker.wav key=60\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="escapes allowed root"):
+        parse_sfz(sfz_both)
+
+    # 2. Relative #include escape alone
+    sfz_rel_inc = bank_dir / "rel_inc.sfz"
+    sfz_rel_inc.write_text('#include "../outside_marker.sfz"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="escapes allowed root"):
+        parse_sfz(sfz_rel_inc)
+
+    # 3. Absolute #include path
+    sfz_abs_inc = bank_dir / "abs_inc.sfz"
+    sfz_abs_inc.write_text(f'#include "{outside_inc.as_posix()}"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="must be relative"):
+        parse_sfz(sfz_abs_inc)
+
+    # 4. Relative sample= escape alone
+    sfz_rel_sample = bank_dir / "rel_sample.sfz"
+    sfz_rel_sample.write_text("<region> sample=../outside_marker.wav key=60\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="escapes allowed root"):
+        parse_sfz(sfz_rel_sample)
+
+    # 5. Absolute sample= path
+    sfz_abs_sample = bank_dir / "abs_sample.sfz"
+    sfz_abs_sample.write_text(f"<region> sample={outside_wav.as_posix()} key=60\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="must be relative"):
+        parse_sfz(sfz_abs_sample)
+
+    # 6. Escaping default_path=../
+    sfz_def_path = bank_dir / "def_path.sfz"
+    sfz_def_path.write_text(
+        "<control>\ndefault_path=../\n<region> sample=outside_marker.wav key=60\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="escapes allowed root"):
+        parse_sfz(sfz_def_path)
+
+    # 7. Absolute default_path
+    sfz_abs_def = bank_dir / "abs_def.sfz"
+    sfz_abs_def.write_text(
+        f"<control>\ndefault_path={tmp_path.as_posix()}/\n<region> sample=outside_marker.wav key=60\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="must be relative"):
+        parse_sfz(sfz_abs_def)
+
+
+def test_sfz_rejects_symlinks_escaping_bank_root(tmp_path: Path) -> None:
+    outside_inc = tmp_path / "secret.sfz"
+    outside_inc.write_text("<region> sample=inside.wav key=60\n", encoding="utf-8")
+    outside_wav = tmp_path / "secret.wav"
+    _write_sine_wav(outside_wav, 330.0, dur_sec=0.1, amp=0.5)
+
+    bank_dir = tmp_path / "bank"
+    bank_dir.mkdir()
+    _write_sine_wav(bank_dir / "inside.wav", 440.0, dur_sec=0.1, amp=0.5)
+
+    link_inc = bank_dir / "link.sfz"
+    link_inc.symlink_to(outside_inc)
+    sfz_inc = bank_dir / "use_inc_link.sfz"
+    sfz_inc.write_text('#include "link.sfz"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="escapes allowed root"):
+        parse_sfz(sfz_inc)
+
+    link_wav = bank_dir / "link.wav"
+    link_wav.symlink_to(outside_wav)
+    sfz_wav = bank_dir / "use_wav_link.sfz"
+    sfz_wav.write_text("<region> sample=link.wav key=60\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="escapes allowed root"):
+        parse_sfz(sfz_wav)
+
+    # Direct _load_sample defense-in-depth check
+    sfz_ok = bank_dir / "ok.sfz"
+    sfz_ok.write_text("<region> sample=inside.wav key=60\n", encoding="utf-8")
+    inst = SFZInstrument(sfz_ok)
+    with pytest.raises(ValueError, match="escapes allowed root"):
+        inst._load_sample(outside_wav)
+    with pytest.raises(ValueError, match="escapes allowed root"):
+        inst._load_sample(link_wav)
+
+
+def test_sfz_allows_nested_bank_root_and_bundled_starter_patches(tmp_path: Path) -> None:
+    # Multi-folder third-party bank layout: Programs/*.sfz -> ../Includes/ & ../Samples/
+    bank_dir = tmp_path / "nested_bank"
+    programs_dir = bank_dir / "Programs"
+    includes_dir = bank_dir / "Includes"
+    samples_dir = bank_dir / "Samples"
+    programs_dir.mkdir(parents=True)
+    includes_dir.mkdir(parents=True)
+    samples_dir.mkdir(parents=True)
+
+    _write_sine_wav(samples_dir / "note_c4.wav", 261.63, dur_sec=0.25, amp=0.5)
+    (includes_dir / "common.sfzh").write_text(
+        "<global>\nampeg_attack=0.005\nampeg_release=0.05\n",
+        encoding="utf-8",
+    )
+    sfz_file = programs_dir / "Violin.sfz"
+    sfz_file.write_text(
+        '<control>\ndefault_path=../Samples/\n#include "../Includes/common.sfzh"\n'
+        "<region> sample=note_c4.wav key=60\n",
+        encoding="utf-8",
+    )
+
+    # Without root_dir, escaping Programs/ is rejected
+    with pytest.raises(ValueError, match="escapes allowed root"):
+        parse_sfz(sfz_file)
+
+    # With explicit root_dir=bank_dir, nested bank parses and renders cleanly
+    tl = Timeline(bpm=120.0)
+    notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100)]
+    inst = SFZInstrument(sfz_file, root_dir=bank_dir)
+    assert inst.root_dir == bank_dir.resolve()
+    buf = inst.render(notes, timeline=tl, duration_beats=0.5, tail_seconds=0.05)
+    assert buf.peak_dbfs() > -20.0
+
+    # StudioBundle.load_sfz passes root_dir=bank_dir for both glob and substring lookup
+    inst_glob = StudioBundle.load_sfz(bank_dir)
+    assert inst_glob.root_dir == bank_dir.resolve()
+    assert inst_glob.render(notes, timeline=tl, duration_beats=0.5, tail_seconds=0.05).peak_dbfs() > -20.0
+
+    inst_query = StudioBundle.load_sfz(bank_dir, "Violin")
+    assert inst_query.root_dir == bank_dir.resolve()
+    assert inst_query.render(notes, timeline=tl, duration_beats=0.5, tail_seconds=0.05).peak_dbfs() > -20.0
+
+    # Escaping bank_dir itself is still rejected even with root_dir=bank_dir
+    escaped_sfz = programs_dir / "Escaped.sfz"
+    escaped_sfz.write_text("<region> sample=../../outside.wav key=60\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="escapes allowed root"):
+        SFZInstrument(escaped_sfz, root_dir=bank_dir)
+
+    # Bundled starter SFZ patches (using default_path=../samples/...) still render without explicit root_dir
+    starter = SFZInstrument(get_starter_sfz("piano"))
+    starter_buf = starter.render(notes, timeline=tl, duration_beats=0.5, tail_seconds=0.05)
+    assert starter_buf.peak_dbfs() > -30.0
+

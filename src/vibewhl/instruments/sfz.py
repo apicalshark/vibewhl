@@ -21,7 +21,7 @@ import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import numpy as np
@@ -29,6 +29,7 @@ import soundfile as sf
 import soxr
 from scipy import signal
 
+from vibewhl.assets import BUNDLED_SFZ_DIR
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
@@ -110,14 +111,52 @@ class SFZRegion:
     rt_decay: float = 0.0  # dB per second for release triggers
 
 
+def _is_absolute_sfz_path(raw_rel: str) -> bool:
+    """Return True if an SFZ relative path string is absolute or drive-qualified."""
+    norm = raw_rel.replace("\\", "/")
+    win = PureWindowsPath(norm)
+    return PurePosixPath(norm).is_absolute() or win.is_absolute() or bool(win.drive)
+
+
+def _resolve_within_root(base_dir: Path, raw_rel: str, allowed_root: Path) -> Path:
+    """Resolve an SFZ-relative path and enforce containment within `allowed_root`."""
+    norm = raw_rel.replace("\\", "/")
+    if _is_absolute_sfz_path(norm):
+        raise ValueError(f"SFZ path '{raw_rel}' must be relative to the soundbank root '{allowed_root}'")
+    root = allowed_root.resolve()
+    candidate = (base_dir / norm).resolve()
+    if not candidate.is_relative_to(root):
+        raise ValueError(f"SFZ path '{raw_rel}' escapes allowed root '{root}'")
+    return candidate
+
+
+def _default_allowed_root(sfz_path: Path, root_dir: str | Path | None = None) -> Path:
+    """Determine the allowed containment root for an SFZ file."""
+    resolved_sfz = sfz_path.expanduser().resolve()
+    if root_dir is not None:
+        allowed_root = Path(root_dir).expanduser().resolve()
+        if not resolved_sfz.is_relative_to(allowed_root):
+            raise ValueError(f"SFZ file '{resolved_sfz}' escapes allowed root '{allowed_root}'")
+        return allowed_root
+    bundled_sfz = BUNDLED_SFZ_DIR.resolve()
+    if resolved_sfz.is_relative_to(bundled_sfz):
+        return bundled_sfz.parent.resolve()
+    return resolved_sfz.parent.resolve()
+
+
 def _expand_sfz_text(
     sfz_path: Path,
     root_dir: Path,
     defines: dict[str, str],
     stack: tuple[Path, ...] = (),
+    *,
+    allowed_root: Path | None = None,
 ) -> str:
     """Recursively expand `#define` and inline/standalone `#include` directives."""
     resolved = sfz_path.resolve()
+    effective_root = allowed_root.resolve() if allowed_root is not None else root_dir.resolve()
+    if not resolved.is_relative_to(effective_root):
+        raise ValueError(f"SFZ include '{sfz_path}' escapes allowed root '{effective_root}'")
     if resolved in stack:
         return ""
     next_stack = (*stack, resolved)
@@ -143,13 +182,39 @@ def _expand_sfz_text(
         # Expand one or more inline `#include "..."` directives on the same line
         if "#include" in line:
             def _repl(match: re.Match[str]) -> str:
-                rel = match.group(1).replace("\\", "/")
+                raw_rel = match.group(1)
                 # SFZ spec resolves #include relative to root SFZ dir first, then current file dir
-                cand = (root_dir / rel).resolve()
-                if not cand.exists():
-                    cand = (resolved.parent / rel).resolve()
-                if cand.exists():
-                    return "\n" + _expand_sfz_text(cand, root_dir, defines, next_stack) + "\n"
+                cand: Path | None = None
+                first_err: ValueError | None = None
+                try:
+                    cand = _resolve_within_root(root_dir, raw_rel, effective_root)
+                except ValueError as exc:
+                    first_err = exc
+
+                if cand is None or not cand.exists():
+                    try:
+                        alt = _resolve_within_root(resolved.parent, raw_rel, effective_root)
+                    except ValueError:
+                        if first_err is not None:
+                            raise first_err from None
+                        raise
+                    if alt.exists():
+                        cand = alt
+                    elif first_err is not None:
+                        raise first_err
+
+                if cand is not None and cand.exists():
+                    return (
+                        "\n"
+                        + _expand_sfz_text(
+                            cand,
+                            root_dir,
+                            defines,
+                            next_stack,
+                            allowed_root=effective_root,
+                        )
+                        + "\n"
+                    )
                 return ""
 
             line = _INCLUDE_RE.sub(_repl, line)
@@ -172,14 +237,15 @@ def _extract_opcodes(block: str) -> dict[str, str]:
     return opcodes
 
 
-def parse_sfz(sfz_path: str | Path) -> list[SFZRegion]:
+def parse_sfz(sfz_path: str | Path, root_dir: str | Path | None = None) -> list[SFZRegion]:
     """Parse an `.sfz` file into a list of resolved `SFZRegion` records."""
     path = Path(sfz_path).expanduser().resolve()
     if not path.exists():
         raise FileNotFoundError(f"SFZ file not found: {path}")
 
+    allowed_root = _default_allowed_root(path, root_dir)
     defines: dict[str, str] = {}
-    content = _expand_sfz_text(path, path.parent, defines)
+    content = _expand_sfz_text(path, path.parent, defines, allowed_root=allowed_root)
     headers = list(_HEADER_RE.finditer(content))
     if not headers:
         return []
@@ -198,7 +264,10 @@ def parse_sfz(sfz_path: str | Path) -> list[SFZRegion]:
 
         if tag == "control":
             if "default_path" in ops:
-                default_path = ops["default_path"].replace("\\", "/")
+                raw_default_path = ops["default_path"]
+                default_path = raw_default_path.replace("\\", "/")
+                if default_path:
+                    _resolve_within_root(path.parent, default_path, allowed_root)
         elif tag == "global":
             global_ops = ops
             master_ops = {}
@@ -213,7 +282,12 @@ def parse_sfz(sfz_path: str | Path) -> list[SFZRegion]:
             sample_rel = merged.get("sample", "").replace("\\", "/")
             if not sample_rel or sample_rel.startswith("*"):
                 continue
-            sample_path = (path.parent / default_path / sample_rel).resolve()
+            if _is_absolute_sfz_path(sample_rel):
+                raise ValueError(
+                    f"SFZ sample path '{sample_rel}' must be relative to the soundbank root '{allowed_root}'"
+                )
+            combined_rel = f"{default_path}/{sample_rel}" if default_path else sample_rel
+            sample_path = _resolve_within_root(path.parent, combined_rel, allowed_root)
 
             # Skip pedal/CC-triggered non-note noise regions (e.g. locc64 / pedal noise)
             if "on_locc64" in merged or "on_hicc64" in merged:
@@ -593,22 +667,29 @@ class SFZInstrument:
     """Pure-Python multi-sample SFZ renderer supporting velocity layers, round-robin, choke groups, filters, pitch bend, and microtonal tuning."""
 
     sfz_path: Path
+    root_dir: Path = field(init=False)
     regions: list[SFZRegion] = field(default_factory=list)
     _sample_cache: dict[Path, np.ndarray] = field(default_factory=dict, repr=False)
     _pitched_cache: dict[tuple[Path, int, float], np.ndarray] = field(default_factory=dict, repr=False)
 
-    def __init__(self, sfz_path: str | Path) -> None:
+    def __init__(self, sfz_path: str | Path, root_dir: str | Path | None = None) -> None:
         self.sfz_path = Path(sfz_path).expanduser().resolve()
-        self.regions = parse_sfz(self.sfz_path)
+        self.root_dir = _default_allowed_root(self.sfz_path, root_dir)
+        self.regions = parse_sfz(self.sfz_path, root_dir=self.root_dir)
         self._sample_cache = {}
         self._pitched_cache = {}
 
     def _load_sample(self, sample_path: Path, *, allow_ffmpeg: bool = True) -> np.ndarray:
         """Load audio file as `(2, N)` float32 @ 48 kHz and cache in memory."""
-        if sample_path in self._sample_cache:
-            return self._sample_cache[sample_path]
+        resolved_sample = sample_path.resolve()
+        if not resolved_sample.is_relative_to(self.root_dir):
+            raise ValueError(
+                f"SFZ sample path '{sample_path}' escapes allowed root '{self.root_dir}'"
+            )
+        if resolved_sample in self._sample_cache:
+            return self._sample_cache[resolved_sample]
         try:
-            data, sr = sf.read(str(sample_path), dtype="float32", always_2d=True)
+            data, sr = sf.read(str(resolved_sample), dtype="float32", always_2d=True)
         except sf.LibsndfileError:
             if not allow_ffmpeg:
                 raise
@@ -620,7 +701,7 @@ class SFZInstrument:
                     "-v",
                     "error",
                     "-i",
-                    str(sample_path),
+                    str(resolved_sample),
                     "-f",
                     "f32le",
                     "-acodec",
@@ -637,7 +718,7 @@ class SFZInstrument:
             raw = np.frombuffer(proc.stdout, dtype=np.float32)
             n_frames = len(raw) // 2
             stereo = np.ascontiguousarray(raw[: n_frames * 2].reshape(n_frames, 2).T, dtype=np.float32)
-            self._sample_cache[sample_path] = stereo
+            self._sample_cache[resolved_sample] = stereo
             return stereo
         if sr != SAMPLE_RATE:
             data = soxr.resample(data, sr, SAMPLE_RATE, quality="HQ").astype(np.float32)
@@ -645,7 +726,7 @@ class SFZInstrument:
             stereo = np.vstack([data[:, 0], data[:, 0]])
         else:
             stereo = np.ascontiguousarray(data[:, :2].T, dtype=np.float32)
-        self._sample_cache[sample_path] = stereo
+        self._sample_cache[resolved_sample] = stereo
         return stereo
 
     def _pitch_shift_sample(self, stereo: np.ndarray, semitones: float) -> np.ndarray:
