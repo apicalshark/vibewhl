@@ -18,12 +18,22 @@ from typing import Any, Literal
 import numpy as np
 
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent
+from vibewhl.core.validation import ValidationIssue
 from vibewhl.theory.harmony import CHORD_INTERVALS, Key
 
 _UNSET: Any = object()
 
 ArpMode = Literal["up", "down", "up_down", "down_up", "random", "as_played"]
 QuantizeDirection = Literal["nearest", "down", "up"]
+_VALID_ARP_MODES: tuple[str, ...] = (
+    "up",
+    "down",
+    "up_down",
+    "down_up",
+    "random",
+    "as_played",
+)
+_VALID_QUANTIZE_DIRECTIONS: tuple[str, ...] = ("nearest", "down", "up")
 
 
 # ------------------------------------------------------------------ Sanitization helpers
@@ -219,6 +229,334 @@ def _quantize_pitch_to_scale(
     return int(best)
 
 
+def _validate_finite_float(
+    name: str,
+    value: Any,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+    strictly_positive: bool = False,
+) -> float:
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a finite number, got {value!r}")
+    try:
+        val = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if strictly_positive and val <= 0.0:
+        raise ValueError(f"{name} must be > 0, got {value!r}")
+    if min_value is not None and val < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value!r}")
+    if max_value is not None and val > max_value:
+        raise ValueError(f"{name} must be <= {max_value}, got {value!r}")
+    return val
+
+
+def _validate_int_param(
+    name: str,
+    value: Any,
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise TypeError(f"{name} must be an integer, got {value!r}")
+    ival = int(value)
+    if min_value is not None and ival < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value!r}")
+    if max_value is not None and ival > max_value:
+        raise ValueError(f"{name} must be <= {max_value}, got {value!r}")
+    return ival
+
+
+def _validate_scale_quantizer_params(
+    *,
+    key: Any = "C",
+    mode: Any = "major",
+    direction: Any = "nearest",
+) -> list[tuple[str, str, str]]:
+    """Return list of (param_name, message, hint) errors for scale_quantizer."""
+    errors: list[tuple[str, str, str]] = []
+    if direction not in _VALID_QUANTIZE_DIRECTIONS:
+        valid = ", ".join(_VALID_QUANTIZE_DIRECTIONS)
+        errors.append(
+            (
+                "direction",
+                f"Unknown scale_quantizer direction {direction!r}. Valid: {valid}",
+                f"Use one of: {valid}.",
+            )
+        )
+    try:
+        _resolve_key(key, mode)
+    except (ValueError, TypeError) as exc:
+        errors.append(
+            (
+                "key",
+                str(exc),
+                "Pass a valid Key or root note string (e.g. 'C', 'F#') with a valid scale mode (e.g. 'major', 'minor').",
+            )
+        )
+    return errors
+
+
+def _validate_chord_generator_params(
+    *,
+    intervals: Any = None,
+    quality: Any = None,
+    velocity_scale: Any = 1.0,
+    strum_beats: Any = 0.0,
+) -> list[tuple[str, str, str]]:
+    """Return list of (param_name, message, hint) errors for chord_generator."""
+    errors: list[tuple[str, str, str]] = []
+    if intervals is not None and isinstance(intervals, (str, bytes)):
+        errors.append(
+            (
+                "intervals",
+                f"intervals must be a sequence of integers or None, got {type(intervals).__name__}.",
+                "Pass a tuple/list of semitone offsets such as (0, 4, 7).",
+            )
+        )
+    else:
+        try:
+            _resolve_chord_intervals(intervals, quality)
+        except (ValueError, TypeError) as exc:
+            valid = ", ".join(sorted(k for k in CHORD_INTERVALS if k))
+            param_name = "intervals" if intervals is not None else "quality"
+            errors.append(
+                (
+                    param_name,
+                    str(exc),
+                    f"Use intervals=(0, 4, 7) or a valid chord quality: {valid}.",
+                )
+            )
+    try:
+        _validate_finite_float("velocity_scale", velocity_scale, min_value=0.0)
+    except (ValueError, TypeError) as exc:
+        errors.append(("velocity_scale", str(exc), "Set velocity_scale to a finite float >= 0.0."))
+    try:
+        _validate_finite_float("strum_beats", strum_beats, min_value=0.0)
+    except (ValueError, TypeError) as exc:
+        errors.append(("strum_beats", str(exc), "Set strum_beats to a finite float >= 0.0."))
+    return errors
+
+
+def _validate_arpeggiator_params(
+    *,
+    rate_beats: Any = 0.25,
+    mode: Any = "up",
+    octaves: Any = 1,
+    gate: Any = 0.85,
+    chord_window_beats: Any = 0.05,
+) -> list[tuple[str, str, str]]:
+    """Return list of (param_name, message, hint) errors for arpeggiator."""
+    errors: list[tuple[str, str, str]] = []
+    if mode not in _VALID_ARP_MODES:
+        valid = ", ".join(_VALID_ARP_MODES)
+        errors.append(
+            (
+                "mode",
+                f"Unknown arpeggiator mode {mode!r}. Valid: {valid}",
+                f"Use one of: {valid}.",
+            )
+        )
+    try:
+        _validate_finite_float("rate_beats", rate_beats, strictly_positive=True)
+    except (ValueError, TypeError) as exc:
+        errors.append(("rate_beats", str(exc), "Set rate_beats to a positive finite float (e.g. 0.25)."))
+    try:
+        _validate_int_param("octaves", octaves, min_value=1)
+    except (ValueError, TypeError) as exc:
+        errors.append(("octaves", str(exc), "Set octaves to an integer >= 1."))
+    try:
+        _validate_finite_float("gate", gate, strictly_positive=True)
+    except (ValueError, TypeError) as exc:
+        errors.append(("gate", str(exc), "Set gate to a finite float in (0.0, 1.0]."))
+    try:
+        _validate_finite_float("chord_window_beats", chord_window_beats, min_value=0.0)
+    except (ValueError, TypeError) as exc:
+        errors.append(
+            ("chord_window_beats", str(exc), "Set chord_window_beats to a finite float >= 0.0.")
+        )
+    return errors
+
+
+def _validate_velocity_processor_params(
+    *,
+    scale: Any = 1.0,
+    offset: Any = 0,
+    min_velocity: Any = 1,
+    max_velocity: Any = 127,
+    curve: Any = 1.0,
+    fixed: Any = None,
+) -> list[tuple[str, str, str]]:
+    errors: list[tuple[str, str, str]] = []
+    try:
+        _validate_finite_float("scale", scale)
+    except (ValueError, TypeError) as exc:
+        errors.append(("scale", str(exc), "Set scale to a finite float."))
+    try:
+        _validate_int_param("offset", offset)
+    except (ValueError, TypeError) as exc:
+        errors.append(("offset", str(exc), "Set offset to an integer."))
+    try:
+        _validate_int_param("min_velocity", min_velocity, min_value=1, max_value=127)
+    except (ValueError, TypeError) as exc:
+        errors.append(("min_velocity", str(exc), "Set min_velocity to an integer in 1..127."))
+    try:
+        _validate_int_param("max_velocity", max_velocity, min_value=1, max_value=127)
+    except (ValueError, TypeError) as exc:
+        errors.append(("max_velocity", str(exc), "Set max_velocity to an integer in 1..127."))
+    try:
+        _validate_finite_float("curve", curve, strictly_positive=True)
+    except (ValueError, TypeError) as exc:
+        errors.append(("curve", str(exc), "Set curve to a positive finite float (e.g. 1.0)."))
+    if fixed is not None:
+        try:
+            _validate_int_param("fixed", fixed, min_value=1, max_value=127)
+        except (ValueError, TypeError) as exc:
+            errors.append(("fixed", str(exc), "Set fixed to an integer in 1..127 or None."))
+    return errors
+
+
+def _validate_note_length_params(
+    *,
+    scale: Any = 1.0,
+    fixed_beats: Any = None,
+    add_beats: Any = 0.0,
+    min_beats: Any = None,
+    max_beats: Any = None,
+) -> list[tuple[str, str, str]]:
+    errors: list[tuple[str, str, str]] = []
+    for pname, val in (("scale", scale), ("add_beats", add_beats)):
+        try:
+            _validate_finite_float(pname, val)
+        except (ValueError, TypeError) as exc:
+            errors.append((pname, str(exc), f"Set {pname} to a finite float."))
+    for pname, val in (
+        ("fixed_beats", fixed_beats),
+        ("min_beats", min_beats),
+        ("max_beats", max_beats),
+    ):
+        if val is not None:
+            try:
+                _validate_finite_float(pname, val)
+            except (ValueError, TypeError) as exc:
+                errors.append((pname, str(exc), f"Set {pname} to a finite float or None."))
+    return errors
+
+
+def _validate_random_probability_params(
+    *,
+    probability: Any = 1.0,
+    velocity_jitter: Any = 0,
+    pitch_offsets: Any = None,
+) -> list[tuple[str, str, str]]:
+    errors: list[tuple[str, str, str]] = []
+    try:
+        _validate_finite_float("probability", probability, min_value=0.0, max_value=1.0)
+    except (ValueError, TypeError) as exc:
+        errors.append(("probability", str(exc), "Set probability to a finite float in [0.0, 1.0]."))
+    try:
+        _validate_int_param("velocity_jitter", velocity_jitter, min_value=0)
+    except (ValueError, TypeError) as exc:
+        errors.append(("velocity_jitter", str(exc), "Set velocity_jitter to an integer >= 0."))
+    if pitch_offsets is not None:
+        if isinstance(pitch_offsets, (str, bytes)) or not isinstance(pitch_offsets, Sequence):
+            errors.append(
+                (
+                    "pitch_offsets",
+                    f"pitch_offsets must be a sequence of integers or None, got {type(pitch_offsets).__name__}.",
+                    "Pass a tuple/list of semitone offsets such as (0, 12) or None.",
+                )
+            )
+        else:
+            for item in pitch_offsets:
+                try:
+                    _validate_int_param("pitch_offsets", item)
+                except (ValueError, TypeError) as exc:
+                    errors.append(
+                        (
+                            "pitch_offsets",
+                            str(exc),
+                            "Ensure all entries in pitch_offsets are integers.",
+                        )
+                    )
+                    break
+    return errors
+
+
+def _validate_humanizer_params(
+    *,
+    timing_beats: Any = 0.015,
+    velocity_range: Any = 8,
+) -> list[tuple[str, str, str]]:
+    errors: list[tuple[str, str, str]] = []
+    try:
+        _validate_finite_float("timing_beats", timing_beats, min_value=0.0)
+    except (ValueError, TypeError) as exc:
+        errors.append(("timing_beats", str(exc), "Set timing_beats to a finite float >= 0.0."))
+    try:
+        _validate_int_param("velocity_range", velocity_range, min_value=0)
+    except (ValueError, TypeError) as exc:
+        errors.append(("velocity_range", str(exc), "Set velocity_range to an integer >= 0."))
+    return errors
+
+
+def _validate_note_chop_params(
+    *,
+    step_beats: Any = 0.25,
+    gate: Any = 0.85,
+) -> list[tuple[str, str, str]]:
+    errors: list[tuple[str, str, str]] = []
+    try:
+        _validate_finite_float("step_beats", step_beats, strictly_positive=True)
+    except (ValueError, TypeError) as exc:
+        errors.append(("step_beats", str(exc), "Set step_beats to a positive finite float."))
+    try:
+        _validate_finite_float("gate", gate, strictly_positive=True)
+    except (ValueError, TypeError) as exc:
+        errors.append(("gate", str(exc), "Set gate to a positive finite float in (0.0, 1.0]."))
+    return errors
+
+
+def _validate_note_flam_params(
+    *,
+    offset_beats: Any = 0.04,
+    grace_velocity_scale: Any = 0.62,
+) -> list[tuple[str, str, str]]:
+    errors: list[tuple[str, str, str]] = []
+    try:
+        _validate_finite_float("offset_beats", offset_beats, strictly_positive=True)
+    except (ValueError, TypeError) as exc:
+        errors.append(("offset_beats", str(exc), "Set offset_beats to a positive finite float."))
+    try:
+        _validate_finite_float("grace_velocity_scale", grace_velocity_scale, strictly_positive=True)
+    except (ValueError, TypeError) as exc:
+        errors.append(
+            (
+                "grace_velocity_scale",
+                str(exc),
+                "Set grace_velocity_scale to a positive finite float in (0.0, 1.0].",
+            )
+        )
+    return errors
+
+
+_BUILTIN_MIDI_FX_VALIDATORS: dict[str, Callable[..., list[tuple[str, str, str]]]] = {
+    "arpeggiator": _validate_arpeggiator_params,
+    "chord_generator": _validate_chord_generator_params,
+    "scale_quantizer": _validate_scale_quantizer_params,
+    "velocity_processor": _validate_velocity_processor_params,
+    "note_length": _validate_note_length_params,
+    "random_probability": _validate_random_probability_params,
+    "humanizer": _validate_humanizer_params,
+    "note_chop": _validate_note_chop_params,
+    "note_flam": _validate_note_flam_params,
+}
+
+
 def _apply_scale_quantizer(
     notes: list[NoteEvent],
     *,
@@ -228,10 +566,9 @@ def _apply_scale_quantizer(
     seed: int = 0,
 ) -> list[NoteEvent]:
     del seed
-    if direction not in ("nearest", "down", "up"):
-        raise ValueError(
-            f"Unknown scale_quantizer direction {direction!r}. Valid: nearest, down, up"
-        )
+    errs = _validate_scale_quantizer_params(key=key, mode=mode, direction=direction)
+    if errs:
+        raise ValueError(errs[0][1])
     resolved_key = _resolve_key(key, mode)
     pcs = resolved_key.pitch_classes
     return [
@@ -305,11 +642,15 @@ def _apply_arpeggiator(
     chord_window_beats: float = 0.05,
     seed: int = 0,
 ) -> list[NoteEvent]:
-    valid_modes = ("up", "down", "up_down", "down_up", "random", "as_played")
-    if mode not in valid_modes:
-        raise ValueError(
-            f"Unknown arpeggiator mode {mode!r}. Valid: {', '.join(valid_modes)}"
-        )
+    errs = _validate_arpeggiator_params(
+        rate_beats=rate_beats,
+        mode=mode,
+        octaves=octaves,
+        gate=gate,
+        chord_window_beats=chord_window_beats,
+    )
+    if errs:
+        raise ValueError(errs[0][1])
     if not notes:
         return []
     rate = max(1e-4, float(rate_beats))
@@ -609,6 +950,63 @@ class MidiFXStage:
             "params": dict(self.params),
         }
 
+    def validate(self, *, location: str = "midi_fx_stage") -> list[ValidationIssue]:
+        """Preflight-validate this MIDI FX stage without processing MIDI or audio."""
+        issues: list[ValidationIssue] = []
+        if not callable(self.processor):
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="invalid_midi_fx_processor",
+                    location=location,
+                    message=(
+                        f"MIDI FX stage '{self.name}' processor of type "
+                        f"{type(self.processor).__name__} is not callable."
+                    ),
+                    hint="Provide a callable MIDI FX processor.",
+                )
+            )
+            return issues
+        if self.seed is not None and (
+            isinstance(self.seed, bool) or not isinstance(self.seed, (int, np.integer))
+        ):
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="invalid_midi_fx_param",
+                    location=f"{location}.seed",
+                    message=f"MIDI FX stage '{self.name}' seed must be an integer or None, got {self.seed!r}.",
+                    hint="Set seed to an integer or None.",
+                )
+            )
+        if self._is_builtin and self.method_name is not None:
+            validator = _BUILTIN_MIDI_FX_VALIDATORS.get(self.method_name)
+            if validator is not None:
+                try:
+                    param_errors = validator(**self.params)
+                except TypeError as exc:
+                    issues.append(
+                        ValidationIssue(
+                            severity="error",
+                            code="invalid_midi_fx_param",
+                            location=location,
+                            message=f"MIDI FX stage '{self.name}' has invalid parameters: {exc}",
+                            hint="Check parameter names and values for this MIDI FX stage.",
+                        )
+                    )
+                else:
+                    for param_name, message, hint in param_errors:
+                        issues.append(
+                            ValidationIssue(
+                                severity="error",
+                                code="invalid_midi_fx_param",
+                                location=f"{location}.{param_name}",
+                                message=message,
+                                hint=hint,
+                            )
+                        )
+        return issues
+
     def process(
         self,
         notes: Sequence[NoteEvent],
@@ -767,6 +1165,27 @@ class MidiFXChain:
     def inspect(self) -> list[dict[str, Any]]:
         """Return a structured list of stage metadata dictionaries."""
         return [{"index": i, **st.inspect()} for i, st in enumerate(self._stages)]
+
+    def validate(self, *, location: str = "midi_fx") -> list[ValidationIssue]:
+        """Preflight-validate all stages in this MIDI FX chain without running DSP."""
+        issues: list[ValidationIssue] = []
+        for idx, stage in enumerate(self._stages):
+            if not isinstance(stage, MidiFXStage):
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_midi_fx_stage",
+                        location=f"{location}.stages[{idx}]",
+                        message=(
+                            f"MidiFXChain stage[{idx}] must be a MidiFXStage, "
+                            f"got {type(stage).__name__}."
+                        ),
+                        hint="Add stages via MidiFXChain fluent methods or add_stage().",
+                    )
+                )
+                continue
+            issues.extend(stage.validate(location=f"{location}.stages[{idx}]({stage.name})"))
+        return issues
 
     def add_stage(
         self,
