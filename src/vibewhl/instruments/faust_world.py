@@ -25,8 +25,9 @@ damping = hslider("damping", 0.24, 0.02, 0.90, 0.01);
 
 // Warm risha plectrum pluck into double-course gut waveguide + pear-shaped wooden body
 exc = (no.noise : fi.lowpass(2, 3400.0)) * en.ar(0.0008, 0.009, gate);
-len1 = max(0.01, pm.f2l(freq));
-len2 = max(0.01, pm.f2l(freq * 1.0018));
+ks_len(f) = max(0.01, pm.f2l(f / (1.0 + 0.5 * f / ma.SR)));
+len1 = ks_len(freq);
+len2 = ks_len(freq * 1.0018);
 str = (pm.ks(len1, damping, exc) * 0.65 + pm.ks(len2, damping * 1.08, exc) * 0.35);
 body = str * 0.55
      + (str : fi.resonbp(135.0, 3.2, 0.55))
@@ -51,7 +52,7 @@ drone_level = hslider("drone_level", 0.14, 0.0, 0.5, 0.01);
 
 // Mizrab plectrum pluck + jawari flat-bridge nonlinear shimmer + sympathetic drone
 exc = (no.noise : fi.bandpass(2, 600.0, 6800.0)) * en.ar(0.0005, 0.008, gate);
-len = max(0.01, pm.f2l(freq));
+len = max(0.01, pm.f2l(freq / (1.0 + 0.5 * freq / ma.SR)));
 str = pm.ks(len, 0.11, exc);
 // Jawari bridge buzz via asymmetric harmonic folding + resonant brightness
 buzz = (str * (1.0 + jawari * 3.2) : ma.tanh) - str * 0.5;
@@ -79,7 +80,7 @@ damping = hslider("damping", 0.16, 0.02, 0.85, 0.01);
 
 // Ivory tsume pick excitation + paulownia body resonances
 exc = (no.noise : fi.highpass(1, 500.0) : fi.lowpass(2, 7200.0)) * en.ar(0.0004, 0.006, gate);
-len = max(0.01, pm.f2l(freq));
+len = max(0.01, pm.f2l(freq / (1.0 + 0.5 * freq / ma.SR)));
 str = pm.ks(len, damping, exc);
 body = str * 0.62
      + (str : fi.resonbp(240.0, 3.5, 0.40))
@@ -102,8 +103,9 @@ damping = hslider("damping", 0.10, 0.01, 0.80, 0.01);
 
 // Bright steel/nylon zither with shimmering long sustain and gentle stereo spread
 exc = (no.noise : fi.bandpass(2, 400.0, 8500.0)) * en.ar(0.0003, 0.007, gate);
-l_str = pm.ks(max(0.01, pm.f2l(freq)), damping, exc);
-r_str = pm.ks(max(0.01, pm.f2l(freq * 1.0012)), damping * 1.05, exc);
+ks_len(f) = max(0.01, pm.f2l(f / (1.0 + 0.5 * f / ma.SR)));
+l_str = pm.ks(ks_len(freq), damping, exc);
+r_str = pm.ks(ks_len(freq * 1.0012), damping * 1.05, exc);
 body(x) = x * 0.65 + (x : fi.resonbp(290.0, 3.8, 0.35)) + (x : fi.resonbp(2200.0, 4.5, 0.25));
 l = (body(l_str) : ma.tanh : fi.dcblocker) * gain * 0.68;
 r = (body(r_str) : ma.tanh : fi.dcblocker) * gain * 0.68;
@@ -124,7 +126,7 @@ damping = hslider("damping", 0.09, 0.01, 0.70, 0.01);
 
 // Finger-plucked concert harp: soft low-passed attack + warm spruce soundboard
 exc = (no.noise : fi.lowpass(2, 2600.0)) * en.ar(0.0012, 0.011, gate);
-len = max(0.01, pm.f2l(freq));
+len = max(0.01, pm.f2l(freq / (1.0 + 0.5 * freq / ma.SR)));
 str = pm.ks(len, damping, exc);
 board = str * 0.68 + (str : fi.resonbp(185.0, 3.0, 0.42)) + (str : fi.resonbp(540.0, 3.2, 0.28));
 out = (board : ma.tanh : fi.dcblocker) * gain * 0.72;
@@ -144,7 +146,7 @@ gate    = button("gate");
 damping = hslider("damping", 0.15, 0.02, 0.85, 0.01);
 
 exc = (no.noise : fi.lowpass(2, 4800.0)) * en.ar(0.0006, 0.008, gate);
-len = max(0.01, pm.f2l(freq));
+len = max(0.01, pm.f2l(freq / (1.0 + 0.5 * freq / ma.SR)));
 str = pm.ks(len, damping, exc);
 // Classic dreadnought air/top/back body modes (~105 Hz, ~210 Hz, ~420 Hz)
 body = str * 0.58
@@ -550,9 +552,10 @@ damping = hslider("damping", 0.08, 0.01, 0.65, 0.01);
 
 // Hammered dulcimer (mezrab): triple-course shimmering metallic strings
 exc = (no.noise : fi.bandpass(2, 600.0, 9500.0)) * en.ar(0.0002, 0.005, gate);
-s1 = pm.ks(max(0.01, pm.f2l(freq)), damping, exc);
-s2 = pm.ks(max(0.01, pm.f2l(freq * 1.0022)), damping * 1.04, exc);
-s3 = pm.ks(max(0.01, pm.f2l(freq * 0.9978)), damping * 1.06, exc);
+ks_len(f) = max(0.01, pm.f2l(f / (1.0 + 0.5 * f / ma.SR)));
+s1 = pm.ks(ks_len(freq), damping, exc);
+s2 = pm.ks(ks_len(freq * 1.0022), damping * 1.04, exc);
+s3 = pm.ks(ks_len(freq * 0.9978), damping * 1.06, exc);
 l = ((s1 * 0.50 + s2 * 0.50) : ma.tanh : fi.dcblocker) * gain * 0.66;
 r = ((s1 * 0.50 + s3 * 0.50) : ma.tanh : fi.dcblocker) * gain * 0.66;
 
@@ -572,8 +575,9 @@ damping = hslider("damping", 0.11, 0.01, 0.70, 0.01);
 
 // Bamboo-hammered Chinese dulcimer: crisp percussive click + dual resonant courses
 exc = (no.noise : fi.bandpass(2, 500.0, 8200.0)) * en.ar(0.0002, 0.0045, gate);
-s_l = pm.ks(max(0.01, pm.f2l(freq)), damping, exc);
-s_r = pm.ks(max(0.01, pm.f2l(freq * 1.0016)), damping * 1.05, exc);
+ks_len(f) = max(0.01, pm.f2l(f / (1.0 + 0.5 * f / ma.SR)));
+s_l = pm.ks(ks_len(freq), damping, exc);
+s_r = pm.ks(ks_len(freq * 1.0016), damping * 1.05, exc);
 wood = (no.noise : fi.resonbp(2400.0, 5.0, 0.25)) * en.ar(0.0002, 0.004, gate);
 l = ((s_l + wood) : ma.tanh : fi.dcblocker) * gain * 0.68;
 r = ((s_r + wood) : ma.tanh : fi.dcblocker) * gain * 0.68;

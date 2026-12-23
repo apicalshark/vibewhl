@@ -187,6 +187,54 @@ def test_world_synth_compiles_and_renders_clean_audio(preset: str) -> None:
     assert 0.005 < peak < 2.0, f"{preset} peak out of ear-safe range: {peak}"
 
 
+_WORLD_PLUCKED_PRESETS = (
+    "oud",
+    "sitar",
+    "koto",
+    "guzheng",
+    "harp",
+    "acoustic_guitar",
+    "santoor",
+    "yangqin",
+)
+
+
+def _fundamental_freq_hz(mono: np.ndarray, expected_hz: float, sr: int = SAMPLE_RATE) -> float:
+    win = np.hanning(mono.size)
+    nfft = 1 << 18
+    spec = np.abs(np.fft.rfft(mono * win, n=nfft))
+    freqs = np.fft.rfftfreq(nfft, 1.0 / sr)
+    mask = (freqs >= expected_hz * 0.85) & (freqs <= expected_hz * 1.15)
+    indices = np.flatnonzero(mask)
+    idx = int(indices[int(np.argmax(spec[indices]))])
+    if 0 < idx < spec.size - 1:
+        y0 = float(np.log(spec[idx - 1] + 1e-12))
+        y1 = float(np.log(spec[idx] + 1e-12))
+        y2 = float(np.log(spec[idx + 1] + 1e-12))
+        denom = y0 - 2.0 * y1 + y2
+        delta = 0.5 * (y0 - y2) / denom if denom != 0.0 else 0.0
+        return float((idx + delta) * (sr / nfft))
+    return float(freqs[idx])
+
+
+@pytest.mark.parametrize("preset", _WORLD_PLUCKED_PRESETS)
+def test_world_plucked_strings_pitch_accuracy(preset: str) -> None:
+    tl = Timeline(bpm=120.0)
+    params = {"drone_level": 0.0} if preset == "sitar" else None
+    synth = Synth(preset, params=params)
+    for midi_pitch, label in ((60, "C4"), (69, "A4"), (72, "C5"), (84, "C6")):
+        expected_hz = 440.0 * (2.0 ** ((midi_pitch - 69) / 12.0))
+        notes = [NoteEvent(pitch=midi_pitch, start_beat=0.0, duration_beats=2.0, velocity=110)]
+        buf = synth.render(notes, timeline=tl, duration_beats=2.0)
+        steady = buf.data[0, int(0.08 * SAMPLE_RATE) : int(0.58 * SAMPLE_RATE)]
+        measured_hz = _fundamental_freq_hz(steady, expected_hz)
+        cents_err = 1200.0 * float(np.log2(measured_hz / expected_hz))
+        assert abs(cents_err) <= 5.0, (
+            f"{preset} {label} ({expected_hz:.2f} Hz) measured {measured_hz:.2f} Hz "
+            f"({cents_err:+.2f} cents, exceeds +/-5 cents)"
+        )
+
+
 def test_vocal_formant_vowel_morphing() -> None:
     tl = Timeline(bpm=120.0)
     notes = [NoteEvent(pitch=57, start_beat=0.0, duration_beats=2.0, velocity=110)]
