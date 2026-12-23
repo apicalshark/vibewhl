@@ -266,12 +266,12 @@ class FXStage:
                 return AudioBuffer(buf.data.copy())
             out = run_pedalboard([self.processor], buf.data, SAMPLE_RATE)
             return AudioBuffer(out).pad_or_trim(buf.num_samples)
-        out = self.processor(buf)
-        if not isinstance(out, AudioBuffer):
-            out = AudioBuffer.from_array(np.asarray(out))
+        raw_out = self.processor(buf)
+        if not isinstance(raw_out, AudioBuffer):
+            raw_out = AudioBuffer.from_array(np.asarray(raw_out))
         # Callable stages may legitimately EXTEND length (reverb/delay tails);
         # length preservation is the chain mixer's job (see process()).
-        return out
+        return raw_out
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         if buf.num_samples == 0:
@@ -584,10 +584,10 @@ class ParallelFX:
             elif hasattr(branch, "process") and callable(branch.process):
                 branch_out = branch.process(AudioBuffer(buf.data.copy())).pad_or_trim(n).data
             elif callable(branch):
-                branch_out = branch(AudioBuffer(buf.data.copy()))
-                if not isinstance(branch_out, AudioBuffer):
-                    branch_out = AudioBuffer.from_array(np.asarray(branch_out))
-                branch_out = branch_out.pad_or_trim(n).data
+                raw_branch = branch(AudioBuffer(buf.data.copy()))
+                if not isinstance(raw_branch, AudioBuffer):
+                    raw_branch = AudioBuffer.from_array(np.asarray(raw_branch))
+                branch_out = raw_branch.pad_or_trim(n).data
             else:
                 raise TypeError(f"ParallelFX branch {type(branch).__name__} is not processible")
             if weight_curves is not None and idx in weight_curves:
@@ -806,6 +806,13 @@ def register_fx_stage(descriptor: FXStageDescriptor) -> FXStageDescriptor:
 
 class FXChain:
     """Fluent, ordered studio FX chain operating on canonical AudioBuffers."""
+
+    if TYPE_CHECKING:
+        parallel: _ParallelDescriptor
+        add_parallel: _ParallelDescriptor
+        split_parallel: _ParallelDescriptor
+        frequency_split: _FrequencySplitDescriptor
+        mid_side: _MidSideDescriptor
 
     def __init__(self) -> None:
         # ``_stages`` contains FXStage wrappers around plugins/callables.
@@ -3425,7 +3432,7 @@ class FXChain:
         self,
         stage: FXStage,
         current: AudioBuffer,
-        curves: dict[str, np.ndarray],
+        curves: dict[str, np.ndarray | float],
         *,
         sidechain_trigger: AudioBuffer | None = None,
     ) -> AudioBuffer:
@@ -3705,8 +3712,8 @@ class FXChain:
             seg = pad_in[:, p0 : p0 + block]
             if seg.shape[1] < block:
                 seg = np.pad(seg, ((0, 0), (0, block - seg.shape[1])))
-            idx = min(n - 1, max(0, center))
-            overrides = {p: float(v[idx]) for p, v in varying.items()}
+            sample_idx = min(n - 1, max(0, center))
+            overrides = {p: float(v[sample_idx]) for p, v in varying.items()}
             try:
                 block_overrides = {**const_overrides, **overrides}
                 if temp_stage is None:
@@ -3719,9 +3726,9 @@ class FXChain:
                 wet_buf = self._process_stage(
                     temp_stage, AudioBuffer(seg.copy()), sidechain_trigger=sidechain_trigger
                 )
-                wet = wet_buf.data.astype(np.float32)
+                wet_arr = wet_buf.data.astype(np.float32)
             except (KeyError, ValueError, TypeError, RuntimeError):
-                wet = (
+                wet_arr = (
                     stage.process_wet(AudioBuffer(seg.copy()))
                     .pad_or_trim(block)
                     .data.astype(np.float32)
@@ -3730,7 +3737,7 @@ class FXChain:
             valid_end = min(pad_in.shape[1], p0 + block)
             if valid_end > p0:
                 ln = valid_end - p0
-                out_pad[:, p0:valid_end] += wet[:, :ln] * w[:ln][np.newaxis, :]
+                out_pad[:, p0:valid_end] += wet_arr[:, :ln] * w[:ln][np.newaxis, :]
                 win_acc[p0:valid_end] += w[:ln]
             center += hop
         denom = np.maximum(win_acc[hop : hop + n], 1e-6)
@@ -3930,9 +3937,9 @@ class _ParallelDescriptor:
 
 
 _parallel_descriptor = _ParallelDescriptor()
-FXChain.parallel = _parallel_descriptor  # type: ignore[assignment]
-FXChain.add_parallel = _parallel_descriptor  # type: ignore[attr-defined]
-FXChain.split_parallel = _parallel_descriptor  # type: ignore[attr-defined]
+FXChain.parallel = _parallel_descriptor
+FXChain.add_parallel = _parallel_descriptor
+FXChain.split_parallel = _parallel_descriptor
 
 
 class _FrequencySplitDescriptor:
@@ -4061,8 +4068,8 @@ class _MidSideDescriptor:
         raise AttributeError("FXChain.mid_side is read-only")
 
 
-FXChain.frequency_split = _FrequencySplitDescriptor()  # type: ignore[attr-defined]
-FXChain.mid_side = _MidSideDescriptor()  # type: ignore[attr-defined]
+FXChain.frequency_split = _FrequencySplitDescriptor()
+FXChain.mid_side = _MidSideDescriptor()
 
 
 # Keep original unwrapped stage methods for rebuilding parameterized stage processors.

@@ -36,6 +36,7 @@ Read `GLOSSARY.md`, `SPEC.md`, and `reference/README.md` before designing or mod
 | Scope | Command | Expected |
 | :--- | :--- | :--- |
 | Lint & format check | `uv run ruff check src tests` | Exit 0 |
+| Type check | `uv run mypy src/vibewhl` | Exit 0 |
 | Milestone 1 (Core & FX) | `uv run pytest tests/test_core_fx.py` | Pass (`±0.2 LUFS`, `<= -1.0 dBTP`, sidechain ducking) |
 | Milestone 2 (Instruments & SFX) | `uv run pytest tests/test_instruments.py` | Pass (SF2 + 5 Faust synths + 8 SFX + 8-bar mix) |
 | Full suite | `uv run pytest` | All tests pass |

@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass, is_dataclass
 from enum import IntEnum
 from pathlib import Path
 from types import TracebackType
-from typing import Annotated, Any, Literal, Self, TextIO
+from typing import Annotated, Any, Literal, Self, TextIO, cast
 
 import typer
 from pydantic import BaseModel, Field
@@ -789,9 +789,12 @@ def _render_plan_text(
     )
 
 
+_DEFAULT_CTX: typer.Context = cast(typer.Context, None)
+
+
 @app.command()
 def doctor(
-    ctx: typer.Context = None,
+    ctx: typer.Context = _DEFAULT_CTX,
     json_out: Annotated[bool, typer.Option("--json", help="Print structured JSON health report.")] = False,
 ) -> None:
     """Verify native DSP wheels, Faust JIT, soundbanks, and optional accelerator health."""
@@ -932,7 +935,7 @@ def render(
     if added_sys_path:
         sys.path.insert(0, script_dir)
 
-    Session.render = _hooked_render  # type: ignore[method-assign]
+    Session.render = _hooked_render  # type: ignore[method-assign,assignment]
     try:
         ns = runpy.run_path(str(script_resolved), run_name="__main__")
     except SystemExit as exc:

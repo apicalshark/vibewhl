@@ -16,7 +16,7 @@ import zipfile
 from collections import defaultdict
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from pedalboard import (
     Compressor as PbCompressor,
@@ -856,7 +856,7 @@ def _export_pattern_clip(
         bend_groups: dict[int, list[PitchBendEvent]] = defaultdict(list)
         for pb in export_bends:
             bend_groups[int(pb.channel)].append(pb)
-        for ch, events in sorted(bend_groups.items()):
+        for ch, bend_events in sorted(bend_groups.items()):
             pts_el = ET.SubElement(
                 inner_lanes,
                 "Points",
@@ -867,13 +867,13 @@ def _export_pattern_clip(
                 "Target",
                 {"expression": "pitchBend", "channel": str(ch)},
             )
-            for ev in sorted(events, key=lambda e: e.beat):
+            for pb_ev in sorted(bend_events, key=lambda e: e.beat):
                 ET.SubElement(
                     pts_el,
                     "RealPoint",
                     {
-                        "time": _fmt_float(ev.beat),
-                        "value": _fmt_float(ev.semitones),
+                        "time": _fmt_float(pb_ev.beat),
+                        "value": _fmt_float(pb_ev.semitones),
                         "interpolation": "linear",
                     },
                 )
@@ -2036,21 +2036,21 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
             el: ET.Element, parent_bus_name: str | None = None
         ) -> None:
             if el.tag == "Channel":
-                ch_el = el
-                ch_id = ch_el.attrib.get("id", "")
-                role = ch_el.attrib.get("role", "regular")
-                raw_name = ch_el.attrib.get("name", "Channel")
+                chan_el = el
+                ch_id = chan_el.attrib.get("id", "")
+                role = chan_el.attrib.get("role", "regular")
+                raw_name = chan_el.attrib.get("name", "Channel")
                 if role == "master":
                     if ch_id:
                         channel_id_to_target[ch_id] = ("master", "master")
                     session.master_fx = _import_fx_chain(
-                        ch_el.find("Devices"), "master", report
+                        chan_el.find("Devices"), "master", report
                     )
                     return
                 if role in ("submix", "effect"):
                     bname = _unique_name(raw_name, used_bus_names)
-                    vol_db, pan_val, mute, _ = _register_channel_params(ch_el, "bus", bname)
-                    fx = _import_fx_chain(ch_el.find("Devices"), f"bus:{bname}", report)
+                    vol_db, pan_val, mute, _ = _register_channel_params(chan_el, "bus", bname)
+                    fx = _import_fx_chain(chan_el.find("Devices"), f"bus:{bname}", report)
                     session.buses[bname] = Bus(
                         name=bname,
                         fx=fx,
@@ -2062,7 +2062,7 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
                     if ch_id:
                         channel_id_to_target[ch_id] = ("bus", bname)
                     pending_destinations.append(
-                        ("bus", bname, ch_el.attrib.get("destination"), parent_bus_name)
+                        ("bus", bname, chan_el.attrib.get("destination"), parent_bus_name)
                     )
                     report.add_converted(f"bus:{bname}({role})")
                 return
@@ -2210,7 +2210,7 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
                     f"{name}->send:{dest_ref}",
                     "Send destination channel could not be resolved to a Bus.",
                 )
-            target_obj.sends = routes
+            target_obj.sends = dict(routes)
 
         # <Arrangement>: Clips, Automation, Markers
         max_beat = 0.0
@@ -2402,7 +2402,9 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
 
                 if not points:
                     return
-                curve = "step" if interps == {"hold"} else "linear"
+                curve: Literal["linear", "smooth", "step"] = (
+                    "step" if interps == {"hold"} else "linear"
+                )
                 lane = AutomationLane(points=points, curve=curve)
                 owner_obj: Track | Bus = (
                     session.tracks[owner_name]

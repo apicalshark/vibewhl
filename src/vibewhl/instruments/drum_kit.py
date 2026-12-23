@@ -806,7 +806,7 @@ class DrumKit(ExpressiveInstrumentMixin):
         self,
         pads: dict[int, PadSource] | None = None,
         *,
-        choke_groups: dict[int, Sequence[int]] | None = None,
+        choke_groups: Mapping[int, Sequence[int]] | None = None,
         choke_fade_ms: Annotated[
             float, Param(min=0.5, unit="ms", description="Choke group fade-out duration")
         ] = 4.0,
@@ -1032,12 +1032,16 @@ class DrumKit(ExpressiveInstrumentMixin):
                 fx=source.fx,
                 output_bus=bus_tag if bus_tag is not None else source.output_bus,
             )
-        elif isinstance(source, (list, tuple)) and not isinstance(source, (str, bytes)):
+        elif isinstance(source, Sequence) and not isinstance(source, str):
             if not source:
                 raise ValueError(f"Pad layer list for note {note_id} cannot be empty.")
             layers: list[DrumPadLayer] = []
             for item in source:
-                if isinstance(item, tuple) and len(item) == 3:
+                if isinstance(item, tuple):
+                    if len(item) != 3:
+                        raise ValueError(
+                            f"Velocity layer tuple for note {note_id} must be (lovel, hivel, source), got len={len(item)}."
+                        )
                     lovel, hivel, layer_src = item
                     if _is_live_pad_source(layer_src):
                         layers.append(

@@ -385,10 +385,25 @@ class ExportConfig:
     quality: str | int | float | None = None
     dither: bool = True
     dither_seed: int | None = None
-    metadata: ExportMetadata | Mapping[str, Any] | None = None
+    metadata: ExportMetadata | None = None
     filename: str | None = None
     include_stems: bool = False
     include_bus_stems: bool = False
+
+    if TYPE_CHECKING:
+        def __init__(
+            self,
+            format: ExportFormat | str = ExportFormat.WAV,
+            sample_rate: int = SAMPLE_RATE,
+            bit_depth: int | str | None = None,
+            quality: str | float | None = None,
+            dither: bool = True,
+            dither_seed: int | None = None,
+            metadata: ExportMetadata | Mapping[str, Any] | None = None,
+            filename: str | None = None,
+            include_stems: bool = False,
+            include_bus_stems: bool = False,
+        ) -> None: ...
 
     def __post_init__(self) -> None:
         fmt = ExportFormat.parse(self.format)

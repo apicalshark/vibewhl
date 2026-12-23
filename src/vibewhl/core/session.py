@@ -10,6 +10,7 @@ Inspired by professional studio consoles and studio console's mix engine:
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import math
 import os
@@ -18,7 +19,7 @@ import shutil
 import stat
 import tempfile
 import warnings
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import InitVar, dataclass, field, replace
 from enum import Enum
@@ -412,7 +413,7 @@ def _track_set_gain_db(self: Track, value: float) -> None:
     self.trim_db = float(value)
 
 
-Track.gain_db = property(_track_get_gain_db, _track_set_gain_db)  # type: ignore[assignment]
+Track.gain_db = property(_track_get_gain_db, _track_set_gain_db)  # type: ignore[attr-defined]
 
 
 @dataclass
@@ -469,7 +470,7 @@ def _bus_set_gain_db(self: Bus, value: float) -> None:
     self.fader_db = float(value)
 
 
-Bus.gain_db = property(_bus_get_gain_db, _bus_set_gain_db)  # type: ignore[assignment]
+Bus.gain_db = property(_bus_get_gain_db, _bus_set_gain_db)  # type: ignore[attr-defined]
 
 
 @dataclass
@@ -544,7 +545,7 @@ class ValidationReport(BaseModel):
 
     issues: list[ValidationIssue] = Field(default_factory=list)
 
-    @computed_field
+    @computed_field  # type: ignore[prop-decorator]
     @property
     def ok(self) -> bool:
         """True when zero error-severity issues were found."""
@@ -1399,7 +1400,7 @@ class Session:
         if resolved_keys is None and self.playlist.key_map.markers:
             import mido
 
-            derived_keys: list[KeySignatureEvent] = []
+            derived_keys: list[KeySignatureEvent | tuple[float, str]] = []
             for marker in self.playlist.key_map.markers:
                 if float(marker.start_beat) >= total_beats:
                     continue
@@ -4406,7 +4407,7 @@ class Session:
             prefix = self._canonical_owner_prefix("bus", name)
             channel_specs = (
                 ("trim_db", float(bus.trim_db), sorted(self._PARAM_TRIM - {"trim_db"})),
-                ("gain_db", float(bus.gain_db), sorted(self._PARAM_GAIN - {"gain_db"})),
+                ("gain_db", float(bus.fader_db), sorted(self._PARAM_GAIN - {"gain_db"})),
                 ("fader_db", float(bus.fader_db), sorted(self._PARAM_FADER - {"fader_db"})),
                 ("pan", float(bus.pan), sorted(self._PARAM_PAN - {"pan"})),
                 ("width", float(bus.width), sorted(self._PARAM_WIDTH - {"width"})),
@@ -4556,7 +4557,7 @@ class Session:
                 name: {
                     "is_aux": b.is_aux,
                     "trim_db": self._json_safe(b.trim_db),
-                    "gain_db": self._json_safe(b.gain_db),
+                    "gain_db": self._json_safe(b.fader_db),
                     "fader_db": self._json_safe(b.fader_db),
                     "pan": self._json_safe(b.pan),
                     "width": self._json_safe(b.width),
@@ -5080,17 +5081,17 @@ class Session:
                 elif okind == "bus":
                     bus_mod_send_edges.append((owner, send_dst))
 
-        for idx, route in enumerate(self.modulations):
-            _check_modulation(None, None, route, f"modulation[{idx}]")
+        for idx, mod_route in enumerate(self.modulations):
+            _check_modulation(None, None, mod_route, f"modulation[{idx}]")
         for tname, track in self.tracks.items():
-            for idx, route in enumerate(track.modulations):
+            for idx, mod_route in enumerate(track.modulations):
                 _check_modulation(
-                    "track", tname, route, f"track:{tname}.modulations[{idx}]"
+                    "track", tname, mod_route, f"track:{tname}.modulations[{idx}]"
                 )
         for bname, bus in self.buses.items():
-            for idx, route in enumerate(bus.modulations):
+            for idx, mod_route in enumerate(bus.modulations):
                 _check_modulation(
-                    "bus", bname, route, f"bus:{bname}.modulations[{idx}]"
+                    "bus", bname, mod_route, f"bus:{bname}.modulations[{idx}]"
                 )
         for tname, track in self.tracks.items():
             for idx, ac in enumerate(self._merged_clips(track)):
@@ -5131,6 +5132,7 @@ class Session:
             for b_name, bus in self.buses.items():
                 if bus.output_bus is not None and bus.output_bus != "master":
                     _add_valid_edge(b_name, str(bus.output_bus))
+                b_sends: Iterable[SendRoute]
                 try:
                     b_sends = _normalize_sends(bus.sends).values()
                 except TypeError:
@@ -5653,11 +5655,11 @@ class Session:
                     src = pre_fader_aligned if send.pre_fader else aligned
                     scaled = _apply_send_gain(src, "track", node_name, send)
                     if send.sidechain_only:
-                        cur = sidechain_trigger_accum.get(send.target)
-                        if cur is None:
-                            cur = AudioBuffer.silence(total)
-                            sidechain_trigger_accum[send.target] = cur
-                        _accum_inplace(cur, scaled)
+                        sc_cur = sidechain_trigger_accum.get(send.target)
+                        if sc_cur is None:
+                            sc_cur = AudioBuffer.silence(total)
+                            sidechain_trigger_accum[send.target] = sc_cur
+                        _accum_inplace(sc_cur, scaled)
                     elif send.target in active_buses and (
                         is_audible
                         or (audible_buses is not None and send.target not in audible_buses)
@@ -5748,11 +5750,11 @@ class Session:
                     src = bus_pre_fader if send.pre_fader else b_buf
                     scaled = _apply_send_gain(src, "bus", b_name, send)
                     if send.sidechain_only:
-                        cur = sidechain_trigger_accum.get(send.target)
-                        if cur is None:
-                            cur = AudioBuffer.silence(total)
-                            sidechain_trigger_accum[send.target] = cur
-                        _accum_inplace(cur, scaled)
+                        bus_sc_cur = sidechain_trigger_accum.get(send.target)
+                        if bus_sc_cur is None:
+                            bus_sc_cur = AudioBuffer.silence(total)
+                            sidechain_trigger_accum[send.target] = bus_sc_cur
+                        _accum_inplace(bus_sc_cur, scaled)
                     elif send.target in active_buses and (
                         b_is_audible
                         or (audible_buses is not None and send.target not in audible_buses)
@@ -5939,7 +5941,7 @@ class Session:
                 env_triggers.setdefault((okind, owner), set()).add(route.trigger)
 
         # 1. Reachable audible buses from audible_tracks.
-        audible_buses: set[str] = set()
+        audible_buses = set()
         queue: list[str] = []
         for tname in audible_tracks:
             t = self.tracks[tname]
@@ -6032,21 +6034,21 @@ class Session:
         changed = True
         while changed:
             changed = False
-            for route in self.sidechains:
-                if route.target in needed_tracks or route.target in needed_buses:
+            for sc_route in self.sidechains:
+                if sc_route.target in needed_tracks or sc_route.target in needed_buses:
                     if (
-                        route.trigger in self.tracks
-                        and not self.tracks[route.trigger].mute
-                        and route.trigger not in needed_tracks
+                        sc_route.trigger in self.tracks
+                        and not self.tracks[sc_route.trigger].mute
+                        and sc_route.trigger not in needed_tracks
                     ):
-                        needed_tracks.add(route.trigger)
+                        needed_tracks.add(sc_route.trigger)
                         changed = True
                     if (
-                        route.trigger in self.buses
-                        and not self.buses[route.trigger].mute
-                        and route.trigger not in needed_buses
+                        sc_route.trigger in self.buses
+                        and not self.buses[sc_route.trigger].mute
+                        and sc_route.trigger not in needed_buses
                     ):
-                        needed_buses.add(route.trigger)
+                        needed_buses.add(sc_route.trigger)
                         changed = True
             # Trigger-only buses need their feeding tracks/buses rendered.
             for bname in list(needed_buses):
@@ -6377,7 +6379,8 @@ class Session:
             win_buses[bname] = Bus(
                 name=b.name,
                 fx=b.fx,
-                gain_db=b.gain_db,
+                trim_db=b.trim_db,
+                fader_db=b.fader_db,
                 pan=b.pan,
                 width=b.width,
                 sends=filtered_b_sends,
@@ -7056,12 +7059,13 @@ class Session:
                     final_stem_exports[s_name] = {"wav": stems_dir / fname}
                     if use_default_wav_opts and stem_subtype == "PCM_24":
                         export_tasks.append(
-                            lambda b=stem, p=stem_path: b.save_wav(p)
+                            functools.partial(stem.save_wav, stem_path)
                         )
                     else:
                         export_tasks.append(
-                            lambda b=stem, p=stem_path: b.save_wav(
-                                p,
+                            functools.partial(
+                                stem.save_wav,
+                                stem_path,
                                 subtype=stem_subtype,
                                 clip_guard=clip_guard,
                                 dither=norm_dither,
@@ -7076,12 +7080,13 @@ class Session:
                         )
                         if use_default_wav_opts and stem_subtype == "PCM_24":
                             export_tasks.append(
-                                lambda b=b_buf, p=bus_path: b.save_wav(p)
+                                functools.partial(b_buf.save_wav, bus_path)
                             )
                         else:
                             export_tasks.append(
-                                lambda b=b_buf, p=bus_path: b.save_wav(
-                                    p,
+                                functools.partial(
+                                    b_buf.save_wav,
+                                    bus_path,
                                     subtype=stem_subtype,
                                     clip_guard=clip_guard,
                                     dither=norm_dither,
@@ -7096,12 +7101,13 @@ class Session:
                 staged_mix_files.append((tmp_mix_path, final_mix_path))
                 if use_default_wav_opts and effective_mix_subtype == "PCM_24":
                     export_tasks.append(
-                        lambda p=tmp_mix_path: mix_mastered.save_wav(p)
+                        functools.partial(mix_mastered.save_wav, tmp_mix_path)
                     )
                 else:
                     export_tasks.append(
-                        lambda p=tmp_mix_path: mix_mastered.save_wav(
-                            p,
+                        functools.partial(
+                            mix_mastered.save_wav,
+                            tmp_mix_path,
                             subtype=effective_mix_subtype,
                             clip_guard=clip_guard,
                             dither=norm_dither,
@@ -7112,8 +7118,9 @@ class Session:
                     staged_m4a = stage_path / "mix.m4a"
                     staged_mix_files.append((staged_m4a, final_m4a_path))
                     export_tasks.append(
-                        lambda p=staged_m4a: mix_mastered.save_m4a(
-                            p,
+                        functools.partial(
+                            mix_mastered.save_m4a,
+                            staged_m4a,
                             bitrate=m4a_bitrate,
                             codec=m4a_codec,
                             max_peak_dbfs=m4a_max_peak_dbfs,
@@ -7130,8 +7137,11 @@ class Session:
                         )
                         per_stem[fmt_key] = stems_dir / fname
                         export_tasks.append(
-                            lambda b=stem, p=stem_path, c=cfg, m=eff_meta: b.export(
-                                p, config=c, metadata=m
+                            functools.partial(
+                                stem.export,
+                                stem_path,
+                                config=cfg,
+                                metadata=eff_meta,
                             )
                         )
                     final_stem_exports[s_name] = per_stem
@@ -7146,8 +7156,11 @@ class Session:
                                 staged_bus_dir, fname
                             )
                             export_tasks.append(
-                                lambda b=b_buf, p=bus_path, c=cfg, m=eff_meta: b.export(
-                                    p, config=c, metadata=m
+                                functools.partial(
+                                    b_buf.export,
+                                    bus_path,
+                                    config=cfg,
+                                    metadata=eff_meta,
                                 )
                             )
 
@@ -7156,8 +7169,11 @@ class Session:
                     final_file = out_root / filename
                     staged_mix_files.append((staged_file, final_file))
                     export_tasks.append(
-                        lambda p=staged_file, c=cfg, m=eff_meta: mix_mastered.export(
-                            p, config=c, metadata=m
+                        functools.partial(
+                            mix_mastered.export,
+                            staged_file,
+                            config=cfg,
+                            metadata=eff_meta,
                         )
                     )
 

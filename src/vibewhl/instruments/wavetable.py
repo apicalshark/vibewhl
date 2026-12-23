@@ -212,8 +212,14 @@ def _apply_resonant_lowpass(
         fc_curve = fc_curve[:n]
     fc_curve = np.clip(fc_curve, 30.0, SAMPLE_RATE * 0.45)
     q_val = float(np.clip(resonance_q, 0.5, 14.0))
-    coeffs = _rbj_section_coeffs(fc_curve, 0, q_val)
-    stacked = tuple(c[np.newaxis, :] for c in coeffs)
+    b0, b1, b2, a1, a2 = _rbj_section_coeffs(fc_curve, 0, q_val)
+    stacked = (
+        b0[np.newaxis, :],
+        b1[np.newaxis, :],
+        b2[np.newaxis, :],
+        a1[np.newaxis, :],
+        a2[np.newaxis, :],
+    )
     return _timevarying_biquad_run(stereo, stacked).astype(np.float32)
 
 

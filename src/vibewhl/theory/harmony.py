@@ -1078,7 +1078,7 @@ def _candidate_voicings(
 
 
 def voice_lead(
-    chords: list[Chord | str],
+    chords: Sequence[Chord | str],
     *,
     register: tuple[int, int] = (52, 76),
     voices: int = 4,

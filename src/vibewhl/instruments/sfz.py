@@ -769,11 +769,23 @@ def _apply_sfz_filter(
     q_val = float(np.clip(0.7071 * (10.0 ** (max(0.0, resonance_db) / 20.0)), 0.5, 12.0))
 
     kind, nsec = _SFZ_FILTER_SPEC.get(fil_type.lower(), (0, 1))
-    coeffs = _rbj_section_coeffs(fc_curve, kind, q_val)
+    b0, b1, b2, a1, a2 = _rbj_section_coeffs(fc_curve, kind, q_val)
     if nsec == 2:
-        stacked = tuple(np.vstack([c, c]) for c in coeffs)
+        stacked = (
+            np.vstack([b0, b0]),
+            np.vstack([b1, b1]),
+            np.vstack([b2, b2]),
+            np.vstack([a1, a1]),
+            np.vstack([a2, a2]),
+        )
     else:
-        stacked = tuple(c[np.newaxis, :] for c in coeffs)
+        stacked = (
+            b0[np.newaxis, :],
+            b1[np.newaxis, :],
+            b2[np.newaxis, :],
+            a1[np.newaxis, :],
+            a2[np.newaxis, :],
+        )
     return _timevarying_biquad_run(seg, stacked).astype(np.float32)
 
 
@@ -1495,10 +1507,12 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                 pitched = raw
             else:
                 pkey = (region.sample, offset_48k, round(semis, 3))
-                pitched = self._pitched_cache.get(pkey)
-                if pitched is None:
+                cached_pitched = self._pitched_cache.get(pkey)
+                if cached_pitched is None:
                     pitched = self._pitch_shift_sample(raw, semis)
                     self._pitched_cache[pkey] = pitched
+                else:
+                    pitched = cached_pitched
 
             max_frames = total_samples - s_start
             if max_frames <= 0:
@@ -1886,11 +1900,11 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             out = (out * (auto["gain"] / np.float32(eff_gain))[np.newaxis, :]).astype(np.float32)
 
         if "cutoff_hz" in auto or self.cutoff_hz is not None:
-            fc_curve = (
-                auto["cutoff_hz"]
-                if "cutoff_hz" in auto
-                else np.full(total_samples, float(self.cutoff_hz), dtype=np.float32)
-            )
+            if "cutoff_hz" in auto:
+                fc_curve = auto["cutoff_hz"]
+            else:
+                assert self.cutoff_hz is not None
+                fc_curve = np.full(total_samples, float(self.cutoff_hz), dtype=np.float32)
             res_db = float(np.mean(auto["resonance_db"])) if "resonance_db" in auto else self.resonance_db
             out = _apply_sfz_filter(
                 out,

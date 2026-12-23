@@ -1669,7 +1669,7 @@ def _compress_mbc_band(band: np.ndarray, cfg: MultibandBand) -> np.ndarray:
         blk_level[:full_blocks] = head.mean(axis=0).max(axis=1)
     if rem > 0:
         tail = np.abs(band[:, full_blocks * hop :])
-        blk_level[full_blocks] = float(tail.mean(axis=0).max())
+        blk_level[full_blocks] = float(np.max(tail.mean(axis=0)))
 
     dt = hop / float(SAMPLE_RATE)
     att_c = float(np.exp(-dt / max(1e-5, cfg.attack_ms * 0.001)))

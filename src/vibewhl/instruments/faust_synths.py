@@ -1424,7 +1424,7 @@ def _preset_release_seconds(dsp_code: str, params: dict[str, float] | None = Non
 
 
 _COMPILED_PARAM_DEFAULTS_CACHE: dict[tuple[str, int], dict[str, float]] = {}
-_COMPILED_PARAM_SPECS_CACHE: dict[tuple[str, int], dict[str, dict[str, float]]] = {}
+_COMPILED_PARAM_SPECS_CACHE: dict[tuple[str, int], dict[str, ParameterSpec]] = {}
 
 
 def clear_faust_compile_cache() -> None:

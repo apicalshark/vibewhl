@@ -53,7 +53,7 @@ def _validate_start(name: str, value: float) -> float:
 class PatternClip(Clip):
     """A placed instance of a reusable Pattern (shared unless cloned by the caller)."""
 
-    pattern: Pattern | list[NoteEvent]
+    pattern: Pattern
     start_beat: float
     length_beats: float | None = None
     offset_beats: float = 0.0
@@ -67,6 +67,25 @@ class PatternClip(Clip):
     groove_amount: float = 1.0
     groove_quantize: float = 0.0
     midi_fx: MidiFXChain | None = None
+
+    if TYPE_CHECKING:
+        def __init__(
+            self,
+            pattern: Pattern | list[NoteEvent],
+            start_beat: float,
+            length_beats: float | None = None,
+            offset_beats: float = 0.0,
+            transpose: int = 0,
+            gain_db: float = 0.0,
+            mute: bool = False,
+            follow_chords: bool = False,
+            seed: int = 0,
+            track_lane: str | None = None,
+            groove: str | GrooveTemplate | None = None,
+            groove_amount: float = 1.0,
+            groove_quantize: float = 0.0,
+            midi_fx: MidiFXChain | None = None,
+        ) -> None: ...
 
     def __post_init__(self) -> None:
         self.start_beat = _validate_start("PatternClip.start_beat", self.start_beat)
@@ -849,7 +868,9 @@ def clip_summary(clip: Clip, timeline: Timeline | None = None) -> dict[str, Any]
 
 
 def _copy_clip_shifted(clip: Clip, new_start: float) -> Clip:
-    return dataclasses.replace(clip, start_beat=float(new_start))
+    if isinstance(clip, (PatternClip, AudioClip, AutomationClip)):
+        return dataclasses.replace(clip, start_beat=float(new_start))
+    raise TypeError(f"Unsupported Clip subclass: {type(clip).__name__}")
 
 
 @dataclass(frozen=True)
@@ -1047,9 +1068,18 @@ class Playlist:
     """Arrangement container: clips per Track, a Sections lane, and a Chord Lane."""
 
     clips_by_track: dict[str, list[Clip]] = field(default_factory=dict)
-    sections: SectionsLane | list[Section] = field(default_factory=SectionsLane)
-    chord_lane: ChordLane | list[ChordBlock] = field(default_factory=ChordLane)
-    key_map: KeyMap | list[KeyMarker] = field(default_factory=KeyMap)
+    sections: SectionsLane = field(default_factory=SectionsLane)
+    chord_lane: ChordLane = field(default_factory=ChordLane)
+    key_map: KeyMap = field(default_factory=KeyMap)
+
+    if TYPE_CHECKING:
+        def __init__(
+            self,
+            clips_by_track: dict[str, list[Clip]] = ...,
+            sections: SectionsLane | list[Section] = ...,
+            chord_lane: ChordLane | list[ChordBlock] = ...,
+            key_map: KeyMap | list[KeyMarker] = ...,
+        ) -> None: ...
 
     def __post_init__(self) -> None:
         if isinstance(self.sections, list):
@@ -1068,7 +1098,7 @@ class Playlist:
             DeprecationWarning,
             stacklevel=2,
         )
-        return self.chord_lane  # type: ignore[return-value]
+        return self.chord_lane
 
     @chordlane.setter
     def chordlane(self, value: ChordLane) -> None:
@@ -1139,11 +1169,11 @@ class Playlist:
             for lst in self.clips_by_track.values():
                 lst.clear()
             return removed
-        lst = self.clips_by_track.get(track_name)
-        if lst is None:
+        track_clips = self.clips_by_track.get(track_name)
+        if track_clips is None:
             return 0
-        removed = len(lst)
-        lst.clear()
+        removed = len(track_clips)
+        track_clips.clear()
         return removed
 
     def all_clips(self) -> list[tuple[str, Clip]]:
@@ -1157,35 +1187,35 @@ class Playlist:
     def add_section(
         self, name: str, start_beat: float, length_beats: float, *, mute: bool = False
     ) -> Section:
-        return self.sections.add_section(name, start_beat, length_beats, mute=mute)  # type: ignore[attr-defined]
+        return self.sections.add_section(name, start_beat, length_beats, mute=mute)
 
     def add_chord(
         self, start_beat: float, chord: Chord | str, duration_beats: float
     ) -> ChordBlock:
-        return self.chord_lane.add_chord(start_beat, chord, duration_beats)  # type: ignore[attr-defined]
+        return self.chord_lane.add_chord(start_beat, chord, duration_beats)
 
     def chord_at(self, beat: float) -> Chord | None:
-        return self.chord_lane.chord_at(beat)  # type: ignore[attr-defined]
+        return self.chord_lane.chord_at(beat)
 
     def add_key_marker(
         self, start_beat: float, tonic: str, mode: str = "major", *, label: str = ""
     ) -> KeyMarker:
-        return self.key_map.add(start_beat, tonic, mode, label=label)  # type: ignore[attr-defined]
+        return self.key_map.add(start_beat, tonic, mode, label=label)
 
     def key_at(self, beat: float) -> Key | None:
-        return self.key_map.key_at(beat)  # type: ignore[attr-defined]
+        return self.key_map.key_at(beat)
 
     def mute_section(self, name: str, mute: bool = True) -> Section:
-        return self.sections.mute_section(name, mute=mute)  # type: ignore[attr-defined]
+        return self.sections.mute_section(name, mute=mute)
 
     def remove_section(self, name: str, *, remove_clips: bool = False) -> Section:
         """Remove and return the named Section; optionally drop clips/chords in its beat range."""
-        sec = self.sections.remove_section(name)  # type: ignore[attr-defined]
+        sec = self.sections.remove_section(name)
         if remove_clips:
             lo, hi = float(sec.start_beat), float(sec.end_beat)
             for clips in self.clips_by_track.values():
                 clips[:] = [c for c in clips if not (lo <= float(c.start_beat) < hi)]
-            chord_lane: ChordLane = self.chord_lane  # type: ignore[assignment]
+            chord_lane = self.chord_lane
             chord_lane.blocks = [
                 b for b in chord_lane.blocks if not (lo <= b.start_beat < hi)
             ]
@@ -1193,7 +1223,7 @@ class Playlist:
 
     def remove_chord(self, chord: ChordBlock | float) -> ChordBlock:
         """Remove and return a ChordBlock from the ChordLane."""
-        return self.chord_lane.remove_chord(chord)  # type: ignore[attr-defined]
+        return self.chord_lane.remove_chord(chord)
 
     def duplicate_section(
         self, name: str, *, new_name: str | None = None, at_beat: float | None = None
@@ -1302,7 +1332,7 @@ class Playlist:
         ws, we = float(start_beat), float(end_beat)
         if we <= ws:
             raise ValueError(f"slice_range requires end > start, got [{ws}, {we})")
-        out = Playlist(sections=self.sections.slice_range(ws, we))  # type: ignore[attr-defined]
+        out = Playlist(sections=self.sections.slice_range(ws, we))
         for track, clips in self.clips_by_track.items():
             for clip in clips:
                 if clip.mute:
@@ -1446,12 +1476,12 @@ class Playlist:
                             length_beats=hi - lo,
                         ),
                     )
-        chord_lane: ChordLane = self.chord_lane  # type: ignore[assignment]
+        chord_lane = self.chord_lane
         for b in chord_lane.blocks:
             lo, hi = max(b.start_beat, ws), min(b.end_beat, we)
             if hi > lo:
-                out.chord_lane.add_chord(lo - ws, b.chord, hi - lo)  # type: ignore[attr-defined]
-        key_map: KeyMap = self.key_map  # type: ignore[assignment]
+                out.chord_lane.add_chord(lo - ws, b.chord, hi - lo)
+        key_map = self.key_map
         if key_map.markers:
             active_at_ws = key_map.key_at(ws)
             has_exact_ws = any(abs(m.start_beat - ws) <= 1e-9 for m in key_map.markers)
@@ -1461,10 +1491,10 @@ class Playlist:
                     active_at_ws.tonic,
                     active_at_ws.mode,
                     tuning=active_at_ws.tuning,
-                )  # type: ignore[attr-defined]
+                )
             for m in key_map.markers:
                 if ws - 1e-9 <= m.start_beat < we:
-                    out.key_map.add(  # type: ignore[attr-defined]
+                    out.key_map.add(
                         max(0.0, m.start_beat - ws),
                         m.tonic,
                         m.mode,
@@ -1490,7 +1520,7 @@ class Playlist:
         ]
         buf = AudioBuffer.silence(total_samples)
         for clip in use:
-            if clip.mute or self.sections.is_muted_at(float(clip.start_beat)):  # type: ignore[attr-defined]
+            if clip.mute or self.sections.is_muted_at(float(clip.start_beat)):
                 continue
             seg = clip.render_segment(timeline)
             buf = buf.mix(

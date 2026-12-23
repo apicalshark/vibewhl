@@ -12,10 +12,13 @@ from __future__ import annotations
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from vibewhl.instruments._faust_stereo import FAUST_MS_WIDEN_DEF
 from vibewhl.instruments.faust_synths import Synth
+
+if TYPE_CHECKING:
+    from vibewhl.core.presets import Preset
 
 # ---------------------------------------------------------------------------
 # Topology DSP cache (maps immutable topology tuple -> generated Faust DSP)
@@ -790,8 +793,23 @@ class SubtractiveSynth(_ParameterizedFaustSynth):
         )
 
     @classmethod
-    def from_preset(cls, preset: str, **overrides: Any) -> SubtractiveSynth:
+    def from_preset(
+        cls,
+        preset: str | Preset,
+        *,
+        allow_custom_dsp: bool = False,
+        **overrides: Any,
+    ) -> SubtractiveSynth:
         """Instantiate a `SubtractiveSynth` from a curated starter preset with optional overrides."""
+        if not isinstance(preset, str):
+            preset_name = preset.instrument or preset.name
+            if preset_name not in SUBTRACTIVE_PRESETS:
+                valid = ", ".join(sorted(SUBTRACTIVE_PRESETS))
+                raise ValueError(
+                    f"Unknown SubtractiveSynth preset '{preset_name}'. Available: {valid}"
+                )
+            kwargs = {**SUBTRACTIVE_PRESETS[preset_name], **dict(preset.params), **overrides}
+            return cls(**kwargs)
         if preset not in SUBTRACTIVE_PRESETS:
             valid = ", ".join(sorted(SUBTRACTIVE_PRESETS))
             raise ValueError(f"Unknown SubtractiveSynth preset '{preset}'. Available: {valid}")
@@ -1256,8 +1274,21 @@ class FMSynth(_ParameterizedFaustSynth):
         )
 
     @classmethod
-    def from_preset(cls, preset: str, **overrides: Any) -> FMSynth:
+    def from_preset(
+        cls,
+        preset: str | Preset,
+        *,
+        allow_custom_dsp: bool = False,
+        **overrides: Any,
+    ) -> FMSynth:
         """Instantiate an `FMSynth` from a curated starter preset with optional overrides."""
+        if not isinstance(preset, str):
+            preset_name = preset.instrument or preset.name
+            if preset_name not in FM_PRESETS:
+                valid = ", ".join(sorted(FM_PRESETS))
+                raise ValueError(f"Unknown FMSynth preset '{preset_name}'. Available: {valid}")
+            kwargs = {**FM_PRESETS[preset_name], **dict(preset.params), **overrides}
+            return cls(**kwargs)
         if preset not in FM_PRESETS:
             valid = ", ".join(sorted(FM_PRESETS))
             raise ValueError(f"Unknown FMSynth preset '{preset}'. Available: {valid}")
@@ -1540,8 +1571,21 @@ class DrawbarOrgan(_ParameterizedFaustSynth):
         )
 
     @classmethod
-    def from_preset(cls, preset: str, **overrides: Any) -> DrawbarOrgan:
+    def from_preset(
+        cls,
+        preset: str | Preset,
+        *,
+        allow_custom_dsp: bool = False,
+        **overrides: Any,
+    ) -> DrawbarOrgan:
         """Instantiate a `DrawbarOrgan` from a curated starter preset with optional overrides."""
+        if not isinstance(preset, str):
+            preset_name = preset.instrument or preset.name
+            if preset_name not in ORGAN_PRESETS:
+                valid = ", ".join(sorted(ORGAN_PRESETS))
+                raise ValueError(f"Unknown DrawbarOrgan preset '{preset_name}'. Available: {valid}")
+            kwargs = {**ORGAN_PRESETS[preset_name], **dict(preset.params), **overrides}
+            return cls(**kwargs)
         if preset not in ORGAN_PRESETS:
             valid = ", ".join(sorted(ORGAN_PRESETS))
             raise ValueError(f"Unknown DrawbarOrgan preset '{preset}'. Available: {valid}")

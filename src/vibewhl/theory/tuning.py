@@ -563,7 +563,8 @@ class TuningSystem:
             if self._midi_to_degree_offset(candidate) is not None:
                 dist = abs(candidate - midi_note)
                 if (
-                    best_dist is None
+                    best is None
+                    or best_dist is None
                     or dist < best_dist
                     or (dist == best_dist and candidate < best)
                 ):

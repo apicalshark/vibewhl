@@ -2608,12 +2608,12 @@ def summarize_asset_plan(
     assets_dir: Path,
     dry_run: bool,
     genre: str | None = None,
-) -> dict[str, object]:
+) -> dict[str, Any]:
     """Summarize planned or fetched asset items into a structured JSON payload."""
     download_items = [item for item in items if item.will_download]
     all_expected_dl = all(item.expected_download_bytes is not None for item in download_items)
     all_expected_unpacked = all(item.expected_unpacked_bytes is not None for item in download_items)
-    payload: dict[str, object] = {
+    payload: dict[str, Any] = {
         "dry_run": dry_run,
         "assets_dir": str(assets_dir),
         "item_count": len(items),

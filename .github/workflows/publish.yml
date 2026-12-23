@@ -45,6 +45,9 @@ jobs:
       - name: Run Ruff
         run: uv run --no-sync ruff check src tests
 
+      - name: Run mypy
+        run: uv run --no-sync mypy src/vibewhl
+
       - name: Run pytest
         env:
           OMP_NUM_THREADS: "1"
