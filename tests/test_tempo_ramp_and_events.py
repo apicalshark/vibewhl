@@ -202,10 +202,11 @@ def test_soundfont_meltysynth_sends_bank_select_before_program_change(tmp_path: 
     notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100, channel=0)]
 
     with patch("vibewhl.instruments.soundfont.ms.Synthesizer", _FakeSynth):
-        # Test banks={0: 1} without explicit programs
+        # Test banks={0: 1} without explicit programs (CC0 MSB + CC32 LSB + Program Change)
         sf.render(notes, timeline=tl, duration_beats=1.0, banks={0: 1})
-        assert recorded_midi[:2] == [
-            (0, 0xB0, 0x00, 1),  # CC0 Bank Select = 1
+        assert recorded_midi[:3] == [
+            (0, 0xB0, 0x00, 1),  # CC0 Bank Select MSB = 1
+            (0, 0xB0, 0x20, 0),  # CC32 Bank Select LSB = 0
             (0, 0xC0, 0, 0),     # Program Change = 0
         ]
 
@@ -220,8 +221,10 @@ def test_soundfont_meltysynth_sends_bank_select_before_program_change(tmp_path: 
         )
         assert recorded_midi == [
             (0, 0xB0, 0x00, 2),
+            (0, 0xB0, 0x20, 0),
             (0, 0xC0, 5, 0),
             (9, 0xB0, 0x00, 0),  # 128 - 128 = 0 because MeltySynth adds 128 on percussion ch 9
+            (9, 0xB0, 0x20, 0),
             (9, 0xC0, 0, 0),
         ]
 
@@ -237,18 +240,21 @@ def test_render_instrument_notes_warns_and_strict_mode() -> None:
     pbs = [PitchBendEvent(semitones=1.0, beat=0.25)]
     auto = {"cutoff_hz": np.full(SAMPLE_RATE, 1000.0, dtype=np.float32)}
 
-    # Non-empty cc_events on SampleInstrument emits UserWarning naming class & param
-    with pytest.warns(UserWarning, match=r"SampleInstrument.*cc_events"):
-        render_instrument_notes(sampler, notes, tl, total_beats=1.0, cc_events=cc)
+    class _MinimalInstrument:
+        def render(self, notes, *, timeline=None, duration_beats=None):
+            n = max(1, round((duration_beats or 1.0) * 60.0 / (timeline.bpm if timeline else 120.0) * SAMPLE_RATE))
+            return AudioBuffer(np.zeros((2, n), dtype=np.float32))
 
-    # Non-empty cc_events on DrumKit emits UserWarning naming class & param
-    with pytest.warns(UserWarning, match=r"DrumKit.*cc_events"):
-        render_instrument_notes(kit, notes, tl, total_beats=1.0, cc_events=cc)
+    minimal = _MinimalInstrument()
+
+    # Non-empty cc_events on an instrument without cc_events support emits UserWarning
+    with pytest.warns(UserWarning, match=r"_MinimalInstrument.*cc_events"):
+        render_instrument_notes(minimal, notes, tl, total_beats=1.0, cc_events=cc)
 
     # Multiple unsupported expressive args all named in warning
-    with pytest.warns(UserWarning, match=r"SampleInstrument.*cc_events.*pitch_bends.*param_automation"):
+    with pytest.warns(UserWarning, match=r"_MinimalInstrument.*cc_events.*pitch_bends.*param_automation"):
         render_instrument_notes(
-            sampler,
+            minimal,
             notes,
             tl,
             total_beats=1.0,
@@ -260,6 +266,15 @@ def test_render_instrument_notes_warns_and_strict_mode() -> None:
     # Empty or None expressive args must NOT emit any warning
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
+        render_instrument_notes(
+            minimal,
+            notes,
+            tl,
+            total_beats=1.0,
+            cc_events=[],
+            pitch_bends=[],
+            param_automation={},
+        )
         render_instrument_notes(
             sampler,
             notes,
@@ -281,18 +296,18 @@ def test_render_instrument_notes_warns_and_strict_mode() -> None:
     assert len(caught) == 0
 
     # strict_events=True raises ValueError instead of warning
-    with pytest.raises(ValueError, match=r"SampleInstrument.*cc_events"):
+    with pytest.raises(ValueError, match=r"_MinimalInstrument.*cc_events"):
         render_instrument_notes(
-            sampler,
+            minimal,
             notes,
             tl,
             total_beats=1.0,
             cc_events=cc,
             strict_events=True,
         )
-    with pytest.raises(ValueError, match=r"DrumKit.*pitch_bends"):
+    with pytest.raises(ValueError, match=r"_MinimalInstrument.*pitch_bends"):
         render_instrument_notes(
-            kit,
+            minimal,
             notes,
             tl,
             total_beats=1.0,

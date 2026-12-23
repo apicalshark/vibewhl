@@ -253,7 +253,7 @@ def test_list_targets_resolves_every_canonical_and_alias_target() -> None:
     assert target_map["lead.synth:cutoff"]["base"] == pytest.approx(2200.0)
 
     assert "bus:hall.gain_db" in target_map
-    assert "bus:hall.fader_db" not in target_map  # fader is track-only
+    assert "bus:hall.fader_db" in target_map  # unified fader_db on both Track and Bus (PR #57/#91)
     assert "bus:drums.send:hall" in target_map
     assert "bus:drums.fx:0.cutoff_hz" in target_map
     assert "master.fx:0.gain_db" in target_map
@@ -273,7 +273,7 @@ def test_list_targets_resolves_every_canonical_and_alias_target() -> None:
     alias_map = {item["target"]: item for item in targets_with_aliases}
     assert "cutoff" in alias_map["lead.fx:0.cutoff_hz"]["aliases"]
     assert "freq" in alias_map["lead.fx:0.cutoff_hz"]["aliases"]
-    assert "volume" in alias_map["lead.gain_db"]["aliases"]
+    assert "volume" in alias_map["lead.fader_db"]["aliases"]
     assert "fader" in alias_map["lead.fader_db"]["aliases"]
     assert "stereo_width" in alias_map["lead.width"]["aliases"]
 

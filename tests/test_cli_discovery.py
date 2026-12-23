@@ -167,7 +167,7 @@ def test_cli_banks_filters_json_and_errors(tmp_path: Path) -> None:
     assert res_piano.exit_code == 0, res_piano.output
     piano_data = json.loads(res_piano.output)
     assert piano_data
-    assert all("piano" in f"{k} {v['license']} {v['version']}".lower() for k, v in piano_data.items())
+    assert all("piano" in f"{k} {json.dumps(v)}".lower() for k, v in piano_data.items())
 
     # --ready-only with downloadable sf2 in empty dir -> 0 matches
     res_empty = runner.invoke(app, ["banks", "--dir", str(tmp_path), "--kind", "sf2", "--ready-only"])

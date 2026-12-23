@@ -369,10 +369,11 @@ def apply_soft_clipper(
     return AudioBuffer(cleaned).pad_or_trim(buf.num_samples)
 
 
-def build_master_look_chain(look: str | MasterLook) -> FXChain:
+def build_master_look_chain(look: str | MasterLook, *, oversample: int = 4) -> FXChain:
     """Convert any ``MasterLook`` preset into a standard, editable ``FXChain``."""
     from vibewhl.fx.chain import FXChain
 
+    factor = validate_oversample(oversample)
     look_obj = resolve_master_look(look)
     if look_obj is None:
         raise ValueError("build_master_look_chain requires a valid MasterLook name or instance")
@@ -408,7 +409,7 @@ def build_master_look_chain(look: str | MasterLook) -> FXChain:
         ratio_mid=look_obj.mb_ratio_mid,
         ratio_hi=look_obj.mb_ratio_hi,
     )
-    chain.tape_warmth(warmth=look_obj.tape_warmth)
+    chain.tape_warmth(warmth=look_obj.tape_warmth, oversample=factor)
     chain.stereo_width(width=look_obj.stereo_width, mono_below_hz=120.0)
     return chain
 
@@ -457,7 +458,7 @@ def _apply_master_look(
     validate_oversample(oversample)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
-    return build_master_look_chain(look).process(buf).pad_or_trim(buf.num_samples)
+    return build_master_look_chain(look, oversample=oversample).process(buf).pad_or_trim(buf.num_samples)
 
 
 def _oversampled_soft_clip(

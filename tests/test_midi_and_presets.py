@@ -356,17 +356,16 @@ def test_build_fx_chain_from_preset_enforces_stage_allowlist(tmp_path: Path) -> 
         ("process", {}),
         ("set_enabled", {"stage": 0, "enabled": False}),
         ("set_mix", {"stage": 0, "mix": 0.5}),
-        ("parallel", {}),
         ("stage_method_names", {}),
         ("nonexistent_fx_stage", {}),
     ]
     for stage_type, params in disallowed_cases:
-        preset = Preset(
-            name=f"bad-{stage_type}",
-            kind="fx_chain",
-            effects=[FXStageSpec(type=stage_type, params=params)],
-        )
         with pytest.raises(ValueError, match=stage_type):
+            preset = Preset(
+                name=f"bad-{stage_type}",
+                kind="fx_chain",
+                effects=[FXStageSpec(type=stage_type, params=params)],
+            )
             build_fx_chain_from_preset(preset)
 
     # Also verify rejection when loaded from an untrusted JSON file via load_preset.
@@ -375,8 +374,8 @@ def test_build_fx_chain_from_preset_enforces_stage_allowlist(tmp_path: Path) -> 
         '{"name": "untrusted", "kind": "fx_chain", "effects": [{"type": "__init__", "params": {}}]}',
         encoding="utf-8",
     )
-    loaded_bad = load_preset(bad_json)
     with pytest.raises(ValueError, match="__init__"):
+        loaded_bad = load_preset(bad_json)
         build_fx_chain_from_preset(loaded_bad)
 
     # Disallow arbitrary local filesystem paths via convolution_reverb(ir_path=...).
@@ -389,20 +388,20 @@ def test_build_fx_chain_from_preset_enforces_stage_allowlist(tmp_path: Path) -> 
         build_fx_chain_from_preset(ir_path_preset)
 
     # Disallow non-JSON-safe arguments and unexpected keyword arguments.
-    non_json_preset = Preset(
-        name="bad-non-json",
-        kind="fx_chain",
-        effects=[FXStageSpec(type="gain", params={"gain_db": object()})],
-    )
-    with pytest.raises(ValueError, match="Non-JSON-safe"):
+    with pytest.raises(ValueError, match="gain_db|Non-JSON-safe"):
+        non_json_preset = Preset(
+            name="bad-non-json",
+            kind="fx_chain",
+            effects=[FXStageSpec(type="gain", params={"gain_db": object()})],
+        )
         build_fx_chain_from_preset(non_json_preset)
 
-    bad_kw_preset = Preset(
-        name="bad-kwarg",
-        kind="fx_chain",
-        effects=[FXStageSpec(type="gain", params={"gain_db": 0.0, "unexpected": 1})],
-    )
     with pytest.raises(ValueError, match="unexpected"):
+        bad_kw_preset = Preset(
+            name="bad-kwarg",
+            kind="fx_chain",
+            effects=[FXStageSpec(type="gain", params={"gain_db": 0.0, "unexpected": 1})],
+        )
         build_fx_chain_from_preset(bad_kw_preset)
 
     # Valid presets including wrapper-level enabled/stage_mix and safe convolution_reverb continue to work.

@@ -329,13 +329,17 @@ def test_dither_pcm24_determinism_float_skip_and_session_export(tmp_path: Path) 
     assert p1.read_bytes() == p2.read_bytes()
     assert p1.read_bytes() != p3.read_bytes()
 
-    # Floating-point subtypes automatically skip dither
+    # Floating-point subtypes automatically skip dither (compare decoded audio,
+    # since libsndfile embeds a 1-second wall-clock timestamp in FLOAT/DOUBLE PEAK chunks).
     for fp_sub in ("FLOAT", "DOUBLE"):
         pf_none = src.save_wav(tmp_path / f"{fp_sub}_none.wav", subtype=fp_sub, dither="none")
         pf_tpdf = src.save_wav(
             tmp_path / f"{fp_sub}_tpdf.wav", subtype=fp_sub, dither="tpdf", dither_seed=42
         )
-        assert pf_none.read_bytes() == pf_tpdf.read_bytes()
+        arr_none, sr_none = sf.read(str(pf_none), dtype="float64")
+        arr_tpdf, sr_tpdf = sf.read(str(pf_tpdf), dtype="float64")
+        assert sr_none == sr_tpdf
+        assert np.array_equal(arr_none, arr_tpdf)
 
     # Invalid dither mode fails fast
     with pytest.raises(ValueError, match="Unknown dither mode"):

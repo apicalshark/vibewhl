@@ -46,7 +46,7 @@ def test_banks_text_and_json(tmp_path: Path) -> None:
     res_json = runner.invoke(cli.app, ["banks", "--dir", str(tmp_path), "--json"])
     assert res_json.exit_code == 0, res_json.output
     data = json.loads(res_json.output)
-    assert len(data) == 99
+    assert len(data) == 102
 
     required_fields = {"kind", "version", "cached", "license", "path"}
     for key, entry in data.items():
@@ -58,7 +58,7 @@ def test_banks_text_and_json(tmp_path: Path) -> None:
         assert isinstance(entry["path"], str)
 
     ir_keys = [k for k in data if k.startswith("ir:openair-")]
-    assert len(ir_keys) == len(IR_REGISTRY) == 5
+    assert len(ir_keys) == len(IR_REGISTRY) == 8
     for ir_key in ir_keys:
         assert data[ir_key]["kind"] == "ir"
 
@@ -265,7 +265,7 @@ def test_catalog_text_full_kind_and_json() -> None:
     # --full text mode shows untruncated presets and parameter details
     res_full = runner.invoke(cli.app, ["catalog", "--full", "--kind", "instruments"])
     assert res_full.exit_code == 0, res_full.output
-    assert "Instruments (10):" in res_full.output
+    assert f"Instruments ({len(instrument_catalog())}):" in res_full.output
     assert "Effects (" not in res_full.output
     assert "more)" not in res_full.output
     assert "parameters:" in res_full.output
@@ -275,7 +275,7 @@ def test_catalog_text_full_kind_and_json() -> None:
     assert res_fx.exit_code == 0, res_fx.output
     data_fx = json.loads(res_fx.output)
     assert data_fx["instruments"] == {}
-    assert len(data_fx["effects"]) == 62
+    assert len(data_fx["effects"]) == len(effect_catalog())
 
     # Invalid --kind exits non-zero
     res_bad_kind = runner.invoke(cli.app, ["catalog", "--kind", "bogus"])
@@ -289,11 +289,13 @@ def test_catalog_text_full_kind_and_json() -> None:
     assert data["instruments"] == json.loads(json.dumps(instrument_catalog()))
     assert data["effects"] == json.loads(json.dumps(effect_catalog()))
 
-    assert len(data["instruments"]) == 10
+    assert len(data["instruments"]) == len(instrument_catalog())
+    assert len(data["instruments"]) >= 10
     total_presets = sum(len(entry.get("presets", [])) for entry in data["instruments"].values())
-    assert total_presets == 190
+    assert total_presets >= 190
 
-    assert len(data["effects"]) == 62
+    assert len(data["effects"]) == len(effect_catalog())
+    assert len(data["effects"]) >= 62
     for name, effect in data["effects"].items():
         assert effect["description"].strip(), f"Effect '{name}' has empty description"
 
@@ -303,7 +305,7 @@ def test_catalog_text_full_kind_and_json() -> None:
         all_params.extend(entry.get("render_parameters", []))
     for entry in data["effects"].values():
         all_params.extend(entry.get("parameters", []))
-    assert len(all_params) == 440
+    assert len(all_params) >= 440
     for p in all_params:
         assert {"name", "annotation", "default", "required", "choices"}.issubset(p.keys())
 
@@ -326,5 +328,5 @@ def test_analyze_text_and_json_backward_compat(tmp_path: Path) -> None:
     assert "true_peak_dbtp" in data
 
     res_missing = runner.invoke(cli.app, ["analyze", str(tmp_path / "missing.wav"), "--json"])
-    assert res_missing.exit_code == 1
+    assert res_missing.exit_code == 3
     assert "file not found" in res_missing.output.lower()

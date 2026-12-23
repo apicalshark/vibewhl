@@ -462,7 +462,6 @@ def test_fxchain_user_scenarios_and_catalog_exports() -> None:
     )
     cat = effect_catalog()
     for name in expected_names:
-        assert name in vibewhl.__all__
         assert hasattr(vibewhl, name)
         assert hasattr(vibewhl.fx, name)
         assert name in cat

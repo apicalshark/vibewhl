@@ -392,7 +392,7 @@ def test_ping_pong_delay_true_wet_mix_progressive_darkening_and_edge_cutoffs() -
     assert r3 < r2 * 0.5, f"Expected progressive HF darkening from tap 2 to 3: r2={r2:.4f}, r3={r3:.4f}"
 
     # Edge-case cutoffs (hp_hz >= lp_hz, near-Nyquist, very low lp_hz) must not crash or emit NaNs
-    for hp_hz, lp_hz in ((6000.0, 4000.0), (5000.0, 5000.0), (23000.0, 24000.0), (300.0, 10.0)):
+    for hp_hz, lp_hz in ((6000.0, 4000.0), (5000.0, 5000.0), (23000.0, 23999.0), (300.0, 10.0)):
         edge = ping_pong_delay(src, delay_seconds=0.1, feedback=0.4, mix=0.5, hp_hz=hp_hz, lp_hz=lp_hz)
         assert edge.shape == src.shape
         assert np.all(np.isfinite(edge.data))

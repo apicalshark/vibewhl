@@ -134,14 +134,22 @@ def test_session_render_fails_fast_on_invalid_routing(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match=r"Sidechain trigger 'kic'.*Did you mean:.*'kick'"):
         s_sc_trig.render(tmp_path / "bad_sc_trig")
 
-    # 6. Track-level sidechain triggered by a bus is rejected (tracks render before buses)
+    # 6. Track-level sidechain triggered by an upstream bus is supported in the unified DAG (PR #91),
+    # while a cyclic bus->track->bus sidechain is rejected.
     s_sc_bus = Session(bpm=120.0, bars=0.25)
     s_sc_bus.add_bus("drums")
     s_sc_bus.add_track("kick", buf, bus="drums")
     s_sc_bus.add_track("bass", buf)
     s_sc_bus.add_sidechain(target="bass", trigger="drums")
-    with pytest.raises(ValueError, match=r"cannot be triggered by bus 'drums'"):
-        s_sc_bus.render(tmp_path / "track_sc_from_bus")
+    res_bus_sc = s_sc_bus.render(tmp_path / "track_sc_from_bus")
+    assert res_bus_sc.mix_path.exists()
+
+    s_sc_cycle = Session(bpm=120.0, bars=0.25)
+    s_sc_cycle.add_bus("drums")
+    s_sc_cycle.add_track("kick", buf, bus="drums")
+    s_sc_cycle.add_sidechain(target="kick", trigger="drums")
+    with pytest.raises(ValueError, match=r"cycle"):
+        s_sc_cycle.render(tmp_path / "track_sc_bus_cycle")
 
 
 def test_session_sidechain_allows_muted_or_non_soloed_tracks_and_bus_send_master(

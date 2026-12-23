@@ -70,9 +70,11 @@ def test_canonical_mix_aliases_and_legacy_parity() -> None:
     conv_mix_half = convolve_reverb(dry, preset="tight_room", mix=0.35)
     conv_leg_half = convolve_reverb(dry, preset="tight_room", wet=0.35, dry=0.65)
     assert np.allclose(conv_mix_half.data, conv_leg_half.data, atol=1e-6)
-    # Clamping outside [0.0, 1.0]
-    assert np.array_equal(convolve_reverb(dry, preset="tight_room", mix=-0.5).data, dry.data)
-    assert np.allclose(convolve_reverb(dry, preset="tight_room", mix=1.5).data, conv_mix_1.data, atol=1e-6)
+    # Out-of-range mix values are rejected eagerly by PR #58 validation
+    with pytest.raises(ValueError, match="mix"):
+        convolve_reverb(dry, preset="tight_room", mix=-0.5)
+    with pytest.raises(ValueError, match="mix"):
+        convolve_reverb(dry, preset="tight_room", mix=1.5)
 
     # FXChain.convolution_reverb
     assert np.array_equal(FXChain().convolution_reverb("tight_room", mix=0.0).process(dry).data, dry.data)
@@ -118,9 +120,8 @@ def test_canonical_mix_aliases_and_legacy_parity() -> None:
     rev_leg_one = FXChain().reverb(room_size=0.7, wet_level=1.0, dry_level=0.0)
     assert np.allclose(rev_one.process(dry).data, rev_leg_one.process(dry).data, atol=1e-6)
 
-    rev_clamped = FXChain().reverb(room_size=0.7, mix=2.0)
-    assert rev_clamped[0].processor.wet_level == pytest.approx(1.0)
-    assert rev_clamped[0].processor.dry_level == pytest.approx(0.0)
+    with pytest.raises(ValueError, match="mix"):
+        FXChain().reverb(room_size=0.7, mix=2.0)
 
     # lomm & FXChain.lomm
     assert np.array_equal(lomm(dry, mix=0.0).data, dry.data)
@@ -205,27 +206,31 @@ def test_fxchain_remove_reorder_bypass_and_modulation_sync() -> None:
     assert chain.get_stage("distortion").enabled is True
     assert len(chain) == 4
 
-    # Remove stage ("chorus" at index 1): drops chorus modulation, shifts peak_eq (2->1) and distortion (3->2)
+    def _stage_idx(m: dict) -> int:
+        st = m["stage"]
+        return st if isinstance(st, int) else chain.stages.index(st)
+
+    # Remove stage ("chorus" at index 1): returns removed FXStage, drops chorus modulation, shifts peak_eq (2->1) and distortion (3->2)
     ret = chain.remove_stage("chorus")
-    assert ret is chain
+    assert ret.name == "chorus"
     assert [st.name for st in chain.stages] == ["gain", "peak_eq", "distortion"]
-    mod_map = {(m["stage"], m["param"]) for m in chain._param_modulations}
+    mod_map = {(_stage_idx(m), m["param"]) for m in chain._param_modulations}
     assert mod_map == {(0, "gain_db"), (1, "gain_db"), (2, "drive_db")}
 
     # Reorder backward: move peak_eq (1) -> 0: [peak_eq(0), gain(1), distortion(2)]
     ret = chain.reorder_stage("peak_eq", 0)
     assert ret is chain
     assert [st.name for st in chain.stages] == ["peak_eq", "gain", "distortion"]
-    mod_map = {(m["stage"], m["param"]) for m in chain._param_modulations}
+    mod_map = {(_stage_idx(m), m["param"]) for m in chain._param_modulations}
     assert mod_map == {(0, "gain_db"), (1, "gain_db"), (2, "drive_db")}
     # Verify modulation sources followed their stages (peak_eq has depth 2.0 at index 0, gain has depth 3.0 at index 1)
-    depths_by_stage = {m["stage"]: m["depth"] for m in chain._param_modulations}
+    depths_by_stage = {_stage_idx(m): m["depth"] for m in chain._param_modulations}
     assert depths_by_stage == {0: 2.0, 1: 3.0, 2: 4.0}
 
     # Reorder forward with negative index: move peak_eq (0) -> -1 (index 2): [gain(0), distortion(1), peak_eq(2)]
     chain.reorder_stage(0, -1)
     assert [st.name for st in chain.stages] == ["gain", "distortion", "peak_eq"]
-    depths_by_stage = {m["stage"]: m["depth"] for m in chain._param_modulations}
+    depths_by_stage = {_stage_idx(m): m["depth"] for m in chain._param_modulations}
     assert depths_by_stage == {0: 3.0, 1: 4.0, 2: 2.0}
 
     # Compiled curves and process execute cleanly without index errors

@@ -321,8 +321,10 @@ def _build_chain_from_specs(specs: list[FXStageSpec], preset_name: str) -> FXCha
                 f"in preset '{preset_name}': {exc}"
             ) from exc
         for slot in chain.stages[before:]:
-            slot.enabled = bool(stage.enabled)
-            slot.mix = float(stage.mix)
+            if "enabled" not in params:
+                slot.enabled = bool(stage.enabled)
+            if "stage_mix" not in params:
+                slot.mix = float(stage.mix)
     return chain
 
 

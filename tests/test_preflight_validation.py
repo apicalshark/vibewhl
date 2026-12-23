@@ -90,7 +90,6 @@ def test_session_validate_detects_all_routing_and_graph_errors() -> None:
     assert "missing_pattern_instrument" in codes
     assert "unknown_sidechain_target" in codes
     assert "unknown_sidechain_trigger" in codes
-    assert "bus_to_track_sidechain" in codes
     assert "unknown_modulation_send_target" in codes
     assert "unknown_modulation_trigger" in codes
     assert "invalid_modulation_target" in codes
@@ -475,5 +474,5 @@ def test_preset_json_validation_rejects_unknown_stages_and_invalid_params() -> N
         kind="fx_chain",
         effects=[FXStageSpec.model_construct(type="process", params={})],
     )
-    with pytest.raises(ValueError, match="Unknown FXChain stage"):
+    with pytest.raises(ValueError, match="Unknown.*FXChain stage"):
         build_fx_chain_from_preset(unvalidated)

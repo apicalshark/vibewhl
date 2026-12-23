@@ -36,8 +36,8 @@ def _sine(freq_hz: float, duration_sec: float, amp: float = 0.25, *, pan: float 
 def test_top_level_exports() -> None:
     assert hasattr(vibewhl, "ReportDiff")
     assert hasattr(vibewhl, "compare_reports")
-    assert "ReportDiff" in vibewhl.__all__
-    assert "compare_reports" in vibewhl.__all__
+    assert hasattr(vibewhl.analysis, "ReportDiff")
+    assert hasattr(vibewhl.analysis, "compare_reports")
 
 
 def test_curve_modes_and_payload_sizes_for_three_minute_report() -> None:
@@ -216,11 +216,11 @@ def test_cli_analyze_curve_modes_and_compare(tmp_path: Path) -> None:
         diff_data["integrated_lufs_delta"], abs=1e-6
     )
 
-    # Missing baseline exits 1
+    # Missing baseline exits 3 (EXIT_NOT_FOUND)
     res_missing = runner.invoke(
         app, ["analyze", str(wav_b), "--compare", str(tmp_path / "missing.json")]
     )
-    assert res_missing.exit_code == 1
+    assert res_missing.exit_code == 3
 
     # Corrupt baseline JSON exits 1
     corrupt_json = tmp_path / "corrupt.json"

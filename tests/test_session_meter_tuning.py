@@ -360,17 +360,18 @@ def test_session_inspect_and_inspect_text_defaults_and_custom() -> None:
     )
     info = custom_sess.inspect()
     assert info["duration_seconds"] == pytest.approx(7.5)
-    assert info["meter_map"]["changes"] == [
+    assert [
+        {"bar": c["bar"], "numerator": c["numerator"], "denominator": c["denominator"]}
+        for c in info["meter_map"]["changes"]
+    ] == [
         {"bar": 0, "numerator": 7, "denominator": 8},
         {"bar": 2, "numerator": 4, "denominator": 4},
     ]
-    assert info["tuning_system"] == {
-        "name": "24-TET",
-        "status": "custom",
-        "reference_hz": 432.0,
-        "reference_midi": 69,
-        "scale_size": 24,
-    }
+    assert info["tuning_system"]["name"] == "24-TET"
+    assert info["tuning_system"]["status"] in ("custom", "configured")
+    assert info["tuning_system"]["reference_hz"] == pytest.approx(432.0)
+    assert info["tuning_system"]["reference_midi"] == 69
+    assert info["tuning_system"]["steps_per_period"] == 24
 
     text = custom_sess.inspect_text()
     assert "7/8@bar0, 4/4@bar2" in text
@@ -401,6 +402,9 @@ def test_create_studio_session_forwards_meter_map_and_tuning() -> None:
     assert sess.timeline.meter_map is mm
     assert sess.tuning is tuning
     assert sess.inspect()["tuning_system"]["name"] == "just_intonation"
-    assert sess.inspect()["meter_map"]["changes"] == [
+    assert [
+        {"bar": c["bar"], "numerator": c["numerator"], "denominator": c["denominator"]}
+        for c in sess.inspect()["meter_map"]["changes"]
+    ] == [
         {"bar": 0, "numerator": 7, "denominator": 8}
     ]

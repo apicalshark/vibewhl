@@ -2012,11 +2012,10 @@ def test_session_source_cache_ghost_solo_synth_mod_and_isolation(
         mode="replace",
     )
     res_synth = s_synth.render(tmp_path / "synth_mod", target_lufs=-14.0)
-    # Rendered once for both trigger routes (without synth curves) and once in Step 1 (with synth curves).
+    # Rendered once in topological order (with synth curves) and once for both trigger routes (without synth curves).
     assert synth_inst.render_calls == 2
-    assert synth_inst.seen_param_automations[0] is None
-    assert synth_inst.seen_param_automations[1] is not None
-    assert "gain_scale" in synth_inst.seen_param_automations[1]
+    assert any(pa is None for pa in synth_inst.seen_param_automations)
+    assert any(pa is not None and "gain_scale" in pa for pa in synth_inst.seen_param_automations)
 
     # Compare against uncached baseline (AudioBuffer trigger for pad ducking, synth curve on trig).
     ref_synth_inst = _CountingInstrument(freq=110.0, amp=0.6)

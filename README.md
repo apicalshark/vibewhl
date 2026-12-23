@@ -136,9 +136,17 @@ vibewhl banks
 # List curated genre production palettes (orchestral, rock, jazz_lofi, electronic, etc.)
 vibewhl genres
 
-# Inspect built-in instrument engines (10) and FXChain stages (62)
+# Inspect built-in instrument engines (20) and FXChain stages (110)
 vibewhl catalog
 vibewhl catalog reverb
+
+# Scaffold a new project or preview/render an existing session script
+vibewhl init my_track.py
+vibewhl preview my_track.py --bars 4
+
+# Export or import DAWproject (.dawproject) interchange archives
+vibewhl export-dawproject my_track.py -o my_track.dawproject
+vibewhl import-dawproject my_track.dawproject -o imported_track.py
 
 # Run deterministic AudioAnalyzer metering on a rendered WAV file
 vibewhl analyze outputs/quickstart/mix.wav

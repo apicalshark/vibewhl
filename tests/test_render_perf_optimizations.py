@@ -234,9 +234,9 @@ def test_session_render_bypasses_trigger_cache_when_synth_curves_present(tmp_pat
     sess._assemble_track_source = wrapped.__get__(sess, Session)  # type: ignore[method-assign]
     sess.render(tmp_path / "out", target_lufs=-14.0)
 
-    # "lead" assembled once for trigger (param_curves=None) and once in main loop (param_curves!=None)
+    # "lead" assembled once in main loop (param_curves!=None) and once for trigger (param_curves=None)
     lead_calls = [has_curves for name, has_curves in seen_calls if name == "lead"]
-    assert lead_calls == [False, True]
+    assert sorted(lead_calls) == [False, True]
 
 
 def test_analyze_audio_skips_true_peak_when_supplied(monkeypatch: pytest.MonkeyPatch) -> None:

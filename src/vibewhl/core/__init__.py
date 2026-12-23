@@ -26,6 +26,10 @@ if TYPE_CHECKING:
         instrument_catalog,
         parse_faust_hsliders,
     )
+    from vibewhl.core.dawproject import (
+        export_dawproject,
+        import_dawproject,
+    )
     from vibewhl.core.dither import (
         DitherMode,
         apply_dither,
@@ -134,6 +138,8 @@ _LAZY_IMPORTS: dict[str, str] = {
     'effect_catalog': 'vibewhl.core.catalog',
     'instrument_catalog': 'vibewhl.core.catalog',
     'parse_faust_hsliders': 'vibewhl.core.catalog',
+    'export_dawproject': 'vibewhl.core.dawproject',
+    'import_dawproject': 'vibewhl.core.dawproject',
     'DitherMode': 'vibewhl.core.dither',
     'apply_dither': 'vibewhl.core.dither',
     'ExportConfig': 'vibewhl.core.export',
@@ -276,7 +282,9 @@ __all__ = [
     'default_accent_grouping',
     'effect_catalog',
     'evaluate_modulator',
+    'export_dawproject',
     'get_instrument_registry',
+    'import_dawproject',
     'instrument_catalog',
     'mrstft_mel_loss',
     'note_value_to_beats',
