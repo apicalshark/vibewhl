@@ -286,6 +286,50 @@ class AudioClip(Clip):
             seg = seg.apply_pan(float(self.pan))
         return _apply_declick_fades(seg, self)
 
+    def to_pattern(
+        self,
+        *,
+        mode: str = "melody",
+        timeline: Timeline | None = None,
+        bpm: float | None = None,
+        name: str | None = None,
+        **kwargs: Any,
+    ) -> Pattern:
+        """Transcribe this clip's rendered audio segment into a ``Pattern``."""
+        from vibewhl.core.transcription import audio_to_midi
+
+        seg = self.render_segment(timeline=timeline)
+        return audio_to_midi(
+            seg,
+            mode=mode,  # type: ignore[arg-type]
+            timeline=timeline,
+            bpm=bpm,
+            name=name,
+            **kwargs,
+        )
+
+    def extract_groove(
+        self,
+        *,
+        name: str = "extracted",
+        timeline: Timeline | None = None,
+        bpm: float | None = None,
+        grid_beats: float = 0.25,
+        beats_per_bar: int = 4,
+    ) -> GrooveTemplate:
+        """Extract a ``GrooveTemplate`` from this clip's rendered audio segment."""
+        from vibewhl.theory.groove import extract_groove_from_audio
+
+        seg = self.render_segment(timeline=timeline)
+        return extract_groove_from_audio(
+            seg,
+            name=name,
+            timeline=timeline,
+            bpm=bpm,
+            grid_beats=grid_beats,
+            beats_per_bar=beats_per_bar,
+        )
+
 
 @dataclass
 class AutomationClip(Clip):

@@ -48,6 +48,7 @@ if TYPE_CHECKING:
         PitchBendEvent,
         Timeline,
     )
+    from vibewhl.core.transcription import audio_to_midi
     from vibewhl.core.workflow import create_studio_session
     from vibewhl.fx.chain import FXChain
     from vibewhl.fx.master import (
@@ -65,6 +66,7 @@ if TYPE_CHECKING:
         Chord,
         Key,
         apply_groove,
+        extract_groove_from_audio,
         midi_to_note,
         note_to_midi,
         voice_lead,
@@ -102,7 +104,9 @@ _LAZY_IMPORTS: dict[str, str] = {
     'Timeline': 'vibewhl.core.timeline',
     'Track': 'vibewhl.core.session',
     'apply_groove': 'vibewhl.theory',
+    'audio_to_midi': 'vibewhl.core.transcription',
     'create_studio_session': 'vibewhl.core.workflow',
+    'extract_groove_from_audio': 'vibewhl.theory',
     'master_bus': 'vibewhl.fx.master',
     'measure_true_peak_dbtp': 'vibewhl.fx.master',
     'midi_to_note': 'vibewhl.theory',
@@ -143,7 +147,9 @@ __all__ = [
     'Track',
     '__version__',
     'apply_groove',
+    'audio_to_midi',
     'create_studio_session',
+    'extract_groove_from_audio',
     'master_bus',
     'measure_true_peak_dbtp',
     'midi_to_note',

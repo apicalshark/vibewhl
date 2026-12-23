@@ -26,7 +26,9 @@ from vibewhl.instruments.sfz import (
 )
 
 if TYPE_CHECKING:
+    from vibewhl.core.pattern import Pattern
     from vibewhl.core.presets import Preset
+    from vibewhl.theory.groove import GrooveTemplate
 
 
 def reverse_buffer(buf: AudioBuffer) -> AudioBuffer:
@@ -1036,6 +1038,7 @@ class BeatSlicer(ExpressiveInstrumentMixin):
         )
         self.choke_fade_ms: float = max(0.5, float(choke_fade_ms))
         self.slice_fx: dict[int, Any] = {int(k): v for k, v in (slice_fx or {}).items()}
+        self.boundaries: list[int] = []
         self.slices: list[AudioBuffer] = self._build_slices(self.num_slices, self.fade_ms)
 
     @classmethod
@@ -1120,6 +1123,7 @@ class BeatSlicer(ExpressiveInstrumentMixin):
     def _build_slices(self, num_slices: int | None, fade_ms: float) -> list[AudioBuffer]:
         n = self.buffer.num_samples
         if n == 0:
+            self.boundaries = []
             return []
 
         if num_slices is not None and num_slices > 0:
@@ -1131,10 +1135,14 @@ class BeatSlicer(ExpressiveInstrumentMixin):
             boundaries = pts if len(pts) >= 2 else [0, n]
 
         fade_n = max(1, round(fade_ms * 0.001 * SAMPLE_RATE))
+        kept_boundaries: list[int] = []
         result: list[AudioBuffer] = []
         for s, e in pairwise(boundaries):
             if e <= s:
                 continue
+            if not kept_boundaries:
+                kept_boundaries.append(int(s))
+            kept_boundaries.append(int(e))
             seg = self.buffer.data[:, s:e].copy()
             f = min(fade_n, seg.shape[1] // 4)
             if f > 1:
@@ -1142,7 +1150,90 @@ class BeatSlicer(ExpressiveInstrumentMixin):
                 seg[:, :f] *= fade_in[np.newaxis, :]
                 seg[:, -f:] *= fade_in[::-1][np.newaxis, :]
             result.append(AudioBuffer(seg))
+        self.boundaries = kept_boundaries
         return result
+
+    def to_pattern(
+        self,
+        timeline: Timeline | None = None,
+        bpm: float | None = None,
+        *,
+        name: str | None = None,
+        velocity: int | None = None,
+    ) -> Pattern:
+        """Export a slice-trigger ``Pattern`` reproducing the original slice timing."""
+        from vibewhl.core.pattern import Pattern
+        from vibewhl.core.transcription import (
+            resolve_analysis_timeline,
+            to_mono_float32,
+        )
+
+        pat_name = name if name is not None else (Path(self.source).stem if self.source else "beat_slicer")
+        if not self.slices or len(self.boundaries) < 2:
+            return Pattern(notes=[], name=pat_name, length_beats=0.0)
+
+        mono = to_mono_float32(self.buffer)
+        tl = resolve_analysis_timeline(
+            mono, sample_rate=self.buffer.sample_rate, timeline=timeline, bpm=bpm
+        )
+
+        # Compute per-slice RMS energy for musical velocity dynamics when velocity is not fixed.
+        slice_rms = [
+            float(np.sqrt(np.mean(sl.data.astype(np.float64) ** 2))) if sl.num_samples > 0 else 0.0
+            for sl in self.slices
+        ]
+        max_rms = max(slice_rms, default=0.0)
+
+        notes: list[NoteEvent] = []
+        for idx, (s, e) in enumerate(pairwise(self.boundaries)):
+            if idx >= len(self.slices):
+                break
+            b0 = tl.samples_to_beats(s)
+            b1 = tl.samples_to_beats(e)
+            dur = max(1e-4, b1 - b0)
+            pitch = int(np.clip(self.base_note + idx, 0, 127))
+            if velocity is not None:
+                vel = int(np.clip(int(velocity), 1, 127))
+            elif max_rms > 1e-12:
+                ratio = float(np.clip(slice_rms[idx] / max_rms, 0.0, 1.0))
+                vel = int(np.clip(round(36.0 + 91.0 * (ratio ** 0.65)), 1, 127))
+            else:
+                vel = 100
+            notes.append(
+                NoteEvent(
+                    pitch=pitch,
+                    start_beat=max(0.0, float(b0)),
+                    duration_beats=float(dur),
+                    velocity=vel,
+                )
+            )
+
+        length_beats = tl.samples_to_beats(self.buffer.num_samples)
+        return Pattern(notes=notes, name=pat_name, length_beats=length_beats)
+
+    def to_groove_template(
+        self,
+        name: str | None = None,
+        timeline: Timeline | None = None,
+        bpm: float | None = None,
+        *,
+        grid_beats: float = 0.25,
+        beats_per_bar: int = 4,
+    ) -> GrooveTemplate:
+        """Extract a ``GrooveTemplate`` from this slicer's detected slice boundaries and energies."""
+        from vibewhl.theory.groove import GrooveTemplate, extract_groove
+
+        groove_name = name if name is not None else (Path(self.source).stem if self.source else "beat_slicer")
+        if not self.slices or len(self.boundaries) < 2:
+            return GrooveTemplate(name=groove_name, timing_jitter_beats=0.0, velocity_jitter=0)
+
+        pat = self.to_pattern(timeline=timeline, bpm=bpm, name=groove_name)
+        return extract_groove(
+            pat.notes,
+            name=groove_name,
+            grid_beats=grid_beats,
+            beats_per_bar=beats_per_bar,
+        )
 
     def render(
         self,
