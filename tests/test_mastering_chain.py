@@ -15,6 +15,7 @@ from vibewhl.fx.master import (
     MASTER_LOOKS,
     _apply_3band_mbc,
     _apply_master_look,
+    _causal_ar_envelope,
     _lr4_allpass,
     _lr4_hp,
     _lr4_lp,
@@ -458,4 +459,130 @@ def test_hyper_loud_coarse_split_and_custom_soft_clipper_unmodified(
     assert custom_calls >= 1, "Custom soft_clipper stage was not invoked"
     assert not clip_calls, "Built-in coarse clipper shortcut should not run for custom FXStage"
     assert measure_true_peak_dbtp(mastered_custom, oversample=8, quality="VHQ") <= -1.0
+
+
+@pytest.mark.parametrize(
+    ("band_name", "attack_ms", "release_ms"),
+    [("low", 15.0, 120.0), ("mid", 10.0, 90.0), ("high", 5.0, 60.0)],
+)
+def test_3band_mbc_envelope_release_decay_and_strict_causality(
+    band_name: str, attack_ms: float, release_ms: float
+) -> None:
+    """_causal_ar_envelope decays to 1/e near configured release_ms on 5 ms bursts and is strictly causal."""
+    burst_len = round(0.005 * SAMPLE_RATE)
+    x = np.zeros(SAMPLE_RATE, dtype=np.float64)
+    x[:burst_len] = 1.0
+
+    env = _causal_ar_envelope(x, attack_ms=attack_ms, release_ms=release_ms)
+    pk_idx = int(np.argmax(env))
+    pk_val = float(env[pk_idx])
+    assert pk_val > 0.1, f"{band_name}: envelope peak too small ({pk_val:.4f})"
+
+    below = np.where(env[pk_idx:] <= pk_val / np.e)[0]
+    assert below.size > 0, f"{band_name}: envelope never decayed to 1/e"
+    decay_ms = float(below[0]) / SAMPLE_RATE * 1000.0
+    # Smooth decoupled detector has effective 1/e decay ~= release_ms + attack_ms
+    assert release_ms * 0.85 <= decay_ms <= (release_ms + attack_ms) * 1.15, (
+        f"{band_name}: 1/e decay {decay_ms:.2f} ms out of range for release_ms={release_ms}"
+    )
+
+    # Strict causality for a non-block-aligned transient index
+    t0 = 1003
+    rng = np.random.default_rng(7)
+    base = rng.uniform(0.0, 0.2, size=4096)
+    perturbed = base.copy()
+    perturbed[t0:] += 5.0
+    env_base = _causal_ar_envelope(base, attack_ms=attack_ms, release_ms=release_ms)
+    env_pert = _causal_ar_envelope(perturbed, attack_ms=attack_ms, release_ms=release_ms)
+    assert np.array_equal(env_base[:t0], env_pert[:t0]), (
+        f"{band_name}: non-causal leak before non-aligned sample t0={t0}"
+    )
+
+
+def test_3band_mbc_80hz_sine_thd_below_minus_55db() -> None:
+    """_apply_3band_mbc keeps 80 Hz sine wave THD below -55 dB (low envelope ripple)."""
+    n = 2 * SAMPLE_RATE
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    sine80 = (0.4 * np.sin(2.0 * np.pi * 80.0 * t)).astype(np.float32)
+    stereo = np.vstack([sine80, sine80])
+
+    out = _apply_3band_mbc(stereo, ratio_lo=2.5, ratio_mid=2.5, ratio_hi=2.5)
+    seg_len = 32768
+    seg = out[0, SAMPLE_RATE : SAMPLE_RATE + seg_len].astype(np.float64) * np.hanning(seg_len)
+    spec = np.abs(np.fft.rfft(seg))
+    freqs = np.fft.rfftfreq(seg_len, d=1.0 / SAMPLE_RATE)
+
+    fund_mask = np.abs(freqs - 80.0) <= 10.0
+    harm_mask = (freqs >= 120.0) & (freqs <= 2000.0)
+    fund_pow = float(np.sum(spec[fund_mask] ** 2))
+    harm_pow = float(np.sum(spec[harm_mask] ** 2))
+    thd_db = 10.0 * np.log10(max(harm_pow, 1e-30) / max(fund_pow, 1e-30))
+    assert thd_db < -55.0, f"80 Hz sine THD too high: {thd_db:.2f} dB"
+
+
+def test_3band_mbc_gated_rms_invariant_to_silence_and_quiet_intro() -> None:
+    """Active-section RMS shifts by < 0.25 dB with 15 s trailing silence or a 12 s -36 dBFS intro."""
+    n_act = 4 * SAMPLE_RATE
+    t_a = np.arange(n_act, dtype=np.float64) / SAMPLE_RATE
+    act = (
+        0.25 * np.sin(2.0 * np.pi * 80.0 * t_a)
+        + 0.25 * np.sin(2.0 * np.pi * 1000.0 * t_a)
+        + 0.20 * np.sin(2.0 * np.pi * 8000.0 * t_a)
+    ).astype(np.float32)
+    act_st = np.vstack([act, act])
+
+    out_ref = _apply_3band_mbc(act_st, ratio_lo=2.5, ratio_mid=2.8, ratio_hi=3.2)
+    ref_rms = float(np.sqrt(np.mean(out_ref[:, SAMPLE_RATE:].astype(np.float64) ** 2)))
+
+    # 1. Append 15 s of digital silence
+    sil = np.zeros((2, 15 * SAMPLE_RATE), dtype=np.float32)
+    out_sil = _apply_3band_mbc(np.hstack([act_st, sil]), ratio_lo=2.5, ratio_mid=2.8, ratio_hi=3.2)
+    sil_rms = float(np.sqrt(np.mean(out_sil[:, SAMPLE_RATE:n_act].astype(np.float64) ** 2)))
+    sil_shift_db = abs(20.0 * np.log10(sil_rms / ref_rms))
+    assert sil_shift_db < 0.25, f"15 s trailing silence shifted active RMS by {sil_shift_db:.3f} dB"
+
+    # 2. Prepend 12 s of -36 dBFS intro
+    n_intro = 12 * SAMPLE_RATE
+    t_i = np.arange(n_intro, dtype=np.float64) / SAMPLE_RATE
+    intro_amp = float(10.0 ** (-36.0 / 20.0))
+    intro = (
+        intro_amp * 0.5 * np.sin(2.0 * np.pi * 80.0 * t_i)
+        + intro_amp * 0.5 * np.sin(2.0 * np.pi * 1000.0 * t_i)
+        + intro_amp * 0.5 * np.sin(2.0 * np.pi * 8000.0 * t_i)
+    ).astype(np.float32)
+    intro_st = np.vstack([intro, intro])
+    out_intro = _apply_3band_mbc(
+        np.hstack([intro_st, act_st]), ratio_lo=2.5, ratio_mid=2.8, ratio_hi=3.2
+    )
+    intro_rms = float(
+        np.sqrt(np.mean(out_intro[:, n_intro + SAMPLE_RATE :].astype(np.float64) ** 2))
+    )
+    intro_shift_db = abs(20.0 * np.log10(intro_rms / ref_rms))
+    assert intro_shift_db < 0.25, f"12 s -36 dBFS intro shifted active RMS by {intro_shift_db:.3f} dB"
+
+
+def test_3band_mbc_gated_rms_edge_cases() -> None:
+    """_apply_3band_mbc handles empty buffers, sub-frame buffers, and sub--50 dBFS ambient beds."""
+    # Empty buffer
+    empty = np.zeros((2, 0), dtype=np.float32)
+    out_empty = _apply_3band_mbc(empty, ratio_lo=2.5, ratio_mid=2.8, ratio_hi=3.2)
+    assert out_empty.shape == (2, 0)
+
+    # Sub-frame (< 50 ms) and sub-hop (< 16 samples) buffers
+    for n_short in (10, 1000):
+        t = np.arange(n_short, dtype=np.float64) / SAMPLE_RATE
+        sig = (0.3 * np.sin(2.0 * np.pi * 1000.0 * t)).astype(np.float32)
+        out_short = _apply_3band_mbc(np.vstack([sig, sig]), ratio_lo=2.0, ratio_mid=2.2, ratio_hi=2.5)
+        assert out_short.shape == (2, n_short)
+        assert np.all(np.isfinite(out_short))
+
+    # Very quiet ambient bed (all frames below -50 dBFS, above 1e-6) falls back to ungated RMS
+    n = SAMPLE_RATE
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    amp = float(10.0 ** (-56.0 / 20.0))
+    bed = (amp * np.sin(2.0 * np.pi * 1000.0 * t)).astype(np.float32)
+    out_bed = _apply_3band_mbc(np.vstack([bed, bed]), ratio_lo=2.0, ratio_mid=2.5, ratio_hi=2.5)
+    assert out_bed.shape == (2, n)
+    assert np.all(np.isfinite(out_bed))
+    assert float(np.sqrt(np.mean(out_bed.astype(np.float64) ** 2))) > 0.0
 

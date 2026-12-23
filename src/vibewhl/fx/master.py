@@ -204,29 +204,86 @@ def _lr4_allpass(x: np.ndarray, fc: float) -> np.ndarray:
 def _causal_ar_envelope(
     linked: np.ndarray, *, attack_ms: float, release_ms: float
 ) -> np.ndarray:
-    """Strictly causal attack/release envelope follower using 1-pole IIR filters."""
-    from scipy import signal
+    """Strictly causal decoupled attack/release envelope follower at 16-sample block rate."""
+    n = int(linked.shape[0])
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
 
-    a_att = float(np.exp(-1.0 / max(1.0, (attack_ms / 1000.0) * SAMPLE_RATE)))
-    a_rel = float(np.exp(-1.0 / max(1.0, (release_ms / 1000.0) * SAMPLE_RATE)))
-    if linked.dtype == np.float32:
-        # Tiny float32 anti-denormal offset prevents x86 subnormal stalls on silent tails
-        # without affecting threshold comparisons (>= 1e-4).
-        l32 = linked + np.float32(1e-25)
-        env_att = signal.lfilter(
-            np.array([1.0 - a_att], dtype=np.float32),
-            np.array([1.0, -a_att], dtype=np.float32),
-            l32,
-        )
-        env_rel = signal.lfilter(
-            np.array([1.0 - a_rel], dtype=np.float32),
-            np.array([1.0, -a_rel], dtype=np.float32),
-            env_att,
-        )
-        return np.maximum(env_att, env_rel, out=env_att)
-    env_att = safe_lfilter([1.0 - a_att], [1.0, -a_att], linked)
-    env_rel = safe_lfilter([1.0 - a_rel], [1.0, -a_rel], env_att)
-    return np.maximum(env_att, env_rel, out=env_att)
+    hop = 16  # 0.333 ms @ 48 kHz
+    n_blocks = (n + hop - 1) // hop
+    full_blocks = n // hop
+    rem = n - full_blocks * hop
+
+    blk = np.empty(n_blocks, dtype=np.float64)
+    if full_blocks > 0:
+        blk[:full_blocks] = linked[: full_blocks * hop].reshape(full_blocks, hop).mean(axis=1)
+    if rem > 0:
+        blk[full_blocks] = float(linked[full_blocks * hop :].mean())
+
+    fs_blk = SAMPLE_RATE / float(hop)
+    a_att = float(np.exp(-1.0 / max(1e-3, (max(0.1, float(attack_ms)) / 1000.0) * fs_blk)))
+    a_rel = float(np.exp(-1.0 / max(1e-3, (max(0.1, float(release_ms)) / 1000.0) * fs_blk)))
+    b_att = 1.0 - a_att
+    b_rel = 1.0 - a_rel
+
+    # Smooth decoupled peak detector (Giannoulis et al., JAES 2012):
+    # y1 tracks peaks with instant attack and smooth release; yl smooths y1 at attack_ms.
+    env_blk = np.empty(n_blocks, dtype=np.float64)
+    y1 = 0.0
+    yl = 0.0
+    for i in range(n_blocks):
+        v = float(blk[i])
+        y1_rel = a_rel * y1 + b_rel * v
+        y1 = max(y1_rel, v)
+        yl = a_att * yl + b_att * y1
+        env_blk[i] = yl
+
+    # Strictly causal piecewise-linear reconstruction: block b ramps from env_blk[b-2]
+    # to env_blk[b-1] so sample k depends only on samples < (k // hop) * hop <= k.
+    knots = np.empty(n_blocks + 1, dtype=np.float64)
+    knots[0] = 0.0
+    knots[1] = 0.0
+    if n_blocks >= 2:
+        knots[2:] = env_blk[:-1]
+    knot_x = np.arange(n_blocks + 1, dtype=np.float64) * hop
+    dst_x = np.arange(n, dtype=np.float64)
+    return np.interp(dst_x, knot_x, knots)
+
+
+def _gated_band_rms(band: np.ndarray) -> float:
+    """Estimate active-frame RMS of a stereo band using a 2-stage (-50 dBFS / -10 dB) gate."""
+    n = int(band.shape[1])
+    if n == 0:
+        return 0.0
+
+    ungated_rms = float(np.sqrt(np.mean(band**2)))
+    frame_len = max(1, round(0.050 * SAMPLE_RATE))  # 50 ms frames (2400 samples @ 48 kHz)
+    if n < frame_len:
+        return ungated_rms
+
+    full_frames = n // frame_len
+    rem = n - full_frames * frame_len
+    n_frames = full_frames + (1 if rem > 0 else 0)
+    frame_ms = np.empty(n_frames, dtype=np.float64)
+    if full_frames > 0:
+        head = band[:, : full_frames * frame_len].reshape(band.shape[0], full_frames, frame_len)
+        frame_ms[:full_frames] = np.mean(head**2, axis=(0, 2))
+    if rem > 0:
+        frame_ms[full_frames] = float(np.mean(band[:, full_frames * frame_len :] ** 2))
+
+    # Stage 1: absolute activity gate at -50 dBFS
+    abs_gate_sq = float(10.0 ** (-50.0 / 20.0)) ** 2
+    active_ms = frame_ms[frame_ms > abs_gate_sq]
+    if active_ms.size == 0:
+        return ungated_rms
+
+    # Stage 2: relative gate at -10 dB below active-frame RMS
+    active_rms = float(np.sqrt(np.mean(active_ms)))
+    rel_gate_sq = (active_rms * float(10.0 ** (-10.0 / 20.0))) ** 2
+    gated_ms = active_ms[active_ms > rel_gate_sq]
+    if gated_ms.size == 0:
+        return active_rms
+    return float(np.sqrt(np.mean(gated_ms)))
 
 
 def _apply_3band_mbc(
@@ -247,8 +304,8 @@ def _apply_3band_mbc(
     all-pass phase compensation on the low band so the summed bands have exact
     unity magnitude. Envelopes are stereo-linked and strictly causal
     (zero pre-ringing or pre-ducking), and per-band thresholds are computed
-    relative to each band's measured RMS level so quiet and hot mixes receive
-    consistent multiband compression.
+    relative to each band's gated active-frame RMS level so quiet and hot mixes
+    receive consistent multiband compression regardless of silence or quiet intros.
     """
     if data.shape[1] == 0 or (
         ratio_lo <= 1.01 and ratio_mid <= 1.01 and ratio_hi <= 1.01
@@ -279,8 +336,7 @@ def _apply_3band_mbc(
     ) -> None:
         if ratio <= 1.01:
             return
-        sum_sq = float(np.dot(band[0], band[0])) + float(np.dot(band[1], band[1]))
-        band_rms = float(np.sqrt(max(0.0, sum_sq) / band.size))
+        band_rms = _gated_band_rms(band)
         if band_rms <= 1e-6:
             return
         if abs_thresh is not None and abs_thresh > 0.0:
