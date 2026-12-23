@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from vibewhl.core.buffer import AudioBuffer
 from vibewhl.instruments._sample_index import (
+    AUDIO_EXTENSIONS,
     DATA_DIR,
     SAMPLES_DIR,
     WAVETABLES_DIR,
@@ -12,10 +13,12 @@ from vibewhl.instruments._sample_index import (
     list_samples,
     list_wavetables,
     load_wavetable,
+    parse_bpm_from_name,
     resolve_sample,
 )
 
 __all__ = [
+    "AUDIO_EXTENSIONS",
     "DATA_DIR",
     "SAMPLES_DIR",
     "WAVETABLES_DIR",
@@ -25,6 +28,7 @@ __all__ = [
     "list_wavetables",
     "load_sample",
     "load_wavetable",
+    "parse_bpm_from_name",
     "resolve_sample",
 ]
 

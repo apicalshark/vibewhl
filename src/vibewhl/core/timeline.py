@@ -7,7 +7,7 @@ from bisect import bisect_right
 from collections.abc import Sequence
 
 import numpy as np
-from pydantic import BaseModel, Field, PrivateAttr
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 from vibewhl.core.buffer import SAMPLE_RATE
 from vibewhl.theory.events import NoteEvent, NoteExpression  # noqa: F401
@@ -122,6 +122,16 @@ class Timeline(BaseModel):
     bpm: float = Field(default=120.0, gt=0.0, le=60_000_000.0)
     beats_per_bar: int = Field(default=4, ge=1, le=255)
     sample_rate: int = Field(default=SAMPLE_RATE)
+
+    @field_validator("sample_rate")
+    @classmethod
+    def _validate_sample_rate(cls, v: int) -> int:
+        if v != SAMPLE_RATE:
+            raise ValueError(
+                f"Timeline requires canonical sample_rate={SAMPLE_RATE}, got {v}."
+            )
+        return v
+
     tempo_points: list[tuple[float, float]] = Field(
         default_factory=list,
         description="Optional sorted (beat, bpm) breakpoints for tempo ramps",
@@ -265,6 +275,33 @@ class Timeline(BaseModel):
             out[pos] = _eval_pos(b[pos])
         return out
 
+    def bpm_at_beats_array(self, beats: np.ndarray) -> np.ndarray:
+        """Vectorized instantaneous BPM at each beat position (supports ramps and steps)."""
+        b = np.asarray(beats, dtype=np.float64)
+        if not self.tempo_points:
+            return np.full(b.shape, float(self.bpm), dtype=np.float64)
+        if b.size == 0:
+            return np.empty_like(b, dtype=np.float64)
+        beat_knots, bpm_knots, _ = self._get_tempo_cache()
+        bk = np.asarray(beat_knots, dtype=np.float64)
+        bp = np.asarray(bpm_knots, dtype=np.float64)
+
+        slopes = np.zeros(len(bk), dtype=np.float64)
+        if len(bk) > 1:
+            diffs = bk[1:] - bk[:-1]
+            nonzero = diffs > 1e-9
+            slopes[:-1] = np.where(
+                nonzero, (bp[1:] - bp[:-1]) / np.where(nonzero, diffs, 1.0), 0.0
+            )
+
+        idx = np.searchsorted(bk, b, side="right") - 1
+        before = idx < 0
+        safe_idx = np.maximum(idx, 0)
+        res = bp[safe_idx] + (b - bk[safe_idx]) * slopes[safe_idx]
+        if np.any(before):
+            res = np.where(before, float(self.bpm), res)
+        return np.maximum(res, 1e-6)
+
     def seconds_to_beats_array(self, seconds: np.ndarray) -> np.ndarray:
         """Vectorized :meth:`seconds_to_beats` returning ``float64`` musical beats."""
         s = np.asarray(seconds, dtype=np.float64)
@@ -369,4 +406,3 @@ class Timeline(BaseModel):
 
     def note_duration_samples(self, note: NoteEvent) -> int:
         return self.seconds_to_samples(self.note_duration_seconds(note))
-

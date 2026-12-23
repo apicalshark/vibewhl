@@ -11,7 +11,6 @@ from typing import Annotated, Any
 
 import numpy as np
 import soxr
-from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import rbj_section_coeffs as _rbj_section_coeffs
@@ -116,32 +115,16 @@ def _polyblamp(t: np.ndarray, dt: np.ndarray) -> np.ndarray:
     return out
 
 
-def _osc_wave(
-    phase: np.ndarray,
+def _osc_wave_raw(
+    phase_f: np.ndarray,
     wave_type: int,
-    dt: np.ndarray | float | None = None,
+    dt_clamped: np.ndarray,
 ) -> np.ndarray:
-    """Evaluate DrumSynth overtone waveform (0=sine, 1=|sin|*sin, 2=tri, 3=saw, 4=square)."""
-    if wave_type == 0:
-        return np.sin(phase)
+    """Evaluate 1x DrumSynth overtone waveform (1=|sin|*sin, 2=tri, 3=saw, 4=square)."""
     if wave_type == 1:
-        s = np.sin(phase)
+        s = np.sin(phase_f)
         return np.abs(s) * s
-    phase_f = np.asarray(phase, dtype=np.float64)
-    if phase_f.size == 0:
-        return np.empty_like(phase_f, dtype=np.float64)
     frac = (phase_f / (2.0 * np.pi)) % 1.0
-    if dt is None:
-        if phase_f.size >= 2:
-            dphi = np.empty_like(phase_f, dtype=np.float64)
-            dphi[1:] = np.diff(phase_f)
-            dphi[0] = dphi[1]
-            dt_arr = np.abs(dphi) / (2.0 * np.pi)
-        else:
-            dt_arr = np.full_like(phase_f, 1e-9, dtype=np.float64)
-    else:
-        dt_arr = np.broadcast_to(np.asarray(dt, dtype=np.float64), phase_f.shape)
-    dt_clamped = np.clip(np.abs(dt_arr), 1e-9, 0.49)
     if wave_type == 2:
         tri = 1.0 - 4.0 * np.abs(frac - 0.5)
         frac_half = (frac + 0.5) % 1.0
@@ -156,6 +139,67 @@ def _osc_wave(
         + _polyblep(frac, dt_clamped)
         - _polyblep(frac_half, dt_clamped)
     )
+
+
+def _osc_wave(
+    phase: np.ndarray,
+    wave_type: int,
+    dt: np.ndarray | float | None = None,
+) -> np.ndarray:
+    """Evaluate DrumSynth overtone waveform (0=sine, 1=|sin|*sin, 2=tri, 3=saw, 4=square).
+
+    Non-sine waveforms run at 4x oversampling with `soxr` HQ decimation so
+    aliasing stays well below -50 dBc across high overtone frequencies.
+    """
+    if wave_type == 0:
+        return np.sin(phase)
+    phase_f = np.asarray(phase, dtype=np.float64)
+    if phase_f.size == 0:
+        return np.empty_like(phase_f, dtype=np.float64)
+    if dt is None:
+        if phase_f.size >= 2:
+            dphi = np.empty_like(phase_f, dtype=np.float64)
+            dphi[1:] = np.diff(phase_f)
+            dphi[0] = dphi[1]
+            dt_arr = np.abs(dphi) / (2.0 * np.pi)
+        else:
+            dt_arr = np.full_like(phase_f, 1e-9, dtype=np.float64)
+    else:
+        dt_arr = np.broadcast_to(np.asarray(dt, dtype=np.float64), phase_f.shape)
+    if phase_f.size == 1:
+        dt_clamped = np.clip(np.abs(dt_arr), 1e-9, 0.49)
+        return _osc_wave_raw(phase_f, wave_type, dt_clamped)
+
+    os_factor = 4
+    pad = 64
+    n = phase_f.size
+    n_pad = n + 2 * pad
+
+    # Linearly extrapolate phase by `pad` samples at start and `pad + 1` at end so
+    # all `n_pad * os_factor` sub-samples interpolate cleanly without end clamping.
+    d0 = phase_f[1] - phase_f[0]
+    d1 = phase_f[-1] - phase_f[-2]
+    pre = phase_f[0] + d0 * np.arange(-pad, 0, dtype=np.float64)
+    post = phase_f[-1] + d1 * np.arange(1, pad + 2, dtype=np.float64)
+    phase_ext = np.concatenate((pre, phase_f, post))
+    dt_ext = np.pad(dt_arr, (pad, pad + 1), mode="edge")
+
+    x_1x = np.arange(n_pad + 1, dtype=np.float64)
+    x_os = np.arange(n_pad * os_factor, dtype=np.float64) / os_factor
+    phase_os = np.interp(x_os, x_1x, phase_ext)
+    dt_os = np.interp(x_os, x_1x, dt_ext) / os_factor
+    dt_os_clamped = np.clip(np.abs(dt_os), 1e-9, 0.49)
+
+    y_os = _osc_wave_raw(phase_os, wave_type, dt_os_clamped)
+    down = soxr.resample(
+        np.ascontiguousarray(y_os),
+        SAMPLE_RATE * os_factor,
+        SAMPLE_RATE,
+        quality="HQ",
+    ).astype(np.float64, copy=False)
+    if down.size < pad + n:
+        down = np.pad(down, (0, pad + n - down.size))
+    return down[pad : pad + n]
 
 
 def _pan_gains(pan: float) -> tuple[float, float]:
@@ -181,6 +225,8 @@ def _decorrelate_stereo(
 
 def _shape_noise(raw_n: np.ndarray, slope: float) -> np.ndarray:
     """Apply DrumSynth Noise slope filter (low-pass tilt for <0, high-pass FIR for >0)."""
+    from scipy import signal
+
     if slope < 0.0:
         alpha = float(np.clip(-slope / 105.0, 0.0, 0.96))
         filt_n = signal.lfilter([1.0 - alpha], [1.0, -alpha], raw_n)
@@ -200,6 +246,8 @@ def _bandpass_noise(
     env: np.ndarray,
 ) -> np.ndarray:
     """Synthesize a DrumSynth NoiseBand (filtered white noise shaped by envelope)."""
+    from scipy import signal
+
     noise = rng.uniform(-1.0, 1.0, size=length)
     fc = float(np.clip(freq_hz, 40.0, SAMPLE_RATE * 0.45))
     # Map DrumSynth dF (0..100, higher = narrower) to Q (0.7..18)
@@ -216,17 +264,41 @@ def render_drumsynth(
     path_or_id: str | Path,
     *,
     tuning_semitones: Annotated[
-        float, Param(unit="semitones", description="Additional pitch shift on top of patch tuning")
+        float,
+        Param(
+            unit="semitones",
+            description="Additional pitch shift on top of patch tuning",
+        ),
     ] = 0.0,
     stretch: Annotated[
-        float, Param(min=0.2, max=10.0, unit="x", description="Time-stretch multiplier on top of patch Stretch")
+        float,
+        Param(
+            min=0.2,
+            max=10.0,
+            unit="x",
+            description="Time-stretch multiplier on top of patch Stretch",
+        ),
     ] = 1.0,
-    seed: Annotated[int, Param(description="Deterministic RNG seed for noise components")] = 42,
+    seed: Annotated[
+        int, Param(description="Deterministic RNG seed for noise components")
+    ] = 42,
     normalize_peak: Annotated[
-        float, Param(min=0.0, max=1.0, unit="amplitude", description="Target peak amplitude (<= 0 disables normalization)")
+        float,
+        Param(
+            min=0.0,
+            max=1.0,
+            unit="amplitude",
+            description="Target peak amplitude (<= 0 disables normalization)",
+        ),
     ] = 0.9,
     stereo_width: Annotated[
-        float, Param(min=0.0, max=1.0, unit="ratio", description="Decorrelated stereo noise width")
+        float,
+        Param(
+            min=0.0,
+            max=1.0,
+            unit="ratio",
+            description="Decorrelated stereo noise width",
+        ),
     ] = 0.0,
 ) -> AudioBuffer:
     """Synthesize a DrumSynth `.ds` patch into a canonical AudioBuffer.
@@ -252,7 +324,9 @@ def render_drumsynth(
     sections = _parse_ds_ini(text)
     gen: dict[str, Any] = sections.get("general", {})
 
-    patch_stretch = float(np.clip(_get_float(gen, "stretch", 100.0) * 0.01 * stretch, 0.2, 10.0))
+    patch_stretch = float(
+        np.clip(_get_float(gen, "stretch", 100.0) * 0.01 * stretch, 0.2, 10.0)
+    )
     time_scale = patch_stretch * (SAMPLE_RATE / _DS_BASE_SR)
 
     master_tune_semi = _get_float(gen, "tuning", 0.0) + float(tuning_semitones)
@@ -437,12 +511,19 @@ def render_drumsynth(
 
     # 5. Main filter: per-sample time-varying RBJ LP/HP following FilterEnv & Resonance.
     if _get_int(gen, "filter", 0) == 1:
+        from scipy import signal
+
         f_env = _eval_envelope(*envelopes["filter"], length)
         fc_t = np.clip(120.0 + f_env * 14000.0, 80.0, SAMPLE_RATE * 0.45)
         a_sm = float(np.exp(-1.0 / (0.002 * SAMPLE_RATE)))
         zi_sm = signal.lfilter_zi([1.0 - a_sm], [1.0, -a_sm]) * fc_t[0]
         fc_t, _ = signal.lfilter([1.0 - a_sm], [1.0, -a_sm], fc_t, zi=zi_sm)
-        q_res = 0.7 + float(np.clip(_get_float(gen, "resonance", 0.0), 0.0, 100.0)) / 100.0 * 7.3
+        q_res = (
+            0.7
+            + float(np.clip(_get_float(gen, "resonance", 0.0), 0.0, 100.0))
+            / 100.0
+            * 7.3
+        )
         is_hp = _get_int(gen, "highpass", 0) == 1
         coeffs = _rbj_section_coeffs(fc_t, 1 if is_hp else 0, q_res)
         stacked = tuple(c[np.newaxis, :] for c in coeffs)
@@ -488,6 +569,8 @@ def render_drumsynth(
             out = np.repeat(held, rate_div, axis=1)[:, :length]
         # Asymmetric clipping creates sustained DC after loud hits (measured to
         # -0.17 mean); block it locally at 20 Hz.
+        from scipy import signal
+
         sos_hp = signal.butter(1, 20.0, btype="highpass", fs=SAMPLE_RATE, output="sos")
         out = signal.sosfilt(sos_hp, out, axis=-1)
 

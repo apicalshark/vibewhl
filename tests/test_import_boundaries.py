@@ -78,7 +78,9 @@ def _is_type_checking_guard(test: ast.expr) -> bool:
     return isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
 
 
-def _resolve_relative(current_mod: str, is_pkg: bool, level: int, module: str | None) -> str:
+def _resolve_relative(
+    current_mod: str, is_pkg: bool, level: int, module: str | None
+) -> str:
     parts = current_mod.split(".")
     base = parts if is_pkg else parts[:-1]
     if level > 1:
@@ -133,7 +135,9 @@ def _extract_runtime_imports(
                             )
             elif isinstance(node, ast.ImportFrom):
                 if node.level > 0:
-                    base = _resolve_relative(current_mod, is_pkg, node.level, node.module)
+                    base = _resolve_relative(
+                        current_mod, is_pkg, node.level, node.module
+                    )
                 else:
                     base = node.module or ""
                 if base == "vibewhl" or base.startswith("vibewhl."):
@@ -212,12 +216,16 @@ def _tarjan_sccs(nodes: list[str], adj: dict[str, set[str]]) -> list[list[str]]:
 
 
 def test_from_pkg_import_sub_resolution() -> None:
-    """Ensure `from vibewhl.fx import racks as _racks` resolves to `vibewhl.fx.racks`."""
+    """Ensure `from vibewhl.fx import modular as _modular` resolves to `vibewhl.fx.modular`."""
     known, edges = _collect_graph()
     assert "vibewhl.fx.chain" in known
-    assert "vibewhl.fx.racks" in known
-    chain_targets = {e.dst for e in edges if e.src == "vibewhl.fx.chain"}
-    assert "vibewhl.fx.racks" in chain_targets
+    assert "vibewhl.fx.modular" in known
+    chain_targets = {
+        e.dst
+        for e in edges
+        if e.src == "vibewhl.fx.chain" or e.src.startswith("vibewhl.fx._builders_")
+    }
+    assert "vibewhl.fx.modular" in chain_targets
     assert "vibewhl.fx.effects" in chain_targets
 
 
@@ -268,7 +276,9 @@ def test_zero_private_instruments_to_fx_and_zero_fx_to_instruments() -> None:
             )
         elif ls == "instruments" and ld == "fx":
             private_names = [
-                n for n in edge.imported_names if n.startswith("_") or edge.dst.rsplit(".", 1)[-1].startswith("_")
+                n
+                for n in edge.imported_names
+                if n.startswith("_") or edge.dst.rsplit(".", 1)[-1].startswith("_")
             ]
             if private_names:
                 violations.append(
@@ -322,9 +332,10 @@ def test_core_presets_import_does_not_eagerly_load_backends() -> None:
 
 
 def test_adr0005_dawdreamer_imported_before_numba_or_librosa() -> None:
-    """ADR 0005: vibewhl/__init__.py must keep `import dawdreamer` at top level."""
+    """ADR 0005: vibewhl/__init__.py must import dawdreamer or install the LLVM import guard before numba/librosa."""
     init_path = PKG_ROOT / "__init__.py"
-    tree = ast.parse(init_path.read_text(encoding="utf-8"), filename=str(init_path))
+    src = init_path.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(init_path))
     dawdreamer_line: int | None = None
     forbidden_before: list[tuple[int, str]] = []
     for node in tree.body:
@@ -338,5 +349,17 @@ def test_adr0005_dawdreamer_imported_before_numba_or_librosa() -> None:
             root_mod = node.module.split(".", 1)[0]
             if root_mod in ("numba", "librosa") and dawdreamer_line is None:
                 forbidden_before.append((node.lineno, node.module))
-    assert dawdreamer_line is not None, "vibewhl/__init__.py must import dawdreamer at top level"
-    assert forbidden_before == [], f"numba/librosa imported before dawdreamer: {forbidden_before}"
+        elif (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "_install_llvm_import_guard"
+            and dawdreamer_line is None
+        ):
+            dawdreamer_line = node.lineno
+    assert dawdreamer_line is not None, (
+        "vibewhl/__init__.py must import dawdreamer or call _install_llvm_import_guard() at top level"
+    )
+    assert forbidden_before == [], (
+        f"numba/librosa imported before dawdreamer: {forbidden_before}"
+    )

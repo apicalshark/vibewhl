@@ -46,11 +46,7 @@ def _measure_true_peak_linear(
     if n == 0 or frames_ch.size == 0:
         return 0.0
     pad = int(min(8192, max(0, n - 1))) if oversample > 1 and n > 1 else 0
-    work = (
-        np.pad(frames_ch, ((pad, pad), (0, 0)), mode="reflect")
-        if pad
-        else frames_ch
-    )
+    work = np.pad(frames_ch, ((pad, pad), (0, 0)), mode="reflect") if pad else frames_ch
     if oversample > 1:
         os_audio = soxr.resample(
             np.ascontiguousarray(work, dtype=np.float32),
@@ -176,8 +172,41 @@ def _encode_m4a_frames(
     proc = subprocess.run(cmd, input=pcm, capture_output=True, check=False)
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"ffmpeg .m4a encoding failed (exit {proc.returncode}): {err}")
+        raise RuntimeError(
+            f"ffmpeg .m4a encoding failed (exit {proc.returncode}): {err}"
+        )
     return out
+
+
+def _validate_m4a_codec_and_peak(
+    *,
+    codec: str = "aac",
+    max_peak_dbfs: float | None = None,
+) -> None:
+    if not isinstance(codec, str) or not codec.strip() or codec.strip().startswith("-"):
+        raise ValueError(f"Invalid codec: {codec!r}")
+    if max_peak_dbfs is not None and (
+        isinstance(max_peak_dbfs, bool)
+        or not isinstance(max_peak_dbfs, (int, float, np.floating))
+        or not np.isfinite(float(max_peak_dbfs))
+        or float(max_peak_dbfs) > 0.0
+    ):
+        raise ValueError(
+            f"max_peak_dbfs must be a finite number <= 0.0, got {max_peak_dbfs!r}"
+        )
+
+
+def _validate_m4a_options(
+    *,
+    bitrate: str = "320k",
+    codec: str = "aac",
+    max_peak_dbfs: float | None = None,
+) -> None:
+    if not isinstance(bitrate, str) or not _BITRATE_RE.match(bitrate):
+        raise ValueError(f"Invalid bitrate {bitrate!r}; expected e.g. '320k' or '256k'")
+    if codec is None:
+        raise ValueError(f"Invalid codec: {codec!r}")
+    _validate_m4a_codec_and_peak(codec=codec, max_peak_dbfs=max_peak_dbfs)
 
 
 def validate_m4a_export(
@@ -187,23 +216,17 @@ def validate_m4a_export(
     max_peak_dbfs: float | None = None,
 ) -> str:
     """Validate M4A export arguments and ffmpeg availability, returning the ffmpeg path."""
-    if not isinstance(bitrate, str) or not bitrate.strip() or bitrate.strip().startswith("-"):
-        raise ValueError(f"Invalid bitrate: {bitrate!r}")
-    if not isinstance(codec, str) or not codec.strip() or codec.strip().startswith("-"):
-        raise ValueError(f"Invalid codec: {codec!r}")
-    if max_peak_dbfs is not None:
-        if isinstance(max_peak_dbfs, bool) or not isinstance(
-            max_peak_dbfs, (int, float, np.floating)
-        ):
-            raise ValueError(f"Invalid max_peak_dbfs: {max_peak_dbfs!r}")
-        if not np.isfinite(float(max_peak_dbfs)):
-            raise ValueError(f"Invalid max_peak_dbfs: {max_peak_dbfs!r}")
+    _validate_m4a_options(
+        bitrate=bitrate,
+        codec=codec,
+        max_peak_dbfs=max_peak_dbfs,
+    )
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin is None:
         raise RuntimeError(
-            "ffmpeg executable not found on PATH; required for .m4a export. "
-            "Install ffmpeg (e.g., 'brew install ffmpeg' or 'apt install ffmpeg') "
-            "or disable M4A export with export_m4a=False."
+            "Optional host 'ffmpeg' executable not found on PATH; required only for opt-in .m4a export. "
+            "Ensure 'ffmpeg' is installed and available on PATH, or disable M4A export with export_m4a=False "
+            "(core WAV/FLAC/AIFF/OGG/MP3 export requires no external binaries)."
         )
     return ffmpeg_bin
 
@@ -212,15 +235,30 @@ validate_m4a_export_options = validate_m4a_export
 
 
 def compute_m4a_peak_trim_db(
-    buf: AudioBuffer, max_peak_dbfs: float | None
+    buf: AudioBuffer,
+    max_peak_dbfs: float | None,
+    *,
+    sample_rate: int | None = None,
 ) -> float:
-    """Return attenuation in dB (<= 0.0) required to cap `buf` sample peak at `max_peak_dbfs`."""
+    """Return 8x true-peak attenuation in dB (<= 0.0) applied by `_encode_m4a_frames`."""
     if max_peak_dbfs is None or buf.num_samples == 0:
         return 0.0
-    peak = float(np.max(np.abs(buf.data)))
+    target_sr = buf.sample_rate if sample_rate is None else int(sample_rate)
+    frames = buf.to_frames_channels()
+    if target_sr != buf.sample_rate and frames.shape[0] > 0:
+        frames = soxr.resample(
+            np.ascontiguousarray(frames, dtype=np.float32),
+            buf.sample_rate,
+            target_sr,
+            quality="VHQ",
+        )
+    peak = _measure_true_peak_linear(
+        frames, sample_rate=target_sr, oversample=8, quality="VHQ"
+    )
     if peak <= 1e-9:
         return 0.0
     ceil = float(10.0 ** (float(max_peak_dbfs) / 20.0))
     if peak <= ceil:
         return 0.0
-    return float(20.0 * np.log10(ceil / peak))
+    scale = (ceil * (1.0 - 1e-6)) / peak
+    return float(20.0 * np.log10(scale))

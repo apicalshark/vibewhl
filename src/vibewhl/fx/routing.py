@@ -6,13 +6,12 @@ from typing import Annotated
 
 import numpy as np
 from pedalboard import Distortion
-from scipy.fft import irfft, next_fast_len, rfft, rfftfreq
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.faust_util import acquire_faust_engine
 from vibewhl.core.params import Param
 from vibewhl.fx._pedalboard import run_pedalboard
-from vibewhl.fx.oversample import oversampled_process, validate_oversample
+from vibewhl.fx.oversample import _rms_float64, oversampled_process, validate_oversample
 from vibewhl.fx.validation import (
     MAX_THRESHOLD_DB,
     MIN_THRESHOLD_DB,
@@ -44,10 +43,23 @@ def sidechain_duck(
     target: AudioBuffer,
     trigger: AudioBuffer,
     *,
-    threshold_db: Annotated[float, Param(min=-60.0, max=0.0, unit="dB", description="Sidechain detector threshold")] = -24.0,
-    ratio: Annotated[float, Param(min=1.0, max=20.0, unit="ratio", description="Ducking compression ratio")] = 6.0,
-    attack_ms: Annotated[float, Param(min=0.5, max=200.0, unit="ms", description="Ducking attack time")] = 5.0,
-    release_ms: Annotated[float, Param(min=10.0, max=1000.0, unit="ms", description="Ducking release time")] = 120.0,
+    threshold_db: Annotated[
+        float,
+        Param(
+            min=-60.0, max=0.0, unit="dB", description="Sidechain detector threshold"
+        ),
+    ] = -24.0,
+    ratio: Annotated[
+        float,
+        Param(min=1.0, max=20.0, unit="ratio", description="Ducking compression ratio"),
+    ] = 6.0,
+    attack_ms: Annotated[
+        float, Param(min=0.5, max=200.0, unit="ms", description="Ducking attack time")
+    ] = 5.0,
+    release_ms: Annotated[
+        float,
+        Param(min=10.0, max=1000.0, unit="ms", description="Ducking release time"),
+    ] = 120.0,
 ) -> AudioBuffer:
     """Duck `target` stereo audio using `trigger` stereo audio via a 4-in/2-out Faust DAG."""
     threshold_db = validate_db(
@@ -88,11 +100,13 @@ def sidechain_duck(
                 if name.endswith(f"/{key}"):
                     sc.set_parameter(name, val)
 
-        engine.load_graph([
-            (p_target, []),
-            (p_trigger, []),
-            (sc, ["target", "trigger"]),
-        ])
+        engine.load_graph(
+            [
+                (p_target, []),
+                (p_trigger, []),
+                (sc, ["target", "trigger"]),
+            ]
+        )
         engine.render(n / float(SAMPLE_RATE))
         out = engine.get_audio().astype(np.float32)
     return AudioBuffer(out).pad_or_trim(n)
@@ -101,9 +115,16 @@ def sidechain_duck(
 def parallel_saturate(
     buf: AudioBuffer,
     *,
-    drive_db: Annotated[float, Param(unit="dB", description="Parallel distortion drive gain")] = 14.0,
-    mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet parallel blend")] = 0.25,
-    oversample: Annotated[int, Param(min=1, max=8, unit="x", description="Nonlinear oversampling factor")] = 4,
+    drive_db: Annotated[
+        float, Param(unit="dB", description="Parallel distortion drive gain")
+    ] = 14.0,
+    mix: Annotated[
+        float,
+        Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet parallel blend"),
+    ] = 0.25,
+    oversample: Annotated[
+        int, Param(min=1, max=8, unit="x", description="Nonlinear oversampling factor")
+    ] = 4,
 ) -> AudioBuffer:
     """Blend soft-clipped parallel saturation back into `buf`."""
     factor = validate_oversample(oversample)
@@ -113,32 +134,43 @@ def parallel_saturate(
     if mix_clamped <= 0.0:
         return AudioBuffer(buf.data.copy())
 
-    dry = buf.data.astype(np.float64)
+    dry = buf.data
     os_rate = SAMPLE_RATE * factor
 
     def _distort(sig: np.ndarray) -> np.ndarray:
-        return run_pedalboard(
-            [Distortion(drive_db=drive_db)], sig.astype(np.float32), os_rate
-        ).astype(np.float64)
+        return run_pedalboard([Distortion(drive_db=drive_db)], sig, os_rate)
 
     wet = oversampled_process(dry, _distort, oversample=factor)
     # Unity-RMS makeup: normalize wet to dry RMS so mix is a pure blend, not a gain knob.
-    dry_rms = float(np.sqrt(np.mean(dry**2)))
-    wet_rms = float(np.sqrt(np.mean(wet**2)))
+    dry_rms = _rms_float64(dry)
+    wet_rms = _rms_float64(wet)
     if wet_rms > 1e-12 and dry_rms > 1e-12:
-        wet = wet * (dry_rms / wet_rms)
-    blended = (1.0 - mix_clamped) * dry + mix_clamped * wet
-    return AudioBuffer(blended.astype(np.float32))
+        wet = wet * np.float32(dry_rms / wet_rms)
+    blended = np.float32(1.0 - mix_clamped) * dry + np.float32(mix_clamped) * wet
+    return AudioBuffer(blended.astype(np.float32, copy=False))
 
 
 def dynamic_vocal_pocket(
     instrumental: AudioBuffer,
     vocal: AudioBuffer,
     *,
-    threshold_db: Annotated[float, Param(min=-60.0, max=0.0, unit="dB", description="Vocal detector threshold")] = -24.0,
-    ratio: Annotated[float, Param(min=1.0, max=20.0, unit="ratio", description="Instrumental ducking ratio")] = 3.0,
-    attack_ms: Annotated[float, Param(min=0.5, max=200.0, unit="ms", description="Ducking attack time")] = 10.0,
-    release_ms: Annotated[float, Param(min=10.0, max=1000.0, unit="ms", description="Ducking release time")] = 140.0,
+    threshold_db: Annotated[
+        float,
+        Param(min=-60.0, max=0.0, unit="dB", description="Vocal detector threshold"),
+    ] = -24.0,
+    ratio: Annotated[
+        float,
+        Param(
+            min=1.0, max=20.0, unit="ratio", description="Instrumental ducking ratio"
+        ),
+    ] = 3.0,
+    attack_ms: Annotated[
+        float, Param(min=0.5, max=200.0, unit="ms", description="Ducking attack time")
+    ] = 10.0,
+    release_ms: Annotated[
+        float,
+        Param(min=10.0, max=1000.0, unit="ms", description="Ducking release time"),
+    ] = 140.0,
 ) -> AudioBuffer:
     """Gently duck an instrumental bus whenever a vocal track is active."""
     return sidechain_duck(
@@ -176,6 +208,8 @@ def _fft_band_filter(
     width_oct: float,
 ) -> np.ndarray:
     """Zero-padded linear-convolution FFT band filter preventing circular wrap-around."""
+    from scipy.fft import irfft, next_fast_len, rfft, rfftfreq
+
     n = data.shape[-1]
     cutoffs = [float(fc) for fc in (low_hz, high_hz) if fc is not None and fc > 0.0]
     min_fc = min(cutoffs) if cutoffs else 200.0
@@ -190,15 +224,45 @@ def multiband_sidechain_duck(
     target: AudioBuffer,
     trigger: AudioBuffer,
     *,
-    threshold_db: Annotated[float, Param(unit="dB", description="Sidechain detector threshold")] = -24.0,
-    ratio: Annotated[float, Param(min=1.0, unit="ratio", description="Ducking compression ratio")] = 4.0,
-    max_depth_db: Annotated[float, Param(min=0.0, unit="dB", description="Maximum attenuation depth")] = 9.0,
-    attack_ms: Annotated[float, Param(min=0.0, unit="ms", description="Envelope follower attack time")] = 3.0,
-    release_ms: Annotated[float, Param(min=0.0, unit="ms", description="Envelope follower release time")] = 95.0,
-    low_hz: Annotated[float | None, Param(min=0.0, unit="Hz", description="Optional lower band edge for ducked band")] = None,
-    high_hz: Annotated[float | None, Param(min=0.0, unit="Hz", description="Optional upper band edge for ducked band")] = None,
-    key_hp_hz: Annotated[float | None, Param(min=0.0, unit="Hz", description="Optional sidechain key high-pass frequency")] = None,
-    key_lp_hz: Annotated[float | None, Param(min=0.0, unit="Hz", description="Optional sidechain key low-pass frequency")] = None,
+    threshold_db: Annotated[
+        float, Param(unit="dB", description="Sidechain detector threshold")
+    ] = -24.0,
+    ratio: Annotated[
+        float, Param(min=1.0, unit="ratio", description="Ducking compression ratio")
+    ] = 4.0,
+    max_depth_db: Annotated[
+        float, Param(min=0.0, unit="dB", description="Maximum attenuation depth")
+    ] = 9.0,
+    attack_ms: Annotated[
+        float, Param(min=0.0, unit="ms", description="Envelope follower attack time")
+    ] = 3.0,
+    release_ms: Annotated[
+        float, Param(min=0.0, unit="ms", description="Envelope follower release time")
+    ] = 95.0,
+    low_hz: Annotated[
+        float | None,
+        Param(
+            min=0.0, unit="Hz", description="Optional lower band edge for ducked band"
+        ),
+    ] = None,
+    high_hz: Annotated[
+        float | None,
+        Param(
+            min=0.0, unit="Hz", description="Optional upper band edge for ducked band"
+        ),
+    ] = None,
+    key_hp_hz: Annotated[
+        float | None,
+        Param(
+            min=0.0, unit="Hz", description="Optional sidechain key high-pass frequency"
+        ),
+    ] = None,
+    key_lp_hz: Annotated[
+        float | None,
+        Param(
+            min=0.0, unit="Hz", description="Optional sidechain key low-pass frequency"
+        ),
+    ] = None,
 ) -> AudioBuffer:
     """Envelope-follower full-band or multiband sidechain ducker.
 

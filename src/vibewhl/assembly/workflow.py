@@ -1,21 +1,26 @@
-"""Assembly-layer studio session workflow template (`create_studio_session`)."""
+"""LYNX-inspired Studio Workflow templates, smart role-to-preset mapper, and Piano Roll tools.
+
+Provides reusable production helpers for every future `vibewhl` session:
+- `create_studio_session`: pre-wired 4-bus + 2-aux studio console template (Drums, Bass,
+  Keys, Leads + dark HPF/LPF Room Reverb aux & Ducked Dark Echo aux)
+- `preset_for_role`: smart channel-name -> recommended (synth_preset, chain_preset, pan) mapper
+- Piano Roll note tools: `chop_notes`, `flam_notes`, `humanize_notes`
+"""
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import warnings
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from vibewhl.assembly.session import Session
-from vibewhl.core.workflow import (
-    RoleSpec,
-    chop_notes,
-    flam_notes,
-    humanize_notes,
-    preset_for_role,
-)
+from vibewhl.core.meter import MeterMap
+from vibewhl.core.midi_fx import chop_notes, flam_notes
+from vibewhl.core.pattern import Pattern
+from vibewhl.core.timeline import NoteEvent
 from vibewhl.fx.chain import FXChain
-from vibewhl.fx.studio_chains import ducked_dark_echo, get_channel_chain
-from vibewhl.theory.meter import MeterMap
+from vibewhl.fx.studio_chains import ducked_dark_echo, get_track_chain
 
 if TYPE_CHECKING:
     from vibewhl.instruments._tuning import TuningProtocol
@@ -28,6 +33,66 @@ __all__ = [
     "humanize_notes",
     "preset_for_role",
 ]
+
+
+@dataclass(frozen=True)
+class RoleSpec:
+    """Recommended instrument, channel FX chain, bus, and pan for a musical role."""
+
+    role: str
+    synth_preset: str
+    chain_preset: str
+    bus: str
+    pan: float = 0.0
+
+
+_ROLE_MAP: tuple[tuple[tuple[str, ...], RoleSpec], ...] = (
+    (
+        ("sub", "808"),
+        RoleSpec("sub", "sub_bass", "sub_glue", "bass", 0.0),
+    ),
+    (
+        ("reese",),
+        RoleSpec("reese", "lynx_reese", "round_low", "bass", 0.0),
+    ),
+    (
+        ("bass",),
+        RoleSpec("bass", "grit_saw_bass", "round_low", "bass", 0.0),
+    ),
+    (
+        ("piano", "keys", "epiano", "rhodes"),
+        RoleSpec("keys", "rave_piano", "glass_keys", "keys", -0.12),
+    ),
+    (
+        ("pad", "strings", "choir", "juno"),
+        RoleSpec("pad", "lynx_pad", "soft_felt", "keys", 0.0),
+    ),
+    (
+        ("bell", "celesta", "music_box", "mallet", "marimba", "glock"),
+        RoleSpec("bell", "lynx_bell", "glass_keys", "leads", 0.16),
+    ),
+    (
+        ("pluck", "arp", "chip"),
+        RoleSpec("pluck", "lynx_pluck", "wide_stage", "leads", 0.14),
+    ),
+    (
+        ("guitar", "gtr"),
+        RoleSpec("guitar", "overdrive_guitar", "growl", "keys", 0.0),
+    ),
+    (
+        ("supersaw", "saw", "lead", "melody", "vocal"),
+        RoleSpec("lead", "lynx_lead", "wide_stage", "leads", 0.15),
+    ),
+)
+
+
+def preset_for_role(channel_name: str) -> RoleSpec:
+    """Map a musical track/channel name to a smooth anti-harshness RoleSpec."""
+    low = channel_name.strip().lower()
+    for keywords, spec in _ROLE_MAP:
+        if any(k in low for k in keywords):
+            return spec
+    return RoleSpec("lead", "lynx_lead", "wide_stage", "leads", 0.0)
 
 
 def create_studio_session(
@@ -69,10 +134,10 @@ def create_studio_session(
         meter_map=meter_map,
         tuning=tuning,
     )
-    session.add_bus("drums", fx=get_channel_chain("tight_kit", bpm=bpm))
-    session.add_bus("bass", fx=get_channel_chain("round_low", bpm=bpm))
-    session.add_bus("keys", fx=get_channel_chain("glass_keys", bpm=bpm), pan=-0.10)
-    session.add_bus("leads", fx=get_channel_chain("wide_stage", bpm=bpm), pan=0.12)
+    session.add_bus("drums", fx=get_track_chain("tight_kit", bpm=bpm))
+    session.add_bus("bass", fx=get_track_chain("round_low", bpm=bpm))
+    session.add_bus("keys", fx=get_track_chain("glass_keys", bpm=bpm), pan=-0.10)
+    session.add_bus("leads", fx=get_track_chain("wide_stage", bpm=bpm), pan=0.12)
 
     session.add_aux(
         "aux_room",
@@ -100,9 +165,33 @@ def create_studio_session(
                 lp_hz=5500.0,
                 duck_amount=0.45,
                 wet_only=True,
-            ),
-            name="ducked_dark_echo",
+            )
         ),
         fader_db=-8.0,
     )
     return session
+
+
+def humanize_notes(
+    notes: Sequence[NoteEvent],
+    *,
+    timing_beats: float = 0.015,
+    velocity_range: int = 8,
+    seed: int = 42,
+) -> list[NoteEvent]:
+    """Deprecated: use ``Pattern.humanize(...)`` or ``apply_groove(...)`` instead."""
+    warnings.warn(
+        "humanize_notes() is deprecated; use Pattern.humanize("
+        "timing_beats=..., velocity_range=..., seed=...) or apply_groove() instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return (
+        Pattern(notes=list(notes))
+        .humanize(
+            timing_beats=timing_beats,
+            velocity_range=velocity_range,
+            seed=seed,
+        )
+        .notes
+    )

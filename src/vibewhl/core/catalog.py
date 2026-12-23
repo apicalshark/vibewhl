@@ -8,12 +8,20 @@ resolved lazily here for backward compatibility.
 
 from __future__ import annotations
 
+import contextlib
 import importlib
+import inspect
 import re
-from collections.abc import Collection
-from typing import Any
+import types
+from collections.abc import Collection, Mapping
+from dataclasses import is_dataclass
+from enum import Enum
+from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
 
 from vibewhl.core.params import Param
+
+_LITERAL_RE = re.compile(r"Literal\[(.+)\]")
+_POLY_VOICE_PARAMS = frozenset({"freq", "gain", "gate"})
 
 _FAUST_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 _FAUST_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
@@ -24,7 +32,10 @@ _FAUST_HSLIDER_RE = re.compile(
 )
 
 __all__ = [
+    "_POLY_VOICE_PARAMS",
     "Param",
+    "_derive_capabilities",
+    "param_meta",
     "parse_faust_hsliders",
 ]
 
@@ -53,10 +64,214 @@ def parse_faust_hsliders(
     return out
 
 
+def _format_type(tp: Any) -> str:
+    if tp is type(None):
+        return "None"
+    origin = get_origin(tp)
+    if origin is Annotated:
+        return _format_type(get_args(tp)[0])
+    if origin in (Union, types.UnionType):
+        return " | ".join(_format_type(arg) for arg in get_args(tp))
+    if origin is Literal:
+        return f"Literal[{', '.join(repr(arg) for arg in get_args(tp))}]"
+    if isinstance(tp, type):
+        return tp.__name__
+    text = str(tp)
+    return text.replace("typing.", "")
+
+
+def _extract_literal_choices(tp: Any) -> list[Any] | None:
+    origin = get_origin(tp)
+    if origin is Annotated:
+        return _extract_literal_choices(get_args(tp)[0])
+    if origin is Literal:
+        return list(get_args(tp))
+    if origin in (Union, types.UnionType):
+        found: list[Any] = []
+        for arg in get_args(tp):
+            sub = _extract_literal_choices(arg)
+            if sub:
+                found.extend(sub)
+        return found or None
+    return None
+
+
+def _resolve_hints(fn: Any, sig: inspect.Signature) -> dict[str, Any]:
+    unwrapped = inspect.unwrap(fn)
+    if inspect.isclass(unwrapped) and not is_dataclass(unwrapped):
+        unwrapped = inspect.unwrap(unwrapped.__init__)
+    target = unwrapped
+    with contextlib.suppress(NameError, TypeError, AttributeError, ValueError):
+        return get_type_hints(target, include_extras=True)
+    # Fallback: resolve individual parameter annotations so one unresolvable
+    # TYPE_CHECKING forward ref does not drop Param metadata on sibling params.
+    hints: dict[str, Any] = {}
+    globs: dict[str, Any] = {}
+    if inspect.isclass(unwrapped):
+        mod = inspect.getmodule(unwrapped)
+        if mod is not None:
+            globs = dict(vars(mod))
+        raw_anns = getattr(unwrapped, "__annotations__", {}) or {}
+    else:
+        globs = dict(getattr(unwrapped, "__globals__", {}) or {})
+        raw_anns = {
+            name: p.annotation
+            for name, p in sig.parameters.items()
+            if p.annotation is not inspect.Parameter.empty
+        }
+    localns: dict[str, Any] = {
+        "Annotated": Annotated,
+        "Literal": Literal,
+        "Param": Param,
+        "Any": Any,
+    }
+    for name, raw in raw_anns.items():
+        if not isinstance(raw, str):
+            hints[name] = raw
+            continue
+        with contextlib.suppress(
+            NameError, TypeError, AttributeError, SyntaxError, ValueError
+        ):
+            hints[name] = eval(raw, globs, localns)
+    return hints
+
+
+def param_meta(
+    fn: Any,
+    *,
+    specs: Mapping[str, Any] | None = None,
+    extra_ranges: Mapping[str, tuple[float | None, float | None]] | None = None,
+) -> list[dict[str, Any]]:
+    """Extract structured parameter metadata from signatures, ``Param`` annotations, and ``ParameterSpec`` maps."""
+    out: list[dict[str, Any]] = []
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return out
+    hints = _resolve_hints(fn, sig)
+    spec_map = dict(specs or {})
+    range_map = dict(extra_ranges or {})
+    for name, param in sig.parameters.items():
+        if name in ("self", "cls"):
+            continue
+        if param.kind in (
+            inspect.Parameter.VAR_POSITIONAL,
+            inspect.Parameter.VAR_KEYWORD,
+        ):
+            continue
+        hint = hints.get(name)
+        param_spec: Param | None = None
+        if hint is not None and get_origin(hint) is Annotated:
+            args = get_args(hint)
+            base_type = args[0]
+            for meta in args[1:]:
+                if isinstance(meta, Param):
+                    param_spec = meta
+                    break
+            ann = _format_type(base_type)
+            choices = _extract_literal_choices(base_type)
+        elif hint is not None:
+            ann = _format_type(hint)
+            choices = _extract_literal_choices(hint)
+        else:
+            ann = (
+                ""
+                if param.annotation is inspect.Parameter.empty
+                else str(param.annotation)
+            )
+            choices = None
+            m = _LITERAL_RE.search(ann)
+            if m:
+                choices = [c.strip().strip("'\"") for c in m.group(1).split(",")]
+        if param_spec is not None and param_spec.choices is not None:
+            choices = list(param_spec.choices)
+        required = param.default is inspect.Parameter.empty
+        default: Any = None if required else param.default
+        if type(default).__name__ == "_UnsetType" or type(default) is object:
+            default = None
+        elif isinstance(default, Enum):
+            default = default.value
+        elif callable(default) and not isinstance(
+            default, (str, int, float, bool, type(None))
+        ):
+            default = f"<{getattr(default, '__name__', type(default).__name__)}>"
+        elif isinstance(default, tuple):
+            default = list(default)
+
+        param_range: list[float | None] | None = (
+            param_spec.range if param_spec is not None else None
+        )
+        unit: str | None = param_spec.unit if param_spec is not None else None
+        step: float | None = param_spec.step if param_spec is not None else None
+        description: str | None = (
+            param_spec.description if param_spec is not None else None
+        )
+
+        if name in spec_map:
+            pspec = spec_map[name]
+            spec_range = pspec.range if hasattr(pspec, "range") else pspec.get("range")
+            spec_unit = pspec.unit if hasattr(pspec, "unit") else pspec.get("unit")
+            spec_step = pspec.step if hasattr(pspec, "step") else pspec.get("step")
+            spec_desc = (
+                pspec.description
+                if hasattr(pspec, "description")
+                else pspec.get("description")
+            )
+            if param_range is None and spec_range is not None:
+                param_range = list(spec_range)
+            if unit is None and spec_unit is not None:
+                unit = spec_unit
+            if step is None and spec_step is not None:
+                step = spec_step
+            if description is None and spec_desc is not None:
+                description = spec_desc
+
+        if param_range is None and name in range_map:
+            lo, hi = range_map[name]
+            param_range = None if (lo is None and hi is None) else [lo, hi]
+
+        out.append(
+            {
+                "name": name,
+                "annotation": ann or None,
+                "default": default,
+                "required": required,
+                "range": param_range,
+                "unit": unit,
+                "step": step,
+                "description": description,
+                "choices": choices,
+            }
+        )
+    return out
+
+
+_param_meta = param_meta
+
+
+def _derive_capabilities(render_fn: Any | None) -> dict[str, bool]:
+    params: set[str] = set()
+    if render_fn is not None:
+        try:
+            params = set(inspect.signature(render_fn).parameters)
+        except (TypeError, ValueError):
+            params = set()
+    return {
+        "cc_events": "cc_events" in params,
+        "pitch_bends": "pitch_bends" in params,
+        "tuning": "tuning" in params,
+        "param_automation": "param_automation" in params,
+        "timeline": "timeline" in params,
+    }
+
+
 _COMPAT_ASSEMBLY_EXPORTS: frozenset[str] = frozenset(
     {
+        "CATALOG_EFFECT_KINDS",
         "effect_catalog",
+        "export_catalog",
         "instrument_catalog",
+        "midi_fx_catalog",
         "soundbank_catalog",
     }
 )

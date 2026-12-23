@@ -8,14 +8,14 @@ Extracted out of ``vibewhl.fx.master`` so ``vibewhl.fx.chain`` can wrap
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
-from typing import Any
 
 import numpy as np
 import soxr
-from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.dsp import safe_lfilter, safe_sosfilt
 from vibewhl.fx.oversample import oversampled_process, validate_oversample
 
 _MASTER_BUS_FN: Callable[..., AudioBuffer] | None = None
@@ -23,6 +23,7 @@ _MASTER_BUS_FN: Callable[..., AudioBuffer] | None = None
 __all__ = [
     "_apply_3band_mbc",
     "_causal_ar_envelope",
+    "_gated_band_rms",
     "_lr4_allpass",
     "_lr4_hp",
     "_lr4_lp",
@@ -45,36 +46,131 @@ def register_master_bus(fn: Callable[..., AudioBuffer]) -> None:
 def get_master_bus() -> Callable[..., AudioBuffer]:
     """Return the registered ``master_bus`` callable."""
     if _MASTER_BUS_FN is None:
-        raise RuntimeError("master_bus handler is not registered; import vibewhl.fx first.")
+        raise RuntimeError(
+            "master_bus handler is not registered; import vibewhl.fx first."
+        )
     return _MASTER_BUS_FN
 
 
 def _lr4_lp(x: np.ndarray, fc: float) -> np.ndarray:
-    """Causal 4th-order Linkwitz-Riley low-pass (two cascaded 2nd-order Butterworth)."""
+    """Causal 4th-order Linkwitz-Riley low-pass (stacked 2-section SOS)."""
+    from scipy import signal
+
     sos = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-    return signal.sosfilt(sos, signal.sosfilt(sos, x, axis=1), axis=1)
+    return safe_sosfilt(np.vstack((sos, sos)), x, axis=1)
 
 
 def _lr4_hp(x: np.ndarray, fc: float) -> np.ndarray:
-    """Causal 4th-order Linkwitz-Riley high-pass (two cascaded 2nd-order Butterworth)."""
+    """Causal 4th-order Linkwitz-Riley high-pass (stacked 2-section SOS)."""
+    from scipy import signal
+
     sos = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
-    return signal.sosfilt(sos, signal.sosfilt(sos, x, axis=1), axis=1)
+    return safe_sosfilt(np.vstack((sos, sos)), x, axis=1)
 
 
 def _lr4_allpass(x: np.ndarray, fc: float) -> np.ndarray:
     """Causal LR4 all-pass phase compensator matching a split at ``fc``."""
-    return _lr4_lp(x, fc) + _lr4_hp(x, fc)
+    from scipy import signal
+
+    sec = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")[0]
+    a0, a1, a2 = sec[3], sec[4], sec[5]
+    sos = np.array([[a2, a1, a0, 1.0, a1, a2]], dtype=np.float64)
+    return safe_sosfilt(sos, x, axis=1)
 
 
 def _causal_ar_envelope(
     linked: np.ndarray, *, attack_ms: float, release_ms: float
 ) -> np.ndarray:
-    """Strictly causal attack/release envelope follower using 1-pole IIR filters."""
-    a_att = float(np.exp(-1.0 / max(1.0, (attack_ms / 1000.0) * SAMPLE_RATE)))
-    a_rel = float(np.exp(-1.0 / max(1.0, (release_ms / 1000.0) * SAMPLE_RATE)))
-    env_att = signal.lfilter([1.0 - a_att], [1.0, -a_att], linked)
-    env_rel = signal.lfilter([1.0 - a_rel], [1.0, -a_rel], env_att)
-    return np.maximum(env_att, env_rel)
+    """Strictly causal decoupled attack/release envelope follower at 16-sample block rate."""
+    n = int(linked.shape[0])
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+
+    hop = 16  # 0.333 ms @ 48 kHz
+    n_blocks = (n + hop - 1) // hop
+    full_blocks = n // hop
+    rem = n - full_blocks * hop
+
+    blk = np.empty(n_blocks, dtype=np.float64)
+    if full_blocks > 0:
+        blk[:full_blocks] = (
+            linked[: full_blocks * hop].reshape(full_blocks, hop).mean(axis=1)
+        )
+    if rem > 0:
+        blk[full_blocks] = float(linked[full_blocks * hop :].mean())
+
+    fs_blk = SAMPLE_RATE / float(hop)
+    a_att = float(
+        np.exp(-1.0 / max(1e-3, (max(0.1, float(attack_ms)) / 1000.0) * fs_blk))
+    )
+    a_rel = float(
+        np.exp(-1.0 / max(1e-3, (max(0.1, float(release_ms)) / 1000.0) * fs_blk))
+    )
+    b_att = 1.0 - a_att
+    b_rel = 1.0 - a_rel
+
+    # Smooth decoupled peak detector (Giannoulis et al., JAES 2012):
+    # y1 tracks peaks with instant attack and smooth release; yl smooths y1 at attack_ms.
+    env_blk = np.empty(n_blocks, dtype=np.float64)
+    y1 = 0.0
+    yl = 0.0
+    for i in range(n_blocks):
+        v = float(blk[i])
+        y1_rel = a_rel * y1 + b_rel * v
+        y1 = max(y1_rel, v)
+        yl = a_att * yl + b_att * y1
+        env_blk[i] = yl
+
+    # Strictly causal piecewise-linear reconstruction: block b ramps from env_blk[b-2]
+    # to env_blk[b-1] so sample k depends only on samples < (k // hop) * hop <= k.
+    knots = np.empty(n_blocks + 1, dtype=np.float64)
+    knots[0] = 0.0
+    knots[1] = 0.0
+    if n_blocks >= 2:
+        knots[2:] = env_blk[:-1]
+    knot_x = np.arange(n_blocks + 1, dtype=np.float64) * hop
+    dst_x = np.arange(n, dtype=np.float64)
+    return np.interp(dst_x, knot_x, knots)
+
+
+def _gated_band_rms(band: np.ndarray) -> float:
+    """Estimate active-frame RMS of a stereo band using a 2-stage (-50 dBFS / -10 dB) gate."""
+    n = int(band.shape[1])
+    if n == 0:
+        return 0.0
+
+    ungated_rms = float(np.sqrt(np.mean(band**2)))
+    frame_len = max(
+        1, round(0.050 * SAMPLE_RATE)
+    )  # 50 ms frames (2400 samples @ 48 kHz)
+    if n < frame_len:
+        return ungated_rms
+
+    full_frames = n // frame_len
+    rem = n - full_frames * frame_len
+    n_frames = full_frames + (1 if rem > 0 else 0)
+    frame_ms = np.empty(n_frames, dtype=np.float64)
+    if full_frames > 0:
+        head = band[:, : full_frames * frame_len].reshape(
+            band.shape[0], full_frames, frame_len
+        )
+        frame_ms[:full_frames] = np.mean(head**2, axis=(0, 2))
+    if rem > 0:
+        frame_ms[full_frames] = float(np.mean(band[:, full_frames * frame_len :] ** 2))
+
+    # Stage 1: absolute activity gate at -50 dBFS
+    abs_gate_sq = float(10.0 ** (-50.0 / 20.0)) ** 2
+    active_ms = frame_ms[frame_ms > abs_gate_sq]
+    if active_ms.size == 0:
+        return ungated_rms
+
+    # Stage 2: relative gate at -10 dB below active-frame RMS
+    active_rms = float(np.sqrt(np.mean(active_ms)))
+    rel_gate_sq = (active_rms * float(10.0 ** (-10.0 / 20.0))) ** 2
+    gated_ms = active_ms[active_ms > rel_gate_sq]
+    if gated_ms.size == 0:
+        return active_rms
+    return float(np.sqrt(np.mean(gated_ms)))
 
 
 def _apply_3band_mbc(
@@ -89,53 +185,101 @@ def _apply_3band_mbc(
     low_hz: float = 200.0,
     high_hz: float = 4000.0,
 ) -> np.ndarray:
-    """3-band multiband compression with causal allpass-compensated LR4 crossovers (200/4000 Hz)."""
+    """3-band multiband compression with causal allpass-compensated LR4 crossovers (200/4000 Hz).
+
+    Splits stereo audio causally using 4th-order Linkwitz-Riley crossovers with
+    all-pass phase compensation on the low band so the summed bands have exact
+    unity magnitude. Envelopes are stereo-linked and strictly causal
+    (zero pre-ringing or pre-ducking), and per-band thresholds are computed
+    relative to each band's gated active-frame RMS level so quiet and hot mixes
+    receive consistent multiband compression regardless of silence or quiet intros.
+    """
     if data.shape[1] == 0 or (
         ratio_lo <= 1.01 and ratio_mid <= 1.01 and ratio_hi <= 1.01
     ):
         return data.astype(np.float32, copy=True)
 
-    x = data.astype(np.float64)
+    x = data.astype(np.float64, copy=True)
+    # Period-32 impulse train at 1e-200 has spectral energy across DC, mid, and high bands
+    # so float64 LR4 states never decay into subnormals on sparse silent tails, while
+    # rounding to exact 0.0 when cast to float32 on silent prefixes.
+    x[:, 0::32] += 1e-200
     lo_cut = float(np.clip(low_hz, 30.0, 2000.0))
     hi_cut = float(np.clip(high_hz, max(lo_cut + 100.0, 500.0), 18000.0))
 
     b_lo_raw = _lr4_lp(x, lo_cut)
     rest = _lr4_hp(x, lo_cut)
-    b_mid = _lr4_lp(rest, hi_cut)
-    b_hi = _lr4_hp(rest, hi_cut)
-    b_lo = _lr4_allpass(b_lo_raw, hi_cut)
+    b_mid = _lr4_lp(rest, hi_cut).astype(np.float32)
+    b_hi = _lr4_hp(rest, hi_cut).astype(np.float32)
+    b_lo = _lr4_allpass(b_lo_raw, hi_cut).astype(np.float32)
 
-    def _comp_band(
+    def _comp_band_inplace(
         band: np.ndarray,
         ratio: float,
         rel_thresh_db: float,
         attack_ms: float,
         release_ms: float,
         abs_thresh: float | None = None,
-    ) -> np.ndarray:
+    ) -> None:
         if ratio <= 1.01:
-            return band
-        band_rms = float(np.sqrt(np.mean(band**2)))
+            return
+        band_rms = _gated_band_rms(band)
         if band_rms <= 1e-6:
-            return band
+            return
         if abs_thresh is not None and abs_thresh > 0.0:
-            thresh = min(float(abs_thresh), max(band_rms * float(10.0 ** (rel_thresh_db / 20.0)), 1e-4))
+            thresh = min(
+                float(abs_thresh),
+                max(band_rms * float(10.0 ** (rel_thresh_db / 20.0)), 1e-4),
+            )
         else:
             thresh = max(band_rms * float(10.0 ** (rel_thresh_db / 20.0)), 1e-4)
-        linked = np.mean(np.abs(band), axis=0)
+        linked = np.abs(band[0])
+        linked += np.abs(band[1])
+        linked *= np.float32(0.5)
         env = _causal_ar_envelope(linked, attack_ms=attack_ms, release_ms=release_ms)
-        safe_env = np.maximum(env, 1e-12)
-        gain = np.where(
-            env > thresh,
-            (safe_env / thresh) ** (1.0 / float(ratio) - 1.0),
-            1.0,
-        )
-        return band * gain[np.newaxis, :]
+        thresh_f32 = np.float32(thresh)
+        mask = env > thresh_f32
+        if np.any(mask):
+            g = env[mask].astype(np.float32, copy=True)
+            g *= np.float32(1.0 / thresh)
+            np.log(g, out=g)
+            g *= np.float32(1.0 / float(ratio) - 1.0)
+            np.exp(g, out=g)
+            if g.size * 4 >= band.shape[1]:
+                gain_full = np.ones(band.shape[1], dtype=np.float32)
+                gain_full[mask] = g
+                band *= gain_full
+            else:
+                band[0, mask] *= g
+                band[1, mask] *= g
 
-    out = _comp_band(b_lo, ratio_lo, rel_thresh_db=-4.0, attack_ms=15.0, release_ms=120.0, abs_thresh=thresh_lo)
-    out += _comp_band(b_mid, ratio_mid, rel_thresh_db=-5.0, attack_ms=10.0, release_ms=90.0, abs_thresh=thresh_mid)
-    out += _comp_band(b_hi, ratio_hi, rel_thresh_db=-6.0, attack_ms=5.0, release_ms=60.0, abs_thresh=thresh_hi)
-    return out.astype(np.float32)
+    _comp_band_inplace(
+        b_lo,
+        ratio_lo,
+        rel_thresh_db=-4.0,
+        attack_ms=15.0,
+        release_ms=120.0,
+        abs_thresh=thresh_lo,
+    )
+    _comp_band_inplace(
+        b_mid,
+        ratio_mid,
+        rel_thresh_db=-5.0,
+        attack_ms=10.0,
+        release_ms=90.0,
+        abs_thresh=thresh_mid,
+    )
+    b_lo += b_mid
+    _comp_band_inplace(
+        b_hi,
+        ratio_hi,
+        rel_thresh_db=-6.0,
+        attack_ms=5.0,
+        release_ms=60.0,
+        abs_thresh=thresh_hi,
+    )
+    b_lo += b_hi
+    return b_lo
 
 
 def apply_3band_mbc(
@@ -171,30 +315,48 @@ def apply_tape_warmth(
     buf: AudioBuffer, *, warmth: float = 0.0, oversample: int = 4
 ) -> AudioBuffer:
     """Apply oversampled even-harmonic warm tape saturation with HF roll-off and DC blocker."""
+    from scipy import signal
+
     factor = validate_oversample(oversample)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     if warmth <= 1e-4:
         return AudioBuffer(buf.data.copy())
     w = float(np.clip(warmth, 0.0, 1.0))
-    drive = 1.0 + 0.85 * w
-    norm = float(np.tanh(drive))
+    drive = np.float32(1.0 + 0.85 * w)
+    inv_norm = np.float32(1.0 / float(np.tanh(float(drive))))
+    c06 = np.float32(0.06)
 
     def _tape_sat(sig: np.ndarray) -> np.ndarray:
-        d = sig * drive
-        return np.tanh(d + 0.06 * (d**2)) / norm
+        chunk = 65536
+        for start in range(0, sig.shape[0], chunk):
+            sl = sig[start : start + chunk]
+            d = sl * drive
+            sq = d * d
+            sq *= c06
+            d += sq
+            np.tanh(d, out=d)
+            d *= inv_norm
+            sl[...] = d
+        return sig
 
-    dry_tape = buf.data.astype(np.float64)
-    sat = oversampled_process(dry_tape, _tape_sat, oversample=factor)
-    blended = (1.0 - 0.45 * w) * dry_tape + (0.45 * w) * sat
+    sat = oversampled_process(buf.data, _tape_sat, oversample=factor, frames_first=True)
+    blended = (1.0 - 0.45 * w) * buf.data.astype(np.float64) + (0.45 * w) * sat.astype(
+        np.float64
+    )
+
     sos_lp = signal.butter(
         2, 15500.0 - 2000.0 * w, btype="lowpass", fs=SAMPLE_RATE, output="sos"
     )
-    blended = signal.sosfilt(sos_lp, blended, axis=1)
+    blended = safe_sosfilt(sos_lp, blended, axis=1)
     a_dc = float(np.exp(-2.0 * np.pi * 5.0 / SAMPLE_RATE))
     zi_dc = signal.lfilter_zi([1.0 - a_dc], [1.0, -a_dc])
-    lp_dc, _ = signal.lfilter(
-        [1.0 - a_dc], [1.0, -a_dc], blended, axis=1, zi=zi_dc[:, np.newaxis] * blended[:, :1]
+    lp_dc, _ = safe_lfilter(
+        [1.0 - a_dc],
+        [1.0, -a_dc],
+        blended,
+        axis=1,
+        zi=zi_dc[:, np.newaxis] * blended[:, :1],
     )
     blended = blended - lp_dc
     return AudioBuffer(blended.astype(np.float32)).pad_or_trim(buf.num_samples)
@@ -207,12 +369,36 @@ def apply_ultrasonic_lowpass(
     order: int = 4,
 ) -> AudioBuffer:
     """Apply a Butterworth ultrasonic lowpass filter to clean dense HF peaks."""
+    from scipy import signal
+
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     fc = float(np.clip(cutoff_hz, 1000.0, SAMPLE_RATE * 0.49))
     ord_i = max(1, round(float(order)))
     sos = signal.butter(ord_i, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-    cleaned = signal.sosfilt(sos, buf.data.astype(np.float64), axis=1).astype(np.float32)
+    cleaned = safe_sosfilt(sos, buf.data.astype(np.float64), axis=1).astype(np.float32)
+    return AudioBuffer(cleaned).pad_or_trim(buf.num_samples)
+
+
+def apply_soft_clipper(
+    buf: AudioBuffer,
+    *,
+    ceiling_db: float = -0.9,
+    oversample: int = 4,
+    drive_db: float = 0.0,
+) -> AudioBuffer:
+    """Apply reflection-padded oversampled tanh soft-clipping to tame peaks without aliasing."""
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+    data = buf.data
+    if abs(float(drive_db)) > 1e-6:
+        data = (data * np.float32(10.0 ** (float(drive_db) / 20.0))).astype(np.float32)
+    os_factor = max(1, round(float(oversample)))
+    master_mod = sys.modules.get("vibewhl.fx.master")
+    clip_fn = getattr(master_mod, "_oversampled_soft_clip", _oversampled_soft_clip)
+    cleaned = clip_fn(
+        data, float(ceiling_db) - 0.25, oversample=os_factor, quality="VHQ"
+    )
     return AudioBuffer(cleaned).pad_or_trim(buf.num_samples)
 
 
@@ -259,26 +445,3 @@ def _oversampled_soft_clip(
     if down.shape[0] < n:
         down = np.pad(down, ((0, n - down.shape[0]), (0, 0)))
     return np.ascontiguousarray(down[:n].T, dtype=np.float32)
-
-
-def apply_soft_clipper(
-    buf: AudioBuffer,
-    *,
-    ceiling_db: float = -0.9,
-    oversample: int = 4,
-    drive_db: float = 0.0,
-) -> AudioBuffer:
-    """Apply reflection-padded oversampled tanh soft-clipping to tame peaks without aliasing."""
-    if buf.num_samples == 0:
-        return AudioBuffer.silence(0)
-    data = buf.data
-    if abs(float(drive_db)) > 1e-6:
-        data = (data * np.float32(10.0 ** (float(drive_db) / 20.0))).astype(np.float32)
-    os_factor = max(1, round(float(oversample)))
-    cleaned = _oversampled_soft_clip(
-        data, float(ceiling_db) - 0.25, oversample=os_factor, quality="VHQ"
-    )
-    return AudioBuffer(cleaned).pad_or_trim(buf.num_samples)
-
-
-_ANY_EXPORT = Any

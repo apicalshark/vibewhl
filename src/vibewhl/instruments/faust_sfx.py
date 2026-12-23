@@ -168,7 +168,9 @@ class SFX:
         """Return ``{param_name: {default, min, max, step}}`` from compiled Faust metadata."""
         if dsp_code is None:
             if kind is None:
-                raise ValueError("Provide either 'kind' or 'dsp_code' to inspect SFX parameters.")
+                raise ValueError(
+                    "Provide either 'kind' or 'dsp_code' to inspect SFX parameters."
+                )
             if kind not in SFX_PRESETS:
                 valid = ", ".join(sorted(SFX_PRESETS))
                 raise ValueError(f"Unknown SFX kind '{kind}'. Available: {valid}")
@@ -178,17 +180,17 @@ class SFX:
         if cached is not None:
             return {k: dict(v) for k, v in cached.items()}
 
-        import dawdreamer as daw
-
-        from vibewhl.core.faust_util import make_faust_processor_quiet
-
-        engine = daw.RenderEngine(SAMPLE_RATE, 512)
-        proc = make_faust_processor_quiet(engine, kind or "custom_sfx")
-        proc.set_dsp_string(dsp_code)
-        proc.compile()
+        with acquire_faust_engine(
+            dsp_code,
+            sample_rate=SAMPLE_RATE,
+            block_size=512,
+            num_voices=0,
+            processor_name=kind or "custom_sfx",
+        ) as pooled:
+            params_desc = pooled.params_desc
 
         out: dict[str, dict[str, float]] = {}
-        for desc in proc.get_parameters_description():
+        for desc in params_desc:
             short_name = str(desc["name"]).rsplit("/", 1)[-1]
             out[short_name] = {
                 "default": float(desc["value"]),
@@ -204,7 +206,10 @@ class SFX:
         kind: str,
         *,
         duration_seconds: Annotated[
-            float, Param(min=0.0, unit="s", description="SFX render duration in seconds (> 0)")
+            float,
+            Param(
+                min=0.0, unit="s", description="SFX render duration in seconds (> 0)"
+            ),
         ] = 2.0,
         params: dict[str, float] | None = None,
         dsp_code: str | None = None,

@@ -15,7 +15,7 @@ hivel=95
 
 <region>
 sample=piano02.ogg
-pitch_keycenter=60
+pitch_keycenter=48
 lokey=21
 hikey=108
 lovel=96

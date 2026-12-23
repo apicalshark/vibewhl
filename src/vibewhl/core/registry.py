@@ -39,16 +39,23 @@ def param_meta(
     for name, param in sig.parameters.items():
         if name in ("self", "cls"):
             continue
-        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+        if param.kind in (
+            inspect.Parameter.VAR_POSITIONAL,
+            inspect.Parameter.VAR_KEYWORD,
+        ):
             continue
-        ann = "" if param.annotation is inspect.Parameter.empty else str(param.annotation)
+        ann = (
+            "" if param.annotation is inspect.Parameter.empty else str(param.annotation)
+        )
         choices: list[str] | None = None
         m = _LITERAL_RE.search(ann)
         if m:
             choices = [c.strip().strip("'\"") for c in m.group(1).split(",")]
         required = param.default is inspect.Parameter.empty
         default: Any = None if required else param.default
-        if callable(default) and not isinstance(default, (str, int, float, bool, type(None))):
+        if callable(default) and not isinstance(
+            default, (str, int, float, bool, type(None))
+        ):
             default = f"<{getattr(default, '__name__', type(default).__name__)}>"
 
         param_range: tuple[float | None, float | None] | None = None

@@ -1,9 +1,9 @@
 """SoundFont2 (.sf2) multi-channel renderer.
 
-Automatically uses C-speed `fluidsynth` (`pyfluidsynth` + `libfluidsynth`) when
-available (~50x faster, 7th-order sinc interpolation, handles 235 MB studio
-SoundFonts in <0.5s), and falls back seamlessly to vendored pure-Python
-`py-meltysynth` when `libfluidsynth` is not present.
+Uses vendored pure-Python `py-meltysynth` by default for deterministic,
+zero-system-library rendering across all hosts. Optional C-speed `fluidsynth`
+acceleration (`--extra fluidsynth` + host `libfluidsynth`) is available via
+explicit opt-in (`backend="fluidsynth"` or `backend="auto"`).
 """
 
 from __future__ import annotations
@@ -62,7 +62,7 @@ class SoundFont(ExpressiveInstrumentMixin):
         self,
         sf2_path: str | Path,
         *,
-        backend: Literal["auto", "fluidsynth", "meltysynth"] = "auto",
+        backend: Literal["auto", "fluidsynth", "meltysynth"] = "meltysynth",
         programs: dict[int, int] | None = None,
         banks: dict[int, int] | None = None,
         gain: float = 0.65,
@@ -74,9 +74,19 @@ class SoundFont(ExpressiveInstrumentMixin):
             raise ValueError(f"Unknown SoundFont backend '{backend}'")
         if backend == "auto":
             self.backend = "fluidsynth" if _HAS_FLUIDSYNTH else "meltysynth"
+        elif backend == "fluidsynth":
+            if not _HAS_FLUIDSYNTH:
+                raise RuntimeError(
+                    "SoundFont backend='fluidsynth' requires the optional 'fluidsynth' extra "
+                    "(e.g. 'uv sync --extra fluidsynth') and a host libfluidsynth shared library. "
+                    "Use the default backend='meltysynth' for deterministic zero-system-lib rendering."
+                )
+            self.backend = "fluidsynth"
         else:
             self.backend = backend
-        self.programs: dict[int, int] = {int(k): int(v) for k, v in (programs or {}).items()}
+        self.programs: dict[int, int] = {
+            int(k): int(v) for k, v in (programs or {}).items()
+        }
         self.banks: dict[int, int] = {int(k): int(v) for k, v in (banks or {}).items()}
         self.gain: float = float(gain)
         self._sf: ms.SoundFont | None = None
@@ -135,18 +145,31 @@ class SoundFont(ExpressiveInstrumentMixin):
         return synth, sfid
 
     @classmethod
-    def default(cls, name: str = DEFAULT_SOUNDFONT) -> SoundFont:
+    def default(
+        cls,
+        name: str = DEFAULT_SOUNDFONT,
+        *,
+        backend: Literal["auto", "fluidsynth", "meltysynth"] = "meltysynth",
+    ) -> SoundFont:
         """Load an auto-cached General MIDI SoundFont by registry name."""
-        return cls(ensure_soundfont(name))
+        return cls(ensure_soundfont(name), backend=backend)
 
     @classmethod
     def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
         return {
             "gain": ParameterSpec("gain", 0.65, min_value=0.0, max_value=None),
-            "expression": ParameterSpec("expression", 1.0, min_value=0.0, max_value=1.0),
-            "modulation": ParameterSpec("modulation", 0.0, min_value=0.0, max_value=1.0),
+            "expression": ParameterSpec(
+                "expression", 1.0, min_value=0.0, max_value=1.0
+            ),
+            "modulation": ParameterSpec(
+                "modulation", 0.0, min_value=0.0, max_value=1.0
+            ),
             "cutoff_hz": ParameterSpec(
-                "cutoff_hz", SAMPLE_RATE * 0.45, min_value=25.0, max_value=SAMPLE_RATE * 0.45, unit="Hz"
+                "cutoff_hz",
+                SAMPLE_RATE * 0.45,
+                min_value=25.0,
+                max_value=SAMPLE_RATE * 0.45,
+                unit="Hz",
             ),
         }
 
@@ -155,7 +178,9 @@ class SoundFont(ExpressiveInstrumentMixin):
         specs["gain"] = ParameterSpec("gain", self.gain, min_value=0.0, max_value=None)
         return specs
 
-    def to_preset(self, name: str | None = None, *, tags: list[str] | None = None) -> Preset:
+    def to_preset(
+        self, name: str | None = None, *, tags: list[str] | None = None
+    ) -> Preset:
         """Serialize this SoundFont configuration to a lossless ``Preset``."""
         from vibewhl.core.presets import Preset
 
@@ -164,7 +189,9 @@ class SoundFont(ExpressiveInstrumentMixin):
             "gain": self.gain,
         }
         if self.programs:
-            params["programs"] = {str(k): int(v) for k, v in sorted(self.programs.items())}
+            params["programs"] = {
+                str(k): int(v) for k, v in sorted(self.programs.items())
+            }
         if self.banks:
             params["banks"] = {str(k): int(v) for k, v in sorted(self.banks.items())}
         return Preset(
@@ -176,18 +203,47 @@ class SoundFont(ExpressiveInstrumentMixin):
         )
 
     @classmethod
-    def from_preset(cls, preset: Preset) -> SoundFont:
+    def from_preset(
+        cls,
+        preset: Preset,
+        *,
+        allow_external_paths: bool = False,
+        allowed_root: str | Path | None = None,
+    ) -> SoundFont:
         """Reconstruct a ``SoundFont`` from a ``Preset`` preserving programs, banks, gain, and backend."""
+        from vibewhl.assets import SOUNDFONT_REGISTRY
+        from vibewhl.core.presets import _validate_preset_paths, _validate_preset_source
+
+        _validate_preset_paths(
+            preset,
+            allow_external_paths=allow_external_paths,
+            allowed_root=allowed_root,
+        )
         path = preset.instrument
+        source_field = "instrument"
         if not path:
             for key in ("path", "sf2_path", "source"):
                 if preset.params.get(key):
                     path = str(preset.params[key])
+                    source_field = f"params.{key}"
                     break
         if not path:
             raise ValueError(
                 f"SoundFont preset '{preset.name}' requires `instrument` (path to .sf2) or params['path']."
             )
+        validated_path, is_bundled = _validate_preset_source(
+            path,
+            kind=preset.kind,
+            preset_name=preset.name,
+            field_name=source_field,
+            allow_external_paths=allow_external_paths,
+            allowed_root=allowed_root,
+        )
+        sf2_target: str | Path = (
+            ensure_soundfont(validated_path)
+            if (is_bundled and validated_path in SOUNDFONT_REGISTRY)
+            else validated_path
+        )
         raw_programs = preset.params.get("programs") or {}
         raw_banks = preset.params.get("banks") or {}
         programs = (
@@ -196,11 +252,13 @@ class SoundFont(ExpressiveInstrumentMixin):
             else {}
         )
         banks = (
-            {int(k): int(v) for k, v in raw_banks.items()} if isinstance(raw_banks, Mapping) else {}
+            {int(k): int(v) for k, v in raw_banks.items()}
+            if isinstance(raw_banks, Mapping)
+            else {}
         )
         return cls(
-            path,
-            backend=str(preset.params.get("backend", "auto")),  # type: ignore[arg-type]
+            sf2_target,
+            backend=str(preset.params.get("backend", "meltysynth")),  # type: ignore[arg-type]
             programs=programs or None,
             banks=banks or None,
             gain=float(preset.params.get("gain", 0.65)),
@@ -218,7 +276,9 @@ class SoundFont(ExpressiveInstrumentMixin):
         # Priority order at identical sample: 0=noteoff, 1=cc/bend, 2=noteon
         for note in notes:
             s_on = tl.beats_to_samples(note.start_beat)
-            s_off = max(s_on + 1, tl.beats_to_samples(note.start_beat + note.duration_beats))
+            s_off = max(
+                s_on + 1, tl.beats_to_samples(note.start_beat + note.duration_beats)
+            )
             if s_on < total_samples:
                 events.append((s_on, 2, "on", note.channel, note.pitch, note.velocity))
             if s_off <= total_samples:
@@ -278,7 +338,11 @@ class SoundFont(ExpressiveInstrumentMixin):
                         synth.set_interp_method(-1, interp_method)
                     except _CTYPES_ERRORS as exc:
                         _LOG.debug("FluidSynth set_interp_method skipped: %s", exc)
-                elif fl is not None and synth_ptr is not None and hasattr(fl, "fluid_synth_set_interp_method"):
+                elif (
+                    fl is not None
+                    and synth_ptr is not None
+                    and hasattr(fl, "fluid_synth_set_interp_method")
+                ):
                     try:
                         fl.fluid_synth_set_interp_method.argtypes = [
                             ctypes.c_void_p,
@@ -327,7 +391,11 @@ class SoundFont(ExpressiveInstrumentMixin):
                 right = np.zeros(total_samples, dtype=np.float32)
 
                 write_float = None
-                if fl is not None and synth_ptr is not None and hasattr(fl, "fluid_synth_write_float"):
+                if (
+                    fl is not None
+                    and synth_ptr is not None
+                    and hasattr(fl, "fluid_synth_write_float")
+                ):
                     try:
                         write_float = fl.fluid_synth_write_float
                         write_float.argtypes = [
@@ -342,7 +410,10 @@ class SoundFont(ExpressiveInstrumentMixin):
                         ]
                         write_float.restype = ctypes.c_int
                     except _CTYPES_ERRORS as exc:
-                        _LOG.debug("FluidSynth write_float unavailable, falling back to int16: %s", exc)
+                        _LOG.debug(
+                            "FluidSynth write_float unavailable, falling back to int16: %s",
+                            exc,
+                        )
                         write_float = None
 
                 self._fs_dirty = True
@@ -365,13 +436,17 @@ class SoundFont(ExpressiveInstrumentMixin):
                             1,
                         )
                         if res == 0:
-                            self._fs_block_offset = (self._fs_block_offset + chunk) % _FLUIDSYNTH_BLOCK_SIZE
+                            self._fs_block_offset = (
+                                self._fs_block_offset + chunk
+                            ) % _FLUIDSYNTH_BLOCK_SIZE
                             left[start:end] = l_buf
                             right[start:end] = r_buf
                             return
                     # Fallback: get_samples returns int16 stereo interleaved
                     raw = synth.get_samples(chunk)
-                    self._fs_block_offset = (self._fs_block_offset + chunk) % _FLUIDSYNTH_BLOCK_SIZE
+                    self._fs_block_offset = (
+                        self._fs_block_offset + chunk
+                    ) % _FLUIDSYNTH_BLOCK_SIZE
                     stereo = raw.astype(np.float32).reshape(-1, 2) * (1.0 / 32768.0)
                     left[start:end] = stereo[:chunk, 0]
                     right[start:end] = stereo[:chunk, 1]
@@ -426,7 +501,9 @@ class SoundFont(ExpressiveInstrumentMixin):
                 # MeltySynth percussion channel (9) adds 128 internally when bank select is processed
                 if ch == 9 and bank_val >= 128:
                     bank_val -= 128
-                synth.process_midi_message(ch, 0xB0, 0x00, int(np.clip(bank_val, 0, 127)))
+                synth.process_midi_message(
+                    ch, 0xB0, 0x00, int(np.clip(bank_val, 0, 127))
+                )
                 synth.process_midi_message(ch, 0xB0, 32, 0)
             prog = int((programs or {}).get(ch, 0))
             synth.process_midi_message(ch, 0xC0, prog, 0)
@@ -486,12 +563,23 @@ class SoundFont(ExpressiveInstrumentMixin):
         gain: float,
         bend_ranges: dict[int, float] | None = None,
     ) -> AudioBuffer:
-        if self.backend == "fluidsynth" and _HAS_FLUIDSYNTH:
+        if self.backend == "fluidsynth":
+            if not _HAS_FLUIDSYNTH:
+                raise RuntimeError(
+                    "SoundFont backend='fluidsynth' requires the optional 'fluidsynth' extra "
+                    "(e.g. 'uv sync --extra fluidsynth') and a host libfluidsynth shared library. "
+                    "Use the default backend='meltysynth' for deterministic zero-system-lib rendering."
+                )
             return self._render_fluidsynth(
                 events, total_samples, programs, banks, gain, bend_ranges=bend_ranges
             )
         return self._render_meltysynth(
-            events, total_samples, programs, banks=banks, gain=gain, bend_ranges=bend_ranges
+            events,
+            total_samples,
+            programs,
+            banks=banks,
+            gain=gain,
+            bend_ranges=bend_ranges,
         )
 
     def render(
@@ -500,18 +588,26 @@ class SoundFont(ExpressiveInstrumentMixin):
         *,
         timeline: Timeline | None = None,
         duration_beats: Annotated[
-            float | None, Param(min=0.0, unit="beats", description="Optional render length in beats")
+            float | None,
+            Param(min=0.0, unit="beats", description="Optional render length in beats"),
         ] = None,
         duration_seconds: Annotated[
-            float | None, Param(min=0.0, unit="s", description="Optional render length in seconds")
+            float | None,
+            Param(min=0.0, unit="s", description="Optional render length in seconds"),
         ] = None,
         programs: dict[int, int] | None = None,
         banks: dict[int, int] | None = None,
         gain: Annotated[
-            float | None, Param(min=0.0, unit="gain", description="Linear output gain multiplier")
+            float | None,
+            Param(min=0.0, unit="gain", description="Linear output gain multiplier"),
         ] = None,
         tail_seconds: Annotated[
-            float, Param(min=0.0, unit="s", description="Extra decay tail appended after the last note")
+            float,
+            Param(
+                min=0.0,
+                unit="s",
+                description="Extra decay tail appended after the last note",
+            ),
         ] = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
@@ -528,7 +624,9 @@ class SoundFont(ExpressiveInstrumentMixin):
         elif notes:
             end_beat = max(n.start_beat + n.duration_beats for n in notes)
             if cc_events:
-                ped_ups = [c.beat for c in cc_events if c.controller == 64 and c.value < 64]
+                ped_ups = [
+                    c.beat for c in cc_events if c.controller == 64 and c.value < 64
+                ]
                 if ped_ups:
                     end_beat = max(end_beat, max(ped_ups))
             total_sec = tl.beats_to_seconds(end_beat) + float(tail_seconds)
@@ -562,10 +660,14 @@ class SoundFont(ExpressiveInstrumentMixin):
                 beat = tl.samples_to_beats(idx)
                 val = int(np.clip(round(float(mod_arr[idx]) * 127.0), 0, 127))
                 for ch in channels:
-                    eff_cc.append(CCEvent(controller=1, value=val, beat=beat, channel=ch))
+                    eff_cc.append(
+                        CCEvent(controller=1, value=val, beat=beat, channel=ch)
+                    )
 
         # Handle microtonal tuning and per-note fine_pitch_cents by grouping notes by fractional semitone offset
-        has_tuning = tuning is not None or any(abs(n.fine_pitch_cents) > 1e-4 for n in notes)
+        has_tuning = tuning is not None or any(
+            abs(n.fine_pitch_cents) > 1e-4 for n in notes
+        )
         if has_tuning and notes:
             groups: dict[float, list[NoteEvent]] = {}
             for note in notes:
@@ -575,7 +677,9 @@ class SoundFont(ExpressiveInstrumentMixin):
                 frac_semis = round(total_offset - semi_shift, 4)
                 shifted_pitch = int(np.clip(note.pitch + semi_shift, 0, 127))
                 adj_note = (
-                    note.model_copy(update={"pitch": shifted_pitch, "fine_pitch_cents": 0.0})
+                    note.model_copy(
+                        update={"pitch": shifted_pitch, "fine_pitch_cents": 0.0}
+                    )
                     if shifted_pitch != note.pitch
                     else note
                 )
@@ -588,14 +692,18 @@ class SoundFont(ExpressiveInstrumentMixin):
                     grp_channels = sorted({int(n.channel) for n in grp_notes})
                     if base_pbs:
                         grp_pbs = [
-                            pb.model_copy(update={"semitones": float(pb.semitones) + frac_semis})
+                            pb.model_copy(
+                                update={"semitones": float(pb.semitones) + frac_semis}
+                            )
                             for pb in base_pbs
                         ]
                         covered_ch = {int(pb.channel) for pb in base_pbs}
                         for ch in grp_channels:
                             if ch not in covered_ch:
                                 grp_pbs.append(
-                                    PitchBendEvent(semitones=frac_semis, beat=0.0, channel=ch)
+                                    PitchBendEvent(
+                                        semitones=frac_semis, beat=0.0, channel=ch
+                                    )
                                 )
                     else:
                         grp_pbs = [
@@ -638,9 +746,9 @@ class SoundFont(ExpressiveInstrumentMixin):
             ).data
 
         if "gain" in auto and eff_gain > 1e-9:
-            stereo = (stereo * (auto["gain"] / np.float32(eff_gain))[np.newaxis, :]).astype(
-                np.float32
-            )
+            stereo = (
+                stereo * (auto["gain"] / np.float32(eff_gain))[np.newaxis, :]
+            ).astype(np.float32)
         if "expression" in auto:
             stereo = (stereo * auto["expression"][np.newaxis, :]).astype(np.float32)
         if "cutoff_hz" in auto:
