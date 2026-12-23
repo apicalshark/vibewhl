@@ -333,15 +333,6 @@ def build_fx_chain_from_preset(preset: Preset) -> FXChain:
     return _build_chain_from_specs(preset.effects, preset.name)
 
 
-def _preset_path(preset: Preset) -> str | None:
-    if preset.instrument:
-        return preset.instrument
-    for key in ("path", "sfz_path", "sf2_path", "source"):
-        if preset.params.get(key):
-            return str(preset.params[key])
-    return None
-
-
 def build_instrument_from_preset(
     preset: Preset,
     *,

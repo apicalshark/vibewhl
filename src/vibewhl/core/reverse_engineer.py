@@ -140,11 +140,6 @@ def _stft_complex(mono: np.ndarray, n_fft: int) -> np.ndarray:
     return zxx
 
 
-def _stft_mel_mag(mono: np.ndarray, n_fft: int, n_mels: int, a_weight: bool) -> np.ndarray:
-    zxx = _stft_complex(mono, n_fft)
-    return _get_mel_fb(n_fft, n_mels, a_weight) @ np.abs(zxx)
-
-
 def _precompute_target_specs(
     target: np.ndarray,
     fft_sizes: Sequence[int],

@@ -60,12 +60,6 @@ _SFZ_SAMPLE_CACHE: OrderedDict[tuple[Path, int], tuple[np.ndarray, int]] = Order
 _SFZ_SAMPLE_CACHE_LOCK = threading.Lock()
 
 
-def _clear_sfz_sample_cache() -> None:
-    """Clear the shared module-level SFZ decoded sample cache."""
-    with _SFZ_SAMPLE_CACHE_LOCK:
-        _SFZ_SAMPLE_CACHE.clear()
-
-
 def _parse_sfz_note(val: str) -> int:
     s = val.strip()
     if s.lstrip("-").isdigit():
