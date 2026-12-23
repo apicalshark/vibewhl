@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -12,6 +13,49 @@ import soxr
 
 SAMPLE_RATE: int = 48000
 CHANNELS: int = 2
+
+
+def validate_m4a_export(
+    *,
+    bitrate: str = "320k",
+    codec: str = "aac",
+    max_peak_dbfs: float | None = None,
+) -> str:
+    """Validate M4A export arguments and ffmpeg availability, returning the ffmpeg path."""
+    if not isinstance(bitrate, str) or not bitrate.strip() or bitrate.strip().startswith("-"):
+        raise ValueError(f"Invalid bitrate: {bitrate!r}")
+    if not isinstance(codec, str) or not codec.strip() or codec.strip().startswith("-"):
+        raise ValueError(f"Invalid codec: {codec!r}")
+    if max_peak_dbfs is not None:
+        if isinstance(max_peak_dbfs, bool) or not isinstance(
+            max_peak_dbfs, (int, float, np.floating)
+        ):
+            raise ValueError(f"Invalid max_peak_dbfs: {max_peak_dbfs!r}")
+        if not np.isfinite(float(max_peak_dbfs)):
+            raise ValueError(f"Invalid max_peak_dbfs: {max_peak_dbfs!r}")
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
+        raise RuntimeError(
+            "ffmpeg executable not found on PATH; required for .m4a export. "
+            "Install ffmpeg (e.g., 'brew install ffmpeg' or 'apt install ffmpeg') "
+            "or disable M4A export with export_m4a=False."
+        )
+    return ffmpeg_bin
+
+
+def compute_m4a_peak_trim_db(
+    buf: AudioBuffer, max_peak_dbfs: float | None
+) -> float:
+    """Return attenuation in dB (<= 0.0) required to cap `buf` sample peak at `max_peak_dbfs`."""
+    if max_peak_dbfs is None or buf.num_samples == 0:
+        return 0.0
+    peak = float(np.max(np.abs(buf.data)))
+    if peak <= 1e-9:
+        return 0.0
+    ceil = float(10.0 ** (float(max_peak_dbfs) / 20.0))
+    if peak <= ceil:
+        return 0.0
+    return float(20.0 * np.log10(ceil / peak))
 
 
 class AudioBuffer:
@@ -127,26 +171,31 @@ class AudioBuffer:
         *,
         bitrate: str = "320k",
         codec: str = "aac",
-        max_peak_dbfs: float | None = -2.8,
+        max_peak_dbfs: float | None = None,
     ) -> Path:
-        """Write stereo M4A (AAC) via ffmpeg with optional AAC-safe headroom trim."""
-        if not bitrate or bitrate.startswith("-"):
-            raise ValueError(f"Invalid bitrate: {bitrate!r}")
-        if not codec or codec.startswith("-"):
-            raise ValueError(f"Invalid codec: {codec!r}")
-        ffmpeg_bin = shutil.which("ffmpeg")
-        if ffmpeg_bin is None:
-            raise RuntimeError(
-                "ffmpeg executable not found on PATH; required for .m4a export"
-            )
+        """Write stereo M4A (AAC) via ffmpeg with optional explicit peak headroom trim."""
+        ffmpeg_bin = validate_m4a_export(
+            bitrate=bitrate,
+            codec=codec,
+            max_peak_dbfs=max_peak_dbfs,
+        )
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
         frames = self.to_frames_channels().astype(np.float32, copy=True)
         if max_peak_dbfs is not None and frames.size > 0:
             peak = float(np.max(np.abs(frames)))
-            ceil = float(10.0 ** (max_peak_dbfs / 20.0))
+            ceil = float(10.0 ** (float(max_peak_dbfs) / 20.0))
             if peak > ceil and peak > 1e-9:
-                frames *= ceil / peak
+                scale = ceil / peak
+                trim_db = float(20.0 * np.log10(scale))
+                peak_db = float(20.0 * np.log10(peak))
+                frames *= scale
+                warnings.warn(
+                    f"AudioBuffer.save_m4a trimmed sample peak from {peak_db:.2f} dBFS "
+                    f"to {float(max_peak_dbfs):.2f} dBFS ({trim_db:.2f} dB attenuation).",
+                    UserWarning,
+                    stacklevel=2,
+                )
         pcm = np.ascontiguousarray(frames, dtype="<f4").tobytes()
         cmd = [
             ffmpeg_bin,

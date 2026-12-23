@@ -4,7 +4,7 @@ Inspired by professional studio consoles and studio console's mix engine:
 - Full channel strips per Track (gain, constant-power pan, M/S width, phase invert, FX, sends)
 - Submix Buses (`add_bus`) and shared Send/Return Aux Buses (`add_aux`)
 - Breakpoint Volume & Pan Automation (`AutomationLane`)
-- Solo-in-Place, Track & Bus Sidechain Routing, and 2-pass LUFS + 4x True-Peak Mastering
+- Solo-in-Place, Track & Bus Sidechain Routing, and 2-pass LUFS + 8x True-Peak Mastering
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import shutil
 import stat
 import tempfile
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
@@ -33,7 +33,11 @@ from vibewhl.core.automation import (
     apply_width_automation,
     apply_width_curve,
 )
-from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.buffer import (
+    AudioBuffer,
+    compute_m4a_peak_trim_db,
+    validate_m4a_export,
+)
 from vibewhl.core.meter import MeterMap
 from vibewhl.core.midi_io import KeySignatureEvent, ProgramChangeEvent
 from vibewhl.core.midi_io import export_midi as _export_midi_file
@@ -2063,6 +2067,8 @@ class Session:
         write_report: bool = False,
         export_m4a: bool = False,
         m4a_bitrate: str = "320k",
+        m4a_codec: str = "aac",
+        m4a_max_peak_dbfs: float | None = None,
     ) -> RenderBundle:
         """Render all tracks, buses, aux returns, automation, sidechains, and master bus.
 
@@ -2075,7 +2081,13 @@ class Session:
         ``os.replace``-d into place, so an unprocessed mix never appears at the
         final path.
         """
-        # Validate master_look and bus DAG before mutating out_dir or writing stems
+        # Validate M4A export, master_look, and bus DAG before synthesizing or mutating out_dir
+        if export_m4a:
+            validate_m4a_export(
+                bitrate=m4a_bitrate,
+                codec=m4a_codec,
+                max_peak_dbfs=m4a_max_peak_dbfs,
+            )
         resolved_look = resolve_master_look(master_look)
         tl = self.timeline
         bus_order = self._bus_order(tl)
@@ -2397,7 +2409,7 @@ class Session:
             else:
                 _accum_inplace(bus_accum[out_target], b_buf)
 
-        # 5. Optional Pre-Master Bus FX + Iterative LUFS & 4x True-Peak Mastering
+        # 5. Optional Pre-Master Bus FX + Iterative LUFS & 8x True-Peak Mastering
         if self.master_fx is not None:
             mix_raw = self.master_fx.process(
                 mix_raw,
@@ -2418,7 +2430,9 @@ class Session:
             mix_mastered = effective_post.process(
                 mix_mastered, timeline=tl
             ).pad_or_trim(total)
-            post_peak = measure_true_peak_dbtp(mix_mastered)
+            post_peak = measure_true_peak_dbtp(
+                mix_mastered, oversample=8, quality="VHQ"
+            )
             if post_peak > ceiling_dbtp:
                 attenuation = 10.0 ** ((ceiling_dbtp - post_peak) / 20.0)
                 mix_mastered = AudioBuffer(
@@ -2488,6 +2502,38 @@ class Session:
                 if final_mix_path.exists():
                     tmp_mix_path.chmod(stat.S_IMODE(final_mix_path.stat().st_mode))
 
+                # Stage mix.m4a and report.json before publishing any outputs so
+                # encoding errors never trigger rollback of published files.
+                staged_m4a: Path | None = None
+                if final_m4a_path is not None:
+                    staged_m4a = stage_path / "mix.m4a"
+                    m4a_trim_db = compute_m4a_peak_trim_db(
+                        mix_mastered, m4a_max_peak_dbfs
+                    )
+                    mix_mastered.save_m4a(
+                        staged_m4a,
+                        bitrate=m4a_bitrate,
+                        codec=m4a_codec,
+                        max_peak_dbfs=m4a_max_peak_dbfs,
+                    )
+                    if final_m4a_path.exists():
+                        staged_m4a.chmod(
+                            stat.S_IMODE(final_m4a_path.stat().st_mode)
+                        )
+                    if report_obj is not None:
+                        report_obj = replace(report_obj, m4a_trim_db=m4a_trim_db)
+
+                staged_report: Path | None = None
+                if report_obj is not None and final_report_path is not None:
+                    staged_report = stage_path / "report.json"
+                    staged_report.write_text(
+                        report_obj.to_json() + "\n", encoding="utf-8"
+                    )
+                    if final_report_path.exists():
+                        staged_report.chmod(
+                            stat.S_IMODE(final_report_path.stat().st_mode)
+                        )
+
                 backups: list[tuple[Path, Path | None]] = []
                 try:
                     # 1. Publish track stems
@@ -2519,13 +2565,7 @@ class Session:
                     os.replace(tmp_mix_path, final_mix_path)
 
                     # 3b. Publish mix.m4a (if requested)
-                    if final_m4a_path is not None:
-                        staged_m4a = stage_path / "mix.m4a"
-                        mix_mastered.save_m4a(staged_m4a, bitrate=m4a_bitrate)
-                        if final_m4a_path.exists():
-                            staged_m4a.chmod(
-                                stat.S_IMODE(final_m4a_path.stat().st_mode)
-                            )
+                    if staged_m4a is not None and final_m4a_path is not None:
                         old_m4a = stage_path / "previous_mix.m4a"
                         if final_m4a_path.exists():
                             os.replace(final_m4a_path, old_m4a)
@@ -2535,11 +2575,7 @@ class Session:
                         os.replace(staged_m4a, final_m4a_path)
 
                     # 4. Publish report.json (if requested)
-                    if report_obj is not None and final_report_path is not None:
-                        staged_report = stage_path / "report.json"
-                        staged_report.write_text(
-                            report_obj.to_json() + "\n", encoding="utf-8"
-                        )
+                    if staged_report is not None and final_report_path is not None:
                         old_report = stage_path / "previous_report.json"
                         if final_report_path.exists():
                             os.replace(final_report_path, old_report)

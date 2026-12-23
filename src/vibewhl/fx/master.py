@@ -1,4 +1,4 @@
-"""Iterative LUFS + 4x oversampled ITU-R BS.1770 true-peak mastering."""
+"""Iterative LUFS + 8x oversampled ITU-R BS.1770 true-peak mastering."""
 
 from __future__ import annotations
 
@@ -256,7 +256,7 @@ def _apply_master_look(buf: AudioBuffer, look: MasterLook) -> AudioBuffer:
 
 
 def measure_true_peak_dbtp(
-    buf: AudioBuffer, oversample: int = 4, quality: str = "VHQ"
+    buf: AudioBuffer, oversample: int = 8, quality: str = "VHQ"
 ) -> float:
     """Compute oversampled true peak in dBTP using high-quality soxr interpolation.
 
@@ -322,7 +322,7 @@ def master_bus(
 
     Uses optional LYNX-inspired MasterLook (7-band EQ + 3-band MBC + warmth/width),
     pedalboard.BrickwallLimiter(true_peak=True) inside a bracketed monotone solver
-    (ADR 0003), and verifies final output with 4x soxr oversampled true-peak measurement.
+    (ADR 0003), and verifies final output with 8x soxr oversampled true-peak measurement.
     """
     look_obj = resolve_master_look(look)
     if buf.num_samples == 0:
