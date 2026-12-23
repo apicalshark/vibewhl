@@ -244,8 +244,12 @@ def test_soundfont_close_and_context_manager_lifecycle(monkeypatch: pytest.Monke
     sf.close()
     assert delete_calls == 1
 
-    with pytest.raises(RuntimeError, match="closed"):
-        sf.render(notes, timeline=tl, duration_seconds=0.25)
+    # Subsequent render after close() lazily re-initializes a fresh native synth
+    buf_reinit = sf.render(notes, timeline=tl, duration_seconds=0.25)
+    assert buf_reinit.num_samples == 12000
+    assert sf._fs_synth is not None
+    sf.close()
+    assert delete_calls == 2
 
     # 2. Context manager cleans up even when an exception occurs inside the block
     with (
@@ -254,19 +258,19 @@ def test_soundfont_close_and_context_manager_lifecycle(monkeypatch: pytest.Monke
     ):
         sf_err.render(notes, timeline=tl, duration_seconds=0.1)
         raise ValueError("boom")
-    assert delete_calls == 2
+    assert delete_calls == 3
 
     # 3. Closing an unused SoundFont (lazy synth never created) is a safe no-op
     sf_unused = SoundFont(sf2_path, backend="fluidsynth")
     sf_unused.close()
     sf_unused.close()
-    assert delete_calls == 2
+    assert delete_calls == 3
 
-    # 4. Closing a meltysynth backend instance works cleanly and blocks subsequent renders
+    # 4. Closing a meltysynth backend instance works cleanly and allows subsequent renders
     sf_melty = SoundFont(sf2_path, backend="meltysynth")
     sf_melty.close()
-    with pytest.raises(RuntimeError, match="closed"):
-        sf_melty.render(notes, timeline=tl, duration_seconds=0.1)
+    buf_melty = sf_melty.render(notes, timeline=tl, duration_seconds=0.1)
+    assert buf_melty.num_samples == 4800
 
 
 def test_soundfont_weakref_finalizer_cleans_up_on_gc(monkeypatch: pytest.MonkeyPatch) -> None:

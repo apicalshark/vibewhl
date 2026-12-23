@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE
@@ -14,7 +16,7 @@ from vibewhl.instruments.drum_kit import (
     render_kicker,
     render_sfxr,
 )
-from vibewhl.instruments.drumsynth import render_drumsynth
+from vibewhl.instruments.drumsynth import _osc_wave, render_drumsynth
 from vibewhl.instruments.sample_library import list_samples, load_sample
 
 
@@ -83,3 +85,147 @@ def test_drum_kit_renders_mixed_vibe_and_sample_beat() -> None:
     buf = kit.render(notes, timeline=tl, duration_beats=4.0)
     assert buf.num_samples == tl.beats_to_samples(4.0)
     assert buf.peak_dbfs() > -12.0
+
+
+def _worst_alias_dbc(sig: np.ndarray, f0: float, sr: int = SAMPLE_RATE) -> float:
+    """Measure the worst non-harmonic aliased spur in dBc below `f0`."""
+    n = len(sig)
+    win = np.hanning(n)
+    spec = np.abs(np.fft.rfft(sig * win))
+    freqs = np.fft.rfftfreq(n, 1.0 / sr)
+    fund_idx = int(np.argmin(np.abs(freqs - f0)))
+    fund_db = 20.0 * np.log10(max(float(spec[fund_idx]), 1e-12))
+    mask = (freqs > 20.0) & (freqs < sr * 0.49)
+    k = 1
+    while k * f0 < sr * 0.5:
+        mask &= np.abs(freqs - k * f0) > 40.0
+        k += 1
+    spur_db = 20.0 * np.log10(max(float(np.max(spec[mask])), 1e-12))
+    return spur_db - fund_db
+
+
+def test_drumsynth_polyblep_osc_aliasing_and_edge_cases() -> None:
+    n = 32768
+    f0 = 4013.0
+    dt = f0 / SAMPLE_RATE
+    phase = 2.0 * np.pi * dt * np.arange(n, dtype=np.float64)
+
+    # PolyBLAMP tri and PolyBLEP saw/square suppress worst aliases well below naive levels
+    # (naive saw ~ -16.6 dBc, naive square ~ -17.6 dBc at 4013 Hz).
+    assert _worst_alias_dbc(_osc_wave(phase, 2, dt), f0) < -40.0
+    assert _worst_alias_dbc(_osc_wave(phase, 3, dt), f0) < -24.0
+    assert _worst_alias_dbc(_osc_wave(phase, 4, dt), f0) < -24.0
+
+    # Omitting dt falls back to phase differences with matching suppression
+    for wave_type in (2, 3, 4):
+        y_dt = _osc_wave(phase, wave_type, dt)
+        y_fallback = _osc_wave(phase, wave_type)
+        assert np.allclose(y_dt, y_fallback, atol=1e-10)
+
+    # Extreme dt (>= 0.5), zero/negative dt, FM phase modulation, and short arrays stay finite
+    fm_phase = phase + 3.0 * np.sin(phase * 1.7)
+    for wave_type in (2, 3, 4):
+        assert np.all(np.isfinite(_osc_wave(phase, wave_type, 0.8)))
+        assert np.all(np.isfinite(_osc_wave(phase, wave_type, 0.0)))
+        assert np.all(np.isfinite(_osc_wave(phase, wave_type, -0.6)))
+        assert np.all(np.isfinite(_osc_wave(fm_phase, wave_type)))
+        assert _osc_wave(np.array([], dtype=np.float64), wave_type).size == 0
+        assert np.all(np.isfinite(_osc_wave(np.array([0.5], dtype=np.float64), wave_type)))
+
+
+def test_drumsynth_4x_oversampled_drive_and_lofi_preservation(tmp_path: Path) -> None:
+    drive_patch = tmp_path / "drive_2500hz.ds"
+    drive_patch.write_text(
+        "[General]\nVersion=DrumSynth v2.0\nTuning=0\nStretch=100\nLevel=0\nFilter=0\n"
+        "[Tone]\nOn=1\nLevel=128\nF1=2500\nF2=2500\nDroop=0\nPhase=0\n"
+        "Envelope=0,100 44100,100 44101,0\n"
+        "[Distortion]\nOn=1\nClipping=24\nBits=0\nRate=0\n",
+        encoding="latin-1",
+    )
+    buf = render_drumsynth(drive_patch)
+    mid = buf.data[0, 2000:34768]
+    # 1x tanh produces -22.48 dBc alias spurs at 2500 Hz / 24 dB clip; 4x OS suppresses below -55 dBc
+    assert _worst_alias_dbc(mid, 2500.0) < -55.0
+
+    # Short patch with bits + rate decimation keeps exact length and finite samples
+    lofi_patch = tmp_path / "short_lofi.ds"
+    lofi_patch.write_text(
+        "[General]\nVersion=DrumSynth v2.0\n"
+        "[Tone]\nOn=1\nLevel=128\nF1=440\nF2=120\nEnvelope=0,100 100,0\n"
+        "[Distortion]\nOn=1\nClipping=18\nBits=6\nRate=3\n",
+        encoding="latin-1",
+    )
+    lofi_buf = render_drumsynth(lofi_patch)
+    assert lofi_buf.shape == (2, int(0.05 * SAMPLE_RATE))
+    assert np.all(np.isfinite(lofi_buf.data))
+    assert lofi_buf.peak_dbfs() > -12.0
+
+
+def test_drumsynth_persample_filter_sweep_no_750hz_sideband(tmp_path: Path) -> None:
+    lp_patch = tmp_path / "filter_lp.ds"
+    lp_patch.write_text(
+        "[General]\nVersion=DrumSynth v2.0\nTuning=0\nStretch=100\nLevel=0\n"
+        "Filter=1\nHighPass=0\nResonance=85\nFilterEnv=0,100 22050,5 44100,90\n"
+        "[Tone]\nOn=1\nLevel=128\nF1=1000\nF2=1000\nDroop=0\nPhase=0\n"
+        "Envelope=0,100 44100,100\n"
+        "[Distortion]\nOn=0\n",
+        encoding="latin-1",
+    )
+    buf = render_drumsynth(lp_patch)
+    seg = buf.data[0, 2000:34768]
+    win = np.hanning(len(seg))
+    spec = np.abs(np.fft.rfft(seg * win))
+    freqs = np.fft.rfftfreq(len(seg), 1.0 / SAMPLE_RATE)
+    carrier_db = 20.0 * np.log10(max(float(spec[np.argmin(np.abs(freqs - 1000.0))]), 1e-12))
+    sb_lo_db = 20.0 * np.log10(
+        max(float(np.max(spec[(freqs > 230.0) & (freqs < 270.0)])), 1e-12)
+    )
+    sb_hi_db = 20.0 * np.log10(
+        max(float(np.max(spec[(freqs > 1730.0) & (freqs < 1770.0)])), 1e-12)
+    )
+    # 64-sample block updates produced -25.64 dBc 750 Hz sidebands; per-sample eliminates them
+    assert (sb_lo_db - carrier_db) < -60.0
+    assert (sb_hi_db - carrier_db) < -60.0
+
+    # High-pass resonant sweep also renders cleanly
+    hp_patch = tmp_path / "filter_hp.ds"
+    hp_patch.write_text(lp_patch.read_text(encoding="latin-1").replace("HighPass=0", "HighPass=1"), encoding="latin-1")
+    hp_buf = render_drumsynth(hp_patch)
+    assert np.all(np.isfinite(hp_buf.data))
+    assert hp_buf.peak_dbfs() > -12.0
+
+
+def test_drumsynth_stereo_width_spread_and_centered_tone(tmp_path: Path) -> None:
+    layered = tmp_path / "layered.ds"
+    layered.write_text(
+        "[General]\nVersion=DrumSynth v2.0\n"
+        "[Tone]\nOn=1\nLevel=128\nF1=120\nF2=55\nEnvelope=0,100 4410,0\n"
+        "[Noise]\nOn=1\nLevel=100\nSlope=20\nEnvelope=0,100 4410,0\n"
+        "[Overtones]\nOn=1\nLevel=90\nF1=500\nF2=830\nWave1=3\nWave2=4\n"
+        "Method=0\nParam=50\nEnvelope1=0,100 4410,0\nEnvelope2=0,100 4410,0\n"
+        "[NoiseBand]\nOn=1\nLevel=100\nF=2000\ndF=40\nEnvelope=0,100 4410,0\n"
+        "[NoiseBand2]\nOn=1\nLevel=100\nF=6500\ndF=60\nEnvelope=0,100 4410,0\n",
+        encoding="latin-1",
+    )
+    mono = render_drumsynth(layered, stereo_width=0.0, seed=7)
+    wide = render_drumsynth(layered, stereo_width=0.8, seed=7)
+    wide_repeat = render_drumsynth(layered, stereo_width=0.8, seed=7)
+    clamped_lo = render_drumsynth(layered, stereo_width=-0.5, seed=7)
+    clamped_hi = render_drumsynth(layered, stereo_width=2.0, seed=7)
+    full = render_drumsynth(layered, stereo_width=1.0, seed=7)
+
+    assert float(np.max(np.abs(mono.data[0] - mono.data[1]))) == 0.0
+    assert float(np.max(np.abs(wide.data[0] - wide.data[1]))) > 0.05
+    assert np.array_equal(wide.data, wide_repeat.data)
+    assert np.array_equal(mono.data, clamped_lo.data)
+    assert np.array_equal(full.data, clamped_hi.data)
+
+    # Tone-only patch remains mono-centered even at stereo_width=1.0
+    tone_only = tmp_path / "tone_only.ds"
+    tone_only.write_text(
+        "[General]\nVersion=DrumSynth v2.0\n"
+        "[Tone]\nOn=1\nLevel=128\nF1=140\nF2=48\nEnvelope=0,100 4410,0\n",
+        encoding="latin-1",
+    )
+    tone_buf = render_drumsynth(tone_only, stereo_width=1.0, seed=7)
+    assert float(np.max(np.abs(tone_buf.data[0] - tone_buf.data[1]))) == 0.0

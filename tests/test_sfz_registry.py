@@ -37,7 +37,7 @@ def test_sfz_registry_expanded_and_valid() -> None:
         assert spec.filename.endswith(".zip")
         assert spec.filename not in seen_filenames, f"Duplicate filename: {spec.filename}"
         seen_filenames.add(spec.filename)
-        assert spec.url.startswith(("https://", "http://"))
+        assert spec.url.startswith("https://")
         assert spec.url.endswith(".zip")
         assert spec.version
         assert spec.min_bytes >= 1024
