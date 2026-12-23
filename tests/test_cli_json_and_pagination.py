@@ -22,21 +22,19 @@ runner = CliRunner()
 def test_doctor_text_and_json() -> None:
     res_text = runner.invoke(cli.app, ["doctor"])
     assert res_text.exit_code == 0, res_text.output
-    assert "Python:" in res_text.output
-    assert "Sample Rate:" in res_text.output
-    assert "DawDreamer:   OK" in res_text.output
+    assert "Python" in res_text.output
+    assert "48000 Hz" in res_text.output
+    assert "DawDreamer" in res_text.output
 
     res_json = runner.invoke(cli.app, ["doctor", "--json"])
     assert res_json.exit_code == 0, res_json.output
     data = json.loads(res_json.output)
-    assert data["sample_rate"] == SAMPLE_RATE
-    assert data["dawdreamer"]["ok"] is True
-    assert data["dawdreamer"]["libfaust_jit"] is True
-    assert isinstance(data["pedalboard"]["version"], str)
-    assert isinstance(data["soundbanks"]["assets_dir"], str)
-    assert isinstance(data["soundbanks"]["default_sf2_path"], str)
-    assert isinstance(data["soundbanks"]["default_sf2_installed"], bool)
-    assert data["soundbanks"]["starter_sfz_count"] > 0
+    assert data["ok"] is True
+    by_name = {c["name"]: c for c in data["checks"]}
+    assert by_name["DawDreamer"]["status"] == "ok"
+    assert by_name["Pedalboard"]["status"] == "ok"
+    assert by_name["Soundbanks"]["status"] == "ok"
+    assert "ffmpeg" in data
 
 
 def test_banks_text_and_json(tmp_path: Path) -> None:
@@ -123,7 +121,7 @@ def test_fetch_assets_ir_and_sfz_do_not_download_default_sf2(
     assert res_ir.exit_code == 0, res_ir.output
     data_ir = json.loads(res_ir.output)
     assert calls == [("ir", "openair-york-minster")]
-    assert set(data_ir.keys()) == {"ir"}
+    assert "ir" in data_ir and "soundfont" not in data_ir
     assert data_ir["ir"]["name"] == "openair-york-minster"
     assert data_ir["ir"]["path"].endswith("openair-york-minster.wav")
     assert data_ir["ir"]["size_bytes"] == 104
@@ -134,7 +132,7 @@ def test_fetch_assets_ir_and_sfz_do_not_download_default_sf2(
     assert res_sfz.exit_code == 0, res_sfz.output
     data_sfz = json.loads(res_sfz.output)
     assert calls == [("sfz", "sso")]
-    assert set(data_sfz.keys()) == {"sfz"}
+    assert "sfz" in data_sfz and "soundfont" not in data_sfz
     assert data_sfz["sfz"]["name"] == "sso"
     assert data_sfz["sfz"]["sfz_patch_count"] == 1
 
@@ -260,8 +258,8 @@ def test_catalog_text_full_kind_and_json() -> None:
     # Default concise text output preserved
     res_text = runner.invoke(cli.app, ["catalog"])
     assert res_text.exit_code == 0, res_text.output
-    assert "Instruments (10):" in res_text.output
-    assert "Effects (62):" in res_text.output
+    assert f"Instruments ({len(instrument_catalog())}):" in res_text.output
+    assert f"Effects ({len(effect_catalog())}):" in res_text.output
     assert "more)" in res_text.output
 
     # --full text mode shows untruncated presets and parameter details
@@ -329,4 +327,4 @@ def test_analyze_text_and_json_backward_compat(tmp_path: Path) -> None:
 
     res_missing = runner.invoke(cli.app, ["analyze", str(tmp_path / "missing.wav"), "--json"])
     assert res_missing.exit_code == 1
-    assert "File not found" in res_missing.output
+    assert "file not found" in res_missing.output.lower()

@@ -144,6 +144,8 @@ def _cli_error_boundary(fn: Callable[P, R]) -> Callable[P, R]:
     def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
         try:
             return fn(*args, **kwargs)
+        except typer.Exit:
+            raise
         except Exception as exc:
             if not _is_cli_handled_exception(exc) or _is_debug_enabled():
                 raise
@@ -560,8 +562,6 @@ def banks(
     json_out: Annotated[bool, typer.Option("--json", help="Print JSON output instead of text.")] = False,
 ) -> None:
     """List bundled starter SFZ patches and registered downloadable SF2/SFZ/IR soundbanks."""
-    from vibewhl.assets import list_soundbanks
-
     kind_norm: str | None = None
     if kind is not None:
         kind_norm = kind.strip().lower()
@@ -605,8 +605,6 @@ def genres(
     json_out: Annotated[bool, typer.Option("--json", help="Print JSON output instead of text.")] = False,
 ) -> None:
     """List curated music-genre soundbank & production palettes."""
-    from vibewhl.instruments.genres import GENRE_PALETTES
-
     if json_out:
         _emit_json({name: asdict(g) for name, g in GENRE_PALETTES.items()})
         return
@@ -829,7 +827,11 @@ def catalog(
                 if render_params:
                     typer.echo(f"    render_parameters: {', '.join(_format_param(p) for p in render_params)}")
             else:
-                preset_txt = f" | presets: {', '.join(presets[:12])}" + (f" (+{len(presets) - 12} more)" if len(presets) > 12 else "")
+                preset_txt = (
+                    f" | presets: {', '.join(presets[:12])}" + (f" (+{len(presets) - 12} more)" if len(presets) > 12 else "")
+                    if presets
+                    else ""
+                )
                 typer.echo(f"  {name:20s} [{entry.get('render_kind', '?')}] {entry.get('description', '')}{preset_txt}")
 
     if include_effects:

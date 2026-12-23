@@ -314,7 +314,7 @@ def test_list_soundbanks_includes_size_and_sha256_pin_fields_and_preserves_exist
     sfz_file.write_text("<region> sample=v.wav\n", encoding="utf-8")
     manifest_file = sso_dir / BANK_MANIFEST_FILENAME
     manifest_file.write_text(
-        json.dumps({"name": "sso", "version": SFZ_BANK_REGISTRY["sso"].version, "sha256": "abc"}),
+        json.dumps({"name": "sso", "version": SFZ_BANK_REGISTRY["sso"].version, "sha256": SFZ_BANK_REGISTRY["sso"].sha256}),
         encoding="utf-8",
     )
     expected_bytes = sfz_file.stat().st_size + manifest_file.stat().st_size
