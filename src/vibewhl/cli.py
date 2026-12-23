@@ -1,21 +1,26 @@
-"""Command-line interface for vibewhl (`doctor`, `fetch-assets`, `banks`, `genres`, `fetch-genre`, `sounds`, `catalog`, `analyze`)."""
+"""Command-line interface for vibewhl (`doctor`, `init`, `render`, `preview`, `fetch-assets`, `banks`, `genres`, `fetch-genre`, `sounds`, `catalog`, `analyze`)."""
 
 from __future__ import annotations
 
-import functools
 import inspect
 import json
+import os
 import platform
+import re
+import runpy
 import shutil
 import sys
+import tempfile
 import zipfile
-from collections.abc import Callable
 from dataclasses import asdict, dataclass, is_dataclass
+from enum import IntEnum
 from pathlib import Path
 from types import TracebackType
-from typing import Annotated, Any, Literal, ParamSpec, Self, TextIO, TypeVar
+from typing import Annotated, Any, Literal, Self, TextIO
 
 import typer
+from pydantic import BaseModel, Field
+from typer.core import TyperGroup
 
 from vibewhl.assets import (
     DEFAULT_SOUNDFONT,
@@ -31,6 +36,7 @@ from vibewhl.assets import (
     plan_assets,
     summarize_asset_plan,
 )
+from vibewhl.core.playback import play_audio
 from vibewhl.instruments.genres import (
     GENRE_PALETTES,
     ensure_genre_banks,
@@ -38,27 +44,317 @@ from vibewhl.instruments.genres import (
     plan_genre_banks,
 )
 
+__all__ = [
+    "CLIError",
+    "CLIExitCode",
+    "CLIInvalidArgumentError",
+    "app",
+]
+
 _DEFAULT_SOUNDFONT = DEFAULT_SOUNDFONT
 
-P = ParamSpec("P")
-R = TypeVar("R")
 
-_CLI_STATE: dict[str, bool] = {"debug": False}
+class CLIExitCode(IntEnum):
+    """Semantic process exit codes for the vibewhl CLI."""
+
+    OK = 0
+    RUNTIME_ERROR = 1
+    INVALID_ARGUMENT = 2
+    FILE_NOT_FOUND = 3
+    CORRUPT_AUDIO = 4
+
+
+class CLIError(BaseModel):
+    """Structured machine-readable error envelope emitted by the vibewhl CLI."""
+
+    error_code: str = Field(
+        description=(
+            "Stable machine-readable error identifier, e.g. 'INVALID_ARGUMENT', "
+            "'FILE_NOT_FOUND', 'CORRUPT_AUDIO', 'IO_ERROR', or 'RUNTIME_ERROR'."
+        )
+    )
+    category: Literal[
+        "invalid_argument",
+        "file_not_found",
+        "corrupt_audio",
+        "io_error",
+        "runtime_error",
+    ] = Field(description="High-level failure category aligned with CLI exit codes.")
+    message: str = Field(description="Concise single-line error description.")
+    hint: str = Field(
+        default="",
+        description="Actionable recovery suggestion for users or AI agents.",
+    )
+    valid_values: list[str] | None = Field(
+        default=None,
+        description="Optional sorted list of valid values when an argument is invalid.",
+    )
+
+    def to_json(self) -> str:
+        """Serialize the error envelope to a compact JSON string."""
+        return self.model_dump_json()
+
+    def to_plain_text(self) -> str:
+        """Format the error as a concise single-line summary for stderr."""
+        parts = [f"Error [{self.error_code}]: {self.message}"]
+        if self.valid_values and "Available:" not in self.message:
+            parts.append(f"Valid values: {', '.join(self.valid_values)}")
+        if self.hint:
+            parts.append(f"Hint: {self.hint}")
+        return " | ".join(parts)
+
+
+class CLIInvalidArgumentError(ValueError):
+    """CLI-level invalid argument error carrying structured hint and valid values."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        hint: str = "",
+        valid_values: list[str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.hint = hint
+        self.valid_values = valid_values
+
+
+@dataclass
+class _CLIState:
+    json_out: bool = False
+    debug: bool = False
+
+
+_CAUGHT_CLI_EXCEPTIONS: tuple[type[BaseException], ...] = (
+    FileNotFoundError,
+    zipfile.BadZipFile,
+    ValueError,
+    KeyError,
+    OSError,
+    RuntimeError,
+)
+
+
+def _is_libsndfile_error(exc: BaseException) -> bool:
+    sf_mod = sys.modules.get("soundfile")
+    return bool(sf_mod is not None and isinstance(exc, getattr(sf_mod, "LibsndfileError", ())))
+
+
+def _is_httpx_error(exc: BaseException) -> bool:
+    httpx_mod = sys.modules.get("httpx")
+    return bool(httpx_mod is not None and isinstance(exc, getattr(httpx_mod, "HTTPError", ())))
 
 
 def _is_cli_handled_exception(exc: BaseException) -> bool:
-    if isinstance(exc, (ValueError, zipfile.BadZipFile, OSError, RuntimeError)):
+    if isinstance(exc, _CAUGHT_CLI_EXCEPTIONS):
         return True
-    sf_mod = sys.modules.get("soundfile")
-    if sf_mod is not None and isinstance(exc, getattr(sf_mod, "LibsndfileError", ())):
-        return True
-    httpx_mod = sys.modules.get("httpx")
-    return bool(httpx_mod is not None and isinstance(exc, getattr(httpx_mod, "HTTPError", ())))
+    return _is_libsndfile_error(exc) or _is_httpx_error(exc)
+
+
+def _single_line(text: str) -> str:
+    """Collapse any embedded newlines/extra whitespace into a single line."""
+    return " ".join(part.strip() for part in text.splitlines() if part.strip())
+
+
+def _extract_available_values(message: str) -> list[str] | None:
+    """Parse comma-separated values from standard '... Available: a, b, c' messages."""
+    marker = "Available:"
+    if marker not in message:
+        return None
+    tail = message.split(marker, 1)[1].strip().rstrip(".")
+    values = [item.strip() for item in tail.split(",") if item.strip()]
+    return values or None
+
+
+def _env_debug_enabled() -> bool:
+    return os.environ.get("VIBEWHL_DEBUG", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _get_cli_state(ctx: typer.Context) -> _CLIState:
+    if isinstance(ctx.obj, _CLIState):
+        return ctx.obj
+    state = _CLIState(debug=_env_debug_enabled())
+    ctx.obj = state
+    return state
+
+
+def _enable_json_if_requested(ctx: typer.Context, local_json: bool) -> bool:
+    state = _get_cli_state(ctx)
+    if local_json:
+        state.json_out = True
+    return state.json_out
+
+
+def _map_exception_to_cli_error(exc: Exception) -> tuple[CLIError, CLIExitCode]:
+    """Translate a caught domain or I/O exception into a CLIError and semantic exit code."""
+    if isinstance(exc, FileNotFoundError):
+        raw = str(exc) or getattr(exc, "filename", "") or "File not found."
+        return (
+            CLIError(
+                error_code="FILE_NOT_FOUND",
+                category="file_not_found",
+                message=_single_line(raw),
+                hint="Verify the file path exists and is readable.",
+            ),
+            CLIExitCode.FILE_NOT_FOUND,
+        )
+
+    if _is_libsndfile_error(exc):
+        raw = str(exc) or "Unreadable or corrupt audio file."
+        return (
+            CLIError(
+                error_code="CORRUPT_AUDIO",
+                category="corrupt_audio",
+                message=_single_line(raw),
+                hint="Provide a valid, non-corrupt WAV or other libsndfile-supported audio file.",
+            ),
+            CLIExitCode.CORRUPT_AUDIO,
+        )
+
+    if isinstance(exc, CLIInvalidArgumentError):
+        return (
+            CLIError(
+                error_code="INVALID_ARGUMENT",
+                category="invalid_argument",
+                message=_single_line(str(exc)),
+                hint=exc.hint or "Check command arguments and retry with a valid value.",
+                valid_values=exc.valid_values,
+            ),
+            CLIExitCode.INVALID_ARGUMENT,
+        )
+
+    if isinstance(exc, ValueError):
+        msg = _single_line(str(exc)) or "Invalid argument."
+        msg_lower = msg.lower()
+        valid_values = _extract_available_values(msg)
+        if "soundfont" in msg_lower or "sfz" in msg_lower:
+            hint = "Run 'vibewhl banks' to list available SoundFont and SFZ bank names."
+        elif "genre" in msg_lower:
+            hint = "Run 'vibewhl genres' to list available genre palettes."
+        elif valid_values:
+            hint = "Choose one of the valid values and retry."
+        else:
+            hint = "Check command arguments and retry."
+        return (
+            CLIError(
+                error_code="INVALID_ARGUMENT",
+                category="invalid_argument",
+                message=msg,
+                hint=hint,
+                valid_values=valid_values,
+            ),
+            CLIExitCode.INVALID_ARGUMENT,
+        )
+
+    if isinstance(exc, KeyError):
+        raw_key = exc.args[0] if len(exc.args) == 1 else str(exc)
+        return (
+            CLIError(
+                error_code="INVALID_ARGUMENT",
+                category="invalid_argument",
+                message=_single_line(f"Unknown key: {raw_key}"),
+                hint="Check the requested name or identifier and retry.",
+            ),
+            CLIExitCode.INVALID_ARGUMENT,
+        )
+
+    if _is_httpx_error(exc):
+        raw = str(exc) or exc.__class__.__name__
+        return (
+            CLIError(
+                error_code="IO_ERROR",
+                category="io_error",
+                message=_single_line(raw),
+                hint="Check your network connection and retry, or pass '--dir' to use a local soundbanks directory.",
+            ),
+            CLIExitCode.RUNTIME_ERROR,
+        )
+
+    if isinstance(exc, zipfile.BadZipFile):
+        raw = str(exc) or "Corrupt ZIP archive."
+        return (
+            CLIError(
+                error_code="IO_ERROR",
+                category="io_error",
+                message=_single_line(raw),
+                hint="The downloaded archive appears corrupted. Re-run with '--force' to download a fresh copy.",
+            ),
+            CLIExitCode.RUNTIME_ERROR,
+        )
+
+    if isinstance(exc, PermissionError):
+        raw = str(exc) or exc.__class__.__name__
+        return (
+            CLIError(
+                error_code="IO_ERROR",
+                category="io_error",
+                message=_single_line(raw),
+                hint="Check read/write permissions for the target path or specify a writable '--dir'.",
+            ),
+            CLIExitCode.RUNTIME_ERROR,
+        )
+
+    if isinstance(exc, OSError):
+        raw = str(exc) or exc.__class__.__name__
+        return (
+            CLIError(
+                error_code="IO_ERROR",
+                category="io_error",
+                message=_single_line(raw),
+                hint="Check filesystem permissions, disk space, and target paths.",
+            ),
+            CLIExitCode.RUNTIME_ERROR,
+        )
+
+    raw = str(exc) or exc.__class__.__name__
+    hint = (
+        "Install ffmpeg and ensure it is available on your PATH."
+        if "ffmpeg" in raw.lower()
+        else "Run 'vibewhl doctor' to verify your environment, or re-run with --debug or VIBEWHL_DEBUG=1 for a full Python traceback."
+    )
+    return (
+        CLIError(
+            error_code="RUNTIME_ERROR",
+            category="runtime_error",
+            message=_single_line(raw),
+            hint=hint,
+        ),
+        CLIExitCode.RUNTIME_ERROR,
+    )
+
+
+class VibewhlGroup(TyperGroup):
+    """Root TyperGroup providing a unified CLI error boundary for all commands."""
+
+    def invoke(self, ctx: Any) -> Any:
+        try:
+            return super().invoke(ctx)
+        except typer.Exit:
+            raise
+        except Exception as exc:
+            if not _is_cli_handled_exception(exc):
+                raise
+            state = ctx.obj if isinstance(ctx.obj, _CLIState) else _CLIState()
+            if state.debug or _env_debug_enabled():
+                raise
+            cli_error, exit_code = _map_exception_to_cli_error(exc)
+            if state.json_out:
+                typer.echo(cli_error.to_json())
+            else:
+                typer.echo(cli_error.to_plain_text(), err=True)
+            raise typer.Exit(code=int(exit_code)) from None
+
 
 app = typer.Typer(
     name="vibewhl",
     help="Headless pure-Python agentic DAW and procedural SFX engine.",
     no_args_is_help=True,
+    cls=VibewhlGroup,
     pretty_exceptions_enable=False,
 )
 
@@ -92,72 +388,153 @@ def _format_param(param: dict[str, Any]) -> str:
     return sig
 
 
+def _default_preview_path(sound_id: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", sound_id).strip("_") or "preview"
+    return Path(tempfile.gettempdir()) / f"vibewhl-preview-{safe}.wav"
+
+
+def _execute_preview(
+    sound_id: str,
+    *,
+    out: Path | None = None,
+    play: bool = False,
+    duration: float | None = None,
+    note: str = "C4",
+    use_json: bool = False,
+) -> None:
+    from vibewhl.cli_preview import render_preview
+
+    result = render_preview(sound_id, duration=duration, note=note)
+    buf = result.buffer
+    info = (
+        f"Preview [{result.kind}] '{result.sound_id}' "
+        f"({buf.duration_seconds:.2f}s, {buf.sample_rate} Hz, peak {buf.peak_dbfs():.1f} dBFS)"
+    )
+
+    saved_path: Path | None = None
+    if out is not None:
+        saved_path = buf.save_wav(out)
+
+    if play:
+        try:
+            pb_res = play_audio(buf, wav_path=saved_path)
+        except KeyboardInterrupt:
+            if use_json:
+                _emit_json(
+                    {
+                        "sound_id": result.sound_id,
+                        "kind": result.kind,
+                        "duration_seconds": buf.duration_seconds,
+                        "sample_rate": buf.sample_rate,
+                        "peak_dbfs": buf.peak_dbfs(),
+                        "played": False,
+                        "interrupted": True,
+                        "path": str(saved_path) if saved_path is not None else None,
+                    }
+                )
+            else:
+                typer.echo(f"{info}\nPlayback interrupted.")
+            return
+
+        if pb_res.interrupted:
+            if use_json:
+                _emit_json(
+                    {
+                        "sound_id": result.sound_id,
+                        "kind": result.kind,
+                        "duration_seconds": buf.duration_seconds,
+                        "sample_rate": buf.sample_rate,
+                        "peak_dbfs": buf.peak_dbfs(),
+                        "played": False,
+                        "interrupted": True,
+                        "backend": pb_res.backend,
+                        "path": str(saved_path) if saved_path is not None else None,
+                    }
+                )
+            else:
+                typer.echo(f"{info}\nPlayback interrupted ({pb_res.backend}).")
+            return
+
+        if pb_res.played:
+            if use_json:
+                _emit_json(
+                    {
+                        "sound_id": result.sound_id,
+                        "kind": result.kind,
+                        "duration_seconds": buf.duration_seconds,
+                        "sample_rate": buf.sample_rate,
+                        "peak_dbfs": buf.peak_dbfs(),
+                        "played": True,
+                        "backend": pb_res.backend,
+                        "path": str(saved_path) if saved_path is not None else None,
+                    }
+                )
+            else:
+                msg = f"{info} — played via {pb_res.backend}"
+                if saved_path is not None:
+                    msg += f" (saved: {saved_path})"
+                typer.echo(msg)
+            return
+
+        fallback_path = (
+            saved_path if saved_path is not None else buf.save_wav(_default_preview_path(result.sound_id))
+        )
+        reason = pb_res.error or "no local audio playback backend available"
+        if use_json:
+            _emit_json(
+                {
+                    "sound_id": result.sound_id,
+                    "kind": result.kind,
+                    "duration_seconds": buf.duration_seconds,
+                    "sample_rate": buf.sample_rate,
+                    "peak_dbfs": buf.peak_dbfs(),
+                    "played": False,
+                    "error": reason,
+                    "path": str(fallback_path),
+                }
+            )
+        else:
+            typer.echo(f"{info}\nPlayback unavailable ({reason}); wrote WAV preview to: {fallback_path}")
+        return
+
+    target = saved_path if saved_path is not None else buf.save_wav(_default_preview_path(result.sound_id))
+    if use_json:
+        _emit_json(
+            {
+                "sound_id": result.sound_id,
+                "kind": result.kind,
+                "duration_seconds": buf.duration_seconds,
+                "sample_rate": buf.sample_rate,
+                "peak_dbfs": buf.peak_dbfs(),
+                "played": False,
+                "path": str(target),
+            }
+        )
+    else:
+        typer.echo(f"{info}\nSaved WAV preview: {target}")
+
+
 @app.callback()
 def main(
     ctx: typer.Context,
+    json_out: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit machine-readable JSON output and structured JSON errors on stdout.",
+        ),
+    ] = False,
     debug: Annotated[
         bool,
-        typer.Option("--debug", help="Show full Python tracebacks on errors."),
+        typer.Option(
+            "--debug",
+            envvar="VIBEWHL_DEBUG",
+            help="Show full Python tracebacks on errors.",
+        ),
     ] = False,
 ) -> None:
     """Headless pure-Python agentic DAW and procedural SFX engine."""
-    _CLI_STATE["debug"] = debug
-    ctx.ensure_object(dict)
-    ctx.obj["debug"] = debug
-
-
-def _is_debug_enabled() -> bool:
-    return bool(_CLI_STATE.get("debug", False))
-
-
-def _hint_for_exception(exc: Exception) -> str:
-    msg_lower = str(exc).lower()
-    sf_mod = sys.modules.get("soundfile")
-    if sf_mod is not None and isinstance(exc, getattr(sf_mod, "LibsndfileError", ())):
-        return "Provide a valid WAV or other libsndfile-supported audio file (for example, .wav, .flac, or .ogg)."
-    if isinstance(exc, ValueError):
-        if "soundfont" in msg_lower or "sfz" in msg_lower:
-            return "Run 'vibewhl banks' to list available SoundFont and SFZ bank names."
-        if "genre" in msg_lower:
-            return "Run 'vibewhl genres' to list available genre palettes."
-        return "Check command arguments with '--help', or re-run with '--debug' for details."
-    httpx_mod = sys.modules.get("httpx")
-    if httpx_mod is not None and isinstance(exc, getattr(httpx_mod, "HTTPError", ())):
-        return "Check your network connection and retry, or pass '--dir' to use a local soundbanks directory."
-    if isinstance(exc, zipfile.BadZipFile):
-        return "The downloaded archive appears corrupted. Re-run with '--force' to download a fresh copy."
-    if isinstance(exc, FileNotFoundError):
-        return "Check that the file or directory path exists and is spelled correctly."
-    if isinstance(exc, PermissionError):
-        return "Check read/write permissions for the target path or specify a writable '--dir'."
-    if isinstance(exc, OSError):
-        return "Verify the target path, permissions, and available disk space, or re-run with '--debug' for details."
-    if isinstance(exc, RuntimeError):
-        if "ffmpeg" in msg_lower:
-            return "Install ffmpeg and ensure it is available on your PATH."
-        return "Run 'vibewhl doctor' to verify your environment, or re-run with '--debug' for the full traceback."
-    return "Re-run with '--debug' to inspect the full traceback."
-
-
-def _cli_error_boundary(fn: Callable[P, R]) -> Callable[P, R]:
-    """Catch expected user/runtime exceptions at the CLI boundary with concise Error/Hint output."""
-
-    @functools.wraps(fn)
-    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-        try:
-            return fn(*args, **kwargs)
-        except typer.Exit:
-            raise
-        except Exception as exc:
-            if not _is_cli_handled_exception(exc) or _is_debug_enabled():
-                raise
-            message = str(exc).strip() or type(exc).__name__
-            hint = _hint_for_exception(exc)
-            typer.echo(f"Error: {message}", err=True)
-            typer.echo(f"Hint: {hint}", err=True)
-            raise typer.Exit(code=1) from None
-
-    return wrapper
+    ctx.obj = _CLIState(json_out=json_out, debug=debug)
 
 
 @dataclass(frozen=True)
@@ -412,15 +789,17 @@ def _render_plan_text(
 
 @app.command()
 def doctor(
+    ctx: typer.Context,
     json_out: Annotated[bool, typer.Option("--json", help="Print structured JSON health report.")] = False,
 ) -> None:
     """Verify native DSP wheels, Faust JIT, soundbanks, and optional accelerator health."""
+    use_json = _enable_json_if_requested(ctx, json_out)
     checks = _run_doctor_checks()
     has_required_failure = any(check.required and check.status == "fail" for check in checks)
     ffmpeg_path = shutil.which("ffmpeg")
     m4a_export_ready = ffmpeg_path is not None
 
-    if json_out:
+    if use_json:
         payload = {
             "ok": not has_required_failure,
             "checks": [check.to_dict() for check in checks],
@@ -442,9 +821,225 @@ def doctor(
         raise typer.Exit(code=1)
 
 
+@app.command()
+def init(
+    ctx: typer.Context,
+    directory: Annotated[Path, typer.Argument(help="Directory to create the starter project in.")] = Path("."),
+    template: Annotated[str, typer.Option("-t", "--template", help="Starter template: house, ambient, or sfx.")] = "house",
+    force: Annotated[bool, typer.Option("-f", "--force", help="Overwrite existing files if present.")] = False,
+    json_out: Annotated[bool, typer.Option("--json", help="Print structured JSON output.")] = False,
+) -> None:
+    """Scaffold an offline starter song project."""
+    from vibewhl.cli_templates import scaffold_project
+
+    use_json = _enable_json_if_requested(ctx, json_out)
+    script_path = scaffold_project(directory, template=template, force=force)
+    if use_json:
+        _emit_json({"template": template, "script_path": str(script_path)})
+        return
+    typer.echo(f"Created starter project ({template}): {script_path}")
+    typer.echo(f"Next step: vibewhl render {script_path}")
+
+
+@app.command()
+def render(
+    ctx: typer.Context,
+    script: Annotated[Path, typer.Argument(help="Path to a Python song script to execute and render.")],
+    out: Annotated[Path | None, typer.Option("-o", "--out", help="Output directory or file path (.wav or .m4a).")] = None,
+    fmt: Annotated[str | None, typer.Option("--format", help="Output format: wav or m4a.")] = None,
+    json_out: Annotated[bool, typer.Option("--json", help="Print structured JSON output.")] = False,
+) -> None:
+    """Execute a vibewhl song script and report rendered audio outputs."""
+    from vibewhl.core.buffer import AudioBuffer
+    from vibewhl.core.session import RenderBundle, Session
+
+    use_json = _enable_json_if_requested(ctx, json_out)
+    if not script.exists() or not script.is_file():
+        raise FileNotFoundError(f"Script not found: {script}")
+
+    out_suffix = out.suffix.lower() if out is not None else ""
+    out_is_file = out is not None and out_suffix in (".wav", ".m4a")
+    explicit_fmt = fmt.strip().lower().lstrip(".") if fmt is not None else None
+    if explicit_fmt is not None and explicit_fmt not in ("wav", "m4a"):
+        raise CLIInvalidArgumentError(
+            f"Unsupported format '{fmt}'.",
+            hint="Choose one of the supported output formats and retry.",
+            valid_values=["wav", "m4a"],
+        )
+    if out_is_file:
+        ext_fmt = out_suffix.lstrip(".")
+        if explicit_fmt is not None and explicit_fmt != ext_fmt:
+            raise CLIInvalidArgumentError(
+                f"Conflicting --format '{explicit_fmt}' and output file extension '{out_suffix}'.",
+                hint="Match --format to the output file extension or omit --format.",
+                valid_values=["wav", "m4a"],
+            )
+        norm_fmt = ext_fmt
+    else:
+        norm_fmt = explicit_fmt or "wav"
+
+    if norm_fmt == "m4a" and shutil.which("ffmpeg") is None:
+        raise RuntimeError(
+            "ffmpeg is required for .m4a export, but 'ffmpeg' was not found on PATH."
+        )
+
+    captured_bundles: list[RenderBundle] = []
+    original_render = Session.render
+
+    def _render_to_file(
+        session_obj: Session,
+        target_file: Path,
+        render_kwargs: dict[str, Any],
+    ) -> RenderBundle:
+        target_file.parent.mkdir(parents=True, exist_ok=True)
+        kwargs_copy = dict(render_kwargs)
+        kwargs_copy["export_m4a"] = False
+        with tempfile.TemporaryDirectory(dir=target_file.parent, prefix=".vibewhl-render-") as tmp_dir:
+            bundle = original_render(session_obj, Path(tmp_dir), **kwargs_copy)
+            if target_file.suffix.lower() == ".m4a":
+                bundle.mix.save_m4a(target_file)
+                bundle.mix_m4a_path = target_file
+                bundle.mix_path = target_file
+            else:
+                shutil.move(str(bundle.mix_path), str(target_file))
+                bundle.mix_path = target_file
+            bundle.stems = {}
+            bundle.stems_dir = None
+            return bundle
+
+    def _hooked_render(self: Session, out_dir: str | Path, **kwargs: Any) -> RenderBundle:
+        if out is not None and out_is_file:
+            bundle = _render_to_file(self, out, kwargs)
+            captured_bundles.append(bundle)
+            return bundle
+
+        target_dir: str | Path = out if out is not None else out_dir
+        if norm_fmt == "m4a":
+            kwargs["export_m4a"] = True
+        bundle = original_render(self, target_dir, **kwargs)
+        if norm_fmt == "m4a" and bundle.mix_m4a_path is None:
+            m4a_path = bundle.mix_path.with_suffix(".m4a")
+            bundle.mix.save_m4a(m4a_path)
+            bundle.mix_m4a_path = m4a_path
+        captured_bundles.append(bundle)
+        return bundle
+
+    script_resolved = script.resolve()
+    script_dir = str(script_resolved.parent)
+    added_sys_path = script_dir not in sys.path
+    if added_sys_path:
+        sys.path.insert(0, script_dir)
+
+    Session.render = _hooked_render  # type: ignore[method-assign]
+    try:
+        ns = runpy.run_path(str(script_resolved), run_name="__main__")
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+        if code != 0:
+            raise RuntimeError(f"Render failed: script exited with status {code}") from None
+        ns = {}
+    finally:
+        Session.render = original_render  # type: ignore[method-assign]
+        if added_sys_path and script_dir in sys.path:
+            sys.path.remove(script_dir)
+
+    if not captured_bundles and isinstance(ns, dict):
+        session_obj = next((v for v in ns.values() if isinstance(v, Session)), None)
+        if session_obj is not None:
+            if out is not None and out_is_file:
+                bundle = _render_to_file(session_obj, out, {})
+            else:
+                fallback_dir = out if out is not None else (script_resolved.parent / "outputs")
+                bundle = original_render(
+                    session_obj,
+                    fallback_dir,
+                    export_m4a=(norm_fmt == "m4a"),
+                )
+            captured_bundles.append(bundle)
+        else:
+            buf_obj = next((v for v in ns.values() if isinstance(v, AudioBuffer)), None)
+            if buf_obj is not None:
+                if out is not None and out_is_file:
+                    out_path = out
+                else:
+                    base_dir = out if out is not None else (script_resolved.parent / "outputs")
+                    out_path = base_dir / f"mix.{norm_fmt}"
+                if norm_fmt == "m4a":
+                    buf_obj.save_m4a(out_path)
+                else:
+                    buf_obj.save_wav(out_path)
+                if use_json:
+                    _emit_json(
+                        {
+                            "script": str(script),
+                            "path": str(out_path),
+                            "duration_seconds": buf_obj.duration_seconds,
+                            "sample_rate": buf_obj.sample_rate,
+                        }
+                    )
+                else:
+                    typer.echo(f"Rendered: {out_path} ({buf_obj.duration_seconds:.2f}s)")
+                return
+
+    if use_json:
+        _emit_json(
+            {
+                "script": str(script),
+                "bundles": [
+                    {
+                        "mix_path": str(bundle.mix_path),
+                        "mix_m4a_path": str(bundle.mix_m4a_path) if bundle.mix_m4a_path else None,
+                        "duration_seconds": bundle.mix.duration_seconds,
+                        "sample_rate": bundle.mix.sample_rate,
+                        "stems_dir": str(bundle.stems_dir) if bundle.stems_dir else None,
+                        "stem_count": len(bundle.stems),
+                    }
+                    for bundle in captured_bundles
+                ],
+            }
+        )
+        return
+
+    if not captured_bundles:
+        typer.echo(f"Render complete: executed {script} (no Session.render() outputs captured).")
+        return
+
+    typer.echo(f"Render complete ({len(captured_bundles)} bundle(s)):")
+    for bundle in captured_bundles:
+        if bundle.mix_m4a_path is not None and bundle.mix_path == bundle.mix_m4a_path:
+            typer.echo(
+                f"  Mix (M4A): {bundle.mix_m4a_path} "
+                f"({bundle.mix.duration_seconds:.2f}s, {bundle.mix.sample_rate} Hz)"
+            )
+        else:
+            typer.echo(
+                f"  Mix (WAV): {bundle.mix_path} "
+                f"({bundle.mix.duration_seconds:.2f}s, {bundle.mix.sample_rate} Hz)"
+            )
+            if bundle.mix_m4a_path is not None:
+                typer.echo(f"  Mix (M4A): {bundle.mix_m4a_path}")
+        if bundle.stems:
+            typer.echo(f"  Stems ({len(bundle.stems)}): {bundle.stems_dir}")
+
+
+@app.command()
+def preview(
+    ctx: typer.Context,
+    sound_id: Annotated[str, typer.Argument(help="Faust synth, procedural drum preset, bundled sample, or DrumSynth patch ID.")],
+    out: Annotated[Path | None, typer.Option("-o", "--out", help="Write preview clip to this WAV file path.")] = None,
+    play: Annotated[bool, typer.Option("--play", help="Play preview locally via available audio backend.")] = False,
+    duration: Annotated[float | None, typer.Option("-d", "--duration", min=0.05, max=30.0, help="Preview duration in seconds (default: 2.0s for synths, natural decay for drums/samples).")] = None,
+    note: Annotated[str, typer.Option("--note", help="Note or comma-separated chord for synth previews (e.g. C4 or C4,E4,G4).")] = "C4",
+    json_out: Annotated[bool, typer.Option("--json", help="Print structured JSON output.")] = False,
+) -> None:
+    """Audition any bundled synth, drum preset, audio sample, or DrumSynth patch."""
+    use_json = _enable_json_if_requested(ctx, json_out)
+    _execute_preview(sound_id, out=out, play=play, duration=duration, note=note, use_json=use_json)
+
+
 _DIR_OPTION_HELP = (
     "Target soundbanks directory "
-    "(precedence: --dir, VIBEWHL_ASSETS_DIR, existing ./soundbanks, OS user data dir)."
+    "(--dir, VIBEWHL_ASSETS_DIR, ./soundbanks, or OS user data dir)."
 )
 
 
@@ -511,8 +1106,8 @@ class _CLIProgressReporter:
     def _item_text(self, event: ProgressEvent) -> str:
         if event.phase == "download":
             if event.total is not None:
-                return f"{_format_bytes(event.completed)} / {_format_bytes(event.total)}"
-            return _format_bytes(event.completed)
+                return f"{_format_progress_bytes(event.completed)} / {_format_progress_bytes(event.total)}"
+            return _format_progress_bytes(event.completed)
         if event.total is not None:
             return f"{event.completed} / {event.total} files"
         return f"{event.completed} files"
@@ -564,7 +1159,7 @@ class _CLIProgressReporter:
             if self._active_key != key or event.completed == 0:
                 self._active_key = key
                 if event.phase == "download":
-                    suffix = f" ({_format_bytes(event.total)})" if event.total else ""
+                    suffix = f" ({_format_progress_bytes(event.total)})" if event.total else ""
                     out.write(f"Downloading {event.asset}{suffix}...\n")
                 else:
                     suffix = f" ({event.total} files)" if event.total is not None else ""
@@ -573,7 +1168,7 @@ class _CLIProgressReporter:
             return
 
         if event.phase == "download":
-            out.write(f"Downloaded {event.asset} ({_format_bytes(event.completed)}).\n")
+            out.write(f"Downloaded {event.asset} ({_format_progress_bytes(event.completed)}).\n")
         else:
             out.write(f"Extracted {event.asset} ({event.completed} files).\n")
         out.flush()
@@ -581,8 +1176,8 @@ class _CLIProgressReporter:
 
 
 @app.command("fetch-assets")
-@_cli_error_boundary
 def fetch_assets(
+    ctx: typer.Context,
     soundfont: Annotated[
         str | None,
         typer.Option(help="Named SF2 SoundFont from registry (defaults to generaluser-gs when no asset flags are given)."),
@@ -623,8 +1218,12 @@ def fetch_assets(
     quiet: Annotated[bool, typer.Option("-q", "--quiet", help="Suppress progress bars and status output.")] = False,
 ) -> None:
     """Download curated SF2 SoundFont, SFZ soundbanks, OpenAIR IRs, or the studio SFZ pack."""
+    use_json = _enable_json_if_requested(ctx, json_out)
     if no_soundfont and soundfont is not None:
-        raise typer.BadParameter("Cannot combine --soundfont with --no-soundfont.")
+        raise CLIInvalidArgumentError(
+            "Cannot combine --soundfont with --no-soundfont.",
+            hint="Pass either --soundfont NAME or --no-soundfont, not both.",
+        )
 
     sfz_list = list(sfz or [])
     if studio:
@@ -650,7 +1249,7 @@ def fetch_assets(
     )
 
     if dry_run:
-        if json_out:
+        if use_json:
             payload = summarize_asset_plan(plan, assets_dir=assets_dir, dry_run=True)
             _emit_json(payload)
         elif not quiet:
@@ -658,22 +1257,23 @@ def fetch_assets(
         return
 
     if not plan:
-        if json_out:
+        if use_json:
             payload = summarize_asset_plan([], assets_dir=assets_dir, dry_run=False)
             _emit_json(payload)
         elif not quiet:
             typer.echo("No assets selected.")
         return
 
-    if not quiet and not json_out:
+    status_lines: list[str] = []
+    if not quiet and not use_json:
         if defaulted_sf2:
-            typer.echo(f"No asset flag specified; defaulting to SoundFont '{DEFAULT_SOUNDFONT}'.")
-        typer.echo(f"Assets directory: {assets_dir}")
+            status_lines.append(f"No asset flag specified; defaulting to SoundFont '{DEFAULT_SOUNDFONT}'.")
+        status_lines.append(f"Assets directory: {assets_dir}")
 
     fetched_items: list[dict[str, object]] = []
     result_compat: dict[str, Any] = {}
     with _CLIProgressReporter() as reporter:
-        progress_cb = None if (quiet or json_out) else reporter
+        progress_cb = None if (quiet or use_json) else reporter
         studio_handled: set[str] = set()
         if studio:
             studio_kwargs: dict[str, Any] = {"cache_dir": directory, "force": force}
@@ -687,8 +1287,8 @@ def fetch_assets(
             for bank_name, bank_dir in studio_paths.items():
                 n_sfz = len(list(bank_dir.rglob("*.sfz"))) if bank_dir.is_dir() else 0
                 fetched_items.append({"name": bank_name, "kind": "sfz", "path": str(bank_dir), "sfz_patch_count": n_sfz})
-                if not quiet and not json_out:
-                    typer.echo(f"Ready SFZ bank '{bank_name}': {bank_dir} ({n_sfz} .sfz patches)")
+                if not quiet and not use_json:
+                    status_lines.append(f"Ready SFZ bank '{bank_name}': {bank_dir} ({n_sfz} .sfz patches)")
         for item in plan:
             if item.kind == "sfz":
                 if item.name in studio_handled:
@@ -703,8 +1303,8 @@ def fetch_assets(
                 n_sfz = len(list(bank_dir.rglob("*.sfz"))) if bank_dir.is_dir() else 0
                 fetched_items.append({**item.to_dict(), "path": str(bank_dir), "sfz_patch_count": n_sfz})
                 result_compat["sfz"] = {"name": item.name, "path": str(bank_dir), "sfz_patch_count": n_sfz}
-                if not quiet and not json_out:
-                    typer.echo(f"Ready SFZ bank '{item.name}': {bank_dir} ({n_sfz} .sfz patches)")
+                if not quiet and not use_json:
+                    status_lines.append(f"Ready SFZ bank '{item.name}': {bank_dir} ({n_sfz} .sfz patches)")
             elif item.kind == "ir":
                 kwargs = {"cache_dir": directory, "force": force}
                 sig_params = inspect.signature(ensure_ir).parameters
@@ -716,8 +1316,8 @@ def fetch_assets(
                 size_bytes = ir_path.stat().st_size if ir_path.is_file() else 0
                 fetched_items.append({**item.to_dict(), "path": str(ir_path), "size_bytes": size_bytes})
                 result_compat["ir"] = {"name": item.name, "path": str(ir_path), "size_bytes": size_bytes}
-                if not quiet and not json_out:
-                    typer.echo(f"Ready IR '{item.name}': {ir_path} ({_format_bytes(size_bytes)})")
+                if not quiet and not use_json:
+                    status_lines.append(f"Ready IR '{item.name}': {ir_path} ({_format_bytes(size_bytes)})")
             elif item.kind == "sf2":
                 kwargs = {"cache_dir": directory, "force": force}
                 sig_params = inspect.signature(ensure_soundfont).parameters
@@ -729,10 +1329,10 @@ def fetch_assets(
                 size_bytes = sf_path.stat().st_size if sf_path.is_file() else 0
                 fetched_items.append({**item.to_dict(), "path": str(sf_path), "size_bytes": size_bytes})
                 result_compat["soundfont"] = {"name": item.name, "path": str(sf_path), "size_bytes": size_bytes}
-                if not quiet and not json_out:
-                    typer.echo(f"Ready SF2 '{item.name}': {sf_path} ({size_bytes / 1e6:.2f} MB)")
+                if not quiet and not use_json:
+                    status_lines.append(f"Ready SF2 '{item.name}': {sf_path} ({size_bytes / 1e6:.2f} MB)")
 
-    if json_out:
+    if use_json:
         _emit_json(
             {
                 "dry_run": False,
@@ -742,6 +1342,10 @@ def fetch_assets(
                 **result_compat,
             }
         )
+        return
+
+    for line in status_lines:
+        typer.echo(line)
 
 
 _VALID_BANK_KINDS: tuple[str, ...] = ("starter-sfz", "sf2", "sfz", "ir")
@@ -770,8 +1374,8 @@ def _format_fidelity(info: dict[str, object]) -> str:
 
 
 @app.command()
-@_cli_error_boundary
 def banks(
+    ctx: typer.Context,
     directory: Annotated[Path | None, typer.Option("--dir", help="Soundbanks directory to inspect.")] = None,
     tier: Annotated[
         Literal["studio", "standard", "starter", "legacy"] | None,
@@ -783,15 +1387,16 @@ def banks(
     json_out: Annotated[bool, typer.Option("--json", help="Print JSON output instead of text.")] = False,
 ) -> None:
     """List bundled starter SFZ patches and registered downloadable SF2/SFZ/IR soundbanks."""
+    use_json = _enable_json_if_requested(ctx, json_out)
     kind_norm: str | None = None
     if kind is not None:
         kind_norm = kind.strip().lower()
         if kind_norm not in _VALID_BANK_KINDS:
-            typer.echo(
-                f"Unknown kind '{kind}'. Valid kinds: {', '.join(_VALID_BANK_KINDS)}",
-                err=True,
+            raise CLIInvalidArgumentError(
+                f"Unknown kind '{kind}'.",
+                hint="Choose one of the valid bank kinds and retry.",
+                valid_values=list(_VALID_BANK_KINDS),
             )
-            raise typer.Exit(code=2)
 
     q = query.strip().lower() if query and query.strip() else None
     all_banks = list_soundbanks(cache_dir=directory, tier=tier)
@@ -810,7 +1415,7 @@ def banks(
                 continue
         filtered[key] = info
 
-    if json_out:
+    if use_json:
         _emit_json(filtered)
         return
 
@@ -826,12 +1431,13 @@ def banks(
 
 
 @app.command()
-@_cli_error_boundary
 def genres(
+    ctx: typer.Context,
     json_out: Annotated[bool, typer.Option("--json", help="Print JSON output instead of text.")] = False,
 ) -> None:
     """List curated music-genre soundbank & production palettes."""
-    if json_out:
+    use_json = _enable_json_if_requested(ctx, json_out)
+    if use_json:
         _emit_json({name: asdict(g) for name, g in GENRE_PALETTES.items()})
         return
     for name, g in GENRE_PALETTES.items():
@@ -841,8 +1447,8 @@ def genres(
 
 
 @app.command("fetch-genre")
-@_cli_error_boundary
 def fetch_genre(
+    ctx: typer.Context,
     genre: Annotated[str, typer.Argument(help="Genre palette name (e.g. orchestral, rock, jazz_lofi, acoustic_folk, electronic, hiphop_rnb).")],
     directory: Annotated[Path | None, typer.Option("--dir", help=_DIR_OPTION_HELP)] = None,
     include_ir: Annotated[bool, typer.Option("--include-ir", help="Also download the genre's curated OpenAIR convolution IR.")] = False,
@@ -862,23 +1468,21 @@ def fetch_genre(
     quiet: Annotated[bool, typer.Option("-q", "--quiet", help="Suppress progress bars and status output.")] = False,
 ) -> None:
     """Download all curated SFZ soundbanks (and optionally OpenAIR IR) for a music genre."""
+    use_json = _enable_json_if_requested(ctx, json_out)
     pal = get_genre_palette(genre)
     assets_dir = get_assets_dir(directory, create=False)
     if dry_run:
         plan = plan_genre_banks(pal.name, cache_dir=directory, force=force, include_ir=include_ir)
-        if json_out:
+        if use_json:
             payload = summarize_asset_plan(plan, assets_dir=assets_dir, dry_run=True, genre=pal.name)
             _emit_json(payload)
         elif not quiet:
             _render_plan_text(plan, assets_dir=assets_dir, genre=pal.name)
         return
 
-    if not quiet and not json_out:
-        typer.echo(f"Assets directory: {assets_dir}")
-
     offline_opt: bool | None = True if offline else None
     with _CLIProgressReporter() as reporter:
-        progress_cb = None if (quiet or json_out) else reporter
+        progress_cb = None if (quiet or use_json) else reporter
         kwargs: dict[str, Any] = {"cache_dir": directory, "force": force}
         sig_params = inspect.signature(ensure_genre_banks).parameters
         if "on_progress" in sig_params:
@@ -889,7 +1493,7 @@ def fetch_genre(
             kwargs["offline"] = offline_opt
         paths = ensure_genre_banks(genre, **kwargs)
 
-    if json_out:
+    if use_json:
         _emit_json(
             {
                 "dry_run": False,
@@ -901,14 +1505,15 @@ def fetch_genre(
         )
         return
     if not quiet:
+        typer.echo(f"Assets directory: {assets_dir}")
         typer.echo(f"Ready genre '{pal.name}' ({len(paths)} SFZ banks):")
         for bank_name, p in paths.items():
             typer.echo(f"  - {bank_name}: {p}")
 
 
 @app.command()
-@_cli_error_boundary
 def sounds(
+    ctx: typer.Context,
     query: Annotated[str | None, typer.Option(help="Filter sounds by substring.")] = None,
     category: Annotated[
         str | None,
@@ -918,6 +1523,9 @@ def sounds(
     ] = None,
     limit: Annotated[int, typer.Option(min=1, max=200, help="Maximum Sample matches to print.")] = 25,
     offset: Annotated[int, typer.Option(min=0, help="Number of matching samples to skip.")] = 0,
+    preview_id: Annotated[str | None, typer.Option("--preview", help="Render or play a preview of a sound ID.")] = None,
+    out: Annotated[Path | None, typer.Option("-o", "--out", help="Optional WAV output path when using --preview.")] = None,
+    play: Annotated[bool, typer.Option("--play", help="Play preview locally when using --preview.")] = False,
     json_out: Annotated[bool, typer.Option("--json", help="Print JSON output instead of text.")] = False,
 ) -> None:
     """Browse bundled samples/DrumSynth patches, vibewhl kits, synths, and wavetables."""
@@ -929,21 +1537,26 @@ def sounds(
         list_wavetables,
     )
 
+    use_json = _enable_json_if_requested(ctx, json_out)
     cats = list_sample_categories()
     valid_categories = [*_SOUND_FAMILY_CATEGORIES, *cats.keys()]
     cat_norm: str | None = None
     if category is not None:
         cat_norm = category.strip().lower()
         if cat_norm not in valid_categories:
-            typer.echo(
-                f"Unknown category '{category}'. Valid categories: {', '.join(valid_categories)}",
-                err=True,
+            raise CLIInvalidArgumentError(
+                f"Unknown category '{category}'.",
+                hint="Run 'vibewhl sounds' with no options to browse all bundled categories.",
+                valid_values=valid_categories,
             )
-            raise typer.Exit(code=2)
 
     q = query.strip().lower() if query and query.strip() else None
 
-    if q is None and cat_norm is None and offset == 0 and not json_out:
+    if preview_id is not None and q is None and cat_norm is None and offset == 0:
+        _execute_preview(preview_id, out=out, play=play, use_json=use_json)
+        return
+
+    if q is None and cat_norm is None and offset == 0 and not use_json:
         total_bundled = sum(cats.values())
         typer.echo(f"Synths ({len(SYNTH_PRESETS)}): {', '.join(sorted(SYNTH_PRESETS))}")
         typer.echo(f"vibewhl Procedural Kits ({len(DRUM_PRESETS)}): {', '.join(sorted(DRUM_PRESETS))}")
@@ -983,7 +1596,7 @@ def sounds(
     total = len(matches)
     page = matches[offset : offset + limit]
 
-    if json_out:
+    if use_json:
         sample_items = [
             {
                 "id": entry.id,
@@ -1011,6 +1624,8 @@ def sounds(
             payload["categories"] = cats
             payload["sample_categories"] = cats
         _emit_json(payload)
+        if preview_id is not None:
+            _execute_preview(preview_id, out=out, play=play, use_json=False)
         return
 
     if include_synths and offset == 0:
@@ -1026,11 +1641,13 @@ def sounds(
             typer.echo(f"Sample matches ({total} total, offset {offset}, showing {len(page)}):")
         for entry in page:
             typer.echo(f"  [{entry.kind:9s}] {entry.id}")
+    if preview_id is not None:
+        _execute_preview(preview_id, out=out, play=play, use_json=False)
 
 
 @app.command()
-@_cli_error_boundary
 def catalog(
+    ctx: typer.Context,
     query: Annotated[str | None, typer.Argument(help="Filter by substring (name, tag, or preset).")] = None,
     full: Annotated[bool, typer.Option("--full", help="Show untruncated presets and full parameter details in text mode.")] = False,
     kind: Annotated[
@@ -1042,13 +1659,14 @@ def catalog(
     """List built-in instrument engines and FXChain stages with parameters and presets."""
     from vibewhl.core.catalog import effect_catalog, instrument_catalog
 
+    use_json = _enable_json_if_requested(ctx, json_out)
     kind_norm = kind.strip().lower() if kind is not None else "all"
     if kind_norm not in _CATALOG_VALID_KINDS:
-        typer.echo(
-            f"Invalid --kind '{kind}'. Valid values: {', '.join(_CATALOG_VALID_KINDS)}",
-            err=True,
+        raise CLIInvalidArgumentError(
+            f"Invalid --kind '{kind}'.",
+            hint="Choose one of the valid catalog kinds and retry.",
+            valid_values=list(_CATALOG_VALID_KINDS),
         )
-        raise typer.Exit(code=2)
 
     include_instruments = kind_norm in ("all", "instrument", "instruments")
     include_effects = kind_norm in ("all", "effect", "effects", *_CATALOG_EFFECT_KINDS)
@@ -1058,7 +1676,7 @@ def catalog(
     if kind_norm in _CATALOG_EFFECT_KINDS:
         effects = {k: v for k, v in effects.items() if v.get("kind") == kind_norm}
 
-    if json_out:
+    if use_json:
         _emit_json({"instruments": instruments, "effects": effects})
         return
 
@@ -1100,8 +1718,8 @@ def catalog(
 
 
 @app.command()
-@_cli_error_boundary
 def analyze(
+    ctx: typer.Context,
     wav_path: Annotated[Path, typer.Argument(help="Path to a WAV file to analyze.")],
     json_out: Annotated[bool, typer.Option("--json", help="Print JSON report instead of summary text.")] = False,
     output: Annotated[Path | None, typer.Option("-o", "--output", help="Optional path to write report.json.")] = None,
@@ -1121,19 +1739,21 @@ def analyze(
     ] = None,
 ) -> None:
     """Run deterministic AudioAnalyzer metering on a WAV file."""
-    import json
-
     from vibewhl.core.analysis import (
         _validate_curve_options,
         analyze_audio,
         compare_reports,
     )
 
+    use_json = _enable_json_if_requested(ctx, json_out)
     try:
         _validate_curve_options(curve_mode)
     except ValueError as exc:
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=2) from exc
+        raise CLIInvalidArgumentError(
+            str(exc),
+            hint="Use --curve-mode with one of: full, downsampled, none.",
+            valid_values=["full", "downsampled", "none"],
+        ) from exc
 
     if not wav_path.exists():
         raise FileNotFoundError(f"Audio file not found: {wav_path}")
@@ -1148,8 +1768,7 @@ def analyze(
                 baseline_data = json.loads(compare.read_text(encoding="utf-8"))
                 diff = compare_reports(baseline_data, report)
             except (OSError, json.JSONDecodeError, ValueError, TypeError, KeyError) as exc:
-                typer.echo(f"Failed to load baseline report {compare}: {exc}", err=True)
-                raise typer.Exit(code=1) from exc
+                raise RuntimeError(f"Failed to load baseline report {compare}: {exc}") from exc
         else:
             baseline_report = analyze_audio(compare)
             diff = compare_reports(baseline_report, report)
@@ -1158,11 +1777,11 @@ def analyze(
         if output is not None:
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text(diff_json + "\n", encoding="utf-8")
-        typer.echo(diff_json if json_out else diff.summary_text())
+        typer.echo(diff_json if use_json else diff.summary_text())
         return
 
     report_json = report.to_json(curve_mode=curve_mode)  # type: ignore[arg-type]
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(report_json + "\n", encoding="utf-8")
-    typer.echo(report_json if json_out else report.summary_text())
+    typer.echo(report_json if use_json else report.summary_text())

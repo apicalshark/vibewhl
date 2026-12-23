@@ -486,9 +486,9 @@ def test_cli_fetch_assets_only_downloads_requested_asset(
 def test_cli_fetch_assets_error_handling_and_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
     from vibewhl import cli as cli_mod
 
-    # Unknown bank -> clean exit 1
+    # Unknown bank -> clean exit 2 (INVALID_ARGUMENT)
     res_bad = runner.invoke(app, ["fetch-assets", "--sfz", "does-not-exist"])
-    assert res_bad.exit_code == 1
+    assert res_bad.exit_code == 2
     assert "Unknown SFZ bank" in res_bad.output
 
     # Simulated network failure -> clean exit 1

@@ -13,7 +13,7 @@ import httpx
 import pytest
 from typer.testing import CliRunner
 
-from vibewhl import assets, cli
+from vibewhl import cli
 from vibewhl.assets import (
     DEFAULT_SOUNDFONT,
     IR_REGISTRY,
@@ -46,6 +46,7 @@ class _FakeStreamResponse:
         self._chunks = chunks
         self.headers = headers or {}
         self._status_error = status_error
+        self.status_code = 200
 
     def raise_for_status(self) -> None:
         if self._status_error is not None:
@@ -218,7 +219,7 @@ def test_download_atomic_progress_with_and_without_content_length_and_mirror_fal
     expected_sha = hashlib.sha256(payload).hexdigest()
 
     # 1. With Content-Length and primary failing -> mirror succeeds
-    def fake_stream_with_len(_method: str, url: str, **_kwargs):
+    def fake_stream_with_len(_self: object, _method: str, url: str, **_kwargs):
         @contextmanager
         def _cm():
             if "primary" in url:
@@ -234,7 +235,7 @@ def test_download_atomic_progress_with_and_without_content_length_and_mirror_fal
 
         return _cm()
 
-    monkeypatch.setattr(assets.httpx, "stream", fake_stream_with_len)
+    monkeypatch.setattr(httpx.Client, "stream", fake_stream_with_len)
     events: list[ProgressEvent] = []
     dest = tmp_path / "dl" / "asset.bin"
     out_path, digest = _download_atomic(
@@ -256,20 +257,21 @@ def test_download_atomic_progress_with_and_without_content_length_and_mirror_fal
     assert events[-1] == ProgressEvent("download", "test-asset", len(payload), len(payload), True)
 
     # 2. Without Content-Length
-    def fake_stream_no_len(_method: str, _url: str, **_kwargs):
+    def fake_stream_no_len(_self: object, _method: str, _url: str, **_kwargs):
         @contextmanager
         def _cm():
             yield _FakeStreamResponse([payload[:500], payload[500:]], headers={})
 
         return _cm()
 
-    monkeypatch.setattr(assets.httpx, "stream", fake_stream_no_len)
+    monkeypatch.setattr(httpx.Client, "stream", fake_stream_no_len)
     no_len_events: list[ProgressEvent] = []
     dest2 = tmp_path / "dl" / "asset2.bin"
     _download_atomic(
         "https://example.com/asset2.bin",
         dest2,
         min_bytes=1024,
+        sha256=expected_sha,
         on_progress=no_len_events.append,
         asset_name="unknown-len",
     )
@@ -278,7 +280,7 @@ def test_download_atomic_progress_with_and_without_content_length_and_mirror_fal
 
     # 3. Silent when on_progress is None
     dest3 = tmp_path / "dl" / "asset3.bin"
-    _download_atomic("https://example.com/asset3.bin", dest3, min_bytes=1024)
+    _download_atomic("https://example.com/asset3.bin", dest3, min_bytes=1024, sha256=expected_sha)
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == ""
@@ -340,7 +342,7 @@ def test_ensure_genre_banks_forwards_on_progress(
     def cb(_event: ProgressEvent) -> None:
         return None
     result = genres.ensure_genre_banks("orchestral", cache_dir=tmp_path, on_progress=cb)
-    assert set(result.keys()) == {"salamander-piano", "sso", "vsco2-ce"}
+    assert set(result.keys()) == set(genres.get_genre_palette("orchestral").sfz_banks)
     assert all(passed_cb is cb for _, passed_cb in forwarded)
 
 
@@ -407,7 +409,7 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 def test_help_text_matches_get_assets_dir_precedence() -> None:
     help_assets = runner.invoke(cli.app, ["fetch-assets", "--help"])
     assert help_assets.exit_code == 0
-    assets_out = _ANSI_RE.sub("", help_assets.output)
+    assets_out = re.sub(r"\s+", " ", _ANSI_RE.sub("", help_assets.output).replace("│", " "))
     assert "--ir" in assets_out
     assert "--quiet" in assets_out
     assert "-q" in assets_out
@@ -418,7 +420,7 @@ def test_help_text_matches_get_assets_dir_precedence() -> None:
 
     help_genre = runner.invoke(cli.app, ["fetch-genre", "--help"])
     assert help_genre.exit_code == 0
-    genre_out = _ANSI_RE.sub("", help_genre.output)
+    genre_out = re.sub(r"\s+", " ", _ANSI_RE.sub("", help_genre.output).replace("│", " "))
     assert "--quiet" in genre_out
     assert "-q" in genre_out
     assert "VIBEWHL_ASSETS_DIR" in genre_out

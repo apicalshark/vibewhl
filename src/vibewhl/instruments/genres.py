@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import inspect
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from vibewhl.assets import (
     DEFAULT_HTTP_MAX_CONNECTIONS,
@@ -211,6 +212,30 @@ def ensure_genre_banks(
                 )
             return paths
 
+    def _call_sfz(bank_name: str, active_client: Any) -> Path:
+        sig = inspect.signature(ensure_sfz_bank).parameters
+        accepts_var = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.values())
+        kw: dict[str, Any] = {"cache_dir": cache_dir, "force": force}
+        if accepts_var or "on_progress" in sig:
+            kw["on_progress"] = on_progress
+        if accepts_var or "client" in sig:
+            kw["client"] = active_client
+        if (accepts_var or "offline" in sig) and offline is not None:
+            kw["offline"] = offline
+        return ensure_sfz_bank(bank_name, **kw)
+
+    def _call_ir(ir_name: str, active_client: Any) -> Path:
+        sig = inspect.signature(ensure_ir).parameters
+        accepts_var = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.values())
+        kw: dict[str, Any] = {"cache_dir": cache_dir, "force": force}
+        if accepts_var or "on_progress" in sig:
+            kw["on_progress"] = on_progress
+        if accepts_var or "client" in sig:
+            kw["client"] = active_client
+        if (accepts_var or "offline" in sig) and offline is not None:
+            kw["offline"] = offline
+        return ensure_ir(ir_name, **kw)
+
     with (
         _managed_http_client(
             client,
@@ -220,27 +245,11 @@ def ensure_genre_banks(
         ThreadPoolExecutor(max_workers=worker_count) as executor,
     ):
         futures = {
-            bank: executor.submit(
-                ensure_sfz_bank,
-                bank,
-                cache_dir=cache_dir,
-                force=force,
-                on_progress=on_progress,
-                client=active_client,
-                offline=offline,
-            )
+            bank: executor.submit(_call_sfz, bank, active_client)
             for bank in dict.fromkeys(banks)
         }
         ir_future = (
-            executor.submit(
-                ensure_ir,
-                pal.ir_name,
-                cache_dir=cache_dir,
-                force=force,
-                on_progress=on_progress,
-                client=active_client,
-                offline=offline,
-            )
+            executor.submit(_call_ir, pal.ir_name, active_client)
             if want_ir and pal.ir_name
             else None
         )
