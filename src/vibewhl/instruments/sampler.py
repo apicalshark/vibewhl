@@ -748,6 +748,131 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
         self.flt_release_s = self.release_s if flt_release_s is None else float(flt_release_s)
         self._pitched_cache: dict[tuple[int, float], np.ndarray] = {}
 
+    @classmethod
+    def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
+        return {
+            "gain": ParameterSpec("gain", 1.0, min_value=0.0, max_value=None),
+            "cutoff_hz": ParameterSpec(
+                "cutoff_hz",
+                SAMPLE_RATE * 0.45,
+                min_value=25.0,
+                max_value=SAMPLE_RATE * 0.45,
+                unit="Hz",
+            ),
+            "attack_s": ParameterSpec("attack_s", 0.005, min_value=0.001, max_value=None, unit="s"),
+            "decay_s": ParameterSpec("decay_s", 0.15, min_value=0.0, max_value=None, unit="s"),
+            "sustain": ParameterSpec("sustain", 0.85, min_value=0.0, max_value=1.0),
+            "release_s": ParameterSpec("release_s", 0.2, min_value=0.005, max_value=None, unit="s"),
+        }
+
+    def parameter_specs(self) -> dict[str, ParameterSpec]:
+        return {
+            "gain": ParameterSpec("gain", 1.0, min_value=0.0, max_value=None),
+            "cutoff_hz": ParameterSpec(
+                "cutoff_hz",
+                self.cutoff_hz if self.cutoff_hz is not None else SAMPLE_RATE * 0.45,
+                min_value=25.0,
+                max_value=SAMPLE_RATE * 0.45,
+                unit="Hz",
+            ),
+            "attack_s": ParameterSpec("attack_s", self.attack_s, min_value=0.001, max_value=None, unit="s"),
+            "decay_s": ParameterSpec("decay_s", self.decay_s, min_value=0.0, max_value=None, unit="s"),
+            "sustain": ParameterSpec("sustain", self.sustain, min_value=0.0, max_value=1.0),
+            "release_s": ParameterSpec("release_s", self.release_s, min_value=0.005, max_value=None, unit="s"),
+        }
+
+    def to_preset(self, name: str | None = None, *, tags: list[str] | None = None) -> Preset:
+        """Serialize this MultiZoneSampler configuration to a lossless ``Preset``."""
+        from vibewhl.core.presets import Preset
+
+        serialized_zones: list[dict[str, Any]] = []
+        for idx, z in enumerate(self.zones):
+            source_ref = str(z.source) if isinstance(z.source, (str, Path)) else None
+            if source_ref is None:
+                raise ValueError(
+                    f"Cannot serialize MultiZoneSampler zone {idx} constructed from an in-memory "
+                    "AudioBuffer without a source path/ID."
+                )
+            z_dict: dict[str, Any] = {
+                "source": source_ref,
+                "lokey": z.lokey,
+                "hikey": z.hikey,
+                "root_note": z.root_note,
+                "lovel": z.lovel,
+                "hivel": z.hivel,
+                "loop": z.loop,
+                "loop_crossfade_ms": z.loop_crossfade_ms,
+                "one_shot": z.one_shot,
+                "start_frac": z.start_frac,
+                "end_frac": z.end_frac,
+                "reverse": z.reverse,
+                "gain_db": z.gain_db,
+                "pan": z.pan,
+                "tune_cents": z.tune_cents,
+            }
+            if z.rr_group is not None:
+                z_dict["rr_group"] = z.rr_group
+            if z.loop_start is not None:
+                z_dict["loop_start"] = z.loop_start
+            if z.loop_end is not None:
+                z_dict["loop_end"] = z.loop_end
+            if z.attack_s is not None:
+                z_dict["attack_s"] = z.attack_s
+            if z.decay_s is not None:
+                z_dict["decay_s"] = z.decay_s
+            if z.sustain is not None:
+                z_dict["sustain"] = z.sustain
+            if z.release_s is not None:
+                z_dict["release_s"] = z.release_s
+            serialized_zones.append(z_dict)
+
+        params: dict[str, Any] = {
+            "zones": serialized_zones,
+            "attack_s": self.attack_s,
+            "decay_s": self.decay_s,
+            "sustain": self.sustain,
+            "release_s": self.release_s,
+            "filter_type": self.filter_type,
+            "resonance_db": self.resonance_db,
+            "flt_env_amount": self.flt_env_amount,
+            "flt_attack_s": self.flt_attack_s,
+            "flt_decay_s": self.flt_decay_s,
+            "flt_sustain": self.flt_sustain,
+            "flt_release_s": self.flt_release_s,
+        }
+        if self.cutoff_hz is not None:
+            params["cutoff_hz"] = self.cutoff_hz
+
+        return Preset(
+            name=name or "multi_zone_sampler",
+            kind="multi_zone_sampler",
+            tags=list(tags or []),
+            instrument="multi_zone_sampler",
+            params=params,
+        )
+
+    @classmethod
+    def from_preset(cls, preset: Preset) -> MultiZoneSampler:
+        """Reconstruct a ``MultiZoneSampler`` from a ``Preset`` preserving all zones and settings."""
+        if preset.kind != "multi_zone_sampler":
+            raise ValueError(
+                f"MultiZoneSampler.from_preset() requires kind='multi_zone_sampler', got '{preset.kind}'."
+            )
+        raw = dict(preset.params)
+        zones_raw = raw.pop("zones", [])
+        if not isinstance(zones_raw, list):
+            raise TypeError(
+                f"MultiZoneSampler preset '{preset.name}' field 'zones' must be a list."
+            )
+        zones: list[SampleZone] = []
+        for idx, item in enumerate(zones_raw):
+            if not isinstance(item, Mapping):
+                raise TypeError(
+                    f"MultiZoneSampler preset '{preset.name}' zone {idx} must be a mapping."
+                )
+            zones.append(SampleZone(**dict(item)))
+        return cls(zones, **raw)
+
     def add_zone(self, zone: SampleZone) -> MultiZoneSampler:
         """Append a `SampleZone` to this sampler."""
         self.zones.append(zone)

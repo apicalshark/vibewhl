@@ -11,16 +11,33 @@ from __future__ import annotations
 
 import inspect
 import math
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent
 from vibewhl.theory.harmony import CHORD_INTERVALS, Key
 
+if TYPE_CHECKING:
+    from vibewhl.core.presets import Preset
+
 _UNSET: Any = object()
+
+ALLOWED_MIDI_FX_STAGES: frozenset[str] = frozenset(
+    {
+        "arpeggiator",
+        "chord_generator",
+        "scale_quantizer",
+        "velocity_processor",
+        "note_length",
+        "random_probability",
+        "humanizer",
+        "note_chop",
+        "note_flam",
+    }
+)
 
 ArpMode = Literal["up", "down", "up_down", "down_up", "random", "as_played"]
 QuantizeDirection = Literal["nearest", "down", "up"]
@@ -1107,3 +1124,157 @@ class MidiFXChain:
         seed: int | None = None,
     ) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
         return self.process(notes, cc_events, pitch_bends, seed=seed)
+
+    # -------------------------------------------------------------- Preset serialization
+
+    @staticmethod
+    def _serialize_stage_value(value: Any, stage_name: str, key: str) -> Any:
+        if value is None or isinstance(value, (bool, int, float, str)):
+            return value
+        if isinstance(value, Key):
+            return f"{value.tonic} {value.mode}"
+        if isinstance(value, (list, tuple)):
+            return [MidiFXChain._serialize_stage_value(v, stage_name, key) for v in value]
+        if isinstance(value, Mapping):
+            return {
+                str(k): MidiFXChain._serialize_stage_value(v, stage_name, key)
+                for k, v in value.items()
+            }
+        if hasattr(value, "item") and callable(value.item):
+            return value.item()
+        raise ValueError(
+            f"Cannot serialize parameter '{key}' of MidiFXChain stage '{stage_name}' "
+            f"(unsupported type {type(value).__name__}) to JSON preset."
+        )
+
+    @staticmethod
+    def _is_json_safe(value: Any) -> bool:
+        if value is None or isinstance(value, (bool, int, float, str)):
+            return True
+        if isinstance(value, (list, tuple)):
+            return all(MidiFXChain._is_json_safe(v) for v in value)
+        if isinstance(value, Mapping):
+            return all(
+                isinstance(k, str) and MidiFXChain._is_json_safe(v)
+                for k, v in value.items()
+            )
+        return False
+
+    def to_preset(
+        self,
+        name: str = "midi_fx_chain",
+        *,
+        tags: list[str] | None = None,
+    ) -> Preset:
+        """Serialize built-in ``MidiFXChain`` stages to a lossless JSON ``Preset``."""
+        from vibewhl.core.presets import Preset
+
+        stages_data: list[dict[str, Any]] = []
+        for stage in self._stages:
+            stage_type = stage.method_name
+            if (
+                not stage._is_builtin
+                or not stage_type
+                or stage_type not in ALLOWED_MIDI_FX_STAGES
+            ):
+                raise ValueError(
+                    f"Cannot serialize unregistered or custom MidiFXChain stage '{stage.name}' to Preset. "
+                    "Use built-in declarative MidiFXChain stage methods."
+                )
+            serialized_params = {
+                str(k): self._serialize_stage_value(v, stage_type, str(k))
+                for k, v in stage.params.items()
+            }
+            stages_data.append(
+                {
+                    "type": stage_type,
+                    "name": stage.name,
+                    "enabled": bool(stage.enabled),
+                    "seed": stage.seed,
+                    "params": serialized_params,
+                }
+            )
+        return Preset(
+            name=name,
+            kind="midi_fx_chain",
+            tags=list(tags or []),
+            params={
+                "seed": int(self.seed),
+                "stages": stages_data,
+            },
+        )
+
+    @classmethod
+    def from_preset(cls, preset: Preset) -> MidiFXChain:
+        """Reconstruct a ``MidiFXChain`` from a ``kind='midi_fx_chain'`` ``Preset``."""
+        if preset.kind != "midi_fx_chain":
+            raise ValueError(
+                f"MidiFXChain.from_preset() requires kind='midi_fx_chain', got '{preset.kind}'."
+            )
+        raw = dict(preset.params)
+        chain = cls(seed=int(raw.get("seed", 0)))
+        stages_raw = raw.get("stages", [])
+        if not isinstance(stages_raw, list):
+            raise TypeError(
+                f"MidiFXChain preset '{preset.name}' field 'stages' must be a list."
+            )
+        for idx, entry in enumerate(stages_raw):
+            if not isinstance(entry, Mapping):
+                raise TypeError(
+                    f"MidiFXChain preset '{preset.name}' stage {idx} must be a mapping."
+                )
+            stage_type = entry.get("type")
+            if (
+                not isinstance(stage_type, str)
+                or stage_type.startswith("_")
+                or stage_type not in ALLOWED_MIDI_FX_STAGES
+            ):
+                valid = ", ".join(sorted(ALLOWED_MIDI_FX_STAGES))
+                raise ValueError(
+                    f"Unknown or disallowed MidiFXChain stage '{stage_type}' in preset '{preset.name}'. "
+                    f"Supported stages: {valid}"
+                )
+            stage_params = entry.get("params", {})
+            if not isinstance(stage_params, Mapping):
+                raise TypeError(
+                    f"Invalid params for MidiFXChain stage '{stage_type}' in preset '{preset.name}': expected a mapping."
+                )
+            validated_params: dict[str, Any] = {}
+            for key, value in stage_params.items():
+                if not isinstance(key, str):
+                    raise TypeError(
+                        f"Invalid parameter name {key!r} for MidiFXChain stage '{stage_type}' in preset '{preset.name}'."
+                    )
+                if not cls._is_json_safe(value):
+                    raise ValueError(
+                        f"Non-JSON-safe parameter '{key}' for MidiFXChain stage '{stage_type}' in preset '{preset.name}'."
+                    )
+                validated_params[key] = value
+
+            method = getattr(chain, stage_type)
+            sig = inspect.signature(method)
+            accepted = set(sig.parameters) - {"enabled", "name", "seed"}
+            unknown = sorted(set(validated_params) - accepted)
+            if unknown:
+                raise ValueError(
+                    f"Unexpected parameter(s) {unknown} for MidiFXChain stage '{stage_type}' in preset '{preset.name}'."
+                )
+            enabled = bool(entry.get("enabled", True))
+            stage_name = entry.get("name")
+            stage_seed = entry.get("seed")
+            call_kwargs: dict[str, Any] = {
+                **validated_params,
+                "enabled": enabled,
+                "name": str(stage_name) if stage_name is not None else None,
+            }
+            if "seed" in sig.parameters:
+                call_kwargs["seed"] = None if stage_seed is None else int(stage_seed)
+            try:
+                method(**call_kwargs)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Invalid parameters for MidiFXChain stage '{stage_type}' in preset '{preset.name}': {exc}"
+                ) from exc
+            if "seed" not in sig.parameters and stage_seed is not None:
+                chain.stages[-1].set_seed(int(stage_seed))
+        return chain
