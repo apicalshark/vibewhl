@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _pkg_version
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -10,6 +12,11 @@ from typing import TYPE_CHECKING, Any
 import dawdreamer  # noqa: F401
 
 logging.getLogger("vibewhl").addHandler(logging.NullHandler())
+
+try:
+    __version__: str = _pkg_version("vibewhl")
+except PackageNotFoundError:  # pragma: no cover - editable/uninstalled fallback
+    __version__ = "0.1.0"
 
 if TYPE_CHECKING:
     from vibewhl.assets import (
