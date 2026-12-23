@@ -455,3 +455,75 @@ def test_render_preview_64_bar_4_track_performance() -> None:
     assert res.audio.num_samples == expected_samples
     assert _rms(res.audio) > 1e-4
     assert elapsed < 3.0, f"8-bar preview took {elapsed:.2f}s (expected < 3.0s)"
+
+
+def test_render_preview_master_chain_and_master_look_parity(tmp_path: Path) -> None:
+    from vibewhl.fx.master import MASTER_LOOKS
+
+    session = Session(bpm=120.0, bars=2.0)
+    tl = session.timeline
+    session.add_track("tone", _sine_buf(220.0, tl.bars_to_seconds(2.0), amp=0.25))
+
+    custom_chain = FXChain().highpass(60.0).gain(2.0)
+
+    # Preview with master=True and custom master_chain matches Session.render() on same window
+    prev_chain = session.render_preview(
+        bars=(0, 2),
+        master=True,
+        target_lufs=-14.0,
+        ceiling_dbtp=-1.0,
+        master_chain=custom_chain,
+    )
+    full_chain = session.render(
+        tmp_path / "full_chain",
+        target_lufs=-14.0,
+        ceiling_dbtp=-1.0,
+        master_chain=custom_chain,
+    )
+    assert prev_chain.mastered is True
+    assert prev_chain.audio.shape == full_chain.mix.shape
+    assert np.allclose(prev_chain.audio.data, full_chain.mix.data, atol=1e-5)
+
+    # Passing FXChain via master_look behaves identically to master_chain
+    prev_look_chain = session.render_preview(
+        bars=(0, 2),
+        master=True,
+        target_lufs=-14.0,
+        ceiling_dbtp=-1.0,
+        master_look=custom_chain,
+    )
+    assert np.allclose(prev_look_chain.audio.data, prev_chain.audio.data, atol=1e-6)
+
+    # Passing a MasterLook instance works identically to passing its string name
+    look_name = next(iter(MASTER_LOOKS))
+    look_obj = MASTER_LOOKS[look_name]
+    prev_look_obj = session.render_preview(
+        bars=(0, 2),
+        master=True,
+        target_lufs=-14.0,
+        ceiling_dbtp=-1.0,
+        master_look=look_obj,
+    )
+    prev_look_str = session.render_preview(
+        bars=(0, 2),
+        master=True,
+        target_lufs=-14.0,
+        ceiling_dbtp=-1.0,
+        master_look=look_name,
+    )
+    assert np.allclose(prev_look_obj.audio.data, prev_look_str.audio.data, atol=1e-6)
+
+    # Validation errors when master=True
+    with pytest.raises(ValueError, match="not both"):
+        session.render_preview(
+            bars=(0, 2),
+            master=True,
+            master_look=look_name,
+            master_chain=custom_chain,
+        )
+    with pytest.raises(TypeError, match="FXChain"):
+        session.render_preview(
+            bars=(0, 2),
+            master=True,
+            master_chain="not_a_chain",  # type: ignore[arg-type]
+        )

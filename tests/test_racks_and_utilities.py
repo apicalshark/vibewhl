@@ -424,3 +424,130 @@ def test_new_stages_fxchain_stage_controls_and_catalog() -> None:
         "channel_utility",
     ):
         assert name in cat, f"Missing {name} in effect_catalog()"
+
+
+def test_frequency_split_property_validation_fluent_helpers_and_inspect() -> None:
+    rack = FrequencySplitFX(
+        [200.0, 2000.0],
+        [FXChain().gain(-3.0), None, FXChain().gain(3.0)],
+    )
+
+    # Defensive copy on list properties prevents unvalidated in-place mutation
+    leaked_xovers = rack.crossovers
+    leaked_xovers[0] = 99999.0
+    assert rack.crossovers == [200.0, 2000.0]
+
+    # Invalid post-init mutations fail immediately
+    with pytest.raises(ValueError, match="strictly ascending"):
+        rack.crossovers = [2000.0, 200.0]
+    with pytest.raises(ValueError, match="outside the valid range"):
+        rack.crossovers = [10.0, 2000.0]
+    with pytest.raises(ValueError, match="use set_crossovers"):
+        rack.crossovers = [500.0]
+    with pytest.raises(ValueError, match="expected 3 band chains"):
+        rack.chains = [None, None]
+    with pytest.raises(TypeError, match="not processible"):
+        rack.chains = [None, 42, None]  # type: ignore[list-item]
+    with pytest.raises(ValueError, match="expected 3 weights"):
+        rack.weights = [1.0, 1.0]
+    with pytest.raises(ValueError, match="weight must be finite"):
+        rack.weights = [1.0, float("nan"), 1.0]
+    with pytest.raises(ValueError, match="expected 3 mute flags"):
+        rack.mutes = [False]
+    with pytest.raises(ValueError, match="expected 3 solo flags"):
+        rack.solos = [True, False]
+    with pytest.raises(ValueError, match="width_oct"):
+        rack.width_oct = 0.0
+    with pytest.raises(ValueError, match="mix must be finite"):
+        rack.mix = float("inf")
+
+    # Fluent edit helpers work and return self
+    assert (
+        rack.set_crossovers([250.0, 3000.0])
+        .set_band_chain(1, FXChain().gain(2.0))
+        .set_band_weight(2, 0.5)
+        .mute_band(0, True)
+        .solo_band(1, True)
+        is rack
+    )
+    assert rack.crossovers == [250.0, 3000.0]
+    assert rack.weights == [1.0, 1.0, 0.5]
+    assert rack.mutes == [True, False, False]
+    assert rack.solos == [False, True, False]
+
+    # Resizing bands via set_crossovers requires matching chains
+    with pytest.raises(ValueError, match="requires passing matching chains"):
+        rack.set_crossovers([500.0])
+    rack.set_crossovers([500.0], chains=[FXChain().gain(-2.0), None])
+    assert rack.num_bands == 2
+    assert rack.crossovers == [500.0]
+    assert rack.weights == [1.0, 1.0]
+    assert rack.mutes == [False, False]
+    assert rack.solos == [False, False]
+
+    with pytest.raises(IndexError, match="Band index"):
+        rack.mute_band(5)
+    with pytest.raises(TypeError, match="Band index must be an int"):
+        rack.solo_band(True)  # type: ignore[arg-type]
+
+    # inspect() exposes structured band metadata
+    info = rack.inspect()
+    assert info["type"] == "FrequencySplitFX"
+    assert info["crossovers"] == [500.0]
+    assert info["num_bands"] == 2
+    assert len(info["bands"]) == 2
+    assert info["bands"][0]["low_hz"] is None
+    assert info["bands"][0]["high_hz"] == 500.0
+    assert isinstance(info["bands"][0]["chain"], list)
+    assert info["bands"][1]["low_hz"] == 500.0
+    assert info["bands"][1]["high_hz"] is None
+    assert info["bands"][1]["chain"] is None
+
+    # bypass() toggles enabled cleanly
+    buf = _stereo_noise(0.1, seed=11)
+    rack.bypass(True)
+    assert rack.enabled is False
+    assert np.array_equal(rack.process(buf).data, buf.data)
+    rack.bypass(False)
+    assert rack.enabled is True
+
+
+def test_mid_side_property_validation_fluent_helpers_and_inspect() -> None:
+    rack = MidSideFX()
+    with pytest.raises(TypeError, match="not processible"):
+        rack.mid_chain = 123
+    with pytest.raises(TypeError, match="not processible"):
+        rack.side_chain = "invalid"
+    with pytest.raises(ValueError, match="mid_gain_db must be finite"):
+        rack.mid_gain_db = float("nan")
+    with pytest.raises(ValueError, match="side_gain_db must be finite"):
+        rack.side_gain_db = float("-inf")
+    with pytest.raises(ValueError, match="mix must be finite"):
+        rack.mix = float("nan")
+
+    assert (
+        rack.set_mid_chain(FXChain().highpass(60.0))
+        .set_side_chain(FXChain().gain(-3.0))
+        .set_mid_gain_db(1.5)
+        .set_side_gain_db(-2.0)
+        .bypass(True)
+        is rack
+    )
+    assert rack.enabled is False
+    assert rack.mid_gain_db == pytest.approx(1.5)
+    assert rack.side_gain_db == pytest.approx(-2.0)
+
+    info = rack.inspect()
+    assert info["type"] == "MidSideFX"
+    assert info["enabled"] is False
+    assert info["mid_gain_db"] == pytest.approx(1.5)
+    assert info["side_gain_db"] == pytest.approx(-2.0)
+    assert isinstance(info["mid_chain"], list)
+    assert isinstance(info["side_chain"], list)
+    assert info["mid_chain"][0]["name"] == "highpass"
+    assert info["side_chain"][0]["name"] == "gain"
+
+    buf = _stereo_noise(0.1, seed=13)
+    assert np.array_equal(rack.process(buf).data, buf.data)
+    rack.bypass(False)
+    assert not np.array_equal(rack.process(buf).data, buf.data)
