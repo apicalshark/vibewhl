@@ -244,3 +244,83 @@ def test_example_scripts_have_no_local_note_wrappers_and_parse_cleanly() -> None
         }
         assert "_n" not in local_defs, f"{path.name} still defines _n()"
         assert "n" not in local_defs, f"{path.name} still defines n()"
+
+
+def _find_deprecated_ast_usages(source: str, filename: str) -> list[str]:
+    """Return any deprecated top-level vibewhl symbols or session gain_db calls in source."""
+    tree = ast.parse(source, filename=filename)
+    deprecated_exports = vibewhl._DEPRECATED_EXPORTS
+    vibewhl_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "vibewhl":
+                    vibewhl_aliases.add(alias.asname or "vibewhl")
+
+    violations: list[str] = []
+    deprecated_gain_callables = {"add_track", "add_bus", "add_aux", "Track", "Bus"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "vibewhl":
+            for alias in node.names:
+                if alias.name in deprecated_exports:
+                    violations.append(
+                        f"{filename}:{node.lineno}: deprecated top-level import {alias.name!r} "
+                        f"(use {deprecated_exports[alias.name]!r})"
+                    )
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            if node.value.id in vibewhl_aliases and node.attr in deprecated_exports:
+                violations.append(
+                    f"{filename}:{node.lineno}: deprecated top-level attribute "
+                    f"{node.value.id}.{node.attr} (use {deprecated_exports[node.attr]!r})"
+                )
+        elif isinstance(node, ast.Call):
+            func_name: str | None = None
+            if isinstance(node.func, ast.Attribute):
+                func_name = node.func.attr
+            elif isinstance(node.func, ast.Name):
+                func_name = node.func.id
+            if func_name in deprecated_gain_callables:
+                for kw in node.keywords:
+                    if kw.arg == "gain_db":
+                        violations.append(
+                            f"{filename}:{node.lineno}: deprecated gain_db= in {func_name}()"
+                        )
+    return violations
+
+
+def test_templates_and_examples_avoid_deprecated_exports_and_session_gain_db() -> None:
+    from vibewhl.cli_templates import STARTER_TEMPLATES
+
+    assert set(STARTER_TEMPLATES) == {"house", "ambient", "sfx"}
+    violations: list[str] = []
+    for name, template_source in sorted(STARTER_TEMPLATES.items()):
+        violations.extend(_find_deprecated_ast_usages(template_source, f"cli_templates:{name}"))
+
+    examples_dir = Path(__file__).resolve().parent.parent / "examples"
+    example_files = sorted(examples_dir.glob("*.py"))
+    assert len(example_files) == 7
+    for path in example_files:
+        violations.extend(_find_deprecated_ast_usages(path.read_text(encoding="utf-8"), path.name))
+
+    assert violations == [], "Found deprecated usages:\n" + "\n".join(violations)
+
+
+def test_runtime_catalogs_recommend_create_studio_session_for_studio_bundle() -> None:
+    from vibewhl.core.catalog import instrument_catalog
+    from vibewhl.core.registry import get_instrument_registry
+
+    catalog_entries = instrument_catalog()
+    registry_entries = get_instrument_registry().to_catalog()
+
+    for label, entries in (("catalog", catalog_entries), ("registry", registry_entries)):
+        studio_desc = entries["StudioBundle"]["description"]
+        assert "create_studio_session" in studio_desc, f"{label} StudioBundle missing create_studio_session"
+        assert "configure_genre_console" not in studio_desc, (
+            f"{label} StudioBundle still mentions deprecated configure_genre_console"
+        )
+        for name, entry in entries.items():
+            desc = str(entry.get("description", ""))
+            assert "configure_genre_console" not in desc, (
+                f"{label} entry {name!r} still mentions deprecated configure_genre_console"
+            )
+

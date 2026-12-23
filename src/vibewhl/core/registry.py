@@ -498,7 +498,7 @@ class InstrumentRegistry:
                 "parameters": param_meta(StudioBundle.__init__),
                 "render_parameters": [],
                 "render_kind": "named_methods",
-                "description": "Dry studio/cinematic SF2 & SFZ instruments (named methods; pair with FXChain/configure_genre_console).",
+                "description": "Dry studio/cinematic SF2 & SFZ instruments (named methods; pair with FXChain/create_studio_session(..., genre=...)).",
             },
             "render_drumsynth": {
                 "name": "render_drumsynth",

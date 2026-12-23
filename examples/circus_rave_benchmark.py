@@ -39,17 +39,16 @@ from vibewhl import (
     StudioBundle,
     Synth,
     Timeline,
+    measure_true_peak_dbtp,
+    note_to_midi,
+)
+from vibewhl.core.timeline import sustain_pedal_events
+from vibewhl.foley import (
     boing,
     cartoon_pop,
     clock_tick,
     coin_pendulum,
-    de_harsh_eq,
-    ducked_dark_echo,
-    get_channel_chain,
-    goal_knob,
-    measure_true_peak_dbtp,
     metal_friction_riser,
-    note_to_midi,
     pitch_up_sweep,
     power_down_glitch,
     quiz_correct,
@@ -58,9 +57,14 @@ from vibewhl import (
     reverse_suck,
     slide_whistle,
     squeaky_toy,
-    sustain_pedal_events,
     white_noise_downlifter,
     white_noise_riser,
+)
+from vibewhl.fx.studio_chains import (
+    de_harsh_eq,
+    ducked_dark_echo,
+    get_channel_chain,
+    goal_knob,
 )
 
 BPM = 185.0
@@ -1260,17 +1264,17 @@ def main() -> None:
     session.add_aux(
         "plate",
         fx=FXChain().convolution_reverb("studio_plate", wet=1.0, dry=0.0, pre_delay_ms=16.0, hp_hz=350.0, lp_hz=8200.0),
-        gain_db=-7.5,
+        fader_db=-7.5,
     )
     session.add_aux(
         "delay",
         fx=FXChain().ping_pong_delay(delay_seconds=tl.beats_to_seconds(0.75), feedback=0.28, mix=1.0, hp_hz=350.0, lp_hz=7200.0),
-        gain_db=-10.0,
+        fader_db=-10.0,
     )
     session.add_aux(
         "dark_verb",
         fx=FXChain().convolution_reverb("concert_hall", wet=1.0, dry=0.0, pre_delay_ms=30.0, hp_hz=260.0, lp_hz=2400.0),
-        gain_db=-6.0,
+        fader_db=-6.0,
     )
     # Match dark_verb to Verse 2 dynamics continuously (zero dead-air mute at Bar 9-10!) & cut cleanly before Bridge Siren!
     session.buses["dark_verb"].volume_automation = AutomationLane.from_pairs(
@@ -1289,7 +1293,7 @@ def main() -> None:
     # Submix Buses (LYNX Channel Chains + Genuine Dynamic EQ 2.8/4.6 kHz + Tight Balanced Low-End!)
     session.add_bus(
         "kick_bus",
-        gain_db=+1.5,
+        fader_db=+1.5,
         fx=FXChain()
         .mono_below(120.0)
         .peak_eq(2800.0, -2.0, q=1.5)
@@ -1307,7 +1311,7 @@ def main() -> None:
     )
     session.add_bus(
         "bass_bus",
-        gain_db=-1.0,
+        fader_db=-1.0,
         fx=get_channel_chain("round_low", bpm=BPM)
         .mono_below(130.0)
         .automated_filter(mode="bandpass", cutoff_lane=bridge_low_lane, high_cutoff_lane=bridge_high_lane, timeline=tl),
@@ -1406,12 +1410,12 @@ def main() -> None:
 
     # Track Strip Placement — Clear 3D Front-to-Back Depth!
     # FOREGROUND (focused center, crisp, drier): Kick, Sub/Grit Bass, Dual Main Leads, Circus Lead
-    session.add_track("kick", kick_buf, gain_db=+2.0, bus="kick_bus")
-    session.add_track("drums_perc", drums_buf, gain_db=+0.5, bus="drums_bus", sends={"plate": -12.0})
+    session.add_track("kick", kick_buf, trim_db=+2.0, bus="kick_bus")
+    session.add_track("drums_perc", drums_buf, trim_db=+0.5, bus="drums_bus", sends={"plate": -12.0})
     session.add_track(
         "cymbal_wall",
         cymbal_wall_buf,
-        gain_db=-5.0,
+        trim_db=-5.0,
         width=1.45,
         fx=FXChain()
         .highpass(4500.0)
@@ -1421,15 +1425,15 @@ def main() -> None:
         sends={"plate": -6.5},
     )
 
-    session.add_track("sub_bass", sub_bass_buf, gain_db=-1.5, fx=FXChain().lowpass(115.0), bus="bass_bus")
-    session.add_track("grit_saw_bass", grit_bass_buf, gain_db=-1.0, bus="bass_bus")
-    session.add_track("pluck_bass", pluck_bass_buf, gain_db=0.0, bus="bass_bus")
+    session.add_track("sub_bass", sub_bass_buf, trim_db=-1.5, fx=FXChain().lowpass(115.0), bus="bass_bus")
+    session.add_track("grit_saw_bass", grit_bass_buf, trim_db=-1.0, bus="bass_bus")
+    session.add_track("pluck_bass", pluck_bass_buf, trim_db=0.0, bus="bass_bus")
 
     # BACKGROUND (pushed back ~3 dB, softened highs, wider stereo, deeper reverb send!)
     session.add_track(
         "supersaw_chords",
         supersaw_chords_buf,
-        gain_db=-4.5,
+        trim_db=-4.5,
         width=1.55,
         fx=FXChain().lowpass(7200.0).high_shelf(5500.0, -2.0),
         bus="synths_bus",
@@ -1439,7 +1443,7 @@ def main() -> None:
     session.add_track(
         "circus_lead",
         circus_lead_buf,
-        gain_db=+2.2,
+        trim_db=+2.2,
         width=1.08,
         bus="leads_bus",
         sends={"plate": -11.5, "delay": -12.5},
@@ -1447,7 +1451,7 @@ def main() -> None:
     session.add_track(
         "lead_l_pulse",
         lead_l_buf,
-        gain_db=+1.8,
+        trim_db=+1.8,
         pan=-0.26,
         bus="leads_bus",
         sends={"plate": -12.0, "delay": -12.5},
@@ -1455,7 +1459,7 @@ def main() -> None:
     session.add_track(
         "lead_r_formant",
         lead_r_buf,
-        gain_db=+2.0,
+        trim_db=+2.0,
         pan=+0.26,
         bus="leads_bus",
         sends={"plate": -12.0, "delay": -12.5},
@@ -1464,7 +1468,7 @@ def main() -> None:
     session.add_track(
         "screaming_lead",
         screaming_lead_buf,
-        gain_db=-4.8,
+        trim_db=-4.8,
         width=1.42,
         fx=FXChain()
         .highpass(550.0)
@@ -1478,7 +1482,7 @@ def main() -> None:
     session.add_track(
         "staccato_piano",
         staccato_piano_buf,
-        gain_db=+1.8,
+        trim_db=+1.8,
         pan=-0.14,
         fx=FXChain().highpass(180.0).peak_eq(300.0, -1.8, q=1.0).high_shelf(6500.0, +2.2),
         bus="synths_bus",
@@ -1487,7 +1491,7 @@ def main() -> None:
     session.add_track(
         "sustain_piano",
         sustain_piano_buf,
-        gain_db=+1.5,
+        trim_db=+1.5,
         pan=0.0,
         fx=FXChain().highpass(140.0).peak_eq(300.0, -1.8, q=1.0).high_shelf(6500.0, +1.5),
         bus="synths_bus",
@@ -1496,7 +1500,7 @@ def main() -> None:
     session.add_track(
         "guitar_l",
         guitar_l_buf,
-        gain_db=-1.5,
+        trim_db=-1.5,
         pan=-0.62,
         fx=FXChain()
         .highpass(220.0)
@@ -1507,7 +1511,7 @@ def main() -> None:
     session.add_track(
         "guitar_r",
         guitar_r_buf,
-        gain_db=-1.5,
+        trim_db=-1.5,
         pan=+0.62,
         fx=FXChain()
         .highpass(220.0)
@@ -1518,7 +1522,7 @@ def main() -> None:
     session.add_track(
         "calliope",
         calliope_buf,
-        gain_db=-2.2,
+        trim_db=-2.2,
         pan=0.24,
         fx=FXChain().automated_filter(mode="lowpass", cutoff_lane=v1_filter_lane, timeline=tl),
         bus="synths_bus",
@@ -1527,7 +1531,7 @@ def main() -> None:
     session.add_track(
         "chiptune_lead",
         chiptune_buf,
-        gain_db=+1.2,
+        trim_db=+1.2,
         pan=0.0,
         fx=FXChain()
         .highpass(200.0)
@@ -1539,7 +1543,7 @@ def main() -> None:
     session.add_track(
         "chiptune_arp",
         chiptune_arp_buf,
-        gain_db=-5.5,
+        trim_db=-5.5,
         pan=-0.32,
         width=1.40,
         fx=FXChain()
@@ -1552,7 +1556,7 @@ def main() -> None:
     session.add_track(
         "wide_pad",
         wide_pad_buf,
-        gain_db=-4.0,
+        trim_db=-4.0,
         width=1.55,
         fx=FXChain().lowpass(6500.0),
         bus="synths_bus",
@@ -1561,7 +1565,7 @@ def main() -> None:
     session.add_track(
         "bridge_arp",
         bridge_arp_buf,
-        gain_db=-2.5,
+        trim_db=-2.5,
         pan=0.22,
         width=1.35,
         fx=FXChain().lowpass(6800.0),
@@ -1570,12 +1574,12 @@ def main() -> None:
     )
 
     # Verse 2 Hypnosis Tracks (balanced low-end so Music Box, Coin Pendulum & Dark Pad shine without sub boom!)
-    session.add_track("v2_drums", v2_drums_buf, gain_db=-2.5, bus="verse2_bus", sends={"dark_verb": -12.0})
-    session.add_track("v2_sub", v2_sub_buf, gain_db=-4.5, fx=FXChain().lowpass(105.0), bus="verse2_bus")
+    session.add_track("v2_drums", v2_drums_buf, trim_db=-2.5, bus="verse2_bus", sends={"dark_verb": -12.0})
+    session.add_track("v2_sub", v2_sub_buf, trim_db=-4.5, fx=FXChain().lowpass(105.0), bus="verse2_bus")
     session.add_track(
         "v2_music_box",
         music_box_buf,
-        gain_db=+4.5,
+        trim_db=+4.5,
         fx=FXChain().auto_pan(bpm=BPM, note="2n", depth=0.92),
         bus="verse2_bus",
         sends={"dark_verb": -6.0},
@@ -1583,20 +1587,20 @@ def main() -> None:
     session.add_track(
         "v2_dark_pad",
         dark_pad_buf,
-        gain_db=+0.5,
+        trim_db=+0.5,
         width=1.35,
         fx=FXChain().highpass(160.0),
         bus="verse2_bus",
         sends={"dark_verb": -5.0},
     )
-    session.add_track("v2_coin_pendulum", clips=sfx_v2, gain_db=+3.0, bus="verse2_bus", sends={"dark_verb": -8.0})
-    session.add_track("v2_rumble", clips=sfx_rumble, gain_db=-6.0, fx=FXChain().highpass(42.0).lowpass(110.0), bus="verse2_bus")
+    session.add_track("v2_coin_pendulum", clips=sfx_v2, trim_db=+3.0, bus="verse2_bus", sends={"dark_verb": -8.0})
+    session.add_track("v2_rumble", clips=sfx_rumble, trim_db=-6.0, fx=FXChain().highpass(42.0).lowpass(110.0), bus="verse2_bus")
 
     # Front SFX & Ear Candy Track (bypasses music_gate & BPF so Reverse Suck, Siren, Cartoon SFX shine, warm & ear-safe!)
     session.add_track(
         "sfx_front",
         clips=sfx_front,
-        gain_db=0.0,
+        trim_db=0.0,
         fx=FXChain().add_stage(de_harsh_eq).peak_eq(3200.0, -3.0, q=1.5).lowpass(6200.0),
         bus="master",
     )
