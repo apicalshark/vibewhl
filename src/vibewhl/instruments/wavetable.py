@@ -22,6 +22,7 @@ from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
+from vibewhl.fx.effects import _rbj_section_coeffs, _timevarying_biquad_run
 from vibewhl.instruments._tuning import resolve_note_hz
 from vibewhl.instruments.sample_library import (
     list_wavetables,
@@ -188,8 +189,8 @@ def _apply_resonant_lowpass(
     cutoff_curve_hz: np.ndarray,
     resonance_q: float,
 ) -> np.ndarray:
-    """Apply resonant 2-pole low-pass filter with static or smoothly block-varying cutoff."""
-    if cutoff_curve_hz.size == 0:
+    """Apply resonant 2-pole low-pass filter with static or per-sample time-varying cutoff."""
+    if cutoff_curve_hz.size == 0 or stereo.shape[1] == 0:
         return stereo
     if float(np.max(cutoff_curve_hz) - np.min(cutoff_curve_hz)) < 1.0:
         fc = float(cutoff_curve_hz[0])
@@ -199,18 +200,16 @@ def _apply_resonant_lowpass(
         return signal.sosfilt(sos, stereo, axis=1).astype(np.float32)
 
     n = stereo.shape[1]
-    block = 128
-    out = np.zeros_like(stereo)
-    zi = np.zeros((1, 2, 2), dtype=np.float64)
-    for pos in range(0, n, block):
-        end = min(n, pos + block)
-        fc = float(cutoff_curve_hz[min(pos + (end - pos) // 2, cutoff_curve_hz.size - 1)])
-        sos = _rbj_lowpass_sos(fc, resonance_q)
-        y_l, zi[:, 0, :] = signal.sosfilt(sos, stereo[0, pos:end].astype(np.float64), zi=zi[:, 0, :])
-        y_r, zi[:, 1, :] = signal.sosfilt(sos, stereo[1, pos:end].astype(np.float64), zi=zi[:, 1, :])
-        out[0, pos:end] = y_l.astype(np.float32)
-        out[1, pos:end] = y_r.astype(np.float32)
-    return out
+    fc_curve = np.asarray(cutoff_curve_hz, dtype=np.float64).reshape(-1)
+    if fc_curve.size < n:
+        fc_curve = np.pad(fc_curve, (0, n - fc_curve.size), mode="edge")
+    elif fc_curve.size > n:
+        fc_curve = fc_curve[:n]
+    fc_curve = np.clip(fc_curve, 30.0, SAMPLE_RATE * 0.45)
+    q_val = float(np.clip(resonance_q, 0.5, 14.0))
+    coeffs = _rbj_section_coeffs(fc_curve, 0, q_val)
+    stacked = tuple(c[np.newaxis, :] for c in coeffs)
+    return _timevarying_biquad_run(stereo, stacked).astype(np.float32)
 
 
 class WavetableSynth:

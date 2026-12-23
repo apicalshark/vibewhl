@@ -681,3 +681,127 @@ def test_sfz_round_robin_independent_per_velocity_layer(tmp_path: Path) -> None:
     assert abs(_dom_freq(0.5) - 900.0) < 25.0
     assert abs(_dom_freq(1.0) - 500.0) < 25.0
     assert abs(_dom_freq(1.5) - 1500.0) < 25.0
+
+
+def _sfz_sideband_snr_db(sig: np.ndarray, center_hz: float, *, half_width_hz: float = 10.0, bg_span_hz: float = 50.0) -> float:
+    """Measure narrowband peak SNR (dB) around `center_hz` relative to adjacent local floor."""
+    n = sig.size
+    win = np.hanning(n)
+    mag = np.abs(np.fft.rfft(sig.astype(np.float64) * win)) + 1e-15
+    freqs = np.fft.rfftfreq(n, 1.0 / SAMPLE_RATE)
+    peak_mask = np.abs(freqs - center_hz) <= half_width_hz
+    bg_mask = (np.abs(freqs - center_hz) > half_width_hz) & (np.abs(freqs - center_hz) <= bg_span_hz)
+    return float(20.0 * np.log10(float(np.max(mag[peak_mask])) / float(np.median(mag[bg_mask]))))
+
+
+def test_sfz_resonant_filter_sweeps_have_no_zipper_sidebands(tmp_path: Path) -> None:
+    """SFZ fileg_depth and cutoff_cc74 resonant sweeps have no 187.5 Hz (256-sample) sidebands."""
+    f0 = 1000.0
+    _write_sine_wav(tmp_path / "tone.wav", f0, dur_sec=1.2, amp=0.5)
+    tl = Timeline(bpm=120.0)
+    note = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=2.0, velocity=115)]
+
+    # 1. fileg_depth resonant sweep
+    sfz_eg = tmp_path / "sweep_eg.sfz"
+    sfz_eg.write_text(
+        "<region> sample=tone.wav pitch_keycenter=60 lokey=0 hikey=127 "
+        "fil_type=lpf_2p cutoff=400 resonance=18 "
+        "fileg_attack=0.0 fileg_decay=0.8 fileg_sustain=0 fileg_depth=4200\n",
+        encoding="utf-8",
+    )
+    buf_eg = SFZInstrument(sfz_eg).render(note, timeline=tl, duration_beats=2.0)
+    assert np.all(np.isfinite(buf_eg.data))
+    assert buf_eg.peak_dbfs() > -25.0
+    for sb_hz in (f0 - 187.5, f0 + 187.5):
+        snr = _sfz_sideband_snr_db(buf_eg.data[0], sb_hz)
+        assert snr < 12.0, f"Detected 187.5 Hz zipper sideband at {sb_hz} Hz (fileg): {snr:.1f} dB SNR"
+
+    # 2. cutoff_cc74 resonant sweep
+    sfz_cc = tmp_path / "sweep_cc74.sfz"
+    sfz_cc.write_text(
+        "<region> sample=tone.wav pitch_keycenter=60 lokey=0 hikey=127 "
+        "fil_type=lpf_2p cutoff=400 resonance=18 cutoff_cc74=4200\n",
+        encoding="utf-8",
+    )
+    ccs = [
+        CCEvent(controller=74, value=round(127 * (1.0 - i / 40.0)), beat=2.0 * i / 40.0)
+        for i in range(41)
+    ]
+    buf_cc = SFZInstrument(sfz_cc).render(note, timeline=tl, duration_beats=2.0, cc_events=ccs)
+    assert np.all(np.isfinite(buf_cc.data))
+    assert buf_cc.peak_dbfs() > -25.0
+    for sb_hz in (f0 - 187.5, f0 + 187.5):
+        snr = _sfz_sideband_snr_db(buf_cc.data[0], sb_hz)
+        assert snr < 12.0, f"Detected 187.5 Hz zipper sideband at {sb_hz} Hz (cc74): {snr:.1f} dB SNR"
+
+
+def test_sfz_all_filter_types_timevarying_and_max_resonance(tmp_path: Path) -> None:
+    """All SFZ filter modes (including brf_2p and lpf_4p) run cleanly per-sample up to Q=12."""
+    n = SAMPLE_RATE // 2
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    # Multi-tone test signal: 250 Hz + 1200 Hz + 6000 Hz
+    sig = (
+        0.3 * np.sin(2.0 * np.pi * 250.0 * t)
+        + 0.3 * np.sin(2.0 * np.pi * 1200.0 * t)
+        + 0.3 * np.sin(2.0 * np.pi * 6000.0 * t)
+    ).astype(np.float32)
+    seg = np.vstack([sig, sig])
+    fc_curve = np.geomspace(4500.0, 300.0, n)
+
+    for fil_type in ("lpf_1p", "hpf_1p", "lpf_2p", "lpf_4p", "hpf_2p", "hpf_4p", "bpf_2p", "brf_2p"):
+        out = _apply_sfz_filter(
+            seg,
+            fil_type=fil_type,
+            cutoff_hz=1200.0,
+            resonance_db=30.0,  # clamps to max Q=12.0
+            cutoff_curve_hz=fc_curve,
+        )
+        assert out.shape == seg.shape
+        assert out.dtype == np.float32
+        assert np.all(np.isfinite(out)), f"Non-finite output for {fil_type}"
+
+    # lpf_4p should attenuate the 6 kHz tone much more strongly than lpf_2p on the tail of the sweep.
+    out_2p = _apply_sfz_filter(seg, fil_type="lpf_2p", cutoff_hz=1200.0, resonance_db=0.0, cutoff_curve_hz=fc_curve)
+    out_4p = _apply_sfz_filter(seg, fil_type="lpf_4p", cutoff_hz=1200.0, resonance_db=0.0, cutoff_curve_hz=fc_curve)
+    tail = slice(n // 2, n)
+    win = np.hanning(n // 2)
+    freqs = np.fft.rfftfreq(n // 2, 1.0 / SAMPLE_RATE)
+    hf_mask = np.abs(freqs - 6000.0) < 40.0
+    hf_2p = float(np.max(np.abs(np.fft.rfft(out_2p[0, tail] * win))[hf_mask]))
+    hf_4p = float(np.max(np.abs(np.fft.rfft(out_4p[0, tail] * win))[hf_mask]))
+    assert hf_4p < hf_2p * 0.25
+
+    # brf_2p swept tightly around 1200 Hz should strongly notch 1200 Hz while passing 250 Hz.
+    notch_curve = np.linspace(1195.0, 1205.0, n)
+    out_notch = _apply_sfz_filter(
+        seg, fil_type="brf_2p", cutoff_hz=1200.0, resonance_db=6.0, cutoff_curve_hz=notch_curve
+    )
+    assert np.all(np.isfinite(out_notch))
+    spec_n = np.abs(np.fft.rfft(out_notch[0, n // 4 :]))
+    freqs_n = np.fft.rfftfreq(n - n // 4, 1.0 / SAMPLE_RATE)
+    tone_250 = float(np.max(spec_n[np.abs(freqs_n - 250.0) < 30.0]))
+    tone_1200 = float(np.max(spec_n[np.abs(freqs_n - 1200.0) < 30.0]))
+    assert tone_1200 < tone_250 * 0.15
+
+    # Mismatched cutoff_curve_hz lengths remain finite and preserve shape.
+    out_short = _apply_sfz_filter(seg, fil_type="brf_2p", cutoff_hz=1200.0, resonance_db=6.0, cutoff_curve_hz=fc_curve[: n // 2])
+    out_long = _apply_sfz_filter(seg, fil_type="lpf_4p", cutoff_hz=1200.0, resonance_db=6.0, cutoff_curve_hz=np.concatenate([fc_curve, fc_curve[:64]]))
+    assert out_short.shape == seg.shape and np.all(np.isfinite(out_short))
+    assert out_long.shape == seg.shape and np.all(np.isfinite(out_long))
+
+    # End-to-end SFZInstrument render with brf_2p and lpf_4p + fileg_depth.
+    _write_sine_wav(tmp_path / "tone_modes.wav", 1000.0, dur_sec=0.8, amp=0.5)
+    tl = Timeline(bpm=120.0)
+    note = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.2, velocity=110)]
+    for mode in ("brf_2p", "lpf_4p"):
+        sfz_mode = tmp_path / f"mode_{mode}.sfz"
+        sfz_mode.write_text(
+            f"<region> sample=tone_modes.wav pitch_keycenter=60 lokey=0 hikey=127 "
+            f"fil_type={mode} cutoff=450 resonance=14 "
+            "fileg_attack=0.0 fileg_decay=0.5 fileg_sustain=0 fileg_depth=3600\n",
+            encoding="utf-8",
+        )
+        buf = SFZInstrument(sfz_mode).render(note, timeline=tl, duration_beats=1.2)
+        assert np.all(np.isfinite(buf.data))
+        for sb_hz in (1000.0 - 187.5, 1000.0 + 187.5):
+            assert _sfz_sideband_snr_db(buf.data[0], sb_hz) < 12.0

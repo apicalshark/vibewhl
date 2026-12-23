@@ -747,8 +747,8 @@ def trance_gate(
 def _rbj_section_coeffs(
     fc_per_sample: np.ndarray, kind: int, q_val: float
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Vectorized RBJ coefficient arrays. kind: 0=LP2, 1=HP2, 2=BP2, 3=LP1, 4=HP1."""
-    fc = np.clip(fc_per_sample, 20.0, SAMPLE_RATE * 0.45)
+    """Vectorized RBJ coefficient arrays. kind: 0=LP2, 1=HP2, 2=BP2, 3=LP1, 4=HP1, 5=BRF2."""
+    fc = np.clip(np.asarray(fc_per_sample, dtype=np.float64), 20.0, SAMPLE_RATE * 0.45)
     w0 = 2.0 * np.pi * fc / SAMPLE_RATE
     cos_w0 = np.cos(w0)
     if kind in (3, 4):  # first-order sections via bilinear transform (prewarped)
@@ -775,6 +775,10 @@ def _rbj_section_coeffs(
     elif kind == 1:
         b0 = ((1.0 + cos_w0) * 0.5) / a0
         b1 = (-(1.0 + cos_w0)) / a0
+        b2 = b0
+    elif kind == 5:
+        b0 = 1.0 / a0
+        b1 = (-2.0 * cos_w0) / a0
         b2 = b0
     else:
         b0 = alpha / a0
