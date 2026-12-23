@@ -452,7 +452,7 @@ class Track:
                 "Track 'gain_db' is deprecated and applies pre-FX (input trim). "
                 "Use 'trim_db' for pre-FX input trim or 'fader_db' for post-FX level.",
                 DeprecationWarning,
-                stacklevel=2,
+                stacklevel=3,
             )
             if (
                 abs(float(self.trim_db)) > 1e-12
@@ -554,7 +554,7 @@ class Bus:
                 "Bus 'gain_db' is deprecated and applies post-FX (output fader). "
                 "Use 'fader_db' for post-FX level or 'trim_db' for pre-FX input trim.",
                 DeprecationWarning,
-                stacklevel=2,
+                stacklevel=3,
             )
             if (
                 abs(float(self.fader_db)) > 1e-12
@@ -8203,7 +8203,8 @@ class Session:
             win_buses[bname] = Bus(
                 name=b.name,
                 fx=b.fx,
-                gain_db=b.gain_db,
+                trim_db=b.trim_db,
+                fader_db=b.fader_db,
                 pan=b.pan,
                 width=b.width,
                 sends=filtered_b_sends,
@@ -8814,6 +8815,7 @@ class Session:
             ),
             timeline=tl,
             master_bus_fn=custom_master_bus,
+            warning_stacklevel=4,
         )
 
         # Stage track stems, optional bus stems, mix outputs, and optional

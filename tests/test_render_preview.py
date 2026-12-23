@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -696,3 +697,41 @@ def test_render_preview_master_window_sliced_modulations() -> None:
     side_q4 = float(np.sqrt(np.mean((0.5 * (q4[0] - q4[1])) ** 2)))
     mid_q4 = float(np.sqrt(np.mean((0.5 * (q4[0] + q4[1])) ** 2))) + 1e-12
     assert (side_q4 / mid_q4) > (side_q1 / mid_q1) * 3.0
+
+
+def test_render_preview_no_deprecation_warnings_and_preserves_bus_trim_db(
+    tmp_path: Path,
+) -> None:
+    """Clean preview emits zero DeprecationWarnings and preserves Bus.trim_db through non-linear FX."""
+    session = Session(bpm=120.0, bars=1.0, beats_per_bar=4)
+    dur = session.timeline.bars_to_seconds(1.0)
+    sine = _sine_buf(220.0, dur, amp=0.5)
+    session.add_bus(
+        "sub",
+        trim_db=-12.0,
+        fader_db=-3.0,
+        fx=FXChain().distortion(drive_db=24.0),
+    )
+    session.add_track("lead", sine, trim_db=-2.0, fader_db=-1.0, bus="sub")
+
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        preview = session.render_preview(bars=(0, 1))
+
+    dep_warnings = [w for w in rec if issubclass(w.category, DeprecationWarning)]
+    assert dep_warnings == [], f"Unexpected DeprecationWarnings: {[str(w.message) for w in dep_warnings]}"
+
+    full = session.render(tmp_path / "full", bypass_mastering=True)
+    assert np.allclose(preview.audio.data, full.mix.data, atol=1e-5)
+
+    # Confirm Bus.trim_db actually affects pre-FX drive in preview output.
+    session_no_trim = Session(bpm=120.0, bars=1.0, beats_per_bar=4)
+    session_no_trim.add_bus(
+        "sub",
+        trim_db=0.0,
+        fader_db=-3.0,
+        fx=FXChain().distortion(drive_db=24.0),
+    )
+    session_no_trim.add_track("lead", sine, trim_db=-2.0, fader_db=-1.0, bus="sub")
+    preview_no_trim = session_no_trim.render_preview(bars=(0, 1))
+    assert abs(_rms(preview.audio) - _rms(preview_no_trim.audio)) > 0.05

@@ -812,7 +812,8 @@ class AudioBuffer:
     def apply_gain_db(self, gain_db: float) -> AudioBuffer:
         """Return a new AudioBuffer scaled by `gain_db`."""
         linear = float(10.0 ** (gain_db / 20.0))
-        scaled = self._data * np.float32(linear)
+        with np.errstate(over="ignore"):
+            scaled = self._data * np.float32(linear)
         if np.isfinite(gain_db) and linear <= 1.0:
             return AudioBuffer._from_trusted(scaled)
         return AudioBuffer(scaled)

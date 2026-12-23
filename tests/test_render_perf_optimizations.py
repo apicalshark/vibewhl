@@ -6,6 +6,7 @@ import json
 import shutil
 import threading
 import time
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -71,6 +72,23 @@ def test_audio_buffer_apply_gain_db_catches_float32_overflow() -> None:
     huge = AudioBuffer(np.full((2, 16), 1e35, dtype=np.float32))
     with pytest.raises(ValueError, match="NaN or Inf"):
         huge.apply_gain_db(120.0)
+
+
+def test_audio_buffer_apply_gain_db_overflow_and_nan_emit_no_runtime_warning() -> None:
+    huge = AudioBuffer(np.full((2, 16), 1e35, dtype=np.float32))
+    unit = AudioBuffer(np.full((2, 16), 0.5, dtype=np.float32))
+
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="NaN or Inf"):
+            huge.apply_gain_db(120.0)
+        with pytest.raises(ValueError, match="NaN or Inf"):
+            unit.apply_gain_db(800.0)
+        with pytest.raises(ValueError, match="NaN or Inf"):
+            unit.apply_gain_db(float("nan"))
+
+    runtime_warnings = [w for w in rec if issubclass(w.category, RuntimeWarning)]
+    assert runtime_warnings == [], f"Unexpected RuntimeWarnings: {[str(w.message) for w in runtime_warnings]}"
 
 
 def test_audio_buffer_to_frames_channels_view_and_lazy_cache() -> None:

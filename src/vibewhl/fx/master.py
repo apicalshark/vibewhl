@@ -713,6 +713,7 @@ def _master_bus_with_true_peak(
     max_iters: Annotated[int, Param(min=1, unit="iters", description="Maximum loudness solver iterations")] = 16,
     look: str | MasterLook | FXChain | None = None,
     master_chain: FXChain | None = None,
+    warning_stacklevel: int = 2,
 ) -> tuple[AudioBuffer, float | None]:
     """Master `buf` and also return the final verified true peak in dBTP (or None for silence)."""
     from vibewhl.fx.chain import FXChain
@@ -1092,7 +1093,7 @@ def _master_bus_with_true_peak(
             f"(best err {best_err:.2f} LU) under ceiling {ceiling_dbtp} dBTP; "
             "returning closest achievable result",
             UserWarning,
-            stacklevel=2,
+            stacklevel=warning_stacklevel,
         )
     return best_buf, float(final_tp)
 
@@ -1122,6 +1123,7 @@ def master_bus(
         max_iters=max_iters,
         look=look,
         master_chain=master_chain,
+        warning_stacklevel=3,
     )
     return mastered
 
@@ -1158,6 +1160,7 @@ class MasterPipeline:
         post_fx_curves: dict[int, dict[str, np.ndarray]] | None = None,
         timeline: Timeline | None = None,
         master_bus_fn: Callable[..., AudioBuffer] | None = None,
+        warning_stacklevel: int = 3,
     ) -> tuple[AudioBuffer, float | None]:
         """Run the full mastering pipeline and return ``(audio, verified_8x_true_peak)``."""
         from vibewhl.fx.chain import FXChain
@@ -1192,6 +1195,7 @@ class MasterPipeline:
                 max_iters=self.max_iters,
                 look=resolved_look,
                 master_chain=effective_master_chain,
+                warning_stacklevel=warning_stacklevel,
             )
         elif effective_master_chain is not None:
             work = master_bus_fn(
@@ -1262,6 +1266,7 @@ class MasterPipeline:
                                 max_iters=self.max_iters,
                                 look=None,
                                 master_chain=None,
+                                warning_stacklevel=warning_stacklevel,
                             )
                             work = work.pad_or_trim(total)
                             if tail_start < total:
