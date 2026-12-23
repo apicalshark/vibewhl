@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
 def reverse_buffer(buf: AudioBuffer) -> AudioBuffer:
     """Return a time-reversed copy of `buf` (built-in `reverseBuffer`)."""
-    return AudioBuffer(buf.data[:, ::-1].copy())
+    return buf.reverse()
 
 
 def time_stretch(buf: AudioBuffer, rate: float) -> AudioBuffer:

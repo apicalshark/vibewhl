@@ -76,9 +76,12 @@ from vibewhl.core.playlist import (
     AudioClip,
     AutomationClip,
     Clip,
+    OverlapMode,
     PatternClip,
     Playlist,
     _resolve_add_clip_args,
+    _validate_overlap_mode,
+    assemble_audio_clips,
     clip_summary,
     expand_pattern_clip,
     filter_events_for_muted_sections,
@@ -358,6 +361,7 @@ class Track:
     fader_db: float = 0.0
     midi_fx: MidiFXChain | None = None
     tuning: TuningProtocol | Callable[[int], float] | None = None
+    overlap_mode: OverlapMode = "crossfade"
     gain_db: InitVar[float | None] = None
     _playlist: Playlist | None = field(
         default=None, init=False, repr=False, compare=False
@@ -365,6 +369,7 @@ class Track:
 
     def __post_init__(self, gain_db: float | None) -> None:
         validate_tuning(self.tuning)
+        self.overlap_mode = _validate_overlap_mode(self.overlap_mode)
         if gain_db is not None:
             warnings.warn(
                 "Track 'gain_db' is deprecated and applies pre-FX (input trim). "
@@ -633,6 +638,7 @@ class Session:
         modulations: Sequence[ModulationRoute] | None = None,
         mute: bool = False,
         solo: bool = False,
+        overlap_mode: OverlapMode = "crossfade",
         overwrite: bool = False,
     ) -> Track:
         """Add a Track from a pre-rendered buffer (v1/v2), an instrument, and/or clips.
@@ -726,6 +732,7 @@ class Session:
             fader_db=fader_db,
             midi_fx=midi_fx,
             tuning=tuning,
+            overlap_mode=overlap_mode,
         )
         if existed:
             old_track = self.tracks[name]
@@ -768,6 +775,7 @@ class Session:
         modulations: Sequence[ModulationRoute] | None = None,
         mute: bool = False,
         solo: bool = False,
+        overlap_mode: OverlapMode = "crossfade",
     ) -> Track:
         """Replace an existing Track in place and prune stale modulation targets."""
         if name not in self.tracks:
@@ -797,6 +805,7 @@ class Session:
             modulations=modulations,
             mute=mute,
             solo=solo,
+            overlap_mode=overlap_mode,
             overwrite=True,
         )
 
@@ -1297,24 +1306,24 @@ class Session:
                     )
                     _accumulate(rendered, 0)
 
-        for ac in audio_clips:
-            if ac.mute:
-                continue
-            clip_start = float(ac.start_beat)
-            start_sample = tl.beats_to_samples(clip_start)
-            if start_sample >= total:
-                continue
-            clip_end = min(float(ac.end_beat_for(tl)), total_beats)
-            if not sections.has_unmuted_overlap(clip_start, clip_end):
-                continue
-            seg = ac.render_segment(tl)
-            seg = mask_audio_for_muted_sections(
-                seg,
-                clip_start_beat=clip_start,
+        if audio_clips:
+            clips_buf = assemble_audio_clips(
+                audio_clips,
+                tl,
+                total,
+                overlap_mode=track.overlap_mode,
+                section_muted=lambda c: not sections.has_unmuted_overlap(
+                    float(c.start_beat),
+                    min(float(c.end_beat_for(tl)), total_beats),
+                ),
+            )
+            clips_buf = mask_audio_for_muted_sections(
+                clips_buf,
+                clip_start_beat=0.0,
                 sections=sections,
                 timeline=tl,
             )
-            _accumulate(seg, start_sample)
+            _accumulate(clips_buf, 0)
 
         return AudioBuffer(acc)
 
