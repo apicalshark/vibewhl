@@ -2060,6 +2060,8 @@ class Synth(ExpressiveInstrumentMixin):
                 or n.slide
                 or n.porta
                 or abs(n.pan) > 1e-3
+                or abs(float(n.mod_x) - 0.5) > 1e-4
+                or abs(float(n.mod_y) - 0.5) > 1e-4
                 or (
                     n.expression is not None
                     and (
@@ -2228,6 +2230,7 @@ class Synth(ExpressiveInstrumentMixin):
                 )
                 pan_arr = np.zeros(render_samples, dtype=np.float32)
                 has_pan = False
+                mod_xy_spans: list[tuple[int, int, float, float]] = []
 
                 prev_hz = first_hz
                 prev_end_idx = -1
@@ -2396,6 +2399,18 @@ class Synth(ExpressiveInstrumentMixin):
                     if abs(note.pan) > 1e-3:
                         has_pan = True
                     pan_arr[i0:next_i0] = float(np.clip(note.pan, -1.0, 1.0))
+                    mx_off = (
+                        float(note.mod_x) - 0.5
+                        if abs(float(note.mod_x) - 0.5) > 1e-4
+                        else 0.0
+                    )
+                    my_off = (
+                        float(note.mod_y) - 0.5
+                        if abs(float(note.mod_y) - 0.5) > 1e-4
+                        else 0.0
+                    )
+                    if abs(mx_off) > 1e-4 or abs(my_off) > 1e-4:
+                        mod_xy_spans.append((i0, next_i0, mx_off, my_off))
 
                     prev_hz = target_hz
                     prev_end_idx = max(i1, gate_end)
@@ -2428,6 +2443,18 @@ class Synth(ExpressiveInstrumentMixin):
                     lane_audio = np.concatenate([lane_audio, pad], axis=1)
                 else:
                     lane_audio = lane_audio[:, :render_samples]
+
+                if mod_xy_spans:
+                    from vibewhl.instruments.protocol import apply_note_expression_post
+
+                    for s0, s1, mx_off, my_off in mod_xy_spans:
+                        if s1 > s0:
+                            lane_audio[:, s0:s1] = apply_note_expression_post(
+                                lane_audio[:, s0:s1],
+                                mod_x_offset=mx_off,
+                                mod_y_offset=my_off,
+                                resample_pitch=False,
+                            )
 
                 if has_pan:
                     angle = (pan_arr + 1.0) * (np.pi / 4.0)

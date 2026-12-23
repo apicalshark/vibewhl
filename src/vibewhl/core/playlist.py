@@ -66,6 +66,18 @@ def _validate_start(name: str, value: float) -> float:
     return v
 
 
+KeyMode = Literal["snap", "transpose"]
+_VALID_KEY_MODES: tuple[str, ...] = ("snap", "transpose")
+
+
+def _validate_key_mode(mode: str) -> KeyMode:
+    norm = str(mode).strip().lower()
+    if norm not in _VALID_KEY_MODES:
+        valid = ", ".join(_VALID_KEY_MODES)
+        raise ValueError(f"Unknown key_mode {mode!r}. Valid modes: {valid}")
+    return norm  # type: ignore[return-value]
+
+
 @dataclass
 class PatternClip(Clip):
     """A placed instance of a reusable Pattern (shared unless cloned by the caller)."""
@@ -78,6 +90,8 @@ class PatternClip(Clip):
     gain_db: float = 0.0
     mute: bool = False
     follow_chords: bool = False
+    follow_key: bool = False
+    key_mode: KeyMode = "snap"
     seed: int = 0
     track_lane: str | None = None
     groove: str | GrooveTemplate | None = None
@@ -97,6 +111,8 @@ class PatternClip(Clip):
             gain_db: float = 0.0,
             mute: bool = False,
             follow_chords: bool = False,
+            follow_key: bool = False,
+            key_mode: KeyMode = "snap",
             seed: int = 0,
             track_lane: str | None = None,
             groove: str | GrooveTemplate | None = None,
@@ -107,6 +123,7 @@ class PatternClip(Clip):
 
     def __post_init__(self) -> None:
         self.start_beat = _validate_start("PatternClip.start_beat", self.start_beat)
+        self.key_mode = _validate_key_mode(self.key_mode)
         if isinstance(self.pattern, (list, tuple)):
             self.pattern = Pattern(notes=list(self.pattern))
         if self.length_beats is not None and float(self.length_beats) <= 0:
@@ -1279,6 +1296,57 @@ def quantize_note_to_chord(note: NoteEvent, chord: Chord) -> NoteEvent:
     return note.model_copy(deep=True, update={"pitch": int(best)})
 
 
+def quantize_note_to_key(
+    note: NoteEvent,
+    key: Key,
+    *,
+    mode: KeyMode = "snap",
+    reference_key: Key | None = None,
+) -> NoteEvent:
+    """Snap or diatonically remap ``note`` into ``key`` (nearest tie-down for snap)."""
+    v_mode = _validate_key_mode(mode)
+    pcs = set(key.pitch_classes)
+    if v_mode == "transpose" and reference_key is not None and reference_key != key:
+        ref_root = int(reference_key.pitch_classes[0])
+        dst_root = int(key.pitch_classes[0])
+        ref_intervals = tuple(
+            (pc - ref_root) % 12 for pc in reference_key.pitch_classes
+        )
+        dst_intervals = tuple((pc - dst_root) % 12 for pc in key.pitch_classes)
+        # Find nearest scale note in reference_key
+        best_ref_pitch = 0
+        best_ref_deg = 0
+        best_dist = 999
+        for cand in range(128):
+            rel = (cand - ref_root) % 12
+            if rel in ref_intervals:
+                dist = abs(cand - note.pitch)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_ref_pitch = cand
+                    best_ref_deg = ref_intervals.index(rel)
+        chromatic_offset = note.pitch - best_ref_pitch
+        tonic_shift = ((dst_root - ref_root + 6) % 12) - 6
+        dst_deg = best_ref_deg % len(dst_intervals)
+        target = (
+            best_ref_pitch
+            - ref_intervals[best_ref_deg]
+            + tonic_shift
+            + dst_intervals[dst_deg]
+            + chromatic_offset
+        )
+        clamped = max(0, min(127, int(target)))
+        return note.model_copy(deep=True, update={"pitch": clamped})
+
+    if note.pitch % 12 in pcs:
+        return note.model_copy(deep=True)
+    best = min(
+        (c for c in range(128) if c % 12 in pcs),
+        key=lambda c: (abs(c - note.pitch), c),
+    )
+    return note.model_copy(deep=True, update={"pitch": int(best)})
+
+
 # --------------------------------------------------------------------- Expansion / rendering helpers
 
 
@@ -1287,6 +1355,9 @@ def expand_pattern_clip(
     chord_lane: ChordLane | None = None,
     *,
     follow_chords: bool = False,
+    key_map: KeyMap | None = None,
+    follow_key: bool = False,
+    key_mode: KeyMode | None = None,
     track_name: str | None = None,
     meter_map: MeterMap | None = None,
 ) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
@@ -1294,6 +1365,15 @@ def expand_pattern_clip(
     if clip.mute:
         return [], [], []
     assert isinstance(clip.pattern, Pattern)
+    eff_follow_key = bool(follow_key or clip.follow_key)
+    eff_key_mode = _validate_key_mode(
+        key_mode if key_mode is not None else clip.key_mode
+    )
+    ref_key: Key | None = None
+    if eff_follow_key and key_map is not None:
+        ref_key = key_map.key_at(float(clip.start_beat))
+        if ref_key is None and key_map.markers:
+            ref_key = key_map.markers[0].key
     length = clip.effective_length_beats
     resolved = clip.pattern.resolve_chance(seed=clip.seed)
     lane_key = clip.track_lane or track_name
@@ -1327,6 +1407,15 @@ def expand_pattern_clip(
                 "velocity_range": 0,
             },
         )
+        if eff_follow_key and key_map is not None:
+            active_key = key_map.key_at(note.start_beat)
+            if active_key is not None:
+                note = quantize_note_to_key(
+                    note,
+                    active_key,
+                    mode=eff_key_mode,
+                    reference_key=ref_key,
+                )
         if follow_chords and chord_lane is not None:
             chord = chord_lane.chord_at(note.start_beat)
             if chord is not None:
@@ -1364,6 +1453,7 @@ def expand_pattern_clip(
             cc,
             bends,
             seed=effective_seed,
+            key_resolver=key_map.key_at if key_map is not None else None,
         )
     return out, cc, bends
 
@@ -2148,6 +2238,9 @@ class Playlist:
                         clip,
                         chord_lane=self.chord_lane,  # type: ignore[arg-type]
                         follow_chords=clip.follow_chords,
+                        key_map=self.key_map,  # type: ignore[arg-type]
+                        follow_key=clip.follow_key,
+                        key_mode=clip.key_mode,
                         track_name=track,
                         meter_map=tl.meter_map,
                     )

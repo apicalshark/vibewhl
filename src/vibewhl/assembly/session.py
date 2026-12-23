@@ -51,6 +51,7 @@ from vibewhl.assembly._session_routing import _SessionRoutingMixin
 from vibewhl.assembly._session_targets import _SessionTargetsMixin
 from vibewhl.assembly._session_tracks import _SessionTracksMixin
 from vibewhl.assembly._session_validation import _SessionValidationMixin
+from vibewhl.core.buffer import PanLaw, validate_pan_law
 from vibewhl.core.meter import MeterMap
 from vibewhl.core.playlist import Playlist
 from vibewhl.core.timeline import Timeline
@@ -106,14 +107,19 @@ class Session(
     master_fx: FXChain | None = None
     master_gain_db: float = 0.0
     master_width: float = 1.0
+    pan_law: PanLaw = "-3db_compensated"
     modulations: list[ModulationRoute] = field(default_factory=list)
     modulators: dict[str, Any] = field(default_factory=dict)
     post_master_fx: FXChain | None = None
     playlist: Playlist = field(default_factory=Playlist)
     cache_dir: str | Path | None = None
     tuning_system: InitVar[Any | None] = None
+    _render_midi_cache: (
+        dict[tuple[str, float], tuple[list[Any], list[Any], list[Any]]] | None
+    ) = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self, tuning_system: Any | None) -> None:
+        self.pan_law = validate_pan_law(self.pan_law)
         if tuning_system is not None:
             warnings.warn(
                 "Session 'tuning_system' is deprecated; use 'tuning' instead.",

@@ -239,15 +239,40 @@ class _SessionValidationMixin(_SessionMixinHost):
                     ),
                     hint="Pass instrument= to add_track() or add_instrument_track().",
                 )
-            elif (
-                live_pattern_clips
-                and track.instrument is not None
-                and hasattr(track.instrument, "validate")
-                and callable(track.instrument.validate)
-            ):
-                report.extend(
-                    track.instrument.validate(location=f"track:{name}.instrument")
-                )
+            elif live_pattern_clips and track.instrument is not None:
+                if hasattr(track.instrument, "validate") and callable(
+                    track.instrument.validate
+                ):
+                    report.extend(
+                        track.instrument.validate(location=f"track:{name}.instrument")
+                    )
+                from vibewhl.instruments.protocol import note_active_expressions
+
+                active_exprs: set[str] = set()
+                for clip in live_pattern_clips:
+                    if isinstance(clip, PatternClip):
+                        for note in clip.pattern.notes:
+                            active_exprs.update(note_active_expressions(note))
+                if active_exprs:
+                    sup_fn = getattr(
+                        track.instrument, "supported_note_expressions", None
+                    )
+                    supported = set(sup_fn()) if callable(sup_fn) else set()
+                    unsupported = sorted(active_exprs - supported)
+                    if unsupported:
+                        report.add_warning(
+                            code="unsupported_note_expression",
+                            location=f"track:{name}.instrument",
+                            message=(
+                                f"Track '{name}' ({type(track.instrument).__name__}) does not "
+                                f"support active per-note expression field(s): "
+                                f"{', '.join(unsupported)}."
+                            ),
+                            hint=(
+                                "Switch to an ExpressiveInstrumentMixin engine or implement "
+                                "supported_note_expressions() on this custom instrument."
+                            ),
+                        )
 
             if track.midi_fx is not None:
                 if hasattr(track.midi_fx, "validate") and callable(

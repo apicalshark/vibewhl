@@ -239,3 +239,93 @@ def dither_for_subtype(
         seed=seed,
         sample_axis=0,
     )
+
+
+def _noise_shape_channel_stateful_py(
+    scaled_x: np.ndarray,
+    tpdf_lsb: np.ndarray,
+    lo_int: float,
+    hi_int: float,
+    e1_init: float,
+    e2_init: float,
+) -> tuple[np.ndarray, float, float]:
+    """Stateful 2nd-order high-pass error-feedback noise shaping across chunks."""
+    n = int(scaled_x.shape[0])
+    out = np.empty(n, dtype=np.float64)
+    e1 = float(e1_init)
+    e2 = float(e2_init)
+    x_list = scaled_x.tolist()
+    d_list = tpdf_lsb.tolist()
+    out_list = [0.0] * n
+    for i in range(n):
+        v = x_list[i] - (1.5 * e1 - 0.5 * e2)
+        q = float(round(v + d_list[i]))
+        if q < lo_int:
+            q = lo_int
+        elif q > hi_int:
+            q = hi_int
+        out_list[i] = q
+        err = q - v
+        if err > 2.0:
+            err = 2.0
+        elif err < -2.0:
+            err = -2.0
+        e2 = e1
+        e1 = err
+    out[:] = out_list
+    return out, e1, e2
+
+
+class StreamingDitherer:
+    """Stateful chunk-by-chunk ditherer preserving RNG and 2nd-order error-feedback state."""
+
+    def __init__(
+        self,
+        *,
+        subtype: str = "PCM_24",
+        mode: DitherMode | bool | str | None = "auto",
+        seed: int | None = 0,
+        num_channels: int = 2,
+    ) -> None:
+        self.subtype = str(subtype).strip().upper()
+        self.mode: ResolvedDitherMode = resolve_dither_mode(
+            normalize_dither_mode(mode), self.subtype
+        )
+        self.bit_depth: int | None = subtype_bit_depth(self.subtype)
+        self.num_channels = int(num_channels)
+        self._rng = np.random.default_rng(seed)
+        self._e1 = np.zeros(self.num_channels, dtype=np.float64)
+        self._e2 = np.zeros(self.num_channels, dtype=np.float64)
+
+    def process(self, frames_ch: np.ndarray) -> np.ndarray:
+        """Dither ``(N, C)`` frames into ``float64`` quantized PCM levels."""
+        arr = np.asarray(frames_ch, dtype=np.float64)
+        if self.mode == "none" or self.bit_depth is None or arr.shape[0] == 0:
+            return np.ascontiguousarray(arr, dtype=np.float64)
+
+        scale = float(1 << (self.bit_depth - 1))
+        lo_int = -scale
+        hi_int = scale - 1.0
+        scaled = arr * scale
+        tpdf_lsb = self._rng.uniform(-0.5, 0.5, size=scaled.shape) + self._rng.uniform(
+            -0.5, 0.5, size=scaled.shape
+        )
+
+        if self.mode == "tpdf":
+            quantized = np.clip(np.rint(scaled + tpdf_lsb), lo_int, hi_int)
+        else:
+            quantized = np.empty_like(scaled)
+            for ch in range(scaled.shape[1]):
+                q_ch, e1_new, e2_new = _noise_shape_channel_stateful_py(
+                    scaled[:, ch],
+                    tpdf_lsb[:, ch],
+                    lo_int,
+                    hi_int,
+                    float(self._e1[ch]),
+                    float(self._e2[ch]),
+                )
+                quantized[:, ch] = q_ch
+                self._e1[ch] = e1_new
+                self._e2[ch] = e2_new
+
+        return np.ascontiguousarray(quantized / scale, dtype=np.float64)

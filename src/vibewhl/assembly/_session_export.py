@@ -144,10 +144,15 @@ class _SessionExportMixin(_SessionMixinHost):
             pitch_bends: list[PitchBendEvent] = []
             for pc in live_pattern_clips:
                 follow = bool(pc.follow_chords or track.follow_chords)
+                fk = bool(pc.follow_key or track.follow_key)
+                km = pc.key_mode if pc.follow_key else track.key_mode
                 n, cc, bends = expand_pattern_clip(
                     pc,
                     chord_lane=self.playlist.chord_lane if follow else None,
                     follow_chords=follow,
+                    key_map=self.playlist.key_map,
+                    follow_key=fk,
+                    key_mode=km,
                     track_name=track.name,
                     meter_map=tl.meter_map,
                 )
@@ -155,6 +160,21 @@ class _SessionExportMixin(_SessionMixinHost):
                 notes.extend(e for e in n if float(e.start_beat) < total_beats)
                 cc_events.extend(e for e in cc if float(e.beat) < total_beats)
                 pitch_bends.extend(e for e in bends if float(e.beat) < total_beats)
+
+            if notes and track.midi_fx is not None:
+                notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+                notes, cc_events, pitch_bends = track.midi_fx.process(
+                    notes,
+                    cc_events,
+                    pitch_bends,
+                    key_resolver=self.playlist.key_map.key_at,
+                )
+                notes, cc_events, pitch_bends = filter_events_for_muted_sections(
+                    notes, cc_events, pitch_bends, sections
+                )
+                notes = [e for e in notes if float(e.start_beat) < total_beats]
+                cc_events = [e for e in cc_events if float(e.beat) < total_beats]
+                pitch_bends = [e for e in pitch_bends if float(e.beat) < total_beats]
 
             if notes or cc_events or pitch_bends:
                 notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))

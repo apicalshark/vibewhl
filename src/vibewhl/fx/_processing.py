@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 from pedalboard import Pedalboard, Reverb
@@ -33,8 +33,14 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
         if stage.mix >= 1.0:
             return wet
         m = float(np.clip(stage.mix, 0.0, 1.0))
-        length = max(dry.num_samples, wet.num_samples)
-        dry_aligned = dry.pad_or_trim(length)
+        dry_src = (
+            stage.processor.align_dry(dry)
+            if hasattr(stage.processor, "align_dry")
+            and callable(stage.processor.align_dry)
+            else dry
+        )
+        length = max(dry_src.num_samples, wet.num_samples)
+        dry_aligned = dry_src.pad_or_trim(length)
         wet_aligned = wet.pad_or_trim(length)
         out = (
             dry_aligned.data.astype(np.float32) * (1.0 - m)
@@ -100,10 +106,21 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
 
     @staticmethod
     def _apply_stage_mix_curve(
-        dry: AudioBuffer, wet: AudioBuffer, mix_curve: np.ndarray
+        dry: AudioBuffer,
+        wet: AudioBuffer,
+        mix_curve: np.ndarray,
+        *,
+        stage: FXStage | None = None,
     ) -> AudioBuffer:
-        length = max(dry.num_samples, wet.num_samples)
-        dry_aligned = dry.pad_or_trim(length)
+        dry_src = (
+            stage.processor.align_dry(dry)
+            if stage is not None
+            and hasattr(stage.processor, "align_dry")
+            and callable(stage.processor.align_dry)
+            else dry
+        )
+        length = max(dry_src.num_samples, wet.num_samples)
+        dry_aligned = dry_src.pad_or_trim(length)
         wet_aligned = wet.pad_or_trim(length)
         m = np.asarray(mix_curve, dtype=np.float32).reshape(-1)
         if m.size < length:
@@ -215,7 +232,9 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
 
         def _finalize(wet_buf: AudioBuffer) -> AudioBuffer:
             if eff_mix is not None:
-                return self._apply_stage_mix_curve(current, wet_buf, eff_mix)
+                return self._apply_stage_mix_curve(
+                    current, wet_buf, eff_mix, stage=stage
+                )
             return self._apply_stage_mix(stage, current, wet_buf)
 
         if parallel_weight_curves and isinstance(stage.processor, ParallelFX):
@@ -386,7 +405,158 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
             )
             return _finalize(AudioBuffer(plugin_out))
 
-        hop = min(1024, max(64, n // 4 if n >= 256 else 64))
+        # Per-sample vectorized fast path for gain modulation
+        stage_kind = stage.method_name or stage.name
+        if stage_kind == "gain" and set(varying) <= {"gain_db"}:
+            gain_db_arr = np.asarray(varying["gain_db"], dtype=np.float64)
+            lin = np.power(10.0, gain_db_arr / 20.0).astype(np.float32)
+            out_gain = current.data.astype(np.float32, copy=False) * lin[np.newaxis, :]
+            return _finalize(AudioBuffer(out_gain))
+
+        # Per-sample DF-I biquad fast paths for filters and parametric EQ
+        if stage_kind in (
+            "lowpass",
+            "highpass",
+            "peak_eq",
+            "low_shelf",
+            "high_shelf",
+            "resonant_filter",
+        ):
+            from vibewhl.core._biquad import (
+                rbj_high_shelf_coeffs,
+                rbj_low_shelf_coeffs,
+                rbj_peaking_coeffs,
+                rbj_section_coeffs_var_q,
+            )
+            from vibewhl.core.dsp import timevarying_biquad_run
+
+            def _curve_for(p_name: str, default_val: float) -> np.ndarray:
+                if p_name in varying:
+                    return np.asarray(varying[p_name], dtype=np.float64)
+                val = float(const_overrides.get(p_name, default_val))
+                return np.full(n, val, dtype=np.float64)
+
+            if stage_kind in ("lowpass", "highpass") and set(varying) <= {"cutoff_hz"}:
+                fc_arr = _curve_for("cutoff_hz", stage.get_param("cutoff_hz"))
+                kind_id = 3 if stage_kind == "lowpass" else 4
+                b0, b1, b2, a1, a2 = rbj_section_coeffs_var_q(
+                    fc_arr, kind_id, np.full(n, 0.70710678, dtype=np.float64)
+                )
+                y = timevarying_biquad_run(
+                    current.data.astype(np.float64),
+                    (
+                        b0[np.newaxis, :],
+                        b1[np.newaxis, :],
+                        b2[np.newaxis, :],
+                        a1[np.newaxis, :],
+                        a2[np.newaxis, :],
+                    ),
+                )
+                return _finalize(AudioBuffer(y.astype(np.float32)))
+
+            if stage_kind in ("peak_eq", "low_shelf", "high_shelf") and set(
+                varying
+            ) <= {"cutoff_hz", "gain_db", "q"}:
+                fc_arr = _curve_for("cutoff_hz", stage.get_param("cutoff_hz"))
+                gain_arr = _curve_for("gain_db", stage.get_param("gain_db"))
+                q_arr = _curve_for("q", stage.get_param("q"))
+                if stage_kind == "peak_eq":
+                    b0, b1, b2, a1, a2 = rbj_peaking_coeffs(fc_arr, gain_arr, q_arr)
+                elif stage_kind == "low_shelf":
+                    b0, b1, b2, a1, a2 = rbj_low_shelf_coeffs(fc_arr, gain_arr, q_arr)
+                else:
+                    b0, b1, b2, a1, a2 = rbj_high_shelf_coeffs(fc_arr, gain_arr, q_arr)
+                y = timevarying_biquad_run(
+                    current.data.astype(np.float64),
+                    (
+                        b0[np.newaxis, :],
+                        b1[np.newaxis, :],
+                        b2[np.newaxis, :],
+                        a1[np.newaxis, :],
+                        a2[np.newaxis, :],
+                    ),
+                )
+                return _finalize(AudioBuffer(y.astype(np.float32)))
+
+            if stage_kind == "resonant_filter" and set(varying) <= {
+                "cutoff_hz",
+                "q",
+                "resonance",
+                "drive",
+                "mix",
+            }:
+                fc_arr = _curve_for("cutoff_hz", stage.get_param("cutoff_hz"))
+                if "q" in varying:
+                    q_arr = np.asarray(varying["q"], dtype=np.float64)
+                elif "resonance" in varying:
+                    res = np.clip(
+                        np.asarray(varying["resonance"], dtype=np.float64), 0.0, 0.99
+                    )
+                    q_arr = 0.70710678 / np.maximum(0.05, 1.0 - res)
+                else:
+                    q_val = float(
+                        const_overrides.get(
+                            "q",
+                            stage.params.get("q", 0.70710678),
+                        )
+                    )
+                    q_arr = np.full(n, q_val, dtype=np.float64)
+                mode_str = str(stage.params.get("mode", "lowpass")).strip().lower()
+                kind_map = {
+                    "lowpass": 0,
+                    "lp": 0,
+                    "highpass": 1,
+                    "hp": 1,
+                    "bandpass": 2,
+                    "bp": 2,
+                    "notch": 5,
+                }
+                kind_id = kind_map.get(mode_str, 0)
+                slope_val = int(stage.params.get("slope", 12))
+                nsec = 2 if slope_val >= 24 else 1
+                b0, b1, b2, a1, a2 = rbj_section_coeffs_var_q(fc_arr, kind_id, q_arr)
+                y = timevarying_biquad_run(
+                    current.data.astype(np.float64),
+                    (
+                        np.repeat(b0[np.newaxis, :], nsec, axis=0),
+                        np.repeat(b1[np.newaxis, :], nsec, axis=0),
+                        np.repeat(b2[np.newaxis, :], nsec, axis=0),
+                        np.repeat(a1[np.newaxis, :], nsec, axis=0),
+                        np.repeat(a2[np.newaxis, :], nsec, axis=0),
+                    ),
+                )
+                drive_val = float(
+                    const_overrides.get("drive", stage.params.get("drive", 0.0))
+                )
+                if "drive" in varying:
+                    drv = np.maximum(
+                        0.0, np.asarray(varying["drive"], dtype=np.float64)
+                    )
+                    gain_d = 1.0 + drv * 3.0
+                    y = np.tanh(y * gain_d[np.newaxis, :]) / np.maximum(
+                        np.tanh(gain_d[np.newaxis, :]), 1e-6
+                    )
+                elif drive_val > 0.0:
+                    gain_d_val = 1.0 + drive_val * 3.0
+                    y = np.tanh(y * gain_d_val) / max(float(np.tanh(gain_d_val)), 1e-6)
+                if "mix" in varying:
+                    m_arr = np.clip(
+                        np.asarray(varying["mix"], dtype=np.float64), 0.0, 1.0
+                    )[np.newaxis, :]
+                    y = (1.0 - m_arr) * current.data.astype(np.float64) + m_arr * y
+                else:
+                    m_val = float(
+                        np.clip(
+                            const_overrides.get("mix", stage.params.get("mix", 1.0)),
+                            0.0,
+                            1.0,
+                        )
+                    )
+                    if m_val < 1.0:
+                        y = (1.0 - m_val) * current.data.astype(np.float64) + m_val * y
+                return _finalize(AudioBuffer(y.astype(np.float32)))
+
+        hop = 64 if n >= 256 else 32
         if n <= 64:
             overrides = {p: float(v[0]) for p, v in varying.items()}
             overrides = {**const_overrides, **overrides}
@@ -721,6 +891,10 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
         tail_seconds: float = 0.0,
         output_format: str | None = None,
         quality: str | float | None = None,
+        bit_depth: int | str | None = None,
+        dither: Any = "auto",
+        dither_seed: int | None = 0,
+        clip_guard: Literal["warn", "raise", "none"] = "warn",
         allow_stateful_callables: bool = False,
     ) -> Path:
         """Stream an audio file through this chain in bounded memory.
@@ -755,6 +929,10 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
                 sample_rate=SAMPLE_RATE,
                 format=output_format,
                 quality=quality,
+                bit_depth=bit_depth,
+                dither=dither,
+                dither_seed=dither_seed,
+                clip_guard=clip_guard,
             ) as writer,
         ):
             for chunk in reader.iter_chunks(chunk_frames):

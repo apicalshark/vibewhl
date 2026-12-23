@@ -301,9 +301,18 @@ def _validate_scale_quantizer_params(
     key: Any = "C",
     mode: Any = "major",
     direction: Any = "nearest",
+    follow_key_map: Any = False,
 ) -> list[tuple[str, str, str]]:
     """Return list of (param_name, message, hint) errors for scale_quantizer."""
     errors: list[tuple[str, str, str]] = []
+    if not isinstance(follow_key_map, bool):
+        errors.append(
+            (
+                "follow_key_map",
+                f"scale_quantizer follow_key_map must be bool, got {type(follow_key_map).__name__}",
+                "Pass follow_key_map=True or False.",
+            )
+        )
     if direction not in _VALID_QUANTIZE_DIRECTIONS:
         valid = ", ".join(_VALID_QUANTIZE_DIRECTIONS)
         errors.append(
@@ -634,21 +643,32 @@ def _apply_scale_quantizer(
     key: Key | str = "C",
     mode: str = "major",
     direction: QuantizeDirection = "nearest",
+    follow_key_map: bool = False,
+    key_resolver: Callable[[float], Key | None] | None = None,
     seed: int = 0,
 ) -> list[NoteEvent]:
     del seed
-    errs = _validate_scale_quantizer_params(key=key, mode=mode, direction=direction)
+    errs = _validate_scale_quantizer_params(
+        key=key, mode=mode, direction=direction, follow_key_map=follow_key_map
+    )
     if errs:
         raise ValueError(errs[0][1])
-    resolved_key = _resolve_key(key, mode)
-    pcs = resolved_key.pitch_classes
-    return [
-        n.model_copy(
-            deep=True,
-            update={"pitch": _quantize_pitch_to_scale(n.pitch, pcs, direction)},
+    fallback_key = _resolve_key(key, mode)
+    fallback_pcs = fallback_key.pitch_classes
+    out: list[NoteEvent] = []
+    for n in notes:
+        pcs = fallback_pcs
+        if follow_key_map and key_resolver is not None:
+            resolved = key_resolver(float(n.start_beat))
+            if resolved is not None:
+                pcs = resolved.pitch_classes
+        out.append(
+            n.model_copy(
+                deep=True,
+                update={"pitch": _quantize_pitch_to_scale(n.pitch, pcs, direction)},
+            )
         )
-        for n in notes
-    ]
+    return out
 
 
 def _resolve_chord_intervals(
@@ -1098,6 +1118,7 @@ class MidiFXStage:
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         *,
         seed: int | None = None,
+        key_resolver: Callable[[float], Key | None] | None = None,
     ) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
         """Run this stage on copies of the input event lists."""
         copied_notes = [n.model_copy(deep=True) for n in notes]
@@ -1110,7 +1131,12 @@ class MidiFXStage:
             self.seed if self.seed is not None else (0 if seed is None else int(seed))
         )
         if self._is_builtin:
-            out_notes = self.processor(copied_notes, seed=effective_seed, **self.params)
+            extra_kwargs: dict[str, Any] = {}
+            if self.method_name == "scale_quantizer" and key_resolver is not None:
+                extra_kwargs["key_resolver"] = key_resolver
+            out_notes = self.processor(
+                copied_notes, seed=effective_seed, **self.params, **extra_kwargs
+            )
             return _sanitize_notes(out_notes), copied_cc, copied_bends
 
         return _invoke_custom_processor(
@@ -1492,6 +1518,12 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             QuantizeDirection,
             Param(description="Direction to snap out-of-scale pitches"),
         ] = "nearest",
+        follow_key_map: Annotated[
+            bool,
+            Param(
+                description="Resolve active key dynamically from session KeyMap when available"
+            ),
+        ] = False,
         enabled: bool = True,
         name: str | None = None,
     ) -> MidiFXChain:
@@ -1508,6 +1540,7 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
                 "key": key,
                 "mode": mode,
                 "direction": direction,
+                "follow_key_map": bool(follow_key_map),
             },
             enabled=enabled,
             name=name,
@@ -1804,6 +1837,7 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         *,
         seed: int | None = None,
+        key_resolver: Callable[[float], Key | None] | None = None,
     ) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
         """Run all enabled stages in order on copies of the input event lists."""
         cur_notes = [n.model_copy(deep=True) for n in notes]
@@ -1824,6 +1858,7 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
                 cur_cc,
                 cur_bends,
                 seed=stage_seed,
+                key_resolver=key_resolver,
             )
         return cur_notes, cur_cc, cur_bends
 
@@ -1832,9 +1867,10 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         notes: Sequence[NoteEvent],
         *,
         seed: int | None = None,
+        key_resolver: Callable[[float], Key | None] | None = None,
     ) -> list[NoteEvent]:
         """Convenience wrapper returning only the transformed ``NoteEvent`` list."""
-        out_notes, _, _ = self.process(notes, seed=seed)
+        out_notes, _, _ = self.process(notes, seed=seed, key_resolver=key_resolver)
         return out_notes
 
     def __call__(
@@ -1844,8 +1880,11 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         *,
         seed: int | None = None,
+        key_resolver: Callable[[float], Key | None] | None = None,
     ) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
-        return self.process(notes, cc_events, pitch_bends, seed=seed)
+        return self.process(
+            notes, cc_events, pitch_bends, seed=seed, key_resolver=key_resolver
+        )
 
     # -------------------------------------------------------------- Preset serialization
 

@@ -14,7 +14,12 @@ import soxr
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.params import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
-from vibewhl.instruments.protocol import ExpressiveInstrumentMixin, ParameterSpec
+from vibewhl.instruments.protocol import (
+    ExpressiveInstrumentMixin,
+    ParameterSpec,
+    apply_note_expression_post,
+    build_note_expression_curves,
+)
 
 if TYPE_CHECKING:
     from vibewhl.core.presets import Preset
@@ -1637,6 +1642,7 @@ class DrumKit(ExpressiveInstrumentMixin):
             for target in targets
         }
         rr_counter: dict[tuple[int, tuple[int, ...]], int] = {}
+        prev_pitch_by_ch: dict[int, float] = {}
         bus_buffers: dict[str, np.ndarray] = {}
         if not collect_stems:
             bus_buffers["mix"] = np.zeros((2, total_samples), dtype=np.float32)
@@ -1737,22 +1743,38 @@ class DrumKit(ExpressiveInstrumentMixin):
             tuning_semis = self._resolve_semitone_offset(
                 pitch, pitch, note.fine_pitch_cents, tuning
             )
-            pb_curve = pb_by_ch.get(int(note.channel))
+            ch = int(note.channel)
+            pb_curve = pb_by_ch.get(ch)
+            need_len = min(total_samples - start_idx, max(pad_buf.num_samples, max_len))
+            (
+                expr_pb,
+                expr_timbre,
+                expr_pres,
+                mod_x_off,
+                mod_y_off,
+            ) = build_note_expression_curves(
+                note,
+                prev_pitch=prev_pitch_by_ch.get(ch),
+                start_idx=start_idx,
+                voice_len=need_len,
+                tl=tl,
+            )
+            prev_pitch_by_ch[ch] = float(pitch)
             has_pitch_mod = (
                 abs(tuning_semis) > 1e-4
                 or pb_curve is not None
                 or pitch_auto is not None
+                or expr_pb is not None
             )
 
             if has_pitch_mod:
-                need_len = min(
-                    total_samples - start_idx, max(pad_buf.num_samples, max_len)
-                )
                 shift_curve = np.full(need_len, tuning_semis, dtype=np.float32)
                 if pb_curve is not None:
                     shift_curve += pb_curve[start_idx : start_idx + need_len]
                 if pitch_auto is not None:
                     shift_curve += pitch_auto[start_idx : start_idx + need_len]
+                if expr_pb is not None:
+                    shift_curve += expr_pb[:need_len]
                 seg = (
                     self._apply_pitch_bend_resample(pad_buf.data, shift_curve, need_len)
                     * vel_gain
@@ -1764,6 +1786,14 @@ class DrumKit(ExpressiveInstrumentMixin):
 
             if seg_len <= 0:
                 continue
+            seg = apply_note_expression_post(
+                seg,
+                timbre_curve=expr_timbre,
+                pressure_curve=expr_pres,
+                mod_x_offset=mod_x_off,
+                mod_y_offset=mod_y_off,
+                resample_pitch=False,
+            )
             if abs(note.pan) > 1e-3:
                 p_norm = float(np.clip(note.pan, -1.0, 1.0))
                 angle = (p_norm + 1.0) * (np.pi / 4.0)

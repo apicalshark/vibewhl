@@ -799,6 +799,9 @@ def _extract_playlist_midi_data(
                     clip,
                     chord_lane=playlist.chord_lane if clip.follow_chords else None,
                     follow_chords=bool(clip.follow_chords),
+                    key_map=playlist.key_map,
+                    follow_key=bool(clip.follow_key),
+                    key_mode=clip.key_mode,
                     track_name=track_name,
                     meter_map=meter_map,
                 )

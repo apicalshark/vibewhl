@@ -29,7 +29,9 @@ from vibewhl.instruments._tuning import resolve_note_hz
 from vibewhl.instruments.protocol import (
     ExpressiveInstrumentMixin,
     ParameterSpec,
+    apply_note_expression_post,
     build_cc_curve,
+    build_note_expression_curves,
     build_pitch_bend_curve,
     extend_for_sustain_seconds,
 )
@@ -45,8 +47,36 @@ if TYPE_CHECKING:
 WavetableSource = str | Path | np.ndarray
 
 
+_OVERSAMPLED_TABLE_SIZE = 2048
+# Half-octave spaced max-harmonic limits (20 tables -> ~160 KB per bank, <256 KB).
+# Table 0 is fundamental-only (for frequencies above ~10 kHz).
+_MIPMAP_MAX_HARMONICS: tuple[int, ...] = (
+    1,
+    2,
+    3,
+    4,
+    6,
+    8,
+    11,
+    16,
+    22,
+    32,
+    45,
+    64,
+    90,
+    128,
+    181,
+    256,
+    362,
+    512,
+    724,
+    1023,
+)
+_BUILTIN_OVERSAMPLED_CACHE: dict[str, tuple[np.ndarray, ...]] = {}
+
+
 def build_bandlimited_mipmaps(waveform: np.ndarray) -> tuple[np.ndarray, ...]:
-    """Build an ascending-size bandlimited mipmap pyramid from any 1D single-cycle waveform."""
+    """Build a fixed-size 2048-sample FFT-bandlimited mipmap bank from any 1D single-cycle waveform."""
     arr = np.asarray(waveform, dtype=np.float64).reshape(-1)
     if arr.size < 2:
         raise ValueError("Custom wavetable array must contain at least 2 samples.")
@@ -56,29 +86,45 @@ def build_bandlimited_mipmaps(waveform: np.ndarray) -> tuple[np.ndarray, ...]:
     if peak > 1e-8:
         arr = arr / peak
 
-    # Resample to a clean power-of-two base cycle (2048 samples)
-    base_n = 2048
-    x_old = np.linspace(0.0, 1.0, arr.size, endpoint=False)
-    x_new = np.linspace(0.0, 1.0, base_n, endpoint=False)
-    base = np.interp(x_new, x_old, arr, period=1.0)
-    spec = np.fft.rfft(base)
+    base_n = _OVERSAMPLED_TABLE_SIZE
+    if arr.size >= base_n:
+        # Use direct rfft on high-resolution waveforms (e.g. 6144-sample built-ins)
+        # to avoid pre-FFT linear-interpolation distortion.
+        spec = np.fft.rfft(arr)
+        scale = float(base_n) / float(arr.size)
+    else:
+        x_old = np.linspace(0.0, 1.0, arr.size, endpoint=False)
+        x_new = np.linspace(0.0, 1.0, base_n, endpoint=False)
+        base = np.interp(x_new, x_old, arr, period=1.0)
+        spec = np.fft.rfft(base)
+        scale = 1.0
 
-    # Ascending table sizes matching `_select_mipmap` expectations (finest last).
-    # Prepend a fundamental-only fallback table for frequencies above 12 kHz (period * 2 < 8).
-    table_specs = [(8, 1)] + [
-        (sz, max(1, sz // 4)) for sz in (8, 16, 32, 64, 128, 256, 512, 1024, 2048)
-    ]
     mipmaps: list[np.ndarray] = []
-    for sz, max_harm in table_specs:
-        trunc = np.zeros(sz // 2 + 1, dtype=np.complex128)
+    half_n = base_n // 2
+    for max_harm in _MIPMAP_MAX_HARMONICS:
+        trunc = np.zeros(half_n + 1, dtype=np.complex128)
         n_copy = min(max_harm + 1, spec.size, trunc.size)
-        trunc[:n_copy] = spec[:n_copy] * (sz / base_n)
-        tbl = np.fft.irfft(trunc, n=sz).astype(np.float32)
+        trunc[1:n_copy] = spec[1:n_copy] * scale
+        tbl = np.fft.irfft(trunc, n=base_n).astype(np.float32)
+        tbl -= np.float32(np.mean(tbl))
         t_peak = float(np.max(np.abs(tbl)))
         if t_peak > 1e-8:
-            tbl /= t_peak
+            tbl /= np.float32(t_peak)
         mipmaps.append(tbl)
     return tuple(mipmaps)
+
+
+def _load_builtin_oversampled(name: str) -> tuple[np.ndarray, ...]:
+    """Convert and cache a built-in wavetable's finest cycle into a fixed-size oversampled bank."""
+    key = name.lower()
+    cached = _BUILTIN_OVERSAMPLED_CACHE.get(key)
+    if cached is not None:
+        return cached
+    raw_tables = load_wavetable(name)
+    finest = raw_tables[-1]
+    bank = build_bandlimited_mipmaps(finest)
+    _BUILTIN_OVERSAMPLED_CACHE[key] = bank
+    return bank
 
 
 def _load_wavetable_source(
@@ -91,7 +137,7 @@ def _load_wavetable_source(
         return build_bandlimited_mipmaps(source)
 
     if isinstance(source, str) and source.lower() in list_wavetables():
-        return load_wavetable(source)
+        return _load_builtin_oversampled(source)
 
     cand: Path | None = None
     if allow_filesystem:
@@ -116,7 +162,7 @@ def _load_wavetable_source(
 
     if allow_filesystem and isinstance(source, str) and source.strip():
         try:
-            return load_wavetable(source)
+            return _load_builtin_oversampled(source)
         except (FileNotFoundError, ValueError):
             pass
 
@@ -126,11 +172,30 @@ def _load_wavetable_source(
 
 
 def _select_mipmap(mipmaps: tuple[np.ndarray, ...], freq_hz: float) -> np.ndarray:
-    """Pick the highest-resolution bandlimited mipmap whose period fits `SAMPLE_RATE / freq_hz`."""
-    period = SAMPLE_RATE / max(15.0, freq_hz)
+    """Pick the highest-harmonic bandlimited mipmap strictly below Nyquist for `freq_hz`."""
+    safe_freq = max(15.0, float(freq_hz))
+    if (
+        len(mipmaps) == len(_MIPMAP_MAX_HARMONICS)
+        and mipmaps[0].size == _OVERSAMPLED_TABLE_SIZE
+        and mipmaps[-1].size == _OVERSAMPLED_TABLE_SIZE
+    ):
+        # Strict 20 kHz audible-band Nyquist guard keeps 2048-sample linear-interpolation
+        # aliasing below -80 dBc from C4 to C8.
+        max_allowed = int((SAMPLE_RATE * 0.4167) / safe_freq)
+        chosen_idx = 0
+        for idx, max_harm in enumerate(_MIPMAP_MAX_HARMONICS):
+            if max_harm <= max_allowed:
+                chosen_idx = idx
+            else:
+                break
+        return mipmaps[chosen_idx]
+
+    # Safe fallback for legacy variable-size mipmap tuples:
+    # a table of size N can carry up to N/2 harmonics, so (N/2)*freq <= SR/2 -> N <= SR/freq.
+    period = SAMPLE_RATE / safe_freq
     chosen = mipmaps[0]
     for tbl in mipmaps:
-        if tbl.size <= period * 2.0:
+        if tbl.size <= period:
             chosen = tbl
         else:
             break
@@ -807,6 +872,7 @@ class WavetableSynth(ExpressiveInstrumentMixin):
                 return None
 
         out = np.zeros((2, total_samples), dtype=np.float32)
+        prev_pitch_by_ch: dict[int, float] = {}
         orig_res = self.resonance
         orig_det = self.unison_detune_cents
         orig_env = self.env_amount
@@ -872,6 +938,22 @@ class WavetableSynth(ExpressiveInstrumentMixin):
                     if pb_ch is not None
                     else None
                 )
+                (
+                    expr_pb,
+                    expr_timbre,
+                    expr_pres,
+                    mod_x_off,
+                    mod_y_off,
+                ) = build_note_expression_curves(
+                    note,
+                    prev_pitch=prev_pitch_by_ch.get(ch),
+                    start_idx=start_idx,
+                    voice_len=voice_n,
+                    tl=tl,
+                )
+                prev_pitch_by_ch[ch] = float(note.pitch)
+                if expr_pb is not None:
+                    pb_seg = expr_pb if pb_seg is None else (pb_seg + expr_pb)
 
                 voice = (
                     self._render_voice(
@@ -883,6 +965,14 @@ class WavetableSynth(ExpressiveInstrumentMixin):
                         pb_semis_curve=pb_seg,
                     )
                     * vel
+                )
+                voice = apply_note_expression_post(
+                    voice,
+                    timbre_curve=expr_timbre,
+                    pressure_curve=expr_pres,
+                    mod_x_offset=mod_x_off,
+                    mod_y_offset=mod_y_off,
+                    resample_pitch=False,
                 )
 
                 cc_gain_ch = _get_cc_gain_curve(ch)

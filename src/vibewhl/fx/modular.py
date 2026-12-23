@@ -343,6 +343,16 @@ def _split_lr4_bands(data: np.ndarray, crossovers: Sequence[float]) -> list[np.n
     return bands
 
 
+def _align_lr4_dry(data: np.ndarray, crossovers: Sequence[float]) -> np.ndarray:
+    """Pass dry audio through the matching cascade of LR4 all-pass filters."""
+    aligned = data
+    for fc in crossovers:
+        lp = _lr4_sos(fc, high=False)
+        hp = _lr4_sos(fc, high=True)
+        aligned = _lr4_filter(aligned, lp) + _lr4_filter(aligned, hp)
+    return aligned
+
+
 def _split_linear_phase_bands(
     data: np.ndarray,
     crossovers: Sequence[float],
@@ -830,8 +840,18 @@ class FrequencySplitFX:
             out += weight * processed
 
         if self._mix < 1.0:
-            out = (1.0 - self._mix) * dry + self._mix * out
+            aligned_dry = (
+                dry if self._linear_phase else _align_lr4_dry(dry, self._crossovers)
+            )
+            out = (1.0 - self._mix) * aligned_dry + self._mix * out
         return AudioBuffer(out.astype(np.float32))
+
+    def align_dry(self, buf: AudioBuffer) -> AudioBuffer:
+        """Return *buf* phase-aligned to the LR4 crossover network for dry/wet blending."""
+        if self._linear_phase or not self._crossovers or buf.num_samples == 0:
+            return buf
+        aligned = _align_lr4_dry(buf.data.astype(np.float64), self._crossovers)
+        return AudioBuffer(aligned.astype(np.float32))
 
     def inspect(self) -> dict[str, Any]:
         """Return structured read-only rack settings and recursively serialized band chains."""

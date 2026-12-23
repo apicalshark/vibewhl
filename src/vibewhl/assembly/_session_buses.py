@@ -16,6 +16,7 @@ from vibewhl.assembly._session_models import (
 from vibewhl.core.automation import (
     AutomationLane,
 )
+from vibewhl.core.buffer import PanLaw, PanMode
 from vibewhl.core.playlist import (
     AutomationClip,
 )
@@ -40,6 +41,10 @@ class _SessionBusesMixin(_SessionMixinHost):
         fader_db: float = 0.0,
         gain_db: float | None = None,
         pan: float = 0.0,
+        pan_mode: PanMode = "balance",
+        pan_law: PanLaw | None = None,
+        pan_l: float = -1.0,
+        pan_r: float = 1.0,
         width: float = 1.0,
         phase_invert: bool = False,
         sends: SendsSpec = None,
@@ -84,6 +89,10 @@ class _SessionBusesMixin(_SessionMixinHost):
             trim_db=trim_db,
             fader_db=fader_db,
             pan=pan,
+            pan_mode=pan_mode,
+            pan_law=pan_law,
+            pan_l=pan_l,
+            pan_r=pan_r,
             width=width,
             phase_invert=phase_invert,
             sends=_snapshot_sends(sends),
@@ -110,6 +119,10 @@ class _SessionBusesMixin(_SessionMixinHost):
         fader_db: float = 0.0,
         gain_db: float | None = None,
         pan: float = 0.0,
+        pan_mode: PanMode = "balance",
+        pan_law: PanLaw | None = None,
+        pan_l: float = -1.0,
+        pan_r: float = 1.0,
         width: float = 1.0,
         phase_invert: bool = False,
         sends: SendsSpec = None,
@@ -152,6 +165,10 @@ class _SessionBusesMixin(_SessionMixinHost):
             trim_db=trim_db,
             fader_db=fader_db,
             pan=pan,
+            pan_mode=pan_mode,
+            pan_law=pan_law,
+            pan_l=pan_l,
+            pan_r=pan_r,
             width=width,
             phase_invert=phase_invert,
             sends=_snapshot_sends(sends),

@@ -26,6 +26,8 @@ from vibewhl.instruments.protocol import (
     ChannelMidiCache,
     ExpressiveInstrumentMixin,
     ParameterSpec,
+    apply_note_expression_post,
+    build_note_expression_curves,
     extend_for_sustain,
     resolve_render_timeline,
 )
@@ -795,6 +797,7 @@ class GranularSynth(ExpressiveInstrumentMixin):
         render_seed = self.seed if seed is None else int(seed)
         rng = np.random.default_rng(render_seed)
         out = np.zeros((2, total_samples), dtype=np.float32)
+        prev_pitch_by_ch: dict[int, float] = {}
         rel_n = round(self.release_s * SAMPLE_RATE)
 
         for note in sorted(notes, key=lambda n: (n.start_beat, n.pitch)):
@@ -823,6 +826,25 @@ class GranularSynth(ExpressiveInstrumentMixin):
             cc74_full = midi_cache.cc74(ch)
             cc11_full = midi_cache.cc11(ch)
             pb_ch, _ = midi_cache.pitch_bend(ch)
+            pb_seg = (
+                pb_ch[start_idx : start_idx + voice_n] if pb_ch is not None else None
+            )
+            (
+                expr_pb,
+                expr_timbre,
+                expr_pres,
+                mod_x_off,
+                mod_y_off,
+            ) = build_note_expression_curves(
+                note,
+                prev_pitch=prev_pitch_by_ch.get(ch),
+                start_idx=start_idx,
+                voice_len=voice_n,
+                tl=tl,
+            )
+            prev_pitch_by_ch[ch] = float(note.pitch)
+            if expr_pb is not None:
+                pb_seg = expr_pb if pb_seg is None else (pb_seg + expr_pb)
 
             voice = self._render_voice(
                 base_semis=base_semis,
@@ -853,9 +875,7 @@ class GranularSynth(ExpressiveInstrumentMixin):
                     if spread_full is not None
                     else None
                 ),
-                pb_curve=pb_ch[start_idx : start_idx + voice_n]
-                if pb_ch is not None
-                else None,
+                pb_curve=pb_seg,
                 cutoff_curve=(
                     cutoff_full[start_idx : start_idx + voice_n]
                     if cutoff_full is not None
@@ -870,6 +890,14 @@ class GranularSynth(ExpressiveInstrumentMixin):
 
             vel_gain = float(np.clip(note.velocity, 1, 127)) / 127.0
             voice *= vel_gain
+            voice = apply_note_expression_post(
+                voice,
+                timbre_curve=expr_timbre,
+                pressure_curve=expr_pres,
+                mod_x_offset=mod_x_off,
+                mod_y_offset=mod_y_off,
+                resample_pitch=False,
+            )
             if cc11_full is not None:
                 voice *= cc11_full[start_idx : start_idx + voice_n][np.newaxis, :]
             if abs(note.pan) > 1e-3:

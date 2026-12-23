@@ -22,6 +22,10 @@ from vibewhl.core.automation import (
 )
 from vibewhl.core.buffer import (
     AudioBuffer,
+    PanLaw,
+    PanMode,
+    validate_pan_law,
+    validate_pan_mode,
 )
 from vibewhl.core.freeze import (
     FreezeMode,
@@ -30,8 +34,10 @@ from vibewhl.core.freeze import (
 from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.playlist import (
     Clip,
+    KeyMode,
     OverlapMode,
     Playlist,
+    _validate_key_mode,
     _validate_overlap_mode,
 )
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
@@ -60,17 +66,34 @@ class SendRoute:
     pre_fader: bool = False
     sidechain_only: bool = False
     pan: float | None = None
+    pan_mode: PanMode = "balance"
+    pan_law: PanLaw | None = None
+    pan_l: float | None = None
+    pan_r: float | None = None
 
     def __post_init__(self) -> None:
         self.target = str(self.target)
         self.gain_db = float(self.gain_db)
         self.pre_fader = bool(self.pre_fader)
         self.sidechain_only = bool(self.sidechain_only)
+        self.pan_mode = validate_pan_mode(self.pan_mode)
+        if self.pan_law is not None:
+            self.pan_law = validate_pan_law(self.pan_law)
         if self.pan is not None:
             p = float(self.pan)
             if not math.isfinite(p):
                 raise ValueError(f"SendRoute.pan must be finite, got {self.pan!r}")
             self.pan = float(np.clip(p, -1.0, 1.0))
+        if self.pan_l is not None:
+            pl = float(self.pan_l)
+            if not math.isfinite(pl):
+                raise ValueError(f"SendRoute.pan_l must be finite, got {self.pan_l!r}")
+            self.pan_l = float(np.clip(pl, -1.0, 1.0))
+        if self.pan_r is not None:
+            pr = float(self.pan_r)
+            if not math.isfinite(pr):
+                raise ValueError(f"SendRoute.pan_r must be finite, got {self.pan_r!r}")
+            self.pan_r = float(np.clip(pr, -1.0, 1.0))
 
 
 @dataclass
@@ -298,6 +321,10 @@ class Track:
     audio: AudioBuffer | None = None
     trim_db: float = 0.0
     pan: float = 0.0
+    pan_mode: PanMode = "balance"
+    pan_law: PanLaw | None = None
+    pan_l: float = -1.0
+    pan_r: float = 1.0
     width: float = 1.0
     phase_invert: bool = False
     offset_samples: int = 0
@@ -313,6 +340,8 @@ class Track:
     instrument: Any | None = None
     clips: list[Clip] = field(default_factory=list)
     follow_chords: bool = False
+    follow_key: bool = False
+    key_mode: KeyMode = "snap"
     fader_db: float = 0.0
     midi_fx: MidiFXChain | None = None
     tuning: TuningProtocol | Callable[[int], float] | None = None
@@ -365,6 +394,15 @@ class Track:
     def __post_init__(self, gain_db: float | None) -> None:
         validate_tuning(self.tuning)
         self.overlap_mode = _validate_overlap_mode(self.overlap_mode)
+        self.key_mode = _validate_key_mode(self.key_mode)
+        self.pan_mode = validate_pan_mode(self.pan_mode)
+        if self.pan_law is not None:
+            self.pan_law = validate_pan_law(self.pan_law)
+        for attr in ("pan", "pan_l", "pan_r"):
+            val = float(getattr(self, attr))
+            if not math.isfinite(val):
+                raise ValueError(f"Track.{attr} must be finite, got {val!r}")
+            setattr(self, attr, float(np.clip(val, -1.0, 1.0)))
         if gain_db is not None:
             warnings.warn(
                 "Track 'gain_db' is deprecated and applies pre-FX (input trim). "
@@ -453,6 +491,10 @@ class Bus:
     trim_db: float = 0.0
     fader_db: float = 0.0
     pan: float = 0.0
+    pan_mode: PanMode = "balance"
+    pan_law: PanLaw | None = None
+    pan_l: float = -1.0
+    pan_r: float = 1.0
     width: float = 1.0
     sends: dict[str, float | SendRoute] | list[SendRoute] = field(default_factory=dict)
     volume_automation: AutomationLane | None = None
@@ -467,6 +509,14 @@ class Bus:
     gain_db: InitVar[float | None] = None
 
     def __post_init__(self, gain_db: float | None) -> None:
+        self.pan_mode = validate_pan_mode(self.pan_mode)
+        if self.pan_law is not None:
+            self.pan_law = validate_pan_law(self.pan_law)
+        for attr in ("pan", "pan_l", "pan_r"):
+            val = float(getattr(self, attr))
+            if not math.isfinite(val):
+                raise ValueError(f"Bus.{attr} must be finite, got {val!r}")
+            setattr(self, attr, float(np.clip(val, -1.0, 1.0)))
         if gain_db is not None:
             warnings.warn(
                 "Bus 'gain_db' is deprecated and applies post-FX (output fader). "

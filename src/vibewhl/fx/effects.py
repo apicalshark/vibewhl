@@ -1456,11 +1456,14 @@ def soft_clipper(
     drive_db: float = 0.0,
     oversample: int = 4,
     mix: float = 1.0,
+    true_peak_guard: bool = True,
 ) -> AudioBuffer:
     """Oversampled tanh soft clipper with configurable ceiling, drive, and wet/dry mix.
 
     Supports ``oversample`` factors of ``1`` (un-oversampled), ``2`` (2x ``soxr``),
     ``4`` (4x ``soxr``), or ``8`` (8x ``soxr``) to suppress harmonic aliasing above Nyquist.
+    When ``true_peak_guard=True`` (default), applies a stereo-linked true-peak limiter
+    after downsampling so inter-sample and sample peaks stay at or below ``ceiling_db``.
     """
     ceil_val, drive_val, os_factor, mix_val = _validate_soft_clipper_params(
         ceiling_db=ceiling_db,
@@ -1485,6 +1488,30 @@ def soft_clipper(
         lambda sig: np.tanh(sig * inv_ceil) * ceil_lin,
         oversample=effective_os,
     )
+    if true_peak_guard:
+        from pedalboard import BrickwallLimiter
+
+        from vibewhl.core.dsp import measure_true_peak_dbtp
+        from vibewhl.fx._pedalboard import run_pedalboard
+
+        # Only engage true-peak guard if 4x true peak or sample peak exceeds ceiling
+        wet_buf = AudioBuffer(wet.astype(np.float32))
+        if (
+            float(np.max(np.abs(wet))) > ceil_lin * 0.999
+            or measure_true_peak_dbtp(wet_buf) > ceil_val + 0.01
+        ):
+            guard = BrickwallLimiter(
+                ceiling_db=ceil_val,
+                release_ms=40.0,
+                lookahead_ms=5.0,
+                true_peak=True,
+            )
+            wet = run_pedalboard([guard], wet_buf.data, SAMPLE_RATE, reset=True).astype(
+                np.float64
+            )
+            tp_after = measure_true_peak_dbtp(AudioBuffer(wet.astype(np.float32)))
+            if tp_after > ceil_val:
+                wet *= float(10.0 ** ((ceil_val - tp_after) / 20.0))
     if m >= 1.0:
         return AudioBuffer(wet.astype(np.float32))
     return _wet_dry(x, wet, m)

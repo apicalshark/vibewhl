@@ -64,6 +64,7 @@ if TYPE_CHECKING:
         vibrato,
         windowed_fx,
     )
+    from vibewhl.fx.linear_eq import linear_phase_eq, match_eq
     from vibewhl.fx.master import (
         MASTER_LOOKS,
         MasterLook,
@@ -167,6 +168,8 @@ _LAZY_IMPORTS: dict[str, str] = {
     "multiband_imager": "vibewhl.fx.modular",
     "track_utility": "vibewhl.fx.modular",
     "de_click": "vibewhl.fx.restoration",
+    "linear_phase_eq": "vibewhl.fx.linear_eq",
+    "match_eq": "vibewhl.fx.linear_eq",
     "de_hum": "vibewhl.fx.restoration",
     "de_plosive": "vibewhl.fx.restoration",
     "de_reverb": "vibewhl.fx.restoration",
@@ -237,7 +240,9 @@ __all__ = [
     "guitar_amp",
     "haas_delay",
     "hard_cut",
+    "linear_phase_eq",
     "master_bus",
+    "match_eq",
     "measure_true_peak_dbtp",
     "mid_side_eq",
     "mono_below_hz",

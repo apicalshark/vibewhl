@@ -2230,7 +2230,8 @@ def _build_organ_dsp(topology_key: tuple[Any, ...]) -> str:
     perc_mult = 2.0 if int(perc_harmonic) == 2 else 3.0
 
     drawbar_sliders = [
-        f'{name} = hslider("{name}", 0.0, 0.0, 8.0, 0.1);' for name in DRAWBAR_NAMES
+        f'{name} = hslider("{name}", 0.0, 0.0, 8.0, 0.1) : si.smooth(ba.tau2pole(0.005));'
+        for name in DRAWBAR_NAMES
     ]
     drawbar_terms = [
         f"_tw({ratio}, {name})"
@@ -2240,9 +2241,9 @@ def _build_organ_dsp(topology_key: tuple[Any, ...]) -> str:
     if vibrato_mode == "off":
         vib_line = "vib_sig = raw_voice;"
     elif vibrato_mode == "vibrato":
-        vib_line = "vib_sig = raw_voice : de.fdelay(128, vib_delay);"
+        vib_line = "vib_sig = raw_voice : de.fdelay(1024, vib_delay);"
     elif vibrato_mode == "chorus":
-        vib_line = "vib_sig = raw_voice * 0.55 + (raw_voice : de.fdelay(128, vib_delay)) * 0.55;"
+        vib_line = "vib_sig = raw_voice * 0.55 + (raw_voice : de.fdelay(1024, vib_delay)) * 0.55;"
     else:
         raise ValueError(
             f"Unsupported vibrato_mode '{vibrato_mode}'. Valid: {VALID_VIBRATO_MODES}"
@@ -2257,14 +2258,14 @@ def _build_organ_dsp(topology_key: tuple[Any, ...]) -> str:
         'gate = button("gate");',
         "",
         *drawbar_sliders,
-        'key_click = hslider("key_click", 0.25, 0.0, 1.0, 0.01);',
-        'percussion_level = hslider("percussion_level", 0.35, 0.0, 1.0, 0.01);',
-        'percussion_decay = hslider("percussion_decay", 0.18, 0.03, 0.8, 0.005);',
-        'vibrato_depth = hslider("vibrato_depth", 0.35, 0.0, 1.0, 0.01);',
-        'vibrato_rate = hslider("vibrato_rate", 6.8, 1.0, 10.0, 0.05);',
-        'attack = hslider("attack", 0.004, 0.001, 0.5, 0.001);',
-        'release = hslider("release", 0.035, 0.005, 1.5, 0.001);',
-        'master_level = hslider("master_level", 0.55, 0.0, 1.5, 0.01);',
+        'key_click = hslider("key_click", 0.25, 0.0, 1.0, 0.01) : si.smooth(ba.tau2pole(0.005));',
+        'percussion_level = hslider("percussion_level", 0.35, 0.0, 1.0, 0.01) : si.smooth(ba.tau2pole(0.005));',
+        'percussion_decay = hslider("percussion_decay", 0.18, 0.03, 0.8, 0.005) : si.smooth(ba.tau2pole(0.005));',
+        'vibrato_depth = hslider("vibrato_depth", 0.35, 0.0, 1.0, 0.01) : si.smooth(ba.tau2pole(0.005));',
+        'vibrato_rate = hslider("vibrato_rate", 6.8, 1.0, 10.0, 0.05) : si.smooth(ba.tau2pole(0.005));',
+        'attack = hslider("attack", 0.004, 0.001, 0.5, 0.001) : si.smooth(ba.tau2pole(0.005));',
+        'release = hslider("release", 0.035, 0.005, 1.5, 0.001) : si.smooth(ba.tau2pole(0.005));',
+        'master_level = hslider("master_level", 0.55, 0.0, 1.5, 0.01) : si.smooth(ba.tau2pole(0.005));',
         "",
         "_tw(mult, lvl) = select2((freq * mult) < (0.45 * ma.SR), 0.0, os.osc(min(0.45 * ma.SR, max(20.0, freq * mult)))) * (lvl / 8.0);",
         f"tonewheels = ({' + '.join(drawbar_terms)}) * 0.26;",
@@ -2275,29 +2276,34 @@ def _build_organ_dsp(topology_key: tuple[Any, ...]) -> str:
         f"perc_sig = _tw({perc_mult}, 8.0) * perc_env * percussion_level * 0.42;",
         "vel_scale = 0.5 + 0.5 * gain;",
         "raw_voice = (tonewheels * amp_env + click_sig + perc_sig) * vel_scale * master_level;",
-        "vib_delay = max(1.0, 48.0 + os.osc(vibrato_rate) * vibrato_depth * 32.0);",
+        "vib_delay = max(1.0, (0.001 + os.osc(vibrato_rate) * vibrato_depth * 0.0006666667) * ma.SR);",
         vib_line,
         "process = vib_sig, vib_sig;",
         "",
         _SOFT_LIM_FAUST,
         "_rotary_fx(l, r) = _soft_lim(out_l), _soft_lim(out_r) with {",
-        '    rotary_speed = hslider("rotary_speed", 0.85, 0.3, 8.5, 0.01);',
-        '    rotary_depth = hslider("rotary_depth", 0.45, 0.0, 1.0, 0.01);',
-        '    drive = hslider("drive", 1.25, 1.0, 4.0, 0.01);',
+        '    rotary_speed = hslider("rotary_speed", 0.85, 0.3, 8.5, 0.01) : si.smooth(ba.tau2pole(0.005));',
+        '    rotary_depth = hslider("rotary_depth", 0.45, 0.0, 1.0, 0.01) : si.smooth(ba.tau2pole(0.005));',
+        '    drive = hslider("drive", 1.25, 1.0, 4.0, 0.01) : si.smooth(ba.tau2pole(0.005));',
         "    mono = (l + r) * 0.5;",
         "    driven = ma.tanh(mono * drive) / max(0.001, ma.tanh(drive));",
-        "    horn = driven : fi.highpass(2, 800.0);",
-        "    drum = driven : fi.lowpass(2, 800.0);",
-        "    h_lfo = os.osc(rotary_speed);",
-        "    d_lfo = os.osc(rotary_speed * 0.82);",
-        "    h_dl = max(1.0, 32.0 + h_lfo * rotary_depth * 18.0);",
-        "    h_dr = max(1.0, 32.0 - h_lfo * rotary_depth * 18.0);",
-        "    horn_l = (horn : de.fdelay(96, h_dl)) * (1.0 + 0.35 * rotary_depth * h_lfo);",
-        "    horn_r = (horn : de.fdelay(96, h_dr)) * (1.0 - 0.35 * rotary_depth * h_lfo);",
-        "    drum_l = drum * (1.0 + 0.22 * rotary_depth * d_lfo);",
-        "    drum_r = drum * (1.0 - 0.22 * rotary_depth * d_lfo);",
-        "    out_l = driven * (1.0 - rotary_depth) + (horn_l + drum_l) * rotary_depth;",
-        "    out_r = driven * (1.0 - rotary_depth) + (horn_r + drum_r) * rotary_depth;",
+        "    drum = driven : fi.crossover2LR4(800.0) : (_, !);",
+        "    horn = driven : fi.crossover2LR4(800.0) : (!, _);",
+        "    base_d = max(1.0, 0.0007 * ma.SR);",
+        "    excursion = 0.00008 * ma.SR * rotary_depth;",
+        "    h_lfo_l = os.osc(rotary_speed);",
+        "    h_lfo_r = os.oscp(rotary_speed, ma.PI * 0.5);",
+        "    d_lfo_l = os.osc(rotary_speed * 0.82);",
+        "    d_lfo_r = os.oscp(rotary_speed * 0.82, ma.PI * 0.5);",
+        "    h_dl = max(1.0, base_d + h_lfo_l * excursion);",
+        "    h_dr = max(1.0, base_d + h_lfo_r * excursion);",
+        "    horn_l = (horn : de.fdelay(1024, h_dl)) * (1.0 + 0.25 * rotary_depth * h_lfo_l);",
+        "    horn_r = (horn : de.fdelay(1024, h_dr)) * (1.0 + 0.25 * rotary_depth * h_lfo_r);",
+        "    drum_d = drum : de.fdelay(1024, base_d);",
+        "    drum_l = drum_d * (1.0 + 0.18 * rotary_depth * d_lfo_l);",
+        "    drum_r = drum_d * (1.0 + 0.18 * rotary_depth * d_lfo_r);",
+        "    out_l = horn_l + drum_l;",
+        "    out_r = horn_r + drum_r;",
         "};",
         "effect = _rotary_fx;",
     ]

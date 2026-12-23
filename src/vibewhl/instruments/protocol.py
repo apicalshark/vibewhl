@@ -676,3 +676,224 @@ class ExpressiveInstrumentMixin:
         resonance_q: float = 0.707,
     ) -> np.ndarray:
         return apply_block_lowpass(stereo, cutoff_curve_hz, resonance_q)
+
+    def supported_note_expressions(self) -> frozenset[str]:
+        """Return the set of per-note expression fields supported by this instrument."""
+        return ALL_NOTE_EXPRESSIONS
+
+
+ALL_NOTE_EXPRESSIONS: frozenset[str] = frozenset(
+    {"expression", "slide", "porta", "mod_x", "mod_y"}
+)
+
+
+def note_active_expressions(note: NoteEvent) -> set[str]:
+    """Return the active per-note expression field names on ``note``."""
+    active: set[str] = set()
+    expr = note.expression
+    if expr is not None and (expr.pitch or expr.timbre or expr.pressure):
+        active.add("expression")
+    if note.slide:
+        active.add("slide")
+    if note.porta:
+        active.add("porta")
+    if abs(float(note.mod_x) - 0.5) > 1e-4:
+        active.add("mod_x")
+    if abs(float(note.mod_y) - 0.5) > 1e-4:
+        active.add("mod_y")
+    return active
+
+
+def has_note_expression(note: NoteEvent) -> bool:
+    """Return True if ``note`` has any non-default per-note expression field."""
+    return bool(note_active_expressions(note))
+
+
+def eval_note_expression_curve(
+    points: Sequence[tuple[float, float]] | None,
+    note_start_beat: float,
+    start_idx: int,
+    voice_len: int,
+    tl: Timeline,
+    *,
+    clip_range: tuple[float, float] | None = None,
+) -> np.ndarray | None:
+    """Evaluate per-note ``(offset_beats, value)`` breakpoints into a sample-rate curve."""
+    if not points or voice_len <= 0:
+        return None
+    pts = sorted(
+        (
+            float(tl.beats_to_samples(note_start_beat + float(off)) - start_idx),
+            float(val),
+        )
+        for off, val in points
+    )
+    xs = np.array([p[0] for p in pts], dtype=np.float64)
+    ys = np.array([p[1] for p in pts], dtype=np.float64)
+    sample_idx = np.arange(voice_len, dtype=np.float64)
+    curve = np.interp(sample_idx, xs, ys, left=float(ys[0]), right=float(ys[-1]))
+    if clip_range is not None:
+        curve = np.clip(curve, clip_range[0], clip_range[1])
+    return curve.astype(np.float32)
+
+
+def build_note_glide_semitones(
+    note: NoteEvent,
+    prev_pitch: float | None,
+    voice_len: int,
+    *,
+    slide_time_ms: float = 65.0,
+    porta_time_ms: float = 95.0,
+) -> np.ndarray | None:
+    """Build a smooth per-sample semitone glide ramp from ``prev_pitch`` to ``note.pitch``."""
+    if voice_len <= 0 or prev_pitch is None or not (note.slide or note.porta):
+        return None
+    delta = float(prev_pitch) - float(note.pitch)
+    if abs(delta) <= 1e-4:
+        return None
+    glide_ms = porta_time_ms if note.porta else slide_time_ms
+    glide_n = max(1, min(voice_len, round(glide_ms * 0.001 * SAMPLE_RATE)))
+    curve = np.zeros(voice_len, dtype=np.float32)
+    t = np.linspace(0.0, 1.0, glide_n, dtype=np.float64)
+    # Smooth half-cosine ramp from delta -> 0
+    curve[:glide_n] = (delta * 0.5 * (1.0 + np.cos(np.pi * t))).astype(np.float32)
+    return curve
+
+
+def build_note_expression_curves(
+    note: NoteEvent,
+    *,
+    prev_pitch: float | None,
+    start_idx: int,
+    voice_len: int,
+    tl: Timeline,
+    slide_time_ms: float = 65.0,
+    porta_time_ms: float = 95.0,
+) -> tuple[
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+    float,
+    float,
+]:
+    """Evaluate all per-note expression curves and X/Y offsets for a single voice.
+
+    Returns ``(pitch_semis, timbre_curve, pressure_curve, mod_x_offset, mod_y_offset)``.
+    Neutral defaults return ``(None, None, None, 0.0, 0.0)`` so callers can bypass DSP.
+    """
+    if voice_len <= 0 or not has_note_expression(note):
+        return None, None, None, 0.0, 0.0
+
+    expr = note.expression
+    pitch_semis: np.ndarray | None = None
+    if expr is not None and expr.pitch:
+        cents = eval_note_expression_curve(
+            expr.pitch, note.start_beat, start_idx, voice_len, tl
+        )
+        if cents is not None:
+            pitch_semis = (cents / np.float32(100.0)).astype(np.float32)
+
+    glide = build_note_glide_semitones(
+        note,
+        prev_pitch,
+        voice_len,
+        slide_time_ms=slide_time_ms,
+        porta_time_ms=porta_time_ms,
+    )
+    if glide is not None:
+        pitch_semis = glide if pitch_semis is None else (pitch_semis + glide)
+
+    timbre_curve = (
+        eval_note_expression_curve(
+            expr.timbre,
+            note.start_beat,
+            start_idx,
+            voice_len,
+            tl,
+            clip_range=(0.0, 1.0),
+        )
+        if expr is not None and expr.timbre
+        else None
+    )
+    pressure_curve = (
+        eval_note_expression_curve(
+            expr.pressure,
+            note.start_beat,
+            start_idx,
+            voice_len,
+            tl,
+            clip_range=(0.0, 1.0),
+        )
+        if expr is not None and expr.pressure
+        else None
+    )
+    mod_x_offset = (
+        float(note.mod_x) - 0.5 if abs(float(note.mod_x) - 0.5) > 1e-4 else 0.0
+    )
+    mod_y_offset = (
+        float(note.mod_y) - 0.5 if abs(float(note.mod_y) - 0.5) > 1e-4 else 0.0
+    )
+    return pitch_semis, timbre_curve, pressure_curve, mod_x_offset, mod_y_offset
+
+
+def apply_note_expression_post(
+    voice: np.ndarray,
+    *,
+    pitch_semis: np.ndarray | None = None,
+    timbre_curve: np.ndarray | None = None,
+    pressure_curve: np.ndarray | None = None,
+    mod_x_offset: float = 0.0,
+    mod_y_offset: float = 0.0,
+    base_cutoff_hz: float = 4500.0,
+    resample_pitch: bool = True,
+) -> np.ndarray:
+    """Apply per-note pitch, timbre/mod_x/mod_y filtering, and pressure to a ``(2, N)`` voice.
+
+    Bypasses all processing (returning ``voice`` unchanged) when all inputs are neutral.
+    """
+    n = voice.shape[1]
+    if n <= 0:
+        return voice
+
+    has_pitch = (
+        resample_pitch
+        and pitch_semis is not None
+        and pitch_semis.size > 0
+        and float(np.max(np.abs(pitch_semis[:n]))) > 1e-4
+    )
+    has_filter = (
+        timbre_curve is not None or abs(mod_x_offset) > 1e-4 or abs(mod_y_offset) > 1e-4
+    )
+    has_pressure = pressure_curve is not None
+
+    if not (has_pitch or has_filter or has_pressure):
+        return voice
+
+    out = voice
+    if has_pitch and pitch_semis is not None:
+        out = apply_pitch_bend_resample(out, pitch_semis[:n], n)
+        n = out.shape[1]
+        if n <= 0:
+            return out
+
+    if has_filter:
+        oct_shift = np.zeros(n, dtype=np.float32)
+        if timbre_curve is not None:
+            oct_shift += (timbre_curve[:n] - np.float32(0.5)) * np.float32(5.0)
+        if abs(mod_x_offset) > 1e-4:
+            oct_shift += np.float32(mod_x_offset * 6.0)
+        if abs(mod_y_offset) > 1e-4:
+            oct_shift += np.float32(mod_y_offset * 2.0)
+        cutoff = np.clip(
+            float(base_cutoff_hz) * np.power(2.0, oct_shift.astype(np.float64)),
+            120.0,
+            20000.0,
+        ).astype(np.float32)
+        eff_q = float(np.clip(0.707 * (2.0 ** (mod_y_offset * 3.0)), 0.5, 6.0))
+        out = apply_block_lowpass(out, cutoff, resonance_q=eff_q)
+
+    if has_pressure and pressure_curve is not None:
+        gain = (0.25 + 0.75 * pressure_curve[:n]).astype(np.float32)
+        out = (out * gain[np.newaxis, :]).astype(np.float32)
+
+    return out
