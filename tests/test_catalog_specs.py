@@ -9,8 +9,11 @@ import pytest
 from typer.testing import CliRunner
 
 from vibewhl import SFX, Synth, effect_catalog, instrument_catalog
+from vibewhl.cli import _CATALOG_EFFECT_KINDS
 from vibewhl.cli import app as cli_app
-from vibewhl.core.catalog import parse_faust_hsliders
+from vibewhl.core.catalog import CATALOG_EFFECT_KINDS, parse_faust_hsliders
+from vibewhl.core.registry import get_instrument_registry
+from vibewhl.fx.chain import FX_STAGE_REGISTRY
 from vibewhl.instruments.faust_sfx import SFX_PRESETS
 from vibewhl.instruments.faust_synths import SYNTH_PRESETS
 from vibewhl.instruments.faust_world import WORLD_SYNTH_PRESETS
@@ -182,7 +185,7 @@ def test_static_faust_parser_parity_with_dawdreamer_all_presets() -> None:
     sfx_pp = ic["SFX"]["preset_parameters"]
 
     assert set(synth_pp) == set(SYNTH_PRESETS)
-    assert set(sfx_pp) == set(SFX_PRESETS)
+    assert set(sfx_pp) == {f"faust_sfx:{p}" for p in SFX_PRESETS}
 
     synth_non_empty = [p for p, params in synth_pp.items() if params]
     assert len(synth_non_empty) == 74
@@ -199,7 +202,7 @@ def test_static_faust_parser_parity_with_dawdreamer_all_presets() -> None:
 
     for preset in sorted(SFX_PRESETS):
         compiled = SFX.parameter_specs(preset)
-        static = sfx_pp[preset]
+        static = sfx_pp[f"faust_sfx:{preset}"]
         assert set(static) == set(compiled), f"SFX preset '{preset}' keys mismatch"
         for param_name, spec in static.items():
             for field in ("default", "min", "max", "step"):
@@ -261,3 +264,147 @@ def test_cli_catalog_command_works() -> None:
     res_world = runner.invoke(cli_app, ["catalog", "world"])
     assert res_world.exit_code == 0
     assert "Synth" in res_world.output
+
+
+def test_instrument_registry_and_catalog_zero_drift() -> None:
+    registry = get_instrument_registry()
+    rc = registry.to_catalog()
+    ic = instrument_catalog()
+
+    assert set(rc) == set(ic)
+    assert rc == ic
+
+    entry_names = set(registry.list_entries())
+    for name in (
+        "SubtractiveSynth",
+        "FMSynth",
+        "DrawbarOrgan",
+        "GranularSynth",
+        "MultiZoneSampler",
+    ):
+        assert name in ic
+        assert name in entry_names
+
+    leaked_studio_helpers = {"STUDIO_METHOD_ROLES", "load_studio_instrument", "studio_roles"}
+    assert not (set(ic["StudioBundle"]["presets"]) & leaked_studio_helpers)
+
+    cap_keys = {"cc_events", "pitch_bends", "tuning", "param_automation", "timeline"}
+    assert set(ic["sms_synth"]["capabilities"]) == cap_keys
+    sms_params = {p["name"]: p for p in ic["sms_synth"]["render_parameters"]}
+    assert sms_params["gl_iters"]["range"] == [1, 256]
+    assert sms_params["gl_iters"]["unit"] == "iterations"
+    assert sms_params["harmonic_gain"]["unit"] == "linear"
+
+
+def test_sfx_presets_and_preset_parameters_exact_key_overlap() -> None:
+    ic = instrument_catalog()
+    sfx_presets = set(ic["SFX"]["presets"])
+    sfx_pp = set(ic["SFX"]["preset_parameters"])
+    assert sfx_presets == sfx_pp
+    assert len(sfx_presets) == len(SFX_PRESETS)
+
+    registry = get_instrument_registry()
+    for prefix, sample_name in (
+        ("faust_sfx", min(SFX_PRESETS)),
+        ("drum_kit", "kick"),
+        ("sfxr", "laser"),
+        ("foley", "water_drop"),
+    ):
+        resolved = registry.resolve_sfx(f"{prefix}:{sample_name}")
+        assert resolved is not None
+
+
+def test_pr96_instruments_and_fx_stages_bound_coverage() -> None:
+    ic = instrument_catalog()
+    ec = effect_catalog()
+
+    unbounded_instrument_params: dict[str, set[str]] = {
+        "SubtractiveSynth": {"mod_routes"},
+        "FMSynth": {"op1", "op2", "op3", "op4", "mod_routes"},
+        "DrawbarOrgan": set(),
+        "GranularSynth": {"source"},
+        "MultiZoneSampler": {"zones"},
+    }
+    for name, allowed_unbounded in unbounded_instrument_params.items():
+        actual_unbounded = {
+            p["name"]
+            for p in ic[name]["parameters"]
+            if p.get("range") is None and p.get("choices") is None
+        }
+        assert actual_unbounded == allowed_unbounded, (
+            f"{name} unexpected unbounded params: {actual_unbounded ^ allowed_unbounded}"
+        )
+
+    pr96_fx_stages: dict[str, set[str]] = {
+        "cabinet_ir": {"ir_path"},
+        "channel_utility": {"dc_block", "swap_lr", "mono", "invert_left", "invert_right"},
+        "clipper": set(),
+        "formant_shift": set(),
+        "frequency_split": {"crossovers", "chains", "weights", "mutes", "solos", "linear_phase"},
+        "guitar_amp": set(),
+        "haas_delay": set(),
+        "limiter": {"true_peak"},
+        "mid_side": {"mid_chain", "side_chain"},
+        "mid_side_eq": set(),
+        "multiband_comp": set(),
+        "multiband_compressor": {"crossover_hz", "bands", "bypass"},
+        "multiband_imager": {"linear_phase"},
+        "noise_gate": set(),
+        "parallel": {"chains", "weights"},
+        "pitch_correct": {"key", "scale"},
+        "rotary_speaker": set(),
+        "soft_clipper": set(),
+        "tape_delay": set(),
+        "tape_warmth": set(),
+        "ultrasonic_lowpass": set(),
+        "vibrato": set(),
+        "vocoder": set(),
+    }
+    for stage, allowed_unbounded in pr96_fx_stages.items():
+        assert FX_STAGE_REGISTRY[stage].param_ranges, f"FX_STAGE_REGISTRY[{stage!r}] has empty param_ranges"
+        actual_unbounded = {
+            p["name"]
+            for p in ec[stage]["parameters"]
+            if p.get("range") is None and p.get("choices") is None
+        }
+        assert actual_unbounded == allowed_unbounded, (
+            f"FX stage {stage} unexpected unbounded params: {actual_unbounded ^ allowed_unbounded}"
+        )
+
+
+def test_standalone_effects_parity_with_fx_stage_registry() -> None:
+    ec = effect_catalog()
+    standalone_keys = [k for k in ec if k.startswith("standalone:")]
+    assert len(standalone_keys) >= 24
+
+    for key in standalone_keys:
+        stage = key.split(":", 1)[1]
+        if stage not in ec:
+            continue
+        stage_bounded = {
+            p["name"]
+            for p in ec[stage]["parameters"]
+            if p.get("range") is not None or p.get("choices") is not None
+        }
+        standalone_params = {p["name"]: p for p in ec[key]["parameters"]}
+        for pname in stage_bounded & set(standalone_params):
+            p = standalone_params[pname]
+            assert p.get("range") is not None or p.get("choices") is not None, (
+                f"{key}.{pname} is missing bounds present on FX stage {stage}"
+            )
+
+
+def test_cli_catalog_effect_kinds_parity() -> None:
+    ec = effect_catalog()
+    ec_kinds = {entry["kind"] for entry in ec.values()}
+    assert set(CATALOG_EFFECT_KINDS) == ec_kinds
+    assert set(_CATALOG_EFFECT_KINDS) == ec_kinds
+    assert "studio_chain_builder" in _CATALOG_EFFECT_KINDS
+    assert "channel_chain_preset" in _CATALOG_EFFECT_KINDS
+
+    runner = CliRunner()
+    for kind in ("studio_chain_builder", "channel_chain_preset"):
+        res = runner.invoke(cli_app, ["catalog", "--kind", kind])
+        assert res.exit_code == 0, res.output
+        assert "Effects (" in res.output
+

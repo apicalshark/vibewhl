@@ -305,22 +305,25 @@ class SampleInstrument(ExpressiveInstrumentMixin):
         end_frac: Annotated[float, Param(min=0.01, max=1.0, unit="ratio", description="Normalized sample trim end")] = 1.0,
         reverse: bool = False,
         loop: bool = False,
-        loop_start: int | None = None,
-        loop_end: int | None = None,
+        loop_start: Annotated[int | None, Param(min=0, unit="samples", description="Optional loop start sample index")] = None,
+        loop_end: Annotated[int | None, Param(min=1, unit="samples", description="Optional loop end sample index")] = None,
         loop_crossfade_ms: Annotated[float, Param(min=0.0, unit="ms", description="Loop boundary crossfade duration")] = 10.0,
         attack_s: Annotated[float, Param(min=0.0, unit="s", description="Envelope attack time")] = 0.003,
         decay_s: Annotated[float, Param(min=0.0, unit="s", description="Envelope decay time")] = 0.1,
         sustain: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Envelope sustain level")] = 1.0,
         release_s: Annotated[float, Param(min=0.0, unit="s", description="Envelope release time")] = 0.08,
         one_shot: bool = False,
-        filter_type: str = "lpf_2p",
-        cutoff_hz: float | None = None,
-        resonance_db: float = 0.0,
-        flt_env_amount: float = 0.0,
-        flt_attack_s: float | None = None,
-        flt_decay_s: float | None = None,
-        flt_sustain: float | None = None,
-        flt_release_s: float | None = None,
+        filter_type: Annotated[
+            str,
+            Param(choices=("lpf_1p", "hpf_1p", "lpf_2p", "lpf_4p", "hpf_2p", "hpf_4p", "bpf_2p", "brf_2p"), description="Voice filter topology"),
+        ] = "lpf_2p",
+        cutoff_hz: Annotated[float | None, Param(min=25.0, max=21600.0, unit="Hz", description="Optional voice filter cutoff frequency")] = None,
+        resonance_db: Annotated[float, Param(min=0.0, max=24.0, unit="dB", description="Voice filter resonance gain")] = 0.0,
+        flt_env_amount: Annotated[float, Param(min=-10.0, max=10.0, unit="octaves", description="Filter envelope modulation depth")] = 0.0,
+        flt_attack_s: Annotated[float | None, Param(min=0.0, unit="s", description="Filter envelope attack time")] = None,
+        flt_decay_s: Annotated[float | None, Param(min=0.0, unit="s", description="Filter envelope decay time")] = None,
+        flt_sustain: Annotated[float | None, Param(min=0.0, max=1.0, unit="ratio", description="Filter envelope sustain level")] = None,
+        flt_release_s: Annotated[float | None, Param(min=0.0, unit="s", description="Filter envelope release time")] = None,
     ) -> None:
         buf = _resolve_audio_source(source)
         self.source: str | None = str(source) if isinstance(source, (str, Path)) else None
@@ -720,18 +723,21 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
         self,
         zones: Sequence[SampleZone] = (),
         *,
-        attack_s: float = 0.005,
-        decay_s: float = 0.15,
-        sustain: float = 0.85,
-        release_s: float = 0.2,
-        filter_type: str = "lpf_2p",
-        cutoff_hz: float | None = None,
-        resonance_db: float = 0.0,
-        flt_env_amount: float = 0.0,
-        flt_attack_s: float | None = None,
-        flt_decay_s: float | None = None,
-        flt_sustain: float | None = None,
-        flt_release_s: float | None = None,
+        attack_s: Annotated[float, Param(min=0.001, max=10.0, unit="s", description="Default voice envelope attack time")] = 0.005,
+        decay_s: Annotated[float, Param(min=0.0, max=10.0, unit="s", description="Default voice envelope decay time")] = 0.15,
+        sustain: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Default voice envelope sustain level")] = 0.85,
+        release_s: Annotated[float, Param(min=0.005, max=10.0, unit="s", description="Default voice envelope release time")] = 0.2,
+        filter_type: Annotated[
+            str,
+            Param(choices=("lpf_1p", "hpf_1p", "lpf_2p", "lpf_4p", "hpf_2p", "hpf_4p", "bpf_2p", "brf_2p"), description="Voice filter topology"),
+        ] = "lpf_2p",
+        cutoff_hz: Annotated[float | None, Param(min=25.0, max=21600.0, unit="Hz", description="Optional voice filter cutoff frequency")] = None,
+        resonance_db: Annotated[float, Param(min=0.0, max=24.0, unit="dB", description="Voice filter resonance gain")] = 0.0,
+        flt_env_amount: Annotated[float, Param(min=-10.0, max=10.0, unit="octaves", description="Filter envelope modulation depth")] = 0.0,
+        flt_attack_s: Annotated[float | None, Param(min=0.0, unit="s", description="Filter envelope attack time")] = None,
+        flt_decay_s: Annotated[float | None, Param(min=0.0, unit="s", description="Filter envelope decay time")] = None,
+        flt_sustain: Annotated[float | None, Param(min=0.0, max=1.0, unit="ratio", description="Filter envelope sustain level")] = None,
+        flt_release_s: Annotated[float | None, Param(min=0.0, unit="s", description="Filter envelope release time")] = None,
     ) -> None:
         self.zones: list[SampleZone] = list(zones)
         self.attack_s = max(0.001, float(attack_s))
@@ -747,6 +753,19 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
         self.flt_sustain = self.sustain if flt_sustain is None else float(flt_sustain)
         self.flt_release_s = self.release_s if flt_release_s is None else float(flt_release_s)
         self._pitched_cache: dict[tuple[int, float], np.ndarray] = {}
+
+    @classmethod
+    def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
+        return {
+            "gain": ParameterSpec("gain", 1.0, min_value=0.0, max_value=None),
+            "cutoff_hz": ParameterSpec(
+                "cutoff_hz", SAMPLE_RATE * 0.45, min_value=25.0, max_value=SAMPLE_RATE * 0.45, unit="Hz"
+            ),
+            "attack_s": ParameterSpec("attack_s", 0.005, min_value=0.001, max_value=10.0, unit="s"),
+            "decay_s": ParameterSpec("decay_s", 0.15, min_value=0.0, max_value=10.0, unit="s"),
+            "sustain": ParameterSpec("sustain", 0.85, min_value=0.0, max_value=1.0, unit="ratio"),
+            "release_s": ParameterSpec("release_s", 0.2, min_value=0.005, max_value=10.0, unit="s"),
+        }
 
     def add_zone(self, zone: SampleZone) -> MultiZoneSampler:
         """Append a `SampleZone` to this sampler."""
@@ -782,9 +801,15 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
         notes: Sequence[NoteEvent],
         *,
         timeline: Timeline | None = None,
-        duration_beats: float | None = None,
-        duration_seconds: float | None = None,
-        tail_seconds: float = 0.0,
+        duration_beats: Annotated[
+            float | None, Param(min=0.0, unit="beats", description="Optional render length in beats")
+        ] = None,
+        duration_seconds: Annotated[
+            float | None, Param(min=0.0, unit="s", description="Optional render length in seconds")
+        ] = None,
+        tail_seconds: Annotated[
+            float, Param(min=0.0, unit="s", description="Extra decay tail appended after the last note")
+        ] = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,

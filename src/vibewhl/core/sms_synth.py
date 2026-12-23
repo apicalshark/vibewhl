@@ -16,12 +16,14 @@ Key V12 upgrades:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Annotated
 
 import numpy as np
 from scipy import fft as sp_fft
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import Param
 
 
 class _Float32STFTPlan:
@@ -445,10 +447,10 @@ def analyze_sms(
 def synthesize_sms(
     model: SMSModel,
     *,
-    seed: int = 42,
-    harmonic_gain: float = 1.0,
-    noise_gain: float = 1.0,
-    gl_iters: int = 28,
+    seed: Annotated[int, Param(min=0, unit="seed", description="Shared PRNG seed for stereo phase-coherent stochastic residual")] = 42,
+    harmonic_gain: Annotated[float, Param(min=0.0, unit="linear", description="Sinusoidal harmonic component linear gain")] = 1.0,
+    noise_gain: Annotated[float, Param(min=0.0, unit="linear", description="Stochastic residual noise linear gain")] = 1.0,
+    gl_iters: Annotated[int, Param(min=1, max=256, unit="iterations", description="Fast Griffin-Lim phase reconstruction iterations")] = 28,
     normalize_peak: bool = True,
 ) -> AudioBuffer:
     """Resynthesize a stereo 48 kHz `AudioBuffer` purely from an `SMSModel` via shared-seed Fast Griffin-Lim."""

@@ -12,9 +12,17 @@ import contextlib
 import inspect
 import re
 import types
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
+
+CATALOG_EFFECT_KINDS: tuple[str, ...] = (
+    "fx_chain_stage",
+    "standalone",
+    "studio_chain_builder",
+    "channel_chain_preset",
+    "mastering_preset",
+)
 
 _LITERAL_RE = re.compile(r"Literal\[(.+)\]")
 _FAUST_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
@@ -133,13 +141,21 @@ def _resolve_hints(fn: Any, sig: inspect.Signature) -> dict[str, Any]:
     return hints
 
 
-def _param_meta(fn: Any) -> list[dict[str, Any]]:
+def param_meta(
+    fn: Any,
+    *,
+    specs: Mapping[str, Any] | None = None,
+    extra_ranges: Mapping[str, tuple[float | None, float | None]] | None = None,
+) -> list[dict[str, Any]]:
+    """Extract structured parameter metadata from signatures, ``Param`` annotations, and ``ParameterSpec`` maps."""
     out: list[dict[str, Any]] = []
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
         return out
     hints = _resolve_hints(fn, sig)
+    spec_map = dict(specs or {})
+    range_map = dict(extra_ranges or {})
     for name, param in sig.parameters.items():
         if name in ("self", "cls"):
             continue
@@ -175,19 +191,48 @@ def _param_meta(fn: Any) -> list[dict[str, Any]]:
             default = f"<{getattr(default, '__name__', type(default).__name__)}>"
         elif isinstance(default, tuple):
             default = list(default)
+
+        param_range: list[float | None] | None = param_spec.range if param_spec is not None else None
+        unit: str | None = param_spec.unit if param_spec is not None else None
+        step: float | None = param_spec.step if param_spec is not None else None
+        description: str | None = param_spec.description if param_spec is not None else None
+
+        if name in spec_map:
+            pspec = spec_map[name]
+            spec_range = pspec.range if hasattr(pspec, "range") else pspec.get("range")
+            spec_unit = pspec.unit if hasattr(pspec, "unit") else pspec.get("unit")
+            spec_step = pspec.step if hasattr(pspec, "step") else pspec.get("step")
+            spec_desc = pspec.description if hasattr(pspec, "description") else pspec.get("description")
+            if param_range is None and spec_range is not None:
+                param_range = list(spec_range)
+            if unit is None and spec_unit is not None:
+                unit = spec_unit
+            if step is None and spec_step is not None:
+                step = spec_step
+            if description is None and spec_desc is not None:
+                description = spec_desc
+
+        if param_range is None and name in range_map:
+            lo, hi = range_map[name]
+            param_range = None if (lo is None and hi is None) else [lo, hi]
+
         out.append(
             {
                 "name": name,
                 "annotation": ann or None,
                 "default": default,
                 "required": required,
-                "range": param_spec.range if param_spec is not None else None,
-                "unit": param_spec.unit if param_spec is not None else None,
-                "description": param_spec.description if param_spec is not None else None,
+                "range": param_range,
+                "unit": unit,
+                "step": step,
+                "description": description,
                 "choices": choices,
             }
         )
     return out
+
+
+_param_meta = param_meta
 
 
 def _derive_capabilities(render_fn: Any | None) -> dict[str, bool]:
@@ -227,373 +272,14 @@ def _matches(entry: dict[str, Any], query: str) -> bool:
 
 
 def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
-    """Return structured metadata for every built-in instrument engine, keyed by engine name."""
-    from vibewhl.assets import (
-        SFZ_BANK_REGISTRY,
-        SOUNDFONT_REGISTRY,
-        STUDIO_SFZ_DEFAULTS,
-        STUDIO_SOUNDFONT,
-        list_starter_sfz,
-    )
-    from vibewhl.instruments.drum_kit import (
-        DRUM_PRESETS,
-        DesignKind,
-        DrumKit,
-        SfxrPreset,
-        design_sound,
-        render_kicker,
-        render_sfxr,
-    )
-    from vibewhl.instruments.drumsynth import render_drumsynth
-    from vibewhl.instruments.faust_sfx import SFX, SFX_PRESETS
-    from vibewhl.instruments.faust_synths import SYNTH_PRESETS, Synth
-    from vibewhl.instruments.faust_world import WORLD_SYNTH_PRESETS
-    from vibewhl.instruments.foley import FOLEY_PRESETS, render_foley
-    from vibewhl.instruments.granular import GranularSynth
-    from vibewhl.instruments.parameterized_synths import (
-        FM_PRESETS,
-        ORGAN_PRESETS,
-        SUBTRACTIVE_PRESETS,
-        DrawbarOrgan,
-        FMSynth,
-        SubtractiveSynth,
-    )
-    from vibewhl.instruments.sample_library import (
-        list_sample_categories,
-        list_wavetables,
-    )
-    from vibewhl.instruments.sampler import (
-        BeatSlicer,
-        MultiZoneSampler,
-        SampleInstrument,
-    )
-    from vibewhl.instruments.sfz import SFZInstrument
-    from vibewhl.instruments.soundfont import SoundFont
-    from vibewhl.instruments.studio import StudioBundle
-    from vibewhl.instruments.wavetable import WavetableSynth
+    """Return structured metadata for every built-in instrument engine, keyed by engine name.
 
-    drum_tags = sorted({t for meta in DRUM_PRESETS.values() for t in (meta.tags or ())})
-    _studio_helpers = {
-        "STUDIO_METHOD_ROLES",
-        "load_sfz",
-        "list_sfz_patches",
-        "resolve_sfz_patch",
-        "find_sfz_patch",
-        "get_sfz_patch",
-        "studio_roles",
-        "load_studio_instrument",
-    }
-    studio_methods = sorted(
-        m for m in dir(StudioBundle) if not m.startswith("_") and m not in _studio_helpers
-    )
-    studio_sfz_banks = sorted(k for k, spec in SFZ_BANK_REGISTRY.items() if spec.tier == "studio")
-    studio_sf2_banks = sorted(k for k, spec in SOUNDFONT_REGISTRY.items() if spec.tier == "studio")
-    synth_preset_params = {
-        preset: parse_faust_hsliders(dsp, exclude=_POLY_VOICE_PARAMS)
-        for preset, dsp in sorted(SYNTH_PRESETS.items())
-    }
-    sfx_preset_params = {
-        preset: parse_faust_hsliders(dsp)
-        for preset, dsp in sorted(SFX_PRESETS.items())
-    }
-    world_preset_tags = {preset: ["world"] for preset in sorted(WORLD_SYNTH_PRESETS)}
-
-    entries: dict[str, dict[str, Any]] = {
-        "Synth": {
-            "name": "Synth",
-            "kind": "instrument",
-            "engine": "faust",
-            "category": "synth",
-            "tags": ["faust", "polyphonic", "synth", "world"],
-            "presets": sorted(SYNTH_PRESETS),
-            "preset_tags": world_preset_tags,
-            "preset_parameters": synth_preset_params,
-            "capabilities": _derive_capabilities(Synth.render),
-            "parameters": _param_meta(Synth.__init__),
-            "render_parameters": _param_meta(Synth.render),
-            "render_kind": "notes",
-            "description": "Polyphonic Faust synthesizer (preset DSP or custom dsp_code).",
-        },
-        "SubtractiveSynth": {
-            "name": "SubtractiveSynth",
-            "kind": "instrument",
-            "engine": "faust",
-            "category": "synth",
-            "tags": ["faust", "polyphonic", "synth", "subtractive", "analog"],
-            "presets": sorted(SUBTRACTIVE_PRESETS),
-            "capabilities": _derive_capabilities(SubtractiveSynth.render),
-            "parameters": _param_meta(SubtractiveSynth.__init__),
-            "render_parameters": _param_meta(SubtractiveSynth.render),
-            "render_kind": "notes",
-            "description": "Parameterized dual-oscillator + sub + noise analog subtractive Faust synthesizer with multi-mode filter and modulation matrix.",
-        },
-        "FMSynth": {
-            "name": "FMSynth",
-            "kind": "instrument",
-            "engine": "faust",
-            "category": "synth",
-            "tags": ["faust", "polyphonic", "synth", "fm", "4op"],
-            "presets": sorted(FM_PRESETS),
-            "capabilities": _derive_capabilities(FMSynth.render),
-            "parameters": _param_meta(FMSynth.__init__),
-            "render_parameters": _param_meta(FMSynth.render),
-            "render_kind": "notes",
-            "description": "Parameterized 4-operator phase-modulation FM Faust synthesizer with 8 routing algorithms and modulation matrix.",
-        },
-        "DrawbarOrgan": {
-            "name": "DrawbarOrgan",
-            "kind": "instrument",
-            "engine": "faust",
-            "category": "organ",
-            "tags": ["faust", "polyphonic", "organ", "drawbar", "tonewheel"],
-            "presets": sorted(ORGAN_PRESETS),
-            "capabilities": _derive_capabilities(DrawbarOrgan.render),
-            "parameters": _param_meta(DrawbarOrgan.__init__),
-            "render_parameters": _param_meta(DrawbarOrgan.render),
-            "render_kind": "notes",
-            "description": "Parameterized 9-drawbar tonewheel organ Faust synthesizer with key click, 2nd/3rd percussion, vibrato/chorus, and rotary speaker.",
-        },
-        "SoundFont": {
-            "name": "SoundFont",
-            "kind": "instrument",
-            "engine": "sf2",
-            "category": "soundfont",
-            "tags": ["sf2", "soundfont", "gm", "studio"],
-            "presets": sorted(SOUNDFONT_REGISTRY),
-            "studio_presets": studio_sf2_banks,
-            "default_studio_soundfont": STUDIO_SOUNDFONT,
-            "capabilities": _derive_capabilities(SoundFont.render),
-            "parameters": _param_meta(SoundFont.__init__),
-            "render_parameters": _param_meta(SoundFont.render),
-            "render_kind": "notes",
-            "description": "General MIDI & studio SF2 playback (vendored meltysynth / optional fluidsynth).",
-        },
-        "SFZInstrument": {
-            "name": "SFZInstrument",
-            "kind": "instrument",
-            "engine": "sfz",
-            "category": "sfz",
-            "tags": ["sfz", "multi-sample", "studio", "velocity-layered", "round-robin"],
-            "presets": sorted(list_starter_sfz()),
-            "banks": sorted(SFZ_BANK_REGISTRY),
-            "studio_banks": studio_sfz_banks,
-            "capabilities": _derive_capabilities(SFZInstrument.render),
-            "parameters": _param_meta(SFZInstrument.__init__),
-            "render_parameters": _param_meta(SFZInstrument.render),
-            "render_kind": "notes",
-            "description": "Pure-Python multi-sample SFZ playback with velocity layers, round-robins, and keyswitches.",
-        },
-        "DrumKit": {
-            "name": "DrumKit",
-            "kind": "instrument",
-            "engine": "procedural",
-            "category": "drums",
-            "tags": ["drums", *drum_tags],
-            "presets": sorted(DRUM_PRESETS),
-            "capabilities": _derive_capabilities(DrumKit.render),
-            "parameters": _param_meta(DrumKit.__init__),
-            "render_parameters": _param_meta(DrumKit.render),
-            "render_kind": "notes",
-            "description": "Multi-pad procedural/bundled drum kit keyed by MIDI note.",
-        },
-        "SampleInstrument": {
-            "name": "SampleInstrument",
-            "kind": "instrument",
-            "engine": "sampler",
-            "category": "sampler",
-            "tags": ["sampler", "sample"],
-            "presets": [],
-            "sample_categories": list_sample_categories(),
-            "capabilities": _derive_capabilities(SampleInstrument.render),
-            "parameters": _param_meta(SampleInstrument.__init__),
-            "render_parameters": _param_meta(SampleInstrument.render),
-            "render_kind": "notes",
-            "description": "Pitched, trimmable, crossfade-loopable sample playback with filter and CC/pitch-bend.",
-        },
-        "MultiZoneSampler": {
-            "name": "MultiZoneSampler",
-            "kind": "instrument",
-            "engine": "sampler",
-            "category": "sampler",
-            "tags": ["sampler", "multi-zone", "sample", "round-robin"],
-            "presets": [],
-            "sample_categories": list_sample_categories(),
-            "capabilities": _derive_capabilities(MultiZoneSampler.render),
-            "parameters": _param_meta(MultiZoneSampler.__init__),
-            "render_parameters": _param_meta(MultiZoneSampler.render),
-            "render_kind": "notes",
-            "description": "Programmatic in-memory multi-zone sampler with key/velocity layers, round-robin, crossfaded loops, and multi-mode filter.",
-        },
-        "GranularSynth": {
-            "name": "GranularSynth",
-            "kind": "instrument",
-            "engine": "granular",
-            "category": "synth",
-            "tags": ["granular", "synth", "sampler", "pad", "texture"],
-            "presets": [],
-            "sample_categories": list_sample_categories(),
-            "capabilities": _derive_capabilities(GranularSynth.render),
-            "parameters": _param_meta(GranularSynth.__init__),
-            "render_parameters": _param_meta(GranularSynth.render),
-            "render_kind": "notes",
-            "description": "Polyphonic deterministic granular synthesizer with scan position, spray, pitch jitter, stereo spread, and multi-mode filter.",
-        },
-        "BeatSlicer": {
-            "name": "BeatSlicer",
-            "kind": "instrument",
-            "engine": "sampler",
-            "category": "sampler",
-            "tags": ["slicer", "sample", "loop"],
-            "presets": [],
-            "sample_categories": list_sample_categories(),
-            "capabilities": _derive_capabilities(BeatSlicer.render),
-            "parameters": _param_meta(BeatSlicer.__init__),
-            "render_parameters": _param_meta(BeatSlicer.render),
-            "render_kind": "notes",
-            "description": "Chops a loop into slices triggered by successive MIDI notes.",
-        },
-        "WavetableSynth": {
-            "name": "WavetableSynth",
-            "kind": "instrument",
-            "engine": "wavetable",
-            "category": "synth",
-            "tags": ["wavetable", "synth"],
-            "presets": list_wavetables(),
-            "capabilities": _derive_capabilities(WavetableSynth.render),
-            "parameters": _param_meta(WavetableSynth.__init__),
-            "render_parameters": _param_meta(WavetableSynth.render),
-            "render_kind": "notes",
-            "description": "Polyphonic mipmap wavetable synth with dual-table morph.",
-        },
-        "SFX": {
-            "name": "SFX",
-            "kind": "instrument",
-            "engine": "faust",
-            "category": "sfx",
-            "tags": ["faust", "one-shot", "sfx"],
-            "presets": sorted(SFX_PRESETS),
-            "preset_parameters": sfx_preset_params,
-            "capabilities": _derive_capabilities(SFX.render),
-            "parameters": _param_meta(SFX.render),
-            "render_parameters": _param_meta(SFX.render),
-            "render_kind": "one_shot",
-            "description": "Procedural Faust one-shot SFX (risers, impacts, drops).",
-        },
-        "Foley": {
-            "name": "Foley",
-            "kind": "instrument",
-            "engine": "procedural",
-            "category": "foley",
-            "tags": ["one-shot", "foley"],
-            "presets": sorted(FOLEY_PRESETS),
-            "capabilities": _derive_capabilities(render_foley),
-            "parameters": [],
-            "render_parameters": _param_meta(render_foley),
-            "render_kind": "one_shot",
-            "description": "Procedural cartoon/foley one-shots via render_foley(kind).",
-        },
-        "StudioBundle": {
-            "name": "StudioBundle",
-            "kind": "instrument",
-            "engine": "sf2",
-            "category": "studio",
-            "tags": ["sf2", "sfz", "studio", "cinematic"],
-            "presets": studio_methods,
-            "studio_roles": sorted(STUDIO_SFZ_DEFAULTS),
-            "capabilities": _derive_capabilities(None),
-            "parameters": _param_meta(StudioBundle.__init__),
-            "render_parameters": [],
-            "render_kind": "named_methods",
-            "description": "Dry studio/cinematic SF2 & multi-sample SFZ instruments (named methods & studio roles; pair with FXChain/configure_genre_console).",
-        },
-        "render_drumsynth": {
-            "name": "render_drumsynth",
-            "kind": "instrument",
-            "engine": "procedural",
-            "category": "drums",
-            "tags": ["drums", "drumsynth", "one-shot", "procedural"],
-            "presets": [],
-            "capabilities": _derive_capabilities(render_drumsynth),
-            "parameters": [],
-            "render_parameters": _param_meta(render_drumsynth),
-            "render_kind": "one_shot",
-            "description": "Render an LMMS/DrumSynth .ds patch file or bundled sound ID to a one-shot AudioBuffer.",
-        },
-        "render_kicker": {
-            "name": "render_kicker",
-            "kind": "instrument",
-            "engine": "procedural",
-            "category": "drums",
-            "tags": ["drums", "kick", "one-shot", "procedural"],
-            "presets": [],
-            "capabilities": _derive_capabilities(render_kicker),
-            "parameters": [],
-            "render_parameters": _param_meta(render_kicker),
-            "render_kind": "one_shot",
-            "description": "Procedural pitch-swept kick drum synthesizer.",
-        },
-        "render_sfxr": {
-            "name": "render_sfxr",
-            "kind": "instrument",
-            "engine": "procedural",
-            "category": "sfx",
-            "tags": ["sfx", "sfxr", "retro", "one-shot", "procedural"],
-            "presets": list(get_args(SfxrPreset)),
-            "capabilities": _derive_capabilities(render_sfxr),
-            "parameters": [],
-            "render_parameters": _param_meta(render_sfxr),
-            "render_kind": "one_shot",
-            "description": "Procedural retro 8-bit game SFX synthesizer.",
-        },
-        "design_sound": {
-            "name": "design_sound",
-            "kind": "instrument",
-            "engine": "procedural",
-            "category": "drums",
-            "tags": ["drums", "one-shot", "procedural", "design"],
-            "presets": list(get_args(DesignKind)),
-            "capabilities": _derive_capabilities(design_sound),
-            "parameters": [],
-            "render_parameters": _param_meta(design_sound),
-            "render_kind": "one_shot",
-            "description": "Generate a custom procedural one-shot or texture (kick, 808, snare, hat, riser, etc.).",
-        },
-    }
+    Thin projection over :meth:`InstrumentRegistry.to_catalog` so all instrument
+    and generator metadata has a single canonical owner.
+    """
     from vibewhl.core.registry import get_instrument_registry
 
-    def _to_json_safe(obj: Any) -> Any:
-        if isinstance(obj, dict):
-            return {k: _to_json_safe(v) for k, v in obj.items()}
-        if isinstance(obj, (list, tuple)):
-            return [_to_json_safe(v) for v in obj]
-        return obj
-
-    reg_entries = get_instrument_registry().to_catalog()
-    for rname, rentry in reg_entries.items():
-        safe_rentry = _to_json_safe(rentry)
-        if rname in entries:
-            for extra_key in ("automatable_parameters", "parameter_specs", "namespace"):
-                if extra_key in safe_rentry and extra_key not in entries[rname]:
-                    entries[rname][extra_key] = safe_rentry[extra_key]
-            if safe_rentry.get("namespace") and safe_rentry.get("presets"):
-                entries[rname]["presets"] = safe_rentry["presets"]
-            spec_map = safe_rentry.get("parameter_specs") or {}
-            if spec_map and isinstance(entries[rname].get("parameters"), list):
-                for pmeta in entries[rname]["parameters"]:
-                    pspec = spec_map.get(pmeta.get("name"))
-                    if pspec and pmeta.get("range") is None:
-                        prange = pspec.get("range")
-                        if prange is not None:
-                            pmeta["range"] = prange
-                        if pmeta.get("unit") is None and pspec.get("unit"):
-                            pmeta["unit"] = pspec["unit"]
-                        if pmeta.get("step") is None and pspec.get("step") is not None:
-                            pmeta["step"] = pspec["step"]
-        else:
-            entries[rname] = safe_rentry
-    if query:
-        entries = {k: v for k, v in entries.items() if _matches(v, query)}
-    return entries
+    return get_instrument_registry().to_catalog(query=query)
 
 
 def soundbank_catalog(
@@ -806,13 +492,36 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     for name, category, fn, presets in extras:
         doc = (inspect.getdoc(fn) or "").splitlines()
         key = f"standalone:{name}" if name in entries else name
+        stage_desc = FX_STAGE_REGISTRY.get(name)
+        stage_ranges = dict(stage_desc.param_ranges) if stage_desc is not None else {}
+        if name == "soft_clipper" and "mix" not in stage_ranges:
+            clipper_desc = FX_STAGE_REGISTRY.get("clipper")
+            if clipper_desc is not None and "mix" in clipper_desc.param_ranges:
+                stage_ranges["mix"] = clipper_desc.param_ranges["mix"]
+        params = param_meta(fn, extra_ranges=stage_ranges or None)
+        if name in entries:
+            stage_param_by_name = {p["name"]: p for p in entries[name].get("parameters", [])}
+            for item in params:
+                stage_p = stage_param_by_name.get(item["name"])
+                if stage_p is None:
+                    continue
+                if item.get("range") is None and stage_p.get("range") is not None:
+                    item["range"] = list(stage_p["range"])
+                if item.get("choices") is None and stage_p.get("choices") is not None:
+                    item["choices"] = list(stage_p["choices"])
+                if item.get("unit") is None and stage_p.get("unit") is not None:
+                    item["unit"] = stage_p["unit"]
+                if item.get("step") is None and stage_p.get("step") is not None:
+                    item["step"] = stage_p["step"]
+                if item.get("description") is None and stage_p.get("description") is not None:
+                    item["description"] = stage_p["description"]
         entries[key] = {
             "name": key,
             "kind": "standalone",
             "category": category,
             "tags": [category],
             "presets": presets,
-            "parameters": _param_meta(fn),
+            "parameters": params,
             "render_parameters": [],
             "description": doc[0] if doc else "",
         }

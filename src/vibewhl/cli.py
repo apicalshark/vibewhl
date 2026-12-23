@@ -36,6 +36,7 @@ from vibewhl.assets import (
     plan_assets,
     summarize_asset_plan,
 )
+from vibewhl.core.catalog import CATALOG_EFFECT_KINDS
 from vibewhl.core.playback import play_audio
 from vibewhl.instruments.genres import (
     GENRE_PALETTES,
@@ -360,7 +361,7 @@ app = typer.Typer(
     pretty_exceptions_enable=False,
 )
 
-_CATALOG_EFFECT_KINDS = ("fx_chain_stage", "standalone", "mastering_preset")
+_CATALOG_EFFECT_KINDS = CATALOG_EFFECT_KINDS
 _CATALOG_VALID_KINDS = ("all", "instrument", "instruments", "effect", "effects", *_CATALOG_EFFECT_KINDS)
 
 

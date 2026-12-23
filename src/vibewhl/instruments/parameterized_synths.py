@@ -12,10 +12,12 @@ from __future__ import annotations
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Annotated, Any
 
+from vibewhl.core.catalog import Param, parse_faust_hsliders
 from vibewhl.instruments._faust_stereo import FAUST_MS_WIDEN_DEF
 from vibewhl.instruments.faust_synths import Synth
+from vibewhl.instruments.protocol import ParameterSpec
 
 # ---------------------------------------------------------------------------
 # Topology DSP cache (maps immutable topology tuple -> generated Faust DSP)
@@ -606,45 +608,48 @@ class SubtractiveSynth(_ParameterizedFaustSynth):
     def __init__(
         self,
         *,
-        preset: str | None = None,
-        osc1_waveform: str = _UNSET,
-        osc2_waveform: str = _UNSET,
-        osc1_level: float = _UNSET,
-        osc2_level: float = _UNSET,
-        osc2_semitones: float = _UNSET,
-        osc2_detune_cents: float = _UNSET,
-        osc1_pw: float = _UNSET,
-        osc2_pw: float = _UNSET,
-        sub_waveform: str = _UNSET,
-        sub_level: float = _UNSET,
-        sub_octave: int = _UNSET,
-        noise_level: float = _UNSET,
-        noise_type: str = _UNSET,
-        unison_voices: int = _UNSET,
-        unison_detune_cents: float = _UNSET,
-        unison_spread: float = _UNSET,
-        filter_mode: str = _UNSET,
-        cutoff: float = _UNSET,
-        resonance: float = _UNSET,
-        filter_env_amount: float = _UNSET,
-        filter_keytrack: float = _UNSET,
-        drive: float = _UNSET,
-        amp_attack: float = _UNSET,
-        amp_decay: float = _UNSET,
-        amp_sustain: float = _UNSET,
-        amp_release: float = _UNSET,
-        filter_attack: float = _UNSET,
-        filter_decay: float = _UNSET,
-        filter_sustain: float = _UNSET,
-        filter_release: float = _UNSET,
-        lfo1_rate: float = _UNSET,
-        lfo1_waveform: str = _UNSET,
-        lfo2_rate: float = _UNSET,
-        lfo2_waveform: str = _UNSET,
-        master_level: float = _UNSET,
+        preset: Annotated[
+            str | None,
+            Param(choices=("analog_bass", "detuned_lead", "pwm_pad", "acid_pluck", "hollow_bandpass", "bright_hp_arp"), description="Optional starter preset name"),
+        ] = None,
+        osc1_waveform: Annotated[str, Param(choices=VALID_OSC_WAVEFORMS, description="Oscillator 1 waveform")] = _UNSET,
+        osc2_waveform: Annotated[str, Param(choices=VALID_OSC_WAVEFORMS, description="Oscillator 2 waveform")] = _UNSET,
+        osc1_level: Annotated[float, Param(min=0.0, max=1.5, step=0.001, unit="linear", description="Oscillator 1 mix level")] = _UNSET,
+        osc2_level: Annotated[float, Param(min=0.0, max=1.5, step=0.001, unit="linear", description="Oscillator 2 mix level")] = _UNSET,
+        osc2_semitones: Annotated[float, Param(min=-24.0, max=24.0, step=0.01, unit="semitones", description="Oscillator 2 coarse pitch offset")] = _UNSET,
+        osc2_detune_cents: Annotated[float, Param(min=-100.0, max=100.0, step=0.1, unit="cents", description="Oscillator 2 fine detune")] = _UNSET,
+        osc1_pw: Annotated[float, Param(min=0.05, max=0.95, step=0.001, unit="ratio", description="Oscillator 1 pulse width")] = _UNSET,
+        osc2_pw: Annotated[float, Param(min=0.05, max=0.95, step=0.001, unit="ratio", description="Oscillator 2 pulse width")] = _UNSET,
+        sub_waveform: Annotated[str, Param(choices=VALID_OSC_WAVEFORMS, description="Sub-oscillator waveform")] = _UNSET,
+        sub_level: Annotated[float, Param(min=0.0, max=1.5, step=0.001, unit="linear", description="Sub-oscillator mix level")] = _UNSET,
+        sub_octave: Annotated[int, Param(min=-2, max=-1, choices=(-1, -2), unit="octaves", description="Sub-oscillator octave offset (-1 or -2)")] = _UNSET,
+        noise_level: Annotated[float, Param(min=0.0, max=1.0, step=0.001, unit="linear", description="Noise generator mix level")] = _UNSET,
+        noise_type: Annotated[str, Param(choices=VALID_NOISE_TYPES, description="Noise generator color")] = _UNSET,
+        unison_voices: Annotated[int, Param(min=1, max=5, step=1, unit="voices", description="Per-note unison voice count")] = _UNSET,
+        unison_detune_cents: Annotated[float, Param(min=0.0, max=60.0, step=0.1, unit="cents", description="Unison detune spread")] = _UNSET,
+        unison_spread: Annotated[float, Param(min=0.0, max=1.0, step=0.01, unit="ratio", description="Unison stereo pan spread")] = _UNSET,
+        filter_mode: Annotated[str, Param(choices=VALID_FILTER_MODES, description="Multi-mode filter topology")] = _UNSET,
+        cutoff: Annotated[float, Param(min=40.0, max=16000.0, step=1.0, unit="Hz", description="Filter cutoff frequency")] = _UNSET,
+        resonance: Annotated[float, Param(min=0.0, max=0.92, step=0.001, unit="ratio", description="Filter resonance")] = _UNSET,
+        filter_env_amount: Annotated[float, Param(min=-1.0, max=1.0, step=0.001, unit="ratio", description="Bipolar filter envelope depth")] = _UNSET,
+        filter_keytrack: Annotated[float, Param(min=0.0, max=1.0, step=0.01, unit="ratio", description="Filter keyboard tracking amount")] = _UNSET,
+        drive: Annotated[float, Param(min=1.0, max=4.0, step=0.01, unit="linear", description="Post-filter tanh saturation drive")] = _UNSET,
+        amp_attack: Annotated[float, Param(min=0.001, max=4.0, step=0.001, unit="s", description="Amplitude envelope attack time")] = _UNSET,
+        amp_decay: Annotated[float, Param(min=0.001, max=4.0, step=0.001, unit="s", description="Amplitude envelope decay time")] = _UNSET,
+        amp_sustain: Annotated[float, Param(min=0.0, max=1.0, step=0.001, unit="ratio", description="Amplitude envelope sustain level")] = _UNSET,
+        amp_release: Annotated[float, Param(min=0.005, max=4.0, step=0.001, unit="s", description="Amplitude envelope release time")] = _UNSET,
+        filter_attack: Annotated[float, Param(min=0.001, max=4.0, step=0.001, unit="s", description="Filter envelope attack time")] = _UNSET,
+        filter_decay: Annotated[float, Param(min=0.001, max=4.0, step=0.001, unit="s", description="Filter envelope decay time")] = _UNSET,
+        filter_sustain: Annotated[float, Param(min=0.0, max=1.0, step=0.001, unit="ratio", description="Filter envelope sustain level")] = _UNSET,
+        filter_release: Annotated[float, Param(min=0.005, max=4.0, step=0.001, unit="s", description="Filter envelope release time")] = _UNSET,
+        lfo1_rate: Annotated[float, Param(min=0.05, max=30.0, step=0.01, unit="Hz", description="LFO 1 rate")] = _UNSET,
+        lfo1_waveform: Annotated[str, Param(choices=VALID_LFO_WAVEFORMS, description="LFO 1 waveform")] = _UNSET,
+        lfo2_rate: Annotated[float, Param(min=0.05, max=30.0, step=0.01, unit="Hz", description="LFO 2 rate")] = _UNSET,
+        lfo2_waveform: Annotated[str, Param(choices=VALID_LFO_WAVEFORMS, description="LFO 2 waveform")] = _UNSET,
+        master_level: Annotated[float, Param(min=0.0, max=1.5, step=0.001, unit="linear", description="Master output gain")] = _UNSET,
         mod_routes: Sequence[SynthModRoute | Mapping[str, Any]] | None = _UNSET,
-        num_voices: int = 12,
-        oversample: int = 1,
+        num_voices: Annotated[int, Param(min=1, max=64, step=1, unit="voices", description="Polyphonic voice count")] = 12,
+        oversample: Annotated[int, Param(min=1, max=4, choices=(1, 2, 4), unit="factor", description="Oversampling factor")] = 1,
     ) -> None:
         raw_cfg: dict[str, Any] = {
             "osc1_waveform": osc1_waveform,
@@ -788,6 +793,22 @@ class SubtractiveSynth(_ParameterizedFaustSynth):
             num_voices=num_voices,
             oversample=oversample,
         )
+
+    @classmethod
+    def default_parameter_specs(cls, preset: str | None = None) -> dict[str, ParameterSpec]:
+        """Return static ``ParameterSpec`` bounds for ``SubtractiveSynth`` without Faust JIT compilation."""
+        dsp = _build_subtractive_dsp(("subtractive", "saw", "square", "sine", -1, "white", 1, "lp24", "sine", "tri", ()))
+        sliders = parse_faust_hsliders(dsp, exclude={"freq", "gain", "gate"})
+        return {
+            name: ParameterSpec(
+                name=name,
+                default=float(meta["default"]),
+                min_value=float(meta["min"]),
+                max_value=float(meta["max"]),
+                step=float(meta["step"]),
+            )
+            for name, meta in sliders.items()
+        }
 
     @classmethod
     def from_preset(cls, preset: str, **overrides: Any) -> SubtractiveSynth:
@@ -1126,23 +1147,29 @@ class FMSynth(_ParameterizedFaustSynth):
     def __init__(
         self,
         *,
-        preset: str | None = None,
-        algorithm: int | str = _UNSET,
+        preset: Annotated[
+            str | None,
+            Param(choices=("epiano", "fm_bass", "metallic_bell", "fm_brass", "marimba", "glass_pad"), description="Optional starter preset name"),
+        ] = None,
+        algorithm: Annotated[
+            int | str,
+            Param(min=1, max=8, choices=(1, 2, 3, 4, 5, 6, 7, 8, *tuple(FM_ALGORITHMS.values())), description="4-operator FM routing algorithm (1..8 or algorithm name)"),
+        ] = _UNSET,
         op1: FMOperator | Mapping[str, Any] | None = _UNSET,
         op2: FMOperator | Mapping[str, Any] | None = _UNSET,
         op3: FMOperator | Mapping[str, Any] | None = _UNSET,
         op4: FMOperator | Mapping[str, Any] | None = _UNSET,
-        feedback: float | None = _UNSET,
-        mod_index: float = _UNSET,
-        stereo_spread: float = _UNSET,
-        lfo1_rate: float = _UNSET,
-        lfo1_waveform: str = _UNSET,
-        lfo2_rate: float = _UNSET,
-        lfo2_waveform: str = _UNSET,
-        master_level: float = _UNSET,
+        feedback: Annotated[float | None, Param(min=0.0, max=0.92, step=0.001, unit="ratio", description="Operator 4 self-feedback amount")] = _UNSET,
+        mod_index: Annotated[float, Param(min=0.0, max=8.0, step=0.01, unit="index", description="Global FM phase-modulation depth")] = _UNSET,
+        stereo_spread: Annotated[float, Param(min=0.0, max=1.0, step=0.01, unit="ratio", description="Output stereo widening amount")] = _UNSET,
+        lfo1_rate: Annotated[float, Param(min=0.05, max=30.0, step=0.01, unit="Hz", description="LFO 1 rate")] = _UNSET,
+        lfo1_waveform: Annotated[str, Param(choices=VALID_LFO_WAVEFORMS, description="LFO 1 waveform")] = _UNSET,
+        lfo2_rate: Annotated[float, Param(min=0.05, max=30.0, step=0.01, unit="Hz", description="LFO 2 rate")] = _UNSET,
+        lfo2_waveform: Annotated[str, Param(choices=VALID_LFO_WAVEFORMS, description="LFO 2 waveform")] = _UNSET,
+        master_level: Annotated[float, Param(min=0.0, max=1.5, step=0.001, unit="linear", description="Master output gain")] = _UNSET,
         mod_routes: Sequence[SynthModRoute | Mapping[str, Any]] | None = _UNSET,
-        num_voices: int = 12,
-        oversample: int = 1,
+        num_voices: Annotated[int, Param(min=1, max=64, step=1, unit="voices", description="Polyphonic voice count")] = 12,
+        oversample: Annotated[int, Param(min=1, max=4, choices=(1, 2, 4), unit="factor", description="Oversampling factor")] = 1,
     ) -> None:
         base_ops = (
             FMOperator(ratio=1.0, level=0.85, velocity_sens=0.5, attack=0.005, decay=0.35, sustain=0.65, release=0.25),
@@ -1254,6 +1281,22 @@ class FMSynth(_ParameterizedFaustSynth):
             num_voices=num_voices,
             oversample=oversample,
         )
+
+    @classmethod
+    def default_parameter_specs(cls, preset: str | None = None) -> dict[str, ParameterSpec]:
+        """Return static ``ParameterSpec`` bounds for ``FMSynth`` without Faust JIT compilation."""
+        dsp = _build_fm_dsp(("fm", 1, "sine", "tri", ()))
+        sliders = parse_faust_hsliders(dsp, exclude={"freq", "gain", "gate"})
+        return {
+            name: ParameterSpec(
+                name=name,
+                default=float(meta["default"]),
+                min_value=float(meta["min"]),
+                max_value=float(meta["max"]),
+                step=float(meta["step"]),
+            )
+            for name, meta in sliders.items()
+        }
 
     @classmethod
     def from_preset(cls, preset: str, **overrides: Any) -> FMSynth:
@@ -1453,23 +1496,26 @@ class DrawbarOrgan(_ParameterizedFaustSynth):
     def __init__(
         self,
         *,
-        preset: str | None = None,
-        drawbars: Sequence[float] = _UNSET,
-        key_click: float = _UNSET,
-        percussion_harmonic: int | str = _UNSET,
-        percussion_level: float = _UNSET,
-        percussion_decay: float = _UNSET,
-        vibrato_mode: str = _UNSET,
-        vibrato_depth: float = _UNSET,
-        vibrato_rate: float = _UNSET,
-        rotary_speed: float = _UNSET,
-        rotary_depth: float = _UNSET,
-        drive: float = _UNSET,
-        attack: float = _UNSET,
-        release: float = _UNSET,
-        master_level: float = _UNSET,
-        num_voices: int = 12,
-        oversample: int = 1,
+        preset: Annotated[
+            str | None,
+            Param(choices=("jazz_888", "gospel_full", "rock_overdrive", "percussive_b3", "ballad_soft"), description="Optional starter preset name"),
+        ] = None,
+        drawbars: Annotated[Sequence[float], Param(min=0.0, max=8.0, step=0.1, unit="drawbar", description="9 drawbar registration levels in 0.0..8.0 (16' through 1')")] = _UNSET,
+        key_click: Annotated[float, Param(min=0.0, max=1.0, step=0.01, unit="ratio", description="Key-contact click transient level")] = _UNSET,
+        percussion_harmonic: Annotated[int | str, Param(min=2, max=3, choices=(2, 3, "2nd", "3rd"), description="Percussion harmonic (2/'2nd' or 3/'3rd')")] = _UNSET,
+        percussion_level: Annotated[float, Param(min=0.0, max=1.0, step=0.01, unit="ratio", description="Harmonic percussion level")] = _UNSET,
+        percussion_decay: Annotated[float, Param(min=0.03, max=0.8, step=0.005, unit="s", description="Harmonic percussion decay time")] = _UNSET,
+        vibrato_mode: Annotated[str, Param(choices=VALID_VIBRATO_MODES, description="Scanner vibrato/chorus mode")] = _UNSET,
+        vibrato_depth: Annotated[float, Param(min=0.0, max=1.0, step=0.01, unit="ratio", description="Scanner vibrato/chorus depth")] = _UNSET,
+        vibrato_rate: Annotated[float, Param(min=1.0, max=10.0, step=0.05, unit="Hz", description="Scanner vibrato/chorus rate")] = _UNSET,
+        rotary_speed: Annotated[float, Param(min=0.3, max=8.5, step=0.01, unit="Hz", description="Rotary speaker rotor speed")] = _UNSET,
+        rotary_depth: Annotated[float, Param(min=0.0, max=1.0, step=0.01, unit="ratio", description="Rotary speaker modulation depth")] = _UNSET,
+        drive: Annotated[float, Param(min=1.0, max=4.0, step=0.01, unit="linear", description="Tube preamp overdrive amount")] = _UNSET,
+        attack: Annotated[float, Param(min=0.001, max=0.5, step=0.001, unit="s", description="Note attack time")] = _UNSET,
+        release: Annotated[float, Param(min=0.005, max=1.5, step=0.001, unit="s", description="Note release time")] = _UNSET,
+        master_level: Annotated[float, Param(min=0.0, max=1.5, step=0.01, unit="linear", description="Master output gain")] = _UNSET,
+        num_voices: Annotated[int, Param(min=1, max=64, step=1, unit="voices", description="Polyphonic voice count")] = 12,
+        oversample: Annotated[int, Param(min=1, max=4, choices=(1, 2, 4), unit="factor", description="Oversampling factor")] = 1,
     ) -> None:
         raw_cfg: dict[str, Any] = {
             "drawbars": tuple(float(x) for x in drawbars) if drawbars is not _UNSET else _UNSET,
@@ -1538,6 +1584,22 @@ class DrawbarOrgan(_ParameterizedFaustSynth):
             num_voices=num_voices,
             oversample=oversample,
         )
+
+    @classmethod
+    def default_parameter_specs(cls, preset: str | None = None) -> dict[str, ParameterSpec]:
+        """Return static ``ParameterSpec`` bounds for ``DrawbarOrgan`` without Faust JIT compilation."""
+        dsp = _build_organ_dsp(("drawbar_organ", 2, "chorus"))
+        sliders = parse_faust_hsliders(dsp, exclude={"freq", "gain", "gate"})
+        return {
+            name: ParameterSpec(
+                name=name,
+                default=float(meta["default"]),
+                min_value=float(meta["min"]),
+                max_value=float(meta["max"]),
+                step=float(meta["step"]),
+            )
+            for name, meta in sliders.items()
+        }
 
     @classmethod
     def from_preset(cls, preset: str, **overrides: Any) -> DrawbarOrgan:
