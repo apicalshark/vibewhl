@@ -11,9 +11,10 @@ from __future__ import annotations
 import dataclasses
 import inspect
 import warnings
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -24,6 +25,9 @@ from vibewhl.core.pattern import Pattern, slice_notes_to_window
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.theory.groove import GrooveTemplate, apply_groove
 from vibewhl.theory.harmony import Chord, Key
+
+if TYPE_CHECKING:
+    from vibewhl.instruments._tuning import TuningProtocol
 
 
 class Clip:
@@ -689,6 +693,7 @@ def render_instrument_notes(
     pitch_bends: list[PitchBendEvent] | None = None,
     param_automation: dict[str, Any] | None = None,
     strict_events: bool = False,
+    tuning: TuningProtocol | Callable[[int], float] | None = None,
 ) -> AudioBuffer:
     """Call `instrument.render(...)` passing only the kwargs its signature accepts."""
     render = getattr(instrument, "render", None)
@@ -705,7 +710,6 @@ def render_instrument_notes(
         kwargs["duration_beats"] = float(total_beats)
     elif "duration_seconds" in params or accepts_any:
         kwargs["duration_seconds"] = timeline.beats_to_seconds(float(total_beats))
-
     omitted: list[str] = []
     if cc_events:
         if "cc_events" in params or accepts_any:
@@ -722,6 +726,8 @@ def render_instrument_notes(
             kwargs["param_automation"] = dict(param_automation)
         else:
             omitted.append("param_automation")
+    if ("tuning" in params or accepts_any) and tuning is not None:
+        kwargs["tuning"] = tuning
 
     if omitted:
         inst_name = type(instrument).__name__
@@ -733,7 +739,6 @@ def render_instrument_notes(
         if strict_events:
             raise ValueError(msg)
         warnings.warn(msg, UserWarning, stacklevel=2)
-
     buf = render(notes, **kwargs)
     if not isinstance(buf, AudioBuffer):
         raise TypeError(

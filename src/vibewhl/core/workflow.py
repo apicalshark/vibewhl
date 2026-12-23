@@ -9,15 +9,20 @@ Provides reusable production helpers for every future `vibewhl` session:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 
+from vibewhl.core.meter import MeterMap
 from vibewhl.core.session import Session
 from vibewhl.core.timeline import NoteEvent
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.studio_chains import ducked_dark_echo, get_channel_chain
+
+if TYPE_CHECKING:
+    from vibewhl.instruments._tuning import TuningProtocol
 
 
 @dataclass(frozen=True)
@@ -86,6 +91,8 @@ def create_studio_session(
     bars: float = 16.0,
     beats_per_bar: int = 4,
     title: str = "vibewhl studio session",
+    meter_map: MeterMap | None = None,
+    tuning: TuningProtocol | Callable[[int], float] | None = None,
 ) -> Session:
     """Create a Session pre-wired with the LYNX-inspired 4-bus + 2-aux anti-harshness console.
 
@@ -99,7 +106,14 @@ def create_studio_session(
     - `aux_room`: Dark HPF/LPF studio room reverb (200 Hz–5.0 kHz, zero mud/fizz)
     - `aux_echo`: Tempo-synced dark ducked ping-pong echo (280 Hz–5.5 kHz)
     """
-    session = Session(bpm=bpm, bars=bars, beats_per_bar=beats_per_bar, title=title)
+    session = Session(
+        bpm=bpm,
+        bars=bars,
+        beats_per_bar=beats_per_bar,
+        title=title,
+        meter_map=meter_map,
+        tuning=tuning,
+    )
     session.add_bus("drums", fx=get_channel_chain("tight_kit", bpm=bpm))
     session.add_bus("bass", fx=get_channel_chain("round_low", bpm=bpm))
     session.add_bus("keys", fx=get_channel_chain("glass_keys", bpm=bpm), pan=-0.10)

@@ -380,7 +380,8 @@ class Timeline(BaseModel):
     def samples_to_beats(self, samples: float) -> float:
         return self.seconds_to_beats(float(samples) / float(self.sample_rate))
 
-    def _bars_to_beats(self, bars: float) -> float:
+    def bars_to_beats(self, bars: float) -> float:
+        """Convert bar count (supports fractional bars) to cumulative quarter-note beats."""
         if self.meter_map is None:
             return float(bars) * self.beats_per_bar
         if bars < 0:
@@ -391,6 +392,9 @@ class Timeline(BaseModel):
         if frac == 0.0:
             return start
         return start + frac * self.meter_map.meter_at_bar(whole_bar).beats_per_bar
+
+    def _bars_to_beats(self, bars: float) -> float:
+        return self.bars_to_beats(bars)
 
     def bar_beat_to_beats(self, bar: int, beat: float = 0.0) -> float:
         """Convert 0-indexed ``bar`` and quarter-note ``beat`` offset to cumulative beats."""
@@ -406,7 +410,7 @@ class Timeline(BaseModel):
         return self.meter_map.beats_to_bar_beat(beats)
 
     def bars_to_seconds(self, bars: float) -> float:
-        return self.beats_to_seconds(self._bars_to_beats(bars))
+        return self.beats_to_seconds(self.bars_to_beats(bars))
 
     def seconds_to_samples(self, seconds: float) -> int:
         return round(seconds * self.sample_rate)

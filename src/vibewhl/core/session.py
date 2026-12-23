@@ -15,10 +15,10 @@ import re
 import shutil
 import stat
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import numpy as np
 
@@ -57,6 +57,9 @@ from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.master import master_bus, measure_true_peak_dbtp, resolve_master_look
 from vibewhl.fx.routing import sidechain_duck
+
+if TYPE_CHECKING:
+    from vibewhl.instruments._tuning import TuningProtocol
 
 
 @dataclass
@@ -302,6 +305,8 @@ class Session:
     beats_per_bar: int = 4
     title: str = "vibewhl session"
     tempo_points: list[tuple[float, float]] = field(default_factory=list)
+    meter_map: MeterMap | None = None
+    tuning: TuningProtocol | Callable[[int], float] | None = None
     tracks: dict[str, Track] = field(default_factory=dict)
     buses: dict[str, Bus] = field(default_factory=dict)
     sidechains: list[SidechainRoute] = field(default_factory=list)
@@ -548,7 +553,7 @@ class Session:
         if track.audio is not None:
             _accumulate(track.audio, track.offset_samples)
 
-        total_beats = tl._bars_to_beats(self.bars)
+        total_beats = tl.bars_to_beats(self.bars)
         live_pattern_clips = [
             c
             for c in pattern_clips
@@ -596,6 +601,7 @@ class Session:
                     cc_events=cc_events,
                     pitch_bends=pitch_bends,
                     param_automation=synth_automation or None,
+                    tuning=self.tuning,
                 )
                 _accumulate(rendered, 0)
 
@@ -1826,13 +1832,43 @@ class Session:
             names.append(str(nm))
         return names
 
+    def _tuning_for_inspect(self) -> dict[str, Any]:
+        if self.tuning is None:
+            return {"name": "12-TET", "status": "default"}
+        raw_name = getattr(self.tuning, "name", None)
+        if not raw_name:
+            fn_name = getattr(self.tuning, "__name__", None)
+            raw_name = (
+                fn_name
+                if fn_name and fn_name != "<lambda>"
+                else type(self.tuning).__name__
+            )
+        payload: dict[str, Any] = {
+            "name": str(raw_name),
+            "status": "custom",
+        }
+        ref_hz = getattr(self.tuning, "reference_hz", None)
+        if ref_hz is not None:
+            payload["reference_hz"] = float(ref_hz)
+        ref_midi = getattr(self.tuning, "reference_midi", None)
+        if ref_midi is not None:
+            payload["reference_midi"] = int(ref_midi)
+        scale_size = getattr(self.tuning, "steps_per_period", None)
+        if scale_size is None:
+            cents = getattr(self.tuning, "cents", None)
+            if cents is not None:
+                scale_size = len(cents)
+        if scale_size is not None:
+            payload["scale_size"] = int(scale_size)
+        return payload
+
     def inspect(self) -> dict[str, Any]:
         """Return a structured, read-only session summary (ADR 0008 introspection).
 
-        Covers Timeline/tempo, Meter Map (current beats_per_bar; changes land
-        in Phase 5), Tuning System (12-TET default until Phase 5), Tracks with
-        instruments/clips/FX stages, Playlist clips/Sections/Chord Lane, and
-        Bus/Aux routing with sidechains. Existing keys are preserved.
+        Covers Timeline/tempo, Meter Map (uniform beats_per_bar or active
+        MeterMap changes), Tuning System (active tuning or 12-TET default),
+        Tracks with instruments/clips/FX stages, Playlist clips/Sections/Chord
+        Lane, and Bus/Aux routing with sidechains. Existing keys are preserved.
         """
         tl = self.timeline
         tracks: dict[str, Any] = {}
@@ -1899,7 +1935,7 @@ class Session:
                 if tl.meter_map is not None
                 else {"beats_per_bar": self.beats_per_bar, "changes": []}
             ),
-            "tuning_system": {"name": "12-TET", "status": "default"},
+            "tuning_system": self._tuning_for_inspect(),
             "tracks": tracks,
             "buses": {
                 name: {
@@ -1996,12 +2032,32 @@ class Session:
     def inspect_text(self) -> str:
         """Return a compact, human-readable text summary of ``self.inspect()``."""
         info = self.inspect()
+        meter_changes = info["meter_map"]["changes"]
+        if not meter_changes:
+            meter_s = f"{info['beats_per_bar']}/4"
+        elif len(meter_changes) == 1 and meter_changes[0]["bar"] == 0:
+            mc = meter_changes[0]
+            meter_s = f"{mc['numerator']}/{mc['denominator']}"
+        else:
+            meter_s = ", ".join(
+                f"{mc['numerator']}/{mc['denominator']}@bar{mc['bar']}"
+                for mc in meter_changes
+            )
         lines = [
             (
                 f"Session '{info['title']}' | {info['bpm']:.1f} BPM | {info['bars']} bars "
-                f"({info['beats_per_bar']}/4, {info['duration_seconds']:.2f}s)"
+                f"({meter_s}, {info['duration_seconds']:.2f}s)"
             )
         ]
+        tuning_info = info["tuning_system"]
+        if tuning_info.get("status") != "default":
+            details = []
+            if "scale_size" in tuning_info:
+                details.append(f"{tuning_info['scale_size']}-note")
+            if "reference_hz" in tuning_info:
+                details.append(f"ref={tuning_info['reference_hz']:.1f}Hz")
+            detail_s = f" ({', '.join(details)})" if details else ""
+            lines.append(f"Tuning: {tuning_info['name']}{detail_s}")
         if info["tracks"]:
             lines.append(f"Tracks ({len(info['tracks'])}):")
             for name, t in info["tracks"].items():
