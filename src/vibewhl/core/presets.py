@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal
 
@@ -49,9 +50,67 @@ PresetKind = Literal[
     "granular",
     "multi_zone_sampler",
     "subtractive_synth",
+    "subtractive",
     "fm_synth",
+    "fm",
     "drawbar_organ",
 ]
+
+
+@dataclass(frozen=True)
+class _BranchFieldSpec:
+    """Declarative descriptor for nested `FXChain` branch fields on rack FX stages."""
+
+    kind: Literal["single", "list"]
+    required_non_empty: bool = False
+
+
+_NESTED_BRANCH_STAGE_FIELDS: dict[str, dict[str, _BranchFieldSpec]] = {
+    "parallel": {"chains": _BranchFieldSpec("list", required_non_empty=True)},
+    "frequency_split": {"chains": _BranchFieldSpec("list", required_non_empty=False)},
+    "mid_side": {
+        "mid_chain": _BranchFieldSpec("single"),
+        "side_chain": _BranchFieldSpec("single"),
+    },
+}
+
+
+def _validate_branch_entry(branch: Any, stage_type: str) -> FXChain | None:
+    """Validate a single serialized/in-memory branch entry and return a dry-run placeholder."""
+    if branch is None:
+        return None
+    if isinstance(branch, FXChain):
+        return branch
+    if isinstance(branch, list):
+        for item in branch:
+            if isinstance(item, dict):
+                FXStageSpec.model_validate(item)
+            elif not isinstance(item, FXStageSpec):
+                raise TypeError(
+                    f"Invalid parameters for FXChain stage '{stage_type}': "
+                    f"unsupported branch item {type(item).__name__}"
+                )
+        return FXChain()
+    raise TypeError(
+        f"Invalid parameters for FXChain stage '{stage_type}': unsupported branch {type(branch).__name__}"
+    )
+
+
+def _rebuild_branch_entry(branch: Any, preset_name: str, stage_type: str) -> FXChain | None:
+    """Recursively rebuild a serialized branch entry into an `FXChain | None`."""
+    if branch is None:
+        return None
+    if isinstance(branch, FXChain):
+        return branch
+    if isinstance(branch, list):
+        branch_specs = [
+            FXStageSpec.model_validate(item) if isinstance(item, dict) else item
+            for item in branch
+        ]
+        return _build_chain_from_specs(branch_specs, preset_name)
+    raise ValueError(
+        f"Unsupported {stage_type} branch entry in preset '{preset_name}': {type(branch).__name__}"
+    )
 
 ALLOWED_MIDI_FX_STAGES: frozenset[str] = frozenset(
     {
@@ -88,34 +147,60 @@ class FXStageSpec(BaseModel):
             raise ValueError(
                 f"Unknown FXChain stage '{self.type}'. Supported stages: {valid}"
             )
-        if self.type == "parallel":
-            raw_chains = self.params.get("chains", [])
-            if not isinstance(raw_chains, list) or not raw_chains:
-                raise ValueError(
-                    "Invalid parameters for FXChain stage 'parallel': 'chains' must be a non-empty list"
-                )
-            for branch in raw_chains:
-                if branch is None or isinstance(branch, FXChain):
+        validation_params = dict(self.params)
+        branch_fields = _NESTED_BRANCH_STAGE_FIELDS.get(self.type)
+        if branch_fields is not None:
+            for field_name, field_spec in branch_fields.items():
+                if field_name not in validation_params:
+                    if field_spec.required_non_empty:
+                        raise ValueError(
+                            f"Invalid parameters for FXChain stage '{self.type}': "
+                            f"'{field_name}' must be a non-empty list"
+                        )
                     continue
-                if isinstance(branch, list):
-                    for item in branch:
-                        if isinstance(item, dict):
-                            FXStageSpec.model_validate(item)
-                        elif not isinstance(item, FXStageSpec):
-                            raise TypeError(
-                                f"Invalid parameters for FXChain stage 'parallel': unsupported branch item {type(item).__name__}"
+                raw_val = validation_params[field_name]
+                if field_spec.kind == "list":
+                    if raw_val is None:
+                        if field_spec.required_non_empty:
+                            raise ValueError(
+                                f"Invalid parameters for FXChain stage '{self.type}': "
+                                f"'{field_name}' must be a non-empty list"
                             )
+                        validation_params[field_name] = None
+                        continue
+                    if not isinstance(raw_val, list):
+                        raise ValueError(
+                            f"Invalid parameters for FXChain stage '{self.type}': "
+                            f"'{field_name}' must be a list"
+                        )
+                    if field_spec.required_non_empty and not raw_val:
+                        raise ValueError(
+                            f"Invalid parameters for FXChain stage '{self.type}': "
+                            f"'{field_name}' must be a non-empty list"
+                        )
+                    validation_params[field_name] = [
+                        _validate_branch_entry(branch, self.type) for branch in raw_val
+                    ]
                 else:
-                    raise TypeError(
-                        f"Invalid parameters for FXChain stage 'parallel': unsupported branch {type(branch).__name__}"
-                    )
-            return self
+                    validation_params[field_name] = _validate_branch_entry(raw_val, self.type)
         chain = FXChain()
         method = getattr(chain, self.type)
         try:
-            validated_params = _validate_stage_params(
-                self.type, method, self.params, preset_name="<stage>"
-            )
+            if branch_fields is not None:
+                sanitized = dict(validation_params)
+                for field_name in branch_fields:
+                    if field_name in sanitized:
+                        sanitized[field_name] = None
+                validated_params = _validate_stage_params(
+                    self.type, method, sanitized, preset_name="<stage>"
+                )
+                for field_name in branch_fields:
+                    if field_name in validation_params:
+                        validated_params[field_name] = validation_params[field_name]
+            else:
+                validated_params = _validate_stage_params(
+                    self.type, method, validation_params, preset_name="<stage>"
+                )
             method(**validated_params)
         except (TypeError, ValueError, FileNotFoundError) as exc:
             raise ValueError(
@@ -272,6 +357,7 @@ class Preset(BaseModel):
     macro_bindings: list[MacroBindingSpec] = Field(default_factory=list)
     chain_selector: float = Field(default=0.0, ge=0.0, le=127.0)
     notes: list[NoteSpec] = Field(default_factory=list)
+    tracks: dict[str, list[NoteSpec]] = Field(default_factory=dict)
     cc_events: list[CCSpec] = Field(default_factory=list)
     pitch_bends: list[PitchBendSpec] = Field(default_factory=list)
     length_beats: float | None = Field(default=None, ge=0.0)
@@ -412,32 +498,6 @@ def _build_chain_from_specs(specs: list[FXStageSpec], preset_name: str) -> FXCha
     chain = FXChain()
     for stage in specs:
         stage_type = stage.type
-        if stage_type == "parallel":
-            raw_chains = stage.params.get("chains", [])
-            rebuilt_branches: list[FXChain | None] = []
-            for branch in raw_chains:
-                if branch is None:
-                    rebuilt_branches.append(None)
-                elif isinstance(branch, FXChain):
-                    rebuilt_branches.append(branch)
-                elif isinstance(branch, list):
-                    branch_specs = [
-                        FXStageSpec.model_validate(item) if isinstance(item, dict) else item
-                        for item in branch
-                    ]
-                    rebuilt_branches.append(_build_chain_from_specs(branch_specs, preset_name))
-                else:
-                    raise ValueError(
-                        f"Unsupported parallel branch entry in preset '{preset_name}': {type(branch).__name__}"
-                    )
-            chain.parallel(
-                rebuilt_branches,
-                weights=stage.params.get("weights"),
-                enabled=stage.enabled,
-                mix=stage.mix,
-            )
-            continue
-
         # Security allowlist: only registered FX_STAGE_REGISTRY stages are permitted.
         if (
             not isinstance(stage_type, str)
@@ -451,7 +511,52 @@ def _build_chain_from_specs(specs: list[FXStageSpec], preset_name: str) -> FXCha
                 f"Supported stages: {valid}"
             )
         method = getattr(chain, stage_type)
-        params = _validate_stage_params(stage_type, method, stage.params, preset_name)
+        branch_fields = _NESTED_BRANCH_STAGE_FIELDS.get(stage_type)
+        if branch_fields is not None:
+            if not isinstance(stage.params, Mapping):
+                raise TypeError(
+                    f"Invalid params for FXChain stage '{stage_type}' in preset '{preset_name}': expected a mapping."
+                )
+            sanitized_for_validation = dict(stage.params)
+            rebuilt_branch_values: dict[str, Any] = {}
+            for field_name, field_spec in branch_fields.items():
+                if field_name not in stage.params:
+                    continue
+                raw_val = stage.params[field_name]
+                sanitized_for_validation[field_name] = None
+                if field_spec.kind == "list":
+                    if raw_val is None:
+                        if field_spec.required_non_empty:
+                            raise ValueError(
+                                f"Invalid parameters for FXChain stage '{stage_type}' in preset '{preset_name}': "
+                                f"'{field_name}' must be a non-empty list."
+                            )
+                        rebuilt_branch_values[field_name] = None
+                    elif isinstance(raw_val, list):
+                        if field_spec.required_non_empty and not raw_val:
+                            raise ValueError(
+                                f"Invalid parameters for FXChain stage '{stage_type}' in preset '{preset_name}': "
+                                f"'{field_name}' must be a non-empty list."
+                            )
+                        rebuilt_branch_values[field_name] = [
+                            _rebuild_branch_entry(branch, preset_name, stage_type)
+                            for branch in raw_val
+                        ]
+                    else:
+                        raise ValueError(
+                            f"Invalid parameters for FXChain stage '{stage_type}' in preset '{preset_name}': "
+                            f"'{field_name}' must be a list."
+                        )
+                else:
+                    rebuilt_branch_values[field_name] = _rebuild_branch_entry(
+                        raw_val, preset_name, stage_type
+                    )
+            params = _validate_stage_params(
+                stage_type, method, sanitized_for_validation, preset_name
+            )
+            params.update(rebuilt_branch_values)
+        else:
+            params = _validate_stage_params(stage_type, method, stage.params, preset_name)
         before = len(chain.stages)
         try:
             method(**params)
@@ -765,13 +870,7 @@ def _preset_path(preset: Preset) -> str | None:
     return None
 
 
-def build_instrument_from_preset(
-    preset: Preset,
-    *,
-    allow_custom_dsp: bool = False,
-    allow_external_paths: bool = False,
-    allowed_root: str | Path | None = None,
-) -> (
+PlayableInstrument = (
     Synth
     | DrumKit
     | SampleInstrument
@@ -785,63 +884,79 @@ def build_instrument_from_preset(
     | SubtractiveSynth
     | FMSynth
     | DrawbarOrgan
-):
-    """Instantiate a vibewhl instrument from a `Preset` (lossless for all playable engines)."""
-    if preset.kind == "synth":
-        return Synth.from_preset(preset, allow_custom_dsp=allow_custom_dsp)
-    if preset.kind == "drum_kit":
-        return DrumKit.from_preset(
+)
+
+_InstrumentPresetBuilder = Callable[[Preset, bool, bool, str | Path | None], PlayableInstrument]
+
+
+def _wrap_simple_builder(
+    builder: Callable[[Preset], PlayableInstrument],
+) -> _InstrumentPresetBuilder:
+    def _decode(
+        preset: Preset,
+        _allow_custom_dsp: bool,
+        _allow_external_paths: bool,
+        _allowed_root: str | Path | None,
+    ) -> PlayableInstrument:
+        return builder(preset)
+
+    return _decode
+
+
+def _wrap_path_gated_builder(
+    builder: Callable[..., PlayableInstrument],
+) -> _InstrumentPresetBuilder:
+    def _decode(
+        preset: Preset,
+        _allow_custom_dsp: bool,
+        allow_external_paths: bool,
+        allowed_root: str | Path | None,
+    ) -> PlayableInstrument:
+        return builder(
             preset,
             allow_external_paths=allow_external_paths,
             allowed_root=allowed_root,
         )
-    if preset.kind == "sampler":
-        return SampleInstrument.from_preset(
-            preset,
-            allow_external_paths=allow_external_paths,
-            allowed_root=allowed_root,
-        )
-    if preset.kind == "beat_slicer":
-        return BeatSlicer.from_preset(
-            preset,
-            allow_external_paths=allow_external_paths,
-            allowed_root=allowed_root,
-        )
-    if preset.kind == "wavetable":
-        return WavetableSynth.from_preset(
-            preset,
-            allow_external_paths=allow_external_paths,
-            allowed_root=allowed_root,
-        )
-    if preset.kind in ("sfz", "sfz_instrument"):
-        return SFZInstrument.from_preset(
-            preset,
-            allow_external_paths=allow_external_paths,
-            allowed_root=allowed_root,
-        )
-    if preset.kind == "soundfont":
-        return SoundFont.from_preset(
-            preset,
-            allow_external_paths=allow_external_paths,
-            allowed_root=allowed_root,
-        )
-    if preset.kind == "instrument_rack":
-        return InstrumentRack.from_preset(
-            preset,
-            allow_custom_dsp=allow_custom_dsp,
-            allow_external_paths=allow_external_paths,
-            allowed_root=allowed_root,
-        )
-    if preset.kind == "granular":
-        return GranularSynth.from_preset(preset)
-    if preset.kind == "multi_zone_sampler":
-        return MultiZoneSampler.from_preset(preset)
-    if preset.kind == "subtractive_synth":
-        return SubtractiveSynth.from_preset(preset)
-    if preset.kind == "fm_synth":
-        return FMSynth.from_preset(preset)
-    if preset.kind == "drawbar_organ":
-        return DrawbarOrgan.from_preset(preset)
+
+    return _decode
+
+
+_INSTRUMENT_PRESET_BUILDERS: dict[str, _InstrumentPresetBuilder] = {
+    "synth": lambda p, dsp, _ext, _root: Synth.from_preset(p, allow_custom_dsp=dsp),
+    "drum_kit": _wrap_path_gated_builder(DrumKit.from_preset),
+    "sampler": _wrap_path_gated_builder(SampleInstrument.from_preset),
+    "beat_slicer": _wrap_path_gated_builder(BeatSlicer.from_preset),
+    "wavetable": _wrap_path_gated_builder(WavetableSynth.from_preset),
+    "sfz": _wrap_path_gated_builder(SFZInstrument.from_preset),
+    "sfz_instrument": _wrap_path_gated_builder(SFZInstrument.from_preset),
+    "soundfont": _wrap_path_gated_builder(SoundFont.from_preset),
+    "instrument_rack": lambda p, dsp, ext, root: InstrumentRack.from_preset(
+        p,
+        allow_custom_dsp=dsp,
+        allow_external_paths=ext,
+        allowed_root=root,
+    ),
+    "granular": _wrap_simple_builder(GranularSynth.from_preset),
+    "multi_zone_sampler": _wrap_simple_builder(MultiZoneSampler.from_preset),
+    "subtractive_synth": _wrap_simple_builder(SubtractiveSynth.from_preset),
+    "subtractive": _wrap_simple_builder(SubtractiveSynth.from_preset),
+    "fm_synth": _wrap_simple_builder(FMSynth.from_preset),
+    "fm": _wrap_simple_builder(FMSynth.from_preset),
+    "drawbar_organ": _wrap_simple_builder(DrawbarOrgan.from_preset),
+}
+
+
+def build_instrument_from_preset(
+    preset: Preset,
+    *,
+    allow_custom_dsp: bool = False,
+    allow_external_paths: bool = False,
+    allowed_root: str | Path | None = None,
+) -> PlayableInstrument:
+    """Instantiate a vibewhl instrument from a `Preset` via the declarative codec registry."""
+    builder = _INSTRUMENT_PRESET_BUILDERS.get(preset.kind)
+    if builder is not None:
+        return builder(preset, allow_custom_dsp, allow_external_paths, allowed_root)
     raise ValueError(
         f"Preset kind '{preset.kind}' does not define an instrument; "
         "use pattern_from_preset() for kind='pattern' or build_midi_fx_chain_from_preset() for kind='midi_fx_chain'."
@@ -849,21 +964,7 @@ def build_instrument_from_preset(
 
 
 def preset_from_instrument(
-    instrument: (
-        Synth
-        | DrumKit
-        | SampleInstrument
-        | BeatSlicer
-        | WavetableSynth
-        | SFZInstrument
-        | SoundFont
-        | InstrumentRack
-        | GranularSynth
-        | MultiZoneSampler
-        | SubtractiveSynth
-        | FMSynth
-        | DrawbarOrgan
-    ),
+    instrument: PlayableInstrument,
     name: str | None = None,
     *,
     tags: list[str] | None = None,
@@ -883,13 +984,17 @@ def notes_from_preset(preset: Preset) -> list[NoteEvent]:
 
 
 def pattern_from_preset(preset: Preset) -> Pattern:
-    """Build a `Pattern` from a kind='pattern' (or 'clip') Preset, lanes included."""
+    """Build a `Pattern` from a kind='pattern' (or 'clip') Preset, lanes and tracks included."""
     return Pattern(
         notes=notes_from_preset(preset),
         name=preset.name,
         cc_events=[CCEvent(**e.model_dump()) for e in preset.cc_events],
         pitch_bends=[PitchBendEvent(**e.model_dump()) for e in preset.pitch_bends],
         length_beats=preset.length_beats,
+        tracks={
+            track_name: [NoteEvent(**n.model_dump()) for n in lane]
+            for track_name, lane in preset.tracks.items()
+        },
     )
 
 
@@ -900,6 +1005,10 @@ def preset_from_pattern(pattern: Pattern, name: str | None = None, *, tags: list
         kind="pattern",
         tags=list(tags or []),
         notes=[NoteSpec(**n.model_dump()) for n in pattern.notes],
+        tracks={
+            track_name: [NoteSpec(**n.model_dump()) for n in lane]
+            for track_name, lane in pattern.tracks.items()
+        },
         cc_events=[CCSpec(**e.model_dump()) for e in pattern.cc_events],
         pitch_bends=[PitchBendSpec(**e.model_dump()) for e in pattern.pitch_bends],
         length_beats=pattern.length_beats,
