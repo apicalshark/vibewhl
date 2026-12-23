@@ -10,18 +10,16 @@ import pytest
 import soundfile as sf
 
 from vibewhl import (
-    MASTER_LOOKS,
     SAMPLE_RATE,
     AudioBuffer,
     AutomationLane,
     FXChain,
     Session,
-    apply_dither,
-    build_master_chain,
-    build_master_look_chain,
     master_bus,
     measure_true_peak_dbtp,
 )
+from vibewhl.core.dither import apply_dither
+from vibewhl.fx.master import MASTER_LOOKS, build_master_chain, build_master_look_chain
 
 
 def _musical_mix(duration_sec: float = 2.0, amp: float = 0.18) -> AudioBuffer:
@@ -166,7 +164,7 @@ def test_session_render_bypass_mastering_skips_master_bus_and_preserves_artifact
     t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
     # Deliberately quiet mix (~-29 LUFS) so mastering would apply huge gain if NOT bypassed.
     quiet = AudioBuffer(np.vstack([0.04 * np.sin(2.0 * np.pi * 220.0 * t)] * 2))
-    sess.add_bus("music", gain_db=0.0)
+    sess.add_bus("music", fader_db=0.0)
     sess.add_track("tone", quiet, bus="music")
     sess.master_fx = FXChain().gain(-3.0)
 

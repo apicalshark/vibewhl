@@ -8,24 +8,23 @@ import numpy as np
 import pytest
 
 from vibewhl import (
-    LFO,
     AudioBuffer,
     AudioClip,
     AutomationClip,
     AutomationLane,
-    AutomationPoint,
-    ChordLane,
     FXChain,
     NoteEvent,
     Pattern,
     PatternClip,
     Playlist,
-    SectionsLane,
     SendRoute,
     Session,
     Track,
 )
+from vibewhl.core.automation import AutomationPoint
 from vibewhl.core.buffer import SAMPLE_RATE
+from vibewhl.core.modulation import LFO
+from vibewhl.core.playlist import ChordLane, SectionsLane
 from vibewhl.fx.chain import _NON_STAGE_METHODS
 
 

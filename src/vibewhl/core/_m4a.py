@@ -187,16 +187,15 @@ def _validate_m4a_codec_and_peak(
 ) -> None:
     if not isinstance(codec, str) or not codec.strip() or codec.strip().startswith("-"):
         raise ValueError(f"Invalid codec: {codec!r}")
-    if max_peak_dbfs is not None:
-        if (
-            isinstance(max_peak_dbfs, bool)
-            or not isinstance(max_peak_dbfs, (int, float, np.floating))
-            or not np.isfinite(float(max_peak_dbfs))
-            or float(max_peak_dbfs) > 0.0
-        ):
-            raise ValueError(
-                f"max_peak_dbfs must be a finite number <= 0.0, got {max_peak_dbfs!r}"
-            )
+    if max_peak_dbfs is not None and (
+        isinstance(max_peak_dbfs, bool)
+        or not isinstance(max_peak_dbfs, (int, float, np.floating))
+        or not np.isfinite(float(max_peak_dbfs))
+        or float(max_peak_dbfs) > 0.0
+    ):
+        raise ValueError(
+            f"max_peak_dbfs must be a finite number <= 0.0, got {max_peak_dbfs!r}"
+        )
 
 
 def _validate_m4a_options(

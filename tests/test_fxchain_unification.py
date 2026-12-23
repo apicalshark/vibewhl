@@ -13,29 +13,24 @@ import numpy as np
 import pytest
 from scipy import signal
 
-from vibewhl import (
-    CHANNEL_CHAIN_PRESETS,
-    FX_STAGE_REGISTRY,
-    GOAL_KNOB_NAMES,
-    SAMPLE_RATE,
-    AudioBuffer,
-    AutomationLane,
-    AutomationPoint,
-    FXChain,
-    FXStage,
-    FXStageDescriptor,
+from vibewhl import SAMPLE_RATE, AudioBuffer, AutomationLane, FXChain, Timeline
+from vibewhl.core.automation import AutomationPoint
+from vibewhl.core.catalog import Param, effect_catalog
+from vibewhl.core.presets import (
     Preset,
-    Timeline,
     build_fx_chain_from_preset,
-    effect_catalog,
-    get_channel_chain,
-    goal_knob,
     load_preset,
     preset_from_fx_chain,
     save_preset,
 )
-from vibewhl.core.catalog import Param
 from vibewhl.fx import chain as chain_mod
+from vibewhl.fx.chain import FX_STAGE_REGISTRY, FXStage, FXStageDescriptor
+from vibewhl.fx.studio_chains import (
+    CHANNEL_CHAIN_PRESETS,
+    GOAL_KNOB_NAMES,
+    get_channel_chain,
+    goal_knob,
+)
 
 ALL_56_PROCESSORS: tuple[str, ...] = (
     # 48 pre-existing FXChain stage processors

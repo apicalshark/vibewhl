@@ -246,7 +246,7 @@ def test_list_targets_resolves_every_canonical_and_alias_target() -> None:
         Synth("supersaw", params={"cutoff": 2200.0}),
         fx=lead_fx,
         sends={"hall": SendRoute("hall", -4.5, pre_fader=True)},
-        gain_db=-1.0,
+        trim_db=-1.0,
         fader_db=-2.0,
         pan=0.25,
         width=1.2,

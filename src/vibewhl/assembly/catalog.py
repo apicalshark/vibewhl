@@ -14,10 +14,8 @@ from collections.abc import Collection
 from typing import Any, get_args
 
 from vibewhl.core.catalog import (
-    _POLY_VOICE_PARAMS,
     _param_meta,
     param_meta,
-    parse_faust_hsliders,
 )
 
 CATALOG_EFFECT_KINDS: tuple[str, ...] = (

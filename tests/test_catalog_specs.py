@@ -8,11 +8,16 @@ import dawdreamer as daw
 import pytest
 from typer.testing import CliRunner
 
-from vibewhl import SFX, Synth, effect_catalog, instrument_catalog
+from vibewhl import SFX, Synth
 from vibewhl.cli import _CATALOG_EFFECT_KINDS
 from vibewhl.cli import app as cli_app
 from vibewhl.core import export_catalog, midi_fx_catalog
-from vibewhl.core.catalog import CATALOG_EFFECT_KINDS, parse_faust_hsliders
+from vibewhl.core.catalog import (
+    CATALOG_EFFECT_KINDS,
+    effect_catalog,
+    instrument_catalog,
+    parse_faust_hsliders,
+)
 from vibewhl.core.dither import DitherMode
 from vibewhl.core.export import ExportFormat
 from vibewhl.core.midi_fx import ArpMode, QuantizeDirection

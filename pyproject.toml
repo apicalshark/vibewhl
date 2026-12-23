@@ -81,6 +81,16 @@ source-exclude = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+filterwarnings = [
+    "error::DeprecationWarning:vibewhl",
+    "error:Importing .* from top-level 'vibewhl' is deprecated:DeprecationWarning",
+    "error:.*'gain_db' is deprecated:DeprecationWarning",
+    "error:.*\\.gain_db is deprecated:DeprecationWarning",
+    "error:configure_genre_console\\(\\) is deprecated:DeprecationWarning",
+    "error:humanize_notes\\(\\) is deprecated:DeprecationWarning",
+    "error:FXChain\\.set_stage_enabled\\(\\) is deprecated:DeprecationWarning",
+    "error:Session\\.modulate\\(\\) is deprecated:DeprecationWarning",
+]
 
 [tool.ruff]
 exclude = ["src/vibewhl/instruments/_vendor"]

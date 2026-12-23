@@ -12,14 +12,8 @@ import pytest
 from typer.testing import CliRunner
 
 import vibewhl
-from vibewhl import (
-    SAMPLE_RATE,
-    AudioBuffer,
-    ReportDiff,
-    Session,
-    analyze_audio,
-    compare_reports,
-)
+from vibewhl import SAMPLE_RATE, AudioBuffer, Session
+from vibewhl.analysis import ReportDiff, analyze_audio, compare_reports
 from vibewhl.cli import app
 
 
@@ -34,10 +28,12 @@ def _sine(freq_hz: float, duration_sec: float, amp: float = 0.25, *, pan: float 
 
 
 def test_top_level_exports() -> None:
-    assert hasattr(vibewhl, "ReportDiff")
-    assert hasattr(vibewhl, "compare_reports")
     assert hasattr(vibewhl.analysis, "ReportDiff")
     assert hasattr(vibewhl.analysis, "compare_reports")
+    with pytest.warns(DeprecationWarning, match=r"vibewhl\.analysis"):
+        assert hasattr(vibewhl, "ReportDiff")
+    with pytest.warns(DeprecationWarning, match=r"vibewhl\.analysis"):
+        assert hasattr(vibewhl, "compare_reports")
 
 
 def test_curve_modes_and_payload_sizes_for_three_minute_report() -> None:

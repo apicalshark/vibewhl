@@ -32,8 +32,8 @@ _FAUST_HSLIDER_RE = re.compile(
 )
 
 __all__ = [
-    "Param",
     "_POLY_VOICE_PARAMS",
+    "Param",
     "_derive_capabilities",
     "param_meta",
     "parse_faust_hsliders",

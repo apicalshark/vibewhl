@@ -8,7 +8,6 @@ import numpy as np
 import pytest
 
 from vibewhl import (
-    LFO,
     SAMPLE_RATE,
     AudioBuffer,
     AudioClip,
@@ -18,8 +17,9 @@ from vibewhl import (
     Pattern,
     SendRoute,
     Session,
-    instrument_catalog,
 )
+from vibewhl.core.catalog import instrument_catalog
+from vibewhl.core.modulation import LFO
 
 
 def _sine_buf(freq_hz: float, duration_sec: float, amp: float = 0.25) -> AudioBuffer:

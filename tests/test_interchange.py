@@ -13,29 +13,27 @@ from typer.testing import CliRunner
 
 import vibewhl
 from vibewhl import (
-    LFO,
     SAMPLE_RATE,
     AudioBuffer,
     AudioClip,
     AutomationLane,
     CCEvent,
     FXChain,
-    InterchangeReport,
-    MeterChange,
-    MeterMap,
     ModulationRoute,
     NoteEvent,
-    NoteExpression,
     Pattern,
     PatternClip,
     PitchBendEvent,
     SendRoute,
     Session,
     Synth,
-    export_dawproject,
-    import_dawproject,
 )
 from vibewhl.cli import app as cli_app
+from vibewhl.core.dawproject import export_dawproject, import_dawproject
+from vibewhl.core.interchange import InterchangeReport
+from vibewhl.core.modulation import LFO
+from vibewhl.core.timeline import NoteExpression
+from vibewhl.theory import MeterChange, MeterMap
 
 
 def _sine_buffer(freq_hz: float = 440.0, duration_sec: float = 0.5) -> AudioBuffer:
@@ -46,8 +44,14 @@ def _sine_buffer(freq_hz: float = 440.0, duration_sec: float = 0.5) -> AudioBuff
 
 
 def test_public_exports_present() -> None:
-    assert hasattr(vibewhl, "export_dawproject")
-    assert hasattr(vibewhl, "import_dawproject")
+    import vibewhl.core.dawproject as dawproject_mod
+
+    assert hasattr(dawproject_mod, "export_dawproject")
+    assert hasattr(dawproject_mod, "import_dawproject")
+    with pytest.warns(DeprecationWarning, match=r"vibewhl\.core\.dawproject"):
+        assert hasattr(vibewhl, "export_dawproject")
+    with pytest.warns(DeprecationWarning, match=r"vibewhl\.core\.dawproject"):
+        assert hasattr(vibewhl, "import_dawproject")
     assert hasattr(Session, "export_dawproject")
     assert hasattr(Session, "from_dawproject")
 

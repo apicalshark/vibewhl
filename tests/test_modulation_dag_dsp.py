@@ -10,35 +10,39 @@ import soundfile as sf
 from scipy import signal
 
 from vibewhl import (
-    LFO,
     SAMPLE_RATE,
-    ADSRModulator,
     AudioBuffer,
     AutomationClip,
     AutomationLane,
-    EnvelopeFollower,
     FXChain,
-    MacroKnob,
-    MacroRoute,
     ModulationRoute,
-    ParallelFX,
     SendRoute,
     Session,
-    StepModulator,
     Timeline,
-    configure_genre_console,
-    console_strip,
-    convolve_reverb,
-    dynamic_eq,
-    effect_catalog,
+)
+from vibewhl.core.catalog import effect_catalog
+from vibewhl.core.modulation import (
+    LFO,
+    ADSRModulator,
+    EnvelopeFollower,
+    MacroKnob,
+    MacroRoute,
+    StepModulator,
     evaluate_modulator,
+)
+from vibewhl.fx.chain import ParallelFX
+from vibewhl.fx.console import console_strip
+from vibewhl.fx.dynamics import optical_leveler
+from vibewhl.fx.effects import dynamic_eq
+from vibewhl.fx.reverb import (
+    convolve_reverb,
     generate_ir,
-    multiband_saturator,
-    optical_leveler,
     shimmer_reverb,
     supermassive_reverb,
-    transient_shaper,
 )
+from vibewhl.fx.saturation import multiband_saturator
+from vibewhl.fx.studio_chains import transient_shaper
+from vibewhl.genres import configure_genre_console
 
 
 def _sine_buffer(
@@ -77,8 +81,12 @@ def test_phase2_exports_and_catalog_metadata() -> None:
         "ModulationRoute",
         "SendRoute",
     ):
-        assert hasattr(vibewhl, name), name
-        assert name in vibewhl.__all__ or name in vibewhl._DEPRECATED_EXPORTS, name
+        if name in vibewhl.__all__:
+            assert hasattr(vibewhl, name), name
+        else:
+            assert name in vibewhl._DEPRECATED_EXPORTS, name
+            with pytest.warns(DeprecationWarning):
+                assert hasattr(vibewhl, name), name
     for name in (
         "ParallelFX",
         "FXStage",
@@ -90,8 +98,9 @@ def test_phase2_exports_and_catalog_metadata() -> None:
         "dynamic_eq",
         "transient_shaper",
     ):
-        assert hasattr(vibewhl, name), name
-        assert name in vibewhl.__all__ or name in vibewhl._DEPRECATED_EXPORTS, name
+        assert name in vibewhl._DEPRECATED_EXPORTS, name
+        with pytest.warns(DeprecationWarning):
+            assert hasattr(vibewhl, name), name
         assert hasattr(fx, name), name
     catalog = effect_catalog()
     for name in (
@@ -328,7 +337,7 @@ def test_universal_targets_modulators_lanes_and_clips(tmp_path: Path) -> None:
     session.add_modulation(track="bass", param="width", source=AutomationLane.from_pairs([(0.0, 0.5), (2.0, 0.5)]))
     session.add_modulation("bass", "send:hall", source=AutomationLane.from_pairs([(0.0, -6.0), (2.0, -6.0)]))
     session.add_automation("bass.fx:0.feedback", AutomationLane.from_pairs([(0.0, 0.4), (2.0, 0.4)]))
-    session.modulate(bus="music", target="pan", source=LFO("tri", rate_hz=1.0), depth=0.25)
+    session.add_modulation(bus="music", param="pan", source=LFO("tri", rate_hz=1.0), depth=0.25)
     with pytest.raises(ValueError):
         session.add_modulation("bass.pan")
     with pytest.raises(ValueError):
@@ -413,8 +422,8 @@ def test_bus_dag_cycle_detection_validation_and_render(tmp_path: Path) -> None:
 
     # Valid 3-tier DAG: track kick -> drums bus -> all_music bus -> master.
     session = Session(bpm=120.0, bars=1.0)
-    session.add_bus("drums", gain_db=-1.0)
-    session.add_bus("all_music", output_bus="master", gain_db=-1.5)
+    session.add_bus("drums", fader_db=-1.0)
+    session.add_bus("all_music", output_bus="master", fader_db=-1.5)
     session.buses["drums"].output_bus = "all_music"
     session.add_track("kick", _sine_buffer(80.0, 1.0, 0.5), bus="drums")
     session.add_track("guitar", _sine_buffer(330.0, 1.0, 0.25), bus="all_music")
@@ -427,7 +436,7 @@ def test_bus_dag_cycle_detection_validation_and_render(tmp_path: Path) -> None:
     assert np.all(np.isfinite(bundle.mix.data))
     # The downstream all_music bus includes the upstream drums submix.
     control = Session(bpm=120.0, bars=1.0)
-    control.add_bus("all_music", output_bus="master", gain_db=-1.5)
+    control.add_bus("all_music", output_bus="master", fader_db=-1.5)
     control.add_track("guitar", _sine_buffer(330.0, 1.0, 0.25), bus="all_music")
     control_bundle = control.render(tmp_path / "dag_control", save_bus_stems=True)
     assert not np.allclose(
@@ -1096,7 +1105,7 @@ def test_phase2_red_team_regressions(tmp_path: Path) -> None:
         cyc.render(tmp_path / "mod_send_cycle")
 
     # 8. OpenAIR curated IR registry is registered on-demand (no auto-download) and exposes ensure_ir().
-    from vibewhl import IR_REGISTRY, ensure_ir, list_soundbanks
+    from vibewhl.assets import IR_REGISTRY, ensure_ir, list_soundbanks
 
     assert "openair-york-minster" in IR_REGISTRY
     assert "openair-usina-symphony" in IR_REGISTRY
@@ -1266,7 +1275,7 @@ def test_legacy_pre_insert_gain_preserved_with_nonlinear_fx(tmp_path: Path) -> N
     fx = FXChain().waveshaper(drive=0.5, mode="hard", mix=1.0)
 
     sess = Session(bpm=120.0, bars=0.25)
-    sess.add_track("legacy", const_half, gain_db=-12.0, fx=fx)
+    sess.add_track("legacy", const_half, trim_db=-12.0, fx=fx)
     bundle = sess.render(tmp_path / "pre_insert_gain", target_lufs=-14.0)
     stem = bundle.stems["legacy"]
     expected_pre = 0.5 * (10.0 ** (-12.0 / 20.0)) * 5.0

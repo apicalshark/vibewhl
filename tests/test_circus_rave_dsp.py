@@ -7,7 +7,6 @@ import pyloudnorm as pyln
 import pytest
 
 from vibewhl import (
-    FOLEY_PRESETS,
     SAMPLE_RATE,
     AudioBuffer,
     AutomationLane,
@@ -16,15 +15,13 @@ from vibewhl import (
     SFZInstrument,
     Synth,
     Timeline,
-    get_starter_sfz,
     master_bus,
     measure_true_peak_dbtp,
-    quiz_wrong,
-    render_drum_preset,
-    render_foley,
-    slide_whistle,
-    synth_hardcore_kick,
 )
+from vibewhl.assets import get_starter_sfz
+from vibewhl.foley import FOLEY_PRESETS, quiz_wrong, render_foley, slide_whistle
+from vibewhl.genres import synth_hardcore_kick
+from vibewhl.instruments.drum_kit import render_drum_preset
 
 NEW_SYNTH_PRESETS = [
     "hyper_supersaw",

@@ -14,8 +14,6 @@ from vibewhl import (
     AudioBuffer,
     CCEvent,
     Key,
-    MidiFXChain,
-    MidiFXStage,
     NoteEvent,
     Pattern,
     PatternClip,
@@ -23,11 +21,10 @@ from vibewhl import (
     Session,
     Synth,
     Timeline,
-    chop_notes,
-    flam_notes,
-    humanize_notes,
 )
+from vibewhl.core.midi_fx import MidiFXChain, MidiFXStage
 from vibewhl.core.playlist import expand_pattern_clip
+from vibewhl.core.workflow import chop_notes, flam_notes
 from vibewhl.instruments import studio as studio_mod
 
 
@@ -72,10 +69,12 @@ class _RecordingInstrument:
 
 
 def test_public_exports_and_studio_deduplication() -> None:
-    assert hasattr(vibewhl, "MidiFXChain")
-    assert hasattr(vibewhl, "MidiFXStage")
     assert hasattr(vibewhl.core, "MidiFXChain")
     assert hasattr(vibewhl.fx, "MidiFXChain")
+    with pytest.warns(DeprecationWarning, match=r"vibewhl\.core\.midi_fx"):
+        assert hasattr(vibewhl, "MidiFXChain")
+    with pytest.warns(DeprecationWarning, match=r"vibewhl\.core\.midi_fx"):
+        assert hasattr(vibewhl, "MidiFXStage")
     assert not hasattr(studio_mod, "_humanize_notes")
 
 
@@ -159,8 +158,9 @@ def test_builtin_chord_generator_scale_velocity_length_probability_chop_flam_hum
     assert MidiFXChain().note_flam(offset_beats=0.05, grace_velocity_scale=0.6).process_notes(base) == flam_notes(
         base, offset_beats=0.05, grace_velocity_scale=0.6
     )
-    assert MidiFXChain().humanizer(timing_beats=0.01, velocity_range=6, seed=7).process_notes(base) == humanize_notes(
-        base, timing_beats=0.01, velocity_range=6, seed=7
+    assert (
+        MidiFXChain().humanizer(timing_beats=0.01, velocity_range=6, seed=7).process_notes(base)
+        == Pattern(notes=base).humanize(timing_beats=0.01, velocity_range=6, seed=7).notes
     )
 
 

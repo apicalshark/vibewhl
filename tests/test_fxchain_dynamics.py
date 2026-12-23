@@ -5,17 +5,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from vibewhl import (
-    SAMPLE_RATE,
-    AudioBuffer,
-    FXChain,
-    MultibandBand,
-    effect_catalog,
-    measure_true_peak_dbtp,
-    multiband_compressor,
-    soft_clipper,
-)
-from vibewhl.fx.effects import lomm
+from vibewhl import SAMPLE_RATE, AudioBuffer, FXChain, measure_true_peak_dbtp
+from vibewhl.core.catalog import effect_catalog
+from vibewhl.fx.effects import MultibandBand, lomm, multiband_compressor, soft_clipper
 
 
 def _band_rms_db(x: np.ndarray, f_lo: float, f_hi: float) -> float:

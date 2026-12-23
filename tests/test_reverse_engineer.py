@@ -8,13 +8,8 @@ import numpy as np
 import pytest
 from scipy import optimize, signal, sparse
 
-from vibewhl import (
-    SAMPLE_RATE,
-    AudioBuffer,
-    mrstft_mel_loss,
-    reverse_engineer_mix,
-    stereo_metrics,
-)
+from vibewhl import SAMPLE_RATE, AudioBuffer
+from vibewhl.analysis import mrstft_mel_loss, reverse_engineer_mix, stereo_metrics
 from vibewhl.core import reverse_engineer as re_mod
 
 

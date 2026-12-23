@@ -19,13 +19,12 @@ from typing import TYPE_CHECKING, Annotated, Any
 import numpy as np
 import soundfile as sf
 
-from vibewhl.core._biquad import _rbj_section_coeffs, coeffs_to_sos, rbj_biquad_coeffs
+from vibewhl.core._biquad import coeffs_to_sos, rbj_biquad_coeffs
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import rbj_section_coeffs as _rbj_section_coeffs
 from vibewhl.core.dsp import timevarying_biquad_run as _timevarying_biquad_run
 from vibewhl.core.params import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
-from vibewhl.core.dsp import timevarying_biquad_run as _timevarying_biquad_run
 from vibewhl.instruments._tuning import resolve_note_hz
 from vibewhl.instruments.protocol import (
     ExpressiveInstrumentMixin,

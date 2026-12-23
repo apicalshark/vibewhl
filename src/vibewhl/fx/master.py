@@ -306,6 +306,7 @@ def _master_bus_with_true_peak(
     max_iters: Annotated[int, Param(min=1, unit="iters", description="Maximum loudness solver iterations")] = 16,
     look: str | MasterLook | FXChain | None = None,
     master_chain: FXChain | None = None,
+    warn_on_tolerance_miss: bool = False,
     warning_stacklevel: int = 2,
 ) -> tuple[AudioBuffer, float | None]:
     """Master `buf` and also return the final verified true peak in dBTP (or None for silence)."""
@@ -681,13 +682,14 @@ def _master_bus_with_true_peak(
                     final_tp = r_final_tp
 
     if best_err > tolerance_lufs:
-        warnings.warn(
+        msg = (
             f"master_bus could not reach target {target_lufs} LUFS within {tolerance_lufs} LU "
             f"(best err {best_err:.2f} LU) under ceiling {ceiling_dbtp} dBTP; "
-            "returning closest achievable result",
-            UserWarning,
-            stacklevel=warning_stacklevel,
+            "returning closest achievable result"
         )
+        logger.debug("%s", msg)
+        if warn_on_tolerance_miss:
+            warnings.warn(msg, UserWarning, stacklevel=warning_stacklevel)
     return best_buf, float(final_tp)
 
 
@@ -700,6 +702,7 @@ def master_bus(
     max_iters: Annotated[int, Param(min=1, unit="iters", description="Maximum loudness solver iterations")] = 16,
     look: str | MasterLook | FXChain | None = None,
     master_chain: FXChain | None = None,
+    warn_on_tolerance_miss: bool = False,
 ) -> AudioBuffer:
     """Master `buf` to `target_lufs` (±tolerance) while strictly enforcing `<= ceiling_dbtp`.
 
@@ -716,6 +719,7 @@ def master_bus(
         max_iters=max_iters,
         look=look,
         master_chain=master_chain,
+        warn_on_tolerance_miss=warn_on_tolerance_miss,
         warning_stacklevel=3,
     )
     return mastered

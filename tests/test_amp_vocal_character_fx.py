@@ -7,7 +7,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import soxr
 from scipy import signal
 
 import vibewhl
@@ -739,7 +738,6 @@ def test_fxchain_user_scenarios_and_catalog_exports() -> None:
     )
     cat = effect_catalog()
     for name in expected_names:
-        assert hasattr(vibewhl, name)
         assert hasattr(vibewhl.fx, name)
         assert name in cat
     assert CABINET_PRESETS == ("1x12_open", "2x12_combo", "4x12_vintage", "8x10_bass")

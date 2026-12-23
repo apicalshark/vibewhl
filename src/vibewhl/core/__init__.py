@@ -306,7 +306,6 @@ _LAZY_IMPORTS: dict[str, str] = {
     'PitchBendEvent': 'vibewhl.core.timeline',
     'Timeline': 'vibewhl.core.timeline',
     'PreviewResult': 'vibewhl.core.session',
-    'VCAGroup': 'vibewhl.core.session',
     'ValidationIssue': 'vibewhl.core.validation',
     'ValidationReport': 'vibewhl.core.validation',
     'VALID_WARP_MODES': 'vibewhl.core.warp',

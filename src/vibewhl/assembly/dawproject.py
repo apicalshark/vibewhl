@@ -298,11 +298,11 @@ def _xml_to_bytes(root: ET.Element) -> bytes:
 
 
 def _get_package_version() -> str:
-    try:
-        from importlib.metadata import version
+    from importlib.metadata import PackageNotFoundError, version
 
+    try:
         return version("vibewhl")
-    except Exception:
+    except PackageNotFoundError:
         return "0.3.1"
 
 

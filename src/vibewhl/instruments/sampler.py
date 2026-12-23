@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any
 
 import librosa  # noqa: F401  # ADR 0005: loaded after vibewhl.__init__ imports dawdreamer
 import numpy as np
@@ -46,9 +46,6 @@ if TYPE_CHECKING:
     from vibewhl.core.pattern import Pattern
     from vibewhl.core.presets import Preset
     from vibewhl.theory.groove import GrooveTemplate
-
-WarpMode = Literal["beats", "tones", "texture", "complex", "repitch"]
-VALID_WARP_MODES: tuple[str, ...] = ("beats", "tones", "texture", "complex", "repitch")
 
 _RUBBERBAND_WARP_PRESETS: dict[str, dict[str, Any]] = {
     "beats": {

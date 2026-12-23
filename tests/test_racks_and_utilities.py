@@ -5,14 +5,12 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from vibewhl import (
-    SAMPLE_RATE,
-    AudioBuffer,
+from vibewhl import SAMPLE_RATE, AudioBuffer, FXChain
+from vibewhl.core.catalog import effect_catalog
+from vibewhl.fx.racks import (
     FrequencySplitFX,
-    FXChain,
     MidSideFX,
     channel_utility,
-    effect_catalog,
     haas_delay,
     mid_side_eq,
     multiband_imager,
@@ -405,8 +403,8 @@ def test_new_stages_fxchain_stage_controls_and_catalog() -> None:
     chain.set_stage_param(1, "gain", -6.0)
     assert chain[1].get_param("gain_db") == -6.0
 
-    chain.set_stage_enabled(0, False)
-    chain.set_stage_enabled(1, False)
+    chain.set_enabled(0, False)
+    chain.set_enabled(1, False)
     assert np.array_equal(chain.process(buf).data, buf.data)
 
     # stage_mix=0.0 bypasses stage cleanly

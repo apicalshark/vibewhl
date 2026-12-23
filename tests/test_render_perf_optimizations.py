@@ -13,18 +13,11 @@ from typing import Any
 import numpy as np
 import pytest
 
-from vibewhl import (
-    SAMPLE_RATE,
-    AudioAnalyzer,
-    AudioBuffer,
-    EnvelopeFollower,
-    FXChain,
-    ModulationRoute,
-    Session,
-    analyze_audio,
-)
+from vibewhl import SAMPLE_RATE, AudioBuffer, FXChain, ModulationRoute, Session
+from vibewhl.analysis import AudioAnalyzer, analyze_audio
 from vibewhl.core import analysis as analysis_mod
 from vibewhl.core.automation import AutomationLane, AutomationPoint
+from vibewhl.core.modulation import EnvelopeFollower
 
 
 def _sine(freq_hz: float, duration_sec: float, amp: float = 0.25) -> AudioBuffer:
@@ -69,9 +62,14 @@ def test_audio_buffer_pad_or_trim_preserves_caller_array_and_readonly_zero_copy(
 
 
 def test_audio_buffer_apply_gain_db_catches_float32_overflow() -> None:
+    import warnings
+
     huge = AudioBuffer(np.full((2, 16), 1e35, dtype=np.float32))
-    with pytest.raises(ValueError, match="NaN or Inf"):
-        huge.apply_gain_db(120.0)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        with pytest.raises(ValueError, match="NaN or Inf"):
+            huge.apply_gain_db(120.0)
+    assert caught == []
 
 
 def test_audio_buffer_apply_gain_db_overflow_and_nan_emit_no_runtime_warning() -> None:

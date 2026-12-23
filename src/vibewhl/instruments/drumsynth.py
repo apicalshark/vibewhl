@@ -12,7 +12,6 @@ from typing import Annotated, Any
 import numpy as np
 import soxr
 
-from vibewhl.core._biquad import _rbj_section_coeffs
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import rbj_section_coeffs as _rbj_section_coeffs
 from vibewhl.core.dsp import timevarying_biquad_run as _timevarying_biquad_run
