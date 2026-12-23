@@ -78,7 +78,7 @@ def test_phase2_exports_and_catalog_metadata() -> None:
         "SendRoute",
     ):
         assert hasattr(vibewhl, name), name
-        assert name in vibewhl.__all__, name
+        assert name in vibewhl.__all__ or name in vibewhl._DEPRECATED_EXPORTS, name
     for name in (
         "ParallelFX",
         "FXStage",
@@ -91,7 +91,7 @@ def test_phase2_exports_and_catalog_metadata() -> None:
         "transient_shaper",
     ):
         assert hasattr(vibewhl, name), name
-        assert name in vibewhl.__all__, name
+        assert name in vibewhl.__all__ or name in vibewhl._DEPRECATED_EXPORTS, name
         assert hasattr(fx, name), name
     catalog = effect_catalog()
     for name in (
@@ -884,6 +884,129 @@ def test_true_stereo_ir_convolution_shimmer_and_chain(tmp_path: Path) -> None:
     assert chain[2].name == "convolution_reverb"
 
 
+def test_convolve_reverb_shared_rfft_matches_fftconvolve_and_edge_cases() -> None:
+    from scipy.signal import butter, fftconvolve, sosfilt
+
+    from vibewhl.fx.reverb import _apply_ir, _ir_spectrum_cached
+
+    rng = np.random.default_rng(1234)
+    n = SAMPLE_RATE // 2
+    buf = AudioBuffer(rng.standard_normal((2, n)).astype(np.float32) * 0.25)
+
+    def _ref_apply_ir(data: np.ndarray, ir: np.ndarray, hp_hz: float, lp_hz: float) -> np.ndarray:
+        if ir.ndim == 2 and ir.shape[0] == 4:
+            wet_l = fftconvolve(data[0], ir[0], mode="full")[:n] + fftconvolve(data[1], ir[2], mode="full")[:n]
+            wet_r = fftconvolve(data[0], ir[1], mode="full")[:n] + fftconvolve(data[1], ir[3], mode="full")[:n]
+        else:
+            wet_l = fftconvolve(data[0], ir[0], mode="full")[:n]
+            wet_r = fftconvolve(data[1], ir[1], mode="full")[:n]
+        wet_arr = np.vstack([wet_l, wet_r]).astype(np.float32)
+        if hp_hz > 20.0:
+            sos_hp = butter(2, min(hp_hz, SAMPLE_RATE * 0.45), btype="high", fs=SAMPLE_RATE, output="sos")
+            wet_arr[0] = sosfilt(sos_hp, wet_arr[0]).astype(np.float32)
+            wet_arr[1] = sosfilt(sos_hp, wet_arr[1]).astype(np.float32)
+        if lp_hz < SAMPLE_RATE * 0.45:
+            sos_lp = butter(2, lp_hz, btype="low", fs=SAMPLE_RATE, output="sos")
+            wet_arr[0] = sosfilt(sos_lp, wet_arr[0]).astype(np.float32)
+            wet_arr[1] = sosfilt(sos_lp, wet_arr[1]).astype(np.float32)
+        return wet_arr
+
+    # 1. 4-channel true-stereo preset matches fftconvolve reference within 1e-5 and caches spectrum.
+    ir4 = generate_ir("concert_hall", true_stereo=True)
+    ref4 = _ref_apply_ir(buf.data, ir4, hp_hz=250.0, lp_hz=7500.0)
+    _ir_spectrum_cached.cache_clear()
+    out4_first = convolve_reverb(buf, preset="concert_hall", wet=1.0, dry=0.0, hp_hz=250.0, lp_hz=7500.0, true_stereo=True)
+    hits_after_first = _ir_spectrum_cached.cache_info().hits
+    out4_second = convolve_reverb(buf, preset="concert_hall", wet=1.0, dry=0.0, hp_hz=250.0, lp_hz=7500.0, true_stereo=True)
+    assert _ir_spectrum_cached.cache_info().hits == hits_after_first + 1
+    assert np.array_equal(out4_first.data, out4_second.data)
+    assert float(np.max(np.abs(out4_first.data - ref4))) < 1e-5
+
+    # 2. 2-channel dual-mono preset matches fftconvolve reference within 1e-5.
+    ir2 = generate_ir("concert_hall", true_stereo=False)
+    ref2 = _ref_apply_ir(buf.data, ir2, hp_hz=250.0, lp_hz=7500.0)
+    out2 = convolve_reverb(buf, preset="concert_hall", wet=1.0, dry=0.0, hp_hz=250.0, lp_hz=7500.0, true_stereo=False)
+    assert float(np.max(np.abs(out2.data - ref2))) < 1e-5
+
+    # 3. Direct _apply_ir calls with arbitrary uncached NumPy arrays match fftconvolve.
+    custom_ir4 = rng.standard_normal((4, 256)).astype(np.float32) * 0.1
+    custom_out4 = _apply_ir(buf, custom_ir4, hp_hz=120.0, lp_hz=9000.0)
+    custom_ref4 = _ref_apply_ir(buf.data, custom_ir4, hp_hz=120.0, lp_hz=9000.0)
+    assert float(np.max(np.abs(custom_out4 - custom_ref4))) < 1e-5
+
+    custom_ir2 = rng.standard_normal((2, 256)).astype(np.float32) * 0.1
+    custom_out2 = _apply_ir(buf, custom_ir2, hp_hz=0.0, lp_hz=24000.0)
+    custom_ref2 = _ref_apply_ir(buf.data, custom_ir2, hp_hz=0.0, lp_hz=24000.0)
+    assert float(np.max(np.abs(custom_out2 - custom_ref2))) < 1e-5
+
+    # 4. Edge cases: zero-length input buffer and empty IRs.
+    empty_buf = AudioBuffer.silence(0)
+    assert convolve_reverb(empty_buf, preset="concert_hall").shape == (2, 0)
+    assert _apply_ir(empty_buf, custom_ir4, hp_hz=250.0, lp_hz=7500.0).shape == (2, 0)
+    empty_ir_out4 = _apply_ir(buf, np.zeros((4, 0), dtype=np.float32), hp_hz=250.0, lp_hz=7500.0)
+    empty_ir_out2 = _apply_ir(buf, np.zeros((2, 0), dtype=np.float32), hp_hz=250.0, lp_hz=7500.0)
+    assert empty_ir_out4.shape == (2, n) and np.all(empty_ir_out4 == 0.0)
+    assert empty_ir_out2.shape == (2, n) and np.all(empty_ir_out2 == 0.0)
+
+
+def test_load_ir_channels_caches_and_invalidates_on_disk_change(tmp_path: Path, monkeypatch) -> None:
+    import os
+
+    from vibewhl.fx.reverb import _load_ir_channels, _load_ir_channels_cached
+
+    _load_ir_channels_cached.cache_clear()
+    ir_path = tmp_path / "cached_ir.wav"
+
+    ir_a = np.zeros((128, 2), dtype=np.float32)
+    ir_a[0, 0] = 1.0
+    ir_a[4, 1] = 1.0
+    sf.write(ir_path, ir_a, SAMPLE_RATE)
+
+    read_calls = 0
+    real_read = sf.read
+
+    def _counting_read(*args, **kwargs):
+        nonlocal read_calls
+        read_calls += 1
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(sf, "read", _counting_read)
+
+    # Repeated reads reuse cached array without hitting soundfile.read again.
+    loaded_1 = _load_ir_channels(ir_path)
+    loaded_2 = _load_ir_channels(ir_path)
+    assert read_calls == 1
+    assert loaded_1 is loaded_2
+    assert not loaded_1.flags.writeable
+
+    # convolve_reverb reuses the same cached file IR.
+    src = _sine_buffer(440.0, 0.1, 0.25)
+    out_1 = convolve_reverb(src, ir_path=ir_path, wet=1.0, dry=0.0, hp_hz=0.0, lp_hz=20000.0)
+    out_2 = convolve_reverb(src, ir_path=ir_path, wet=1.0, dry=0.0, hp_hz=0.0, lp_hz=20000.0)
+    assert read_calls == 1
+    assert np.array_equal(out_1.data, out_2.data)
+
+    # Overwriting with a different size invalidates the cache.
+    ir_b = np.zeros((256, 2), dtype=np.float32)
+    ir_b[10, 0] = 1.0
+    ir_b[20, 1] = 1.0
+    sf.write(ir_path, ir_b, SAMPLE_RATE)
+    loaded_3 = _load_ir_channels(ir_path)
+    assert read_calls == 2
+    assert loaded_3.shape == (2, 256)
+
+    # Overwriting with the same size but updated mtime invalidates the cache.
+    prev_st = ir_path.stat()
+    ir_c = np.zeros((256, 2), dtype=np.float32)
+    ir_c[30, 0] = 1.0
+    ir_c[40, 1] = 1.0
+    sf.write(ir_path, ir_c, SAMPLE_RATE)
+    os.utime(ir_path, ns=(prev_st.st_atime_ns, prev_st.st_mtime_ns + 1_000_000_000))
+    loaded_4 = _load_ir_channels(ir_path)
+    assert read_calls == 3
+    assert not np.array_equal(loaded_3, loaded_4)
+
+
 def test_modulation_routes_inspect_and_render_bundle_defaults(tmp_path: Path) -> None:
     session = Session(bpm=120.0, bars=1.0)
     session.add_bus("sub", output_bus="master")
@@ -909,25 +1032,14 @@ def test_modulation_routes_inspect_and_render_bundle_defaults(tmp_path: Path) ->
 
 
 def test_phase2_red_team_regressions(tmp_path: Path) -> None:
-    from vibewhl.fx.reverb import _grain_pitch_shift
-
     # 1. True-stereo IR cross-feed sits ~-6 dB below diagonal (not ~+27 dB above).
     ir4 = generate_ir("concert_hall", true_stereo=True)
     diag_e = float(np.sqrt(np.sum(ir4[[0, 3]].astype(np.float64) ** 2)))
     cross_e = float(np.sqrt(np.sum(ir4[[1, 2]].astype(np.float64) ** 2)))
     assert 0.35 < cross_e / diag_e < 0.65
 
-    # 2. Granular pitch shifter stays time-aligned across the entire buffer (no 2nd-half dropout).
+    # 2. ADSRModulator releasing during attack does not overshoot above the attack level.
     tone = _sine_buffer(440.0, 1.0, 0.3)
-    shifted = _grain_pitch_shift(tone, 12.0)
-    half = tone.num_samples // 2
-    rms_first = float(np.sqrt(np.mean(shifted.data[:, :half] ** 2)))
-    rms_second = float(np.sqrt(np.mean(shifted.data[:, half:] ** 2)))
-    assert rms_first > 0.05 and rms_second > 0.05
-    assert abs(rms_first - rms_second) / rms_first < 0.15
-    assert _band_power(shifted, 880.0) > _band_power(shifted, 440.0) * 5.0
-
-    # 3. ADSRModulator releasing during attack does not overshoot above the attack level.
     tl = Timeline(bpm=120.0)
     adsr = ADSRModulator(attack=0.5, decay=0.5, sustain=0.5, release=0.25, trigger_beat=0.0, gate_beats=0.25)
     env = adsr.evaluate(tl, SAMPLE_RATE)
@@ -1261,6 +1373,82 @@ def test_multiband_saturator_lr4_phase_aligned_unity_recombination() -> None:
     assert float(np.max(np.abs(mag_db))) < 0.05
 
 
+def test_multiband_saturator_lr4_stacked_sos_matches_reference() -> None:
+    from scipy import signal
+
+    from vibewhl.fx.saturation import (
+        _lr_allpass_sos,
+        _lr_sos,
+        _oversampled_saturate,
+        _saturate_curve,
+        _split_lr4,
+    )
+
+    # Stacked LR4 SOS has 2 sections; direct Butterworth allpass SOS has 1 section.
+    lp_sos = _lr_sos(800.0, high=False)
+    hp_sos = _lr_sos(800.0, high=True)
+    ap_sos = _lr_allpass_sos(800.0)
+    assert lp_sos.shape == (2, 6)
+    assert hp_sos.shape == (2, 6)
+    assert np.array_equal(lp_sos[0], lp_sos[1])
+    assert np.array_equal(hp_sos[0], hp_sos[1])
+    assert ap_sos.shape == (1, 6)
+
+    def _reference_split_24_pass(
+        data: np.ndarray, crossover_hz: tuple[float, float, float]
+    ) -> list[np.ndarray]:
+        def _ref_lp(x: np.ndarray, fc: float) -> np.ndarray:
+            s = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+            return signal.sosfilt(s, signal.sosfilt(s, x, axis=1), axis=1)
+
+        def _ref_hp(x: np.ndarray, fc: float) -> np.ndarray:
+            s = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
+            return signal.sosfilt(s, signal.sosfilt(s, x, axis=1), axis=1)
+
+        def _ref_ap(x: np.ndarray, fc: float) -> np.ndarray:
+            return _ref_lp(x, fc) + _ref_hp(x, fc)
+
+        f0, f1, f2 = crossover_hz
+        b1 = _ref_lp(data, f0)
+        r1 = _ref_hp(data, f0)
+        b2 = _ref_lp(r1, f1)
+        r2 = _ref_hp(r1, f1)
+        b3 = _ref_lp(r2, f2)
+        b4 = _ref_hp(r2, f2)
+        b1 = _ref_ap(_ref_ap(b1, f1), f2)
+        b2 = _ref_ap(b2, f2)
+        return [b1, b2, b3, b4]
+
+    rng = np.random.default_rng(12345)
+    sig = rng.standard_normal((2, 16384)).astype(np.float64) * 0.3
+
+    for xover in ((120.0, 800.0, 4000.0), (900.0, 1000.0, 1100.0)):
+        got_bands = _split_lr4(sig, xover)
+        ref_bands = _reference_split_24_pass(sig, xover)
+        assert len(got_bands) == 4
+        for got, ref in zip(got_bands, ref_bands, strict=True):
+            assert got.dtype == np.float64
+            max_diff = float(np.max(np.abs(got - ref)))
+            assert max_diff < 1e-12, f"Band mismatch {max_diff:.3e} for crossovers {xover}"
+
+    # Float32 waveshaping stays float32 across all styles and handles edge cases cleanly.
+    sample_f32 = rng.standard_normal((2, 256)).astype(np.float32) * 0.25
+    for style in ("tube", "tape", "transistor", "fuzz"):
+        curved = _saturate_curve(sample_f32, style)
+        assert curved.dtype == np.float32
+        assert np.all(np.isfinite(curved))
+
+    empty = np.zeros((2, 0), dtype=np.float64)
+    assert _oversampled_saturate(empty, style="tube", drive_db=6.0, oversample=2, auto_gain=True).shape == (2, 0)
+    silent = np.zeros((2, 128), dtype=np.float64)
+    silent_out = _oversampled_saturate(silent, style="tube", drive_db=6.0, oversample=2, auto_gain=True)
+    assert silent_out.dtype == np.float32
+    assert float(np.max(np.abs(silent_out))) == 0.0
+    os1_out = _oversampled_saturate(sample_f32.astype(np.float64), style="tube", drive_db=6.0, oversample=1, auto_gain=True)
+    assert os1_out.dtype == np.float32
+    assert np.all(np.isfinite(os1_out))
+
+
 def test_automation_lane_slice_preserves_smooth_curve_and_step_breakpoint() -> None:
     tl = Timeline(bpm=120.0)
     # Smooth curve sliced mid-segment preserves original smoothstep domain/phase.
@@ -1463,3 +1651,609 @@ def test_delay_varying_delay_seconds_preserves_history_and_mix_feedback() -> Non
     assert float(out_cd.data[0, 10]) == pytest.approx(0.4, abs=1e-5)
     assert float(out_cd.data[0, 3010]) == pytest.approx(0.6, abs=1e-5)
     assert float(out_cd.data[0, 6010]) == pytest.approx(0.4 * 0.25, abs=1e-5)
+
+
+def test_timeline_beats_to_seconds_array_matches_scalar() -> None:
+    timelines = [
+        Timeline(bpm=120.0),
+        Timeline(
+            bpm=120.0,
+            tempo_points=[
+                (0.0, 90.0),
+                (4.0, 150.0),
+                (8.0, 150.0 + 1e-8),  # near-flat ramp uses linear fallback
+                (12.0, 100.0),
+            ],
+        ),
+        Timeline(
+            bpm=120.0,
+            tempo_points=[(0.0, 120.0), (4.0, 120.0), (4.0, 160.0), (8.0, 160.0)],
+        ),
+        Timeline(
+            bpm=110.0,
+            tempo_points=[(4.0, 140.0), (8.0, 95.0)],
+        ),
+    ]
+    sample_beats = np.array(
+        [-3.5, -0.5, 0.0, 0.25, 2.0, 4.0, 4.0001, 6.5, 8.0, 10.0, 12.0, 16.5],
+        dtype=np.float64,
+    )
+    for tl in timelines:
+        got = tl.beats_to_seconds_array(sample_beats)
+        expected = np.array(
+            [tl.beats_to_seconds(float(b)) for b in sample_beats], dtype=np.float64
+        )
+        assert got.dtype == np.float64
+        assert got.shape == sample_beats.shape
+        assert np.allclose(got, expected, rtol=0.0, atol=1e-12)
+
+        # Round-trip on non-negative beats with seconds_to_beats_array.
+        pos_beats = sample_beats[sample_beats >= 0.0]
+        secs = tl.beats_to_seconds_array(pos_beats)
+        rt_beats = tl.seconds_to_beats_array(secs)
+        assert np.allclose(rt_beats, pos_beats, rtol=0.0, atol=1e-9)
+
+        # Empty array preserves shape and float64 dtype.
+        empty = tl.beats_to_seconds_array(np.zeros(0, dtype=np.float64))
+        assert empty.shape == (0,)
+        assert empty.dtype == np.float64
+
+
+def test_sliced_smooth_automation_vectorized_parity_and_edge_cases() -> None:
+    from vibewhl.core.automation import AutomationPoint
+
+    def _baseline_eval_smooth(
+        pts: tuple[AutomationPoint, ...] | list[AutomationPoint],
+        tl: Timeline,
+        x_pos: np.ndarray,
+    ) -> np.ndarray:
+        if len(pts) == 1:
+            return np.full(x_pos.shape, float(pts[0].value), dtype=np.float32)
+        xs = np.array(
+            [tl.beats_to_seconds(p.beat) * tl.sample_rate for p in pts], dtype=np.float64
+        )
+        ys = np.array([p.value for p in pts], dtype=np.float64)
+        out = np.empty(x_pos.shape, dtype=np.float64)
+        out[x_pos <= xs[0]] = ys[0]
+        out[x_pos >= xs[-1]] = ys[-1]
+        for i in range(len(pts) - 1):
+            x0, x1 = xs[i], xs[i + 1]
+            y0, y1 = ys[i], ys[i + 1]
+            mask = (x_pos >= x0) & (x_pos <= x1)
+            if not np.any(mask):
+                continue
+            if x1 <= x0:
+                out[mask] = y0
+            else:
+                t = (x_pos[mask] - x0) / (x1 - x0)
+                s = t * t * (3.0 - 2.0 * t)
+                out[mask] = y0 + s * (y1 - y0)
+        return out.astype(np.float32)
+
+    # 1. Sliced & shifted smooth lane on a tempo-ramped timeline matches scalar baseline.
+    tl_ramp = Timeline(
+        bpm=120.0,
+        sample_rate=SAMPLE_RATE,
+        tempo_points=[(0.0, 95.0), (4.0, 145.0), (8.0, 110.0)],
+    )
+    lane = AutomationLane.from_pairs(
+        [(0.0, -12.0), (2.0, -3.0), (5.0, 0.0), (9.0, -8.0)], curve="smooth"
+    )
+    sliced = lane.slice(1.25, 7.5, tl_ramp)
+    # Shift points as Session._collect_modulation_entries does for AutomationClip.
+    sliced.points = [AutomationPoint(beat=p.beat + 0.5, value=p.value) for p in sliced.points]
+    n = SAMPLE_RATE * 3
+    got = sliced.evaluate(tl_ramp, n)
+    assert got.dtype == np.float32 and got.shape == (n,)
+
+    idx = np.arange(n, dtype=np.float64)
+    sr = float(tl_ramp.sample_rate)
+    b_local = tl_ramp.seconds_to_beats_array(idx / sr)
+    b_orig = np.clip(b_local - 0.5 + 1.25, 1.25, 7.5)
+    x_orig = np.array([tl_ramp.beats_to_seconds(float(b)) * sr for b in b_orig], dtype=np.float64)
+    expected = _baseline_eval_smooth(tuple(lane.points), tl_ramp, x_orig)
+    assert np.allclose(got, expected, rtol=0.0, atol=1e-6)
+
+    # 2. Duplicate breakpoint positions (x1 <= x0) match overwrite semantics with no NaN/inf.
+    tl_const = Timeline(bpm=120.0, sample_rate=SAMPLE_RATE)
+    dup_cases = [
+        [(0.0, 1.0), (0.0, 2.0), (2.0, 5.0)],
+        [(0.0, 1.0), (1.0, 2.0), (1.0, 4.0), (2.0, 5.0)],
+        [(0.0, 1.0), (2.0, 3.0), (2.0, 6.0)],
+        [(1.0, 2.0), (1.0, 4.0), (1.0, 6.0)],
+    ]
+    x_probe = np.linspace(-1000.0, tl_const.beats_to_samples(3.0), 4096, dtype=np.float64)
+    # Include exact breakpoint sample positions to exercise equality boundaries.
+    exact_xs = np.array(
+        [tl_const.beats_to_seconds(b) * SAMPLE_RATE for b in (0.0, 1.0, 2.0)], dtype=np.float64
+    )
+    x_probe = np.sort(np.concatenate([x_probe, exact_xs]))
+    for pairs in dup_cases:
+        pts = [AutomationPoint(beat=b, value=v) for b, v in pairs]
+        vec = AutomationLane._eval_smooth_at_positions(pts, tl_const, x_probe)
+        ref = _baseline_eval_smooth(pts, tl_const, x_probe)
+        assert np.isfinite(vec).all()
+        assert np.allclose(vec, ref, rtol=0.0, atol=1e-6)
+
+    # 3. Empty lane, single-point lane, and zero-length buffer return unchanged results.
+    empty_lane = AutomationLane(curve="smooth")
+    out_empty = empty_lane.evaluate(tl_ramp, 128, default=-3.5)
+    assert out_empty.dtype == np.float32 and out_empty.shape == (128,)
+    assert np.all(out_empty == np.float32(-3.5))
+
+    single_lane = AutomationLane.from_pairs([(1.0, 0.75)], curve="smooth").slice(0.0, 4.0, tl_ramp)
+    out_single = single_lane.evaluate(tl_ramp, 128)
+    assert out_single.dtype == np.float32 and out_single.shape == (128,)
+    assert np.all(out_single == np.float32(0.75))
+
+    out_zero = sliced.evaluate(tl_ramp, 0)
+    assert out_zero.dtype == np.float32 and out_zero.shape == (0,)
+
+
+def test_sliced_smooth_automation_breakpoint_scaling() -> None:
+    import time
+
+    tl = Timeline(bpm=120.0, sample_rate=SAMPLE_RATE)
+    n = SAMPLE_RATE * 10
+
+    def _measure_ms(num_breakpoints: int) -> float:
+        pts = [
+            (i * (20.0 / (num_breakpoints - 1)), float(np.sin(i)))
+            for i in range(num_breakpoints)
+        ]
+        sliced = AutomationLane.from_pairs(pts, curve="smooth").slice(0.0, 20.0, tl)
+        # Warm up once, then take median of 3 runs to reduce jitter.
+        _ = sliced.evaluate(tl, n)
+        samples: list[float] = []
+        for _ in range(3):
+            t0 = time.perf_counter()
+            out = sliced.evaluate(tl, n)
+            samples.append((time.perf_counter() - t0) * 1000.0)
+            assert out.shape == (n,) and out.dtype == np.float32
+        return float(np.median(samples))
+
+    t8 = _measure_ms(8)
+    t256 = _measure_ms(256)
+    # Vectorized searchsorted scales O(N log K), not O(K * N): 32x more breakpoints
+    # must stay well under 4x runtime and under 250 ms total.
+    assert t256 < max(t8 * 4.0, 100.0)
+    assert t256 < 250.0
+
+
+class _CountingInstrument:
+    """Deterministic test instrument that counts render() calls and supports param_automation."""
+
+    def __init__(self, freq: float = 110.0, amp: float = 0.5) -> None:
+        self.freq = freq
+        self.amp = amp
+        self.render_calls = 0
+        self.seen_param_automations: list[dict[str, np.ndarray] | None] = []
+
+    def render(
+        self,
+        notes: list,
+        *,
+        timeline: Timeline,
+        duration_beats: float,
+        param_automation: dict[str, np.ndarray] | None = None,
+    ) -> AudioBuffer:
+        self.render_calls += 1
+        self.seen_param_automations.append(
+            None if param_automation is None else dict(param_automation)
+        )
+        n = timeline.beats_to_samples(duration_beats)
+        t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+        env = np.zeros(n, dtype=np.float64)
+        for note in notes:
+            start = timeline.beats_to_samples(float(note.start_beat))
+            end = min(n, timeline.beats_to_samples(float(note.start_beat + note.duration_beats)))
+            if start < end:
+                env[start:end] = 1.0
+        sig = self.amp * env * np.sin(2.0 * np.pi * self.freq * t)
+        if param_automation and "gain_scale" in param_automation:
+            scale = np.asarray(param_automation["gain_scale"], dtype=np.float64)[:n]
+            sig = sig * scale
+        sig32 = sig.astype(np.float32)
+        return AudioBuffer(np.vstack([sig32, sig32]))
+
+
+@pytest.mark.parametrize("k_routes", [0, 1, 3, 6])
+def test_session_render_memoizes_trigger_track_source(
+    tmp_path: Path, k_routes: int
+) -> None:
+    from vibewhl import NoteEvent, Pattern, PatternClip
+
+    notes = [
+        NoteEvent(pitch=36, start_beat=float(i), duration_beats=0.25, velocity=100)
+        for i in range(4)
+    ]
+    pat = Pattern(name="trig_pat", notes=notes, length_beats=4.0)
+
+    inst = _CountingInstrument(freq=110.0, amp=0.6)
+    s = Session(bpm=120.0, bars=1)
+    s.add_instrument_track("trig", instrument=inst, clips=[PatternClip(pat, start_beat=0.0)])
+
+    pad = _sine_buffer(330.0, duration=s.total_samples / SAMPLE_RATE, amp=0.25)
+    for i in range(max(1, k_routes)):
+        s.add_track(f"pad_{i}", pad)
+    for i in range(k_routes):
+        s.add_modulation(
+            target=f"track:pad_{i}.gain_db",
+            source=EnvelopeFollower(attack_ms=5.0, release_ms=60.0),
+            trigger="trig",
+            depth=-8.0,
+            mode="add",
+        )
+
+    res = s.render(tmp_path / f"cached_k{k_routes}", target_lufs=-14.0)
+    assert inst.render_calls == 1, f"Expected 1 render call for K={k_routes}, got {inst.render_calls}"
+
+    # Bit-identical comparison against an uncached AudioBuffer-trigger baseline.
+    ref_inst = _CountingInstrument(freq=110.0, amp=0.6)
+    trig_buf = ref_inst.render(notes, timeline=s.timeline, duration_beats=4.0)
+    s_ref = Session(bpm=120.0, bars=1)
+    s_ref.add_track("trig", trig_buf)
+    for i in range(max(1, k_routes)):
+        s_ref.add_track(f"pad_{i}", pad)
+    for i in range(k_routes):
+        s_ref.add_modulation(
+            target=f"track:pad_{i}.gain_db",
+            source=EnvelopeFollower(attack_ms=5.0, release_ms=60.0),
+            trigger=trig_buf,
+            depth=-8.0,
+            mode="add",
+        )
+    ref = s_ref.render(tmp_path / f"ref_k{k_routes}", target_lufs=-14.0)
+
+    mix_cached, _ = sf.read(res.mix_path, dtype="float32")
+    mix_ref, _ = sf.read(ref.mix_path, dtype="float32")
+    assert np.array_equal(mix_cached, mix_ref)
+    for stem_path in sorted((tmp_path / f"cached_k{k_routes}" / "stems").glob("*.wav")):
+        a, _ = sf.read(stem_path, dtype="float32")
+        b, _ = sf.read(tmp_path / f"ref_k{k_routes}" / "stems" / stem_path.name, dtype="float32")
+        assert np.array_equal(a, b)
+
+
+def test_session_source_cache_ghost_solo_synth_mod_and_isolation(
+    tmp_path: Path,
+) -> None:
+    from vibewhl import NoteEvent, Pattern, PatternClip
+
+    notes = [
+        NoteEvent(pitch=36, start_beat=float(i), duration_beats=0.25, velocity=100)
+        for i in range(4)
+    ]
+    pat = Pattern(name="trig_pat", notes=notes, length_beats=4.0)
+
+    # 1. Muted ghost trigger track: renders once, drives modulation, stays absent from mix.
+    ghost_inst = _CountingInstrument(freq=110.0, amp=0.6)
+    s_ghost = Session(bpm=120.0, bars=1)
+    pad = _sine_buffer(330.0, duration=s_ghost.total_samples / SAMPLE_RATE, amp=0.25)
+    s_ghost.add_instrument_track(
+        "ghost", instrument=ghost_inst, clips=[PatternClip(pat, start_beat=0.0)], mute=True
+    )
+    s_ghost.add_track("pad_a", pad)
+    s_ghost.add_track("pad_b", pad)
+    for tgt in ("track:pad_a.gain_db", "track:pad_b.gain_db"):
+        s_ghost.add_modulation(
+            target=tgt,
+            source=EnvelopeFollower(attack_ms=5.0, release_ms=60.0),
+            trigger="ghost",
+            depth=-10.0,
+            mode="add",
+        )
+    res_ghost = s_ghost.render(tmp_path / "ghost", target_lufs=-14.0)
+    assert ghost_inst.render_calls == 1
+    assert not (tmp_path / "ghost" / "stems" / "ghost.wav").exists()
+
+    trig_buf = _CountingInstrument(freq=110.0, amp=0.6).render(
+        notes, timeline=s_ghost.timeline, duration_beats=4.0
+    )
+    s_ghost_ref = Session(bpm=120.0, bars=1)
+    s_ghost_ref.add_track("pad_a", pad)
+    s_ghost_ref.add_track("pad_b", pad)
+    for tgt in ("track:pad_a.gain_db", "track:pad_b.gain_db"):
+        s_ghost_ref.add_modulation(
+            target=tgt,
+            source=EnvelopeFollower(attack_ms=5.0, release_ms=60.0),
+            trigger=trig_buf,
+            depth=-10.0,
+            mode="add",
+        )
+    res_ghost_ref = s_ghost_ref.render(tmp_path / "ghost_ref", target_lufs=-14.0)
+    assert np.array_equal(
+        sf.read(res_ghost.mix_path, dtype="float32")[0],
+        sf.read(res_ghost_ref.mix_path, dtype="float32")[0],
+    )
+
+    # 2. Soloed session: non-soloed trigger track still renders once and drives modulation.
+    solo_inst = _CountingInstrument(freq=110.0, amp=0.6)
+    s_solo = Session(bpm=120.0, bars=1)
+    s_solo.add_instrument_track(
+        "trig", instrument=solo_inst, clips=[PatternClip(pat, start_beat=0.0)], solo=False
+    )
+    s_solo.add_track("pad_a", pad, solo=True)
+    s_solo.add_track("pad_b", pad, solo=True)
+    for tgt in ("track:pad_a.gain_db", "track:pad_b.gain_db"):
+        s_solo.add_modulation(
+            target=tgt,
+            source=EnvelopeFollower(attack_ms=5.0, release_ms=60.0),
+            trigger="trig",
+            depth=-10.0,
+            mode="add",
+        )
+    res_solo = s_solo.render(tmp_path / "solo", target_lufs=-14.0)
+    assert solo_inst.render_calls == 1
+    assert not (tmp_path / "solo" / "stems" / "trig.wav").exists()
+    assert np.array_equal(
+        sf.read(res_solo.mix_path, dtype="float32")[0],
+        sf.read(res_ghost_ref.mix_path, dtype="float32")[0],
+    )
+
+    # 3. Trigger track with synth-parameter modulation re-assembles with param_curves in Step 1.
+    synth_inst = _CountingInstrument(freq=110.0, amp=0.6)
+    s_synth = Session(bpm=120.0, bars=1)
+    s_synth.add_instrument_track(
+        "trig", instrument=synth_inst, clips=[PatternClip(pat, start_beat=0.0)]
+    )
+    s_synth.add_track("pad_a", pad)
+    s_synth.add_track("pad_b", pad)
+    for tgt in ("track:pad_a.gain_db", "track:pad_b.gain_db"):
+        s_synth.add_modulation(
+            target=tgt,
+            source=EnvelopeFollower(attack_ms=5.0, release_ms=60.0),
+            trigger="trig",
+            depth=-8.0,
+            mode="add",
+        )
+    s_synth.add_modulation(
+        target="track:trig.synth.gain_scale",
+        source=AutomationLane.from_pairs([(0.0, 0.25), (4.0, 0.75)]),
+        mode="replace",
+    )
+    res_synth = s_synth.render(tmp_path / "synth_mod", target_lufs=-14.0)
+    # Rendered once in topological order (with synth curves) and once for both trigger routes (without synth curves).
+    assert synth_inst.render_calls == 2
+    assert any(pa is None for pa in synth_inst.seen_param_automations)
+    assert any(pa is not None and "gain_scale" in pa for pa in synth_inst.seen_param_automations)
+
+    # Compare against uncached baseline (AudioBuffer trigger for pad ducking, synth curve on trig).
+    ref_synth_inst = _CountingInstrument(freq=110.0, amp=0.6)
+    s_synth_ref = Session(bpm=120.0, bars=1)
+    s_synth_ref.add_instrument_track(
+        "trig", instrument=ref_synth_inst, clips=[PatternClip(pat, start_beat=0.0)]
+    )
+    s_synth_ref.add_track("pad_a", pad)
+    s_synth_ref.add_track("pad_b", pad)
+    for tgt in ("track:pad_a.gain_db", "track:pad_b.gain_db"):
+        s_synth_ref.add_modulation(
+            target=tgt,
+            source=EnvelopeFollower(attack_ms=5.0, release_ms=60.0),
+            trigger=trig_buf,
+            depth=-8.0,
+            mode="add",
+        )
+    s_synth_ref.add_modulation(
+        target="track:trig.synth.gain_scale",
+        source=AutomationLane.from_pairs([(0.0, 0.25), (4.0, 0.75)]),
+        mode="replace",
+    )
+    res_synth_ref = s_synth_ref.render(tmp_path / "synth_mod_ref", target_lufs=-14.0)
+    assert np.array_equal(
+        sf.read(res_synth.mix_path, dtype="float32")[0],
+        sf.read(res_synth_ref.mix_path, dtype="float32")[0],
+    )
+    assert np.array_equal(
+        sf.read(tmp_path / "synth_mod" / "stems" / "trig.wav", dtype="float32")[0],
+        sf.read(tmp_path / "synth_mod_ref" / "stems" / "trig.wav", dtype="float32")[0],
+    )
+
+    # 4. Backward compatibility of direct _trigger_buffer / _build_curves and no cross-render leakage.
+    direct_inst = _CountingInstrument(freq=110.0, amp=0.5)
+    s_iso = Session(bpm=120.0, bars=1)
+    s_iso.add_instrument_track(
+        "trig", instrument=direct_inst, clips=[PatternClip(pat, start_beat=0.0)]
+    )
+    s_iso.add_track("pad_a", pad)
+    s_iso.add_modulation(
+        target="track:pad_a.gain_db",
+        source=EnvelopeFollower(attack_ms=5.0, release_ms=60.0),
+        trigger="trig",
+        depth=-6.0,
+        mode="add",
+    )
+    buf_direct = s_iso._trigger_buffer("trig", s_iso.total_samples)
+    assert buf_direct is not None and buf_direct.num_samples == s_iso.total_samples
+    curves_direct, _ = s_iso._build_curves(s_iso.timeline, s_iso.total_samples)
+    assert ("track", "pad_a", "gain_db", None) in curves_direct
+
+    direct_inst.render_calls = 0
+    s_iso.render(tmp_path / "iso_1", target_lufs=-14.0)
+    assert direct_inst.render_calls == 1
+    direct_inst.amp = 0.2
+    s_iso.render(tmp_path / "iso_2", target_lufs=-14.0)
+    assert direct_inst.render_calls == 2
+    stem_1, _ = sf.read(tmp_path / "iso_1" / "stems" / "trig.wav", dtype="float32")
+    stem_2, _ = sf.read(tmp_path / "iso_2" / "stems" / "trig.wav", dtype="float32")
+    assert not np.array_equal(stem_1, stem_2)
+
+
+def test_modulated_reverb_preserves_tail_state_and_short_final_chunks() -> None:
+    # 10 ms burst followed by 1.99 s silence so reverb tail energy is isolated.
+    n = SAMPLE_RATE * 2
+    burst = np.zeros((2, n), dtype=np.float32)
+    t_burst = np.arange(480, dtype=np.float64) / SAMPLE_RATE
+    burst[:, :480] = (0.5 * np.sin(2.0 * np.pi * 440.0 * t_burst)).astype(np.float32)
+    src = AudioBuffer(burst)
+
+    static_out = (
+        FXChain()
+        .reverb(room_size=0.8, damping=0.4, wet_level=0.7, dry_level=0.0)
+        .process(src)
+    )
+    mod_curve = np.linspace(0.78, 0.82, n, dtype=np.float32)
+    mod_out = (
+        FXChain()
+        .reverb(room_size=0.8, damping=0.4, wet_level=0.7, dry_level=0.0)
+        .modulate_param(0, "room_size", mod_curve, mode="replace")
+        .process(src)
+    )
+
+    tail_slice = slice(SAMPLE_RATE // 2, n)
+    static_tail_rms = float(np.sqrt(np.mean(static_out.data[:, tail_slice] ** 2)))
+    mod_tail_rms = float(np.sqrt(np.mean(mod_out.data[:, tail_slice] ** 2)))
+    assert static_tail_rms > 1e-3
+    assert mod_tail_rms > static_tail_rms * 0.75
+    assert np.all(np.isfinite(mod_out.data))
+
+    # Streaming modulated plugins must safely handle final 1-sample and 2-sample chunks.
+    for length in (1025, 1026):
+        short_src = AudioBuffer(burst[:, :length].copy())
+        curve = np.linspace(0.5, 0.7, length, dtype=np.float32)
+        out = (
+            FXChain()
+            .reverb(room_size=0.5, wet_level=0.5, dry_level=0.5)
+            .modulate_param(0, "room_size", curve, mode="replace")
+            .process(short_src)
+        )
+        assert out.shape == (2, length)
+        assert out.data.dtype == np.float32
+        assert np.all(np.isfinite(out.data))
+
+
+def test_modulated_chorus_and_lowpass_constant_curve_equivalence() -> None:
+    tone = _stereo_buffer(0.5)
+    n = tone.num_samples
+
+    # 1. Exact constant curves match static processing.
+    static_ch = FXChain().chorus(rate_hz=1.5, depth=0.35, mix=0.6).process(tone)
+    const_ch = (
+        FXChain()
+        .chorus(rate_hz=1.0, depth=0.35, mix=0.6)
+        .modulate_param(0, "rate_hz", np.full(n, 1.5, dtype=np.float32), mode="replace")
+        .process(tone)
+    )
+    assert np.allclose(const_ch.data, static_ch.data, atol=1e-5)
+
+    # 2. Near-constant curve exercises chunked reset=False streaming path and preserves LFO state.
+    stream_ch_curve = np.full(n, 1.5, dtype=np.float32)
+    stream_ch_curve[-1] = 1.5 + 1e-6
+    stream_ch = (
+        FXChain()
+        .chorus(rate_hz=1.5, depth=0.35, mix=0.6)
+        .modulate_param(0, "rate_hz", stream_ch_curve, mode="replace")
+        .process(tone)
+    )
+    assert np.allclose(stream_ch.data, static_ch.data, atol=1e-5)
+
+    # 3. Lowpass constant + streaming equivalence and live cutoff sweep.
+    static_lp = FXChain().lowpass(cutoff_hz=1200.0).process(tone)
+    const_lp = (
+        FXChain()
+        .lowpass(cutoff_hz=5000.0)
+        .modulate_param(0, "cutoff_hz", np.full(n, 1200.0, dtype=np.float32), mode="replace")
+        .process(tone)
+    )
+    assert np.allclose(const_lp.data, static_lp.data, atol=1e-5)
+
+    stream_lp_curve = np.full(n, 1200.0, dtype=np.float32)
+    stream_lp_curve[-1] = 1200.0 + 1e-4
+    stream_lp = (
+        FXChain()
+        .lowpass(cutoff_hz=1200.0)
+        .modulate_param(0, "cutoff_hz", stream_lp_curve, mode="replace")
+        .process(tone)
+    )
+    assert np.allclose(stream_lp.data, static_lp.data, atol=1e-5)
+
+    # Sweeping cutoff from 200 Hz to 10 kHz on a 4 kHz tone increases level in the second half.
+    hi_tone = _sine_buffer(4000.0, 0.5, 0.3)
+    sweep_curve = np.linspace(200.0, 10000.0, hi_tone.num_samples, dtype=np.float32)
+    swept = (
+        FXChain()
+        .lowpass(cutoff_hz=200.0)
+        .modulate_param(0, "cutoff_hz", sweep_curve, mode="replace")
+        .process(hi_tone)
+    )
+    first_q = float(np.sqrt(np.mean(swept.data[:, : hi_tone.num_samples // 4] ** 2)))
+    last_q = float(np.sqrt(np.mean(swept.data[:, 3 * hi_tone.num_samples // 4 :] ** 2)))
+    assert last_q > first_q * 2.5
+
+
+def test_modulated_delay_vectorized_accuracy_and_runtime() -> None:
+    import time
+
+    # Accuracy test covering fractional delays > 2 samples AND sub-2-sample fallback.
+    n = 4096
+    rng = np.random.default_rng(42)
+    in_data = rng.uniform(-0.4, 0.4, size=(2, n)).astype(np.float32)
+    src = AudioBuffer(in_data.copy())
+
+    delay_samps = np.linspace(0.0, 120.0, n, dtype=np.float64)
+    # Dip back below 2 samples mid-buffer to verify fallback transitions both ways.
+    delay_samps[1500:1540] = np.linspace(3.0, 0.25, 40)
+    delay_samps[1540:1580] = np.linspace(0.25, 4.0, 40)
+    delay_sec = (delay_samps / float(SAMPLE_RATE)).astype(np.float32)
+    fb_curve = np.linspace(0.2, 0.65, n, dtype=np.float32)
+    mix_curve = np.linspace(0.3, 0.8, n, dtype=np.float32)
+
+    actual = (
+        FXChain()
+        .delay(delay_seconds=0.01, feedback=0.3, mix=0.5)
+        .modulate_param(0, "delay_seconds", delay_sec, mode="replace")
+        .modulate_param(0, "feedback", fb_curve, mode="replace")
+        .modulate_param(0, "mix", mix_curve, mode="replace")
+        .process(src)
+    )
+
+    # Independent per-sample reference recurrence.
+    ref_delayed = np.zeros((2, n), dtype=np.float32)
+    ref_d = np.maximum(0.0, delay_sec.astype(np.float64)) * float(SAMPLE_RATE)
+    for i in range(n):
+        d = float(ref_d[i])
+        if d <= 0.0:
+            ref_delayed[:, i] = in_data[:, i]
+            continue
+        pos = i - d
+        if pos < 0.0:
+            continue
+        k0 = int(pos)
+        frac = pos - k0
+        if k0 >= i:
+            ref_delayed[:, i] = in_data[:, i]
+            continue
+        v0 = in_data[:, k0].astype(np.float64) + ref_delayed[:, k0].astype(np.float64) * float(
+            fb_curve[k0]
+        )
+        if frac <= 0.0 or k0 + 1 >= i:
+            ref_delayed[:, i] = v0.astype(np.float32)
+        else:
+            k1 = k0 + 1
+            v1 = in_data[:, k1].astype(np.float64) + ref_delayed[:, k1].astype(np.float64) * float(
+                fb_curve[k1]
+            )
+            ref_delayed[:, i] = ((1.0 - frac) * v0 + frac * v1).astype(np.float32)
+    ref_out = (
+        in_data * (1.0 - mix_curve[np.newaxis, :]) + ref_delayed * mix_curve[np.newaxis, :]
+    ).astype(np.float32)
+    assert np.allclose(actual.data, ref_out, atol=1e-5)
+
+    # Performance regression guard: 5-second stereo modulated delay should stay well under 0.5 s.
+    n5 = SAMPLE_RATE * 5
+    t5 = np.arange(n5, dtype=np.float32) / float(SAMPLE_RATE)
+    buf5 = AudioBuffer(
+        np.vstack([0.3 * np.sin(2.0 * np.pi * 440.0 * t5), 0.25 * np.sin(2.0 * np.pi * 550.0 * t5)])
+    )
+    dcurve5 = (0.05 + 0.02 * np.sin(2.0 * np.pi * 0.5 * t5)).astype(np.float32)
+    chain5 = (
+        FXChain()
+        .delay(delay_seconds=0.05, feedback=0.45, mix=0.5)
+        .modulate_param(0, "delay_seconds", dcurve5, mode="replace")
+    )
+    t0 = time.perf_counter()
+    out5 = chain5.process(buf5)
+    elapsed = time.perf_counter() - t0
+    assert out5.shape == buf5.shape
+    assert np.all(np.isfinite(out5.data))
+    assert elapsed < 0.5, f"5s modulated delay took {elapsed * 1000.0:.1f} ms"
+

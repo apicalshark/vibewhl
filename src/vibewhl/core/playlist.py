@@ -10,19 +10,25 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import warnings
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from vibewhl.core.automation import AutomationLane
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.meter import MeterMap
+from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.pattern import Pattern, slice_notes_to_window
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.theory.groove import GrooveTemplate, apply_groove
 from vibewhl.theory.harmony import Chord, Key
+
+if TYPE_CHECKING:
+    from vibewhl.instruments._tuning import TuningProtocol
 
 
 class Clip:
@@ -60,6 +66,7 @@ class PatternClip(Clip):
     groove: str | GrooveTemplate | None = None
     groove_amount: float = 1.0
     groove_quantize: float = 0.0
+    midi_fx: MidiFXChain | None = None
 
     def __post_init__(self) -> None:
         self.start_beat = _validate_start("PatternClip.start_beat", self.start_beat)
@@ -432,6 +439,12 @@ class SectionsLane:
         sec.mute = bool(mute)
         return sec
 
+    def remove_section(self, name: str) -> Section:
+        """Remove and return the named Section, raising KeyError if not found."""
+        sec = self.get(name)
+        self.sections.remove(sec)
+        return sec
+
     def reorder_sections(self, order: list[str]) -> SectionsLane:
         """Reorder sections to `order` (every section once) and pack `start_beat` contiguously."""
         if set(order) != {s.name for s in self.sections} or len(order) != len(
@@ -535,6 +548,32 @@ class ChordLane:
         return block
 
     add_block = add_chord
+
+    def remove_chord(self, chord: ChordBlock | float) -> ChordBlock:
+        """Remove and return a ChordBlock by object, index (int), or beat position (float)."""
+        if isinstance(chord, ChordBlock):
+            for i, b in enumerate(self.blocks):
+                if b is chord:
+                    return self.blocks.pop(i)
+            for i, b in enumerate(self.blocks):
+                if b == chord:
+                    return self.blocks.pop(i)
+            raise ValueError("ChordBlock not found in ChordLane")
+        if isinstance(chord, int) and not isinstance(chord, bool):
+            return self.blocks.pop(chord)
+        if isinstance(chord, float):
+            for i, b in enumerate(self.blocks):
+                if abs(b.start_beat - chord) <= 1e-9:
+                    return self.blocks.pop(i)
+            for i, b in enumerate(self.blocks):
+                if b.start_beat <= chord < b.end_beat:
+                    return self.blocks.pop(i)
+            raise KeyError(f"No chord block found at beat {chord}")
+        raise TypeError(
+            f"remove_chord() expected ChordBlock, int index, or float beat, got {type(chord).__name__}"
+        )
+
+    remove_block = remove_chord
 
     def block_at(self, beat: float) -> ChordBlock | None:
         for b in self.blocks:
@@ -675,6 +714,18 @@ def expand_pattern_clip(
             seed=clip.seed,
         )
     out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+    if clip.midi_fx is not None:
+        effective_seed = (
+            clip.midi_fx.seed
+            if clip.seed == 0
+            else int(clip.midi_fx.seed) + int(clip.seed)
+        )
+        out, cc, bends = clip.midi_fx.process(
+            out,
+            cc,
+            bends,
+            seed=effective_seed,
+        )
     return out, cc, bends
 
 
@@ -687,7 +738,8 @@ def render_instrument_notes(
     cc_events: list[CCEvent] | None = None,
     pitch_bends: list[PitchBendEvent] | None = None,
     param_automation: dict[str, Any] | None = None,
-    tuning: Any | None = None,
+    strict_events: bool = False,
+    tuning: TuningProtocol | Callable[[int], float] | None = None,
 ) -> AudioBuffer:
     """Call `instrument.render(...)` passing only the kwargs its signature accepts."""
     render = getattr(instrument, "render", None)
@@ -704,14 +756,35 @@ def render_instrument_notes(
         kwargs["duration_beats"] = float(total_beats)
     elif "duration_seconds" in params or accepts_any:
         kwargs["duration_seconds"] = timeline.beats_to_seconds(float(total_beats))
-    if ("cc_events" in params or accepts_any) and cc_events:
-        kwargs["cc_events"] = list(cc_events)
-    if ("pitch_bends" in params or accepts_any) and pitch_bends:
-        kwargs["pitch_bends"] = list(pitch_bends)
-    if ("param_automation" in params or accepts_any) and param_automation:
-        kwargs["param_automation"] = dict(param_automation)
+    omitted: list[str] = []
+    if cc_events:
+        if "cc_events" in params or accepts_any:
+            kwargs["cc_events"] = list(cc_events)
+        else:
+            omitted.append("cc_events")
+    if pitch_bends:
+        if "pitch_bends" in params or accepts_any:
+            kwargs["pitch_bends"] = list(pitch_bends)
+        else:
+            omitted.append("pitch_bends")
+    if param_automation:
+        if "param_automation" in params or accepts_any:
+            kwargs["param_automation"] = dict(param_automation)
+        else:
+            omitted.append("param_automation")
     if ("tuning" in params or accepts_any) and tuning is not None:
         kwargs["tuning"] = tuning
+
+    if omitted:
+        inst_name = type(instrument).__name__
+        joined = ", ".join(omitted)
+        msg = (
+            f"{inst_name}.render() does not accept {joined}; "
+            f"dropping unsupported expressive event(s)."
+        )
+        if strict_events:
+            raise ValueError(msg)
+        warnings.warn(msg, UserWarning, stacklevel=2)
     buf = render(notes, **kwargs)
     if not isinstance(buf, AudioBuffer):
         raise TypeError(
@@ -744,6 +817,9 @@ def clip_summary(clip: Clip, timeline: Timeline | None = None) -> dict[str, Any]
                 else clip.groove,
                 "groove_amount": float(clip.groove_amount),
                 "groove_quantize": float(clip.groove_quantize),
+                "midi_fx_stages": [
+                    st.name for st in (clip.midi_fx.stages if clip.midi_fx is not None else [])
+                ],
             }
         )
     elif isinstance(clip, AudioClip):
@@ -883,6 +959,89 @@ class KeyMap:
 # --------------------------------------------------------------------- Playlist
 
 
+def _resolve_add_clip_args(
+    track_name: str | Clip | None,
+    clip: Clip | str | None,
+    track: str | None,
+    *,
+    method_name: str = "add_clip",
+) -> tuple[str, Clip]:
+    """Normalize `(track_name, clip)` and `(clip, track=...)` arguments for `add_clip`.
+
+    Deprecates reversed positional `(clip, track_name)` and rejects conflicting
+    or mistyped inputs with clear `TypeError` messages.
+    """
+    resolved_track: str | None = None
+    resolved_clip: Clip | None = None
+
+    if isinstance(track_name, Clip):
+        resolved_clip = track_name
+        if clip is not None and track is not None:
+            raise TypeError(
+                f"{method_name}() received multiple values for track name "
+                "(both positional and keyword 'track=')"
+            )
+        if track is not None:
+            if not isinstance(track, str):
+                raise TypeError(
+                    f"{method_name}() expected 'track' to be a str, got {type(track).__name__}"
+                )
+            resolved_track = track
+        elif isinstance(clip, str):
+            warnings.warn(
+                f"Passing (clip, track_name) positionally to {method_name}() is deprecated; "
+                f"use {method_name}(track_name, clip) or {method_name}(clip, track=...) instead.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
+            resolved_track = clip
+        elif clip is None:
+            raise TypeError(
+                f"{method_name}(clip, track=...) requires a track name via 'track=' "
+                f"or {method_name}(track_name, clip)"
+            )
+        else:
+            raise TypeError(
+                f"{method_name}() expected track name (str) or 'track=' keyword, "
+                f"got {type(clip).__name__}"
+            )
+    elif track_name is None:
+        if track is None:
+            raise TypeError(
+                f"{method_name}() requires a track name via {method_name}(track_name, clip) "
+                f"or {method_name}(clip, track=...)"
+            )
+        if not isinstance(track, str):
+            raise TypeError(
+                f"{method_name}() expected 'track' to be a str, got {type(track).__name__}"
+            )
+        if not isinstance(clip, Clip):
+            raise TypeError(
+                f"{method_name}() expected a Clip, got {type(clip).__name__}"
+            )
+        resolved_track = track
+        resolved_clip = clip
+    elif isinstance(track_name, str):
+        if track is not None:
+            raise TypeError(
+                f"{method_name}() received multiple values for track name "
+                "(both positional 'track_name' and keyword 'track=')"
+            )
+        if not isinstance(clip, Clip):
+            raise TypeError(
+                f"{method_name}() expected a Clip, got {type(clip).__name__}"
+            )
+        resolved_track = track_name
+        resolved_clip = clip
+    else:
+        raise TypeError(
+            f"{method_name}() expected 'track_name' (str) or Clip as first argument, "
+            f"got {type(track_name).__name__}"
+        )
+
+    return resolved_track, resolved_clip
+
+
 @dataclass
 class Playlist:
     """Arrangement container: clips per Track, a Sections lane, and a Chord Lane."""
@@ -903,31 +1062,89 @@ class Playlist:
             self.clips_by_track[name].sort(key=lambda c: float(c.start_beat))
 
     @property
-    def chordlane(self) -> ChordLane:  # alias spelling
+    def chordlane(self) -> ChordLane:  # deprecated alias spelling
+        warnings.warn(
+            "Playlist.chordlane is deprecated; use Playlist.chord_lane instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         return self.chord_lane  # type: ignore[return-value]
 
     @chordlane.setter
     def chordlane(self, value: ChordLane) -> None:
+        warnings.warn(
+            "Playlist.chordlane is deprecated; use Playlist.chord_lane instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self.chord_lane = value
 
     # -- clips ------------------------------------------------------------
-    def add_clip(self, track_name: str | Clip, clip: Clip | str | None = None) -> Clip:
-        """Place `clip` on `track_name`'s lane. ``add_clip(clip, track=...)`` is also accepted."""
-        if isinstance(track_name, Clip):
-            if not isinstance(clip, str):
-                raise TypeError(
-                    "add_clip(clip, track_name) requires the track name as second argument"
-                )
-            track_name, clip = clip, track_name  # type: ignore[assignment]
-        if not isinstance(clip, Clip):
-            raise TypeError(f"add_clip expected a Clip, got {type(clip).__name__}")
-        lst = self.clips_by_track.setdefault(str(track_name), [])
-        lst.append(clip)
+    def add_clip(
+        self,
+        track_name: str | Clip | None = None,
+        clip: Clip | str | None = None,
+        *,
+        track: str | None = None,
+    ) -> Clip:
+        """Place `clip` on `track_name`'s lane.
+
+        Canonical forms::
+
+            playlist.add_clip("lead", clip)
+            playlist.add_clip(clip, track="lead")
+        """
+        resolved_track, resolved_clip = _resolve_add_clip_args(
+            track_name, clip, track, method_name="Playlist.add_clip"
+        )
+        lst = self.clips_by_track.setdefault(resolved_track, [])
+        lst.append(resolved_clip)
         lst.sort(key=lambda c: float(c.start_beat))
-        return clip
+        return resolved_clip
 
     def clips_for(self, track_name: str) -> list[Clip]:
         return list(self.clips_by_track.get(track_name, []))
+
+    def remove_clip(
+        self, track_name: str | Clip, clip: Clip | int | str | None = None
+    ) -> Clip:
+        """Remove and return `clip` (object or index) from `track_name`'s lane."""
+        if isinstance(track_name, Clip):
+            if not isinstance(clip, str):
+                raise TypeError(
+                    "remove_clip(clip, track_name) requires the track name as second argument"
+                )
+            track_name, clip = clip, track_name  # type: ignore[assignment]
+        if track_name not in self.clips_by_track:
+            raise KeyError(f"Unknown track '{track_name}' in Playlist")
+        lst = self.clips_by_track[track_name]
+        if isinstance(clip, int) and not isinstance(clip, bool):
+            return lst.pop(clip)
+        if isinstance(clip, Clip):
+            for i, c in enumerate(lst):
+                if c is clip:
+                    return lst.pop(i)
+            for i, c in enumerate(lst):
+                if c == clip:
+                    return lst.pop(i)
+            raise ValueError(f"Clip not found on track '{track_name}'")
+        raise TypeError(
+            f"remove_clip() expected a Clip or int index, got {type(clip).__name__}"
+        )
+
+    def clear_clips(self, track_name: str | None = None) -> int:
+        """Remove all clips for `track_name` (or all tracks if None); returns count removed."""
+        if track_name is None:
+            removed = sum(len(lst) for lst in self.clips_by_track.values())
+            for lst in self.clips_by_track.values():
+                lst.clear()
+            return removed
+        lst = self.clips_by_track.get(track_name)
+        if lst is None:
+            return 0
+        removed = len(lst)
+        lst.clear()
+        return removed
 
     def all_clips(self) -> list[tuple[str, Clip]]:
         out: list[tuple[str, Clip]] = []
@@ -960,6 +1177,23 @@ class Playlist:
 
     def mute_section(self, name: str, mute: bool = True) -> Section:
         return self.sections.mute_section(name, mute=mute)  # type: ignore[attr-defined]
+
+    def remove_section(self, name: str, *, remove_clips: bool = False) -> Section:
+        """Remove and return the named Section; optionally drop clips/chords in its beat range."""
+        sec = self.sections.remove_section(name)  # type: ignore[attr-defined]
+        if remove_clips:
+            lo, hi = float(sec.start_beat), float(sec.end_beat)
+            for clips in self.clips_by_track.values():
+                clips[:] = [c for c in clips if not (lo <= float(c.start_beat) < hi)]
+            chord_lane: ChordLane = self.chord_lane  # type: ignore[assignment]
+            chord_lane.blocks = [
+                b for b in chord_lane.blocks if not (lo <= b.start_beat < hi)
+            ]
+        return sec
+
+    def remove_chord(self, chord: ChordBlock | float) -> ChordBlock:
+        """Remove and return a ChordBlock from the ChordLane."""
+        return self.chord_lane.remove_chord(chord)  # type: ignore[attr-defined]
 
     def duplicate_section(
         self, name: str, *, new_name: str | None = None, at_beat: float | None = None
@@ -1087,6 +1321,7 @@ class Playlist:
                         clip,
                         chord_lane=self.chord_lane,  # type: ignore[arg-type]
                         follow_chords=clip.follow_chords,
+                        track_name=track,
                         meter_map=tl.meter_map,
                     )
                     sliced = slice_notes_to_window(notes, lo, hi)
@@ -1119,10 +1354,51 @@ class Playlist:
                     )
                 elif isinstance(clip, AudioClip):
                     if clip.warp_markers:
-                        raise ValueError(
-                            "Playlist.slice_range() does not support warped AudioClips; "
-                            "render/bounce the clip first or slice without warp"
+                        rendered = clip.render_segment(tl)
+                        clip_start_sec = tl.beats_to_seconds(cs)
+                        rel_start_sec = max(
+                            0.0, tl.beats_to_seconds(lo) - clip_start_sec
                         )
+                        rel_end_sec = max(
+                            rel_start_sec, tl.beats_to_seconds(hi) - clip_start_sec
+                        )
+                        s0 = max(
+                            0,
+                            min(
+                                rendered.num_samples,
+                                round(rel_start_sec * SAMPLE_RATE),
+                            ),
+                        )
+                        s1 = max(
+                            s0,
+                            min(
+                                rendered.num_samples,
+                                round(rel_end_sec * SAMPLE_RATE),
+                            ),
+                        )
+                        if s1 <= s0:
+                            continue
+                        sliced_buf = AudioBuffer(rendered.data[:, s0:s1].copy())
+                        out.add_clip(
+                            track,
+                            AudioClip(
+                                source=sliced_buf,
+                                start_beat=lo - ws,
+                                trim_start_sec=0.0,
+                                trim_end_sec=None,
+                                gain_db=0.0,
+                                pan=0.0,
+                                fade_in_ms=0.0,
+                                fade_out_ms=0.0,
+                                declick=False,
+                                stretch_rate=1.0,
+                                reverse=False,
+                                warp_markers=None,
+                                mute=False,
+                                length_beats=None,
+                            ),
+                        )
+                        continue
                     assert isinstance(clip.source, AudioBuffer)
                     source_end_sec = float(clip.trim_start_sec) + clip._trimmed_seconds
                     audible_end_sec = tl.beats_to_seconds(

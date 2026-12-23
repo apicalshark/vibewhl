@@ -9,6 +9,7 @@ value transforms returning new Patterns; the source Pattern is unchanged
 from __future__ import annotations
 
 import copy
+import warnings
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -461,12 +462,32 @@ class Pattern:
         ``vel_jitter``/``velocity_jitter`` for `velocity_range`.
         """
         if "timing_jitter_beats" in kwargs:
+            warnings.warn(
+                "Pattern.humanize() argument 'timing_jitter_beats' is deprecated; use 'timing_beats' instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
             timing_beats = float(kwargs.pop("timing_jitter_beats"))
         if "timing_jitter" in kwargs:
+            warnings.warn(
+                "Pattern.humanize() argument 'timing_jitter' is deprecated; use 'timing_beats' instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
             timing_beats = float(kwargs.pop("timing_jitter"))
         if "vel_jitter" in kwargs:
+            warnings.warn(
+                "Pattern.humanize() argument 'vel_jitter' is deprecated; use 'velocity_range' instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
             velocity_range = int(kwargs.pop("vel_jitter"))
         if "velocity_jitter" in kwargs:
+            warnings.warn(
+                "Pattern.humanize() argument 'velocity_jitter' is deprecated; use 'velocity_range' instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
             velocity_range = int(kwargs.pop("velocity_jitter"))
         if kwargs:
             raise TypeError(f"humanize(): unknown arguments {sorted(kwargs)}")

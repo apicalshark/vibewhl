@@ -14,14 +14,16 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import numpy as np
 import soundfile as sf
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
+from vibewhl.fx.effects import _rbj_section_coeffs, _timevarying_biquad_run
 from vibewhl.instruments._tuning import resolve_note_hz
 from vibewhl.instruments.protocol import ExpressiveInstrumentMixin, ParameterSpec
 from vibewhl.instruments.sample_library import (
@@ -124,6 +126,25 @@ def _sample_table(table: np.ndarray, phase: np.ndarray) -> np.ndarray:
     return table[idx0] * (1.0 - frac) + table[idx1] * frac
 
 
+def _apply_sustain_pedal_seconds(
+    note_start_s: float,
+    note_end_s: float,
+    sustain_downs_s: list[float],
+    sustain_ups_s: list[float],
+    total_sec: float,
+) -> float:
+    """Extend `note_end_s` when CC64 sustain pedal is held down at note-off."""
+    downs_before = [d for d in sustain_downs_s if d <= note_end_s]
+    if not downs_before:
+        return note_end_s
+    last_down = downs_before[-1]
+    ups_after = [u for u in sustain_ups_s if u > last_down]
+    if not ups_after:
+        return max(note_end_s, total_sec)
+    next_up = ups_after[0]
+    return max(note_end_s, next_up) if next_up > note_end_s else note_end_s
+
+
 def _adsr_curve(
     note_n: int,
     voice_n: int,
@@ -173,8 +194,8 @@ def _apply_resonant_lowpass(
     cutoff_curve_hz: np.ndarray,
     resonance_q: float,
 ) -> np.ndarray:
-    """Apply resonant 2-pole low-pass filter with static or smoothly block-varying cutoff."""
-    if cutoff_curve_hz.size == 0:
+    """Apply resonant 2-pole low-pass filter with static or per-sample time-varying cutoff."""
+    if cutoff_curve_hz.size == 0 or stereo.shape[1] == 0:
         return stereo
     if float(np.max(cutoff_curve_hz) - np.min(cutoff_curve_hz)) < 1.0:
         fc = float(cutoff_curve_hz[0])
@@ -184,18 +205,16 @@ def _apply_resonant_lowpass(
         return signal.sosfilt(sos, stereo, axis=1).astype(np.float32)
 
     n = stereo.shape[1]
-    block = 128
-    out = np.zeros_like(stereo)
-    zi = np.zeros((1, 2, 2), dtype=np.float64)
-    for pos in range(0, n, block):
-        end = min(n, pos + block)
-        fc = float(cutoff_curve_hz[min(pos + (end - pos) // 2, cutoff_curve_hz.size - 1)])
-        sos = _rbj_lowpass_sos(fc, resonance_q)
-        y_l, zi[:, 0, :] = signal.sosfilt(sos, stereo[0, pos:end].astype(np.float64), zi=zi[:, 0, :])
-        y_r, zi[:, 1, :] = signal.sosfilt(sos, stereo[1, pos:end].astype(np.float64), zi=zi[:, 1, :])
-        out[0, pos:end] = y_l.astype(np.float32)
-        out[1, pos:end] = y_r.astype(np.float32)
-    return out
+    fc_curve = np.asarray(cutoff_curve_hz, dtype=np.float64).reshape(-1)
+    if fc_curve.size < n:
+        fc_curve = np.pad(fc_curve, (0, n - fc_curve.size), mode="edge")
+    elif fc_curve.size > n:
+        fc_curve = fc_curve[:n]
+    fc_curve = np.clip(fc_curve, 30.0, SAMPLE_RATE * 0.45)
+    q_val = float(np.clip(resonance_q, 0.5, 14.0))
+    coeffs = _rbj_section_coeffs(fc_curve, 0, q_val)
+    stacked = tuple(c[np.newaxis, :] for c in coeffs)
+    return _timevarying_biquad_run(stereo, stacked).astype(np.float32)
 
 
 class WavetableSynth(ExpressiveInstrumentMixin):
@@ -206,19 +225,23 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         wavetable: WavetableSource = "moog",
         *,
         wavetable_b: WavetableSource | None = None,
-        morph: float = 0.0,
-        unison_detune_cents: float = 10.0,
-        cutoff_hz: float = 4200.0,
-        resonance: float = 0.707,
-        env_amount: float = 0.0,
-        attack_s: float = 0.01,
-        decay_s: float = 0.22,
-        sustain: float = 0.72,
-        release_s: float = 0.25,
-        flt_attack_s: float | None = None,
-        flt_decay_s: float | None = None,
-        flt_sustain: float | None = None,
-        flt_release_s: float | None = None,
+        morph: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dual-wavetable morph position")] = 0.0,
+        unison_detune_cents: Annotated[float, Param(unit="cents", description="Stereo unison detune spread")] = 10.0,
+        cutoff_hz: Annotated[
+            float, Param(min=30.0, max=21600.0, unit="Hz", description="Resonant low-pass filter cutoff")
+        ] = 4200.0,
+        resonance: Annotated[float, Param(min=0.5, max=14.0, unit="Q", description="Low-pass filter resonance Q")] = 0.707,
+        env_amount: Annotated[float, Param(unit="Hz", description="Filter envelope cutoff modulation depth")] = 0.0,
+        attack_s: Annotated[float, Param(min=0.0, unit="s", description="Amp envelope attack time")] = 0.01,
+        decay_s: Annotated[float, Param(min=0.0, unit="s", description="Amp envelope decay time")] = 0.22,
+        sustain: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Amp envelope sustain level")] = 0.72,
+        release_s: Annotated[float, Param(min=0.0, unit="s", description="Amp envelope release time")] = 0.25,
+        flt_attack_s: Annotated[float | None, Param(min=0.0, unit="s", description="Filter envelope attack time")] = None,
+        flt_decay_s: Annotated[float | None, Param(min=0.0, unit="s", description="Filter envelope decay time")] = None,
+        flt_sustain: Annotated[
+            float | None, Param(min=0.0, max=1.0, unit="ratio", description="Filter envelope sustain level")
+        ] = None,
+        flt_release_s: Annotated[float | None, Param(min=0.0, unit="s", description="Filter envelope release time")] = None,
         morph_mod: Any | None = None,
         cutoff_mod: Any | None = None,
     ) -> None:
@@ -258,9 +281,13 @@ class WavetableSynth(ExpressiveInstrumentMixin):
     def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
         return {
             "morph": ParameterSpec("morph", 0.0, min_value=0.0, max_value=1.0),
-            "cutoff_hz": ParameterSpec("cutoff_hz", 4200.0, min_value=30.0, max_value=SAMPLE_RATE * 0.45, unit="Hz"),
+            "cutoff_hz": ParameterSpec(
+                "cutoff_hz", 4200.0, min_value=30.0, max_value=SAMPLE_RATE * 0.45, unit="Hz"
+            ),
             "resonance": ParameterSpec("resonance", 0.707, min_value=0.5, max_value=14.0),
-            "unison_detune_cents": ParameterSpec("unison_detune_cents", 10.0, min_value=0.0, max_value=None, unit="cents"),
+            "unison_detune_cents": ParameterSpec(
+                "unison_detune_cents", 10.0, min_value=0.0, max_value=None, unit="cents"
+            ),
             "env_amount": ParameterSpec("env_amount", 0.0, min_value=None, max_value=None),
             "attack_s": ParameterSpec("attack_s", 0.01, min_value=0.0, max_value=None, unit="s"),
             "decay_s": ParameterSpec("decay_s", 0.22, min_value=0.0, max_value=None, unit="s"),
@@ -272,9 +299,13 @@ class WavetableSynth(ExpressiveInstrumentMixin):
     def parameter_specs(self) -> dict[str, ParameterSpec]:
         return {
             "morph": ParameterSpec("morph", self.morph, min_value=0.0, max_value=1.0),
-            "cutoff_hz": ParameterSpec("cutoff_hz", self.cutoff_hz, min_value=30.0, max_value=SAMPLE_RATE * 0.45, unit="Hz"),
+            "cutoff_hz": ParameterSpec(
+                "cutoff_hz", self.cutoff_hz, min_value=30.0, max_value=SAMPLE_RATE * 0.45, unit="Hz"
+            ),
             "resonance": ParameterSpec("resonance", self.resonance, min_value=0.5, max_value=14.0),
-            "unison_detune_cents": ParameterSpec("unison_detune_cents", self.unison_detune_cents, min_value=0.0, max_value=None, unit="cents"),
+            "unison_detune_cents": ParameterSpec(
+                "unison_detune_cents", self.unison_detune_cents, min_value=0.0, max_value=None, unit="cents"
+            ),
             "env_amount": ParameterSpec("env_amount", self.env_amount, min_value=None, max_value=None),
             "attack_s": ParameterSpec("attack_s", self.attack_s, min_value=0.0, max_value=None, unit="s"),
             "decay_s": ParameterSpec("decay_s", self.decay_s, min_value=0.0, max_value=None, unit="s"),
@@ -400,9 +431,15 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         notes: Sequence[NoteEvent],
         *,
         timeline: Timeline | None = None,
-        duration_beats: float | None = None,
-        duration_seconds: float | None = None,
-        tail_seconds: float = 0.0,
+        duration_beats: Annotated[
+            float | None, Param(min=0.0, unit="beats", description="Optional render length in beats")
+        ] = None,
+        duration_seconds: Annotated[
+            float | None, Param(min=0.0, unit="s", description="Optional render length in seconds")
+        ] = None,
+        tail_seconds: Annotated[
+            float, Param(min=0.0, unit="s", description="Extra decay tail appended after the last note")
+        ] = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         param_automation: Mapping[str, Any] | None = None,
@@ -410,13 +447,45 @@ class WavetableSynth(ExpressiveInstrumentMixin):
     ) -> AudioBuffer:
         """Render polyphonic `NoteEvent`s using bandlimited mipmap wavetables."""
         tl = timeline or Timeline()
+
+        ch_cc_map: dict[int, list[CCEvent]] = {}
+        ch_sustain_downs: dict[int, list[float]] = {}
+        ch_sustain_ups: dict[int, list[float]] = {}
+        if cc_events:
+            for c in cc_events:
+                ch_cc_map.setdefault(int(c.channel), []).append(c)
+            for ch, evs in ch_cc_map.items():
+                ch_sustain_downs[ch] = sorted(
+                    tl.beats_to_seconds(c.beat)
+                    for c in evs
+                    if c.controller == 64 and c.value >= 64
+                )
+                ch_sustain_ups[ch] = sorted(
+                    tl.beats_to_seconds(c.beat)
+                    for c in evs
+                    if c.controller == 64 and c.value < 64
+                )
+
         if duration_seconds is not None:
             total_sec = float(duration_seconds) + float(tail_seconds)
         elif duration_beats is not None:
             total_sec = tl.beats_to_seconds(duration_beats) + float(tail_seconds)
         elif notes:
-            end_beat = max(n.start_beat + n.duration_beats for n in notes)
-            total_sec = tl.beats_to_seconds(end_beat) + max(self.release_s, float(tail_seconds))
+            max_end_s = 0.0
+            for n in notes:
+                ch = int(n.channel)
+                n_start_s = tl.note_start_seconds(n)
+                n_end_s = n_start_s + tl.note_duration_seconds(n)
+                downs = ch_sustain_downs.get(ch)
+                if downs:
+                    downs_before = [d for d in downs if d <= n_end_s]
+                    if downs_before:
+                        ups = ch_sustain_ups.get(ch, [])
+                        ups_after = [u for u in ups if u > downs_before[-1]]
+                        if ups_after and ups_after[0] > n_end_s:
+                            n_end_s = ups_after[0]
+                max_end_s = max(max_end_s, n_end_s)
+            total_sec = max_end_s + max(self.release_s, float(tail_seconds))
         else:
             return AudioBuffer.silence(0)
 
@@ -445,7 +514,9 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         if cutoff_full is None and cc_events and any(int(c.controller) == 74 for c in cc_events):
             cc74 = self._build_cc_curve(cc_events, 74, 64, tl, total_samples)
             lo_fc, hi_fc = 30.0, SAMPLE_RATE * 0.45
-            cutoff_full = (lo_fc * np.power(hi_fc / lo_fc, cc74.astype(np.float64))).astype(np.float32)
+            cutoff_full = (lo_fc * np.power(hi_fc / lo_fc, cc74.astype(np.float64))).astype(
+                np.float32
+            )
 
         res_full = auto.get("resonance")
         detune_full = auto.get("unison_detune_cents")
@@ -457,21 +528,42 @@ class WavetableSynth(ExpressiveInstrumentMixin):
 
         pb_by_channel: dict[int, np.ndarray | None] = {}
         if pitch_bends:
+            from vibewhl.instruments.sfz import _build_pitch_bend_curve
+
             def _get_pb_curve(channel: int) -> np.ndarray | None:
                 if channel not in pb_by_channel:
                     ch_pbs = [pb for pb in pitch_bends if int(pb.channel) == channel]
                     pb_by_channel[channel] = (
-                        self._build_pitch_bend_curve(ch_pbs, tl, total_samples) if ch_pbs else None
+                        _build_pitch_bend_curve(ch_pbs, tl, total_samples) if ch_pbs else None
                     )
                 return pb_by_channel[channel]
         else:
             def _get_pb_curve(channel: int) -> np.ndarray | None:
                 return None
 
-        sustain_by_ch: dict[int, tuple[list[int], list[int]]] = {}
-        if cc_events:
-            for ch in {int(n.channel) for n in notes}:
-                sustain_by_ch[ch] = self._extract_sustain_windows(cc_events, tl, channel=ch)
+        cc_gain_by_channel: dict[int, np.ndarray | None] = {}
+        if ch_cc_map:
+            from vibewhl.instruments.sfz import _build_cc_curve
+
+            def _get_cc_gain_curve(channel: int) -> np.ndarray | None:
+                if channel not in cc_gain_by_channel:
+                    ch_cc = ch_cc_map.get(channel)
+                    curve: np.ndarray | None = None
+                    if ch_cc:
+                        if any(c.controller == 11 for c in ch_cc):
+                            curve = _build_cc_curve(
+                                ch_cc, 11, 127, tl, total_samples, hold_default_before_first=True
+                            )
+                        if any(c.controller == 7 for c in ch_cc):
+                            cc7 = _build_cc_curve(
+                                ch_cc, 7, 100, tl, total_samples, hold_default_before_first=True
+                            )
+                            curve = cc7 if curve is None else (curve * cc7)
+                    cc_gain_by_channel[channel] = curve
+                return cc_gain_by_channel[channel]
+        else:
+            def _get_cc_gain_curve(channel: int) -> np.ndarray | None:
+                return None
 
         out = np.zeros((2, total_samples), dtype=np.float32)
         orig_res = self.resonance
@@ -503,12 +595,21 @@ class WavetableSynth(ExpressiveInstrumentMixin):
                     self.release_s = float(rel_full[start_idx])
 
                 rel_n = round(self.release_s * SAMPLE_RATE)
-                note_n = tl.beats_to_samples(note.duration_beats)
                 ch = int(note.channel)
-                if ch in sustain_by_ch:
-                    s_downs, s_ups = sustain_by_ch[ch]
-                    s_off = self._extend_for_sustain(start_idx + note_n, s_downs, s_ups, total_samples)
-                    note_n = max(note_n, s_off - start_idx)
+                note_n = tl.note_duration_samples(note)
+                sustain_downs_s = ch_sustain_downs.get(ch)
+                if sustain_downs_s:
+                    start_s = tl.note_start_seconds(note)
+                    base_end_s = start_s + tl.note_duration_seconds(note)
+                    ext_end_s = _apply_sustain_pedal_seconds(
+                        start_s,
+                        base_end_s,
+                        sustain_downs_s,
+                        ch_sustain_ups.get(ch, []),
+                        total_sec,
+                    )
+                    if ext_end_s > base_end_s:
+                        note_n = tl.seconds_to_samples(ext_end_s - start_s)
                 voice_n = min(note_n + rel_n, total_samples - start_idx)
                 if voice_n <= 0:
                     continue
@@ -529,6 +630,10 @@ class WavetableSynth(ExpressiveInstrumentMixin):
                     pb_semis_curve=pb_seg,
                 ) * vel
 
+                cc_gain_ch = _get_cc_gain_curve(ch)
+                if cc_gain_ch is not None:
+                    voice *= cc_gain_ch[np.newaxis, start_idx : start_idx + voice_n]
+
                 if abs(note.pan) > 1e-3:
                     p_norm = float(np.clip(note.pan, -1.0, 1.0))
                     angle = (p_norm + 1.0) * (np.pi / 4.0)
@@ -545,8 +650,6 @@ class WavetableSynth(ExpressiveInstrumentMixin):
             self.sustain = orig_sus
             self.release_s = orig_rel
 
-        if cc_events:
-            out = self._apply_expression_ccs(out, cc_events, tl, total_samples)
         if "gain" in auto:
             out = (out * auto["gain"][np.newaxis, :]).astype(np.float32)
 

@@ -39,29 +39,18 @@ OUT_DIR = Path("outputs/roc_flag_anthem_symphony")
 TRANSPOSE = 0  # Bright, triumphant C Major (exact key of the ceremonial reference)
 
 
-def _n(pitch: str | int, beat: float, dur: float, vel: int = 92, transpose: int = TRANSPOSE) -> NoteEvent:
-    midi = (note_to_midi(pitch) if isinstance(pitch, str) else int(pitch)) + transpose
-    return NoteEvent(pitch=midi, start_beat=beat, duration_beats=dur, velocity=vel)
-
-
-def _raw(pitch: str | int, beat: float, dur: float, vel: int = 92) -> NoteEvent:
-    """Unpitched/keymapped percussion note (no transposition)."""
-    midi = note_to_midi(pitch) if isinstance(pitch, str) else int(pitch)
-    return NoteEvent(pitch=midi, start_beat=beat, duration_beats=dur, velocity=vel)
-
-
 def _snare_flam(notes: list[NoteEvent], beat: float, vel: int = 78) -> None:
     """Gentle orchestral snare flam: soft p-layer grace stroke before main stroke."""
     if beat >= 0.06:
-        notes.append(_raw("C#3", beat - 0.05, 0.045, max(36, min(52, vel - 36))))
-    notes.append(_raw("C#3", beat, 0.16, min(110, vel)))
+        notes.append(NoteEvent(pitch="C#3", start_beat=beat - 0.05, duration_beats=0.045, velocity=max(36, min(52, vel - 36))))
+    notes.append(NoteEvent(pitch="C#3", start_beat=beat, duration_beats=0.16, velocity=min(110, vel)))
 
 
 def _snare_drag(notes: list[NoteEvent], beat: float, vel: int = 76) -> None:
     """Soft orchestral snare pickup leading gently into an accented beat."""
     if beat >= 0.07:
-        notes.append(_raw("C#3", beat - 0.06, 0.045, max(36, min(48, vel - 38))))
-    notes.append(_raw("C#3", beat, 0.16, min(108, vel)))
+        notes.append(NoteEvent(pitch="C#3", start_beat=beat - 0.06, duration_beats=0.045, velocity=max(36, min(48, vel - 38))))
+    notes.append(NoteEvent(pitch="C#3", start_beat=beat, duration_beats=0.16, velocity=min(108, vel)))
 
 
 def main() -> None:
@@ -256,29 +245,29 @@ def main() -> None:
 
         # 1st Violins: lush, soaring symphonic melody (+1 octave blazing in Section C!)
         vln1_p = note_to_midi(pitch) + (12 if beat_rel >= 48.0 else 0)
-        vln1_notes.append(_n(vln1_p, beat_rel, legato_dur, base_vel))
+        vln1_notes.append(NoteEvent(pitch=vln1_p, start_beat=beat_rel, duration_beats=legato_dur, velocity=base_vel))
         # Also double lower octave in C2 for massive string weight
         if beat_rel >= 64.0:
-            vln1_notes.append(_n(pitch, beat_rel, legato_dur, base_vel - 8))
+            vln1_notes.append(NoteEvent(pitch=pitch, start_beat=beat_rel, duration_beats=legato_dur, velocity=base_vel - 8))
 
         # Trumpets Sustain: broad, heroic brass lead right in front throughout!
         if beat_rel < 32.0 or beat_rel >= 44.0:
             tpt_vel = min(127, base_vel + 6)
-            trumpets_notes.append(_n(pitch, beat_rel, legato_dur, tpt_vel))
+            trumpets_notes.append(NoteEvent(pitch=pitch, start_beat=beat_rel, duration_beats=legato_dur, velocity=tpt_vel))
         else:
             # Warm singing trumpet lead in Bars 9-11 (never buried!)
-            trumpets_notes.append(_n(pitch, beat_rel, legato_dur, 98))
+            trumpets_notes.append(NoteEvent(pitch=pitch, start_beat=beat_rel, duration_beats=legato_dur, velocity=98))
 
         # Flutes & Piccolo: broad ceremonial top line (+1 octave!)
-        flutes_notes.append(_n(note_to_midi(pitch) + 12, beat_rel, legato_dur, max(76, base_vel - 10)))
+        flutes_notes.append(NoteEvent(pitch=note_to_midi(pitch) + 12, start_beat=beat_rel, duration_beats=legato_dur, velocity=max(76, base_vel - 10)))
         if beat_rel >= 48.0:
-            piccolo_notes.append(_n(note_to_midi(pitch) + 12, beat_rel, legato_dur, max(84, base_vel - 8)))
+            piccolo_notes.append(NoteEvent(pitch=note_to_midi(pitch) + 12, start_beat=beat_rel, duration_beats=legato_dur, velocity=max(84, base_vel - 8)))
 
         # Clarinets: warm orchestral wind body doubling melody
-        clarinets_notes.append(_n(pitch, beat_rel, legato_dur, max(74, base_vel - 12)))
+        clarinets_notes.append(NoteEvent(pitch=pitch, start_beat=beat_rel, duration_beats=legato_dur, velocity=max(74, base_vel - 12)))
 
         # Grand Mixed Chorus: sings the melody proudly throughout the entire anthem!
-        chorus_notes.append(_n(pitch, beat_rel, legato_dur, min(124, base_vel + 4)))
+        chorus_notes.append(NoteEvent(pitch=pitch, start_beat=beat_rel, duration_beats=legato_dur, velocity=min(124, base_vel + 4)))
 
     # --- FULL SYMPHONIC HARMONY, MILITARY MARCH PULSE & CHORAL SATB VOICING ---
     for beat_rel, dur, bass_p, inner in harmony_c:
@@ -296,28 +285,28 @@ def main() -> None:
         d_sus = dur * 0.98
 
         # Full Symphonic Strings (Massive warm foundation!)
-        basses_notes.append(_n(bass_p, beat_rel, d_sus, vel))
-        celli_notes.append(_n(note_to_midi(bass_p) + 12, beat_rel, d_sus, vel))
-        viola_notes.append(_n(inner[0], beat_rel, d_sus, vel - 6))
-        viola_notes.append(_n(inner[1], beat_rel, d_sus, vel - 8))
-        vln2_notes.append(_n(inner[1], beat_rel, d_sus, vel - 4))
-        vln2_notes.append(_n(inner[2], beat_rel, d_sus, vel - 6))
+        basses_notes.append(NoteEvent(pitch=bass_p, start_beat=beat_rel, duration_beats=d_sus, velocity=vel))
+        celli_notes.append(NoteEvent(pitch=note_to_midi(bass_p) + 12, start_beat=beat_rel, duration_beats=d_sus, velocity=vel))
+        viola_notes.append(NoteEvent(pitch=inner[0], start_beat=beat_rel, duration_beats=d_sus, velocity=vel - 6))
+        viola_notes.append(NoteEvent(pitch=inner[1], start_beat=beat_rel, duration_beats=d_sus, velocity=vel - 8))
+        vln2_notes.append(NoteEvent(pitch=inner[1], start_beat=beat_rel, duration_beats=d_sus, velocity=vel - 4))
+        vln2_notes.append(NoteEvent(pitch=inner[2], start_beat=beat_rel, duration_beats=d_sus, velocity=vel - 6))
 
         # Grand Mixed Chorus SATB Harmony (gentle background support so melody leads clearly)
-        chorus_notes.append(_n(inner[0], beat_rel, d_sus, max(54, vel - 18)))
-        chorus_notes.append(_n(inner[1], beat_rel, d_sus, max(54, vel - 18)))
-        chorus_notes.append(_n(note_to_midi(bass_p) + 12, beat_rel, d_sus, max(52, vel - 20)))
+        chorus_notes.append(NoteEvent(pitch=inner[0], start_beat=beat_rel, duration_beats=d_sus, velocity=max(54, vel - 18)))
+        chorus_notes.append(NoteEvent(pitch=inner[1], start_beat=beat_rel, duration_beats=d_sus, velocity=max(54, vel - 18)))
+        chorus_notes.append(NoteEvent(pitch=note_to_midi(bass_p) + 12, start_beat=beat_rel, duration_beats=d_sus, velocity=max(52, vel - 20)))
 
         # French Horns, Trombones, Tuba: broad, full-length sustained brass harmony
-        horns_notes.append(_n(inner[0], beat_rel, d_sus, vel - 2))
-        horns_notes.append(_n(inner[1], beat_rel, d_sus, vel - 4))
+        horns_notes.append(NoteEvent(pitch=inner[0], start_beat=beat_rel, duration_beats=d_sus, velocity=vel - 2))
+        horns_notes.append(NoteEvent(pitch=inner[1], start_beat=beat_rel, duration_beats=d_sus, velocity=vel - 4))
         if beat_rel < 32.0 or beat_rel >= 42.0:
-            trombones_notes.append(_n(note_to_midi(bass_p) + 12, beat_rel, d_sus, vel))
-            trombones_notes.append(_n(inner[0], beat_rel, d_sus, vel - 4))
-            tuba_notes.append(_n(bass_p, beat_rel, d_sus, vel))
+            trombones_notes.append(NoteEvent(pitch=note_to_midi(bass_p) + 12, start_beat=beat_rel, duration_beats=d_sus, velocity=vel))
+            trombones_notes.append(NoteEvent(pitch=inner[0], start_beat=beat_rel, duration_beats=d_sus, velocity=vel - 4))
+            tuba_notes.append(NoteEvent(pitch=bass_p, start_beat=beat_rel, duration_beats=d_sus, velocity=vel))
         else:
             # Warm noble low-brass sustain in Bars 9-11
-            tuba_notes.append(_n(bass_p, beat_rel, d_sus, 76))
+            tuba_notes.append(NoteEvent(pitch=bass_p, start_beat=beat_rel, duration_beats=d_sus, velocity=76))
 
     # --- ICONIC HEROIC BRASS FANFARE COUNTERLINES & TURNAROUNDS (matching ref!) ---
     brass_fanfare_c: list[tuple[float, float, str, int]] = [
@@ -334,8 +323,8 @@ def main() -> None:
         (68.0, 1.95, "A3", 116), (70.0, 0.98, "A3", 118), (71.0, 0.98, "B3", 120),
     ]
     for bt_rel, d, p, v in brass_fanfare_c:
-        trombones_notes.append(_n(p, bt_rel, d, v))
-        horns_notes.append(_n(p, bt_rel, d, v - 4))
+        trombones_notes.append(NoteEvent(pitch=p, start_beat=bt_rel, duration_beats=d, velocity=v))
+        horns_notes.append(NoteEvent(pitch=p, start_beat=bt_rel, duration_beats=d, velocity=v - 4))
 
     # --- MILITARY MARCH PERCUSSION ARC (EXACTLY MATCHING GYhYAb3it40!) ---
     for bar_idx in range(20):
@@ -354,65 +343,65 @@ def main() -> None:
             # Bar 12 (莫徒務近功): crisp pickup into huge building snare roll!
             _snare_flam(snare_notes, b0, 102)
             _snare_flam(snare_notes, b0 + 1.0, 106)
-            snare_notes.append(_raw("D3", b0 + 2.0, 1.90, 108))  # Explosive snare roll into 同心同德!
-            cymbals_notes.append(_raw("C3", b0 + 2.0, 1.90, 110))  # Cymbal swell
+            snare_notes.append(NoteEvent(pitch="D3", start_beat=b0 + 2.0, duration_beats=1.90, velocity=108))  # Explosive snare roll into 同心同德!
+            cymbals_notes.append(NoteEvent(pitch="C3", start_beat=b0 + 2.0, duration_beats=1.90, velocity=110))  # Cymbal swell
         elif bar_idx in (3, 7, 15):
             # Phrase cadence turnarounds: march beats 1-2, then tight roll into next section!
             _snare_flam(snare_notes, b0, min(92, s_vel - 14))
-            snare_notes.append(_raw("C#3", b0 + 0.75, 0.14, 48))
-            snare_notes.append(_raw("C#3", b0 + 1.0, 0.16, min(86, s_vel - 18)))
-            snare_notes.append(_raw("D3", b0 + 2.0, 1.90, min(98, s_vel - 6)))
+            snare_notes.append(NoteEvent(pitch="C#3", start_beat=b0 + 0.75, duration_beats=0.14, velocity=48))
+            snare_notes.append(NoteEvent(pitch="C#3", start_beat=b0 + 1.0, duration_beats=0.16, velocity=min(86, s_vel - 18)))
+            snare_notes.append(NoteEvent(pitch="D3", start_beat=b0 + 2.0, duration_beats=1.90, velocity=min(98, s_vel - 6)))
             if bar_idx == 15:
-                cymbals_notes.append(_raw("C3", b0 + 2.0, 1.90, 108))
+                cymbals_notes.append(NoteEvent(pitch="C3", start_beat=b0 + 2.0, duration_beats=1.90, velocity=108))
         elif bar_idx == 19:
             # Final Bar 20 (滿地紅!): beat 1, beat 2, beat 3 huge crash + sustained ceremonial roll!
             _snare_flam(snare_notes, b0, 96)
-            snare_notes.append(_raw("C#3", b0 + 0.75, 0.14, 54))
+            snare_notes.append(NoteEvent(pitch="C#3", start_beat=b0 + 0.75, duration_beats=0.14, velocity=54))
             _snare_drag(snare_notes, b0 + 1.0, 98)
-            snare_notes.append(_raw("C#3", b0 + 1.75, 0.14, 58))
+            snare_notes.append(NoteEvent(pitch="C#3", start_beat=b0 + 1.75, duration_beats=0.14, velocity=58))
             _snare_flam(snare_notes, b0 + 2.0, 106)
-            snare_notes.append(_raw("D3", b0 + 2.25, 4.9, 102))  # Grand final snare roll!
+            snare_notes.append(NoteEvent(pitch="D3", start_beat=b0 + 2.25, duration_beats=4.9, velocity=102))  # Grand final snare roll!
         else:
             # Warm, gentle Ceremonial Snare March Cadence (soft p-layer consecutive pickups!)
             main_v = 74 if bar_idx < 8 else (84 if bar_idx < 16 else 92)
             soft_v = 48 if bar_idx < 8 else (54 if bar_idx < 16 else 60)
             _snare_flam(snare_notes, b0, main_v)
-            snare_notes.append(_raw("C#3", b0 + 1.0, 0.16, main_v - 6))
-            snare_notes.append(_raw("C#3", b0 + 1.5, 0.14, soft_v - 4))
-            snare_notes.append(_raw("C#3", b0 + 1.75, 0.14, soft_v))
+            snare_notes.append(NoteEvent(pitch="C#3", start_beat=b0 + 1.0, duration_beats=0.16, velocity=main_v - 6))
+            snare_notes.append(NoteEvent(pitch="C#3", start_beat=b0 + 1.5, duration_beats=0.14, velocity=soft_v - 4))
+            snare_notes.append(NoteEvent(pitch="C#3", start_beat=b0 + 1.75, duration_beats=0.14, velocity=soft_v))
             _snare_drag(snare_notes, b0 + 2.0, main_v + 2)
-            snare_notes.append(_raw("C#3", b0 + 3.0, 0.16, main_v - 6))
-            snare_notes.append(_raw("C#3", b0 + 3.5, 0.14, soft_v - 4))
-            snare_notes.append(_raw("C#3", b0 + 3.75, 0.14, soft_v))
+            snare_notes.append(NoteEvent(pitch="C#3", start_beat=b0 + 3.0, duration_beats=0.16, velocity=main_v - 6))
+            snare_notes.append(NoteEvent(pitch="C#3", start_beat=b0 + 3.5, duration_beats=0.14, velocity=soft_v - 4))
+            snare_notes.append(NoteEvent(pitch="C#3", start_beat=b0 + 3.75, duration_beats=0.14, velocity=soft_v))
 
         # 2) CONCERT / MARCHING BASS DRUM (Deep ceremonial pulse on 1 & 3; tacet in Bars 9-11)
         if 8 <= bar_idx <= 10:
             pass
         elif bar_idx == 11:
             bass_drum_notes.extend([
-                _raw("C3", b0, 0.9, 106),
-                _raw("C3", b0 + 2.0, 0.9, 112),
-                _raw("C3", b0 + 3.0, 0.8, 118),
+                NoteEvent(pitch="C3", start_beat=b0, duration_beats=0.9, velocity=106),
+                NoteEvent(pitch="C3", start_beat=b0 + 2.0, duration_beats=0.9, velocity=112),
+                NoteEvent(pitch="C3", start_beat=b0 + 3.0, duration_beats=0.8, velocity=118),
             ])
         elif bar_idx == 19:
             bass_drum_notes.extend([
-                _raw("C3", b0, 0.9, 118),
-                _raw("C3", b0 + 1.0, 0.9, 122),
-                _raw("C3", b0 + 2.0, 4.0, 127),  # Monumental final Bass Drum boom!
+                NoteEvent(pitch="C3", start_beat=b0, duration_beats=0.9, velocity=118),
+                NoteEvent(pitch="C3", start_beat=b0 + 1.0, duration_beats=0.9, velocity=122),
+                NoteEvent(pitch="C3", start_beat=b0 + 2.0, duration_beats=4.0, velocity=127),  # Monumental final Bass Drum boom!
             ])
         else:
-            bass_drum_notes.append(_raw("C3", b0, 0.9, bd_vel))
-            bass_drum_notes.append(_raw("C3", b0 + 2.0, 0.9, bd_vel - 4))
+            bass_drum_notes.append(NoteEvent(pitch="C3", start_beat=b0, duration_beats=0.9, velocity=bd_vel))
+            bass_drum_notes.append(NoteEvent(pitch="C3", start_beat=b0 + 2.0, duration_beats=0.9, velocity=bd_vel - 4))
 
         # 3) PIATTI CRASH CYMBALS (Grand ceremonial arrivals & Finale beats!)
         if bar_idx in (0, 4, 12):
-            cymbals_notes.append(_raw("G3", b0, 3.0, 100 if bar_idx < 12 else 118))
+            cymbals_notes.append(NoteEvent(pitch="G3", start_beat=b0, duration_beats=3.0, velocity=100 if bar_idx < 12 else 118))
         elif bar_idx in (16, 17, 18):
-            cymbals_notes.append(_raw("G3", b0, 2.5, 118))
+            cymbals_notes.append(NoteEvent(pitch="G3", start_beat=b0, duration_beats=2.5, velocity=118))
             if bar_idx == 18:
-                cymbals_notes.append(_raw("G3", b0 + 2.0, 2.0, 112))
+                cymbals_notes.append(NoteEvent(pitch="G3", start_beat=b0 + 2.0, duration_beats=2.0, velocity=112))
         elif bar_idx == 19:
-            cymbals_notes.append(_raw("G3", b0 + 2.0, 5.5, 126))  # Grand Finale crash!
+            cymbals_notes.append(NoteEvent(pitch="G3", start_beat=b0 + 2.0, duration_beats=5.5, velocity=126))  # Grand Finale crash!
 
         # 4) TIMPANI (Grounded C-Major ceremonial punches: C3=48, G2=43, F2=41, D2=38)
         timp_map = {
@@ -425,13 +414,13 @@ def main() -> None:
         if bar_idx in timp_map:
             t_pitch = note_to_midi(timp_map[bar_idx])
             t_vel = 96 if bar_idx < 8 else (88 if bar_idx < 11 else (112 if bar_idx < 16 else 120))
-            timpani_notes.append(_raw(t_pitch, b0, 1.1, t_vel))
+            timpani_notes.append(NoteEvent(pitch=t_pitch, start_beat=b0, duration_beats=1.1, velocity=t_vel))
             if bar_idx in (11, 15):
-                timpani_notes.append(_raw(t_pitch, b0 + 2.0, 0.7, t_vel + 6))
-                timpani_notes.append(_raw(t_pitch, b0 + 3.0, 0.7, t_vel + 10))
-                timpani_notes.append(_raw(t_pitch, b0 + 3.5, 0.45, t_vel + 12))
+                timpani_notes.append(NoteEvent(pitch=t_pitch, start_beat=b0 + 2.0, duration_beats=0.7, velocity=t_vel + 6))
+                timpani_notes.append(NoteEvent(pitch=t_pitch, start_beat=b0 + 3.0, duration_beats=0.7, velocity=t_vel + 10))
+                timpani_notes.append(NoteEvent(pitch=t_pitch, start_beat=b0 + 3.5, duration_beats=0.45, velocity=t_vel + 12))
         if bar_idx == 19:
-            timpani_notes.append(_raw(note_to_midi("C3"), b0 + 2.0, 4.5, 126))
+            timpani_notes.append(NoteEvent(pitch=note_to_midi("C3"), start_beat=b0 + 2.0, duration_beats=4.5, velocity=126))
 
     # Expressive CC11 orchestral arc (proud opening -> noble B swell -> explosive C1/C2 climaxes!)
     orch_cc = (

@@ -46,6 +46,23 @@ class ParameterSpec:
             return None
         return (self.min_value, self.max_value)
 
+    def __getitem__(self, key: str) -> Any:
+        if key == "default":
+            return self.default
+        if key == "min":
+            return self.min_value
+        if key == "max":
+            return self.max_value
+        if key == "step":
+            return self.step
+        if key == "name":
+            return self.name
+        if key == "unit":
+            return self.unit
+        if key == "description":
+            return self.description
+        raise KeyError(key)
+
 
 @runtime_checkable
 class InstrumentProtocol(Protocol):

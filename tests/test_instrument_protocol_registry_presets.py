@@ -560,7 +560,7 @@ def test_lossless_preset_round_trip_all_seven_instruments(tmp_path: Path) -> Non
         fx=FXChain().highpass(35.0),
     )
     kit.set_pad(42, str(hat_wav), gain_db=-3.0, pan=0.25)
-    kit.set_pad(46, "hihat_open", gain_db=-2.0, pan=0.25)
+    kit.set_pad(46, "drums/hihat_opened01", gain_db=-2.0, pan=0.25)
 
     kit_p = kit.to_preset(name="kit_rt")
     save_preset(kit_p, tmp_path / "kit_rt.json")
@@ -637,3 +637,67 @@ def test_legacy_preset_json_backward_compatibility(tmp_path: Path) -> None:
     assert isinstance(synth, Synth)
     assert synth.preset == "pluck"
     assert synth.params["cutoff"] == pytest.approx(1800.0)
+
+
+def test_synth_from_preset_blocks_custom_dsp_by_default() -> None:
+    """Security: arbitrary Faust dsp_code in presets must be rejected unless allow_custom_dsp=True."""
+    custom_dsp = (
+        'import("stdfaust.lib");\n'
+        'freq = hslider("freq", 440, 20, 20000, 1);\n'
+        'gain = hslider("gain", 0.5, 0, 1, 0.01);\n'
+        'gate = button("gate");\n'
+        "process = os.osc(freq) * gain * gate <: _, _;\n"
+    )
+    preset = Preset(
+        kind="synth",
+        name="untrusted_dsp",
+        instrument="custom",
+        params={"dsp_code": custom_dsp},
+    )
+    with pytest.raises(ValueError, match="allow_custom_dsp"):
+        Synth.from_preset(preset)
+    with pytest.raises(ValueError, match="allow_custom_dsp"):
+        build_instrument_from_preset(preset)
+
+    allowed = Synth.from_preset(preset, allow_custom_dsp=True)
+    assert isinstance(allowed, Synth)
+    assert allowed.dsp_code == custom_dsp
+
+    allowed_via_builder = build_instrument_from_preset(preset, allow_custom_dsp=True)
+    assert isinstance(allowed_via_builder, Synth)
+    assert allowed_via_builder.dsp_code == custom_dsp
+
+
+def test_drumkit_from_preset_rejects_disallowed_fx_stage() -> None:
+    """Security: DrumKit.from_preset must enforce FX_STAGE_REGISTRY allowlist (no arbitrary getattr)."""
+    bad_preset = Preset(
+        kind="drum_kit",
+        name="bad_fx_kit",
+        params={
+            "pad_configs": {
+                "36": {
+                    "gain_db": 0.0,
+                    "pan": 0.0,
+                    "tune_semitones": 0.0,
+                    "layers": [{"source": "b-kick-punchy", "lovel": 0, "hivel": 127}],
+                    "fx": [{"type": "process", "params": {}}],
+                }
+            }
+        },
+    )
+    with pytest.raises(ValueError):
+        DrumKit.from_preset(bad_preset)
+
+
+def test_instrument_catalog_triggers_zero_faust_jit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Security/perf: instrument_catalog() and Synth.default_parameter_specs() must never JIT-compile Faust."""
+    import dawdreamer as daw
+
+    def _forbid_render_engine(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("instrument_catalog() must not instantiate DawDreamer RenderEngine")
+
+    monkeypatch.setattr(daw, "RenderEngine", _forbid_render_engine)
+    specs = Synth.default_parameter_specs("supersaw")
+    assert "cutoff" in specs
+    cat = instrument_catalog()
+    assert "Synth" in cat
