@@ -13,6 +13,7 @@ import numpy as np
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.fx.effects import _rbj_section_coeffs, _timevarying_biquad_run
 from vibewhl.fx.reverb import convolve_reverb
 from vibewhl.instruments.drum_kit import synth_cymbal
 
@@ -53,31 +54,30 @@ def _sweep_bandpass_noise(
     q: float = 2.0,
     hop: int = 512,
 ) -> np.ndarray:
-    """Click-free 50% Hann overlap-add sweeping resonant bandpass filter on stereo (2, N) noise."""
+    """Click-free continuous per-sample RBJ biquad sweeping bandpass filter on stereo (2, N) noise."""
+    _ = hop
     n = noise.shape[1]
-    win_len = hop * 2
-    window = np.hanning(win_len).astype(np.float64)
-    out = np.zeros_like(noise, dtype=np.float64)
-    norm = np.zeros(n, dtype=np.float64)
+    if n == 0:
+        return np.empty((2, 0), dtype=np.float64)
 
-    for start in range(0, n, hop):
-        end = min(n, start + win_len)
-        seg_len = end - start
-        if seg_len < 16:
-            break
-        frac = (start + seg_len * 0.5) / max(1.0, float(n))
-        fc = float(np.clip(f_start * ((f_end / f_start) ** frac), 40.0, SAMPLE_RATE * 0.45))
-        bw = fc / max(0.35, q)
-        lo = float(np.clip(fc - bw * 0.5, 25.0, SAMPLE_RATE * 0.43))
-        hi = float(np.clip(fc + bw * 0.5, lo + 30.0, SAMPLE_RATE * 0.47))
-        sos = signal.butter(2, [lo, hi], btype="bandpass", fs=SAMPLE_RATE, output="sos")
-        w = window[:seg_len]
-        filtered = signal.sosfilt(sos, noise[:, start:end], axis=1)
-        out[:, start:end] += filtered * w[np.newaxis, :]
-        norm[start:end] += w
+    f0 = max(20.0, float(f_start))
+    f1 = max(20.0, float(f_end))
+    frac = (np.arange(n, dtype=np.float64) + 0.5) / float(n)
+    fc = np.clip(f0 * np.power(f1 / f0, frac), 40.0, SAMPLE_RATE * 0.45)
+    bw = fc / max(0.35, float(q))
+    lo = np.clip(fc - bw * 0.5, 25.0, SAMPLE_RATE * 0.43)
+    hi = np.clip(fc + bw * 0.5, lo + 30.0, SAMPLE_RATE * 0.45)
 
-    norm = np.maximum(norm, 1e-6)
-    return out / norm[np.newaxis, :]
+    hp_coeffs = _rbj_section_coeffs(lo, 1, 0.70710678)
+    lp_coeffs = _rbj_section_coeffs(hi, 0, 0.70710678)
+    stacked = (
+        np.vstack([hp_coeffs[0], lp_coeffs[0]]),
+        np.vstack([hp_coeffs[1], lp_coeffs[1]]),
+        np.vstack([hp_coeffs[2], lp_coeffs[2]]),
+        np.vstack([hp_coeffs[3], lp_coeffs[3]]),
+        np.vstack([hp_coeffs[4], lp_coeffs[4]]),
+    )
+    return _timevarying_biquad_run(noise, stacked)
 
 
 # ------------------------------------------------------------------ Transitions & Risers
