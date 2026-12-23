@@ -18,6 +18,7 @@ from scipy import signal
 from scipy.fft import next_fast_len
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.validation import ValidationIssue
 from vibewhl.fx._pedalboard import run_pedalboard
 from vibewhl.fx.routing import _smooth_band_mask
 
@@ -46,6 +47,83 @@ def _validate_crossovers(crossovers: Sequence[float]) -> list[float]:
                 f"Crossover frequencies must be strictly ascending, got {freqs}"
             )
     return freqs
+
+
+def _validate_haas_delay_params(
+    delay_ms: float = 12.0,
+    channel: str = "right",
+    mix: float = 1.0,
+) -> tuple[float, str, float]:
+    """Validate haas_delay parameters without running DSP."""
+    if isinstance(delay_ms, bool):
+        raise TypeError(f"haas_delay delay_ms must be in [0.1, 40.0], got {delay_ms!r}")
+    try:
+        d_ms = float(delay_ms)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"haas_delay delay_ms must be in [0.1, 40.0], got {delay_ms!r}"
+        ) from exc
+    if not np.isfinite(d_ms) or not (0.1 <= d_ms <= 40.0):
+        raise ValueError(f"haas_delay delay_ms must be in [0.1, 40.0], got {delay_ms}")
+    if not isinstance(channel, str) or channel.lower() not in ("left", "right"):
+        raise ValueError(f"haas_delay channel must be 'left' or 'right', got {channel!r}")
+    ch_norm = channel.lower()
+    if isinstance(mix, bool):
+        raise TypeError(f"haas_delay mix must be a finite number in [0.0, 1.0], got {mix!r}")
+    try:
+        mix_f = float(mix)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"haas_delay mix must be a finite number in [0.0, 1.0], got {mix!r}"
+        ) from exc
+    if not np.isfinite(mix_f) or not (0.0 <= mix_f <= 1.0):
+        raise ValueError(f"haas_delay mix must be in [0.0, 1.0], got {mix}")
+    return d_ms, ch_norm, mix_f
+
+
+def _validate_multiband_imager_params(
+    crossovers: Sequence[float] = (140.0, 3500.0),
+    widths: Sequence[float] = (0.0, 1.0, 1.25),
+) -> tuple[list[float], list[float]]:
+    """Validate multiband_imager crossovers and per-band widths without running DSP."""
+    freqs = _validate_crossovers(crossovers)
+    width_list = [float(w) for w in widths]
+    for idx, w in enumerate(width_list):
+        if not np.isfinite(w):
+            raise ValueError(f"multiband_imager widths[{idx}] must be finite, got {w!r}")
+    expected_bands = len(freqs) + 1
+    if len(width_list) != expected_bands:
+        raise ValueError(
+            f"multiband_imager: expected {expected_bands} width values for "
+            f"{len(freqs)} crossovers, got {len(width_list)}"
+        )
+    return freqs, width_list
+
+
+def _is_valid_branch(branch: Any) -> bool:
+    if branch is None:
+        return True
+    if hasattr(branch, "process") and callable(branch.process):
+        return True
+    return callable(branch)
+
+
+def _validate_branch(branch: Any, location: str) -> list[ValidationIssue]:
+    if branch is None:
+        return []
+    if hasattr(branch, "validate") and callable(branch.validate):
+        return list(branch.validate(location=location))
+    if not _is_valid_branch(branch):
+        return [
+            ValidationIssue(
+                severity="error",
+                code="invalid_fx_branch",
+                location=location,
+                message=f"FX branch of type {type(branch).__name__} is not processible.",
+                hint="Pass an FXChain, a callable(AudioBuffer) -> AudioBuffer, or None.",
+            )
+        ]
+    return []
 
 
 def _run_branch(branch: Any, buf: AudioBuffer, n: int) -> np.ndarray:
@@ -195,6 +273,134 @@ class FrequencySplitFX:
         self.enabled: bool = bool(enabled)
         self.mix: float = float(np.clip(float(mix), 0.0, 1.0))
 
+    def validate(self, *, location: str = "frequency_split") -> list[ValidationIssue]:
+        """Preflight-validate crossover frequencies, band lists, and nested chains."""
+        issues: list[ValidationIssue] = []
+        valid_crossovers: list[float] | None = None
+        try:
+            valid_crossovers = _validate_crossovers(self.crossovers)
+        except (ValueError, TypeError) as exc:
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="invalid_frequency_split_crossovers",
+                    location=f"{location}.crossovers",
+                    message=str(exc),
+                    hint=(
+                        "Provide strictly ascending finite crossover frequencies "
+                        f"in ({_MIN_CROSSOVER_HZ}, {_MAX_CROSSOVER_HZ}) Hz."
+                    ),
+                )
+            )
+
+        if valid_crossovers is not None:
+            expected_bands = len(valid_crossovers) + 1
+            if len(self.chains) != expected_bands:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_frequency_split_bands",
+                        location=f"{location}.chains",
+                        message=(
+                            f"FrequencySplitFX: expected {expected_bands} band chains for "
+                            f"{len(valid_crossovers)} crossovers, got {len(self.chains)}."
+                        ),
+                        hint=f"Provide {expected_bands} band chains (one per band).",
+                    )
+                )
+            if len(self.weights) != expected_bands:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_frequency_split_weights",
+                        location=f"{location}.weights",
+                        message=(
+                            f"FrequencySplitFX: expected {expected_bands} weights, "
+                            f"got {len(self.weights)}."
+                        ),
+                        hint=f"Provide {expected_bands} finite band weights.",
+                    )
+                )
+            if len(self.mutes) != expected_bands:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_frequency_split_mutes",
+                        location=f"{location}.mutes",
+                        message=(
+                            f"FrequencySplitFX: expected {expected_bands} mute flags, "
+                            f"got {len(self.mutes)}."
+                        ),
+                        hint=f"Provide {expected_bands} boolean mute flags.",
+                    )
+                )
+            if len(self.solos) != expected_bands:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_frequency_split_solos",
+                        location=f"{location}.solos",
+                        message=(
+                            f"FrequencySplitFX: expected {expected_bands} solo flags, "
+                            f"got {len(self.solos)}."
+                        ),
+                        hint=f"Provide {expected_bands} boolean solo flags.",
+                    )
+                )
+
+        for idx, w in enumerate(self.weights):
+            if (
+                isinstance(w, bool)
+                or not isinstance(w, (int, float, np.floating))
+                or not np.isfinite(float(w))
+            ):
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_frequency_split_weight",
+                        location=f"{location}.weights[{idx}]",
+                        message=f"Band weight[{idx}] must be a finite number, got {w!r}.",
+                        hint="Set band weights to finite floats (e.g. 1.0).",
+                    )
+                )
+
+        if (
+            isinstance(self.width_oct, bool)
+            or not isinstance(self.width_oct, (int, float, np.floating))
+            or not np.isfinite(float(self.width_oct))
+            or float(self.width_oct) <= 0.0
+        ):
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="invalid_frequency_split_width_oct",
+                    location=f"{location}.width_oct",
+                    message=f"width_oct must be a positive finite number, got {self.width_oct!r}.",
+                    hint="Set width_oct to a positive float (e.g. 0.22).",
+                )
+            )
+
+        if (
+            isinstance(self.mix, bool)
+            or not isinstance(self.mix, (int, float, np.floating))
+            or not np.isfinite(float(self.mix))
+            or not (0.0 <= float(self.mix) <= 1.0)
+        ):
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="invalid_frequency_split_mix",
+                    location=f"{location}.mix",
+                    message=f"mix must be a finite number in [0.0, 1.0], got {self.mix!r}.",
+                    hint="Set mix to a float between 0.0 and 1.0.",
+                )
+            )
+
+        for idx, branch in enumerate(self.chains):
+            issues.extend(_validate_branch(branch, f"{location}.chains[{idx}]"))
+
+        return issues
+
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
@@ -258,6 +464,44 @@ class MidSideFX:
         self.side_gain_db: float = float(side_gain_db)
         self.enabled: bool = bool(enabled)
         self.mix: float = float(np.clip(float(mix), 0.0, 1.0))
+
+    def validate(self, *, location: str = "mid_side") -> list[ValidationIssue]:
+        """Preflight-validate Mid/Side gains, mix, and nested mid/side chains."""
+        issues: list[ValidationIssue] = []
+        for field_name in ("mid_gain_db", "side_gain_db"):
+            val = getattr(self, field_name)
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float, np.floating))
+                or not np.isfinite(float(val))
+            ):
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_mid_side_gain",
+                        location=f"{location}.{field_name}",
+                        message=f"{field_name} must be a finite number, got {val!r}.",
+                        hint="Set gain in dB to a finite float (e.g. 0.0).",
+                    )
+                )
+        if (
+            isinstance(self.mix, bool)
+            or not isinstance(self.mix, (int, float, np.floating))
+            or not np.isfinite(float(self.mix))
+            or not (0.0 <= float(self.mix) <= 1.0)
+        ):
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="invalid_mid_side_mix",
+                    location=f"{location}.mix",
+                    message=f"mix must be a finite number in [0.0, 1.0], got {self.mix!r}.",
+                    hint="Set mix to a float between 0.0 and 1.0.",
+                )
+            )
+        issues.extend(_validate_branch(self.mid_chain, f"{location}.mid_chain"))
+        issues.extend(_validate_branch(self.side_chain, f"{location}.side_chain"))
+        return issues
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         if buf.num_samples == 0:
@@ -390,14 +634,7 @@ def multiband_imager(
     linear_phase: bool = False,
 ) -> AudioBuffer:
     """Split audio by crossover frequencies and apply per-band stereo width."""
-    freqs = _validate_crossovers(crossovers)
-    width_list = [float(w) for w in widths]
-    expected_bands = len(freqs) + 1
-    if len(width_list) != expected_bands:
-        raise ValueError(
-            f"multiband_imager: expected {expected_bands} width values for "
-            f"{len(freqs)} crossovers, got {len(width_list)}"
-        )
+    freqs, width_list = _validate_multiband_imager_params(crossovers, widths)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     chains = [
@@ -415,16 +652,12 @@ def haas_delay(
     mix: float = 1.0,
 ) -> AudioBuffer:
     """Delay left or right channel by 0.1..40.0 ms with fractional-sample interpolation."""
-    d_ms = float(delay_ms)
-    if not np.isfinite(d_ms) or not (0.1 <= d_ms <= 40.0):
-        raise ValueError(f"haas_delay delay_ms must be in [0.1, 40.0], got {delay_ms}")
-    ch_norm = str(channel).lower()
-    if ch_norm not in ("left", "right"):
-        raise ValueError(f"haas_delay channel must be 'left' or 'right', got {channel!r}")
+    d_ms, ch_norm, mix_clamped = _validate_haas_delay_params(
+        delay_ms=delay_ms, channel=channel, mix=mix
+    )
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
 
-    mix_clamped = float(np.clip(float(mix), 0.0, 1.0))
     if mix_clamped <= 0.0:
         return AudioBuffer(buf.data.copy())
 

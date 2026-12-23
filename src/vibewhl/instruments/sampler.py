@@ -753,6 +753,56 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
         self.zones.append(zone)
         return self
 
+    def validate(self, *, location: str = "sampler") -> list[Any]:
+        """Preflight-validate sampler zones without synthesizing audio."""
+        from vibewhl.core.validation import ValidationIssue
+
+        issues: list[ValidationIssue] = []
+        if not self.zones:
+            issues.append(
+                ValidationIssue(
+                    severity="warning",
+                    code="empty_sampler_zones",
+                    location=f"{location}.zones",
+                    message=(
+                        "MultiZoneSampler has zero sample zones and will render silence."
+                    ),
+                    hint=(
+                        "Add at least one SampleZone via MultiZoneSampler([...]) "
+                        "or sampler.add_zone(...)."
+                    ),
+                )
+            )
+            return issues
+        for idx, z in enumerate(self.zones):
+            if z.lokey > z.hikey:
+                issues.append(
+                    ValidationIssue(
+                        severity="warning",
+                        code="invalid_sampler_zone_range",
+                        location=f"{location}.zones[{idx}]",
+                        message=(
+                            f"SampleZone[{idx}] has lokey ({z.lokey}) > hikey ({z.hikey}) "
+                            "and will never trigger."
+                        ),
+                        hint="Ensure 0 <= lokey <= hikey <= 127.",
+                    )
+                )
+            if z.lovel > z.hivel:
+                issues.append(
+                    ValidationIssue(
+                        severity="warning",
+                        code="invalid_sampler_zone_range",
+                        location=f"{location}.zones[{idx}]",
+                        message=(
+                            f"SampleZone[{idx}] has lovel ({z.lovel}) > hivel ({z.hivel}) "
+                            "and will never trigger."
+                        ),
+                        hint="Ensure 0 <= lovel <= hivel <= 127.",
+                    )
+                )
+        return issues
+
     def _select_zones(
         self,
         pitch: int,

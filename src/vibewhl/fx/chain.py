@@ -38,6 +38,7 @@ from pedalboard import (
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
+from vibewhl.core.validation import ValidationIssue
 from vibewhl.fx import effects as _ext_fx
 from vibewhl.fx import racks as _racks
 from vibewhl.fx._pedalboard import run_pedalboard
@@ -533,6 +534,298 @@ class FXStage:
             plugin_config=dict(self.plugin_config),
         )
 
+    def _validate_lambda_stage_params(self, location: str) -> list[ValidationIssue]:
+        """Validate built-in lambda-wrapped stages whose builders defer domain checks."""
+        issues: list[ValidationIssue] = []
+        method = self.method_name
+        p = self.params
+
+        if method == "haas_delay":
+            try:
+                _racks._validate_haas_delay_params(
+                    delay_ms=p.get("delay_ms", 12.0),
+                    channel=p.get("channel", "right"),
+                    mix=p.get("mix", 1.0),
+                )
+            except (ValueError, TypeError) as exc:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_fx_stage_param",
+                        location=location,
+                        message=str(exc),
+                        hint="Use delay_ms in [0.1, 40.0], channel in {'left', 'right'}, and mix in [0.0, 1.0].",
+                    )
+                )
+        elif method == "multiband_imager":
+            try:
+                _racks._validate_multiband_imager_params(
+                    crossovers=p.get("crossovers", (140.0, 3500.0)),
+                    widths=p.get("widths", (0.0, 1.0, 1.25)),
+                )
+            except (ValueError, TypeError) as exc:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_fx_stage_param",
+                        location=location,
+                        message=str(exc),
+                        hint="Provide strictly ascending crossovers in (20.0, 20000.0) Hz and len(crossovers)+1 finite widths.",
+                    )
+                )
+        elif method == "channel_utility":
+            try:
+                validate_finite("gain_db", p.get("gain_db", 0.0))
+            except (ValueError, TypeError) as exc:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_fx_stage_param",
+                        location=f"{location}.gain_db",
+                        message=str(exc),
+                        hint="Set gain_db to a finite float.",
+                    )
+                )
+        elif method == "mid_side_eq":
+            for hp_key in ("mid_hp_hz", "side_hp_hz"):
+                val = p.get(hp_key)
+                if val is not None:
+                    try:
+                        validate_hz(hp_key, val, allow_zero=True)
+                    except (ValueError, TypeError) as exc:
+                        issues.append(
+                            ValidationIssue(
+                                severity="error",
+                                code="invalid_fx_stage_param",
+                                location=f"{location}.{hp_key}",
+                                message=str(exc),
+                                hint=f"Set {hp_key} to None or a valid frequency in Hz.",
+                            )
+                        )
+            for hz_key in (
+                "mid_low_hz",
+                "mid_peak_hz",
+                "mid_high_hz",
+                "side_low_hz",
+                "side_peak_hz",
+                "side_high_hz",
+            ):
+                if hz_key in p:
+                    try:
+                        validate_hz(hz_key, p[hz_key])
+                    except (ValueError, TypeError) as exc:
+                        issues.append(
+                            ValidationIssue(
+                                severity="error",
+                                code="invalid_fx_stage_param",
+                                location=f"{location}.{hz_key}",
+                                message=str(exc),
+                                hint=f"Set {hz_key} to a valid frequency in Hz.",
+                            )
+                        )
+            for db_key in (
+                "mid_low_db",
+                "mid_peak_db",
+                "mid_high_db",
+                "side_low_db",
+                "side_peak_db",
+                "side_high_db",
+            ):
+                if db_key in p:
+                    try:
+                        validate_db(db_key, p[db_key])
+                    except (ValueError, TypeError) as exc:
+                        issues.append(
+                            ValidationIssue(
+                                severity="error",
+                                code="invalid_fx_stage_param",
+                                location=f"{location}.{db_key}",
+                                message=str(exc),
+                                hint=f"Set {db_key} to a finite dB value.",
+                            )
+                        )
+            for q_key in ("mid_peak_q", "side_peak_q"):
+                if q_key in p:
+                    try:
+                        validate_positive(q_key, p[q_key])
+                    except (ValueError, TypeError) as exc:
+                        issues.append(
+                            ValidationIssue(
+                                severity="error",
+                                code="invalid_fx_stage_param",
+                                location=f"{location}.{q_key}",
+                                message=str(exc),
+                                hint=f"Set {q_key} to a positive finite Q factor.",
+                            )
+                        )
+        elif method == "tape_warmth":
+            try:
+                validate_finite("warmth", p.get("warmth", 0.0))
+            except (ValueError, TypeError) as exc:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_fx_stage_param",
+                        location=f"{location}.warmth",
+                        message=str(exc),
+                        hint="Set warmth to a finite float in [0.0, 1.0].",
+                    )
+                )
+            try:
+                validate_int_range(
+                    "oversample",
+                    p.get("oversample", 4),
+                    min_value=MIN_OVERSAMPLE,
+                    max_value=MAX_OVERSAMPLE,
+                )
+            except (ValueError, TypeError) as exc:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_fx_stage_param",
+                        location=f"{location}.oversample",
+                        message=str(exc),
+                        hint=f"Set oversample to an integer in [{MIN_OVERSAMPLE}, {MAX_OVERSAMPLE}].",
+                    )
+                )
+        elif method == "ultrasonic_lowpass":
+            try:
+                validate_hz("cutoff_hz", p.get("cutoff_hz", 18500.0))
+            except (ValueError, TypeError) as exc:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_fx_stage_param",
+                        location=f"{location}.cutoff_hz",
+                        message=str(exc),
+                        hint="Set cutoff_hz to a valid frequency in Hz.",
+                    )
+                )
+            try:
+                validate_int_range("order", p.get("order", 4), min_value=1, max_value=12)
+            except (ValueError, TypeError) as exc:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_fx_stage_param",
+                        location=f"{location}.order",
+                        message=str(exc),
+                        hint="Set order to a positive integer.",
+                    )
+                )
+        elif method == "soft_clipper":
+            for key in ("ceiling_db", "drive_db"):
+                if key in p:
+                    try:
+                        validate_finite(key, p[key])
+                    except (ValueError, TypeError) as exc:
+                        issues.append(
+                            ValidationIssue(
+                                severity="error",
+                                code="invalid_fx_stage_param",
+                                location=f"{location}.{key}",
+                                message=str(exc),
+                                hint=f"Set {key} to a finite float in dB.",
+                            )
+                        )
+            if "oversample" in p:
+                try:
+                    validate_int_range(
+                        "oversample",
+                        p["oversample"],
+                        min_value=MIN_OVERSAMPLE,
+                        max_value=MAX_OVERSAMPLE,
+                    )
+                except (ValueError, TypeError) as exc:
+                    issues.append(
+                        ValidationIssue(
+                            severity="error",
+                            code="invalid_fx_stage_param",
+                            location=f"{location}.oversample",
+                            message=str(exc),
+                            hint=f"Set oversample to an integer in [{MIN_OVERSAMPLE}, {MAX_OVERSAMPLE}].",
+                        )
+                    )
+        return issues
+
+    def validate(self, *, location: str = "fx_stage") -> list[ValidationIssue]:
+        """Preflight-validate this FX stage without running DSP or Faust compilation."""
+        issues: list[ValidationIssue] = []
+        if (
+            isinstance(self.mix, bool)
+            or not isinstance(self.mix, (int, float, np.floating))
+            or not np.isfinite(float(self.mix))
+            or not (0.0 <= float(self.mix) <= 1.0)
+        ):
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="invalid_fx_stage_mix",
+                    location=f"{location}.mix",
+                    message=f"FX stage '{self.name}' mix must be a finite number in [0.0, 1.0], got {self.mix!r}.",
+                    hint="Set stage mix to a float between 0.0 and 1.0.",
+                )
+            )
+
+        # Nested racks and chains (FrequencySplitFX, ParallelFX, MidSideFX, FXChain)
+        if hasattr(self.processor, "validate") and callable(self.processor.validate):
+            issues.extend(self.processor.validate(location=location))
+            return issues
+
+        if self.method_name is not None:
+            lambda_issues = self._validate_lambda_stage_params(location)
+            issues.extend(lambda_issues)
+            if not lambda_issues and self.method_name in _ORIGINAL_METHODS:
+                try:
+                    _build_method_processor(self.method_name, dict(self.params))
+                except (ValueError, TypeError, FileNotFoundError) as exc:
+                    issues.append(
+                        ValidationIssue(
+                            severity="error",
+                            code="invalid_fx_stage_param",
+                            location=location,
+                            message=str(exc),
+                            hint=f"Check parameters for FX stage '{self.name}' ({self.method_name}).",
+                        )
+                    )
+            return issues
+
+        if self.is_plugin:
+            for key, val in self.params.items():
+                if val is None or isinstance(val, (str, bool)):
+                    continue
+                try:
+                    _validate_plugin_param(self.processor, key, val)
+                except (ValueError, TypeError) as exc:
+                    issues.append(
+                        ValidationIssue(
+                            severity="error",
+                            code="invalid_fx_stage_param",
+                            location=f"{location}.{key}",
+                            message=str(exc),
+                            hint=f"Provide a valid value for plugin parameter '{key}'.",
+                        )
+                    )
+            return issues
+
+        if self.processor is not None and not (
+            callable(self.processor)
+            or (hasattr(self.processor, "process") and callable(self.processor.process))
+        ):
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="invalid_fx_processor",
+                    location=location,
+                    message=(
+                        f"FX stage '{self.name}' processor of type "
+                        f"{type(self.processor).__name__} is not callable or processible."
+                    ),
+                    hint="Provide a Pedalboard plugin, FX rack, or callable(AudioBuffer) -> AudioBuffer.",
+                )
+            )
+        return issues
+
 
 class ParallelFX:
     """Parallel multi-chain FX container (Patcher-lite) with linear branch weights.
@@ -565,6 +858,66 @@ class ParallelFX:
             self.weights = [float(w) for w in weights]
         self.enabled = bool(enabled)
         self.mix = float(np.clip(float(mix), 0.0, 1.0))
+
+    def validate(self, *, location: str = "parallel") -> list[ValidationIssue]:
+        """Preflight-validate parallel branch chains, weights, and mix without DSP."""
+        issues: list[ValidationIssue] = []
+        if not self.chains:
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="empty_parallel_chains",
+                    location=f"{location}.chains",
+                    message="ParallelFX requires at least one chain/branch.",
+                    hint="Pass a non-empty sequence of FXChain, callable, or None branches.",
+                )
+            )
+        if len(self.weights) != len(self.chains):
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="invalid_parallel_weights",
+                    location=f"{location}.weights",
+                    message=(
+                        f"ParallelFX: expected {len(self.chains)} weights, "
+                        f"got {len(self.weights)}."
+                    ),
+                    hint=f"Provide {len(self.chains)} finite branch weights.",
+                )
+            )
+        for idx, w in enumerate(self.weights):
+            if (
+                isinstance(w, bool)
+                or not isinstance(w, (int, float, np.floating))
+                or not np.isfinite(float(w))
+            ):
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_parallel_weight",
+                        location=f"{location}.weights[{idx}]",
+                        message=f"ParallelFX weight[{idx}] must be a finite number, got {w!r}.",
+                        hint="Set branch weights to finite floats.",
+                    )
+                )
+        if (
+            isinstance(self.mix, bool)
+            or not isinstance(self.mix, (int, float, np.floating))
+            or not np.isfinite(float(self.mix))
+            or not (0.0 <= float(self.mix) <= 1.0)
+        ):
+            issues.append(
+                ValidationIssue(
+                    severity="error",
+                    code="invalid_parallel_mix",
+                    location=f"{location}.mix",
+                    message=f"ParallelFX mix must be a finite number in [0.0, 1.0], got {self.mix!r}.",
+                    hint="Set mix to a float between 0.0 and 1.0.",
+                )
+            )
+        for idx, branch in enumerate(self.chains):
+            issues.extend(_racks._validate_branch(branch, f"{location}.chains[{idx}]"))
+        return issues
 
     def process(
         self,
@@ -827,6 +1180,27 @@ class FXChain:
 
     def __getitem__(self, index: int | slice) -> Any:
         return self._stages[index]
+
+    def validate(self, *, location: str = "fx") -> list[ValidationIssue]:
+        """Preflight-validate all stages and nested racks without running DSP."""
+        issues: list[ValidationIssue] = []
+        for idx, stage in enumerate(self._stages):
+            if not isinstance(stage, FXStage):
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="invalid_fx_stage",
+                        location=f"{location}.stages[{idx}]",
+                        message=(
+                            f"FXChain stage[{idx}] must be an FXStage, "
+                            f"got {type(stage).__name__}."
+                        ),
+                        hint="Add stages via FXChain fluent methods, add_plugin(), or add_stage().",
+                    )
+                )
+                continue
+            issues.extend(stage.validate(location=f"{location}.stages[{idx}]({stage.name})"))
+        return issues
 
     def _infer_name(self, processor: Any) -> str:
         mapping = {
@@ -4107,6 +4481,7 @@ _NON_STAGE_METHODS = {
     "add_plugin",
     "add_stage",
     "process",
+    "validate",
     "get_stage",
     "set_stage",
     "set_enabled",

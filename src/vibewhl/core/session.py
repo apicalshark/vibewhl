@@ -26,7 +26,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, overload
 
 import numpy as np
-from pydantic import BaseModel, Field, computed_field
 
 from vibewhl.core._suggestions import format_unknown_name_error
 from vibewhl.core.analysis import (
@@ -53,7 +52,6 @@ from vibewhl.core.buffer import (
     _validate_wav_export_options,
     compute_m4a_peak_trim_db,
     validate_m4a_export,
-    validate_m4a_export_options,
 )
 from vibewhl.core.dither import DitherMode, normalize_dither_mode
 from vibewhl.core.export import ExportConfig, ExportFormat, ExportMetadata
@@ -85,6 +83,7 @@ from vibewhl.core.playlist import (
     render_instrument_notes,
 )
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
+from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import _PARAM_ALIASES, FXChain, FXStage, ParallelFX
 from vibewhl.fx.effects import dynamic_eq
 from vibewhl.fx.master import (
@@ -527,104 +526,6 @@ class RenderBundle:
     report_diff_path: Path | None = None
     exports: dict[str, Path] = field(default_factory=dict)
     stem_exports: dict[str, dict[str, Path]] = field(default_factory=dict)
-
-
-class ValidationIssue(BaseModel):
-    """A single preflight validation error, warning, or informational finding."""
-
-    severity: Literal["error", "warning", "info"] = "error"
-    code: str
-    location: str
-    message: str
-    hint: str = ""
-
-
-class ValidationReport(BaseModel):
-    """Structured preflight validation report returned by ``Session.validate()``."""
-
-    issues: list[ValidationIssue] = Field(default_factory=list)
-
-    @computed_field
-    @property
-    def ok(self) -> bool:
-        """True when zero error-severity issues were found."""
-        return not any(issue.severity == "error" for issue in self.issues)
-
-    @property
-    def errors(self) -> list[ValidationIssue]:
-        return [issue for issue in self.issues if issue.severity == "error"]
-
-    @property
-    def warnings(self) -> list[ValidationIssue]:
-        return [issue for issue in self.issues if issue.severity == "warning"]
-
-    def add_error(
-        self, code: str, location: str, message: str, hint: str = ""
-    ) -> None:
-        self.issues.append(
-            ValidationIssue(
-                severity="error",
-                code=code,
-                location=location,
-                message=message,
-                hint=hint,
-            )
-        )
-
-    def add_warning(
-        self, code: str, location: str, message: str, hint: str = ""
-    ) -> None:
-        self.issues.append(
-            ValidationIssue(
-                severity="warning",
-                code=code,
-                location=location,
-                message=message,
-                hint=hint,
-            )
-        )
-
-    def to_dict(self) -> dict[str, Any]:
-        return self.model_dump()
-
-    def to_json(self) -> str:
-        return self.model_dump_json(indent=2)
-
-    def summary(self) -> str:
-        if self.ok:
-            if not self.issues:
-                return "Session validation passed (0 issues)."
-            header = (
-                f"Session validation passed with {len(self.warnings)} warning(s):"
-            )
-        else:
-            header = (
-                f"Session validation failed with {len(self.errors)} error(s)"
-                + (
-                    f" and {len(self.warnings)} warning(s)"
-                    if self.warnings
-                    else ""
-                )
-                + ":"
-            )
-        lines = [header]
-        for issue in self.issues:
-            line = (
-                f"  [{issue.severity.upper()}] ({issue.code}) "
-                f"{issue.location}: {issue.message}"
-            )
-            if issue.hint:
-                line += f" | Hint: {issue.hint}"
-            lines.append(line)
-        return "\n".join(lines)
-
-    def raise_for_errors(self) -> None:
-        errs = self.errors
-        if not errs:
-            return
-        if all(e.code == "missing_ffmpeg" for e in errs):
-            raise RuntimeError(self.summary())
-        raise ValueError(self.summary())
 
 
 @dataclass
@@ -4772,11 +4673,18 @@ class Session:
         master_look: str | MasterLook | FXChain | None = None,
         master_chain: FXChain | None = None,
         post_master_fx: FXChain | None = None,
+        report_curve_mode: CurveMode = "full",
         export_m4a: bool = False,
         m4a_bitrate: str = "320k",
         m4a_codec: str = "aac",
+        m4a_max_peak_dbfs: float | None = None,
+        dither: DitherMode = "auto",
+        clip_guard: ClipGuard = "warn",
+        exports: ExportConfig | Sequence[ExportConfig] | None = None,
+        metadata: ExportMetadata | Mapping[str, Any] | None = None,
+        include_metadata: bool = True,
     ) -> ValidationReport:
-        """Preflight-validate Session routing, modulations, instruments, and export tools.
+        """Preflight-validate Session routing, chains, racks, instruments, and exports.
 
         Performs zero Faust compilation, zero audio synthesis, and zero disk writes.
         """
@@ -4786,8 +4694,38 @@ class Session:
         effective_post = (
             post_master_fx if post_master_fx is not None else self.post_master_fx
         )
+        valid_post_fx: FXChain | None = (
+            effective_post if isinstance(effective_post, FXChain) else None
+        )
 
-        # 1. Master look / chain
+        # 1. Master FX, master look / chain, and post-master FX
+        if self.master_fx is not None:
+            if isinstance(self.master_fx, FXChain):
+                report.extend(self.master_fx.validate(location="master_fx"))
+            else:
+                report.add_error(
+                    code="invalid_master_fx",
+                    location="master_fx",
+                    message=(
+                        "Session.master_fx must be an FXChain or None, "
+                        f"got {type(self.master_fx).__name__}."
+                    ),
+                    hint="Assign an FXChain instance or None to Session.master_fx.",
+                )
+
+        if master_chain is not None and not isinstance(master_chain, FXChain):
+            report.add_error(
+                code="invalid_master_chain",
+                location="master_chain",
+                message=(
+                    "master_chain must be an FXChain or None, "
+                    f"got {type(master_chain).__name__}."
+                ),
+                hint="Pass an FXChain instance (e.g. build_master_chain() or FXChain()) or None.",
+            )
+        elif isinstance(master_chain, FXChain):
+            report.extend(master_chain.validate(location="master_chain"))
+
         if master_chain is not None and master_look is not None:
             report.add_error(
                 code="conflicting_master_look_and_chain",
@@ -4795,7 +4733,9 @@ class Session:
                 message="Pass either 'master_look' or 'master_chain', not both.",
                 hint="Provide only one of master_look or master_chain.",
             )
-        elif master_look is not None and not isinstance(master_look, FXChain):
+        elif isinstance(master_look, FXChain):
+            report.extend(master_look.validate(location="master_look"))
+        elif master_look is not None:
             try:
                 resolve_master_look(master_look)
             except ValueError as exc:
@@ -4804,6 +4744,20 @@ class Session:
                     location="master_look",
                     message=str(exc),
                     hint="Pass a valid MASTER_LOOKS key, MasterLook, FXChain, or None.",
+                )
+
+        if effective_post is not None:
+            if isinstance(effective_post, FXChain):
+                report.extend(effective_post.validate(location="post_master_fx"))
+            else:
+                report.add_error(
+                    code="invalid_post_master_fx",
+                    location="post_master_fx",
+                    message=(
+                        "post_master_fx must be an FXChain or None, "
+                        f"got {type(effective_post).__name__}."
+                    ),
+                    hint="Pass an FXChain instance or None for post_master_fx.",
                 )
 
         non_aux_buses = sorted(
@@ -4888,6 +4842,74 @@ class Session:
                     ),
                     hint="Pass instrument= to add_track() or add_instrument_track().",
                 )
+            elif (
+                live_pattern_clips
+                and track.instrument is not None
+                and hasattr(track.instrument, "validate")
+                and callable(track.instrument.validate)
+            ):
+                report.extend(
+                    track.instrument.validate(
+                        location=f"track:{name}.instrument"
+                    )
+                )
+
+            if track.midi_fx is not None:
+                if hasattr(track.midi_fx, "validate") and callable(
+                    track.midi_fx.validate
+                ):
+                    report.extend(
+                        track.midi_fx.validate(location=f"track:{name}.midi_fx")
+                    )
+                else:
+                    report.add_error(
+                        code="invalid_track_midi_fx",
+                        location=f"track:{name}.midi_fx",
+                        message=(
+                            f"Track '{name}' midi_fx must be a MidiFXChain or None, "
+                            f"got {type(track.midi_fx).__name__}."
+                        ),
+                        hint="Pass a MidiFXChain instance or None for track midi_fx.",
+                    )
+
+            for clip_idx, clip in enumerate(clips):
+                if (
+                    isinstance(clip, PatternClip)
+                    and not clip.mute
+                    and clip.midi_fx is not None
+                ):
+                    if hasattr(clip.midi_fx, "validate") and callable(
+                        clip.midi_fx.validate
+                    ):
+                        report.extend(
+                            clip.midi_fx.validate(
+                                location=f"track:{name}.clips[{clip_idx}].midi_fx"
+                            )
+                        )
+                    else:
+                        report.add_error(
+                            code="invalid_clip_midi_fx",
+                            location=f"track:{name}.clips[{clip_idx}].midi_fx",
+                            message=(
+                                f"PatternClip[{clip_idx}] midi_fx on track '{name}' must be a "
+                                f"MidiFXChain or None, got {type(clip.midi_fx).__name__}."
+                            ),
+                            hint="Pass a MidiFXChain instance or None for PatternClip.midi_fx.",
+                        )
+
+            if track.fx is not None:
+                if isinstance(track.fx, FXChain):
+                    report.extend(track.fx.validate(location=f"track:{name}.fx"))
+                else:
+                    report.add_error(
+                        code="invalid_track_fx",
+                        location=f"track:{name}.fx",
+                        message=(
+                            f"Track '{name}' fx must be an FXChain or None, "
+                            f"got {type(track.fx).__name__}."
+                        ),
+                        hint="Pass an FXChain instance or None for track fx.",
+                    )
 
         # 3. Bus output_bus and sends
         for b_name, bus in self.buses.items():
@@ -4930,6 +4952,19 @@ class Session:
                             f"Call add_aux('{send.target}') / add_bus('{send.target}') "
                             f"or choose from: {avail}."
                         ),
+                    )
+            if bus.fx is not None:
+                if isinstance(bus.fx, FXChain):
+                    report.extend(bus.fx.validate(location=f"bus:{b_name}.fx"))
+                else:
+                    report.add_error(
+                        code="invalid_bus_fx",
+                        location=f"bus:{b_name}.fx",
+                        message=(
+                            f"Bus '{b_name}' fx must be an FXChain or None, "
+                            f"got {type(bus.fx).__name__}."
+                        ),
+                        hint="Pass an FXChain instance or None for bus fx.",
                     )
 
         # 4. Sidechain routes (unknown targets/triggers and bus-to-track sidechains)
@@ -5051,7 +5086,7 @@ class Session:
                     default_owner_kind=ctx_kind,
                     default_owner=ctx_owner,
                     allow_faust_compile=False,
-                    post_master_fx=effective_post,
+                    post_master_fx=valid_post_fx,
                 )
             except ValueError as exc:
                 report.add_error(
@@ -5224,24 +5259,138 @@ class Session:
                         hint="Break the cycle across tracks, buses, sidechains, or modulator triggers.",
                     )
 
-        # 7. Export preflight (M4A / ffmpeg)
-        if export_m4a:
+        # 7. Export, WAV, curve, metadata, and M4A / ffmpeg preflight
+        try:
+            _validate_wav_export_options(clip_guard, "auto")
+        except (ValueError, TypeError) as exc:
+            report.add_error(
+                code="invalid_clip_guard",
+                location="export.clip_guard",
+                message=str(exc),
+                hint="Use one of: limit, none, raise, warn.",
+            )
+        try:
+            normalize_dither_mode(dither)
+        except (ValueError, TypeError) as exc:
+            report.add_error(
+                code="invalid_dither_mode",
+                location="export.dither",
+                message=str(exc),
+                hint="Use one of: auto, tpdf, none.",
+            )
+        try:
+            _validate_curve_options(report_curve_mode)
+        except (ValueError, TypeError) as exc:
+            report.add_error(
+                code="invalid_report_curve_mode",
+                location="report.curve_mode",
+                message=str(exc),
+                hint="Use one of: full, downsampled, none.",
+            )
+
+        checked_m4a: set[tuple[str, str, float | None]] = set()
+
+        def _check_m4a(
+            *,
+            bitrate: str,
+            codec: str,
+            max_peak_dbfs: float | None,
+            location: str,
+        ) -> None:
+            key = (str(bitrate), str(codec), max_peak_dbfs)
+            if key in checked_m4a:
+                return
+            checked_m4a.add(key)
             try:
-                validate_m4a_export_options(bitrate=m4a_bitrate, codec=m4a_codec)
-            except ValueError as exc:
+                validate_m4a_export(
+                    bitrate=bitrate,
+                    codec=codec,
+                    max_peak_dbfs=max_peak_dbfs,
+                )
+            except (ValueError, TypeError) as exc:
                 report.add_error(
                     code="invalid_m4a_export_option",
-                    location="export.m4a",
+                    location=location,
                     message=str(exc),
-                    hint="Pass a valid bitrate (e.g. '320k') and codec (e.g. 'aac').",
+                    hint=(
+                        "Pass a valid bitrate (e.g. '320k'), codec (e.g. 'aac'), "
+                        "and finite max_peak_dbfs or None."
+                    ),
                 )
             except RuntimeError as exc:
                 report.add_error(
                     code="missing_ffmpeg",
-                    location="export.m4a",
+                    location=location,
                     message=str(exc),
-                    hint="Install ffmpeg and ensure it is available on PATH, or set export_m4a=False.",
+                    hint="Install ffmpeg and ensure it is available on PATH, or disable M4A export.",
                 )
+
+        if export_m4a:
+            _check_m4a(
+                bitrate=m4a_bitrate,
+                codec=m4a_codec,
+                max_peak_dbfs=m4a_max_peak_dbfs,
+                location="export.m4a",
+            )
+
+        if exports is not None or metadata is not None:
+            metadata_ok = True
+            if metadata is not None:
+                try:
+                    ExportMetadata.coerce(metadata)
+                except (ValueError, TypeError) as exc:
+                    metadata_ok = False
+                    report.add_error(
+                        code="invalid_export_metadata",
+                        location="export.metadata",
+                        message=str(exc),
+                        hint=(
+                            "Pass an ExportMetadata, a mapping with supported keys "
+                            "(album, artist, bpm, comment, title), or None."
+                        ),
+                    )
+
+            try:
+                mix_plan, stem_plan, bus_plan = self._resolve_export_plan(
+                    exports=exports,
+                    export_m4a=export_m4a,
+                    m4a_bitrate=m4a_bitrate,
+                    metadata=metadata if metadata_ok else None,
+                    include_metadata=include_metadata,
+                )
+            except (ValueError, TypeError) as exc:
+                report.add_error(
+                    code="invalid_export_plan",
+                    location="export.exports",
+                    message=str(exc),
+                    hint=(
+                        "Pass an ExportConfig or non-empty sequence of ExportConfig "
+                        "with unique non-reserved filenames."
+                    ),
+                )
+                # Still inspect any ExportFormat.M4A entries so codec/ffmpeg issues report together.
+                raw_cfgs: list[ExportConfig] = []
+                if isinstance(exports, ExportConfig):
+                    raw_cfgs = [exports]
+                elif isinstance(exports, Sequence) and not isinstance(exports, (str, bytes)):
+                    raw_cfgs = [c for c in exports if isinstance(c, ExportConfig)]
+                for idx, cfg in enumerate(raw_cfgs):
+                    if cfg.format == ExportFormat.M4A:
+                        _check_m4a(
+                            bitrate=str(cfg.resolved_quality or m4a_bitrate),
+                            codec=m4a_codec,
+                            max_peak_dbfs=m4a_max_peak_dbfs,
+                            location=f"export.exports[{idx}]",
+                        )
+            else:
+                for _, filename, cfg, _ in (*mix_plan, *stem_plan, *bus_plan):
+                    if cfg.format == ExportFormat.M4A:
+                        _check_m4a(
+                            bitrate=str(cfg.resolved_quality or m4a_bitrate),
+                            codec=m4a_codec,
+                            max_peak_dbfs=m4a_max_peak_dbfs,
+                            location=f"export.m4a({filename})",
+                        )
 
         return report
 
@@ -6765,8 +6914,6 @@ class Session:
         Outputs are staged in a temporary directory and atomically ``os.replace``-d
         into place with rollback on failure.
         """
-        _validate_wav_export_options(clip_guard, dither)
-        norm_dither = normalize_dither_mode(dither)
         effective_mix_subtype = wav_subtype if wav_subtype is not None else mix_subtype
         effective_post = (
             post_master_fx if post_master_fx is not None else self.post_master_fx
@@ -6776,20 +6923,21 @@ class Session:
             master_look=master_look,
             master_chain=master_chain,
             post_master_fx=effective_post,
+            report_curve_mode=report_curve_mode,
             export_m4a=export_m4a,
             m4a_bitrate=m4a_bitrate,
             m4a_codec=m4a_codec,
+            m4a_max_peak_dbfs=m4a_max_peak_dbfs,
+            dither=dither,
+            clip_guard=clip_guard,
+            exports=exports,
+            metadata=metadata,
+            include_metadata=include_metadata,
         )
         if dry_run:
             return validation
         validation.raise_for_errors()
-        if export_m4a:
-            validate_m4a_export(
-                bitrate=m4a_bitrate,
-                codec=m4a_codec,
-                max_peak_dbfs=m4a_max_peak_dbfs,
-            )
-        _validate_curve_options(report_curve_mode)
+        norm_dither = normalize_dither_mode(dither)
         if out_dir is None:
             raise ValueError("out_dir is required when dry_run=False")
 
@@ -6807,13 +6955,6 @@ class Session:
                     include_metadata=include_metadata,
                 )
             )
-            for _, _, cfg, _ in (*mix_export_plan, *stem_export_plan, *bus_export_plan):
-                if cfg.format == ExportFormat.M4A:
-                    validate_m4a_export(
-                        bitrate=str(cfg.resolved_quality or m4a_bitrate),
-                        codec=m4a_codec,
-                        max_peak_dbfs=m4a_max_peak_dbfs,
-                    )
 
         # Validate master_look/master_chain and bus DAG before mutating out_dir
         if isinstance(master_look, FXChain):
