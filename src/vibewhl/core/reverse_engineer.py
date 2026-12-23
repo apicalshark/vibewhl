@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
-from scipy import optimize, signal
+from scipy import optimize, signal, sparse
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 
@@ -107,47 +107,42 @@ def _a_weight_curve(freqs: np.ndarray) -> np.ndarray:
     return a / ref
 
 
-_FB_CACHE: dict[tuple[int, int, bool], np.ndarray] = {}
+_FB_CACHE: dict[tuple[int, int, bool], sparse.csr_matrix] = {}
+_SOS_LP_CACHE: dict[tuple[float, int], np.ndarray] = {}
 
 
-def _get_mel_fb(n_fft: int, n_mels: int, a_weight: bool) -> np.ndarray:
+def _get_mel_fb(n_fft: int, n_mels: int, a_weight: bool) -> sparse.csr_matrix:
     key = (n_fft, n_mels, a_weight)
     if key not in _FB_CACHE:
         fb = _mel_filterbank(n_fft, n_mels=n_mels)
         if a_weight:
             freqs = np.fft.rfftfreq(n_fft, 1.0 / SAMPLE_RATE)
             fb = fb * _a_weight_curve(freqs)[np.newaxis, :]
-        _FB_CACHE[key] = fb
+        _FB_CACHE[key] = sparse.csr_matrix(fb)
     return _FB_CACHE[key]
 
 
-def _stft_mel_mag(mono: np.ndarray, n_fft: int, n_mels: int, a_weight: bool) -> np.ndarray:
+def _get_lowpass_sos(crossover_hz: float, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
+    key = (float(crossover_hz), int(sample_rate))
+    if key not in _SOS_LP_CACHE:
+        _SOS_LP_CACHE[key] = signal.butter(4, key[0], btype="lowpass", fs=key[1], output="sos")
+    return _SOS_LP_CACHE[key]
+
+
+def _stft_complex(mono: np.ndarray, n_fft: int) -> np.ndarray:
     hop = max(1, n_fft // 4)
-    _, _, zxx = signal.stft(mono.astype(np.float64, copy=False), fs=SAMPLE_RATE, nperseg=n_fft, noverlap=n_fft - hop)
-    mag = np.abs(zxx)
-    return _get_mel_fb(n_fft, n_mels, a_weight) @ mag
+    _, _, zxx = signal.stft(
+        mono.astype(np.float64, copy=False),
+        fs=SAMPLE_RATE,
+        nperseg=n_fft,
+        noverlap=n_fft - hop,
+    )
+    return zxx
 
 
-def _single_channel_mrstft_cached(
-    pred: np.ndarray,
-    tgt_specs: Mapping[int, tuple[np.ndarray, np.ndarray, float]],
-    *,
-    fft_sizes: Sequence[int],
-    n_mels: int,
-    a_weight: bool,
-    eps: float = 1e-6,
-) -> float:
-    total = 0.0
-    for n_fft in fft_sizes:
-        yp = _stft_mel_mag(pred, n_fft, n_mels, a_weight)
-        yt, log_yt, norm_yt = tgt_specs[n_fft]
-        min_t = min(yp.shape[1], yt.shape[1])
-        yp = yp[:, :min_t]
-        yt_s = yt[:, :min_t]
-        log_l1 = float(np.mean(np.abs(log_yt[:, :min_t] - np.log(yp + eps))))
-        sc = float(np.linalg.norm(yt_s - yp) / norm_yt)
-        total += log_l1 + sc
-    return total / max(1, len(fft_sizes))
+def _stft_mel_mag(mono: np.ndarray, n_fft: int, n_mels: int, a_weight: bool) -> np.ndarray:
+    zxx = _stft_complex(mono, n_fft)
+    return _get_mel_fb(n_fft, n_mels, a_weight) @ np.abs(zxx)
 
 
 def _precompute_target_specs(
@@ -157,20 +152,76 @@ def _precompute_target_specs(
     a_weight: bool,
     eps: float = 1e-6,
 ) -> dict[str, dict[int, tuple[np.ndarray, np.ndarray, float]]]:
-    channels = {
-        "l": target[0],
-        "r": target[1],
-        "m": 0.5 * (target[0] + target[1]),
-        "s": 0.5 * (target[0] - target[1]),
+    cache: dict[str, dict[int, tuple[np.ndarray, np.ndarray, float]]] = {
+        "l": {},
+        "r": {},
+        "m": {},
+        "s": {},
     }
-    cache: dict[str, dict[int, tuple[np.ndarray, np.ndarray, float]]] = {}
-    for ch_name, sig in channels.items():
-        d: dict[int, tuple[np.ndarray, np.ndarray, float]] = {}
-        for n_fft in fft_sizes:
-            yt = _stft_mel_mag(sig, n_fft, n_mels, a_weight)
-            d[n_fft] = (yt, np.log(yt + eps), float(np.linalg.norm(yt) + eps))
-        cache[ch_name] = d
+    for n_fft in fft_sizes:
+        fb = _get_mel_fb(n_fft, n_mels, a_weight)
+        z_l = _stft_complex(target[0], n_fft)
+        z_r = _stft_complex(target[1], n_fft)
+        z_m = 0.5 * (z_l + z_r)
+        z_s = 0.5 * (z_l - z_r)
+        for ch_name, zxx in (("l", z_l), ("r", z_r), ("m", z_m), ("s", z_s)):
+            yt = fb @ np.abs(zxx)
+            cache[ch_name][n_fft] = (yt, np.log(yt + eps), float(np.linalg.norm(yt) + eps))
     return cache
+
+
+def _mrstft_from_lr_stfts(
+    lr_stfts: Mapping[int, tuple[np.ndarray, np.ndarray]],
+    tgt_cache: Mapping[str, Mapping[int, tuple[np.ndarray, np.ndarray, float]]],
+    *,
+    fft_sizes: Sequence[int],
+    n_mels: int,
+    a_weight: bool,
+    alpha_lr: float = 0.5,
+    alpha_m: float = 0.25,
+    alpha_s: float = 0.25,
+    eps: float = 1e-6,
+) -> dict[str, float]:
+    n_res = max(1, len(fft_sizes))
+    tot_l = 0.0
+    tot_r = 0.0
+    tot_m = 0.0
+    tot_s = 0.0
+    for n_fft in fft_sizes:
+        fb = _get_mel_fb(n_fft, n_mels, a_weight)
+        z_l, z_r = lr_stfts[n_fft]
+        z_m2 = z_l + z_r
+        z_s2 = z_l - z_r
+        for ch_name, zxx, scale in (("l", z_l, 1.0), ("r", z_r, 1.0), ("m", z_m2, 0.5), ("s", z_s2, 0.5)):
+            yp = fb @ np.abs(zxx)
+            if scale != 1.0:
+                yp *= scale
+            yt, log_yt, norm_yt = tgt_cache[ch_name][n_fft]
+            min_t = min(yp.shape[1], yt.shape[1])
+            yp_s = yp[:, :min_t]
+            yt_s = yt[:, :min_t]
+            sc = float(np.linalg.norm(yt_s - yp_s) / norm_yt)
+            yp_s += eps
+            np.log(yp_s, out=yp_s)
+            np.subtract(log_yt[:, :min_t], yp_s, out=yp_s)
+            np.abs(yp_s, out=yp_s)
+            log_l1 = float(np.mean(yp_s))
+            val = log_l1 + sc
+            if ch_name == "l":
+                tot_l += val
+            elif ch_name == "r":
+                tot_r += val
+            elif ch_name == "m":
+                tot_m += val
+            else:
+                tot_s += val
+    l_l = tot_l / n_res
+    l_r = tot_r / n_res
+    l_lr = 0.5 * (l_l + l_r)
+    l_m = tot_m / n_res
+    l_s = tot_s / n_res
+    total = alpha_lr * l_lr + alpha_m * l_m + alpha_s * l_s
+    return {"total": float(total), "l_lr": float(l_lr), "l_m": float(l_m), "l_s": float(l_s)}
 
 
 def _mrstft_from_cache(
@@ -184,13 +235,17 @@ def _mrstft_from_cache(
     alpha_m: float = 0.25,
     alpha_s: float = 0.25,
 ) -> dict[str, float]:
-    l_l = _single_channel_mrstft_cached(pred[0], tgt_cache["l"], fft_sizes=fft_sizes, n_mels=n_mels, a_weight=a_weight)
-    l_r = _single_channel_mrstft_cached(pred[1], tgt_cache["r"], fft_sizes=fft_sizes, n_mels=n_mels, a_weight=a_weight)
-    l_lr = 0.5 * (l_l + l_r)
-    l_m = _single_channel_mrstft_cached(0.5 * (pred[0] + pred[1]), tgt_cache["m"], fft_sizes=fft_sizes, n_mels=n_mels, a_weight=a_weight)
-    l_s = _single_channel_mrstft_cached(0.5 * (pred[0] - pred[1]), tgt_cache["s"], fft_sizes=fft_sizes, n_mels=n_mels, a_weight=a_weight)
-    total = alpha_lr * l_lr + alpha_m * l_m + alpha_s * l_s
-    return {"total": float(total), "l_lr": float(l_lr), "l_m": float(l_m), "l_s": float(l_s)}
+    lr_stfts = {n_fft: (_stft_complex(pred[0], n_fft), _stft_complex(pred[1], n_fft)) for n_fft in fft_sizes}
+    return _mrstft_from_lr_stfts(
+        lr_stfts,
+        tgt_cache,
+        fft_sizes=fft_sizes,
+        n_mels=n_mels,
+        a_weight=a_weight,
+        alpha_lr=alpha_lr,
+        alpha_m=alpha_m,
+        alpha_s=alpha_s,
+    )
 
 
 def mrstft_mel_loss(
@@ -237,7 +292,7 @@ def stereo_metrics(buf: AudioBuffer | np.ndarray) -> dict[str, float]:
     denom = float(np.linalg.norm(left) * np.linalg.norm(right)) + 1e-18
     corr = float(np.dot(left, right) / denom)
 
-    sos_sub = signal.butter(4, 120.0, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+    sos_sub = _get_lowpass_sos(120.0, SAMPLE_RATE)
     sl = signal.sosfilt(sos_sub, left)
     sr_ = signal.sosfilt(sos_sub, right)
     sub_corr = float(np.dot(sl, sr_) / (float(np.linalg.norm(sl) * np.linalg.norm(sr_)) + 1e-18))
@@ -355,6 +410,73 @@ def _apply_node(data: np.ndarray, node: ProcessorNode) -> np.ndarray:
     return (1.0 - w) * data + w * proc
 
 
+def _apply_master_nodes(
+    mix: np.ndarray,
+    master_nodes: Sequence[ProcessorNode],
+    master_width_sub_safe: bool = True,
+) -> np.ndarray:
+    out = mix
+    for node in master_nodes:
+        if node.proc_type == "stereo_imager" and master_width_sub_safe and node.active:
+            crossover_hz = float(node.params.get("crossover_hz", 180.0))
+            sos_lp = _get_lowpass_sos(crossover_hz, SAMPLE_RATE)
+            low = signal.sosfiltfilt(sos_lp, out, axis=1)
+            high = out - low
+            high = _apply_node(high, node)
+            out = low + high
+        else:
+            out = _apply_node(out, node)
+    return out
+
+
+class _IncrementalGraphState:
+    """Tracks per-stem processed buffers and their sum for incremental graph evaluation."""
+
+    def __init__(
+        self,
+        stems: Mapping[str, np.ndarray],
+        nodes: Sequence[ProcessorNode],
+        master_width_sub_safe: bool = True,
+    ) -> None:
+        self.stems = stems
+        self.master_width_sub_safe = master_width_sub_safe
+        self.stem_nodes: dict[str, list[ProcessorNode]] = {name: [] for name in stems}
+        self.master_nodes: list[ProcessorNode] = []
+        for node in nodes:
+            if node.track == "master":
+                self.master_nodes.append(node)
+            elif node.track in self.stem_nodes:
+                self.stem_nodes[node.track].append(node)
+
+        n = next(iter(stems.values())).shape[1]
+        self.stem_outputs: dict[str, np.ndarray] = {}
+        self.pre_master_sum = np.zeros((2, n), dtype=np.float64)
+        for name in stems:
+            out = self._render_stem(name)
+            self.stem_outputs[name] = out
+            self.pre_master_sum += out
+
+    def _render_stem(self, track: str) -> np.ndarray:
+        cur = self.stems[track]
+        for node in self.stem_nodes[track]:
+            cur = _apply_node(cur, node)
+        return cur
+
+    def eval_current(self, *, exclude: ProcessorNode | None = None) -> np.ndarray:
+        m_nodes = self.master_nodes if exclude is None else [n for n in self.master_nodes if n is not exclude]
+        return _apply_master_nodes(self.pre_master_sum, m_nodes, self.master_width_sub_safe)
+
+    def preview_stem(self, track: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        new_stem_out = self._render_stem(track)
+        cand_pre_master = self.pre_master_sum + (new_stem_out - self.stem_outputs[track])
+        cand_mix = _apply_master_nodes(cand_pre_master, self.master_nodes, self.master_width_sub_safe)
+        return new_stem_out, cand_pre_master, cand_mix
+
+    def commit_stem(self, track: str, new_stem_out: np.ndarray, new_pre_master: np.ndarray) -> None:
+        self.stem_outputs[track] = new_stem_out
+        self.pre_master_sum = new_pre_master
+
+
 def _eval_graph(
     stems: Mapping[str, np.ndarray],
     nodes: Sequence[ProcessorNode],
@@ -369,18 +491,8 @@ def _eval_graph(
             if node.track == name:
                 cur = _apply_node(cur, node)
         mix += cur
-    for node in nodes:
-        if node.track == "master":
-            if node.proc_type == "stereo_imager" and master_width_sub_safe and node.active:
-                crossover_hz = float(node.params.get("crossover_hz", 180.0))
-                sos_lp = signal.butter(4, crossover_hz, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-                low = signal.sosfiltfilt(sos_lp, mix, axis=1)
-                high = mix - low
-                high = _apply_node(high, node)
-                mix = low + high
-            else:
-                mix = _apply_node(mix, node)
-    return mix
+    master_nodes = [node for node in nodes if node.track == "master"]
+    return _apply_master_nodes(mix, master_nodes, master_width_sub_safe=master_width_sub_safe)
 
 
 def reverse_engineer_mix(
@@ -464,12 +576,41 @@ def reverse_engineer_mix(
     tgt_env = np.sqrt(np.mean(tgt_mid_opt[: n_env * env_step].reshape(n_env, env_step) ** 2, axis=1) + 1e-12)
     tgt_env_z = (tgt_env - float(np.mean(tgt_env))) / (float(np.std(tgt_env)) + 1e-9)
 
+    # Precompute per-stem proxy STFTs (L/R) as contiguous float64-viewed 2D matrices so _gain_obj
+    # computes weighted sums via fast BLAS dgemv with zero signal.stft calls.
+    opt_stem_stfts_l: dict[int, np.ndarray] = {}
+    opt_stem_stfts_r: dict[int, np.ndarray] = {}
+    opt_stft_shapes: dict[int, tuple[int, int]] = {}
+    k_stems = len(gain_nodes)
+    for n_fft in opt_fft:
+        stack_l = np.ascontiguousarray(
+            np.stack([_stft_complex(opt_stems[gn.track][0], n_fft) for gn in gain_nodes], axis=0),
+            dtype=np.complex128,
+        )
+        stack_r = np.ascontiguousarray(
+            np.stack([_stft_complex(opt_stems[gn.track][1], n_fft) for gn in gain_nodes], axis=0),
+            dtype=np.complex128,
+        )
+        opt_stft_shapes[n_fft] = (stack_l.shape[1], stack_l.shape[2])
+        opt_stem_stfts_l[n_fft] = stack_l.reshape(k_stems, -1).view(np.float64)
+        opt_stem_stfts_r[n_fft] = stack_r.reshape(k_stems, -1).view(np.float64)
+    raw_opt_mid_env = np.ascontiguousarray(
+        0.5 * (raw_opt_stack[:, 0, : n_env * env_step] + raw_opt_stack[:, 1, : n_env * env_step]),
+        dtype=np.float64,
+    )
+
     def _gain_obj(gains_db: np.ndarray) -> float:
-        g_lin = np.power(10.0, np.clip(gains_db, -14.0, 3.0) / 20.0)[:, np.newaxis, np.newaxis]
-        mix_p = np.sum(raw_opt_stack * g_lin, axis=0)
-        mr = _mrstft_from_cache(mix_p, opt_tgt_cache, fft_sizes=opt_fft, n_mels=64, a_weight=True)["total"]
-        m_mid = 0.5 * (mix_p[0] + mix_p[1])
-        m_env = np.sqrt(np.mean(m_mid[: n_env * env_step].reshape(n_env, env_step) ** 2, axis=1) + 1e-12)
+        g_lin = np.power(10.0, np.clip(gains_db, -14.0, 3.0) / 20.0)
+        lr_stfts = {
+            n_fft: (
+                (g_lin @ opt_stem_stfts_l[n_fft]).view(np.complex128).reshape(opt_stft_shapes[n_fft]),
+                (g_lin @ opt_stem_stfts_r[n_fft]).view(np.complex128).reshape(opt_stft_shapes[n_fft]),
+            )
+            for n_fft in opt_fft
+        }
+        mr = _mrstft_from_lr_stfts(lr_stfts, opt_tgt_cache, fft_sizes=opt_fft, n_mels=64, a_weight=True)["total"]
+        m_mid = g_lin @ raw_opt_mid_env
+        m_env = np.sqrt(np.mean(m_mid.reshape(n_env, env_step) ** 2, axis=1) + 1e-12)
         m_env_z = (m_env - float(np.mean(m_env))) / (float(np.std(m_env)) + 1e-9)
         env_corr = float(np.mean(tgt_env_z * m_env_z))
         # Penalize collapsing groove correlation (keeps drums/staccato bounce upfront!)
@@ -484,9 +625,12 @@ def reverse_engineer_mix(
     for gn, g in zip(gain_nodes, res_g.x, strict=True):
         gn.params["gain_db"] = float(round(float(np.clip(g, -14.0, 3.0)), 2))
 
+    # Incremental graph state caches per-stem processed buffers and their sum across EQ, greedy, and pruning steps.
+    graph_state = _IncrementalGraphState(stem_arrs, nodes)
+
     # Fine-tune master zero-phase EQ directly in band-power dB space (like-for-like units).
     if optimize_eq:
-        pre_eq_mix = _eval_graph(stem_arrs, [n for n in nodes if n is not master_eq])
+        pre_eq_mix = graph_state.eval_current(exclude=master_eq)
         n_fft = 1 << int(np.ceil(np.log2(max(2048, n_samples))))
         freqs = np.fft.rfftfreq(n_fft, 1.0 / SAMPLE_RATE)
         p_cur = np.abs(np.fft.rfft(0.5 * (pre_eq_mix[0] + pre_eq_mix[1]), n=n_fft)) ** 2
@@ -501,8 +645,8 @@ def reverse_engineer_mix(
             gains_db.append(round(float(np.clip(t_db - c_db, -14.0, 12.0)), 2))
         master_eq.params["gains_db"] = gains_db
 
-    # Quick greedy check on per-stem stereo imager & reverb (using cached proxy STFT for speed).
-    cur_best = _loss_full(_eval_graph(stem_arrs, nodes))
+    # Quick greedy check on per-stem stereo imager & reverb (updating only the candidate stem's buffer).
+    cur_best = _loss_full(graph_state.eval_current())
     for node in nodes:
         if node.track == "master" or node.proc_type not in ("stereo_imager", "reverb") or (node.track == "sub" and node.proc_type in ("reverb", "stereo_imager")):
             continue
@@ -511,24 +655,26 @@ def reverse_engineer_mix(
             node.wet = 0.5
         else:
             node.wet = 0.22
-        cand_loss = _loss_full(_eval_graph(stem_arrs, nodes))
+        new_stem_out, cand_pre_master, cand_mix = graph_state.preview_stem(node.track)
+        cand_loss = _loss_full(cand_mix)
         if cand_loss < cur_best - 1e-3:
             cur_best = cand_loss
+            graph_state.commit_stem(node.track, new_stem_out, cand_pre_master)
         else:
             node.wet = 0.0
 
     # Match master stereo width (>180 Hz) carefully via bounded grid search using combined loss + S/M target.
-    cur_mix = _eval_graph(stem_arrs, nodes)
+    cur_mix = graph_state.eval_current()
     cur_sm = stereo_metrics(cur_mix)["sm_db"]
     if target_sm > -45.0 and cur_sm > -55.0:
         w_est = float(np.clip(10.0 ** ((target_sm - cur_sm) / 20.0), 0.4, 2.6))
         master_imager.params["width"] = round(w_est, 3)
-        cand_w_loss = _prune_loss_fn(_eval_graph(stem_arrs, nodes))
+        cand_w_loss = _prune_loss_fn(graph_state.eval_current())
         if cand_w_loss > _prune_loss_fn(cur_mix) + 0.05:
             # Blend halfway if full analytic width hurts MRSTFT too much
             master_imager.params["width"] = round(0.5 * (1.0 + w_est), 3)
 
-    full_mix = _eval_graph(stem_arrs, nodes)
+    full_mix = graph_state.eval_current()
     full_loss = _mrstft_from_cache(full_mix, full_tgt_cache, fft_sizes=fft_sizes, n_mels=96, a_weight=True)
 
     # 3. Hybrid Iterative Pruning (never prune `gain` staging; protect `master` EQ/imager via combined loss).
@@ -541,13 +687,23 @@ def reverse_engineer_mix(
         if node.proc_type == "gain" and node.track != "master":
             continue
         node.active = False
-        cand_loss = _prune_loss_fn(_eval_graph(stem_arrs, nodes))
-        if cand_loss <= l_min + tolerance:
-            l_min = min(l_min, cand_loss)
+        if node.track == "master":
+            cand_mix = graph_state.eval_current()
+            cand_loss = _prune_loss_fn(cand_mix)
+            if cand_loss <= l_min + tolerance:
+                l_min = min(l_min, cand_loss)
+            else:
+                node.active = True
         else:
-            node.active = True
+            new_stem_out, cand_pre_master, cand_mix = graph_state.preview_stem(node.track)
+            cand_loss = _prune_loss_fn(cand_mix)
+            if cand_loss <= l_min + tolerance:
+                l_min = min(l_min, cand_loss)
+                graph_state.commit_stem(node.track, new_stem_out, cand_pre_master)
+            else:
+                node.active = True
 
-    pruned_mix = _eval_graph(stem_arrs, nodes)
+    pruned_mix = graph_state.eval_current()
     pruned_loss = _mrstft_from_cache(pruned_mix, full_tgt_cache, fft_sizes=fft_sizes, n_mels=96, a_weight=True)
     pruned_count = sum(1 for nd in nodes if not nd.active)
     pruning_ratio = float(pruned_count) / float(len(nodes))

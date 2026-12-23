@@ -2,24 +2,45 @@
 
 from __future__ import annotations
 
+from typing import Annotated, Literal
+
 import numpy as np
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import Param
+from vibewhl.fx.oversample import (
+    oversample_pad_length,
+    oversampled_process,
+    validate_oversample,
+)
+
+OPTICAL_LEVELER_MODES: frozenset[str] = frozenset({"compress", "limit", "comp"})
+
+
+def validate_optical_leveler_params(*, mode: str = "compress") -> str:
+    """Validate and normalize ``optical_leveler`` mode."""
+    mode_key = str(mode).strip().lower()
+    if mode_key not in OPTICAL_LEVELER_MODES:
+        raise ValueError(
+            f"optical_leveler mode must be 'compress' or 'limit', got {mode!r}"
+        )
+    return mode_key
 
 
 def optical_leveler(
     buf: AudioBuffer,
     *,
-    threshold_db: float = -18.0,
-    ratio: float = 3.0,
-    attack_ms: float = 10.0,
-    release_ms: float = 120.0,
-    slow_release_ms: float = 1500.0,
-    makeup_db: float = 0.0,
-    mode: str = "compress",
-    mix: float = 1.0,
-    harmonics: float = 0.15,
+    threshold_db: Annotated[float, Param(unit="dB", description="Optical leveler threshold")] = -18.0,
+    ratio: Annotated[float, Param(min=1.0, unit="ratio", description="Compression ratio")] = 3.0,
+    attack_ms: Annotated[float, Param(min=0.0, unit="ms", description="Opto cell attack time")] = 10.0,
+    release_ms: Annotated[float, Param(min=0.0, unit="ms", description="Fast initial release time")] = 120.0,
+    slow_release_ms: Annotated[float, Param(min=0.0, unit="ms", description="Program-dependent slow tail release")] = 1500.0,
+    makeup_db: Annotated[float, Param(unit="dB", description="Output makeup gain")] = 0.0,
+    mode: Literal["compress", "limit"] = "compress",
+    mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet parallel mix")] = 1.0,
+    harmonics: Annotated[float, Param(min=0.0, max=0.5, unit="ratio", description="Tube/transformer harmonic sheen")] = 0.15,
+    oversample: Annotated[int, Param(min=1, max=8, unit="x", description="Nonlinear oversampling factor")] = 4,
 ) -> AudioBuffer:
     """Feedback optical leveler with two-stage program-dependent release.
 
@@ -32,11 +53,10 @@ def optical_leveler(
     - Small feedback-waveform asymmetry adds gentle even/odd harmonics before
       the make-up stage, and ``mix`` blends dry/wet parallel compression.
     """
+    factor = validate_oversample(oversample)
+    mode_key = validate_optical_leveler_params(mode=mode)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
-    mode_key = str(mode).strip().lower()
-    if mode_key not in ("compress", "limit", "comp"):
-        raise ValueError(f"optical_leveler mode must be 'compress' or 'limit', got {mode!r}")
     if float(mix) <= 0.0:
         return AudioBuffer(buf.data.copy())
     n = buf.num_samples
@@ -124,8 +144,24 @@ def optical_leveler(
         h = float(np.clip(harmonics, 0.0, 0.5))
         # Only colour where the opto cell is actively compressing.
         gr_norm = np.clip(np.abs(gain_db) / 12.0, 0.0, 1.0)
-        even = 0.15 * (np.tanh(x) ** 2)
-        color = h * gr_norm[np.newaxis, :] * (np.tanh(x * 1.2) - x + even)
+        pad = oversample_pad_length(n, factor)
+        gr_padded = np.pad(gr_norm, (pad, pad), mode="reflect") if pad else gr_norm
+        gr_x = np.arange(len(gr_padded), dtype=np.float64)
+
+        def _harmonics(sig: np.ndarray) -> np.ndarray:
+            m_len = sig.shape[1]
+            if factor == 1 or m_len == len(gr_padded):
+                gr_up = gr_padded
+            else:
+                gr_up = np.interp(
+                    np.arange(m_len, dtype=np.float64) / float(factor),
+                    gr_x,
+                    gr_padded,
+                )
+            even = 0.15 * (np.tanh(sig) ** 2)
+            return h * gr_up[np.newaxis, :] * (np.tanh(sig * 1.2) - sig + even)
+
+        color = oversampled_process(x, _harmonics, oversample=factor)
         # Remove DC locally with a 10 Hz one-pole blocker (steady-state initialized);
         # a whole-buffer mean subtraction leaves constant DC on silent tails.
         a_dc = float(np.exp(-2.0 * np.pi * 10.0 / float(SAMPLE_RATE)))
