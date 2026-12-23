@@ -11,7 +11,12 @@ from vibewhl.core.automation import (
     apply_width_curve,
 )
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.catalog import effect_catalog, instrument_catalog
+from vibewhl.core.catalog import (
+    Param,
+    effect_catalog,
+    instrument_catalog,
+    parse_faust_hsliders,
+)
 from vibewhl.core.interchange import InterchangeIssue, InterchangeReport
 from vibewhl.core.meter import (
     VALID_DENOMINATORS,
@@ -118,6 +123,7 @@ __all__ = [
     "MultiResSMSModel",
     "NoteEvent",
     "NoteExpression",
+    "Param",
     "Pattern",
     "PatternClip",
     "PitchBendEvent",
@@ -153,6 +159,7 @@ __all__ = [
     "instrument_catalog",
     "mrstft_mel_loss",
     "note_value_to_beats",
+    "parse_faust_hsliders",
     "reverse_engineer_mix",
     "stereo_metrics",
     "synthesize_joint_stereo_sms",

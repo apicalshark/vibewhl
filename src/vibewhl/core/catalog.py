@@ -1,17 +1,136 @@
 """Agent-facing discovery catalogs: `instrument_catalog()` / `effect_catalog()`.
 
 Read-only introspection (ADR 0008): structured metadata derived from the live
-registries and Python signatures. Parameter *ranges* are emitted as ``None``
-where upstream code does not declare them -- never invented.
+registries, ``typing.Annotated[..., Param(...)]`` Python signatures, and static
+Faust ``hslider`` parsing. Parameter *ranges* are emitted as ``None`` where
+upstream code does not declare them -- never invented.
 """
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import re
-from typing import Any
+import types
+from collections.abc import Collection
+from dataclasses import dataclass
+from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
 
 _LITERAL_RE = re.compile(r"Literal\[(.+)\]")
+_FAUST_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_FAUST_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
+_FAUST_META_RE = re.compile(r"\[[^\]]*\]")
+_FAUST_NUM = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
+_FAUST_HSLIDER_RE = re.compile(
+    rf"\bhslider\(\s*\"([^\"]+)\"\s*,\s*({_FAUST_NUM})\s*,\s*({_FAUST_NUM})\s*,\s*({_FAUST_NUM})\s*,\s*({_FAUST_NUM})\s*\)"
+)
+_POLY_VOICE_PARAMS = frozenset({"freq", "gain", "gate"})
+_GOAL_KNOB_PRESETS = ("bass", "brighter", "de_harsh", "dirty", "echo", "level", "punch", "room", "warm")
+
+
+@dataclass(frozen=True)
+class Param:
+    """Co-located parameter metadata for ``typing.Annotated`` signatures."""
+
+    min: float | None = None
+    max: float | None = None
+    unit: str | None = None
+    description: str | None = None
+    choices: tuple[Any, ...] | None = None
+    step: float | None = None
+
+    @property
+    def range(self) -> list[float | None] | None:
+        if self.min is None and self.max is None:
+            return None
+        return [self.min, self.max]
+
+
+def parse_faust_hsliders(
+    dsp_code: str,
+    *,
+    exclude: Collection[str] = (),
+) -> dict[str, dict[str, float]]:
+    """Statically parse Faust ``hslider`` declarations without compiling via DawDreamer."""
+    cleaned = _FAUST_BLOCK_COMMENT_RE.sub("", dsp_code)
+    cleaned = _FAUST_LINE_COMMENT_RE.sub("", cleaned)
+    excluded = set(exclude)
+    out: dict[str, dict[str, float]] = {}
+    for m in _FAUST_HSLIDER_RE.finditer(cleaned):
+        raw_label = m.group(1)
+        short_name = _FAUST_META_RE.sub("", raw_label).strip().rsplit("/", 1)[-1]
+        if not short_name or short_name in excluded:
+            continue
+        out[short_name] = {
+            "default": float(m.group(2)),
+            "min": float(m.group(3)),
+            "max": float(m.group(4)),
+            "step": float(m.group(5)),
+        }
+    return out
+
+
+def _format_type(tp: Any) -> str:
+    if tp is type(None):
+        return "None"
+    origin = get_origin(tp)
+    if origin is Annotated:
+        return _format_type(get_args(tp)[0])
+    if origin in (Union, types.UnionType):
+        return " | ".join(_format_type(arg) for arg in get_args(tp))
+    if origin is Literal:
+        return f"Literal[{', '.join(repr(arg) for arg in get_args(tp))}]"
+    if isinstance(tp, type):
+        return tp.__name__
+    text = str(tp)
+    return text.replace("typing.", "")
+
+
+def _extract_literal_choices(tp: Any) -> list[Any] | None:
+    origin = get_origin(tp)
+    if origin is Annotated:
+        return _extract_literal_choices(get_args(tp)[0])
+    if origin is Literal:
+        return list(get_args(tp))
+    if origin in (Union, types.UnionType):
+        found: list[Any] = []
+        for arg in get_args(tp):
+            sub = _extract_literal_choices(arg)
+            if sub:
+                found.extend(sub)
+        return found or None
+    return None
+
+
+def _resolve_hints(fn: Any, sig: inspect.Signature) -> dict[str, Any]:
+    unwrapped = inspect.unwrap(fn)
+    target = unwrapped
+    with contextlib.suppress(NameError, TypeError, AttributeError, ValueError):
+        return get_type_hints(target, include_extras=True)
+    # Fallback: resolve individual parameter annotations so one unresolvable
+    # TYPE_CHECKING forward ref does not drop Param metadata on sibling params.
+    hints: dict[str, Any] = {}
+    globs: dict[str, Any] = {}
+    if inspect.isclass(unwrapped):
+        mod = inspect.getmodule(unwrapped)
+        if mod is not None:
+            globs = dict(vars(mod))
+        raw_anns = getattr(unwrapped, "__annotations__", {}) or {}
+    else:
+        globs = dict(getattr(unwrapped, "__globals__", {}) or {})
+        raw_anns = {
+            name: p.annotation
+            for name, p in sig.parameters.items()
+            if p.annotation is not inspect.Parameter.empty
+        }
+    localns: dict[str, Any] = {"Annotated": Annotated, "Literal": Literal, "Param": Param, "Any": Any}
+    for name, raw in raw_anns.items():
+        if not isinstance(raw, str):
+            hints[name] = raw
+            continue
+        with contextlib.suppress(NameError, TypeError, AttributeError, SyntaxError, ValueError):
+            hints[name] = eval(raw, globs, localns)
+    return hints
 
 
 def _param_meta(fn: Any) -> list[dict[str, Any]]:
@@ -20,39 +139,83 @@ def _param_meta(fn: Any) -> list[dict[str, Any]]:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
         return out
+    hints = _resolve_hints(fn, sig)
     for name, param in sig.parameters.items():
         if name in ("self", "cls"):
             continue
         if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
             continue
-        ann = "" if param.annotation is inspect.Parameter.empty else str(param.annotation)
-        choices: list[str] | None = None
-        m = _LITERAL_RE.search(ann)
-        if m:
-            choices = [c.strip().strip("'\"") for c in m.group(1).split(",")]
+        hint = hints.get(name)
+        param_spec: Param | None = None
+        if hint is not None and get_origin(hint) is Annotated:
+            args = get_args(hint)
+            base_type = args[0]
+            for meta in args[1:]:
+                if isinstance(meta, Param):
+                    param_spec = meta
+                    break
+            ann = _format_type(base_type)
+            choices = _extract_literal_choices(base_type)
+        elif hint is not None:
+            ann = _format_type(hint)
+            choices = _extract_literal_choices(hint)
+        else:
+            ann = "" if param.annotation is inspect.Parameter.empty else str(param.annotation)
+            choices = None
+            m = _LITERAL_RE.search(ann)
+            if m:
+                choices = [c.strip().strip("'\"") for c in m.group(1).split(",")]
+        if param_spec is not None and param_spec.choices is not None:
+            choices = list(param_spec.choices)
         required = param.default is inspect.Parameter.empty
         default: Any = None if required else param.default
         if callable(default) and not isinstance(default, (str, int, float, bool, type(None))):
             default = f"<{getattr(default, '__name__', type(default).__name__)}>"
+        elif isinstance(default, tuple):
+            default = list(default)
         out.append(
             {
                 "name": name,
                 "annotation": ann or None,
                 "default": default,
                 "required": required,
-                "range": None,
+                "range": param_spec.range if param_spec is not None else None,
+                "unit": param_spec.unit if param_spec is not None else None,
+                "description": param_spec.description if param_spec is not None else None,
                 "choices": choices,
             }
         )
     return out
 
 
+def _derive_capabilities(render_fn: Any | None) -> dict[str, bool]:
+    params: set[str] = set()
+    if render_fn is not None:
+        try:
+            params = set(inspect.signature(render_fn).parameters)
+        except (TypeError, ValueError):
+            params = set()
+    return {
+        "cc_events": "cc_events" in params,
+        "pitch_bends": "pitch_bends" in params,
+        "tuning": "tuning" in params,
+        "param_automation": "param_automation" in params,
+        "timeline": "timeline" in params,
+    }
+
+
 def _matches(entry: dict[str, Any], query: str) -> bool:
     q = query.lower()
+    preset_tag_tokens = [
+        str(t)
+        for tags in (entry.get("preset_tags") or {}).values()
+        for t in tags
+    ]
     hay = " ".join(
         [
             str(entry.get("name", "")),
             " ".join(str(t) for t in entry.get("tags", [])),
+            " ".join(preset_tag_tokens),
             " ".join(str(p) for p in entry.get("presets", [])),
             str(entry.get("category", "")),
             str(entry.get("description", "")),
@@ -64,9 +227,19 @@ def _matches(entry: dict[str, Any], query: str) -> bool:
 def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     """Return structured metadata for every built-in instrument engine, keyed by engine name."""
     from vibewhl.assets import SFZ_BANK_REGISTRY, SOUNDFONT_REGISTRY, list_starter_sfz
-    from vibewhl.instruments.drum_kit import DRUM_PRESETS, DrumKit
+    from vibewhl.instruments.drum_kit import (
+        DRUM_PRESETS,
+        DesignKind,
+        DrumKit,
+        SfxrPreset,
+        design_sound,
+        render_kicker,
+        render_sfxr,
+    )
+    from vibewhl.instruments.drumsynth import render_drumsynth
     from vibewhl.instruments.faust_sfx import SFX, SFX_PRESETS
     from vibewhl.instruments.faust_synths import SYNTH_PRESETS, Synth
+    from vibewhl.instruments.faust_world import WORLD_SYNTH_PRESETS
     from vibewhl.instruments.foley import FOLEY_PRESETS, render_foley
     from vibewhl.instruments.sample_library import (
         list_sample_categories,
@@ -83,14 +256,27 @@ def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     studio_methods = sorted(
         m for m in dir(StudioBundle) if not m.startswith("_") and m not in _studio_helpers
     )
+    synth_preset_params = {
+        preset: parse_faust_hsliders(dsp, exclude=_POLY_VOICE_PARAMS)
+        for preset, dsp in sorted(SYNTH_PRESETS.items())
+    }
+    sfx_preset_params = {
+        preset: parse_faust_hsliders(dsp)
+        for preset, dsp in sorted(SFX_PRESETS.items())
+    }
+    world_preset_tags = {preset: ["world"] for preset in sorted(WORLD_SYNTH_PRESETS)}
+
     entries: dict[str, dict[str, Any]] = {
         "Synth": {
             "name": "Synth",
             "kind": "instrument",
             "engine": "faust",
             "category": "synth",
-            "tags": ["faust", "polyphonic", "synth"],
+            "tags": ["faust", "polyphonic", "synth", "world"],
             "presets": sorted(SYNTH_PRESETS),
+            "preset_tags": world_preset_tags,
+            "preset_parameters": synth_preset_params,
+            "capabilities": _derive_capabilities(Synth.render),
             "parameters": _param_meta(Synth.__init__),
             "render_parameters": _param_meta(Synth.render),
             "render_kind": "notes",
@@ -103,6 +289,7 @@ def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             "category": "soundfont",
             "tags": ["sf2", "soundfont", "gm"],
             "presets": sorted(SOUNDFONT_REGISTRY),
+            "capabilities": _derive_capabilities(SoundFont.render),
             "parameters": _param_meta(SoundFont.__init__),
             "render_parameters": _param_meta(SoundFont.render),
             "render_kind": "notes",
@@ -116,6 +303,7 @@ def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             "tags": ["sfz", "multi-sample"],
             "presets": sorted(list_starter_sfz()),
             "banks": sorted(SFZ_BANK_REGISTRY),
+            "capabilities": _derive_capabilities(SFZInstrument.render),
             "parameters": _param_meta(SFZInstrument.__init__),
             "render_parameters": _param_meta(SFZInstrument.render),
             "render_kind": "notes",
@@ -128,6 +316,7 @@ def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             "category": "drums",
             "tags": ["drums", *drum_tags],
             "presets": sorted(DRUM_PRESETS),
+            "capabilities": _derive_capabilities(DrumKit.render),
             "parameters": _param_meta(DrumKit.__init__),
             "render_parameters": _param_meta(DrumKit.render),
             "render_kind": "notes",
@@ -141,6 +330,7 @@ def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             "tags": ["sampler", "sample"],
             "presets": [],
             "sample_categories": list_sample_categories(),
+            "capabilities": _derive_capabilities(SampleInstrument.render),
             "parameters": _param_meta(SampleInstrument.__init__),
             "render_parameters": _param_meta(SampleInstrument.render),
             "render_kind": "notes",
@@ -154,6 +344,7 @@ def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             "tags": ["slicer", "sample", "loop"],
             "presets": [],
             "sample_categories": list_sample_categories(),
+            "capabilities": _derive_capabilities(BeatSlicer.render),
             "parameters": _param_meta(BeatSlicer.__init__),
             "render_parameters": _param_meta(BeatSlicer.render),
             "render_kind": "notes",
@@ -166,6 +357,7 @@ def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             "category": "synth",
             "tags": ["wavetable", "synth"],
             "presets": list_wavetables(),
+            "capabilities": _derive_capabilities(WavetableSynth.render),
             "parameters": _param_meta(WavetableSynth.__init__),
             "render_parameters": _param_meta(WavetableSynth.render),
             "render_kind": "notes",
@@ -178,6 +370,8 @@ def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             "category": "sfx",
             "tags": ["faust", "one-shot", "sfx"],
             "presets": sorted(SFX_PRESETS),
+            "preset_parameters": sfx_preset_params,
+            "capabilities": _derive_capabilities(SFX.render),
             "parameters": _param_meta(SFX.render),
             "render_parameters": _param_meta(SFX.render),
             "render_kind": "one_shot",
@@ -190,6 +384,7 @@ def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             "category": "foley",
             "tags": ["one-shot", "foley"],
             "presets": sorted(FOLEY_PRESETS),
+            "capabilities": _derive_capabilities(render_foley),
             "parameters": [],
             "render_parameters": _param_meta(render_foley),
             "render_kind": "one_shot",
@@ -202,10 +397,63 @@ def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             "category": "studio",
             "tags": ["sf2", "studio", "cinematic"],
             "presets": studio_methods,
+            "capabilities": _derive_capabilities(None),
             "parameters": _param_meta(StudioBundle.__init__),
             "render_parameters": [],
             "render_kind": "named_methods",
             "description": "Dry studio/cinematic SF2 & SFZ instruments (named methods; pair with FXChain/configure_genre_console).",
+        },
+        "render_drumsynth": {
+            "name": "render_drumsynth",
+            "kind": "instrument",
+            "engine": "procedural",
+            "category": "drums",
+            "tags": ["drums", "drumsynth", "one-shot", "procedural"],
+            "presets": [],
+            "capabilities": _derive_capabilities(render_drumsynth),
+            "parameters": [],
+            "render_parameters": _param_meta(render_drumsynth),
+            "render_kind": "one_shot",
+            "description": "Render an LMMS/DrumSynth .ds patch file or bundled sound ID to a one-shot AudioBuffer.",
+        },
+        "render_kicker": {
+            "name": "render_kicker",
+            "kind": "instrument",
+            "engine": "procedural",
+            "category": "drums",
+            "tags": ["drums", "kick", "one-shot", "procedural"],
+            "presets": [],
+            "capabilities": _derive_capabilities(render_kicker),
+            "parameters": [],
+            "render_parameters": _param_meta(render_kicker),
+            "render_kind": "one_shot",
+            "description": "Procedural pitch-swept kick drum synthesizer.",
+        },
+        "render_sfxr": {
+            "name": "render_sfxr",
+            "kind": "instrument",
+            "engine": "procedural",
+            "category": "sfx",
+            "tags": ["sfx", "sfxr", "retro", "one-shot", "procedural"],
+            "presets": list(get_args(SfxrPreset)),
+            "capabilities": _derive_capabilities(render_sfxr),
+            "parameters": [],
+            "render_parameters": _param_meta(render_sfxr),
+            "render_kind": "one_shot",
+            "description": "Procedural retro 8-bit game SFX synthesizer.",
+        },
+        "design_sound": {
+            "name": "design_sound",
+            "kind": "instrument",
+            "engine": "procedural",
+            "category": "drums",
+            "tags": ["drums", "one-shot", "procedural", "design"],
+            "presets": list(get_args(DesignKind)),
+            "capabilities": _derive_capabilities(design_sound),
+            "parameters": [],
+            "render_parameters": _param_meta(design_sound),
+            "render_kind": "one_shot",
+            "description": "Generate a custom procedural one-shot or texture (kick, 808, snare, hat, riser, etc.).",
         },
     }
     if query:
@@ -285,11 +533,13 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     from vibewhl.fx.console import console_strip
     from vibewhl.fx.dynamics import optical_leveler
     from vibewhl.fx.effects import (
+        future_bass_wobble,
         multiband_compressor,
         rotary_speaker,
         soft_clipper,
         tape_delay,
         vibrato,
+        windowed_fx,
     )
     from vibewhl.fx.master import MASTER_LOOKS, MasterLook, master_bus
     from vibewhl.fx.reverb import (
@@ -300,11 +550,19 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     )
     from vibewhl.fx.routing import (
         dynamic_vocal_pocket,
+        multiband_sidechain_duck,
         parallel_saturate,
         sidechain_duck,
     )
     from vibewhl.fx.saturation import multiband_saturator
-    from vibewhl.fx.studio_chains import transient_shaper
+    from vibewhl.fx.studio_chains import (
+        CHANNEL_CHAIN_PRESETS,
+        de_harsh_eq,
+        ducked_dark_echo,
+        get_channel_chain,
+        goal_knob,
+        transient_shaper,
+    )
     from vibewhl.fx.vocal_dsp import formant_shift, pitch_correct, vocoder
 
     entries: dict[str, dict[str, Any]] = {}
@@ -343,34 +601,41 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             "tags": tags,
             "presets": [],
             "parameters": _param_meta(fn),
-            "render_parameters": _param_meta(fn),
+            "render_parameters": [],
             "description": doc[0] if doc else "",
         }
-    extras: list[tuple[str, str, Any]] = [
-        ("master_bus", "mastering", master_bus),
-        ("transient_shaper", "dynamics", transient_shaper),
-        ("sidechain_duck", "routing", sidechain_duck),
-        ("parallel_saturate", "routing", parallel_saturate),
-        ("dynamic_vocal_pocket", "routing", dynamic_vocal_pocket),
-        ("console_strip", "channel-strip", console_strip),
-        ("optical_leveler", "dynamics", optical_leveler),
-        ("soft_clipper", "dynamics", soft_clipper),
-        ("multiband_compressor", "dynamics", multiband_compressor),
-        ("multiband_saturator", "distortion", multiband_saturator),
-        ("convolve_reverb", "reverb", convolve_reverb),
-        ("generate_ir", "reverb", generate_ir),
-        ("shimmer_reverb", "reverb", shimmer_reverb),
-        ("supermassive_reverb", "reverb", supermassive_reverb),
-        ("guitar_amp", "amp", guitar_amp),
-        ("cabinet_ir", "amp", cabinet_ir),
-        ("vocoder", "vocal", vocoder),
-        ("pitch_correct", "vocal", pitch_correct),
-        ("formant_shift", "vocal", formant_shift),
-        ("tape_delay", "delay", tape_delay),
-        ("rotary_speaker", "modulation", rotary_speaker),
-        ("vibrato", "modulation", vibrato),
+    extras: list[tuple[str, str, Any, list[str]]] = [
+        ("master_bus", "mastering", master_bus, []),
+        ("transient_shaper", "dynamics", transient_shaper, []),
+        ("sidechain_duck", "routing", sidechain_duck, []),
+        ("multiband_sidechain_duck", "routing", multiband_sidechain_duck, []),
+        ("parallel_saturate", "routing", parallel_saturate, []),
+        ("dynamic_vocal_pocket", "routing", dynamic_vocal_pocket, []),
+        ("console_strip", "channel-strip", console_strip, []),
+        ("optical_leveler", "dynamics", optical_leveler, []),
+        ("soft_clipper", "dynamics", soft_clipper, []),
+        ("multiband_compressor", "dynamics", multiband_compressor, []),
+        ("multiband_saturator", "distortion", multiband_saturator, []),
+        ("convolve_reverb", "reverb", convolve_reverb, []),
+        ("generate_ir", "reverb", generate_ir, []),
+        ("shimmer_reverb", "reverb", shimmer_reverb, []),
+        ("supermassive_reverb", "reverb", supermassive_reverb, []),
+        ("guitar_amp", "amp", guitar_amp, []),
+        ("cabinet_ir", "amp", cabinet_ir, []),
+        ("vocoder", "vocal", vocoder, []),
+        ("pitch_correct", "vocal", pitch_correct, []),
+        ("formant_shift", "vocal", formant_shift, []),
+        ("tape_delay", "delay", tape_delay, []),
+        ("rotary_speaker", "modulation", rotary_speaker, []),
+        ("vibrato", "modulation", vibrato, []),
+        ("de_harsh_eq", "eq", de_harsh_eq, []),
+        ("ducked_dark_echo", "delay", ducked_dark_echo, []),
+        ("future_bass_wobble", "filter", future_bass_wobble, []),
+        ("windowed_fx", "utility", windowed_fx, []),
+        ("get_channel_chain", "channel-strip", get_channel_chain, sorted(CHANNEL_CHAIN_PRESETS)),
+        ("goal_knob", "macro", goal_knob, list(_GOAL_KNOB_PRESETS)),
     ]
-    for name, category, fn in extras:
+    for name, category, fn, presets in extras:
         doc = (inspect.getdoc(fn) or "").splitlines()
         key = f"standalone:{name}" if name in entries else name
         entries[key] = {
@@ -378,11 +643,21 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             "kind": "standalone",
             "category": category,
             "tags": [category],
-            "presets": [],
+            "presets": presets,
             "parameters": _param_meta(fn),
-            "render_parameters": _param_meta(fn),
+            "render_parameters": [],
             "description": doc[0] if doc else "",
         }
+    entries["CHANNEL_CHAIN_PRESETS"] = {
+        "name": "CHANNEL_CHAIN_PRESETS",
+        "kind": "channel_chain_preset",
+        "category": "channel-strip",
+        "tags": ["channel-strip", "preset", "mixing"],
+        "presets": sorted(CHANNEL_CHAIN_PRESETS),
+        "parameters": _param_meta(get_channel_chain),
+        "render_parameters": [],
+        "description": "Named anti-harshness channel/bus FX chain presets for get_channel_chain(name, bpm=...).",
+    }
     entries["master_looks"] = {
         "name": "master_looks",
         "kind": "mastering_preset",

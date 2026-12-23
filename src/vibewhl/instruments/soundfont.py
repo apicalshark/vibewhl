@@ -16,12 +16,13 @@ from array import array
 from collections.abc import Sequence
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Self
+from typing import Annotated, Any, Literal, Self
 
 import numpy as np
 
 from vibewhl.assets import DEFAULT_SOUNDFONT, ensure_soundfont
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._vendor import meltysynth as ms
 
@@ -56,7 +57,7 @@ class SoundFont:
         self,
         sf2_path: str | Path,
         *,
-        backend: str = "auto",
+        backend: Literal["auto", "fluidsynth", "meltysynth"] = "auto",
     ) -> None:
         self.sf2_path = Path(sf2_path).expanduser().resolve()
         if not self.sf2_path.exists():
@@ -368,12 +369,18 @@ class SoundFont:
         notes: Sequence[NoteEvent],
         *,
         timeline: Timeline | None = None,
-        duration_beats: float | None = None,
-        duration_seconds: float | None = None,
+        duration_beats: Annotated[
+            float | None, Param(min=0.0, unit="beats", description="Optional render length in beats")
+        ] = None,
+        duration_seconds: Annotated[
+            float | None, Param(min=0.0, unit="s", description="Optional render length in seconds")
+        ] = None,
         programs: dict[int, int] | None = None,
         banks: dict[int, int] | None = None,
-        gain: float = 0.65,
-        tail_seconds: float = 0.0,
+        gain: Annotated[float, Param(min=0.0, unit="gain", description="Linear output gain multiplier")] = 0.65,
+        tail_seconds: Annotated[
+            float, Param(min=0.0, unit="s", description="Extra decay tail appended after the last note")
+        ] = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
     ) -> AudioBuffer:

@@ -22,7 +22,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any
+from typing import Annotated, Any
 
 import numpy as np
 import soundfile as sf
@@ -31,6 +31,7 @@ from scipy import signal, special
 
 from vibewhl.assets import BUNDLED_SFZ_DIR
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.fx.effects import _rbj_section_coeffs, _timevarying_biquad_run
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
@@ -978,17 +979,27 @@ class SFZInstrument:
         notes: Sequence[NoteEvent],
         *,
         timeline: Timeline | None = None,
-        duration_beats: float | None = None,
-        duration_seconds: float | None = None,
+        duration_beats: Annotated[
+            float | None, Param(min=0.0, unit="beats", description="Optional render length in beats")
+        ] = None,
+        duration_seconds: Annotated[
+            float | None, Param(min=0.0, unit="s", description="Optional render length in seconds")
+        ] = None,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
-        tail_seconds: float = 0.8,
-        gain: float = 0.85,
-        active_keyswitch: int | None = None,
-        release_override: float | None = None,
+        tail_seconds: Annotated[
+            float, Param(min=0.0, unit="s", description="Extra decay tail appended after the last note")
+        ] = 0.8,
+        gain: Annotated[float, Param(min=0.0, unit="gain", description="Linear output gain multiplier")] = 0.85,
+        active_keyswitch: Annotated[
+            int | None, Param(min=0, max=127, unit="MIDI note", description="Initial active keyswitch MIDI note")
+        ] = None,
+        release_override: Annotated[
+            float | None, Param(min=0.0, unit="s", description="Optional override for SFZ ampeg_release time")
+        ] = None,
         enable_release_triggers: bool = False,
         tuning: Any | None = None,
-        seed: int = 42,
+        seed: Annotated[int, Param(description="Deterministic RNG seed for round-robin and amp_random")] = 42,
     ) -> AudioBuffer:
         """Render `notes` through the parsed SFZ regions to a canonical AudioBuffer."""
         tl = timeline or Timeline()

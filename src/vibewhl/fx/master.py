@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import warnings
 from dataclasses import dataclass
+from typing import Annotated
 
 import numpy as np
 import pyloudnorm as pyln
@@ -22,6 +23,7 @@ from pedalboard import (
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import Param
 from vibewhl.fx._pedalboard import run_pedalboard
 from vibewhl.fx.oversample import oversampled_process, validate_oversample
 
@@ -33,17 +35,17 @@ class MasterLook:
     """LYNX-inspired 5-stage studio mastering preset (7-band EQ + 3-band MBC + tone/width)."""
 
     name: str
-    low_110_db: float = 0.0
-    mud_300_db: float = 0.0
-    mid_1200_db: float = 0.0
-    deharsh_2800_db: float = -1.5
-    pres_4000_db: float = 0.0
-    air_10000_db: float = 0.0
-    mb_ratio_lo: float = 2.0
-    mb_ratio_mid: float = 2.2
-    mb_ratio_hi: float = 2.5
-    tape_warmth: float = 0.0  # 0.0..1.0 explicit warm tape saturation
-    stereo_width: float = 1.0
+    low_110_db: Annotated[float, Param(unit="dB", description="110 Hz low-shelf gain")] = 0.0
+    mud_300_db: Annotated[float, Param(unit="dB", description="300 Hz mud-carve peaking gain")] = 0.0
+    mid_1200_db: Annotated[float, Param(unit="dB", description="1.2 kHz midrange peaking gain")] = 0.0
+    deharsh_2800_db: Annotated[float, Param(unit="dB", description="2.8 kHz ear-fatigue cut gain")] = -1.5
+    pres_4000_db: Annotated[float, Param(unit="dB", description="4 kHz presence peaking gain")] = 0.0
+    air_10000_db: Annotated[float, Param(unit="dB", description="10 kHz high-shelf air gain")] = 0.0
+    mb_ratio_lo: Annotated[float, Param(min=1.0, unit="ratio", description="Low-band multiband compression ratio")] = 2.0
+    mb_ratio_mid: Annotated[float, Param(min=1.0, unit="ratio", description="Mid-band multiband compression ratio")] = 2.2
+    mb_ratio_hi: Annotated[float, Param(min=1.0, unit="ratio", description="High-band multiband compression ratio")] = 2.5
+    tape_warmth: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Warm tape saturation amount")] = 0.0
+    stereo_width: Annotated[float, Param(min=0.0, unit="ratio", description="Mid/Side stereo width multiplier")] = 1.0
 
 
 MASTER_LOOKS: dict[str, MasterLook] = {
@@ -443,10 +445,10 @@ def resolve_master_look(look: str | MasterLook | None) -> MasterLook | None:
 def master_bus(
     buf: AudioBuffer,
     *,
-    target_lufs: float = -10.5,
-    ceiling_dbtp: float = -1.0,
-    tolerance_lufs: float = 0.15,
-    max_iters: int = 16,
+    target_lufs: Annotated[float, Param(unit="LUFS", description="Target integrated loudness")] = -10.5,
+    ceiling_dbtp: Annotated[float, Param(max=0.0, unit="dBTP", description="Maximum true-peak limiter ceiling")] = -1.0,
+    tolerance_lufs: Annotated[float, Param(min=0.01, unit="LU", description="Acceptable LUFS solver tolerance")] = 0.15,
+    max_iters: Annotated[int, Param(min=1, unit="iters", description="Maximum loudness solver iterations")] = 16,
     look: str | MasterLook | None = None,
 ) -> AudioBuffer:
     """Master `buf` to `target_lufs` (±tolerance) while strictly enforcing `<= ceiling_dbtp`.

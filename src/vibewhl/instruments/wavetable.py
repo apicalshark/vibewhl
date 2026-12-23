@@ -14,13 +14,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import numpy as np
 import soundfile as sf
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.fx.effects import _rbj_section_coeffs, _timevarying_biquad_run
 from vibewhl.instruments._tuning import resolve_note_hz
@@ -220,19 +221,23 @@ class WavetableSynth:
         wavetable: WavetableSource = "moog",
         *,
         wavetable_b: WavetableSource | None = None,
-        morph: float = 0.0,
-        unison_detune_cents: float = 10.0,
-        cutoff_hz: float = 4200.0,
-        resonance: float = 0.707,
-        env_amount: float = 0.0,
-        attack_s: float = 0.01,
-        decay_s: float = 0.22,
-        sustain: float = 0.72,
-        release_s: float = 0.25,
-        flt_attack_s: float | None = None,
-        flt_decay_s: float | None = None,
-        flt_sustain: float | None = None,
-        flt_release_s: float | None = None,
+        morph: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dual-wavetable morph position")] = 0.0,
+        unison_detune_cents: Annotated[float, Param(unit="cents", description="Stereo unison detune spread")] = 10.0,
+        cutoff_hz: Annotated[
+            float, Param(min=30.0, max=21600.0, unit="Hz", description="Resonant low-pass filter cutoff")
+        ] = 4200.0,
+        resonance: Annotated[float, Param(min=0.5, max=14.0, unit="Q", description="Low-pass filter resonance Q")] = 0.707,
+        env_amount: Annotated[float, Param(unit="Hz", description="Filter envelope cutoff modulation depth")] = 0.0,
+        attack_s: Annotated[float, Param(min=0.0, unit="s", description="Amp envelope attack time")] = 0.01,
+        decay_s: Annotated[float, Param(min=0.0, unit="s", description="Amp envelope decay time")] = 0.22,
+        sustain: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Amp envelope sustain level")] = 0.72,
+        release_s: Annotated[float, Param(min=0.0, unit="s", description="Amp envelope release time")] = 0.25,
+        flt_attack_s: Annotated[float | None, Param(min=0.0, unit="s", description="Filter envelope attack time")] = None,
+        flt_decay_s: Annotated[float | None, Param(min=0.0, unit="s", description="Filter envelope decay time")] = None,
+        flt_sustain: Annotated[
+            float | None, Param(min=0.0, max=1.0, unit="ratio", description="Filter envelope sustain level")
+        ] = None,
+        flt_release_s: Annotated[float | None, Param(min=0.0, unit="s", description="Filter envelope release time")] = None,
         morph_mod: Any | None = None,
         cutoff_mod: Any | None = None,
     ) -> None:
@@ -345,9 +350,15 @@ class WavetableSynth:
         notes: Sequence[NoteEvent],
         *,
         timeline: Timeline | None = None,
-        duration_beats: float | None = None,
-        duration_seconds: float | None = None,
-        tail_seconds: float = 0.0,
+        duration_beats: Annotated[
+            float | None, Param(min=0.0, unit="beats", description="Optional render length in beats")
+        ] = None,
+        duration_seconds: Annotated[
+            float | None, Param(min=0.0, unit="s", description="Optional render length in seconds")
+        ] = None,
+        tail_seconds: Annotated[
+            float, Param(min=0.0, unit="s", description="Extra decay tail appended after the last note")
+        ] = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         param_automation: Mapping[str, Any] | None = None,

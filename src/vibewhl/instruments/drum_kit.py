@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import numpy as np
 import soxr
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import Param
 from vibewhl.core.timeline import NoteEvent, Timeline
 
 DesignKind = Literal[
@@ -491,16 +492,16 @@ def render_drum_preset(preset_id: str) -> AudioBuffer:
 
 def render_kicker(
     *,
-    start_freq_hz: float = 150.0,
-    end_freq_hz: float = 40.0,
-    decay_ms: float = 440.0,
-    distortion: float = 0.2,
-    gain: float = 1.0,
-    env_slope: float = 1.0,
-    freq_slope: float = 1.0,
-    click: float = 0.4,
-    noise: float = 0.0,
-    seed: int = 7,
+    start_freq_hz: Annotated[float, Param(min=0.0, unit="Hz", description="Initial pitch-sweep frequency")] = 150.0,
+    end_freq_hz: Annotated[float, Param(min=0.0, unit="Hz", description="Final body pitch frequency")] = 40.0,
+    decay_ms: Annotated[float, Param(min=50.0, unit="ms", description="Kick decay duration in milliseconds")] = 440.0,
+    distortion: Annotated[float, Param(min=0.0, unit="ratio", description="Hyperbolic tangent drive amount")] = 0.2,
+    gain: Annotated[float, Param(min=0.0, unit="gain", description="Linear output gain before normalization")] = 1.0,
+    env_slope: Annotated[float, Param(min=0.1, unit="exponent", description="Amplitude decay curve slope")] = 1.0,
+    freq_slope: Annotated[float, Param(min=0.05, unit="exponent", description="Pitch sweep curve slope")] = 1.0,
+    click: Annotated[float, Param(min=0.0, unit="ratio", description="Initial transient click level")] = 0.4,
+    noise: Annotated[float, Param(min=0.0, unit="ratio", description="Layered noise burst level")] = 0.0,
+    seed: Annotated[int, Param(description="Deterministic RNG seed for noise layer")] = 7,
 ) -> AudioBuffer:
     """Procedural pitch-swept kick drum synthesizer."""
     dur = max(0.05, decay_ms / 1000.0)
@@ -526,8 +527,10 @@ def render_kicker(
 def render_sfxr(
     preset: SfxrPreset = "laser",
     *,
-    seed: int = 42,
-    duration_seconds: float | None = None,
+    seed: Annotated[int, Param(description="Deterministic RNG seed for preset variation")] = 42,
+    duration_seconds: Annotated[
+        float | None, Param(min=0.0, unit="s", description="Optional override duration in seconds")
+    ] = None,
 ) -> AudioBuffer:
     """Procedural retro 8-bit game SFX synthesizer."""
     rng = np.random.default_rng(seed)
@@ -691,7 +694,9 @@ class DrumKit:
         pads: dict[int, PadSource] | None = None,
         *,
         choke_groups: dict[int, Sequence[int]] | None = None,
-        choke_fade_ms: float = 4.0,
+        choke_fade_ms: Annotated[
+            float, Param(min=0.5, unit="ms", description="Choke group fade-out duration")
+        ] = 4.0,
     ) -> None:
         self._pad_configs: dict[int, DrumPad] = {}
         self.choke_groups: dict[int, list[int]] = (
@@ -816,9 +821,15 @@ class DrumKit:
         notes: Sequence[NoteEvent],
         *,
         timeline: Timeline | None = None,
-        duration_beats: float | None = None,
-        duration_seconds: float | None = None,
-        tail_seconds: float = 0.0,
+        duration_beats: Annotated[
+            float | None, Param(min=0.0, unit="beats", description="Optional render length in beats")
+        ] = None,
+        duration_seconds: Annotated[
+            float | None, Param(min=0.0, unit="s", description="Optional render length in seconds")
+        ] = None,
+        tail_seconds: Annotated[
+            float, Param(min=0.0, unit="s", description="Extra decay tail appended after the last note")
+        ] = 0.0,
     ) -> AudioBuffer:
         """Render drum `NoteEvent`s onto a stereo AudioBuffer with velocity layers, round-robin, and choke groups."""
         tl = timeline or Timeline()
