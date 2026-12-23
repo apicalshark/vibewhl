@@ -36,11 +36,6 @@ BARS = 28.0
 OUT_DIR = Path("outputs/cinema_showcase")
 
 
-def _n(pitch: str | int, beat: float, dur: float, vel: int = 78) -> NoteEvent:
-    midi = note_to_midi(pitch) if isinstance(pitch, str) else int(pitch)
-    return NoteEvent(pitch=midi, start_beat=beat, duration_beats=dur, velocity=vel)
-
-
 def main() -> None:
     # Real rubato tempo map: breathes gently at phrase cadences & slows into the coda
     tempo_points = [
@@ -115,16 +110,16 @@ def main() -> None:
 
         if bar < 24:
             base_vel = 52 if bar < 8 else (64 if bar < 16 else 78)
-            piano_notes.append(_n(bass, b0, 2.8, base_vel))
+            piano_notes.append(NoteEvent(pitch=bass, start_beat=b0, duration_beats=2.8, velocity=base_vel))
             # Delicate rolling inner voices on beats 2 & 3 (NOT a rigid chord slam!)
-            piano_notes.append(_n(voicing[0], b0 + 1.0, 1.8, base_vel - 8))
-            piano_notes.append(_n(voicing[1], b0 + 1.5, 1.4, base_vel - 10))
-            piano_notes.append(_n(voicing[2], b0 + 2.0, 0.9, base_vel - 6))
+            piano_notes.append(NoteEvent(pitch=voicing[0], start_beat=b0 + 1.0, duration_beats=1.8, velocity=base_vel - 8))
+            piano_notes.append(NoteEvent(pitch=voicing[1], start_beat=b0 + 1.5, duration_beats=1.4, velocity=base_vel - 10))
+            piano_notes.append(NoteEvent(pitch=voicing[2], start_beat=b0 + 2.0, duration_beats=0.9, velocity=base_vel - 6))
         elif bar == 24:
             # Bar 25: suspended dominant C7sus4 with gentle roll & breath
             piano_notes.extend(strum_chord([bass, *voicing], b0, 2.6, velocity=68, spread_beats=0.14))
         elif bar in (25, 26):
-            piano_notes.append(_n(bass, b0, 2.9, 54))
+            piano_notes.append(NoteEvent(pitch=bass, start_beat=b0, duration_beats=2.9, velocity=54))
             piano_notes.extend(strum_chord(voicing, b0 + 1.0, 1.9, velocity=48, spread_beats=0.10))
         else:
             # Final bar 28: one tender rolled Fadd9 chord fading into the hall
@@ -146,7 +141,7 @@ def main() -> None:
         ("F5", 21.0, 2.5, 64),
     ]
     for p, b, d, v in piano_melody_a:
-        piano_notes.append(_n(p, b, d, v))
+        piano_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     # Solo Cello: lyrical counter-melody entering Bar 5 (bars 5-8) & returning in Coda (bars 26-28)
     solo_cello_lines = [
@@ -158,7 +153,7 @@ def main() -> None:
         ("A3", 75.0, 2.5, 62), ("G3", 78.0, 2.5, 58), ("F3", 81.0, 2.9, 54),
     ]
     for p, b, d, v in solo_cello_lines:
-        solo_cello_notes.append(_n(p, b, d, v))
+        solo_cello_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     # Phrase B (Bars 9-16): Alto Flute & Oboe conversational duet + delicate Violin Pizzicato
     flute_lines = [
@@ -171,7 +166,7 @@ def main() -> None:
         ("G5", 45.0, 2.6, 74),
     ]
     for p, b, d, v in flute_lines:
-        flute_notes.append(_n(p, b, d, v))
+        flute_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     oboe_lines = [
         # Oboe answers Flute on Bars 13-15
@@ -180,14 +175,14 @@ def main() -> None:
         ("D5", 42.0, 2.0, 72), ("C5", 44.0, 1.0, 68),
     ]
     for p, b, d, v in oboe_lines:
-        oboe_notes.append(_n(p, b, d, v))
+        oboe_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     # Delicate Violin Pizzicato pulse in Phrase B (beats 2 & 3, airy and playful)
     for bar in range(8, 16):
         b0 = bar * 3.0
         vv = violin_voicings[bar]
-        vln_pizz_notes.append(_n(vv[0], b0 + 1.0, 0.4, 62))
-        vln_pizz_notes.append(_n(vv[1], b0 + 2.0, 0.4, 58))
+        vln_pizz_notes.append(NoteEvent(pitch=vv[0], start_beat=b0 + 1.0, duration_beats=0.4, velocity=62))
+        vln_pizz_notes.append(NoteEvent(pitch=vv[1], start_beat=b0 + 2.0, duration_beats=0.4, velocity=58))
 
     # Phrase C (Bars 17-25): Full Symphonic String Choir + Noble French Horn + Timpani
     for bar in range(8, 28):
@@ -197,11 +192,11 @@ def main() -> None:
         vv = viola_voicings[bar]
         # Warm low strings enter softly in Phrase B (bars 9-16), bloom fully in Phrase C (bars 17-25)
         vel = 56 if bar < 16 else (86 if bar < 25 else 54)
-        celli_notes.append(_n(bass_p + 12 if bass_p < 40 else bass_p, b0, 2.95, vel))
+        celli_notes.append(NoteEvent(pitch=bass_p + 12 if bass_p < 40 else bass_p, start_beat=b0, duration_beats=2.95, velocity=vel))
         if bar >= 16:
-            basses_notes.append(_n(max(28, bass_p - 12 if bass_p >= 40 else bass_p), b0, 2.95, vel - 4))
+            basses_notes.append(NoteEvent(pitch=max(28, bass_p - 12 if bass_p >= 40 else bass_p), start_beat=b0, duration_beats=2.95, velocity=vel - 4))
             for vp in vv:
-                viola_notes.append(_n(vp, b0, 2.95, vel - 6))
+                viola_notes.append(NoteEvent(pitch=vp, start_beat=b0, duration_beats=2.95, velocity=vel - 6))
 
     # 1st Violins Soaring Cantabile Theme in Phrase C (Bars 17-26)
     violin_melody_c = [
@@ -218,7 +213,7 @@ def main() -> None:
         ("F5", 78.0, 2.9, 60),
     ]
     for p, b, d, v in violin_melody_c:
-        vln_sus_notes.append(_n(p, b, d, v))
+        vln_sus_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     # Noble French Horn Solo carrying warm counter-theme in Phrase C (Bars 17-25)
     horn_lines = [
@@ -231,7 +226,7 @@ def main() -> None:
         ("C4", 72.0, 2.2, 82),
     ]
     for p, b, d, v in horn_lines:
-        horn_notes.append(_n(p, b, d, v))
+        horn_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     # Sparse Concert Harp & Celeste color accents (ONLY at key phrase turns, never spammed!)
     for turn_bar in (7, 15, 20, 25, 27):
@@ -239,11 +234,11 @@ def main() -> None:
         ch_notes = chords[turn_bar].voicing(octave=4, spread=True)
         harp_notes.extend(strum_chord(ch_notes, b0, 2.5, velocity=64, spread_beats=0.22))
     for bar, note_name in ((25, "A5"), (26, "G5"), (27, "C6")):
-        celeste_notes.append(_n(note_name, bar * 3.0 + 1.0, 1.8, 56))
+        celeste_notes.append(NoteEvent(pitch=note_name, start_beat=bar * 3.0 + 1.0, duration_beats=1.8, velocity=56))
 
     # Subtle Orchestral Timpani grounded hits at emotional peak (Bars 17, 21, 23, 25, 26)
     for bar, pitch_name, vel in ((16, "D2", 72), (20, "Bb2", 76), (22, "A2", 78), (24, "C2", 82), (25, "F2", 68)):
-        timpani_notes.append(_n(pitch_name, bar * 3.0, 1.8, vel))
+        timpani_notes.append(NoteEvent(pitch=pitch_name, start_beat=bar * 3.0, duration_beats=1.8, velocity=vel))
 
     # Humanize with cinematic rubato feel
     piano_notes = apply_groove(piano_notes, "cinematic_rubato", beats_per_bar=BEATS_PER_BAR, seed=17)

@@ -1,79 +1,244 @@
 """Studio FX chains, sidechain routing, and mastering."""
 
-from vibewhl.fx.chain import FXChain, FXStage, ParallelFX
-from vibewhl.fx.console import console_strip
-from vibewhl.fx.dynamics import optical_leveler
-from vibewhl.fx.effects import (
-    auto_pan,
-    automated_filter,
-    dynamic_eq,
-    future_bass_wobble,
-    hard_cut,
-    stutter_glitch,
-    tape_stop,
-    trance_gate,
-    windowed_fx,
-)
-from vibewhl.fx.master import (
-    MASTER_LOOKS,
-    MasterLook,
-    master_bus,
-    measure_true_peak_dbtp,
-)
-from vibewhl.fx.reverb import (
-    convolve_reverb,
-    generate_ir,
-    shimmer_reverb,
-    supermassive_reverb,
-)
-from vibewhl.fx.routing import (
-    dynamic_vocal_pocket,
-    multiband_sidechain_duck,
-    parallel_saturate,
-    sidechain_duck,
-)
-from vibewhl.fx.saturation import multiband_saturator
-from vibewhl.fx.studio_chains import (
-    CHANNEL_CHAIN_PRESETS,
-    de_harsh_eq,
-    ducked_dark_echo,
-    get_channel_chain,
-    goal_knob,
-    transient_shaper,
-)
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from vibewhl.core.midi_fx import (
+        MidiFXChain,
+        MidiFXStage,
+    )
+    from vibewhl.fx.amp_cab import (
+        AMP_MODELS,
+        CABINET_PRESETS,
+        cabinet_ir,
+        generate_cabinet_ir,
+        guitar_amp,
+    )
+    from vibewhl.fx.chain import (
+        ALLOWED_PRESET_STAGES,
+        FX_STAGE_REGISTRY,
+        FXChain,
+        FXStage,
+        FXStageDescriptor,
+        ParallelFX,
+        register_fx_stage,
+    )
+    from vibewhl.fx.console import console_strip
+    from vibewhl.fx.dynamics import optical_leveler
+    from vibewhl.fx.effects import (
+        MultibandBand,
+        auto_pan,
+        automated_filter,
+        dynamic_eq,
+        future_bass_wobble,
+        hard_cut,
+        multiband_compressor,
+        rotary_speaker,
+        soft_clipper,
+        stutter_glitch,
+        tape_delay,
+        tape_stop,
+        trance_gate,
+        vibrato,
+        windowed_fx,
+    )
+    from vibewhl.fx.master import (
+        MASTER_LOOKS,
+        MasterLook,
+        build_master_chain,
+        build_master_look_chain,
+        master_bus,
+        measure_true_peak_dbtp,
+    )
+    from vibewhl.fx.oversample import oversampled_process
+    from vibewhl.fx.racks import (
+        FrequencySplitFX,
+        MidSideFX,
+        channel_utility,
+        haas_delay,
+        mid_side_eq,
+        multiband_imager,
+    )
+    from vibewhl.fx.reverb import (
+        analog_saturate,
+        convolve_reverb,
+        generate_ir,
+        mono_below_hz,
+        ping_pong_delay,
+        shimmer_reverb,
+        supermassive_reverb,
+    )
+    from vibewhl.fx.routing import (
+        dynamic_vocal_pocket,
+        multiband_sidechain_duck,
+        parallel_saturate,
+        sidechain_duck,
+    )
+    from vibewhl.fx.saturation import multiband_saturator
+    from vibewhl.fx.studio_chains import (
+        CHANNEL_CHAIN_PRESETS,
+        GOAL_KNOB_NAMES,
+        de_harsh_eq,
+        ducked_dark_echo,
+        get_channel_chain,
+        goal_knob,
+        transient_shaper,
+    )
+    from vibewhl.fx.vocal_dsp import (
+        formant_shift,
+        pitch_correct,
+        vocoder,
+    )
+
+_LAZY_IMPORTS: dict[str, str] = {
+    'MidiFXChain': 'vibewhl.core.midi_fx',
+    'MidiFXStage': 'vibewhl.core.midi_fx',
+    'AMP_MODELS': 'vibewhl.fx.amp_cab',
+    'CABINET_PRESETS': 'vibewhl.fx.amp_cab',
+    'cabinet_ir': 'vibewhl.fx.amp_cab',
+    'generate_cabinet_ir': 'vibewhl.fx.amp_cab',
+    'guitar_amp': 'vibewhl.fx.amp_cab',
+    'ALLOWED_PRESET_STAGES': 'vibewhl.fx.chain',
+    'FX_STAGE_REGISTRY': 'vibewhl.fx.chain',
+    'FXStageDescriptor': 'vibewhl.fx.chain',
+    'GOAL_KNOB_NAMES': 'vibewhl.fx.studio_chains',
+    'register_fx_stage': 'vibewhl.fx.chain',
+    'FXChain': 'vibewhl.fx.chain',
+    'FXStage': 'vibewhl.fx.chain',
+    'ParallelFX': 'vibewhl.fx.chain',
+    'console_strip': 'vibewhl.fx.console',
+    'optical_leveler': 'vibewhl.fx.dynamics',
+    'MultibandBand': 'vibewhl.fx.effects',
+    'auto_pan': 'vibewhl.fx.effects',
+    'automated_filter': 'vibewhl.fx.effects',
+    'dynamic_eq': 'vibewhl.fx.effects',
+    'future_bass_wobble': 'vibewhl.fx.effects',
+    'hard_cut': 'vibewhl.fx.effects',
+    'multiband_compressor': 'vibewhl.fx.effects',
+    'rotary_speaker': 'vibewhl.fx.effects',
+    'soft_clipper': 'vibewhl.fx.effects',
+    'stutter_glitch': 'vibewhl.fx.effects',
+    'tape_delay': 'vibewhl.fx.effects',
+    'tape_stop': 'vibewhl.fx.effects',
+    'trance_gate': 'vibewhl.fx.effects',
+    'vibrato': 'vibewhl.fx.effects',
+    'windowed_fx': 'vibewhl.fx.effects',
+    'MASTER_LOOKS': 'vibewhl.fx.master',
+    'MasterLook': 'vibewhl.fx.master',
+    'build_master_chain': 'vibewhl.fx.master',
+    'build_master_look_chain': 'vibewhl.fx.master',
+    'master_bus': 'vibewhl.fx.master',
+    'measure_true_peak_dbtp': 'vibewhl.fx.master',
+    'oversampled_process': 'vibewhl.fx.oversample',
+    'FrequencySplitFX': 'vibewhl.fx.racks',
+    'MidSideFX': 'vibewhl.fx.racks',
+    'channel_utility': 'vibewhl.fx.racks',
+    'haas_delay': 'vibewhl.fx.racks',
+    'mid_side_eq': 'vibewhl.fx.racks',
+    'multiband_imager': 'vibewhl.fx.racks',
+    'analog_saturate': 'vibewhl.fx.reverb',
+    'convolve_reverb': 'vibewhl.fx.reverb',
+    'generate_ir': 'vibewhl.fx.reverb',
+    'mono_below_hz': 'vibewhl.fx.reverb',
+    'ping_pong_delay': 'vibewhl.fx.reverb',
+    'shimmer_reverb': 'vibewhl.fx.reverb',
+    'supermassive_reverb': 'vibewhl.fx.reverb',
+    'dynamic_vocal_pocket': 'vibewhl.fx.routing',
+    'multiband_sidechain_duck': 'vibewhl.fx.routing',
+    'parallel_saturate': 'vibewhl.fx.routing',
+    'sidechain_duck': 'vibewhl.fx.routing',
+    'multiband_saturator': 'vibewhl.fx.saturation',
+    'CHANNEL_CHAIN_PRESETS': 'vibewhl.fx.studio_chains',
+    'de_harsh_eq': 'vibewhl.fx.studio_chains',
+    'ducked_dark_echo': 'vibewhl.fx.studio_chains',
+    'get_channel_chain': 'vibewhl.fx.studio_chains',
+    'goal_knob': 'vibewhl.fx.studio_chains',
+    'transient_shaper': 'vibewhl.fx.studio_chains',
+    'formant_shift': 'vibewhl.fx.vocal_dsp',
+    'pitch_correct': 'vibewhl.fx.vocal_dsp',
+    'vocoder': 'vibewhl.fx.vocal_dsp',
+}
 
 __all__ = [
-    "CHANNEL_CHAIN_PRESETS",
-    "MASTER_LOOKS",
-    "FXChain",
-    "FXStage",
-    "MasterLook",
-    "ParallelFX",
-    "auto_pan",
-    "automated_filter",
-    "console_strip",
-    "convolve_reverb",
-    "de_harsh_eq",
-    "ducked_dark_echo",
-    "dynamic_eq",
-    "dynamic_vocal_pocket",
-    "future_bass_wobble",
-    "generate_ir",
-    "get_channel_chain",
-    "goal_knob",
-    "hard_cut",
-    "master_bus",
-    "measure_true_peak_dbtp",
-    "multiband_saturator",
-    "multiband_sidechain_duck",
-    "optical_leveler",
-    "parallel_saturate",
-    "shimmer_reverb",
-    "sidechain_duck",
-    "stutter_glitch",
-    "supermassive_reverb",
-    "tape_stop",
-    "trance_gate",
-    "transient_shaper",
-    "windowed_fx",
+    'ALLOWED_PRESET_STAGES',
+    'AMP_MODELS',
+    'CABINET_PRESETS',
+    'CHANNEL_CHAIN_PRESETS',
+    'FX_STAGE_REGISTRY',
+    'GOAL_KNOB_NAMES',
+    'MASTER_LOOKS',
+    'FXChain',
+    'FXStage',
+    'FXStageDescriptor',
+    'FrequencySplitFX',
+    'MasterLook',
+    'MidSideFX',
+    'MidiFXChain',
+    'MidiFXStage',
+    'MultibandBand',
+    'ParallelFX',
+    'analog_saturate',
+    'auto_pan',
+    'automated_filter',
+    'build_master_chain',
+    'build_master_look_chain',
+    'cabinet_ir',
+    'channel_utility',
+    'console_strip',
+    'convolve_reverb',
+    'de_harsh_eq',
+    'ducked_dark_echo',
+    'dynamic_eq',
+    'dynamic_vocal_pocket',
+    'formant_shift',
+    'future_bass_wobble',
+    'generate_cabinet_ir',
+    'generate_ir',
+    'get_channel_chain',
+    'goal_knob',
+    'guitar_amp',
+    'haas_delay',
+    'hard_cut',
+    'master_bus',
+    'measure_true_peak_dbtp',
+    'mid_side_eq',
+    'mono_below_hz',
+    'multiband_compressor',
+    'multiband_imager',
+    'multiband_saturator',
+    'multiband_sidechain_duck',
+    'optical_leveler',
+    'oversampled_process',
+    'parallel_saturate',
+    'ping_pong_delay',
+    'pitch_correct',
+    'register_fx_stage',
+    'rotary_speaker',
+    'shimmer_reverb',
+    'sidechain_duck',
+    'soft_clipper',
+    'stutter_glitch',
+    'supermassive_reverb',
+    'tape_delay',
+    'tape_stop',
+    'trance_gate',
+    'transient_shaper',
+    'vibrato',
+    'vocoder',
+    'windowed_fx',
 ]
+
+def __getattr__(name: str) -> Any:
+    module_name = _LAZY_IMPORTS.get(name)
+    if module_name is not None:
+        module = importlib.import_module(module_name)
+        value = getattr(module, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

@@ -7,12 +7,15 @@ canonical (2, N) float32 @ 48 kHz AudioBuffers.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import numpy as np
+import soxr
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import Param
+from vibewhl.fx.effects import _rbj_section_coeffs, _timevarying_biquad_run
 
 _DS_BASE_SR = 44100.0
 
@@ -82,19 +85,110 @@ def _eval_envelope(times: np.ndarray, vals: np.ndarray, length: int) -> np.ndarr
     return np.interp(idx, times, vals, left=vals[0], right=0.0)
 
 
-def _osc_wave(phase: np.ndarray, wave_type: int) -> np.ndarray:
-    """Evaluate DrumSynth overtone waveform (0=sine, 1=|sin|*sin signed square, 2=tri, 3=saw, 4=square)."""
+def _polyblep(t: np.ndarray, dt: np.ndarray) -> np.ndarray:
+    """2-point PolyBLEP residual for a step discontinuity at `t = 0`."""
+    out = np.zeros_like(t, dtype=np.float64)
+    m1 = t < dt
+    if np.any(m1):
+        u = t[m1] / dt[m1]
+        out[m1] = u + u - u * u - 1.0
+    m2 = t > (1.0 - dt)
+    if np.any(m2):
+        u = (t[m2] - 1.0) / dt[m2]
+        out[m2] = u * u + u + u + 1.0
+    return out
+
+
+def _polyblamp(t: np.ndarray, dt: np.ndarray) -> np.ndarray:
+    """2-point PolyBLAMP residual for a unit slope discontinuity at `t = 0`."""
+    out = np.zeros_like(t, dtype=np.float64)
+    m1 = t < dt
+    if np.any(m1):
+        u = t[m1] / dt[m1]
+        v = 1.0 - u
+        out[m1] = (v * v * v) / 6.0
+    m2 = t > (1.0 - dt)
+    if np.any(m2):
+        u = (t[m2] - 1.0) / dt[m2]
+        v = u + 1.0
+        out[m2] = (v * v * v) / 6.0
+    return out
+
+
+def _osc_wave(
+    phase: np.ndarray,
+    wave_type: int,
+    dt: np.ndarray | float | None = None,
+) -> np.ndarray:
+    """Evaluate DrumSynth overtone waveform (0=sine, 1=|sin|*sin, 2=tri, 3=saw, 4=square)."""
     if wave_type == 0:
         return np.sin(phase)
     if wave_type == 1:
         s = np.sin(phase)
         return np.abs(s) * s
-    frac = (phase / (2.0 * np.pi)) % 1.0
+    phase_f = np.asarray(phase, dtype=np.float64)
+    if phase_f.size == 0:
+        return np.empty_like(phase_f, dtype=np.float64)
+    frac = (phase_f / (2.0 * np.pi)) % 1.0
+    if dt is None:
+        if phase_f.size >= 2:
+            dphi = np.empty_like(phase_f, dtype=np.float64)
+            dphi[1:] = np.diff(phase_f)
+            dphi[0] = dphi[1]
+            dt_arr = np.abs(dphi) / (2.0 * np.pi)
+        else:
+            dt_arr = np.full_like(phase_f, 1e-9, dtype=np.float64)
+    else:
+        dt_arr = np.broadcast_to(np.asarray(dt, dtype=np.float64), phase_f.shape)
+    dt_clamped = np.clip(np.abs(dt_arr), 1e-9, 0.49)
     if wave_type == 2:
-        return 1.0 - 4.0 * np.abs(frac - 0.5)
+        tri = 1.0 - 4.0 * np.abs(frac - 0.5)
+        frac_half = (frac + 0.5) % 1.0
+        return tri + 8.0 * dt_clamped * (
+            _polyblamp(frac, dt_clamped) - _polyblamp(frac_half, dt_clamped)
+        )
     if wave_type == 3:
-        return 2.0 * frac - 1.0
-    return np.where(frac < 0.5, 1.0, -1.0)
+        return (2.0 * frac - 1.0) - _polyblep(frac, dt_clamped)
+    frac_half = (frac + 0.5) % 1.0
+    return (
+        np.where(frac < 0.5, 1.0, -1.0)
+        + _polyblep(frac, dt_clamped)
+        - _polyblep(frac_half, dt_clamped)
+    )
+
+
+def _pan_gains(pan: float) -> tuple[float, float]:
+    """Constant-power stereo pan gains normalized to (1.0, 1.0) at center (`pan=0`)."""
+    angle = (float(np.clip(pan, -1.0, 1.0)) + 1.0) * (np.pi * 0.25)
+    scale = float(np.sqrt(2.0))
+    return float(np.cos(angle)) * scale, float(np.sin(angle)) * scale
+
+
+def _decorrelate_stereo(
+    sig_l: np.ndarray,
+    sig_r: np.ndarray,
+    width: float,
+    pan: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Blend two independent draws with constant-power decorrelation and pan offset."""
+    theta = width * (np.pi * 0.5)
+    left = sig_l
+    right = np.cos(theta) * sig_l + np.sin(theta) * sig_r
+    g_l, g_r = _pan_gains(pan * width)
+    return left * g_l, right * g_r
+
+
+def _shape_noise(raw_n: np.ndarray, slope: float) -> np.ndarray:
+    """Apply DrumSynth Noise slope filter (low-pass tilt for <0, high-pass FIR for >0)."""
+    if slope < 0.0:
+        alpha = float(np.clip(-slope / 105.0, 0.0, 0.96))
+        filt_n = signal.lfilter([1.0 - alpha], [1.0, -alpha], raw_n)
+        return filt_n * (1.0 + 0.0005 * slope * slope)
+    if slope > 0.0:
+        b_coeff = -slope / 50.0
+        c_coeff = abs(slope) / 100.0
+        return signal.lfilter([1.0, b_coeff, c_coeff], [1.0], raw_n)
+    return raw_n
 
 
 def _bandpass_noise(
@@ -120,20 +214,31 @@ def _bandpass_noise(
 def render_drumsynth(
     path_or_id: str | Path,
     *,
-    tuning_semitones: float = 0.0,
-    stretch: float = 1.0,
-    seed: int = 42,
-    normalize_peak: float = 0.9,
+    tuning_semitones: Annotated[
+        float, Param(unit="semitones", description="Additional pitch shift on top of patch tuning")
+    ] = 0.0,
+    stretch: Annotated[
+        float, Param(min=0.2, max=10.0, unit="x", description="Time-stretch multiplier on top of patch Stretch")
+    ] = 1.0,
+    seed: Annotated[int, Param(description="Deterministic RNG seed for noise components")] = 42,
+    normalize_peak: Annotated[
+        float, Param(min=0.0, max=1.0, unit="amplitude", description="Target peak amplitude (<= 0 disables normalization)")
+    ] = 0.9,
+    stereo_width: Annotated[
+        float, Param(min=0.0, max=1.0, unit="ratio", description="Decorrelated stereo noise width")
+    ] = 0.0,
 ) -> AudioBuffer:
-    """Synthesize an DrumSynth `.ds` patch into a canonical AudioBuffer.
+    """Synthesize a DrumSynth `.ds` patch into a canonical AudioBuffer.
 
     Args:
-        path_or_id: Filesystem path to a `.ds` file, or an library ID
+        path_or_id: Filesystem path to a `.ds` file, or a library ID
             (e.g. ``"drumsynth/tr808/bd_808"`` or ``"bd_808"``).
         tuning_semitones: Additional pitch shift in semitones on top of patch tuning.
         stretch: Time-stretch multiplier on top of patch `Stretch` (1.0 = original).
         seed: Deterministic RNG seed for noise components.
         normalize_peak: Target peak amplitude (`<= 0` disables peak normalization).
+        stereo_width: Stereo spread in `[0.0, 1.0]` for noise and overtone layers
+            (`0.0` keeps deterministic dual-mono output; Tone stays centered).
     """
     p = Path(path_or_id)
     if not p.exists():
@@ -189,11 +294,12 @@ def render_drumsynth(
 
     # Cap pathological patches at 8 seconds
     length = int(np.clip(max_len, 256, int(8.0 * SAMPLE_RATE)))
+    width = float(np.clip(stereo_width, 0.0, 1.0))
     rng = np.random.default_rng(seed)
-    out = np.zeros(length, dtype=np.float64)
+    out = np.zeros((2, length), dtype=np.float64)
     tone_omega = np.full(length, 2.0 * np.pi * 200.0 / SAMPLE_RATE, dtype=np.float64)
 
-    # 1. Tone section (pitch-swept sine with optional exponential droop)
+    # 1. Tone section (pitch-swept sine with optional exponential droop, always centered)
     if tone_on:
         t_lvl = (_get_float(tone_sec, "level", 128.0) / 128.0) ** 2
         f1 = max(15.0, _get_float(tone_sec, "f1", 200.0) * master_tune)
@@ -221,27 +327,25 @@ def render_drumsynth(
         # overtones into a DC ramp (patched patches measured -0.17 mean).
         tone_omega = np.clip(tone_omega, 2.0 * np.pi * 15.0 / SAMPLE_RATE, np.pi * 0.95)
         phase = phase0 + np.cumsum(tone_omega)
-        out += t_lvl * t_env * np.sin(phase)
+        tone_sig = t_lvl * t_env * np.sin(phase)
+        out[0] += tone_sig
+        out[1] += tone_sig
 
     # 2. Noise section (slope-shaped white noise)
     if noise_on:
         n_lvl = (_get_float(noise_sec, "level", 128.0) / 128.0) ** 2
         slope = float(np.clip(_get_float(noise_sec, "slope", 0.0), -100.0, 100.0))
         n_env = _eval_envelope(*envelopes["noise"], length)
-        raw_n = rng.uniform(-1.0, 1.0, size=length)
-        if slope < 0.0:
-            # Low-pass one-pole tilt
-            alpha = float(np.clip(-slope / 105.0, 0.0, 0.96))
-            filt_n = signal.lfilter([1.0 - alpha], [1.0, -alpha], raw_n)
-            filt_n *= 1.0 + 0.0005 * slope * slope
-        elif slope > 0.0:
-            # High-pass FIR tilt matching DrumSynth
-            b_coeff = -slope / 50.0
-            c_coeff = abs(slope) / 100.0
-            filt_n = signal.lfilter([1.0, b_coeff, c_coeff], [1.0], raw_n)
+        filt_n_l = _shape_noise(rng.uniform(-1.0, 1.0, size=length), slope)
+        if width > 0.0:
+            filt_n_r = _shape_noise(rng.uniform(-1.0, 1.0, size=length), slope)
+            n_l, n_r = _decorrelate_stereo(filt_n_l, filt_n_r, width, pan=0.0)
+            out[0] += n_lvl * n_env * n_l
+            out[1] += n_lvl * n_env * n_r
         else:
-            filt_n = raw_n
-        out += n_lvl * n_env * filt_n
+            noise_sig = n_lvl * n_env * filt_n_l
+            out[0] += noise_sig
+            out[1] += noise_sig
 
     # 3. Overtones section (dual oscillators with add / ring-mod / FM / cymbal modes)
     if ot_on:
@@ -266,21 +370,38 @@ def render_drumsynth(
         omega1 = tone_omega * (w_of1 / base_f1) if track1 else np.full(length, w_of1)
         omega2 = tone_omega * (w_of2 / base_f1) if track2 else np.full(length, w_of2)
         _omega_lo = 2.0 * np.pi * 15.0 / SAMPLE_RATE
-        ph1 = np.cumsum(np.clip(omega1, _omega_lo, np.pi * 0.95))
-        ph2 = np.cumsum(np.clip(omega2, _omega_lo, np.pi * 0.95))
+        omega1_c = np.clip(omega1, _omega_lo, np.pi * 0.95)
+        omega2_c = np.clip(omega2, _omega_lo, np.pi * 0.95)
+        dt1 = omega1_c / (2.0 * np.pi)
+        dt2 = omega2_c / (2.0 * np.pi)
+        ph1 = np.cumsum(omega1_c)
+        ph2 = np.cumsum(omega2_c)
 
         if omode == 1:
             # Ring modulation
-            ot_sig = _osc_wave(ph1, ow1) * e1 * _osc_wave(ph2, ow2) * e2
+            ot_sig = _osc_wave(ph1, ow1, dt1) * e1 * _osc_wave(ph2, ow2, dt2) * e2
+            out[0] += o_lvl * ot_sig
+            out[1] += o_lvl * ot_sig
         elif omode == 2:
-            # FM synthesis
+            # FM synthesis (omit dt on carrier so _osc_wave tracks FM phase differences)
             drive = (param**3) / 125000.0
-            mod = _osc_wave(ph2, ow2) * e2 * drive * 4.0
+            mod = _osc_wave(ph2, ow2, dt2) * e2 * drive * 4.0
             ot_sig = _osc_wave(ph1 + mod, ow1) * e1
+            out[0] += o_lvl * ot_sig
+            out[1] += o_lvl * ot_sig
         else:
             # Additive mix (0) or metallic blend (3+)
-            ot_sig = bal1 * _osc_wave(ph1, ow1) * e1 + bal2 * _osc_wave(ph2, ow2) * e2
-        out += o_lvl * ot_sig
+            osc1 = bal1 * _osc_wave(ph1, ow1, dt1) * e1
+            osc2 = bal2 * _osc_wave(ph2, ow2, dt2) * e2
+            if width > 0.0:
+                g1_l, g1_r = _pan_gains(-0.25 * width)
+                g2_l, g2_r = _pan_gains(0.25 * width)
+                out[0] += o_lvl * (osc1 * g1_l + osc2 * g2_l)
+                out[1] += o_lvl * (osc1 * g1_r + osc2 * g2_r)
+            else:
+                ot_sig = osc1 + osc2
+                out[0] += o_lvl * ot_sig
+                out[1] += o_lvl * ot_sig
 
     # 4. NoiseBand & NoiseBand2
     if nb1_on:
@@ -288,17 +409,32 @@ def render_drumsynth(
         b1_f = _get_float(nb1_sec, "f", 1000.0) * master_tune
         b1_df = _get_float(nb1_sec, "df", 50.0)
         b1_env = _eval_envelope(*envelopes["nb1"], length)
-        out += b1_lvl * _bandpass_noise(rng, length, b1_f, b1_df, b1_env)
+        nb1_l = _bandpass_noise(rng, length, b1_f, b1_df, b1_env)
+        if width > 0.0:
+            nb1_r = _bandpass_noise(rng, length, b1_f, b1_df, b1_env)
+            s_l, s_r = _decorrelate_stereo(nb1_l, nb1_r, width, pan=-0.35)
+            out[0] += b1_lvl * s_l
+            out[1] += b1_lvl * s_r
+        else:
+            out[0] += b1_lvl * nb1_l
+            out[1] += b1_lvl * nb1_l
 
     if nb2_on:
         b2_lvl = (_get_float(nb2_sec, "level", 128.0) / 128.0) ** 2
         b2_f = _get_float(nb2_sec, "f", 1000.0) * master_tune
         b2_df = _get_float(nb2_sec, "df", 50.0)
         b2_env = _eval_envelope(*envelopes["nb2"], length)
-        out += b2_lvl * _bandpass_noise(rng, length, b2_f, b2_df, b2_env)
+        nb2_l = _bandpass_noise(rng, length, b2_f, b2_df, b2_env)
+        if width > 0.0:
+            nb2_r = _bandpass_noise(rng, length, b2_f, b2_df, b2_env)
+            s_l, s_r = _decorrelate_stereo(nb2_l, nb2_r, width, pan=0.35)
+            out[0] += b2_lvl * s_l
+            out[1] += b2_lvl * s_r
+        else:
+            out[0] += b2_lvl * nb2_l
+            out[1] += b2_lvl * nb2_l
 
-    # 5. Main filter: time-varying RBJ LP/HP following FilterEnv, with patch Resonance.
-    # (Previously flattened the envelope to its mean cutoff and ignored Resonance.)
+    # 5. Main filter: per-sample time-varying RBJ LP/HP following FilterEnv & Resonance.
     if _get_int(gen, "filter", 0) == 1:
         f_env = _eval_envelope(*envelopes["filter"], length)
         fc_t = np.clip(120.0 + f_env * 14000.0, 80.0, SAMPLE_RATE * 0.45)
@@ -307,28 +443,11 @@ def render_drumsynth(
         fc_t, _ = signal.lfilter([1.0 - a_sm], [1.0, -a_sm], fc_t, zi=zi_sm)
         q_res = 0.7 + float(np.clip(_get_float(gen, "resonance", 0.0), 0.0, 100.0)) / 100.0 * 7.3
         is_hp = _get_int(gen, "highpass", 0) == 1
-        filtered = np.empty_like(out)
-        blk = 64
-        zi_state = None
-        for start in range(0, length, blk):
-            end = min(length, start + blk)
-            fc_b = float(np.clip(fc_t[(start + end) // 2], 80.0, SAMPLE_RATE * 0.45))
-            w0 = 2.0 * np.pi * fc_b / SAMPLE_RATE
-            cos_w0 = float(np.cos(w0))
-            alpha = float(np.sin(w0) / (2.0 * q_res))
-            a0 = 1.0 + alpha
-            if is_hp:
-                b_coeff = np.array([(1.0 + cos_w0) * 0.5, -(1.0 + cos_w0), (1.0 + cos_w0) * 0.5]) / a0
-            else:
-                b_coeff = np.array([(1.0 - cos_w0) * 0.5, 1.0 - cos_w0, (1.0 - cos_w0) * 0.5]) / a0
-            a_coeff = np.array([1.0, -2.0 * cos_w0 / a0, (1.0 - alpha) / a0])
-            seg = out[start:end]
-            if zi_state is None:
-                zi_state = signal.lfilter_zi(b_coeff, a_coeff) * seg[0]
-            filtered[start:end], zi_state = signal.lfilter(b_coeff, a_coeff, seg, zi=zi_state)
-        out = filtered
+        coeffs = _rbj_section_coeffs(fc_t, 1 if is_hp else 0, q_res)
+        stacked = tuple(c[np.newaxis, :] for c in coeffs)
+        out = _timevarying_biquad_run(out, stacked)  # type: ignore[arg-type]
 
-    # 6. Distortion section (clipping + bit reduction + sample-rate reduction)
+    # 6. Distortion section (4x oversampled tanh clipping + 1x bit/rate reduction)
     if dist_on:
         clip_db = _get_float(dist_sec, "clipping", 0.0)
         bits = _get_int(dist_sec, "bits", 0)
@@ -340,18 +459,36 @@ def render_drumsynth(
         elif rate_div >= 7:
             rate_div = 20
 
+        os_factor = 4
         out *= float(10.0 ** (clip_db / 20.0))
-        out = np.tanh(out)
+        up = soxr.resample(
+            np.ascontiguousarray(out.T),
+            SAMPLE_RATE,
+            SAMPLE_RATE * os_factor,
+            quality="HQ",
+        )
+        shaped = np.tanh(up.astype(np.float64))
+        down = soxr.resample(
+            np.ascontiguousarray(shaped),
+            SAMPLE_RATE * os_factor,
+            SAMPLE_RATE,
+            quality="HQ",
+        )
+        out = down.T.astype(np.float64)
+        if out.shape[1] < length:
+            out = np.pad(out, ((0, 0), (0, length - out.shape[1])))
+        out = out[:, :length]
+
         if bits > 0:
             levels = max(2.0, 2.0 ** max(2, 12 - bits))
             out = np.round(out * levels) / levels
         if rate_div > 1:
-            held = out[::rate_div]
-            out = np.repeat(held, rate_div)[:length]
+            held = out[:, ::rate_div]
+            out = np.repeat(held, rate_div, axis=1)[:, :length]
         # Asymmetric clipping creates sustained DC after loud hits (measured to
         # -0.17 mean); block it locally at 20 Hz.
         sos_hp = signal.butter(1, 20.0, btype="highpass", fs=SAMPLE_RATE, output="sos")
-        out = signal.sosfilt(sos_hp, out)
+        out = signal.sosfilt(sos_hp, out, axis=-1)
 
     out *= master_gain
 
@@ -359,15 +496,14 @@ def render_drumsynth(
     # so most patches otherwise begin with a full-scale step) + fade-out tail guard.
     fade_in = min(96, length // 4)
     if fade_in > 1:
-        out[:fade_in] *= 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, fade_in))
+        out[:, :fade_in] *= 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, fade_in))
     fade_n = min(96, length // 4)
     if fade_n > 1:
-        out[-fade_n:] *= np.linspace(1.0, 0.0, fade_n)
+        out[:, -fade_n:] *= np.linspace(1.0, 0.0, fade_n)
 
     if normalize_peak > 0.0:
         peak = float(np.max(np.abs(out)))
         if peak > 1e-8:
             out = out * (normalize_peak / peak)
 
-    mono = np.clip(out, -1.0, 1.0).astype(np.float32)
-    return AudioBuffer(np.vstack([mono, mono]))
+    return AudioBuffer(np.clip(out, -1.0, 1.0).astype(np.float32))
