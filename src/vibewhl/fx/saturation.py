@@ -6,10 +6,10 @@ from collections.abc import Sequence
 from typing import Literal
 
 import numpy as np
-import soxr
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.fx.oversample import oversampled_process, validate_oversample
 
 
 def _lr_sos(freq_hz: float, *, high: bool) -> np.ndarray:
@@ -100,32 +100,15 @@ def _oversampled_saturate(
     in_rms = float(np.sqrt(np.mean(np.square(band, dtype=np.float64))))
     if in_rms <= 1e-12:
         return band.astype(np.float32, copy=True)
-    os_factor = int(max(1, min(8, oversample)))
-    drive = np.float32(10.0 ** (float(drive_db) / 20.0))
+    os_factor = validate_oversample(oversample)
+    drive = 10.0 ** (float(drive_db) / 20.0)
     # Limiter-esque input trim so high drive stays stable before waveshaping.
-    pre = band.astype(np.float32, copy=True)
-    if drive != 1.0:
-        pre *= drive
-    if os_factor > 1:
-        up = soxr.resample(
-            np.ascontiguousarray(pre.T),
-            SAMPLE_RATE,
-            SAMPLE_RATE * os_factor,
-            quality="HQ",
-        )
-        shaped = _saturate_curve(up, style)
-        down = soxr.resample(
-            np.ascontiguousarray(shaped),
-            SAMPLE_RATE * os_factor,
-            SAMPLE_RATE,
-            quality="HQ",
-        )
-        wet = down.T
-        if wet.shape[1] < n:
-            wet = np.pad(wet, ((0, 0), (0, n - wet.shape[1])))
-        wet = wet[:, :n]
-    else:
-        wet = _saturate_curve(pre, style)
+    pre = band.astype(np.float64) * drive
+    wet = oversampled_process(
+        pre,
+        lambda sig: _saturate_curve(sig, style),
+        oversample=os_factor,
+    )
 
     if auto_gain:
         out_rms = float(np.sqrt(np.mean(np.square(wet, dtype=np.float64))))
@@ -151,6 +134,7 @@ def multiband_saturator(
     transistor/fuzz waveshaper at 2x-4x oversampling to suppress aliasing,
     then recombined and blended with ``mix``.
     """
+    factor = validate_oversample(oversample)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     style_key = str(style).strip().lower()
@@ -185,7 +169,7 @@ def multiband_saturator(
             band,
             style=style_key,
             drive_db=drive_db,
-            oversample=oversample,
+            oversample=factor,
             auto_gain=bool(auto_gain),
         )
     # Remove DC from asymmetric waveshapers with a LOCAL causal 10 Hz highpass:

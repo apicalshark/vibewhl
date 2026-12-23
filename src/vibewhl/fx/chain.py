@@ -1095,9 +1095,16 @@ class FXChain:
         """Adjust Mid/Side stereo width (`0.0`=mono, `1.0`=original, `1.5`=wide)."""
         return self.add_stage(lambda b: b.apply_width(width))
 
-    def saturate(self, drive_db: float = 6.0, mix: float = 0.35) -> FXChain:
+    def saturate(
+        self,
+        drive_db: float = 6.0,
+        mix: float = 0.35,
+        oversample: int = 4,
+    ) -> FXChain:
         """Warm analog soft-clipping saturation with dry/wet blend."""
-        return self.add_stage(lambda b: analog_saturate(b, drive_db=drive_db, mix=mix))
+        return self.add_stage(
+            lambda b: analog_saturate(b, drive_db=drive_db, mix=mix, oversample=oversample)
+        )
 
     def ping_pong_delay(
         self,
@@ -1244,10 +1251,13 @@ class FXChain:
         drive: float = 0.5,
         mode: Literal["tanh", "fold", "hard", "asym"] = "tanh",
         mix: float = 1.0,
+        oversample: int = 4,
     ) -> FXChain:
         """Non-linear waveshaper distortion (waveshaper)."""
         return self.add_stage(
-            lambda b: _ext_fx.waveshaper(b, drive=drive, mode=mode, mix=mix)
+            lambda b: _ext_fx.waveshaper(
+                b, drive=drive, mode=mode, mix=mix, oversample=oversample
+            )
         )
 
     def slew_distortion(
@@ -1255,10 +1265,13 @@ class FXChain:
         max_slew: float = 0.15,
         drive: float = 1.5,
         mix: float = 1.0,
+        oversample: int = 4,
     ) -> FXChain:
         """Slew-rate limiter distortion (slew distortion)."""
         return self.add_stage(
-            lambda b: _ext_fx.slew_distortion(b, max_slew=max_slew, drive=drive, mix=mix)
+            lambda b: _ext_fx.slew_distortion(
+                b, max_slew=max_slew, drive=drive, mix=mix, oversample=oversample
+            )
         )
 
     def lomm(
@@ -1571,6 +1584,7 @@ class FXChain:
         makeup_db: float = 0.0,
         warmth: float = 0.0,
         mix: float = 1.0,
+        oversample: int = 4,
     ) -> FXChain:
         """Clean-room SSL/Harrison-style channel/bus strip."""
         from vibewhl.fx.console import console_strip
@@ -1598,6 +1612,7 @@ class FXChain:
                 makeup_db=makeup_db,
                 warmth=warmth,
                 mix=mix,
+                oversample=oversample,
             ),
             name="console_strip",
         )
@@ -1614,6 +1629,7 @@ class FXChain:
         mode: Literal["compress", "limit"] = "compress",
         mix: float = 1.0,
         harmonics: float = 0.15,
+        oversample: int = 4,
     ) -> FXChain:
         """Program-dependent LA-2A-style optical leveler."""
         from vibewhl.fx.dynamics import optical_leveler
@@ -1630,6 +1646,7 @@ class FXChain:
                 mode=mode,
                 mix=mix,
                 harmonics=harmonics,
+                oversample=oversample,
             ),
             name="optical_leveler",
         )

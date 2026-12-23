@@ -21,6 +21,7 @@ from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.fx._pedalboard import run_pedalboard
+from vibewhl.fx.oversample import oversampled_process, validate_oversample
 
 logger = logging.getLogger(__name__)
 
@@ -248,8 +249,14 @@ def _apply_3band_mbc(
     return out.astype(np.float32)
 
 
-def _apply_master_look(buf: AudioBuffer, look: MasterLook) -> AudioBuffer:
+def _apply_master_look(
+    buf: AudioBuffer,
+    look: MasterLook,
+    *,
+    oversample: int = 4,
+) -> AudioBuffer:
     """Apply 7-band EQ + 3-band Multiband Comp + optional warm tape & width."""
+    factor = validate_oversample(oversample)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     eq_data = run_pedalboard(
@@ -278,10 +285,15 @@ def _apply_master_look(buf: AudioBuffer, look: MasterLook) -> AudioBuffer:
         # phase shift cannot comb-filter against an unfiltered dry path.
         w = float(np.clip(look.tape_warmth, 0.0, 1.0))
         drive = 1.0 + 0.85 * w
-        dry = res.data.astype(np.float64)
-        d = dry * drive
-        sat = np.tanh(d + 0.06 * (d**2)) / np.tanh(drive)
-        blended = (1.0 - 0.45 * w) * dry + (0.45 * w) * sat
+        norm = float(np.tanh(drive))
+
+        def _tape_sat(sig: np.ndarray) -> np.ndarray:
+            d = sig * drive
+            return np.tanh(d + 0.06 * (d**2)) / norm
+
+        dry_tape = res.data.astype(np.float64)
+        sat = oversampled_process(dry_tape, _tape_sat, oversample=factor)
+        blended = (1.0 - 0.45 * w) * dry_tape + (0.45 * w) * sat
         sos_lp = signal.butter(
             2, 15500.0 - 2000.0 * w, btype="lowpass", fs=SAMPLE_RATE, output="sos"
         )

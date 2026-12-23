@@ -11,6 +11,7 @@ from scipy.fft import irfft, next_fast_len, rfft
 from scipy.signal import butter, lfilter, lfilter_zi, sosfilt, sosfiltfilt
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.fx.oversample import oversampled_process, validate_oversample
 
 # (rt60_sec, pre_delay_ms, er_level, damping_hz, seed)
 REVERB_PRESETS: dict[str, tuple[float, float, float, float, int]] = {
@@ -716,21 +717,35 @@ def ping_pong_delay(
     return AudioBuffer(out.astype(np.float32))
 
 
-def analog_saturate(buf: AudioBuffer, *, drive_db: float = 6.0, mix: float = 0.35) -> AudioBuffer:
+def analog_saturate(
+    buf: AudioBuffer,
+    *,
+    drive_db: float = 6.0,
+    mix: float = 0.35,
+    oversample: int = 4,
+) -> AudioBuffer:
     """Warm analog soft-clipping saturation with automatic level compensation."""
+    factor = validate_oversample(oversample)
     if buf.num_samples == 0 or mix <= 0.0:
         return AudioBuffer(buf.data.copy())
     drive = float(10.0 ** (drive_db / 20.0))
     # Subtle asymmetric even+odd harmonic warmth. Divide by `drive` for unity
     # small-signal slope (the old max(1, tanh(drive)) denominator left +2.6 dB at
-    # small levels); block the asymmetric term's DC locally.
-    driven = buf.data.astype(np.float64) * drive
-    wet = np.tanh(driven + 0.08 * (driven**2)) / drive
+    # small levels); block the asymmetric term's DC post-blend so dry/wet mixing
+    # remains phase-aligned at sub-bass frequencies.
+    dry = buf.data.astype(np.float64)
+
+    def _sat(sig: np.ndarray) -> np.ndarray:
+        driven = sig * drive
+        return np.tanh(driven + 0.08 * (driven**2)) / drive
+
+    wet = oversampled_process(dry, _sat, oversample=factor)
+    m = float(np.clip(mix, 0.0, 1.0))
+    blended = (1.0 - m) * dry + m * wet
     a_dc = float(np.exp(-2.0 * np.pi * 10.0 / SAMPLE_RATE))
     zi_dc = lfilter_zi([1.0 - a_dc], [1.0, -a_dc])
-    lp_wet, _ = lfilter(
-        [1.0 - a_dc], [1.0, -a_dc], wet, axis=1, zi=zi_dc[:, np.newaxis] * wet[:, :1]
+    lp_out, _ = lfilter(
+        [1.0 - a_dc], [1.0, -a_dc], blended, axis=1, zi=zi_dc[:, np.newaxis] * blended[:, :1]
     )
-    wet = wet - lp_wet
-    m = float(np.clip(mix, 0.0, 1.0))
-    return AudioBuffer(((1.0 - m) * buf.data + m * wet).astype(np.float32))
+    out = blended - lp_out
+    return AudioBuffer(out.astype(np.float32))
