@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import numpy as np
 import pytest
+import soxr
 from scipy import signal
 
 import vibewhl
@@ -171,6 +173,159 @@ def test_guitar_amp_tone_stack_and_validation() -> None:
 
     with pytest.raises(ValueError, match="Unknown guitar_amp model"):
         guitar_amp(noise, model="unknown_amp")  # type: ignore[arg-type]
+
+
+def _ref_asymmetric_triode_f64(x: np.ndarray, drive: float, asymmetry: float) -> np.ndarray:
+    driven = x.astype(np.float64) * drive
+    bias = asymmetry * 0.35
+    pos = np.tanh((driven + bias) * (1.0 + asymmetry))
+    neg = np.tanh((driven + bias) * (1.0 - 0.35 * asymmetry)) / (1.0 - 0.35 * asymmetry)
+    shaped = np.where(driven + bias >= 0.0, pos, neg)
+    dc_zero = np.tanh(bias * (1.0 + asymmetry))
+    return shaped - dc_zero
+
+
+def test_asymmetric_triode_matches_float64_reference() -> None:
+    from vibewhl.fx.amp_cab import _asymmetric_triode
+
+    x = np.linspace(-2.5, 2.5, 4097, dtype=np.float32)
+    x2d = np.vstack([x, -x])
+
+    for drive, asym in ((1.0, 0.10), (8.0, 0.22), (24.0, 0.28)):
+        ref = _ref_asymmetric_triode_f64(x2d, drive, asym)
+        out_copy = _asymmetric_triode(x2d, drive, asym)
+        assert out_copy.dtype == np.float32
+        assert np.allclose(out_copy, ref, atol=1e-6, rtol=1e-6)
+
+        # In-place path produces identical result
+        buf = x2d.copy()
+        out_inplace = _asymmetric_triode(buf, drive, asym, out=buf)
+        assert out_inplace is buf
+        assert np.array_equal(out_inplace, out_copy)
+
+        # Quiescent DC shift at x=0 is zero
+        zero_out = _asymmetric_triode(np.zeros((2, 4), dtype=np.float32), drive, asym)
+        assert np.max(np.abs(zero_out)) < 1e-6
+
+
+def test_guitar_amp_chunked_float32_equivalence_and_edge_cases() -> None:
+    from vibewhl.fx.amp_cab import _amp_nonlinear_stage, _power_sag_envelope
+
+    def _ref_nonlinear_stage_f64(
+        x: np.ndarray,
+        supply_env: np.ndarray,
+        *,
+        voicing,
+        pre_drive: float,
+        os_factor: int,
+    ) -> np.ndarray:
+        n = x.shape[1]
+        fs_os = SAMPLE_RATE * os_factor
+        if os_factor > 1:
+            up = soxr.resample(
+                np.ascontiguousarray(x.T, dtype=np.float32),
+                SAMPLE_RATE,
+                fs_os,
+                quality="HQ",
+            ).T.astype(np.float64)
+            n_os = up.shape[1]
+            t_src = np.linspace(0.0, 1.0, n, dtype=np.float64)
+            t_dst = np.linspace(0.0, 1.0, n_os, dtype=np.float64)
+            rail = np.interp(t_dst, t_src, supply_env)[np.newaxis, :]
+        else:
+            up = x.astype(np.float64, copy=True)
+            rail = supply_env[np.newaxis, :]
+        dc_sos = signal.butter(1, 18.0, btype="highpass", fs=fs_os, output="sos")
+        y = _ref_asymmetric_triode_f64(up, pre_drive, voicing.asymmetry)
+        y = signal.sosfilt(dc_sos, y, axis=1)
+        if voicing.cascaded_stages >= 2:
+            couple_sos = signal.butter(1, 110.0, btype="highpass", fs=fs_os, output="sos")
+            y = signal.sosfilt(couple_sos, y, axis=1)
+            y = _ref_asymmetric_triode_f64(y, 1.0 + 0.35 * np.sqrt(pre_drive), voicing.asymmetry * 0.8)
+            y = signal.sosfilt(dc_sos, y, axis=1)
+        power_in = y * voicing.power_drive
+        y = rail * np.tanh(power_in / rail)
+        if os_factor > 1:
+            down = soxr.resample(
+                np.ascontiguousarray(y.T, dtype=np.float32),
+                fs_os,
+                SAMPLE_RATE,
+                quality="HQ",
+            ).T.astype(np.float64)
+            if down.shape[1] < n:
+                down = np.pad(down, ((0, 0), (0, n - down.shape[1])))
+            return down[:, :n]
+        return y
+
+    # 0.6s spans multiple 32,768-frame chunks at 4x (115,200 frames) and 8x (230,400 frames).
+    rng = np.random.default_rng(19)
+    x_multi = rng.uniform(-0.4, 0.4, size=(2, round(0.6 * SAMPLE_RATE))).astype(np.float64)
+    env_multi = _power_sag_envelope(x_multi, 0.45)
+
+    for model, voicing in AMP_MODELS.items():
+        pre_drive = voicing.pre_drive_min + (voicing.pre_drive_max - voicing.pre_drive_min) * (0.75**1.5)
+        for os_factor in (1, 4, 8):
+            ref = _ref_nonlinear_stage_f64(
+                x_multi, env_multi, voicing=voicing, pre_drive=pre_drive, os_factor=os_factor
+            )
+            got = _amp_nonlinear_stage(
+                x_multi, env_multi, voicing=voicing, pre_drive=pre_drive, os_factor=os_factor
+            )
+            assert got.shape == x_multi.shape
+            assert np.all(np.isfinite(got))
+            max_err = float(np.max(np.abs(ref - got)))
+            rms_err = float(np.sqrt(np.mean((ref - got) ** 2)))
+            assert max_err < 1e-5, f"{model} os={os_factor} max_err={max_err}"
+            assert rms_err < 1e-6, f"{model} os={os_factor} rms_err={rms_err}"
+
+    # Verify full guitar_amp API across all models for oversample=1 and oversample=4
+    tone = _sine_buf(220.0, duration_sec=0.3, amp=0.4)
+    for model in AMP_MODELS:
+        for os_factor in (1, 4):
+            out = guitar_amp(tone, model=model, gain=0.7, sag=0.4, oversample=os_factor)  # type: ignore[arg-type]
+            assert out.shape == tone.shape
+            assert out.data.dtype == np.float32
+            assert np.all(np.isfinite(out.data))
+            # DC blocking keeps steady-state mean near zero
+            assert abs(float(np.mean(out.data[:, 2048:]))) < 0.02
+
+    # Edge cases: n == 1 single-sample buffer and short clip smaller than one chunk
+    single = AudioBuffer(np.array([[0.3], [-0.25]], dtype=np.float32))
+    short = _sine_buf(330.0, duration_sec=0.005, amp=0.5)
+    for buf in (single, short):
+        for os_factor in (1, 4, 8):
+            for sag in (0.0, 0.5, 1.0):
+                out = guitar_amp(buf, model="modern_high_gain", gain=0.8, sag=sag, oversample=os_factor)
+                assert out.shape == buf.shape
+                assert out.data.dtype == np.float32
+                assert np.all(np.isfinite(out.data))
+
+
+def test_guitar_amp_linear_duration_scaling() -> None:
+    rng = np.random.default_rng(123)
+    buf_2s = AudioBuffer(rng.uniform(-0.4, 0.4, size=(2, 2 * SAMPLE_RATE)).astype(np.float32))
+    buf_8s = AudioBuffer(rng.uniform(-0.4, 0.4, size=(2, 8 * SAMPLE_RATE)).astype(np.float32))
+
+    # Warmup caches/allocators before timing
+    guitar_amp(buf_2s, model="modern_high_gain", gain=0.8, sag=0.35, oversample=4)
+
+    def _best_cpu_time(buf: AudioBuffer, repeats: int = 2) -> float:
+        best = float("inf")
+        for _ in range(repeats):
+            t0 = time.process_time()
+            guitar_amp(buf, model="modern_high_gain", gain=0.8, sag=0.35, oversample=4)
+            best = min(best, time.process_time() - t0)
+        return best
+
+    dt_2s = _best_cpu_time(buf_2s)
+    dt_8s = _best_cpu_time(buf_8s)
+
+    # 4x duration should scale near-linearly (well below super-linear cache-thrashing ratios).
+    ratio = dt_8s / max(dt_2s, 1e-6)
+    assert ratio < 6.5, (
+        f"Expected near-linear scaling for 4x duration, got {ratio:.2f}x "
+        f"({dt_2s * 1e3:.1f}ms vs {dt_8s * 1e3:.1f}ms)"
+    )
 
 
 def test_cabinet_ir_presets_attenuate_above_5khz_and_load_custom_wav(tmp_path: Path) -> None:
