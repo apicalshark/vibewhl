@@ -82,6 +82,8 @@ from vibewhl.core.playlist import (
     _resolve_add_clip_args,
     clip_summary,
     expand_pattern_clip,
+    filter_events_for_muted_sections,
+    mask_audio_for_muted_sections,
     render_instrument_notes,
 )
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
@@ -1223,9 +1225,6 @@ class Session:
         pattern_clips = [c for c in clips if isinstance(c, PatternClip)]
         audio_clips = [c for c in clips if isinstance(c, AudioClip)]
 
-        def _section_muted(clip: Clip) -> bool:
-            return self.playlist.sections.is_muted_at(float(clip.start_beat))
-
         acc = np.zeros((2, total), dtype=np.float32)
 
         def _accumulate(src_buf: AudioBuffer, offset_samples: int = 0) -> None:
@@ -1246,12 +1245,15 @@ class Session:
             _accumulate(track.audio, track.offset_samples)
 
         total_beats = tl.bars_to_beats(self.bars)
+        sections = self.playlist.sections
         live_pattern_clips = [
             c
             for c in pattern_clips
             if not c.mute
-            and not _section_muted(c)
             and float(c.start_beat) < total_beats
+            and sections.has_unmuted_overlap(
+                float(c.start_beat), min(float(c.end_beat), total_beats)
+            )
         ]
         if live_pattern_clips:
             if track.instrument is None:
@@ -1271,6 +1273,9 @@ class Session:
                     track_name=track.name,
                     meter_map=tl.meter_map,
                 )
+                n, cc, bends = filter_events_for_muted_sections(
+                    n, cc, bends, sections
+                )
                 notes.extend(e for e in n if float(e.start_beat) < total_beats)
                 cc_events.extend(cc)
                 pitch_bends.extend(bends)
@@ -1281,6 +1286,9 @@ class Session:
                         notes,
                         cc_events,
                         pitch_bends,
+                    )
+                    notes, cc_events, pitch_bends = filter_events_for_muted_sections(
+                        notes, cc_events, pitch_bends, sections
                     )
                     notes = [e for e in notes if float(e.start_beat) < total_beats]
             if notes:
@@ -1306,12 +1314,22 @@ class Session:
                 _accumulate(rendered, 0)
 
         for ac in audio_clips:
-            if ac.mute or _section_muted(ac):
+            if ac.mute:
                 continue
-            start_sample = tl.beats_to_samples(float(ac.start_beat))
+            clip_start = float(ac.start_beat)
+            start_sample = tl.beats_to_samples(clip_start)
             if start_sample >= total:
                 continue
+            clip_end = min(float(ac.end_beat_for(tl)), total_beats)
+            if not sections.has_unmuted_overlap(clip_start, clip_end):
+                continue
             seg = ac.render_segment(tl)
+            seg = mask_audio_for_muted_sections(
+                seg,
+                clip_start_beat=clip_start,
+                sections=sections,
+                timeline=tl,
+            )
             _accumulate(seg, start_sample)
 
         return AudioBuffer(acc)
@@ -1343,8 +1361,7 @@ class Session:
         total_beats = tl._bars_to_beats(self.bars)
         any_solo = any(t.solo for t in self.tracks.values())
 
-        def _section_muted(clip: Clip) -> bool:
-            return self.playlist.sections.is_muted_at(float(clip.start_beat))
+        sections = self.playlist.sections
 
         tracks_notes: dict[str, list[NoteEvent]] = {}
         tracks_cc: dict[str, list[CCEvent]] = {}
@@ -1361,8 +1378,10 @@ class Session:
                 for c in clips
                 if isinstance(c, PatternClip)
                 and not c.mute
-                and not _section_muted(c)
                 and float(c.start_beat) < total_beats
+                and sections.has_unmuted_overlap(
+                    float(c.start_beat), min(float(c.end_beat), total_beats)
+                )
             ]
             if not live_pattern_clips:
                 continue
@@ -1378,6 +1397,9 @@ class Session:
                     follow_chords=follow,
                     track_name=track.name,
                     meter_map=tl.meter_map,
+                )
+                n, cc, bends = filter_events_for_muted_sections(
+                    n, cc, bends, sections
                 )
                 notes.extend(e for e in n if float(e.start_beat) < total_beats)
                 cc_events.extend(e for e in cc if float(e.beat) < total_beats)
@@ -3087,13 +3109,16 @@ class Session:
         if track is None or total <= 0:
             return None
         total_beats = float(self.bars) * float(tl.beats_per_bar)
+        sections = self.playlist.sections
         pattern_clips = [
             c
             for c in self._merged_clips(track)
             if isinstance(c, PatternClip)
             and not c.mute
-            and not self.playlist.sections.is_muted_at(float(c.start_beat))
             and float(c.start_beat) < total_beats
+            and sections.has_unmuted_overlap(
+                float(c.start_beat), min(float(c.end_beat), total_beats)
+            )
         ]
         if not pattern_clips:
             return None
@@ -3107,6 +3132,7 @@ class Session:
                 track_name=track.name,
                 meter_map=tl.meter_map,
             )
+            n_ev, _, _ = filter_events_for_muted_sections(n_ev, [], [], sections)
             notes.extend(e for e in n_ev if float(e.start_beat) < total_beats)
         if not notes:
             return None
@@ -3271,21 +3297,18 @@ class Session:
             for route in bus.modulations:
                 entries.append(("bus", bus.name, route))
         # Universal AutomationClip targets (legacy volume/pan handled in track loop).
+        sections = self.playlist.sections
         for tname, track in self.tracks.items():
             for ac in self._merged_clips(track):
                 if not isinstance(ac, AutomationClip) or ac.mute:
                     continue
-                if self.playlist.sections.is_muted_at(float(ac.start_beat)):
+                spans = sections.active_spans(float(ac.start_beat), float(ac.end_beat))
+                if not spans:
                     continue
                 target_raw = ac.target.strip()
                 if self._legacy_clip_category(tname, target_raw) is not None:
                     continue
-                lane = ac.lane.slice(0.0, float(ac.length_beats), tl)
-                lane.points = [
-                    AutomationPoint(beat=p.beat + float(ac.start_beat), value=p.value)
-                    for p in lane.points
-                ]
-                if not lane.points:
+                if not ac.lane.points:
                     continue
                 # Validate target early and choose additive dB semantics for trim/gain/fader.
                 _, _, cat, _ = self._resolve_target(
@@ -3297,24 +3320,31 @@ class Session:
                 clip_mode: Literal["add", "replace"] = (
                     "add" if cat in ("gain_db", "trim_db", "fader_db") else "replace"
                 )
-                entries.append(
-                    (
-                        "track",
-                        tname,
-                        ModulationRoute(
-                            target=target_raw,
-                            source=lane,
-                            depth=1.0,
-                            mode=clip_mode,
-                            sample_range=(
-                                tl.beats_to_samples(float(ac.start_beat)),
-                                tl.beats_to_samples(
-                                    float(ac.start_beat) + float(ac.length_beats)
+                clip_start = float(ac.start_beat)
+                for span_lo, span_hi in spans:
+                    lane = ac.lane.slice(span_lo - clip_start, span_hi - clip_start, tl)
+                    lane.points = [
+                        AutomationPoint(beat=p.beat + span_lo, value=p.value)
+                        for p in lane.points
+                    ]
+                    if not lane.points:
+                        continue
+                    entries.append(
+                        (
+                            "track",
+                            tname,
+                            ModulationRoute(
+                                target=target_raw,
+                                source=lane,
+                                depth=1.0,
+                                mode=clip_mode,
+                                sample_range=(
+                                    tl.beats_to_samples(span_lo),
+                                    tl.beats_to_samples(span_hi),
                                 ),
                             ),
-                        ),
+                        )
                     )
-                )
         return entries
 
     def _build_curves(
@@ -4875,8 +4905,10 @@ class Session:
                 for c in clips
                 if isinstance(c, PatternClip)
                 and not c.mute
-                and not self.playlist.sections.is_muted_at(float(c.start_beat))
                 and float(c.start_beat) < total_beats
+                and self.playlist.sections.has_unmuted_overlap(
+                    float(c.start_beat), min(float(c.end_beat), total_beats)
+                )
             ]
             if live_pattern_clips and track.instrument is None:
                 report.add_error(
@@ -5096,7 +5128,9 @@ class Session:
             for idx, ac in enumerate(self._merged_clips(track)):
                 if not isinstance(ac, AutomationClip) or ac.mute:
                     continue
-                if self.playlist.sections.is_muted_at(float(ac.start_beat)):
+                if not self.playlist.sections.has_unmuted_overlap(
+                    float(ac.start_beat), float(ac.end_beat)
+                ):
                     continue
                 target_raw = ac.target.strip()
                 if self._legacy_clip_category(tname, target_raw) is not None:
@@ -5600,28 +5634,72 @@ class Session:
                     aligned = apply_volume_automation(
                         aligned, track.volume_automation, tl
                     )
+                sections = self.playlist.sections
                 for ac in self._merged_clips(track):
                     if not isinstance(ac, AutomationClip) or ac.mute:
                         continue
-                    if self.playlist.sections.is_muted_at(float(ac.start_beat)):
-                        continue
-                    lane = AutomationLane(
-                        points=[
-                            AutomationPoint(
-                                beat=p.beat + float(ac.start_beat), value=p.value
-                            )
-                            for p in ac.lane.points
-                            if 0.0 <= p.beat <= float(ac.length_beats)
-                        ],
-                        curve=ac.lane.curve,
-                    )
-                    if not lane.points:
+                    clip_start = float(ac.start_beat)
+                    clip_end = float(ac.end_beat)
+                    spans = sections.active_spans(clip_start, clip_end)
+                    if not spans:
                         continue
                     legacy_cat = self._legacy_clip_category(node_name, ac.target)
-                    if legacy_cat == "volume":
-                        aligned = apply_volume_automation(aligned, lane, tl)
-                    elif legacy_cat == "pan":
-                        aligned = apply_pan_automation(aligned, lane, tl)
+                    if legacy_cat is None:
+                        continue
+                    if len(spans) == 1 and spans[0] == (clip_start, clip_end):
+                        lane = AutomationLane(
+                            points=[
+                                AutomationPoint(
+                                    beat=p.beat + clip_start, value=p.value
+                                )
+                                for p in ac.lane.points
+                                if 0.0 <= p.beat <= float(ac.length_beats)
+                            ],
+                            curve=ac.lane.curve,
+                        )
+                        if not lane.points:
+                            continue
+                        if legacy_cat == "volume":
+                            aligned = apply_volume_automation(aligned, lane, tl)
+                        elif legacy_cat == "pan":
+                            aligned = apply_pan_automation(aligned, lane, tl)
+                    else:
+                        if not ac.lane.points:
+                            continue
+                        out_data = aligned.data.copy()
+                        n_samp = aligned.num_samples
+                        for span_lo, span_hi in spans:
+                            s0 = max(0, min(n_samp, tl.beats_to_samples(span_lo)))
+                            s1 = max(s0, min(n_samp, tl.beats_to_samples(span_hi)))
+                            if s1 <= s0:
+                                continue
+                            span_lane = ac.lane.slice(
+                                span_lo - clip_start, span_hi - clip_start, tl
+                            )
+                            span_lane.points = [
+                                AutomationPoint(beat=p.beat + span_lo, value=p.value)
+                                for p in span_lane.points
+                            ]
+                            if not span_lane.points:
+                                continue
+                            if legacy_cat == "volume":
+                                db_curve = span_lane.evaluate(tl, n_samp, default=0.0)
+                                lin = (10.0 ** (db_curve[s0:s1] / 20.0)).astype(
+                                    np.float32
+                                )
+                                out_data[:, s0:s1] *= lin[np.newaxis, :]
+                            elif legacy_cat == "pan":
+                                pan_curve = np.clip(
+                                    span_lane.evaluate(tl, n_samp, default=0.0),
+                                    -1.0,
+                                    1.0,
+                                )[s0:s1]
+                                angles = (pan_curve + 1.0) * (np.pi / 4.0)
+                                gl = (np.cos(angles) * np.sqrt(2.0)).astype(np.float32)
+                                gr = (np.sin(angles) * np.sqrt(2.0)).astype(np.float32)
+                                out_data[0, s0:s1] *= gl
+                                out_data[1, s0:s1] *= gr
+                        aligned = AudioBuffer(out_data)
 
                 aligned = aligned.pad_or_trim(total)
                 pre_fader_aligned = pre_fader.pad_or_trim(total)
@@ -6219,8 +6297,9 @@ class Session:
         win_bars = win_beats / float(self.beats_per_bar)
 
         # Build a temporary Playlist with merged clips for needed_tracks (plus universal
-        # AutomationClips from all tracks), propagating Track.follow_chords and skipping
-        # clips in muted sections before slicing via Playlist.slice_range().
+        # AutomationClips from all tracks), propagating Track.follow_chords and keeping
+        # spanning clips with any unmuted overlap so Playlist.slice_range() and the
+        # windowed session apply consistent interval-level muting regardless of preroll.
         temp_pl = Playlist(
             sections=self.playlist.sections,
             chord_lane=self.playlist.chord_lane,
@@ -6232,9 +6311,15 @@ class Session:
                 continue
             selected_clips: list[Clip] = []
             for clip in merged:
-                if clip.mute or self.playlist.sections.is_muted_at(
-                    float(clip.start_beat)
-                ):
+                if clip.mute:
+                    continue
+                clip_start = float(clip.start_beat)
+                clip_end = (
+                    float(clip.end_beat_for(tl_orig))
+                    if isinstance(clip, AudioClip)
+                    else float(clip.end_beat)
+                )
+                if not self.playlist.sections.has_unmuted_overlap(clip_start, clip_end):
                     continue
                 if isinstance(clip, AutomationClip):
                     if tname in needed_tracks:
@@ -6472,32 +6557,40 @@ class Session:
 
         if excluded_auto_clips:
             tl_win = win_session.timeline
+            win_sections = win_session.playlist.sections
             for _, ac in excluded_auto_clips:
-                lane = ac.lane.slice(0.0, float(ac.length_beats), tl_win)
-                lane.points = [
-                    AutomationPoint(beat=p.beat + float(ac.start_beat), value=p.value)
-                    for p in lane.points
-                ]
-                if not lane.points:
+                spans = win_sections.active_spans(
+                    float(ac.start_beat), float(ac.end_beat)
+                )
+                if not spans or not ac.lane.points:
                     continue
                 _, _, cat, _ = win_session._resolve_target(ac.target.strip())
                 clip_mode: Literal["add", "replace"] = (
-                    "add" if cat in ("gain_db", "fader_db") else "replace"
+                    "add" if cat in ("gain_db", "trim_db", "fader_db") else "replace"
                 )
-                win_session.modulations.append(
-                    ModulationRoute(
-                        target=ac.target.strip(),
-                        source=lane,
-                        depth=1.0,
-                        mode=clip_mode,
-                        sample_range=(
-                            tl_win.beats_to_samples(float(ac.start_beat)),
-                            tl_win.beats_to_samples(
-                                float(ac.start_beat) + float(ac.length_beats)
-                            ),
-                        ),
+                clip_start = float(ac.start_beat)
+                for span_lo, span_hi in spans:
+                    lane = ac.lane.slice(
+                        span_lo - clip_start, span_hi - clip_start, tl_win
                     )
-                )
+                    lane.points = [
+                        AutomationPoint(beat=p.beat + span_lo, value=p.value)
+                        for p in lane.points
+                    ]
+                    if not lane.points:
+                        continue
+                    win_session.modulations.append(
+                        ModulationRoute(
+                            target=ac.target.strip(),
+                            source=lane,
+                            depth=1.0,
+                            mode=clip_mode,
+                            sample_range=(
+                                tl_win.beats_to_samples(span_lo),
+                                tl_win.beats_to_samples(span_hi),
+                            ),
+                        )
+                    )
 
         return win_session
 
