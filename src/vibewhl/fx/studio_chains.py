@@ -6,8 +6,9 @@ stereo (2, N) float32 @ 48 kHz AudioBuffers.
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable
-from typing import Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import numpy as np
 from scipy import signal
@@ -34,10 +35,12 @@ GOAL_KNOB_NAMES: tuple[str, ...] = (
 __all__ = [
     "CHANNEL_CHAIN_PRESETS",
     "GOAL_KNOB_NAMES",
+    "TRACK_CHAIN_PRESETS",
     "console_strip",
     "de_harsh_eq",
     "ducked_dark_echo",
     "get_channel_chain",
+    "get_track_chain",
     "goal_knob",
     "transient_shaper",
 ]
@@ -404,7 +407,7 @@ def _build_night_hall(_bpm: float) -> FXChain:
     )
 
 
-CHANNEL_CHAIN_PRESETS: dict[str, Callable[[float], FXChain]] = {
+TRACK_CHAIN_PRESETS: dict[str, Callable[[float], FXChain]] = {
     "tight_kit": _build_tight_kit,
     "smash_room": _build_smash_room,
     "round_low": _build_round_low,
@@ -420,14 +423,47 @@ CHANNEL_CHAIN_PRESETS: dict[str, Callable[[float], FXChain]] = {
 }
 
 
+def get_track_chain(
+    name: str,
+    *,
+    bpm: Annotated[float, Param(min=1.0, unit="BPM", description="Tempo for tempo-synced stages in the preset")] = 120.0,
+) -> FXChain:
+    """Build one of the 12 LYNX-inspired anti-harshness Track/Bus FX chains."""
+    key = name.strip().lower().replace(" ", "_")
+    if key not in TRACK_CHAIN_PRESETS:
+        valid = ", ".join(sorted(TRACK_CHAIN_PRESETS))
+        raise ValueError(f"Unknown Track FX chain preset '{name}'. Available: {valid}")
+    return TRACK_CHAIN_PRESETS[key](float(bpm))
+
+
 def get_channel_chain(
     name: str,
     *,
     bpm: Annotated[float, Param(min=1.0, unit="BPM", description="Tempo for tempo-synced stages in the preset")] = 120.0,
 ) -> FXChain:
-    """Build one of the 12 LYNX-inspired anti-harshness channel/bus FX chains."""
-    key = name.strip().lower().replace(" ", "_")
-    if key not in CHANNEL_CHAIN_PRESETS:
-        valid = ", ".join(sorted(CHANNEL_CHAIN_PRESETS))
-        raise ValueError(f"Unknown channel chain preset '{name}'. Available: {valid}")
-    return CHANNEL_CHAIN_PRESETS[key](float(bpm))
+    """Deprecated alias for :func:`get_track_chain`."""
+    warnings.warn(
+        "get_channel_chain() is deprecated; use get_track_chain() instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return get_track_chain(name, bpm=bpm)
+
+
+if TYPE_CHECKING:
+    CHANNEL_CHAIN_PRESETS: dict[str, Callable[[float], FXChain]]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "CHANNEL_CHAIN_PRESETS":
+        warnings.warn(
+            "CHANNEL_CHAIN_PRESETS is deprecated; use TRACK_CHAIN_PRESETS instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return TRACK_CHAIN_PRESETS
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | {"CHANNEL_CHAIN_PRESETS"})

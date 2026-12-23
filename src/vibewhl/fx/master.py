@@ -379,28 +379,28 @@ def build_master_look_chain(look: str | MasterLook, *, oversample: int = 4) -> F
         raise ValueError("build_master_look_chain requires a valid MasterLook name or instance")
 
     chain = FXChain()
-    chain.add_plugin(HighpassFilter(cutoff_frequency_hz=25.0), name="eq_highpass")
-    chain.add_plugin(
+    chain.add_processor(HighpassFilter(cutoff_frequency_hz=25.0), name="eq_highpass")
+    chain.add_processor(
         LowShelfFilter(cutoff_frequency_hz=110.0, gain_db=look_obj.low_110_db),
         name="eq_low_shelf",
     )
-    chain.add_plugin(
+    chain.add_processor(
         PeakFilter(cutoff_frequency_hz=300.0, gain_db=look_obj.mud_300_db, q=1.2),
         name="eq_mud_peak",
     )
-    chain.add_plugin(
+    chain.add_processor(
         PeakFilter(cutoff_frequency_hz=1200.0, gain_db=look_obj.mid_1200_db, q=1.0),
         name="eq_mid_peak",
     )
-    chain.add_plugin(
+    chain.add_processor(
         PeakFilter(cutoff_frequency_hz=2800.0, gain_db=look_obj.deharsh_2800_db, q=1.8),
         name="eq_deharsh_peak",
     )
-    chain.add_plugin(
+    chain.add_processor(
         PeakFilter(cutoff_frequency_hz=4000.0, gain_db=look_obj.pres_4000_db, q=1.4),
         name="eq_presence_peak",
     )
-    chain.add_plugin(
+    chain.add_processor(
         HighShelfFilter(cutoff_frequency_hz=10000.0, gain_db=look_obj.air_10000_db),
         name="eq_air_shelf",
     )
@@ -435,13 +435,13 @@ def build_master_chain(
     if is_hyper_loud:
         chain.ultrasonic_lowpass(cutoff_hz=18500.0, order=4)
         if include_glue:
-            chain.add_plugin(
+            chain.add_processor(
                 Compressor(threshold_db=-14.0, ratio=2.5, attack_ms=8.0, release_ms=55.0),
                 name="glue_compressor",
             )
         chain.soft_clipper(ceiling_db=limiter_ceiling + 0.25, oversample=4, drive_db=0.0)
     elif include_glue:
-        chain.add_plugin(
+        chain.add_processor(
             Compressor(threshold_db=-10.0, ratio=2.5, attack_ms=10.0, release_ms=80.0),
             name="glue_compressor",
         )

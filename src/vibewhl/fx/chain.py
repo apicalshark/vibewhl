@@ -39,7 +39,7 @@ from pedalboard import (
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
 from vibewhl.fx import effects as _ext_fx
-from vibewhl.fx import racks as _racks
+from vibewhl.fx import modular as _modular
 from vibewhl.fx._pedalboard import run_pedalboard
 from vibewhl.fx.reverb import (
     analog_saturate,
@@ -715,6 +715,7 @@ _PARAM_ALIASES: dict[str, dict[str, str]] = {
     "tempo_delay": {"fb": "feedback"},
     "haas_delay": {"delay": "delay_ms", "wet": "mix"},
     "channel_utility": {"gain": "gain_db"},
+    "track_utility": {"gain": "gain_db"},
     "bitcrusher": {"bit_depth": "bits", "sample_rate": "sample_rate_div"},
     "flanger": {"rate": "rate_hz"},
     "phaser": {"rate": "rate_hz"},
@@ -854,6 +855,38 @@ class FXChain:
             return str(nm)
         return type(processor).__name__
 
+    def add_processor(
+        self,
+        processor: Any,
+        *,
+        enabled: bool = True,
+        mix: float = 1.0,
+        name: str | None = None,
+    ) -> FXChain:
+        """Append an external ``pedalboard`` DSP processor to this FX Chain."""
+        params: dict[str, Any] = {}
+        for attr in dir(processor):
+            if attr.startswith("_") or attr in ("is_effect", "is_instrument"):
+                continue
+            try:
+                value = getattr(processor, attr)
+            except Exception:  # noqa: BLE001 - properties may raise on probe
+                value = None
+            if isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool):
+                params[attr] = float(value)
+        self._stages.append(
+            FXStage(
+                processor=processor,
+                is_plugin=True,
+                name=name or self._infer_name(processor),
+                enabled=enabled,
+                mix=mix,
+                params=params,
+                plugin_config=_capture_plugin_config(processor),
+            )
+        )
+        return self
+
     def add_plugin(
         self,
         plugin: Any,
@@ -862,28 +895,13 @@ class FXChain:
         mix: float = 1.0,
         name: str | None = None,
     ) -> FXChain:
-        params: dict[str, Any] = {}
-        for attr in dir(plugin):
-            if attr.startswith("_") or attr in ("is_effect", "is_instrument"):
-                continue
-            try:
-                value = getattr(plugin, attr)
-            except Exception:  # noqa: BLE001 - properties may raise on probe
-                value = None
-            if isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool):
-                params[attr] = float(value)
-        self._stages.append(
-            FXStage(
-                processor=plugin,
-                is_plugin=True,
-                name=name or self._infer_name(plugin),
-                enabled=enabled,
-                mix=mix,
-                params=params,
-                plugin_config=_capture_plugin_config(plugin),
-            )
+        """Deprecated alias for :meth:`add_processor`."""
+        warnings.warn(
+            "FXChain.add_plugin() is deprecated; use FXChain.add_processor() instead.",
+            DeprecationWarning,
+            stacklevel=2,
         )
-        return self
+        return self.add_processor(plugin, enabled=enabled, mix=mix, name=name)
 
     def add_stage(
         self,
@@ -988,7 +1006,7 @@ class FXChain:
             return slot, extra_mods
         if hasattr(stage, "is_effect") or hasattr(stage, "is_instrument"):
             tmp = FXChain()
-            tmp.add_plugin(
+            tmp.add_processor(
                 stage,
                 enabled=True if enabled is None else bool(enabled),
                 mix=1.0 if mix is None else float(np.clip(float(mix), 0.0, 1.0)),
@@ -1403,7 +1421,7 @@ class FXChain:
         mix: float = 1.0,
         stage_mix: float | None = None,
     ) -> FXChain:
-        container = _racks.FrequencySplitFX(
+        container = _modular.FrequencySplitFX(
             crossovers,
             chains,
             weights=weights,
@@ -1447,7 +1465,7 @@ class FXChain:
         mix: float = 1.0,
         stage_mix: float | None = None,
     ) -> FXChain:
-        container = _racks.MidSideFX(
+        container = _modular.MidSideFX(
             mid_chain,
             side_chain,
             mid_gain_db=mid_gain_db,
@@ -1482,7 +1500,7 @@ class FXChain:
     ) -> FXChain:
         """Apply a Pedalboard high-pass filter removing frequencies below `cutoff_hz`."""
         cutoff_hz = validate_hz("cutoff_hz", cutoff_hz)
-        return self.add_plugin(HighpassFilter(cutoff_frequency_hz=cutoff_hz))
+        return self.add_processor(HighpassFilter(cutoff_frequency_hz=cutoff_hz))
 
     def lowpass(
         self,
@@ -1492,7 +1510,7 @@ class FXChain:
     ) -> FXChain:
         """Apply a Pedalboard low-pass filter removing frequencies above `cutoff_hz`."""
         cutoff_hz = validate_hz("cutoff_hz", cutoff_hz)
-        return self.add_plugin(LowpassFilter(cutoff_frequency_hz=cutoff_hz))
+        return self.add_processor(LowpassFilter(cutoff_frequency_hz=cutoff_hz))
 
     def peak_eq(
         self,
@@ -1510,7 +1528,7 @@ class FXChain:
         cutoff_hz = validate_hz("cutoff_hz", cutoff_hz)
         gain_db = validate_db("gain_db", gain_db)
         q = validate_positive("q", q)
-        return self.add_plugin(PeakFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q))
+        return self.add_processor(PeakFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q))
 
     def low_shelf(
         self,
@@ -1528,7 +1546,7 @@ class FXChain:
         cutoff_hz = validate_hz("cutoff_hz", cutoff_hz)
         gain_db = validate_db("gain_db", gain_db)
         q = validate_positive("q", q)
-        return self.add_plugin(LowShelfFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q))
+        return self.add_processor(LowShelfFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q))
 
     def high_shelf(
         self,
@@ -1546,7 +1564,7 @@ class FXChain:
         cutoff_hz = validate_hz("cutoff_hz", cutoff_hz)
         gain_db = validate_db("gain_db", gain_db)
         q = validate_positive("q", q)
-        return self.add_plugin(HighShelfFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q))
+        return self.add_processor(HighShelfFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q))
 
     def compressor(
         self,
@@ -1570,7 +1588,7 @@ class FXChain:
         ratio = validate_ratio("ratio", ratio)
         attack_ms = validate_time("attack_ms", attack_ms, allow_zero=False, unit="ms")
         release_ms = validate_time("release_ms", release_ms, allow_zero=False, unit="ms")
-        return self.add_plugin(
+        return self.add_processor(
             Compressor(
                 threshold_db=threshold_db,
                 ratio=ratio,
@@ -1587,7 +1605,7 @@ class FXChain:
         release_ms: float = 100.0,
     ) -> FXChain:
         """Pedalboard NoiseGate attenuating signal segments below ``threshold_db``."""
-        return self.add_plugin(
+        return self.add_processor(
             NoiseGate(
                 threshold_db=threshold_db,
                 ratio=ratio,
@@ -1604,7 +1622,7 @@ class FXChain:
         true_peak: bool = True,
     ) -> FXChain:
         """Pedalboard BrickwallLimiter enforcing a peak or true-peak ceiling."""
-        return self.add_plugin(
+        return self.add_processor(
             BrickwallLimiter(
                 ceiling_db=ceiling_db,
                 release_ms=release_ms,
@@ -1693,7 +1711,7 @@ class FXChain:
         rate_hz = validate_hz("rate_hz", rate_hz, allow_zero=True)
         depth = validate_range("depth", depth, min_value=0.0, max_value=1.0)
         mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
-        return self.add_plugin(Chorus(rate_hz=rate_hz, depth=depth, mix=mix))
+        return self.add_processor(Chorus(rate_hz=rate_hz, depth=depth, mix=mix))
 
     def delay(
         self,
@@ -1711,7 +1729,7 @@ class FXChain:
         delay_seconds = validate_time("delay_seconds", delay_seconds, allow_zero=True, unit="s")
         feedback = validate_range("feedback", feedback, min_value=0.0, max_value=1.0)
         mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
-        return self.add_plugin(Delay(delay_seconds=delay_seconds, feedback=feedback, mix=mix))
+        return self.add_processor(Delay(delay_seconds=delay_seconds, feedback=feedback, mix=mix))
 
     def reverb(
         self,
@@ -1754,7 +1772,7 @@ class FXChain:
             eff_dry = 0.85 if dry_level is None else validate_range(
                 "dry_level", dry_level, min_value=0.0, max_value=1.0
             )
-        return self.add_plugin(
+        return self.add_processor(
             Reverb(
                 room_size=room_size,
                 damping=damping,
@@ -1772,7 +1790,7 @@ class FXChain:
     ) -> FXChain:
         """Apply Pedalboard tanh waveshaping distortion."""
         drive_db = validate_drive_db("drive_db", drive_db)
-        return self.add_plugin(Distortion(drive_db=drive_db))
+        return self.add_processor(Distortion(drive_db=drive_db))
 
     def gain(
         self,
@@ -1782,7 +1800,7 @@ class FXChain:
     ) -> FXChain:
         """Apply linear Pedalboard output gain in decibels."""
         gain_db = validate_db("gain_db", gain_db, min_db=MIN_GAIN_DB, max_db=MAX_GAIN_DB)
-        return self.add_plugin(Gain(gain_db=gain_db))
+        return self.add_processor(Gain(gain_db=gain_db))
 
     def pitch_shift(
         self,
@@ -1794,7 +1812,7 @@ class FXChain:
         semitones = validate_range(
             "semitones", semitones, min_value=-72.0, max_value=72.0, unit="semitones"
         )
-        return self.add_plugin(PitchShift(semitones=semitones))
+        return self.add_processor(PitchShift(semitones=semitones))
 
     def de_esser(
         self,
@@ -2020,7 +2038,7 @@ class FXChain:
     ) -> FXChain:
         """Independent Mid/Side EQ with high-pass, low-shelf, peak, and high-shelf filters."""
         return self.add_stage(
-            lambda b: _racks.mid_side_eq(
+            lambda b: _modular.mid_side_eq(
                 b,
                 mid_hp_hz=mid_hp_hz,
                 mid_low_hz=mid_low_hz,
@@ -2050,7 +2068,7 @@ class FXChain:
     ) -> FXChain:
         """Multiband stereo imager applying per-band width across configurable crossovers."""
         return self.add_stage(
-            lambda b: _racks.multiband_imager(
+            lambda b: _modular.multiband_imager(
                 b, crossovers=crossovers, widths=widths, linear_phase=linear_phase
             )
         )
@@ -2064,7 +2082,30 @@ class FXChain:
     ) -> FXChain:
         """Haas stereo widening delay (0.1..40.0 ms) with fractional-sample interpolation."""
         return self.add_stage(
-            lambda b: _racks.haas_delay(b, delay_ms=delay_ms, channel=channel, mix=mix)
+            lambda b: _modular.haas_delay(b, delay_ms=delay_ms, channel=channel, mix=mix)
+        )
+
+    def track_utility(
+        self,
+        *,
+        dc_block: bool = False,
+        swap_lr: bool = False,
+        mono: bool = False,
+        invert_left: bool = False,
+        invert_right: bool = False,
+        gain_db: float = 0.0,
+    ) -> FXChain:
+        """Track stereo utility: 10 Hz DC blocker, L/R swap, phase invert, mono sum, and trim gain."""
+        return self.add_stage(
+            lambda b: _modular.track_utility(
+                b,
+                dc_block=dc_block,
+                swap_lr=swap_lr,
+                mono=mono,
+                invert_left=invert_left,
+                invert_right=invert_right,
+                gain_db=gain_db,
+            )
         )
 
     def channel_utility(
@@ -2077,9 +2118,14 @@ class FXChain:
         invert_right: bool = False,
         gain_db: float = 0.0,
     ) -> FXChain:
-        """Channel utility: 10 Hz DC blocker, L/R swap, phase invert, mono sum, and trim gain."""
+        """Deprecated alias for :meth:`track_utility`."""
+        warnings.warn(
+            "FXChain.channel_utility() is deprecated; use FXChain.track_utility() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         return self.add_stage(
-            lambda b: _racks.channel_utility(
+            lambda b: _modular.track_utility(
                 b,
                 dc_block=dc_block,
                 swap_lr=swap_lr,
@@ -2156,7 +2202,7 @@ class FXChain:
                 lambda b: ping_pong_delay(b, delay_seconds=sec, feedback=feedback, mix=mix),
                 name="tempo_delay",
             )
-        return self.add_plugin(
+        return self.add_processor(
             Delay(delay_seconds=sec, feedback=feedback, mix=mix),
             name="tempo_delay",
         )
@@ -2208,7 +2254,7 @@ class FXChain:
         depth = validate_range("depth", depth, min_value=0.0, max_value=1.0)
         feedback = validate_range("feedback", feedback, min_value=-1.0, max_value=1.0)
         mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
-        return self.add_plugin(Phaser(rate_hz=rate_hz, depth=depth, feedback=feedback, mix=mix))
+        return self.add_processor(Phaser(rate_hz=rate_hz, depth=depth, feedback=feedback, mix=mix))
 
     def bitcrusher(
         self,
@@ -4105,6 +4151,7 @@ def _build_method_processor(method_name: str, params: dict[str, Any]) -> Any:
 
 _NON_STAGE_METHODS = {
     "add_plugin",
+    "add_processor",
     "add_stage",
     "process",
     "get_stage",

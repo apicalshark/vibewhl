@@ -20,7 +20,7 @@ from vibewhl.core.pattern import Pattern
 from vibewhl.core.session import Session
 from vibewhl.core.timeline import NoteEvent
 from vibewhl.fx.chain import FXChain
-from vibewhl.fx.studio_chains import ducked_dark_echo, get_channel_chain
+from vibewhl.fx.studio_chains import ducked_dark_echo, get_track_chain
 
 if TYPE_CHECKING:
     from vibewhl.instruments._tuning import TuningProtocol
@@ -134,10 +134,10 @@ def create_studio_session(
         meter_map=meter_map,
         tuning=tuning,
     )
-    session.add_bus("drums", fx=get_channel_chain("tight_kit", bpm=bpm))
-    session.add_bus("bass", fx=get_channel_chain("round_low", bpm=bpm))
-    session.add_bus("keys", fx=get_channel_chain("glass_keys", bpm=bpm), pan=-0.10)
-    session.add_bus("leads", fx=get_channel_chain("wide_stage", bpm=bpm), pan=0.12)
+    session.add_bus("drums", fx=get_track_chain("tight_kit", bpm=bpm))
+    session.add_bus("bass", fx=get_track_chain("round_low", bpm=bpm))
+    session.add_bus("keys", fx=get_track_chain("glass_keys", bpm=bpm), pan=-0.10)
+    session.add_bus("leads", fx=get_track_chain("wide_stage", bpm=bpm), pan=0.12)
 
     session.add_aux(
         "aux_room",

@@ -826,32 +826,32 @@ def doctor(
 @app.command()
 def init(
     ctx: typer.Context,
-    directory: Annotated[Path, typer.Argument(help="Directory to create the starter project in.")] = Path("."),
+    directory: Annotated[Path, typer.Argument(help="Directory to create the starter Session in.")] = Path("."),
     template: Annotated[str, typer.Option("-t", "--template", help="Starter template: house, ambient, or sfx.")] = "house",
     force: Annotated[bool, typer.Option("-f", "--force", help="Overwrite existing files if present.")] = False,
     json_out: Annotated[bool, typer.Option("--json", help="Print structured JSON output.")] = False,
 ) -> None:
-    """Scaffold an offline starter song project."""
-    from vibewhl.cli_templates import scaffold_project
+    """Scaffold an offline starter Session script."""
+    from vibewhl.cli_templates import scaffold_session
 
     use_json = _enable_json_if_requested(ctx, json_out)
-    script_path = scaffold_project(directory, template=template, force=force)
+    script_path = scaffold_session(directory, template=template, force=force, filename="song.py")
     if use_json:
         _emit_json({"template": template, "script_path": str(script_path)})
         return
-    typer.echo(f"Created starter project ({template}): {script_path}")
+    typer.echo(f"Created starter Session ({template}): {script_path}")
     typer.echo(f"Next step: vibewhl render {script_path}")
 
 
 @app.command()
 def render(
     ctx: typer.Context,
-    script: Annotated[Path, typer.Argument(help="Path to a Python song script to execute and render.")],
+    script: Annotated[Path, typer.Argument(help="Path to a Python Session script to execute and render.")],
     out: Annotated[Path | None, typer.Option("-o", "--out", help="Output directory or file path (.wav or .m4a).")] = None,
     fmt: Annotated[str | None, typer.Option("--format", help="Output format: wav or m4a.")] = None,
     json_out: Annotated[bool, typer.Option("--json", help="Print structured JSON output.")] = False,
 ) -> None:
-    """Execute a vibewhl song script and report rendered audio outputs."""
+    """Execute a vibewhl Session script and report rendered audio outputs."""
     from vibewhl.core.buffer import AudioBuffer
     from vibewhl.core.session import RenderBundle, Session
 

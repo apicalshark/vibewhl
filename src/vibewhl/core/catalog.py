@@ -686,6 +686,7 @@ _EFFECT_TAGS: dict[str, tuple[str, list[str]]] = {
     "multiband_imager": ("stereo", ["multiband", "width", "stereo", "imager"]),
     "haas_delay": ("stereo", ["haas", "delay", "width", "stereo"]),
     "channel_utility": ("utility", ["dc-block", "phase", "mono", "swap", "gain", "utility"]),
+    "track_utility": ("utility", ["dc-block", "phase", "mono", "swap", "gain", "utility"]),
     "guitar_amp": ("amp", ["amp", "guitar", "tube", "distortion", "oversampling"]),
     "cabinet_ir": ("amp", ["cabinet", "ir", "convolution", "guitar", "speaker"]),
     "vocoder": ("vocal", ["vocoder", "vocal", "filterbank", "carrier"]),
@@ -742,11 +743,11 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     )
     from vibewhl.fx.saturation import multiband_saturator
     from vibewhl.fx.studio_chains import (
-        CHANNEL_CHAIN_PRESETS,
         GOAL_KNOB_NAMES,
+        TRACK_CHAIN_PRESETS,
         de_harsh_eq,
         ducked_dark_echo,
-        get_channel_chain,
+        get_track_chain,
         goal_knob,
         transient_shaper,
     )
@@ -826,25 +827,45 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
         "render_parameters": [],
         "description": "One-knob LYNX-inspired mixing macro returning a declarative FXChain.",
     }
+    entries["get_track_chain"] = {
+        "name": "get_track_chain",
+        "kind": "studio_chain_builder",
+        "category": "track-strip",
+        "tags": ["track-strip", "preset", "studio-chain"],
+        "presets": sorted(TRACK_CHAIN_PRESETS),
+        "parameters": _param_meta(get_track_chain),
+        "render_parameters": [],
+        "description": "Named anti-harshness Track/Bus FXChain preset builder.",
+    }
+    entries["TRACK_CHAIN_PRESETS"] = {
+        "name": "TRACK_CHAIN_PRESETS",
+        "kind": "track_chain_preset",
+        "category": "track-strip",
+        "tags": ["track-strip", "preset", "mixing"],
+        "presets": sorted(TRACK_CHAIN_PRESETS),
+        "parameters": _param_meta(get_track_chain),
+        "render_parameters": [],
+        "description": "Named anti-harshness Track/Bus FX chain presets for get_track_chain(name, bpm=...).",
+    }
     entries["get_channel_chain"] = {
         "name": "get_channel_chain",
         "kind": "studio_chain_builder",
         "category": "channel-strip",
         "tags": ["channel-strip", "preset", "studio-chain"],
-        "presets": sorted(CHANNEL_CHAIN_PRESETS),
-        "parameters": _param_meta(get_channel_chain),
+        "presets": sorted(TRACK_CHAIN_PRESETS),
+        "parameters": _param_meta(get_track_chain),
         "render_parameters": [],
-        "description": "Named anti-harshness channel/bus FXChain preset builder.",
+        "description": "Deprecated alias for get_track_chain(name, bpm=...).",
     }
     entries["CHANNEL_CHAIN_PRESETS"] = {
         "name": "CHANNEL_CHAIN_PRESETS",
         "kind": "channel_chain_preset",
         "category": "channel-strip",
         "tags": ["channel-strip", "preset", "mixing"],
-        "presets": sorted(CHANNEL_CHAIN_PRESETS),
-        "parameters": _param_meta(get_channel_chain),
+        "presets": sorted(TRACK_CHAIN_PRESETS),
+        "parameters": _param_meta(get_track_chain),
         "render_parameters": [],
-        "description": "Named anti-harshness channel/bus FX chain presets for get_channel_chain(name, bpm=...).",
+        "description": "Deprecated alias for TRACK_CHAIN_PRESETS.",
     }
     entries["master_looks"] = {
         "name": "master_looks",
