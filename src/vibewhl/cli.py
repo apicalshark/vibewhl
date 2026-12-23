@@ -350,7 +350,16 @@ app = typer.Typer(
 )
 
 _CATALOG_EFFECT_KINDS = ("fx_chain_stage", "standalone", "mastering_preset")
-_CATALOG_VALID_KINDS = ("all", "instrument", "instruments", "effect", "effects", *_CATALOG_EFFECT_KINDS)
+_CATALOG_VALID_KINDS = (
+    "all",
+    "instrument",
+    "instruments",
+    "effect",
+    "effects",
+    "midi_fx",
+    "export",
+    *_CATALOG_EFFECT_KINDS,
+)
 
 
 def _json_default(obj: Any) -> Any:
@@ -1658,12 +1667,23 @@ def catalog(
     full: Annotated[bool, typer.Option("--full", help="Show untruncated presets and full parameter details in text mode.")] = False,
     kind: Annotated[
         str | None,
-        typer.Option("--kind", help="Filter by kind (all, instruments, effects, fx_chain_stage, standalone, mastering_preset)."),
+        typer.Option(
+            "--kind",
+            help=(
+                "Filter by kind (all, instruments, effects, midi_fx, export, "
+                "fx_chain_stage, standalone, mastering_preset)."
+            ),
+        ),
     ] = None,
     json_out: Annotated[bool, typer.Option("--json", help="Print full structured JSON catalog instead of text.")] = False,
 ) -> None:
-    """List built-in instrument engines and FXChain stages with parameters and presets."""
-    from vibewhl.core.catalog import effect_catalog, instrument_catalog
+    """List built-in instrument engines, FXChain stages, MIDI FX stages, and export/dither APIs."""
+    from vibewhl.core.catalog import (
+        effect_catalog,
+        export_catalog,
+        instrument_catalog,
+        midi_fx_catalog,
+    )
 
     use_json = _enable_json_if_requested(ctx, json_out)
     kind_norm = kind.strip().lower() if kind is not None else "all"
@@ -1676,14 +1696,25 @@ def catalog(
 
     include_instruments = kind_norm in ("all", "instrument", "instruments")
     include_effects = kind_norm in ("all", "effect", "effects", *_CATALOG_EFFECT_KINDS)
+    include_midi_fx = kind_norm in ("all", "midi_fx")
+    include_export = kind_norm in ("all", "export")
 
     instruments = instrument_catalog(query) if include_instruments else {}
     effects = effect_catalog(query) if include_effects else {}
     if kind_norm in _CATALOG_EFFECT_KINDS:
         effects = {k: v for k, v in effects.items() if v.get("kind") == kind_norm}
+    midi_fx = midi_fx_catalog(query) if include_midi_fx else {}
+    exports = export_catalog(query) if include_export else {}
 
     if use_json:
-        _emit_json({"instruments": instruments, "effects": effects})
+        _emit_json(
+            {
+                "instruments": instruments,
+                "effects": effects,
+                "midi_fx": midi_fx,
+                "export": exports,
+            }
+        )
         return
 
     if include_instruments:
@@ -1721,6 +1752,44 @@ def catalog(
                 req = [p["name"] for p in entry.get("parameters", []) if p.get("required")]
                 req_txt = f" | required: {', '.join(req)}" if req else ""
                 typer.echo(f"  {name:24s} [{entry.get('kind', '?')}] {entry.get('description', '')}{req_txt}")
+
+    if include_midi_fx:
+        typer.echo(f"MIDI FX ({len(midi_fx)}):")
+        for name, entry in midi_fx.items():
+            aliases = entry.get("aliases") or []
+            alias_txt = f" (alias: {', '.join(aliases)})" if aliases else ""
+            presets = entry.get("presets") or []
+            if full:
+                preset_txt = f" | presets ({len(presets)}): {', '.join(presets)}" if presets else ""
+                typer.echo(f"  {name:24s} [{entry.get('kind', '?')}]{alias_txt} {entry.get('description', '')}{preset_txt}")
+                params = entry.get("parameters") or []
+                if params:
+                    typer.echo(f"    parameters: {', '.join(_format_param(p) for p in params)}")
+            else:
+                preset_txt = (
+                    f" | presets: {', '.join(presets[:12])}" + (f" (+{len(presets) - 12} more)" if len(presets) > 12 else "")
+                    if presets
+                    else ""
+                )
+                typer.echo(f"  {name:24s} [{entry.get('kind', '?')}]{alias_txt} {entry.get('description', '')}{preset_txt}")
+
+    if include_export:
+        typer.echo(f"Export ({len(exports)}):")
+        for name, entry in exports.items():
+            presets = entry.get("presets") or []
+            if full:
+                preset_txt = f" | presets ({len(presets)}): {', '.join(presets)}" if presets else ""
+                typer.echo(f"  {name:24s} [{entry.get('kind', '?')}] {entry.get('description', '')}{preset_txt}")
+                params = entry.get("parameters") or []
+                if params:
+                    typer.echo(f"    parameters: {', '.join(_format_param(p) for p in params)}")
+            else:
+                preset_txt = (
+                    f" | presets: {', '.join(presets[:12])}" + (f" (+{len(presets) - 12} more)" if len(presets) > 12 else "")
+                    if presets
+                    else ""
+                )
+                typer.echo(f"  {name:24s} [{entry.get('kind', '?')}] {entry.get('description', '')}{preset_txt}")
 
 
 @app.command()

@@ -13,11 +13,12 @@ import inspect
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import numpy as np
 
 from vibewhl.core._chain_protocol import StageChainMixin
+from vibewhl.core.catalog import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent
 from vibewhl.core.validation import ValidationIssue
 from vibewhl.theory.harmony import CHORD_INTERVALS, Key
@@ -1292,11 +1293,35 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
     def arpeggiator(
         self,
         *,
-        rate_beats: float = 0.25,
-        mode: ArpMode = "up",
-        octaves: int = 1,
-        gate: float = 0.85,
-        chord_window_beats: float = 0.05,
+        rate_beats: Annotated[
+            float,
+            Param(min=1e-4, unit="beats", description="Step duration between arpeggiated notes"),
+        ] = 0.25,
+        mode: Annotated[
+            ArpMode,
+            Param(description="Arpeggio note traversal order"),
+        ] = "up",
+        octaves: Annotated[
+            int,
+            Param(min=1, unit="octaves", description="Number of octaves to span"),
+        ] = 1,
+        gate: Annotated[
+            float,
+            Param(
+                min=0.05,
+                max=1.0,
+                unit="ratio",
+                description="Note duration fraction of each arpeggio step",
+            ),
+        ] = 0.85,
+        chord_window_beats: Annotated[
+            float,
+            Param(
+                min=0.0,
+                unit="beats",
+                description="Time window for grouping simultaneous notes into a chord cluster",
+            ),
+        ] = 0.05,
         enabled: bool = True,
         name: str | None = None,
         seed: int | None = None,
@@ -1322,10 +1347,29 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
     def chord_generator(
         self,
         *,
-        intervals: Sequence[int] | None = None,
-        quality: str | None = None,
-        velocity_scale: float = 1.0,
-        strum_beats: float = 0.0,
+        intervals: Annotated[
+            Sequence[int] | None,
+            Param(unit="semitones", description="Explicit semitone intervals stacked onto each note"),
+        ] = None,
+        quality: Annotated[
+            str | None,
+            Param(
+                choices=tuple(sorted(CHORD_INTERVALS)),
+                description="Named chord quality from CHORD_INTERVALS",
+            ),
+        ] = None,
+        velocity_scale: Annotated[
+            float,
+            Param(min=0.0, unit="ratio", description="Velocity multiplier for generated chord tones"),
+        ] = 1.0,
+        strum_beats: Annotated[
+            float,
+            Param(
+                min=0.0,
+                unit="beats",
+                description="Delay between successive chord tones for strum effect",
+            ),
+        ] = 0.0,
         enabled: bool = True,
         name: str | None = None,
     ) -> MidiFXChain:
@@ -1349,9 +1393,18 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
     def scale_quantizer(
         self,
         *,
-        key: Key | str = "C",
-        mode: str = "major",
-        direction: QuantizeDirection = "nearest",
+        key: Annotated[
+            Key | str,
+            Param(description="Musical key root (e.g. 'C', 'F# minor') or Key instance"),
+        ] = "C",
+        mode: Annotated[
+            str,
+            Param(description="Scale mode name used when key does not include mode"),
+        ] = "major",
+        direction: Annotated[
+            QuantizeDirection,
+            Param(description="Direction to snap out-of-scale pitches"),
+        ] = "nearest",
         enabled: bool = True,
         name: str | None = None,
     ) -> MidiFXChain:
@@ -1378,12 +1431,30 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
     def velocity_processor(
         self,
         *,
-        scale: float = 1.0,
-        offset: int = 0,
-        min_velocity: int = 1,
-        max_velocity: int = 127,
-        curve: float = 1.0,
-        fixed: int | None = None,
+        scale: Annotated[
+            float,
+            Param(unit="ratio", description="Velocity multiplier"),
+        ] = 1.0,
+        offset: Annotated[
+            int,
+            Param(unit="velocity", description="Signed velocity offset added after scaling"),
+        ] = 0,
+        min_velocity: Annotated[
+            int,
+            Param(min=1, max=127, unit="velocity", description="Minimum output MIDI velocity"),
+        ] = 1,
+        max_velocity: Annotated[
+            int,
+            Param(min=1, max=127, unit="velocity", description="Maximum output MIDI velocity"),
+        ] = 127,
+        curve: Annotated[
+            float,
+            Param(min=0.05, description="Velocity response exponent"),
+        ] = 1.0,
+        fixed: Annotated[
+            int | None,
+            Param(min=1, max=127, unit="velocity", description="Fixed output MIDI velocity override"),
+        ] = None,
         enabled: bool = True,
         name: str | None = None,
     ) -> MidiFXChain:
@@ -1408,11 +1479,26 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
     def note_length(
         self,
         *,
-        scale: float = 1.0,
-        fixed_beats: float | None = None,
-        add_beats: float = 0.0,
-        min_beats: float | None = None,
-        max_beats: float | None = None,
+        scale: Annotated[
+            float,
+            Param(unit="ratio", description="Duration multiplier"),
+        ] = 1.0,
+        fixed_beats: Annotated[
+            float | None,
+            Param(min=0.0, unit="beats", description="Fixed note duration override in beats"),
+        ] = None,
+        add_beats: Annotated[
+            float,
+            Param(unit="beats", description="Signed duration offset in beats"),
+        ] = 0.0,
+        min_beats: Annotated[
+            float | None,
+            Param(min=0.0, unit="beats", description="Minimum clamped note duration in beats"),
+        ] = None,
+        max_beats: Annotated[
+            float | None,
+            Param(min=0.0, unit="beats", description="Maximum clamped note duration in beats"),
+        ] = None,
         enabled: bool = True,
         name: str | None = None,
     ) -> MidiFXChain:
@@ -1434,9 +1520,18 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
     def random_probability(
         self,
         *,
-        probability: float = 1.0,
-        velocity_jitter: int = 0,
-        pitch_offsets: Sequence[int] | None = None,
+        probability: Annotated[
+            float,
+            Param(min=0.0, max=1.0, unit="probability", description="Probability of keeping each note"),
+        ] = 1.0,
+        velocity_jitter: Annotated[
+            int,
+            Param(min=0, unit="velocity", description="Maximum symmetric random velocity offset (+/-)"),
+        ] = 0,
+        pitch_offsets: Annotated[
+            Sequence[int] | None,
+            Param(unit="semitones", description="Candidate semitone offsets randomly applied to each note"),
+        ] = None,
         enabled: bool = True,
         name: str | None = None,
         seed: int | None = None,
@@ -1462,8 +1557,14 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
     def humanizer(
         self,
         *,
-        timing_beats: float = 0.015,
-        velocity_range: int = 8,
+        timing_beats: Annotated[
+            float,
+            Param(min=0.0, unit="beats", description="Maximum symmetric random start-time jitter (+/-)"),
+        ] = 0.015,
+        velocity_range: Annotated[
+            int,
+            Param(min=0, unit="velocity", description="Maximum symmetric random velocity jitter (+/-)"),
+        ] = 8,
         enabled: bool = True,
         name: str | None = None,
         seed: int | None = None,
@@ -1486,8 +1587,14 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
     def note_chop(
         self,
         *,
-        step_beats: float = 0.25,
-        gate: float = 0.85,
+        step_beats: Annotated[
+            float,
+            Param(min=1e-4, unit="beats", description="Sub-note slice interval in beats"),
+        ] = 0.25,
+        gate: Annotated[
+            float,
+            Param(min=0.1, max=1.0, unit="ratio", description="Sub-note duration fraction of each step"),
+        ] = 0.85,
         enabled: bool = True,
         name: str | None = None,
     ) -> MidiFXChain:
@@ -1508,8 +1615,14 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
     def note_flam(
         self,
         *,
-        offset_beats: float = 0.04,
-        grace_velocity_scale: float = 0.62,
+        offset_beats: Annotated[
+            float,
+            Param(min=0.005, unit="beats", description="Grace note lead time before the main note in beats"),
+        ] = 0.04,
+        grace_velocity_scale: Annotated[
+            float,
+            Param(min=0.1, max=1.0, unit="ratio", description="Velocity multiplier for the prepended grace note"),
+        ] = 0.62,
         enabled: bool = True,
         name: str | None = None,
     ) -> MidiFXChain:

@@ -4613,17 +4613,56 @@ class _FrequencySplitDescriptor:
 
         if obj is None:
             def class_frequency_split(
-                crossovers: Sequence[float],
-                chains: Sequence[Any] | None = None,
+                crossovers: Annotated[
+                    Sequence[float],
+                    Param(
+                        min=20.0,
+                        max=20000.0,
+                        unit="Hz",
+                        description="Strictly ascending crossover frequencies inside (20, 20000) Hz",
+                    ),
+                ],
+                chains: Annotated[
+                    Sequence[Any] | None,
+                    Param(description="Per-band FXChain, callable, or None"),
+                ] = None,
                 *,
-                weights: Sequence[float] | None = None,
-                mutes: Sequence[bool] | None = None,
-                solos: Sequence[bool] | None = None,
-                linear_phase: bool = False,
-                width_oct: float = 0.22,
-                enabled: bool = True,
-                mix: float = 1.0,
-                stage_mix: float | None = None,
+                weights: Annotated[
+                    Sequence[float] | None,
+                    Param(description="Per-band linear output gain weights"),
+                ] = None,
+                mutes: Annotated[
+                    Sequence[bool] | None,
+                    Param(description="Per-band mute flags"),
+                ] = None,
+                solos: Annotated[
+                    Sequence[bool] | None,
+                    Param(description="Per-band solo flags"),
+                ] = None,
+                linear_phase: Annotated[
+                    bool,
+                    Param(description="Use zero-phase FFT crossover masks instead of LR4 IIR filters"),
+                ] = False,
+                width_oct: Annotated[
+                    float,
+                    Param(
+                        min=0.0,
+                        unit="octaves",
+                        description="Linear-phase FFT crossover transition width in octaves (> 0)",
+                    ),
+                ] = 0.22,
+                enabled: Annotated[
+                    bool,
+                    Param(description="Enable or bypass the frequency-split stage"),
+                ] = True,
+                mix: Annotated[
+                    float,
+                    Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix ratio"),
+                ] = 1.0,
+                stage_mix: Annotated[
+                    float | None,
+                    Param(min=0.0, max=1.0, unit="ratio", description="Stage dry/wet mix override"),
+                ] = None,
             ) -> FXChain:
                 """Create a new FXChain containing a multiband frequency-split rack."""
                 return cls()._add_frequency_split_stage(
@@ -4642,17 +4681,56 @@ class _FrequencySplitDescriptor:
             return class_frequency_split
 
         def instance_frequency_split(
-            crossovers: Sequence[float],
-            chains: Sequence[Any] | None = None,
+            crossovers: Annotated[
+                Sequence[float],
+                Param(
+                    min=20.0,
+                    max=20000.0,
+                    unit="Hz",
+                    description="Strictly ascending crossover frequencies inside (20, 20000) Hz",
+                ),
+            ],
+            chains: Annotated[
+                Sequence[Any] | None,
+                Param(description="Per-band FXChain, callable, or None"),
+            ] = None,
             *,
-            weights: Sequence[float] | None = None,
-            mutes: Sequence[bool] | None = None,
-            solos: Sequence[bool] | None = None,
-            linear_phase: bool = False,
-            width_oct: float = 0.22,
-            enabled: bool = True,
-            mix: float = 1.0,
-            stage_mix: float | None = None,
+            weights: Annotated[
+                Sequence[float] | None,
+                Param(description="Per-band linear output gain weights"),
+            ] = None,
+            mutes: Annotated[
+                Sequence[bool] | None,
+                Param(description="Per-band mute flags"),
+            ] = None,
+            solos: Annotated[
+                Sequence[bool] | None,
+                Param(description="Per-band solo flags"),
+            ] = None,
+            linear_phase: Annotated[
+                bool,
+                Param(description="Use zero-phase FFT crossover masks instead of LR4 IIR filters"),
+            ] = False,
+            width_oct: Annotated[
+                float,
+                Param(
+                    min=0.0,
+                    unit="octaves",
+                    description="Linear-phase FFT crossover transition width in octaves (> 0)",
+                ),
+            ] = 0.22,
+            enabled: Annotated[
+                bool,
+                Param(description="Enable or bypass the frequency-split stage"),
+            ] = True,
+            mix: Annotated[
+                float,
+                Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix ratio"),
+            ] = 1.0,
+            stage_mix: Annotated[
+                float | None,
+                Param(min=0.0, max=1.0, unit="ratio", description="Stage dry/wet mix override"),
+            ] = None,
         ) -> FXChain:
             """Append a multiband frequency-split rack to this FXChain."""
             return obj._add_frequency_split_stage(
@@ -4682,14 +4760,35 @@ class _MidSideDescriptor:
 
         if obj is None:
             def class_mid_side(
-                mid_chain: Any = None,
-                side_chain: Any = None,
+                mid_chain: Annotated[
+                    Any,
+                    Param(description="FXChain or callable applied to the Mid channel"),
+                ] = None,
+                side_chain: Annotated[
+                    Any,
+                    Param(description="FXChain or callable applied to the Side channel"),
+                ] = None,
                 *,
-                mid_gain_db: float = 0.0,
-                side_gain_db: float = 0.0,
-                enabled: bool = True,
-                mix: float = 1.0,
-                stage_mix: float | None = None,
+                mid_gain_db: Annotated[
+                    float,
+                    Param(unit="dB", description="Mid channel output gain trim in dB"),
+                ] = 0.0,
+                side_gain_db: Annotated[
+                    float,
+                    Param(unit="dB", description="Side channel output gain trim in dB"),
+                ] = 0.0,
+                enabled: Annotated[
+                    bool,
+                    Param(description="Enable or bypass the Mid/Side stage"),
+                ] = True,
+                mix: Annotated[
+                    float,
+                    Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix ratio"),
+                ] = 1.0,
+                stage_mix: Annotated[
+                    float | None,
+                    Param(min=0.0, max=1.0, unit="ratio", description="Stage dry/wet mix override"),
+                ] = None,
             ) -> FXChain:
                 """Create a new FXChain containing a Mid/Side stereo routing rack."""
                 return cls()._add_mid_side_stage(
@@ -4705,14 +4804,35 @@ class _MidSideDescriptor:
             return class_mid_side
 
         def instance_mid_side(
-            mid_chain: Any = None,
-            side_chain: Any = None,
+            mid_chain: Annotated[
+                Any,
+                Param(description="FXChain or callable applied to the Mid channel"),
+            ] = None,
+            side_chain: Annotated[
+                Any,
+                Param(description="FXChain or callable applied to the Side channel"),
+            ] = None,
             *,
-            mid_gain_db: float = 0.0,
-            side_gain_db: float = 0.0,
-            enabled: bool = True,
-            mix: float = 1.0,
-            stage_mix: float | None = None,
+            mid_gain_db: Annotated[
+                float,
+                Param(unit="dB", description="Mid channel output gain trim in dB"),
+            ] = 0.0,
+            side_gain_db: Annotated[
+                float,
+                Param(unit="dB", description="Side channel output gain trim in dB"),
+            ] = 0.0,
+            enabled: Annotated[
+                bool,
+                Param(description="Enable or bypass the Mid/Side stage"),
+            ] = True,
+            mix: Annotated[
+                float,
+                Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix ratio"),
+            ] = 1.0,
+            stage_mix: Annotated[
+                float | None,
+                Param(min=0.0, max=1.0, unit="ratio", description="Stage dry/wet mix override"),
+            ] = None,
         ) -> FXChain:
             """Append a Mid/Side stereo routing rack to this FXChain."""
             return obj._add_mid_side_stage(

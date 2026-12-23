@@ -10,10 +10,15 @@ from typer.testing import CliRunner
 
 from vibewhl import SFX, Synth, effect_catalog, instrument_catalog
 from vibewhl.cli import app as cli_app
+from vibewhl.core import export_catalog, midi_fx_catalog
 from vibewhl.core.catalog import parse_faust_hsliders
+from vibewhl.core.dither import DitherMode
+from vibewhl.core.export import ExportFormat
+from vibewhl.core.midi_fx import ArpMode, QuantizeDirection
 from vibewhl.instruments.faust_sfx import SFX_PRESETS
 from vibewhl.instruments.faust_synths import SYNTH_PRESETS
 from vibewhl.instruments.faust_world import WORLD_SYNTH_PRESETS
+from vibewhl.theory.harmony import CHORD_INTERVALS
 
 
 def test_catalogs_are_json_serializable_deterministic_and_zero_faust_compile(
@@ -28,12 +33,20 @@ def test_catalogs_are_json_serializable_deterministic_and_zero_faust_compile(
     ic2 = instrument_catalog()
     ec1 = effect_catalog()
     ec2 = effect_catalog()
+    mc1 = midi_fx_catalog()
+    mc2 = midi_fx_catalog()
+    xc1 = export_catalog()
+    xc2 = export_catalog()
 
     assert ic1 == ic2
     assert ec1 == ec2
+    assert mc1 == mc2
+    assert xc1 == xc2
     # Must round-trip cleanly as JSON.
     assert json.loads(json.dumps(ic1)) == ic1
     assert json.loads(json.dumps(ec1)) == ec1
+    assert json.loads(json.dumps(mc1)) == mc1
+    assert json.loads(json.dumps(xc1)) == xc1
 
 
 def test_instrument_catalog_capabilities_world_tags_and_procedural_generators() -> None:
@@ -261,3 +274,236 @@ def test_cli_catalog_command_works() -> None:
     res_world = runner.invoke(cli_app, ["catalog", "world"])
     assert res_world.exit_code == 0
     assert "Synth" in res_world.output
+
+
+def test_midi_fx_catalog_builders_aliases_presets_and_param_bounds() -> None:
+    mc = midi_fx_catalog()
+    expected_aliases = {
+        "arpeggiator": ["arp"],
+        "chord_generator": ["chord"],
+        "scale_quantizer": ["scale"],
+        "velocity_processor": ["velocity"],
+        "note_length": [],
+        "random_probability": ["probability"],
+        "humanizer": ["humanize"],
+        "note_chop": ["chop"],
+        "note_flam": ["flam"],
+    }
+    assert set(mc) == set(expected_aliases)
+    for name, aliases in expected_aliases.items():
+        entry = mc[name]
+        assert entry["kind"] == "midi_fx_stage"
+        assert entry["aliases"] == aliases
+        assert entry["description"].strip()
+        assert entry["parameters"]
+
+    # ArpMode (6 values), QuantizeDirection (3 values), CHORD_INTERVALS (67 keys)
+    from typing import get_args
+
+    arp_modes = list(get_args(ArpMode))
+    assert len(arp_modes) == 6
+    assert mc["arpeggiator"]["presets"] == arp_modes
+    arp_params = {p["name"]: p for p in mc["arpeggiator"]["parameters"]}
+    assert arp_params["mode"]["choices"] == arp_modes
+    assert arp_params["rate_beats"]["range"] == [1e-4, None]
+    assert arp_params["rate_beats"]["unit"] == "beats"
+    assert arp_params["octaves"]["range"] == [1, None]
+    assert arp_params["gate"]["range"] == [0.05, 1.0]
+    assert arp_params["gate"]["unit"] == "ratio"
+
+    q_dirs = list(get_args(QuantizeDirection))
+    assert len(q_dirs) == 3
+    assert mc["scale_quantizer"]["presets"] == q_dirs
+    sq_params = {p["name"]: p for p in mc["scale_quantizer"]["parameters"]}
+    assert sq_params["direction"]["choices"] == q_dirs
+
+    assert len(CHORD_INTERVALS) == 67
+    assert mc["chord_generator"]["presets"] == sorted(CHORD_INTERVALS)
+    cg_params = {p["name"]: p for p in mc["chord_generator"]["parameters"]}
+    assert cg_params["quality"]["choices"] == sorted(CHORD_INTERVALS)
+    assert cg_params["velocity_scale"]["range"] == [0.0, None]
+    assert cg_params["strum_beats"]["range"] == [0.0, None]
+
+    # Unbounded parameters must emit None for range; clamped parameters emit verified bounds.
+    vp_params = {p["name"]: p for p in mc["velocity_processor"]["parameters"]}
+    assert vp_params["scale"]["range"] is None
+    assert vp_params["offset"]["range"] is None
+    assert vp_params["min_velocity"]["range"] == [1, 127]
+    assert vp_params["max_velocity"]["range"] == [1, 127]
+    assert vp_params["curve"]["range"] == [0.05, None]
+    assert vp_params["fixed"]["range"] == [1, 127]
+
+    nl_params = {p["name"]: p for p in mc["note_length"]["parameters"]}
+    assert nl_params["scale"]["range"] is None
+    assert nl_params["add_beats"]["range"] is None
+    assert nl_params["fixed_beats"]["range"] == [0.0, None]
+
+    rp_params = {p["name"]: p for p in mc["random_probability"]["parameters"]}
+    assert rp_params["probability"]["range"] == [0.0, 1.0]
+    assert rp_params["velocity_jitter"]["range"] == [0, None]
+
+    hum_params = {p["name"]: p for p in mc["humanizer"]["parameters"]}
+    assert hum_params["timing_beats"]["range"] == [0.0, None]
+    assert hum_params["velocity_range"]["range"] == [0, None]
+
+    chop_params = {p["name"]: p for p in mc["note_chop"]["parameters"]}
+    assert chop_params["step_beats"]["range"] == [1e-4, None]
+    assert chop_params["gate"]["range"] == [0.1, 1.0]
+
+    flam_params = {p["name"]: p for p in mc["note_flam"]["parameters"]}
+    assert flam_params["offset_beats"]["range"] == [0.005, None]
+    assert flam_params["grace_velocity_scale"]["range"] == [0.1, 1.0]
+
+    # Query filtering works by alias and substring
+    assert "arpeggiator" in midi_fx_catalog("arp")
+    assert "note_flam" in midi_fx_catalog("flam")
+
+
+def test_effect_catalog_racks_mastering_helpers_and_param_bounds() -> None:
+    ec = effect_catalog()
+
+    # Standalone routing racks
+    for rack_name in ("FrequencySplitFX", "MidSideFX"):
+        assert rack_name in ec
+        assert ec[rack_name]["kind"] == "standalone"
+        assert ec[rack_name]["category"] == "routing"
+        assert ec[rack_name]["description"].strip()
+        assert ec[rack_name]["parameters"]
+
+    # Verified Param bounds & units on both FXChain stages and standalone rack containers
+    for key in ("frequency_split", "FrequencySplitFX"):
+        fs_params = {p["name"]: p for p in ec[key]["parameters"]}
+        assert fs_params["crossovers"]["range"] == [20.0, 20000.0]
+        assert fs_params["crossovers"]["unit"] == "Hz"
+        assert fs_params["width_oct"]["range"] == [0.0, None]
+        assert fs_params["width_oct"]["unit"] == "octaves"
+        assert fs_params["mix"]["range"] == [0.0, 1.0]
+        assert fs_params["mix"]["unit"] == "ratio"
+
+    for key in ("mid_side", "MidSideFX"):
+        ms_params = {p["name"]: p for p in ec[key]["parameters"]}
+        assert ms_params["mid_gain_db"]["unit"] == "dB"
+        assert ms_params["mid_gain_db"]["range"] is None
+        assert ms_params["side_gain_db"]["unit"] == "dB"
+        assert ms_params["side_gain_db"]["range"] is None
+        assert ms_params["mix"]["range"] == [0.0, 1.0]
+        assert ms_params["mix"]["unit"] == "ratio"
+
+    # All 7 modular mastering helpers
+    mastering_helpers = (
+        "build_master_chain",
+        "build_master_look_chain",
+        "apply_3band_mbc",
+        "apply_soft_clipper",
+        "apply_tape_warmth",
+        "apply_ultrasonic_lowpass",
+        "measure_true_peak_dbtp",
+    )
+    master_filtered = effect_catalog("master")
+    for helper in mastering_helpers:
+        assert helper in ec, f"{helper} missing from effect_catalog()"
+        assert helper in master_filtered, f"{helper} missing from effect_catalog('master')"
+        assert ec[helper]["kind"] == "standalone"
+        assert ec[helper]["category"] == "mastering"
+        assert ec[helper]["description"].strip()
+        assert ec[helper]["parameters"]
+
+
+def test_export_catalog_formats_dither_metadata_and_functions() -> None:
+    from typing import get_args
+
+    xc = export_catalog()
+    expected_entries = {
+        "ExportFormat",
+        "ExportConfig",
+        "ExportMetadata",
+        "export_buffer",
+        "read_audio_metadata",
+        "DitherMode",
+        "apply_dither",
+        "dither_for_subtype",
+    }
+    assert set(xc) == expected_entries
+    for name, entry in xc.items():
+        assert entry["description"].strip(), f"{name} has empty description"
+
+    all_formats = [fmt.value for fmt in ExportFormat]
+    assert all_formats == ["wav", "flac", "mp3", "ogg", "aiff", "m4a"]
+    assert xc["ExportFormat"]["presets"] == all_formats
+    formats_meta = xc["ExportFormat"]["formats"]
+    assert set(formats_meta) == set(all_formats)
+    assert formats_meta["wav"]["lossless"] is True
+    assert formats_meta["wav"]["lossy"] is False
+    assert formats_meta["wav"]["supported_pcm_subtypes"] == ["PCM_16", "PCM_24", "FLOAT"]
+    assert formats_meta["flac"]["supported_pcm_subtypes"] == ["PCM_16", "PCM_24"]
+    assert formats_meta["mp3"]["lossy"] is True
+    assert formats_meta["mp3"]["lossless"] is False
+    assert formats_meta["mp3"]["valid_sample_rates"] == [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000]
+    assert formats_meta["mp3"]["supported_pcm_subtypes"] == []
+    assert formats_meta["aiff"]["extensions"] == [".aif", ".aiff"]
+
+    assert xc["ExportMetadata"]["allowed_keys"] == ["album", "artist", "bpm", "comment", "title"]
+    assert xc["ExportConfig"]["parameters"]
+    assert xc["export_buffer"]["parameters"]
+    assert xc["read_audio_metadata"]["parameters"]
+
+    dither_modes = list(get_args(DitherMode))
+    assert dither_modes == ["none", "auto", "tpdf", "noise_shaped"]
+    assert xc["DitherMode"]["presets"] == dither_modes
+    assert xc["DitherMode"]["supported_pcm_subtypes"]["PCM_16"] == 16
+    assert xc["DitherMode"]["supported_pcm_subtypes"]["PCM_24"] == 24
+    apply_dither_params = {p["name"]: p for p in xc["apply_dither"]["parameters"]}
+    assert apply_dither_params["mode"]["choices"] == dither_modes
+    dither_sub_params = {p["name"]: p for p in xc["dither_for_subtype"]["parameters"]}
+    assert dither_sub_params["mode"]["choices"] == dither_modes
+
+    # Query filtering
+    assert "DitherMode" in export_catalog("dither")
+    assert "ExportFormat" in export_catalog("flac")
+
+
+def test_cli_catalog_midi_fx_and_export_kinds() -> None:
+    runner = CliRunner()
+
+    # Full JSON includes all four top-level keys
+    res_all_json = runner.invoke(cli_app, ["catalog", "--json"])
+    assert res_all_json.exit_code == 0, res_all_json.output
+    data_all = json.loads(res_all_json.output)
+    assert set(data_all) == {"instruments", "effects", "midi_fx", "export"}
+    assert data_all["midi_fx"] == json.loads(json.dumps(midi_fx_catalog()))
+    assert data_all["export"] == json.loads(json.dumps(export_catalog()))
+
+    # --kind midi_fx in JSON and text modes
+    res_mfx_json = runner.invoke(cli_app, ["catalog", "--kind", "midi_fx", "--json"])
+    assert res_mfx_json.exit_code == 0, res_mfx_json.output
+    data_mfx = json.loads(res_mfx_json.output)
+    assert data_mfx["instruments"] == {}
+    assert data_mfx["effects"] == {}
+    assert data_mfx["export"] == {}
+    assert set(data_mfx["midi_fx"]) == set(midi_fx_catalog())
+
+    res_mfx_text = runner.invoke(cli_app, ["catalog", "--kind", "midi_fx"])
+    assert res_mfx_text.exit_code == 0, res_mfx_text.output
+    assert "MIDI FX (9):" in res_mfx_text.output
+    assert "arpeggiator" in res_mfx_text.output
+    assert "Instruments (" not in res_mfx_text.output
+    assert "Effects (" not in res_mfx_text.output
+    assert "Export (" not in res_mfx_text.output
+
+    # --kind export in JSON and text modes
+    res_exp_json = runner.invoke(cli_app, ["catalog", "--kind", "export", "--json"])
+    assert res_exp_json.exit_code == 0, res_exp_json.output
+    data_exp = json.loads(res_exp_json.output)
+    assert data_exp["instruments"] == {}
+    assert data_exp["effects"] == {}
+    assert data_exp["midi_fx"] == {}
+    assert set(data_exp["export"]) == set(export_catalog())
+
+    res_exp_text = runner.invoke(cli_app, ["catalog", "--kind", "export", "--full"])
+    assert res_exp_text.exit_code == 0, res_exp_text.output
+    assert "Export (8):" in res_exp_text.output
+    assert "ExportFormat" in res_exp_text.output
+    assert "DitherMode" in res_exp_text.output
+    assert "Instruments (" not in res_exp_text.output
+    assert "Effects (" not in res_exp_text.output
+    assert "MIDI FX (" not in res_exp_text.output
