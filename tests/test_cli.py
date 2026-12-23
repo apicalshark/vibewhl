@@ -451,8 +451,7 @@ def test_preview_play_fallback_uses_unique_temp_file_and_ignores_symlink(
     monkeypatch.setenv("TMP", str(tmp_dir))
     monkeypatch.setattr(tempfile, "tempdir", None)
     monkeypatch.setattr(
-        cli,
-        "play_audio",
+        "vibewhl.core.playback.play_audio",
         lambda _buf, wav_path=None: PlaybackResult(played=False, error="no audio device"),
     )
 

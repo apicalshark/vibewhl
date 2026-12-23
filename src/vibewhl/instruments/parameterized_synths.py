@@ -18,6 +18,7 @@ from vibewhl.core.catalog import Param, parse_faust_hsliders
 from vibewhl.instruments._faust_stereo import FAUST_MS_WIDEN_DEF
 from vibewhl.instruments.faust_synths import Synth
 from vibewhl.instruments.protocol import ParameterSpec
+
 if TYPE_CHECKING:
     from vibewhl.core.presets import Preset
 
@@ -290,7 +291,6 @@ def _build_mod_matrix_faust(
 
 def _specs_from_faust_dsp(dsp: str) -> dict[str, ParameterSpec]:
     """Parse Faust ``hslider`` metadata statically into ``ParameterSpec`` entries without JIT."""
-    from vibewhl.core.catalog import parse_faust_hsliders
 
     specs: dict[str, ParameterSpec] = {}
     for name, meta in parse_faust_hsliders(dsp).items():
@@ -496,9 +496,9 @@ def _build_subtractive_dsp(topology_key: tuple[Any, ...]) -> str:
         f"filt_r = raw_r : {filt_fn} : _sat;",
         "amp_mod = max(0.0, min(2.0, 1.0 + mod_amp));",
         "out_gain = amp_env * gain * master_level * amp_mod;",
-        "process = (filt_l * out_gain : fi.dcblocker), (filt_r * out_gain : fi.dcblocker);",
+        "process = (filt_l * out_gain), (filt_r * out_gain);",
         _SOFT_LIM_FAUST,
-        "effect = _soft_lim, _soft_lim;",
+        "effect = (fi.dcblocker : _soft_lim), (fi.dcblocker : _soft_lim);",
     ]
     dsp = "\n".join(lines) + "\n"
     with _TOPOLOGY_DSP_CACHE_LOCK:

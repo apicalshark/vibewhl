@@ -471,15 +471,15 @@ class AudioBuffer:
         dither_seed: int | None = 0,
     ) -> np.ndarray:
         _validate_wav_export_options(clip_guard, dither)
-        return _prepare_integer_pcm_frames(
-            self.to_frames_channels(),
+        return prepare_export_frames(
+            self,
+            sample_rate=self.sample_rate,
             subtype=subtype,
             clip_guard=clip_guard,
             dither=dither,
             dither_seed=dither_seed,
-            caller="AudioBuffer.save_wav",
-            path_label=label,
-            stacklevel=4,
+            context=f"AudioBuffer.save_wav({label!r}, subtype={subtype!r})",
+            warn_stacklevel=4,
         )
 
     def save_wav_file(
@@ -536,10 +536,10 @@ class AudioBuffer:
         bit_depth: int | str | None = None,
         quality: str | float | None = None,
         bitrate: str | int | None = None,
-        dither: DitherMode | bool = "auto",
+        dither: DitherMode | bool | None = None,
         dither_seed: int | None = _UNSET,
-        clip_guard: ClipGuard = "warn",
-        m4a_codec: str = "aac",
+        clip_guard: ClipGuard | None = None,
+        m4a_codec: str | None = None,
         m4a_max_peak_dbfs: float | None = None,
         metadata: ExportMetadata | Mapping[str, Any] | None = None,
         config: ExportConfig | None = None,

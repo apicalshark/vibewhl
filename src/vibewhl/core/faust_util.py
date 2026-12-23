@@ -165,6 +165,8 @@ class FaustEnginePool:
         proc.num_voices = key.num_voices
         if key.num_voices > 0:
             proc.group_voices = key.group_voices
+            if key.sample_rate > 96000:
+                proc.dynamic_voices = False
         proc.compile()
         raw_descs = proc.get_parameters_description()
         params_desc = tuple(dict(d) for d in raw_descs)

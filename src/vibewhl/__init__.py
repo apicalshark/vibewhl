@@ -331,7 +331,7 @@ _DEPRECATED_EXPORTS: dict[str, str] = {
     'build_anime_structure': 'vibewhl.genres',
     'build_fx_chain_from_preset': 'vibewhl.assembly.presets',
     'build_instrument_from_preset': 'vibewhl.assembly.presets',
-    'build_midi_fx_chain_from_preset': 'vibewhl.core.presets',
+    'build_midi_fx_chain_from_preset': 'vibewhl.assembly.presets',
     'build_master_chain': 'vibewhl.fx.master',
     'build_master_look_chain': 'vibewhl.fx.master',
     'cabinet_ir': 'vibewhl.fx.amp_cab',

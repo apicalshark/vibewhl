@@ -647,7 +647,7 @@ def test_validate_catches_mutated_fx_stages_racks_and_nested_chains() -> None:
 
     # 2. Mutated FrequencySplitFX crossovers on bus FX
     split_fx = FrequencySplitFX([200.0, 2000.0])
-    split_fx.crossovers = [2000.0, 200.0]
+    split_fx._crossovers = [2000.0, 200.0]
     bus_fx = FXChain().add_stage(split_fx, name="split")
 
     # 3. Mutated nested chain inside MidSideFX on master_fx

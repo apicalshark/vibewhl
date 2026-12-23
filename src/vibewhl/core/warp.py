@@ -16,7 +16,6 @@ from itertools import pairwise
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
-import scipy.signal
 import soxr
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
@@ -101,6 +100,8 @@ def _compute_stft_cached(
     if cached is not None:
         _STFT_CACHE.move_to_end(key)
         return cached
+
+    import scipy.signal
 
     noverlap = n_fft - hop
     _, _, s_l = scipy.signal.stft(
@@ -276,6 +277,8 @@ def _stretch_complex_data(
 
         out_l[:, m] = ml * np.exp(1j * phi_l)
         out_r[:, m] = mr * np.exp(1j * phi_r)
+
+    import scipy.signal
 
     noverlap = n_fft - hop
     _, y_l = scipy.signal.istft(
@@ -490,6 +493,8 @@ def _stretch_tones_data(
     mag_ref = np.sqrt(0.5 * (np.abs(s_l) ** 2 + np.abs(s_r) ** 2))
     mask_h, mask_p = librosa.decompose.hpss(mag_ref, mask=True)
 
+    import scipy.signal
+
     noverlap = n_fft - hop
     _, h_l = scipy.signal.istft(
         s_l * mask_h, fs=SAMPLE_RATE, window="hann", nperseg=n_fft, noverlap=noverlap
@@ -587,6 +592,8 @@ def _apply_cepstral_formant_envelope(
     f_ratio = float(2.0 ** (float(formant_shift_semitones) / 12.0))
     n_bins = fft_n // 2 + 1
     bin_idx = np.arange(n_bins, dtype=np.float64)
+
+    import scipy.signal
 
     _, _, x_l = scipy.signal.stft(
         orig_data[0].astype(np.float64, copy=False),

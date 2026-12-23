@@ -650,33 +650,6 @@ class FrequencySplitFX:
         self._enabled = not bool(bypassed)
         return self
 
-    def inspect(self) -> dict[str, Any]:
-        """Return a structured dictionary snapshot of the frequency-split rack."""
-        bands: list[dict[str, Any]] = []
-        num_crossovers = len(self._crossovers)
-        for i in range(self.num_bands):
-            bands.append(
-                {
-                    "index": i,
-                    "low_hz": None if i == 0 else self._crossovers[i - 1],
-                    "high_hz": None if i == num_crossovers else self._crossovers[i],
-                    "weight": self._weights[i],
-                    "muted": self._mutes[i],
-                    "soloed": self._solos[i],
-                    "chain": _inspect_branch(self._chains[i]),
-                }
-            )
-        return {
-            "type": "FrequencySplitFX",
-            "enabled": self._enabled,
-            "mix": self._mix,
-            "linear_phase": self._linear_phase,
-            "width_oct": self._width_oct,
-            "crossovers": list(self._crossovers),
-            "num_bands": self.num_bands,
-            "bands": bands,
-        }
-
     def validate(self, *, location: str = "frequency_split") -> list[ValidationIssue]:
         """Preflight-validate crossover frequencies, band lists, and nested chains."""
         issues: list[ValidationIssue] = []
@@ -856,6 +829,7 @@ class FrequencySplitFX:
                     "weight": float(weight),
                     "mute": bool(muted),
                     "solo": bool(soloed),
+                    "chain": _inspect_branch(branch),
                     **_serialize_fx_branch(branch),
                 }
             )
@@ -863,6 +837,7 @@ class FrequencySplitFX:
             "type": "FrequencySplitFX",
             "enabled": bool(self.enabled),
             "mix": float(self.mix),
+            "num_bands": self.num_bands,
             "crossovers": [float(f) for f in self.crossovers],
             "weights": [float(w) for w in self.weights],
             "mutes": [bool(m) for m in self.mutes],
@@ -990,18 +965,6 @@ class MidSideFX:
         """Bypass (``bypassed=True``) or re-enable (``bypassed=False``) the rack."""
         self._enabled = not bool(bypassed)
         return self
-
-    def inspect(self) -> dict[str, Any]:
-        """Return a structured dictionary snapshot of the mid/side rack."""
-        return {
-            "type": "MidSideFX",
-            "enabled": self._enabled,
-            "mix": self._mix,
-            "mid_gain_db": self._mid_gain_db,
-            "side_gain_db": self._side_gain_db,
-            "mid_chain": _inspect_branch(self._mid_chain),
-            "side_chain": _inspect_branch(self._side_chain),
-        }
 
     def validate(self, *, location: str = "mid_side") -> list[ValidationIssue]:
         """Preflight-validate Mid/Side gains, mix, and nested mid/side chains."""

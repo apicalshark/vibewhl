@@ -936,7 +936,7 @@ class ParallelFX:
                 )
             )
         for idx, branch in enumerate(self.chains):
-            issues.extend(_racks._validate_branch(branch, f"{location}.chains[{idx}]"))
+            issues.extend(_racks._validate_branch_issues(branch, f"{location}.chains[{idx}]"))
         return issues
 
     def process(
@@ -4920,7 +4920,7 @@ def _register_builtin_stages() -> None:
                 has_internal_mix=bool(spec.get("has_internal_mix", False)),
                 supports_sidechain_context=bool(spec.get("supports_sidechain_context", False)),
                 sidechain_param=spec.get("sidechain_param"),
-                stream_safe=bool(spec.get("stream_safe", False)),
+                stream_safe=bool(spec.get("stream_safe", name in _AUTO_STREAM_SAFE_STAGES)),
             )
         )
     # Auto-register any additional FXChain stage methods (e.g. amp/cab, vocal DSP,
@@ -4973,11 +4973,11 @@ def _validate_fx_stage_spec(spec: Any) -> None:
         raise ValueError(
             f"Unknown FXChain stage '{spec.type}'. Supported stages: {valid}"
         )
-    if spec.type == "parallel":
+    if spec.type in ("parallel", "frequency_split"):
         raw_chains = spec.params.get("chains", [])
         if not isinstance(raw_chains, list) or not raw_chains:
             raise ValueError(
-                "Invalid parameters for FXChain stage 'parallel': 'chains' must be a non-empty list"
+                f"Invalid parameters for FXChain stage '{spec.type}': 'chains' must be a non-empty list"
             )
         for branch in raw_chains:
             if branch is None or isinstance(branch, FXChain):
@@ -4988,12 +4988,51 @@ def _validate_fx_stage_spec(spec: Any) -> None:
                         FXStageSpec.model_validate(item)
                     elif not isinstance(item, FXStageSpec):
                         raise TypeError(
-                            f"Invalid parameters for FXChain stage 'parallel': unsupported branch item {type(item).__name__}"
+                            f"Invalid parameters for FXChain stage '{spec.type}': unsupported branch item {type(item).__name__}"
                         )
             else:
                 raise TypeError(
-                    f"Invalid parameters for FXChain stage 'parallel': unsupported branch {type(branch).__name__}"
+                    f"Invalid parameters for FXChain stage '{spec.type}': unsupported branch {type(branch).__name__}"
                 )
+        if spec.type == "frequency_split":
+            check_params = dict(spec.params)
+            check_params["chains"] = [None] * len(raw_chains)
+            chain = FXChain()
+            method = getattr(chain, spec.type)
+            try:
+                method(**check_params)
+            except (TypeError, ValueError, FileNotFoundError) as exc:
+                raise ValueError(
+                    f"Invalid parameters for FXChain stage '{spec.type}': {exc}"
+                ) from exc
+        return
+    if spec.type == "mid_side":
+        check_params = dict(spec.params)
+        for key in ("mid_chain", "side_chain"):
+            branch = check_params.get(key)
+            if branch is None or isinstance(branch, FXChain):
+                continue
+            if isinstance(branch, list):
+                for item in branch:
+                    if isinstance(item, dict):
+                        FXStageSpec.model_validate(item)
+                    elif not isinstance(item, FXStageSpec):
+                        raise TypeError(
+                            f"Invalid parameters for FXChain stage 'mid_side': unsupported branch item {type(item).__name__}"
+                        )
+                check_params[key] = None
+            else:
+                raise TypeError(
+                    f"Invalid parameters for FXChain stage 'mid_side': unsupported branch {type(branch).__name__}"
+                )
+        chain = FXChain()
+        method = getattr(chain, spec.type)
+        try:
+            method(**check_params)
+        except (TypeError, ValueError, FileNotFoundError) as exc:
+            raise ValueError(
+                f"Invalid parameters for FXChain stage '{spec.type}': {exc}"
+            ) from exc
         return
     if spec.type == "convolution_reverb" and spec.params.get("ir_path") is not None:
         raise ValueError(

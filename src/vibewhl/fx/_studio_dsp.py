@@ -6,11 +6,20 @@ these stages without forming a cycle with ``vibewhl.fx.studio_chains``.
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Any
 
 import numpy as np
 from pedalboard import PeakFilter, Pedalboard
-from scipy import signal
+
+
+class _LazyScipySignal:
+    def __getattr__(self, name: str) -> Any:
+        from scipy import signal as _sig
+
+        return getattr(_sig, name)
+
+
+signal: Any = _LazyScipySignal()
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import safe_sosfilt
@@ -153,12 +162,18 @@ def de_harsh_eq(
     cymbal_tame_db: Annotated[float, Param(unit="dB", description="9.5 kHz high-frequency sizzle adjustment")] = -2.0,
 ) -> AudioBuffer:
     """Studio anti-harshness EQ: carves 2.8 kHz ear-fatigue peak, 300 Hz mud, and 9.5 kHz fizz."""
-    chain = (
-        FXChain()
-        .peak_eq(300.0, float(mud_cut_db), q=1.2)
-        .peak_eq(2800.0, float(harsh_cut_db), q=2.0)
-        .peak_eq(9500.0, float(cymbal_tame_db), q=1.4)
+
+
+    board = Pedalboard(
+        [
+            PeakFilter(cutoff_frequency_hz=300.0, gain_db=float(mud_cut_db), q=1.2),
+            PeakFilter(cutoff_frequency_hz=2800.0, gain_db=float(harsh_cut_db), q=2.0),
+            PeakFilter(cutoff_frequency_hz=9500.0, gain_db=float(cymbal_tame_db), q=1.4),
+        ]
     )
-    return chain.process(buf)
+    return AudioBuffer(
+        run_pedalboard(board, buf.data, buf.sample_rate, reset=True),
+        buf.sample_rate,
+    )
 
 

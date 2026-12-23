@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from vibewhl.core.buffer import AudioBuffer
 from vibewhl.instruments._sample_index import (
+    AUDIO_EXTENSIONS,
     DATA_DIR,
     SAMPLES_DIR,
     WAVETABLES_DIR,
@@ -17,6 +18,7 @@ from vibewhl.instruments._sample_index import (
 )
 
 __all__ = [
+    "AUDIO_EXTENSIONS",
     "DATA_DIR",
     "SAMPLES_DIR",
     "WAVETABLES_DIR",

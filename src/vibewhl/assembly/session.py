@@ -9518,24 +9518,27 @@ class Session:
                 else cfg.quality
             )
             eff_clip_guard = (
-                clip_guard
-                if cfg.clip_guard == "warn" and clip_guard != "warn"
-                else cfg.clip_guard
+                clip_guard if cfg.clip_guard is None else cfg.clip_guard
             )
             eff_dither = (
-                dither if cfg.dither == "auto" and dither != "auto" else cfg.dither
+                dither if cfg.dither is None else cfg.dither
             )
-            eff_seed = dither_seed if cfg.dither_seed is None else cfg.dither_seed
-            eff_codec = (
-                m4a_codec
-                if cfg.m4a_codec == "aac" and m4a_codec != "aac"
-                else cfg.m4a_codec
+            eff_seed = (
+                dither_seed
+                if cfg.dither_seed is None
+                or (cfg.dither_seed == 0 and dither_seed is not None and dither_seed != 0)
+                else cfg.dither_seed
             )
-            eff_max_peak = (
-                m4a_max_peak_dbfs
-                if cfg.m4a_max_peak_dbfs is None
-                else cfg.m4a_max_peak_dbfs
-            )
+            if fmt == ExportFormat.M4A:
+                eff_codec = m4a_codec if cfg.m4a_codec is None else cfg.m4a_codec
+                eff_max_peak = (
+                    m4a_max_peak_dbfs
+                    if cfg.m4a_max_peak_dbfs is None
+                    else cfg.m4a_max_peak_dbfs
+                )
+            else:
+                eff_codec = cfg.m4a_codec
+                eff_max_peak = cfg.m4a_max_peak_dbfs
             return replace(
                 cfg,
                 bit_depth=bit_depth,

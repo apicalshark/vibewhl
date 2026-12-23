@@ -2,8 +2,19 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
-from scipy import signal
+
+
+class _LazyScipySignal:
+    def __getattr__(self, name: str) -> Any:
+        from scipy import signal as _sig
+
+        return getattr(_sig, name)
+
+
+signal: Any = _LazyScipySignal()
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.fx.validation import (

@@ -14,7 +14,6 @@ from typing import Any
 
 import numpy as np
 import soxr
-from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import safe_lfilter, safe_sosfilt
@@ -308,6 +307,8 @@ def apply_tape_warmth(
 
     sat = oversampled_process(buf.data, _tape_sat, oversample=factor, frames_first=True)
     blended = (1.0 - 0.45 * w) * buf.data.astype(np.float64) + (0.45 * w) * sat.astype(np.float64)
+    from scipy import signal
+
     sos_lp = signal.butter(
         2, 15500.0 - 2000.0 * w, btype="lowpass", fs=SAMPLE_RATE, output="sos"
     )

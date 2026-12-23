@@ -542,10 +542,10 @@ def test_mid_side_property_validation_fluent_helpers_and_inspect() -> None:
     assert info["enabled"] is False
     assert info["mid_gain_db"] == pytest.approx(1.5)
     assert info["side_gain_db"] == pytest.approx(-2.0)
-    assert isinstance(info["mid_chain"], list)
-    assert isinstance(info["side_chain"], list)
-    assert info["mid_chain"][0]["name"] == "highpass"
-    assert info["side_chain"][0]["name"] == "gain"
+    assert info["mid_chain"]["type"] == "FXChain"
+    assert info["side_chain"]["type"] == "FXChain"
+    assert info["mid_chain"]["stages"][0]["name"] == "highpass"
+    assert info["side_chain"]["stages"][0]["name"] == "gain"
 
     buf = _stereo_noise(0.1, seed=13)
     assert np.array_equal(rack.process(buf).data, buf.data)

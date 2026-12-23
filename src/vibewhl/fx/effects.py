@@ -8,14 +8,27 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import numpy as np
-from scipy import signal
-from scipy.special import erf
+
+
+class _LazyScipySignal:
+    def __getattr__(self, name: str) -> Any:
+        from scipy import signal as _sig
+
+        return getattr(_sig, name)
+
+
+signal: Any = _LazyScipySignal()
+
+
+def erf(x: Any) -> Any:
+    from scipy.special import erf as _erf
+
+    return _erf(x)
 
 from vibewhl.core._biquad import _rbj_section_coeffs, coeffs_to_ba, rbj_biquad_coeffs
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import (
     _get_jit_kernel,
-    _rbj_section_coeffs,
     _timevarying_biquad_kernel,  # noqa: F401
     _timevarying_biquad_run,
     safe_lfilter,

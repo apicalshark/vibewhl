@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -15,7 +15,6 @@ from vibewhl.core.presets import (
     PitchBendSpec,
     Preset,
     PresetKind,
-    build_midi_fx_chain_from_preset,
     load_preset,
     notes_from_preset,
     pattern_from_preset,
@@ -91,6 +90,13 @@ __all__ = [
 
 
 _FALLBACK_PATH_KEYS: tuple[str, ...] = ("path", "sfz_path", "sf2_path", "source")
+
+
+def build_midi_fx_chain_from_preset(preset: Preset) -> Any:
+    """Instantiate a ``MidiFXChain`` from a ``kind='midi_fx_chain'`` Preset."""
+    from vibewhl.core.midi_fx import MidiFXChain
+
+    return MidiFXChain.from_preset(preset)
 
 
 def _looks_like_filesystem_path(source: str) -> bool:

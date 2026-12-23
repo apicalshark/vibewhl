@@ -13,7 +13,6 @@ from collections.abc import Sequence
 from typing import Any, Literal, overload
 
 import numpy as np
-import pyloudnorm as pyln
 import soxr
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
@@ -277,48 +276,7 @@ def _get_jit_kernel(fn: Any) -> Any:
     return compiled
 
 
-def rbj_section_coeffs(
-    fc_per_sample: np.ndarray, kind: int, q_val: float
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Vectorized RBJ coefficient arrays. kind: 0=LP2, 1=HP2, 2=BP2, 3=LP1, 4=HP1, 5=BRF2."""
-    fc = np.clip(np.asarray(fc_per_sample, dtype=np.float64), 20.0, SAMPLE_RATE * 0.45)
-    w0 = 2.0 * np.pi * fc / SAMPLE_RATE
-    cos_w0 = np.cos(w0)
-    if kind in (3, 4):  # first-order sections via bilinear transform (prewarped)
-        k = np.tan(w0 * 0.5)
-        denom = 1.0 + k
-        a1 = (k - 1.0) / denom
-        if kind == 3:
-            b0 = k / denom
-            b1 = b0.copy()
-        else:
-            b0 = 1.0 / denom
-            b1 = -b0
-        b2 = np.zeros_like(fc)
-        a2 = np.zeros_like(fc)
-        return b0, b1, b2, a1, a2
-    alpha = np.sin(w0) / (2.0 * max(0.05, float(q_val)))
-    a0 = 1.0 + alpha
-    a1 = (-2.0 * cos_w0) / a0
-    a2 = (1.0 - alpha) / a0
-    if kind == 0:
-        b0 = ((1.0 - cos_w0) * 0.5) / a0
-        b1 = (1.0 - cos_w0) / a0
-        b2 = b0
-    elif kind == 1:
-        b0 = ((1.0 + cos_w0) * 0.5) / a0
-        b1 = (-(1.0 + cos_w0)) / a0
-        b2 = b0
-    elif kind == 5:
-        b0 = 1.0 / a0
-        b1 = (-2.0 * cos_w0) / a0
-        b2 = b0
-    else:
-        b0 = alpha / a0
-        b1 = np.zeros_like(fc)
-        b2 = -alpha / a0
-    return b0, b1, b2, a1, a2
-
+from vibewhl.core._biquad import _rbj_section_coeffs as rbj_section_coeffs
 
 _rbj_section_coeffs = rbj_section_coeffs
 
@@ -365,13 +323,15 @@ _timevarying_biquad_run = timevarying_biquad_run
 
 
 def _measure_integrated_lufs(
-    candidate: AudioBuffer, meter: pyln.Meter | None = None
+    candidate: AudioBuffer, meter: Any | None = None
 ) -> float:
     """Integrated LUFS tolerant of short (<400 ms) and sub-gate (<-70 LUFS) audio."""
     peak = float(np.max(np.abs(candidate.data))) if candidate.num_samples else 0.0
     if peak <= 1e-12:
         return float("-inf")
     if meter is None:
+        import pyloudnorm as pyln
+
         meter = pyln.Meter(SAMPLE_RATE, filter_class="DeMan")
     frames = prepare_loudness_frames(candidate.to_frames_channels())
     val = float(meter.integrated_loudness(frames))

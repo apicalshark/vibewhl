@@ -23,6 +23,8 @@ from vibewhl.core.timeline import CCEvent, NoteEvent, NoteExpression, PitchBendE
 if TYPE_CHECKING:
     from vibewhl.core.midi_fx import MidiFXChain
 
+MACRO_NAMES: tuple[str, ...] = tuple(f"macro_{i}" for i in range(1, 9))
+
 PresetKind = Literal[
     "synth",
     "drum_kit",
@@ -321,7 +323,10 @@ def _build_midi_fx_chain_from_specs(
     *,
     seed: int = 0,
 ) -> MidiFXChain:
-    chain = MidiFXChain(seed=seed)
+    from vibewhl.core._hooks import load_attr
+
+    midi_fx_cls = load_attr("vibewhl.core.midi_fx", "MidiFXChain")
+    chain = midi_fx_cls(seed=seed)
     for stage in specs:
         stage_type = stage.type
         if (
@@ -366,13 +371,6 @@ def preset_from_midi_fx_chain(
 ) -> Preset:
     """Capture a ``MidiFXChain`` as a lossless, JSON round-trippable ``kind='midi_fx_chain'`` Preset."""
     return chain.to_preset(name=name, tags=tags)
-
-
-def build_midi_fx_chain_from_preset(preset: Preset) -> MidiFXChain:
-    """Instantiate a ``MidiFXChain`` from a ``kind='midi_fx_chain'`` Preset."""
-    return MidiFXChain.from_preset(preset)
-
-
 
 
 def preset_from_instrument(
@@ -437,6 +435,7 @@ _COMPAT_ASSEMBLY_EXPORTS: frozenset[str] = frozenset(
         "_fx_chain_to_specs",
         "build_fx_chain_from_preset",
         "build_instrument_from_preset",
+        "build_midi_fx_chain_from_preset",
         "fx_chain_to_specs",
         "preset_from_fx_chain",
     }

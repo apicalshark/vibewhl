@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated
 
 import numpy as np
-import pyloudnorm as pyln
 import soxr
 from pedalboard import (
     BrickwallLimiter,
