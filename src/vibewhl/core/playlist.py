@@ -498,9 +498,63 @@ class SectionsLane:
                 return s
         return None
 
+    def muted_intervals(
+        self,
+        start_beat: float | None = None,
+        end_beat: float | None = None,
+    ) -> list[tuple[float, float]]:
+        """Sorted, merged ``[lo, hi)`` beat intervals covered by muted sections."""
+        lo_bound = float("-inf") if start_beat is None else float(start_beat)
+        hi_bound = float("inf") if end_beat is None else float(end_beat)
+        if hi_bound <= lo_bound:
+            return []
+        raw: list[tuple[float, float]] = []
+        for s in self.sections:
+            if not s.mute:
+                continue
+            lo = max(float(s.start_beat), lo_bound)
+            hi = min(float(s.end_beat), hi_bound)
+            if hi > lo:
+                raw.append((lo, hi))
+        if not raw:
+            return []
+        raw.sort(key=lambda iv: (iv[0], iv[1]))
+        merged: list[tuple[float, float]] = [raw[0]]
+        for lo, hi in raw[1:]:
+            prev_lo, prev_hi = merged[-1]
+            if lo <= prev_hi + 1e-12:
+                merged[-1] = (prev_lo, max(prev_hi, hi))
+            else:
+                merged.append((lo, hi))
+        return merged
+
+    def active_spans(
+        self, start_beat: float, end_beat: float
+    ) -> list[tuple[float, float]]:
+        """Unmuted ``[lo, hi)`` sub-intervals of ``[start_beat, end_beat)``."""
+        lo, hi = float(start_beat), float(end_beat)
+        if hi <= lo:
+            return []
+        muted = self.muted_intervals(lo, hi)
+        if not muted:
+            return [(lo, hi)]
+        spans: list[tuple[float, float]] = []
+        cursor = lo
+        for m_lo, m_hi in muted:
+            if m_lo > cursor:
+                spans.append((cursor, m_lo))
+            cursor = max(cursor, m_hi)
+        if cursor < hi:
+            spans.append((cursor, hi))
+        return spans
+
+    def has_unmuted_overlap(self, start_beat: float, end_beat: float) -> bool:
+        """Return True if ``[start_beat, end_beat)`` has any non-empty unmuted span."""
+        return bool(self.active_spans(start_beat, end_beat))
+
     def is_muted_at(self, beat: float) -> bool:
-        sec = self.section_at(beat)
-        return bool(sec is not None and sec.mute)
+        b = float(beat)
+        return any(lo <= b < hi for lo, hi in self.muted_intervals())
 
 
 SectionLane = SectionsLane
@@ -738,6 +792,130 @@ def expand_pattern_clip(
             seed=effective_seed,
         )
     return out, cc, bends
+
+
+def filter_events_for_muted_sections(
+    notes: list[NoteEvent],
+    cc_events: list[CCEvent],
+    pitch_bends: list[PitchBendEvent],
+    sections: SectionsLane,
+) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
+    """Filter/truncate expanded MIDI events against muted intervals in ``sections``.
+
+    - Notes starting inside any muted interval ``[m_lo, m_hi)`` are dropped.
+    - Notes starting before a muted interval and extending past ``m_lo`` are
+      truncated cleanly at ``m_lo`` (non-mutating; expression curves cropped).
+    - CC and pitch-bend events inside any muted interval are dropped.
+    """
+    muted = sections.muted_intervals()
+    if not muted:
+        return notes, cc_events, pitch_bends
+
+    def _in_muted(beat: float) -> bool:
+        return any(m_lo <= beat < m_hi for m_lo, m_hi in muted)
+
+    out_notes: list[NoteEvent] = []
+    for n in notes:
+        ns = float(n.start_beat)
+        if _in_muted(ns):
+            continue
+        ne = ns + float(n.duration_beats)
+        trunc_end = ne
+        for m_lo, _m_hi in muted:
+            if ns < m_lo < trunc_end:
+                trunc_end = m_lo
+                break
+        if trunc_end < ne:
+            new_dur = trunc_end - ns
+            if new_dur <= 1e-12:
+                continue
+            update: dict[str, Any] = {"duration_beats": new_dur}
+            if n.expression is not None:
+                from vibewhl.core.timeline import NoteExpression
+
+                def _crop_curve(
+                    points: list[tuple[float, float]], curve_end: float
+                ) -> list[tuple[float, float]]:
+                    if not points:
+                        return []
+                    ordered = sorted((float(x), float(y)) for x, y in points)
+                    xs = np.asarray([x for x, _ in ordered])
+                    ys = np.asarray([y for _, y in ordered])
+                    inside = [(x, y) for x, y in ordered if 0.0 < x < curve_end]
+                    start_pt = (0.0, float(np.interp(0.0, xs, ys)))
+                    end_pt = (curve_end, float(np.interp(curve_end, xs, ys)))
+                    return [start_pt, *inside, end_pt]
+
+                update["expression"] = NoteExpression(
+                    pitch=_crop_curve(n.expression.pitch, new_dur),
+                    timbre=_crop_curve(n.expression.timbre, new_dur),
+                    pressure=_crop_curve(n.expression.pressure, new_dur),
+                )
+            out_notes.append(n.model_copy(deep=True, update=update))
+        else:
+            out_notes.append(n)
+
+    out_cc = [e for e in cc_events if not _in_muted(float(e.beat))]
+    out_bends = [e for e in pitch_bends if not _in_muted(float(e.beat))]
+    return out_notes, out_cc, out_bends
+
+
+def mask_audio_for_muted_sections(
+    seg: AudioBuffer,
+    *,
+    clip_start_beat: float,
+    sections: SectionsLane,
+    timeline: Timeline,
+    ramp_ms: float = 2.0,
+) -> AudioBuffer:
+    """Zero samples of ``seg`` falling in muted section intervals with anti-click ramps.
+
+    Samples inside muted intervals ``[s0, s1)`` are set strictly to ``0.0``.
+    Short raised-cosine ramps are applied on the unmuted side immediately before
+    ``s0`` (fade-out to 0) and immediately after ``s1`` (fade-in from 0).
+    """
+    n_samples = seg.num_samples
+    if n_samples <= 0:
+        return seg
+    muted = sections.muted_intervals()
+    if not muted:
+        return seg
+
+    clip_start_sample = timeline.beats_to_samples(float(clip_start_beat))
+    raw_intervals: list[tuple[int, int]] = []
+    for m_lo, m_hi in muted:
+        s0 = max(0, timeline.beats_to_samples(m_lo) - clip_start_sample)
+        s1 = min(n_samples, timeline.beats_to_samples(m_hi) - clip_start_sample)
+        if s1 > s0:
+            raw_intervals.append((s0, s1))
+    if not raw_intervals:
+        return seg
+
+    raw_intervals.sort()
+    merged: list[tuple[int, int]] = [raw_intervals[0]]
+    for s0, s1 in raw_intervals[1:]:
+        prev_s0, prev_s1 = merged[-1]
+        if s0 <= prev_s1:
+            merged[-1] = (prev_s0, max(prev_s1, s1))
+        else:
+            merged.append((s0, s1))
+
+    ramp_samples = max(1, round(float(ramp_ms) * SAMPLE_RATE / 1000.0))
+    mask = np.ones(n_samples, dtype=np.float32)
+    for s0, s1 in merged:
+        mask[s0:s1] = 0.0
+        if s0 > 0:
+            r_out = min(ramp_samples, s0)
+            t_out = np.arange(1, r_out + 1, dtype=np.float64) / float(r_out)
+            ramp_out = (0.5 + 0.5 * np.cos(np.pi * t_out)).astype(np.float32)
+            mask[s0 - r_out : s0] = np.minimum(mask[s0 - r_out : s0], ramp_out)
+        if s1 < n_samples:
+            r_in = min(ramp_samples, n_samples - s1)
+            t_in = np.arange(r_in, dtype=np.float64) / float(r_in)
+            ramp_in = (0.5 - 0.5 * np.cos(np.pi * t_in)).astype(np.float32)
+            mask[s1 : s1 + r_in] = np.minimum(mask[s1 : s1 + r_in], ramp_in)
+
+    return AudioBuffer((seg.data * mask[np.newaxis, :]).astype(np.float32, copy=False))
 
 
 def render_instrument_notes(
@@ -1190,7 +1368,7 @@ class Playlist:
         return self.sections.mute_section(name, mute=mute)  # type: ignore[attr-defined]
 
     def remove_section(self, name: str, *, remove_clips: bool = False) -> Section:
-        """Remove and return the named Section; optionally drop clips/chords in its beat range."""
+        """Remove and return the named Section; optionally drop clips/chords/key markers in its beat range."""
         sec = self.sections.remove_section(name)  # type: ignore[attr-defined]
         if remove_clips:
             lo, hi = float(sec.start_beat), float(sec.end_beat)
@@ -1199,6 +1377,10 @@ class Playlist:
             chord_lane: ChordLane = self.chord_lane  # type: ignore[assignment]
             chord_lane.blocks = [
                 b for b in chord_lane.blocks if not (lo <= b.start_beat < hi)
+            ]
+            key_map: KeyMap = self.key_map  # type: ignore[assignment]
+            key_map.markers = [
+                m for m in key_map.markers if not (lo <= float(m.start_beat) < hi)
             ]
         return sec
 
@@ -1501,12 +1683,20 @@ class Playlist:
         ]
         buf = AudioBuffer.silence(total_samples)
         for clip in use:
-            if clip.mute or self.sections.is_muted_at(float(clip.start_beat)):  # type: ignore[attr-defined]
+            if clip.mute:
+                continue
+            clip_start = float(clip.start_beat)
+            clip_end = float(clip.end_beat_for(timeline))
+            if not self.sections.has_unmuted_overlap(clip_start, clip_end):  # type: ignore[attr-defined]
                 continue
             seg = clip.render_segment(timeline)
-            buf = buf.mix(
-                seg, offset_samples=timeline.beats_to_samples(float(clip.start_beat))
+            seg = mask_audio_for_muted_sections(
+                seg,
+                clip_start_beat=clip_start,
+                sections=self.sections,  # type: ignore[arg-type]
+                timeline=timeline,
             )
+            buf = buf.mix(seg, offset_samples=timeline.beats_to_samples(clip_start))
         return buf.pad_or_trim(total_samples)
 
 
