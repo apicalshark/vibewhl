@@ -8,11 +8,13 @@ import numpy as np
 import pytest
 from scipy import signal
 
+from vibewhl.core.automation import AutomationLane, apply_width_curve
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.session import Session
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.master import (
     MASTER_LOOKS,
+    MasterPipeline,
     _apply_3band_mbc,
     _apply_master_look,
     _measure_integrated_lufs,
@@ -298,3 +300,199 @@ def test_session_render_post_master_fx_preserves_lufs_ceiling_and_single_look(
     assert abs(lufs - (-10.5)) <= 0.15, f"Post-master LUFS drifted: {lufs:.2f} LUFS"
     assert tp_8x <= -1.0, f"Post-master 8x true peak exceeded ceiling: {tp_8x:.2f} dBTP"
     assert look_calls == 1, f"MasterLook was applied {look_calls} times instead of once"
+
+
+def _sub_bass_width_ratio(buf: AudioBuffer, cutoff_hz: float = 120.0) -> float:
+    """Measure side/mid RMS ratio of energy below ``cutoff_hz``."""
+    sos_lp = signal.butter(4, cutoff_hz, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+    low = signal.sosfiltfilt(sos_lp, buf.data.astype(np.float64), axis=1)
+    # Trim filter edge transients
+    edge = min(2048, low.shape[1] // 8)
+    seg = low[:, edge:-edge] if edge > 0 else low
+    mid = 0.5 * (seg[0] + seg[1])
+    side = 0.5 * (seg[0] - seg[1])
+    mid_rms = float(np.sqrt(np.mean(mid**2))) + 1e-12
+    side_rms = float(np.sqrt(np.mean(side**2)))
+    return side_rms / mid_rms
+
+
+def _rich_stereo_mix(duration_sec: float = 2.5) -> AudioBuffer:
+    """Stereo mix with phase-offset sub-bass (55 Hz) plus mids and highs."""
+    n = round(duration_sec * SAMPLE_RATE)
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    l_ch = (
+        0.24 * np.sin(2.0 * np.pi * 55.0 * t)
+        + 0.14 * np.sin(2.0 * np.pi * 220.0 * t)
+        + 0.12 * np.sin(2.0 * np.pi * 1200.0 * t)
+        + 0.08 * np.sin(2.0 * np.pi * 4500.0 * t)
+    ).astype(np.float32)
+    r_ch = (
+        0.24 * np.sin(2.0 * np.pi * 55.0 * t + 0.5)
+        + 0.14 * np.sin(2.0 * np.pi * 220.0 * t + 0.4)
+        + 0.12 * np.sin(2.0 * np.pi * 1450.0 * t)
+        + 0.08 * np.sin(2.0 * np.pi * 4800.0 * t)
+    ).astype(np.float32)
+    return AudioBuffer(np.vstack([l_ch, r_ch]))
+
+
+def test_apply_width_curve_mono_below_hz_keeps_sub_bass_mono_and_widens_highs() -> None:
+    """apply_width_curve(..., mono_below_hz=120.0) keeps 60 Hz mono while widening 1 kHz."""
+    n = 2 * SAMPLE_RATE
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    l_ch = 0.25 * np.sin(2.0 * np.pi * 60.0 * t) + 0.15 * np.sin(2.0 * np.pi * 1000.0 * t)
+    r_ch = 0.25 * np.sin(2.0 * np.pi * 60.0 * t + 0.8) + 0.15 * np.sin(
+        2.0 * np.pi * 1000.0 * t + 0.8
+    )
+    buf = AudioBuffer(np.vstack([l_ch, r_ch]).astype(np.float32))
+    curve = np.linspace(1.0, 1.8, n, dtype=np.float64)
+
+    wide_broadband = apply_width_curve(buf, curve)
+    wide_mono_sub = apply_width_curve(buf, curve, mono_below_hz=120.0)
+
+    # Examine second half where curve is ~1.4..1.8
+    half = n // 2
+    side_in_60 = _tone_rms_at_freq(0.5 * (buf.data[0, half:] - buf.data[1, half:]), 60.0)
+    side_bb_60 = _tone_rms_at_freq(
+        0.5 * (wide_broadband.data[0, half:] - wide_broadband.data[1, half:]), 60.0
+    )
+    side_ms_60 = _tone_rms_at_freq(
+        0.5 * (wide_mono_sub.data[0, half:] - wide_mono_sub.data[1, half:]), 60.0
+    )
+    side_in_1k = _tone_rms_at_freq(0.5 * (buf.data[0, half:] - buf.data[1, half:]), 1000.0)
+    side_ms_1k = _tone_rms_at_freq(
+        0.5 * (wide_mono_sub.data[0, half:] - wide_mono_sub.data[1, half:]), 1000.0
+    )
+
+    assert side_bb_60 > side_in_60 * 1.4
+    assert side_ms_60 < side_in_60 * 0.1
+    assert side_ms_1k > side_in_1k * 1.4
+
+
+@pytest.mark.parametrize(
+    ("master_width", "master_gain_db", "post_fx_factory"),
+    [
+        (1.25, 2.0, lambda: None),
+        (1.5, 3.0, lambda: FXChain().gain(2.0)),
+    ],
+    ids=["width_1.25_gain_2db", "width_1.5_gain_3db_post_2db"],
+)
+def test_master_pipeline_direct_without_session_enforces_lufs_ceiling_and_sub_bass_mono(
+    master_width: float,
+    master_gain_db: float,
+    post_fx_factory,
+) -> None:
+    """MasterPipeline directly enforces +-0.15 LU, <= ceiling 8x VHQ TP, and 120 Hz mono bass."""
+    raw = _rich_stereo_mix(2.5)
+    raw_sub_width = _sub_bass_width_ratio(raw)
+    assert raw_sub_width > 0.2
+
+    pipeline = MasterPipeline(
+        target_lufs=-10.5,
+        ceiling_dbtp=-1.0,
+        master_width=master_width,
+        master_gain_db=master_gain_db,
+        post_master_fx=post_fx_factory(),
+    )
+    mastered, verified_tp = pipeline.process_with_true_peak(raw)
+
+    lufs = _measure_integrated_lufs(mastered)
+    tp_8x = measure_true_peak_dbtp(mastered, oversample=8, quality="VHQ")
+    sub_width = _sub_bass_width_ratio(mastered)
+
+    assert abs(lufs - (-10.5)) <= 0.15, f"LUFS drifted: {lufs:.2f} LUFS"
+    assert tp_8x <= -1.0, f"8x VHQ true peak exceeded ceiling: {tp_8x:.3f} dBTP"
+    assert verified_tp is None
+    assert sub_width < raw_sub_width * 0.25, (
+        f"Sub-bass width below 120 Hz widened: {sub_width:.4f} vs raw {raw_sub_width:.4f}"
+    )
+
+
+def test_master_pipeline_preserves_hard_cut_silence_and_single_master_look(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MasterPipeline runs MasterLook once and restores exact digital silence after hard_cut."""
+    import vibewhl.fx.master as master_mod
+
+    look_calls = 0
+    orig_apply_look = master_mod._apply_master_look
+
+    def _counting_apply_look(buf: AudioBuffer, look):
+        nonlocal look_calls
+        look_calls += 1
+        return orig_apply_look(buf, look)
+
+    monkeypatch.setattr(master_mod, "_apply_master_look", _counting_apply_look)
+
+    raw = _rich_stereo_mix(2.5)
+    cut_sec = 1.2
+    fade_ms = 10.0
+    pipeline = MasterPipeline(
+        target_lufs=-10.5,
+        ceiling_dbtp=-1.0,
+        master_look="warm_tape",
+        master_width=1.35,
+        master_gain_db=2.5,
+        post_master_fx=FXChain().hard_cut(cut_sec=cut_sec, fade_ms=fade_ms),
+    )
+    out = pipeline.process(raw)
+
+    cut_idx = round(cut_sec * SAMPLE_RATE) + round((fade_ms / 1000.0) * SAMPLE_RATE)
+    assert np.all(out.data[:, cut_idx:] == 0.0)
+    assert measure_true_peak_dbtp(out, oversample=8, quality="VHQ") <= -1.0
+    assert look_calls == 1
+
+
+def test_master_pipeline_bypass_mastering_skips_master_bus() -> None:
+    """MasterPipeline(bypass_mastering=True) skips master_bus and re-limiting."""
+    raw = _rich_stereo_mix(1.0)
+
+    def _fail_master_bus(*args, **kwargs):
+        raise AssertionError("master_bus_fn must not run when bypass_mastering=True")
+
+    pipeline = MasterPipeline(
+        master_gain_db=3.0,
+        bypass_mastering=True,
+    )
+    out, tp = pipeline.process_with_true_peak(raw, master_bus_fn=_fail_master_bus)
+
+    assert tp is None
+    expected = raw.apply_gain_db(3.0)
+    assert np.allclose(out.data, expected.data, atol=1e-6)
+
+
+def test_session_render_master_width_and_gain_enforces_lufs_ceiling_and_sub_bass_mono(
+    tmp_path: Path,
+) -> None:
+    """Session.render enforces +-0.15 LU, <= ceiling 8x VHQ TP, and 120 Hz mono bass on static and automated width."""
+    raw = _rich_stereo_mix(2.0)
+    raw_sub_width = _sub_bass_width_ratio(raw)
+
+    # 1. Static master_width=1.5 + master_gain_db=3.0 + +2 dB post_master_fx
+    sess_static = Session(bpm=120.0, bars=1.0, master_width=1.5, master_gain_db=3.0)
+    sess_static.add_track("mix", raw)
+    bundle_static = sess_static.render(
+        tmp_path / "static",
+        target_lufs=-10.5,
+        ceiling_dbtp=-1.0,
+        post_master_fx=FXChain().gain(2.0),
+    )
+    assert abs(_measure_integrated_lufs(bundle_static.mix) - (-10.5)) <= 0.15
+    assert measure_true_peak_dbtp(bundle_static.mix, oversample=8, quality="VHQ") <= -1.0
+    assert _sub_bass_width_ratio(bundle_static.mix) < raw_sub_width * 0.25
+
+    # 2. Automated master.width ramp (1.0 -> 1.8)
+    sess_mod = Session(bpm=120.0, bars=1.0)
+    sess_mod.add_track("mix", raw)
+    sess_mod.add_modulation(
+        "master.width",
+        AutomationLane.from_pairs([(0.0, 1.0), (4.0, 1.8)]),
+        mode="replace",
+    )
+    bundle_mod = sess_mod.render(
+        tmp_path / "mod",
+        target_lufs=-10.5,
+        ceiling_dbtp=-1.0,
+    )
+    assert abs(_measure_integrated_lufs(bundle_mod.mix) - (-10.5)) <= 0.15
+    assert measure_true_peak_dbtp(bundle_mod.mix, oversample=8, quality="VHQ") <= -1.0
+    assert _sub_bass_width_ratio(bundle_mod.mix) < raw_sub_width * 0.25

@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from vibewhl.fx.master import (
         MASTER_LOOKS,
         MasterLook,
+        MasterPipeline,
         build_master_chain,
         build_master_look_chain,
         master_bus,
@@ -128,6 +129,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     'windowed_fx': 'vibewhl.fx.effects',
     'MASTER_LOOKS': 'vibewhl.fx.master',
     'MasterLook': 'vibewhl.fx.master',
+    'MasterPipeline': 'vibewhl.fx.master',
     'build_master_chain': 'vibewhl.fx.master',
     'build_master_look_chain': 'vibewhl.fx.master',
     'master_bus': 'vibewhl.fx.master',
@@ -175,6 +177,7 @@ __all__ = [
     'FXStageDescriptor',
     'FrequencySplitFX',
     'MasterLook',
+    'MasterPipeline',
     'MidSideFX',
     'MidiFXChain',
     'MidiFXStage',

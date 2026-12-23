@@ -89,10 +89,8 @@ from vibewhl.fx.chain import _PARAM_ALIASES, FXChain, FXStage, ParallelFX
 from vibewhl.fx.effects import dynamic_eq
 from vibewhl.fx.master import (
     MasterLook,
-    _master_bus_with_true_peak,
-    _measure_integrated_lufs,
+    MasterPipeline,
     master_bus,
-    measure_true_peak_dbtp,
     resolve_master_look,
 )
 from vibewhl.fx.routing import multiband_sidechain_duck, sidechain_duck
@@ -6113,6 +6111,7 @@ class Session:
         window_total_samples: int,
         needed_tracks: set[str],
         needed_buses: set[str],
+        post_master_fx: FXChain | None = None,
     ) -> ModulationRoute | None:
         """Return a windowed copy of ``route`` if its target is active, else ``None``."""
         if not route.enabled:
@@ -6122,6 +6121,7 @@ class Session:
                 route.target,
                 default_owner_kind=ctx_kind,
                 default_owner=ctx_owner,
+                post_master_fx=post_master_fx,
             )
         except ValueError:
             return None
@@ -6210,6 +6210,7 @@ class Session:
         needed_tracks: set[str],
         needed_buses: set[str],
         clear_solo: bool,
+        post_master_fx: FXChain | None = None,
     ) -> Session:
         """Build a non-destructive windowed Session for ``[render_start_beat, render_end_beat)``."""
         win_bpm, win_tempo_points = self._rebase_tempo_points(
@@ -6247,13 +6248,14 @@ class Session:
                                 clip.target,
                                 default_owner_kind="track",
                                 default_owner=tname,
+                                post_master_fx=post_master_fx,
                             )
                         except ValueError:
                             continue
                         if (
                             (okind == "track" and owner in needed_tracks)
                             or (okind == "bus" and owner in needed_buses)
-                            or okind == "master"
+                            or okind in ("master", "post_master")
                         ):
                             selected_clips.append(clip)
                 elif tname in needed_tracks:
@@ -6305,6 +6307,7 @@ class Session:
                     window_total_samples=window_total_samples,
                     needed_tracks=needed_tracks,
                     needed_buses=needed_buses,
+                    post_master_fx=post_master_fx,
                 )
                 if wr is not None:
                     t_mods.append(wr)
@@ -6360,6 +6363,7 @@ class Session:
                     window_total_samples=window_total_samples,
                     needed_tracks=needed_tracks,
                     needed_buses=needed_buses,
+                    post_master_fx=post_master_fx,
                 )
                 if wr is not None:
                     b_mods.append(wr)
@@ -6408,6 +6412,7 @@ class Session:
                 window_total_samples=window_total_samples,
                 needed_tracks=needed_tracks,
                 needed_buses=needed_buses,
+                post_master_fx=post_master_fx,
             )
             if wr is not None:
                 win_session_mods.append(wr)
@@ -6454,6 +6459,9 @@ class Session:
                     )
             win_meter_map = MeterMap(changes=tuple(shifted_changes))
 
+        effective_post = (
+            post_master_fx if post_master_fx is not None else self.post_master_fx
+        )
         win_session = Session(
             bpm=win_bpm,
             bars=win_bars,
@@ -6465,8 +6473,10 @@ class Session:
             buses=win_buses,
             sidechains=win_sidechains,
             master_fx=self.master_fx,
+            master_gain_db=self.master_gain_db,
+            master_width=self.master_width,
             modulations=win_session_mods,
-            post_master_fx=self.post_master_fx,
+            post_master_fx=effective_post,
             playlist=sliced_pl,
         )
 
@@ -6480,7 +6490,9 @@ class Session:
                 ]
                 if not lane.points:
                     continue
-                _, _, cat, _ = win_session._resolve_target(ac.target.strip())
+                _, _, cat, _ = win_session._resolve_target(
+                    ac.target.strip(), post_master_fx=effective_post
+                )
                 clip_mode: Literal["add", "replace"] = (
                     "add" if cat in ("gain_db", "fader_db") else "replace"
                 )
@@ -6501,6 +6513,20 @@ class Session:
 
         return win_session
 
+    @staticmethod
+    def _slice_preview_curve(
+        curve: np.ndarray | None, start: int, length: int
+    ) -> np.ndarray | None:
+        if curve is None:
+            return None
+        arr = np.asarray(curve, dtype=np.float64).reshape(-1)
+        if arr.size == 0 or length <= 0:
+            return arr[:0]
+        end = start + length
+        if arr.size < end:
+            arr = np.pad(arr, (0, end - arr.size), mode="edge")
+        return arr[start:end].copy()
+
     def render_preview(
         self,
         *,
@@ -6513,7 +6539,8 @@ class Session:
         out_path: str | Path | None = None,
         target_lufs: float = -10.5,
         ceiling_dbtp: float = -1.0,
-        master_look: str | None = None,
+        master_look: str | MasterLook | FXChain | None = None,
+        master_chain: FXChain | None = None,
         post_master_fx: FXChain | None = None,
     ) -> PreviewResult:
         """Render a fast windowed preview with optional pre-roll and track subsetting.
@@ -6529,16 +6556,29 @@ class Session:
         trigger tracks are never mixed into the output.
 
         Skips ``master_bus()`` by default (``master=False``) and writes nothing
-        to disk by default (``out_path=None``). When ``out_path`` is set, writes
-        only that single WAV file atomically without touching ``stems/``,
-        ``bus_stems/``, or ``mix.wav``.
+        to disk by default (``out_path=None``). When ``master=True``, runs the
+        same :class:`MasterPipeline` as :meth:`render` (including
+        ``master_look`` / ``master_chain``, session master strip settings and
+        window-sliced master modulations, ``post_master_fx``, and 8x ``VHQ``
+        true-peak/LUFS re-limiting). When ``out_path`` is set, writes only that
+        single WAV file atomically without touching ``stems/``, ``bus_stems/``,
+        or ``mix.wav``.
         """
         preroll = float(preroll_beats)
         if preroll < 0.0:
             raise ValueError(
                 f"render_preview() preroll_beats must be >= 0, got {preroll}"
             )
-        resolved_look = resolve_master_look(master_look) if master else None
+        effective_post = (
+            post_master_fx if post_master_fx is not None else self.post_master_fx
+        )
+        if master:
+            if master_chain is not None and master_look is not None:
+                raise ValueError(
+                    "Pass either 'master_look' or 'master_chain', not both"
+                )
+            if not isinstance(master_look, FXChain):
+                resolve_master_look(master_look)
         tl_orig = self.timeline
         self._bus_order(tl_orig)
 
@@ -6571,13 +6611,21 @@ class Session:
                 needed_tracks=needed_tracks,
                 needed_buses=needed_buses,
                 clear_solo=tracks is not None,
+                post_master_fx=effective_post,
             )
             tl_win = win_session.timeline
-            win_bus_order = win_session._bus_order(tl_win)
+            win_mod_entries = win_session._collect_modulation_entries(
+                tl_win, post_master_fx=effective_post
+            )
+            win_bus_order = win_session._bus_order(tl_win, entries=win_mod_entries)
+            captured_curves: dict[str, Any] = {}
             mix_raw, _, _ = win_session._render_mix_graph(
                 tl_win,
                 window_total_samples,
                 bus_order=win_bus_order,
+                mod_entries=win_mod_entries,
+                post_master_fx=effective_post,
+                out_curves=captured_curves,
                 audible_tracks=audible_tracks,
                 needed_tracks=needed_tracks,
                 audible_buses=audible_buses,
@@ -6590,17 +6638,41 @@ class Session:
             ).pad_or_trim(target_samples)
 
             if master:
-                preview_audio = master_bus(
-                    trimmed,
-                    target_lufs=target_lufs,
-                    ceiling_dbtp=ceiling_dbtp,
-                    look=resolved_look,
+                param_curves: dict[tuple[Any, ...], np.ndarray] = captured_curves.get(
+                    "param", {}
                 )
-                effective_post = (
-                    post_master_fx
-                    if post_master_fx is not None
-                    else self.post_master_fx
+                fx_curves: dict[tuple[str, str, int], dict[str, np.ndarray]] = (
+                    captured_curves.get("fx", {})
                 )
+                width_curve = self._slice_preview_curve(
+                    param_curves.get(("master", "master", "width", None)),
+                    preroll_samples,
+                    target_samples,
+                )
+                gain_db_curve = self._slice_preview_curve(
+                    param_curves.get(("master", "master", "gain_db", None)),
+                    preroll_samples,
+                    target_samples,
+                )
+                raw_post_curves = self._fx_curves_for(
+                    fx_curves, "post_master", "post_master"
+                )
+                post_fx_curves: dict[int, dict[str, np.ndarray]] | None = None
+                if raw_post_curves:
+                    post_fx_curves = {
+                        stage_idx: {
+                            pname: sliced
+                            for pname, pcurve in stage_map.items()
+                            if (
+                                sliced := self._slice_preview_curve(
+                                    pcurve, preroll_samples, target_samples
+                                )
+                            )
+                            is not None
+                        }
+                        for stage_idx, stage_map in raw_post_curves.items()
+                    }
+                tl_post: Timeline | None = None
                 if effective_post is not None:
                     post_bpm, post_tp = self._rebase_tempo_points(
                         req_start_beat, req_end_beat
@@ -6610,15 +6682,26 @@ class Session:
                         beats_per_bar=self.beats_per_bar,
                         tempo_points=post_tp,
                     )
-                    preview_audio = effective_post.process(
-                        preview_audio, timeline=tl_post
-                    ).pad_or_trim(target_samples)
-                    post_peak = measure_true_peak_dbtp(preview_audio)
-                    if post_peak > ceiling_dbtp:
-                        attenuation = 10.0 ** ((ceiling_dbtp - post_peak) / 20.0)
-                        preview_audio = AudioBuffer(
-                            (preview_audio.data * attenuation).astype(np.float32)
-                        )
+                pipeline = MasterPipeline(
+                    target_lufs=target_lufs,
+                    ceiling_dbtp=ceiling_dbtp,
+                    master_look=master_look,
+                    master_chain=master_chain,
+                    master_width=self.master_width,
+                    master_gain_db=self.master_gain_db,
+                    post_master_fx=effective_post,
+                )
+                custom_master_bus = (
+                    master_bus if master_bus is not _DEFAULT_MASTER_BUS else None
+                )
+                preview_audio = pipeline.process(
+                    trimmed,
+                    width_curve=width_curve,
+                    gain_db_curve=gain_db_curve,
+                    post_fx_curves=post_fx_curves,
+                    timeline=tl_post,
+                    master_bus_fn=custom_master_bus,
+                )
             else:
                 preview_audio = trimmed
 
@@ -6848,106 +6931,30 @@ class Session:
             captured_curves.get("fx", {})
         )
 
-        # 5b. Iterative LUFS & 8x True-Peak Mastering
-        master_true_peak: float | None = None
-        if bypass_mastering:
-            mix_mastered = mix_raw
-        elif master_bus is _DEFAULT_MASTER_BUS:
-            mix_mastered, master_true_peak = _master_bus_with_true_peak(
-                mix_raw,
-                target_lufs=target_lufs,
-                ceiling_dbtp=ceiling_dbtp,
-                look=resolved_look,
-                master_chain=effective_master_chain,
-            )
-        elif effective_master_chain is not None:
-            mix_mastered = master_bus(
-                mix_raw,
-                target_lufs=target_lufs,
-                ceiling_dbtp=ceiling_dbtp,
-                look=resolved_look,
-                master_chain=effective_master_chain,
-            )
-        else:
-            mix_mastered = master_bus(
-                mix_raw,
-                target_lufs=target_lufs,
-                ceiling_dbtp=ceiling_dbtp,
-                look=resolved_look,
-            )
-
-        # Master strip width/gain modulation + optional post_master_fx with modulation
-        master_strip_modified = False
-        post_modified = False
-        master_w_curve = param_curves.get(("master", "master", "width", None))
-        if master_w_curve is not None:
-            mix_mastered = apply_width_curve(mix_mastered, master_w_curve)
-            master_strip_modified = True
-            post_modified = True
-        elif abs(float(self.master_width) - 1.0) > 1e-6:
-            mix_mastered = mix_mastered.apply_width(self.master_width)
-            master_strip_modified = True
-            post_modified = True
-
-        master_g_curve = param_curves.get(("master", "master", "gain_db", None))
-        if master_g_curve is not None:
-            mix_mastered = apply_gain_db_curve(mix_mastered, master_g_curve)
-            master_strip_modified = True
-            post_modified = True
-        elif abs(float(self.master_gain_db)) > 1e-12:
-            mix_mastered = mix_mastered.apply_gain_db(self.master_gain_db)
-            master_strip_modified = True
-            post_modified = True
-
-        if effective_post is not None:
-            mix_mastered = effective_post.process(
-                mix_mastered,
-                param_curves=self._fx_curves_for(
-                    fx_curves, "post_master", "post_master"
-                ),
-                timeline=tl,
-            ).pad_or_trim(total)
-            post_modified = True
-
-        if post_modified:
-            master_true_peak = None
-            if not bypass_mastering:
-                if effective_post is not None and not master_strip_modified:
-                    nonzero_frames = np.flatnonzero(
-                        np.any(mix_mastered.data != 0.0, axis=0)
-                    )
-                    tail_start = (
-                        int(nonzero_frames[-1]) + 1 if nonzero_frames.size > 0 else 0
-                    )
-                    if tail_start > 0:
-                        post_peak = measure_true_peak_dbtp(
-                            mix_mastered, oversample=8, quality="VHQ"
-                        )
-                        post_lufs = _measure_integrated_lufs(mix_mastered)
-                        needs_relimit = post_peak > ceiling_dbtp or (
-                            np.isfinite(post_lufs)
-                            and abs(post_lufs - target_lufs) > 0.15
-                        )
-                        if needs_relimit:
-                            mix_mastered = master_bus(
-                                mix_mastered,
-                                target_lufs=target_lufs,
-                                ceiling_dbtp=ceiling_dbtp,
-                                look=None,
-                            ).pad_or_trim(total)
-                            if tail_start < total:
-                                mix_mastered.data[:, tail_start:] = 0.0
-                else:
-                    post_peak = measure_true_peak_dbtp(
-                        mix_mastered, oversample=4, quality="VHQ"
-                    )
-                    if post_peak > ceiling_dbtp:
-                        attenuation = 10.0 ** (
-                            ((ceiling_dbtp - 0.02) - post_peak) / 20.0
-                        )
-                        mix_mastered = AudioBuffer(
-                            (mix_mastered.data * attenuation).astype(np.float32)
-                        )
+        # 5b. Iterative LUFS & 8x True-Peak Mastering + Master Strip + Post-Master FX
+        pipeline = MasterPipeline(
+            target_lufs=target_lufs,
+            ceiling_dbtp=ceiling_dbtp,
+            master_look=resolved_look,
+            master_chain=effective_master_chain,
+            master_width=self.master_width,
+            master_gain_db=self.master_gain_db,
+            post_master_fx=effective_post,
+            bypass_mastering=bypass_mastering,
+        )
+        custom_master_bus = (
+            master_bus if master_bus is not _DEFAULT_MASTER_BUS else None
+        )
+        mix_mastered, master_true_peak = pipeline.process_with_true_peak(
+            mix_raw,
+            width_curve=param_curves.get(("master", "master", "width", None)),
+            gain_db_curve=param_curves.get(("master", "master", "gain_db", None)),
+            post_fx_curves=self._fx_curves_for(
+                fx_curves, "post_master", "post_master"
+            ),
+            timeline=tl,
+            master_bus_fn=custom_master_bus,
+        )
 
         # Stage track stems, optional bus stems, mix outputs, and optional
         # report.json concurrently after mastering and post-master checks

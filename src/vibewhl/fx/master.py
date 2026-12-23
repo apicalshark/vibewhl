@@ -22,12 +22,16 @@ from pedalboard import (
 )
 from scipy import signal
 
+from vibewhl.core.automation import apply_gain_db_curve, apply_width_curve
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
 from vibewhl.fx._pedalboard import run_pedalboard
 from vibewhl.fx.oversample import oversampled_process, validate_oversample
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from vibewhl.core.timeline import Timeline
     from vibewhl.fx.chain import FXChain, FXStage
 
 logger = logging.getLogger(__name__)
@@ -938,3 +942,177 @@ def master_bus(
         master_chain=master_chain,
     )
     return mastered
+
+
+@dataclass(frozen=True)
+class MasterPipeline:
+    """Shared mastering pipeline used by ``Session.render`` and ``Session.render_preview``.
+
+    Executes pre-limiter ``master_look`` / ``master_chain`` processing via
+    :func:`master_bus`, master strip width (with 120 Hz LR4 mono sub-bass
+    protection) and gain, optional ``post_master_fx``, and final 8x ``VHQ``
+    true-peak and integrated LUFS verification/re-limiting (ADR 0003) while
+    preserving exact digital silence past trailing ``hard_cut`` zeros.
+    """
+
+    target_lufs: float = -10.5
+    ceiling_dbtp: float = -1.0
+    tolerance_lufs: float = 0.15
+    max_iters: int = 16
+    master_look: str | MasterLook | FXChain | None = None
+    master_chain: FXChain | None = None
+    master_width: float = 1.0
+    master_gain_db: float = 0.0
+    mono_below_hz: float | None = 120.0
+    post_master_fx: FXChain | None = None
+    bypass_mastering: bool = False
+
+    def process_with_true_peak(
+        self,
+        buf: AudioBuffer,
+        *,
+        width_curve: np.ndarray | None = None,
+        gain_db_curve: np.ndarray | None = None,
+        post_fx_curves: dict[int, dict[str, np.ndarray]] | None = None,
+        timeline: Timeline | None = None,
+        master_bus_fn: Callable[..., AudioBuffer] | None = None,
+    ) -> tuple[AudioBuffer, float | None]:
+        """Run the full mastering pipeline and return ``(audio, verified_8x_true_peak)``."""
+        from vibewhl.fx.chain import FXChain
+
+        resolved_look: MasterLook | None = None
+        effective_master_chain: FXChain | None = None
+        if not self.bypass_mastering:
+            if self.master_chain is not None and self.master_look is not None:
+                raise ValueError(
+                    "Pass either 'master_look' or 'master_chain', not both"
+                )
+            if isinstance(self.master_look, FXChain):
+                effective_master_chain = self.master_look
+            else:
+                resolved_look = resolve_master_look(self.master_look)
+                effective_master_chain = self.master_chain
+
+        total = buf.num_samples
+        if total == 0:
+            return AudioBuffer.silence(0), None
+
+        master_true_peak: float | None = None
+        use_default_master = master_bus_fn is None or master_bus_fn is master_bus
+        if self.bypass_mastering:
+            work = buf
+        elif use_default_master:
+            work, master_true_peak = _master_bus_with_true_peak(
+                buf,
+                target_lufs=self.target_lufs,
+                ceiling_dbtp=self.ceiling_dbtp,
+                tolerance_lufs=self.tolerance_lufs,
+                max_iters=self.max_iters,
+                look=resolved_look,
+                master_chain=effective_master_chain,
+            )
+        elif effective_master_chain is not None:
+            work = master_bus_fn(
+                buf,
+                target_lufs=self.target_lufs,
+                ceiling_dbtp=self.ceiling_dbtp,
+                look=resolved_look,
+                master_chain=effective_master_chain,
+            )
+        else:
+            work = master_bus_fn(
+                buf,
+                target_lufs=self.target_lufs,
+                ceiling_dbtp=self.ceiling_dbtp,
+                look=resolved_look,
+            )
+
+        post_modified = False
+        if width_curve is not None:
+            work = apply_width_curve(
+                work, width_curve, mono_below_hz=self.mono_below_hz
+            )
+            post_modified = True
+        elif abs(float(self.master_width) - 1.0) > 1e-6:
+            work = work.apply_width(
+                self.master_width, mono_below_hz=self.mono_below_hz
+            )
+            post_modified = True
+
+        if gain_db_curve is not None:
+            work = apply_gain_db_curve(work, gain_db_curve)
+            post_modified = True
+        elif abs(float(self.master_gain_db)) > 1e-12:
+            work = work.apply_gain_db(self.master_gain_db)
+            post_modified = True
+
+        if self.post_master_fx is not None:
+            work = self.post_master_fx.process(
+                work,
+                param_curves=post_fx_curves,
+                timeline=timeline,
+            ).pad_or_trim(total)
+            post_modified = True
+
+        if post_modified:
+            master_true_peak = None
+            if not self.bypass_mastering:
+                nonzero_frames = np.flatnonzero(np.any(work.data != 0.0, axis=0))
+                tail_start = (
+                    int(nonzero_frames[-1]) + 1 if nonzero_frames.size > 0 else 0
+                )
+                if tail_start > 0:
+                    post_peak = measure_true_peak_dbtp(
+                        work, oversample=8, quality="VHQ"
+                    )
+                    post_lufs = _measure_integrated_lufs(work)
+                    needs_relimit = post_peak > self.ceiling_dbtp or (
+                        np.isfinite(post_lufs)
+                        and abs(post_lufs - self.target_lufs) > self.tolerance_lufs
+                    )
+                    if needs_relimit:
+                        if use_default_master:
+                            work, _ = _master_bus_with_true_peak(
+                                work,
+                                target_lufs=self.target_lufs,
+                                ceiling_dbtp=self.ceiling_dbtp,
+                                tolerance_lufs=self.tolerance_lufs,
+                                max_iters=self.max_iters,
+                                look=None,
+                                master_chain=None,
+                            )
+                            work = work.pad_or_trim(total)
+                            if tail_start < total:
+                                work.data[:, tail_start:] = 0.0
+                        else:
+                            work = master_bus_fn(
+                                work,
+                                target_lufs=self.target_lufs,
+                                ceiling_dbtp=self.ceiling_dbtp,
+                                look=None,
+                            ).pad_or_trim(total)
+                            if tail_start < total:
+                                work.data[:, tail_start:] = 0.0
+
+        return work, master_true_peak
+
+    def process(
+        self,
+        buf: AudioBuffer,
+        *,
+        width_curve: np.ndarray | None = None,
+        gain_db_curve: np.ndarray | None = None,
+        post_fx_curves: dict[int, dict[str, np.ndarray]] | None = None,
+        timeline: Timeline | None = None,
+        master_bus_fn: Callable[..., AudioBuffer] | None = None,
+    ) -> AudioBuffer:
+        """Run the full mastering pipeline and return the mastered :class:`AudioBuffer`."""
+        mastered, _ = self.process_with_true_peak(
+            buf,
+            width_curve=width_curve,
+            gain_db_curve=gain_db_curve,
+            post_fx_curves=post_fx_curves,
+            timeline=timeline,
+            master_bus_fn=master_bus_fn,
+        )
+        return mastered
