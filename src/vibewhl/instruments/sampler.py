@@ -151,16 +151,18 @@ def _loop_with_crossfade(
     src_len = src.shape[1]
     if src_len == 0 or target_len <= 0:
         return np.zeros((2, max(0, target_len)), dtype=np.float32)
-    if target_len <= src_len:
-        return src[:, :target_len].copy()
 
     ls = max(0, min(int(loop_start), src_len - 2))
     le_raw = src_len if loop_end is None or loop_end <= ls else int(loop_end)
     le = max(ls + 2, min(le_raw, src_len))
+    if target_len <= le:
+        return src[:, :target_len].copy()
+
     loop_seg = src[:, ls:le]
     loop_len = loop_seg.shape[1]
 
-    xf = max(0, min(int(crossfade_samples), loop_len // 2))
+    max_xf = loop_len // 4 if loop_len >= 8 else loop_len // 2
+    xf = max(0, min(int(crossfade_samples), max_xf))
     out = np.zeros((2, target_len), dtype=np.float32)
     head = min(le, target_len)
     out[:, :head] = src[:, :head]
@@ -192,6 +194,54 @@ def _loop_with_crossfade(
     return out
 
 
+def _eval_note_expression_curve(
+    points: Sequence[tuple[float, float]] | None,
+    note_start_beat: float,
+    start_idx: int,
+    voice_len: int,
+    tl: Timeline,
+    *,
+    clip_range: tuple[float, float] | None = None,
+) -> np.ndarray | None:
+    """Interpolate a per-note `(beat_offset, value)` expression curve over `[0, voice_len)`."""
+    if not points or voice_len <= 0:
+        return None
+    sorted_pts = sorted(points, key=lambda pt: pt[0])
+    xs = np.array(
+        [tl.beats_to_samples(note_start_beat + float(b_off)) - start_idx for b_off, _ in sorted_pts],
+        dtype=np.float64,
+    )
+    ys = np.array([float(val) for _, val in sorted_pts], dtype=np.float64)
+    if clip_range is not None:
+        ys = np.clip(ys, clip_range[0], clip_range[1])
+    idx = np.arange(voice_len, dtype=np.float64)
+    return np.interp(idx, xs, ys).astype(np.float32)
+
+
+def _cc10_to_pan(cc10_seg: np.ndarray) -> np.ndarray:
+    """Map normalized MIDI CC10 (`0..1`, center `64/127`) to `[-1.0, 1.0]` stereo pan."""
+    return np.clip((cc10_seg.astype(np.float32) * 127.0 - 64.0) / 63.0, -1.0, 1.0)
+
+
+def _apply_equal_power_pan(voice: np.ndarray, pan: float | np.ndarray) -> None:
+    """Apply constant-power stereo panning in-place to `(2, N)` float32 `voice`."""
+    if isinstance(pan, np.ndarray):
+        p_norm = np.clip(pan, -1.0, 1.0).astype(np.float32, copy=False)
+        if float(np.max(np.abs(p_norm))) <= 1e-3:
+            return
+        angle = (p_norm + 1.0) * (np.pi / 4.0)
+        sqrt2 = np.float32(math.sqrt(2.0))
+        voice[0] *= np.cos(angle) * sqrt2
+        voice[1] *= np.sin(angle) * sqrt2
+    else:
+        if abs(pan) <= 1e-3:
+            return
+        p_norm_f = float(np.clip(pan, -1.0, 1.0))
+        angle_f = (p_norm_f + 1.0) * (np.pi / 4.0)
+        voice[0] *= float(np.cos(angle_f)) * math.sqrt(2.0)
+        voice[1] *= float(np.sin(angle_f)) * math.sqrt(2.0)
+
+
 def _pitch_resample_stereo(stereo: np.ndarray, semitones: float) -> np.ndarray:
     """Resample `(2, N)` float32 stereo audio by `semitones` using soxr VHQ float rates."""
     if abs(semitones) < 1e-4 or stereo.shape[1] == 0:
@@ -218,16 +268,23 @@ def _apply_voice_filter(
     flt_sustain: float,
     flt_release_s: float,
     cc74_seg: np.ndarray | None,
+    timbre_seg: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Apply optional multi-mode filter with filter ADSR envelope and CC74 modulation."""
+    """Apply optional multi-mode filter with filter ADSR envelope, CC74, and per-note timbre modulation."""
     has_env = abs(flt_env_amount) > 1e-4
     has_cc74 = cc74_seg is not None
-    if cutoff_hz is None and not has_env and not has_cc74:
+    has_timbre = timbre_seg is not None
+    if cutoff_hz is None and not has_env and not has_cc74 and not has_timbre:
         return voice
 
     voice_len = voice.shape[1]
-    base_fc = float(cutoff_hz) if cutoff_hz is not None else 18000.0
-    fc_curve = np.full(voice_len, base_fc, dtype=np.float64)
+    if cutoff_hz is None and has_timbre and timbre_seg is not None and not has_env:
+        fc_curve = 250.0 * np.power(18000.0 / 250.0, np.clip(timbre_seg.astype(np.float64), 0.0, 1.0))
+    else:
+        base_fc = float(cutoff_hz) if cutoff_hz is not None else 18000.0
+        fc_curve = np.full(voice_len, base_fc, dtype=np.float64)
+        if has_timbre and timbre_seg is not None:
+            fc_curve = fc_curve * np.power(2.0, (np.clip(timbre_seg.astype(np.float64), 0.0, 1.0) - 0.5) * 4.0)
 
     if has_env:
         flt_env = _adsr_envelope(
@@ -308,6 +365,9 @@ class SampleInstrument(ExpressiveInstrumentMixin):
         loop_start: int | None = None,
         loop_end: int | None = None,
         loop_crossfade_ms: Annotated[float, Param(min=0.0, unit="ms", description="Loop boundary crossfade duration")] = 10.0,
+        loop_crossfade_samples: Annotated[
+            int | None, Param(min=0, unit="samples", description="Optional loop crossfade length in samples (overrides loop_crossfade_ms)")
+        ] = None,
         attack_s: Annotated[float, Param(min=0.0, unit="s", description="Envelope attack time")] = 0.003,
         decay_s: Annotated[float, Param(min=0.0, unit="s", description="Envelope decay time")] = 0.1,
         sustain: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Envelope sustain level")] = 1.0,
@@ -337,6 +397,9 @@ class SampleInstrument(ExpressiveInstrumentMixin):
         self.loop_start = int(loop_start) if loop_start is not None else None
         self.loop_end = int(loop_end) if loop_end is not None else None
         self.loop_crossfade_ms = max(0.0, float(loop_crossfade_ms))
+        self.loop_crossfade_samples: int | None = (
+            max(0, int(loop_crossfade_samples)) if loop_crossfade_samples is not None else None
+        )
         self.attack_s = float(attack_s)
         self.decay_s = float(decay_s)
         self.sustain = float(sustain)
@@ -406,6 +469,8 @@ class SampleInstrument(ExpressiveInstrumentMixin):
             params["loop_end"] = self.loop_end
         if abs(self.loop_crossfade_ms - 10.0) > 1e-6:
             params["loop_crossfade_ms"] = self.loop_crossfade_ms
+        if self.loop_crossfade_samples is not None:
+            params["loop_crossfade_samples"] = self.loop_crossfade_samples
         if self.filter_type != "lpf_2p":
             params["filter_type"] = self.filter_type
         if self.cutoff_hz is not None:
@@ -485,11 +550,35 @@ class SampleInstrument(ExpressiveInstrumentMixin):
         sus_full = auto.get("sustain")
         rel_full = auto.get("release_s")
 
-        # Per-channel CC11, CC74, CC64, and pitch-bend caches
+        # Per-channel CC7, CC10, CC11, CC74, CC64, and pitch-bend caches
+        cc7_by_channel: dict[int, np.ndarray | None] = {}
+        cc10_by_channel: dict[int, np.ndarray | None] = {}
         cc11_by_channel: dict[int, np.ndarray | None] = {}
         cc74_by_channel: dict[int, np.ndarray | None] = {}
         sustain_by_channel: dict[int, tuple[list[int], list[int]]] = {}
         pb_by_channel: dict[int, tuple[np.ndarray | None, float]] = {}
+
+        def _get_cc7(channel: int) -> np.ndarray | None:
+            if not cc_events:
+                return None
+            if channel not in cc7_by_channel:
+                ch_ev = [c for c in cc_events if c.controller == 7 and int(c.channel) == channel]
+                cc7_by_channel[channel] = (
+                    _build_cc_curve(ch_ev, 7, 100, tl, total_samples) if ch_ev else None
+                )
+            return cc7_by_channel[channel]
+
+        def _get_cc10(channel: int) -> np.ndarray | None:
+            if not cc_events:
+                return None
+            if channel not in cc10_by_channel:
+                ch_ev = [c for c in cc_events if c.controller == 10 and int(c.channel) == channel]
+                cc10_by_channel[channel] = (
+                    _build_cc_curve(ch_ev, 10, 64, tl, total_samples, hold_default_before_first=True)
+                    if ch_ev
+                    else None
+                )
+            return cc10_by_channel[channel]
 
         def _get_cc11(channel: int) -> np.ndarray | None:
             if not cc_events:
@@ -540,7 +629,11 @@ class SampleInstrument(ExpressiveInstrumentMixin):
 
         out = np.zeros((2, total_samples), dtype=np.float32)
         pitch_cache: dict[float, np.ndarray] = {}
-        xf_samples_base = round(self.loop_crossfade_ms * 0.001 * SAMPLE_RATE)
+        xf_samples_base = (
+            self.loop_crossfade_samples
+            if self.loop_crossfade_samples is not None
+            else round(self.loop_crossfade_ms * 0.001 * SAMPLE_RATE)
+        )
 
         for note in notes:
             start_idx = tl.beats_to_samples(note.start_beat)
@@ -575,11 +668,18 @@ class SampleInstrument(ExpressiveInstrumentMixin):
             rel_n = round(rel_s * SAMPLE_RATE)
 
             pb_curve, pb_min_ratio = _get_pb(ch)
+            expr = note.expression
+            expr_pitch_pts = expr.pitch if expr is not None and expr.pitch else None
+            eff_min_ratio = pb_min_ratio
+            if expr_pitch_pts:
+                min_expr_cents = min(float(c) for _, c in expr_pitch_pts)
+                eff_min_ratio = min(eff_min_ratio, float(2.0 ** (min_expr_cents / 1200.0)))
+
             max_frames = total_samples - start_idx
             if self.one_shot:
                 voice_len = (
-                    min(max_frames, math.ceil(src_len / max(1e-6, pb_min_ratio)) + 2)
-                    if pb_curve is not None
+                    min(max_frames, math.ceil(src_len / max(1e-6, eff_min_ratio)) + 2)
+                    if (pb_curve is not None or expr_pitch_pts)
                     else min(src_len, max_frames)
                 )
             else:
@@ -587,7 +687,17 @@ class SampleInstrument(ExpressiveInstrumentMixin):
             if voice_len <= 0:
                 continue
 
-            pb_seg = pb_curve[start_idx : start_idx + voice_len] if pb_curve is not None else None
+            pb_seg: np.ndarray | None = (
+                pb_curve[start_idx : start_idx + voice_len].copy() if pb_curve is not None else None
+            )
+            if expr_pitch_pts:
+                expr_pitch_cents = _eval_note_expression_curve(
+                    expr_pitch_pts, note.start_beat, start_idx, voice_len, tl
+                )
+                if expr_pitch_cents is not None:
+                    expr_semis = expr_pitch_cents / np.float32(100.0)
+                    pb_seg = expr_semis if pb_seg is None else (pb_seg + expr_semis)
+
             has_pb = pb_seg is not None and pb_seg.size > 0 and float(np.max(np.abs(pb_seg))) > 1e-4
 
             need_src_len = voice_len
@@ -595,16 +705,20 @@ class SampleInstrument(ExpressiveInstrumentMixin):
                 pb_ratios = np.power(2.0, pb_seg.astype(np.float64) / 12.0)
                 need_src_len = max(voice_len, math.ceil(float(np.sum(pb_ratios))) + 4)
 
-            if self.loop and need_src_len > src_len:
+            if self.loop:
                 ls = round(self.loop_start / ratio) if self.loop_start is not None else 0
                 le = round(self.loop_end / ratio) if self.loop_end is not None else None
-                src_ready = _loop_with_crossfade(
-                    src,
-                    need_src_len,
-                    loop_start=ls,
-                    loop_end=le,
-                    crossfade_samples=xf_samples_base,
-                )
+                eff_le = src_len if le is None or le <= ls else min(le, src_len)
+                if need_src_len > eff_le:
+                    src_ready = _loop_with_crossfade(
+                        src,
+                        need_src_len,
+                        loop_start=ls,
+                        loop_end=le,
+                        crossfade_samples=xf_samples_base,
+                    )
+                else:
+                    src_ready = src
             else:
                 src_ready = src
 
@@ -634,6 +748,13 @@ class SampleInstrument(ExpressiveInstrumentMixin):
             elif voice_len < src_len:
                 _apply_declick_fadeout(voice)
 
+            timbre_seg = (
+                _eval_note_expression_curve(
+                    expr.timbre, note.start_beat, start_idx, voice_len, tl, clip_range=(0.0, 1.0)
+                )
+                if expr is not None and expr.timbre
+                else None
+            )
             cc74_full = _get_cc74(ch)
             voice = _apply_voice_filter(
                 voice,
@@ -647,18 +768,34 @@ class SampleInstrument(ExpressiveInstrumentMixin):
                 flt_sustain=self.flt_sustain,
                 flt_release_s=self.flt_release_s,
                 cc74_seg=cc74_full[start_idx : start_idx + voice_len] if cc74_full is not None else None,
+                timbre_seg=timbre_seg,
             )
 
             vel_gain = float(np.clip(note.velocity, 1, 127)) / 127.0
             voice *= vel_gain
+            if expr is not None and expr.pressure:
+                pres_seg = _eval_note_expression_curve(
+                    expr.pressure, note.start_beat, start_idx, voice_len, tl, clip_range=(0.0, 1.0)
+                )
+                if pres_seg is not None:
+                    voice *= pres_seg[np.newaxis, :]
+            cc7_full = _get_cc7(ch)
+            if cc7_full is not None:
+                voice *= cc7_full[start_idx : start_idx + voice_len][np.newaxis, :]
             cc11_full = _get_cc11(ch)
             if cc11_full is not None:
                 voice *= cc11_full[start_idx : start_idx + voice_len][np.newaxis, :]
-            if abs(note.pan) > 1e-3:
-                p_norm = float(np.clip(note.pan, -1.0, 1.0))
-                angle = (p_norm + 1.0) * (np.pi / 4.0)
-                voice[0] *= float(np.cos(angle)) * math.sqrt(2.0)
-                voice[1] *= float(np.sin(angle)) * math.sqrt(2.0)
+
+            cc10_full = _get_cc10(ch)
+            if cc10_full is not None:
+                pan_curve = np.clip(
+                    float(note.pan) + _cc10_to_pan(cc10_full[start_idx : start_idx + voice_len]),
+                    -1.0,
+                    1.0,
+                )
+                _apply_equal_power_pan(voice, pan_curve)
+            else:
+                _apply_equal_power_pan(voice, float(note.pan))
 
             out[:, start_idx : start_idx + voice_len] += voice
 
@@ -932,17 +1069,21 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
                     pb_ratios = np.power(2.0, pb_seg.astype(np.float64) / 12.0)
                     need_src_len = max(voice_len, math.ceil(float(np.sum(pb_ratios))) + 4)
 
-                if zone.loop and need_src_len > src_len:
+                if zone.loop:
                     ls = round(zone.loop_start / ratio) if zone.loop_start is not None else 0
                     le = round(zone.loop_end / ratio) if zone.loop_end is not None else None
-                    xf_n = round(zone.loop_crossfade_ms * 0.001 * SAMPLE_RATE)
-                    src_ready = _loop_with_crossfade(
-                        src,
-                        need_src_len,
-                        loop_start=ls,
-                        loop_end=le,
-                        crossfade_samples=xf_n,
-                    )
+                    eff_le = src_len if le is None or le <= ls else min(le, src_len)
+                    if need_src_len > eff_le:
+                        xf_n = round(zone.loop_crossfade_ms * 0.001 * SAMPLE_RATE)
+                        src_ready = _loop_with_crossfade(
+                            src,
+                            need_src_len,
+                            loop_start=ls,
+                            loop_end=le,
+                            crossfade_samples=xf_n,
+                        )
+                    else:
+                        src_ready = src
                 else:
                     src_ready = src
 
@@ -1005,6 +1146,15 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
         return AudioBuffer(out)
 
 
+@dataclass
+class SliceConfig:
+    """Per-slice gain, pan, and pitch tuning overrides for `BeatSlicer`."""
+
+    gain_db: float = 0.0
+    pan: float = 0.0
+    tune_semitones: float = 0.0
+
+
 class BeatSlicer(ExpressiveInstrumentMixin):
     """Transient or grid-based audio beat slicer with one-shot mode, choke groups, and per-slice FX."""
 
@@ -1020,7 +1170,9 @@ class BeatSlicer(ExpressiveInstrumentMixin):
         one_shot: bool = False,
         choke_groups: dict[int, Sequence[int]] | None = None,
         choke_fade_ms: Annotated[float, Param(min=0.5, unit="ms", description="Choke fade-out duration")] = 4.0,
+        exclusive: bool = False,
         slice_fx: dict[int, Any] | None = None,
+        slice_configs: Mapping[int, SliceConfig | Mapping[str, float]] | None = None,
     ) -> None:
         self.source: str | None = str(source) if isinstance(source, (str, Path)) else None
         self.num_slices: int | None = int(num_slices) if num_slices is not None else None
@@ -1035,7 +1187,23 @@ class BeatSlicer(ExpressiveInstrumentMixin):
             else {}
         )
         self.choke_fade_ms: float = max(0.5, float(choke_fade_ms))
+        self.exclusive: bool = bool(exclusive)
         self.slice_fx: dict[int, Any] = {int(k): v for k, v in (slice_fx or {}).items()}
+        self.slice_configs: dict[int, SliceConfig] = {}
+        if slice_configs:
+            for k, cfg in slice_configs.items():
+                if isinstance(cfg, SliceConfig):
+                    self.slice_configs[int(k)] = SliceConfig(
+                        gain_db=float(cfg.gain_db),
+                        pan=float(np.clip(cfg.pan, -1.0, 1.0)),
+                        tune_semitones=float(cfg.tune_semitones),
+                    )
+                else:
+                    self.slice_configs[int(k)] = SliceConfig(
+                        gain_db=float(cfg.get("gain_db", 0.0)),
+                        pan=float(np.clip(cfg.get("pan", 0.0), -1.0, 1.0)),
+                        tune_semitones=float(cfg.get("tune_semitones", 0.0)),
+                    )
         self.slices: list[AudioBuffer] = self._build_slices(self.num_slices, self.fade_ms)
 
     @classmethod
@@ -1075,6 +1243,17 @@ class BeatSlicer(ExpressiveInstrumentMixin):
             }
         if abs(self.choke_fade_ms - 4.0) > 1e-6:
             params["choke_fade_ms"] = self.choke_fade_ms
+        if self.exclusive:
+            params["exclusive"] = True
+        if self.slice_configs:
+            params["slice_configs"] = {
+                str(k): {
+                    "gain_db": cfg.gain_db,
+                    "pan": cfg.pan,
+                    "tune_semitones": cfg.tune_semitones,
+                }
+                for k, cfg in sorted(self.slice_configs.items())
+            }
         return Preset(
             name=name or Path(self.source).stem,
             kind="beat_slicer",
@@ -1101,11 +1280,40 @@ class BeatSlicer(ExpressiveInstrumentMixin):
             slicer_params["choke_groups"] = {
                 int(k): [int(t) for t in v] for k, v in slicer_params["choke_groups"].items()
             }
+        if isinstance(slicer_params.get("slice_configs"), Mapping):
+            slicer_params["slice_configs"] = {
+                int(k): v for k, v in slicer_params["slice_configs"].items()
+            }
         return cls(source, **slicer_params)
 
     def set_choke_group(self, trigger_note: int, target_notes: Sequence[int]) -> BeatSlicer:
         """Configure `trigger_note` (MIDI note) to cleanly choke `target_notes` on hit."""
         self.choke_groups[int(trigger_note)] = [int(n) for n in target_notes]
+        return self
+
+    def set_slice(
+        self,
+        slice_index: int,
+        *,
+        gain_db: float | None = None,
+        pan: float | None = None,
+        tune_semitones: float | None = None,
+        fx: Any | None = None,
+    ) -> BeatSlicer:
+        """Configure per-slice `gain_db`, `pan`, `tune_semitones`, and optional `fx` for `slice_index` (0-based)."""
+        idx = int(slice_index)
+        cfg = self.slice_configs.get(idx)
+        if cfg is None:
+            cfg = SliceConfig()
+            self.slice_configs[idx] = cfg
+        if gain_db is not None:
+            cfg.gain_db = float(gain_db)
+        if pan is not None:
+            cfg.pan = float(np.clip(pan, -1.0, 1.0))
+        if tune_semitones is not None:
+            cfg.tune_semitones = float(tune_semitones)
+        if fx is not None:
+            self.set_slice_fx(idx, fx)
         return self
 
     def set_slice_fx(self, slice_index: int, fx: Any | None) -> BeatSlicer:
@@ -1203,9 +1411,18 @@ class BeatSlicer(ExpressiveInstrumentMixin):
                     pb_by_ch[ch] = None
 
         sustain_by_ch: dict[int, tuple[list[int], list[int]]] = {}
+        cc10_by_ch: dict[int, np.ndarray | None] = {}
         if cc_events:
             for ch in {int(n.channel) for n in notes}:
                 sustain_by_ch[ch] = self._extract_sustain_windows(cc_events, tl, channel=ch)
+                ch_cc10 = [c for c in cc_events if int(c.controller) == 10 and int(c.channel) == ch]
+                cc10_by_ch[ch] = (
+                    self._build_cc_curve(
+                        ch_cc10, 10, 64, tl, total_samples, channel=ch, hold_default_before_first=True
+                    )
+                    if ch_cc10
+                    else None
+                )
 
         sorted_notes = sorted(notes, key=lambda n: n.start_beat)
         present_pitches = {int(n.pitch) for n in sorted_notes}
@@ -1249,13 +1466,17 @@ class BeatSlicer(ExpressiveInstrumentMixin):
                         still_active.append(voice)
                 scheduled = still_active
 
-            # Choke target ringing slices
+            idx = pitch - self.base_note
+            valid_slice = 0 <= idx < len(self.slices)
+
+            # Choke target ringing slices (explicit choke_groups or exclusive mono-slice mode)
             choke_targets = self.choke_groups.get(pitch)
-            if choke_targets and scheduled:
-                target_set = set(choke_targets)
+            choke_all = self.exclusive and valid_slice
+            if (choke_targets or choke_all) and scheduled:
+                target_set = set(choke_targets) if choke_targets else set()
                 for voice in scheduled:
                     v_pitch, v_start, v_seg = voice
-                    if v_pitch in target_set and v_start < start_idx:
+                    if (choke_all or v_pitch in target_set) and v_start < start_idx:
                         v_end = v_start + v_seg.shape[1]
                         if v_end > start_idx:
                             cut_offset = start_idx - v_start
@@ -1270,13 +1491,43 @@ class BeatSlicer(ExpressiveInstrumentMixin):
                             if cut_offset + f_len < v_seg.shape[1]:
                                 voice[2] = v_seg[:, : cut_offset + f_len]
 
-            idx = pitch - self.base_note
-            if not (0 <= idx < len(self.slices)):
+            if not valid_slice:
                 continue
             sl = _get_slice(idx)
+            slice_cfg = self.slice_configs.get(idx)
             ch = int(note.channel)
+
+            tuning_semis = self._resolve_semitone_offset(
+                note.pitch, note.pitch, note.fine_pitch_cents, tuning
+            )
+            if slice_cfg is not None:
+                tuning_semis += slice_cfg.tune_semitones
+            pb_curve = pb_by_ch.get(ch)
+            expr = note.expression
+            expr_pitch_pts = expr.pitch if expr is not None and expr.pitch else None
+            has_pitch_mod = (
+                abs(tuning_semis) > 1e-4
+                or pb_curve is not None
+                or pitch_auto is not None
+                or bool(expr_pitch_pts)
+            )
+
             if self.one_shot:
-                max_len = min(sl.num_samples, total_samples - start_idx)
+                if has_pitch_mod:
+                    min_semis = tuning_semis
+                    if pb_curve is not None and start_idx < pb_curve.size:
+                        min_semis += float(np.min(pb_curve[start_idx:]))
+                    if pitch_auto is not None and start_idx < pitch_auto.size:
+                        min_semis += float(np.min(pitch_auto[start_idx:]))
+                    if expr_pitch_pts:
+                        min_semis += min(float(c) for _, c in expr_pitch_pts) / 100.0
+                    min_ratio = float(2.0 ** (min(0.0, min_semis) / 12.0))
+                    max_len = min(
+                        math.ceil(sl.num_samples / max(1e-6, min_ratio)) + 2,
+                        total_samples - start_idx,
+                    )
+                else:
+                    max_len = min(sl.num_samples, total_samples - start_idx)
             else:
                 dur_n = tl.note_duration_samples(note)
                 if ch in sustain_by_ch:
@@ -1289,20 +1540,18 @@ class BeatSlicer(ExpressiveInstrumentMixin):
             if max_len <= 0:
                 continue
 
-            tuning_semis = self._resolve_semitone_offset(
-                note.pitch, note.pitch, note.fine_pitch_cents, tuning
-            )
-            pb_curve = pb_by_ch.get(ch)
-            has_pitch_mod = (
-                abs(tuning_semis) > 1e-4 or pb_curve is not None or pitch_auto is not None
-            )
-
             if has_pitch_mod:
                 shift_curve = np.full(max_len, tuning_semis, dtype=np.float32)
                 if pb_curve is not None:
                     shift_curve += pb_curve[start_idx : start_idx + max_len]
                 if pitch_auto is not None:
                     shift_curve += pitch_auto[start_idx : start_idx + max_len]
+                if expr_pitch_pts:
+                    expr_cents = _eval_note_expression_curve(
+                        expr_pitch_pts, note.start_beat, start_idx, max_len, tl
+                    )
+                    if expr_cents is not None:
+                        shift_curve += expr_cents / np.float32(100.0)
                 seg = self._apply_pitch_bend_resample(sl.data, shift_curve, max_len)
                 seg_len = seg.shape[1]
             else:
@@ -1311,17 +1560,51 @@ class BeatSlicer(ExpressiveInstrumentMixin):
 
             if seg_len <= 0:
                 continue
-            if seg_len < sl.num_samples and not has_pitch_mod:
+            if (seg_len < sl.num_samples and not has_pitch_mod) or (
+                not self.one_shot and has_pitch_mod and seg_len == max_len
+            ):
                 _apply_declick_fadeout(seg, max_fade=self._fade_n)
-            vel_gain = float(np.clip(note.velocity, 1, 127)) / 127.0
-            seg *= vel_gain
-            if abs(note.pan) > 1e-3:
-                p_norm = float(np.clip(note.pan, -1.0, 1.0))
-                angle = (p_norm + 1.0) * (np.pi / 4.0)
-                seg[0] *= float(np.cos(angle)) * math.sqrt(2.0)
-                seg[1] *= float(np.sin(angle)) * math.sqrt(2.0)
 
-            if pitch in chokable_pitches:
+            if expr is not None and expr.timbre:
+                timbre_seg = _eval_note_expression_curve(
+                    expr.timbre, note.start_beat, start_idx, seg_len, tl, clip_range=(0.0, 1.0)
+                )
+                if timbre_seg is not None:
+                    fc_curve = 250.0 * np.power(
+                        18000.0 / 250.0, np.clip(timbre_seg.astype(np.float64), 0.0, 1.0)
+                    )
+                    seg = _apply_sfz_filter(
+                        seg,
+                        fil_type="lpf_2p",
+                        cutoff_hz=float(fc_curve[0]),
+                        resonance_db=0.0,
+                        cutoff_curve_hz=fc_curve,
+                    )
+
+            vel_gain = float(np.clip(note.velocity, 1, 127)) / 127.0
+            if slice_cfg is not None and abs(slice_cfg.gain_db) > 1e-6:
+                vel_gain *= float(10.0 ** (slice_cfg.gain_db / 20.0))
+            seg *= vel_gain
+            if expr is not None and expr.pressure:
+                pres_seg = _eval_note_expression_curve(
+                    expr.pressure, note.start_beat, start_idx, seg_len, tl, clip_range=(0.0, 1.0)
+                )
+                if pres_seg is not None:
+                    seg *= pres_seg[np.newaxis, :]
+
+            base_pan = float(note.pan) + (slice_cfg.pan if slice_cfg is not None else 0.0)
+            cc10_full = cc10_by_ch.get(ch)
+            if cc10_full is not None:
+                pan_curve = np.clip(
+                    base_pan + _cc10_to_pan(cc10_full[start_idx : start_idx + seg_len]),
+                    -1.0,
+                    1.0,
+                )
+                _apply_equal_power_pan(seg, pan_curve)
+            else:
+                _apply_equal_power_pan(seg, float(np.clip(base_pan, -1.0, 1.0)))
+
+            if self.exclusive or pitch in chokable_pitches:
                 scheduled.append([pitch, start_idx, seg])
             else:
                 out[:, start_idx : start_idx + seg_len] += seg
