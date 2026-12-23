@@ -9,13 +9,19 @@ from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 
-import librosa
+import librosa  # noqa: F401  # ADR 0005: loaded after vibewhl.__init__ imports dawdreamer
 import numpy as np
 import soxr
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
+from vibewhl.core.warp import (
+    detect_onsets_cached,
+    pitch_shift_buffer,
+    time_stretch_buffer,
+    validate_warp_mode,
+)
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
 from vibewhl.instruments.protocol import (
     ChannelMidiCache,
@@ -39,16 +45,11 @@ def reverse_buffer(buf: AudioBuffer) -> AudioBuffer:
     return buf.reverse()
 
 
-def time_stretch(buf: AudioBuffer, rate: float) -> AudioBuffer:
+def time_stretch(
+    buf: AudioBuffer, rate: float, *, mode: str = "complex"
+) -> AudioBuffer:
     """Pitch-preserving time stretch (`rate > 1.0` speeds up, `rate < 1.0` slows down)."""
-    if rate <= 0.0:
-        raise ValueError(f"rate must be > 0, got {rate}")
-    if buf.num_samples == 0 or abs(rate - 1.0) < 1e-4:
-        return AudioBuffer(buf.data.copy())
-    left = librosa.effects.time_stretch(buf.data[0].astype(np.float32), rate=float(rate))
-    right = librosa.effects.time_stretch(buf.data[1].astype(np.float32), rate=float(rate))
-    length = min(len(left), len(right))
-    return AudioBuffer(np.vstack([left[:length], right[:length]]).astype(np.float32))
+    return time_stretch_buffer(buf, rate, mode=mode)
 
 
 def _resolve_audio_source(
@@ -508,6 +509,9 @@ class SampleInstrument(ExpressiveInstrumentMixin):
         flt_decay_s: float | None = None,
         flt_sustain: float | None = None,
         flt_release_s: float | None = None,
+        preserve_duration: bool = False,
+        formant_shift: float | None = None,
+        warp_mode: str = "complex",
     ) -> None:
         buf = _resolve_audio_source(source)
         self.source: str | None = str(source) if isinstance(source, (str, Path)) else None
@@ -540,6 +544,11 @@ class SampleInstrument(ExpressiveInstrumentMixin):
         self.flt_decay_s = self.decay_s if flt_decay_s is None else float(flt_decay_s)
         self.flt_sustain = self.sustain if flt_sustain is None else float(flt_sustain)
         self.flt_release_s = self.release_s if flt_release_s is None else float(flt_release_s)
+        self.preserve_duration = bool(preserve_duration)
+        self.formant_shift: float | None = (
+            float(formant_shift) if formant_shift is not None else None
+        )
+        self.warp_mode: str = validate_warp_mode(warp_mode)
 
     @classmethod
     def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
@@ -606,6 +615,12 @@ class SampleInstrument(ExpressiveInstrumentMixin):
             params["resonance_db"] = self.resonance_db
         if abs(self.flt_env_amount) > 1e-6:
             params["flt_env_amount"] = self.flt_env_amount
+        if self.preserve_duration:
+            params["preserve_duration"] = True
+        if self.formant_shift is not None:
+            params["formant_shift"] = self.formant_shift
+        if self.warp_mode != "complex":
+            params["warp_mode"] = self.warp_mode
         return Preset(
             name=name or Path(self.source).stem,
             kind="sampler",
@@ -669,6 +684,13 @@ class SampleInstrument(ExpressiveInstrumentMixin):
             semis = float(semitones)
         else:
             semis = float(pitch - self.root_note) + (float(fine_pitch_cents) / 100.0)
+        if self.preserve_duration or self.formant_shift is not None:
+            return pitch_shift_buffer(
+                self.buffer,
+                semis,
+                formant_shift=self.formant_shift,
+                warp_mode=self.warp_mode,
+            ).data
         return _pitch_resample_stereo(self.buffer.data, semis)
 
     def render(
@@ -1087,6 +1109,9 @@ class BeatSlicer(ExpressiveInstrumentMixin):
         exclusive: bool = False,
         slice_fx: dict[int, Any] | None = None,
         slice_configs: Mapping[int, SliceConfig | Mapping[str, float]] | None = None,
+        source_bpm: Annotated[float | None, Param(min=20.0, max=400.0, unit="BPM", description="Optional loop source tempo in BPM")] = None,
+        tempo_sync: bool = False,
+        warp_mode: str = "beats",
     ) -> None:
         self.source: str | None = str(source) if isinstance(source, (str, Path)) else None
         self.num_slices: int | None = int(num_slices) if num_slices is not None else None
@@ -1118,6 +1143,26 @@ class BeatSlicer(ExpressiveInstrumentMixin):
                         pan=float(np.clip(cfg.get("pan", 0.0), -1.0, 1.0)),
                         tune_semitones=float(cfg.get("tune_semitones", 0.0)),
                     )
+        resolved_bpm: float | None = float(source_bpm) if source_bpm is not None else None
+        if resolved_bpm is not None and resolved_bpm <= 0.0:
+            raise ValueError(f"BeatSlicer.source_bpm must be > 0, got {source_bpm}")
+        if resolved_bpm is None and isinstance(source, (str, Path)):
+            from vibewhl.instruments.sample_library import (
+                parse_bpm_from_name,
+                resolve_sample,
+            )
+
+            p = Path(source)
+            if p.is_file():
+                resolved_bpm = parse_bpm_from_name(p.stem)
+            else:
+                try:
+                    resolved_bpm = resolve_sample(str(source)).bpm
+                except (KeyError, ValueError):
+                    resolved_bpm = parse_bpm_from_name(str(source))
+        self.source_bpm: float | None = resolved_bpm
+        self.tempo_sync: bool = bool(tempo_sync)
+        self.warp_mode: str = validate_warp_mode(warp_mode)
         self.slices: list[AudioBuffer] = self._build_slices(self.num_slices, self.fade_ms)
 
     @classmethod
@@ -1168,6 +1213,12 @@ class BeatSlicer(ExpressiveInstrumentMixin):
                 }
                 for k, cfg in sorted(self.slice_configs.items())
             }
+        if self.source_bpm is not None:
+            params["source_bpm"] = self.source_bpm
+        if self.tempo_sync:
+            params["tempo_sync"] = True
+        if self.warp_mode != "beats":
+            params["warp_mode"] = self.warp_mode
         return Preset(
             name=name or Path(self.source).stem,
             kind="beat_slicer",
@@ -1275,8 +1326,9 @@ class BeatSlicer(ExpressiveInstrumentMixin):
         if num_slices is not None and num_slices > 0:
             boundaries = np.linspace(0, n, int(num_slices) + 1, dtype=int).tolist()
         else:
-            mono = 0.5 * (self.buffer.data[0] + self.buffer.data[1])
-            onsets = librosa.onset.onset_detect(y=mono, sr=SAMPLE_RATE, units="samples")
+            onsets = detect_onsets_cached(
+                self.buffer.data, sample_rate=SAMPLE_RATE, backtrack=False
+            )
             pts = sorted({0, *(int(x) for x in onsets if 256 < x < n - 256), n})
             boundaries = pts if len(pts) >= 2 else [0, n]
 
@@ -1376,15 +1428,33 @@ class BeatSlicer(ExpressiveInstrumentMixin):
         }
         fade_n = max(8, round((self.choke_fade_ms / 1000.0) * SAMPLE_RATE))
 
-        # Pre-process slices with any configured per-slice FXChain
+        # Pre-process slices with any configured per-slice FXChain and optional tempo_sync stretch
         processed_slices: dict[int, AudioBuffer] = {}
+        synced_slices: dict[tuple[int, float], AudioBuffer] = {}
 
-        def _get_slice(idx: int) -> AudioBuffer:
+        def _local_bpm_at(beat: float) -> float:
+            if not tl.tempo_points:
+                return float(tl.bpm)
+            eps_b = 0.01
+            dt = tl.beats_to_seconds(beat + eps_b) - tl.beats_to_seconds(beat)
+            return (60.0 * eps_b / dt) if dt > 1e-9 else float(tl.bpm)
+
+        def _get_slice(idx: int, beat: float) -> AudioBuffer:
             if idx not in processed_slices:
                 sl = self.slices[idx]
                 fx = self.slice_fx.get(idx)
                 processed_slices[idx] = fx.process(sl) if fx is not None else sl
-            return processed_slices[idx]
+            base_sl = processed_slices[idx]
+            if self.tempo_sync and self.source_bpm is not None and self.source_bpm > 0.0:
+                rate = _local_bpm_at(beat) / self.source_bpm
+                if abs(rate - 1.0) > 1e-4:
+                    rkey = (idx, round(rate, 4))
+                    if rkey not in synced_slices:
+                        synced_slices[rkey] = time_stretch_buffer(
+                            base_sl, rate=rate, mode=self.warp_mode
+                        )
+                    return synced_slices[rkey]
+            return base_sl
 
         out = np.zeros((2, total_samples), dtype=np.float32)
         # Retained ringing slices that may be choked: [pitch, start_idx, seg_copy]
@@ -1435,7 +1505,7 @@ class BeatSlicer(ExpressiveInstrumentMixin):
 
             if not valid_slice:
                 continue
-            sl = _get_slice(idx)
+            sl = _get_slice(idx, float(note.start_beat))
             slice_cfg = self.slice_configs.get(idx)
             ch = int(note.channel)
 
