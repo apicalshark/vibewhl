@@ -697,11 +697,20 @@ def _export_automation_points(
 ) -> None:
     if not lane.points:
         return
-    if lane.curve == "smooth":
+    sorted_pts = sorted(lane.points, key=lambda p: p.beat)
+    has_curved_or_tensioned = False
+    for pt in sorted_pts:
+        eff_curve = pt.curve if pt.curve is not None else lane.curve
+        if eff_curve in ("smooth", "exp", "log") or (
+            eff_curve != "step" and abs(float(pt.tension)) > 1e-9
+        ):
+            has_curved_or_tensioned = True
+            break
+    if has_curved_or_tensioned:
         report.add_approximated(
             "automation",
             owner_label,
-            "Smoothstep (S-curve) automation approximated as linear breakpoints in .dawproject.",
+            "Curved or tensioned automation segments approximated as linear breakpoints in .dawproject.",
         )
     pts_el = ET.SubElement(
         parent,
@@ -709,8 +718,9 @@ def _export_automation_points(
         {"id": ids.next("pts"), "timeUnit": "beats", "unit": unit},
     )
     ET.SubElement(pts_el, "Target", {"parameter": target_param_id})
-    interp = "hold" if lane.curve == "step" else "linear"
-    for pt in sorted(lane.points, key=lambda p: p.beat):
+    for pt in sorted_pts:
+        eff_curve = pt.curve if pt.curve is not None else lane.curve
+        interp = "hold" if eff_curve == "step" else "linear"
         val = value_transform(pt.value) if value_transform is not None else pt.value
         ET.SubElement(
             pts_el,
@@ -2996,8 +3006,10 @@ def import_dawproject(
                         val = _volume_to_db(v_raw, val_unit)
                     else:
                         val = _normalized_to_pan(v_raw, val_unit, p_min, p_max)
-                    points.append(AutomationPoint(beat=beat, value=val))
-                    interps.add(rp.attrib.get("interpolation", "linear"))
+                    interp_raw = (rp.attrib.get("interpolation") or "linear").strip().lower()
+                    pt_curve = "step" if interp_raw == "hold" else "linear"
+                    points.append(AutomationPoint(beat=beat, value=val, curve=pt_curve))
+                    interps.add(interp_raw)
                     max_beat = max(max_beat, beat)
 
                 if not points:

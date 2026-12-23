@@ -44,7 +44,6 @@ from vibewhl.core.analysis import (
 )
 from vibewhl.core.automation import (
     AutomationLane,
-    AutomationPoint,
     apply_gain_db_curve,
     apply_pan_automation,
     apply_pan_curve,
@@ -4373,11 +4372,9 @@ class Session:
                 )
                 clip_start = float(ac.start_beat)
                 for span_lo, span_hi in spans:
-                    lane = ac.lane.slice(span_lo - clip_start, span_hi - clip_start, tl)
-                    lane.points = [
-                        AutomationPoint(beat=p.beat + span_lo, value=p.value)
-                        for p in lane.points
-                    ]
+                    lane = ac.lane.slice(
+                        span_lo - clip_start, span_hi - clip_start, tl
+                    ).shift(span_lo)
                     if not lane.points:
                         continue
                     entries.append(
@@ -7138,21 +7135,14 @@ class Session:
                     clip_start = float(ac.start_beat)
                     clip_end = float(ac.end_beat)
                     spans = sections.active_spans(clip_start, clip_end)
-                    if not spans:
+                    if not spans or not ac.lane.points:
                         continue
                     legacy_cat = self._legacy_clip_category(node_name, ac.target)
                     if legacy_cat is None:
                         continue
                     if len(spans) == 1 and spans[0] == (clip_start, clip_end):
-                        lane = AutomationLane(
-                            points=[
-                                AutomationPoint(
-                                    beat=p.beat + clip_start, value=p.value
-                                )
-                                for p in ac.lane.points
-                                if 0.0 <= p.beat <= float(ac.length_beats)
-                            ],
-                            curve=ac.lane.curve,
+                        lane = ac.lane.slice(0.0, float(ac.length_beats), tl).shift(
+                            clip_start
                         )
                         if not lane.points:
                             continue
@@ -7181,11 +7171,7 @@ class Session:
                                 continue
                             span_lane = ac.lane.slice(
                                 span_lo - clip_start, span_hi - clip_start, tl
-                            )
-                            span_lane.points = [
-                                AutomationPoint(beat=p.beat + span_lo, value=p.value)
-                                for p in span_lane.points
-                            ]
+                            ).shift(span_lo)
                             if not span_lane.points:
                                 continue
                             if legacy_cat == "volume":
@@ -7749,8 +7735,8 @@ class Session:
         if lane is None:
             return None
         sliced = lane.slice(ws, we, tl_orig)
-        if tl_orig.tempo_points and sliced.curve == "smooth":
-            # Avoid evaluating original-beat smooth source against a rebased tempo map.
+        if tl_orig.tempo_points and sliced._smooth_source is not None:
+            # Avoid evaluating original-beat sliced source against a rebased tempo map.
             sliced._smooth_source = None
             sliced._smooth_points_snapshot = None
         return sliced
@@ -8207,11 +8193,7 @@ class Session:
                 for span_lo, span_hi in spans:
                     lane = ac.lane.slice(
                         span_lo - clip_start, span_hi - clip_start, tl_win
-                    )
-                    lane.points = [
-                        AutomationPoint(beat=p.beat + span_lo, value=p.value)
-                        for p in lane.points
-                    ]
+                    ).shift(span_lo)
                     if not lane.points:
                         continue
                     win_session.modulations.append(
