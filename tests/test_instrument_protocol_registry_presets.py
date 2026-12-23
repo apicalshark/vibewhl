@@ -517,7 +517,10 @@ def test_lossless_preset_round_trip_all_seven_instruments(tmp_path: Path) -> Non
     )
     sfz_p = sfz.to_preset(name="sfz_rt")
     save_preset(sfz_p, tmp_path / "sfz_rt.json")
-    sfz_rebuilt = build_instrument_from_preset(load_preset(tmp_path / "sfz_rt.json"))
+    sfz_rebuilt = build_instrument_from_preset(
+        load_preset(tmp_path / "sfz_rt.json"),
+        allowed_root=tmp_path,
+    )
     assert isinstance(sfz_rebuilt, SFZInstrument)
     assert sfz_rebuilt.sfz_path.resolve() == sfz_path.resolve()
     assert sfz_rebuilt.gain == pytest.approx(0.85)
@@ -539,7 +542,10 @@ def test_lossless_preset_round_trip_all_seven_instruments(tmp_path: Path) -> Non
     )
     sf_p = sf.to_preset(name="sf_rt")
     save_preset(sf_p, tmp_path / "sf_rt.json")
-    sf_rebuilt = build_instrument_from_preset(load_preset(tmp_path / "sf_rt.json"))
+    sf_rebuilt = build_instrument_from_preset(
+        load_preset(tmp_path / "sf_rt.json"),
+        allow_external_paths=True,
+    )
     assert isinstance(sf_rebuilt, SoundFont)
     assert sf_rebuilt.backend == "meltysynth"
     assert sf_rebuilt.programs == {0: 24, 1: 48}
@@ -564,7 +570,10 @@ def test_lossless_preset_round_trip_all_seven_instruments(tmp_path: Path) -> Non
 
     kit_p = kit.to_preset(name="kit_rt")
     save_preset(kit_p, tmp_path / "kit_rt.json")
-    kit_rebuilt = build_instrument_from_preset(load_preset(tmp_path / "kit_rt.json"))
+    kit_rebuilt = build_instrument_from_preset(
+        load_preset(tmp_path / "kit_rt.json"),
+        allowed_root=tmp_path,
+    )
     assert isinstance(kit_rebuilt, DrumKit)
     assert kit_rebuilt.choke_groups == {1: [42, 46]}
     assert kit_rebuilt.choke_fade_ms == pytest.approx(12.0)
@@ -593,7 +602,10 @@ def test_lossless_preset_round_trip_all_seven_instruments(tmp_path: Path) -> Non
     smp = SampleInstrument(tone_wav, root_note=62, start_frac=0.05, end_frac=0.9, reverse=True)
     smp_p = smp.to_preset(name="smp_rt")
     save_preset(smp_p, tmp_path / "smp_rt.json")
-    smp_rebuilt = build_instrument_from_preset(load_preset(tmp_path / "smp_rt.json"))
+    smp_rebuilt = build_instrument_from_preset(
+        load_preset(tmp_path / "smp_rt.json"),
+        allowed_root=tmp_path,
+    )
     assert isinstance(smp_rebuilt, SampleInstrument)
     assert smp_rebuilt.root_note == 62
     assert smp_rebuilt.start_frac == pytest.approx(0.05)
@@ -604,7 +616,10 @@ def test_lossless_preset_round_trip_all_seven_instruments(tmp_path: Path) -> Non
     slicer = BeatSlicer(tone_wav, num_slices=4, base_note=50, fade_ms=4.5)
     slicer_p = slicer.to_preset(name="slicer_rt")
     save_preset(slicer_p, tmp_path / "slicer_rt.json")
-    slicer_rebuilt = build_instrument_from_preset(load_preset(tmp_path / "slicer_rt.json"))
+    slicer_rebuilt = build_instrument_from_preset(
+        load_preset(tmp_path / "slicer_rt.json"),
+        allowed_root=tmp_path,
+    )
     assert isinstance(slicer_rebuilt, BeatSlicer)
     assert slicer_rebuilt.num_slices == 4
     assert slicer_rebuilt.base_note == 50
@@ -701,3 +716,240 @@ def test_instrument_catalog_triggers_zero_faust_jit(monkeypatch: pytest.MonkeyPa
     assert "cutoff" in specs
     cat = instrument_catalog()
     assert "Synth" in cat
+
+
+def test_instrument_presets_block_external_paths_by_default(tmp_path: Path) -> None:
+    """Security: all six file-backed preset loaders reject external filesystem paths by default."""
+    canary_wav = tmp_path / "canary.wav"
+    _write_test_wav(canary_wav, freq=440.0, duration_s=0.1)
+
+    canary_sfz = tmp_path / "canary.sfz"
+    canary_sfz.write_text(
+        f"<region> sample={canary_wav.name} lokey=0 hikey=127 pitch_keycenter=60\n",
+        encoding="utf-8",
+    )
+    canary_sf2 = ensure_soundfont(DEFAULT_SOUNDFONT)
+
+    cases: list[tuple[str, dict[str, Any], Any]] = [
+        ("sampler", {"name": "t", "kind": "sampler", "instrument": str(canary_wav), "params": {}}, SampleInstrument),
+        ("sampler_fallback", {"name": "t", "kind": "sampler", "params": {"path": str(canary_wav)}}, SampleInstrument),
+        (
+            "beat_slicer",
+            {"name": "t", "kind": "beat_slicer", "instrument": str(canary_wav), "params": {"num_slices": 2}},
+            BeatSlicer,
+        ),
+        (
+            "beat_slicer_fallback",
+            {"name": "t", "kind": "beat_slicer", "params": {"source": str(canary_wav), "num_slices": 2}},
+            BeatSlicer,
+        ),
+        ("drum_kit_pads", {"name": "t", "kind": "drum_kit", "pads": {"36": str(canary_wav)}, "params": {}}, DrumKit),
+        (
+            "drum_kit_pad_configs",
+            {
+                "name": "t",
+                "kind": "drum_kit",
+                "params": {
+                    "pad_configs": {
+                        "36": {"layers": [{"source": str(canary_wav), "lovel": 0, "hivel": 127}]}
+                    }
+                },
+            },
+            DrumKit,
+        ),
+        ("wavetable_a", {"name": "t", "kind": "wavetable", "instrument": str(canary_wav), "params": {}}, WavetableSynth),
+        (
+            "wavetable_b",
+            {"name": "t", "kind": "wavetable", "instrument": "moog", "params": {"wavetable_b": str(canary_wav)}},
+            WavetableSynth,
+        ),
+        ("sfz", {"name": "t", "kind": "sfz", "instrument": str(canary_sfz), "params": {}}, SFZInstrument),
+        ("sfz_fallback", {"name": "t", "kind": "sfz", "params": {"sfz_path": str(canary_sfz)}}, SFZInstrument),
+        ("soundfont", {"name": "t", "kind": "soundfont", "instrument": str(canary_sf2), "params": {}}, SoundFont),
+        ("soundfont_fallback", {"name": "t", "kind": "soundfont", "params": {"sf2_path": str(canary_sf2)}}, SoundFont),
+    ]
+
+    for label, payload, cls in cases:
+        p_file = tmp_path / f"{label}.json"
+        p_file.write_text(json.dumps(payload), encoding="utf-8")
+        preset = load_preset(p_file)
+        with pytest.raises(ValueError, match="allowed_root.*allow_external_paths"):
+            build_instrument_from_preset(preset)
+        with pytest.raises(ValueError, match="allowed_root.*allow_external_paths"):
+            cls.from_preset(preset)
+
+
+def test_instrument_presets_do_not_leak_file_existence(tmp_path: Path) -> None:
+    """Security: existing vs non-existing paths both raise ValueError when external paths are disallowed."""
+    existing = tmp_path / "exists.wav"
+    _write_test_wav(existing, freq=220.0, duration_s=0.05)
+    missing = tmp_path / "does_not_exist.wav"
+
+    for target in (existing, missing):
+        for preset in (
+            Preset(name="s", kind="sampler", instrument=str(target)),
+            Preset(name="b", kind="beat_slicer", instrument=str(target), params={"num_slices": 2}),
+            Preset(name="d", kind="drum_kit", pads={36: str(target)}),
+            Preset(name="w", kind="wavetable", instrument="moog", params={"wavetable_b": str(target)}),
+            Preset(name="z", kind="sfz", instrument=str(target)),
+            Preset(name="f", kind="soundfont", instrument=str(target)),
+        ):
+            with pytest.raises(ValueError, match="allow_external_paths"):
+                build_instrument_from_preset(preset)
+
+
+def test_instrument_presets_allowed_root_containment_and_symlink_escape(tmp_path: Path) -> None:
+    """Security: allowed_root permits in-root files (and bundled IDs) and blocks traversal/symlinks."""
+    project_dir = tmp_path / "project"
+    outside_dir = tmp_path / "outside"
+    project_dir.mkdir()
+    outside_dir.mkdir()
+
+    in_wav = project_dir / "tone.wav"
+    out_wav = outside_dir / "secret.wav"
+    _write_test_wav(in_wav, freq=440.0, duration_s=0.1)
+    _write_test_wav(out_wav, freq=880.0, duration_s=0.1)
+
+    symlink_wav = project_dir / "escape.wav"
+    symlink_wav.symlink_to(out_wav)
+    traversal_str = str(project_dir / ".." / "outside" / "secret.wav")
+
+    # In-root files succeed with allowed_root=project_dir
+    smp = build_instrument_from_preset(
+        Preset(name="s", kind="sampler", instrument=str(in_wav)),
+        allowed_root=project_dir,
+    )
+    assert isinstance(smp, SampleInstrument)
+
+    wt = build_instrument_from_preset(
+        Preset(name="w", kind="wavetable", instrument=str(in_wav), params={"wavetable_b": "sqr"}),
+        allowed_root=project_dir,
+    )
+    assert isinstance(wt, WavetableSynth)
+
+    # Traversal and symlink escapes outside allowed_root are rejected with ValueError
+    for bad_path in (str(out_wav), traversal_str, str(symlink_wav)):
+        for preset in (
+            Preset(name="s", kind="sampler", instrument=bad_path),
+            Preset(name="b", kind="beat_slicer", instrument=bad_path, params={"num_slices": 2}),
+            Preset(name="d", kind="drum_kit", pads={36: bad_path}),
+            Preset(name="w", kind="wavetable", instrument="moog", params={"wavetable_b": bad_path}),
+            Preset(name="z", kind="sfz", instrument=bad_path),
+            Preset(name="f", kind="soundfont", instrument=bad_path),
+        ):
+            with pytest.raises(ValueError, match="allowed_root"):
+                build_instrument_from_preset(preset, allowed_root=project_dir)
+
+    # SFZInstrument.from_preset passes root_dir=allowed_root so nested sample=/#include stay confined
+    sub_dir = project_dir / "nested"
+    sub_dir.mkdir()
+    ok_sfz = sub_dir / "ok.sfz"
+    ok_sfz.write_text(
+        "<region> sample=../tone.wav lokey=0 hikey=127 pitch_keycenter=60\n",
+        encoding="utf-8",
+    )
+    sfz_ok = build_instrument_from_preset(
+        Preset(name="sfz_ok", kind="sfz", instrument=str(ok_sfz)),
+        allowed_root=project_dir,
+    )
+    assert isinstance(sfz_ok, SFZInstrument)
+    assert sfz_ok.root_dir == project_dir.resolve()
+
+    escape_sfz = sub_dir / "escape.sfz"
+    escape_sfz.write_text(
+        "<region> sample=../../outside/secret.wav lokey=0 hikey=127 pitch_keycenter=60\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="escapes allowed root"):
+        build_instrument_from_preset(
+            Preset(name="sfz_esc", kind="sfz", instrument=str(escape_sfz)),
+            allowed_root=project_dir,
+        )
+
+
+def test_instrument_presets_allow_external_paths_and_bundled_without_cwd_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Trusted allow_external_paths=True works; bundled/registry IDs work without CWD probing."""
+    local_wav = tmp_path / "local.wav"
+    _write_test_wav(local_wav, freq=330.0, duration_s=0.1)
+    local_sfz = tmp_path / "local.sfz"
+    local_sfz.write_text(
+        f"<region> sample={local_wav.name} lokey=0 hikey=127 pitch_keycenter=60\n",
+        encoding="utf-8",
+    )
+
+    assert isinstance(
+        build_instrument_from_preset(
+            Preset(name="s", kind="sampler", instrument=str(local_wav)),
+            allow_external_paths=True,
+        ),
+        SampleInstrument,
+    )
+    assert isinstance(
+        build_instrument_from_preset(
+            Preset(name="b", kind="beat_slicer", instrument=str(local_wav), params={"num_slices": 2}),
+            allow_external_paths=True,
+        ),
+        BeatSlicer,
+    )
+    assert isinstance(
+        build_instrument_from_preset(
+            Preset(name="d", kind="drum_kit", pads={36: str(local_wav)}),
+            allow_external_paths=True,
+        ),
+        DrumKit,
+    )
+    assert isinstance(
+        build_instrument_from_preset(
+            Preset(name="w", kind="wavetable", instrument=str(local_wav), params={"wavetable_b": str(local_wav)}),
+            allow_external_paths=True,
+        ),
+        WavetableSynth,
+    )
+    assert isinstance(
+        build_instrument_from_preset(
+            Preset(name="z", kind="sfz", instrument=str(local_sfz)),
+            allow_external_paths=True,
+        ),
+        SFZInstrument,
+    )
+
+    # Bundled/registry identifiers work by default (no opt-in needed)
+    assert isinstance(build_instrument_from_preset(Preset(name="sfz_p", kind="sfz", instrument="piano")), SFZInstrument)
+    assert isinstance(
+        build_instrument_from_preset(
+            Preset(name="sf_reg", kind="soundfont", instrument=DEFAULT_SOUNDFONT, params={"backend": "meltysynth"})
+        ),
+        SoundFont,
+    )
+
+    # Bundled IDs must NOT probe/read a shadowing file in CWD when external paths are disallowed
+    shadow_dir = tmp_path / "cwd_shadow"
+    (shadow_dir / "drums").mkdir(parents=True)
+    (shadow_dir / "drums" / "kick01").write_bytes(b"NOT_A_VALID_WAV_FILE")
+    (shadow_dir / "shapes").mkdir(parents=True)
+    (shadow_dir / "shapes" / "additive.wav").write_bytes(b"NOT_A_VALID_WAV_FILE")
+    monkeypatch.chdir(shadow_dir)
+
+    assert isinstance(
+        build_instrument_from_preset(Preset(name="s_b", kind="sampler", instrument="drums/kick01")),
+        SampleInstrument,
+    )
+    assert isinstance(
+        build_instrument_from_preset(
+            Preset(name="b_b", kind="beat_slicer", instrument="drums/kick01", params={"num_slices": 2})
+        ),
+        BeatSlicer,
+    )
+    assert isinstance(
+        build_instrument_from_preset(Preset(name="d_b", kind="drum_kit", pads={36: "drums/kick01"})),
+        DrumKit,
+    )
+    assert isinstance(
+        build_instrument_from_preset(
+            Preset(name="w_b", kind="wavetable", instrument="moog", params={"wavetable_b": "shapes/additive.wav"})
+        ),
+        WavetableSynth,
+    )
+

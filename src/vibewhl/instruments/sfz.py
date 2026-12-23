@@ -1005,18 +1005,47 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         )
 
     @classmethod
-    def from_preset(cls, preset: Preset) -> SFZInstrument:
+    def from_preset(
+        cls,
+        preset: Preset,
+        *,
+        allow_external_paths: bool = False,
+        allowed_root: str | Path | None = None,
+    ) -> SFZInstrument:
         """Reconstruct an ``SFZInstrument`` from a ``Preset`` preserving all parameters."""
+        from vibewhl.assets import get_starter_sfz, list_starter_sfz
+        from vibewhl.core.presets import _validate_preset_paths, _validate_preset_source
+
+        _validate_preset_paths(
+            preset,
+            allow_external_paths=allow_external_paths,
+            allowed_root=allowed_root,
+        )
         path = preset.instrument
+        source_field = "instrument"
         if not path:
             for key in ("path", "sfz_path", "source"):
                 if preset.params.get(key):
                     path = str(preset.params[key])
+                    source_field = f"params.{key}"
                     break
         if not path:
             raise ValueError(
                 f"SFZ preset '{preset.name}' requires `instrument` (path to .sfz) or params['sfz_path']."
             )
+        validated_path, is_bundled = _validate_preset_source(
+            path,
+            kind=preset.kind,
+            preset_name=preset.name,
+            field_name=source_field,
+            allow_external_paths=allow_external_paths,
+            allowed_root=allowed_root,
+        )
+        sfz_target: str | Path = validated_path
+        if is_bundled:
+            starter_key = validated_path.strip().lower().removesuffix(".sfz")
+            if "/" not in validated_path and "\\" not in validated_path and starter_key in list_starter_sfz():
+                sfz_target = get_starter_sfz(starter_key)
         allowed = {
             "gain",
             "tail_seconds",
@@ -1028,7 +1057,12 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             "resonance_db",
         }
         kwargs = {k: v for k, v in preset.params.items() if k in allowed}
-        return cls(path, **kwargs)
+        root_dir = (
+            Path(allowed_root).expanduser().resolve()
+            if (allowed_root is not None and not is_bundled)
+            else None
+        )
+        return cls(sfz_target, root_dir=root_dir, **kwargs)
 
     @classmethod
     def from_regions(
