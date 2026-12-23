@@ -264,7 +264,7 @@ def _midi_tempo_steps_to_timeline_points(
 
     raw_tempos.sort(key=lambda item: (item[0], item[1]))
     deduped: list[tuple[float, float]] = []
-    for tick, _, beat, tempo_bpm in raw_tempos:
+    for _, _, beat, tempo_bpm in raw_tempos:
         if deduped and abs(deduped[-1][0] - beat) < 1e-12:
             deduped[-1] = (beat, tempo_bpm)
         else:

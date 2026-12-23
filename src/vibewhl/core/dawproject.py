@@ -1648,7 +1648,7 @@ def _parse_tempo_automation(
     raw_pts.sort(key=lambda item: item[0])
 
     out: list[tuple[float, float]] = []
-    for idx, (beat, bpm, interp) in enumerate(raw_pts):
+    for idx, (beat, bpm, _) in enumerate(raw_pts):
         if idx > 0 and raw_pts[idx - 1][2] == "hold" and beat > raw_pts[idx - 1][0]:
             prev_bpm = raw_pts[idx - 1][1]
             if abs(bpm - prev_bpm) > 1e-9:
