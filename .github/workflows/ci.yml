@@ -98,4 +98,6 @@ jobs:
       - name: Smoke-test installed wheel
         run: |
           uv run --quiet --isolated --no-project --python 3.12 --with dist/*.whl \
-            python -c "import vibewhl; from vibewhl.cli import doctor; print('vibewhl', vibewhl.__version__); doctor()"
+            python -c "import vibewhl; print('vibewhl', vibewhl.__version__)"
+          uv run --quiet --isolated --no-project --python 3.12 --with dist/*.whl \
+            vibewhl doctor
