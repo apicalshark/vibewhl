@@ -174,12 +174,20 @@ def _load_ir_channels_cached(resolved_path: str, mtime_ns: int, size: int) -> np
 
         g = gcd(up, down)
         arr = resample_poly(arr, up // g, down // g, axis=1).astype(np.float32)
-    # Normalize EACH channel to unit L2 energy (same convention as generated IRs)
-    # so wet levels are predictable and balanced regardless of the loaded file's level.
-    for ch in range(arr.shape[0]):
-        ch_norm = float(np.sqrt(np.sum(arr[ch].astype(np.float64) ** 2)))
-        if ch_norm > 1e-12:
-            arr[ch] = (arr[ch] / ch_norm).astype(np.float32)
+    if arr.shape[0] == 4:
+        # True-stereo 4-channel matrix [LL, LR, RL, RR]: use pooled matrix norm
+        # (matching _generate_ir_cached) so cross-feed ratios and stereo imaging
+        # stay intact while keeping wet gain calibrated to 2-channel IRs.
+        mat_norm = float(np.sqrt(np.sum(arr.astype(np.float64) ** 2) / 2.0))
+        if mat_norm > 1e-12:
+            arr = (arr / mat_norm).astype(np.float32)
+    else:
+        # Normalize EACH channel to unit L2 energy (same convention as 2-channel
+        # generated IRs) so wet levels stay predictable and balanced.
+        for ch in range(arr.shape[0]):
+            ch_norm = float(np.sqrt(np.sum(arr[ch].astype(np.float64) ** 2)))
+            if ch_norm > 1e-12:
+                arr[ch] = (arr[ch] / ch_norm).astype(np.float32)
     arr.flags.writeable = False
     return arr
 
@@ -253,6 +261,16 @@ def _ir_spectrum_cached(ir_cache_key: tuple[object, ...], n_fft: int) -> np.ndar
     return spec
 
 
+def _validate_tail_sec(tail_sec: float | None) -> float | None:
+    """Validate optional tail_sec duration (must be finite and non-negative)."""
+    if tail_sec is None:
+        return None
+    val = float(tail_sec)
+    if not np.isfinite(val) or val < 0.0:
+        raise ValueError(f"tail_sec must be a non-negative finite duration in seconds; got {tail_sec}")
+    return val
+
+
 def _apply_ir(
     buf: AudioBuffer,
     ir: np.ndarray,
@@ -260,17 +278,36 @@ def _apply_ir(
     hp_hz: float,
     lp_hz: float,
     ir_cache_key: tuple[object, ...] | None = None,
+    preserve_tail: bool = False,
+    tail_sec: float | None = None,
 ) -> np.ndarray:
     """Convolve ``buf`` with a 2-channel dual-mono or 4-channel true-stereo IR.
 
-    Note: the reverb tail is truncated at the input length (output length is
-    preserved exactly); render extra tail room in `buf` if the full decay is needed.
+    By default (``preserve_tail=False`` and ``tail_sec=None``), the reverb tail
+    is truncated at the input length ``n``.  Set ``preserve_tail=True`` to retain
+    the full ``n + m - 1`` convolution tail, or ``tail_sec`` to extend output up
+    to ``min(n + m - 1, n + round(tail_sec * SAMPLE_RATE))`` with a smooth
+    cosine fade-out when truncated before ``n + m - 1``.
     """
+    validated_tail = _validate_tail_sec(tail_sec)
     n = buf.num_samples
-    if n == 0 or ir.shape[1] == 0:
+    m = ir.shape[1]
+    if n == 0 or m == 0:
         return np.zeros((2, n), dtype=np.float32)
 
-    n_fft = next_fast_len(n + ir.shape[1] - 1, real=True)
+    full_len = n + m - 1
+    if validated_tail is not None:
+        tail_samples = round(validated_tail * SAMPLE_RATE)
+        out_len = min(full_len, n + tail_samples)
+        apply_fade = tail_samples > 0 and out_len < full_len
+    elif preserve_tail:
+        out_len = full_len
+        apply_fade = False
+    else:
+        out_len = n
+        apply_fade = False
+
+    n_fft = next_fast_len(full_len, real=True)
     x_spec = rfft(buf.data, n=n_fft, axis=1)
     if ir_cache_key is not None:
         h_spec = _ir_spectrum_cached(ir_cache_key, n_fft)
@@ -285,7 +322,7 @@ def _apply_ir(
     else:
         y_spec = x_spec * h_spec[:2]
 
-    wet_arr = irfft(y_spec, n=n_fft, axis=1)[:, :n].astype(np.float32, copy=False)
+    wet_arr = irfft(y_spec, n=n_fft, axis=1)[:, :out_len].astype(np.float32, copy=False)
 
     if hp_hz > 20.0:
         sos_hp = butter(2, min(hp_hz, SAMPLE_RATE * 0.45), btype="high", fs=SAMPLE_RATE, output="sos")
@@ -293,6 +330,15 @@ def _apply_ir(
     if lp_hz < SAMPLE_RATE * 0.45:
         sos_lp = butter(2, lp_hz, btype="low", fs=SAMPLE_RATE, output="sos")
         wet_arr = sosfilt(sos_lp, wet_arr, axis=1).astype(np.float32)
+
+    if apply_fade:
+        fade_len = min(round(0.015 * SAMPLE_RATE), out_len - n)
+        if fade_len == 1:
+            wet_arr[:, -1] = 0.0
+        elif fade_len > 1:
+            fade = 0.5 * (1.0 + np.cos(np.pi * np.linspace(0.0, 1.0, fade_len, dtype=np.float64)))
+            fade[-1] = 0.0
+            wet_arr[:, -fade_len:] *= fade.astype(np.float32)[np.newaxis, :]
     return wet_arr
 
 
@@ -335,6 +381,8 @@ def convolve_reverb(
     ir_path: str | Path | None = None,
     ir_name: str | None = None,
     true_stereo: bool = True,
+    preserve_tail: bool = False,
+    tail_sec: float | None = None,
 ) -> AudioBuffer:
     """Apply true stereo convolution reverb with Abbey Road return filtering.
 
@@ -343,10 +391,16 @@ def convolve_reverb(
     4-channel IR WAVs are interpreted as ``[LL, LR, RL, RR]`` true-stereo and
     mixed with full cross-feed. Pass ``ir_name`` (e.g. ``'openair-york-minster'``)
     to fetch and convolve a curated on-demand OpenAIR measured space.
+
+    By default output length matches ``buf.num_samples``. Pass
+    ``preserve_tail=True`` to retain the full ``n + m - 1`` reverb tail with
+    zero-padded dry audio, or ``tail_sec`` to extend output by up to
+    ``tail_sec`` seconds with a smooth cosine fade-out when truncated.
     """
     wet_eff, dry_eff = _resolve_wet_dry_mix(
         mix, wet, dry, default_wet=0.28, default_dry=1.0, fn_name="convolve_reverb"
     )
+    _validate_tail_sec(tail_sec)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     if wet_eff == 0.0 and dry_eff == 1.0:
@@ -374,8 +428,22 @@ def convolve_reverb(
         )
         ir_cache_key = ("generated", preset, rt60_sec, pre_delay_ms, None, use_true_stereo)
 
-    wet_arr = _apply_ir(buf, ir, hp_hz=hp_hz, lp_hz=lp_hz, ir_cache_key=ir_cache_key)
-    out = dry_eff * buf.data + wet_eff * wet_arr
+    wet_arr = _apply_ir(
+        buf,
+        ir,
+        hp_hz=hp_hz,
+        lp_hz=lp_hz,
+        ir_cache_key=ir_cache_key,
+        preserve_tail=preserve_tail,
+        tail_sec=tail_sec,
+    )
+    out_len = wet_arr.shape[1]
+    if out_len > buf.num_samples:
+        dry_arr = np.zeros((2, out_len), dtype=np.float32)
+        dry_arr[:, : buf.num_samples] = buf.data
+    else:
+        dry_arr = buf.data
+    out = dry_eff * dry_arr + wet_eff * wet_arr
     return AudioBuffer(out.astype(np.float32))
 
 

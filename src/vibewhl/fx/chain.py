@@ -932,12 +932,18 @@ class FXChain:
         lp_hz: float = 7500.0,
         ir_path: str | Path | None = None,
         ir_name: str | None = None,
+        preserve_tail: bool = False,
+        tail_sec: float | None = None,
     ) -> FXChain:
         """True stereo convolution reverb with Abbey Road wet-return filtering."""
         if mix is not None and (wet is not None or dry is not None):
             raise ValueError(
                 "FXChain.convolution_reverb: cannot specify both 'mix' and legacy 'wet'/'dry' parameters"
             )
+        if tail_sec is not None:
+            val = float(tail_sec)
+            if not np.isfinite(val) or val < 0.0:
+                raise ValueError(f"tail_sec must be a non-negative finite duration in seconds; got {tail_sec}")
         return self.add_stage(
             lambda b: convolve_reverb(
                 b,
@@ -951,6 +957,8 @@ class FXChain:
                 lp_hz=lp_hz,
                 ir_path=ir_path,
                 ir_name=ir_name,
+                preserve_tail=preserve_tail,
+                tail_sec=tail_sec,
             )
         )
 
