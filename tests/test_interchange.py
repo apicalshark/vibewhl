@@ -146,8 +146,8 @@ def test_full_multitrack_roundtrip(tmp_path: Path) -> None:
     assert isinstance(exp_report, InterchangeReport)
     assert exp_report.direction == "export"
     assert exp_report.dropped == []
-    assert exp_report.is_lossless is False
-    assert {i.item for i in exp_report.approximated} == {"lead.trim_db", "vox_audio.trim_db"}
+    assert exp_report.is_lossless is True
+    assert exp_report.approximated == []
 
     # Inspect ZIP contents
     with zipfile.ZipFile(archive, "r") as zf:
@@ -982,7 +982,8 @@ def test_sidecar_roundtrip_preserves_arrangement_and_gain_staging(tmp_path: Path
         assert "trim_db" not in proj_xml
 
     imported, imp_report = Session.from_dawproject(archive)
-    assert imp_report.is_lossless is True
+    assert imp_report.dropped == []
+    assert all(i.category == "instrument" for i in imp_report.approximated)
     assert "sidecar:vibewhl/extensions.json" in imp_report.converted
     assert imported.bars == pytest.approx(4.0)
 
@@ -1322,10 +1323,20 @@ def test_dawproject_reports_dropped_and_approximated_mixer_and_midi_fx(tmp_path:
     imported, imp_report = import_dawproject(archive)
     assert imported.master_gain_db == pytest.approx(-1.5, abs=1e-4)
     assert imported.buses["mix_bus"].solo is True
-    assert imported.buses["mix_bus"].fader_db == pytest.approx(-0.5, abs=1e-4)
-    assert imported.tracks["keys"].fader_db == pytest.approx(-3.0, abs=1e-4)
+    # With vibewhl sidecar enabled (default), trim_db and fader_db are restored separately
+    assert imported.buses["mix_bus"].trim_db == pytest.approx(1.5, abs=1e-4)
+    assert imported.buses["mix_bus"].fader_db == pytest.approx(-2.0, abs=1e-4)
+    assert imported.tracks["keys"].trim_db == pytest.approx(-2.0, abs=1e-4)
+    assert imported.tracks["keys"].fader_db == pytest.approx(-1.0, abs=1e-4)
     assert imp_report.is_lossless is False
     assert any(i.category == "instrument" for i in imp_report.approximated)
+
+    # Without sidecar, trim_db is folded into fader_db for external DAW compatibility
+    archive_plain = tmp_path / "diagnostics_plain.dawproject"
+    export_dawproject(session, archive_plain, include_vibewhl_sidecar=False)
+    imported_plain, _ = import_dawproject(archive_plain)
+    assert imported_plain.buses["mix_bus"].fader_db == pytest.approx(-0.5, abs=1e-4)
+    assert imported_plain.tracks["keys"].fader_db == pytest.approx(-3.0, abs=1e-4)
 
 
 def test_dawproject_import_placeholder_instrument_validates_and_renders(tmp_path: Path) -> None:

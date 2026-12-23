@@ -287,7 +287,7 @@ def test_beat_slicer_bundled_909_loop_boundaries_pattern_groove_and_preset() -> 
 
     # Backward compatibility of to_preset / from_preset
     preset = slicer.to_preset()
-    rebuilt = BeatSlicer.from_preset(preset)
+    rebuilt = BeatSlicer.from_preset(preset, allow_external_paths=True)
     assert isinstance(rebuilt, BeatSlicer)
     assert len(rebuilt.slices) == len(slicer.slices)
     assert rebuilt.boundaries == slicer.boundaries
