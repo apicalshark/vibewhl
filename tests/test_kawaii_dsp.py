@@ -1,6 +1,8 @@
 import numpy as np
 
 import vibewhl as v
+from vibewhl.foley import render_foley
+from vibewhl.genres import future_bass_wobble
 
 
 def test_kawaii_synths_render_cleanly():
@@ -18,7 +20,7 @@ def test_kawaii_synths_render_cleanly():
 
 def test_kawaii_foley_renders_cleanly():
     for kind in ("water_drop", "bed_squeak", "sparkle_chime"):
-        buf = v.render_foley(kind)
+        buf = render_foley(kind)
         assert buf.data.shape[0] == 2
         assert np.all(np.isfinite(buf.data))
         assert float(np.max(np.abs(buf.data))) > 0.1
@@ -31,7 +33,7 @@ def test_future_bass_wobble_modulates_without_clicks():
         for p in (60, 64, 67, 71, 74)
     ]
     raw = v.Synth("kawaii_supersaw").render(notes, timeline=tl, duration_beats=4.0)
-    wobbled = v.future_bass_wobble(
+    wobbled = future_bass_wobble(
         raw,
         segments=[
             (0.0, 2.0, 0.5, "saw_down", 500.0, 11000.0, 0.75),

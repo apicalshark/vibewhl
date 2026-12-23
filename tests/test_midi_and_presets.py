@@ -4,25 +4,19 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from vibewhl import (
-    DrumKit,
-    FXChain,
+from vibewhl import DrumKit, FXChain, NoteEvent, Session, Synth, Timeline
+from vibewhl.core.midi_io import export_midi, import_midi
+from vibewhl.core.presets import (
     FXStageSpec,
-    NoteEvent,
     NoteSpec,
     Preset,
-    Session,
-    Synth,
-    Timeline,
-    WavetableSynth,
     build_fx_chain_from_preset,
     build_instrument_from_preset,
-    export_midi,
-    import_midi,
     load_preset,
     notes_from_preset,
     save_preset,
 )
+from vibewhl.instruments.wavetable import WavetableSynth
 
 
 def test_midi_export_and_import_roundtrip(tmp_path: Path) -> None:
@@ -119,7 +113,7 @@ def test_end_to_end_session_with_sample_and_vibe_daw_stack(tmp_path: Path) -> No
             timeline=sess.timeline,
             duration_beats=8.0,
         ),
-        gain_db=-6.0,
+        trim_db=-6.0,
     )
     bundle = sess.render(tmp_path / "render", target_lufs=-14.0)
     assert bundle.mix_path.exists()
@@ -427,14 +421,9 @@ def test_midi_expression_and_multimeter_import_and_roundtrip(tmp_path: Path) -> 
     import mido
     import pytest
 
-    from vibewhl import (
-        CCEvent,
-        KeySignatureEvent,
-        MeterChange,
-        MeterMap,
-        PitchBendEvent,
-        ProgramChangeEvent,
-    )
+    from vibewhl import CCEvent, PitchBendEvent
+    from vibewhl.core.midi_io import KeySignatureEvent, ProgramChangeEvent
+    from vibewhl.theory import MeterChange, MeterMap
 
     tpb = 480
     mid = mido.MidiFile(type=1, ticks_per_beat=tpb)
@@ -564,14 +553,9 @@ def test_midi_deterministic_ordering_and_meter_guardrails(tmp_path: Path) -> Non
     import mido
     import pytest
 
-    from vibewhl import (
-        CCEvent,
-        KeySignatureEvent,
-        MeterChange,
-        MeterMap,
-        PitchBendEvent,
-        ProgramChangeEvent,
-    )
+    from vibewhl import CCEvent, PitchBendEvent
+    from vibewhl.core.midi_io import KeySignatureEvent, ProgramChangeEvent
+    from vibewhl.theory import MeterChange, MeterMap
 
     # 1. Deterministic ordering at identical tick (beat 1.0):
     # note_off -> program_change -> control_change -> pitchwheel -> note_on
@@ -664,12 +648,11 @@ def test_session_meter_map_and_export_midi_roundtrip(tmp_path: Path) -> None:
         AudioBuffer,
         AudioClip,
         CCEvent,
-        MeterChange,
-        MeterMap,
         Pattern,
         PatternClip,
         PitchBendEvent,
     )
+    from vibewhl.theory import MeterChange, MeterMap
 
     mmap = MeterMap(
         changes=(

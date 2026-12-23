@@ -9,25 +9,23 @@ import numpy as np
 import pytest
 
 from vibewhl import (
-    LFO,
     SAMPLE_RATE,
     AudioBuffer,
     AudioClip,
     AutomationLane,
     DrumKit,
-    EnvelopeFollower,
     FXChain,
-    MacroKnob,
     NoteEvent,
     Pattern,
     PatternClip,
     Playlist,
-    PreviewResult,
     Session,
     Synth,
     Timeline,
     measure_true_peak_dbtp,
 )
+from vibewhl.core.modulation import LFO, EnvelopeFollower, MacroKnob
+from vibewhl.core.session import PreviewResult
 
 
 def _rms(buf: AudioBuffer) -> float:

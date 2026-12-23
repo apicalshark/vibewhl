@@ -6,19 +6,19 @@ import numpy as np
 import pytest
 
 from vibewhl import (
-    MASTER_LOOKS,
     SAMPLE_RATE,
     AudioBuffer,
     AudioClip,
     AutomationLane,
     Session,
     Timeline,
-    analyze_audio,
-    automated_filter,
-    convolve_reverb,
     master_bus,
-    multiband_saturator,
 )
+from vibewhl.analysis import analyze_audio
+from vibewhl.fx.effects import automated_filter
+from vibewhl.fx.master import MASTER_LOOKS
+from vibewhl.fx.reverb import convolve_reverb
+from vibewhl.fx.saturation import multiband_saturator
 
 
 def _sine(freq_hz: float, duration_sec: float, amp: float = 0.25) -> AudioBuffer:

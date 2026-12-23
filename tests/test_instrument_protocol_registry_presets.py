@@ -13,35 +13,35 @@ from vibewhl import (
     SAMPLE_RATE,
     AudioBuffer,
     AutomationLane,
-    AutomationPoint,
-    BeatSlicer,
     CCEvent,
     DrumKit,
     FXChain,
-    InstrumentProtocol,
-    InstrumentRegistry,
     NoteEvent,
-    ParameterSpec,
     PitchBendEvent,
-    Preset,
     SampleInstrument,
     Session,
     SFZInstrument,
     SoundFont,
     Synth,
     Timeline,
-    TuningSystem,
-    WavetableSynth,
+)
+from vibewhl.assets import DEFAULT_SOUNDFONT, ensure_soundfont
+from vibewhl.core.automation import AutomationPoint
+from vibewhl.core.catalog import instrument_catalog
+from vibewhl.core.presets import (
+    Preset,
     build_instrument_from_preset,
-    get_instrument_registry,
-    instrument_catalog,
     load_preset,
     preset_from_instrument,
     save_preset,
 )
-from vibewhl.assets import DEFAULT_SOUNDFONT, ensure_soundfont
+from vibewhl.core.registry import InstrumentRegistry, get_instrument_registry
 from vibewhl.instruments.faust_sfx import SFX_PRESETS
 from vibewhl.instruments.foley import FOLEY_PRESETS
+from vibewhl.instruments.protocol import InstrumentProtocol, ParameterSpec
+from vibewhl.instruments.sampler import BeatSlicer
+from vibewhl.instruments.wavetable import WavetableSynth
+from vibewhl.theory import TuningSystem
 
 
 def _write_test_wav(path: Path, freq: float = 261.625565, duration_s: float = 0.6) -> Path:

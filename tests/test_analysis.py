@@ -8,13 +8,8 @@ import time
 import numpy as np
 import pytest
 
-from vibewhl import (
-    SAMPLE_RATE,
-    AudioAnalysisReport,
-    AudioAnalyzer,
-    AudioBuffer,
-    analyze_audio,
-)
+from vibewhl import SAMPLE_RATE, AudioBuffer
+from vibewhl.analysis import AudioAnalysisReport, AudioAnalyzer, analyze_audio
 
 
 def _sine(freq_hz: float, duration_sec: float, amp: float = 0.25, *, pan: float = 0.0) -> AudioBuffer:

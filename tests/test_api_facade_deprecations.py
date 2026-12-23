@@ -244,3 +244,112 @@ def test_example_scripts_have_no_local_note_wrappers_and_parse_cleanly() -> None
         }
         assert "_n" not in local_defs, f"{path.name} still defines _n()"
         assert "n" not in local_defs, f"{path.name} still defines n()"
+
+
+def _find_deprecated_root_imports_and_attrs(tree: ast.AST, filename: str) -> list[str]:
+    """Return human-readable violations for deprecated top-level vibewhl lookups."""
+    deprecated = vibewhl._DEPRECATED_EXPORTS
+    vibewhl_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "vibewhl":
+                    vibewhl_aliases.add(alias.asname or "vibewhl")
+
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "vibewhl":
+            for alias in node.names:
+                if alias.name in deprecated:
+                    violations.append(
+                        f"{filename}:{node.lineno}: deprecated top-level import "
+                        f"'{alias.name}' (use '{deprecated[alias.name]}')"
+                    )
+        elif (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in vibewhl_aliases
+            and node.attr in deprecated
+        ):
+            violations.append(
+                f"{filename}:{node.lineno}: deprecated top-level attribute "
+                f"'{node.value.id}.{node.attr}' (use '{deprecated[node.attr]}')"
+            )
+    return violations
+
+
+def _find_deprecated_gain_db_calls(tree: ast.AST, filename: str) -> list[str]:
+    """Return violations for deprecated gain_db= kwargs on Track/Bus/Session builder calls."""
+    deprecated_call_targets = {
+        "Track",
+        "Bus",
+        "add_track",
+        "add_instrument_track",
+        "add_bus",
+        "add_aux",
+        "add_bus_or_aux",
+    }
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        func_name: str | None = None
+        if isinstance(func, ast.Name):
+            func_name = func.id
+        elif isinstance(func, ast.Attribute):
+            func_name = func.attr
+        if func_name not in deprecated_call_targets:
+            continue
+        for kw in node.keywords:
+            if kw.arg != "gain_db":
+                continue
+            # Allow internal pass-through forwarding (gain_db=gain_db) inside session.py shims.
+            if (
+                filename.endswith("src/vibewhl/core/session.py")
+                and isinstance(kw.value, ast.Name)
+                and kw.value.id == "gain_db"
+            ):
+                continue
+            violations.append(
+                f"{filename}:{node.lineno}: deprecated 'gain_db=' passed to {func_name}()"
+            )
+    return violations
+
+
+def test_no_deprecated_top_level_imports_or_gain_db_in_library_tests_and_templates() -> None:
+    """CI guardrail: reject new deprecated top-level imports or gain_db calls in internals/tests/templates."""
+    import re
+
+    from vibewhl.cli_templates import STARTER_TEMPLATES
+
+    repo_root = Path(__file__).resolve().parent.parent
+    violations: list[str] = []
+
+    for sub in ("src/vibewhl", "tests"):
+        for path in sorted((repo_root / sub).rglob("*.py")):
+            if path.name == "test_api_facade_deprecations.py":
+                continue
+            if "_vendor" in path.parts:
+                continue
+            rel = path.relative_to(repo_root).as_posix()
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+            violations.extend(_find_deprecated_root_imports_and_attrs(tree, rel))
+            violations.extend(_find_deprecated_gain_db_calls(tree, rel))
+
+    for tpl_name, tpl_src in STARTER_TEMPLATES.items():
+        label = f"cli_templates:{tpl_name}"
+        tree = ast.parse(tpl_src, filename=label)
+        violations.extend(_find_deprecated_root_imports_and_attrs(tree, label))
+        violations.extend(_find_deprecated_gain_db_calls(tree, label))
+
+    readme_text = (repo_root / "README.md").read_text(encoding="utf-8")
+    section = re.search(r"^## Quickstart\b(.*?)(?:^## |\Z)", readme_text, flags=re.MULTILINE | re.DOTALL)
+    assert section is not None
+    code_match = re.search(r"```python\n(.*?)```", section.group(1), flags=re.DOTALL)
+    assert code_match is not None
+    readme_tree = ast.parse(code_match.group(1), filename="README.md:Quickstart")
+    violations.extend(_find_deprecated_root_imports_and_attrs(readme_tree, "README.md:Quickstart"))
+    violations.extend(_find_deprecated_gain_db_calls(readme_tree, "README.md:Quickstart"))
+
+    assert violations == [], "Found deprecated internal/test/template API usages:\n" + "\n".join(violations)

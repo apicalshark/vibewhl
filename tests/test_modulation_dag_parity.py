@@ -8,27 +8,29 @@ import numpy as np
 import pytest
 
 from vibewhl import (
-    LFO,
     SAMPLE_RATE,
-    ADSRModulator,
     AudioBuffer,
     AutomationLane,
-    EnvelopeFollower,
     FXChain,
-    MacroKnob,
-    ModulationGraph,
-    ModulatorRoute,
     NoteEvent,
-    ParallelFX,
     Pattern,
     PatternClip,
     SendRoute,
     Session,
     SidechainRoute,
     Timeline,
+)
+from vibewhl.core.modulation import (
+    LFO,
+    ADSRModulator,
+    EnvelopeFollower,
+    MacroKnob,
+    ModulationGraph,
+    ModulatorRoute,
     evaluate_modulation_graph,
     notes_to_gate_array,
 )
+from vibewhl.fx.chain import ParallelFX
 
 
 def _sine(freq: float, duration: float, amp: float = 0.3) -> AudioBuffer:

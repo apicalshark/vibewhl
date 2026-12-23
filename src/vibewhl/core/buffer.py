@@ -475,10 +475,19 @@ class AudioBuffer:
 
     def apply_gain_db(self, gain_db: float) -> AudioBuffer:
         """Return a new AudioBuffer scaled by `gain_db`."""
-        linear = float(10.0 ** (gain_db / 20.0))
-        scaled = self._data * np.float32(linear)
-        if np.isfinite(gain_db) and linear <= 1.0:
+        if not np.isfinite(gain_db):
+            raise ValueError("AudioBuffer contains NaN or Inf samples.")
+        try:
+            linear = float(10.0 ** (gain_db / 20.0))
+        except OverflowError as exc:
+            if self.num_samples == 0 or not np.any(self._data):
+                return AudioBuffer._from_trusted(self._data.copy())
+            raise ValueError("AudioBuffer contains NaN or Inf samples.") from exc
+        if linear <= 1.0:
+            scaled = self._data * np.float32(linear)
             return AudioBuffer._from_trusted(scaled)
+        with np.errstate(over="ignore", invalid="ignore"):
+            scaled = self._data * np.float32(linear)
         return AudioBuffer(scaled)
 
     def peak_dbfs(self) -> float:

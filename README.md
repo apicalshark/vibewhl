@@ -101,15 +101,15 @@ bass_buf = Synth("reese_bass").render(bass_notes, timeline=tl, duration_beats=16
 riser_buf = SFX.render("riser", duration_seconds=tl.beats_to_seconds(4.0))
 
 # 5. Mix, sidechain-duck pad & bass to drums, and master to -14 LUFS / -1.0 dBTP
-session.add_track("drums", drums_buf, gain_db=-1.0)
+session.add_track("drums", drums_buf, trim_db=-1.0)
 session.add_track(
     "pad",
     pad_buf,
-    gain_db=-8.0,
+    trim_db=-8.0,
     fx=FXChain().highpass(160.0).reverb(room_size=0.6, wet_level=0.25),
 )
-session.add_track("bass", bass_buf, gain_db=-6.0, fx=FXChain().lowpass(240.0))
-session.add_track("riser", riser_buf, gain_db=-10.0, offset_beats=12.0)
+session.add_track("bass", bass_buf, trim_db=-6.0, fx=FXChain().lowpass(240.0))
+session.add_track("riser", riser_buf, trim_db=-10.0, offset_beats=12.0)
 session.add_sidechain(target="pad", trigger="drums", threshold_db=-24.0, ratio=4.0)
 session.add_sidechain(target="bass", trigger="drums", threshold_db=-22.0, ratio=5.0)
 

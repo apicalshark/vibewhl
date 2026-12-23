@@ -6319,7 +6319,7 @@ class Session:
             win_tracks[tname] = Track(
                 name=t.name,
                 audio=sliced_audio,
-                gain_db=t.gain_db,
+                trim_db=t.trim_db,
                 pan=t.pan,
                 width=t.width,
                 phase_invert=t.phase_invert,
@@ -6377,7 +6377,8 @@ class Session:
             win_buses[bname] = Bus(
                 name=b.name,
                 fx=b.fx,
-                gain_db=b.gain_db,
+                trim_db=b.trim_db,
+                fader_db=b.fader_db,
                 pan=b.pan,
                 width=b.width,
                 sends=filtered_b_sends,

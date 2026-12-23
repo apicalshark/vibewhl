@@ -24,7 +24,8 @@ def test_all_genre_palettes_reference_valid_sfz_banks() -> None:
 
 def test_configure_genre_console_wires_buses_and_auxes() -> None:
     session = Session(bpm=95.0, bars=4.0)
-    pal = configure_genre_console(session, "jazz_lofi")
+    with pytest.warns(DeprecationWarning, match="create_studio_session"):
+        pal = configure_genre_console(session, "jazz_lofi")
     assert pal.default_groove == "jazz_swing"
     info = session.inspect()
     assert "space" in info["buses"] and info["buses"]["space"]["is_aux"] is True

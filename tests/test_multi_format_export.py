@@ -12,13 +12,11 @@ import pedalboard.io as pb_io
 import pytest
 import soundfile as sf
 
-from vibewhl import (
-    SAMPLE_RATE,
-    AudioBuffer,
+from vibewhl import SAMPLE_RATE, AudioBuffer, Session
+from vibewhl.core.export import (
     ExportConfig,
     ExportFormat,
     ExportMetadata,
-    Session,
     read_audio_metadata,
 )
 

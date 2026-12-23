@@ -163,7 +163,13 @@ def test_master_bus_hits_lufs_and_true_peak_ceiling() -> None:
     assert tp_dbtp <= -1.0, f"True peak={tp_dbtp:.2f} dBTP"
 
 
-def test_master_bus_quiet_clip_clamps_early_with_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_master_bus_quiet_clip_clamps_early_with_warning(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    import warnings
+
     import pyloudnorm as pyln
 
     import vibewhl.fx.master as master_mod
@@ -193,18 +199,32 @@ def test_master_bus_quiet_clip_clamps_early_with_warning(monkeypatch: pytest.Mon
     monkeypatch.setattr(pyln.Meter, "integrated_loudness", _counted_lufs)
     monkeypatch.setattr(master_mod, "measure_true_peak_dbtp", _counted_tp)
 
-    with pytest.warns(UserWarning, match="could not reach target -10.5 LUFS"):
+    # Default behavior logs tolerance miss at DEBUG level without emitting UserWarning.
+    with (
+        caplog.at_level(logging.DEBUG, logger="vibewhl.fx.master"),
+        warnings.catch_warnings(record=True) as caught,
+    ):
+        warnings.simplefilter("always", UserWarning)
         out = master_bus(quiet, target_lufs=-10.5, ceiling_dbtp=-1.0)
+    assert caught == []
+    assert any("could not reach target -10.5 LUFS" in rec.getMessage() for rec in caplog.records)
 
     # 1 initial LUFS check + at most 2 solver evaluations (instead of 16).
     assert lufs_calls <= 3, f"Expected <= 3 LUFS calls (initial + <=2 solver evals), got {lufs_calls}"
     # Only a single 4x VHQ verification; 8x VHQ skipped because peak is well below ceiling.
     assert tp_calls == [4], f"Expected single 4x VHQ check, got {tp_calls}"
 
-    # Verify LUFS and true-peak match a single-pass +54.0 dB reference within 0.05 dB.
+    # Opt-in warn_on_tolerance_miss=True emits UserWarning attributed to caller, and matches +54 dB ref.
     monkeypatch.undo()
-    with pytest.warns(UserWarning, match="could not reach target -10.5 LUFS"):
-        ref = master_bus(quiet, target_lufs=-10.5, ceiling_dbtp=-1.0, max_iters=1)
+    with pytest.warns(UserWarning, match="could not reach target -10.5 LUFS") as record:
+        ref = master_bus(
+            quiet,
+            target_lufs=-10.5,
+            ceiling_dbtp=-1.0,
+            max_iters=1,
+            warn_on_tolerance_miss=True,
+        )
+    assert record[0].filename == __file__
     meter = pyln.Meter(SAMPLE_RATE, filter_class="DeMan")
     out_lufs = float(meter.integrated_loudness(out.to_frames_channels()))
     ref_lufs = float(meter.integrated_loudness(ref.to_frames_channels()))
@@ -261,7 +281,8 @@ def test_master_bus_normal_hyper_loud_and_hf_synthetic_compliance(target_lufs: f
 
 def test_multiband_sidechain_duck_preserves_out_of_band() -> None:
     """multiband_sidechain_duck ducks only the targeted frequency band on trigger hits."""
-    from vibewhl import AudioBuffer, multiband_sidechain_duck
+    from vibewhl import AudioBuffer
+    from vibewhl.fx.routing import multiband_sidechain_duck
 
     sr = 48000
     n = sr  # 1.0 s
