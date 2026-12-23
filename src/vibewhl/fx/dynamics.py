@@ -9,6 +9,7 @@ from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
+from vibewhl.core.dsp import safe_lfilter
 from vibewhl.fx.oversample import (
     oversample_pad_length,
     oversampled_process,
@@ -166,7 +167,7 @@ def optical_leveler(
         # a whole-buffer mean subtraction leaves constant DC on silent tails.
         a_dc = float(np.exp(-2.0 * np.pi * 10.0 / float(SAMPLE_RATE)))
         zi = signal.lfilter_zi([1.0 - a_dc], [1.0, -a_dc])
-        lp_color, _ = signal.lfilter(
+        lp_color, _ = safe_lfilter(
             [1.0 - a_dc], [1.0, -a_dc], color, axis=1, zi=zi[:, np.newaxis] * color[:, :1]
         )
         color = color - lp_color

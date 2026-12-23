@@ -12,6 +12,7 @@ from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
+from vibewhl.core.dsp import safe_lfilter, safe_sosfilt, safe_sosfiltfilt
 from vibewhl.fx.oversample import oversampled_process, validate_oversample
 from vibewhl.fx.validation import validate_bpm, validate_range, validate_time
 
@@ -313,7 +314,7 @@ def lofi(
     lp_hz = float(np.clip(2500.0 + float(np.clip(tone, 0.0, 1.0)) * 9000.0, 400.0, 18000.0))
     sos_hp = signal.butter(2, 110.0, btype="highpass", fs=SAMPLE_RATE, output="sos")
     sos_lp = signal.butter(4, lp_hz, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-    wet = signal.sosfilt(sos_lp, signal.sosfilt(sos_hp, wet, axis=1), axis=1)
+    wet = safe_sosfilt(sos_lp, safe_sosfilt(sos_hp, wet, axis=1), axis=1)
 
     # 3. Envelope-followed deterministic pink vinyl hiss (silent when input is silent)
     nz_amt = float(np.clip(noise, 0.0, 1.0))
@@ -322,10 +323,10 @@ def lofi(
         white = rng.uniform(-1.0, 1.0, size=(2, n))
         # Pink-ish filter + 1800 Hz highpass
         sos_nz = signal.butter(2, [1800.0, 9500.0], btype="bandpass", fs=SAMPLE_RATE, output="sos")
-        hiss = signal.sosfilt(sos_nz, white, axis=1)
+        hiss = safe_sosfilt(sos_nz, white, axis=1)
         # Smooth envelope follower on input amplitude
         env_sos = signal.butter(1, 12.0, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-        env = signal.sosfilt(env_sos, np.abs(x), axis=1)
+        env = safe_sosfilt(env_sos, np.abs(x), axis=1)
         wet += hiss * env * (nz_amt * 0.35)
 
     return _wet_dry(x, wet, mix)
@@ -357,7 +358,7 @@ def resonant_filter(
     else:
         raise ValueError(f"Unknown filter mode '{mode}'.")
     a = np.array([1.0 + alpha, -2.0 * cos_w0, 1.0 - alpha])
-    out = signal.lfilter(b / a[0], a / a[0], buf.data.astype(np.float64), axis=1)
+    out = safe_lfilter(b / a[0], a / a[0], buf.data.astype(np.float64), axis=1)
     return AudioBuffer(np.clip(out, -4.0, 4.0).astype(np.float32))
 
 
@@ -378,9 +379,9 @@ def bass_booster(
     # crossover cannot cancel/dip. Shaping is normalized to unit small-signal slope
     # (tanh(drv*x)/drv), so low-band gain at DC is exactly 10^(gain_db/20).
     if x.shape[1] > 64:
-        low = signal.sosfiltfilt(sos, x, axis=1)
+        low = safe_sosfiltfilt(sos, x, axis=1)
     else:
-        low = signal.sosfilt(sos, x, axis=1)
+        low = safe_sosfilt(sos, x, axis=1)
     boost = float(10.0 ** (gain_db / 20.0)) - 1.0
     drv = max(0.5, float(ratio))
     shaped = np.tanh(low * drv) / drv
@@ -422,7 +423,7 @@ def waveshaper(
         # Asymmetric branches rectify to a DC offset; remove it post-blend (10 Hz one-pole
         # DC blocker) so dry/wet mixing stays phase-aligned at sub-bass frequencies.
         lp_sos = signal.butter(1, 10.0, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-        blended = blended - signal.sosfilt(lp_sos, blended, axis=1)
+        blended = blended - safe_sosfilt(lp_sos, blended, axis=1)
         return _wet_dry(blended, blended, 1.0)
     return _wet_dry(x, wet, m)
 
@@ -501,8 +502,8 @@ def lomm(
         # Butterworth-2 via filtfilt: magnitude |H|^2 (LR4), zero phase.
         sos = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
         if sig.shape[1] > 64:
-            return signal.sosfiltfilt(sos, sig, axis=1)
-        return signal.sosfilt(sos, sig, axis=1)
+            return safe_sosfiltfilt(sos, sig, axis=1)
+        return safe_sosfilt(sos, sig, axis=1)
 
     lp_hi = _lr4_lowpass(x, f_hi)
     b_lo = _lr4_lowpass(lp_hi, f_lo)
@@ -517,7 +518,7 @@ def lomm(
         # Stereo-LINKED RMS envelope (mean-square across channels, peak-scaled to
         # preserve the previous abs-envelope threshold semantics for sines).
         ms = np.mean(band.astype(np.float64) ** 2, axis=0)
-        env = np.maximum(1e-5, np.sqrt(2.0) * np.sqrt(np.maximum(signal.sosfilt(env_sos, ms), 0.0)))
+        env = np.maximum(1e-5, np.sqrt(2.0) * np.sqrt(np.maximum(safe_sosfilt(env_sos, ms), 0.0)))
         gain = np.ones_like(env)
         # Downward compression above dn_thresh
         above = env > dn_thresh
@@ -559,7 +560,7 @@ def dispersion(
     a = np.array([1.0, a_coeff], dtype=np.float64)
     out = buf.data.astype(np.float64)
     for _ in range(max(1, min(32, int(stages)))):
-        out = signal.lfilter(b, a, out, axis=1)
+        out = safe_lfilter(b, a, out, axis=1)
     return AudioBuffer(np.clip(out, -4.0, 4.0).astype(np.float32))
 
 
@@ -721,14 +722,14 @@ def tape_stop(
     src64 = buf.data.astype(np.float64)
     # Soft analog HF roll-off / anti-aliasing LPF before variable-rate resampling
     aa_sos = signal.butter(2, min(14000.0, SAMPLE_RATE * 0.35), btype="lowpass", fs=SAMPLE_RATE, output="sos")
-    src_aa = signal.sosfiltfilt(aa_sos, src64, axis=1)
+    src_aa = safe_sosfiltfilt(aa_sos, src64, axis=1)
     stopped_raw = np.vstack([
         np.interp(read_pos, idx, src_aa[0]),
         np.interp(read_pos, idx, src_aa[1]),
     ])
     # Gradual tape-head darkening as playback speed decelerates to 0
     dark_sos = signal.butter(2, 2400.0, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-    stopped_dark = signal.sosfilt(dark_sos, stopped_raw, axis=1)
+    stopped_dark = safe_sosfilt(dark_sos, stopped_raw, axis=1)
     darken = np.clip(1.0 - speed, 0.0, 1.0)[np.newaxis, :]
     stopped = stopped_raw * (1.0 - darken) + stopped_dark * darken
     # Click-free fade-out at the final halt
@@ -1018,7 +1019,7 @@ def automated_filter(
     def _one_pole(sig: np.ndarray, tau_ms: float) -> np.ndarray:
         a = float(np.exp(-1.0 / ((tau_ms / 1000.0) * SAMPLE_RATE)))
         zi = signal.lfilter_zi([1.0 - a], [1.0, -a]) * sig[0]
-        out, _ = signal.lfilter([1.0 - a], [1.0, -a], sig, zi=zi)
+        out, _ = safe_lfilter([1.0 - a], [1.0, -a], sig, zi=zi)
         return out
 
     def _smooth_fc(fc_arr: np.ndarray) -> np.ndarray:
@@ -1179,7 +1180,7 @@ def dynamic_eq(
     a0 = 1.0 + alpha
     b = np.array([alpha / a0, 0.0, -alpha / a0], dtype=np.float64)
     a = np.array([1.0, -2.0 * cos_w0 / a0, (1.0 - alpha) / a0], dtype=np.float64)
-    band32 = signal.lfilter(b, a, buf.data.astype(np.float64), axis=1).astype(np.float32)
+    band32 = safe_lfilter(b, a, buf.data.astype(np.float64), axis=1).astype(np.float32)
 
     if trigger is not None:
         t_arr = trigger.data[:, :n].astype(np.float64)
@@ -1187,7 +1188,7 @@ def dynamic_eq(
             t_arr = np.pad(t_arr, ((0, 0), (0, n - t_arr.shape[1])))
         elif t_arr.shape[1] > n:
             t_arr = t_arr[:, :n]
-        detector_band32 = signal.lfilter(b, a, t_arr, axis=1).astype(np.float32)
+        detector_band32 = safe_lfilter(b, a, t_arr, axis=1).astype(np.float32)
     else:
         detector_band32 = band32
 
@@ -1377,7 +1378,7 @@ def future_bass_wobble(
     def _one_pole(sig: np.ndarray, tau_ms: float) -> np.ndarray:
         a = float(np.exp(-1.0 / ((tau_ms / 1000.0) * SAMPLE_RATE)))
         zi = signal.lfilter_zi([1.0 - a], [1.0, -a]) * sig[0]
-        out, _ = signal.lfilter([1.0 - a], [1.0, -a], sig, zi=zi)
+        out, _ = safe_lfilter([1.0 - a], [1.0, -a], sig, zi=zi)
         return out
 
     fc = np.exp(_one_pole(logfc, 7.0))
@@ -1630,8 +1631,8 @@ def _lr4_split_bands(x: np.ndarray, crossover_hz: Sequence[float]) -> list[np.nd
     def _lr4_lowpass(sig: np.ndarray, fc: float) -> np.ndarray:
         sos = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
         if sig.shape[1] > 64:
-            return signal.sosfiltfilt(sos, sig, axis=1)
-        return signal.sosfilt(sos, sig, axis=1)
+            return safe_sosfiltfilt(sos, sig, axis=1)
+        return safe_sosfilt(sos, sig, axis=1)
 
     bands_rev: list[np.ndarray] = []
     rem = x
@@ -1960,8 +1961,8 @@ def rotary_speaker(
     # Split into low (drum) and high (horn) bands
     sos_lp = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
     sos_hp = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
-    drum_band = signal.sosfilt(sos_lp, x, axis=1)
-    horn_band = signal.sosfilt(sos_hp, x, axis=1)
+    drum_band = safe_sosfilt(sos_lp, x, axis=1)
+    horn_band = safe_sosfilt(sos_hp, x, axis=1)
 
     phase_offset = np.pi * 0.5 * width
 

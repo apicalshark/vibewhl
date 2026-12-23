@@ -12,6 +12,7 @@ import soxr
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.dsp import safe_lfilter, safe_sosfilt
 
 
 @dataclass(frozen=True)
@@ -164,7 +165,7 @@ def _power_sag_envelope(x: np.ndarray, sag: float) -> np.ndarray:
     # Mono rectified power draw estimate smoothed at ~12 Hz (power-supply cap discharge).
     draw = np.sqrt(0.5 * (x[0] ** 2 + x[1] ** 2) + 1e-12)
     sos_env = signal.butter(1, 14.0, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-    env = signal.sosfilt(sos_env, draw)
+    env = safe_sosfilt(sos_env, draw)
     # Rail drops smoothly up to 45% under heavy sustained load.
     drop = np.clip(sag, 0.0, 1.0) * 0.45 * np.tanh(env * 2.5)
     return np.clip(1.0 - drop, 0.55, 1.0)
@@ -215,13 +216,13 @@ def _amp_nonlinear_stage(
 
     # Stage 1: Preamp triode stage(s)
     y = _asymmetric_triode(up, pre_drive, voicing.asymmetry)
-    y = signal.sosfilt(dc_sos, y, axis=1)
+    y = safe_sosfilt(dc_sos, y, axis=1)
     if voicing.cascaded_stages >= 2:
         # Interstage coupling filter + second triode gain stage for modern high gain.
         couple_sos = signal.butter(1, 110.0, btype="highpass", fs=fs_os, output="sos")
-        y = signal.sosfilt(couple_sos, y, axis=1)
+        y = safe_sosfilt(couple_sos, y, axis=1)
         y = _asymmetric_triode(y, 1.0 + 0.35 * np.sqrt(pre_drive), voicing.asymmetry * 0.8)
-        y = signal.sosfilt(dc_sos, y, axis=1)
+        y = safe_sosfilt(dc_sos, y, axis=1)
 
     # Stage 2: Push-pull power amp with dynamic power-supply sag
     power_in = y * voicing.power_drive
@@ -289,7 +290,7 @@ def guitar_amp(
 
     # 1. Input conditioning highpass (keeps low end tight before distortion)
     sos_pre_hp = signal.butter(2, voicing.pre_hp_hz, btype="highpass", fs=SAMPLE_RATE, output="sos")
-    conditioned = signal.sosfilt(sos_pre_hp, dry, axis=1)
+    conditioned = safe_sosfilt(sos_pre_hp, dry, axis=1)
 
     # 2. Power-sag rail envelope
     sag_amt = float(np.clip(sag, 0.0, 1.0))
@@ -319,10 +320,10 @@ def guitar_amp(
         _biquad_high_shelf(voicing.treble_hz, treble_db),
         _biquad_high_shelf(voicing.presence_hz, pres_db),
     ):
-        wet = signal.lfilter(b, a, wet, axis=1)
+        wet = safe_lfilter(b, a, wet, axis=1)
 
     sos_post_lp = signal.butter(2, voicing.post_lp_hz, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-    wet = signal.sosfilt(sos_post_lp, wet, axis=1)
+    wet = safe_sosfilt(sos_post_lp, wet, axis=1)
 
     # 5. Gentle level compensation so output sits in a musical range + user output_db
     out_rms = float(np.sqrt(np.mean(wet**2)))

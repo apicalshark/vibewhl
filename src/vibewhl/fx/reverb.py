@@ -9,10 +9,11 @@ from typing import Annotated
 
 import numpy as np
 from scipy.fft import irfft, next_fast_len, rfft
-from scipy.signal import butter, lfilter, lfilter_zi, sosfilt, sosfiltfilt
+from scipy.signal import butter, lfilter_zi
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
+from vibewhl.core.dsp import safe_lfilter, safe_sosfilt, safe_sosfiltfilt
 from vibewhl.fx.oversample import oversampled_process, validate_oversample
 from vibewhl.fx.validation import (
     validate_drive_db,
@@ -149,8 +150,8 @@ def _generate_ir_cached(
     for ch in range(2):
         side_noise = rng.standard_normal(tail_samps)
         noise = 0.55 * common_noise + 0.83 * side_noise
-        low_band = sosfilt(sos_lp, noise) * decay_low
-        high_band = sosfilt(sos_hp, noise) * decay_high * 0.55
+        low_band = safe_sosfilt(sos_lp, noise) * decay_low
+        high_band = safe_sosfilt(sos_hp, noise) * decay_high * 0.55
         ir[ch, pre_samps:] += (low_band + high_band).astype(np.float32)
 
     # Normalize EACH channel to unit L2 energy (pooled normalization left a
@@ -174,7 +175,7 @@ def _generate_ir_cached(
     cross = np.zeros((2, total), dtype=np.float32)
     for ch in range(2):
         nz = rng_cross.standard_normal(tail_len)
-        nz = sosfilt(sos_lp, nz) * decay_cross
+        nz = safe_sosfilt(sos_lp, nz) * decay_cross
         cross[ch, pre_samps:] = nz.astype(np.float32)
     cross_energy = float(np.sqrt(np.sum(cross.astype(np.float64) ** 2) / 2.0))
     if cross_energy > 1e-9:
@@ -397,10 +398,10 @@ def _apply_ir(
 
     if hp_hz > 20.0:
         sos_hp = butter(2, min(hp_hz, SAMPLE_RATE * 0.45), btype="high", fs=SAMPLE_RATE, output="sos")
-        wet_arr = sosfilt(sos_hp, wet_arr, axis=1).astype(np.float32)
+        wet_arr = safe_sosfilt(sos_hp, wet_arr, axis=1).astype(np.float32)
     if lp_hz < SAMPLE_RATE * 0.45:
         sos_lp = butter(2, lp_hz, btype="low", fs=SAMPLE_RATE, output="sos")
-        wet_arr = sosfilt(sos_lp, wet_arr, axis=1).astype(np.float32)
+        wet_arr = safe_sosfilt(sos_lp, wet_arr, axis=1).astype(np.float32)
 
     if apply_fade:
         fade_len = min(round(0.015 * SAMPLE_RATE), out_len - n)
@@ -741,9 +742,9 @@ def mono_below_hz(buf: AudioBuffer, cutoff_hz: float = 120.0) -> AudioBuffer:
     side = 0.5 * (x[0] - x[1])
     sos_lp = butter(2, fc, btype="low", fs=SAMPLE_RATE, output="sos")
     if side.shape[0] > 64:
-        side_low = sosfiltfilt(sos_lp, side)
+        side_low = safe_sosfiltfilt(sos_lp, side)
     else:
-        side_low = sosfilt(sos_lp, side)
+        side_low = safe_sosfilt(sos_lp, side)
     side_high = side - side_low
     out = np.vstack([mid + side_high, mid - side_high])
     return AudioBuffer(out.astype(np.float32))
@@ -792,9 +793,9 @@ def ping_pong_delay(
         offset = tap_idx * d_samps
         tap_sig = tap_sig[: n - offset]
         if sos_hp is not None:
-            tap_sig = sosfilt(sos_hp, tap_sig)
+            tap_sig = safe_sosfilt(sos_hp, tap_sig)
         if sos_lp is not None:
-            tap_sig = sosfilt(sos_lp, tap_sig)
+            tap_sig = safe_sosfilt(sos_lp, tap_sig)
         if tap_idx % 2 == 1:
             wet_l[offset:] += tap_sig
         else:
@@ -837,7 +838,7 @@ def analog_saturate(
     blended = (1.0 - m) * dry + m * wet
     a_dc = float(np.exp(-2.0 * np.pi * 10.0 / SAMPLE_RATE))
     zi_dc = lfilter_zi([1.0 - a_dc], [1.0, -a_dc])
-    lp_out, _ = lfilter(
+    lp_out, _ = safe_lfilter(
         [1.0 - a_dc], [1.0, -a_dc], blended, axis=1, zi=zi_dc[:, np.newaxis] * blended[:, :1]
     )
     out = blended - lp_out

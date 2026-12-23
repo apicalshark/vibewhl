@@ -24,6 +24,7 @@ from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
+from vibewhl.core.dsp import prepare_loudness_frames, safe_lfilter, safe_sosfilt
 from vibewhl.fx._pedalboard import run_pedalboard
 from vibewhl.fx.oversample import oversampled_process, validate_oversample
 
@@ -177,13 +178,13 @@ MASTER_LOOKS: dict[str, MasterLook] = {
 def _lr4_lp(x: np.ndarray, fc: float) -> np.ndarray:
     """Causal 4th-order Linkwitz-Riley low-pass (two cascaded 2nd-order Butterworth)."""
     sos = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-    return signal.sosfilt(sos, signal.sosfilt(sos, x, axis=1), axis=1)
+    return safe_sosfilt(np.vstack((sos, sos)), x, axis=1)
 
 
 def _lr4_hp(x: np.ndarray, fc: float) -> np.ndarray:
     """Causal 4th-order Linkwitz-Riley high-pass (two cascaded 2nd-order Butterworth)."""
     sos = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
-    return signal.sosfilt(sos, signal.sosfilt(sos, x, axis=1), axis=1)
+    return safe_sosfilt(np.vstack((sos, sos)), x, axis=1)
 
 
 def _lr4_allpass(x: np.ndarray, fc: float) -> np.ndarray:
@@ -197,8 +198,8 @@ def _causal_ar_envelope(
     """Strictly causal attack/release envelope follower using 1-pole IIR filters."""
     a_att = float(np.exp(-1.0 / max(1.0, (attack_ms / 1000.0) * SAMPLE_RATE)))
     a_rel = float(np.exp(-1.0 / max(1.0, (release_ms / 1000.0) * SAMPLE_RATE)))
-    env_att = signal.lfilter([1.0 - a_att], [1.0, -a_att], linked)
-    env_rel = signal.lfilter([1.0 - a_rel], [1.0, -a_rel], env_att)
+    env_att = safe_lfilter([1.0 - a_att], [1.0, -a_att], linked)
+    env_rel = safe_lfilter([1.0 - a_rel], [1.0, -a_rel], env_att)
     return np.maximum(env_att, env_rel)
 
 
@@ -323,10 +324,10 @@ def apply_tape_warmth(
     sos_lp = signal.butter(
         2, 15500.0 - 2000.0 * w, btype="lowpass", fs=SAMPLE_RATE, output="sos"
     )
-    blended = signal.sosfilt(sos_lp, blended, axis=1)
+    blended = safe_sosfilt(sos_lp, blended, axis=1)
     a_dc = float(np.exp(-2.0 * np.pi * 5.0 / SAMPLE_RATE))
     zi_dc = signal.lfilter_zi([1.0 - a_dc], [1.0, -a_dc])
-    lp_dc, _ = signal.lfilter(
+    lp_dc, _ = safe_lfilter(
         [1.0 - a_dc], [1.0, -a_dc], blended, axis=1, zi=zi_dc[:, np.newaxis] * blended[:, :1]
     )
     blended = blended - lp_dc
@@ -345,7 +346,7 @@ def apply_ultrasonic_lowpass(
     fc = float(np.clip(cutoff_hz, 1000.0, SAMPLE_RATE * 0.49))
     ord_i = max(1, round(float(order)))
     sos = signal.butter(ord_i, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-    cleaned = signal.sosfilt(sos, buf.data.astype(np.float64), axis=1).astype(np.float32)
+    cleaned = safe_sosfilt(sos, buf.data.astype(np.float64), axis=1).astype(np.float32)
     return AudioBuffer(cleaned).pad_or_trim(buf.num_samples)
 
 
@@ -510,23 +511,21 @@ def _measure_integrated_lufs(
     candidate: AudioBuffer, meter: pyln.Meter | None = None
 ) -> float:
     """Integrated LUFS tolerant of short (<400 ms) and sub-gate (<-70 LUFS) audio."""
+    if candidate.num_samples == 0:
+        return float("-inf")
+    peak = float(np.max(np.abs(candidate.data)))
+    if peak <= 1e-12:
+        return float("-inf")  # true silence: -inf
     if meter is None:
         meter = pyln.Meter(SAMPLE_RATE, filter_class="DeMan")
-    frames = candidate.to_frames_channels()
-    if frames.shape[0] < 19200:  # pyloudnorm block size; pad with silence
-        frames = np.pad(frames, ((0, 19200 - frames.shape[0]), (0, 0)))
+    frames = prepare_loudness_frames(candidate.to_frames_channels())
     val = float(meter.integrated_loudness(frames))
     if np.isfinite(val):
         return val
-    peak = float(np.max(np.abs(candidate.data))) if candidate.num_samples else 0.0
-    if peak <= 1e-12:
-        return val  # true silence: -inf
     # Sub-gate but non-silent: measure a gained-up copy and subtract the gain.
     scale = 0.5 / peak
     scaled = (candidate.data.astype(np.float64) * scale).astype(np.float32)
-    s_frames = AudioBuffer(scaled).to_frames_channels()
-    if s_frames.shape[0] < 19200:
-        s_frames = np.pad(s_frames, ((0, 19200 - s_frames.shape[0]), (0, 0)))
+    s_frames = prepare_loudness_frames(AudioBuffer(scaled).to_frames_channels())
     val2 = float(meter.integrated_loudness(s_frames))
     if not np.isfinite(val2):
         return val2

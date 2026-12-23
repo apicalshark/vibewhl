@@ -14,6 +14,7 @@ from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
+from vibewhl.core.dsp import safe_lfilter, safe_sosfilt
 from vibewhl.fx.oversample import oversampled_process, validate_oversample
 from vibewhl.fx.validation import (
     MAX_THRESHOLD_DB,
@@ -78,7 +79,7 @@ def _apply_biquad(data: np.ndarray, coeffs: np.ndarray) -> np.ndarray:
         return data
     if abs(coeffs[0] - coeffs[3]) < 1e-12 and abs(coeffs[1] - coeffs[4]) < 1e-12 and abs(coeffs[2] - coeffs[5]) < 1e-12:
         return data
-    return signal.lfilter(coeffs[:3], coeffs[3:6], data, axis=1)
+    return safe_lfilter(coeffs[:3], coeffs[3:6], data, axis=1)
 
 
 def _vca_gain_curve(
@@ -197,10 +198,10 @@ def console_strip(
 
     if float(hpf_hz) > 20.0:
         sos_hp = signal.butter(2, min(float(hpf_hz), SAMPLE_RATE * 0.45), btype="high", fs=SAMPLE_RATE, output="sos")
-        x = signal.sosfilt(sos_hp, x, axis=1)
+        x = safe_sosfilt(sos_hp, x, axis=1)
     if float(lpf_hz) < 20000.0:
         sos_lp = signal.butter(2, max(20.0, min(float(lpf_hz), SAMPLE_RATE * 0.45)), btype="low", fs=SAMPLE_RATE, output="sos")
-        x = signal.sosfilt(sos_lp, x, axis=1)
+        x = safe_sosfilt(sos_lp, x, axis=1)
 
     # Four-band musical EQ: low shelf, two parametric bells, high shelf.
     if abs(float(low_db)) > 1e-9:
@@ -253,6 +254,6 @@ def console_strip(
         # highpass post-blend so dry/wet mixing stays phase-aligned at sub-bass
         # frequencies, plus a capped (<=5e-4) trim of the blocker settling residue.
         sos_hp = signal.butter(1, 10.0, btype="highpass", fs=SAMPLE_RATE, output="sos")
-        x = signal.sosfilt(sos_hp, x, axis=1)
+        x = safe_sosfilt(sos_hp, x, axis=1)
         x = x - np.clip(np.mean(x, axis=1, keepdims=True), -5e-4, 5e-4)
     return AudioBuffer(x.astype(np.float32))

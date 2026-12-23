@@ -18,6 +18,7 @@ from scipy import signal
 from scipy.fft import next_fast_len
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.dsp import safe_sosfilt
 from vibewhl.fx._pedalboard import run_pedalboard
 from vibewhl.fx.routing import _smooth_band_mask
 
@@ -70,7 +71,7 @@ def _lr4_sos(fc: float, *, high: bool) -> np.ndarray:
 
 
 def _lr4_filter(x: np.ndarray, sos: np.ndarray) -> np.ndarray:
-    return signal.sosfilt(sos, signal.sosfilt(sos, x, axis=1), axis=1)
+    return safe_sosfilt(np.vstack((sos, sos)), x, axis=1)
 
 
 def _split_lr4_bands(data: np.ndarray, crossovers: Sequence[float]) -> list[np.ndarray]:
@@ -461,7 +462,7 @@ def channel_utility(
 
     if dc_block:
         sos = signal.butter(2, 10.0, btype="highpass", fs=SAMPLE_RATE, output="sos")
-        data = signal.sosfilt(sos, data, axis=1)
+        data = safe_sosfilt(sos, data, axis=1)
 
     if swap_lr:
         data = data[[1, 0], :]

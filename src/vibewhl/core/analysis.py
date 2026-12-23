@@ -13,6 +13,7 @@ from scipy import fft as sp_fft
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.dsp import safe_sosfilt
 from vibewhl.fx.master import measure_true_peak_dbtp
 
 # Exact ITU-R BS.1770-4 K-weighting SOS coefficients for 48 kHz.
@@ -420,7 +421,7 @@ class AudioAnalyzer:
         self, data: np.ndarray
     ) -> tuple[float, float, float, list[float], float, float]:
         n = data.shape[1]
-        kw = signal.sosfilt(_K_WEIGHT_SOS_48K, data, axis=1)
+        kw = safe_sosfilt(_K_WEIGHT_SOS_48K, data, axis=1)
 
         hop_100ms = round(0.1 * SAMPLE_RATE)
         win_400ms = round(0.4 * SAMPLE_RATE)
@@ -523,9 +524,9 @@ class AudioAnalyzer:
         if n_int >= _SUB_DECIM_FACTOR * 4:
             m = (n_int // _SUB_DECIM_FACTOR) * _SUB_DECIM_FACTOR
             dec = data[:, :m].reshape(2, -1, _SUB_DECIM_FACTOR).mean(axis=2, dtype=np.float64)
-            sub = signal.sosfilt(_SUB_LP_SOS_3K, dec, axis=1)
+            sub = safe_sosfilt(_SUB_LP_SOS_3K, dec, axis=1)
         else:
-            sub = signal.sosfilt(_SUB_LP_SOS_48K, data.astype(np.float64, copy=False), axis=1)
+            sub = safe_sosfilt(_SUB_LP_SOS_48K, data.astype(np.float64, copy=False), axis=1)
         sub_l, sub_r = sub[0], sub[1]
         sub_el = float(np.dot(sub_l, sub_l))
         sub_er = float(np.dot(sub_r, sub_r))
