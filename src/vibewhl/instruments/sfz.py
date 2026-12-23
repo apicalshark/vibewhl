@@ -40,7 +40,12 @@ from vibewhl.core.catalog import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.fx.effects import _timevarying_biquad_run
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
-from vibewhl.instruments.protocol import ExpressiveInstrumentMixin, ParameterSpec
+from vibewhl.instruments.protocol import (
+    ExpressiveInstrumentMixin,
+    ParameterSpec,
+    build_cc_curve,
+    build_pitch_bend_curve,
+)
 from vibewhl.theory.harmony import note_to_midi
 
 if TYPE_CHECKING:
@@ -526,61 +531,6 @@ def parse_sfz(sfz_path: str | Path, root_dir: str | Path | None = None) -> list[
                 )
             )
     return regions
-
-
-def _build_cc_curve(
-    cc_events: Sequence[CCEvent] | None,
-    controller: int,
-    default_val: int,
-    tl: Timeline,
-    total_samples: int,
-    *,
-    hold_default_before_first: bool = False,
-) -> np.ndarray:
-    """Build a sample-accurate 0.0..1.0 CC curve across `total_samples`."""
-    default_norm = default_val / 127.0
-    curve = np.full(total_samples, default_norm, dtype=np.float32)
-    if not cc_events:
-        return curve
-    pts = sorted(
-        [(tl.beats_to_samples(c.beat), c.value / 127.0) for c in cc_events if c.controller == controller],
-        key=lambda x: x[0],
-    )
-    if not pts:
-        return curve
-    if hold_default_before_first and pts[0][0] > 0:
-        xs = np.array([0, max(0, pts[0][0] - 1)] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
-        ys = np.array([default_norm, default_norm] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
-    else:
-        xs = np.array([0] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
-        ys = np.array([pts[0][1]] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
-    idx = np.arange(total_samples, dtype=np.float64)
-    return np.interp(idx, xs, ys).astype(np.float32)
-
-
-def _build_pitch_bend_curve(
-    pitch_bends: Sequence[PitchBendEvent] | None,
-    tl: Timeline,
-    total_samples: int,
-) -> np.ndarray:
-    """Build a sample-accurate pitch-bend curve in semitones across `total_samples`."""
-    curve = np.zeros(total_samples, dtype=np.float32)
-    if not pitch_bends:
-        return curve
-    pts = sorted(
-        [(tl.beats_to_samples(pb.beat), float(pb.semitones)) for pb in pitch_bends],
-        key=lambda x: x[0],
-    )
-    if not pts:
-        return curve
-    if pts[0][0] > 0:
-        xs = np.array([0, max(0, pts[0][0] - 1)] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
-        ys = np.array([0.0, 0.0] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
-    else:
-        xs = np.array([0] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
-        ys = np.array([pts[0][1]] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
-    idx = np.arange(total_samples, dtype=np.float64)
-    return np.interp(idx, xs, ys).astype(np.float32)
 
 
 _SINC_HALF_WIDTH = 16  # 32-tap Kaiser-windowed sinc kernel
@@ -1372,7 +1322,7 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                     cache[channel] = auto["modulation"]
                 else:
                     ch_cc = [c for c in (cc_events or []) if int(c.channel) == channel]
-                    curve = _build_cc_curve(ch_cc or None, cc_num, default_val, tl, total_samples)
+                    curve = build_cc_curve(ch_cc or None, cc_num, default_val, tl, total_samples)
                     if cc_num == 11 and "expression" in auto:
                         curve = (curve * auto["expression"]).astype(np.float32)
                     cache[channel] = curve
@@ -1384,7 +1334,7 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             key = (channel, cc_num)
             if key not in cutoff_cc_cache:
                 ch_cc = [c for c in (cc_events or []) if int(c.channel) == channel]
-                cutoff_cc_cache[key] = _build_cc_curve(
+                cutoff_cc_cache[key] = build_cc_curve(
                     ch_cc or None, cc_num, 0, tl, total_samples, hold_default_before_first=True
                 )
             return cutoff_cc_cache[key]
@@ -1401,7 +1351,7 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                     if not ch_pbs:
                         pb_cache[channel] = (None, False, 1.0)
                     else:
-                        curve = _build_pitch_bend_curve(ch_pbs, tl, total_samples)
+                        curve = build_pitch_bend_curve(ch_pbs, tl, total_samples)
                         active = float(np.max(np.abs(curve))) > 1e-4
                         min_ratio = float(2.0 ** (float(np.min(curve)) / 12.0)) if active else 1.0
                         pb_cache[channel] = (curve if active else None, active, min_ratio)

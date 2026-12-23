@@ -17,12 +17,17 @@ from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
-from vibewhl.instruments.protocol import ExpressiveInstrumentMixin, ParameterSpec
+from vibewhl.instruments.protocol import (
+    ChannelMidiCache,
+    ExpressiveInstrumentMixin,
+    ParameterSpec,
+    apply_block_lowpass,
+    extend_for_sustain,
+    resolve_render_timeline,
+)
 from vibewhl.instruments.sfz import (
     _apply_pitch_bend_resample,
     _apply_sfz_filter,
-    _build_cc_curve,
-    _build_pitch_bend_curve,
 )
 
 if TYPE_CHECKING:
@@ -233,40 +238,139 @@ def _apply_voice_filter(
     )
 
 
-def _sustain_pedal_lookup(
-    cc_events: Sequence[CCEvent] | None,
-    tl: Timeline,
+def _render_sampler_voice(
+    src: np.ndarray,
     *,
-    channel: int | None = None,
-) -> tuple[list[int], list[int]]:
-    downs = sorted(
-        tl.beats_to_samples(c.beat)
-        for c in (cc_events or [])
-        if c.controller == 64
-        and c.value >= 64
-        and (channel is None or int(c.channel) == channel)
+    start_idx: int,
+    end_idx: int,
+    total_samples: int,
+    ratio: float,
+    velocity: int,
+    pan: float,
+    one_shot: bool,
+    loop: bool,
+    loop_start: int | None,
+    loop_end: int | None,
+    loop_crossfade_samples: int,
+    attack_s: float,
+    decay_s: float,
+    sustain: float,
+    release_s: float,
+    filter_type: str,
+    cutoff_hz: float | None,
+    resonance_db: float,
+    flt_env_amount: float,
+    flt_attack_s: float,
+    flt_decay_s: float,
+    flt_sustain: float,
+    flt_release_s: float,
+    sustain_downs: Sequence[int],
+    sustain_ups: Sequence[int],
+    pb_curve: np.ndarray | None,
+    pb_min_ratio: float,
+    cc74_full: np.ndarray | None,
+    cc11_full: np.ndarray | None,
+    gain_db: float = 0.0,
+) -> np.ndarray | None:
+    """Render a single pitched sampler voice with sustain, loop crossfade, pitch bend, ADSR, filter, CC11, and pan."""
+    src_len = src.shape[1]
+    if not one_shot:
+        end_idx = extend_for_sustain(end_idx, sustain_downs, sustain_ups, total_samples)
+    note_n = max(1, end_idx - start_idx)
+    rel_n = round(release_s * SAMPLE_RATE)
+
+    max_frames = total_samples - start_idx
+    if one_shot:
+        voice_len = (
+            min(max_frames, math.ceil(src_len / max(1e-6, pb_min_ratio)) + 2)
+            if pb_curve is not None
+            else min(src_len, max_frames)
+        )
+    else:
+        voice_len = min(note_n + rel_n, max_frames)
+    if voice_len <= 0:
+        return None
+
+    pb_seg = pb_curve[start_idx : start_idx + voice_len] if pb_curve is not None else None
+    has_pb = pb_seg is not None and pb_seg.size > 0 and float(np.max(np.abs(pb_seg))) > 1e-4
+
+    need_src_len = voice_len
+    if has_pb and pb_seg is not None:
+        pb_ratios = np.power(2.0, pb_seg.astype(np.float64) / 12.0)
+        need_src_len = max(voice_len, math.ceil(float(np.sum(pb_ratios))) + 4)
+
+    if loop and need_src_len > src_len:
+        ls = round(loop_start / ratio) if loop_start is not None else 0
+        le = round(loop_end / ratio) if loop_end is not None else None
+        src_ready = _loop_with_crossfade(
+            src,
+            need_src_len,
+            loop_start=ls,
+            loop_end=le,
+            crossfade_samples=loop_crossfade_samples,
+        )
+    else:
+        src_ready = src
+
+    if has_pb and pb_seg is not None:
+        voice = _apply_pitch_bend_resample(src_ready, pb_seg, voice_len)
+        voice_len = voice.shape[1]
+    else:
+        take = min(voice_len, src_ready.shape[1])
+        voice = src_ready[:, :take].copy()
+        voice_len = take
+
+    if voice_len <= 0:
+        return None
+
+    if not one_shot:
+        env = _adsr_envelope(voice_len, note_n, attack_s, decay_s, sustain, release_s)
+        voice *= env[np.newaxis, :]
+        if voice_len <= note_n and voice_len == max_frames:
+            _apply_declick_fadeout(voice)
+    elif voice_len < src_len:
+        _apply_declick_fadeout(voice)
+
+    voice = _apply_voice_filter(
+        voice,
+        note_n=note_n,
+        filter_type=filter_type,
+        cutoff_hz=cutoff_hz,
+        resonance_db=resonance_db,
+        flt_env_amount=flt_env_amount,
+        flt_attack_s=flt_attack_s,
+        flt_decay_s=flt_decay_s,
+        flt_sustain=flt_sustain,
+        flt_release_s=flt_release_s,
+        cc74_seg=cc74_full[start_idx : start_idx + voice_len] if cc74_full is not None else None,
     )
-    ups = sorted(
-        tl.beats_to_samples(c.beat)
-        for c in (cc_events or [])
-        if c.controller == 64
-        and c.value < 64
-        and (channel is None or int(c.channel) == channel)
-    )
-    return downs, ups
+
+    vel_gain = float(np.clip(velocity, 1, 127)) / 127.0
+    voice_gain = float(10.0 ** (gain_db / 20.0)) * vel_gain if gain_db != 0.0 else vel_gain
+    voice *= voice_gain
+
+    if cc11_full is not None:
+        voice *= cc11_full[start_idx : start_idx + voice_len][np.newaxis, :]
+
+    p_norm = float(np.clip(pan, -1.0, 1.0))
+    if abs(p_norm) > 1e-3:
+        angle = (p_norm + 1.0) * (np.pi / 4.0)
+        voice[0] *= float(np.cos(angle)) * math.sqrt(2.0)
+        voice[1] *= float(np.sin(angle)) * math.sqrt(2.0)
+
+    return voice
 
 
-def _sustained_end(sample_idx: int, downs: list[int], ups: list[int], total_samples: int) -> int:
-    if not downs:
-        return sample_idx
-    downs_before = [d for d in downs if d <= sample_idx]
-    if not downs_before:
-        return sample_idx
-    last_down = downs_before[-1]
-    ups_after = [u for u in ups if u > last_down]
-    if not ups_after:
-        return max(sample_idx, total_samples)
-    return max(sample_idx, ups_after[0]) if ups_after[0] > sample_idx else sample_idx
+def _apply_sampler_post_automation(
+    out: np.ndarray,
+    auto: Mapping[str, np.ndarray],
+) -> np.ndarray:
+    """Apply post-render gain and block low-pass automation curves to ``(2, N)`` audio."""
+    if "gain" in auto:
+        out = (out * auto["gain"][np.newaxis, :]).astype(np.float32)
+    if "cutoff_hz" in auto:
+        out = apply_block_lowpass(out, auto["cutoff_hz"])
+    return out
 
 
 class SampleInstrument(ExpressiveInstrumentMixin):
@@ -475,18 +579,14 @@ class SampleInstrument(ExpressiveInstrumentMixin):
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         """Render pitched/looped `NoteEvent`s to a canonical stereo AudioBuffer."""
-        tl = timeline or Timeline()
-        if duration_seconds is not None:
-            total_sec = float(duration_seconds) + float(tail_seconds)
-        elif duration_beats is not None:
-            total_sec = tl.beats_to_seconds(duration_beats) + float(tail_seconds)
-        elif notes:
-            end_beat = max(n.start_beat + n.duration_beats for n in notes)
-            total_sec = tl.beats_to_seconds(end_beat) + max(self.release_s, float(tail_seconds))
-        else:
-            return AudioBuffer.silence(0)
-
-        total_samples = tl.seconds_to_samples(total_sec)
+        tl, total_samples = resolve_render_timeline(
+            notes,
+            timeline=timeline,
+            duration_beats=duration_beats,
+            duration_seconds=duration_seconds,
+            tail_seconds=tail_seconds,
+            release_seconds=self.release_s,
+        )
         if total_samples <= 0 or self.buffer.num_samples == 0:
             return AudioBuffer.silence(max(0, total_samples))
 
@@ -498,58 +598,7 @@ class SampleInstrument(ExpressiveInstrumentMixin):
         sus_full = auto.get("sustain")
         rel_full = auto.get("release_s")
 
-        # Per-channel CC11, CC74, CC64, and pitch-bend caches
-        cc11_by_channel: dict[int, np.ndarray | None] = {}
-        cc74_by_channel: dict[int, np.ndarray | None] = {}
-        sustain_by_channel: dict[int, tuple[list[int], list[int]]] = {}
-        pb_by_channel: dict[int, tuple[np.ndarray | None, float]] = {}
-
-        def _get_cc11(channel: int) -> np.ndarray | None:
-            if not cc_events:
-                return None
-            if channel not in cc11_by_channel:
-                ch_ev = [c for c in cc_events if c.controller == 11 and int(c.channel) == channel]
-                cc11_by_channel[channel] = (
-                    _build_cc_curve(ch_ev, 11, 127, tl, total_samples) if ch_ev else None
-                )
-            return cc11_by_channel[channel]
-
-        def _get_cc74(channel: int) -> np.ndarray | None:
-            if not cc_events:
-                return None
-            if channel not in cc74_by_channel:
-                ch_ev = [c for c in cc_events if c.controller == 74 and int(c.channel) == channel]
-                cc74_by_channel[channel] = (
-                    _build_cc_curve(ch_ev, 74, 64, tl, total_samples, hold_default_before_first=True)
-                    if ch_ev
-                    else None
-                )
-            return cc74_by_channel[channel]
-
-        def _get_sustain(channel: int) -> tuple[list[int], list[int]]:
-            if not cc_events:
-                return [], []
-            if channel not in sustain_by_channel:
-                sustain_by_channel[channel] = _sustain_pedal_lookup(
-                    cc_events, tl, channel=channel
-                )
-            return sustain_by_channel[channel]
-
-        def _get_pb(channel: int) -> tuple[np.ndarray | None, float]:
-            if not pitch_bends:
-                return None, 1.0
-            if channel not in pb_by_channel:
-                ch_pbs = [pb for pb in pitch_bends if int(pb.channel) == channel]
-                if ch_pbs:
-                    curve = _build_pitch_bend_curve(ch_pbs, tl, total_samples)
-                    if float(np.max(np.abs(curve))) > 1e-4:
-                        min_ratio = float(2.0 ** (float(np.min(curve)) / 12.0))
-                        pb_by_channel[channel] = (curve, min_ratio)
-                    else:
-                        pb_by_channel[channel] = (None, 1.0)
-                else:
-                    pb_by_channel[channel] = (None, 1.0)
-            return pb_by_channel[channel]
+        midi_cache = ChannelMidiCache(cc_events, pitch_bends, tl, total_samples)
 
         out = np.zeros((2, total_samples), dtype=np.float32)
         pitch_cache: dict[float, np.ndarray] = {}
@@ -570,8 +619,7 @@ class SampleInstrument(ExpressiveInstrumentMixin):
             if semis_key not in pitch_cache:
                 pitch_cache[semis_key] = self._pitch_sample(int(note.pitch), semitones=semis)
             src = pitch_cache[semis_key]
-            src_len = src.shape[1]
-            if src_len == 0:
+            if src.shape[1] == 0:
                 continue
 
             att_s = float(att_full[start_idx]) if att_full is not None else self.attack_s
@@ -579,78 +627,25 @@ class SampleInstrument(ExpressiveInstrumentMixin):
             sus_v = float(sus_full[start_idx]) if sus_full is not None else self.sustain
             rel_s = float(rel_full[start_idx]) if rel_full is not None else self.release_s
 
-            ratio = float(2.0 ** (semis / 12.0))
-            end_idx = tl.beats_to_samples(note.start_beat + note.duration_beats)
-            if not self.one_shot:
-                sustain_downs, sustain_ups = _get_sustain(ch)
-                end_idx = _sustained_end(end_idx, sustain_downs, sustain_ups, total_samples)
-            note_n = max(1, end_idx - start_idx)
-            rel_n = round(rel_s * SAMPLE_RATE)
-
-            pb_curve, pb_min_ratio = _get_pb(ch)
-            max_frames = total_samples - start_idx
-            if self.one_shot:
-                voice_len = (
-                    min(max_frames, math.ceil(src_len / max(1e-6, pb_min_ratio)) + 2)
-                    if pb_curve is not None
-                    else min(src_len, max_frames)
-                )
-            else:
-                voice_len = min(note_n + rel_n, max_frames)
-            if voice_len <= 0:
-                continue
-
-            pb_seg = pb_curve[start_idx : start_idx + voice_len] if pb_curve is not None else None
-            has_pb = pb_seg is not None and pb_seg.size > 0 and float(np.max(np.abs(pb_seg))) > 1e-4
-
-            need_src_len = voice_len
-            if has_pb and pb_seg is not None:
-                pb_ratios = np.power(2.0, pb_seg.astype(np.float64) / 12.0)
-                need_src_len = max(voice_len, math.ceil(float(np.sum(pb_ratios))) + 4)
-
-            if self.loop and need_src_len > src_len:
-                ls = round(self.loop_start / ratio) if self.loop_start is not None else 0
-                le = round(self.loop_end / ratio) if self.loop_end is not None else None
-                src_ready = _loop_with_crossfade(
-                    src,
-                    need_src_len,
-                    loop_start=ls,
-                    loop_end=le,
-                    crossfade_samples=xf_samples_base,
-                )
-            else:
-                src_ready = src
-
-            if has_pb and pb_seg is not None:
-                voice = _apply_pitch_bend_resample(src_ready, pb_seg, voice_len)
-                voice_len = voice.shape[1]
-            else:
-                take = min(voice_len, src_ready.shape[1])
-                voice = src_ready[:, :take].copy()
-                voice_len = take
-
-            if voice_len <= 0:
-                continue
-
-            if not self.one_shot:
-                env = _adsr_envelope(
-                    voice_len,
-                    note_n,
-                    att_s,
-                    dec_s,
-                    sus_v,
-                    rel_s,
-                )
-                voice = voice * env[np.newaxis, :]
-                if voice_len <= note_n and voice_len == max_frames:
-                    _apply_declick_fadeout(voice)
-            elif voice_len < src_len:
-                _apply_declick_fadeout(voice)
-
-            cc74_full = _get_cc74(ch)
-            voice = _apply_voice_filter(
-                voice,
-                note_n=note_n,
+            pb_curve, pb_min_ratio = midi_cache.pitch_bend(ch)
+            sustain_downs, sustain_ups = midi_cache.sustain(ch) if not self.one_shot else ([], [])
+            voice = _render_sampler_voice(
+                src,
+                start_idx=start_idx,
+                end_idx=tl.beats_to_samples(note.start_beat + note.duration_beats),
+                total_samples=total_samples,
+                ratio=float(2.0 ** (semis / 12.0)),
+                velocity=note.velocity,
+                pan=note.pan,
+                one_shot=self.one_shot,
+                loop=self.loop,
+                loop_start=self.loop_start,
+                loop_end=self.loop_end,
+                loop_crossfade_samples=xf_samples_base,
+                attack_s=att_s,
+                decay_s=dec_s,
+                sustain=sus_v,
+                release_s=rel_s,
                 filter_type=self.filter_type,
                 cutoff_hz=self.cutoff_hz,
                 resonance_db=self.resonance_db,
@@ -659,28 +654,17 @@ class SampleInstrument(ExpressiveInstrumentMixin):
                 flt_decay_s=self.flt_decay_s,
                 flt_sustain=self.flt_sustain,
                 flt_release_s=self.flt_release_s,
-                cc74_seg=cc74_full[start_idx : start_idx + voice_len] if cc74_full is not None else None,
+                sustain_downs=sustain_downs,
+                sustain_ups=sustain_ups,
+                pb_curve=pb_curve,
+                pb_min_ratio=pb_min_ratio,
+                cc74_full=midi_cache.cc74(ch),
+                cc11_full=midi_cache.cc11(ch),
             )
+            if voice is not None:
+                out[:, start_idx : start_idx + voice.shape[1]] += voice
 
-            vel_gain = float(np.clip(note.velocity, 1, 127)) / 127.0
-            voice *= vel_gain
-            cc11_full = _get_cc11(ch)
-            if cc11_full is not None:
-                voice *= cc11_full[start_idx : start_idx + voice_len][np.newaxis, :]
-            if abs(note.pan) > 1e-3:
-                p_norm = float(np.clip(note.pan, -1.0, 1.0))
-                angle = (p_norm + 1.0) * (np.pi / 4.0)
-                voice[0] *= float(np.cos(angle)) * math.sqrt(2.0)
-                voice[1] *= float(np.sin(angle)) * math.sqrt(2.0)
-
-            out[:, start_idx : start_idx + voice_len] += voice
-
-        if "gain" in auto:
-            out = (out * auto["gain"][np.newaxis, :]).astype(np.float32)
-        if "cutoff_hz" in auto:
-            out = self._apply_block_lowpass(out, auto["cutoff_hz"])
-
-        return AudioBuffer(out)
+        return AudioBuffer(_apply_sampler_post_automation(out, auto))
 
 
 @dataclass
@@ -854,77 +838,22 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
         param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         """Render `notes` across matching key/velocity/round-robin zones."""
-        tl = timeline or Timeline()
         max_rel = max(
             [self.release_s, *(z.release_s for z in self.zones if z.release_s is not None)],
             default=self.release_s,
         )
-        if duration_seconds is not None:
-            total_sec = float(duration_seconds) + float(tail_seconds)
-        elif duration_beats is not None:
-            total_sec = tl.beats_to_seconds(duration_beats) + float(tail_seconds)
-        elif notes:
-            end_beat = max(n.start_beat + n.duration_beats for n in notes)
-            total_sec = tl.beats_to_seconds(end_beat) + max(max_rel, float(tail_seconds))
-        else:
-            return AudioBuffer.silence(0)
-
-        total_samples = tl.seconds_to_samples(total_sec)
+        tl, total_samples = resolve_render_timeline(
+            notes,
+            timeline=timeline,
+            duration_beats=duration_beats,
+            duration_seconds=duration_seconds,
+            tail_seconds=tail_seconds,
+            release_seconds=max_rel,
+        )
         if total_samples <= 0 or not self.zones:
             return AudioBuffer.silence(max(0, total_samples))
 
-        # Per-channel CC11, CC74, CC64, and pitch-bend caches
-        cc11_by_channel: dict[int, np.ndarray | None] = {}
-        cc74_by_channel: dict[int, np.ndarray | None] = {}
-        sustain_by_channel: dict[int, tuple[list[int], list[int]]] = {}
-        pb_by_channel: dict[int, tuple[np.ndarray | None, float]] = {}
-
-        def _get_cc11(channel: int) -> np.ndarray | None:
-            if not cc_events:
-                return None
-            if channel not in cc11_by_channel:
-                ch_ev = [c for c in cc_events if c.controller == 11 and int(c.channel) == channel]
-                cc11_by_channel[channel] = (
-                    _build_cc_curve(ch_ev, 11, 127, tl, total_samples) if ch_ev else None
-                )
-            return cc11_by_channel[channel]
-
-        def _get_cc74(channel: int) -> np.ndarray | None:
-            if not cc_events:
-                return None
-            if channel not in cc74_by_channel:
-                ch_ev = [c for c in cc_events if c.controller == 74 and int(c.channel) == channel]
-                cc74_by_channel[channel] = (
-                    _build_cc_curve(ch_ev, 74, 64, tl, total_samples, hold_default_before_first=True)
-                    if ch_ev
-                    else None
-                )
-            return cc74_by_channel[channel]
-
-        def _get_sustain(channel: int) -> tuple[list[int], list[int]]:
-            if not cc_events:
-                return [], []
-            if channel not in sustain_by_channel:
-                sustain_by_channel[channel] = _sustain_pedal_lookup(
-                    cc_events, tl, channel=channel
-                )
-            return sustain_by_channel[channel]
-
-        def _get_pb(channel: int) -> tuple[np.ndarray | None, float]:
-            if not pitch_bends:
-                return None, 1.0
-            if channel not in pb_by_channel:
-                ch_pbs = [pb for pb in pitch_bends if int(pb.channel) == channel]
-                if ch_pbs:
-                    curve = _build_pitch_bend_curve(ch_pbs, tl, total_samples)
-                    if float(np.max(np.abs(curve))) > 1e-4:
-                        min_ratio = float(2.0 ** (float(np.min(curve)) / 12.0))
-                        pb_by_channel[channel] = (curve, min_ratio)
-                    else:
-                        pb_by_channel[channel] = (None, 1.0)
-                else:
-                    pb_by_channel[channel] = (None, 1.0)
-            return pb_by_channel[channel]
+        midi_cache = ChannelMidiCache(cc_events, pitch_bends, tl, total_samples)
 
         out = np.zeros((2, total_samples), dtype=np.float32)
         rr_counters: dict[tuple[int, int], int] = {}
@@ -939,11 +868,11 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
                 continue
 
             ch = int(note.channel)
-            pb_curve, pb_min_ratio = _get_pb(ch)
-            sustain_downs, sustain_ups = _get_sustain(ch)
-            cc74_full = _get_cc74(ch)
-            cc11_full = _get_cc11(ch)
-            max_frames = total_samples - start_idx
+            pb_curve, pb_min_ratio = midi_cache.pitch_bend(ch)
+            sustain_downs, sustain_ups = midi_cache.sustain(ch)
+            cc74_full = midi_cache.cc74(ch)
+            cc11_full = midi_cache.cc11(ch)
+            end_idx = tl.beats_to_samples(note.start_beat + note.duration_beats)
 
             for z_idx, zone in matched:
                 if zone.buffer.num_samples == 0:
@@ -960,77 +889,26 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
                 if src is None:
                     src = _pitch_resample_stereo(zone.buffer.data, semis)
                     self._pitched_cache[pkey] = src
-                src_len = src.shape[1]
-                if src_len == 0:
+                if src.shape[1] == 0:
                     continue
 
-                ratio = float(2.0 ** (semis / 12.0))
-                att_s = self.attack_s if zone.attack_s is None else zone.attack_s
-                dec_s = self.decay_s if zone.decay_s is None else zone.decay_s
-                sus = self.sustain if zone.sustain is None else zone.sustain
-                rel_s = self.release_s if zone.release_s is None else zone.release_s
-
-                end_idx = tl.beats_to_samples(note.start_beat + note.duration_beats)
-                if not zone.one_shot:
-                    end_idx = _sustained_end(end_idx, sustain_downs, sustain_ups, total_samples)
-                note_n = max(1, end_idx - start_idx)
-                rel_n = round(rel_s * SAMPLE_RATE)
-
-                if zone.one_shot:
-                    voice_len = (
-                        min(max_frames, math.ceil(src_len / max(1e-6, pb_min_ratio)) + 2)
-                        if pb_curve is not None
-                        else min(src_len, max_frames)
-                    )
-                else:
-                    voice_len = min(note_n + rel_n, max_frames)
-                if voice_len <= 0:
-                    continue
-
-                pb_seg = pb_curve[start_idx : start_idx + voice_len] if pb_curve is not None else None
-                has_pb = pb_seg is not None and pb_seg.size > 0 and float(np.max(np.abs(pb_seg))) > 1e-4
-
-                need_src_len = voice_len
-                if has_pb and pb_seg is not None:
-                    pb_ratios = np.power(2.0, pb_seg.astype(np.float64) / 12.0)
-                    need_src_len = max(voice_len, math.ceil(float(np.sum(pb_ratios))) + 4)
-
-                if zone.loop and need_src_len > src_len:
-                    ls = round(zone.loop_start / ratio) if zone.loop_start is not None else 0
-                    le = round(zone.loop_end / ratio) if zone.loop_end is not None else None
-                    xf_n = round(zone.loop_crossfade_ms * 0.001 * SAMPLE_RATE)
-                    src_ready = _loop_with_crossfade(
-                        src,
-                        need_src_len,
-                        loop_start=ls,
-                        loop_end=le,
-                        crossfade_samples=xf_n,
-                    )
-                else:
-                    src_ready = src
-
-                if has_pb and pb_seg is not None:
-                    voice = _apply_pitch_bend_resample(src_ready, pb_seg, voice_len)
-                    voice_len = voice.shape[1]
-                else:
-                    take = min(voice_len, src_ready.shape[1])
-                    voice = src_ready[:, :take].copy()
-                    voice_len = take
-
-                if voice_len <= 0:
-                    continue
-
-                if not zone.one_shot:
-                    env = _adsr_envelope(voice_len, note_n, att_s, dec_s, sus, rel_s)
-                    voice *= env[np.newaxis, :]
-                    if voice_len <= note_n and voice_len == max_frames:
-                        _apply_declick_fadeout(voice)
-                elif voice_len < src_len:
-                    _apply_declick_fadeout(voice)
-
-                voice = _apply_voice_filter(
-                    voice,
-                    note_n=note_n,
+                voice = _render_sampler_voice(
+                    src,
+                    start_idx=start_idx,
+                    end_idx=end_idx,
+                    total_samples=total_samples,
+                    ratio=float(2.0 ** (semis / 12.0)),
+                    velocity=vel,
+                    pan=zone.pan + note.pan,
+                    one_shot=zone.one_shot,
+                    loop=zone.loop,
+                    loop_start=zone.loop_start,
+                    loop_end=zone.loop_end,
+                    loop_crossfade_samples=round(zone.loop_crossfade_ms * 0.001 * SAMPLE_RATE),
+                    attack_s=self.attack_s if zone.attack_s is None else zone.attack_s,
+                    decay_s=self.decay_s if zone.decay_s is None else zone.decay_s,
+                    sustain=self.sustain if zone.sustain is None else zone.sustain,
+                    release_s=self.release_s if zone.release_s is None else zone.release_s,
                     filter_type=self.filter_type,
                     cutoff_hz=self.cutoff_hz,
                     resonance_db=self.resonance_db,
@@ -1039,33 +917,21 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
                     flt_decay_s=self.flt_decay_s,
                     flt_sustain=self.flt_sustain,
                     flt_release_s=self.flt_release_s,
-                    cc74_seg=cc74_full[start_idx : start_idx + voice_len] if cc74_full is not None else None,
+                    sustain_downs=sustain_downs,
+                    sustain_ups=sustain_ups,
+                    pb_curve=pb_curve,
+                    pb_min_ratio=pb_min_ratio,
+                    cc74_full=cc74_full,
+                    cc11_full=cc11_full,
+                    gain_db=zone.gain_db,
                 )
-
-                vel_gain = vel / 127.0
-                zone_gain = float(10.0 ** (zone.gain_db / 20.0)) * vel_gain
-                voice *= zone_gain
-
-                if cc11_full is not None:
-                    voice *= cc11_full[start_idx : start_idx + voice_len][np.newaxis, :]
-
-                comb_pan = float(np.clip(zone.pan + note.pan, -1.0, 1.0))
-                if abs(comb_pan) > 1e-3:
-                    angle = (comb_pan + 1.0) * (np.pi / 4.0)
-                    voice[0] *= float(np.cos(angle)) * math.sqrt(2.0)
-                    voice[1] *= float(np.sin(angle)) * math.sqrt(2.0)
-
-                out[:, start_idx : start_idx + voice_len] += voice
+                if voice is not None:
+                    out[:, start_idx : start_idx + voice.shape[1]] += voice
 
         auto = self._evaluate_param_automation(
             param_automation, tl, total_samples, aliases={"cutoff": "cutoff_hz"}
         )
-        if "gain" in auto:
-            out = (out * auto["gain"][np.newaxis, :]).astype(np.float32)
-        if "cutoff_hz" in auto:
-            out = self._apply_block_lowpass(out, auto["cutoff_hz"])
-
-        return AudioBuffer(out)
+        return AudioBuffer(_apply_sampler_post_automation(out, auto))
 
 
 class BeatSlicer(ExpressiveInstrumentMixin):
