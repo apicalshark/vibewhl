@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import importlib
+import logging
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
-import logging
 from typing import TYPE_CHECKING, Any
 
 # ADR 0005: Import dawdreamer BEFORE numba/librosa so LLVM initializes safely.

@@ -133,16 +133,13 @@ def _oversampled_saturate(
     auto_gain: bool,
 ) -> np.ndarray:
     drive_db = validate_drive_db("drive_db", drive_db)
-    os_factor = validate_int_range(
-        "oversample", oversample, min_value=MIN_OVERSAMPLE, max_value=MAX_OVERSAMPLE
-    )
+    os_factor = validate_oversample(oversample)
     n = band.shape[1]
     if n == 0:
         return band.astype(np.float32, copy=False)
     in_rms = float(np.sqrt(np.mean(np.square(band, dtype=np.float64))))
     if in_rms <= 1e-12:
         return band.astype(np.float32, copy=True)
-    os_factor = validate_oversample(oversample)
     drive = 10.0 ** (float(drive_db) / 20.0)
     # Limiter-esque input trim so high drive stays stable before waveshaping.
     pre = band.astype(np.float64) * drive

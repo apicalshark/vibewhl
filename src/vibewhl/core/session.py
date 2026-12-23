@@ -457,7 +457,6 @@ class Session:
     modulations: list[ModulationRoute] = field(default_factory=list)
     post_master_fx: FXChain | None = None
     playlist: Playlist = field(default_factory=Playlist)
-    meter_map: MeterMap | None = None
     tuning_system: Any | None = None
 
     @property
@@ -4422,8 +4421,8 @@ class Session:
 
         win_meter_map: MeterMap | None = None
         if self.meter_map is not None:
-            start_bar, _ = self.meter_map.beats_to_bar_beat(win_start_beat)
-            active_mc = self.meter_map.meter_at_beat(win_start_beat)
+            start_bar, _ = self.meter_map.beats_to_bar_beat(render_start_beat)
+            active_mc = self.meter_map.meter_at_beat(render_start_beat)
             shifted_changes: list[MeterChange] = [
                 MeterChange(
                     bar=0,

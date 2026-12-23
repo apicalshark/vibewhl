@@ -178,6 +178,8 @@ class SFX:
         if cached is not None:
             return {k: dict(v) for k, v in cached.items()}
 
+        import dawdreamer as daw
+
         from vibewhl.core.faust_util import make_faust_processor_quiet
 
         engine = daw.RenderEngine(SAMPLE_RATE, 512)

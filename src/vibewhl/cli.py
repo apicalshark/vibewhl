@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import json
 import platform
-import inspect
 import shutil
 import sys
 import zipfile
@@ -26,7 +26,6 @@ from vibewhl.assets import (
     ensure_soundfont,
     get_assets_dir,
     list_soundbanks,
-    list_starter_sfz,
     plan_assets,
     summarize_asset_plan,
 )
@@ -52,9 +51,7 @@ def _is_cli_handled_exception(exc: BaseException) -> bool:
     if sf_mod is not None and isinstance(exc, getattr(sf_mod, "LibsndfileError", ())):
         return True
     httpx_mod = sys.modules.get("httpx")
-    if httpx_mod is not None and isinstance(exc, getattr(httpx_mod, "HTTPError", ())):
-        return True
-    return False
+    return bool(httpx_mod is not None and isinstance(exc, getattr(httpx_mod, "HTTPError", ())))
 
 app = typer.Typer(
     name="vibewhl",
