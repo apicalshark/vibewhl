@@ -127,7 +127,6 @@ def _sample_table(table: np.ndarray, phase: np.ndarray) -> np.ndarray:
 
 
 def _apply_sustain_pedal_seconds(
-    note_start_s: float,
     note_end_s: float,
     sustain_downs_s: list[float],
     sustain_ups_s: list[float],
@@ -602,7 +601,6 @@ class WavetableSynth(ExpressiveInstrumentMixin):
                     start_s = tl.note_start_seconds(note)
                     base_end_s = start_s + tl.note_duration_seconds(note)
                     ext_end_s = _apply_sustain_pedal_seconds(
-                        start_s,
                         base_end_s,
                         sustain_downs_s,
                         ch_sustain_ups.get(ch, []),

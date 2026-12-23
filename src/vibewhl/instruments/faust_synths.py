@@ -1671,7 +1671,6 @@ def _build_pitch_bend_curve_sr(
 
 
 def _apply_sustain_pedal_seconds(
-    note_start_s: float,
     note_end_s: float,
     sustain_downs_s: list[float],
     sustain_ups_s: list[float],
@@ -2052,7 +2051,7 @@ class Synth(ExpressiveInstrumentMixin):
             if round(s_on * render_sr) >= render_samples:
                 continue
             s_off = s_on + tl.note_duration_seconds(note)
-            s_off = _apply_sustain_pedal_seconds(s_on, s_off, sustain_downs_s, sustain_ups_s, total_sec)
+            s_off = _apply_sustain_pedal_seconds(s_off, sustain_downs_s, sustain_ups_s, total_sec)
 
             if (note.slide or note.porta) and lanes:
                 chosen = last_lane_idx
@@ -2589,7 +2588,7 @@ class Synth(ExpressiveInstrumentMixin):
                         start_s = tl.note_start_seconds(note)
                         end_s = start_s + tl.note_duration_seconds(note)
                         end_s = _apply_sustain_pedal_seconds(
-                            start_s, end_s, sustain_downs_s, sustain_ups_s, total_sec
+                            end_s, sustain_downs_s, sustain_ups_s, total_sec
                         )
                         dur_s = max(1e-4, end_s - start_s)
                         proc.add_midi_note(int(note.pitch), int(note.velocity), start_s, dur_s)

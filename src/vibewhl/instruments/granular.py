@@ -373,7 +373,7 @@ class GranularSynth:
                 return [], []
             if channel not in sustain_by_channel:
                 sustain_by_channel[channel] = _sustain_pedal_lookup(
-                    cc_events, tl, total_samples, channel=channel
+                    cc_events, tl, channel=channel
                 )
             return sustain_by_channel[channel]
 
