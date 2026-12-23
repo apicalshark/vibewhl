@@ -7,8 +7,8 @@ from typing import Annotated, Literal
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.catalog import Param
 from vibewhl.core.dsp import safe_lfilter
+from vibewhl.core.params import Param
 from vibewhl.fx.oversample import (
     oversample_pad_length,
     oversampled_process,

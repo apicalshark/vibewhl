@@ -1,0 +1,198 @@
+"""LYNX-inspired Studio Workflow templates, smart role-to-preset mapper, and Piano Roll tools.
+
+Provides reusable production helpers for every future `vibewhl` session:
+- `create_studio_session`: pre-wired 4-bus + 2-aux studio console template (Drums, Bass,
+  Keys, Leads + dark HPF/LPF Room Reverb aux & Ducked Dark Echo aux)
+- `preset_for_role`: smart channel-name -> recommended (synth_preset, chain_preset, pan) mapper
+- Piano Roll note tools: `chop_notes`, `flam_notes`, `humanize_notes`
+"""
+
+from __future__ import annotations
+
+import warnings
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from vibewhl.core.meter import MeterMap
+from vibewhl.core.midi_fx import chop_notes, flam_notes
+from vibewhl.core.pattern import Pattern
+from vibewhl.assembly.session import Session
+from vibewhl.core.timeline import NoteEvent
+from vibewhl.fx.chain import FXChain
+from vibewhl.fx.studio_chains import ducked_dark_echo, get_channel_chain
+
+if TYPE_CHECKING:
+    from vibewhl.instruments._tuning import TuningProtocol
+
+__all__ = [
+    "RoleSpec",
+    "chop_notes",
+    "create_studio_session",
+    "flam_notes",
+    "humanize_notes",
+    "preset_for_role",
+]
+
+
+@dataclass(frozen=True)
+class RoleSpec:
+    """Recommended instrument, channel FX chain, bus, and pan for a musical role."""
+
+    role: str
+    synth_preset: str
+    chain_preset: str
+    bus: str
+    pan: float = 0.0
+
+
+_ROLE_MAP: tuple[tuple[tuple[str, ...], RoleSpec], ...] = (
+    (
+        ("sub", "808"),
+        RoleSpec("sub", "sub_bass", "sub_glue", "bass", 0.0),
+    ),
+    (
+        ("reese",),
+        RoleSpec("reese", "lynx_reese", "round_low", "bass", 0.0),
+    ),
+    (
+        ("bass",),
+        RoleSpec("bass", "grit_saw_bass", "round_low", "bass", 0.0),
+    ),
+    (
+        ("piano", "keys", "epiano", "rhodes"),
+        RoleSpec("keys", "rave_piano", "glass_keys", "keys", -0.12),
+    ),
+    (
+        ("pad", "strings", "choir", "juno"),
+        RoleSpec("pad", "lynx_pad", "soft_felt", "keys", 0.0),
+    ),
+    (
+        ("bell", "celesta", "music_box", "mallet", "marimba", "glock"),
+        RoleSpec("bell", "lynx_bell", "glass_keys", "leads", 0.16),
+    ),
+    (
+        ("pluck", "arp", "chip"),
+        RoleSpec("pluck", "lynx_pluck", "wide_stage", "leads", 0.14),
+    ),
+    (
+        ("guitar", "gtr"),
+        RoleSpec("guitar", "overdrive_guitar", "growl", "keys", 0.0),
+    ),
+    (
+        ("supersaw", "saw", "lead", "melody", "vocal"),
+        RoleSpec("lead", "lynx_lead", "wide_stage", "leads", 0.15),
+    ),
+)
+
+
+def preset_for_role(channel_name: str) -> RoleSpec:
+    """Map a musical track/channel name to a smooth anti-harshness RoleSpec."""
+    low = channel_name.strip().lower()
+    for keywords, spec in _ROLE_MAP:
+        if any(k in low for k in keywords):
+            return spec
+    return RoleSpec("lead", "lynx_lead", "wide_stage", "leads", 0.0)
+
+
+def create_studio_session(
+    *,
+    bpm: float = 120.0,
+    bars: float = 16.0,
+    beats_per_bar: int = 4,
+    title: str = "vibewhl studio session",
+    genre: str | None = None,
+    meter_map: MeterMap | None = None,
+    tuning: TuningProtocol | Callable[[int], float] | None = None,
+) -> Session:
+    """Create a Session pre-wired with the canonical 4-bus + 2-aux studio console.
+
+    Buses created:
+    - `drums`: `tight_kit` chain (center, punchy transient shaper + 2.8 kHz de-harsh)
+    - `bass`: `round_low` chain (center, mono below 140 Hz, warm low-end)
+    - `keys`: `glass_keys` chain (clean 300 Hz / 2.8 kHz carve, stereo width)
+    - `leads`: `wide_stage` chain (clean anti-harsh presence + stereo spread)
+
+    Shared Aux Returns created:
+    - `aux_room`: Dark HPF/LPF studio room reverb (200 Hz–5.0 kHz, zero mud/fizz)
+    - `aux_echo`: Tempo-synced dark ducked ping-pong echo (280 Hz–5.5 kHz)
+
+    If ``genre`` is provided (e.g. ``"jazz_lofi"``, ``"orchestral"``), ``aux_room``
+    uses that genre palette's reverb preset.
+    """
+    reverb_preset = "tight_room"
+    if genre is not None:
+        from vibewhl.instruments.genres import get_genre_palette
+
+        reverb_preset = get_genre_palette(genre).reverb_preset
+
+    session = Session(
+        bpm=bpm,
+        bars=bars,
+        beats_per_bar=beats_per_bar,
+        title=title,
+        meter_map=meter_map,
+        tuning=tuning,
+    )
+    session.add_bus("drums", fx=get_channel_chain("tight_kit", bpm=bpm))
+    session.add_bus("bass", fx=get_channel_chain("round_low", bpm=bpm))
+    session.add_bus("keys", fx=get_channel_chain("glass_keys", bpm=bpm), pan=-0.10)
+    session.add_bus("leads", fx=get_channel_chain("wide_stage", bpm=bpm), pan=0.12)
+
+    session.add_aux(
+        "aux_room",
+        fx=FXChain().convolution_reverb(
+            preset=reverb_preset,
+            rt60_sec=1.3,
+            pre_delay_ms=18.0,
+            wet=1.0,
+            dry=0.0,
+            hp_hz=200.0,
+            lp_hz=5000.0,
+        ),
+        fader_db=-6.0,
+    )
+    session.add_aux(
+        "aux_echo",
+        fx=FXChain().add_stage(
+            lambda b: ducked_dark_echo(
+                b,
+                bpm=bpm,
+                note="4n",
+                feedback=0.35,
+                mix=1.0,
+                hp_hz=280.0,
+                lp_hz=5500.0,
+                duck_amount=0.45,
+                wet_only=True,
+            )
+        ),
+        fader_db=-8.0,
+    )
+    return session
+
+
+def humanize_notes(
+    notes: Sequence[NoteEvent],
+    *,
+    timing_beats: float = 0.015,
+    velocity_range: int = 8,
+    seed: int = 42,
+) -> list[NoteEvent]:
+    """Deprecated: use ``Pattern.humanize(...)`` or ``apply_groove(...)`` instead."""
+    warnings.warn(
+        "humanize_notes() is deprecated; use Pattern.humanize("
+        "timing_beats=..., velocity_range=..., seed=...) or apply_groove() instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return (
+        Pattern(notes=list(notes))
+        .humanize(
+            timing_beats=timing_beats,
+            velocity_range=velocity_range,
+            seed=seed,
+        )
+        .notes
+    )
+

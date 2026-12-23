@@ -38,7 +38,7 @@ from pedalboard import (
 
 from vibewhl.core._chain_protocol import StageChainMixin
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.catalog import Param
+from vibewhl.core.params import Param
 from vibewhl.core.validation import ValidationIssue
 from vibewhl.fx import effects as _ext_fx
 from vibewhl.fx import racks as _racks
@@ -797,7 +797,7 @@ class FXStage:
             issues.extend(lambda_issues)
             if not lambda_issues and self.method_name in _ORIGINAL_METHODS:
                 try:
-                    _build_method_processor(self.method_name, dict(self.params))
+                    _build_method_processor_and_flag(self.method_name, dict(self.params))
                 except (ValueError, TypeError, FileNotFoundError) as exc:
                     issues.append(
                         ValidationIssue(
@@ -2384,7 +2384,7 @@ class FXChain(StageChainMixin[FXStage]):
         high_hz: float = 4000.0,
     ) -> FXChain:
         """3-band LR4 mastering multiband compressor."""
-        from vibewhl.fx.master import apply_3band_mbc
+        from vibewhl.fx._master_dsp import apply_3band_mbc
 
         return self.add_stage(
             lambda b: apply_3band_mbc(
@@ -2403,7 +2403,7 @@ class FXChain(StageChainMixin[FXStage]):
 
     def tape_warmth(self, warmth: float = 0.0, *, oversample: int = 4) -> FXChain:
         """Gentle even-harmonic warm tape saturation with HF roll-off and DC blocker."""
-        from vibewhl.fx.master import apply_tape_warmth
+        from vibewhl.fx._master_dsp import apply_tape_warmth
 
         return self.add_stage(
             lambda b: apply_tape_warmth(b, warmth=warmth, oversample=oversample),
@@ -2412,7 +2412,7 @@ class FXChain(StageChainMixin[FXStage]):
 
     def ultrasonic_lowpass(self, cutoff_hz: float = 18500.0, order: int = 4) -> FXChain:
         """Butterworth ultrasonic lowpass filter to clean dense HF peaks before limiting."""
-        from vibewhl.fx.master import apply_ultrasonic_lowpass
+        from vibewhl.fx._master_dsp import apply_ultrasonic_lowpass
 
         return self.add_stage(
             lambda b: apply_ultrasonic_lowpass(b, cutoff_hz=cutoff_hz, order=order),
@@ -2426,7 +2426,7 @@ class FXChain(StageChainMixin[FXStage]):
         drive_db: float = 0.0,
     ) -> FXChain:
         """Oversampled tanh soft-clipper to tame transients without aliasing."""
-        from vibewhl.fx.master import apply_soft_clipper
+        from vibewhl.fx._master_dsp import apply_soft_clipper
 
         return self.add_stage(
             lambda b: apply_soft_clipper(
@@ -3101,7 +3101,7 @@ class FXChain(StageChainMixin[FXStage]):
         ] = None,
     ) -> FXChain:
         """Level-independent differential-envelope transient shaper."""
-        from vibewhl.fx.studio_chains import transient_shaper
+        from vibewhl.fx._studio_dsp import transient_shaper
 
         return self.add_stage(
             lambda b: transient_shaper(b, attack=attack, sustain=sustain, ceiling_db=ceiling_db),
@@ -3473,7 +3473,9 @@ class FXChain(StageChainMixin[FXStage]):
         look: str | Any | None = None,
     ) -> FXChain:
         """Iterative LUFS + 4x oversampled true-peak mastering bus."""
-        from vibewhl.fx.master import master_bus as _master_bus
+        from vibewhl.fx._master_dsp import get_master_bus
+
+        _master_bus = get_master_bus()
 
         return self.add_stage(
             lambda b: _master_bus(
@@ -3500,7 +3502,7 @@ class FXChain(StageChainMixin[FXStage]):
         wet_only: bool = False,
     ) -> FXChain:
         """Tempo-synced dark filtered ping-pong echo that ducks cleanly under the dry signal."""
-        from vibewhl.fx.studio_chains import ducked_dark_echo as _ducked_dark_echo
+        from vibewhl.fx._studio_dsp import ducked_dark_echo as _ducked_dark_echo
 
         return self.add_stage(
             lambda b: _ducked_dark_echo(
@@ -3525,7 +3527,7 @@ class FXChain(StageChainMixin[FXStage]):
         cymbal_tame_db: float = -2.0,
     ) -> FXChain:
         """Studio anti-harshness EQ carving 300 Hz mud, 2.8 kHz fatigue, and 9.5 kHz fizz."""
-        from vibewhl.fx.studio_chains import de_harsh_eq as _de_harsh_eq
+        from vibewhl.fx._studio_dsp import de_harsh_eq as _de_harsh_eq
 
         return self.add_stage(
             lambda b: _de_harsh_eq(
@@ -4960,3 +4962,56 @@ _register_builtin_stages()
 # Read-only allowlist of public fluent FX stage method names safe for preset dispatch.
 ALLOWED_PRESET_STAGES: frozenset[str] = frozenset(FX_STAGE_REGISTRY)
 SUPPORTED_FX_STAGES: frozenset[str] = ALLOWED_PRESET_STAGES
+
+
+def _validate_fx_stage_spec(spec: Any) -> None:
+    """Validate an FXStageSpec against FX_STAGE_REGISTRY and FXChain stage signatures."""
+    from vibewhl.core.presets import FXStageSpec
+
+    if spec.type not in SUPPORTED_FX_STAGES and spec.type not in FX_STAGE_REGISTRY:
+        valid = ", ".join(sorted(FX_STAGE_REGISTRY))
+        raise ValueError(
+            f"Unknown FXChain stage '{spec.type}'. Supported stages: {valid}"
+        )
+    if spec.type == "parallel":
+        raw_chains = spec.params.get("chains", [])
+        if not isinstance(raw_chains, list) or not raw_chains:
+            raise ValueError(
+                "Invalid parameters for FXChain stage 'parallel': 'chains' must be a non-empty list"
+            )
+        for branch in raw_chains:
+            if branch is None or isinstance(branch, FXChain):
+                continue
+            if isinstance(branch, list):
+                for item in branch:
+                    if isinstance(item, dict):
+                        FXStageSpec.model_validate(item)
+                    elif not isinstance(item, FXStageSpec):
+                        raise TypeError(
+                            f"Invalid parameters for FXChain stage 'parallel': unsupported branch item {type(item).__name__}"
+                        )
+            else:
+                raise TypeError(
+                    f"Invalid parameters for FXChain stage 'parallel': unsupported branch {type(branch).__name__}"
+                )
+        return
+    if spec.type == "convolution_reverb" and spec.params.get("ir_path") is not None:
+        raise ValueError(
+            "Invalid parameters for FXChain stage 'convolution_reverb': "
+            "Disallowed parameter 'ir_path'; use 'preset' or 'ir_name' instead."
+        )
+    chain = FXChain()
+    method = getattr(chain, spec.type)
+    try:
+        method(**spec.params)
+    except (TypeError, ValueError, FileNotFoundError) as exc:
+        raise ValueError(
+            f"Invalid parameters for FXChain stage '{spec.type}': {exc}"
+        ) from exc
+
+
+from vibewhl.core.presets import (
+    register_fx_stage_validator as _register_fx_stage_validator,
+)
+
+_register_fx_stage_validator(_validate_fx_stage_spec)

@@ -12,7 +12,7 @@ import numpy as np
 import soxr
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.catalog import Param
+from vibewhl.core.params import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments.protocol import ExpressiveInstrumentMixin, ParameterSpec
 
@@ -883,7 +883,8 @@ class DrumKit(ExpressiveInstrumentMixin):
 
     def to_preset(self, name: str | None = None, *, tags: list[str] | None = None) -> Preset:
         """Serialize this DrumKit to a lossless ``Preset`` preserving pads, velocity layers, and choke groups."""
-        from vibewhl.core.presets import Preset, _fx_chain_to_specs
+        from vibewhl.core.presets import Preset
+        from vibewhl.fx.presets import fx_chain_to_specs
 
         self._materialize_all_pads()
         simple_pads: dict[int, str] = {}
@@ -906,7 +907,7 @@ class DrumKit(ExpressiveInstrumentMixin):
                 simple_pads[int(note_id)] = layers_data[0]["source"]
             fx_stages: list[dict[str, Any]] = []
             if cfg.fx is not None and hasattr(cfg.fx, "_stages"):
-                specs = _fx_chain_to_specs(cfg.fx)
+                specs = fx_chain_to_specs(cfg.fx)
                 fx_stages = [s.model_dump(exclude_none=True) for s in specs]
             pad_entry: dict[str, Any] = {
                 "gain_db": float(cfg.gain_db),
@@ -948,8 +949,8 @@ class DrumKit(ExpressiveInstrumentMixin):
             Preset,
             _validate_preset_paths,
             _validate_preset_source,
-            build_fx_chain_from_preset,
         )
+        from vibewhl.fx.presets import build_fx_chain_from_preset
 
         _validate_preset_paths(
             preset,

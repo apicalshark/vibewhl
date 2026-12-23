@@ -13,8 +13,7 @@ from scipy import fft as sp_fft
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.dsp import safe_sosfilt
-from vibewhl.fx.master import measure_true_peak_dbtp
+from vibewhl.core.dsp import measure_true_peak_dbtp, safe_sosfilt
 
 # Exact ITU-R BS.1770-4 K-weighting SOS coefficients for 48 kHz.
 _K_WEIGHT_SOS_48K = np.array(
@@ -1698,8 +1697,9 @@ def compare_to_reference(
         target_kind: Literal["wav", "genre"] = "wav"
     else:
         assert genre is not None
-        from vibewhl.instruments.genres import get_genre_palette
+        from vibewhl.core._hooks import load_attr
 
+        get_genre_palette = load_attr("vibewhl.instruments.genres", "get_genre_palette")
         pal = get_genre_palette(genre)
         target_label = f"genre:{pal.name}"
         target_kind = "genre"

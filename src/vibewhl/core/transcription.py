@@ -42,17 +42,17 @@ def resolve_audio_source(source: AudioBuffer | str | Path) -> tuple[AudioBuffer,
         raise TypeError(
             f"source must be an AudioBuffer, str, or Path, got {type(source).__name__}"
         )
+    from vibewhl.core._hooks import load_attr
+
     p = Path(source)
     if p.exists() and p.is_file():
         if p.suffix.lower() == ".ds":
-            from vibewhl.instruments.drumsynth import render_drumsynth
-
+            render_drumsynth = load_attr("vibewhl.instruments.drumsynth", "render_drumsynth")
             return render_drumsynth(p), p.stem
         return AudioBuffer.load_wav(p), p.stem
 
     key = str(source)
-    from vibewhl.instruments.sample_library import load_sample
-
+    load_sample = load_attr("vibewhl.instruments.sample_library", "load_sample")
     buf = load_sample(key)
     return buf, Path(key).stem
 

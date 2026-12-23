@@ -13,8 +13,16 @@ from scipy.special import erf
 
 from vibewhl.core._biquad import _rbj_section_coeffs, coeffs_to_ba, rbj_biquad_coeffs
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.catalog import Param
-from vibewhl.core.dsp import safe_lfilter, safe_sosfilt, safe_sosfiltfilt
+from vibewhl.core.dsp import (
+    _get_jit_kernel,
+    _rbj_section_coeffs,
+    _timevarying_biquad_kernel,  # noqa: F401
+    _timevarying_biquad_run,
+    safe_lfilter,
+    safe_sosfilt,
+    safe_sosfiltfilt,
+)
+from vibewhl.core.params import Param
 from vibewhl.fx.oversample import (
     oversample_pad_length,
     oversampled_process,
@@ -208,22 +216,6 @@ def tremolo(
 
 
 _JIT_KERNEL_CACHE: dict[str, object] = {}
-
-
-def _get_jit_kernel(fn):
-    """Lazily compile a module-level kernel once with Numba (cached), or fall back to Python."""
-    key = fn.__qualname__
-    cached = _JIT_KERNEL_CACHE.get(key)
-    if cached is not None:
-        return cached
-    try:
-        import numba
-    except ImportError:
-        _JIT_KERNEL_CACHE[key] = fn
-        return fn
-    compiled = numba.njit(cache=True)(fn)
-    _JIT_KERNEL_CACHE[key] = compiled
-    return compiled
 
 
 def _flanger_feedback_kernel(x_in, dly, fb_val, buf_size):
@@ -929,44 +921,6 @@ def trance_gate(
         gate[s0 : s0 + on_len] = (1.0 - d) + d * env
 
     return AudioBuffer(buf.data * gate[np.newaxis, :])
-
-
-def _timevarying_biquad_kernel(x_in, b0s_, b1s_, b2s_, a1s_, a2s_):
-    n = x_in.shape[1]
-    nsec = b0s_.shape[0]
-    y = np.empty((2, n), dtype=np.float64)
-    x1 = np.zeros((2, nsec), dtype=np.float64)
-    x2 = np.zeros((2, nsec), dtype=np.float64)
-    y1 = np.zeros((2, nsec), dtype=np.float64)
-    y2 = np.zeros((2, nsec), dtype=np.float64)
-    for i in range(n):
-        for ch in range(2):
-            v = x_in[ch, i]
-            for s in range(nsec):
-                out = (
-                    b0s_[s, i] * v
-                    + b1s_[s, i] * x1[ch, s]
-                    + b2s_[s, i] * x2[ch, s]
-                    - a1s_[s, i] * y1[ch, s]
-                    - a2s_[s, i] * y2[ch, s]
-                )
-                x2[ch, s] = x1[ch, s]
-                x1[ch, s] = v
-                y2[ch, s] = y1[ch, s]
-                y1[ch, s] = out
-                v = out
-            y[ch, i] = v
-    return y
-
-
-def _timevarying_biquad_run(
-    x: np.ndarray,
-    coeffs: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
-) -> np.ndarray:
-    """Cascade of per-sample-coefficient DF-I biquads; state carried, never reset."""
-    b0s, b1s, b2s, a1s, a2s = [np.ascontiguousarray(c, dtype=np.float64) for c in coeffs]
-    kernel = _get_jit_kernel(_timevarying_biquad_kernel)
-    return kernel(np.ascontiguousarray(x, dtype=np.float64), b0s, b1s, b2s, a1s, a2s)
 
 
 def automated_filter(

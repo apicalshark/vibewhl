@@ -1134,7 +1134,7 @@ def _export_m4a_ffmpeg(
     tags: Mapping[str, str] | None = None,
     warn_on_trim: bool = True,
 ) -> Path:
-    from vibewhl.core.buffer import _encode_m4a_frames
+    from vibewhl.core._m4a import _encode_m4a_frames
 
     return _encode_m4a_frames(
         frames,

@@ -757,8 +757,9 @@ class Pattern:
         **kwargs: Any,
     ) -> Pattern:
         """Transcribe an ``AudioBuffer`` or audio file path into a ``Pattern``."""
-        from vibewhl.core.transcription import audio_to_midi
+        from vibewhl.core._hooks import load_attr
 
+        audio_to_midi = load_attr("vibewhl.core.transcription", "audio_to_midi")
         return audio_to_midi(
             source,
             mode=mode,  # type: ignore[arg-type]

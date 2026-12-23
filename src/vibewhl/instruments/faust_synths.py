@@ -9,7 +9,7 @@ import numpy as np
 import soxr
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.catalog import Param
+from vibewhl.core.params import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._faust_stereo import with_ms_widen
 from vibewhl.instruments._tuning import resolve_note_hz

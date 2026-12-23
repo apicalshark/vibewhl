@@ -7,8 +7,8 @@ from typing import Annotated
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.catalog import Param
 from vibewhl.core.faust_util import acquire_faust_engine
+from vibewhl.core.params import Param
 
 _RISER_DSP = """
 declare name "riser";

@@ -241,7 +241,7 @@ def _apply_beat_warp(
     bpm_curve = timeline.bpm_at_beats_array(abs_beats)
     stretch_curve = (bpm_curve / 60.0) / np.maximum(db_dt_src, 1e-9)
 
-    from vibewhl.instruments.sampler import time_stretch
+    from vibewhl.core.dsp import time_stretch
 
     warped = time_stretch(piece, rate=stretch_curve, mode=warp_mode).pad_or_trim(active_len)
     if d0 == 0:
@@ -357,19 +357,21 @@ class AudioClip(Clip):
     def __post_init__(self) -> None:
         self.start_beat = _validate_start("AudioClip.start_beat", self.start_beat)
         if isinstance(self.source, (str, Path)):
+            from vibewhl.core._hooks import load_attr
+
             p = Path(self.source)
             if p.is_file():
-                from vibewhl.instruments.sample_library import parse_bpm_from_name
-
+                parse_bpm_from_name = load_attr(
+                    "vibewhl.instruments.sample_library", "parse_bpm_from_name"
+                )
                 self.source = AudioBuffer.load_wav(p)
                 if self.source_bpm is None:
                     self.source_bpm = parse_bpm_from_name(p.stem)
             else:
-                from vibewhl.instruments.sample_library import (
-                    load_sample,
-                    resolve_sample,
+                load_sample = load_attr("vibewhl.instruments.sample_library", "load_sample")
+                resolve_sample = load_attr(
+                    "vibewhl.instruments.sample_library", "resolve_sample"
                 )
-
                 entry = resolve_sample(str(self.source))
                 self.source = load_sample(entry.id)
                 if self.source_bpm is None and entry.bpm is not None:

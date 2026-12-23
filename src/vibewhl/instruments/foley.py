@@ -12,7 +12,7 @@ from typing import Any, Literal
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.fx.effects import _rbj_section_coeffs, _timevarying_biquad_run
+from vibewhl.core.dsp import _rbj_section_coeffs, _timevarying_biquad_run
 from vibewhl.fx.reverb import convolve_reverb
 from vibewhl.instruments.drum_kit import synth_cymbal
 

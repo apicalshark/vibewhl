@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from vibewhl.core.timeline import NoteEvent
+from vibewhl.theory.events import NoteEvent
 from vibewhl.theory.meter import MeterMap
 
 if TYPE_CHECKING:
@@ -353,11 +353,12 @@ def extract_groove_from_audio(
     if beats_per_bar <= 0:
         raise ValueError(f"beats_per_bar must be > 0, got {beats_per_bar}")
 
-    from vibewhl.core.transcription import (
-        resolve_analysis_timeline,
-        resolve_audio_source,
-        to_mono_float32,
-    )
+    import importlib
+
+    _tx = importlib.import_module("vibewhl.core.transcription")
+    resolve_analysis_timeline = _tx.resolve_analysis_timeline
+    resolve_audio_source = _tx.resolve_audio_source
+    to_mono_float32 = _tx.to_mono_float32
 
     buf, _ = resolve_audio_source(source)
     mono = to_mono_float32(buf)
