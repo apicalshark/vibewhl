@@ -41,6 +41,10 @@ _INCLUDE_RE = re.compile(r'#include\s+"([^"]+)"')
 _AMP_VELCURVE_RE = re.compile(r"^amp_velcurve_(\d+)$")
 _CUTOFF_CC_RE = re.compile(r"^cutoff_(?:on)?cc(\d+)$")
 
+_MAX_SFZ_INCLUDE_DEPTH = 16
+_MAX_SFZ_INCLUDES = 256
+_MAX_SFZ_EXPANDED_CHARS = 4 * 1024 * 1024
+
 
 def _parse_sfz_note(val: str) -> int:
     s = val.strip()
@@ -144,23 +148,49 @@ def _default_allowed_root(sfz_path: Path, root_dir: str | Path | None = None) ->
     return resolved_sfz.parent.resolve()
 
 
+@dataclass
+class _SFZExpansionBudget:
+    """Shared mutable preprocessor limits across recursive `#include` calls."""
+
+    remaining_includes: int = _MAX_SFZ_INCLUDES
+    remaining_chars: int = _MAX_SFZ_EXPANDED_CHARS
+
+
 def _expand_sfz_text(
     sfz_path: Path,
     root_dir: Path,
     defines: dict[str, str],
     stack: tuple[Path, ...] = (),
+    budget: _SFZExpansionBudget | None = None,
     *,
     allowed_root: Path | None = None,
 ) -> str:
     """Recursively expand `#define` and inline/standalone `#include` directives."""
+    if budget is None:
+        budget = _SFZExpansionBudget()
     resolved = sfz_path.resolve()
     effective_root = allowed_root.resolve() if allowed_root is not None else root_dir.resolve()
     if not resolved.is_relative_to(effective_root):
         raise ValueError(f"SFZ include '{sfz_path}' escapes allowed root '{effective_root}'")
     if resolved in stack:
         return ""
+    if len(stack) >= _MAX_SFZ_INCLUDE_DEPTH:
+        raise ValueError(
+            f"SFZ preprocessor exceeded maximum #include depth ({_MAX_SFZ_INCLUDE_DEPTH}) "
+            f"while including {resolved.name!r}"
+        )
     next_stack = (*stack, resolved)
+    if resolved.stat().st_size > budget.remaining_chars:
+        raise ValueError(
+            f"SFZ preprocessor exceeded maximum expanded size ({_MAX_SFZ_EXPANDED_CHARS} chars) "
+            f"while reading {resolved.name!r}"
+        )
     text = resolved.read_text(encoding="utf-8", errors="replace")
+    if len(text) > budget.remaining_chars:
+        raise ValueError(
+            f"SFZ preprocessor exceeded maximum expanded size ({_MAX_SFZ_EXPANDED_CHARS} chars) "
+            f"while reading {resolved.name!r}"
+        )
 
     out_lines: list[str] = []
     for raw_line in text.splitlines():
@@ -176,12 +206,22 @@ def _expand_sfz_text(
         # Substitute #define variables (longest key first to avoid prefix collisions)
         if defines:
             for k in sorted(defines, key=len, reverse=True):
-                if k in line:
-                    line = line.replace(k, defines[k])
+                count = line.count(k)
+                if count:
+                    val = defines[k]
+                    projected_len = len(line) + count * (len(val) - len(k))
+                    if projected_len > budget.remaining_chars:
+                        raise ValueError(
+                            f"SFZ preprocessor exceeded maximum expanded size "
+                            f"({_MAX_SFZ_EXPANDED_CHARS} chars) during #define expansion"
+                        )
+                    line = line.replace(k, val)
 
         # Expand one or more inline `#include "..."` directives on the same line
+        included_chars = 0
         if "#include" in line:
             def _repl(match: re.Match[str]) -> str:
+                nonlocal included_chars
                 raw_rel = match.group(1)
                 # SFZ spec resolves #include relative to root SFZ dir first, then current file dir
                 cand: Path | None = None
@@ -204,21 +244,33 @@ def _expand_sfz_text(
                         raise first_err
 
                 if cand is not None and cand.exists():
-                    return (
-                        "\n"
-                        + _expand_sfz_text(
-                            cand,
-                            root_dir,
-                            defines,
-                            next_stack,
-                            allowed_root=effective_root,
+                    if budget.remaining_includes <= 0:
+                        raise ValueError(
+                            f"SFZ preprocessor exceeded maximum #include count "
+                            f"({_MAX_SFZ_INCLUDES})"
                         )
-                        + "\n"
+                    budget.remaining_includes -= 1
+                    expanded = _expand_sfz_text(
+                        cand,
+                        root_dir,
+                        defines,
+                        next_stack,
+                        budget,
+                        allowed_root=effective_root,
                     )
+                    included_chars += len(expanded)
+                    return "\n" + expanded + "\n"
                 return ""
 
             line = _INCLUDE_RE.sub(_repl, line)
 
+        added_chars = len(line) - included_chars + (1 if out_lines else 0)
+        if added_chars > budget.remaining_chars:
+            raise ValueError(
+                f"SFZ preprocessor exceeded maximum expanded size "
+                f"({_MAX_SFZ_EXPANDED_CHARS} chars)"
+            )
+        budget.remaining_chars -= added_chars
         out_lines.append(line)
     return "\n".join(out_lines)
 
