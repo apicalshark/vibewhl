@@ -31,7 +31,15 @@ from pedalboard import (
 )
 
 import vibewhl as v
-from vibewhl.fx.effects import future_bass_wobble, lomm
+from vibewhl.analysis import analyze_audio
+from vibewhl.assets import get_starter_sfz
+from vibewhl.core.automation import AutomationPoint
+from vibewhl.foley import render_foley
+from vibewhl.fx.effects import automated_filter, future_bass_wobble, lomm
+from vibewhl.fx.master import MasterLook
+from vibewhl.fx.reverb import shimmer_reverb
+from vibewhl.fx.routing import sidechain_duck
+from vibewhl.instruments.drum_kit import render_drum_preset
 
 VERSION = "v23"
 BPM = 150.0
@@ -595,33 +603,33 @@ def render_drums_and_foley(tl: v.Timeline, total_samples: int) -> dict[str, v.Au
     sc_key = np.zeros((2, total_samples), dtype=np.float32)
 
     # Pre-render & transient-polish crisp drum one-shots
-    kick_main = soft_polish_transient(v.render_drum_preset("b-kick-punchy"), lp_hz=12500.0)
-    kick_soft = soft_polish_transient(v.render_drum_preset("b-kick-house"), lp_hz=10500.0)
-    snare_crack = soft_polish_transient(v.render_drum_preset("b-snare-crack"), lp_hz=13500.0)
-    snare_trap = soft_polish_transient(v.render_drum_preset("b-snare-trap"), lp_hz=11000.0)
-    clap_wide = soft_polish_transient(v.render_drum_preset("b-clap-wide"), lp_hz=14500.0)
-    hat_crisp = soft_polish_transient(v.render_drum_preset("b-hat-crisp"), lp_hz=16000.0)
-    hat_tight = soft_polish_transient(v.render_drum_preset("b-hat-tight"), lp_hz=15000.0)
-    openhat = soft_polish_transient(v.render_drum_preset("b-openhat"), lp_hz=16000.0)
-    crash = soft_polish_transient(v.render_drum_preset("b-crash"), lp_hz=16000.0)
-    rim = soft_polish_transient(v.render_drum_preset("b-perc-rim"), lp_hz=13500.0)
-    tom = soft_polish_transient(v.render_drum_preset("b-perc-tom"), lp_hz=8500.0)
-    shaker = soft_polish_transient(v.render_drum_preset("b-shaker"), lp_hz=15500.0)
+    kick_main = soft_polish_transient(render_drum_preset("b-kick-punchy"), lp_hz=12500.0)
+    kick_soft = soft_polish_transient(render_drum_preset("b-kick-house"), lp_hz=10500.0)
+    snare_crack = soft_polish_transient(render_drum_preset("b-snare-crack"), lp_hz=13500.0)
+    snare_trap = soft_polish_transient(render_drum_preset("b-snare-trap"), lp_hz=11000.0)
+    clap_wide = soft_polish_transient(render_drum_preset("b-clap-wide"), lp_hz=14500.0)
+    hat_crisp = soft_polish_transient(render_drum_preset("b-hat-crisp"), lp_hz=16000.0)
+    hat_tight = soft_polish_transient(render_drum_preset("b-hat-tight"), lp_hz=15000.0)
+    openhat = soft_polish_transient(render_drum_preset("b-openhat"), lp_hz=16000.0)
+    crash = soft_polish_transient(render_drum_preset("b-crash"), lp_hz=16000.0)
+    rim = soft_polish_transient(render_drum_preset("b-perc-rim"), lp_hz=13500.0)
+    tom = soft_polish_transient(render_drum_preset("b-perc-tom"), lp_hz=8500.0)
+    shaker = soft_polish_transient(render_drum_preset("b-shaker"), lp_hz=15500.0)
 
     # Pre-render kawaii foley & transition FX
-    f_water_hi = v.render_foley("water_drop", f_start=620.0, f_end=2150.0, duration=0.20)
-    f_water_lo = v.render_foley("water_drop", f_start=460.0, f_end=1550.0, duration=0.22)
-    f_squeak = v.render_foley("bed_squeak", base_hz=1520.0, duration=0.24)
-    f_pop = v.render_foley("cartoon_pop")
-    f_sparkle_eb = v.render_foley("sparkle_chime", root_midi=m("Eb6"), duration=0.90)
-    f_sparkle_f = v.render_foley("sparkle_chime", root_midi=m("F6"), duration=0.95)
-    f_sparkle_ab = v.render_foley("sparkle_chime", root_midi=m("Ab5"), duration=0.85)
-    f_quiz = v.render_foley("quiz_correct")
-    f_rev_suck = v.render_foley("reverse_suck", duration_seconds=0.70, root_midi=m("Eb4"))
-    f_rev_suck_f = v.render_foley("reverse_suck", duration_seconds=0.85, root_midi=m("F4"))
-    f_riser_8 = v.render_foley("white_noise_riser", duration_seconds=tl.beats_to_seconds(28.0))
-    f_pitch_up = v.render_foley("pitch_up_sweep", duration_seconds=tl.beats_to_seconds(8.0))
-    f_down = v.render_foley("white_noise_downlifter", duration_seconds=2.6)
+    f_water_hi = render_foley("water_drop", f_start=620.0, f_end=2150.0, duration=0.20)
+    f_water_lo = render_foley("water_drop", f_start=460.0, f_end=1550.0, duration=0.22)
+    f_squeak = render_foley("bed_squeak", base_hz=1520.0, duration=0.24)
+    f_pop = render_foley("cartoon_pop")
+    f_sparkle_eb = render_foley("sparkle_chime", root_midi=m("Eb6"), duration=0.90)
+    f_sparkle_f = render_foley("sparkle_chime", root_midi=m("F6"), duration=0.95)
+    f_sparkle_ab = render_foley("sparkle_chime", root_midi=m("Ab5"), duration=0.85)
+    f_quiz = render_foley("quiz_correct")
+    f_rev_suck = render_foley("reverse_suck", duration_seconds=0.70, root_midi=m("Eb4"))
+    f_rev_suck_f = render_foley("reverse_suck", duration_seconds=0.85, root_midi=m("F4"))
+    f_riser_8 = render_foley("white_noise_riser", duration_seconds=tl.beats_to_seconds(28.0))
+    f_pitch_up = render_foley("pitch_up_sweep", duration_seconds=tl.beats_to_seconds(8.0))
+    f_down = render_foley("white_noise_downlifter", duration_seconds=2.6)
     f_vinyl = v.SFX().render("vinyl_crackle", duration_seconds=tl.beats_to_seconds(36.0))
 
     def hit_kick(b: float, gain: float = 1.0, soft: bool = False) -> None:
@@ -823,7 +831,7 @@ def make_wobble_fizz_layer(
         (255.8, -80.0), (256.0, 0.0), (319.8, 0.0), (320.5, -80.0), (TOTAL_BEATS, -80.0),
     ])
     wob_fizz = future_bass_wobble(gate, segments=wobble_segs, timeline=tl, q=0.8, hop=64)
-    return v.sidechain_duck(wob_fizz, kick_buf, threshold_db=-22.0, ratio=6.0, attack_ms=1.5, release_ms=68.0)
+    return sidechain_duck(wob_fizz, kick_buf, threshold_db=-22.0, ratio=6.0, attack_ms=1.5, release_ms=68.0)
 
 
 def main() -> None:
@@ -891,18 +899,18 @@ def main() -> None:
     # Buildups cap at 6800 Hz so Drops EXPLODE open to 19800 Hz!
     build_lp_lane = v.AutomationLane(
         points=[
-            v.AutomationPoint(beat=0.0, value=19800.0),
-            v.AutomationPoint(beat=95.5, value=19800.0),
-            v.AutomationPoint(beat=96.0, value=700.0),
-            v.AutomationPoint(beat=125.8, value=4500.0),
-            v.AutomationPoint(beat=126.0, value=19800.0),
-            v.AutomationPoint(beat=223.5, value=19800.0),
-            v.AutomationPoint(beat=224.0, value=750.0),
-            v.AutomationPoint(beat=253.8, value=4600.0),
-            v.AutomationPoint(beat=254.0, value=19800.0),
+            AutomationPoint(beat=0.0, value=19800.0),
+            AutomationPoint(beat=95.5, value=19800.0),
+            AutomationPoint(beat=96.0, value=700.0),
+            AutomationPoint(beat=125.8, value=4500.0),
+            AutomationPoint(beat=126.0, value=19800.0),
+            AutomationPoint(beat=223.5, value=19800.0),
+            AutomationPoint(beat=224.0, value=750.0),
+            AutomationPoint(beat=253.8, value=4600.0),
+            AutomationPoint(beat=254.0, value=19800.0),
         ]
     )
-    saw_swept = v.automated_filter(saw_raw, mode="lowpass", cutoff_lane=build_lp_lane, timeline=tl, q=0.95)
+    saw_swept = automated_filter(saw_raw, mode="lowpass", cutoff_lane=build_lp_lane, timeline=tl, q=0.95)
     saw_wob = future_bass_wobble(saw_swept, segments=wobble_segs, timeline=tl, q=1.0, hop=64)
     saw_ott = lomm(saw_wob, depth=0.42, low_hz=230.0, high_hz=2400.0)
     saw_eq = Pedalboard([
@@ -917,7 +925,7 @@ def main() -> None:
     s_mid = 0.5 * (saw_buf.data[0] + saw_buf.data[1])
     saw_buf = v.AudioBuffer(np.vstack([0.88 * saw_buf.data[0] + 0.12 * s_mid, 0.88 * saw_buf.data[1] + 0.12 * s_mid]).astype(np.float32))
     # Punchy sidechain ducking keyed to BOTH kick & snare so drums cut cleanly through the Drop wall!
-    saw_buf = v.sidechain_duck(saw_buf, sc_key, threshold_db=-22.5, ratio=6.5, attack_ms=1.5, release_ms=58.0)
+    saw_buf = sidechain_duck(saw_buf, sc_key, threshold_db=-22.5, ratio=6.5, attack_ms=1.5, release_ms=58.0)
 
     # Glossy white-noise air-fizz layer locked to the Drop wobble!
     fizz_buf = make_wobble_fizz_layer(saw_buf, wobble_segs, tl, sc_key)
@@ -934,7 +942,7 @@ def main() -> None:
         LowpassFilter(cutoff_frequency_hz=130.0),
     ])
     sub_buf = v.AudioBuffer(sub_fx(sub_clean.data, v.SAMPLE_RATE))
-    sub_buf = v.sidechain_duck(sub_buf, kick_buf, threshold_db=-24.0, ratio=7.5, attack_ms=2.0, release_ms=92.0)
+    sub_buf = sidechain_duck(sub_buf, kick_buf, threshold_db=-24.0, ratio=7.5, attack_ms=2.0, release_ms=92.0)
 
     mid_raw = v.Synth("grit_saw_bass", num_voices=4).render(
         mid_notes, timeline=tl, duration_beats=TOTAL_BEATS
@@ -944,7 +952,7 @@ def main() -> None:
         LowpassFilter(cutoff_frequency_hz=1400.0),
     ])
     mid_buf = v.AudioBuffer(mid_fx(mid_raw.data, v.SAMPLE_RATE))
-    mid_buf = v.sidechain_duck(mid_buf, sc_key, threshold_db=-24.0, ratio=6.0, attack_ms=3.0, release_ms=92.0)
+    mid_buf = sidechain_duck(mid_buf, sc_key, threshold_db=-24.0, ratio=6.0, attack_ms=3.0, release_ms=92.0)
 
     # 4. Bright, Singing Kawaii Lead (Main Drop Hook — front & sparkling!)
     lead_notes = build_drop_lead_notes()
@@ -962,7 +970,7 @@ def main() -> None:
     ])
     lead_buf = v.AudioBuffer(lead_fx(lead_raw.data, v.SAMPLE_RATE))
     lead_buf = stereo_ping_pong(lead_buf, tl.beats_to_seconds(0.5), tl.beats_to_seconds(0.75), feedback=0.22, wet=0.16)
-    lead_buf = v.sidechain_duck(lead_buf, kick_buf, threshold_db=-24.0, ratio=2.5, attack_ms=4.0, release_ms=78.0)
+    lead_buf = sidechain_duck(lead_buf, kick_buf, threshold_db=-24.0, ratio=2.5, attack_ms=4.0, release_ms=78.0)
 
     # 5. Glass-Pluck Sparkle Counter-Melody (fills the former vocal gaps: verses, breakdown, drop answers!)
     sparkle_raw = v.Synth("kawaii_glass_pluck", num_voices=8, params={"bright": 1.25}).render(
@@ -984,7 +992,7 @@ def main() -> None:
         (125.5, -1.5), (191.5, -1.0), (192.5, -6.5), (223.5, -6.5),
         (253.5, -1.5), (320.0, 0.0), (321.0, -12.0), (TOTAL_BEATS, -12.0),
     ])
-    sparkle_buf = v.sidechain_duck(sparkle_buf, kick_buf, threshold_db=-24.0, ratio=2.4, attack_ms=4.0, release_ms=78.0)
+    sparkle_buf = sidechain_duck(sparkle_buf, kick_buf, threshold_db=-24.0, ratio=2.4, attack_ms=4.0, release_ms=78.0)
 
     # 6. Wide Stereo Ping-Pong Pluck Counter-Melody (adds stereo width & lift in Verse 1a -> 1b!)
     pluck_raw = v.Synth("lynx_pluck", num_voices=8).render(
@@ -1013,10 +1021,10 @@ def main() -> None:
         (96.0, -12.0), (127.5, -9.0), (128.0, 2.2), (191.5, 2.2),
         (192.0, -10.0), (224.0, -12.0), (255.5, -9.0), (256.0, 3.0), (TOTAL_BEATS, 2.8),
     ])
-    arp_buf = v.sidechain_duck(arp_buf, kick_buf, threshold_db=-24.0, ratio=3.0, attack_ms=4.0, release_ms=80.0)
+    arp_buf = sidechain_duck(arp_buf, kick_buf, threshold_db=-24.0, ratio=3.0, attack_ms=4.0, release_ms=80.0)
 
     # 8. Bright Piano (SFZ) + Music Box + Warm Lush Rhodes EP
-    piano_sfz = v.SFZInstrument(v.get_starter_sfz("bright_piano"))
+    piano_sfz = v.SFZInstrument(get_starter_sfz("bright_piano"))
     piano_raw = piano_sfz.render(build_piano_notes(song_chords), timeline=tl, duration_beats=TOTAL_BEATS, gain=0.18)
     piano_fx = Pedalboard([
         HighpassFilter(cutoff_frequency_hz=230.0),
@@ -1033,7 +1041,7 @@ def main() -> None:
     mbox_raw = v.Synth("music_box", num_voices=10).render(
         build_music_box_notes(), timeline=tl, duration_beats=TOTAL_BEATS
     )
-    mbox_buf = v.shimmer_reverb(mbox_raw, wet=0.18, dry=1.0, rt60_sec=2.8, hp_hz=450.0, lp_hz=12000.0)
+    mbox_buf = shimmer_reverb(mbox_raw, wet=0.18, dry=1.0, rt60_sec=2.8, hp_hz=450.0, lp_hz=12000.0)
     mbox_eq = Pedalboard([
         HighpassFilter(cutoff_frequency_hz=420.0),
         HighShelfFilter(cutoff_frequency_hz=6800.0, gain_db=3.2, q=0.7),
@@ -1053,7 +1061,7 @@ def main() -> None:
         Reverb(room_size=0.48, damping=0.45, wet_level=0.20, dry_level=1.0, width=0.92),
     ])
     rhodes_buf = v.AudioBuffer(rhodes_fx(rhodes_warm.astype(np.float32), v.SAMPLE_RATE))
-    rhodes_buf = v.sidechain_duck(rhodes_buf, kick_buf, threshold_db=-24.0, ratio=2.8, attack_ms=4.0, release_ms=88.0)
+    rhodes_buf = sidechain_duck(rhodes_buf, kick_buf, threshold_db=-24.0, ratio=2.8, attack_ms=4.0, release_ms=88.0)
 
     # 9. Bus Glue & Sum Stems with True Kawaii Future Bass Macro Contrast!
     drum_sum = (
@@ -1136,7 +1144,7 @@ def main() -> None:
 
     # 10. Master Bus FIRST (gentle MBC + Glossy Kawaii EQ + True Peak -1.0 dBTP),
     #     THEN sculpt the true artistic macro-dynamic arc so master_bus NEVER flattens Intro vs Drop!
-    kawaii_look = v.MasterLook(
+    kawaii_look = MasterLook(
         name="kawaii_gloss_v5",
         low_110_db=0.6,
         mud_300_db=-3.2,
@@ -1197,7 +1205,7 @@ def main() -> None:
     mastered.save_m4a(m4a_path)
 
     # 11. Full Audio Analysis + Section Loudness Breakdown
-    rep = v.analyze_audio(mastered)
+    rep = analyze_audio(mastered)
     print(f"\n=== MASTER ANALYSIS ({VERSION}) ===")
     print(f"Duration:          {rep.duration_seconds:.2f} s")
     print(f"Integrated LUFS:   {rep.integrated_lufs:.2f} LUFS (LRA: {rep.lra_lu:.2f} LU)")
@@ -1225,7 +1233,7 @@ def main() -> None:
         s0 = round(tl.beats_to_seconds(b0) * v.SAMPLE_RATE)
         s1 = min(total_samples, round(tl.beats_to_seconds(b1) * v.SAMPLE_RATE))
         sub = v.AudioBuffer(mastered.data[:, s0:s1])
-        srep = v.analyze_audio(sub)
+        srep = analyze_audio(sub)
         sec_stats[name] = {
             "lufs": round(srep.integrated_lufs, 2),
             "crest_db": round(srep.crest_factor_db, 2),

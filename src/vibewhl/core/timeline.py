@@ -5,94 +5,13 @@ from __future__ import annotations
 import math
 from bisect import bisect_right
 from collections.abc import Sequence
-from typing import Any
 
 import numpy as np
 from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 from vibewhl.core.buffer import SAMPLE_RATE
-from vibewhl.core.meter import MeterMap
-
-
-class NoteExpression(BaseModel):
-    """Optional per-note MPE-style expression curves.
-
-    Each curve is a list of ``(beat_offset_from_note_start, value)`` points:
-    ``pitch`` in cents offset, ``timbre``/``pressure`` normalized to ``0.0..1.0``.
-    """
-
-    pitch: list[tuple[float, float]] = Field(default_factory=list)
-    timbre: list[tuple[float, float]] = Field(default_factory=list)
-    pressure: list[tuple[float, float]] = Field(default_factory=list)
-
-
-class NoteEvent(BaseModel):
-    """A timed musical note instruction on a Track.
-
-    Expressive fields are appended after the original five fields with
-    defaults, preserving positional construction and existing JSON.
-    ``chance``/``velocity_range`` are resolved deterministically (seeded)
-    by ``Pattern.resolve_chance`` at render time; ``slide`` marks this note
-    as a glide/portamento target from the previous note.
-    """
-
-    pitch: int = Field(
-        ge=0, le=127, description="MIDI note number (0..127) or note name (e.g. 'C4')"
-    )
-
-    @field_validator("pitch", mode="before")
-    @classmethod
-    def _coerce_pitch(cls, v: Any) -> Any:
-        if isinstance(v, str):
-            s = v.strip()
-            if s.lstrip("+-").isdigit():
-                return int(s)
-            from vibewhl.theory.harmony import note_to_midi
-
-            return note_to_midi(s)
-        return v
-    start_beat: float = Field(ge=0.0, description="Onset time in beats (0-indexed)")
-    duration_beats: float = Field(gt=0.0, description="Duration in beats")
-    velocity: int = Field(
-        default=100, ge=0, le=127, description="MIDI velocity (0..127)"
-    )
-    channel: int = Field(
-        default=0, ge=0, le=15, description="MIDI channel (0..15; 9=drums)"
-    )
-    fine_pitch_cents: float = Field(
-        default=0.0,
-        ge=-2400.0,
-        le=2400.0,
-        description="Per-note fine pitch offset in cents",
-    )
-    pan: float = Field(
-        default=0.0,
-        ge=-1.0,
-        le=1.0,
-        description="Per-note pan (-1.0 hard L .. +1.0 hard R)",
-    )
-    slide: bool = Field(
-        default=False, description="Glide/portamento target from previous note"
-    )
-    porta: bool = Field(default=False, description="Portamento (legato glide) flag")
-    chance: float = Field(
-        default=1.0,
-        ge=0.0,
-        le=1.0,
-        description="Seeded probability 0.0..1.0 of sounding",
-    )
-    velocity_range: int = Field(
-        default=0, ge=0, le=127, description="Max seeded +/- velocity deviation"
-    )
-    mod_x: float = Field(
-        default=0.5, ge=0.0, le=1.0, description="Free per-note modulation X (0.0..1.0)"
-    )
-    mod_y: float = Field(
-        default=0.5, ge=0.0, le=1.0, description="Free per-note modulation Y (0.0..1.0)"
-    )
-    expression: NoteExpression | None = Field(
-        default=None, description="Optional per-note pitch/timbre/pressure curves"
-    )
+from vibewhl.theory.events import NoteEvent, NoteExpression  # noqa: F401
+from vibewhl.theory.meter import MeterMap
 
 
 class CCEvent(BaseModel):
@@ -203,6 +122,16 @@ class Timeline(BaseModel):
     bpm: float = Field(default=120.0, gt=0.0, le=60_000_000.0)
     beats_per_bar: int = Field(default=4, ge=1, le=255)
     sample_rate: int = Field(default=SAMPLE_RATE)
+
+    @field_validator("sample_rate")
+    @classmethod
+    def _validate_sample_rate(cls, v: int) -> int:
+        if v != SAMPLE_RATE:
+            raise ValueError(
+                f"Timeline requires canonical sample_rate={SAMPLE_RATE}, got {v}."
+            )
+        return v
+
     tempo_points: list[tuple[float, float]] = Field(
         default_factory=list,
         description="Optional sorted (beat, bpm) breakpoints for tempo ramps",
@@ -346,6 +275,33 @@ class Timeline(BaseModel):
             out[pos] = _eval_pos(b[pos])
         return out
 
+    def bpm_at_beats_array(self, beats: np.ndarray) -> np.ndarray:
+        """Vectorized instantaneous BPM at each beat position (supports ramps and steps)."""
+        b = np.asarray(beats, dtype=np.float64)
+        if not self.tempo_points:
+            return np.full(b.shape, float(self.bpm), dtype=np.float64)
+        if b.size == 0:
+            return np.empty_like(b, dtype=np.float64)
+        beat_knots, bpm_knots, _ = self._get_tempo_cache()
+        bk = np.asarray(beat_knots, dtype=np.float64)
+        bp = np.asarray(bpm_knots, dtype=np.float64)
+
+        slopes = np.zeros(len(bk), dtype=np.float64)
+        if len(bk) > 1:
+            diffs = bk[1:] - bk[:-1]
+            nonzero = diffs > 1e-9
+            slopes[:-1] = np.where(
+                nonzero, (bp[1:] - bp[:-1]) / np.where(nonzero, diffs, 1.0), 0.0
+            )
+
+        idx = np.searchsorted(bk, b, side="right") - 1
+        before = idx < 0
+        safe_idx = np.maximum(idx, 0)
+        res = bp[safe_idx] + (b - bk[safe_idx]) * slopes[safe_idx]
+        if np.any(before):
+            res = np.where(before, float(self.bpm), res)
+        return np.maximum(res, 1e-6)
+
     def seconds_to_beats_array(self, seconds: np.ndarray) -> np.ndarray:
         """Vectorized :meth:`seconds_to_beats` returning ``float64`` musical beats."""
         s = np.asarray(seconds, dtype=np.float64)
@@ -450,4 +406,3 @@ class Timeline(BaseModel):
 
     def note_duration_samples(self, note: NoteEvent) -> int:
         return self.seconds_to_samples(self.note_duration_seconds(note))
-

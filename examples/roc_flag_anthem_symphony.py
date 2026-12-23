@@ -28,9 +28,9 @@ from vibewhl import (
     NoteEvent,
     Session,
     StudioBundle,
-    expression_swell,
     note_to_midi,
 )
+from vibewhl.core.timeline import expression_swell
 
 BPM = 90.0
 BEATS_PER_BAR = 4
@@ -484,7 +484,7 @@ def main() -> None:
         fx=FXChain().convolution_reverb(
             "concert_hall", wet=1.0, dry=0.0, pre_delay_ms=20.0, hp_hz=320.0, lp_hz=6800.0
         ),
-        gain_db=-8.5,
+        fader_db=-8.5,
     )
 
     session.add_bus(
@@ -521,28 +521,28 @@ def main() -> None:
     )
 
     # Strings (1st Violins soaring melody in front; inner/low strings warm support behind)
-    session.add_track("violins_1", vln1_buf, gain_db=+5.0, pan=-0.26, bus="strings", sends={"concert_hall": -7.5})
-    session.add_track("violins_2", vln2_buf, gain_db=-5.5, pan=-0.18, bus="strings", sends={"concert_hall": -8.0})
-    session.add_track("violas", viola_buf, gain_db=-6.0, pan=-0.04, bus="strings", sends={"concert_hall": -8.0})
-    session.add_track("celli", celli_buf, gain_db=-5.0, pan=0.18, bus="strings", sends={"concert_hall": -9.0})
-    session.add_track("contrabasses", basses_buf, gain_db=-5.0, pan=0.14, bus="strings", sends={"concert_hall": -12.0})
+    session.add_track("violins_1", vln1_buf, trim_db=+5.0, pan=-0.26, bus="strings", sends={"concert_hall": -7.5})
+    session.add_track("violins_2", vln2_buf, trim_db=-5.5, pan=-0.18, bus="strings", sends={"concert_hall": -8.0})
+    session.add_track("violas", viola_buf, trim_db=-6.0, pan=-0.04, bus="strings", sends={"concert_hall": -8.0})
+    session.add_track("celli", celli_buf, trim_db=-5.0, pan=0.18, bus="strings", sends={"concert_hall": -9.0})
+    session.add_track("contrabasses", basses_buf, trim_db=-5.0, pan=0.14, bus="strings", sends={"concert_hall": -12.0})
 
     # Woodwinds (Melody doubling clearly audible up front!)
-    session.add_track("piccolo", piccolo_buf, gain_db=+0.5, pan=-0.20, bus="woodwinds", sends={"concert_hall": -8.0})
-    session.add_track("flutes", flutes_buf, gain_db=+2.0, pan=-0.12, bus="woodwinds", sends={"concert_hall": -8.0})
-    session.add_track("clarinets", clarinets_buf, gain_db=+1.2, pan=0.14, bus="woodwinds", sends={"concert_hall": -8.5})
+    session.add_track("piccolo", piccolo_buf, trim_db=+0.5, pan=-0.20, bus="woodwinds", sends={"concert_hall": -8.0})
+    session.add_track("flutes", flutes_buf, trim_db=+2.0, pan=-0.12, bus="woodwinds", sends={"concert_hall": -8.0})
+    session.add_track("clarinets", clarinets_buf, trim_db=+1.2, pan=0.14, bus="woodwinds", sends={"concert_hall": -8.5})
 
     # Military Brass (Trumpets soaring lead in front; Horns/Trombones/Tuba warm foundation behind)
-    session.add_track("trumpets", trumpets_buf, gain_db=+5.5, pan=0.14, bus="brass", sends={"concert_hall": -8.0})
-    session.add_track("french_horns", horns_buf, gain_db=-3.0, pan=-0.24, bus="brass", sends={"concert_hall": -8.5})
-    session.add_track("trombones", trombones_buf, gain_db=-4.0, pan=0.26, bus="brass", sends={"concert_hall": -9.0})
-    session.add_track("tuba", tuba_buf, gain_db=-4.5, pan=0.10, bus="brass", sends={"concert_hall": -11.5})
+    session.add_track("trumpets", trumpets_buf, trim_db=+5.5, pan=0.14, bus="brass", sends={"concert_hall": -8.0})
+    session.add_track("french_horns", horns_buf, trim_db=-3.0, pan=-0.24, bus="brass", sends={"concert_hall": -8.5})
+    session.add_track("trombones", trombones_buf, trim_db=-4.0, pan=0.26, bus="brass", sends={"concert_hall": -9.0})
+    session.add_track("tuba", tuba_buf, trim_db=-4.5, pan=0.10, bus="brass", sends={"concert_hall": -11.5})
 
     # Grand Mixed Chorus (Singing melody clearly without crowding the brass)
     session.add_track(
         "mixed_chorus",
         chorus_buf,
-        gain_db=+9.0,
+        trim_db=+9.0,
         pan=0.0,
         fx=FXChain().highpass(240.0).peak_eq(2800.0, +1.5, q=0.9).lowpass(7000.0),
         sends={"concert_hall": -6.5},
@@ -552,7 +552,7 @@ def main() -> None:
     session.add_track(
         "marching_snare",
         snare_buf,
-        gain_db=-4.2,
+        trim_db=-4.2,
         pan=0.0,
         fx=FXChain().highpass(180.0).lowpass(7200.0).peak_eq(3600.0, -1.5, q=1.0),
         bus="percussion",
@@ -561,7 +561,7 @@ def main() -> None:
     session.add_track(
         "marching_bass_drum",
         bass_drum_buf,
-        gain_db=-3.5,
+        trim_db=-3.5,
         pan=0.0,
         fx=FXChain().highpass(34.0).peak_eq(70.0, +2.0, q=1.1).lowpass(1600.0),
         bus="percussion",
@@ -570,13 +570,13 @@ def main() -> None:
     session.add_track(
         "crash_cymbals",
         cymbals_buf,
-        gain_db=-6.5,
+        trim_db=-6.5,
         pan=0.16,
         fx=FXChain().highpass(450.0).high_shelf(6500.0, +1.2),
         bus="percussion",
         sends={"concert_hall": -9.0},
     )
-    session.add_track("timpani", timpani_buf, gain_db=-4.5, pan=-0.10, bus="percussion", sends={"concert_hall": -11.0})
+    session.add_track("timpani", timpani_buf, trim_db=-4.5, pan=-0.10, bus="percussion", sends={"concert_hall": -11.0})
 
     # Monumental ceremonial mastering (-12.5 LUFS, -1.0 dBTP)
     session.master_fx = FXChain().highpass(28.0).mono_below(140.0)

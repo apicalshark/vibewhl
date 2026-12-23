@@ -117,13 +117,13 @@ Provides first-class programmatic metering for agents and automated DSP quality 
 
 - [x] **Implement `AudioAnalyzer` / `analyze_audio(buf)` (`core/analysis.py`):** Deterministic report dataclass returning:
   - Integrated LUFS, Short-term LUFS (max/min/curve), Momentary LUFS max, Loudness Range (LRA, EBU R128).
-  - Sample peak (dBFS), 4× `soxr` True Peak (dBTP), RMS (dBFS), Crest Factor (dB).
+  - Sample peak (dBFS), 8× `soxr` `VHQ` True Peak (dBTP), RMS (dBFS), Crest Factor (dB).
   - Stereo metrics: L/R phase correlation (`-1.0..+1.0`), M/S side-to-mid ratio (dB), sub-bass (`<120 Hz`) stereo width check.
   - Spectral metrics: 6-band energy distribution (`sub`, `bass`, `low_mid`, `mid`, `upper_mid/presence`, `air`), spectral centroid, spectral tilt (dB/octave), ear-fatigue `2.5–4.0 kHz` harshness index.
   - Artifact detectors: DC offset, NaN/Inf check, click/discontinuity detector (max sample-to-sample jump), silence/tail-length detector.
 - [x] **Integrate into `Session.render()` & `vibewhl analyze <wav>` CLI:** Emit optional `report.json` alongside `mix.wav` and add CLI inspection command.
 - [x] **Automated DSP & Regression Gates (`tests/test_dsp_gates.py`):**
-  - `fxparity`-style black-box assertions: RT60/EDC decay verification on `convolution_reverb`, THD & anti-aliasing ceiling on oversampled saturation, click-free automation transitions (no step-jump clicks on `automated_filter`, `AutomationLane`, `AudioClip` fades), loudness/true-peak compliance across all 8 `MASTER_LOOKS`.
+  - `fxparity`-style black-box assertions: RT60/EDC decay verification on `convolution_reverb`, THD & anti-aliasing ceiling on oversampled saturation, click-free automation transitions (no step-jump clicks on `automated_filter`, `AutomationLane`, `AudioClip` fades), loudness/true-peak compliance across all 10 `MASTER_LOOKS`.
 
 **Acceptance Criteria:**
 
@@ -226,14 +226,14 @@ Enables authentic global music composition across Western, Electronic, Folk, and
 
 Enables structured interchange with open DAWs (LYNX-SHARE, Bitwig Studio, Studio One) without proprietary binary reverse-engineering ([ADR 0009](docs/adr/0009-world-music-primitives-and-dawproject-interchange.md)); features outside a target DAW's `.dawproject` importer (such as per-note expressions/slide in LYNX-SHARE) are lossy on round-trip.
 
-- [ ] **Upgrade `core/midi_io.py` (Full Type-1 MIDI I/O):**
+- [x] **Upgrade `core/midi_io.py` (Full Type-1 MIDI I/O):**
   - Preserve `CCEvent`s, `PitchBendEvent`s, `MeterMap` (`time_signature` meta events), and tempo maps on both `import_midi` and `export_midi`:
     - `import_midi` preserves MIDI's stepwise `set_tempo` changes as zero-length step pairs `[(b, prev_bpm), (b, new_bpm)]` in `Timeline.tempo_points` so `Timeline.beats_to_seconds()` holds each tempo flat until the next `set_tempo` event.
     - `export_midi` preserves stepwise jumps and approximates linearly interpolated `Timeline.tempo_points` ramps as discrete MIDI `set_tempo` events sampled at `tempo_step_beats` (default `0.25` beats) plus ramp endpoints.
-- [ ] **Implement `.dawproject` XML Import/Export (`core/dawproject.py`):**
+- [x] **Implement `.dawproject` XML Import/Export (`core/dawproject.py`):**
   - Export `Session` (Tracks, Buses, Auxes, Timeline/Tempo/Meter, PatternClips/Notes/CCs, AudioClips embedded in zip, Volume/Pan AutomationLanes, basic EQ/Comp/Reverb device metadata) into a valid `.dawproject` archive (`project.xml` + `metadata.xml` + `audio/`).
   - Import `.dawproject` archives into a `vibewhl.Session` (mapping tracks, notes, audio clips, tempo/meter, and mixer gain/pan/automation).
-- [ ] **CLI integration:** `vibewhl export-dawproject` / `vibewhl import-dawproject` (or via Python API `Session.export_dawproject(path)` / `Session.from_dawproject(path)`).
+- [x] **CLI integration:** `vibewhl export-dawproject` / `vibewhl import-dawproject` (or via Python API `Session.export_dawproject(path)` / `Session.from_dawproject(path)`).
 
 **Acceptance Criteria:**
 
@@ -249,7 +249,7 @@ Informed by our audit of `research/LYNX-SHARE/`, the following are **explicitly 
 
 - **No AGPL-3.0 Code Copying:** `LYNX-SHARE` is AGPL-3.0; all `vibewhl` DSP, data models, and schemas are clean-room Python/NumPy/SciPy/Faust implementations.
 - **No GUI / Desktop App / Windowing:** Zero JUCE, Direct2D, X11, `Xvfb`, or interactive editors.
-- **No Real-Time Audio Engine / Hardware I/O:** Zero ASIO, CoreAudio, PipeWire, JACK, live audio recording/comping, or Ableton Link (best-effort offline buffer auditioning via `vibewhl preview --play` in `core/playback.py` is an explicit opt-in local-workstation convenience governed by [ADR 0010](docs/adr/0010-optional-host-binaries-and-local-preview.md)).
+- **No Real-Time Audio Engine / Hardware I/O:** Zero ASIO, CoreAudio, PipeWire, JACK, live audio recording/comping, or Ableton Link (best-effort offline buffer auditioning via `vibewhl preview --play` in `core/playback.py` is an explicit opt-in local-workstation convenience governed by [ADR 0012](docs/adr/0012-optional-host-binaries-and-local-preview.md)).
 - **No Third-Party Binary Plugin Hosting:** Zero VST2/VST3, AU, CLAP, ARA2, or out-of-process plugin sandboxing, and no third-party VST parameter-substitution tables (`PluginSubstitutes`).
 - **No Proprietary Binary Format Reverse-Engineering:** Zero `.flp`, `.als`, `.nki`, `.gig`, `.dwp` binary parsers or bit-exact FL Studio DLL clones (use standard MIDI + open `.dawproject` XML + `.sf2`/`.sfz` + `.scl` instead).
 - **No Full-Session JSON Schema or Loopback TCP RPC Daemon:** Python scripts are the single source of truth for projects (avoiding double-schema/deserializer/patch maintenance); external DAW interchange uses open `.dawproject` XML + Full MIDI (Phase 6), and agents inspect state via read-only `session.inspect()` and `AudioAnalyzer` reports.

@@ -10,24 +10,24 @@ import pytest
 from scipy import signal
 
 from vibewhl import (
-    CHANNEL_CHAIN_PRESETS,
-    MASTER_LOOKS,
     SAMPLE_RATE,
     AudioBuffer,
     NoteEvent,
+    Pattern,
     Synth,
     Timeline,
-    chop_notes,
     create_studio_session,
-    de_harsh_eq,
-    ducked_dark_echo,
-    flam_notes,
-    get_channel_chain,
-    goal_knob,
-    humanize_notes,
     master_bus,
     measure_true_peak_dbtp,
-    preset_for_role,
+)
+from vibewhl.core.workflow import chop_notes, flam_notes, preset_for_role
+from vibewhl.fx.master import MASTER_LOOKS
+from vibewhl.fx.studio_chains import (
+    TRACK_CHAIN_PRESETS,
+    de_harsh_eq,
+    ducked_dark_echo,
+    get_track_chain,
+    goal_knob,
     transient_shaper,
 )
 
@@ -58,34 +58,39 @@ def test_lynx_smooth_synths_render_cleanly_without_hf_harshness(preset: str) -> 
     mono = 0.5 * (buf.data[0] + buf.data[1])
     f, pxx = signal.welch(mono, fs=SAMPLE_RATE, nperseg=4096)
     tot = float(np.trapezoid(pxx, f)) + 1e-18
-    harsh = float(np.trapezoid(pxx[(f >= 3000) & (f <= 8000)], f[(f >= 3000) & (f <= 8000)]))
-    assert (harsh / tot) < 0.25, f"{preset} has excessive 3-8kHz energy: {harsh / tot:.2%}"
+    harsh = float(
+        np.trapezoid(pxx[(f >= 3000) & (f <= 8000)], f[(f >= 3000) & (f <= 8000)])
+    )
+    assert (harsh / tot) < 0.25, (
+        f"{preset} has excessive 3-8kHz energy: {harsh / tot:.2%}"
+    )
 
 
 @pytest.mark.parametrize(
-    "knob", ["warm", "brighter", "bass", "punch", "level", "dirty", "room", "echo", "de_harsh"]
+    "knob",
+    ["warm", "brighter", "bass", "punch", "level", "dirty", "room", "echo", "de_harsh"],
 )
 def test_all_goal_knobs(knob: str) -> None:
     n = SAMPLE_RATE
     t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
-    sig = (0.3 * np.sin(2.0 * np.pi * 220.0 * t) + 0.2 * np.sin(2.0 * np.pi * 2800.0 * t)).astype(
-        np.float32
-    )
+    sig = (
+        0.3 * np.sin(2.0 * np.pi * 220.0 * t) + 0.2 * np.sin(2.0 * np.pi * 2800.0 * t)
+    ).astype(np.float32)
     src = AudioBuffer(np.vstack([sig, sig]))
     out = goal_knob(knob, 0.65, bpm=185.0).process(src)
     assert out.shape == src.shape
     assert out.rms_dbfs() > -40.0
 
 
-@pytest.mark.parametrize("chain_name", sorted(CHANNEL_CHAIN_PRESETS))
+@pytest.mark.parametrize("chain_name", sorted(TRACK_CHAIN_PRESETS))
 def test_all_12_channel_chain_presets(chain_name: str) -> None:
     n = SAMPLE_RATE
     t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
-    sig = (0.25 * np.sin(2.0 * np.pi * 110.0 * t) + 0.2 * np.sin(2.0 * np.pi * 880.0 * t)).astype(
-        np.float32
-    )
+    sig = (
+        0.25 * np.sin(2.0 * np.pi * 110.0 * t) + 0.2 * np.sin(2.0 * np.pi * 880.0 * t)
+    ).astype(np.float32)
     src = AudioBuffer(np.vstack([sig, sig]))
-    out = get_channel_chain(chain_name, bpm=185.0).process(src)
+    out = get_track_chain(chain_name, bpm=185.0).process(src)
     assert out.shape == src.shape
     assert out.rms_dbfs() > -45.0
 
@@ -94,9 +99,9 @@ def test_primitives_transient_shaper_ducked_echo_and_de_harsh() -> None:
     n = SAMPLE_RATE
     t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
     # 2.8 kHz harsh sine + 200 Hz fundamental
-    sig = (0.35 * np.sin(2.0 * np.pi * 200.0 * t) + 0.35 * np.sin(2.0 * np.pi * 2800.0 * t)).astype(
-        np.float32
-    )
+    sig = (
+        0.35 * np.sin(2.0 * np.pi * 200.0 * t) + 0.35 * np.sin(2.0 * np.pi * 2800.0 * t)
+    ).astype(np.float32)
     src = AudioBuffer(np.vstack([sig, sig]))
 
     # 1. de_harsh_eq attenuates 2.8 kHz substantially more than 200 Hz
@@ -115,13 +120,17 @@ def test_primitives_transient_shaper_ducked_echo_and_de_harsh() -> None:
     b_start = SAMPLE_RATE // 4
     b_len = SAMPLE_RATE // 4
     bt = np.arange(b_len, dtype=np.float32) / SAMPLE_RATE
-    burst[b_start : b_start + b_len] = 0.25 * np.sin(2.0 * np.pi * 300.0 * bt) * np.exp(-bt / 0.12)
+    burst[b_start : b_start + b_len] = (
+        0.25 * np.sin(2.0 * np.pi * 300.0 * bt) * np.exp(-bt / 0.12)
+    )
     perc_src = AudioBuffer(np.vstack([burst, burst]))
     ctrl = transient_shaper(perc_src, attack=0.0, sustain=0.0)
     punched = transient_shaper(perc_src, attack=0.8, sustain=-0.6)
     assert punched.peak_dbfs() <= -2.8
     att_win = slice(b_start, b_start + round(0.015 * SAMPLE_RATE))
-    tail_win = slice(b_start + round(0.08 * SAMPLE_RATE), b_start + round(0.20 * SAMPLE_RATE))
+    tail_win = slice(
+        b_start + round(0.08 * SAMPLE_RATE), b_start + round(0.20 * SAMPLE_RATE)
+    )
     assert float(np.max(np.abs(punched.data[:, att_win]))) > float(
         np.max(np.abs(ctrl.data[:, att_win]))
     )
@@ -169,9 +178,10 @@ def test_primitives_transient_shaper_ducked_echo_and_de_harsh() -> None:
         wet_only=True,
     )
     echo_win = slice(d_idx + 128, d_idx + 2048)
-    assert float(np.sqrt(np.mean(with_duck.data[:, echo_win] ** 2))) < float(
-        np.sqrt(np.mean(no_duck.data[:, echo_win] ** 2))
-    ) * 0.75
+    assert (
+        float(np.sqrt(np.mean(with_duck.data[:, echo_win] ** 2)))
+        < float(np.sqrt(np.mean(no_duck.data[:, echo_win] ** 2))) * 0.75
+    )
 
 
 @pytest.mark.parametrize("look_name", sorted(MASTER_LOOKS))
@@ -184,7 +194,9 @@ def test_all_8_master_looks_hit_lufs_and_true_peak(look_name: str) -> None:
     ]
     raw = Synth("lynx_supersaw").render(notes, timeline=tl, duration_beats=8.0)
     mastered = master_bus(raw, target_lufs=-6.0, ceiling_dbtp=-1.0, look=look_name)
-    lufs = float(pyln.Meter(SAMPLE_RATE).integrated_loudness(mastered.to_frames_channels()))
+    lufs = float(
+        pyln.Meter(SAMPLE_RATE).integrated_loudness(mastered.to_frames_channels())
+    )
     tp = measure_true_peak_dbtp(mastered)
     assert abs(lufs - (-6.0)) <= 0.25, f"look={look_name}: got {lufs:.2f} LUFS"
     assert tp <= -1.0, f"look={look_name}: got {tp:.2f} dBTP"
@@ -202,7 +214,11 @@ def test_studio_workflow_session_and_piano_roll_tools(tmp_path: Path) -> None:
     flammed = flam_notes(base_notes, offset_beats=0.05)
     assert len(flammed) == 2 and flammed[0].velocity < flammed[1].velocity
 
-    hum = humanize_notes(chopped, timing_beats=0.01, velocity_range=6, seed=7)
+    hum = (
+        Pattern(notes=chopped)
+        .humanize(timing_beats=0.01, velocity_range=6, seed=7)
+        .notes
+    )
     assert len(hum) == len(chopped)
 
     session = create_studio_session(bpm=140.0, bars=2.0, title="studio test")
@@ -213,9 +229,13 @@ def test_studio_workflow_session_and_piano_roll_tools(tmp_path: Path) -> None:
         timeline=tl,
         duration_beats=8.0,
     )
-    session.add_track("lead", lead_buf, bus="leads", sends={"aux_room": -10.0, "aux_echo": -12.0})
+    session.add_track(
+        "lead", lead_buf, bus="leads", sends={"aux_room": -10.0, "aux_echo": -12.0}
+    )
     session.add_track("bass", bass_buf, bus="bass")
-    bundle = session.render(tmp_path / "out", target_lufs=-8.0, ceiling_dbtp=-1.0, master_look="warm_tape")
+    bundle = session.render(
+        tmp_path / "out", target_lufs=-8.0, ceiling_dbtp=-1.0, master_look="warm_tape"
+    )
     assert bundle.mix_path.exists()
     assert measure_true_peak_dbtp(bundle.mix) <= -1.0
 
@@ -232,18 +252,26 @@ def test_studio_workflow_session_and_piano_roll_tools(tmp_path: Path) -> None:
         ("coin_pendulum", {"duration_seconds": 1.2}),
     ],
 )
-def test_foley_sfx_have_no_piercing_high_frequency_dominance(kind: str, kw: dict[str, object]) -> None:
-    from vibewhl import render_foley
+def test_foley_sfx_have_no_piercing_high_frequency_dominance(
+    kind: str, kw: dict[str, object]
+) -> None:
+    from vibewhl.instruments import render_foley
 
     buf = render_foley(kind, **kw)
     mono = 0.5 * (buf.data[0] + buf.data[1])
     f, pxx = signal.welch(mono, fs=SAMPLE_RATE, nperseg=min(4096, len(mono)))
     tot = float(np.trapezoid(pxx, f)) + 1e-18
-    shrill = float(np.trapezoid(pxx[(f >= 3000) & (f <= 10000)], f[(f >= 3000) & (f <= 10000)]))
-    assert (shrill / tot) < 0.20, f"{kind} has excessive 3-10kHz energy: {shrill / tot:.2%}"
+    shrill = float(
+        np.trapezoid(pxx[(f >= 3000) & (f <= 10000)], f[(f >= 3000) & (f <= 10000)])
+    )
+    assert (shrill / tot) < 0.20, (
+        f"{kind} has excessive 3-10kHz energy: {shrill / tot:.2%}"
+    )
 
 
-def test_session_aux_volume_automation_and_early_master_look_validation(tmp_path: Path) -> None:
+def test_session_aux_volume_automation_and_early_master_look_validation(
+    tmp_path: Path,
+) -> None:
     from vibewhl import AutomationLane, FXChain, Session
 
     # 1. Invalid master_look must fail BEFORE mutating out_dir or writing stems
@@ -271,21 +299,37 @@ def test_session_aux_volume_automation_and_early_master_look_validation(tmp_path
     )
     bundle = s.render(tmp_path / "aux_auto", target_lufs=-14.0)
     verb_stem = bundle.bus_stems["verb"]
-    early_rms = float(np.sqrt(np.mean(verb_stem.data[:, tl.beats_to_samples(1.0) : tl.beats_to_samples(2.0)] ** 2)))
-    drop_rms = float(np.sqrt(np.mean(verb_stem.data[:, tl.beats_to_samples(5.0) : tl.beats_to_samples(7.0)] ** 2)))
+    early_rms = float(
+        np.sqrt(
+            np.mean(
+                verb_stem.data[:, tl.beats_to_samples(1.0) : tl.beats_to_samples(2.0)]
+                ** 2
+            )
+        )
+    )
+    drop_rms = float(
+        np.sqrt(
+            np.mean(
+                verb_stem.data[:, tl.beats_to_samples(5.0) : tl.beats_to_samples(7.0)]
+                ** 2
+            )
+        )
+    )
     assert early_rms > 1e-3
     assert drop_rms < early_rms * 1e-3
 
 
 def test_piano_roll_tools_preserve_midi_channel() -> None:
-    notes = [NoteEvent(pitch=64, start_beat=0.0, duration_beats=1.0, velocity=100, channel=5)]
+    notes = [
+        NoteEvent(pitch=64, start_beat=0.0, duration_beats=1.0, velocity=100, channel=5)
+    ]
     assert all(n.channel == 5 for n in chop_notes(notes, step_beats=0.25))
     assert all(n.channel == 5 for n in flam_notes(notes, offset_beats=0.05))
-    assert all(n.channel == 5 for n in humanize_notes(notes, seed=11))
+    assert all(n.channel == 5 for n in Pattern(notes=notes).humanize(seed=11).notes)
 
 
 def test_tape_stop_undersized_window_and_variable_tempo() -> None:
-    from vibewhl import tape_stop
+    from vibewhl.fx import tape_stop
 
     src = AudioBuffer(np.full((2, 1000), 0.25, dtype=np.float32))
     # Only 8 samples remain (< 16) -> must return unchanged without IndexError/ValueError
@@ -306,17 +350,26 @@ def test_tape_stop_undersized_window_and_variable_tempo() -> None:
     # Stop ends at beat 6.0 (4.0s), silence spans beat 6.0..7.0 (4.0s..5.0s)
     s_mid_sil = tl.beats_to_samples(6.5)
     s_resumed = tl.beats_to_samples(7.5)
-    assert float(np.max(np.abs(stopped.data[:, s_mid_sil - 64 : s_mid_sil + 64]))) == 0.0
-    assert float(np.mean(np.abs(stopped.data[:, s_resumed - 64 : s_resumed + 64]))) > 0.2
+    assert (
+        float(np.max(np.abs(stopped.data[:, s_mid_sil - 64 : s_mid_sil + 64]))) == 0.0
+    )
+    assert (
+        float(np.mean(np.abs(stopped.data[:, s_resumed - 64 : s_resumed + 64]))) > 0.2
+    )
 
 
 def test_automated_filter_state_continuity_no_block_clicks() -> None:
-    from vibewhl import AutomationLane, automated_filter
+    from vibewhl import AutomationLane
+    from vibewhl.fx.effects import automated_filter
 
     tl = Timeline(bpm=120.0)
     n = SAMPLE_RATE
     t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
-    tone = AudioBuffer(np.vstack([np.sin(2.0 * np.pi * 440.0 * t), np.sin(2.0 * np.pi * 440.0 * t)]).astype(np.float32))
+    tone = AudioBuffer(
+        np.vstack(
+            [np.sin(2.0 * np.pi * 440.0 * t), np.sin(2.0 * np.pi * 440.0 * t)]
+        ).astype(np.float32)
+    )
     lane = AutomationLane.from_pairs([(0.0, 1200.0), (2.0, 1200.0)], curve="linear")
     out = automated_filter(tone, mode="lowpass", cutoff_lane=lane, timeline=tl, hop=512)
     # Check max sample-to-sample diff across steady-state block boundaries (no reset clicks)
@@ -326,7 +379,8 @@ def test_automated_filter_state_continuity_no_block_clicks() -> None:
 
 
 def test_automated_filter_orders_1_to_4_passband_and_stopband() -> None:
-    from vibewhl import AutomationLane, automated_filter
+    from vibewhl import AutomationLane
+    from vibewhl.fx.effects import automated_filter
 
     tl = Timeline(bpm=120.0)
     n = SAMPLE_RATE
@@ -340,13 +394,21 @@ def test_automated_filter_orders_1_to_4_passband_and_stopband() -> None:
     low_rms = float(np.sqrt(np.mean(low[12000:] ** 2)))
     high_rms = float(np.sqrt(np.mean(high[12000:] ** 2)))
     for order in (1, 2, 3, 4):
-        lp_pass = automated_filter(low_buf, mode="lowpass", cutoff_lane=lane, timeline=tl, order=order)
-        lp_stop = automated_filter(high_buf, mode="lowpass", cutoff_lane=lane, timeline=tl, order=order)
+        lp_pass = automated_filter(
+            low_buf, mode="lowpass", cutoff_lane=lane, timeline=tl, order=order
+        )
+        lp_stop = automated_filter(
+            high_buf, mode="lowpass", cutoff_lane=lane, timeline=tl, order=order
+        )
         assert float(np.sqrt(np.mean(lp_pass.data[0, 12000:] ** 2))) / low_rms > 0.95
         assert float(np.sqrt(np.mean(lp_stop.data[0, 12000:] ** 2))) / high_rms < 0.15
 
-        hp_stop = automated_filter(low_buf, mode="highpass", cutoff_lane=lane, timeline=tl, order=order)
-        hp_pass = automated_filter(high_buf, mode="highpass", cutoff_lane=lane, timeline=tl, order=order)
+        hp_stop = automated_filter(
+            low_buf, mode="highpass", cutoff_lane=lane, timeline=tl, order=order
+        )
+        hp_pass = automated_filter(
+            high_buf, mode="highpass", cutoff_lane=lane, timeline=tl, order=order
+        )
         assert float(np.sqrt(np.mean(hp_pass.data[0, 12000:] ** 2))) / high_rms > 0.95
         assert float(np.sqrt(np.mean(hp_stop.data[0, 12000:] ** 2))) / low_rms < 0.15
 
@@ -365,9 +427,12 @@ def test_master_bus_raises_on_non_finite_candidate_and_preserves_silence(
     n = SAMPLE_RATE
     t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
     hot = AudioBuffer(
-        np.vstack([2.0 * np.sin(2.0 * np.pi * 440.0 * t), 2.0 * np.sin(2.0 * np.pi * 440.0 * t)]).astype(
-            np.float32
-        )
+        np.vstack(
+            [
+                2.0 * np.sin(2.0 * np.pi * 440.0 * t),
+                2.0 * np.sin(2.0 * np.pi * 440.0 * t),
+            ]
+        ).astype(np.float32)
     )
     calls = {"n": 0}
     orig = pyln_mod.Meter.integrated_loudness
@@ -384,7 +449,9 @@ def test_master_bus_raises_on_non_finite_candidate_and_preserves_silence(
 
 
 def test_foley_very_short_durations_and_sfz_huge_release_override() -> None:
-    from vibewhl import SFZInstrument, get_starter_sfz, slide_whistle, squeaky_toy
+    from vibewhl import SFZInstrument
+    from vibewhl.assets import get_starter_sfz
+    from vibewhl.instruments import slide_whistle, squeaky_toy
 
     for direction in ("up", "down", "up_down"):
         w = slide_whistle(0.0005, direction=direction)
@@ -406,7 +473,8 @@ def test_foley_very_short_durations_and_sfz_huge_release_override() -> None:
 
 
 def test_dynamic_eq_threshold_selectivity_and_transparency() -> None:
-    from vibewhl import FXChain, dynamic_eq
+    from vibewhl import FXChain
+    from vibewhl.fx.effects import dynamic_eq
 
     n = SAMPLE_RATE
     t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
@@ -414,14 +482,18 @@ def test_dynamic_eq_threshold_selectivity_and_transparency() -> None:
     # (a) Signal well below threshold passes transparently untouched
     quiet_sig = 0.01 * np.sin(2.0 * np.pi * 3200.0 * t)  # -40 dBFS peak
     quiet_buf = AudioBuffer(np.vstack([quiet_sig, quiet_sig]).astype(np.float32))
-    quiet_out = dynamic_eq(quiet_buf, freq_hz=3200.0, q=1.8, threshold_db=-24.0, max_cut_db=6.0)
+    quiet_out = dynamic_eq(
+        quiet_buf, freq_hz=3200.0, q=1.8, threshold_db=-24.0, max_cut_db=6.0
+    )
     assert quiet_out.shape == quiet_buf.shape
     assert quiet_out.data.dtype == np.float32
     assert quiet_out.sample_rate == SAMPLE_RATE
     assert np.allclose(quiet_out.data, quiet_buf.data, atol=1e-6)
 
     # (b) Loud narrowband tone at freq_hz is attenuated significantly more than out-of-band tone
-    loud_in_band = 0.5 * np.sin(2.0 * np.pi * 3200.0 * t)  # -6 dBFS peak (> -24 dB threshold)
+    loud_in_band = 0.5 * np.sin(
+        2.0 * np.pi * 3200.0 * t
+    )  # -6 dBFS peak (> -24 dB threshold)
     loud_out_band = 0.5 * np.sin(2.0 * np.pi * 200.0 * t)
     in_buf = AudioBuffer(np.vstack([loud_in_band, loud_in_band]).astype(np.float32))
     out_buf = AudioBuffer(np.vstack([loud_out_band, loud_out_band]).astype(np.float32))
@@ -440,11 +512,19 @@ def test_dynamic_eq_threshold_selectivity_and_transparency() -> None:
 
     # Measure steady-state RMS reduction (skip first 50ms attack settle)
     sl = slice(round(0.05 * SAMPLE_RATE), n)
-    in_cut_db = AudioBuffer(in_buf.data[:, sl]).rms_dbfs() - AudioBuffer(res_in.data[:, sl]).rms_dbfs()
-    out_cut_db = AudioBuffer(out_buf.data[:, sl]).rms_dbfs() - AudioBuffer(res_out.data[:, sl]).rms_dbfs()
+    in_cut_db = (
+        AudioBuffer(in_buf.data[:, sl]).rms_dbfs()
+        - AudioBuffer(res_in.data[:, sl]).rms_dbfs()
+    )
+    out_cut_db = (
+        AudioBuffer(out_buf.data[:, sl]).rms_dbfs()
+        - AudioBuffer(res_out.data[:, sl]).rms_dbfs()
+    )
     assert in_cut_db > 4.0, f"Expected >4 dB cut at target freq, got {in_cut_db:.2f} dB"
     assert in_cut_db <= 6.5, f"Cut exceeded max_cut_db bound: {in_cut_db:.2f} dB"
-    assert out_cut_db < 0.3, f"Out-of-band 200Hz tone should stay untouched, got {out_cut_db:.2f} dB"
+    assert out_cut_db < 0.3, (
+        f"Out-of-band 200Hz tone should stay untouched, got {out_cut_db:.2f} dB"
+    )
 
 
 def test_ducked_dark_echo_wet_only_and_progressive_hf_rolloff() -> None:
@@ -453,7 +533,10 @@ def test_ducked_dark_echo_wet_only_and_progressive_hf_rolloff() -> None:
     burst_len = 2048
     t_b = np.arange(burst_len, dtype=np.float32) / SAMPLE_RATE
     win = np.hanning(burst_len).astype(np.float32)
-    burst = win * (0.4 * np.sin(2.0 * np.pi * 1000.0 * t_b) + 0.4 * np.sin(2.0 * np.pi * 8000.0 * t_b))
+    burst = win * (
+        0.4 * np.sin(2.0 * np.pi * 1000.0 * t_b)
+        + 0.4 * np.sin(2.0 * np.pi * 8000.0 * t_b)
+    )
     sig = np.zeros(n, dtype=np.float32)
     sig[:burst_len] = burst
     src = AudioBuffer(np.vstack([sig, sig]))
@@ -477,11 +560,13 @@ def test_ducked_dark_echo_wet_only_and_progressive_hf_rolloff() -> None:
     def _hf_lf_ratio(x: np.ndarray) -> float:
         spec = np.abs(np.fft.rfft(x.astype(np.float64)))
         freqs = np.fft.rfftfreq(len(x), 1.0 / SAMPLE_RATE)
-        lf = float(np.sqrt(np.mean(spec[(freqs >= 700.0) & (freqs <= 1300.0)] ** 2))) + 1e-15
+        lf = (
+            float(np.sqrt(np.mean(spec[(freqs >= 700.0) & (freqs <= 1300.0)] ** 2)))
+            + 1e-15
+        )
         hf = float(np.sqrt(np.mean(spec[(freqs >= 7000.0) & (freqs <= 9000.0)] ** 2)))
         return hf / lf
 
     tap1 = out.data[0, d_samps : d_samps + burst_len]
     tap2 = out.data[1, 2 * d_samps : 2 * d_samps + burst_len]
     assert _hf_lf_ratio(tap2) < _hf_lf_ratio(tap1) * 0.5
-

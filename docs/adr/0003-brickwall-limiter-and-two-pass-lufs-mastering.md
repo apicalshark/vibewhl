@@ -1,6 +1,9 @@
 # BrickwallLimiter and Two-Pass LUFS Mastering with 8x True-Peak Verification
 
-`vibewhl.fx.master` uses `pedalboard.BrickwallLimiter(ceiling_db=..., true_peak=True)` inside an iterative gain-staging loop targeting `±0.15 LU`, followed by an independent 8× `soxr` (`384 kHz`, `VHQ`) ITU-R BS.1770 true-peak check enforcing `<= -1.0 dBTP` (matching `Session.render` post-master checks and `AudioAnalyzer.analyze`).
+## Status
+Accepted
+
+`vibewhl.fx.master` uses `pedalboard.BrickwallLimiter(ceiling_db=..., true_peak=True)` inside an iterative gain-staging loop targeting `±0.15 LU`, followed by an independent 8× `soxr` (`384 kHz`, `VHQ`) ITU-R BS.1770 true-peak guard enforcing `<= -1.0 dBTP` whenever the 4× `VHQ` peak is within `0.25 dB` of the ceiling (skipping the redundant 8× pass only on quiet signals whose 4× peak is already more than `0.25 dB` below ceiling), matching `Session.render` post-master checks and `AudioAnalyzer.analyze`.
 
 ## Considered Options
 

@@ -12,11 +12,13 @@ from vibewhl.core.automation import AutomationLane
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.modulation import LFO
 from vibewhl.core.playlist import AudioClip, AutomationClip, ChordLane, Playlist
-from vibewhl.core.session import SendRoute, Session
+from vibewhl.core.session import Bus, SendRoute, Session, Track
 from vibewhl.fx.chain import FXChain
 
 
-def _sine_buffer(freq: float = 220.0, seconds: float = 0.5, amp: float = 0.5) -> AudioBuffer:
+def _sine_buffer(
+    freq: float = 220.0, seconds: float = 0.5, amp: float = 0.5
+) -> AudioBuffer:
     n = round(seconds * SAMPLE_RATE)
     t = np.arange(n, dtype=np.float32) / float(SAMPLE_RATE)
     wave = (amp * np.sin(2.0 * np.pi * freq * t)).astype(np.float32)
@@ -32,13 +34,17 @@ def _rms(buf: AudioBuffer) -> float:
 # ---------------------------------------------------------------------------
 
 
-def test_track_and_bus_gain_and_fader_parity_through_nonlinear_fx(tmp_path: Path) -> None:
+def test_track_and_bus_gain_and_fader_parity_through_nonlinear_fx(
+    tmp_path: Path,
+) -> None:
     """220 Hz sine through 24 dB distortion: Track and Bus match for both trim_db and fader_db."""
     sine = _sine_buffer(220.0, seconds=0.5, amp=0.5)
 
     # Track pre-FX trim_db=-12.0
     s_track_pre = Session(bpm=120.0, bars=0.25)
-    s_track_pre.add_track("t", sine, trim_db=-12.0, fx=FXChain().distortion(drive_db=24.0))
+    s_track_pre.add_track(
+        "t", sine, trim_db=-12.0, fx=FXChain().distortion(drive_db=24.0)
+    )
     b_track_pre = s_track_pre.render(tmp_path / "track_pre", target_lufs=-14.0)
 
     # Bus pre-FX trim_db=-12.0
@@ -53,7 +59,9 @@ def test_track_and_bus_gain_and_fader_parity_through_nonlinear_fx(tmp_path: Path
 
     # Track post-FX fader_db=-12.0
     s_track_post = Session(bpm=120.0, bars=0.25)
-    s_track_post.add_track("t", sine, fader_db=-12.0, fx=FXChain().distortion(drive_db=24.0))
+    s_track_post.add_track(
+        "t", sine, fader_db=-12.0, fx=FXChain().distortion(drive_db=24.0)
+    )
     b_track_post = s_track_post.render(tmp_path / "track_post", target_lufs=-14.0)
 
     # Bus post-FX fader_db=-12.0
@@ -123,12 +131,32 @@ def test_volume_targets_resolve_to_fader_db_on_tracks_and_buses() -> None:
     sess.add_track("lead", _sine_buffer())
 
     for alias in ("volume", "volume_db", "level", "fader", "fader_db"):
-        assert sess._resolve_target(f"lead.{alias}") == ("track", "lead", "fader_db", None)
-        assert sess._resolve_target(f"bus:sub.{alias}") == ("bus", "sub", "fader_db", None)
+        assert sess._resolve_target(f"lead.{alias}") == (
+            "track",
+            "lead",
+            "fader_db",
+            None,
+        )
+        assert sess._resolve_target(f"bus:sub.{alias}") == (
+            "bus",
+            "sub",
+            "fader_db",
+            None,
+        )
 
     for alias in ("gain", "gain_db"):
-        assert sess._resolve_target(f"lead.{alias}") == ("track", "lead", "gain_db", None)
-        assert sess._resolve_target(f"bus:sub.{alias}") == ("bus", "sub", "gain_db", None)
+        assert sess._resolve_target(f"lead.{alias}") == (
+            "track",
+            "lead",
+            "gain_db",
+            None,
+        )
+        assert sess._resolve_target(f"bus:sub.{alias}") == (
+            "bus",
+            "sub",
+            "gain_db",
+            None,
+        )
 
 
 def test_volume_modulation_matches_automation_clip_post_fx(tmp_path: Path) -> None:
@@ -145,7 +173,10 @@ def test_volume_modulation_matches_automation_clip_post_fx(tmp_path: Path) -> No
     # Session 2: AutomationClip(target="volume", lane=lane)
     s_clip = Session(bpm=120.0, bars=0.25)
     s_clip.add_track("t", sine, fx=FXChain().distortion(drive_db=24.0))
-    s_clip.add_clip("t", AutomationClip(lane=lane, target="volume", start_beat=0.0, length_beats=1.0))
+    s_clip.add_clip(
+        "t",
+        AutomationClip(lane=lane, target="volume", start_beat=0.0, length_beats=1.0),
+    )
     b_clip = s_clip.render(tmp_path / "clip_vol", target_lufs=-14.0)
 
     # Session 3: Bus modulation on "bus:sub.volume"
@@ -344,3 +375,39 @@ def test_deprecated_aliases_emit_warning_and_delegate() -> None:
     with pytest.warns(DeprecationWarning, match="chord_lane"):
         pl.chordlane = new_lane
     assert pl.chord_lane is new_lane
+
+
+def test_track_and_bus_deprecated_gain_db_warning_points_to_caller() -> None:
+    """Track/Bus __post_init__ deprecation warnings point to caller code, not generated dataclass frames."""
+    expected_file = Path(__file__).resolve()
+
+    with warnings.catch_warnings(record=True) as rec_track:
+        warnings.simplefilter("always")
+        t = Track(name="lead", gain_db=-3.0)
+    assert t.trim_db == pytest.approx(-3.0)
+    dep_track = [w for w in rec_track if issubclass(w.category, DeprecationWarning)]
+    assert len(dep_track) == 1
+    assert Path(dep_track[0].filename).resolve() == expected_file
+
+    with warnings.catch_warnings(record=True) as rec_bus:
+        warnings.simplefilter("always")
+        b = Bus(name="sub", gain_db=-4.0)
+    assert b.fader_db == pytest.approx(-4.0)
+    dep_bus = [w for w in rec_bus if issubclass(w.category, DeprecationWarning)]
+    assert len(dep_bus) == 1
+    assert Path(dep_bus[0].filename).resolve() == expected_file
+
+    # Conflicting values still warn at caller frame and raise ValueError.
+    with warnings.catch_warnings(record=True) as rec_conflict_t:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="trim_db.*gain_db"):
+            Track(name="lead", trim_db=-1.0, gain_db=-3.0)
+    assert len(rec_conflict_t) == 1
+    assert Path(rec_conflict_t[0].filename).resolve() == expected_file
+
+    with warnings.catch_warnings(record=True) as rec_conflict_b:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="fader_db.*gain_db"):
+            Bus(name="sub", fader_db=-1.0, gain_db=-4.0)
+    assert len(rec_conflict_b) == 1
+    assert Path(rec_conflict_b[0].filename).resolve() == expected_file

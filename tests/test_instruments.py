@@ -24,10 +24,18 @@ def test_soundfont_renders_drums_and_piano_to_canonical_buffer() -> None:
     sf = SoundFont.default()
 
     drum_notes = [
-        NoteEvent(pitch=36, start_beat=0.0, duration_beats=0.5, velocity=115, channel=9),
-        NoteEvent(pitch=42, start_beat=0.5, duration_beats=0.25, velocity=90, channel=9),
-        NoteEvent(pitch=38, start_beat=1.0, duration_beats=0.5, velocity=110, channel=9),
-        NoteEvent(pitch=42, start_beat=1.5, duration_beats=0.25, velocity=90, channel=9),
+        NoteEvent(
+            pitch=36, start_beat=0.0, duration_beats=0.5, velocity=115, channel=9
+        ),
+        NoteEvent(
+            pitch=42, start_beat=0.5, duration_beats=0.25, velocity=90, channel=9
+        ),
+        NoteEvent(
+            pitch=38, start_beat=1.0, duration_beats=0.5, velocity=110, channel=9
+        ),
+        NoteEvent(
+            pitch=42, start_beat=1.5, duration_beats=0.25, velocity=90, channel=9
+        ),
     ]
     drums = sf.render(drum_notes, timeline=tl, duration_beats=2.0)
     assert drums.shape == (2, SAMPLE_RATE)
@@ -89,7 +97,9 @@ def test_faust_sfx_render_all_eight_generators() -> None:
 
     for kind in sorted(expected):
         buf = SFX.render(kind, duration_seconds=1.5)
-        assert buf.shape == (2, int(1.5 * SAMPLE_RATE)), f"{kind}: bad shape {buf.shape}"
+        assert buf.shape == (2, int(1.5 * SAMPLE_RATE)), (
+            f"{kind}: bad shape {buf.shape}"
+        )
         assert buf.data.dtype == np.float32
         peak = float(np.max(np.abs(buf.data)))
         assert peak > 0.005, f"{kind}: silent output (peak={peak})"
@@ -107,7 +117,9 @@ def test_faust_sfx_render_all_eight_generators() -> None:
     assert rms_d_start > rms_d_end * 2.0
 
 
-def test_eight_bar_arrangement_mixes_sf2_drums_faust_synths_and_riser(tmp_path: Path) -> None:
+def test_eight_bar_arrangement_mixes_sf2_drums_faust_synths_and_riser(
+    tmp_path: Path,
+) -> None:
     import numpy as np
     import pyloudnorm as pyln
 
@@ -130,12 +142,38 @@ def test_eight_bar_arrangement_mixes_sf2_drums_faust_synths_and_riser(tmp_path: 
     sf = SoundFont.default()
     drum_2bar_notes: list[NoteEvent] = []
     for beat in range(8):
-        drum_2bar_notes.append(NoteEvent(pitch=36, start_beat=float(beat), duration_beats=0.4, velocity=118, channel=9))
-        drum_2bar_notes.append(NoteEvent(pitch=42, start_beat=beat + 0.5, duration_beats=0.2, velocity=85, channel=9))
+        drum_2bar_notes.append(
+            NoteEvent(
+                pitch=36,
+                start_beat=float(beat),
+                duration_beats=0.4,
+                velocity=118,
+                channel=9,
+            )
+        )
+        drum_2bar_notes.append(
+            NoteEvent(
+                pitch=42,
+                start_beat=beat + 0.5,
+                duration_beats=0.2,
+                velocity=85,
+                channel=9,
+            )
+        )
         if beat % 2 == 1:
-            drum_2bar_notes.append(NoteEvent(pitch=38, start_beat=float(beat), duration_beats=0.4, velocity=112, channel=9))
+            drum_2bar_notes.append(
+                NoteEvent(
+                    pitch=38,
+                    start_beat=float(beat),
+                    duration_beats=0.4,
+                    velocity=112,
+                    channel=9,
+                )
+            )
     drum_2bar = sf.render(drum_2bar_notes, timeline=tl, duration_beats=8.0)
-    drums_8bar = AudioBuffer(np.tile(drum_2bar.data, (1, 4))).pad_or_trim(session.total_samples)
+    drums_8bar = AudioBuffer(np.tile(drum_2bar.data, (1, 4))).pad_or_trim(
+        session.total_samples
+    )
 
     # 2. Faust reese_bass across 8 bars (Am - F - C - G, 2 bars each)
     bass_notes = [
@@ -163,15 +201,17 @@ def test_eight_bar_arrangement_mixes_sf2_drums_faust_synths_and_riser(tmp_path: 
     # 4. 4-bar procedural riser leading into the bar-4 drop
     riser_buf = SFX.render("riser", duration_seconds=tl.bars_to_seconds(4.0))
 
-    session.add_track("drums", drums_8bar, gain_db=0.0)
-    session.add_track("bass", bass_buf, gain_db=-2.0, fx=FXChain().highpass(32.0))
+    session.add_track("drums", drums_8bar, trim_db=0.0)
+    session.add_track("bass", bass_buf, trim_db=-2.0, fx=FXChain().highpass(32.0))
     session.add_track(
         "lead",
         lead_buf,
-        gain_db=-4.0,
-        fx=FXChain().highpass(180.0).reverb(room_size=0.5, wet_level=0.22, dry_level=0.85),
+        trim_db=-4.0,
+        fx=FXChain()
+        .highpass(180.0)
+        .reverb(room_size=0.5, wet_level=0.22, dry_level=0.85),
     )
-    session.add_track("riser", riser_buf, gain_db=-6.0, offset_beats=0.0)
+    session.add_track("riser", riser_buf, trim_db=-6.0, offset_beats=0.0)
     session.add_sidechain(target="bass", trigger="drums", threshold_db=-22.0, ratio=7.0)
 
     bundle = session.render(
@@ -184,7 +224,11 @@ def test_eight_bar_arrangement_mixes_sf2_drums_faust_synths_and_riser(tmp_path: 
     for stem_name in ("drums", "bass", "lead", "riser"):
         assert (bundle.stems_dir / f"{stem_name}.wav").exists()
 
-    lufs = float(pyln.Meter(SAMPLE_RATE).integrated_loudness(bundle.mix.to_frames_channels().astype(np.float64)))
+    lufs = float(
+        pyln.Meter(SAMPLE_RATE).integrated_loudness(
+            bundle.mix.to_frames_channels().astype(np.float64)
+        )
+    )
     tp = measure_true_peak_dbtp(bundle.mix)
     assert abs(lufs - (-10.5)) <= 0.2
     assert tp <= -1.0
@@ -237,7 +281,9 @@ def test_meltysynth_binary_reader_raises_eof_on_short_reads() -> None:
         reader_cls.read_fixed_length_string(io.BytesIO(b"abc"), 10)
 
 
-def test_meltysynth_rejects_truncated_inflated_chunks_without_memory_spike(tmp_path: Path) -> None:
+def test_meltysynth_rejects_truncated_inflated_chunks_without_memory_spike(
+    tmp_path: Path,
+) -> None:
     import tracemalloc
 
     import pytest
@@ -255,7 +301,11 @@ def test_meltysynth_rejects_truncated_inflated_chunks_without_memory_spike(tmp_p
         (b"shdr", 460_000),
     ]
     tl = Timeline(bpm=120.0, beats_per_bar=4)
-    notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.25, velocity=100, channel=0)]
+    notes = [
+        NoteEvent(
+            pitch=60, start_beat=0.0, duration_beats=0.25, velocity=100, channel=0
+        )
+    ]
 
     for chunk_id, declared_size in chunk_specs:
         for inflate_pdta in (True, False):
@@ -264,7 +314,10 @@ def test_meltysynth_rejects_truncated_inflated_chunks_without_memory_spike(tmp_p
                 declared_size,
                 inflate_pdta_list=inflate_pdta,
             )
-            sf2_path = tmp_path / f"truncated_{chunk_id.decode('ascii')}_{int(inflate_pdta)}.sf2"
+            sf2_path = (
+                tmp_path
+                / f"truncated_{chunk_id.decode('ascii')}_{int(inflate_pdta)}.sf2"
+            )
             sf2_path.write_bytes(sf2_bytes)
 
             sf = SoundFont(sf2_path, backend="meltysynth")
@@ -359,8 +412,20 @@ def test_soundfont_fluidsynth_reuses_instance_and_matches_fresh_renders() -> Non
         {
             "name": "drums_ch9_bank128_non_aligned",
             "notes": [
-                NoteEvent(pitch=36, start_beat=0.0, duration_beats=0.5, velocity=115, channel=9),
-                NoteEvent(pitch=38, start_beat=0.5, duration_beats=0.5, velocity=110, channel=9),
+                NoteEvent(
+                    pitch=36,
+                    start_beat=0.0,
+                    duration_beats=0.5,
+                    velocity=115,
+                    channel=9,
+                ),
+                NoteEvent(
+                    pitch=38,
+                    start_beat=0.5,
+                    duration_beats=0.5,
+                    velocity=110,
+                    channel=9,
+                ),
             ],
             "duration_seconds": 0.401,  # non-multiple of 64 samples
             "programs": {9: 0},
@@ -372,8 +437,20 @@ def test_soundfont_fluidsynth_reuses_instance_and_matches_fresh_renders() -> Non
         {
             "name": "piano_with_sustain_and_pitch_bend_no_release",
             "notes": [
-                NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=110, channel=0),
-                NoteEvent(pitch=64, start_beat=0.0, duration_beats=1.0, velocity=105, channel=0),
+                NoteEvent(
+                    pitch=60,
+                    start_beat=0.0,
+                    duration_beats=1.0,
+                    velocity=110,
+                    channel=0,
+                ),
+                NoteEvent(
+                    pitch=64,
+                    start_beat=0.0,
+                    duration_beats=1.0,
+                    velocity=105,
+                    channel=0,
+                ),
             ],
             "duration_seconds": 0.503,  # non-multiple of 64 samples, notes/pedal held past end
             "programs": {0: 0},
@@ -385,7 +462,9 @@ def test_soundfont_fluidsynth_reuses_instance_and_matches_fresh_renders() -> Non
         {
             "name": "strings_clean_after_sustain_and_bend",
             "notes": [
-                NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=95, channel=0),
+                NoteEvent(
+                    pitch=60, start_beat=0.0, duration_beats=0.5, velocity=95, channel=0
+                ),
             ],
             "duration_seconds": 0.4,
             "programs": {0: 48},
@@ -397,7 +476,13 @@ def test_soundfont_fluidsynth_reuses_instance_and_matches_fresh_renders() -> Non
         {
             "name": "bass_ch1_different_gain",
             "notes": [
-                NoteEvent(pitch=40, start_beat=0.05, duration_beats=0.5, velocity=100, channel=1),
+                NoteEvent(
+                    pitch=40,
+                    start_beat=0.05,
+                    duration_beats=0.5,
+                    velocity=100,
+                    channel=1,
+                ),
             ],
             "duration_seconds": 0.417,
             "programs": {1: 33},
@@ -450,7 +535,9 @@ def test_soundfont_fluidsynth_reuses_instance_and_matches_fresh_renders() -> Non
             assert max_diff < 5e-3, f"{sc['name']}: max_diff={max_diff}"
 
 
-def test_soundfont_fluidsynth_calls_sfload_once_across_five_renders(monkeypatch) -> None:
+def test_soundfont_fluidsynth_calls_sfload_once_across_five_renders(
+    monkeypatch,
+) -> None:
     import pytest
 
     from vibewhl.core.timeline import NoteEvent, Timeline
@@ -543,7 +630,9 @@ def test_soundfont_close_context_manager_and_lazy_reinit(monkeypatch) -> None:
     assert delete_calls == 2
 
 
-def test_soundfont_recovers_after_render_exception_and_is_thread_safe(monkeypatch) -> None:
+def test_soundfont_recovers_after_render_exception_and_is_thread_safe(
+    monkeypatch,
+) -> None:
     from concurrent.futures import ThreadPoolExecutor
 
     import numpy as np
@@ -592,8 +681,11 @@ def test_soundfont_recovers_after_render_exception_and_is_thread_safe(monkeypatc
     monkeypatch.setattr(_fs.Synth, "sfload", counting_sfload)
 
     with SoundFont.default(backend="fluidsynth") as shared_sf:
+
         def _worker(prog: int) -> float:
-            buf = shared_sf.render(notes, timeline=tl, duration_beats=0.5, programs={0: prog})
+            buf = shared_sf.render(
+                notes, timeline=tl, duration_beats=0.5, programs={0: prog}
+            )
             return float(np.max(np.abs(buf.data)))
 
         with ThreadPoolExecutor(max_workers=4) as pool:
@@ -603,7 +695,9 @@ def test_soundfont_recovers_after_render_exception_and_is_thread_safe(monkeypatc
     assert sfload_calls == 1
 
 
-def test_soundfont_fluidsynth_7thorder_sinc_and_float32_and_meltysynth_banks(tmp_path: Path) -> None:
+def test_soundfont_fluidsynth_7thorder_sinc_and_float32_and_meltysynth_banks(
+    tmp_path: Path,
+) -> None:
     """SoundFont enables INTERP_7THORDER + fluid_synth_write_float on FluidSynth and forwards banks on MeltySynth."""
     import ctypes
     from unittest.mock import patch
@@ -624,7 +718,9 @@ def test_soundfont_fluidsynth_7thorder_sinc_and_float32_and_meltysynth_banks(tmp
 
     class _FakeFL:
         @staticmethod
-        def fluid_synth_set_interp_method(synth_ptr: object, chan: int, method: int) -> int:
+        def fluid_synth_set_interp_method(
+            synth_ptr: object, chan: int, method: int
+        ) -> int:
             interp_calls.append((synth_ptr, chan, method))
             return 0
 
@@ -686,7 +782,10 @@ def test_soundfont_fluidsynth_7thorder_sinc_and_float32_and_meltysynth_banks(tmp
         _fl = _FakeFL()
         Synth = _FakeFluidSynth
 
-    with patch.object(sf_mod, "_fs", _FakeFSModule()), patch.object(sf_mod, "_HAS_FLUIDSYNTH", True):
+    with (
+        patch.object(sf_mod, "_fs", _FakeFSModule()),
+        patch.object(sf_mod, "_HAS_FLUIDSYNTH", True),
+    ):
         inst_fs = SoundFont(dummy_sf2, backend="fluidsynth")
         tl = Timeline(bpm=120.0)
         buf_fs = inst_fs.render(
@@ -708,7 +807,9 @@ def test_soundfont_fluidsynth_7thorder_sinc_and_float32_and_meltysynth_banks(tmp
         def __init__(self, _sf: object, _settings: object) -> None:
             return None
 
-        def process_midi_message(self, ch: int, cmd: int, data1: int, data2: int) -> None:
+        def process_midi_message(
+            self, ch: int, cmd: int, data1: int, data2: int
+        ) -> None:
             midi_msgs.append((ch, cmd, data1, data2))
 
         def note_on(self, _ch: int, _pitch: int, _vel: int) -> None:
@@ -727,7 +828,15 @@ def test_soundfont_fluidsynth_7thorder_sinc_and_float32_and_meltysynth_banks(tmp
         inst_ms = SoundFont(dummy_sf2, backend="meltysynth")
         tl = Timeline(bpm=120.0)
         inst_ms.render(
-            [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.25, velocity=100, channel=0)],
+            [
+                NoteEvent(
+                    pitch=60,
+                    start_beat=0.0,
+                    duration_beats=0.25,
+                    velocity=100,
+                    channel=0,
+                )
+            ],
             timeline=tl,
             duration_seconds=0.05,
             programs={0: 5},
@@ -832,8 +941,3 @@ def test_sfz_sample_loading_disables_ffmpeg_by_default(
     assert loaded.shape == (2, 2)
     assert np.allclose(loaded[0], [0.25, 0.5])
     assert np.allclose(loaded[1], [-0.25, -0.5])
-
-
-
-
-

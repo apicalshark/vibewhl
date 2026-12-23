@@ -4,12 +4,12 @@ Read `GLOSSARY.md`, `SPEC.md`, and `reference/README.md` before designing or mod
 
 ## Non-Negotiable Architecture Rules
 
-1. **Pure `uv` Packaging Only (Core):** Every command runs via `uv run ...`. Zero Docker, zero `apt`/`brew`, zero VST3/AU/DLL, zero X11/`Xvfb`, zero text-to-audio diffusion APIs for the headless core. Opt-in workstation integrations (`--extra fluidsynth`, `ffmpeg` for opt-in `.m4a`/SFZ decoding, and `vibewhl preview --play`) are strictly isolated per `docs/adr/0010-optional-host-binaries-and-local-preview.md`.
+1. **Pure `uv` Packaging Only (Core):** Every command runs via `uv run ...`. Zero Docker, zero `apt`/`brew`, zero VST3/AU/DLL, zero X11/`Xvfb`, zero text-to-audio diffusion APIs for the headless core. Opt-in workstation integrations (`--extra fluidsynth`, `ffmpeg` for opt-in `.m4a`/SFZ decoding, and `vibewhl preview --play`) are strictly isolated per `docs/adr/0012-optional-host-binaries-and-local-preview.md`.
 2. **Canonical Buffer Contract:** Every internal module accepts and returns `AudioBuffer` wrapping `np.ndarray` of shape **`(2, N)`**, dtype **`float32`**, sample rate **`48000` Hz**.
    - `pedalboard` and `dawdreamer` use `(2, N)` natively.
    - `soundfile`, `pyloudnorm`, and `soxr` require `(N, 2)` — always transpose via `buf.to_frames_channels()` / `AudioBuffer.from_frames_channels(...)` at module boundaries.
 3. **LLVM Import Order (Linux Crash Prevention):** Always `import dawdreamer` **before** `numba` or `librosa` (which imports `numba`/`llvmlite`) to avoid LLVM symbol-clash `SIGSEGV`. `vibewhl/__init__.py` enforces this at package import time; keep it first.
-4. **Mastering Limiter Rule:** Never use `pedalboard.Limiter` as a mastering ceiling (it applies automatic makeup gain and hard-clips at 0 dBFS). Use `pedalboard.BrickwallLimiter(ceiling_db=..., true_peak=True)` plus `soxr` 4× oversampled ITU-R BS.1770 true-peak verification and a 2-pass/iterative gain loop for `±0.2 LUFS`.
+4. **Mastering Limiter Rule:** Never use `pedalboard.Limiter` as a mastering ceiling (it applies automatic makeup gain and hard-clips at 0 dBFS). Use `pedalboard.BrickwallLimiter(ceiling_db=..., true_peak=True)` plus `soxr` 8× `VHQ` oversampled ITU-R BS.1770 true-peak verification and a 2-pass/iterative gain loop for `±0.15 LU`.
 5. **SF2 Rendering:** `meltysynth` is NOT on PyPI; use the vendored MIT `sinshu/py-meltysynth` module and pass `array("f", bytes(4 * n))` (never raw `np.ndarray` to `render()`) wrapped zero-copy with `np.frombuffer`.
 6. **Faust DSP Rules:**
    - Polyphonic Faust DSPs MUST declare `effect = _, _;` plus `freq`, `gain`, `gate`.
@@ -18,9 +18,26 @@ Read `GLOSSARY.md`, `SPEC.md`, and `reference/README.md` before designing or mod
    - `pm.pluck` does not exist in `stdfaust.lib`; use `pm.ks`.
    - Never pass `-double` in DawDreamer `FaustProcessor.compile_flags` (ABI mismatch with DawDreamer's `float32` buffers silently outputs `NaN`); use float32 `aa.*` or Python-side 2×/4× `soxr` oversampling instead.
 
+## Agent Session, CLI & Canonical Import Conventions
+
+7. **Gain Staging & Session Diagnostics:**
+   - Use `trim_db` (pre-FX input trim) on tracks and `fader_db` (post-FX output fader) on tracks/buses/auxes; never pass deprecated `gain_db=` to `Session.add_track()`, `Session.add_bus()`, `Session.add_aux()`, `Track`, or `Bus`.
+   - Validate and inspect sessions before rendering with `Session.validate()`, `Session.inspect()`, `Session.inspect_text()`, and `Session.list_targets()`.
+   - Mutate existing sessions cleanly with `Session.replace_track()` and `Session.remove_track()`.
+8. **Canonical Submodule Imports (Zero Deprecation Warnings):**
+   - Import specialized APIs from their canonical submodules rather than deprecated top-level `vibewhl` re-exports:
+     - `vibewhl.analysis` (`AudioAnalyzer`, `analyze_audio`, `compare_reports`)
+     - `vibewhl.genres` (`GENRE_PALETTES`, `configure_genre_console`, genre helpers)
+     - `vibewhl.foley` (procedural foley & transition generators)
+     - `vibewhl.core.midi_fx` (`MidiFXChain`)
+     - `vibewhl.instruments.parameterized_synths` (`SubtractiveSynth`, `FMSynth`, `DrawbarOrgan`)
+     - `vibewhl.instruments.granular` (`GranularSynth`)
+9. **CLI Execution & Offline Dry-Runs:**
+   - Render song scripts with `vibewhl render <script>`, compare/serialize loudness reports with `vibewhl analyze --compare` and `--curve-mode`, and preview asset downloads offline with `--dry-run` on `vibewhl fetch-assets` and `vibewhl fetch-genre`.
+
 ## Disk Hygiene (No Littering)
 
-7. **Never write anything to `~/.cache` or the Antigravity brain directory (`~/.gemini/antigravity/brain/`):**
+10. **Never write anything to `~/.cache` or the Antigravity brain directory (`~/.gemini/antigravity/brain/`):**
    - Downloaded SF2/SFZ soundbanks follow `get_assets_dir()` 4-step resolution order (and NEVER use `~/.cache/`):
      1. Explicit `assets_dir` / `--dir` argument
      2. `VIBEWHL_ASSETS_DIR` environment variable
@@ -35,7 +52,12 @@ Read `GLOSSARY.md`, `SPEC.md`, and `reference/README.md` before designing or mod
 
 | Scope | Command | Expected |
 | :--- | :--- | :--- |
-| Lint & format check | `uv run ruff check src tests` | Exit 0 |
-| Milestone 1 (Core & FX) | `uv run pytest tests/test_core_fx.py` | Pass (`±0.2 LUFS`, `<= -1.0 dBTP`, sidechain ducking) |
+| Lint check | `uv run --no-sync ruff check src tests scripts` | Exit 0 |
+| Format check | `uv run --no-sync ruff format --check src tests scripts` | Exit 0 |
+| Type check | `uv run --no-sync mypy src/vibewhl` | Exit 0 |
+| Pre-commit hooks | `uv run pre-commit run --all-files` | All hooks pass (Exit 0) |
+| Milestone 1 (Core & FX) | `uv run pytest tests/test_core_fx.py` | Pass (`±0.15 LU`, `<= -1.0 dBTP` at 8× `VHQ`, sidechain ducking) |
 | Milestone 2 (Instruments & SFX) | `uv run pytest tests/test_instruments.py` | Pass (SF2 + 5 Faust synths + 8 SFX + 8-bar mix) |
 | Full suite | `uv run pytest` | All tests pass |
+| Build & metadata check | `uv build --no-build-logs && uv run --locked twine check --strict dist/*` | Sdist + wheel built and pass strict twine check |
+| Isolated wheel smoke test | `uv run --quiet --isolated --no-project --python 3.12 --with dist/*.whl python -c "import vibewhl; print('vibewhl', vibewhl.__version__)" && uv run --quiet --isolated --no-project --python 3.12 --with dist/*.whl vibewhl doctor` | Wheel imports cleanly and `vibewhl doctor` exits 0 |

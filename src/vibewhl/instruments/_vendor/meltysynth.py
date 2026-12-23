@@ -2065,6 +2065,46 @@ class _RegionPair:
         return self._instrument.root_key
 
 
+_OSC_SINC_HALF_WIDTH = 10
+_OSC_SINC_OVERSAMPLE = 512
+_OSC_SINC_BETA = 9.5
+_OSC_SINC_FC_SCALE = 0.90
+_OSC_SINC_LUT_MAX = _OSC_SINC_HALF_WIDTH * _OSC_SINC_OVERSAMPLE
+_OSC_SINC_LUT: Optional[tuple[float, ...]] = None
+
+
+def _osc_bessel_i0(x: float) -> float:
+    total = 1.0
+    term = 1.0
+    half_x = 0.5 * x
+    for k in range(1, 25):
+        r = half_x / k
+        term *= r * r
+        total += term
+        if term < 1e-15 * total:
+            break
+    return total
+
+
+def _get_osc_sinc_lut() -> tuple[float, ...]:
+    global _OSC_SINC_LUT
+    if _OSC_SINC_LUT is None:
+        inv_i0 = 1.0 / _osc_bessel_i0(_OSC_SINC_BETA)
+        lut = [0.0] * (_OSC_SINC_LUT_MAX + 2)
+        pi = math.pi
+        for i in range(_OSC_SINC_LUT_MAX + 1):
+            x = i / _OSC_SINC_OVERSAMPLE
+            u = x / _OSC_SINC_HALF_WIDTH
+            if u < 1.0:
+                win = _osc_bessel_i0(_OSC_SINC_BETA * math.sqrt(1.0 - u * u)) * inv_i0
+                sinc = 1.0 if x == 0.0 else math.sin(pi * x) / (pi * x)
+                lut[i] = sinc * win
+        lut[_OSC_SINC_LUT_MAX] = 0.0
+        lut[_OSC_SINC_LUT_MAX + 1] = 0.0
+        _OSC_SINC_LUT = tuple(lut)
+    return _OSC_SINC_LUT
+
+
 class _Oscillator:
     _synthesizer: "Synthesizer"
 
@@ -2082,11 +2122,13 @@ class _Oscillator:
     _sample_rate_ratio: float
 
     _looping: bool
+    _in_loop: bool
 
     _position: float
 
     def __init__(self, synthesizer: "Synthesizer") -> None:
         self._synthesizer = synthesizer
+        self._in_loop = False
 
     def start(
         self,
@@ -2120,7 +2162,8 @@ class _Oscillator:
         else:
             self._looping = True
 
-        self._position = start
+        self._position = float(start)
+        self._in_loop = self._looping and (self._position >= self._start_loop)
 
     def release(self) -> None:
         if self._loop_mode == LoopMode.LOOP_UNTIL_NOTE_OFF:
@@ -2140,50 +2183,196 @@ class _Oscillator:
     def fill_block_no_loop(
         self, block: MutableSequence[float], pitch_ratio: float
     ) -> bool:
-        for t in range(len(block)):
-            index = int(self._position)
+        data = self._data
+        data_len = len(data)
+        end = min(self._end, data_len)
+        if data_len == 0 or end <= self._start or pitch_ratio <= 0.0:
+            return False
 
-            if index >= self._end:
-                if t > 0:
-                    for u in range(t, len(block)):
-                        block[u] = 0
-                    return True
-                else:
+        min_idx = max(0, self._start)
+        max_idx = max(min_idx, end - 1)
+        block_len = len(block)
+
+        # Exact integer-aligned 1:1 fast path (mathematically identical to sinc at integer offsets)
+        pos = self._position
+        if abs(pitch_ratio - 1.0) < 1e-12 and pos == int(pos):
+            idx = int(pos)
+            for t in range(block_len):
+                if idx >= end:
+                    if t > 0:
+                        for u in range(t, block_len):
+                            block[u] = 0.0
+                        self._position = float(idx)
+                        return True
+                    self._position = float(idx)
                     return False
+                block[t] = data[min_idx if idx < min_idx else (max_idx if idx > max_idx else idx)]
+                idx += 1
+            self._position = float(idx)
+            return True
 
-            x1 = self._data[index]
-            x2 = self._data[index + 1]
-            a = self._position - index
-            block[t] = x1 + a * (x2 - x1)
+        lut = _get_osc_sinc_lut()
+        lut_max = _OSC_SINC_LUT_MAX
+        fc = 1.0 if pitch_ratio <= 1.0 else min(1.0, _OSC_SINC_FC_SCALE / pitch_ratio)
+        eff_half = (
+            _OSC_SINC_HALF_WIDTH
+            if fc >= 1.0
+            else math.ceil(_OSC_SINC_HALF_WIDTH / max(fc, 0.25))
+        )
+        step = fc * _OSC_SINC_OVERSAMPLE
 
-            self._position += pitch_ratio
+        for t in range(block_len):
+            index = int(pos)
+            if index >= end:
+                if t > 0:
+                    for u in range(t, block_len):
+                        block[u] = 0.0
+                    self._position = pos
+                    return True
+                self._position = pos
+                return False
 
+            k_start = index - eff_half + 1
+            k_end = index + eff_half + 1
+            acc = 0.0
+            wsum = 0.0
+            if k_start >= min_idx and k_end <= max_idx + 1:
+                for k in range(k_start, k_end):
+                    dist = (pos - k) * step
+                    if dist < 0.0:
+                        dist = -dist
+                    if dist < lut_max:
+                        li = int(dist)
+                        w = lut[li] + (dist - li) * (lut[li + 1] - lut[li])
+                        acc += data[k] * w
+                        wsum += w
+            else:
+                for k in range(k_start, k_end):
+                    dist = (pos - k) * step
+                    if dist < 0.0:
+                        dist = -dist
+                    if dist < lut_max:
+                        li = int(dist)
+                        w = lut[li] + (dist - li) * (lut[li + 1] - lut[li])
+                        kk = min_idx if k < min_idx else (max_idx if k > max_idx else k)
+                        acc += data[kk] * w
+                        wsum += w
+
+            block[t] = acc / wsum if abs(wsum) > 1e-12 else 0.0
+            pos += pitch_ratio
+
+        self._position = pos
         return True
 
     def fill_block_continuous(
         self, block: MutableSequence[float], pitch_ratio: float
     ) -> bool:
-        end_loop_position = float(self._end_loop)
+        data = self._data
+        data_len = len(data)
+        if data_len == 0 or pitch_ratio <= 0.0:
+            return False
 
-        loop_length = self._end_loop - self._start_loop
+        end_loop = min(self._end_loop, data_len)
+        start_loop = max(0, min(self._start_loop, end_loop))
+        loop_length = end_loop - start_loop
+        if loop_length <= 0:
+            return self.fill_block_no_loop(block, pitch_ratio)
 
-        for t in range(len(block)):
-            if self._position >= end_loop_position:
-                self._position -= loop_length
+        min_idx = max(0, min(self._start, start_loop))
+        max_data_idx = data_len - 1
+        end_loop_position = float(end_loop)
+        block_len = len(block)
+        pos = self._position
+        in_loop = self._in_loop
 
-            index1 = int(self._position)
-            index2 = index1 + 1
+        # Exact integer-aligned 1:1 fast path
+        if abs(pitch_ratio - 1.0) < 1e-12 and pos == int(pos):
+            idx = int(pos)
+            for t in range(block_len):
+                if idx >= end_loop:
+                    idx = start_loop + ((idx - start_loop) % loop_length)
+                    in_loop = True
+                elif idx >= start_loop:
+                    in_loop = True
+                block[t] = data[min_idx if idx < min_idx else (max_data_idx if idx > max_data_idx else idx)]
+                idx += 1
+            self._position = float(idx)
+            self._in_loop = in_loop
+            return True
 
-            if index2 >= self._end_loop:
-                index2 -= loop_length
+        lut = _get_osc_sinc_lut()
+        lut_max = _OSC_SINC_LUT_MAX
+        fc = 1.0 if pitch_ratio <= 1.0 else min(1.0, _OSC_SINC_FC_SCALE / pitch_ratio)
+        eff_half = (
+            _OSC_SINC_HALF_WIDTH
+            if fc >= 1.0
+            else math.ceil(_OSC_SINC_HALF_WIDTH / max(fc, 0.25))
+        )
+        step = fc * _OSC_SINC_OVERSAMPLE
 
-            x1 = self._data[index1]
-            x2 = self._data[index2]
-            a = self._position - index1
-            block[t] = x1 + a * (x2 - x1)
+        for t in range(block_len):
+            if pos >= end_loop_position:
+                pos = start_loop + math.fmod(pos - start_loop, loop_length)
+                if pos < start_loop:
+                    pos += loop_length
+                in_loop = True
+            elif not in_loop and pos >= start_loop:
+                in_loop = True
 
-            self._position += pitch_ratio
+            index = int(pos)
+            k_start = index - eff_half + 1
+            k_end = index + eff_half + 1
+            acc = 0.0
+            wsum = 0.0
 
+            if in_loop and k_start >= start_loop and k_end <= end_loop:
+                for k in range(k_start, k_end):
+                    dist = (pos - k) * step
+                    if dist < 0.0:
+                        dist = -dist
+                    if dist < lut_max:
+                        li = int(dist)
+                        w = lut[li] + (dist - li) * (lut[li + 1] - lut[li])
+                        acc += data[k] * w
+                        wsum += w
+            elif in_loop:
+                for k in range(k_start, k_end):
+                    dist = (pos - k) * step
+                    if dist < 0.0:
+                        dist = -dist
+                    if dist < lut_max:
+                        li = int(dist)
+                        w = lut[li] + (dist - li) * (lut[li + 1] - lut[li])
+                        if k < start_loop or k >= end_loop:
+                            kk = start_loop + ((k - start_loop) % loop_length)
+                        else:
+                            kk = k
+                        acc += data[kk] * w
+                        wsum += w
+            else:
+                for k in range(k_start, k_end):
+                    dist = (pos - k) * step
+                    if dist < 0.0:
+                        dist = -dist
+                    if dist < lut_max:
+                        li = int(dist)
+                        w = lut[li] + (dist - li) * (lut[li + 1] - lut[li])
+                        if k >= end_loop:
+                            kk = start_loop + ((k - start_loop) % loop_length)
+                        elif k < min_idx:
+                            kk = min_idx
+                        elif k > max_data_idx:
+                            kk = max_data_idx
+                        else:
+                            kk = k
+                        acc += data[kk] * w
+                        wsum += w
+
+            block[t] = acc / wsum if abs(wsum) > 1e-12 else 0.0
+            pos += pitch_ratio
+
+        self._position = pos
+        self._in_loop = in_loop
         return True
 
 

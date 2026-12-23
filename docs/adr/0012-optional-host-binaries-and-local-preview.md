@@ -1,4 +1,4 @@
-# ADR 0010: Optional Host Binaries, Extras, and Local Preview Boundaries
+# ADR 0012: Optional Host Binaries, Extras, and Local Preview Boundaries
 
 ## Status
 Accepted
