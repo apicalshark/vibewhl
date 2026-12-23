@@ -27,14 +27,18 @@ from vibewhl.fx import (
 )
 
 
-def _sine_buf(freq_hz: float, duration_sec: float = 0.5, amp: float = 0.5) -> AudioBuffer:
+def _sine_buf(
+    freq_hz: float, duration_sec: float = 0.5, amp: float = 0.5
+) -> AudioBuffer:
     n = round(duration_sec * SAMPLE_RATE)
     t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
     s = (amp * np.sin(2.0 * np.pi * freq_hz * t)).astype(np.float32)
     return AudioBuffer(np.vstack([s, s]))
 
 
-def _noise_buf(duration_sec: float = 0.5, amp: float = 0.25, seed: int = 42) -> AudioBuffer:
+def _noise_buf(
+    duration_sec: float = 0.5, amp: float = 0.25, seed: int = 42
+) -> AudioBuffer:
     rng = np.random.default_rng(seed)
     n = round(duration_sec * SAMPLE_RATE)
     data = rng.uniform(-amp, amp, size=(2, n)).astype(np.float32)
@@ -42,12 +46,16 @@ def _noise_buf(duration_sec: float = 0.5, amp: float = 0.25, seed: int = 42) -> 
 
 
 def _band_rms(buf: AudioBuffer, lo_hz: float, hi_hz: float) -> float:
-    sos = signal.butter(4, [lo_hz, hi_hz], btype="bandpass", fs=SAMPLE_RATE, output="sos")
+    sos = signal.butter(
+        4, [lo_hz, hi_hz], btype="bandpass", fs=SAMPLE_RATE, output="sos"
+    )
     filt = signal.sosfilt(sos, buf.data.astype(np.float64), axis=1)
     return float(np.sqrt(np.mean(filt**2)))
 
 
-def _estimate_f0_fft(buf: AudioBuffer, fmin: float = 80.0, fmax: float = 1200.0) -> float:
+def _estimate_f0_fft(
+    buf: AudioBuffer, fmin: float = 80.0, fmax: float = 1200.0
+) -> float:
     x = 0.5 * (buf.data[0].astype(np.float64) + buf.data[1].astype(np.float64))
     # Trim edges slightly to avoid boundary transients
     trim = min(x.size // 8, 2048)
@@ -127,7 +135,9 @@ def test_guitar_amp_models_add_harmonic_saturation() -> None:
         assert out.shape == dry.shape
         assert np.all(np.isfinite(out.data))
         thds[model] = _thd_ratio(out, 220.0)
-        assert thds[model] > dry_thd + 0.02, f"{model} did not add measurable harmonic saturation"
+        assert thds[model] > dry_thd + 0.02, (
+            f"{model} did not add measurable harmonic saturation"
+        )
 
     assert thds["modern_high_gain"] > thds["clean_twin"]
 
@@ -150,13 +160,19 @@ def test_guitar_amp_4x_oversampling_suppresses_aliasing() -> None:
 
     alias_1x = _sub_fundamental_alias_ratio(out_1x)
     alias_4x = _sub_fundamental_alias_ratio(out_4x)
-    assert alias_4x < alias_1x * 0.25, f"Expected 4x oversampling to suppress aliasing ({alias_4x} vs {alias_1x})"
+    assert alias_4x < alias_1x * 0.25, (
+        f"Expected 4x oversampling to suppress aliasing ({alias_4x} vs {alias_1x})"
+    )
 
 
 def test_guitar_amp_tone_stack_and_validation() -> None:
     noise = _noise_buf(duration_sec=0.4, amp=0.2)
-    bass_boosted = guitar_amp(noise, model="british_crunch", gain=0.3, bass=1.0, treble=0.0)
-    treble_boosted = guitar_amp(noise, model="british_crunch", gain=0.3, bass=0.0, treble=1.0)
+    bass_boosted = guitar_amp(
+        noise, model="british_crunch", gain=0.3, bass=1.0, treble=0.0
+    )
+    treble_boosted = guitar_amp(
+        noise, model="british_crunch", gain=0.3, bass=0.0, treble=1.0
+    )
 
     low_b = _band_rms(bass_boosted, 80.0, 220.0)
     high_b = _band_rms(bass_boosted, 2500.0, 6000.0)
@@ -173,7 +189,9 @@ def test_guitar_amp_tone_stack_and_validation() -> None:
         guitar_amp(noise, model="unknown_amp")  # type: ignore[arg-type]
 
 
-def test_cabinet_ir_presets_attenuate_above_5khz_and_load_custom_wav(tmp_path: Path) -> None:
+def test_cabinet_ir_presets_attenuate_above_5khz_and_load_custom_wav(
+    tmp_path: Path,
+) -> None:
     noise = _noise_buf(duration_sec=0.5, amp=0.3)
 
     for preset in ("1x12_open", "2x12_combo", "4x12_vintage"):
@@ -186,7 +204,9 @@ def test_cabinet_ir_presets_attenuate_above_5khz_and_load_custom_wav(tmp_path: P
         hi_e = _band_rms(out, 5500.0, 14000.0)
         # Guitar speaker cabinets strongly roll off fizzy frequencies above 5 kHz (>12 dB)
         atten_db = 20.0 * np.log10(max(hi_e, 1e-12) / max(mid_e, 1e-12))
-        assert atten_db < -12.0, f"{preset} high-freq attenuation only {atten_db:.1f} dB"
+        assert atten_db < -12.0, (
+            f"{preset} high-freq attenuation only {atten_db:.1f} dB"
+        )
 
     # Bass cab retains more sub/low-end than 1x12 open guitar cab
     bass_out = cabinet_ir(noise, preset="8x10_bass")
@@ -234,7 +254,11 @@ def test_vocoder_transfers_envelope_and_handles_edge_cases() -> None:
     assert np.all(np.isfinite(out.data))
 
     # First half (active modulator) must have much higher energy than late second half (silent modulator)
-    active_rms = float(np.sqrt(np.mean(out.data[:, int(0.05 * SAMPLE_RATE) : int(0.28 * SAMPLE_RATE)] ** 2)))
+    active_rms = float(
+        np.sqrt(
+            np.mean(out.data[:, int(0.05 * SAMPLE_RATE) : int(0.28 * SAMPLE_RATE)] ** 2)
+        )
+    )
     silent_rms = float(np.sqrt(np.mean(out.data[:, int(0.42 * SAMPLE_RATE) :] ** 2)))
     assert active_rms > silent_rms * 8.0
 
@@ -270,7 +294,9 @@ def test_pitch_correct_quantizes_detuned_tone_and_bypasses_unvoiced() -> None:
     # 455 Hz is ~58 cents sharp of A4 (440 Hz). In C major (which contains A4=440 Hz,
     # and NOT A#4=466.16 Hz), nearest scale note is A4 = 440.0 Hz.
     detuned = _sine_buf(455.0, duration_sec=0.6, amp=0.45)
-    corrected = pitch_correct(detuned, key="C", scale="major", retune_speed=1.0, humanize=0.0)
+    corrected = pitch_correct(
+        detuned, key="C", scale="major", retune_speed=1.0, humanize=0.0
+    )
     assert corrected.shape == detuned.shape
     assert np.all(np.isfinite(corrected.data))
 
@@ -282,7 +308,9 @@ def test_pitch_correct_quantizes_detuned_tone_and_bypasses_unvoiced() -> None:
     # C minor contains Eb4 (311.13 Hz) and F4 (349.23 Hz), NOT E4 (329.63 Hz).
     # A 322 Hz tone is closer to Eb4 (311.13 Hz) than F4 (349.23 Hz).
     detuned_cmin = _sine_buf(322.0, duration_sec=0.6, amp=0.45)
-    corrected_cmin = pitch_correct(detuned_cmin, key="C", scale="minor", retune_speed=1.0)
+    corrected_cmin = pitch_correct(
+        detuned_cmin, key="C", scale="minor", retune_speed=1.0
+    )
     f0_cmin = _estimate_f0_fft(corrected_cmin)
     assert abs(f0_cmin - 311.13) < abs(322.0 - 311.13) * 0.5
 
@@ -347,11 +375,21 @@ def test_tape_delay_echoes_and_high_feedback_stability() -> None:
     burst_start = round(0.05 * SAMPLE_RATE)
     burst_len = round(0.02 * SAMPLE_RATE)
     t_b = np.arange(burst_len, dtype=np.float32) / SAMPLE_RATE
-    burst = (0.6 * np.sin(2.0 * np.pi * 600.0 * t_b) * np.hanning(burst_len)).astype(np.float32)
+    burst = (0.6 * np.sin(2.0 * np.pi * 600.0 * t_b) * np.hanning(burst_len)).astype(
+        np.float32
+    )
     arr[:, burst_start : burst_start + burst_len] = burst
     buf = AudioBuffer(arr)
 
-    out = tape_delay(buf, delay_seconds=0.15, feedback=0.5, wow=0.35, flutter=0.2, saturation=0.4, mix=0.5)
+    out = tape_delay(
+        buf,
+        delay_seconds=0.15,
+        feedback=0.5,
+        wow=0.35,
+        flutter=0.2,
+        saturation=0.4,
+        mix=0.5,
+    )
     assert out.shape == buf.shape
     assert np.all(np.isfinite(out.data))
     # Verify echo energy around 0.20s
@@ -377,8 +415,7 @@ def test_rotary_speaker_stereo_modulation_and_presets() -> None:
     n = round(0.8 * SAMPLE_RATE)
     t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
     organ = (
-        0.25 * np.sin(2.0 * np.pi * 220.0 * t)
-        + 0.25 * np.sin(2.0 * np.pi * 1320.0 * t)
+        0.25 * np.sin(2.0 * np.pi * 220.0 * t) + 0.25 * np.sin(2.0 * np.pi * 1320.0 * t)
     ).astype(np.float32)
     buf = AudioBuffer(np.vstack([organ, organ]))
 
@@ -404,7 +441,11 @@ def test_vibrato_pitch_modulation_and_stereo_phase() -> None:
     x = out.data[0].astype(np.float64)[4096:-4096]
     spec = np.abs(np.fft.rfft(x * np.hanning(x.size))) ** 2
     freqs = np.fft.rfftfreq(x.size, d=1.0 / SAMPLE_RATE)
-    sideband_e = float(np.sum(spec[(freqs >= 420.0) & (freqs <= 460.0) & (np.abs(freqs - 440.0) > 3.0)]))
+    sideband_e = float(
+        np.sum(
+            spec[(freqs >= 420.0) & (freqs <= 460.0) & (np.abs(freqs - 440.0) > 3.0)]
+        )
+    )
     carrier_e = float(np.sum(spec[np.abs(freqs - 440.0) <= 3.0]))
     assert sideband_e > carrier_e * 0.1
 

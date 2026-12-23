@@ -51,6 +51,7 @@ class NoteEvent(BaseModel):
 
             return note_to_midi(s)
         return v
+
     start_beat: float = Field(ge=0.0, description="Onset time in beats (0-indexed)")
     duration_beats: float = Field(gt=0.0, description="Duration in beats")
     velocity: int = Field(
@@ -450,4 +451,3 @@ class Timeline(BaseModel):
 
     def note_duration_samples(self, note: NoteEvent) -> int:
         return self.seconds_to_samples(self.note_duration_seconds(note))
-

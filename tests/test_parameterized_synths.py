@@ -204,7 +204,10 @@ def test_subtractive_unison_and_modulation_matrix() -> None:
         duration_beats=1.5,
         cc_events=[CCEvent(controller=1, value=127, beat=0.0)],
     )
-    assert _spectral_centroid_hz(buf_cc127.data) > _spectral_centroid_hz(buf_cc0.data) * 1.4
+    assert (
+        _spectral_centroid_hz(buf_cc127.data)
+        > _spectral_centroid_hz(buf_cc0.data) * 1.4
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -216,10 +219,24 @@ def test_fm_all_eight_algorithms_compile_and_differ() -> None:
     tl = Timeline(bpm=120.0)
     notes = [NoteEvent(pitch=57, start_beat=0.0, duration_beats=1.0, velocity=115)]
     ops = {
-        "op1": FMOperator(ratio=1.0, level=0.85, attack=0.002, decay=0.4, sustain=0.6, release=0.2),
-        "op2": FMOperator(ratio=2.0, level=0.75, attack=0.002, decay=0.4, sustain=0.6, release=0.2),
-        "op3": FMOperator(ratio=3.5, level=0.65, attack=0.002, decay=0.4, sustain=0.6, release=0.2),
-        "op4": FMOperator(ratio=5.0, level=0.6, attack=0.002, decay=0.4, sustain=0.6, release=0.2, feedback=0.3),
+        "op1": FMOperator(
+            ratio=1.0, level=0.85, attack=0.002, decay=0.4, sustain=0.6, release=0.2
+        ),
+        "op2": FMOperator(
+            ratio=2.0, level=0.75, attack=0.002, decay=0.4, sustain=0.6, release=0.2
+        ),
+        "op3": FMOperator(
+            ratio=3.5, level=0.65, attack=0.002, decay=0.4, sustain=0.6, release=0.2
+        ),
+        "op4": FMOperator(
+            ratio=5.0,
+            level=0.6,
+            attack=0.002,
+            decay=0.4,
+            sustain=0.6,
+            release=0.2,
+            feedback=0.3,
+        ),
     }
     renders: dict[int, np.ndarray] = {}
     for algo_id in FM_ALGORITHMS:
@@ -259,19 +276,42 @@ def test_fm_ratio_feedback_velocity_and_mod_matrix() -> None:
     )
     buf_harm = fm_harm.render(note_hi, timeline=tl, duration_beats=1.0)
     buf_inharm = fm_inharm.render(note_hi, timeline=tl, duration_beats=1.0)
-    assert _spectral_centroid_hz(buf_inharm.data) > _spectral_centroid_hz(buf_harm.data) * 1.5
+    assert (
+        _spectral_centroid_hz(buf_inharm.data)
+        > _spectral_centroid_hz(buf_harm.data) * 1.5
+    )
 
     # Velocity-scaled modulation index: higher velocity -> brighter spectrum
     buf_lo = fm_inharm.render(note_lo, timeline=tl, duration_beats=1.0)
-    assert _spectral_centroid_hz(buf_inharm.data) > _spectral_centroid_hz(buf_lo.data) * 1.3
+    assert (
+        _spectral_centroid_hz(buf_inharm.data)
+        > _spectral_centroid_hz(buf_lo.data) * 1.3
+    )
 
     # Feedback on op4 increases brightness without NaN/Inf even at extreme feedback
-    fm_fb0 = FMSynth(algorithm=8, op1=FMOperator(level=0.0), op2=FMOperator(level=0.0), op3=FMOperator(level=0.0), op4=FMOperator(ratio=1.0, level=0.9), feedback=0.0)
-    fm_fb_max = FMSynth(algorithm=8, op1=FMOperator(level=0.0), op2=FMOperator(level=0.0), op3=FMOperator(level=0.0), op4=FMOperator(ratio=1.0, level=0.9), feedback=2.5)
+    fm_fb0 = FMSynth(
+        algorithm=8,
+        op1=FMOperator(level=0.0),
+        op2=FMOperator(level=0.0),
+        op3=FMOperator(level=0.0),
+        op4=FMOperator(ratio=1.0, level=0.9),
+        feedback=0.0,
+    )
+    fm_fb_max = FMSynth(
+        algorithm=8,
+        op1=FMOperator(level=0.0),
+        op2=FMOperator(level=0.0),
+        op3=FMOperator(level=0.0),
+        op4=FMOperator(ratio=1.0, level=0.9),
+        feedback=2.5,
+    )
     buf_fb0 = fm_fb0.render(note_hi, timeline=tl, duration_beats=1.0)
     buf_fb_max = fm_fb_max.render(note_hi, timeline=tl, duration_beats=1.0)
     _assert_canonical_clean(buf_fb_max, tl.beats_to_samples(1.0))
-    assert _spectral_centroid_hz(buf_fb_max.data) > _spectral_centroid_hz(buf_fb0.data) * 1.4
+    assert (
+        _spectral_centroid_hz(buf_fb_max.data)
+        > _spectral_centroid_hz(buf_fb0.data) * 1.4
+    )
 
     # Mod matrix CC1 -> op2_level
     fm_mod = FMSynth(
@@ -284,10 +324,16 @@ def test_fm_ratio_feedback_velocity_and_mod_matrix() -> None:
         mod_routes=[SynthModRoute("cc1", "op2_level", 0.9)],
     )
     b0 = fm_mod.render(
-        note_hi, timeline=tl, duration_beats=1.0, cc_events=[CCEvent(controller=1, value=0, beat=0.0)]
+        note_hi,
+        timeline=tl,
+        duration_beats=1.0,
+        cc_events=[CCEvent(controller=1, value=0, beat=0.0)],
     )
     b1 = fm_mod.render(
-        note_hi, timeline=tl, duration_beats=1.0, cc_events=[CCEvent(controller=1, value=127, beat=0.0)]
+        note_hi,
+        timeline=tl,
+        duration_beats=1.0,
+        cc_events=[CCEvent(controller=1, value=127, beat=0.0)],
     )
     assert _spectral_centroid_hz(b1.data) > _spectral_centroid_hz(b0.data) * 1.5
 
@@ -326,11 +372,25 @@ def test_drawbar_organ_registrations_percussion_and_rotary() -> None:
     assert _peak_freq_hz(buf_high.data) > _peak_freq_hz(buf_sub.data) * 10.0
 
     # 2nd vs 3rd harmonic percussion
-    org_p2 = DrawbarOrgan(drawbars=(0, 0, 8, 0, 0, 0, 0, 0, 0), key_click=0.0, percussion_harmonic=2, percussion_level=0.9, rotary_depth=0.0)
-    org_p3 = DrawbarOrgan(drawbars=(0, 0, 8, 0, 0, 0, 0, 0, 0), key_click=0.0, percussion_harmonic=3, percussion_level=0.9, rotary_depth=0.0)
+    org_p2 = DrawbarOrgan(
+        drawbars=(0, 0, 8, 0, 0, 0, 0, 0, 0),
+        key_click=0.0,
+        percussion_harmonic=2,
+        percussion_level=0.9,
+        rotary_depth=0.0,
+    )
+    org_p3 = DrawbarOrgan(
+        drawbars=(0, 0, 8, 0, 0, 0, 0, 0, 0),
+        key_click=0.0,
+        percussion_harmonic=3,
+        percussion_level=0.9,
+        rotary_depth=0.0,
+    )
     buf_p2 = org_p2.render(notes, timeline=tl, duration_beats=0.5)
     buf_p3 = org_p3.render(notes, timeline=tl, duration_beats=0.5)
-    assert _spectral_centroid_hz(buf_p3.data) > _spectral_centroid_hz(buf_p2.data) * 1.05
+    assert (
+        _spectral_centroid_hz(buf_p3.data) > _spectral_centroid_hz(buf_p2.data) * 1.05
+    )
 
     # Rotary speed automation changes output measurably
     org_rot = DrawbarOrgan.from_preset("jazz_888", rotary_depth=0.75)
@@ -339,7 +399,9 @@ def test_drawbar_organ_registrations_percussion_and_rotary() -> None:
         notes,
         timeline=tl,
         duration_beats=2.0,
-        param_automation={"rotary_speed": AutomationLane.from_pairs([(0.0, 0.8), (2.0, 7.2)])},
+        param_automation={
+            "rotary_speed": AutomationLane.from_pairs([(0.0, 0.8), (2.0, 7.2)])
+        },
     )
     _assert_canonical_clean(buf_auto, tl.beats_to_samples(2.0))
     assert float(np.mean(np.abs(buf_auto.data - buf_slow.data))) > 0.005
@@ -353,12 +415,18 @@ def test_drawbar_organ_registrations_percussion_and_rotary() -> None:
 @pytest.mark.parametrize(
     "factory,auto_param,auto_vals",
     [
-        (lambda: SubtractiveSynth.from_preset("analog_bass"), "cutoff", (300.0, 6000.0)),
+        (
+            lambda: SubtractiveSynth.from_preset("analog_bass"),
+            "cutoff",
+            (300.0, 6000.0),
+        ),
         (lambda: FMSynth.from_preset("epiano"), "mod_index", (0.2, 4.5)),
         (lambda: DrawbarOrgan.from_preset("jazz_888"), "rotary_speed", (0.7, 6.5)),
     ],
 )
-def test_five_point_instrument_contract(factory, auto_param: str, auto_vals: tuple[float, float]) -> None:
+def test_five_point_instrument_contract(
+    factory, auto_param: str, auto_vals: tuple[float, float]
+) -> None:
     tl = Timeline(bpm=120.0)
     notes = [
         NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100),
@@ -392,7 +460,10 @@ def test_five_point_instrument_contract(factory, auto_param: str, auto_vals: tup
         notes,
         timeline=tl,
         duration_beats=2.0,
-        pitch_bends=[PitchBendEvent(beat=0.0, semitones=0.0), PitchBendEvent(beat=1.0, semitones=2.0)],
+        pitch_bends=[
+            PitchBendEvent(beat=0.0, semitones=0.0),
+            PitchBendEvent(beat=1.0, semitones=2.0),
+        ],
     )
     _assert_canonical_clean(buf_pb, tl.beats_to_samples(2.0))
 
@@ -403,7 +474,9 @@ def test_five_point_instrument_contract(factory, auto_param: str, auto_vals: tup
 
     # 5. param_automation
     lane = AutomationLane.from_pairs([(0.0, auto_vals[0]), (2.0, auto_vals[1])])
-    buf_auto = inst.render(notes, timeline=tl, duration_beats=2.0, param_automation={auto_param: lane})
+    buf_auto = inst.render(
+        notes, timeline=tl, duration_beats=2.0, param_automation={auto_param: lane}
+    )
     _assert_canonical_clean(buf_auto, tl.beats_to_samples(2.0))
 
 
@@ -412,8 +485,12 @@ def test_compile_time_topology_cache_reuses_compiled_dsp_on_slider_changes() -> 
     tl = Timeline(bpm=120.0)
     notes = [NoteEvent(pitch=48, start_beat=0.0, duration_beats=0.5, velocity=100)]
 
-    s1 = SubtractiveSynth(osc1_waveform="saw", filter_mode="lp24", cutoff=600.0, resonance=0.2)
-    s2 = SubtractiveSynth(osc1_waveform="saw", filter_mode="lp24", cutoff=4200.0, resonance=0.6)
+    s1 = SubtractiveSynth(
+        osc1_waveform="saw", filter_mode="lp24", cutoff=600.0, resonance=0.2
+    )
+    s2 = SubtractiveSynth(
+        osc1_waveform="saw", filter_mode="lp24", cutoff=4200.0, resonance=0.6
+    )
     assert s1.topology_key == s2.topology_key
     assert s1.dsp_code == s2.dsp_code
 
@@ -442,7 +519,9 @@ def test_determinism_across_repeated_renders() -> None:
     ):
         r1 = inst.render(notes, timeline=tl, duration_beats=1.5)
         r2 = inst.render(notes, timeline=tl, duration_beats=1.5)
-        assert np.array_equal(r1.data, r2.data), f"Non-deterministic output for {type(inst).__name__}"
+        assert np.array_equal(r1.data, r2.data), (
+            f"Non-deterministic output for {type(inst).__name__}"
+        )
 
 
 def test_extreme_resonance_and_feedback_clamped_safely() -> None:
@@ -450,7 +529,9 @@ def test_extreme_resonance_and_feedback_clamped_safely() -> None:
     notes = [NoteEvent(pitch=96, start_beat=0.0, duration_beats=0.5, velocity=127)]
 
     for mode in ("lp12", "lp24", "hp12", "bp12"):
-        sub = SubtractiveSynth(filter_mode=mode, cutoff=18000.0, resonance=5.0, drive=10.0)
+        sub = SubtractiveSynth(
+            filter_mode=mode, cutoff=18000.0, resonance=5.0, drive=10.0
+        )
         buf = sub.render(notes, timeline=tl, duration_beats=0.5)
         assert np.all(np.isfinite(buf.data))
 

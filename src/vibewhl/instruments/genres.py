@@ -58,7 +58,13 @@ GENRE_PALETTES: dict[str, GenrePalette] = {
     "rock": GenrePalette(
         name="rock",
         description="Rock, J-Rock, Indie, Pop-Punk — deeply sampled acoustic studio drums, electric guitars, Squier Jazz bass, and Yamaha C5 grand piano.",
-        sfz_banks=("sm-drums", "virtuosity-drums", "karoryfer-black-green-guitars", "karoryfer-growlybass", "salamander-piano"),
+        sfz_banks=(
+            "sm-drums",
+            "virtuosity-drums",
+            "karoryfer-black-green-guitars",
+            "karoryfer-growlybass",
+            "salamander-piano",
+        ),
         synths=("warm_lead", "lush_pad"),
         default_groove="tight_studio",
         reverb_preset="tight_room",
@@ -69,7 +75,14 @@ GENRE_PALETTES: dict[str, GenrePalette] = {
     "jazz_lofi": GenrePalette(
         name="jazz_lofi",
         description="Jazz, Lo-Fi, Neo-Soul, City Pop, R&B — 1977 Fender Rhodes Mk I, upright double bass, hollowbody archtop, solo saxophones, warm studio kit.",
-        sfz_banks=("jrhodes3c", "karoryfer-meatbass", "karoryfer-shinyguitar", "virtuosity-drums", "salamander-piano", "mtg-solo-sax"),
+        sfz_banks=(
+            "jrhodes3c",
+            "karoryfer-meatbass",
+            "karoryfer-shinyguitar",
+            "virtuosity-drums",
+            "salamander-piano",
+            "mtg-solo-sax",
+        ),
         synths=("rhodes_ep", "lush_pad"),
         default_groove="jazz_swing",
         reverb_preset="studio_plate",
@@ -80,7 +93,14 @@ GENRE_PALETTES: dict[str, GenrePalette] = {
     "acoustic_folk": GenrePalette(
         name="acoustic_folk",
         description="Acoustic singer-songwriter, Bossa Nova, chamber folk — nylon classical guitar, upright bass, solo cello, concert flute & chamber strings.",
-        sfz_banks=("freepats-spanish-guitar", "karoryfer-meatbass", "salamander-piano", "vsco2-ce", "karoryfer-bigcat-cello", "ixox-flute"),
+        sfz_banks=(
+            "freepats-spanish-guitar",
+            "karoryfer-meatbass",
+            "salamander-piano",
+            "vsco2-ce",
+            "karoryfer-bigcat-cello",
+            "ixox-flute",
+        ),
         synths=(),
         default_groove="cinematic_rubato",
         reverb_preset="tight_room",
@@ -92,7 +112,16 @@ GENRE_PALETTES: dict[str, GenrePalette] = {
         name="electronic",
         description="Synthwave, House, Techno, Cyberpunk, Future Bass — vintage analog synth percussion + 12 Faust synths + studio Rhodes & grand piano layers.",
         sfz_banks=("freepats-synth-perc", "jrhodes3c", "salamander-piano"),
-        synths=("supersaw", "reese_bass", "sub_808", "acid_303", "lush_pad", "warm_lead", "arp_pluck", "fm_bell"),
+        synths=(
+            "supersaw",
+            "reese_bass",
+            "sub_808",
+            "acid_303",
+            "lush_pad",
+            "warm_lead",
+            "arp_pluck",
+            "fm_bell",
+        ),
         default_groove="tight_studio",
         reverb_preset="studio_plate",
         target_lufs=-9.5,
@@ -102,7 +131,12 @@ GENRE_PALETTES: dict[str, GenrePalette] = {
     "hiphop_rnb": GenrePalette(
         name="hiphop_rnb",
         description="Hip-Hop, Boom-Bap, Trap, Modern R&B — punchy acoustic/electronic drums, pitch-envelope 808s, 1977 Rhodes & upright bass.",
-        sfz_banks=("virtuosity-drums", "freepats-synth-perc", "jrhodes3c", "karoryfer-meatbass"),
+        sfz_banks=(
+            "virtuosity-drums",
+            "freepats-synth-perc",
+            "jrhodes3c",
+            "karoryfer-meatbass",
+        ),
         synths=("sub_808", "rhodes_ep", "lush_pad", "warm_lead"),
         default_groove="mpc_swing",
         reverb_preset="studio_plate",
@@ -113,7 +147,13 @@ GENRE_PALETTES: dict[str, GenrePalette] = {
     "anime_pop": GenrePalette(
         name="anime_pop",
         description="Anime OP/ED, Japanese Idol & Vocaloid Pop — 16-layer Yamaha C5 piano, studio rock drums, electric guitars, VSCO 2 CE strings, -8 LUFS loudness.",
-        sfz_banks=("salamander-piano", "virtuosity-drums", "karoryfer-black-green-guitars", "karoryfer-growlybass", "vsco2-ce"),
+        sfz_banks=(
+            "salamander-piano",
+            "virtuosity-drums",
+            "karoryfer-black-green-guitars",
+            "karoryfer-growlybass",
+            "vsco2-ce",
+        ),
         synths=("supersaw", "arp_pluck", "lush_pad", "fm_bell"),
         default_groove="tight_studio",
         reverb_preset="studio_plate",
@@ -125,7 +165,16 @@ GENRE_PALETTES: dict[str, GenrePalette] = {
         name="jcore",
         description="J-Core, Happy Hardcore & Kawaii Future Bass — 170-190 BPM hyper-supersaws, reese/sub bass, rave piano, studio orchestral hits.",
         sfz_banks=("freepats-synth-perc", "salamander-piano", "vsco2-ce"),
-        synths=("hyper_supersaw", "supersaw", "reese_bass", "sub_bass", "rave_piano", "arp_pluck", "chiptune_arp", "fm_bell"),
+        synths=(
+            "hyper_supersaw",
+            "supersaw",
+            "reese_bass",
+            "sub_bass",
+            "rave_piano",
+            "arp_pluck",
+            "chiptune_arp",
+            "fm_bell",
+        ),
         default_groove="tight_studio",
         reverb_preset="studio_plate",
         target_lufs=-7.5,
@@ -156,7 +205,9 @@ def plan_genre_banks(
 
     pal = get_genre_palette(genre)
     irs = (pal.ir_name,) if include_ir and pal.ir_name else ()
-    return plan_assets(sfz_banks=pal.sfz_banks, irs=irs, cache_dir=cache_dir, force=force)
+    return plan_assets(
+        sfz_banks=pal.sfz_banks, irs=irs, cache_dir=cache_dir, force=force
+    )
 
 
 def ensure_genre_banks(
@@ -296,7 +347,9 @@ def configure_genre_console(
                 import sys
 
                 httpx_mod = sys.modules.get("httpx")
-                httpx_err = getattr(httpx_mod, "HTTPError", ()) if httpx_mod is not None else ()
+                httpx_err = (
+                    getattr(httpx_mod, "HTTPError", ()) if httpx_mod is not None else ()
+                )
                 if not isinstance(exc, (OSError, RuntimeError, ValueError, httpx_err)):
                     raise
                 ir_path = None
@@ -333,11 +386,17 @@ def configure_genre_console(
     )
     session.add_bus(
         "drums",
-        fx=FXChain().highpass(28.0).saturate(drive_db=3.5, mix=0.22).compressor(threshold_db=-14.0, ratio=3.0, attack_ms=10.0, release_ms=75.0),
+        fx=FXChain()
+        .highpass(28.0)
+        .saturate(drive_db=3.5, mix=0.22)
+        .compressor(threshold_db=-14.0, ratio=3.0, attack_ms=10.0, release_ms=75.0),
     )
     session.add_bus(
         "bass",
-        fx=FXChain().highpass(28.0).mono_below(125.0).compressor(threshold_db=-14.0, ratio=3.5, attack_ms=8.0, release_ms=85.0),
+        fx=FXChain()
+        .highpass(28.0)
+        .mono_below(125.0)
+        .compressor(threshold_db=-14.0, ratio=3.5, attack_ms=8.0, release_ms=85.0),
     )
     session.add_bus(
         "inst",

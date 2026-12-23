@@ -20,7 +20,9 @@ def _soft_ceiling(out: np.ndarray) -> AudioBuffer:
     return AudioBuffer(out.astype(np.float32))
 
 
-def _attack_release_envelope(rectified: np.ndarray, attack_ms: float, release_ms: float) -> np.ndarray:
+def _attack_release_envelope(
+    rectified: np.ndarray, attack_ms: float, release_ms: float
+) -> np.ndarray:
     """Fast block-rate asymmetric attack/release envelope follower for `(2, N)` rectified audio."""
     n = rectified.shape[1]
     if n == 0:
@@ -56,10 +58,12 @@ def _attack_release_envelope(rectified: np.ndarray, attack_ms: float, release_ms
     # Linearly upsample back to sample rate.
     src_x = np.arange(n_blocks, dtype=np.float64) * hop
     dst_x = np.arange(n, dtype=np.float64)
-    return np.vstack([
-        np.interp(dst_x, src_x, env_blk[0]),
-        np.interp(dst_x, src_x, env_blk[1]),
-    ])
+    return np.vstack(
+        [
+            np.interp(dst_x, src_x, env_blk[0]),
+            np.interp(dst_x, src_x, env_blk[1]),
+        ]
+    )
 
 
 def _synthesize_vocoder_carrier(
@@ -140,7 +144,9 @@ def vocoder(
         if carrier.num_samples == 0:
             car = np.zeros((2, n), dtype=np.float64)
         elif carrier.num_samples < n:
-            car = np.pad(carrier.data.astype(np.float64), ((0, 0), (0, n - carrier.num_samples)))
+            car = np.pad(
+                carrier.data.astype(np.float64), ((0, 0), (0, n - carrier.num_samples))
+            )
         else:
             car = carrier.data[:, :n].astype(np.float64)
     elif isinstance(carrier, str):
@@ -151,7 +157,9 @@ def vocoder(
             )
         car = _synthesize_vocoder_carrier(car_mode, n, carrier_freq_hz)  # type: ignore[arg-type]
     else:
-        raise TypeError(f"vocoder carrier must be an AudioBuffer or str, got {type(carrier).__name__}")
+        raise TypeError(
+            f"vocoder carrier must be an AudioBuffer or str, got {type(carrier).__name__}"
+        )
 
     mod_rms = float(np.sqrt(np.mean(mod**2)))
     car_rms = float(np.sqrt(np.mean(car**2)))
@@ -169,7 +177,9 @@ def vocoder(
         # Ensure strictly valid bandpass edges below Nyquist
         if hi_k <= lo_k * 1.01:
             hi_k = min(SAMPLE_RATE * 0.48, lo_k * 1.05)
-        sos = signal.butter(2, [lo_k, hi_k], btype="bandpass", fs=SAMPLE_RATE, output="sos")
+        sos = signal.butter(
+            2, [lo_k, hi_k], btype="bandpass", fs=SAMPLE_RATE, output="sos"
+        )
         m_band = signal.sosfilt(sos, mod, axis=1)
         c_band = signal.sosfilt(sos, car, axis=1)
         env = _attack_release_envelope(np.abs(m_band), attack_ms, release_ms)
@@ -236,7 +246,12 @@ def _phase_vocoder_frame_shift(
     if shift_ratios.size != n_frames:
         idx_src = np.linspace(0.0, max(0, shift_ratios.size - 1), n_frames)
         ratios = np.interp(idx_src, np.arange(shift_ratios.size), shift_ratios)
-        voiced = np.interp(idx_src, np.arange(voiced_mask.size), voiced_mask.astype(np.float64)) >= 0.5
+        voiced = (
+            np.interp(
+                idx_src, np.arange(voiced_mask.size), voiced_mask.astype(np.float64)
+            )
+            >= 0.5
+        )
     else:
         ratios = shift_ratios
         voiced = voiced_mask
@@ -389,7 +404,9 @@ def pitch_correct(
                 if abs(delta) <= deadzone:
                     delta = 0.0
                 else:
-                    delta = np.sign(delta) * (abs(delta) - deadzone) * (1.0 - 0.35 * hum)
+                    delta = (
+                        np.sign(delta) * (abs(delta) - deadzone) * (1.0 - 0.35 * hum)
+                    )
             raw_shifts[t] = delta * speed
 
     # Smooth shift trajectory across consecutive voiced frames based on retune_speed.
@@ -398,14 +415,20 @@ def pitch_correct(
     if smooth_alpha > 1e-4:
         for t in range(1, n_frames):
             if voiced[t] and voiced[t - 1]:
-                shifts[t] = smooth_alpha * shifts[t - 1] + (1.0 - smooth_alpha) * raw_shifts[t]
+                shifts[t] = (
+                    smooth_alpha * shifts[t - 1] + (1.0 - smooth_alpha) * raw_shifts[t]
+                )
 
     # Clamp maximum pitch shift to +/-6 semitones for artifact-free vocal correction.
     shifts = np.clip(shifts, -6.0, 6.0)
     ratios = np.where(voiced, 2.0 ** (shifts / 12.0), 1.0)
 
-    wet_l = _phase_vocoder_frame_shift(dry[0], ratios, voiced, n_fft=n_fft, hop_length=hop_length)
-    wet_r = _phase_vocoder_frame_shift(dry[1], ratios, voiced, n_fft=n_fft, hop_length=hop_length)
+    wet_l = _phase_vocoder_frame_shift(
+        dry[0], ratios, voiced, n_fft=n_fft, hop_length=hop_length
+    )
+    wet_r = _phase_vocoder_frame_shift(
+        dry[1], ratios, voiced, n_fft=n_fft, hop_length=hop_length
+    )
     wet = np.vstack([wet_l, wet_r])
 
     return _soft_ceiling(dry * (1.0 - m) + wet * m)
@@ -465,7 +488,9 @@ def formant_shift(
     taper_vals = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, taper, dtype=np.float64)))
     lifter[flat_end : flat_end + taper] = taper_vals
     # Mirror to negative quefrencies for symmetric real cepstrum
-    lifter[fft_size - (flat_end + taper) + 1 : fft_size - flat_end + 1] = taper_vals[::-1]
+    lifter[fft_size - (flat_end + taper) + 1 : fft_size - flat_end + 1] = taper_vals[
+        ::-1
+    ]
     lifter[fft_size - flat_end + 1 :] = 1.0
 
     ratio = 2.0 ** (semi / 12.0)

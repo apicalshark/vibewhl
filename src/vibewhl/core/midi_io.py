@@ -167,7 +167,9 @@ def _midi_time_signatures_to_meter_map(
         current_bar = 0
         current_beat = 0.0
         current_bpb = first_num * (4.0 / first_den)
-        changes_by_bar[0] = MeterChange(bar=0, numerator=first_num, denominator=first_den)
+        changes_by_bar[0] = MeterChange(
+            bar=0, numerator=first_num, denominator=first_den
+        )
         remaining = deduped[1:]
     else:
         initial_numerator = 4
@@ -221,9 +223,7 @@ def _coerce_key_signature(
     if isinstance(item, tuple) and len(item) == 2:
         beat, key = item
         return KeySignatureEvent(key=str(key), beat=float(beat))
-    raise TypeError(
-        f"Expected KeySignatureEvent or (beat, key) tuple, got {item!r}"
-    )
+    raise TypeError(f"Expected KeySignatureEvent or (beat, key) tuple, got {item!r}")
 
 
 @dataclass(frozen=True)
@@ -273,7 +273,11 @@ def _midi_tempo_steps_to_timeline_points(
     first_beat, first_bpm = deduped[0]
     if first_beat > 0.0:
         initial_bpm = 120.0
-        pts: list[tuple[float, float]] = [(0.0, initial_bpm), (first_beat, initial_bpm), (first_beat, first_bpm)]
+        pts: list[tuple[float, float]] = [
+            (0.0, initial_bpm),
+            (first_beat, initial_bpm),
+            (first_beat, first_bpm),
+        ]
     else:
         initial_bpm = first_bpm
         pts = [(0.0, first_bpm)]
@@ -304,7 +308,9 @@ def _timeline_points_to_midi_tempos(
         return [(0.0, float(bpm))]
 
     if not math.isfinite(tempo_step_beats) or tempo_step_beats <= 0.0:
-        raise ValueError(f"tempo_step_beats must be finite and positive, got {tempo_step_beats!r}")
+        raise ValueError(
+            f"tempo_step_beats must be finite and positive, got {tempo_step_beats!r}"
+        )
 
     validated: list[tuple[float, float]] = []
     for b, t in tempo_points:
@@ -424,7 +430,9 @@ def import_midi(
 
             if msg.type == "note_on" and msg.velocity > 0:
                 active[(int(msg.channel), int(msg.note))] = (beat, int(msg.velocity))
-            elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
+            elif msg.type == "note_off" or (
+                msg.type == "note_on" and msg.velocity == 0
+            ):
                 key = (int(msg.channel), int(msg.note))
                 if key in active:
                     start_b, vel = active.pop(key)

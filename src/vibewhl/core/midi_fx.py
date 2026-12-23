@@ -158,8 +158,14 @@ def humanize_notes(
     rng = np.random.default_rng(seed)
     out: list[NoteEvent] = []
     for n in notes:
-        dt = float(rng.uniform(-timing_beats, timing_beats)) if timing_beats > 0 else 0.0
-        dv = int(rng.integers(-velocity_range, velocity_range + 1)) if velocity_range > 0 else 0
+        dt = (
+            float(rng.uniform(-timing_beats, timing_beats)) if timing_beats > 0 else 0.0
+        )
+        dv = (
+            int(rng.integers(-velocity_range, velocity_range + 1))
+            if velocity_range > 0
+            else 0
+        )
         out.append(
             n.model_copy(
                 deep=True,
@@ -322,7 +328,11 @@ def _apply_arpeggiator(
     ordered = sorted(notes, key=lambda e: (e.start_beat, e.pitch, e.channel))
     clusters: list[list[NoteEvent]] = []
     for n in ordered:
-        if clusters and (float(n.start_beat) - float(clusters[-1][0].start_beat)) <= window + 1e-9:
+        if (
+            clusters
+            and (float(n.start_beat) - float(clusters[-1][0].start_beat))
+            <= window + 1e-9
+        ):
             clusters[-1].append(n)
         else:
             clusters.append([n])
@@ -354,7 +364,11 @@ def _apply_arpeggiator(
         if mode == "down":
             pattern = list(reversed(expanded))
         elif mode == "up_down":
-            pattern = expanded + list(reversed(expanded[1:-1])) if len(expanded) > 2 else list(expanded)
+            pattern = (
+                expanded + list(reversed(expanded[1:-1]))
+                if len(expanded) > 2
+                else list(expanded)
+            )
         elif mode == "down_up":
             rev = list(reversed(expanded))
             pattern = rev + list(reversed(rev[1:-1])) if len(rev) > 2 else rev
@@ -434,7 +448,11 @@ def _apply_note_length(
     add = float(add_beats)
     out: list[NoteEvent] = []
     for n in notes:
-        dur = float(fixed_beats) if fixed_beats is not None else float(n.duration_beats) * sc + add
+        dur = (
+            float(fixed_beats)
+            if fixed_beats is not None
+            else float(n.duration_beats) * sc + add
+        )
         if min_beats is not None:
             dur = max(dur, float(min_beats))
         if max_beats is not None:
@@ -536,7 +554,8 @@ def _invoke_custom_processor(
     pos_params = [
         p
         for p in params
-        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        if p.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
     ]
     has_var_pos = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params)
     accepts_seed = "seed" in sig.parameters or any(
@@ -702,7 +721,9 @@ class MidiFXChain:
         self.get_stage(stage).enabled = bool(enabled)
         return self
 
-    def bypass(self, stage: int | str | MidiFXStage, bypassed: bool = True) -> MidiFXChain:
+    def bypass(
+        self, stage: int | str | MidiFXStage, bypassed: bool = True
+    ) -> MidiFXChain:
         """Bypass (disable) or re-enable a stage by index, name, or reference."""
         self.get_stage(stage).enabled = not bool(bypassed)
         return self
@@ -760,7 +781,9 @@ class MidiFXChain:
 
     def insert_stage(self, index: int, stage: MidiFXStage) -> MidiFXChain:
         if not isinstance(stage, MidiFXStage):
-            raise TypeError(f"insert_stage() requires a MidiFXStage, got {type(stage).__name__}")
+            raise TypeError(
+                f"insert_stage() requires a MidiFXStage, got {type(stage).__name__}"
+            )
         self._stages.insert(int(index), stage)
         return self
 
@@ -781,7 +804,9 @@ class MidiFXChain:
         if not callable(fn):
             raise TypeError(f"add_stage() requires a callable, got {type(fn).__name__}")
         raw_name = getattr(fn, "__name__", None)
-        inferred = raw_name if raw_name and raw_name != "<lambda>" else type(fn).__name__
+        inferred = (
+            raw_name if raw_name and raw_name != "<lambda>" else type(fn).__name__
+        )
         self._stages.append(
             MidiFXStage(
                 processor=fn,
@@ -866,7 +891,9 @@ class MidiFXChain:
             _apply_chord_generator,
             "chord_generator",
             {
-                "intervals": None if intervals is None else tuple(int(iv) for iv in intervals),
+                "intervals": None
+                if intervals is None
+                else tuple(int(iv) for iv in intervals),
                 "quality": quality,
                 "velocity_scale": float(velocity_scale),
                 "strum_beats": float(strum_beats),
@@ -980,7 +1007,9 @@ class MidiFXChain:
                 "probability": float(probability),
                 "velocity_jitter": int(velocity_jitter),
                 "pitch_offsets": (
-                    None if pitch_offsets is None else tuple(int(o) for o in pitch_offsets)
+                    None
+                    if pitch_offsets is None
+                    else tuple(int(o) for o in pitch_offsets)
                 ),
             },
             enabled=enabled,
@@ -1078,7 +1107,9 @@ class MidiFXChain:
             if not stage.enabled:
                 continue
             stage_seed = (
-                stage.seed if stage.seed is not None else _derive_stage_seed(base_seed, idx)
+                stage.seed
+                if stage.seed is not None
+                else _derive_stage_seed(base_seed, idx)
             )
             cur_notes, cur_cc, cur_bends = stage.process(
                 cur_notes,

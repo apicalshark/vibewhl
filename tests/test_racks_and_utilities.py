@@ -25,7 +25,9 @@ def _sine(freq_hz: float, duration_sec: float = 0.5, amp: float = 0.3) -> np.nda
     return amp * np.sin(2.0 * np.pi * freq_hz * t)
 
 
-def _stereo_noise(duration_sec: float = 1.0, seed: int = 42, amp: float = 0.25) -> AudioBuffer:
+def _stereo_noise(
+    duration_sec: float = 1.0, seed: int = 42, amp: float = 0.25
+) -> AudioBuffer:
     rng = np.random.default_rng(seed)
     n = int(SAMPLE_RATE * duration_sec)
     data = rng.standard_normal((2, n)).astype(np.float32) * amp
@@ -68,7 +70,19 @@ def test_frequency_split_identity_flatness_within_0_1_db(
     # Use a broadband multi-sine test signal across 50 Hz .. 16 kHz (steady-state periodic)
     n = SAMPLE_RATE  # 1.0 s -> integer Hz bins
     t = np.arange(n, dtype=np.float64) / float(SAMPLE_RATE)
-    test_freqs = [60.0, 120.0, 140.0, 300.0, 500.0, 800.0, 1500.0, 3500.0, 4500.0, 8000.0, 14000.0]
+    test_freqs = [
+        60.0,
+        120.0,
+        140.0,
+        300.0,
+        500.0,
+        800.0,
+        1500.0,
+        3500.0,
+        4500.0,
+        8000.0,
+        14000.0,
+    ]
     sig = sum(0.05 * np.sin(2.0 * np.pi * f * t) for f in test_freqs)
     buf = AudioBuffer(np.vstack([sig, sig]).astype(np.float32))
 
@@ -89,7 +103,9 @@ def test_frequency_split_identity_flatness_within_0_1_db(
 
     for f in test_freqs:
         idx = int(np.argmin(np.abs(freqs - f)))
-        err_db = abs(20.0 * np.log10(max(out_spec[idx], 1e-12) / max(in_spec[idx], 1e-12)))
+        err_db = abs(
+            20.0 * np.log10(max(out_spec[idx], 1e-12) / max(in_spec[idx], 1e-12))
+        )
         assert err_db <= 0.1, (
             f"Magnitude error {err_db:.4f} dB at {f} Hz "
             f"(crossovers={crossovers}, linear_phase={linear_phase})"
@@ -101,7 +117,9 @@ def test_frequency_split_per_band_chains_weights_mute_solo_and_descriptor() -> N
     low = _sine(70.0, 0.5, 0.3)
     mid = _sine(1000.0, 0.5, 0.3)
     high = _sine(8000.0, 0.5, 0.3)
-    buf = AudioBuffer(np.vstack([low + mid + high, low + mid + high]).astype(np.float32))
+    buf = AudioBuffer(
+        np.vstack([low + mid + high, low + mid + high]).astype(np.float32)
+    )
 
     # Mute low band and boost high band via FXChain.frequency_split (class call)
     chain = FXChain.frequency_split(
@@ -113,8 +131,12 @@ def test_frequency_split_per_band_chains_weights_mute_solo_and_descriptor() -> N
     assert isinstance(chain[0].processor, FrequencySplitFX)
     out = chain.process(buf)
     _assert_canonical(out, n)
-    assert _band_rms(out.data[0], 50.0, 100.0) < 0.05 * _band_rms(buf.data[0], 50.0, 100.0)
-    assert _band_rms(out.data[0], 7000.0, 9000.0) > 1.8 * _band_rms(buf.data[0], 7000.0, 9000.0)
+    assert _band_rms(out.data[0], 50.0, 100.0) < 0.05 * _band_rms(
+        buf.data[0], 50.0, 100.0
+    )
+    assert _band_rms(out.data[0], 7000.0, 9000.0) > 1.8 * _band_rms(
+        buf.data[0], 7000.0, 9000.0
+    )
 
     # Solo mid band only (instance call)
     solo_chain = FXChain().frequency_split(
@@ -122,14 +144,22 @@ def test_frequency_split_per_band_chains_weights_mute_solo_and_descriptor() -> N
         solos=[False, True, False],
     )
     solo_out = solo_chain.process(buf)
-    assert _band_rms(solo_out.data[0], 800.0, 1200.0) > 0.8 * _band_rms(buf.data[0], 800.0, 1200.0)
-    assert _band_rms(solo_out.data[0], 50.0, 100.0) < 0.05 * _band_rms(buf.data[0], 50.0, 100.0)
-    assert _band_rms(solo_out.data[0], 7000.0, 9000.0) < 0.05 * _band_rms(buf.data[0], 7000.0, 9000.0)
+    assert _band_rms(solo_out.data[0], 800.0, 1200.0) > 0.8 * _band_rms(
+        buf.data[0], 800.0, 1200.0
+    )
+    assert _band_rms(solo_out.data[0], 50.0, 100.0) < 0.05 * _band_rms(
+        buf.data[0], 50.0, 100.0
+    )
+    assert _band_rms(solo_out.data[0], 7000.0, 9000.0) < 0.05 * _band_rms(
+        buf.data[0], 7000.0, 9000.0
+    )
 
     # Weights, enabled=False, and mix=0.0
     weighted = FrequencySplitFX([500.0], weights=[0.0, 1.0])
     w_out = weighted.process(buf)
-    assert _band_rms(w_out.data[0], 50.0, 100.0) < 0.05 * _band_rms(buf.data[0], 50.0, 100.0)
+    assert _band_rms(w_out.data[0], 50.0, 100.0) < 0.05 * _band_rms(
+        buf.data[0], 50.0, 100.0
+    )
 
     bypassed = FXChain.frequency_split([500.0], weights=[0.0, 0.0], enabled=False)
     assert np.array_equal(bypassed.process(buf).data, buf.data)
@@ -191,9 +221,9 @@ def test_mid_side_independent_processing_and_controls() -> None:
     # Construct stereo where L = (M + S)/sqrt(2), R = (M - S)/sqrt(2)
     inv_sqrt2 = 1.0 / np.sqrt(2.0)
     buf = AudioBuffer(
-        np.vstack([(mid_sig + side_sig) * inv_sqrt2, (mid_sig - side_sig) * inv_sqrt2]).astype(
-            np.float32
-        )
+        np.vstack(
+            [(mid_sig + side_sig) * inv_sqrt2, (mid_sig - side_sig) * inv_sqrt2]
+        ).astype(np.float32)
     )
 
     # Zero out Side channel completely -> should recover pure Mid (L == R)
@@ -250,11 +280,16 @@ def test_mid_side_eq_independent_mid_and_side_filtering() -> None:
 
     # Side lows below 120 Hz are attenuated by side_hp_hz=300 Hz, while Mid lows stay intact
     assert _band_rms(out_side, 30.0, 120.0) < 0.35 * _band_rms(in_side, 30.0, 120.0)
-    assert abs(_band_rms(out_mid, 30.0, 120.0) / _band_rms(in_mid, 30.0, 120.0) - 1.0) < 0.15
+    assert (
+        abs(_band_rms(out_mid, 30.0, 120.0) / _band_rms(in_mid, 30.0, 120.0) - 1.0)
+        < 0.15
+    )
 
     # Mid presence around 2 kHz is boosted, Side highs above 8 kHz are boosted
     assert _band_rms(out_mid, 1700.0, 2300.0) > 1.4 * _band_rms(in_mid, 1700.0, 2300.0)
-    assert _band_rms(out_side, 8000.0, 14000.0) > 1.3 * _band_rms(in_side, 8000.0, 14000.0)
+    assert _band_rms(out_side, 8000.0, 14000.0) > 1.3 * _band_rms(
+        in_side, 8000.0, 14000.0
+    )
 
     # Neutral mid_side_eq reconstructs original
     neutral = mid_side_eq(buf)
@@ -263,7 +298,8 @@ def test_mid_side_eq_independent_mid_and_side_filtering() -> None:
     # Empty buffer and stage bypass
     _assert_canonical(mid_side_eq(AudioBuffer.silence(0)), 0)
     assert np.array_equal(
-        FXChain().mid_side_eq(side_hp_hz=500.0, enabled=False).process(buf).data, buf.data
+        FXChain().mid_side_eq(side_hp_hz=500.0, enabled=False).process(buf).data,
+        buf.data,
     )
 
 
@@ -284,7 +320,9 @@ def test_multiband_imager_per_band_stereo_width() -> None:
     out_side = 0.5 * (out.data[0] - out.data[1])
 
     # Sub band (< 90 Hz) collapsed to mono -> side energy near zero
-    low_side_ratio = _band_rms(out_side, 30.0, 90.0) / max(_band_rms(in_side, 30.0, 90.0), 1e-12)
+    low_side_ratio = _band_rms(out_side, 30.0, 90.0) / max(
+        _band_rms(in_side, 30.0, 90.0), 1e-12
+    )
     assert low_side_ratio < 0.08
 
     # Mid band (400..1800 Hz) width=1.0 -> side/mid ratio preserved
@@ -294,7 +332,9 @@ def test_multiband_imager_per_band_stereo_width() -> None:
 
     # High band (6000..15000 Hz) width=1.5 -> side/mid ratio widened ~1.5x
     in_hi_w = _band_rms(in_side, 6000.0, 15000.0) / _band_rms(in_mid, 6000.0, 15000.0)
-    out_hi_w = _band_rms(out_side, 6000.0, 15000.0) / _band_rms(out_mid, 6000.0, 15000.0)
+    out_hi_w = _band_rms(out_side, 6000.0, 15000.0) / _band_rms(
+        out_mid, 6000.0, 15000.0
+    )
     assert out_hi_w > 1.35 * in_hi_w
 
     # Linear phase mode + empty buffer + validation
@@ -373,7 +413,9 @@ def test_channel_utility_dc_block_swap_phase_cancel_mono_and_gain() -> None:
     inv_r = FXChain().channel_utility(invert_right=True).process(mono_buf)
     assert np.allclose(inv_r.data[0] + inv_r.data[1], 0.0, atol=1e-6)
 
-    cancelled = FXChain().channel_utility(invert_right=True, mono=True).process(mono_buf)
+    cancelled = (
+        FXChain().channel_utility(invert_right=True, mono=True).process(mono_buf)
+    )
     assert np.max(np.abs(cancelled.data)) < 1e-6
 
     inv_l = channel_utility(mono_buf, invert_left=True)
@@ -387,7 +429,9 @@ def test_channel_utility_dc_block_swap_phase_cancel_mono_and_gain() -> None:
     assert np.allclose(summed.data[1], expected_mono, atol=1e-5)
 
     # 5. Empty buffer
-    _assert_canonical(channel_utility(AudioBuffer.silence(0), dc_block=True, mono=True), 0)
+    _assert_canonical(
+        channel_utility(AudioBuffer.silence(0), dc_block=True, mono=True), 0
+    )
 
 
 # ---------------------------------------------------------------------------

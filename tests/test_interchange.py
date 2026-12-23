@@ -75,7 +75,9 @@ def test_full_multitrack_roundtrip(tmp_path: Path) -> None:
         "drums_bus",
         gain_db=-1.5,
         pan=-0.2,
-        volume_automation=AutomationLane.from_pairs([(0.0, -3.0), (4.0, 0.0)], curve="linear"),
+        volume_automation=AutomationLane.from_pairs(
+            [(0.0, -3.0), (4.0, 0.0)], curve="linear"
+        ),
     )
     session.add_aux(
         "hall_aux",
@@ -87,9 +89,15 @@ def test_full_multitrack_roundtrip(tmp_path: Path) -> None:
     pat = Pattern(
         name="Lead Riff",
         notes=[
-            NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=110, channel=0),
-            NoteEvent(pitch=64, start_beat=1.0, duration_beats=0.5, velocity=95, channel=0),
-            NoteEvent(pitch=67, start_beat=2.0, duration_beats=1.5, velocity=120, channel=1),
+            NoteEvent(
+                pitch=60, start_beat=0.0, duration_beats=1.0, velocity=110, channel=0
+            ),
+            NoteEvent(
+                pitch=64, start_beat=1.0, duration_beats=0.5, velocity=95, channel=0
+            ),
+            NoteEvent(
+                pitch=67, start_beat=2.0, duration_beats=1.5, velocity=120, channel=1
+            ),
         ],
         cc_events=[
             CCEvent(controller=64, value=127, beat=0.0, channel=0),
@@ -152,7 +160,9 @@ def test_full_multitrack_roundtrip(tmp_path: Path) -> None:
         names = set(zf.namelist())
         assert "metadata.xml" in names
         assert "project.xml" in names
-        audio_files = [n for n in names if n.startswith("audio/") and n.endswith(".wav")]
+        audio_files = [
+            n for n in names if n.startswith("audio/") and n.endswith(".wav")
+        ]
         assert len(audio_files) == 1
 
     # Import back
@@ -170,7 +180,9 @@ def test_full_multitrack_roundtrip(tmp_path: Path) -> None:
 
     # Verify MeterMap (4/4 -> 7/8 -> 5/4)
     assert imported.meter_map is not None
-    assert [(mc.bar, mc.numerator, mc.denominator) for mc in imported.meter_map.changes] == [
+    assert [
+        (mc.bar, mc.numerator, mc.denominator) for mc in imported.meter_map.changes
+    ] == [
         (0, 4, 4),
         (2, 7, 8),
         (4, 5, 4),
@@ -184,7 +196,9 @@ def test_full_multitrack_roundtrip(tmp_path: Path) -> None:
     assert imported.buses["hall_aux"].is_aux is True
     assert imported.buses["hall_aux"].fader_db == pytest.approx(-4.0, abs=1e-4)
     assert imported.buses["drums_bus"].volume_automation is not None
-    assert [(p.beat, p.value) for p in imported.buses["drums_bus"].volume_automation.points] == [
+    assert [
+        (p.beat, p.value) for p in imported.buses["drums_bus"].volume_automation.points
+    ] == [
         pytest.approx((0.0, -3.0)),
         pytest.approx((4.0, 0.0)),
     ]
@@ -221,13 +235,19 @@ def test_full_multitrack_roundtrip(tmp_path: Path) -> None:
     assert pclip.start_beat == pytest.approx(2.0)
     assert pclip.length_beats == pytest.approx(4.0)
     assert len(pclip.pattern.notes) == 3
-    assert [(n.pitch, n.start_beat, n.duration_beats, n.velocity, n.channel) for n in pclip.pattern.notes] == [
+    assert [
+        (n.pitch, n.start_beat, n.duration_beats, n.velocity, n.channel)
+        for n in pclip.pattern.notes
+    ] == [
         (60, 0.0, 1.0, 110, 0),
         (64, 1.0, 0.5, 95, 0),
         (67, 2.0, 1.5, 120, 1),
     ]
     assert len(pclip.pattern.cc_events) == 3
-    cc_set = {(c.controller, c.value, round(c.beat, 4), c.channel) for c in pclip.pattern.cc_events}
+    cc_set = {
+        (c.controller, c.value, round(c.beat, 4), c.channel)
+        for c in pclip.pattern.cc_events
+    }
     assert (64, 127, 0.0, 0) in cc_set
     assert (64, 0, 3.5, 0) in cc_set
     assert (11, 80, 1.0, 0) in cc_set
@@ -316,11 +336,17 @@ def test_lossy_features_reported_truthfully(tmp_path: Path) -> None:
         synth,
         pattern=notes,
         fx=fx,
-        volume_automation=AutomationLane.from_pairs([(0.0, -6.0), (4.0, 0.0)], curve="smooth"),
-        modulations=[ModulationRoute(target="lead_synth.pan", source=LFO(note="2n"), depth=0.5)],
+        volume_automation=AutomationLane.from_pairs(
+            [(0.0, -6.0), (4.0, 0.0)], curve="smooth"
+        ),
+        modulations=[
+            ModulationRoute(target="lead_synth.pan", source=LFO(note="2n"), depth=0.5)
+        ],
     )
     session.add_track("kick", _sine_buffer(60.0, 0.2))
-    session.add_sidechain(target="lead_synth", trigger="kick", threshold_db=-24.0, ratio=6.0)
+    session.add_sidechain(
+        target="lead_synth", trigger="kick", threshold_db=-24.0, ratio=6.0
+    )
 
     archive = tmp_path / "lossy.dawproject"
     exp_report = export_dawproject(session, archive)
@@ -418,7 +444,10 @@ def test_import_rejects_malicious_zip_paths(tmp_path: Path, bad_entry: str) -> N
     """ZIP entry paths with directory traversal or absolute paths are rejected before reading."""
     archive = tmp_path / "malicious.dawproject"
     with zipfile.ZipFile(archive, "w") as zf:
-        zf.writestr("project.xml", '<Project version="1.0"><Application name="x" version="1"/></Project>')
+        zf.writestr(
+            "project.xml",
+            '<Project version="1.0"><Application name="x" version="1"/></Project>',
+        )
         zf.writestr(bad_entry, b"pwned")
 
     with pytest.raises(ValueError, match="rejected"):
@@ -498,7 +527,9 @@ def build_session() -> Session:
     inspect_json = tmp_path / "inspect.json"
     runner = CliRunner()
 
-    exp_res = runner.invoke(cli_app, ["export-dawproject", str(script), str(out_archive)])
+    exp_res = runner.invoke(
+        cli_app, ["export-dawproject", str(script), str(out_archive)]
+    )
     assert exp_res.exit_code == 0, exp_res.output
     assert out_archive.exists()
     assert "[DAWPROJECT export]" in exp_res.output
@@ -518,6 +549,7 @@ def build_session() -> Session:
 # ---------------------------------------------------------------------------
 # Security regression tests (ZIP-bomb, symlink, duplicate path, XML DTD/ENTITY)
 # ---------------------------------------------------------------------------
+
 
 def test_dawproject_rejects_xml_doctype_and_entity(tmp_path: Path) -> None:
     archive = tmp_path / "xxe.dawproject"
@@ -554,7 +586,9 @@ def test_dawproject_rejects_duplicate_normalized_paths(tmp_path: Path) -> None:
         import_dawproject(archive)
 
 
-def test_dawproject_rejects_zip_bomb_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_dawproject_rejects_zip_bomb_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import vibewhl.core.dawproject as dp
 
     # Exceed member count limit
@@ -571,7 +605,12 @@ def test_dawproject_rejects_zip_bomb_limits(tmp_path: Path, monkeypatch: pytest.
     # Exceed per-entry XML size limit
     archive_big_xml = tmp_path / "bigxml.dawproject"
     with zipfile.ZipFile(archive_big_xml, "w") as zf:
-        zf.writestr("project.xml", '<Project version="1.0">' + (" " * 4096) + "</Project>")
+        zf.writestr(
+            "project.xml", '<Project version="1.0">' + (" " * 4096) + "</Project>"
+        )
     monkeypatch.setattr(dp, "_MAX_XML_BYTES", 512)
-    with pytest.raises(ValueError, match="exceeds maximum allowed size|exceeded uncompressed size limit"):
+    with pytest.raises(
+        ValueError,
+        match="exceeds maximum allowed size|exceeded uncompressed size limit",
+    ):
         import_dawproject(archive_big_xml)

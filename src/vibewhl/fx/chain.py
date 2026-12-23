@@ -151,7 +151,11 @@ def _capture_plugin_config(plugin: Any) -> dict[str, Any]:
     inst_dict = getattr(plugin, "__dict__", None)
     if isinstance(inst_dict, dict):
         for attr, val in inst_dict.items():
-            if not attr.startswith("_") and attr not in ("is_effect", "is_instrument") and not callable(val):
+            if (
+                not attr.startswith("_")
+                and attr not in ("is_effect", "is_instrument")
+                and not callable(val)
+            ):
                 config[attr] = val
     return config
 
@@ -170,7 +174,9 @@ def _validate_plugin_param(plugin: Any, key: str, value: float) -> float:
             return validate_positive(key, value)
     elif isinstance(plugin, Compressor):
         if key == "threshold_db":
-            return validate_db(key, value, min_db=MIN_THRESHOLD_DB, max_db=MAX_THRESHOLD_DB)
+            return validate_db(
+                key, value, min_db=MIN_THRESHOLD_DB, max_db=MAX_THRESHOLD_DB
+            )
         if key == "ratio":
             return validate_ratio(key, value)
         if key in ("attack_ms", "release_ms"):
@@ -202,11 +208,15 @@ def _validate_plugin_param(plugin: Any, key: str, value: float) -> float:
         if key == "feedback":
             return validate_range(key, value, min_value=-1.0, max_value=1.0)
     elif isinstance(plugin, PitchShift) and key == "semitones":
-        return validate_range(key, value, min_value=-72.0, max_value=72.0, unit="semitones")
+        return validate_range(
+            key, value, min_value=-72.0, max_value=72.0, unit="semitones"
+        )
     return validate_finite(key, value)
 
 
-def _rebuild_plugin(plugin: Any, base_config: dict[str, Any], overrides: dict[str, float]) -> Any:
+def _rebuild_plugin(
+    plugin: Any, base_config: dict[str, Any], overrides: dict[str, float]
+) -> Any:
     """Rebuild a plugin preserving non-numeric settings (e.g. Resample.quality)."""
     merged = dict(base_config)
     merged.update(_capture_plugin_config(plugin))
@@ -378,7 +388,9 @@ class FXStage:
         if val is None:
             val = _OPTIONAL_PARAM_DEFAULTS.get((self.method_name or self.name, key))
         if val is None:
-            raise TypeError(f"FX stage '{self.name}' parameter '{param}' is unset (None)")
+            raise TypeError(
+                f"FX stage '{self.name}' parameter '{param}' is unset (None)"
+            )
         return float(val)
 
     @staticmethod
@@ -387,7 +399,10 @@ class FXStage:
             for legacy in ("wet", "dry", "wet_level", "dry_level", "depth", "amount"):
                 if legacy in params:
                     params[legacy] = None
-        elif updated_key in ("wet", "dry", "wet_level", "dry_level", "depth", "amount") and "mix" in params:
+        elif (
+            updated_key in ("wet", "dry", "wet_level", "dry_level", "depth", "amount")
+            and "mix" in params
+        ):
             params["mix"] = None
 
     def set_param(self, param: str, value: float) -> FXStage:
@@ -407,7 +422,9 @@ class FXStage:
                     f"(0..{len(self.processor.weights) - 1})"
                 )
             self.processor.weights[w_idx] = float(value)
-            if isinstance(self.params.get("weights"), list) and w_idx < len(self.params["weights"]):
+            if isinstance(self.params.get("weights"), list) and w_idx < len(
+                self.params["weights"]
+            ):
                 self.params["weights"][w_idx] = float(value)
             return self
         if key not in self.params:
@@ -490,7 +507,9 @@ class FXStage:
             for raw_key, val in inner_overrides.items():
                 key = self.param_name(raw_key)
                 if key not in params:
-                    raise KeyError(f"FX stage '{self.name}' has no parameter '{raw_key}'.")
+                    raise KeyError(
+                        f"FX stage '{self.name}' has no parameter '{raw_key}'."
+                    )
                 params[key] = self._resolve_value(str(raw_key), key, float(val))
             return _rebuild_plugin(self.processor, self.plugin_config, params)
         raise KeyError(f"FX stage '{self.name}' does not expose modulatable parameters")
@@ -516,7 +535,9 @@ class FXStage:
                     raise KeyError(
                         f"ParallelFX stage '{self.name}' weight index {w_idx} out of range"
                     )
-                if isinstance(params.get("weights"), list) and w_idx < len(params["weights"]):
+                if isinstance(params.get("weights"), list) and w_idx < len(
+                    params["weights"]
+                ):
                     params["weights"][w_idx] = float(value)
                 continue
             if key not in params:
@@ -578,18 +599,24 @@ class ParallelFX:
             return AudioBuffer(buf.data.copy())
         n = buf.num_samples
         out = np.zeros((2, n), dtype=np.float64)
-        for idx, (branch, weight) in enumerate(zip(self.chains, self.weights, strict=True)):
+        for idx, (branch, weight) in enumerate(
+            zip(self.chains, self.weights, strict=True)
+        ):
             if branch is None:
                 branch_out = buf.data
             elif hasattr(branch, "process") and callable(branch.process):
-                branch_out = branch.process(AudioBuffer(buf.data.copy())).pad_or_trim(n).data
+                branch_out = (
+                    branch.process(AudioBuffer(buf.data.copy())).pad_or_trim(n).data
+                )
             elif callable(branch):
                 branch_out = branch(AudioBuffer(buf.data.copy()))
                 if not isinstance(branch_out, AudioBuffer):
                     branch_out = AudioBuffer.from_array(np.asarray(branch_out))
                 branch_out = branch_out.pad_or_trim(n).data
             else:
-                raise TypeError(f"ParallelFX branch {type(branch).__name__} is not processible")
+                raise TypeError(
+                    f"ParallelFX branch {type(branch).__name__} is not processible"
+                )
             if weight_curves is not None and idx in weight_curves:
                 w_arr = np.asarray(weight_curves[idx], dtype=np.float64).reshape(-1)
                 if w_arr.size == 0:
@@ -754,17 +781,63 @@ _PARAM_ALIASES: dict[str, dict[str, str]] = {
         "threshold": "threshold_db",
         "ratio": "ratio",
     },
-    "optical_leveler": {"threshold": "threshold_db", "attack": "attack_ms", "release": "release_ms"},
+    "optical_leveler": {
+        "threshold": "threshold_db",
+        "attack": "attack_ms",
+        "release": "release_ms",
+    },
     "multiband_saturator": {"drive": "drive_db", "mode": "style"},
-    "eq_highpass": {"cutoff": "cutoff_frequency_hz", "cutoff_hz": "cutoff_frequency_hz", "freq": "cutoff_frequency_hz"},
-    "eq_low_shelf": {"cutoff": "cutoff_frequency_hz", "cutoff_hz": "cutoff_frequency_hz", "freq": "cutoff_frequency_hz", "gain": "gain_db"},
-    "eq_mud_peak": {"cutoff": "cutoff_frequency_hz", "cutoff_hz": "cutoff_frequency_hz", "freq": "cutoff_frequency_hz", "gain": "gain_db"},
-    "eq_mid_peak": {"cutoff": "cutoff_frequency_hz", "cutoff_hz": "cutoff_frequency_hz", "freq": "cutoff_frequency_hz", "gain": "gain_db"},
-    "eq_deharsh_peak": {"cutoff": "cutoff_frequency_hz", "cutoff_hz": "cutoff_frequency_hz", "freq": "cutoff_frequency_hz", "gain": "gain_db"},
-    "eq_presence_peak": {"cutoff": "cutoff_frequency_hz", "cutoff_hz": "cutoff_frequency_hz", "freq": "cutoff_frequency_hz", "gain": "gain_db"},
-    "eq_air_shelf": {"cutoff": "cutoff_frequency_hz", "cutoff_hz": "cutoff_frequency_hz", "freq": "cutoff_frequency_hz", "gain": "gain_db"},
-    "glue_compressor": {"threshold": "threshold_db", "attack": "attack_ms", "release": "release_ms"},
-    "ultrasonic_lowpass": {"cutoff": "cutoff_hz", "freq": "cutoff_hz", "frequency": "cutoff_hz"},
+    "eq_highpass": {
+        "cutoff": "cutoff_frequency_hz",
+        "cutoff_hz": "cutoff_frequency_hz",
+        "freq": "cutoff_frequency_hz",
+    },
+    "eq_low_shelf": {
+        "cutoff": "cutoff_frequency_hz",
+        "cutoff_hz": "cutoff_frequency_hz",
+        "freq": "cutoff_frequency_hz",
+        "gain": "gain_db",
+    },
+    "eq_mud_peak": {
+        "cutoff": "cutoff_frequency_hz",
+        "cutoff_hz": "cutoff_frequency_hz",
+        "freq": "cutoff_frequency_hz",
+        "gain": "gain_db",
+    },
+    "eq_mid_peak": {
+        "cutoff": "cutoff_frequency_hz",
+        "cutoff_hz": "cutoff_frequency_hz",
+        "freq": "cutoff_frequency_hz",
+        "gain": "gain_db",
+    },
+    "eq_deharsh_peak": {
+        "cutoff": "cutoff_frequency_hz",
+        "cutoff_hz": "cutoff_frequency_hz",
+        "freq": "cutoff_frequency_hz",
+        "gain": "gain_db",
+    },
+    "eq_presence_peak": {
+        "cutoff": "cutoff_frequency_hz",
+        "cutoff_hz": "cutoff_frequency_hz",
+        "freq": "cutoff_frequency_hz",
+        "gain": "gain_db",
+    },
+    "eq_air_shelf": {
+        "cutoff": "cutoff_frequency_hz",
+        "cutoff_hz": "cutoff_frequency_hz",
+        "freq": "cutoff_frequency_hz",
+        "gain": "gain_db",
+    },
+    "glue_compressor": {
+        "threshold": "threshold_db",
+        "attack": "attack_ms",
+        "release": "release_ms",
+    },
+    "ultrasonic_lowpass": {
+        "cutoff": "cutoff_hz",
+        "freq": "cutoff_hz",
+        "frequency": "cutoff_hz",
+    },
     "soft_clipper": {"ceiling": "ceiling_db", "drive": "drive_db"},
     "stereo_width": {"stereo_width": "width"},
     "tape_warmth": {"tape_warmth": "warmth", "drive": "warmth"},
@@ -778,7 +851,9 @@ class FXStageDescriptor:
     name: str
     factory: Callable[[dict[str, Any]], tuple[Any, bool]]
     defaults: dict[str, Any] = field(default_factory=dict)
-    param_ranges: dict[str, tuple[float | None, float | None]] = field(default_factory=dict)
+    param_ranges: dict[str, tuple[float | None, float | None]] = field(
+        default_factory=dict
+    )
     param_aliases: dict[str, str] = field(default_factory=dict)
     category: str = "utility"
     tags: tuple[str, ...] = ()
@@ -870,7 +945,9 @@ class FXChain:
                 value = getattr(plugin, attr)
             except Exception:  # noqa: BLE001 - properties may raise on probe
                 value = None
-            if isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool):
+            if isinstance(
+                value, (int, float, np.integer, np.floating)
+            ) and not isinstance(value, bool):
                 params[attr] = float(value)
         self._stages.append(
             FXStage(
@@ -917,7 +994,9 @@ class FXChain:
             if idx < 0:
                 idx += len(self._stages)
             if not (0 <= idx < len(self._stages)):
-                raise IndexError(f"FXChain stage index {stage} out of range (len={len(self._stages)})")
+                raise IndexError(
+                    f"FXChain stage index {stage} out of range (len={len(self._stages)})"
+                )
             return idx
         key = str(stage)
         if key.isdigit():
@@ -1172,7 +1251,9 @@ class FXChain:
         self.get_stage(stage).mix = float(np.clip(float(mix), 0.0, 1.0))
         return self
 
-    def set_stage_param(self, stage: int | str | FXStage, param: str, value: float) -> FXChain:
+    def set_stage_param(
+        self, stage: int | str | FXStage, param: str, value: float
+    ) -> FXChain:
         self.get_stage(stage).set_param(param, value)
         return self
 
@@ -1180,7 +1261,9 @@ class FXChain:
         """Move a stage to ``new_index``, preserving parameter modulations."""
         return self.move_stage(stage, new_index)
 
-    def bypass_stage(self, stage: int | str | FXStage, bypassed: bool = True) -> FXChain:
+    def bypass_stage(
+        self, stage: int | str | FXStage, bypassed: bool = True
+    ) -> FXChain:
         """Bypass (``bypassed=True``) or re-enable (``bypassed=False``) a stage."""
         self.get_stage(stage).enabled = not bool(bypassed)
         return self
@@ -1233,7 +1316,9 @@ class FXChain:
         """Attach an inline parameter source (LFO/Modulator/AutomationLane) to a stage."""
         idx = self._resolve_stage_index(stage)
         if mode not in ("add", "replace", "multiply"):
-            raise ValueError(f"Unknown parameter modulation mode '{mode}'. Valid: add, replace, multiply")
+            raise ValueError(
+                f"Unknown parameter modulation mode '{mode}'. Valid: add, replace, multiply"
+            )
         slot = self._stages[idx]
         canon = slot.param_name(str(param))
         try:
@@ -1381,7 +1466,8 @@ class FXChain:
 
     def _parallel(
         self,
-        chains: Sequence[FXChain | Callable[[AudioBuffer], AudioBuffer] | None] | None = None,
+        chains: Sequence[FXChain | Callable[[AudioBuffer], AudioBuffer] | None]
+        | None = None,
         weights: Sequence[float] | None = None,
         *,
         enabled: bool = True,
@@ -1392,7 +1478,8 @@ class FXChain:
     def _add_frequency_split_stage(
         self,
         crossovers: Sequence[float],
-        chains: Sequence[FXChain | Callable[[AudioBuffer], AudioBuffer] | None] | None = None,
+        chains: Sequence[FXChain | Callable[[AudioBuffer], AudioBuffer] | None]
+        | None = None,
         *,
         weights: Sequence[float] | None = None,
         mutes: Sequence[bool] | None = None,
@@ -1477,7 +1564,8 @@ class FXChain:
     def highpass(
         self,
         cutoff_hz: Annotated[
-            float, Param(min=0.0, unit="Hz", description="High-pass filter cutoff frequency")
+            float,
+            Param(min=0.0, unit="Hz", description="High-pass filter cutoff frequency"),
         ] = 80.0,
     ) -> FXChain:
         """Apply a Pedalboard high-pass filter removing frequencies below `cutoff_hz`."""
@@ -1487,7 +1575,8 @@ class FXChain:
     def lowpass(
         self,
         cutoff_hz: Annotated[
-            float, Param(min=0.0, unit="Hz", description="Low-pass filter cutoff frequency")
+            float,
+            Param(min=0.0, unit="Hz", description="Low-pass filter cutoff frequency"),
         ] = 16000.0,
     ) -> FXChain:
         """Apply a Pedalboard low-pass filter removing frequencies above `cutoff_hz`."""
@@ -1497,10 +1586,16 @@ class FXChain:
     def peak_eq(
         self,
         cutoff_hz: Annotated[
-            float, Param(min=0.0, unit="Hz", description="Center frequency of the peaking EQ band")
+            float,
+            Param(
+                min=0.0,
+                unit="Hz",
+                description="Center frequency of the peaking EQ band",
+            ),
         ],
         gain_db: Annotated[
-            float, Param(unit="dB", description="Boost or cut gain at the center frequency")
+            float,
+            Param(unit="dB", description="Boost or cut gain at the center frequency"),
         ],
         q: Annotated[
             float, Param(min=0.0, unit="Q", description="Filter quality factor (> 0)")
@@ -1510,7 +1605,9 @@ class FXChain:
         cutoff_hz = validate_hz("cutoff_hz", cutoff_hz)
         gain_db = validate_db("gain_db", gain_db)
         q = validate_positive("q", q)
-        return self.add_plugin(PeakFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q))
+        return self.add_plugin(
+            PeakFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q)
+        )
 
     def low_shelf(
         self,
@@ -1528,7 +1625,9 @@ class FXChain:
         cutoff_hz = validate_hz("cutoff_hz", cutoff_hz)
         gain_db = validate_db("gain_db", gain_db)
         q = validate_positive("q", q)
-        return self.add_plugin(LowShelfFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q))
+        return self.add_plugin(
+            LowShelfFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q)
+        )
 
     def high_shelf(
         self,
@@ -1546,7 +1645,9 @@ class FXChain:
         cutoff_hz = validate_hz("cutoff_hz", cutoff_hz)
         gain_db = validate_db("gain_db", gain_db)
         q = validate_positive("q", q)
-        return self.add_plugin(HighShelfFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q))
+        return self.add_plugin(
+            HighShelfFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q)
+        )
 
     def compressor(
         self,
@@ -1554,7 +1655,8 @@ class FXChain:
             float, Param(unit="dB", description="Compression threshold level")
         ] = -18.0,
         ratio: Annotated[
-            float, Param(min=1.0, unit="ratio", description="Compression ratio (>= 1.0)")
+            float,
+            Param(min=1.0, unit="ratio", description="Compression ratio (>= 1.0)"),
         ] = 3.5,
         attack_ms: Annotated[
             float, Param(min=0.0, unit="ms", description="Compressor attack time")
@@ -1565,11 +1667,16 @@ class FXChain:
     ) -> FXChain:
         """Apply a Pedalboard dynamic range compressor."""
         threshold_db = validate_db(
-            "threshold_db", threshold_db, min_db=MIN_THRESHOLD_DB, max_db=MAX_THRESHOLD_DB
+            "threshold_db",
+            threshold_db,
+            min_db=MIN_THRESHOLD_DB,
+            max_db=MAX_THRESHOLD_DB,
         )
         ratio = validate_ratio("ratio", ratio)
         attack_ms = validate_time("attack_ms", attack_ms, allow_zero=False, unit="ms")
-        release_ms = validate_time("release_ms", release_ms, allow_zero=False, unit="ms")
+        release_ms = validate_time(
+            "release_ms", release_ms, allow_zero=False, unit="ms"
+        )
         return self.add_plugin(
             Compressor(
                 threshold_db=threshold_db,
@@ -1680,13 +1787,20 @@ class FXChain:
     def chorus(
         self,
         rate_hz: Annotated[
-            float, Param(min=0.0, max=100.0, unit="Hz", description="Chorus LFO modulation rate")
+            float,
+            Param(
+                min=0.0, max=100.0, unit="Hz", description="Chorus LFO modulation rate"
+            ),
         ] = 1.0,
         depth: Annotated[
-            float, Param(min=0.0, max=1.0, unit="ratio", description="Chorus modulation depth")
+            float,
+            Param(
+                min=0.0, max=1.0, unit="ratio", description="Chorus modulation depth"
+            ),
         ] = 0.2,
         mix: Annotated[
-            float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet chorus mix")
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet chorus mix"),
         ] = 0.2,
     ) -> FXChain:
         """Apply a Pedalboard stereo chorus modulation effect."""
@@ -1698,41 +1812,66 @@ class FXChain:
     def delay(
         self,
         delay_seconds: Annotated[
-            float, Param(min=0.0, max=30.0, unit="s", description="Delay time in seconds")
+            float,
+            Param(min=0.0, max=30.0, unit="s", description="Delay time in seconds"),
         ] = 0.25,
         feedback: Annotated[
-            float, Param(min=0.0, max=1.0, unit="ratio", description="Delay feedback amount")
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Delay feedback amount"),
         ] = 0.25,
         mix: Annotated[
-            float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet delay mix")
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet delay mix"),
         ] = 0.15,
     ) -> FXChain:
         """Apply a Pedalboard stereo feedback delay line."""
-        delay_seconds = validate_time("delay_seconds", delay_seconds, allow_zero=True, unit="s")
+        delay_seconds = validate_time(
+            "delay_seconds", delay_seconds, allow_zero=True, unit="s"
+        )
         feedback = validate_range("feedback", feedback, min_value=0.0, max_value=1.0)
         mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
-        return self.add_plugin(Delay(delay_seconds=delay_seconds, feedback=feedback, mix=mix))
+        return self.add_plugin(
+            Delay(delay_seconds=delay_seconds, feedback=feedback, mix=mix)
+        )
 
     def reverb(
         self,
         room_size: Annotated[
-            float, Param(min=0.0, max=1.0, unit="ratio", description="Virtual room size")
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Virtual room size"),
         ] = 0.5,
         damping: Annotated[
-            float, Param(min=0.0, max=1.0, unit="ratio", description="High-frequency tail damping")
+            float,
+            Param(
+                min=0.0,
+                max=1.0,
+                unit="ratio",
+                description="High-frequency tail damping",
+            ),
         ] = 0.5,
         wet_level: Annotated[
-            float | None, Param(min=0.0, max=1.0, unit="ratio", description="Wet reverb signal level")
+            float | None,
+            Param(
+                min=0.0, max=1.0, unit="ratio", description="Wet reverb signal level"
+            ),
         ] = None,
         dry_level: Annotated[
-            float | None, Param(min=0.0, max=1.0, unit="ratio", description="Dry pass-through signal level")
+            float | None,
+            Param(
+                min=0.0,
+                max=1.0,
+                unit="ratio",
+                description="Dry pass-through signal level",
+            ),
         ] = None,
         width: Annotated[
-            float, Param(min=0.0, max=1.0, unit="ratio", description="Stereo reverb width")
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Stereo reverb width"),
         ] = 1.0,
         *,
         mix: Annotated[
-            float | None, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet reverb mix")
+            float | None,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet reverb mix"),
         ] = None,
     ) -> FXChain:
         """Apply a Pedalboard algorithmic Freeverb stereo reverb."""
@@ -1748,11 +1887,19 @@ class FXChain:
             eff_wet = m
             eff_dry = 1.0 - m
         else:
-            eff_wet = 0.25 if wet_level is None else validate_range(
-                "wet_level", wet_level, min_value=0.0, max_value=1.0
+            eff_wet = (
+                0.25
+                if wet_level is None
+                else validate_range(
+                    "wet_level", wet_level, min_value=0.0, max_value=1.0
+                )
             )
-            eff_dry = 0.85 if dry_level is None else validate_range(
-                "dry_level", dry_level, min_value=0.0, max_value=1.0
+            eff_dry = (
+                0.85
+                if dry_level is None
+                else validate_range(
+                    "dry_level", dry_level, min_value=0.0, max_value=1.0
+                )
             )
         return self.add_plugin(
             Reverb(
@@ -1767,7 +1914,11 @@ class FXChain:
     def distortion(
         self,
         drive_db: Annotated[
-            float, Param(unit="dB", description="Input drive gain into hyperbolic tangent waveshaper")
+            float,
+            Param(
+                unit="dB",
+                description="Input drive gain into hyperbolic tangent waveshaper",
+            ),
         ] = 12.0,
     ) -> FXChain:
         """Apply Pedalboard tanh waveshaping distortion."""
@@ -1781,13 +1932,18 @@ class FXChain:
         ] = 0.0,
     ) -> FXChain:
         """Apply linear Pedalboard output gain in decibels."""
-        gain_db = validate_db("gain_db", gain_db, min_db=MIN_GAIN_DB, max_db=MAX_GAIN_DB)
+        gain_db = validate_db(
+            "gain_db", gain_db, min_db=MIN_GAIN_DB, max_db=MAX_GAIN_DB
+        )
         return self.add_plugin(Gain(gain_db=gain_db))
 
     def pitch_shift(
         self,
         semitones: Annotated[
-            float, Param(min=-72.0, max=72.0, unit="semitones", description="Pitch shift amount")
+            float,
+            Param(
+                min=-72.0, max=72.0, unit="semitones", description="Pitch shift amount"
+            ),
         ] = 0.0,
     ) -> FXChain:
         """Shift audio pitch in semitones via Pedalboard PitchShift."""
@@ -1799,29 +1955,54 @@ class FXChain:
     def de_esser(
         self,
         freq_hz: Annotated[
-            float, Param(min=2000.0, max=10000.0, unit="Hz", description="Sibilance band split frequency")
+            float,
+            Param(
+                min=2000.0,
+                max=10000.0,
+                unit="Hz",
+                description="Sibilance band split frequency",
+            ),
         ] = 6500.0,
         threshold_db: Annotated[
-            float, Param(min=-60.0, max=0.0, unit="dB", description="De-esser detection threshold")
+            float,
+            Param(
+                min=-60.0,
+                max=0.0,
+                unit="dB",
+                description="De-esser detection threshold",
+            ),
         ] = -24.0,
         ratio: Annotated[
-            float, Param(min=1.0, max=20.0, unit="ratio", description="Sibilance attenuation ratio")
+            float,
+            Param(
+                min=1.0,
+                max=20.0,
+                unit="ratio",
+                description="Sibilance attenuation ratio",
+            ),
         ] = 6.0,
         attack_ms: Annotated[
-            float, Param(min=0.1, max=50.0, unit="ms", description="De-esser attack time")
+            float,
+            Param(min=0.1, max=50.0, unit="ms", description="De-esser attack time"),
         ] = 2.0,
         release_ms: Annotated[
-            float, Param(min=5.0, max=500.0, unit="ms", description="De-esser release time")
+            float,
+            Param(min=5.0, max=500.0, unit="ms", description="De-esser release time"),
         ] = 40.0,
     ) -> FXChain:
         """Split-band Faust de-esser attenuating sibilance while preserving low/mid body."""
         freq_hz = validate_hz("freq_hz", freq_hz)
         threshold_db = validate_db(
-            "threshold_db", threshold_db, min_db=MIN_THRESHOLD_DB, max_db=MAX_THRESHOLD_DB
+            "threshold_db",
+            threshold_db,
+            min_db=MIN_THRESHOLD_DB,
+            max_db=MAX_THRESHOLD_DB,
         )
         ratio = validate_ratio("ratio", ratio)
         attack_ms = validate_time("attack_ms", attack_ms, allow_zero=False, unit="ms")
-        release_ms = validate_time("release_ms", release_ms, allow_zero=False, unit="ms")
+        release_ms = validate_time(
+            "release_ms", release_ms, allow_zero=False, unit="ms"
+        )
         return self.add_stage(
             lambda b: _run_faust_de_esser(
                 b,
@@ -1837,20 +2018,44 @@ class FXChain:
         self,
         preset: str = "concert_hall",
         *,
-        wet: Annotated[float | None, Param(min=0.0, unit="ratio", description="Wet reverb send level")] = None,
-        dry: Annotated[float | None, Param(min=0.0, unit="ratio", description="Dry signal level")] = None,
-        mix: Annotated[float | None, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix blend")] = None,
+        wet: Annotated[
+            float | None,
+            Param(min=0.0, unit="ratio", description="Wet reverb send level"),
+        ] = None,
+        dry: Annotated[
+            float | None, Param(min=0.0, unit="ratio", description="Dry signal level")
+        ] = None,
+        mix: Annotated[
+            float | None,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix blend"),
+        ] = None,
         rt60_sec: Annotated[
-            float | None, Param(min=0.05, unit="s", description="Optional reverb decay time (RT60)")
+            float | None,
+            Param(min=0.05, unit="s", description="Optional reverb decay time (RT60)"),
         ] = None,
         pre_delay_ms: Annotated[
-            float | None, Param(min=0.0, unit="ms", description="Optional pre-delay before wet onset")
+            float | None,
+            Param(
+                min=0.0, unit="ms", description="Optional pre-delay before wet onset"
+            ),
         ] = None,
         hp_hz: Annotated[
-            float, Param(min=20.0, max=21600.0, unit="Hz", description="Wet-return high-pass frequency")
+            float,
+            Param(
+                min=20.0,
+                max=21600.0,
+                unit="Hz",
+                description="Wet-return high-pass frequency",
+            ),
         ] = 250.0,
         lp_hz: Annotated[
-            float, Param(min=20.0, max=21600.0, unit="Hz", description="Wet-return low-pass frequency")
+            float,
+            Param(
+                min=20.0,
+                max=21600.0,
+                unit="Hz",
+                description="Wet-return low-pass frequency",
+            ),
         ] = 7500.0,
         ir_path: str | Path | None = None,
         ir_name: str | None = None,
@@ -1874,11 +2079,15 @@ class FXChain:
         if rt60_sec is not None:
             rt60_sec = validate_time("rt60_sec", rt60_sec, allow_zero=False, unit="s")
         if pre_delay_ms is not None:
-            pre_delay_ms = validate_time("pre_delay_ms", pre_delay_ms, allow_zero=True, unit="ms")
+            pre_delay_ms = validate_time(
+                "pre_delay_ms", pre_delay_ms, allow_zero=True, unit="ms"
+            )
         if tail_sec is not None:
             val = float(tail_sec)
             if not np.isfinite(val) or val < 0.0:
-                raise ValueError(f"tail_sec must be a non-negative finite duration in seconds; got {tail_sec}")
+                raise ValueError(
+                    f"tail_sec must be a non-negative finite duration in seconds; got {tail_sec}"
+                )
         validate_convolution_reverb_params(
             preset=preset,
             rt60_sec=rt60_sec,
@@ -1910,7 +2119,13 @@ class FXChain:
     def mono_below(
         self,
         cutoff_hz: Annotated[
-            float, Param(min=30.0, max=500.0, unit="Hz", description="Frequency below which stereo is collapsed to mono")
+            float,
+            Param(
+                min=30.0,
+                max=500.0,
+                unit="Hz",
+                description="Frequency below which stereo is collapsed to mono",
+            ),
         ] = 120.0,
     ) -> FXChain:
         """Collapse low frequencies below `cutoff_hz` to mono for tight sub phase coherence."""
@@ -1920,7 +2135,12 @@ class FXChain:
     def stereo_width(
         self,
         width: Annotated[
-            float, Param(min=0.0, unit="ratio", description="Mid/Side stereo width (0.0=mono, 1.0=original)")
+            float,
+            Param(
+                min=0.0,
+                unit="ratio",
+                description="Mid/Side stereo width (0.0=mono, 1.0=original)",
+            ),
         ] = 1.2,
         *,
         mono_below_hz: float | None = None,
@@ -2092,15 +2312,25 @@ class FXChain:
 
     def saturate(
         self,
-        drive_db: Annotated[float, Param(unit="dB", description="Saturation drive gain")] = 6.0,
-        mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet saturation mix")] = 0.35,
-        oversample: Annotated[int, Param(min=1, max=8, unit="x", description="Nonlinear oversampling factor")] = 4,
+        drive_db: Annotated[
+            float, Param(unit="dB", description="Saturation drive gain")
+        ] = 6.0,
+        mix: Annotated[
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet saturation mix"),
+        ] = 0.35,
+        oversample: Annotated[
+            int,
+            Param(min=1, max=8, unit="x", description="Nonlinear oversampling factor"),
+        ] = 4,
     ) -> FXChain:
         """Warm analog soft-clipping saturation with dry/wet blend."""
         drive_db = validate_drive_db("drive_db", drive_db)
         mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
         return self.add_stage(
-            lambda b: analog_saturate(b, drive_db=drive_db, mix=mix, oversample=oversample)
+            lambda b: analog_saturate(
+                b, drive_db=drive_db, mix=mix, oversample=oversample
+            )
         )
 
     def ping_pong_delay(
@@ -2109,20 +2339,41 @@ class FXChain:
             float, Param(min=0.0, unit="s", description="Delay time per tap")
         ] = 0.375,
         feedback: Annotated[
-            float, Param(min=0.0, max=0.85, unit="ratio", description="Cross-channel feedback amount")
+            float,
+            Param(
+                min=0.0,
+                max=0.85,
+                unit="ratio",
+                description="Cross-channel feedback amount",
+            ),
         ] = 0.32,
         mix: Annotated[
-            float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet delay mix")
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet delay mix"),
         ] = 0.22,
         hp_hz: Annotated[
-            float, Param(min=20.0, max=21600.0, unit="Hz", description="Wet high-pass filter frequency")
+            float,
+            Param(
+                min=20.0,
+                max=21600.0,
+                unit="Hz",
+                description="Wet high-pass filter frequency",
+            ),
         ] = 300.0,
         lp_hz: Annotated[
-            float, Param(min=20.0, max=21600.0, unit="Hz", description="Wet low-pass filter frequency")
+            float,
+            Param(
+                min=20.0,
+                max=21600.0,
+                unit="Hz",
+                description="Wet low-pass filter frequency",
+            ),
         ] = 5500.0,
     ) -> FXChain:
         """Filtered stereo ping-pong delay."""
-        delay_seconds = validate_time("delay_seconds", delay_seconds, allow_zero=False, unit="s")
+        delay_seconds = validate_time(
+            "delay_seconds", delay_seconds, allow_zero=False, unit="s"
+        )
         feedback = validate_range("feedback", feedback, min_value=0.0, max_value=1.0)
         mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
         hp_hz = validate_hz("hp_hz", hp_hz, allow_zero=True)
@@ -2141,19 +2392,27 @@ class FXChain:
     def tempo_delay(
         self,
         note: str = "8n.",
-        bpm: Annotated[float, Param(min=1.0, unit="BPM", description="Tempo in beats per minute")] = 120.0,
+        bpm: Annotated[
+            float, Param(min=1.0, unit="BPM", description="Tempo in beats per minute")
+        ] = 120.0,
         *,
         feedback: Annotated[
-            float, Param(min=0.0, max=0.85, unit="ratio", description="Delay feedback amount")
+            float,
+            Param(min=0.0, max=0.85, unit="ratio", description="Delay feedback amount"),
         ] = 0.35,
         ping_pong: bool = True,
-        mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet delay mix")] = 0.25,
+        mix: Annotated[
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet delay mix"),
+        ] = 0.25,
     ) -> FXChain:
         """Tempo-synced delay using vibewhl note notation (`'8n.'`, `'16n'`, `'4n'`)."""
         sec = _ext_fx.note_value_to_seconds(note, bpm)
         if ping_pong:
             return self.add_stage(
-                lambda b: ping_pong_delay(b, delay_seconds=sec, feedback=feedback, mix=mix),
+                lambda b: ping_pong_delay(
+                    b, delay_seconds=sec, feedback=feedback, mix=mix
+                ),
                 name="tempo_delay",
             )
         return self.add_plugin(
@@ -2163,21 +2422,37 @@ class FXChain:
 
     def eq3(
         self,
-        low_db: Annotated[float, Param(unit="dB", description="Low band shelf gain")] = 0.0,
-        mid_db: Annotated[float, Param(unit="dB", description="Mid band peaking gain")] = 0.0,
-        high_db: Annotated[float, Param(unit="dB", description="High band shelf gain")] = 0.0,
+        low_db: Annotated[
+            float, Param(unit="dB", description="Low band shelf gain")
+        ] = 0.0,
+        mid_db: Annotated[
+            float, Param(unit="dB", description="Mid band peaking gain")
+        ] = 0.0,
+        high_db: Annotated[
+            float, Param(unit="dB", description="High band shelf gain")
+        ] = 0.0,
         *,
-        low_hz: Annotated[float, Param(min=20.0, unit="Hz", description="Low-band crossover frequency")] = 250.0,
-        high_hz: Annotated[float, Param(min=100.0, unit="Hz", description="High-band crossover frequency")] = 3500.0,
+        low_hz: Annotated[
+            float,
+            Param(min=20.0, unit="Hz", description="Low-band crossover frequency"),
+        ] = 250.0,
+        high_hz: Annotated[
+            float,
+            Param(min=100.0, unit="Hz", description="High-band crossover frequency"),
+        ] = 3500.0,
     ) -> FXChain:
         """3-band EQ with adjustable crossover points (vibewhl `eq` / crossover EQ)."""
         low_hz_f = float(low_hz)
         high_hz_f = float(high_hz)
         mid_hz = float(np.sqrt(max(20.0, low_hz_f) * max(100.0, high_hz_f)))
         board = [
-            LowShelfFilter(cutoff_frequency_hz=low_hz_f, gain_db=float(low_db), q=0.707),
+            LowShelfFilter(
+                cutoff_frequency_hz=low_hz_f, gain_db=float(low_db), q=0.707
+            ),
             PeakFilter(cutoff_frequency_hz=mid_hz, gain_db=float(mid_db), q=0.7),
-            HighShelfFilter(cutoff_frequency_hz=high_hz_f, gain_db=float(high_db), q=0.707),
+            HighShelfFilter(
+                cutoff_frequency_hz=high_hz_f, gain_db=float(high_db), q=0.707
+            ),
         ]
 
         def _run_eq3(buf: AudioBuffer) -> AudioBuffer:
@@ -2194,13 +2469,20 @@ class FXChain:
             float, Param(min=0.0, unit="Hz", description="Phaser LFO modulation rate")
         ] = 0.5,
         depth: Annotated[
-            float, Param(min=0.0, max=1.0, unit="ratio", description="Phaser modulation depth")
+            float,
+            Param(
+                min=0.0, max=1.0, unit="ratio", description="Phaser modulation depth"
+            ),
         ] = 0.6,
         feedback: Annotated[
-            float, Param(min=-1.0, max=1.0, unit="ratio", description="Phaser feedback resonance")
+            float,
+            Param(
+                min=-1.0, max=1.0, unit="ratio", description="Phaser feedback resonance"
+            ),
         ] = 0.35,
         mix: Annotated[
-            float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet phaser mix")
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet phaser mix"),
         ] = 0.5,
     ) -> FXChain:
         """Sweeping notch phaser (vibewhl `phaser`)."""
@@ -2208,28 +2490,40 @@ class FXChain:
         depth = validate_range("depth", depth, min_value=0.0, max_value=1.0)
         feedback = validate_range("feedback", feedback, min_value=-1.0, max_value=1.0)
         mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
-        return self.add_plugin(Phaser(rate_hz=rate_hz, depth=depth, feedback=feedback, mix=mix))
+        return self.add_plugin(
+            Phaser(rate_hz=rate_hz, depth=depth, feedback=feedback, mix=mix)
+        )
 
     def bitcrusher(
         self,
         bits: Annotated[
-            float, Param(min=1.0, max=16.0, unit="bits", description="Quantization bit depth")
+            float,
+            Param(min=1.0, max=16.0, unit="bits", description="Quantization bit depth"),
         ] = 8.0,
         sample_rate_div: Annotated[
             int, Param(min=1, unit="x", description="Sample-and-hold decimation factor")
         ] = 1,
-        mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix")] = 0.5,
+        mix: Annotated[
+            float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix")
+        ] = 0.5,
     ) -> FXChain:
         """Bit-depth and sample-rate crusher (vibewhl `bitcrusher` / bitcrush)."""
         return self.add_stage(
-            lambda b: _ext_fx.bitcrusher(b, bits=bits, sample_rate_div=sample_rate_div, mix=mix)
+            lambda b: _ext_fx.bitcrusher(
+                b, bits=bits, sample_rate_div=sample_rate_div, mix=mix
+            )
         )
 
     def tremolo(
         self,
-        rate_hz: Annotated[float, Param(min=0.0, unit="Hz", description="Tremolo LFO rate")] = 4.0,
+        rate_hz: Annotated[
+            float, Param(min=0.0, unit="Hz", description="Tremolo LFO rate")
+        ] = 4.0,
         depth: Annotated[
-            float, Param(min=0.0, max=1.0, unit="ratio", description="Amplitude modulation depth")
+            float,
+            Param(
+                min=0.0, max=1.0, unit="ratio", description="Amplitude modulation depth"
+            ),
         ] = 0.5,
         stereo_phase_deg: Annotated[
             float, Param(unit="deg", description="L/R LFO phase offset in degrees")
@@ -2244,13 +2538,25 @@ class FXChain:
 
     def flanger(
         self,
-        rate_hz: Annotated[float, Param(min=0.0, unit="Hz", description="Flanger LFO rate")] = 0.4,
-        depth_ms: Annotated[float, Param(min=0.0, unit="ms", description="Delay sweep depth")] = 3.0,
-        delay_ms: Annotated[float, Param(min=0.0, unit="ms", description="Base comb delay time")] = 2.0,
+        rate_hz: Annotated[
+            float, Param(min=0.0, unit="Hz", description="Flanger LFO rate")
+        ] = 0.4,
+        depth_ms: Annotated[
+            float, Param(min=0.0, unit="ms", description="Delay sweep depth")
+        ] = 3.0,
+        delay_ms: Annotated[
+            float, Param(min=0.0, unit="ms", description="Base comb delay time")
+        ] = 2.0,
         feedback: Annotated[
-            float, Param(min=-0.85, max=0.85, unit="ratio", description="Comb feedback amount")
+            float,
+            Param(
+                min=-0.85, max=0.85, unit="ratio", description="Comb feedback amount"
+            ),
         ] = 0.35,
-        mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet flanger mix")] = 0.5,
+        mix: Annotated[
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet flanger mix"),
+        ] = 0.5,
     ) -> FXChain:
         """Stereo flanger (stereo flanger)."""
         return self.add_stage(
@@ -2266,24 +2572,51 @@ class FXChain:
 
     def lofi(
         self,
-        wow: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Tape pitch-wobble depth")] = 0.35,
-        tone: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Low-pass brightness control")] = 0.45,
-        noise: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Vinyl hiss/crackle amount")] = 0.15,
-        mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet lofi mix")] = 1.0,
+        wow: Annotated[
+            float,
+            Param(
+                min=0.0, max=1.0, unit="ratio", description="Tape pitch-wobble depth"
+            ),
+        ] = 0.35,
+        tone: Annotated[
+            float,
+            Param(
+                min=0.0,
+                max=1.0,
+                unit="ratio",
+                description="Low-pass brightness control",
+            ),
+        ] = 0.45,
+        noise: Annotated[
+            float,
+            Param(
+                min=0.0, max=1.0, unit="ratio", description="Vinyl hiss/crackle amount"
+            ),
+        ] = 0.15,
+        mix: Annotated[
+            float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet lofi mix")
+        ] = 1.0,
         seed: int = 1337,
     ) -> FXChain:
         """Vintage tape wobble + band-limiting + vinyl noise (vibewhl `lofi`)."""
         return self.add_stage(
-            lambda b: _ext_fx.lofi(b, wow=wow, tone=tone, noise=noise, mix=mix, seed=seed)
+            lambda b: _ext_fx.lofi(
+                b, wow=wow, tone=tone, noise=noise, mix=mix, seed=seed
+            )
         )
 
     def resonant_filter(
         self,
         mode: Literal["lowpass", "highpass", "bandpass"] = "lowpass",
         cutoff_hz: Annotated[
-            float, Param(min=25.0, max=21600.0, unit="Hz", description="Filter cutoff frequency")
+            float,
+            Param(
+                min=25.0, max=21600.0, unit="Hz", description="Filter cutoff frequency"
+            ),
         ] = 1200.0,
-        q: Annotated[float, Param(min=0.1, max=18.0, unit="Q", description="Filter resonance Q")] = 1.5,
+        q: Annotated[
+            float, Param(min=0.1, max=18.0, unit="Q", description="Filter resonance Q")
+        ] = 1.5,
     ) -> FXChain:
         """Resonant LP/HP/BP filter (vibewhl `filter` / dual filter)."""
         _ext_fx.validate_resonant_filter_params(mode=mode, cutoff_hz=cutoff_hz, q=q)
@@ -2294,22 +2627,41 @@ class FXChain:
     def bass_booster(
         self,
         freq_hz: Annotated[
-            float, Param(min=30.0, max=400.0, unit="Hz", description="Low-band cutoff frequency")
+            float,
+            Param(
+                min=30.0, max=400.0, unit="Hz", description="Low-band cutoff frequency"
+            ),
         ] = 100.0,
-        gain_db: Annotated[float, Param(unit="dB", description="Low-band boost gain")] = 6.0,
-        ratio: Annotated[float, Param(min=0.0, unit="ratio", description="Harmonic saturation ratio")] = 2.0,
+        gain_db: Annotated[
+            float, Param(unit="dB", description="Low-band boost gain")
+        ] = 6.0,
+        ratio: Annotated[
+            float, Param(min=0.0, unit="ratio", description="Harmonic saturation ratio")
+        ] = 2.0,
     ) -> FXChain:
         """Low-band harmonic bass booster (bass booster)."""
         return self.add_stage(
-            lambda b: _ext_fx.bass_booster(b, freq_hz=freq_hz, gain_db=gain_db, ratio=ratio)
+            lambda b: _ext_fx.bass_booster(
+                b, freq_hz=freq_hz, gain_db=gain_db, ratio=ratio
+            )
         )
 
     def waveshaper(
         self,
-        drive: Annotated[float, Param(min=0.0, max=2.0, unit="ratio", description="Waveshaper drive amount")] = 0.5,
+        drive: Annotated[
+            float,
+            Param(
+                min=0.0, max=2.0, unit="ratio", description="Waveshaper drive amount"
+            ),
+        ] = 0.5,
         mode: Literal["tanh", "fold", "hard", "asym"] = "tanh",
-        mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix")] = 1.0,
-        oversample: Annotated[int, Param(min=1, max=8, unit="x", description="Nonlinear oversampling factor")] = 4,
+        mix: Annotated[
+            float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix")
+        ] = 1.0,
+        oversample: Annotated[
+            int,
+            Param(min=1, max=8, unit="x", description="Nonlinear oversampling factor"),
+        ] = 4,
     ) -> FXChain:
         """Non-linear waveshaper distortion (waveshaper)."""
         _ext_fx.validate_waveshaper_params(mode=mode)
@@ -2322,11 +2674,24 @@ class FXChain:
     def slew_distortion(
         self,
         max_slew: Annotated[
-            float, Param(min=0.002, max=2.0, unit="amplitude/sample", description="Maximum sample-to-sample delta")
+            float,
+            Param(
+                min=0.002,
+                max=2.0,
+                unit="amplitude/sample",
+                description="Maximum sample-to-sample delta",
+            ),
         ] = 0.15,
-        drive: Annotated[float, Param(min=0.0, unit="ratio", description="Input drive multiplier")] = 1.5,
-        mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix")] = 1.0,
-        oversample: Annotated[int, Param(min=1, max=8, unit="x", description="Nonlinear oversampling factor")] = 4,
+        drive: Annotated[
+            float, Param(min=0.0, unit="ratio", description="Input drive multiplier")
+        ] = 1.5,
+        mix: Annotated[
+            float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix")
+        ] = 1.0,
+        oversample: Annotated[
+            int,
+            Param(min=1, max=8, unit="x", description="Nonlinear oversampling factor"),
+        ] = 4,
     ) -> FXChain:
         """Slew-rate limiter distortion (slew distortion)."""
         return self.add_stage(
@@ -2337,19 +2702,46 @@ class FXChain:
 
     def lomm(
         self,
-        depth: Annotated[float | None, Param(min=0.0, max=1.0, unit="ratio", description="Multiband OTT depth")] = None,
-        low_hz: Annotated[float, Param(min=50.0, max=800.0, unit="Hz", description="Low-mid crossover frequency")] = 200.0,
+        depth: Annotated[
+            float | None,
+            Param(min=0.0, max=1.0, unit="ratio", description="Multiband OTT depth"),
+        ] = None,
+        low_hz: Annotated[
+            float,
+            Param(
+                min=50.0,
+                max=800.0,
+                unit="Hz",
+                description="Low-mid crossover frequency",
+            ),
+        ] = 200.0,
         high_hz: Annotated[
-            float, Param(min=100.0, max=12000.0, unit="Hz", description="Mid-high crossover frequency")
+            float,
+            Param(
+                min=100.0,
+                max=12000.0,
+                unit="Hz",
+                description="Mid-high crossover frequency",
+            ),
         ] = 2500.0,
-        up_ratio: Annotated[float, Param(min=1.0, unit="ratio", description="Upward compression ratio")] = 4.0,
-        down_ratio: Annotated[float, Param(min=1.0, unit="ratio", description="Downward compression ratio")] = 4.0,
+        up_ratio: Annotated[
+            float, Param(min=1.0, unit="ratio", description="Upward compression ratio")
+        ] = 4.0,
+        down_ratio: Annotated[
+            float,
+            Param(min=1.0, unit="ratio", description="Downward compression ratio"),
+        ] = 4.0,
         *,
-        mix: Annotated[float | None, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet OTT mix")] = None,
+        mix: Annotated[
+            float | None,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet OTT mix"),
+        ] = None,
     ) -> FXChain:
         """upward/downward 3-band upward/downward multiband dynamics (multiband dynamics)."""
         if mix is not None and depth is not None:
-            raise ValueError("FXChain.lomm: cannot specify both 'mix' and legacy 'depth' parameters")
+            raise ValueError(
+                "FXChain.lomm: cannot specify both 'mix' and legacy 'depth' parameters"
+            )
         return self.add_stage(
             lambda b: _ext_fx.lomm(
                 b,
@@ -2365,14 +2757,31 @@ class FXChain:
     def dispersion(
         self,
         freq_hz: Annotated[
-            float, Param(min=40.0, max=21600.0, unit="Hz", description="Allpass center frequency")
+            float,
+            Param(
+                min=40.0, max=21600.0, unit="Hz", description="Allpass center frequency"
+            ),
         ] = 800.0,
-        stages: Annotated[int, Param(min=1, unit="stages", description="Number of cascaded allpass stages")] = 8,
+        stages: Annotated[
+            int,
+            Param(
+                min=1, unit="stages", description="Number of cascaded allpass stages"
+            ),
+        ] = 8,
         amount: Annotated[
-            float | None, Param(min=0.0, max=0.99, unit="ratio", description="Allpass feedback/dispersion amount")
+            float | None,
+            Param(
+                min=0.0,
+                max=0.99,
+                unit="ratio",
+                description="Allpass feedback/dispersion amount",
+            ),
         ] = None,
         *,
-        mix: Annotated[float | None, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix")] = None,
+        mix: Annotated[
+            float | None,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix"),
+        ] = None,
     ) -> FXChain:
         """Cascaded allpass phase disperser (allpass dispersion)."""
         if mix is not None and amount is not None:
@@ -2380,13 +2789,19 @@ class FXChain:
                 "FXChain.dispersion: cannot specify both 'mix' and legacy 'amount' parameters"
             )
         return self.add_stage(
-            lambda b: _ext_fx.dispersion(b, freq_hz=freq_hz, stages=stages, amount=amount, mix=mix)
+            lambda b: _ext_fx.dispersion(
+                b, freq_hz=freq_hz, stages=stages, amount=amount, mix=mix
+            )
         )
 
     def frequency_shifter(
         self,
-        shift_hz: Annotated[float, Param(unit="Hz", description="Linear frequency shift in Hz")] = 5.0,
-        mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix")] = 0.5,
+        shift_hz: Annotated[
+            float, Param(unit="Hz", description="Linear frequency shift in Hz")
+        ] = 5.0,
+        mix: Annotated[
+            float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix")
+        ] = 0.5,
     ) -> FXChain:
         """Single-sideband Hilbert frequency shifter (SSB frequency shifter)."""
         return self.add_stage(
@@ -2395,10 +2810,18 @@ class FXChain:
 
     def stereo_matrix(
         self,
-        ll: Annotated[float, Param(unit="gain", description="Left-to-left routing gain")] = 1.0,
-        lr: Annotated[float, Param(unit="gain", description="Right-to-left routing gain")] = 0.0,
-        rl: Annotated[float, Param(unit="gain", description="Left-to-right routing gain")] = 0.0,
-        rr: Annotated[float, Param(unit="gain", description="Right-to-right routing gain")] = 1.0,
+        ll: Annotated[
+            float, Param(unit="gain", description="Left-to-left routing gain")
+        ] = 1.0,
+        lr: Annotated[
+            float, Param(unit="gain", description="Right-to-left routing gain")
+        ] = 0.0,
+        rl: Annotated[
+            float, Param(unit="gain", description="Left-to-right routing gain")
+        ] = 0.0,
+        rr: Annotated[
+            float, Param(unit="gain", description="Right-to-right routing gain")
+        ] = 1.0,
     ) -> FXChain:
         """2x2 stereo channel routing matrix (stereo matrix)."""
         return self.add_stage(
@@ -2409,7 +2832,9 @@ class FXChain:
         self,
         taps_ms: Sequence[float] = (120.0, 240.0, 360.0),
         gains: Sequence[float] = (0.5, 0.35, 0.2),
-        mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet echo mix")] = 0.3,
+        mix: Annotated[
+            float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet echo mix")
+        ] = 0.3,
     ) -> FXChain:
         """Multi-tap stereo delay (multitap echo)."""
         return self.add_stage(
@@ -2419,11 +2844,24 @@ class FXChain:
     def auto_pan(
         self,
         *,
-        bpm: Annotated[float | None, Param(min=1.0, unit="BPM", description="Optional tempo for note-synced pan")] = None,
+        bpm: Annotated[
+            float | None,
+            Param(
+                min=1.0, unit="BPM", description="Optional tempo for note-synced pan"
+            ),
+        ] = None,
         note: str = "2n",
-        rate_hz: Annotated[float | None, Param(min=0.0, unit="Hz", description="Optional free-running LFO rate")] = None,
-        depth: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Stereo panning depth")] = 0.85,
-        phase_deg: Annotated[float, Param(unit="deg", description="Initial LFO phase in degrees")] = 0.0,
+        rate_hz: Annotated[
+            float | None,
+            Param(min=0.0, unit="Hz", description="Optional free-running LFO rate"),
+        ] = None,
+        depth: Annotated[
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Stereo panning depth"),
+        ] = 0.85,
+        phase_deg: Annotated[
+            float, Param(unit="deg", description="Initial LFO phase in degrees")
+        ] = 0.0,
     ) -> FXChain:
         """Tempo-synced stereo pendulum auto-panner."""
         if rate_hz is None:
@@ -2439,15 +2877,38 @@ class FXChain:
     def tape_stop(
         self,
         *,
-        start_sec: Annotated[float | None, Param(min=0.0, unit="s", description="Brake start time in seconds")] = None,
-        duration_sec: Annotated[float | None, Param(min=0.0, unit="s", description="Brake duration in seconds")] = None,
-        start_beat: Annotated[float | None, Param(min=0.0, unit="beats", description="Brake start time in beats")] = None,
-        duration_beats: Annotated[float | None, Param(min=0.0, unit="beats", description="Brake duration in beats")] = None,
+        start_sec: Annotated[
+            float | None,
+            Param(min=0.0, unit="s", description="Brake start time in seconds"),
+        ] = None,
+        duration_sec: Annotated[
+            float | None,
+            Param(min=0.0, unit="s", description="Brake duration in seconds"),
+        ] = None,
+        start_beat: Annotated[
+            float | None,
+            Param(min=0.0, unit="beats", description="Brake start time in beats"),
+        ] = None,
+        duration_beats: Annotated[
+            float | None,
+            Param(min=0.0, unit="beats", description="Brake duration in beats"),
+        ] = None,
         timeline: Timeline | None = None,
-        curve: Annotated[float, Param(min=0.1, unit="exponent", description="Deceleration curve exponent")] = 2.0,
+        curve: Annotated[
+            float,
+            Param(min=0.1, unit="exponent", description="Deceleration curve exponent"),
+        ] = 2.0,
         mute_after: bool = False,
-        silence_after_beats: Annotated[float, Param(min=0.0, unit="beats", description="Silence gap after brake in beats")] = 0.0,
-        silence_after_sec: Annotated[float, Param(min=0.0, unit="s", description="Silence gap after brake in seconds")] = 0.0,
+        silence_after_beats: Annotated[
+            float,
+            Param(
+                min=0.0, unit="beats", description="Silence gap after brake in beats"
+            ),
+        ] = 0.0,
+        silence_after_sec: Annotated[
+            float,
+            Param(min=0.0, unit="s", description="Silence gap after brake in seconds"),
+        ] = 0.0,
     ) -> FXChain:
         """Vinyl brake / tape power-off pitch-down halt."""
         _ext_fx.validate_tape_stop_params(
@@ -2478,14 +2939,34 @@ class FXChain:
     def stutter_glitch(
         self,
         *,
-        start_beat: Annotated[float, Param(min=0.0, unit="beats", description="Stutter window start beat")],
-        duration_beats: Annotated[float, Param(min=0.0, unit="beats", description="Stutter window duration in beats")],
+        start_beat: Annotated[
+            float, Param(min=0.0, unit="beats", description="Stutter window start beat")
+        ],
+        duration_beats: Annotated[
+            float,
+            Param(
+                min=0.0, unit="beats", description="Stutter window duration in beats"
+            ),
+        ],
         timeline: Timeline,
         slice_note: str = "16n",
         accelerate: bool = False,
-        bits: Annotated[float, Param(min=1.0, max=16.0, unit="bits", description="Bitcrush quantization depth")] = 6.0,
-        sample_rate_div: Annotated[int, Param(min=1, unit="x", description="Sample-rate decimation factor")] = 4,
-        mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet stutter mix")] = 1.0,
+        bits: Annotated[
+            float,
+            Param(
+                min=1.0,
+                max=16.0,
+                unit="bits",
+                description="Bitcrush quantization depth",
+            ),
+        ] = 6.0,
+        sample_rate_div: Annotated[
+            int, Param(min=1, unit="x", description="Sample-rate decimation factor")
+        ] = 4,
+        mix: Annotated[
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet stutter mix"),
+        ] = 1.0,
     ) -> FXChain:
         """Glitch / bitcrush stutter fill within a beat window."""
         _ext_fx.note_value_to_seconds(slice_note, timeline.bpm)
@@ -2506,18 +2987,35 @@ class FXChain:
     def trance_gate(
         self,
         *,
-        bpm: Annotated[float, Param(min=1.0, unit="BPM", description="Tempo in beats per minute")],
+        bpm: Annotated[
+            float, Param(min=1.0, unit="BPM", description="Tempo in beats per minute")
+        ],
         note: str = "16n",
-        duty: Annotated[float, Param(min=0.05, max=0.98, unit="ratio", description="Gate open duty cycle")] = 0.55,
-        depth: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Gate attenuation depth")] = 1.0,
-        attack_ms: Annotated[float, Param(min=0.0, unit="ms", description="Gate attack ramp time")] = 1.5,
-        release_ms: Annotated[float, Param(min=0.0, unit="ms", description="Gate release ramp time")] = 3.5,
+        duty: Annotated[
+            float,
+            Param(min=0.05, max=0.98, unit="ratio", description="Gate open duty cycle"),
+        ] = 0.55,
+        depth: Annotated[
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Gate attenuation depth"),
+        ] = 1.0,
+        attack_ms: Annotated[
+            float, Param(min=0.0, unit="ms", description="Gate attack ramp time")
+        ] = 1.5,
+        release_ms: Annotated[
+            float, Param(min=0.0, unit="ms", description="Gate release ramp time")
+        ] = 3.5,
         pattern: Sequence[float] | None = None,
     ) -> FXChain:
         """Tempo-synced rhythmic gate/chopper."""
         bpm = validate_bpm("bpm", bpm)
         duty = validate_range(
-            "duty", duty, min_value=0.0, max_value=1.0, min_inclusive=False, max_inclusive=True
+            "duty",
+            duty,
+            min_value=0.0,
+            max_value=1.0,
+            min_inclusive=False,
+            max_inclusive=True,
         )
         depth = validate_range("depth", depth, min_value=0.0, max_value=1.0)
         attack_ms = validate_time("attack_ms", attack_ms, allow_zero=True, unit="ms")
@@ -2544,9 +3042,15 @@ class FXChain:
         timeline: Timeline,
         high_cutoff_lane: AutomationLane | None = None,
         mix_lane: AutomationLane | None = None,
-        q: Annotated[float, Param(min=0.1, unit="Q", description="Filter resonance Q")] = 1.6,
-        order: Annotated[int, Param(min=1, unit="order", description="Filter cascade order")] = 2,
-        hop: Annotated[int, Param(min=1, unit="samples", description="Coefficient update hop size")] = 512,
+        q: Annotated[
+            float, Param(min=0.1, unit="Q", description="Filter resonance Q")
+        ] = 1.6,
+        order: Annotated[
+            int, Param(min=1, unit="order", description="Filter cascade order")
+        ] = 2,
+        hop: Annotated[
+            int, Param(min=1, unit="samples", description="Coefficient update hop size")
+        ] = 512,
     ) -> FXChain:
         """Click-free time-varying LP/HP/BP filter sweep driven by AutomationLane(s)."""
         _ext_fx.validate_automated_filter_params(mode=mode)
@@ -2567,10 +3071,23 @@ class FXChain:
     def hard_cut(
         self,
         *,
-        cut_sec: Annotated[float | None, Param(min=0.0, unit="s", description="Mute cut point in seconds")] = None,
-        cut_beat: Annotated[float | None, Param(min=0.0, unit="beats", description="Mute cut point in beats")] = None,
+        cut_sec: Annotated[
+            float | None,
+            Param(min=0.0, unit="s", description="Mute cut point in seconds"),
+        ] = None,
+        cut_beat: Annotated[
+            float | None,
+            Param(min=0.0, unit="beats", description="Mute cut point in beats"),
+        ] = None,
         timeline: Timeline | None = None,
-        fade_ms: Annotated[float, Param(min=0.0, unit="ms", description="Fade-out ramp duration before digital silence")] = 15.0,
+        fade_ms: Annotated[
+            float,
+            Param(
+                min=0.0,
+                unit="ms",
+                description="Fade-out ramp duration before digital silence",
+            ),
+        ] = 15.0,
     ) -> FXChain:
         """Abruptly mute audio (including all reverb/delay tails) to exact digital silence (0.0)."""
         _ext_fx.validate_hard_cut_params(
@@ -2581,18 +3098,29 @@ class FXChain:
         )
         return self.add_stage(
             lambda b: _ext_fx.hard_cut(
-                b, cut_sec=cut_sec, cut_beat=cut_beat, timeline=timeline, fade_ms=fade_ms
+                b,
+                cut_sec=cut_sec,
+                cut_beat=cut_beat,
+                timeline=timeline,
+                fade_ms=fade_ms,
             )
         )
 
     def windowed(
         self,
         *,
-        start_beat: Annotated[float, Param(min=0.0, unit="beats", description="Window start beat")],
-        end_beat: Annotated[float, Param(min=0.0, unit="beats", description="Window end beat")],
+        start_beat: Annotated[
+            float, Param(min=0.0, unit="beats", description="Window start beat")
+        ],
+        end_beat: Annotated[
+            float, Param(min=0.0, unit="beats", description="Window end beat")
+        ],
         timeline: Timeline,
         fn: Callable[[AudioBuffer], AudioBuffer],
-        fade_ms: Annotated[float, Param(min=0.0, unit="ms", description="Crossfade duration at window edges")] = 10.0,
+        fade_ms: Annotated[
+            float,
+            Param(min=0.0, unit="ms", description="Crossfade duration at window edges"),
+        ] = 10.0,
     ) -> FXChain:
         """Apply `fn` (an FXChain or callable) only within `[start_beat, end_beat)`."""
         if not callable(fn):
@@ -2611,15 +3139,36 @@ class FXChain:
     def dynamic_eq(
         self,
         freq_hz: Annotated[
-            float, Param(min=30.0, max=21600.0, unit="Hz", description="Target band center frequency")
+            float,
+            Param(
+                min=30.0,
+                max=21600.0,
+                unit="Hz",
+                description="Target band center frequency",
+            ),
         ] = 3200.0,
         *,
-        q: Annotated[float, Param(min=0.25, max=16.0, unit="Q", description="Band filter quality factor")] = 1.4,
-        threshold_db: Annotated[float, Param(unit="dB", description="Band detection threshold")] = -24.0,
-        max_cut_db: Annotated[float, Param(min=0.0, unit="dB", description="Maximum dynamic attenuation")] = 5.0,
-        ratio: Annotated[float, Param(min=1.0, unit="ratio", description="Dynamic attenuation ratio")] = 3.0,
-        attack_ms: Annotated[float, Param(min=0.0, unit="ms", description="Detector attack time")] = 8.0,
-        release_ms: Annotated[float, Param(min=0.0, unit="ms", description="Detector release time")] = 90.0,
+        q: Annotated[
+            float,
+            Param(
+                min=0.25, max=16.0, unit="Q", description="Band filter quality factor"
+            ),
+        ] = 1.4,
+        threshold_db: Annotated[
+            float, Param(unit="dB", description="Band detection threshold")
+        ] = -24.0,
+        max_cut_db: Annotated[
+            float, Param(min=0.0, unit="dB", description="Maximum dynamic attenuation")
+        ] = 5.0,
+        ratio: Annotated[
+            float, Param(min=1.0, unit="ratio", description="Dynamic attenuation ratio")
+        ] = 3.0,
+        attack_ms: Annotated[
+            float, Param(min=0.0, unit="ms", description="Detector attack time")
+        ] = 8.0,
+        release_ms: Annotated[
+            float, Param(min=0.0, unit="ms", description="Detector release time")
+        ] = 90.0,
         trigger: AudioBuffer | None = None,
     ) -> FXChain:
         """Dynamic EQ: attenuates a target band only when `trigger`/input has band energy above `threshold_db`."""
@@ -2651,47 +3200,126 @@ class FXChain:
     def transient_shaper(
         self,
         attack: Annotated[
-            float, Param(min=-1.0, max=1.0, unit="ratio", description="Attack transient boost (>0) or soften (<0)")
+            float,
+            Param(
+                min=-1.0,
+                max=1.0,
+                unit="ratio",
+                description="Attack transient boost (>0) or soften (<0)",
+            ),
         ] = 0.35,
         sustain: Annotated[
-            float, Param(min=-1.0, max=1.0, unit="ratio", description="Sustain tail boost (>0) or tighten (<0)")
+            float,
+            Param(
+                min=-1.0,
+                max=1.0,
+                unit="ratio",
+                description="Sustain tail boost (>0) or tighten (<0)",
+            ),
         ] = 0.0,
         ceiling_db: Annotated[
-            float | None, Param(unit="dBFS", description="Optional output peak guard ceiling")
+            float | None,
+            Param(unit="dBFS", description="Optional output peak guard ceiling"),
         ] = None,
     ) -> FXChain:
         """Level-independent differential-envelope transient shaper."""
         from vibewhl.fx.studio_chains import transient_shaper
 
         return self.add_stage(
-            lambda b: transient_shaper(b, attack=attack, sustain=sustain, ceiling_db=ceiling_db),
+            lambda b: transient_shaper(
+                b, attack=attack, sustain=sustain, ceiling_db=ceiling_db
+            ),
             name="transient_shaper",
         )
 
     def console_strip(
         self,
         *,
-        hpf_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="High-pass filter cutoff")] = 20.0,
-        lpf_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="Low-pass filter cutoff")] = 20000.0,
-        low_db: Annotated[float, Param(unit="dB", description="Low shelf EQ gain")] = 0.0,
-        low_mid_db: Annotated[float, Param(unit="dB", description="Low-mid peaking EQ gain")] = 0.0,
-        high_mid_db: Annotated[float, Param(unit="dB", description="High-mid peaking EQ gain")] = 0.0,
-        high_db: Annotated[float, Param(unit="dB", description="High shelf EQ gain")] = 0.0,
-        low_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="Low shelf frequency")] = 80.0,
-        low_mid_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="Low-mid band frequency")] = 250.0,
-        high_mid_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="High-mid band frequency")] = 2500.0,
-        high_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="High shelf frequency")] = 10000.0,
-        low_mid_q: Annotated[float, Param(min=0.1, unit="Q", description="Low-mid peaking Q")] = 0.9,
-        high_mid_q: Annotated[float, Param(min=0.1, unit="Q", description="High-mid peaking Q")] = 1.1,
-        threshold_db: Annotated[float, Param(unit="dB", description="VCA compressor threshold")] = -18.0,
-        ratio: Annotated[float, Param(min=1.0, unit="ratio", description="VCA compressor ratio")] = 2.0,
-        attack_ms: Annotated[float, Param(min=0.0, unit="ms", description="VCA compressor attack time")] = 10.0,
-        release_ms: Annotated[float, Param(min=0.0, unit="ms", description="VCA compressor release time")] = 100.0,
-        knee_db: Annotated[float, Param(min=0.0, unit="dB", description="Soft-knee width")] = 6.0,
-        makeup_db: Annotated[float, Param(unit="dB", description="Post-compressor makeup gain")] = 0.0,
-        warmth: Annotated[float, Param(min=-1.0, max=1.0, unit="ratio", description="Console harmonic warmth/saturation")] = 0.0,
-        mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet strip mix")] = 1.0,
-        oversample: Annotated[int, Param(min=1, max=8, unit="x", description="Nonlinear oversampling factor")] = 4,
+        hpf_hz: Annotated[
+            float,
+            Param(
+                min=20.0, max=21600.0, unit="Hz", description="High-pass filter cutoff"
+            ),
+        ] = 20.0,
+        lpf_hz: Annotated[
+            float,
+            Param(
+                min=20.0, max=21600.0, unit="Hz", description="Low-pass filter cutoff"
+            ),
+        ] = 20000.0,
+        low_db: Annotated[
+            float, Param(unit="dB", description="Low shelf EQ gain")
+        ] = 0.0,
+        low_mid_db: Annotated[
+            float, Param(unit="dB", description="Low-mid peaking EQ gain")
+        ] = 0.0,
+        high_mid_db: Annotated[
+            float, Param(unit="dB", description="High-mid peaking EQ gain")
+        ] = 0.0,
+        high_db: Annotated[
+            float, Param(unit="dB", description="High shelf EQ gain")
+        ] = 0.0,
+        low_hz: Annotated[
+            float,
+            Param(min=20.0, max=21600.0, unit="Hz", description="Low shelf frequency"),
+        ] = 80.0,
+        low_mid_hz: Annotated[
+            float,
+            Param(
+                min=20.0, max=21600.0, unit="Hz", description="Low-mid band frequency"
+            ),
+        ] = 250.0,
+        high_mid_hz: Annotated[
+            float,
+            Param(
+                min=20.0, max=21600.0, unit="Hz", description="High-mid band frequency"
+            ),
+        ] = 2500.0,
+        high_hz: Annotated[
+            float,
+            Param(min=20.0, max=21600.0, unit="Hz", description="High shelf frequency"),
+        ] = 10000.0,
+        low_mid_q: Annotated[
+            float, Param(min=0.1, unit="Q", description="Low-mid peaking Q")
+        ] = 0.9,
+        high_mid_q: Annotated[
+            float, Param(min=0.1, unit="Q", description="High-mid peaking Q")
+        ] = 1.1,
+        threshold_db: Annotated[
+            float, Param(unit="dB", description="VCA compressor threshold")
+        ] = -18.0,
+        ratio: Annotated[
+            float, Param(min=1.0, unit="ratio", description="VCA compressor ratio")
+        ] = 2.0,
+        attack_ms: Annotated[
+            float, Param(min=0.0, unit="ms", description="VCA compressor attack time")
+        ] = 10.0,
+        release_ms: Annotated[
+            float, Param(min=0.0, unit="ms", description="VCA compressor release time")
+        ] = 100.0,
+        knee_db: Annotated[
+            float, Param(min=0.0, unit="dB", description="Soft-knee width")
+        ] = 6.0,
+        makeup_db: Annotated[
+            float, Param(unit="dB", description="Post-compressor makeup gain")
+        ] = 0.0,
+        warmth: Annotated[
+            float,
+            Param(
+                min=-1.0,
+                max=1.0,
+                unit="ratio",
+                description="Console harmonic warmth/saturation",
+            ),
+        ] = 0.0,
+        mix: Annotated[
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet strip mix"),
+        ] = 1.0,
+        oversample: Annotated[
+            int,
+            Param(min=1, max=8, unit="x", description="Nonlinear oversampling factor"),
+        ] = 4,
     ) -> FXChain:
         """Clean-room SSL/Harrison-style channel/bus strip."""
         from vibewhl.fx.console import console_strip
@@ -2709,11 +3337,16 @@ class FXChain:
         low_mid_q = validate_positive("low_mid_q", low_mid_q)
         high_mid_q = validate_positive("high_mid_q", high_mid_q)
         threshold_db = validate_db(
-            "threshold_db", threshold_db, min_db=MIN_THRESHOLD_DB, max_db=MAX_THRESHOLD_DB
+            "threshold_db",
+            threshold_db,
+            min_db=MIN_THRESHOLD_DB,
+            max_db=MAX_THRESHOLD_DB,
         )
         ratio = validate_ratio("ratio", ratio)
         attack_ms = validate_time("attack_ms", attack_ms, allow_zero=False, unit="ms")
-        release_ms = validate_time("release_ms", release_ms, allow_zero=False, unit="ms")
+        release_ms = validate_time(
+            "release_ms", release_ms, allow_zero=False, unit="ms"
+        )
         knee_db = validate_non_negative("knee_db", knee_db, unit="dB")
         makeup_db = validate_db("makeup_db", makeup_db)
         warmth = validate_finite("warmth", warmth)
@@ -2749,16 +3382,45 @@ class FXChain:
     def optical_leveler(
         self,
         *,
-        threshold_db: Annotated[float, Param(unit="dB", description="Optical leveler threshold")] = -18.0,
-        ratio: Annotated[float, Param(min=1.0, unit="ratio", description="Compression ratio")] = 3.0,
-        attack_ms: Annotated[float, Param(min=0.0, unit="ms", description="Opto cell attack time")] = 10.0,
-        release_ms: Annotated[float, Param(min=0.0, unit="ms", description="Fast initial release time")] = 120.0,
-        slow_release_ms: Annotated[float, Param(min=0.0, unit="ms", description="Program-dependent slow tail release")] = 1500.0,
-        makeup_db: Annotated[float, Param(unit="dB", description="Output makeup gain")] = 0.0,
+        threshold_db: Annotated[
+            float, Param(unit="dB", description="Optical leveler threshold")
+        ] = -18.0,
+        ratio: Annotated[
+            float, Param(min=1.0, unit="ratio", description="Compression ratio")
+        ] = 3.0,
+        attack_ms: Annotated[
+            float, Param(min=0.0, unit="ms", description="Opto cell attack time")
+        ] = 10.0,
+        release_ms: Annotated[
+            float, Param(min=0.0, unit="ms", description="Fast initial release time")
+        ] = 120.0,
+        slow_release_ms: Annotated[
+            float,
+            Param(
+                min=0.0, unit="ms", description="Program-dependent slow tail release"
+            ),
+        ] = 1500.0,
+        makeup_db: Annotated[
+            float, Param(unit="dB", description="Output makeup gain")
+        ] = 0.0,
         mode: Literal["compress", "limit"] = "compress",
-        mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet parallel mix")] = 1.0,
-        harmonics: Annotated[float, Param(min=0.0, max=0.5, unit="ratio", description="Tube/transformer harmonic sheen")] = 0.15,
-        oversample: Annotated[int, Param(min=1, max=8, unit="x", description="Nonlinear oversampling factor")] = 4,
+        mix: Annotated[
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet parallel mix"),
+        ] = 1.0,
+        harmonics: Annotated[
+            float,
+            Param(
+                min=0.0,
+                max=0.5,
+                unit="ratio",
+                description="Tube/transformer harmonic sheen",
+            ),
+        ] = 0.15,
+        oversample: Annotated[
+            int,
+            Param(min=1, max=8, unit="x", description="Nonlinear oversampling factor"),
+        ] = 4,
     ) -> FXChain:
         """Program-dependent LA-2A-style optical leveler."""
         from vibewhl.fx.dynamics import optical_leveler, validate_optical_leveler_params
@@ -2786,10 +3448,21 @@ class FXChain:
         *,
         crossover_hz: Sequence[float] = (120.0, 800.0, 4000.0),
         style: Literal["tube", "tape", "transistor", "fuzz"] = "tube",
-        drive_db: Annotated[float, Param(unit="dB", description="Per-band saturation drive")] = 6.0,
-        mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix")] = 1.0,
+        drive_db: Annotated[
+            float, Param(unit="dB", description="Per-band saturation drive")
+        ] = 6.0,
+        mix: Annotated[
+            float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix")
+        ] = 1.0,
         oversample: Annotated[
-            int, Param(min=1, max=4, choices=(1, 2, 4), unit="x", description="Oversampling factor (1, 2, or 4)")
+            int,
+            Param(
+                min=1,
+                max=4,
+                choices=(1, 2, 4),
+                unit="x",
+                description="Oversampling factor (1, 2, or 4)",
+            ),
         ] = 2,
         auto_gain: bool = True,
     ) -> FXChain:
@@ -2824,16 +3497,55 @@ class FXChain:
         self,
         *,
         preset: str = "shimmer",
-        wet: Annotated[float | None, Param(min=0.0, unit="ratio", description="Wet shimmer reverb level")] = None,
-        dry: Annotated[float | None, Param(min=0.0, unit="ratio", description="Dry pass-through level")] = None,
-        mix: Annotated[float | None, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix blend")] = None,
-        rt60_sec: Annotated[float, Param(min=0.5, max=30.0, unit="s", description="Reverb decay time (RT60)")] = 4.0,
+        wet: Annotated[
+            float | None,
+            Param(min=0.0, unit="ratio", description="Wet shimmer reverb level"),
+        ] = None,
+        dry: Annotated[
+            float | None,
+            Param(min=0.0, unit="ratio", description="Dry pass-through level"),
+        ] = None,
+        mix: Annotated[
+            float | None,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix blend"),
+        ] = None,
+        rt60_sec: Annotated[
+            float,
+            Param(min=0.5, max=30.0, unit="s", description="Reverb decay time (RT60)"),
+        ] = 4.0,
         shift_semitones: Annotated[
-            float, Param(min=-24.0, max=24.0, unit="semitones", description="Feedback pitch shift interval")
+            float,
+            Param(
+                min=-24.0,
+                max=24.0,
+                unit="semitones",
+                description="Feedback pitch shift interval",
+            ),
         ] = 12.0,
-        feedback: Annotated[float, Param(min=0.0, max=0.78, unit="ratio", description="Shimmer feedback amount")] = 0.55,
-        hp_hz: Annotated[float, Param(min=20.0, max=2000.0, unit="Hz", description="Wet high-pass filter cutoff")] = 180.0,
-        lp_hz: Annotated[float, Param(min=500.0, max=20000.0, unit="Hz", description="Wet low-pass filter cutoff")] = 8500.0,
+        feedback: Annotated[
+            float,
+            Param(
+                min=0.0, max=0.78, unit="ratio", description="Shimmer feedback amount"
+            ),
+        ] = 0.55,
+        hp_hz: Annotated[
+            float,
+            Param(
+                min=20.0,
+                max=2000.0,
+                unit="Hz",
+                description="Wet high-pass filter cutoff",
+            ),
+        ] = 180.0,
+        lp_hz: Annotated[
+            float,
+            Param(
+                min=500.0,
+                max=20000.0,
+                unit="Hz",
+                description="Wet low-pass filter cutoff",
+            ),
+        ] = 8500.0,
     ) -> FXChain:
         """Shimmer / supermassive lush pitch-shifted feedback reverb."""
         from vibewhl.fx.reverb import shimmer_reverb
@@ -2863,16 +3575,54 @@ class FXChain:
         self,
         *,
         preset: str = "supermassive",
-        wet: Annotated[float | None, Param(min=0.0, unit="ratio", description="Wet reverb level")] = None,
-        dry: Annotated[float | None, Param(min=0.0, unit="ratio", description="Dry pass-through level")] = None,
-        mix: Annotated[float | None, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix blend")] = None,
-        rt60_sec: Annotated[float, Param(min=0.5, max=30.0, unit="s", description="Reverb decay time (RT60)")] = 8.0,
+        wet: Annotated[
+            float | None, Param(min=0.0, unit="ratio", description="Wet reverb level")
+        ] = None,
+        dry: Annotated[
+            float | None,
+            Param(min=0.0, unit="ratio", description="Dry pass-through level"),
+        ] = None,
+        mix: Annotated[
+            float | None,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix blend"),
+        ] = None,
+        rt60_sec: Annotated[
+            float,
+            Param(min=0.5, max=30.0, unit="s", description="Reverb decay time (RT60)"),
+        ] = 8.0,
         shift_semitones: Annotated[
-            float, Param(min=-24.0, max=24.0, unit="semitones", description="Feedback pitch shift interval")
+            float,
+            Param(
+                min=-24.0,
+                max=24.0,
+                unit="semitones",
+                description="Feedback pitch shift interval",
+            ),
         ] = 12.0,
-        feedback: Annotated[float, Param(min=0.0, max=0.85, unit="ratio", description="Feedback density amount")] = 0.55,
-        hp_hz: Annotated[float, Param(min=20.0, max=2000.0, unit="Hz", description="Wet high-pass filter cutoff")] = 180.0,
-        lp_hz: Annotated[float, Param(min=500.0, max=20000.0, unit="Hz", description="Wet low-pass filter cutoff")] = 8500.0,
+        feedback: Annotated[
+            float,
+            Param(
+                min=0.0, max=0.85, unit="ratio", description="Feedback density amount"
+            ),
+        ] = 0.55,
+        hp_hz: Annotated[
+            float,
+            Param(
+                min=20.0,
+                max=2000.0,
+                unit="Hz",
+                description="Wet high-pass filter cutoff",
+            ),
+        ] = 180.0,
+        lp_hz: Annotated[
+            float,
+            Param(
+                min=500.0,
+                max=20000.0,
+                unit="Hz",
+                description="Wet low-pass filter cutoff",
+            ),
+        ] = 8500.0,
     ) -> FXChain:
         """Supermassive wall-of-sound shimmer reverb."""
         from vibewhl.fx.reverb import supermassive_reverb as _supermassive_reverb
@@ -3094,7 +3844,9 @@ class FXChain:
 
     def guitar_amp(
         self,
-        model: Literal["clean_twin", "british_crunch", "modern_high_gain", "bass_tube"] = "british_crunch",
+        model: Literal[
+            "clean_twin", "british_crunch", "modern_high_gain", "bass_tube"
+        ] = "british_crunch",
         *,
         gain: float = 0.5,
         bass: float = 0.5,
@@ -3309,14 +4061,19 @@ class FXChain:
         )
 
     @staticmethod
-    def _apply_stage_mix(stage: FXStage, dry: AudioBuffer, wet: AudioBuffer) -> AudioBuffer:
+    def _apply_stage_mix(
+        stage: FXStage, dry: AudioBuffer, wet: AudioBuffer
+    ) -> AudioBuffer:
         if stage.mix >= 1.0:
             return wet
         m = float(np.clip(stage.mix, 0.0, 1.0))
         length = max(dry.num_samples, wet.num_samples)
         dry_aligned = dry.pad_or_trim(length)
         wet_aligned = wet.pad_or_trim(length)
-        out = dry_aligned.data.astype(np.float32) * (1.0 - m) + wet_aligned.data.astype(np.float32) * m
+        out = (
+            dry_aligned.data.astype(np.float32) * (1.0 - m)
+            + wet_aligned.data.astype(np.float32) * m
+        )
         return AudioBuffer(out.astype(np.float32))
 
     def _process_stage(
@@ -3387,7 +4144,10 @@ class FXChain:
         else:
             m = m[:length]
         m = np.clip(m, 0.0, 1.0)[np.newaxis, :]
-        out = dry_aligned.data.astype(np.float32) * (1.0 - m) + wet_aligned.data.astype(np.float32) * m
+        out = (
+            dry_aligned.data.astype(np.float32) * (1.0 - m)
+            + wet_aligned.data.astype(np.float32) * m
+        )
         return AudioBuffer(out.astype(np.float32))
 
     def _process_stage_wet(
@@ -3495,30 +4255,45 @@ class FXChain:
 
         if const_overrides and stage.params:
             # If all modulation is constant, render exactly like a static stage.
-            if all(abs(const_overrides[p] - stage.get_param(p)) < 1e-7 for p in const_overrides):
+            if all(
+                abs(const_overrides[p] - stage.get_param(p)) < 1e-7
+                for p in const_overrides
+            ):
                 const_overrides = {}
             elif not varying:
                 try:
                     temp = stage.fresh_stage(const_overrides)
                     temp.enabled = True
                     temp.mix = 1.0
-                    wet = self._process_stage_wet(temp, current, sidechain_trigger=sidechain_trigger)
+                    wet = self._process_stage_wet(
+                        temp, current, sidechain_trigger=sidechain_trigger
+                    )
                     return _finalize(wet)
                 except (KeyError, ValueError, TypeError, RuntimeError):
                     pass
         if not varying:
             if eff_mix is not None:
-                wet = self._process_stage_wet(stage, current, sidechain_trigger=sidechain_trigger)
+                wet = self._process_stage_wet(
+                    stage, current, sidechain_trigger=sidechain_trigger
+                )
                 return _finalize(wet)
-            return self._process_stage(stage, current, sidechain_trigger=sidechain_trigger)
+            return self._process_stage(
+                stage, current, sidechain_trigger=sidechain_trigger
+            )
 
         # Pedalboard Delay is stateful. Rebuilding a processor for overlapping
         # modulation blocks resets its delay line and drops all feedback repeats.
         # Evaluate the delay recurrence continuously across the full buffer for
         # varying delay_seconds, feedback, mix, simultaneous curves, and constant overrides.
-        if stage.name == "delay" and set(varying) <= {"delay_seconds", "feedback", "mix"}:
+        if stage.name == "delay" and set(varying) <= {
+            "delay_seconds",
+            "feedback",
+            "mix",
+        }:
             if "feedback" in varying:
-                feedback = np.clip(varying["feedback"], 0.0, 0.999).astype(np.float32, copy=False)
+                feedback = np.clip(varying["feedback"], 0.0, 0.999).astype(
+                    np.float32, copy=False
+                )
             else:
                 fb_val = float(
                     np.clip(
@@ -3532,12 +4307,16 @@ class FXChain:
                 internal_mix = np.clip(varying["mix"], 0.0, 1.0)[np.newaxis, :]
             else:
                 internal_mix = float(
-                    np.clip(const_overrides.get("mix", stage.get_param("mix")), 0.0, 1.0)
+                    np.clip(
+                        const_overrides.get("mix", stage.get_param("mix")), 0.0, 1.0
+                    )
                 )
 
             if "delay_seconds" not in varying:
                 eff_delay_sec = float(
-                    const_overrides.get("delay_seconds", stage.get_param("delay_seconds"))
+                    const_overrides.get(
+                        "delay_seconds", stage.get_param("delay_seconds")
+                    )
                 )
                 delay_samples = round(eff_delay_sec * SAMPLE_RATE)
                 if delay_samples <= 0:
@@ -3558,9 +4337,9 @@ class FXChain:
                 # evaluation whenever delay drops below 2 samples.
                 in_data = current.data.astype(np.float32, copy=False)
                 delayed = np.zeros((2, n), dtype=np.float32)
-                delay_samps = np.maximum(0.0, varying["delay_seconds"].astype(np.float64)) * float(
-                    SAMPLE_RATE
-                )
+                delay_samps = np.maximum(
+                    0.0, varying["delay_seconds"].astype(np.float64)
+                ) * float(SAMPLE_RATE)
                 pos = 0
                 max_block = 8192
                 while pos < n:
@@ -3619,16 +4398,18 @@ class FXChain:
                         k1_arr = k0_arr + 1
                         fb0_arr = feedback[k0_arr].astype(np.float64)[np.newaxis, :]
                         fb1_arr = feedback[k1_arr].astype(np.float64)[np.newaxis, :]
-                        v0_arr = in_data[:, k0_arr].astype(np.float64) + delayed[:, k0_arr].astype(
-                            np.float64
-                        ) * fb0_arr
-                        v1_arr = in_data[:, k1_arr].astype(np.float64) + delayed[:, k1_arr].astype(
-                            np.float64
-                        ) * fb1_arr
-                        w1_arr = frac_arr[np.newaxis, :]
-                        delayed[:, v_idx] = ((1.0 - w1_arr) * v0_arr + w1_arr * v1_arr).astype(
-                            np.float32
+                        v0_arr = (
+                            in_data[:, k0_arr].astype(np.float64)
+                            + delayed[:, k0_arr].astype(np.float64) * fb0_arr
                         )
+                        v1_arr = (
+                            in_data[:, k1_arr].astype(np.float64)
+                            + delayed[:, k1_arr].astype(np.float64) * fb1_arr
+                        )
+                        w1_arr = frac_arr[np.newaxis, :]
+                        delayed[:, v_idx] = (
+                            (1.0 - w1_arr) * v0_arr + w1_arr * v1_arr
+                        ).astype(np.float32)
                     pos += step
             plugin_out = (
                 current.data.astype(np.float32) * (1.0 - internal_mix)
@@ -3644,10 +4425,14 @@ class FXChain:
                 temp = stage.fresh_stage(overrides)
                 temp.enabled = True
                 temp.mix = 1.0  # original stage mix is applied once by _finalize
-                wet = self._process_stage(temp, current, sidechain_trigger=sidechain_trigger)
+                wet = self._process_stage(
+                    temp, current, sidechain_trigger=sidechain_trigger
+                )
                 return _finalize(wet)
             except (KeyError, ValueError, TypeError, RuntimeError):
-                return self._process_stage(stage, current, sidechain_trigger=sidechain_trigger)
+                return self._process_stage(
+                    stage, current, sidechain_trigger=sidechain_trigger
+                )
 
         if stage.is_plugin:
             # Contiguous chunked streaming preserves Pedalboard internal DSP state
@@ -3671,22 +4456,33 @@ class FXChain:
                         assert board is not None
                         for _rk, _val in block_overrides.items():
                             _key = temp_stage.param_name(str(_rk))
-                            _resolved = temp_stage._resolve_value(str(_rk), _key, float(_val))
+                            _resolved = temp_stage._resolve_value(
+                                str(_rk), _key, float(_val)
+                            )
                             _attr = _key
                             if not hasattr(temp_stage.processor, _attr):
                                 mapped = _PLUGIN_ATTR_MAP.get(_key)
-                                if mapped is not None and hasattr(temp_stage.processor, mapped):
+                                if mapped is not None and hasattr(
+                                    temp_stage.processor, mapped
+                                ):
                                     _attr = mapped
                             try:
                                 setattr(temp_stage.processor, _attr, _resolved)
                                 temp_stage.params[_key] = _resolved
                                 temp_stage.plugin_config[_attr] = _resolved
-                            except (AttributeError, RuntimeError, TypeError, ValueError):
+                            except (
+                                AttributeError,
+                                RuntimeError,
+                                TypeError,
+                                ValueError,
+                            ):
                                 temp_stage.set_param(str(_rk), float(_val))
                                 board[0] = temp_stage.processor
                     assert board is not None
                     chunk = current.data[:, start:end]
-                    out[:, start:end] = run_pedalboard(board, chunk, SAMPLE_RATE, reset=False)
+                    out[:, start:end] = run_pedalboard(
+                        board, chunk, SAMPLE_RATE, reset=False
+                    )
                 return _finalize(AudioBuffer(out))
             except (KeyError, ValueError, TypeError, RuntimeError):
                 return self._process_stage(stage, current)
@@ -3717,7 +4513,9 @@ class FXChain:
                     for _rk, _val in block_overrides.items():
                         temp_stage.set_param(str(_rk), float(_val))
                 wet_buf = self._process_stage(
-                    temp_stage, AudioBuffer(seg.copy()), sidechain_trigger=sidechain_trigger
+                    temp_stage,
+                    AudioBuffer(seg.copy()),
+                    sidechain_trigger=sidechain_trigger,
                 )
                 wet = wet_buf.data.astype(np.float32)
             except (KeyError, ValueError, TypeError, RuntimeError):
@@ -3785,10 +4583,19 @@ class FXChain:
                     n = int(entry.get("num_samples") or 0)
                 if not n:
                     if hasattr(source, "points"):
-                        n = max(1, int(tl.beats_to_samples(max((p.beat for p in source.points), default=1.0))))
+                        n = max(
+                            1,
+                            int(
+                                tl.beats_to_samples(
+                                    max((p.beat for p in source.points), default=1.0)
+                                )
+                            ),
+                        )
                     else:
                         n = max(1, int(tl.bars_to_samples(1.0)))
-                raw = evaluate_modulator(source, tl, n, trigger=trigger, target=entry["param"])
+                raw = evaluate_modulator(
+                    source, tl, n, trigger=trigger, target=entry["param"]
+                )
                 curve = raw.astype(np.float64)
                 mode = entry.get("mode", "add")
                 base = entry.get("base")
@@ -3799,7 +4606,11 @@ class FXChain:
                         base = 0.0
                 depth = float(entry.get("depth", 1.0))
                 if mode == "replace":
-                    vals = float(base) + depth * curve if entry.get("base") is not None else depth * curve
+                    vals = (
+                        float(base) + depth * curve
+                        if entry.get("base") is not None
+                        else depth * curve
+                    )
                 elif mode == "multiply":
                     vals = float(base) * (1.0 + depth * curve)
                 else:
@@ -3844,11 +4655,14 @@ class FXChain:
         for idx, stage in enumerate(self._stages):
             stage_curves = compiled.get(idx)
             has_enabled_mod = bool(
-                stage_curves and any(stage.param_name(k) == "enabled" for k in stage_curves)
+                stage_curves
+                and any(stage.param_name(k) == "enabled" for k in stage_curves)
             )
             has_mix_mod = bool(
                 stage_curves
-                and any(stage._is_stage_mix_param(stage.param_name(k)) for k in stage_curves)
+                and any(
+                    stage._is_stage_mix_param(stage.param_name(k)) for k in stage_curves
+                )
             )
             if not stage.enabled and not has_enabled_mod:
                 continue
@@ -3873,7 +4687,9 @@ class FXChain:
                 pb_batch.append(stage.processor)
             else:
                 _flush_pb()
-                current = self._process_stage(stage, current, sidechain_trigger=sidechain_trigger)
+                current = self._process_stage(
+                    stage, current, sidechain_trigger=sidechain_trigger
+                )
 
         _flush_pb()
         return current
@@ -3897,19 +4713,32 @@ class FXChain:
 class _ParallelDescriptor:
     """Allow both ``chain.parallel([...])`` and ``FXChain.parallel([...])``."""
 
-    def __get__(self, obj: Any, owner: type[FXChain] | None = None) -> Callable[..., Any]:
+    def __get__(
+        self, obj: Any, owner: type[FXChain] | None = None
+    ) -> Callable[..., Any]:
         cls = owner or FXChain
 
         if obj is None:
+
             def class_parallel(
                 chains: Sequence[Any] | None = None,
                 weights: Sequence[float] | None = None,
                 *,
                 enabled: bool = True,
-                mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix for parallel container")] = 1.0,
+                mix: Annotated[
+                    float,
+                    Param(
+                        min=0.0,
+                        max=1.0,
+                        unit="ratio",
+                        description="Dry/wet mix for parallel container",
+                    ),
+                ] = 1.0,
             ) -> FXChain:
                 """Create a new FXChain containing a parallel multi-branch container."""
-                return cls()._add_parallel_stage(chains, weights, enabled=enabled, mix=mix)
+                return cls()._add_parallel_stage(
+                    chains, weights, enabled=enabled, mix=mix
+                )
 
             return class_parallel
 
@@ -3938,10 +4767,13 @@ FXChain.split_parallel = _parallel_descriptor  # type: ignore[attr-defined]
 class _FrequencySplitDescriptor:
     """Allow both ``chain.frequency_split(...)`` and ``FXChain.frequency_split(...)``."""
 
-    def __get__(self, obj: Any, owner: type[FXChain] | None = None) -> Callable[..., Any]:
+    def __get__(
+        self, obj: Any, owner: type[FXChain] | None = None
+    ) -> Callable[..., Any]:
         cls = owner or FXChain
 
         if obj is None:
+
             def class_frequency_split(
                 crossovers: Sequence[float],
                 chains: Sequence[Any] | None = None,
@@ -4007,10 +4839,13 @@ class _FrequencySplitDescriptor:
 class _MidSideDescriptor:
     """Allow both ``chain.mid_side(...)`` and ``FXChain.mid_side(...)``."""
 
-    def __get__(self, obj: Any, owner: type[FXChain] | None = None) -> Callable[..., Any]:
+    def __get__(
+        self, obj: Any, owner: type[FXChain] | None = None
+    ) -> Callable[..., Any]:
         cls = owner or FXChain
 
         if obj is None:
+
             def class_mid_side(
                 mid_chain: Any = None,
                 side_chain: Any = None,
@@ -4157,7 +4992,12 @@ def _wrap_stage_methods() -> None:
         sig = inspect.signature(attr)
         has_internal_mix = "mix" in sig.parameters
 
-        def make_wrapper(method_name: str, original: Callable[..., Any], signature: inspect.Signature, has_mix: bool):
+        def make_wrapper(
+            method_name: str,
+            original: Callable[..., Any],
+            signature: inspect.Signature,
+            has_mix: bool,
+        ):
             @functools.wraps(original)
             def wrapped(self: FXChain, *args: Any, **kwargs: Any) -> Any:
                 enabled = bool(kwargs.pop("enabled", True))
@@ -4194,7 +5034,9 @@ _wrap_stage_methods()
 # Read-only allowlist of public fluent FX stage method names safe for preset dispatch.
 
 
-def _build_method_processor_and_flag(method_name: str, params: dict[str, Any]) -> tuple[Any, bool]:
+def _build_method_processor_and_flag(
+    method_name: str, params: dict[str, Any]
+) -> tuple[Any, bool]:
     fresh = FXChain()
     if method_name == "parallel":
         fresh._add_parallel_stage(
@@ -4232,7 +5074,9 @@ def _build_method_processor_and_flag(method_name: str, params: dict[str, Any]) -
     return slot.processor, slot.is_plugin
 
 
-def _make_stage_factory(stage_name: str) -> Callable[[dict[str, Any]], tuple[Any, bool]]:
+def _make_stage_factory(
+    stage_name: str,
+) -> Callable[[dict[str, Any]], tuple[Any, bool]]:
     def _factory(params: dict[str, Any]) -> tuple[Any, bool]:
         return _build_method_processor_and_flag(stage_name, params)
 
@@ -4240,65 +5084,1069 @@ def _make_stage_factory(stage_name: str) -> Callable[[dict[str, Any]], tuple[Any
 
 
 _BUILTIN_STAGE_SPECS: tuple[dict[str, Any], ...] = (
-    {'name': 'highpass', 'defaults': {'cutoff_hz': 80.0}, 'param_ranges': {'cutoff_hz': (10.0, 20000.0)}, 'param_aliases': {'cutoff': 'cutoff_hz', 'freq': 'cutoff_hz', 'frequency': 'cutoff_hz', 'cutoff_frequency_hz': 'cutoff_hz'}, 'category': 'filter', 'tags': ('eq', 'filter'), 'description': 'High-pass filter removing sub-bass rumble below cutoff_hz.'},
-    {'name': 'lowpass', 'defaults': {'cutoff_hz': 16000.0}, 'param_ranges': {'cutoff_hz': (20.0, 22000.0)}, 'param_aliases': {'cutoff': 'cutoff_hz', 'freq': 'cutoff_hz', 'frequency': 'cutoff_hz', 'cutoff_frequency_hz': 'cutoff_hz'}, 'category': 'filter', 'tags': ('eq', 'filter'), 'description': 'Low-pass filter rolling off highs above cutoff_hz.'},
-    {'name': 'peak_eq', 'defaults': {'q': 1.0}, 'param_ranges': {'cutoff_hz': (20.0, 20000.0), 'gain_db': (-24.0, 24.0), 'q': (0.1, 20.0)}, 'param_aliases': {'cutoff': 'cutoff_hz', 'freq': 'cutoff_hz', 'frequency': 'cutoff_hz', 'cutoff_frequency_hz': 'cutoff_hz', 'gain': 'gain_db'}, 'category': 'eq', 'tags': ('eq',), 'description': 'Parametric peaking EQ bell filter.'},
-    {'name': 'low_shelf', 'defaults': {'q': 0.707}, 'param_ranges': {'cutoff_hz': (20.0, 20000.0), 'gain_db': (-24.0, 24.0), 'q': (0.1, 10.0)}, 'param_aliases': {'cutoff': 'cutoff_hz', 'freq': 'cutoff_hz', 'frequency': 'cutoff_hz', 'cutoff_frequency_hz': 'cutoff_hz', 'gain': 'gain_db'}, 'category': 'eq', 'tags': ('eq',), 'description': 'Low-shelving EQ filter.'},
-    {'name': 'high_shelf', 'defaults': {'q': 0.707}, 'param_ranges': {'cutoff_hz': (20.0, 20000.0), 'gain_db': (-24.0, 24.0), 'q': (0.1, 10.0)}, 'param_aliases': {'cutoff': 'cutoff_hz', 'freq': 'cutoff_hz', 'frequency': 'cutoff_hz', 'cutoff_frequency_hz': 'cutoff_hz', 'gain': 'gain_db'}, 'category': 'eq', 'tags': ('eq',), 'description': 'High-shelving EQ filter.'},
-    {'name': 'eq3', 'defaults': {'low_db': 0.0, 'mid_db': 0.0, 'high_db': 0.0, 'low_hz': 250.0, 'high_hz': 3500.0}, 'param_ranges': {'low_db': (-24.0, 24.0), 'mid_db': (-24.0, 24.0), 'high_db': (-24.0, 24.0), 'low_hz': (20.0, 2000.0), 'high_hz': (1000.0, 16000.0)}, 'param_aliases': {'low': 'low_db', 'mid': 'mid_db', 'high': 'high_db'}, 'category': 'eq', 'tags': ('eq',), 'description': '3-band EQ with adjustable crossover points.'},
-    {'name': 'compressor', 'defaults': {'threshold_db': -18.0, 'ratio': 3.5, 'attack_ms': 8.0, 'release_ms': 90.0}, 'param_ranges': {'threshold_db': (-60.0, 0.0), 'ratio': (1.0, 20.0), 'attack_ms': (0.1, 200.0), 'release_ms': (5.0, 2000.0)}, 'param_aliases': {'threshold': 'threshold_db', 'ratio': 'ratio', 'attack': 'attack_ms', 'release': 'release_ms'}, 'category': 'dynamics', 'tags': ('dynamics', 'compressor'), 'description': 'Dynamic range compressor.'},
-    {'name': 'chorus', 'defaults': {'rate_hz': 1.0, 'depth': 0.2, 'mix': 0.2}, 'param_ranges': {'rate_hz': (0.05, 10.0), 'depth': (0.0, 1.0), 'mix': (0.0, 1.0)}, 'category': 'modulation', 'tags': ('modulation',), 'description': 'Stereo modulated chorus.', 'has_internal_mix': True},
-    {'name': 'delay', 'defaults': {'delay_seconds': 0.25, 'feedback': 0.25, 'mix': 0.15}, 'param_ranges': {'delay_seconds': (0.0, 10.0), 'feedback': (0.0, 0.99), 'mix': (0.0, 1.0)}, 'param_aliases': {'time': 'delay_seconds', 'delay': 'delay_seconds', 'wet': 'mix'}, 'category': 'delay', 'tags': ('delay', 'echo'), 'description': 'Stereo feedback delay.', 'has_internal_mix': True},
-    {'name': 'reverb', 'defaults': {'room_size': 0.5, 'damping': 0.5, 'wet_level': 0.25, 'dry_level': 0.85, 'width': 1.0}, 'param_ranges': {'room_size': (0.0, 1.0), 'damping': (0.0, 1.0), 'wet_level': (0.0, 1.0), 'dry_level': (0.0, 1.0), 'width': (0.0, 1.0)}, 'param_aliases': {'wet': 'wet_level', 'dry': 'dry_level', 'room': 'room_size', 'size': 'room_size', 'damp': 'damping', 'width': 'width'}, 'category': 'reverb', 'tags': ('reverb', 'space'), 'description': 'Algorithmic Freeverb-style stereo reverb.'},
-    {'name': 'distortion', 'defaults': {'drive_db': 12.0}, 'param_ranges': {'drive_db': (0.0, 60.0)}, 'param_aliases': {'drive': 'drive_db', 'gain': 'drive_db'}, 'category': 'distortion', 'tags': ('distortion',), 'description': 'Hyperbolic tangent overdrive distortion.'},
-    {'name': 'gain', 'defaults': {'gain_db': 0.0}, 'param_ranges': {'gain_db': (-60.0, 36.0)}, 'param_aliases': {'gain': 'gain_db'}, 'category': 'utility', 'tags': ('level',), 'description': 'Linear output gain trim in dB.'},
-    {'name': 'pitch_shift', 'defaults': {'semitones': 0.0}, 'param_ranges': {'semitones': (-24.0, 24.0)}, 'param_aliases': {'pitch': 'semitones'}, 'category': 'pitch', 'tags': ('pitch',), 'description': 'Pitch shifter in semitones.'},
-    {'name': 'de_esser', 'defaults': {'freq_hz': 6500.0, 'threshold_db': -24.0, 'ratio': 6.0, 'attack_ms': 2.0, 'release_ms': 40.0}, 'param_ranges': {'freq_hz': (2000.0, 12000.0), 'threshold_db': (-60.0, 0.0), 'ratio': (1.0, 20.0), 'attack_ms': (0.5, 50.0), 'release_ms': (5.0, 250.0)}, 'param_aliases': {'freq': 'freq_hz', 'threshold': 'threshold_db'}, 'category': 'dynamics', 'tags': ('dynamics', 'de-esser'), 'description': 'Split-band Faust de-esser attenuating sibilance while preserving low/mid body.'},
-    {'name': 'convolution_reverb', 'defaults': {'preset': 'concert_hall', 'wet': 0.28, 'dry': 1.0, 'rt60_sec': None, 'pre_delay_ms': None, 'hp_hz': 250.0, 'lp_hz': 7500.0, 'ir_path': None, 'ir_name': None, 'true_stereo': True}, 'param_ranges': {'wet': (0.0, 2.0), 'dry': (0.0, 2.0), 'rt60_sec': (0.1, 20.0), 'pre_delay_ms': (0.0, 250.0), 'hp_hz': (20.0, 20000.0), 'lp_hz': (100.0, 22000.0)}, 'param_aliases': {'rt60': 'rt60_sec', 'pre_delay': 'pre_delay_ms', 'highpass': 'hp_hz', 'lowpass': 'lp_hz', 'ir': 'ir_path'}, 'category': 'reverb', 'tags': ('reverb', 'space', 'convolution'), 'description': 'True stereo convolution reverb with Abbey Road wet-return filtering.'},
-    {'name': 'mono_below', 'defaults': {'cutoff_hz': 120.0}, 'param_ranges': {'cutoff_hz': (20.0, 500.0)}, 'param_aliases': {'cutoff': 'cutoff_hz', 'freq': 'cutoff_hz', 'frequency': 'cutoff_hz', 'cutoff_frequency_hz': 'cutoff_hz'}, 'category': 'stereo', 'tags': ('mono', 'bass'), 'description': 'Collapse low frequencies below cutoff_hz to mono for tight sub phase coherence.'},
-    {'name': 'stereo_width', 'defaults': {'width': 1.2}, 'param_ranges': {'width': (0.0, 2.5)}, 'category': 'stereo', 'tags': ('width',), 'description': 'Adjust Mid/Side stereo width (0.0=mono, 1.0=original, 1.5=wide).'},
-    {'name': 'saturate', 'defaults': {'drive_db': 6.0, 'mix': 0.35}, 'param_ranges': {'drive_db': (0.0, 36.0), 'mix': (0.0, 1.0)}, 'param_aliases': {'drive': 'drive_db'}, 'category': 'distortion', 'tags': ('saturation',), 'description': 'Warm analog soft-clipping saturation with dry/wet blend.', 'has_internal_mix': True},
-    {'name': 'ping_pong_delay', 'defaults': {'delay_seconds': 0.375, 'feedback': 0.32, 'mix': 0.22, 'hp_hz': 300.0, 'lp_hz': 5500.0}, 'param_ranges': {'delay_seconds': (0.01, 4.0), 'feedback': (0.0, 0.95), 'mix': (0.0, 1.0), 'hp_hz': (20.0, 10000.0), 'lp_hz': (200.0, 22000.0)}, 'param_aliases': {'fb': 'feedback', 'time': 'delay_seconds'}, 'category': 'delay', 'tags': ('delay', 'echo'), 'description': 'Filtered stereo ping-pong delay.', 'has_internal_mix': True},
-    {'name': 'tempo_delay', 'defaults': {'note': '8n.', 'bpm': 120.0, 'feedback': 0.35, 'ping_pong': True, 'mix': 0.25}, 'param_ranges': {'bpm': (20.0, 300.0), 'feedback': (0.0, 0.95), 'mix': (0.0, 1.0)}, 'param_aliases': {'fb': 'feedback'}, 'category': 'delay', 'tags': ('delay', 'echo', 'tempo-synced'), 'description': 'Tempo-synced delay using vibewhl note notation.', 'has_internal_mix': True},
-    {'name': 'phaser', 'defaults': {'rate_hz': 0.5, 'depth': 0.6, 'feedback': 0.35, 'mix': 0.5}, 'param_ranges': {'rate_hz': (0.05, 10.0), 'depth': (0.0, 1.0), 'feedback': (-0.95, 0.95), 'mix': (0.0, 1.0)}, 'param_aliases': {'rate': 'rate_hz'}, 'category': 'modulation', 'tags': ('modulation',), 'description': 'Sweeping notch phaser.', 'has_internal_mix': True},
-    {'name': 'bitcrusher', 'defaults': {'bits': 8.0, 'sample_rate_div': 1, 'mix': 0.5}, 'param_ranges': {'bits': (1.0, 24.0), 'sample_rate_div': (1.0, 64.0), 'mix': (0.0, 1.0)}, 'param_aliases': {'bit_depth': 'bits', 'sample_rate': 'sample_rate_div'}, 'category': 'distortion', 'tags': ('lofi', 'bitcrush'), 'description': 'Bit-depth and sample-rate crusher.', 'has_internal_mix': True},
-    {'name': 'tremolo', 'defaults': {'rate_hz': 4.0, 'depth': 0.5, 'stereo_phase_deg': 0.0}, 'param_ranges': {'rate_hz': (0.1, 30.0), 'depth': (0.0, 1.0), 'stereo_phase_deg': (0.0, 360.0)}, 'param_aliases': {'rate': 'rate_hz'}, 'category': 'modulation', 'tags': ('modulation', 'tremolo'), 'description': 'Amplitude tremolo.'},
-    {'name': 'flanger', 'defaults': {'rate_hz': 0.4, 'depth_ms': 3.0, 'delay_ms': 2.0, 'feedback': 0.35, 'mix': 0.5}, 'param_ranges': {'rate_hz': (0.05, 10.0), 'depth_ms': (0.1, 15.0), 'delay_ms': (0.1, 20.0), 'feedback': (-0.95, 0.95), 'mix': (0.0, 1.0)}, 'param_aliases': {'rate': 'rate_hz'}, 'category': 'modulation', 'tags': ('modulation',), 'description': 'Stereo flanger.', 'has_internal_mix': True},
-    {'name': 'lofi', 'defaults': {'wow': 0.35, 'tone': 0.45, 'noise': 0.15, 'mix': 1.0, 'seed': 24301}, 'param_ranges': {'wow': (0.0, 1.0), 'tone': (0.0, 1.0), 'noise': (0.0, 1.0), 'mix': (0.0, 1.0)}, 'category': 'distortion', 'tags': ('lofi',), 'description': 'Vintage tape wobble, band-limiting, and vinyl noise.', 'has_internal_mix': True},
-    {'name': 'resonant_filter', 'defaults': {'mode': 'lowpass', 'cutoff_hz': 1200.0, 'q': 1.5}, 'param_ranges': {'cutoff_hz': (20.0, 20000.0), 'q': (0.2, 20.0)}, 'param_aliases': {'cutoff': 'cutoff_hz', 'freq': 'cutoff_hz', 'frequency': 'cutoff_hz', 'cutoff_frequency_hz': 'cutoff_hz'}, 'category': 'filter', 'tags': ('filter',), 'description': 'Resonant LP/HP/BP filter.'},
-    {'name': 'bass_booster', 'defaults': {'freq_hz': 100.0, 'gain_db': 6.0, 'ratio': 2.0}, 'param_ranges': {'freq_hz': (30.0, 300.0), 'gain_db': (0.0, 18.0), 'ratio': (1.0, 10.0)}, 'param_aliases': {'freq': 'freq_hz', 'gain': 'gain_db'}, 'category': 'eq', 'tags': ('eq', 'bass'), 'description': 'Low-band harmonic bass booster.'},
-    {'name': 'waveshaper', 'defaults': {'drive': 0.5, 'mode': 'tanh', 'mix': 1.0}, 'param_ranges': {'drive': (0.0, 10.0), 'mix': (0.0, 1.0)}, 'category': 'distortion', 'tags': ('waveshaping',), 'description': 'Non-linear waveshaper distortion.', 'has_internal_mix': True},
-    {'name': 'slew_distortion', 'defaults': {'max_slew': 0.15, 'drive': 1.5, 'mix': 1.0}, 'param_ranges': {'max_slew': (0.005, 1.0), 'drive': (0.1, 10.0), 'mix': (0.0, 1.0)}, 'category': 'distortion', 'tags': ('slew',), 'description': 'Slew-rate limiter distortion.', 'has_internal_mix': True},
-    {'name': 'lomm', 'defaults': {'depth': 0.5, 'low_hz': 200.0, 'high_hz': 2500.0, 'up_ratio': 4.0, 'down_ratio': 4.0}, 'param_ranges': {'depth': (0.0, 1.0), 'low_hz': (40.0, 1000.0), 'high_hz': (800.0, 12000.0), 'up_ratio': (1.0, 12.0), 'down_ratio': (1.0, 12.0)}, 'category': 'dynamics', 'tags': ('loudness', 'multiband'), 'description': '3-band upward/downward multiband dynamics (OTT-style).'},
-    {'name': 'dispersion', 'defaults': {'freq_hz': 800.0, 'stages': 8, 'amount': 0.7}, 'param_ranges': {'freq_hz': (40.0, 12000.0), 'stages': (1.0, 32.0), 'amount': (0.0, 1.0)}, 'category': 'filter', 'tags': ('allpass',), 'description': 'Cascaded allpass phase disperser.'},
-    {'name': 'frequency_shifter', 'defaults': {'shift_hz': 5.0, 'mix': 0.5}, 'param_ranges': {'shift_hz': (-2000.0, 2000.0), 'mix': (0.0, 1.0)}, 'category': 'pitch', 'tags': ('pitch',), 'description': 'Single-sideband Hilbert frequency shifter.', 'has_internal_mix': True},
-    {'name': 'stereo_matrix', 'defaults': {'ll': 1.0, 'lr': 0.0, 'rl': 0.0, 'rr': 1.0}, 'param_ranges': {'ll': (-2.0, 2.0), 'lr': (-2.0, 2.0), 'rl': (-2.0, 2.0), 'rr': (-2.0, 2.0)}, 'category': 'stereo', 'tags': ('matrix',), 'description': '2x2 stereo channel routing matrix.'},
-    {'name': 'multitap_echo', 'defaults': {'taps_ms': (120.0, 240.0, 360.0), 'gains': (0.5, 0.35, 0.2), 'mix': 0.3}, 'param_ranges': {'mix': (0.0, 1.0)}, 'category': 'delay', 'tags': ('delay', 'echo'), 'description': 'Multi-tap stereo delay.', 'has_internal_mix': True},
-    {'name': 'auto_pan', 'defaults': {'bpm': None, 'note': '2n', 'rate_hz': None, 'depth': 0.85, 'phase_deg': 0.0}, 'param_ranges': {'bpm': (20.0, 300.0), 'rate_hz': (0.05, 20.0), 'depth': (0.0, 1.0), 'phase_deg': (0.0, 360.0)}, 'category': 'modulation', 'tags': ('pan', 'automation'), 'description': 'Tempo-synced stereo pendulum auto-panner.'},
-    {'name': 'tape_stop', 'defaults': {'start_sec': None, 'duration_sec': None, 'start_beat': None, 'duration_beats': None, 'timeline': None, 'curve': 2.0, 'mute_after': False, 'silence_after_beats': 0.0, 'silence_after_sec': 0.0}, 'param_ranges': {'curve': (0.25, 8.0)}, 'category': 'timing', 'tags': ('tape', 'pitch'), 'description': 'Vinyl brake / tape power-off pitch-down halt.'},
-    {'name': 'stutter_glitch', 'defaults': {'slice_note': '16n', 'accelerate': False, 'bits': 6.0, 'sample_rate_div': 4, 'mix': 1.0}, 'param_ranges': {'bits': (1.0, 24.0), 'sample_rate_div': (1.0, 64.0), 'mix': (0.0, 1.0)}, 'category': 'timing', 'tags': ('glitch', 'stutter'), 'description': 'Glitch / bitcrush stutter fill within a beat window.', 'has_internal_mix': True},
-    {'name': 'trance_gate', 'defaults': {'note': '16n', 'duty': 0.55, 'depth': 1.0, 'attack_ms': 1.5, 'release_ms': 3.5, 'pattern': None}, 'param_ranges': {'bpm': (20.0, 300.0), 'duty': (0.05, 1.0), 'depth': (0.0, 1.0), 'attack_ms': (0.1, 50.0), 'release_ms': (0.1, 100.0)}, 'category': 'timing', 'tags': ('gate', 'tempo-synced'), 'description': 'Tempo-synced rhythmic gate/chopper.'},
-    {'name': 'automated_filter', 'defaults': {'mode': 'highpass', 'high_cutoff_lane': None, 'mix_lane': None, 'q': 1.6, 'order': 2, 'hop': 512}, 'param_ranges': {'q': (0.2, 20.0), 'order': (1.0, 8.0), 'hop': (32.0, 4096.0)}, 'category': 'filter', 'tags': ('filter', 'automation'), 'description': 'Click-free time-varying LP/HP/BP filter sweep driven by AutomationLane(s).'},
-    {'name': 'hard_cut', 'defaults': {'cut_sec': None, 'cut_beat': None, 'timeline': None, 'fade_ms': 15.0}, 'param_ranges': {'fade_ms': (0.0, 500.0)}, 'category': 'timing', 'tags': ('gate', 'silence'), 'description': 'Abruptly mute audio (including all reverb/delay tails) to exact digital silence.'},
-    {'name': 'windowed', 'defaults': {'fade_ms': 10.0}, 'param_ranges': {'fade_ms': (0.0, 500.0)}, 'category': 'utility', 'tags': ('window', 'timing'), 'description': 'Apply an FXChain or callable only within [start_beat, end_beat).'},
-    {'name': 'dynamic_eq', 'defaults': {'freq_hz': 3200.0, 'q': 1.4, 'threshold_db': -24.0, 'max_cut_db': 5.0, 'ratio': 3.0, 'attack_ms': 8.0, 'release_ms': 90.0, 'trigger': None}, 'param_ranges': {'freq_hz': (20.0, 20000.0), 'q': (0.2, 16.0), 'threshold_db': (-60.0, 0.0), 'max_cut_db': (0.0, 24.0), 'ratio': (1.0, 20.0), 'attack_ms': (0.5, 200.0), 'release_ms': (5.0, 2000.0)}, 'param_aliases': {'freq': 'freq_hz', 'cutoff': 'freq_hz', 'frequency': 'freq_hz', 'threshold': 'threshold_db', 'attack': 'attack_ms', 'release': 'release_ms', 'max_cut': 'max_cut_db'}, 'category': 'eq', 'tags': ('eq', 'dynamics'), 'description': 'Dynamic EQ attenuating a target band when energy exceeds threshold_db.', 'supports_sidechain_context': True, 'sidechain_param': 'trigger'},
-    {'name': 'transient_shaper', 'defaults': {'attack': 0.35, 'sustain': 0.0, 'ceiling_db': None}, 'param_ranges': {'attack': (-1.0, 1.0), 'sustain': (-1.0, 1.0), 'ceiling_db': (-24.0, 0.0)}, 'category': 'dynamics', 'tags': ('transient', 'attack', 'sustain'), 'description': 'Level-independent differential-envelope transient shaper.'},
-    {'name': 'console_strip', 'defaults': {'hpf_hz': 20.0, 'lpf_hz': 20000.0, 'low_db': 0.0, 'low_mid_db': 0.0, 'high_mid_db': 0.0, 'high_db': 0.0, 'low_hz': 80.0, 'low_mid_hz': 250.0, 'high_mid_hz': 2500.0, 'high_hz': 10000.0, 'low_mid_q': 0.9, 'high_mid_q': 1.1, 'threshold_db': -18.0, 'ratio': 2.0, 'attack_ms': 10.0, 'release_ms': 100.0, 'knee_db': 6.0, 'makeup_db': 0.0, 'warmth': 0.0, 'mix': 1.0}, 'param_ranges': {'hpf_hz': (20.0, 2000.0), 'lpf_hz': (1000.0, 20000.0), 'low_db': (-18.0, 18.0), 'low_mid_db': (-18.0, 18.0), 'high_mid_db': (-18.0, 18.0), 'high_db': (-18.0, 18.0), 'threshold_db': (-60.0, 0.0), 'ratio': (1.0, 20.0), 'attack_ms': (0.1, 200.0), 'release_ms': (10.0, 2000.0), 'knee_db': (0.0, 24.0), 'makeup_db': (-12.0, 24.0), 'warmth': (-1.0, 1.0), 'mix': (0.0, 1.0)}, 'param_aliases': {'hpf': 'hpf_hz', 'lpf': 'lpf_hz', 'threshold': 'threshold_db', 'ratio': 'ratio'}, 'category': 'channel-strip', 'tags': ('console', 'eq', 'compressor', 'warmth'), 'description': 'Clean-room SSL/Harrison-style channel/bus strip.', 'has_internal_mix': True},
-    {'name': 'optical_leveler', 'defaults': {'threshold_db': -18.0, 'ratio': 3.0, 'attack_ms': 10.0, 'release_ms': 120.0, 'slow_release_ms': 1500.0, 'makeup_db': 0.0, 'mode': 'compress', 'mix': 1.0, 'harmonics': 0.15}, 'param_ranges': {'threshold_db': (-60.0, 0.0), 'ratio': (1.0, 20.0), 'attack_ms': (1.0, 100.0), 'release_ms': (20.0, 1000.0), 'slow_release_ms': (200.0, 5000.0), 'makeup_db': (-12.0, 24.0), 'mix': (0.0, 1.0), 'harmonics': (0.0, 1.0)}, 'param_aliases': {'threshold': 'threshold_db', 'attack': 'attack_ms', 'release': 'release_ms'}, 'category': 'dynamics', 'tags': ('compressor', 'limiter', 'optical', 'program-dependent'), 'description': 'Program-dependent LA-2A-style optical leveler.', 'has_internal_mix': True},
-    {'name': 'multiband_saturator', 'defaults': {'crossover_hz': (120.0, 800.0, 4000.0), 'style': 'tube', 'drive_db': 6.0, 'mix': 1.0, 'oversample': 2, 'auto_gain': True}, 'param_ranges': {'drive_db': (0.0, 36.0), 'mix': (0.0, 1.0), 'oversample': (1.0, 4.0)}, 'param_aliases': {'drive': 'drive_db', 'mode': 'style'}, 'category': 'distortion', 'tags': ('multiband', 'saturation', 'crossover', 'oversampling'), 'description': '4-band Linkwitz-Riley crossover saturator with soxr oversampling.', 'has_internal_mix': True},
-    {'name': 'shimmer_reverb', 'defaults': {'preset': 'shimmer', 'wet': 0.35, 'dry': 1.0, 'rt60_sec': 4.0, 'shift_semitones': 12.0, 'feedback': 0.55, 'hp_hz': 180.0, 'lp_hz': 8500.0}, 'param_ranges': {'wet': (0.0, 2.0), 'dry': (0.0, 2.0), 'rt60_sec': (0.5, 20.0), 'shift_semitones': (-24.0, 24.0), 'feedback': (0.0, 0.95), 'hp_hz': (20.0, 10000.0), 'lp_hz': (200.0, 22000.0)}, 'param_aliases': {'wet': 'wet', 'dry': 'dry', 'rt60': 'rt60_sec', 'shift': 'shift_semitones', 'fb': 'feedback'}, 'category': 'reverb', 'tags': ('reverb', 'shimmer', 'supermassive', 'pitch-shifted'), 'description': 'Shimmer / supermassive lush pitch-shifted feedback reverb.'},
-    {'name': 'supermassive_reverb', 'defaults': {'preset': 'supermassive', 'wet': 0.35, 'dry': 1.0, 'rt60_sec': 8.0, 'shift_semitones': 12.0, 'feedback': 0.55, 'hp_hz': 180.0, 'lp_hz': 8500.0}, 'param_ranges': {'wet': (0.0, 2.0), 'dry': (0.0, 2.0), 'rt60_sec': (0.5, 30.0), 'shift_semitones': (-24.0, 24.0), 'feedback': (0.0, 0.95), 'hp_hz': (20.0, 10000.0), 'lp_hz': (200.0, 22000.0)}, 'param_aliases': {'wet': 'wet', 'dry': 'dry', 'rt60': 'rt60_sec', 'shift': 'shift_semitones', 'fb': 'feedback'}, 'category': 'reverb', 'tags': ('reverb', 'supermassive', 'shimmer'), 'description': 'Supermassive wall-of-sound shimmer reverb.'},
-    {'name': 'future_bass_wobble', 'defaults': {'q': 1.1, 'hop': 64}, 'param_ranges': {'q': (0.2, 20.0), 'hop': (16.0, 1024.0)}, 'category': 'filter', 'tags': ('filter', 'wobble', 'lfo', 'future-bass'), 'description': 'Tempo-synced future-bass LFO lowpass wobble filter.'},
-    {'name': 'sidechain_duck', 'defaults': {'trigger': None, 'threshold_db': -24.0, 'ratio': 6.0, 'attack_ms': 5.0, 'release_ms': 120.0}, 'param_ranges': {'threshold_db': (-60.0, 0.0), 'ratio': (1.0, 20.0), 'attack_ms': (0.5, 200.0), 'release_ms': (10.0, 1000.0)}, 'param_aliases': {'threshold': 'threshold_db', 'attack': 'attack_ms', 'release': 'release_ms'}, 'category': 'routing', 'tags': ('routing', 'sidechain', 'ducking', 'dynamics'), 'description': 'Duck audio using an explicit trigger or sidechain_trigger context.', 'supports_sidechain_context': True, 'sidechain_param': 'trigger'},
-    {'name': 'parallel_saturate', 'defaults': {'drive_db': 14.0, 'mix': 0.25}, 'param_ranges': {'drive_db': (0.0, 60.0), 'mix': (0.0, 1.0)}, 'param_aliases': {'drive': 'drive_db'}, 'category': 'routing', 'tags': ('routing', 'parallel', 'saturation'), 'description': 'Blend unity-RMS soft-clipped parallel saturation back into the signal.', 'has_internal_mix': True},
-    {'name': 'dynamic_vocal_pocket', 'defaults': {'vocal': None, 'threshold_db': -24.0, 'ratio': 3.0, 'attack_ms': 10.0, 'release_ms': 140.0}, 'param_ranges': {'threshold_db': (-60.0, 0.0), 'ratio': (1.0, 20.0), 'attack_ms': (0.5, 200.0), 'release_ms': (10.0, 1000.0)}, 'param_aliases': {'threshold': 'threshold_db', 'attack': 'attack_ms', 'release': 'release_ms'}, 'category': 'routing', 'tags': ('routing', 'sidechain', 'vocal', 'ducking'), 'description': 'Gently duck an instrumental bus whenever a vocal key buffer is active.', 'supports_sidechain_context': True, 'sidechain_param': 'vocal'},
-    {'name': 'multiband_sidechain_duck', 'defaults': {'trigger': None, 'threshold_db': -24.0, 'ratio': 4.0, 'max_depth_db': 9.0, 'attack_ms': 3.0, 'release_ms': 95.0, 'low_hz': None, 'high_hz': None, 'key_hp_hz': None, 'key_lp_hz': None}, 'param_ranges': {'threshold_db': (-60.0, 0.0), 'ratio': (1.0, 20.0), 'max_depth_db': (0.0, 36.0), 'attack_ms': (0.5, 200.0), 'release_ms': (10.0, 1000.0), 'low_hz': (20.0, 20000.0), 'high_hz': (20.0, 20000.0), 'key_hp_hz': (20.0, 20000.0), 'key_lp_hz': (20.0, 20000.0)}, 'param_aliases': {'threshold': 'threshold_db', 'attack': 'attack_ms', 'release': 'release_ms'}, 'category': 'routing', 'tags': ('routing', 'sidechain', 'multiband', 'ducking'), 'description': 'Full-band or multiband envelope-follower sidechain ducker.', 'supports_sidechain_context': True, 'sidechain_param': 'trigger'},
-    {'name': 'master_bus', 'defaults': {'target_lufs': -10.5, 'ceiling_dbtp': -1.0, 'tolerance_lufs': 0.15, 'max_iters': 16, 'look': None}, 'param_ranges': {'target_lufs': (-24.0, -3.0), 'ceiling_dbtp': (-6.0, 0.0), 'tolerance_lufs': (0.05, 1.0), 'max_iters': (1.0, 64.0)}, 'category': 'mastering', 'tags': ('mastering', 'loudness', 'limiter'), 'description': 'Iterative LUFS + 4x oversampled true-peak mastering bus.'},
-    {'name': 'ducked_dark_echo', 'defaults': {'bpm': 120.0, 'note': '4n', 'feedback': 0.35, 'mix': 0.25, 'hp_hz': 280.0, 'lp_hz': 6000.0, 'duck_amount': 0.4, 'wet_only': False}, 'param_ranges': {'bpm': (20.0, 300.0), 'feedback': (0.0, 0.95), 'mix': (0.0, 1.0), 'hp_hz': (20.0, 10000.0), 'lp_hz': (200.0, 22000.0), 'duck_amount': (0.0, 0.85)}, 'param_aliases': {'fb': 'feedback', 'duck': 'duck_amount'}, 'category': 'delay', 'tags': ('delay', 'echo', 'ducked', 'tempo-synced'), 'description': 'Tempo-synced dark filtered ping-pong echo that ducks cleanly under the dry signal.', 'has_internal_mix': True},
-    {'name': 'de_harsh_eq', 'defaults': {'harsh_cut_db': -3.0, 'mud_cut_db': -1.8, 'cymbal_tame_db': -2.0}, 'param_ranges': {'harsh_cut_db': (-18.0, 6.0), 'mud_cut_db': (-18.0, 6.0), 'cymbal_tame_db': (-18.0, 6.0)}, 'category': 'eq', 'tags': ('eq', 'anti-harshness', 'de-harsh'), 'description': 'Studio anti-harshness EQ carving 300 Hz mud, 2.8 kHz fatigue, and 9.5 kHz fizz.'},
-    {'name': 'parallel', 'defaults': {'chains': (), 'weights': None}, 'category': 'routing', 'tags': ('parallel', 'split', 'patcher'), 'description': 'Parallel multi-chain FX container with linear branch weights.'},
-    {'name': 'frequency_split', 'defaults': {'crossovers_hz': (200.0, 4000.0), 'bands': (), 'phase': 'minimum', 'taps': 1025}, 'category': 'routing', 'tags': ('multiband', 'crossover', 'split', 'lr4', 'linear-phase'), 'description': 'Multiband frequency-split FX rack with LR4 or linear-phase crossovers.'},
-    {'name': 'mid_side', 'defaults': {'mid': None, 'side': None}, 'category': 'routing', 'tags': ('mid-side', 'stereo', 'split'), 'description': 'Mid/Side stereo matrix FX rack with independent mid and side chains.'},
+    {
+        "name": "highpass",
+        "defaults": {"cutoff_hz": 80.0},
+        "param_ranges": {"cutoff_hz": (10.0, 20000.0)},
+        "param_aliases": {
+            "cutoff": "cutoff_hz",
+            "freq": "cutoff_hz",
+            "frequency": "cutoff_hz",
+            "cutoff_frequency_hz": "cutoff_hz",
+        },
+        "category": "filter",
+        "tags": ("eq", "filter"),
+        "description": "High-pass filter removing sub-bass rumble below cutoff_hz.",
+    },
+    {
+        "name": "lowpass",
+        "defaults": {"cutoff_hz": 16000.0},
+        "param_ranges": {"cutoff_hz": (20.0, 22000.0)},
+        "param_aliases": {
+            "cutoff": "cutoff_hz",
+            "freq": "cutoff_hz",
+            "frequency": "cutoff_hz",
+            "cutoff_frequency_hz": "cutoff_hz",
+        },
+        "category": "filter",
+        "tags": ("eq", "filter"),
+        "description": "Low-pass filter rolling off highs above cutoff_hz.",
+    },
+    {
+        "name": "peak_eq",
+        "defaults": {"q": 1.0},
+        "param_ranges": {
+            "cutoff_hz": (20.0, 20000.0),
+            "gain_db": (-24.0, 24.0),
+            "q": (0.1, 20.0),
+        },
+        "param_aliases": {
+            "cutoff": "cutoff_hz",
+            "freq": "cutoff_hz",
+            "frequency": "cutoff_hz",
+            "cutoff_frequency_hz": "cutoff_hz",
+            "gain": "gain_db",
+        },
+        "category": "eq",
+        "tags": ("eq",),
+        "description": "Parametric peaking EQ bell filter.",
+    },
+    {
+        "name": "low_shelf",
+        "defaults": {"q": 0.707},
+        "param_ranges": {
+            "cutoff_hz": (20.0, 20000.0),
+            "gain_db": (-24.0, 24.0),
+            "q": (0.1, 10.0),
+        },
+        "param_aliases": {
+            "cutoff": "cutoff_hz",
+            "freq": "cutoff_hz",
+            "frequency": "cutoff_hz",
+            "cutoff_frequency_hz": "cutoff_hz",
+            "gain": "gain_db",
+        },
+        "category": "eq",
+        "tags": ("eq",),
+        "description": "Low-shelving EQ filter.",
+    },
+    {
+        "name": "high_shelf",
+        "defaults": {"q": 0.707},
+        "param_ranges": {
+            "cutoff_hz": (20.0, 20000.0),
+            "gain_db": (-24.0, 24.0),
+            "q": (0.1, 10.0),
+        },
+        "param_aliases": {
+            "cutoff": "cutoff_hz",
+            "freq": "cutoff_hz",
+            "frequency": "cutoff_hz",
+            "cutoff_frequency_hz": "cutoff_hz",
+            "gain": "gain_db",
+        },
+        "category": "eq",
+        "tags": ("eq",),
+        "description": "High-shelving EQ filter.",
+    },
+    {
+        "name": "eq3",
+        "defaults": {
+            "low_db": 0.0,
+            "mid_db": 0.0,
+            "high_db": 0.0,
+            "low_hz": 250.0,
+            "high_hz": 3500.0,
+        },
+        "param_ranges": {
+            "low_db": (-24.0, 24.0),
+            "mid_db": (-24.0, 24.0),
+            "high_db": (-24.0, 24.0),
+            "low_hz": (20.0, 2000.0),
+            "high_hz": (1000.0, 16000.0),
+        },
+        "param_aliases": {"low": "low_db", "mid": "mid_db", "high": "high_db"},
+        "category": "eq",
+        "tags": ("eq",),
+        "description": "3-band EQ with adjustable crossover points.",
+    },
+    {
+        "name": "compressor",
+        "defaults": {
+            "threshold_db": -18.0,
+            "ratio": 3.5,
+            "attack_ms": 8.0,
+            "release_ms": 90.0,
+        },
+        "param_ranges": {
+            "threshold_db": (-60.0, 0.0),
+            "ratio": (1.0, 20.0),
+            "attack_ms": (0.1, 200.0),
+            "release_ms": (5.0, 2000.0),
+        },
+        "param_aliases": {
+            "threshold": "threshold_db",
+            "ratio": "ratio",
+            "attack": "attack_ms",
+            "release": "release_ms",
+        },
+        "category": "dynamics",
+        "tags": ("dynamics", "compressor"),
+        "description": "Dynamic range compressor.",
+    },
+    {
+        "name": "chorus",
+        "defaults": {"rate_hz": 1.0, "depth": 0.2, "mix": 0.2},
+        "param_ranges": {
+            "rate_hz": (0.05, 10.0),
+            "depth": (0.0, 1.0),
+            "mix": (0.0, 1.0),
+        },
+        "category": "modulation",
+        "tags": ("modulation",),
+        "description": "Stereo modulated chorus.",
+        "has_internal_mix": True,
+    },
+    {
+        "name": "delay",
+        "defaults": {"delay_seconds": 0.25, "feedback": 0.25, "mix": 0.15},
+        "param_ranges": {
+            "delay_seconds": (0.0, 10.0),
+            "feedback": (0.0, 0.99),
+            "mix": (0.0, 1.0),
+        },
+        "param_aliases": {
+            "time": "delay_seconds",
+            "delay": "delay_seconds",
+            "wet": "mix",
+        },
+        "category": "delay",
+        "tags": ("delay", "echo"),
+        "description": "Stereo feedback delay.",
+        "has_internal_mix": True,
+    },
+    {
+        "name": "reverb",
+        "defaults": {
+            "room_size": 0.5,
+            "damping": 0.5,
+            "wet_level": 0.25,
+            "dry_level": 0.85,
+            "width": 1.0,
+        },
+        "param_ranges": {
+            "room_size": (0.0, 1.0),
+            "damping": (0.0, 1.0),
+            "wet_level": (0.0, 1.0),
+            "dry_level": (0.0, 1.0),
+            "width": (0.0, 1.0),
+        },
+        "param_aliases": {
+            "wet": "wet_level",
+            "dry": "dry_level",
+            "room": "room_size",
+            "size": "room_size",
+            "damp": "damping",
+            "width": "width",
+        },
+        "category": "reverb",
+        "tags": ("reverb", "space"),
+        "description": "Algorithmic Freeverb-style stereo reverb.",
+    },
+    {
+        "name": "distortion",
+        "defaults": {"drive_db": 12.0},
+        "param_ranges": {"drive_db": (0.0, 60.0)},
+        "param_aliases": {"drive": "drive_db", "gain": "drive_db"},
+        "category": "distortion",
+        "tags": ("distortion",),
+        "description": "Hyperbolic tangent overdrive distortion.",
+    },
+    {
+        "name": "gain",
+        "defaults": {"gain_db": 0.0},
+        "param_ranges": {"gain_db": (-60.0, 36.0)},
+        "param_aliases": {"gain": "gain_db"},
+        "category": "utility",
+        "tags": ("level",),
+        "description": "Linear output gain trim in dB.",
+    },
+    {
+        "name": "pitch_shift",
+        "defaults": {"semitones": 0.0},
+        "param_ranges": {"semitones": (-24.0, 24.0)},
+        "param_aliases": {"pitch": "semitones"},
+        "category": "pitch",
+        "tags": ("pitch",),
+        "description": "Pitch shifter in semitones.",
+    },
+    {
+        "name": "de_esser",
+        "defaults": {
+            "freq_hz": 6500.0,
+            "threshold_db": -24.0,
+            "ratio": 6.0,
+            "attack_ms": 2.0,
+            "release_ms": 40.0,
+        },
+        "param_ranges": {
+            "freq_hz": (2000.0, 12000.0),
+            "threshold_db": (-60.0, 0.0),
+            "ratio": (1.0, 20.0),
+            "attack_ms": (0.5, 50.0),
+            "release_ms": (5.0, 250.0),
+        },
+        "param_aliases": {"freq": "freq_hz", "threshold": "threshold_db"},
+        "category": "dynamics",
+        "tags": ("dynamics", "de-esser"),
+        "description": "Split-band Faust de-esser attenuating sibilance while preserving low/mid body.",
+    },
+    {
+        "name": "convolution_reverb",
+        "defaults": {
+            "preset": "concert_hall",
+            "wet": 0.28,
+            "dry": 1.0,
+            "rt60_sec": None,
+            "pre_delay_ms": None,
+            "hp_hz": 250.0,
+            "lp_hz": 7500.0,
+            "ir_path": None,
+            "ir_name": None,
+            "true_stereo": True,
+        },
+        "param_ranges": {
+            "wet": (0.0, 2.0),
+            "dry": (0.0, 2.0),
+            "rt60_sec": (0.1, 20.0),
+            "pre_delay_ms": (0.0, 250.0),
+            "hp_hz": (20.0, 20000.0),
+            "lp_hz": (100.0, 22000.0),
+        },
+        "param_aliases": {
+            "rt60": "rt60_sec",
+            "pre_delay": "pre_delay_ms",
+            "highpass": "hp_hz",
+            "lowpass": "lp_hz",
+            "ir": "ir_path",
+        },
+        "category": "reverb",
+        "tags": ("reverb", "space", "convolution"),
+        "description": "True stereo convolution reverb with Abbey Road wet-return filtering.",
+    },
+    {
+        "name": "mono_below",
+        "defaults": {"cutoff_hz": 120.0},
+        "param_ranges": {"cutoff_hz": (20.0, 500.0)},
+        "param_aliases": {
+            "cutoff": "cutoff_hz",
+            "freq": "cutoff_hz",
+            "frequency": "cutoff_hz",
+            "cutoff_frequency_hz": "cutoff_hz",
+        },
+        "category": "stereo",
+        "tags": ("mono", "bass"),
+        "description": "Collapse low frequencies below cutoff_hz to mono for tight sub phase coherence.",
+    },
+    {
+        "name": "stereo_width",
+        "defaults": {"width": 1.2},
+        "param_ranges": {"width": (0.0, 2.5)},
+        "category": "stereo",
+        "tags": ("width",),
+        "description": "Adjust Mid/Side stereo width (0.0=mono, 1.0=original, 1.5=wide).",
+    },
+    {
+        "name": "saturate",
+        "defaults": {"drive_db": 6.0, "mix": 0.35},
+        "param_ranges": {"drive_db": (0.0, 36.0), "mix": (0.0, 1.0)},
+        "param_aliases": {"drive": "drive_db"},
+        "category": "distortion",
+        "tags": ("saturation",),
+        "description": "Warm analog soft-clipping saturation with dry/wet blend.",
+        "has_internal_mix": True,
+    },
+    {
+        "name": "ping_pong_delay",
+        "defaults": {
+            "delay_seconds": 0.375,
+            "feedback": 0.32,
+            "mix": 0.22,
+            "hp_hz": 300.0,
+            "lp_hz": 5500.0,
+        },
+        "param_ranges": {
+            "delay_seconds": (0.01, 4.0),
+            "feedback": (0.0, 0.95),
+            "mix": (0.0, 1.0),
+            "hp_hz": (20.0, 10000.0),
+            "lp_hz": (200.0, 22000.0),
+        },
+        "param_aliases": {"fb": "feedback", "time": "delay_seconds"},
+        "category": "delay",
+        "tags": ("delay", "echo"),
+        "description": "Filtered stereo ping-pong delay.",
+        "has_internal_mix": True,
+    },
+    {
+        "name": "tempo_delay",
+        "defaults": {
+            "note": "8n.",
+            "bpm": 120.0,
+            "feedback": 0.35,
+            "ping_pong": True,
+            "mix": 0.25,
+        },
+        "param_ranges": {
+            "bpm": (20.0, 300.0),
+            "feedback": (0.0, 0.95),
+            "mix": (0.0, 1.0),
+        },
+        "param_aliases": {"fb": "feedback"},
+        "category": "delay",
+        "tags": ("delay", "echo", "tempo-synced"),
+        "description": "Tempo-synced delay using vibewhl note notation.",
+        "has_internal_mix": True,
+    },
+    {
+        "name": "phaser",
+        "defaults": {"rate_hz": 0.5, "depth": 0.6, "feedback": 0.35, "mix": 0.5},
+        "param_ranges": {
+            "rate_hz": (0.05, 10.0),
+            "depth": (0.0, 1.0),
+            "feedback": (-0.95, 0.95),
+            "mix": (0.0, 1.0),
+        },
+        "param_aliases": {"rate": "rate_hz"},
+        "category": "modulation",
+        "tags": ("modulation",),
+        "description": "Sweeping notch phaser.",
+        "has_internal_mix": True,
+    },
+    {
+        "name": "bitcrusher",
+        "defaults": {"bits": 8.0, "sample_rate_div": 1, "mix": 0.5},
+        "param_ranges": {
+            "bits": (1.0, 24.0),
+            "sample_rate_div": (1.0, 64.0),
+            "mix": (0.0, 1.0),
+        },
+        "param_aliases": {"bit_depth": "bits", "sample_rate": "sample_rate_div"},
+        "category": "distortion",
+        "tags": ("lofi", "bitcrush"),
+        "description": "Bit-depth and sample-rate crusher.",
+        "has_internal_mix": True,
+    },
+    {
+        "name": "tremolo",
+        "defaults": {"rate_hz": 4.0, "depth": 0.5, "stereo_phase_deg": 0.0},
+        "param_ranges": {
+            "rate_hz": (0.1, 30.0),
+            "depth": (0.0, 1.0),
+            "stereo_phase_deg": (0.0, 360.0),
+        },
+        "param_aliases": {"rate": "rate_hz"},
+        "category": "modulation",
+        "tags": ("modulation", "tremolo"),
+        "description": "Amplitude tremolo.",
+    },
+    {
+        "name": "flanger",
+        "defaults": {
+            "rate_hz": 0.4,
+            "depth_ms": 3.0,
+            "delay_ms": 2.0,
+            "feedback": 0.35,
+            "mix": 0.5,
+        },
+        "param_ranges": {
+            "rate_hz": (0.05, 10.0),
+            "depth_ms": (0.1, 15.0),
+            "delay_ms": (0.1, 20.0),
+            "feedback": (-0.95, 0.95),
+            "mix": (0.0, 1.0),
+        },
+        "param_aliases": {"rate": "rate_hz"},
+        "category": "modulation",
+        "tags": ("modulation",),
+        "description": "Stereo flanger.",
+        "has_internal_mix": True,
+    },
+    {
+        "name": "lofi",
+        "defaults": {
+            "wow": 0.35,
+            "tone": 0.45,
+            "noise": 0.15,
+            "mix": 1.0,
+            "seed": 24301,
+        },
+        "param_ranges": {
+            "wow": (0.0, 1.0),
+            "tone": (0.0, 1.0),
+            "noise": (0.0, 1.0),
+            "mix": (0.0, 1.0),
+        },
+        "category": "distortion",
+        "tags": ("lofi",),
+        "description": "Vintage tape wobble, band-limiting, and vinyl noise.",
+        "has_internal_mix": True,
+    },
+    {
+        "name": "resonant_filter",
+        "defaults": {"mode": "lowpass", "cutoff_hz": 1200.0, "q": 1.5},
+        "param_ranges": {"cutoff_hz": (20.0, 20000.0), "q": (0.2, 20.0)},
+        "param_aliases": {
+            "cutoff": "cutoff_hz",
+            "freq": "cutoff_hz",
+            "frequency": "cutoff_hz",
+            "cutoff_frequency_hz": "cutoff_hz",
+        },
+        "category": "filter",
+        "tags": ("filter",),
+        "description": "Resonant LP/HP/BP filter.",
+    },
+    {
+        "name": "bass_booster",
+        "defaults": {"freq_hz": 100.0, "gain_db": 6.0, "ratio": 2.0},
+        "param_ranges": {
+            "freq_hz": (30.0, 300.0),
+            "gain_db": (0.0, 18.0),
+            "ratio": (1.0, 10.0),
+        },
+        "param_aliases": {"freq": "freq_hz", "gain": "gain_db"},
+        "category": "eq",
+        "tags": ("eq", "bass"),
+        "description": "Low-band harmonic bass booster.",
+    },
+    {
+        "name": "waveshaper",
+        "defaults": {"drive": 0.5, "mode": "tanh", "mix": 1.0},
+        "param_ranges": {"drive": (0.0, 10.0), "mix": (0.0, 1.0)},
+        "category": "distortion",
+        "tags": ("waveshaping",),
+        "description": "Non-linear waveshaper distortion.",
+        "has_internal_mix": True,
+    },
+    {
+        "name": "slew_distortion",
+        "defaults": {"max_slew": 0.15, "drive": 1.5, "mix": 1.0},
+        "param_ranges": {
+            "max_slew": (0.005, 1.0),
+            "drive": (0.1, 10.0),
+            "mix": (0.0, 1.0),
+        },
+        "category": "distortion",
+        "tags": ("slew",),
+        "description": "Slew-rate limiter distortion.",
+        "has_internal_mix": True,
+    },
+    {
+        "name": "lomm",
+        "defaults": {
+            "depth": 0.5,
+            "low_hz": 200.0,
+            "high_hz": 2500.0,
+            "up_ratio": 4.0,
+            "down_ratio": 4.0,
+        },
+        "param_ranges": {
+            "depth": (0.0, 1.0),
+            "low_hz": (40.0, 1000.0),
+            "high_hz": (800.0, 12000.0),
+            "up_ratio": (1.0, 12.0),
+            "down_ratio": (1.0, 12.0),
+        },
+        "category": "dynamics",
+        "tags": ("loudness", "multiband"),
+        "description": "3-band upward/downward multiband dynamics (OTT-style).",
+    },
+    {
+        "name": "dispersion",
+        "defaults": {"freq_hz": 800.0, "stages": 8, "amount": 0.7},
+        "param_ranges": {
+            "freq_hz": (40.0, 12000.0),
+            "stages": (1.0, 32.0),
+            "amount": (0.0, 1.0),
+        },
+        "category": "filter",
+        "tags": ("allpass",),
+        "description": "Cascaded allpass phase disperser.",
+    },
+    {
+        "name": "frequency_shifter",
+        "defaults": {"shift_hz": 5.0, "mix": 0.5},
+        "param_ranges": {"shift_hz": (-2000.0, 2000.0), "mix": (0.0, 1.0)},
+        "category": "pitch",
+        "tags": ("pitch",),
+        "description": "Single-sideband Hilbert frequency shifter.",
+        "has_internal_mix": True,
+    },
+    {
+        "name": "stereo_matrix",
+        "defaults": {"ll": 1.0, "lr": 0.0, "rl": 0.0, "rr": 1.0},
+        "param_ranges": {
+            "ll": (-2.0, 2.0),
+            "lr": (-2.0, 2.0),
+            "rl": (-2.0, 2.0),
+            "rr": (-2.0, 2.0),
+        },
+        "category": "stereo",
+        "tags": ("matrix",),
+        "description": "2x2 stereo channel routing matrix.",
+    },
+    {
+        "name": "multitap_echo",
+        "defaults": {
+            "taps_ms": (120.0, 240.0, 360.0),
+            "gains": (0.5, 0.35, 0.2),
+            "mix": 0.3,
+        },
+        "param_ranges": {"mix": (0.0, 1.0)},
+        "category": "delay",
+        "tags": ("delay", "echo"),
+        "description": "Multi-tap stereo delay.",
+        "has_internal_mix": True,
+    },
+    {
+        "name": "auto_pan",
+        "defaults": {
+            "bpm": None,
+            "note": "2n",
+            "rate_hz": None,
+            "depth": 0.85,
+            "phase_deg": 0.0,
+        },
+        "param_ranges": {
+            "bpm": (20.0, 300.0),
+            "rate_hz": (0.05, 20.0),
+            "depth": (0.0, 1.0),
+            "phase_deg": (0.0, 360.0),
+        },
+        "category": "modulation",
+        "tags": ("pan", "automation"),
+        "description": "Tempo-synced stereo pendulum auto-panner.",
+    },
+    {
+        "name": "tape_stop",
+        "defaults": {
+            "start_sec": None,
+            "duration_sec": None,
+            "start_beat": None,
+            "duration_beats": None,
+            "timeline": None,
+            "curve": 2.0,
+            "mute_after": False,
+            "silence_after_beats": 0.0,
+            "silence_after_sec": 0.0,
+        },
+        "param_ranges": {"curve": (0.25, 8.0)},
+        "category": "timing",
+        "tags": ("tape", "pitch"),
+        "description": "Vinyl brake / tape power-off pitch-down halt.",
+    },
+    {
+        "name": "stutter_glitch",
+        "defaults": {
+            "slice_note": "16n",
+            "accelerate": False,
+            "bits": 6.0,
+            "sample_rate_div": 4,
+            "mix": 1.0,
+        },
+        "param_ranges": {
+            "bits": (1.0, 24.0),
+            "sample_rate_div": (1.0, 64.0),
+            "mix": (0.0, 1.0),
+        },
+        "category": "timing",
+        "tags": ("glitch", "stutter"),
+        "description": "Glitch / bitcrush stutter fill within a beat window.",
+        "has_internal_mix": True,
+    },
+    {
+        "name": "trance_gate",
+        "defaults": {
+            "note": "16n",
+            "duty": 0.55,
+            "depth": 1.0,
+            "attack_ms": 1.5,
+            "release_ms": 3.5,
+            "pattern": None,
+        },
+        "param_ranges": {
+            "bpm": (20.0, 300.0),
+            "duty": (0.05, 1.0),
+            "depth": (0.0, 1.0),
+            "attack_ms": (0.1, 50.0),
+            "release_ms": (0.1, 100.0),
+        },
+        "category": "timing",
+        "tags": ("gate", "tempo-synced"),
+        "description": "Tempo-synced rhythmic gate/chopper.",
+    },
+    {
+        "name": "automated_filter",
+        "defaults": {
+            "mode": "highpass",
+            "high_cutoff_lane": None,
+            "mix_lane": None,
+            "q": 1.6,
+            "order": 2,
+            "hop": 512,
+        },
+        "param_ranges": {"q": (0.2, 20.0), "order": (1.0, 8.0), "hop": (32.0, 4096.0)},
+        "category": "filter",
+        "tags": ("filter", "automation"),
+        "description": "Click-free time-varying LP/HP/BP filter sweep driven by AutomationLane(s).",
+    },
+    {
+        "name": "hard_cut",
+        "defaults": {
+            "cut_sec": None,
+            "cut_beat": None,
+            "timeline": None,
+            "fade_ms": 15.0,
+        },
+        "param_ranges": {"fade_ms": (0.0, 500.0)},
+        "category": "timing",
+        "tags": ("gate", "silence"),
+        "description": "Abruptly mute audio (including all reverb/delay tails) to exact digital silence.",
+    },
+    {
+        "name": "windowed",
+        "defaults": {"fade_ms": 10.0},
+        "param_ranges": {"fade_ms": (0.0, 500.0)},
+        "category": "utility",
+        "tags": ("window", "timing"),
+        "description": "Apply an FXChain or callable only within [start_beat, end_beat).",
+    },
+    {
+        "name": "dynamic_eq",
+        "defaults": {
+            "freq_hz": 3200.0,
+            "q": 1.4,
+            "threshold_db": -24.0,
+            "max_cut_db": 5.0,
+            "ratio": 3.0,
+            "attack_ms": 8.0,
+            "release_ms": 90.0,
+            "trigger": None,
+        },
+        "param_ranges": {
+            "freq_hz": (20.0, 20000.0),
+            "q": (0.2, 16.0),
+            "threshold_db": (-60.0, 0.0),
+            "max_cut_db": (0.0, 24.0),
+            "ratio": (1.0, 20.0),
+            "attack_ms": (0.5, 200.0),
+            "release_ms": (5.0, 2000.0),
+        },
+        "param_aliases": {
+            "freq": "freq_hz",
+            "cutoff": "freq_hz",
+            "frequency": "freq_hz",
+            "threshold": "threshold_db",
+            "attack": "attack_ms",
+            "release": "release_ms",
+            "max_cut": "max_cut_db",
+        },
+        "category": "eq",
+        "tags": ("eq", "dynamics"),
+        "description": "Dynamic EQ attenuating a target band when energy exceeds threshold_db.",
+        "supports_sidechain_context": True,
+        "sidechain_param": "trigger",
+    },
+    {
+        "name": "transient_shaper",
+        "defaults": {"attack": 0.35, "sustain": 0.0, "ceiling_db": None},
+        "param_ranges": {
+            "attack": (-1.0, 1.0),
+            "sustain": (-1.0, 1.0),
+            "ceiling_db": (-24.0, 0.0),
+        },
+        "category": "dynamics",
+        "tags": ("transient", "attack", "sustain"),
+        "description": "Level-independent differential-envelope transient shaper.",
+    },
+    {
+        "name": "console_strip",
+        "defaults": {
+            "hpf_hz": 20.0,
+            "lpf_hz": 20000.0,
+            "low_db": 0.0,
+            "low_mid_db": 0.0,
+            "high_mid_db": 0.0,
+            "high_db": 0.0,
+            "low_hz": 80.0,
+            "low_mid_hz": 250.0,
+            "high_mid_hz": 2500.0,
+            "high_hz": 10000.0,
+            "low_mid_q": 0.9,
+            "high_mid_q": 1.1,
+            "threshold_db": -18.0,
+            "ratio": 2.0,
+            "attack_ms": 10.0,
+            "release_ms": 100.0,
+            "knee_db": 6.0,
+            "makeup_db": 0.0,
+            "warmth": 0.0,
+            "mix": 1.0,
+        },
+        "param_ranges": {
+            "hpf_hz": (20.0, 2000.0),
+            "lpf_hz": (1000.0, 20000.0),
+            "low_db": (-18.0, 18.0),
+            "low_mid_db": (-18.0, 18.0),
+            "high_mid_db": (-18.0, 18.0),
+            "high_db": (-18.0, 18.0),
+            "threshold_db": (-60.0, 0.0),
+            "ratio": (1.0, 20.0),
+            "attack_ms": (0.1, 200.0),
+            "release_ms": (10.0, 2000.0),
+            "knee_db": (0.0, 24.0),
+            "makeup_db": (-12.0, 24.0),
+            "warmth": (-1.0, 1.0),
+            "mix": (0.0, 1.0),
+        },
+        "param_aliases": {
+            "hpf": "hpf_hz",
+            "lpf": "lpf_hz",
+            "threshold": "threshold_db",
+            "ratio": "ratio",
+        },
+        "category": "channel-strip",
+        "tags": ("console", "eq", "compressor", "warmth"),
+        "description": "Clean-room SSL/Harrison-style channel/bus strip.",
+        "has_internal_mix": True,
+    },
+    {
+        "name": "optical_leveler",
+        "defaults": {
+            "threshold_db": -18.0,
+            "ratio": 3.0,
+            "attack_ms": 10.0,
+            "release_ms": 120.0,
+            "slow_release_ms": 1500.0,
+            "makeup_db": 0.0,
+            "mode": "compress",
+            "mix": 1.0,
+            "harmonics": 0.15,
+        },
+        "param_ranges": {
+            "threshold_db": (-60.0, 0.0),
+            "ratio": (1.0, 20.0),
+            "attack_ms": (1.0, 100.0),
+            "release_ms": (20.0, 1000.0),
+            "slow_release_ms": (200.0, 5000.0),
+            "makeup_db": (-12.0, 24.0),
+            "mix": (0.0, 1.0),
+            "harmonics": (0.0, 1.0),
+        },
+        "param_aliases": {
+            "threshold": "threshold_db",
+            "attack": "attack_ms",
+            "release": "release_ms",
+        },
+        "category": "dynamics",
+        "tags": ("compressor", "limiter", "optical", "program-dependent"),
+        "description": "Program-dependent LA-2A-style optical leveler.",
+        "has_internal_mix": True,
+    },
+    {
+        "name": "multiband_saturator",
+        "defaults": {
+            "crossover_hz": (120.0, 800.0, 4000.0),
+            "style": "tube",
+            "drive_db": 6.0,
+            "mix": 1.0,
+            "oversample": 2,
+            "auto_gain": True,
+        },
+        "param_ranges": {
+            "drive_db": (0.0, 36.0),
+            "mix": (0.0, 1.0),
+            "oversample": (1.0, 4.0),
+        },
+        "param_aliases": {"drive": "drive_db", "mode": "style"},
+        "category": "distortion",
+        "tags": ("multiband", "saturation", "crossover", "oversampling"),
+        "description": "4-band Linkwitz-Riley crossover saturator with soxr oversampling.",
+        "has_internal_mix": True,
+    },
+    {
+        "name": "shimmer_reverb",
+        "defaults": {
+            "preset": "shimmer",
+            "wet": 0.35,
+            "dry": 1.0,
+            "rt60_sec": 4.0,
+            "shift_semitones": 12.0,
+            "feedback": 0.55,
+            "hp_hz": 180.0,
+            "lp_hz": 8500.0,
+        },
+        "param_ranges": {
+            "wet": (0.0, 2.0),
+            "dry": (0.0, 2.0),
+            "rt60_sec": (0.5, 20.0),
+            "shift_semitones": (-24.0, 24.0),
+            "feedback": (0.0, 0.95),
+            "hp_hz": (20.0, 10000.0),
+            "lp_hz": (200.0, 22000.0),
+        },
+        "param_aliases": {
+            "wet": "wet",
+            "dry": "dry",
+            "rt60": "rt60_sec",
+            "shift": "shift_semitones",
+            "fb": "feedback",
+        },
+        "category": "reverb",
+        "tags": ("reverb", "shimmer", "supermassive", "pitch-shifted"),
+        "description": "Shimmer / supermassive lush pitch-shifted feedback reverb.",
+    },
+    {
+        "name": "supermassive_reverb",
+        "defaults": {
+            "preset": "supermassive",
+            "wet": 0.35,
+            "dry": 1.0,
+            "rt60_sec": 8.0,
+            "shift_semitones": 12.0,
+            "feedback": 0.55,
+            "hp_hz": 180.0,
+            "lp_hz": 8500.0,
+        },
+        "param_ranges": {
+            "wet": (0.0, 2.0),
+            "dry": (0.0, 2.0),
+            "rt60_sec": (0.5, 30.0),
+            "shift_semitones": (-24.0, 24.0),
+            "feedback": (0.0, 0.95),
+            "hp_hz": (20.0, 10000.0),
+            "lp_hz": (200.0, 22000.0),
+        },
+        "param_aliases": {
+            "wet": "wet",
+            "dry": "dry",
+            "rt60": "rt60_sec",
+            "shift": "shift_semitones",
+            "fb": "feedback",
+        },
+        "category": "reverb",
+        "tags": ("reverb", "supermassive", "shimmer"),
+        "description": "Supermassive wall-of-sound shimmer reverb.",
+    },
+    {
+        "name": "future_bass_wobble",
+        "defaults": {"q": 1.1, "hop": 64},
+        "param_ranges": {"q": (0.2, 20.0), "hop": (16.0, 1024.0)},
+        "category": "filter",
+        "tags": ("filter", "wobble", "lfo", "future-bass"),
+        "description": "Tempo-synced future-bass LFO lowpass wobble filter.",
+    },
+    {
+        "name": "sidechain_duck",
+        "defaults": {
+            "trigger": None,
+            "threshold_db": -24.0,
+            "ratio": 6.0,
+            "attack_ms": 5.0,
+            "release_ms": 120.0,
+        },
+        "param_ranges": {
+            "threshold_db": (-60.0, 0.0),
+            "ratio": (1.0, 20.0),
+            "attack_ms": (0.5, 200.0),
+            "release_ms": (10.0, 1000.0),
+        },
+        "param_aliases": {
+            "threshold": "threshold_db",
+            "attack": "attack_ms",
+            "release": "release_ms",
+        },
+        "category": "routing",
+        "tags": ("routing", "sidechain", "ducking", "dynamics"),
+        "description": "Duck audio using an explicit trigger or sidechain_trigger context.",
+        "supports_sidechain_context": True,
+        "sidechain_param": "trigger",
+    },
+    {
+        "name": "parallel_saturate",
+        "defaults": {"drive_db": 14.0, "mix": 0.25},
+        "param_ranges": {"drive_db": (0.0, 60.0), "mix": (0.0, 1.0)},
+        "param_aliases": {"drive": "drive_db"},
+        "category": "routing",
+        "tags": ("routing", "parallel", "saturation"),
+        "description": "Blend unity-RMS soft-clipped parallel saturation back into the signal.",
+        "has_internal_mix": True,
+    },
+    {
+        "name": "dynamic_vocal_pocket",
+        "defaults": {
+            "vocal": None,
+            "threshold_db": -24.0,
+            "ratio": 3.0,
+            "attack_ms": 10.0,
+            "release_ms": 140.0,
+        },
+        "param_ranges": {
+            "threshold_db": (-60.0, 0.0),
+            "ratio": (1.0, 20.0),
+            "attack_ms": (0.5, 200.0),
+            "release_ms": (10.0, 1000.0),
+        },
+        "param_aliases": {
+            "threshold": "threshold_db",
+            "attack": "attack_ms",
+            "release": "release_ms",
+        },
+        "category": "routing",
+        "tags": ("routing", "sidechain", "vocal", "ducking"),
+        "description": "Gently duck an instrumental bus whenever a vocal key buffer is active.",
+        "supports_sidechain_context": True,
+        "sidechain_param": "vocal",
+    },
+    {
+        "name": "multiband_sidechain_duck",
+        "defaults": {
+            "trigger": None,
+            "threshold_db": -24.0,
+            "ratio": 4.0,
+            "max_depth_db": 9.0,
+            "attack_ms": 3.0,
+            "release_ms": 95.0,
+            "low_hz": None,
+            "high_hz": None,
+            "key_hp_hz": None,
+            "key_lp_hz": None,
+        },
+        "param_ranges": {
+            "threshold_db": (-60.0, 0.0),
+            "ratio": (1.0, 20.0),
+            "max_depth_db": (0.0, 36.0),
+            "attack_ms": (0.5, 200.0),
+            "release_ms": (10.0, 1000.0),
+            "low_hz": (20.0, 20000.0),
+            "high_hz": (20.0, 20000.0),
+            "key_hp_hz": (20.0, 20000.0),
+            "key_lp_hz": (20.0, 20000.0),
+        },
+        "param_aliases": {
+            "threshold": "threshold_db",
+            "attack": "attack_ms",
+            "release": "release_ms",
+        },
+        "category": "routing",
+        "tags": ("routing", "sidechain", "multiband", "ducking"),
+        "description": "Full-band or multiband envelope-follower sidechain ducker.",
+        "supports_sidechain_context": True,
+        "sidechain_param": "trigger",
+    },
+    {
+        "name": "master_bus",
+        "defaults": {
+            "target_lufs": -10.5,
+            "ceiling_dbtp": -1.0,
+            "tolerance_lufs": 0.15,
+            "max_iters": 16,
+            "look": None,
+        },
+        "param_ranges": {
+            "target_lufs": (-24.0, -3.0),
+            "ceiling_dbtp": (-6.0, 0.0),
+            "tolerance_lufs": (0.05, 1.0),
+            "max_iters": (1.0, 64.0),
+        },
+        "category": "mastering",
+        "tags": ("mastering", "loudness", "limiter"),
+        "description": "Iterative LUFS + 4x oversampled true-peak mastering bus.",
+    },
+    {
+        "name": "ducked_dark_echo",
+        "defaults": {
+            "bpm": 120.0,
+            "note": "4n",
+            "feedback": 0.35,
+            "mix": 0.25,
+            "hp_hz": 280.0,
+            "lp_hz": 6000.0,
+            "duck_amount": 0.4,
+            "wet_only": False,
+        },
+        "param_ranges": {
+            "bpm": (20.0, 300.0),
+            "feedback": (0.0, 0.95),
+            "mix": (0.0, 1.0),
+            "hp_hz": (20.0, 10000.0),
+            "lp_hz": (200.0, 22000.0),
+            "duck_amount": (0.0, 0.85),
+        },
+        "param_aliases": {"fb": "feedback", "duck": "duck_amount"},
+        "category": "delay",
+        "tags": ("delay", "echo", "ducked", "tempo-synced"),
+        "description": "Tempo-synced dark filtered ping-pong echo that ducks cleanly under the dry signal.",
+        "has_internal_mix": True,
+    },
+    {
+        "name": "de_harsh_eq",
+        "defaults": {"harsh_cut_db": -3.0, "mud_cut_db": -1.8, "cymbal_tame_db": -2.0},
+        "param_ranges": {
+            "harsh_cut_db": (-18.0, 6.0),
+            "mud_cut_db": (-18.0, 6.0),
+            "cymbal_tame_db": (-18.0, 6.0),
+        },
+        "category": "eq",
+        "tags": ("eq", "anti-harshness", "de-harsh"),
+        "description": "Studio anti-harshness EQ carving 300 Hz mud, 2.8 kHz fatigue, and 9.5 kHz fizz.",
+    },
+    {
+        "name": "parallel",
+        "defaults": {"chains": (), "weights": None},
+        "category": "routing",
+        "tags": ("parallel", "split", "patcher"),
+        "description": "Parallel multi-chain FX container with linear branch weights.",
+    },
+    {
+        "name": "frequency_split",
+        "defaults": {
+            "crossovers_hz": (200.0, 4000.0),
+            "bands": (),
+            "phase": "minimum",
+            "taps": 1025,
+        },
+        "category": "routing",
+        "tags": ("multiband", "crossover", "split", "lr4", "linear-phase"),
+        "description": "Multiband frequency-split FX rack with LR4 or linear-phase crossovers.",
+    },
+    {
+        "name": "mid_side",
+        "defaults": {"mid": None, "side": None},
+        "category": "routing",
+        "tags": ("mid-side", "stereo", "split"),
+        "description": "Mid/Side stereo matrix FX rack with independent mid and side chains.",
+    },
 )
 
 
@@ -4317,7 +6165,9 @@ def _register_builtin_stages() -> None:
                 description=str(spec.get("description", "")),
                 presets=tuple(spec.get("presets", ())),
                 has_internal_mix=bool(spec.get("has_internal_mix", False)),
-                supports_sidechain_context=bool(spec.get("supports_sidechain_context", False)),
+                supports_sidechain_context=bool(
+                    spec.get("supports_sidechain_context", False)
+                ),
                 sidechain_param=spec.get("sidechain_param"),
             )
         )

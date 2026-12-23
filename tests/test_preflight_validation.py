@@ -155,10 +155,14 @@ def test_session_validate_and_dry_run_do_not_compile_faust_or_write_disk(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def _forbid_render_engine(*_args: object, **_kwargs: object) -> object:
-        raise AssertionError("Faust/DawDreamer RenderEngine must not run during validate/dry_run")
+        raise AssertionError(
+            "Faust/DawDreamer RenderEngine must not run during validate/dry_run"
+        )
 
     def _forbid_param_defaults(self: object) -> dict[str, float]:
-        raise AssertionError("Synth.parameter_defaults() must not compile Faust during validate")
+        raise AssertionError(
+            "Synth.parameter_defaults() must not compile Faust during validate"
+        )
 
     monkeypatch.setattr(daw, "RenderEngine", _forbid_render_engine)
     monkeypatch.setattr(Synth, "parameter_defaults", _forbid_param_defaults)
@@ -456,10 +460,16 @@ def test_preset_json_validation_rejects_unknown_stages_and_invalid_params() -> N
             "kind": "fx_chain",
             "effects": [
                 {"type": "highpass", "params": {"cutoff_hz": 100.0}},
-                {"type": "resonant_filter", "params": {"mode": "lowpass", "cutoff_hz": 1800.0}},
+                {
+                    "type": "resonant_filter",
+                    "params": {"mode": "lowpass", "cutoff_hz": 1800.0},
+                },
                 {"type": "waveshaper", "params": {"mode": "tanh", "drive": 0.4}},
                 {"type": "optical_leveler", "params": {"mode": "compress"}},
-                {"type": "multiband_saturator", "params": {"style": "tube", "crossover_hz": [120, 800, 4000]}},
+                {
+                    "type": "multiband_saturator",
+                    "params": {"style": "tube", "crossover_hz": [120, 800, 4000]},
+                },
                 {"type": "shimmer_reverb", "params": {"preset": "shimmer"}},
             ],
         }

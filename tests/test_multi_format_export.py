@@ -487,7 +487,11 @@ def test_session_render_atomic_rollback_on_publish_failure(
 
     def flaky_replace(src: str | os.PathLike, dst: str | os.PathLike) -> None:
         nonlocal failed_once
-        if not failed_once and Path(dst).name == "mix.flac" and Path(src).name == "mix.flac":
+        if (
+            not failed_once
+            and Path(dst).name == "mix.flac"
+            and Path(src).name == "mix.flac"
+        ):
             failed_once = True
             raise OSError("simulated disk failure during publish")
         real_replace(src, dst)

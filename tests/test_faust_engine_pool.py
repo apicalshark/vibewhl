@@ -74,7 +74,9 @@ def test_pool_lru_eviction_and_clear() -> None:
     assert pool.stats() == {"size": 0, "max_size": 2, "hits": 0, "misses": 0}
 
 
-def test_consecutive_synth_renders_hit_cache_and_match_cold(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_consecutive_synth_renders_hit_cache_and_match_cold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     compile_calls = 0
     orig_make = faust_util.make_faust_processor_quiet
 
@@ -98,7 +100,9 @@ def test_consecutive_synth_renders_hit_cache_and_match_cold(monkeypatch: pytest.
     _ = synth_a.render(
         notes_a,
         duration_seconds=0.5,
-        param_automation={"cutoff": np.linspace(500.0, 5000.0, SAMPLE_RATE // 2, dtype=np.float32)},
+        param_automation={
+            "cutoff": np.linspace(500.0, 5000.0, SAMPLE_RATE // 2, dtype=np.float32)
+        },
     )
     cold_compiles = compile_calls
     assert cold_compiles >= 1
@@ -107,7 +111,9 @@ def test_consecutive_synth_renders_hit_cache_and_match_cold(monkeypatch: pytest.
     # Call 2 (warm, different notes, different scalar params, no automation): must hit cache!
     synth_b = Synth("supersaw", params={"cutoff": 4800.0})
     warm_b = synth_b.render(notes_b, duration_seconds=0.5)
-    assert compile_calls == cold_compiles, "Warm Synth.render should not recompile Faust DSP"
+    assert compile_calls == cold_compiles, (
+        "Warm Synth.render should not recompile Faust DSP"
+    )
     assert get_faust_engine_pool_stats()["misses"] == misses_after_first
     assert get_faust_engine_pool_stats()["hits"] >= 1
 
@@ -117,7 +123,9 @@ def test_consecutive_synth_renders_hit_cache_and_match_cold(monkeypatch: pytest.
     np.testing.assert_allclose(warm_b.data, cold_b.data, atol=1e-6)
 
 
-def test_consecutive_sfx_renders_hit_cache_and_match_cold(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_consecutive_sfx_renders_hit_cache_and_match_cold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     compile_calls = 0
     orig_make = faust_util.make_faust_processor_quiet
 
@@ -128,15 +136,21 @@ def test_consecutive_sfx_renders_hit_cache_and_match_cold(monkeypatch: pytest.Mo
 
     monkeypatch.setattr(faust_util, "make_faust_processor_quiet", counting_make)
 
-    _ = SFX.render("riser", duration_seconds=0.5, params={"f_start": 300.0, "f_end": 8000.0})
+    _ = SFX.render(
+        "riser", duration_seconds=0.5, params={"f_start": 300.0, "f_end": 8000.0}
+    )
     assert compile_calls == 1
 
-    warm = SFX.render("riser", duration_seconds=0.4, params={"f_start": 180.0, "f_end": 12000.0})
+    warm = SFX.render(
+        "riser", duration_seconds=0.4, params={"f_start": 180.0, "f_end": 12000.0}
+    )
     assert compile_calls == 1, "Warm SFX.render should reuse compiled engine"
     assert get_faust_engine_pool_stats()["hits"] == 1
 
     clear_faust_engine_pool()
-    cold = SFX.render("riser", duration_seconds=0.4, params={"f_start": 180.0, "f_end": 12000.0})
+    cold = SFX.render(
+        "riser", duration_seconds=0.4, params={"f_start": 180.0, "f_end": 12000.0}
+    )
     np.testing.assert_allclose(warm.data, cold.data, atol=1e-6)
 
 
@@ -164,12 +178,16 @@ def test_consecutive_sidechain_duck_hits_cache_and_matches_cold(
     _ = sidechain_duck(t1, k1, threshold_db=-20.0, ratio=8.0)
     assert compile_calls == 1
 
-    warm = sidechain_duck(t2, k2, threshold_db=-28.0, ratio=4.0, attack_ms=8.0, release_ms=90.0)
+    warm = sidechain_duck(
+        t2, k2, threshold_db=-28.0, ratio=4.0, attack_ms=8.0, release_ms=90.0
+    )
     assert compile_calls == 1, "Warm sidechain_duck should reuse compiled engine"
     assert get_faust_engine_pool_stats()["hits"] == 1
 
     clear_faust_engine_pool()
-    cold = sidechain_duck(t2, k2, threshold_db=-28.0, ratio=4.0, attack_ms=8.0, release_ms=90.0)
+    cold = sidechain_duck(
+        t2, k2, threshold_db=-28.0, ratio=4.0, attack_ms=8.0, release_ms=90.0
+    )
     np.testing.assert_allclose(warm.data, cold.data, atol=1e-6)
 
 
@@ -205,7 +223,9 @@ def test_consecutive_faust_reverb_hits_cache_matches_cold_and_zero_bleed(
     np.testing.assert_allclose(warm.data, cold.data, atol=1e-6)
 
 
-def test_consecutive_de_esser_hits_cache_and_matches_cold(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_consecutive_de_esser_hits_cache_and_matches_cold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     compile_calls = 0
     orig_make = faust_util.make_faust_processor_quiet
 
@@ -260,7 +280,9 @@ def test_expressive_12_panned_lanes_compile_once_not_12_times(
     first = synth.render(notes, duration_seconds=0.4)
     voice_compiles = [n for n in created_names if n.endswith("_expr")]
     fx_compiles = [n for n in created_names if n.endswith("_fx")]
-    assert len(voice_compiles) == 1, f"Expected 1 voice compile for 12 lanes, got {len(voice_compiles)}"
+    assert len(voice_compiles) == 1, (
+        f"Expected 1 voice compile for 12 lanes, got {len(voice_compiles)}"
+    )
     assert len(fx_compiles) <= 1
 
     # Second identical expressive render should compile 0 additional processors.

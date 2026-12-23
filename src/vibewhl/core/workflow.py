@@ -195,4 +195,3 @@ def humanize_notes(
         )
         .notes
     )
-

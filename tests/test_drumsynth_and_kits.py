@@ -54,7 +54,9 @@ def test_design_sound_kicker_and_sfxr() -> None:
     custom_kick = design_sound("kick", pitch_start=200.0, pitch_end=45.0, drive=0.4)
     assert custom_kick.peak_dbfs() > -6.0
 
-    kicker = render_kicker(start_freq_hz=180.0, end_freq_hz=42.0, decay_ms=350.0, distortion=0.35)
+    kicker = render_kicker(
+        start_freq_hz=180.0, end_freq_hz=42.0, decay_ms=350.0, distortion=0.35
+    )
     assert kicker.num_samples > 10000
     assert kicker.peak_dbfs() > -6.0
 
@@ -130,7 +132,9 @@ def test_drumsynth_polyblep_osc_aliasing_and_edge_cases() -> None:
         assert np.all(np.isfinite(_osc_wave(phase, wave_type, -0.6)))
         assert np.all(np.isfinite(_osc_wave(fm_phase, wave_type)))
         assert _osc_wave(np.array([], dtype=np.float64), wave_type).size == 0
-        assert np.all(np.isfinite(_osc_wave(np.array([0.5], dtype=np.float64), wave_type)))
+        assert np.all(
+            np.isfinite(_osc_wave(np.array([0.5], dtype=np.float64), wave_type))
+        )
 
 
 def test_drumsynth_4x_oversampled_drive_and_lofi_preservation(tmp_path: Path) -> None:
@@ -176,7 +180,9 @@ def test_drumsynth_persample_filter_sweep_no_750hz_sideband(tmp_path: Path) -> N
     win = np.hanning(len(seg))
     spec = np.abs(np.fft.rfft(seg * win))
     freqs = np.fft.rfftfreq(len(seg), 1.0 / SAMPLE_RATE)
-    carrier_db = 20.0 * np.log10(max(float(spec[np.argmin(np.abs(freqs - 1000.0))]), 1e-12))
+    carrier_db = 20.0 * np.log10(
+        max(float(spec[np.argmin(np.abs(freqs - 1000.0))]), 1e-12)
+    )
     sb_lo_db = 20.0 * np.log10(
         max(float(np.max(spec[(freqs > 230.0) & (freqs < 270.0)])), 1e-12)
     )
@@ -189,7 +195,10 @@ def test_drumsynth_persample_filter_sweep_no_750hz_sideband(tmp_path: Path) -> N
 
     # High-pass resonant sweep also renders cleanly
     hp_patch = tmp_path / "filter_hp.ds"
-    hp_patch.write_text(lp_patch.read_text(encoding="latin-1").replace("HighPass=0", "HighPass=1"), encoding="latin-1")
+    hp_patch.write_text(
+        lp_patch.read_text(encoding="latin-1").replace("HighPass=0", "HighPass=1"),
+        encoding="latin-1",
+    )
     hp_buf = render_drumsynth(hp_patch)
     assert np.all(np.isfinite(hp_buf.data))
     assert hp_buf.peak_dbfs() > -12.0

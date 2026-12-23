@@ -38,17 +38,52 @@ class MasterLook:
     """LYNX-inspired 5-stage studio mastering preset (7-band EQ + 3-band MBC + tone/width)."""
 
     name: str
-    low_110_db: Annotated[float, Param(unit="dB", description="110 Hz low-shelf gain")] = 0.0
-    mud_300_db: Annotated[float, Param(unit="dB", description="300 Hz mud-carve peaking gain")] = 0.0
-    mid_1200_db: Annotated[float, Param(unit="dB", description="1.2 kHz midrange peaking gain")] = 0.0
-    deharsh_2800_db: Annotated[float, Param(unit="dB", description="2.8 kHz ear-fatigue cut gain")] = -1.5
-    pres_4000_db: Annotated[float, Param(unit="dB", description="4 kHz presence peaking gain")] = 0.0
-    air_10000_db: Annotated[float, Param(unit="dB", description="10 kHz high-shelf air gain")] = 0.0
-    mb_ratio_lo: Annotated[float, Param(min=1.0, unit="ratio", description="Low-band multiband compression ratio")] = 2.0
-    mb_ratio_mid: Annotated[float, Param(min=1.0, unit="ratio", description="Mid-band multiband compression ratio")] = 2.2
-    mb_ratio_hi: Annotated[float, Param(min=1.0, unit="ratio", description="High-band multiband compression ratio")] = 2.5
-    tape_warmth: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Warm tape saturation amount")] = 0.0
-    stereo_width: Annotated[float, Param(min=0.0, unit="ratio", description="Mid/Side stereo width multiplier")] = 1.0
+    low_110_db: Annotated[
+        float, Param(unit="dB", description="110 Hz low-shelf gain")
+    ] = 0.0
+    mud_300_db: Annotated[
+        float, Param(unit="dB", description="300 Hz mud-carve peaking gain")
+    ] = 0.0
+    mid_1200_db: Annotated[
+        float, Param(unit="dB", description="1.2 kHz midrange peaking gain")
+    ] = 0.0
+    deharsh_2800_db: Annotated[
+        float, Param(unit="dB", description="2.8 kHz ear-fatigue cut gain")
+    ] = -1.5
+    pres_4000_db: Annotated[
+        float, Param(unit="dB", description="4 kHz presence peaking gain")
+    ] = 0.0
+    air_10000_db: Annotated[
+        float, Param(unit="dB", description="10 kHz high-shelf air gain")
+    ] = 0.0
+    mb_ratio_lo: Annotated[
+        float,
+        Param(
+            min=1.0, unit="ratio", description="Low-band multiband compression ratio"
+        ),
+    ] = 2.0
+    mb_ratio_mid: Annotated[
+        float,
+        Param(
+            min=1.0, unit="ratio", description="Mid-band multiband compression ratio"
+        ),
+    ] = 2.2
+    mb_ratio_hi: Annotated[
+        float,
+        Param(
+            min=1.0, unit="ratio", description="High-band multiband compression ratio"
+        ),
+    ] = 2.5
+    tape_warmth: Annotated[
+        float,
+        Param(
+            min=0.0, max=1.0, unit="ratio", description="Warm tape saturation amount"
+        ),
+    ] = 0.0
+    stereo_width: Annotated[
+        float,
+        Param(min=0.0, unit="ratio", description="Mid/Side stereo width multiplier"),
+    ] = 1.0
 
     def to_fx_chain(self) -> FXChain:
         """Convert this MasterLook preset into an inspectable, editable FXChain."""
@@ -252,7 +287,10 @@ def _apply_3band_mbc(
         if band_rms <= 1e-6:
             return band
         if abs_thresh is not None and abs_thresh > 0.0:
-            thresh = min(float(abs_thresh), max(band_rms * float(10.0 ** (rel_thresh_db / 20.0)), 1e-4))
+            thresh = min(
+                float(abs_thresh),
+                max(band_rms * float(10.0 ** (rel_thresh_db / 20.0)), 1e-4),
+            )
         else:
             thresh = max(band_rms * float(10.0 ** (rel_thresh_db / 20.0)), 1e-4)
         linked = np.mean(np.abs(band), axis=0)
@@ -265,9 +303,30 @@ def _apply_3band_mbc(
         )
         return band * gain[np.newaxis, :]
 
-    out = _comp_band(b_lo, ratio_lo, rel_thresh_db=-4.0, attack_ms=15.0, release_ms=120.0, abs_thresh=thresh_lo)
-    out += _comp_band(b_mid, ratio_mid, rel_thresh_db=-5.0, attack_ms=10.0, release_ms=90.0, abs_thresh=thresh_mid)
-    out += _comp_band(b_hi, ratio_hi, rel_thresh_db=-6.0, attack_ms=5.0, release_ms=60.0, abs_thresh=thresh_hi)
+    out = _comp_band(
+        b_lo,
+        ratio_lo,
+        rel_thresh_db=-4.0,
+        attack_ms=15.0,
+        release_ms=120.0,
+        abs_thresh=thresh_lo,
+    )
+    out += _comp_band(
+        b_mid,
+        ratio_mid,
+        rel_thresh_db=-5.0,
+        attack_ms=10.0,
+        release_ms=90.0,
+        abs_thresh=thresh_mid,
+    )
+    out += _comp_band(
+        b_hi,
+        ratio_hi,
+        rel_thresh_db=-6.0,
+        attack_ms=5.0,
+        release_ms=60.0,
+        abs_thresh=thresh_hi,
+    )
     return out.astype(np.float32)
 
 
@@ -327,7 +386,11 @@ def apply_tape_warmth(
     a_dc = float(np.exp(-2.0 * np.pi * 5.0 / SAMPLE_RATE))
     zi_dc = signal.lfilter_zi([1.0 - a_dc], [1.0, -a_dc])
     lp_dc, _ = signal.lfilter(
-        [1.0 - a_dc], [1.0, -a_dc], blended, axis=1, zi=zi_dc[:, np.newaxis] * blended[:, :1]
+        [1.0 - a_dc],
+        [1.0, -a_dc],
+        blended,
+        axis=1,
+        zi=zi_dc[:, np.newaxis] * blended[:, :1],
     )
     blended = blended - lp_dc
     return AudioBuffer(blended.astype(np.float32)).pad_or_trim(buf.num_samples)
@@ -345,7 +408,9 @@ def apply_ultrasonic_lowpass(
     fc = float(np.clip(cutoff_hz, 1000.0, SAMPLE_RATE * 0.49))
     ord_i = max(1, round(float(order)))
     sos = signal.butter(ord_i, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-    cleaned = signal.sosfilt(sos, buf.data.astype(np.float64), axis=1).astype(np.float32)
+    cleaned = signal.sosfilt(sos, buf.data.astype(np.float64), axis=1).astype(
+        np.float32
+    )
     return AudioBuffer(cleaned).pad_or_trim(buf.num_samples)
 
 
@@ -376,7 +441,9 @@ def build_master_look_chain(look: str | MasterLook, *, oversample: int = 4) -> F
     factor = validate_oversample(oversample)
     look_obj = resolve_master_look(look)
     if look_obj is None:
-        raise ValueError("build_master_look_chain requires a valid MasterLook name or instance")
+        raise ValueError(
+            "build_master_look_chain requires a valid MasterLook name or instance"
+        )
 
     chain = FXChain()
     chain.add_plugin(HighpassFilter(cutoff_frequency_hz=25.0), name="eq_highpass")
@@ -436,10 +503,14 @@ def build_master_chain(
         chain.ultrasonic_lowpass(cutoff_hz=18500.0, order=4)
         if include_glue:
             chain.add_plugin(
-                Compressor(threshold_db=-14.0, ratio=2.5, attack_ms=8.0, release_ms=55.0),
+                Compressor(
+                    threshold_db=-14.0, ratio=2.5, attack_ms=8.0, release_ms=55.0
+                ),
                 name="glue_compressor",
             )
-        chain.soft_clipper(ceiling_db=limiter_ceiling + 0.25, oversample=4, drive_db=0.0)
+        chain.soft_clipper(
+            ceiling_db=limiter_ceiling + 0.25, oversample=4, drive_db=0.0
+        )
     elif include_glue:
         chain.add_plugin(
             Compressor(threshold_db=-10.0, ratio=2.5, attack_ms=10.0, release_ms=80.0),
@@ -458,7 +529,11 @@ def _apply_master_look(
     validate_oversample(oversample)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
-    return build_master_look_chain(look, oversample=oversample).process(buf).pad_or_trim(buf.num_samples)
+    return (
+        build_master_look_chain(look, oversample=oversample)
+        .process(buf)
+        .pad_or_trim(buf.num_samples)
+    )
 
 
 def _oversampled_soft_clip(
@@ -554,8 +629,16 @@ def measure_true_peak_dbtp(
             frames_ch[pad : pad + n, 1] = raw[1]
             frames_ch[:pad, 0] = raw[0, pad:0:-1]
             frames_ch[:pad, 1] = raw[1, pad:0:-1]
-            frames_ch[pad + n :, 0] = raw[0, n - 2 : n - 2 - pad : -1] if n - 2 - pad >= 0 else raw[0, n - 2 :: -1]
-            frames_ch[pad + n :, 1] = raw[1, n - 2 : n - 2 - pad : -1] if n - 2 - pad >= 0 else raw[1, n - 2 :: -1]
+            frames_ch[pad + n :, 0] = (
+                raw[0, n - 2 : n - 2 - pad : -1]
+                if n - 2 - pad >= 0
+                else raw[0, n - 2 :: -1]
+            )
+            frames_ch[pad + n :, 1] = (
+                raw[1, n - 2 : n - 2 - pad : -1]
+                if n - 2 - pad >= 0
+                else raw[1, n - 2 :: -1]
+            )
         else:
             frames_ch = buf.to_frames_channels()
         os_audio = soxr.resample(
@@ -590,10 +673,21 @@ def resolve_master_look(look: str | MasterLook | None) -> MasterLook | None:
 def _master_bus_with_true_peak(
     buf: AudioBuffer,
     *,
-    target_lufs: Annotated[float, Param(unit="LUFS", description="Target integrated loudness")] = -10.5,
-    ceiling_dbtp: Annotated[float, Param(max=0.0, unit="dBTP", description="Maximum true-peak limiter ceiling")] = -1.0,
-    tolerance_lufs: Annotated[float, Param(min=0.01, unit="LU", description="Acceptable LUFS solver tolerance")] = 0.15,
-    max_iters: Annotated[int, Param(min=1, unit="iters", description="Maximum loudness solver iterations")] = 16,
+    target_lufs: Annotated[
+        float, Param(unit="LUFS", description="Target integrated loudness")
+    ] = -10.5,
+    ceiling_dbtp: Annotated[
+        float,
+        Param(max=0.0, unit="dBTP", description="Maximum true-peak limiter ceiling"),
+    ] = -1.0,
+    tolerance_lufs: Annotated[
+        float,
+        Param(min=0.01, unit="LU", description="Acceptable LUFS solver tolerance"),
+    ] = 0.15,
+    max_iters: Annotated[
+        int,
+        Param(min=1, unit="iters", description="Maximum loudness solver iterations"),
+    ] = 16,
     look: str | MasterLook | FXChain | None = None,
     master_chain: FXChain | None = None,
 ) -> tuple[AudioBuffer, float | None]:
@@ -633,7 +727,10 @@ def _master_bus_with_true_peak(
     if active_indices:
         last_idx = active_indices[-1]
         last_stage = effective_chain.stages[last_idx]
-        if last_stage.name == "soft_clipper" or last_stage.method_name == "soft_clipper":
+        if (
+            last_stage.name == "soft_clipper"
+            or last_stage.method_name == "soft_clipper"
+        ):
             trailing_clipper = last_stage
             pre_chain = FXChain()
             pre_chain._stages = list(effective_chain.stages[:last_idx])
@@ -667,35 +764,45 @@ def _master_bus_with_true_peak(
     lookahead_ms = 4.0 if is_hyper_loud else 5.0
 
     gain_plugin = Gain(gain_db=0.0)
-    lim_only_board = Pedalboard([
-        BrickwallLimiter(
-            ceiling_db=float(limiter_ceiling),
-            release_ms=release_ms,
-            lookahead_ms=lookahead_ms,
-            true_peak=True,
-        ),
-    ])
-    glue_board: Pedalboard | None = None
-    if trailing_glue is not None and trailing_glue.is_plugin and trailing_glue.mix >= 1.0 - 1e-6:
-        glue_board = Pedalboard([
-            gain_plugin,
-            trailing_glue.processor,
+    lim_only_board = Pedalboard(
+        [
             BrickwallLimiter(
                 ceiling_db=float(limiter_ceiling),
                 release_ms=release_ms,
                 lookahead_ms=lookahead_ms,
                 true_peak=True,
             ),
-        ])
-    plain_board = Pedalboard([
-        gain_plugin,
-        BrickwallLimiter(
-            ceiling_db=float(limiter_ceiling),
-            release_ms=release_ms,
-            lookahead_ms=lookahead_ms,
-            true_peak=True,
-        ),
-    ])
+        ]
+    )
+    glue_board: Pedalboard | None = None
+    if (
+        trailing_glue is not None
+        and trailing_glue.is_plugin
+        and trailing_glue.mix >= 1.0 - 1e-6
+    ):
+        glue_board = Pedalboard(
+            [
+                gain_plugin,
+                trailing_glue.processor,
+                BrickwallLimiter(
+                    ceiling_db=float(limiter_ceiling),
+                    release_ms=release_ms,
+                    lookahead_ms=lookahead_ms,
+                    true_peak=True,
+                ),
+            ]
+        )
+    plain_board = Pedalboard(
+        [
+            gain_plugin,
+            BrickwallLimiter(
+                ceiling_db=float(limiter_ceiling),
+                release_ms=release_ms,
+                lookahead_ms=lookahead_ms,
+                true_peak=True,
+            ),
+        ]
+    )
 
     def _apply(
         gain_db: float,
@@ -717,7 +824,9 @@ def _master_bus_with_true_peak(
                 driven = work_buf.apply_gain_db(float(gain_db))
                 glued = trailing_glue.process(driven).pad_or_trim(buf.num_samples)
                 lim_only_board.reset()
-                out = run_pedalboard(lim_only_board, glued.data, SAMPLE_RATE, reset=True)
+                out = run_pedalboard(
+                    lim_only_board, glued.data, SAMPLE_RATE, reset=True
+                )
         else:
             plain_board.reset()
             gain_plugin.gain_db = float(gain_db)
@@ -733,7 +842,10 @@ def _master_bus_with_true_peak(
         should_verify_tp = (
             verify_tp
             or abs(target_lufs - lufs) <= tp_verify_band_lu
-            or (best_verified_err is not None and abs(target_lufs - lufs) < best_verified_err)
+            or (
+                best_verified_err is not None
+                and abs(target_lufs - lufs) < best_verified_err
+            )
         )
         if not should_verify_tp:
             return cand, lufs, None, False
@@ -843,7 +955,9 @@ def _master_bus_with_true_peak(
                 if sec_slope > 1e-3:
                     damped_step = float(np.clip(0.9 * (err / sec_slope), -18.0, 18.0))
                     if (err > 0 and damped_step > 0) or (err < 0 and damped_step < 0):
-                        next_g = float(np.clip(g + damped_step, min_gain_db, max_gain_db))
+                        next_g = float(
+                            np.clip(g + damped_step, min_gain_db, max_gain_db)
+                        )
 
             if next_g is None:
                 pos_mult = 1.8 if is_hyper_loud else 1.25
@@ -879,7 +993,9 @@ def _master_bus_with_true_peak(
             trimmed_post = True
 
     # Conditional 8x VHQ safety guard only when 4x peak is within 0.25 dB of ceiling.
-    best_buf, best_lufs, final_tp, trimmed_tp8 = _apply_tp8_guard(best_buf, best_tp4, best_lufs)
+    best_buf, best_lufs, final_tp, trimmed_tp8 = _apply_tp8_guard(
+        best_buf, best_tp4, best_lufs
+    )
     if trimmed_tp8:
         best_err = abs(target_lufs - best_lufs)
         trimmed_post = True
@@ -914,10 +1030,24 @@ def _master_bus_with_true_peak(
 def master_bus(
     buf: AudioBuffer,
     *,
-    target_lufs: Annotated[float, Param(min=-40.0, max=0.0, unit="LUFS", description="Target integrated loudness")] = -10.5,
-    ceiling_dbtp: Annotated[float, Param(min=-12.0, max=0.0, unit="dBTP", description="Maximum true-peak ceiling")] = -1.0,
-    tolerance_lufs: Annotated[float, Param(min=0.01, unit="LU", description="Acceptable LUFS solver tolerance")] = 0.15,
-    max_iters: Annotated[int, Param(min=1, unit="iters", description="Maximum loudness solver iterations")] = 16,
+    target_lufs: Annotated[
+        float,
+        Param(
+            min=-40.0, max=0.0, unit="LUFS", description="Target integrated loudness"
+        ),
+    ] = -10.5,
+    ceiling_dbtp: Annotated[
+        float,
+        Param(min=-12.0, max=0.0, unit="dBTP", description="Maximum true-peak ceiling"),
+    ] = -1.0,
+    tolerance_lufs: Annotated[
+        float,
+        Param(min=0.01, unit="LU", description="Acceptable LUFS solver tolerance"),
+    ] = 0.15,
+    max_iters: Annotated[
+        int,
+        Param(min=1, unit="iters", description="Maximum loudness solver iterations"),
+    ] = 16,
     look: str | MasterLook | FXChain | None = None,
     master_chain: FXChain | None = None,
 ) -> AudioBuffer:

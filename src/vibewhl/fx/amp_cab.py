@@ -104,14 +104,20 @@ CABINET_PRESETS: tuple[str, ...] = (
 )
 
 
-def _biquad_low_shelf(fc: float, gain_db: float, fs: float = SAMPLE_RATE, slope: float = 0.75) -> tuple[np.ndarray, np.ndarray]:
+def _biquad_low_shelf(
+    fc: float, gain_db: float, fs: float = SAMPLE_RATE, slope: float = 0.75
+) -> tuple[np.ndarray, np.ndarray]:
     if abs(gain_db) < 1e-4:
         return np.array([1.0, 0.0, 0.0]), np.array([1.0, 0.0, 0.0])
     a_lin = 10.0 ** (gain_db / 40.0)
     w0 = 2.0 * np.pi * float(np.clip(fc, 20.0, fs * 0.45)) / fs
     cos_w0 = np.cos(w0)
     sin_w0 = np.sin(w0)
-    alpha = sin_w0 * 0.5 * np.sqrt(max(1e-6, (a_lin + 1.0 / a_lin) * (1.0 / slope - 1.0) + 2.0))
+    alpha = (
+        sin_w0
+        * 0.5
+        * np.sqrt(max(1e-6, (a_lin + 1.0 / a_lin) * (1.0 / slope - 1.0) + 2.0))
+    )
     two_sqrt_a_alpha = 2.0 * np.sqrt(a_lin) * alpha
     b0 = a_lin * ((a_lin + 1.0) - (a_lin - 1.0) * cos_w0 + two_sqrt_a_alpha)
     b1 = 2.0 * a_lin * ((a_lin - 1.0) - (a_lin + 1.0) * cos_w0)
@@ -122,14 +128,20 @@ def _biquad_low_shelf(fc: float, gain_db: float, fs: float = SAMPLE_RATE, slope:
     return np.array([b0, b1, b2]) / a0, np.array([a0, a1, a2]) / a0
 
 
-def _biquad_high_shelf(fc: float, gain_db: float, fs: float = SAMPLE_RATE, slope: float = 0.75) -> tuple[np.ndarray, np.ndarray]:
+def _biquad_high_shelf(
+    fc: float, gain_db: float, fs: float = SAMPLE_RATE, slope: float = 0.75
+) -> tuple[np.ndarray, np.ndarray]:
     if abs(gain_db) < 1e-4:
         return np.array([1.0, 0.0, 0.0]), np.array([1.0, 0.0, 0.0])
     a_lin = 10.0 ** (gain_db / 40.0)
     w0 = 2.0 * np.pi * float(np.clip(fc, 20.0, fs * 0.45)) / fs
     cos_w0 = np.cos(w0)
     sin_w0 = np.sin(w0)
-    alpha = sin_w0 * 0.5 * np.sqrt(max(1e-6, (a_lin + 1.0 / a_lin) * (1.0 / slope - 1.0) + 2.0))
+    alpha = (
+        sin_w0
+        * 0.5
+        * np.sqrt(max(1e-6, (a_lin + 1.0 / a_lin) * (1.0 / slope - 1.0) + 2.0))
+    )
     two_sqrt_a_alpha = 2.0 * np.sqrt(a_lin) * alpha
     b0 = a_lin * ((a_lin + 1.0) + (a_lin - 1.0) * cos_w0 + two_sqrt_a_alpha)
     b1 = -2.0 * a_lin * ((a_lin - 1.0) + (a_lin + 1.0) * cos_w0)
@@ -140,7 +152,9 @@ def _biquad_high_shelf(fc: float, gain_db: float, fs: float = SAMPLE_RATE, slope
     return np.array([b0, b1, b2]) / a0, np.array([a0, a1, a2]) / a0
 
 
-def _biquad_peak(fc: float, gain_db: float, q: float = 1.0, fs: float = SAMPLE_RATE) -> tuple[np.ndarray, np.ndarray]:
+def _biquad_peak(
+    fc: float, gain_db: float, q: float = 1.0, fs: float = SAMPLE_RATE
+) -> tuple[np.ndarray, np.ndarray]:
     if abs(gain_db) < 1e-4:
         return np.array([1.0, 0.0, 0.0]), np.array([1.0, 0.0, 0.0])
     a_lin = 10.0 ** (gain_db / 40.0)
@@ -220,7 +234,9 @@ def _amp_nonlinear_stage(
         # Interstage coupling filter + second triode gain stage for modern high gain.
         couple_sos = signal.butter(1, 110.0, btype="highpass", fs=fs_os, output="sos")
         y = signal.sosfilt(couple_sos, y, axis=1)
-        y = _asymmetric_triode(y, 1.0 + 0.35 * np.sqrt(pre_drive), voicing.asymmetry * 0.8)
+        y = _asymmetric_triode(
+            y, 1.0 + 0.35 * np.sqrt(pre_drive), voicing.asymmetry * 0.8
+        )
         y = signal.sosfilt(dc_sos, y, axis=1)
 
     # Stage 2: Push-pull power amp with dynamic power-supply sag
@@ -243,7 +259,9 @@ def _amp_nonlinear_stage(
 def guitar_amp(
     buf: AudioBuffer,
     *,
-    model: Literal["clean_twin", "british_crunch", "modern_high_gain", "bass_tube"] = "british_crunch",
+    model: Literal[
+        "clean_twin", "british_crunch", "modern_high_gain", "bass_tube"
+    ] = "british_crunch",
     gain: float = 0.5,
     bass: float = 0.5,
     mid: float = 0.5,
@@ -288,7 +306,9 @@ def guitar_amp(
         return AudioBuffer(buf.data.copy())
 
     # 1. Input conditioning highpass (keeps low end tight before distortion)
-    sos_pre_hp = signal.butter(2, voicing.pre_hp_hz, btype="highpass", fs=SAMPLE_RATE, output="sos")
+    sos_pre_hp = signal.butter(
+        2, voicing.pre_hp_hz, btype="highpass", fs=SAMPLE_RATE, output="sos"
+    )
     conditioned = signal.sosfilt(sos_pre_hp, dry, axis=1)
 
     # 2. Power-sag rail envelope
@@ -297,7 +317,9 @@ def guitar_amp(
 
     # 3. 4x oversampled asymmetric preamp + sag-modulated power-amp saturation
     g = float(np.clip(gain, 0.0, 1.0))
-    pre_drive = voicing.pre_drive_min + (voicing.pre_drive_max - voicing.pre_drive_min) * (g**1.5)
+    pre_drive = voicing.pre_drive_min + (
+        voicing.pre_drive_max - voicing.pre_drive_min
+    ) * (g**1.5)
     os_factor = int(max(1, min(8, oversample)))
     wet = _amp_nonlinear_stage(
         conditioned,
@@ -321,7 +343,9 @@ def guitar_amp(
     ):
         wet = signal.lfilter(b, a, wet, axis=1)
 
-    sos_post_lp = signal.butter(2, voicing.post_lp_hz, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+    sos_post_lp = signal.butter(
+        2, voicing.post_lp_hz, btype="lowpass", fs=SAMPLE_RATE, output="sos"
+    )
     wet = signal.sosfilt(sos_post_lp, wet, axis=1)
 
     # 5. Gentle level compensation so output sits in a musical range + user output_db
@@ -362,7 +386,9 @@ def _minimum_phase_from_magnitude(mag_rfft: np.ndarray, ir_len: int) -> np.ndarr
     return ir
 
 
-def _bell_db(freqs: np.ndarray, center_hz: float, gain_db: float, width_oct: float) -> np.ndarray:
+def _bell_db(
+    freqs: np.ndarray, center_hz: float, gain_db: float, width_oct: float
+) -> np.ndarray:
     """Smooth log-frequency Gaussian bell curve in dB."""
     ratio = np.maximum(freqs, 1.0) / max(center_hz, 1.0)
     oct_dist = np.log2(ratio)

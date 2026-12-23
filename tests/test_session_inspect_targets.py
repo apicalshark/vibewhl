@@ -75,7 +75,9 @@ def test_session_default_tuning_and_meter_fallback() -> None:
 
 
 def test_inspect_fx_stage_details_bypass_mix_params_and_parallel_fx() -> None:
-    lead_fx = FXChain().highpass(120.0).lowpass(4800.0).delay(0.25, feedback=0.4, mix=0.35)
+    lead_fx = (
+        FXChain().highpass(120.0).lowpass(4800.0).delay(0.25, feedback=0.4, mix=0.35)
+    )
     lead_fx[0].set_enabled(False)
     lead_fx[1].set_mix(0.6)
     lead_fx[1].set_param("cutoff", 3200.0)
@@ -130,7 +132,11 @@ def test_inspect_fx_stage_details_bypass_mix_params_and_parallel_fx() -> None:
     assert par["method_name"] == "parallel"
     assert par["enabled"] is True
     assert par["mix"] == pytest.approx(0.75)
-    assert par["weights"] == [pytest.approx(0.5), pytest.approx(0.3), pytest.approx(0.2)]
+    assert par["weights"] == [
+        pytest.approx(0.5),
+        pytest.approx(0.3),
+        pytest.approx(0.2),
+    ]
     assert "chains" not in par["params"]
     assert len(par["branches"]) == 3
     assert par["branches"][0]["type"] == "dry"
@@ -141,7 +147,9 @@ def test_inspect_fx_stage_details_bypass_mix_params_and_parallel_fx() -> None:
     assert par["branches"][2]["stages"][0]["name"] == "reverb"
     assert par["branches"][2]["stages"][0]["enabled"] is False
 
-    assert info["master_fx_stage_details"][0]["params"]["gain_db"] == pytest.approx(-1.5)
+    assert info["master_fx_stage_details"][0]["params"]["gain_db"] == pytest.approx(
+        -1.5
+    )
     assert info["post_master_fx_stage_details"][0]["enabled"] is False
 
     # inspect_text surfaces bypass markers concisely
@@ -253,7 +261,9 @@ def test_list_targets_resolves_every_canonical_and_alias_target() -> None:
     assert target_map["lead.synth:cutoff"]["base"] == pytest.approx(2200.0)
 
     assert "bus:hall.gain_db" in target_map
-    assert "bus:hall.fader_db" in target_map  # unified fader_db on both Track and Bus (PR #57/#91)
+    assert (
+        "bus:hall.fader_db" in target_map
+    )  # unified fader_db on both Track and Bus (PR #57/#91)
     assert "bus:drums.send:hall" in target_map
     assert "bus:drums.fx:0.cutoff_hz" in target_map
     assert "master.fx:0.gain_db" in target_map
@@ -286,7 +296,9 @@ def test_list_targets_resolves_every_canonical_and_alias_target() -> None:
 
     # Owner filtering
     lead_only = session.list_targets(owner="lead")
-    assert lead_only and all(t["owner"] == "lead" and t["owner_kind"] == "track" for t in lead_only)
+    assert lead_only and all(
+        t["owner"] == "lead" and t["owner_kind"] == "track" for t in lead_only
+    )
 
     bus_drums_only = session.list_targets(owner="bus:drums")
     assert bus_drums_only and all(
@@ -363,7 +375,11 @@ def test_inspect_json_safe_handles_nan_inf_and_numpy_arrays() -> None:
     stage0 = parsed["tracks"]["x"]["fx_stage_details"][0]
     assert stage0["params"]["bad_nan"] is None
     assert stage0["params"]["bad_inf"] is None
-    assert stage0["params"]["ir_array"] == {"type": "ndarray", "shape": [2, 16], "dtype": "float32"}
+    assert stage0["params"]["ir_array"] == {
+        "type": "ndarray",
+        "shape": [2, 16],
+        "dtype": "float32",
+    }
     assert stage0["params"]["ok_val"] == pytest.approx(0.5)
 
     stage1 = parsed["tracks"]["x"]["fx_stage_details"][1]

@@ -25,7 +25,17 @@ _FAUST_HSLIDER_RE = re.compile(
     rf"\bhslider\(\s*\"([^\"]+)\"\s*,\s*({_FAUST_NUM})\s*,\s*({_FAUST_NUM})\s*,\s*({_FAUST_NUM})\s*,\s*({_FAUST_NUM})\s*\)"
 )
 _POLY_VOICE_PARAMS = frozenset({"freq", "gain", "gate"})
-_GOAL_KNOB_PRESETS = ("bass", "brighter", "de_harsh", "dirty", "echo", "level", "punch", "room", "warm")
+_GOAL_KNOB_PRESETS = (
+    "bass",
+    "brighter",
+    "de_harsh",
+    "dirty",
+    "echo",
+    "level",
+    "punch",
+    "room",
+    "warm",
+)
 
 
 @dataclass(frozen=True)
@@ -123,12 +133,19 @@ def _resolve_hints(fn: Any, sig: inspect.Signature) -> dict[str, Any]:
             for name, p in sig.parameters.items()
             if p.annotation is not inspect.Parameter.empty
         }
-    localns: dict[str, Any] = {"Annotated": Annotated, "Literal": Literal, "Param": Param, "Any": Any}
+    localns: dict[str, Any] = {
+        "Annotated": Annotated,
+        "Literal": Literal,
+        "Param": Param,
+        "Any": Any,
+    }
     for name, raw in raw_anns.items():
         if not isinstance(raw, str):
             hints[name] = raw
             continue
-        with contextlib.suppress(NameError, TypeError, AttributeError, SyntaxError, ValueError):
+        with contextlib.suppress(
+            NameError, TypeError, AttributeError, SyntaxError, ValueError
+        ):
             hints[name] = eval(raw, globs, localns)
     return hints
 
@@ -143,7 +160,10 @@ def _param_meta(fn: Any) -> list[dict[str, Any]]:
     for name, param in sig.parameters.items():
         if name in ("self", "cls"):
             continue
-        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+        if param.kind in (
+            inspect.Parameter.VAR_POSITIONAL,
+            inspect.Parameter.VAR_KEYWORD,
+        ):
             continue
         hint = hints.get(name)
         param_spec: Param | None = None
@@ -160,7 +180,11 @@ def _param_meta(fn: Any) -> list[dict[str, Any]]:
             ann = _format_type(hint)
             choices = _extract_literal_choices(hint)
         else:
-            ann = "" if param.annotation is inspect.Parameter.empty else str(param.annotation)
+            ann = (
+                ""
+                if param.annotation is inspect.Parameter.empty
+                else str(param.annotation)
+            )
             choices = None
             m = _LITERAL_RE.search(ann)
             if m:
@@ -171,7 +195,9 @@ def _param_meta(fn: Any) -> list[dict[str, Any]]:
         default: Any = None if required else param.default
         if type(default).__name__ == "_UnsetType":
             default = None
-        elif callable(default) and not isinstance(default, (str, int, float, bool, type(None))):
+        elif callable(default) and not isinstance(
+            default, (str, int, float, bool, type(None))
+        ):
             default = f"<{getattr(default, '__name__', type(default).__name__)}>"
         elif isinstance(default, tuple):
             default = list(default)
@@ -183,7 +209,9 @@ def _param_meta(fn: Any) -> list[dict[str, Any]]:
                 "required": required,
                 "range": param_spec.range if param_spec is not None else None,
                 "unit": param_spec.unit if param_spec is not None else None,
-                "description": param_spec.description if param_spec is not None else None,
+                "description": param_spec.description
+                if param_spec is not None
+                else None,
                 "choices": choices,
             }
         )
@@ -209,9 +237,7 @@ def _derive_capabilities(render_fn: Any | None) -> dict[str, bool]:
 def _matches(entry: dict[str, Any], query: str) -> bool:
     q = query.lower()
     preset_tag_tokens = [
-        str(t)
-        for tags in (entry.get("preset_tags") or {}).values()
-        for t in tags
+        str(t) for tags in (entry.get("preset_tags") or {}).values() for t in tags
     ]
     hay = " ".join(
         [
@@ -284,17 +310,22 @@ def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
         "load_studio_instrument",
     }
     studio_methods = sorted(
-        m for m in dir(StudioBundle) if not m.startswith("_") and m not in _studio_helpers
+        m
+        for m in dir(StudioBundle)
+        if not m.startswith("_") and m not in _studio_helpers
     )
-    studio_sfz_banks = sorted(k for k, spec in SFZ_BANK_REGISTRY.items() if spec.tier == "studio")
-    studio_sf2_banks = sorted(k for k, spec in SOUNDFONT_REGISTRY.items() if spec.tier == "studio")
+    studio_sfz_banks = sorted(
+        k for k, spec in SFZ_BANK_REGISTRY.items() if spec.tier == "studio"
+    )
+    studio_sf2_banks = sorted(
+        k for k, spec in SOUNDFONT_REGISTRY.items() if spec.tier == "studio"
+    )
     synth_preset_params = {
         preset: parse_faust_hsliders(dsp, exclude=_POLY_VOICE_PARAMS)
         for preset, dsp in sorted(SYNTH_PRESETS.items())
     }
     sfx_preset_params = {
-        preset: parse_faust_hsliders(dsp)
-        for preset, dsp in sorted(SFX_PRESETS.items())
+        preset: parse_faust_hsliders(dsp) for preset, dsp in sorted(SFX_PRESETS.items())
     }
     world_preset_tags = {preset: ["world"] for preset in sorted(WORLD_SYNTH_PRESETS)}
 
@@ -373,7 +404,13 @@ def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             "kind": "instrument",
             "engine": "sfz",
             "category": "sfz",
-            "tags": ["sfz", "multi-sample", "studio", "velocity-layered", "round-robin"],
+            "tags": [
+                "sfz",
+                "multi-sample",
+                "studio",
+                "velocity-layered",
+                "round-robin",
+            ],
             "presets": sorted(list_starter_sfz()),
             "banks": sorted(SFZ_BANK_REGISTRY),
             "studio_banks": studio_sfz_banks,
@@ -641,7 +678,10 @@ _EFFECT_TAGS: dict[str, tuple[str, list[str]]] = {
     "noise_gate": ("dynamics", ["dynamics", "gate", "noise-gate"]),
     "limiter": ("dynamics", ["dynamics", "limiter", "brickwall", "true-peak"]),
     "clipper": ("dynamics", ["dynamics", "clipper", "soft-clipper", "oversampling"]),
-    "multiband_compressor": ("dynamics", ["dynamics", "multiband", "compressor", "crossover"]),
+    "multiband_compressor": (
+        "dynamics",
+        ["dynamics", "multiband", "compressor", "crossover"],
+    ),
     "gain": ("utility", ["level"]),
     "saturate": ("distortion", ["saturation"]),
     "distortion": ("distortion", ["distortion"]),
@@ -674,18 +714,33 @@ _EFFECT_TAGS: dict[str, tuple[str, list[str]]] = {
     "hard_cut": ("timing", ["gate", "silence"]),
     "windowed": ("utility", ["window", "timing"]),
     "console_strip": ("channel-strip", ["console", "eq", "compressor", "warmth"]),
-    "optical_leveler": ("dynamics", ["compressor", "limiter", "optical", "program-dependent"]),
-    "multiband_saturator": ("distortion", ["multiband", "saturation", "crossover", "oversampling"]),
-    "shimmer_reverb": ("reverb", ["reverb", "shimmer", "supermassive", "pitch-shifted"]),
+    "optical_leveler": (
+        "dynamics",
+        ["compressor", "limiter", "optical", "program-dependent"],
+    ),
+    "multiband_saturator": (
+        "distortion",
+        ["multiband", "saturation", "crossover", "oversampling"],
+    ),
+    "shimmer_reverb": (
+        "reverb",
+        ["reverb", "shimmer", "supermassive", "pitch-shifted"],
+    ),
     "supermassive_reverb": ("reverb", ["reverb", "supermassive", "shimmer"]),
     "transient_shaper": ("dynamics", ["transient", "attack", "sustain"]),
     "parallel": ("routing", ["parallel", "split", "patcher"]),
-    "frequency_split": ("routing", ["multiband", "crossover", "split", "lr4", "linear-phase"]),
+    "frequency_split": (
+        "routing",
+        ["multiband", "crossover", "split", "lr4", "linear-phase"],
+    ),
     "mid_side": ("routing", ["mid-side", "stereo", "split"]),
     "mid_side_eq": ("eq", ["eq", "mid-side", "stereo", "mastering"]),
     "multiband_imager": ("stereo", ["multiband", "width", "stereo", "imager"]),
     "haas_delay": ("stereo", ["haas", "delay", "width", "stereo"]),
-    "channel_utility": ("utility", ["dc-block", "phase", "mono", "swap", "gain", "utility"]),
+    "channel_utility": (
+        "utility",
+        ["dc-block", "phase", "mono", "swap", "gain", "utility"],
+    ),
     "guitar_amp": ("amp", ["amp", "guitar", "tube", "distortion", "oversampling"]),
     "cabinet_ir": ("amp", ["cabinet", "ir", "convolution", "guitar", "speaker"]),
     "vocoder": ("vocal", ["vocoder", "vocal", "filterbank", "carrier"]),

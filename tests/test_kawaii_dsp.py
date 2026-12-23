@@ -9,7 +9,12 @@ def test_kawaii_synths_render_cleanly():
         v.NoteEvent(pitch=69, start_beat=0.0, duration_beats=0.5, velocity=100),
         v.NoteEvent(pitch=76, start_beat=0.5, duration_beats=0.5, velocity=105),
     ]
-    for preset in ("kawaii_supersaw", "kawaii_lead", "kawaii_glass_pluck", "kawaii_wub_bass"):
+    for preset in (
+        "kawaii_supersaw",
+        "kawaii_lead",
+        "kawaii_glass_pluck",
+        "kawaii_wub_bass",
+    ):
         buf = v.Synth(preset).render(notes, timeline=tl, duration_beats=2.0)
         assert buf.data.shape[0] == 2
         assert np.all(np.isfinite(buf.data))

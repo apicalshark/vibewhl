@@ -31,16 +31,41 @@ def validate_optical_leveler_params(*, mode: str = "compress") -> str:
 def optical_leveler(
     buf: AudioBuffer,
     *,
-    threshold_db: Annotated[float, Param(unit="dB", description="Optical leveler threshold")] = -18.0,
-    ratio: Annotated[float, Param(min=1.0, unit="ratio", description="Compression ratio")] = 3.0,
-    attack_ms: Annotated[float, Param(min=0.0, unit="ms", description="Opto cell attack time")] = 10.0,
-    release_ms: Annotated[float, Param(min=0.0, unit="ms", description="Fast initial release time")] = 120.0,
-    slow_release_ms: Annotated[float, Param(min=0.0, unit="ms", description="Program-dependent slow tail release")] = 1500.0,
-    makeup_db: Annotated[float, Param(unit="dB", description="Output makeup gain")] = 0.0,
+    threshold_db: Annotated[
+        float, Param(unit="dB", description="Optical leveler threshold")
+    ] = -18.0,
+    ratio: Annotated[
+        float, Param(min=1.0, unit="ratio", description="Compression ratio")
+    ] = 3.0,
+    attack_ms: Annotated[
+        float, Param(min=0.0, unit="ms", description="Opto cell attack time")
+    ] = 10.0,
+    release_ms: Annotated[
+        float, Param(min=0.0, unit="ms", description="Fast initial release time")
+    ] = 120.0,
+    slow_release_ms: Annotated[
+        float,
+        Param(min=0.0, unit="ms", description="Program-dependent slow tail release"),
+    ] = 1500.0,
+    makeup_db: Annotated[
+        float, Param(unit="dB", description="Output makeup gain")
+    ] = 0.0,
     mode: Literal["compress", "limit"] = "compress",
-    mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet parallel mix")] = 1.0,
-    harmonics: Annotated[float, Param(min=0.0, max=0.5, unit="ratio", description="Tube/transformer harmonic sheen")] = 0.15,
-    oversample: Annotated[int, Param(min=1, max=8, unit="x", description="Nonlinear oversampling factor")] = 4,
+    mix: Annotated[
+        float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet parallel mix")
+    ] = 1.0,
+    harmonics: Annotated[
+        float,
+        Param(
+            min=0.0,
+            max=0.5,
+            unit="ratio",
+            description="Tube/transformer harmonic sheen",
+        ),
+    ] = 0.15,
+    oversample: Annotated[
+        int, Param(min=1, max=8, unit="x", description="Nonlinear oversampling factor")
+    ] = 4,
 ) -> AudioBuffer:
     """Feedback optical leveler with two-stage program-dependent release.
 
@@ -167,7 +192,11 @@ def optical_leveler(
         a_dc = float(np.exp(-2.0 * np.pi * 10.0 / float(SAMPLE_RATE)))
         zi = signal.lfilter_zi([1.0 - a_dc], [1.0, -a_dc])
         lp_color, _ = signal.lfilter(
-            [1.0 - a_dc], [1.0, -a_dc], color, axis=1, zi=zi[:, np.newaxis] * color[:, :1]
+            [1.0 - a_dc],
+            [1.0, -a_dc],
+            color,
+            axis=1,
+            zi=zi[:, np.newaxis] * color[:, :1],
         )
         color = color - lp_color
         x = x + color

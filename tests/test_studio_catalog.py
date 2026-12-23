@@ -69,7 +69,9 @@ def test_all_registered_asset_urls_use_https() -> None:
 
 def test_download_atomic_rejects_plain_http(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="https://"):
-        _download_atomic("http://example.com/bank.zip", tmp_path / "bank.zip", sha256="0" * 64)
+        _download_atomic(
+            "http://example.com/bank.zip", tmp_path / "bank.zip", sha256="0" * 64
+        )
     with pytest.raises(ValueError, match="https://"):
         _download_atomic(
             "https://example.com/bank.zip",
@@ -104,7 +106,9 @@ def test_download_atomic_rejects_sha256_mismatch_before_moving_part(
     dest = tmp_path / "verified.sf2"
     bad_hash = "0" * 64
     with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
-        _download_atomic("https://example.com/verified.sf2", dest, min_bytes=1024, sha256=bad_hash)
+        _download_atomic(
+            "https://example.com/verified.sf2", dest, min_bytes=1024, sha256=bad_hash
+        )
     assert not dest.exists()
     assert not dest.with_suffix(".sf2.part").exists()
 
@@ -150,7 +154,9 @@ def test_studio_defaults_and_backward_compatibility() -> None:
     for bank in STUDIO_STARTER_PACK:
         assert bank in SFZ_BANK_REGISTRY
         assert SFZ_BANK_REGISTRY[bank].tier == "studio"
-        assert SFZ_BANK_REGISTRY[bank].sha256 and len(SFZ_BANK_REGISTRY[bank].sha256) == 64
+        assert (
+            SFZ_BANK_REGISTRY[bank].sha256 and len(SFZ_BANK_REGISTRY[bank].sha256) == 64
+        )
 
 
 def test_all_registries_have_complete_fidelity_metadata_and_starter_tier() -> None:
@@ -160,10 +166,14 @@ def test_all_registries_have_complete_fidelity_metadata_and_starter_tier() -> No
         ("IR_REGISTRY", IR_REGISTRY),
     ):
         for key, spec in registry.items():
-            assert spec.tier in ("studio", "standard", "legacy"), f"{registry_name}[{key}]"
+            assert spec.tier in ("studio", "standard", "legacy"), (
+                f"{registry_name}[{key}]"
+            )
             assert spec.category, f"{registry_name}[{key}] missing category"
             assert spec.description, f"{registry_name}[{key}] missing description"
-            assert spec.sample_rate_hz and spec.sample_rate_hz >= 44100, f"{registry_name}[{key}]"
+            assert spec.sample_rate_hz and spec.sample_rate_hz >= 44100, (
+                f"{registry_name}[{key}]"
+            )
             assert spec.bit_depth and spec.bit_depth >= 16, f"{registry_name}[{key}]"
             assert spec.audio_format, f"{registry_name}[{key}] missing audio_format"
 
@@ -228,7 +238,13 @@ def test_studiobundle_load_studio_instrument_offline(tmp_path: Path) -> None:
     )
     spec = SFZ_BANK_REGISTRY["salamander-piano"]
     (bank_dir / BANK_MANIFEST_FILENAME).write_text(
-        json.dumps({"name": spec.name, "version": spec.version, "sha256": spec.sha256 or "deadbeef"}),
+        json.dumps(
+            {
+                "name": spec.name,
+                "version": spec.version,
+                "sha256": spec.sha256 or "deadbeef",
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -259,7 +275,9 @@ def _write_fake_sfz_bank(cache: Path, bank_name: str, patch_filename: str) -> No
     )
     spec = SFZ_BANK_REGISTRY[bank_name]
     (bank_dir / BANK_MANIFEST_FILENAME).write_text(
-        json.dumps({"name": spec.name, "version": spec.version, "sha256": spec.sha256 or "ok"}),
+        json.dumps(
+            {"name": spec.name, "version": spec.version, "sha256": spec.sha256 or "ok"}
+        ),
         encoding="utf-8",
     )
 
@@ -293,7 +311,9 @@ def test_studiobundle_all_14_methods_route_to_sfz_when_cached_and_fallback_offli
     monkeypatch.setattr(
         studio_mod,
         "ensure_sfz_bank",
-        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("Unexpected network download!")),
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("Unexpected network download!")
+        ),
     )
 
     notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.25, velocity=100)]
@@ -308,7 +328,9 @@ def test_studiobundle_all_14_methods_route_to_sfz_when_cached_and_fallback_offli
         sf2_calls.clear()
         buf = getattr(bundle_offline, method_name)(notes, timeline=tl)
         assert buf.num_samples > 0
-        assert len(sf2_calls) >= 1, f"{method_name} did not fall back to SF2 when offline"
+        assert len(sf2_calls) >= 1, (
+            f"{method_name} did not fall back to SF2 when offline"
+        )
 
     # 2. Cached SFZ banks: all 14 methods render via cached SFZ (zero SF2 fallback calls)
     full_cache = tmp_path / "full_cache"
@@ -374,7 +396,9 @@ def test_genre_palettes_reference_valid_studio_banks_and_irs(
 
     monkeypatch.setattr(genres_mod, "ensure_ir", _fail_ir)
     sess_fallback = Session(bpm=110.0, bars=1.0)
-    pal_fb = configure_genre_console(sess_fallback, "rock", use_real_ir=True, cache_dir=tmp_path)
+    pal_fb = configure_genre_console(
+        sess_fallback, "rock", use_real_ir=True, cache_dir=tmp_path
+    )
     assert pal_fb.ir_name == "openair-genesis-drum-room"
     assert "space" in sess_fallback.inspect()["buses"]
 
@@ -392,7 +416,11 @@ def test_genre_palettes_reference_valid_studio_banks_and_irs(
     cached_ir = tmp_path / "irs" / IR_REGISTRY["openair-genesis-drum-room"].filename
     cached_ir.parent.mkdir(parents=True, exist_ok=True)
     cached_ir.write_bytes(b"RIFF" + b"0" * 16)
-    monkeypatch.setattr(genres_mod, "is_ir_cached", lambda name, **_kw: cached_ir if name == "openair-genesis-drum-room" else None)
+    monkeypatch.setattr(
+        genres_mod,
+        "is_ir_cached",
+        lambda name, **_kw: cached_ir if name == "openair-genesis-drum-room" else None,
+    )
 
     sess_cached = Session(bpm=120.0, bars=1.0)
     configure_genre_console(sess_cached, "rock", cache_dir=tmp_path)
@@ -483,7 +511,9 @@ def test_cli_fetch_assets_only_downloads_requested_asset(
     assert sf2_calls == [DEFAULT_SOUNDFONT]
 
 
-def test_cli_fetch_assets_error_handling_and_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_fetch_assets_error_handling_and_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from vibewhl import cli as cli_mod
 
     # Unknown bank -> clean exit 2 (INVALID_ARGUMENT)
@@ -616,4 +646,3 @@ def test_download_atomic_retries_transient_503(
     assert attempts == 2
     assert path == dest
     assert digest == good_hash
-

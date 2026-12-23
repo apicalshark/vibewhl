@@ -159,47 +159,167 @@ def test_registry_counts_match_docs() -> None:
     live_samples = sum(list_sample_categories().values())
 
     # README.md counts
-    assert _parse_int(r"\*\*(\d+)\s+Faust DSP Synths", readme, "README synths") == live_synths
-    assert _parse_int(r"\*\*([\d,]+)\*\*\s+ready-to-use bundled samples", readme, "README samples") == live_samples
-    assert _parse_int(r"\*\*(\d+)\*\*\s+procedural drum presets", readme, "README drums") == live_drums
-    assert _parse_int(r"\*\*(\d+)\*\*\s+offline starter `\.sfz` patches", readme, "README starter SFZ") == live_starter_sfz
-    assert _parse_int(r"\*\*(\d+)\*\*\s+GM SoundFonts", readme, "README SoundFonts") == live_soundfonts
-    assert _parse_int(r"\*\*(\d+)\*\*\s+curated CC0/CC-BY SFZ banks", readme, "README SFZ banks") == live_sfz_banks
-    assert _parse_int(r"\*\*(\d+)\*\*\s+genre palettes", readme, "README genre palettes") == live_genres
-    assert _parse_int(r"\*\*(\d+)\*\*\s+mastering looks", readme, "README mastering looks") == live_master_looks
-    assert _parse_int(r"instrument engines \((\d+)\)", readme, "README catalog instruments") == live_instruments
-    assert _parse_int(r"FXChain stages \((\d+)\)", readme, "README catalog effects") == live_effects
+    assert (
+        _parse_int(r"\*\*(\d+)\s+Faust DSP Synths", readme, "README synths")
+        == live_synths
+    )
+    assert (
+        _parse_int(
+            r"\*\*([\d,]+)\*\*\s+ready-to-use bundled samples", readme, "README samples"
+        )
+        == live_samples
+    )
+    assert (
+        _parse_int(r"\*\*(\d+)\*\*\s+procedural drum presets", readme, "README drums")
+        == live_drums
+    )
+    assert (
+        _parse_int(
+            r"\*\*(\d+)\*\*\s+offline starter `\.sfz` patches",
+            readme,
+            "README starter SFZ",
+        )
+        == live_starter_sfz
+    )
+    assert (
+        _parse_int(r"\*\*(\d+)\*\*\s+GM SoundFonts", readme, "README SoundFonts")
+        == live_soundfonts
+    )
+    assert (
+        _parse_int(
+            r"\*\*(\d+)\*\*\s+curated CC0/CC-BY SFZ banks", readme, "README SFZ banks"
+        )
+        == live_sfz_banks
+    )
+    assert (
+        _parse_int(r"\*\*(\d+)\*\*\s+genre palettes", readme, "README genre palettes")
+        == live_genres
+    )
+    assert (
+        _parse_int(r"\*\*(\d+)\*\*\s+mastering looks", readme, "README mastering looks")
+        == live_master_looks
+    )
+    assert (
+        _parse_int(
+            r"instrument engines \((\d+)\)", readme, "README catalog instruments"
+        )
+        == live_instruments
+    )
+    assert (
+        _parse_int(r"FXChain stages \((\d+)\)", readme, "README catalog effects")
+        == live_effects
+    )
 
     # SPEC.md counts
-    assert _parse_int(r"(\d+)\s+Faust synths", spec, "SPEC layout synths") == live_synths
-    assert _parse_int(r"(\d+)\s+polyphonic Faust synths", spec, "SPEC milestone synths") == live_synths
-    assert _parse_int(r"(\d+)\s+procedural `DRUM_PRESETS`", spec, "SPEC layout drums") == live_drums
-    assert _parse_int(r"(\d+)\s+procedural drum presets", spec, "SPEC milestone drums") == live_drums
-    assert _parse_int(r"(\d+)\s+starter SFZ", spec, "SPEC layout starter SFZ") == live_starter_sfz
-    assert _parse_int(r"(\d+)\s+bundled offline starter `\.sfz` patches", spec, "SPEC milestone starter SFZ") == live_starter_sfz
-    assert _parse_int(r"(\d+)\s+SFZ banks", spec, "SPEC layout SFZ banks") == live_sfz_banks
-    assert _parse_int(r"(\d+)\s+downloadable SFZ banks", spec, "SPEC milestone SFZ banks") == live_sfz_banks
-    assert _parse_int(r"(\d+)\s+`MASTER_LOOKS`", spec, "SPEC layout master looks") == live_master_looks
-    assert _parse_int(r"(\d+)\s+mastering looks", spec, "SPEC milestone master looks") == live_master_looks
-    assert _parse_int(r"(\d+)\s+curated `GENRE_PALETTES`", spec, "SPEC layout genre palettes") == live_genres
-    assert _parse_int(r"(\d+)\s+genre palettes", spec, "SPEC milestone genre palettes") == live_genres
-    assert _parse_int(r"`instrument_catalog\(\)` \((\d+)\s+instruments\)", spec, "SPEC catalog instruments") == live_instruments
-    assert _parse_int(r"`effect_catalog\(\)` \((\d+)\s+FX stages\)", spec, "SPEC catalog effects") == live_effects
+    assert (
+        _parse_int(r"(\d+)\s+Faust synths", spec, "SPEC layout synths") == live_synths
+    )
+    assert (
+        _parse_int(r"(\d+)\s+polyphonic Faust synths", spec, "SPEC milestone synths")
+        == live_synths
+    )
+    assert (
+        _parse_int(r"(\d+)\s+procedural `DRUM_PRESETS`", spec, "SPEC layout drums")
+        == live_drums
+    )
+    assert (
+        _parse_int(r"(\d+)\s+procedural drum presets", spec, "SPEC milestone drums")
+        == live_drums
+    )
+    assert (
+        _parse_int(r"(\d+)\s+starter SFZ", spec, "SPEC layout starter SFZ")
+        == live_starter_sfz
+    )
+    assert (
+        _parse_int(
+            r"(\d+)\s+bundled offline starter `\.sfz` patches",
+            spec,
+            "SPEC milestone starter SFZ",
+        )
+        == live_starter_sfz
+    )
+    assert (
+        _parse_int(r"(\d+)\s+SFZ banks", spec, "SPEC layout SFZ banks")
+        == live_sfz_banks
+    )
+    assert (
+        _parse_int(r"(\d+)\s+downloadable SFZ banks", spec, "SPEC milestone SFZ banks")
+        == live_sfz_banks
+    )
+    assert (
+        _parse_int(r"(\d+)\s+`MASTER_LOOKS`", spec, "SPEC layout master looks")
+        == live_master_looks
+    )
+    assert (
+        _parse_int(r"(\d+)\s+mastering looks", spec, "SPEC milestone master looks")
+        == live_master_looks
+    )
+    assert (
+        _parse_int(
+            r"(\d+)\s+curated `GENRE_PALETTES`", spec, "SPEC layout genre palettes"
+        )
+        == live_genres
+    )
+    assert (
+        _parse_int(r"(\d+)\s+genre palettes", spec, "SPEC milestone genre palettes")
+        == live_genres
+    )
+    assert (
+        _parse_int(
+            r"`instrument_catalog\(\)` \((\d+)\s+instruments\)",
+            spec,
+            "SPEC catalog instruments",
+        )
+        == live_instruments
+    )
+    assert (
+        _parse_int(
+            r"`effect_catalog\(\)` \((\d+)\s+FX stages\)", spec, "SPEC catalog effects"
+        )
+        == live_effects
+    )
 
     # SKILL.md counts & listed names
-    assert _parse_int(r"(\d+)\s+instrument engines", skill, "SKILL catalog instruments") == live_instruments
-    assert _parse_int(r"(\d+)\s+FX stages", skill, "SKILL catalog effects") == live_effects
-    assert _parse_int(r"(\d+)\s+Faust `Synth` presets", skill, "SKILL synths") == live_synths
-    assert _parse_int(r"(\d+)\s+procedural drum presets", skill, "SKILL drums") == live_drums
-    assert _parse_int(r"(\d+)\s+offline starter SFZ patches", skill, "SKILL starter SFZ") == live_starter_sfz
-    assert _parse_int(r"(\d+)\s+downloadable SFZ banks", skill, "SKILL SFZ banks") == live_sfz_banks
-    assert _parse_int(r"(\d+)\s+`GENRE_PALETTES`", skill, "SKILL genre palettes") == live_genres
-    assert _parse_int(r"\*\*(\d+)\s+Studio Mastering Looks", skill, "SKILL master looks") == live_master_looks
+    assert (
+        _parse_int(r"(\d+)\s+instrument engines", skill, "SKILL catalog instruments")
+        == live_instruments
+    )
+    assert (
+        _parse_int(r"(\d+)\s+FX stages", skill, "SKILL catalog effects") == live_effects
+    )
+    assert (
+        _parse_int(r"(\d+)\s+Faust `Synth` presets", skill, "SKILL synths")
+        == live_synths
+    )
+    assert (
+        _parse_int(r"(\d+)\s+procedural drum presets", skill, "SKILL drums")
+        == live_drums
+    )
+    assert (
+        _parse_int(r"(\d+)\s+offline starter SFZ patches", skill, "SKILL starter SFZ")
+        == live_starter_sfz
+    )
+    assert (
+        _parse_int(r"(\d+)\s+downloadable SFZ banks", skill, "SKILL SFZ banks")
+        == live_sfz_banks
+    )
+    assert (
+        _parse_int(r"(\d+)\s+`GENRE_PALETTES`", skill, "SKILL genre palettes")
+        == live_genres
+    )
+    assert (
+        _parse_int(r"\*\*(\d+)\s+Studio Mastering Looks", skill, "SKILL master looks")
+        == live_master_looks
+    )
 
     for genre_name in vibewhl.GENRE_PALETTES:
-        assert f"`{genre_name}`" in skill, f"Genre palette '{genre_name}' missing from SKILL.md"
+        assert f"`{genre_name}`" in skill, (
+            f"Genre palette '{genre_name}' missing from SKILL.md"
+        )
     for look_name in vibewhl.MASTER_LOOKS:
-        assert f"`{look_name}`" in skill, f"Master look '{look_name}' missing from SKILL.md"
+        assert f"`{look_name}`" in skill, (
+            f"Master look '{look_name}' missing from SKILL.md"
+        )
 
 
 def test_soundbank_precedence_documented_consistently(

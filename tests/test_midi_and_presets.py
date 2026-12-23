@@ -32,10 +32,16 @@ def test_midi_export_and_import_roundtrip(tmp_path: Path) -> None:
         NoteEvent(pitch=67, start_beat=1.5, duration_beats=1.5, velocity=110),
     ]
     drums = [
-        NoteEvent(pitch=36, start_beat=0.0, duration_beats=0.5, velocity=120, channel=9),
-        NoteEvent(pitch=38, start_beat=1.0, duration_beats=0.5, velocity=115, channel=9),
+        NoteEvent(
+            pitch=36, start_beat=0.0, duration_beats=0.5, velocity=120, channel=9
+        ),
+        NoteEvent(
+            pitch=38, start_beat=1.0, duration_beats=0.5, velocity=115, channel=9
+        ),
     ]
-    mid_path = export_midi({"melody": melody, "drums": drums}, tmp_path / "song.mid", bpm=128.0)
+    mid_path = export_midi(
+        {"melody": melody, "drums": drums}, tmp_path / "song.mid", bpm=128.0
+    )
     assert mid_path.exists()
 
     parsed = import_midi(mid_path)
@@ -129,12 +135,18 @@ def test_end_to_end_session_with_sample_and_vibe_daw_stack(tmp_path: Path) -> No
 
     from vibewhl import SAMPLE_RATE, measure_true_peak_dbtp
 
-    lufs = float(pyln.Meter(SAMPLE_RATE).integrated_loudness(bundle.mix.to_frames_channels().astype(np.float64)))
+    lufs = float(
+        pyln.Meter(SAMPLE_RATE).integrated_loudness(
+            bundle.mix.to_frames_channels().astype(np.float64)
+        )
+    )
     assert abs(lufs - (-14.0)) <= 0.35
     assert measure_true_peak_dbtp(bundle.mix) <= -0.95
 
 
-def test_midi_import_preserves_stepwise_tempo_and_playback_timing(tmp_path: Path) -> None:
+def test_midi_import_preserves_stepwise_tempo_and_playback_timing(
+    tmp_path: Path,
+) -> None:
     import mido
     import pytest
 
@@ -143,14 +155,18 @@ def test_midi_import_preserves_stepwise_tempo_and_playback_timing(tmp_path: Path
     meta = mido.MidiTrack()
     meta.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(120.0), time=0))
     meta.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(60.0), time=4 * tpb))
-    meta.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(150.0), time=2 * tpb))
+    meta.append(
+        mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(150.0), time=2 * tpb)
+    )
     meta.append(mido.MetaMessage("end_of_track", time=0))
     mid.tracks.append(meta)
 
     notes_tr = mido.MidiTrack()
     notes_tr.append(mido.MetaMessage("track_name", name="lead", time=0))
     notes_tr.append(mido.Message("note_on", channel=0, note=60, velocity=100, time=0))
-    notes_tr.append(mido.Message("note_off", channel=0, note=60, velocity=0, time=8 * tpb))
+    notes_tr.append(
+        mido.Message("note_off", channel=0, note=60, velocity=0, time=8 * tpb)
+    )
     notes_tr.append(mido.MetaMessage("end_of_track", time=0))
     mid.tracks.append(notes_tr)
 
@@ -174,7 +190,9 @@ def test_midi_import_preserves_stepwise_tempo_and_playback_timing(tmp_path: Path
     assert tl.beats_to_seconds(8.0) == pytest.approx(mid.length, abs=1e-3)
 
 
-def test_midi_export_approximates_linear_tempo_ramp_and_step_roundtrip(tmp_path: Path) -> None:
+def test_midi_export_approximates_linear_tempo_ramp_and_step_roundtrip(
+    tmp_path: Path,
+) -> None:
     import mido
     import pytest
 
@@ -190,7 +208,9 @@ def test_midi_export_approximates_linear_tempo_ramp_and_step_roundtrip(tmp_path:
         tempo_step_beats=0.25,
     )
     mid = mido.MidiFile(str(ramp_path))
-    tempo_msgs = [msg for msg in mid.tracks[0] if msg.is_meta and msg.type == "set_tempo"]
+    tempo_msgs = [
+        msg for msg in mid.tracks[0] if msg.is_meta and msg.type == "set_tempo"
+    ]
     # 0.0, 0.25, ..., 4.0 -> 17 discrete tempo events
     assert len(tempo_msgs) == 17
     assert mido.tempo2bpm(tempo_msgs[0].tempo) == pytest.approx(120.0, abs=0.1)
@@ -201,7 +221,9 @@ def test_midi_export_approximates_linear_tempo_ramp_and_step_roundtrip(tmp_path:
     assert mid.length == pytest.approx(expected_sec, abs=0.08)
 
     reimported = import_midi(ramp_path)
-    assert reimported.to_timeline().beats_to_seconds(8.0) == pytest.approx(expected_sec, abs=0.08)
+    assert reimported.to_timeline().beats_to_seconds(8.0) == pytest.approx(
+        expected_sec, abs=0.08
+    )
 
     # Stepwise tempo_points round-trip preserves exact timing
     step_points = [(0.0, 120.0), (4.0, 120.0), (4.0, 90.0)]
@@ -213,7 +235,9 @@ def test_midi_export_approximates_linear_tempo_ramp_and_step_roundtrip(tmp_path:
     )
     step_parsed = import_midi(step_path)
     assert [b for b, _ in step_parsed.tempo_points] == [0.0, 4.0, 4.0]
-    assert [t for _, t in step_parsed.tempo_points] == pytest.approx([120.0, 120.0, 90.0], abs=0.1)
+    assert [t for _, t in step_parsed.tempo_points] == pytest.approx(
+        [120.0, 120.0, 90.0], abs=0.1
+    )
     assert step_parsed.to_timeline().beats_to_seconds(8.0) == pytest.approx(
         Timeline(bpm=120.0, tempo_points=step_points).beats_to_seconds(8.0),
         abs=1e-3,
@@ -227,7 +251,9 @@ def test_midi_high_tempo_roundtrip_and_representability(tmp_path: Path) -> None:
     notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=8.0, velocity=100)]
 
     # Constant high tempo above 400 BPM is preserved without clamping
-    high_const_path = export_midi({"lead": notes}, tmp_path / "high_const.mid", bpm=480.0)
+    high_const_path = export_midi(
+        {"lead": notes}, tmp_path / "high_const.mid", bpm=480.0
+    )
     parsed_const = import_midi(high_const_path)
     assert parsed_const.bpm == pytest.approx(480.0, abs=0.1)
     tl_const = parsed_const.to_timeline()
@@ -246,14 +272,24 @@ def test_midi_high_tempo_roundtrip_and_representability(tmp_path: Path) -> None:
     mid_steps = mido.MidiFile(str(high_step_path))
     parsed_steps = import_midi(high_step_path)
     assert parsed_steps.bpm == pytest.approx(480.0, abs=0.1)
-    assert [t for _, t in parsed_steps.tempo_points] == pytest.approx([480.0, 480.0, 600.0], abs=0.1)
+    assert [t for _, t in parsed_steps.tempo_points] == pytest.approx(
+        [480.0, 480.0, 600.0], abs=0.1
+    )
     tl_steps = parsed_steps.to_timeline()
     # 4 beats @ 480 BPM (0.5s) + 4 beats @ 600 BPM (0.4s) = 0.9s
     assert tl_steps.beats_to_seconds(8.0) == pytest.approx(0.9, abs=1e-3)
     assert tl_steps.beats_to_seconds(8.0) == pytest.approx(mid_steps.length, abs=1e-3)
 
     # Unrepresentable MIDI tempos raise ValueError instead of silently clamping or overflowing
-    for invalid_bpm in (0.0, -60.0, 1.0, 1e-308, 200_000_000.0, float("nan"), float("inf")):
+    for invalid_bpm in (
+        0.0,
+        -60.0,
+        1.0,
+        1e-308,
+        200_000_000.0,
+        float("nan"),
+        float("inf"),
+    ):
         with pytest.raises(ValueError):
             export_midi({"lead": notes}, tmp_path / "invalid.mid", bpm=invalid_bpm)
 
@@ -382,7 +418,9 @@ def test_build_fx_chain_from_preset_enforces_stage_allowlist(tmp_path: Path) -> 
     ir_path_preset = Preset(
         name="bad-ir-path",
         kind="fx_chain",
-        effects=[FXStageSpec(type="convolution_reverb", params={"ir_path": "/etc/passwd"})],
+        effects=[
+            FXStageSpec(type="convolution_reverb", params={"ir_path": "/etc/passwd"})
+        ],
     )
     with pytest.raises(ValueError, match="ir_path"):
         build_fx_chain_from_preset(ir_path_preset)
@@ -400,7 +438,9 @@ def test_build_fx_chain_from_preset_enforces_stage_allowlist(tmp_path: Path) -> 
         bad_kw_preset = Preset(
             name="bad-kwarg",
             kind="fx_chain",
-            effects=[FXStageSpec(type="gain", params={"gain_db": 0.0, "unexpected": 1})],
+            effects=[
+                FXStageSpec(type="gain", params={"gain_db": 0.0, "unexpected": 1})
+            ],
         )
         build_fx_chain_from_preset(bad_kw_preset)
 
@@ -410,8 +450,13 @@ def test_build_fx_chain_from_preset_enforces_stage_allowlist(tmp_path: Path) -> 
         kind="fx_chain",
         effects=[
             FXStageSpec(type="lofi", params={"wow": 0.3, "tone": 0.5, "noise": 0.1}),
-            FXStageSpec(type="lomm", params={"depth": 0.4, "enabled": False, "stage_mix": 0.5}),
-            FXStageSpec(type="convolution_reverb", params={"preset": "concert_hall", "wet": 0.25}),
+            FXStageSpec(
+                type="lomm", params={"depth": 0.4, "enabled": False, "stage_mix": 0.5}
+            ),
+            FXStageSpec(
+                type="convolution_reverb",
+                params={"preset": "concert_hall", "wet": 0.25},
+            ),
         ],
     )
     chain = build_fx_chain_from_preset(valid_preset)
@@ -457,11 +502,17 @@ def test_midi_expression_and_multimeter_import_and_roundtrip(tmp_path: Path) -> 
     piano = mido.MidiTrack()
     piano.append(mido.MetaMessage("track_name", name="piano", time=0))
     piano.append(mido.Message("program_change", channel=0, program=4, time=0))
-    piano.append(mido.Message("control_change", channel=0, control=64, value=127, time=0))
-    piano.append(mido.Message("control_change", channel=0, control=11, value=72, time=0))
+    piano.append(
+        mido.Message("control_change", channel=0, control=64, value=127, time=0)
+    )
+    piano.append(
+        mido.Message("control_change", channel=0, control=11, value=72, time=0)
+    )
     piano.append(mido.Message("pitchwheel", channel=0, pitch=4096, time=0))
     piano.append(mido.Message("note_on", channel=0, note=60, velocity=100, time=0))
-    piano.append(mido.Message("control_change", channel=0, control=11, value=118, time=2 * tpb))
+    piano.append(
+        mido.Message("control_change", channel=0, control=11, value=118, time=2 * tpb)
+    )
     piano.append(mido.Message("pitchwheel", channel=0, pitch=-4096, time=tpb))
     piano.append(mido.Message("note_off", channel=0, note=60, velocity=0, time=tpb))
     piano.append(mido.Message("control_change", channel=0, control=64, value=0, time=0))
@@ -472,7 +523,9 @@ def test_midi_expression_and_multimeter_import_and_roundtrip(tmp_path: Path) -> 
     ctrl_only = mido.MidiTrack()
     ctrl_only.append(mido.MetaMessage("track_name", name="automation_lane", time=0))
     ctrl_only.append(mido.Message("program_change", channel=2, program=48, time=0))
-    ctrl_only.append(mido.Message("control_change", channel=2, control=11, value=90, time=tpb))
+    ctrl_only.append(
+        mido.Message("control_change", channel=2, control=11, value=90, time=tpb)
+    )
     ctrl_only.append(mido.Message("pitchwheel", channel=2, pitch=2048, time=tpb))
     ctrl_only.append(mido.MetaMessage("end_of_track", time=0))
     mid.tracks.append(ctrl_only)
@@ -622,7 +675,9 @@ def test_midi_deterministic_ordering_and_meter_guardrails(tmp_path: Path) -> Non
     # 2. Unsupported MIDI denominator (64) raises ValueError in strict mode and falls back in non-strict mode
     bad_mid = mido.MidiFile(type=1, ticks_per_beat=480)
     bad_meta = mido.MidiTrack()
-    bad_meta.append(mido.MetaMessage("time_signature", numerator=5, denominator=64, time=0))
+    bad_meta.append(
+        mido.MetaMessage("time_signature", numerator=5, denominator=64, time=0)
+    )
     bad_meta.append(mido.MetaMessage("end_of_track", time=0))
     bad_mid.tracks.append(bad_meta)
     bad_path = tmp_path / "denom64.mid"
@@ -633,16 +688,24 @@ def test_midi_deterministic_ordering_and_meter_guardrails(tmp_path: Path) -> Non
 
     fallback = import_midi(bad_path, strict_meter=False)
     assert fallback.meter_map is not None
-    assert fallback.meter_map.changes == (MeterChange(bar=0, numerator=5, denominator=32),)
+    assert fallback.meter_map.changes == (
+        MeterChange(bar=0, numerator=5, denominator=32),
+    )
 
     # 3. Mid-bar time signature maps deterministically without crashing MeterMap on duplicate bars
     midbar = mido.MidiFile(type=1, ticks_per_beat=480)
     mb_meta = mido.MidiTrack()
-    mb_meta.append(mido.MetaMessage("time_signature", numerator=4, denominator=4, time=0))
+    mb_meta.append(
+        mido.MetaMessage("time_signature", numerator=4, denominator=4, time=0)
+    )
     # Beat 1.0 (< half of 4/4 bar) snaps to bar 0 without duplicate-bar crash
-    mb_meta.append(mido.MetaMessage("time_signature", numerator=3, denominator=4, time=480))
+    mb_meta.append(
+        mido.MetaMessage("time_signature", numerator=3, denominator=4, time=480)
+    )
     # Beat 4.0 (3.0 beats later = 1 bar of 3/4) snaps to bar 1
-    mb_meta.append(mido.MetaMessage("time_signature", numerator=5, denominator=4, time=3 * 480))
+    mb_meta.append(
+        mido.MetaMessage("time_signature", numerator=5, denominator=4, time=3 * 480)
+    )
     mb_meta.append(mido.MetaMessage("end_of_track", time=0))
     midbar.tracks.append(mb_meta)
     mb_path = tmp_path / "midbar.mid"
@@ -714,7 +777,9 @@ def test_session_meter_map_and_export_midi_roundtrip(tmp_path: Path) -> None:
     bass_pat = Pattern(
         name="bass_line",
         notes=[
-            NoteEvent(pitch=36, start_beat=0.0, duration_beats=2.0, velocity=112, channel=1)
+            NoteEvent(
+                pitch=36, start_beat=0.0, duration_beats=2.0, velocity=112, channel=1
+            )
         ],
     )
 
@@ -755,7 +820,9 @@ def test_session_meter_map_and_export_midi_roundtrip(tmp_path: Path) -> None:
     # Lead should only have notes from clips at beat 0.0 and 11.0 (not 3.5 or 7.0)
     lead_starts = [round(n.start_beat, 3) for n in parsed.tracks["lead"]]
     assert lead_starts == [0.0, 2.0, 11.0, 13.0]
-    lead_cc_beats = [(cc.controller, cc.value, round(cc.beat, 3)) for cc in parsed.cc_events["lead"]]
+    lead_cc_beats = [
+        (cc.controller, cc.value, round(cc.beat, 3)) for cc in parsed.cc_events["lead"]
+    ]
     assert lead_cc_beats == [
         (64, 127, 0.0),
         (11, 110, 1.0),

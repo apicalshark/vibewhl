@@ -8,7 +8,9 @@ from vibewhl.core.timeline import NoteEvent, Timeline
 
 
 def test_audio_buffer_enforces_stereo_float32_48khz() -> None:
-    mono_44k = np.sin(2.0 * np.pi * 440.0 * np.arange(44100, dtype=np.float64) / 44100.0)
+    mono_44k = np.sin(
+        2.0 * np.pi * 440.0 * np.arange(44100, dtype=np.float64) / 44100.0
+    )
     buf = AudioBuffer.from_array(mono_44k, sample_rate=44100)
 
     assert buf.sample_rate == SAMPLE_RATE == 48000
@@ -35,7 +37,9 @@ def test_audio_buffer_roundtrips_wav_and_mixes(tmp_path: Path) -> None:
     mixed = buf.mix(buf, offset_samples=1000)
     assert mixed.num_samples == buf.num_samples + 1000
     assert np.allclose(mixed.data[:, :1000], buf.data[:, :1000])
-    assert np.allclose(mixed.data[:, 1000:4800], buf.data[:, 1000:4800] + buf.data[:, :3800])
+    assert np.allclose(
+        mixed.data[:, 1000:4800], buf.data[:, 1000:4800] + buf.data[:, :3800]
+    )
 
 
 def test_timeline_converts_bars_beats_and_samples() -> None:
@@ -141,14 +145,24 @@ def test_master_bus_hits_lufs_and_true_peak_ceiling() -> None:
     # 3.0s dynamic stereo mix with chord + sharp transient pulses
     n = SAMPLE_RATE * 3
     t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
-    left = 0.12 * np.sin(2.0 * np.pi * 220.0 * t) + 0.08 * np.sin(2.0 * np.pi * 330.0 * t)
-    right = 0.12 * np.sin(2.0 * np.pi * 220.0 * t) + 0.08 * np.sin(2.0 * np.pi * 440.0 * t)
+    left = 0.12 * np.sin(2.0 * np.pi * 220.0 * t) + 0.08 * np.sin(
+        2.0 * np.pi * 330.0 * t
+    )
+    right = 0.12 * np.sin(2.0 * np.pi * 220.0 * t) + 0.08 * np.sin(
+        2.0 * np.pi * 440.0 * t
+    )
 
     # Inject percussive transients every 0.5s
     for beat_s in (0.5, 1.0, 1.5, 2.0, 2.5):
         idx = int(beat_s * SAMPLE_RATE)
         env = np.exp(-np.arange(2400, dtype=np.float32) / 300.0)
-        pulse = 0.75 * env * np.sin(2.0 * np.pi * 80.0 * np.arange(2400, dtype=np.float32) / SAMPLE_RATE)
+        pulse = (
+            0.75
+            * env
+            * np.sin(
+                2.0 * np.pi * 80.0 * np.arange(2400, dtype=np.float32) / SAMPLE_RATE
+            )
+        )
         left[idx : idx + 2400] += pulse
         right[idx : idx + 2400] += pulse
 
@@ -163,7 +177,9 @@ def test_master_bus_hits_lufs_and_true_peak_ceiling() -> None:
     assert tp_dbtp <= -1.0, f"True peak={tp_dbtp:.2f} dBTP"
 
 
-def test_master_bus_quiet_clip_clamps_early_with_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_master_bus_quiet_clip_clamps_early_with_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import pyloudnorm as pyln
 
     import vibewhl.fx.master as master_mod
@@ -186,7 +202,9 @@ def test_master_bus_quiet_clip_clamps_early_with_warning(monkeypatch: pytest.Mon
         lufs_calls += 1
         return float(orig_lufs(self, data))
 
-    def _counted_tp(buf: AudioBuffer, oversample: int = 4, quality: str = "VHQ") -> float:
+    def _counted_tp(
+        buf: AudioBuffer, oversample: int = 4, quality: str = "VHQ"
+    ) -> float:
         tp_calls.append(oversample)
         return orig_tp(buf, oversample=oversample, quality=quality)
 
@@ -197,7 +215,9 @@ def test_master_bus_quiet_clip_clamps_early_with_warning(monkeypatch: pytest.Mon
         out = master_bus(quiet, target_lufs=-10.5, ceiling_dbtp=-1.0)
 
     # 1 initial LUFS check + at most 2 solver evaluations (instead of 16).
-    assert lufs_calls <= 3, f"Expected <= 3 LUFS calls (initial + <=2 solver evals), got {lufs_calls}"
+    assert lufs_calls <= 3, (
+        f"Expected <= 3 LUFS calls (initial + <=2 solver evals), got {lufs_calls}"
+    )
     # Only a single 4x VHQ verification; 8x VHQ skipped because peak is well below ceiling.
     assert tp_calls == [4], f"Expected single 4x VHQ check, got {tp_calls}"
 
@@ -216,7 +236,9 @@ def test_master_bus_quiet_clip_clamps_early_with_warning(monkeypatch: pytest.Mon
 
 
 @pytest.mark.parametrize("target_lufs", [-14.0, -6.5])
-def test_master_bus_normal_hyper_loud_and_hf_synthetic_compliance(target_lufs: float) -> None:
+def test_master_bus_normal_hyper_loud_and_hf_synthetic_compliance(
+    target_lufs: float,
+) -> None:
     import pyloudnorm as pyln
 
     from vibewhl.fx.master import master_bus, measure_true_peak_dbtp
@@ -237,15 +259,25 @@ def test_master_bus_normal_hyper_loud_and_hf_synthetic_compliance(target_lufs: f
     for beat_s in (0.5, 1.0, 1.5, 2.0, 2.5):
         idx = int(beat_s * SAMPLE_RATE)
         env = np.exp(-np.arange(1200, dtype=np.float32) / 180.0)
-        pulse = 0.7 * env * np.sin(2.0 * np.pi * 90.0 * np.arange(1200, dtype=np.float32) / SAMPLE_RATE)
+        pulse = (
+            0.7
+            * env
+            * np.sin(
+                2.0 * np.pi * 90.0 * np.arange(1200, dtype=np.float32) / SAMPLE_RATE
+            )
+        )
         left[idx : idx + 1200] += pulse
         right[idx : idx + 1200] += pulse
 
     raw = AudioBuffer(np.vstack([left, right]))
     tolerance = 0.15
     ceiling = -1.0
-    out1 = master_bus(raw, target_lufs=target_lufs, ceiling_dbtp=ceiling, tolerance_lufs=tolerance)
-    out2 = master_bus(raw, target_lufs=target_lufs, ceiling_dbtp=ceiling, tolerance_lufs=tolerance)
+    out1 = master_bus(
+        raw, target_lufs=target_lufs, ceiling_dbtp=ceiling, tolerance_lufs=tolerance
+    )
+    out2 = master_bus(
+        raw, target_lufs=target_lufs, ceiling_dbtp=ceiling, tolerance_lufs=tolerance
+    )
 
     # Reused Pedalboard chains must be deterministic with zero state leakage.
     assert np.array_equal(out1.data, out2.data)
@@ -253,10 +285,10 @@ def test_master_bus_normal_hyper_loud_and_hf_synthetic_compliance(target_lufs: f
     meter = pyln.Meter(SAMPLE_RATE, filter_class="DeMan")
     lufs = float(meter.integrated_loudness(out1.to_frames_channels()))
     tp4 = measure_true_peak_dbtp(out1, oversample=4, quality="VHQ")
-    assert abs(lufs - target_lufs) <= tolerance, f"target={target_lufs}: got {lufs:.3f} LUFS"
+    assert abs(lufs - target_lufs) <= tolerance, (
+        f"target={target_lufs}: got {lufs:.3f} LUFS"
+    )
     assert tp4 <= ceiling, f"target={target_lufs}: got {tp4:.3f} dBTP"
-
-
 
 
 def test_multiband_sidechain_duck_preserves_out_of_band() -> None:
@@ -267,12 +299,16 @@ def test_multiband_sidechain_duck_preserves_out_of_band() -> None:
     n = sr  # 1.0 s
     t = np.arange(n, dtype=np.float32) / sr
     # Target: 80 Hz sub + 4000 Hz high tone
-    target_sig = 0.4 * np.sin(2.0 * np.pi * 80.0 * t) + 0.4 * np.sin(2.0 * np.pi * 4000.0 * t)
+    target_sig = 0.4 * np.sin(2.0 * np.pi * 80.0 * t) + 0.4 * np.sin(
+        2.0 * np.pi * 4000.0 * t
+    )
     target = AudioBuffer(np.stack([target_sig, target_sig], axis=0))
 
     # Trigger: loud pulse in [0.25s, 0.35s]
     trig = np.zeros(n, dtype=np.float32)
-    trig[int(0.25 * sr) : int(0.35 * sr)] = 0.8 * np.sin(2.0 * np.pi * 60.0 * t[: int(0.10 * sr)])
+    trig[int(0.25 * sr) : int(0.35 * sr)] = 0.8 * np.sin(
+        2.0 * np.pi * 60.0 * t[: int(0.10 * sr)]
+    )
     trigger = AudioBuffer(np.stack([trig, trig], axis=0))
 
     ducked = multiband_sidechain_duck(
@@ -306,7 +342,9 @@ def test_multiband_sidechain_duck_preserves_out_of_band() -> None:
 
 
 @pytest.mark.parametrize("num_samples", [0, 1, 2])
-def test_short_stereo_buffers_safe_across_pedalboard_call_sites(num_samples: int) -> None:
+def test_short_stereo_buffers_safe_across_pedalboard_call_sites(
+    num_samples: int,
+) -> None:
     """(2, 0), (2, 1), and square (2, 2) stereo buffers must not crash Pedalboard call sites."""
     from vibewhl.fx.chain import FXChain
     from vibewhl.fx.master import master_bus
@@ -356,7 +394,10 @@ def test_ping_pong_delay_true_wet_mix_progressive_darkening_and_edge_cutoffs() -
     burst_len = 2048
     t_b = np.arange(burst_len, dtype=np.float32) / SAMPLE_RATE
     win = np.hanning(burst_len).astype(np.float32)
-    burst = win * (0.4 * np.sin(2.0 * np.pi * 1000.0 * t_b) + 0.4 * np.sin(2.0 * np.pi * 8000.0 * t_b))
+    burst = win * (
+        0.4 * np.sin(2.0 * np.pi * 1000.0 * t_b)
+        + 0.4 * np.sin(2.0 * np.pi * 8000.0 * t_b)
+    )
     sig = np.zeros(n, dtype=np.float32)
     sig[:burst_len] = burst
     src = AudioBuffer(np.vstack([sig, sig]))
@@ -379,7 +420,10 @@ def test_ping_pong_delay_true_wet_mix_progressive_darkening_and_edge_cutoffs() -
     def _hf_lf_ratio(x: np.ndarray) -> float:
         spec = np.abs(np.fft.rfft(x.astype(np.float64)))
         freqs = np.fft.rfftfreq(len(x), 1.0 / SAMPLE_RATE)
-        lf = float(np.sqrt(np.mean(spec[(freqs >= 700.0) & (freqs <= 1300.0)] ** 2))) + 1e-15
+        lf = (
+            float(np.sqrt(np.mean(spec[(freqs >= 700.0) & (freqs <= 1300.0)] ** 2)))
+            + 1e-15
+        )
         hf = float(np.sqrt(np.mean(spec[(freqs >= 7000.0) & (freqs <= 9000.0)] ** 2)))
         return hf / lf
 
@@ -388,12 +432,23 @@ def test_ping_pong_delay_true_wet_mix_progressive_darkening_and_edge_cutoffs() -
     tap2 = wet.data[1, 2 * d_samps : 2 * d_samps + burst_len]
     tap3 = wet.data[0, 3 * d_samps : 3 * d_samps + burst_len]
     r1, r2, r3 = _hf_lf_ratio(tap1), _hf_lf_ratio(tap2), _hf_lf_ratio(tap3)
-    assert r2 < r1 * 0.5, f"Expected progressive HF darkening from tap 1 to 2: r1={r1:.4f}, r2={r2:.4f}"
-    assert r3 < r2 * 0.5, f"Expected progressive HF darkening from tap 2 to 3: r2={r2:.4f}, r3={r3:.4f}"
+    assert r2 < r1 * 0.5, (
+        f"Expected progressive HF darkening from tap 1 to 2: r1={r1:.4f}, r2={r2:.4f}"
+    )
+    assert r3 < r2 * 0.5, (
+        f"Expected progressive HF darkening from tap 2 to 3: r2={r2:.4f}, r3={r3:.4f}"
+    )
 
     # Edge-case cutoffs (hp_hz >= lp_hz, near-Nyquist, very low lp_hz) must not crash or emit NaNs
-    for hp_hz, lp_hz in ((6000.0, 4000.0), (5000.0, 5000.0), (23000.0, 23999.0), (300.0, 10.0)):
-        edge = ping_pong_delay(src, delay_seconds=0.1, feedback=0.4, mix=0.5, hp_hz=hp_hz, lp_hz=lp_hz)
+    for hp_hz, lp_hz in (
+        (6000.0, 4000.0),
+        (5000.0, 5000.0),
+        (23000.0, 23999.0),
+        (300.0, 10.0),
+    ):
+        edge = ping_pong_delay(
+            src, delay_seconds=0.1, feedback=0.4, mix=0.5, hp_hz=hp_hz, lp_hz=lp_hz
+        )
         assert edge.shape == src.shape
         assert np.all(np.isfinite(edge.data))
 
@@ -424,7 +479,9 @@ def test_multiband_sidechain_duck_no_fft_wraparound_or_false_initial_ducking() -
     )
     start_peak = float(np.max(np.abs(out_wrap.data[:, :2400])))
     start_dbfs = 20.0 * np.log10(max(start_peak, 1e-12))
-    assert start_dbfs < -100.0, f"Unexpected FFT wrap-around at start: {start_dbfs:.2f} dBFS"
+    assert start_dbfs < -100.0, (
+        f"Unexpected FFT wrap-around at start: {start_dbfs:.2f} dBFS"
+    )
 
     # 2. Steady target with trigger burst only at the very end must not duck at sample 0
     t_all = np.arange(n, dtype=np.float32) / SAMPLE_RATE
@@ -443,12 +500,16 @@ def test_multiband_sidechain_duck_no_fft_wraparound_or_false_initial_ducking() -
     rms_in_start = float(np.sqrt(np.mean(steady_buf.data[:, :4800] ** 2)))
     rms_out_start = float(np.sqrt(np.mean(out_steady.data[:, :4800] ** 2)))
     initial_delta_db = 20.0 * np.log10(rms_out_start / rms_in_start)
-    assert abs(initial_delta_db) < 0.1, f"False initial ducking detected: {initial_delta_db:+.2f} dB"
+    assert abs(initial_delta_db) < 0.1, (
+        f"False initial ducking detected: {initial_delta_db:+.2f} dB"
+    )
 
     # 3. Short buffers (n < 64) and full-band mode (low_hz=None, high_hz=None) work cleanly
     short_t = AudioBuffer(np.full((2, 32), 0.25, dtype=np.float32))
     short_k = AudioBuffer(np.full((2, 32), 0.5, dtype=np.float32))
-    res_mb = multiband_sidechain_duck(short_t, short_k, low_hz=100.0, high_hz=2000.0, key_lp_hz=250.0)
+    res_mb = multiband_sidechain_duck(
+        short_t, short_k, low_hz=100.0, high_hz=2000.0, key_lp_hz=250.0
+    )
     res_fb = multiband_sidechain_duck(short_t, short_k, low_hz=None, high_hz=None)
     assert res_mb.shape == (2, 32) and np.all(np.isfinite(res_mb.data))
     assert res_fb.shape == (2, 32) and np.all(np.isfinite(res_fb.data))
@@ -466,7 +527,11 @@ def test_fx_chain_faust_de_esser_flat_passband_and_no_crossover_phase_notch() ->
     for split_hz in (2000.0, 4500.0, 10000.0):
         # _run_faust_de_esser sets split_hz = clip(freq_hz * 0.65, 2000, 10000)
         freq_hz = split_hz / 0.65
-        out = FXChain().de_esser(freq_hz=freq_hz, threshold_db=0.0, ratio=1.0).process(imp_buf)
+        out = (
+            FXChain()
+            .de_esser(freq_hz=freq_hz, threshold_db=0.0, ratio=1.0)
+            .process(imp_buf)
+        )
         spec = np.abs(np.fft.rfft(out.data[0].astype(np.float64)))
         freqs = np.fft.rfftfreq(out.num_samples, 1.0 / SAMPLE_RATE)
         band = (freqs >= 100.0) & (freqs <= 18000.0)
@@ -498,4 +563,3 @@ def test_fx_chain_faust_de_esser_flat_passband_and_no_crossover_phase_notch() ->
     assert g_high < g_split < g_low + 0.1, (
         f"Unexpected crossover response: low={g_low:+.2f} dB, split={g_split:+.2f} dB, high={g_high:+.2f} dB"
     )
-

@@ -117,11 +117,19 @@ def build_cc_curve(
         return np.full(total_samples, default_norm, dtype=np.float32)
 
     if hold_default_before_first and pts[0][0] > 0:
-        xs = np.array([0, max(0, pts[0][0] - 1)] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
-        ys = np.array([default_norm, default_norm] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
+        xs = np.array(
+            [0, max(0, pts[0][0] - 1)] + [p[0] for p in pts] + [total_samples],
+            dtype=np.float64,
+        )
+        ys = np.array(
+            [default_norm, default_norm] + [p[1] for p in pts] + [pts[-1][1]],
+            dtype=np.float64,
+        )
     else:
         xs = np.array([0] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
-        ys = np.array([pts[0][1]] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
+        ys = np.array(
+            [pts[0][1]] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64
+        )
     idx = np.arange(total_samples, dtype=np.float64)
     return np.interp(idx, xs, ys).astype(np.float32)
 
@@ -195,11 +203,16 @@ def build_pitch_bend_curve(
         return np.zeros(total_samples, dtype=np.float32)
 
     if pts[0][0] > 0:
-        xs = np.array([0, max(0, pts[0][0] - 1)] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
+        xs = np.array(
+            [0, max(0, pts[0][0] - 1)] + [p[0] for p in pts] + [total_samples],
+            dtype=np.float64,
+        )
         ys = np.array([0.0, 0.0] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
     else:
         xs = np.array([0] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
-        ys = np.array([pts[0][1]] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
+        ys = np.array(
+            [pts[0][1]] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64
+        )
     idx = np.arange(total_samples, dtype=np.float64)
     return np.interp(idx, xs, ys).astype(np.float32)
 
@@ -246,7 +259,9 @@ def _rbj_lowpass_sos(cutoff_hz: float, q: float = 0.707) -> np.ndarray:
     a0 = 1.0 + alpha
     a1 = -2.0 * cos_w0
     a2 = 1.0 - alpha
-    return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
+    return np.array(
+        [[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64
+    )
 
 
 def apply_block_lowpass(
@@ -274,8 +289,12 @@ def apply_block_lowpass(
         end = min(n, pos + block_size)
         mid = min(pos + (end - pos) // 2, cutoff_curve_hz.size - 1)
         sos = _rbj_lowpass_sos(float(cutoff_curve_hz[mid]), resonance_q)
-        y_l, zi[:, 0, :] = signal.sosfilt(sos, stereo[0, pos:end].astype(np.float64), zi=zi[:, 0, :])
-        y_r, zi[:, 1, :] = signal.sosfilt(sos, stereo[1, pos:end].astype(np.float64), zi=zi[:, 1, :])
+        y_l, zi[:, 0, :] = signal.sosfilt(
+            sos, stereo[0, pos:end].astype(np.float64), zi=zi[:, 0, :]
+        )
+        y_r, zi[:, 1, :] = signal.sosfilt(
+            sos, stereo[1, pos:end].astype(np.float64), zi=zi[:, 1, :]
+        )
         out[0, pos:end] = y_l.astype(np.float32)
         out[1, pos:end] = y_r.astype(np.float32)
     return out
@@ -289,7 +308,9 @@ class ExpressiveInstrumentMixin:
 
     def parameter_defaults(self) -> dict[str, float]:
         """Return ``{param_name: default_value}`` derived from :meth:`parameter_specs`."""
-        return {name: float(spec.default) for name, spec in self.parameter_specs().items()}
+        return {
+            name: float(spec.default) for name, spec in self.parameter_specs().items()
+        }
 
     @staticmethod
     def _resolve_semitone_offset(
@@ -373,7 +394,9 @@ class ExpressiveInstrumentMixin:
         """Apply MIDI CC11 (Expression) and CC7 (Channel Volume) smoothly to ``(2, N)`` audio."""
         if not cc_events or total_samples <= 0:
             return stereo
-        scoped = [c for c in cc_events if channel is None or int(c.channel) == int(channel)]
+        scoped = [
+            c for c in cc_events if channel is None or int(c.channel) == int(channel)
+        ]
         if not scoped:
             return stereo
         out = stereo
@@ -445,7 +468,9 @@ class ExpressiveInstrumentMixin:
                     f"Available: {avail}"
                 )
             spec = specs[canon_name]
-            arr = self._evaluate_control_source(source, tl, total_samples, target=canon_name)
+            arr = self._evaluate_control_source(
+                source, tl, total_samples, target=canon_name
+            )
             lo = -np.inf if spec.min_value is None else float(spec.min_value)
             hi = np.inf if spec.max_value is None else float(spec.max_value)
             if np.isfinite(lo) or np.isfinite(hi):

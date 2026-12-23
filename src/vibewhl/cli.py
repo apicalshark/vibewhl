@@ -137,12 +137,16 @@ _CAUGHT_CLI_EXCEPTIONS: tuple[type[BaseException], ...] = (
 
 def _is_libsndfile_error(exc: BaseException) -> bool:
     sf_mod = sys.modules.get("soundfile")
-    return bool(sf_mod is not None and isinstance(exc, getattr(sf_mod, "LibsndfileError", ())))
+    return bool(
+        sf_mod is not None and isinstance(exc, getattr(sf_mod, "LibsndfileError", ()))
+    )
 
 
 def _is_httpx_error(exc: BaseException) -> bool:
     httpx_mod = sys.modules.get("httpx")
-    return bool(httpx_mod is not None and isinstance(exc, getattr(httpx_mod, "HTTPError", ())))
+    return bool(
+        httpx_mod is not None and isinstance(exc, getattr(httpx_mod, "HTTPError", ()))
+    )
 
 
 def _is_cli_handled_exception(exc: BaseException) -> bool:
@@ -224,7 +228,8 @@ def _map_exception_to_cli_error(exc: Exception) -> tuple[CLIError, CLIExitCode]:
                 error_code="INVALID_ARGUMENT",
                 category="invalid_argument",
                 message=_single_line(str(exc)),
-                hint=exc.hint or "Check command arguments and retry with a valid value.",
+                hint=exc.hint
+                or "Check command arguments and retry with a valid value.",
                 valid_values=exc.valid_values,
             ),
             CLIExitCode.INVALID_ARGUMENT,
@@ -361,7 +366,14 @@ app = typer.Typer(
 )
 
 _CATALOG_EFFECT_KINDS = ("fx_chain_stage", "standalone", "mastering_preset")
-_CATALOG_VALID_KINDS = ("all", "instrument", "instruments", "effect", "effects", *_CATALOG_EFFECT_KINDS)
+_CATALOG_VALID_KINDS = (
+    "all",
+    "instrument",
+    "instruments",
+    "effect",
+    "effects",
+    *_CATALOG_EFFECT_KINDS,
+)
 
 
 def _json_default(obj: Any) -> Any:
@@ -479,7 +491,9 @@ def _execute_preview(
             return
 
         fallback_path = (
-            saved_path if saved_path is not None else buf.save_wav(_default_preview_path(result.sound_id))
+            saved_path
+            if saved_path is not None
+            else buf.save_wav(_default_preview_path(result.sound_id))
         )
         reason = pb_res.error or "no local audio playback backend available"
         if use_json:
@@ -496,10 +510,16 @@ def _execute_preview(
                 }
             )
         else:
-            typer.echo(f"{info}\nPlayback unavailable ({reason}); wrote WAV preview to: {fallback_path}")
+            typer.echo(
+                f"{info}\nPlayback unavailable ({reason}); wrote WAV preview to: {fallback_path}"
+            )
         return
 
-    target = saved_path if saved_path is not None else buf.save_wav(_default_preview_path(result.sound_id))
+    target = (
+        saved_path
+        if saved_path is not None
+        else buf.save_wav(_default_preview_path(result.sound_id))
+    )
     if use_json:
         _emit_json(
             {
@@ -629,7 +649,9 @@ def _check_dawdreamer() -> DoctorCheck:
 
         engine = daw.RenderEngine(SAMPLE_RATE, 512)
         proc = make_faust_processor_quiet(engine, "doctor_check")
-        proc.set_dsp_string('import("stdfaust.lib"); process = os.osc(440.0) * 0.1 <: _, _; ')
+        proc.set_dsp_string(
+            'import("stdfaust.lib"); process = os.osc(440.0) * 0.1 <: _, _; '
+        )
         proc.compile()
         return DoctorCheck(
             name="DawDreamer",
@@ -654,7 +676,11 @@ def _check_soundbanks() -> DoctorCheck:
         assets_dir = get_assets_dir(create=False)
         sf_path = assets_dir / "soundfonts" / "GeneralUser-GS.sf2"
         sf_installed = sf_path.exists()
-        sf_status = f"installed ({sf_path.stat().st_size / 1e6:.1f} MB)" if sf_installed else "not downloaded"
+        sf_status = (
+            f"installed ({sf_path.stat().st_size / 1e6:.1f} MB)"
+            if sf_installed
+            else "not downloaded"
+        )
         starter_count = len(list_starter_sfz())
         hint = (
             None
@@ -767,9 +793,13 @@ def _render_plan_text(
             status = "download"
 
         if item.expected_download_bytes is not None:
-            size_parts = [f"expected download {_format_bytes(item.expected_download_bytes)}"]
+            size_parts = [
+                f"expected download {_format_bytes(item.expected_download_bytes)}"
+            ]
             if item.expected_unpacked_bytes is not None:
-                size_parts.append(f"unpacked {_format_bytes(item.expected_unpacked_bytes)}")
+                size_parts.append(
+                    f"unpacked {_format_bytes(item.expected_unpacked_bytes)}"
+                )
             size_txt = ", ".join(size_parts)
         else:
             size_txt = f">= {_format_bytes(item.min_bytes)} (min_bytes lower bound)"
@@ -779,10 +809,16 @@ def _render_plan_text(
         typer.echo(f"    dest: {item.destination}")
         typer.echo(f"    url:  {item.url}")
 
-    summary = summarize_asset_plan(items, assets_dir=assets_dir, dry_run=True, genre=genre)
+    summary = summarize_asset_plan(
+        items, assets_dir=assets_dir, dry_run=True, genre=genre
+    )
     est_dl = int(summary["total_estimated_download_bytes"])
     prefix = ">= " if summary["has_lower_bound_estimates"] else ""
-    bound_note = " (includes min_bytes lower bounds)" if summary["has_lower_bound_estimates"] else ""
+    bound_note = (
+        " (includes min_bytes lower bounds)"
+        if summary["has_lower_bound_estimates"]
+        else ""
+    )
     typer.echo(
         f"Total estimated download: {prefix}{_format_bytes(est_dl)}{bound_note} "
         f"({summary['download_count']} to download, {summary['cached_count']} cached)"
@@ -792,12 +828,16 @@ def _render_plan_text(
 @app.command()
 def doctor(
     ctx: typer.Context = None,
-    json_out: Annotated[bool, typer.Option("--json", help="Print structured JSON health report.")] = False,
+    json_out: Annotated[
+        bool, typer.Option("--json", help="Print structured JSON health report.")
+    ] = False,
 ) -> None:
     """Verify native DSP wheels, Faust JIT, soundbanks, and optional accelerator health."""
     use_json = _enable_json_if_requested(ctx, json_out)
     checks = _run_doctor_checks()
-    has_required_failure = any(check.required and check.status == "fail" for check in checks)
+    has_required_failure = any(
+        check.required and check.status == "fail" for check in checks
+    )
     ffmpeg_path = shutil.which("ffmpeg")
     m4a_export_ready = ffmpeg_path is not None
 
@@ -826,10 +866,21 @@ def doctor(
 @app.command()
 def init(
     ctx: typer.Context,
-    directory: Annotated[Path, typer.Argument(help="Directory to create the starter project in.")] = Path("."),
-    template: Annotated[str, typer.Option("-t", "--template", help="Starter template: house, ambient, or sfx.")] = "house",
-    force: Annotated[bool, typer.Option("-f", "--force", help="Overwrite existing files if present.")] = False,
-    json_out: Annotated[bool, typer.Option("--json", help="Print structured JSON output.")] = False,
+    directory: Annotated[
+        Path, typer.Argument(help="Directory to create the starter project in.")
+    ] = Path("."),
+    template: Annotated[
+        str,
+        typer.Option(
+            "-t", "--template", help="Starter template: house, ambient, or sfx."
+        ),
+    ] = "house",
+    force: Annotated[
+        bool, typer.Option("-f", "--force", help="Overwrite existing files if present.")
+    ] = False,
+    json_out: Annotated[
+        bool, typer.Option("--json", help="Print structured JSON output.")
+    ] = False,
 ) -> None:
     """Scaffold an offline starter song project."""
     from vibewhl.cli_templates import scaffold_project
@@ -846,10 +897,21 @@ def init(
 @app.command()
 def render(
     ctx: typer.Context,
-    script: Annotated[Path, typer.Argument(help="Path to a Python song script to execute and render.")],
-    out: Annotated[Path | None, typer.Option("-o", "--out", help="Output directory or file path (.wav or .m4a).")] = None,
-    fmt: Annotated[str | None, typer.Option("--format", help="Output format: wav or m4a.")] = None,
-    json_out: Annotated[bool, typer.Option("--json", help="Print structured JSON output.")] = False,
+    script: Annotated[
+        Path, typer.Argument(help="Path to a Python song script to execute and render.")
+    ],
+    out: Annotated[
+        Path | None,
+        typer.Option(
+            "-o", "--out", help="Output directory or file path (.wav or .m4a)."
+        ),
+    ] = None,
+    fmt: Annotated[
+        str | None, typer.Option("--format", help="Output format: wav or m4a.")
+    ] = None,
+    json_out: Annotated[
+        bool, typer.Option("--json", help="Print structured JSON output.")
+    ] = False,
 ) -> None:
     """Execute a vibewhl song script and report rendered audio outputs."""
     from vibewhl.core.buffer import AudioBuffer
@@ -896,7 +958,9 @@ def render(
         target_file.parent.mkdir(parents=True, exist_ok=True)
         kwargs_copy = dict(render_kwargs)
         kwargs_copy["export_m4a"] = False
-        with tempfile.TemporaryDirectory(dir=target_file.parent, prefix=".vibewhl-render-") as tmp_dir:
+        with tempfile.TemporaryDirectory(
+            dir=target_file.parent, prefix=".vibewhl-render-"
+        ) as tmp_dir:
             bundle = original_render(session_obj, Path(tmp_dir), **kwargs_copy)
             if target_file.suffix.lower() == ".m4a":
                 bundle.mix.save_m4a(target_file)
@@ -909,7 +973,9 @@ def render(
             bundle.stems_dir = None
             return bundle
 
-    def _hooked_render(self: Session, out_dir: str | Path, **kwargs: Any) -> RenderBundle:
+    def _hooked_render(
+        self: Session, out_dir: str | Path, **kwargs: Any
+    ) -> RenderBundle:
         if out is not None and out_is_file:
             bundle = _render_to_file(self, out, kwargs)
             captured_bundles.append(bundle)
@@ -938,7 +1004,9 @@ def render(
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else 1
         if code != 0:
-            raise RuntimeError(f"Render failed: script exited with status {code}") from None
+            raise RuntimeError(
+                f"Render failed: script exited with status {code}"
+            ) from None
         ns = {}
     finally:
         Session.render = original_render  # type: ignore[method-assign]
@@ -951,7 +1019,9 @@ def render(
             if out is not None and out_is_file:
                 bundle = _render_to_file(session_obj, out, {})
             else:
-                fallback_dir = out if out is not None else (script_resolved.parent / "outputs")
+                fallback_dir = (
+                    out if out is not None else (script_resolved.parent / "outputs")
+                )
                 bundle = original_render(
                     session_obj,
                     fallback_dir,
@@ -964,7 +1034,9 @@ def render(
                 if out is not None and out_is_file:
                     out_path = out
                 else:
-                    base_dir = out if out is not None else (script_resolved.parent / "outputs")
+                    base_dir = (
+                        out if out is not None else (script_resolved.parent / "outputs")
+                    )
                     out_path = base_dir / f"mix.{norm_fmt}"
                 if norm_fmt == "m4a":
                     buf_obj.save_m4a(out_path)
@@ -980,7 +1052,9 @@ def render(
                         }
                     )
                 else:
-                    typer.echo(f"Rendered: {out_path} ({buf_obj.duration_seconds:.2f}s)")
+                    typer.echo(
+                        f"Rendered: {out_path} ({buf_obj.duration_seconds:.2f}s)"
+                    )
                 return
 
     if use_json:
@@ -990,10 +1064,14 @@ def render(
                 "bundles": [
                     {
                         "mix_path": str(bundle.mix_path),
-                        "mix_m4a_path": str(bundle.mix_m4a_path) if bundle.mix_m4a_path else None,
+                        "mix_m4a_path": str(bundle.mix_m4a_path)
+                        if bundle.mix_m4a_path
+                        else None,
                         "duration_seconds": bundle.mix.duration_seconds,
                         "sample_rate": bundle.mix.sample_rate,
-                        "stems_dir": str(bundle.stems_dir) if bundle.stems_dir else None,
+                        "stems_dir": str(bundle.stems_dir)
+                        if bundle.stems_dir
+                        else None,
                         "stem_count": len(bundle.stems),
                     }
                     for bundle in captured_bundles
@@ -1003,7 +1081,9 @@ def render(
         return
 
     if not captured_bundles:
-        typer.echo(f"Render complete: executed {script} (no Session.render() outputs captured).")
+        typer.echo(
+            f"Render complete: executed {script} (no Session.render() outputs captured)."
+        )
         return
 
     typer.echo(f"Render complete ({len(captured_bundles)} bundle(s)):")
@@ -1027,16 +1107,48 @@ def render(
 @app.command()
 def preview(
     ctx: typer.Context,
-    sound_id: Annotated[str, typer.Argument(help="Faust synth, procedural drum preset, bundled sample, or DrumSynth patch ID.")],
-    out: Annotated[Path | None, typer.Option("-o", "--out", help="Write preview clip to this WAV file path.")] = None,
-    play: Annotated[bool, typer.Option("--play", help="Play preview locally via available audio backend.")] = False,
-    duration: Annotated[float | None, typer.Option("-d", "--duration", min=0.05, max=30.0, help="Preview duration in seconds (default: 2.0s for synths, natural decay for drums/samples).")] = None,
-    note: Annotated[str, typer.Option("--note", help="Note or comma-separated chord for synth previews (e.g. C4 or C4,E4,G4).")] = "C4",
-    json_out: Annotated[bool, typer.Option("--json", help="Print structured JSON output.")] = False,
+    sound_id: Annotated[
+        str,
+        typer.Argument(
+            help="Faust synth, procedural drum preset, bundled sample, or DrumSynth patch ID."
+        ),
+    ],
+    out: Annotated[
+        Path | None,
+        typer.Option("-o", "--out", help="Write preview clip to this WAV file path."),
+    ] = None,
+    play: Annotated[
+        bool,
+        typer.Option(
+            "--play", help="Play preview locally via available audio backend."
+        ),
+    ] = False,
+    duration: Annotated[
+        float | None,
+        typer.Option(
+            "-d",
+            "--duration",
+            min=0.05,
+            max=30.0,
+            help="Preview duration in seconds (default: 2.0s for synths, natural decay for drums/samples).",
+        ),
+    ] = None,
+    note: Annotated[
+        str,
+        typer.Option(
+            "--note",
+            help="Note or comma-separated chord for synth previews (e.g. C4 or C4,E4,G4).",
+        ),
+    ] = "C4",
+    json_out: Annotated[
+        bool, typer.Option("--json", help="Print structured JSON output.")
+    ] = False,
 ) -> None:
     """Audition any bundled synth, drum preset, audio sample, or DrumSynth patch."""
     use_json = _enable_json_if_requested(ctx, json_out)
-    _execute_preview(sound_id, out=out, play=play, duration=duration, note=note, use_json=use_json)
+    _execute_preview(
+        sound_id, out=out, play=play, duration=duration, note=note, use_json=use_json
+    )
 
 
 _DIR_OPTION_HELP = (
@@ -1161,16 +1273,24 @@ class _CLIProgressReporter:
             if self._active_key != key or event.completed == 0:
                 self._active_key = key
                 if event.phase == "download":
-                    suffix = f" ({_format_progress_bytes(event.total)})" if event.total else ""
+                    suffix = (
+                        f" ({_format_progress_bytes(event.total)})"
+                        if event.total
+                        else ""
+                    )
                     out.write(f"Downloading {event.asset}{suffix}...\n")
                 else:
-                    suffix = f" ({event.total} files)" if event.total is not None else ""
+                    suffix = (
+                        f" ({event.total} files)" if event.total is not None else ""
+                    )
                     out.write(f"Extracting {event.asset}{suffix}...\n")
                 out.flush()
             return
 
         if event.phase == "download":
-            out.write(f"Downloaded {event.asset} ({_format_progress_bytes(event.completed)}).\n")
+            out.write(
+                f"Downloaded {event.asset} ({_format_progress_bytes(event.completed)}).\n"
+            )
         else:
             out.write(f"Extracted {event.asset} ({event.completed} files).\n")
         out.flush()
@@ -1182,42 +1302,64 @@ def fetch_assets(
     ctx: typer.Context,
     soundfont: Annotated[
         str | None,
-        typer.Option(help="Named SF2 SoundFont from registry (defaults to generaluser-gs when no asset flags are given)."),
+        typer.Option(
+            help="Named SF2 SoundFont from registry (defaults to generaluser-gs when no asset flags are given)."
+        ),
     ] = None,
     no_soundfont: Annotated[
         bool,
-        typer.Option("--no-soundfont", help="Explicitly skip the default SF2 SoundFont download."),
+        typer.Option(
+            "--no-soundfont", help="Explicitly skip the default SF2 SoundFont download."
+        ),
     ] = False,
     sfz: Annotated[
         list[str] | None,
-        typer.Option("--sfz", help="Named SFZ bank (repeatable, e.g. --sfz sso --sfz vsco2-ce)."),
+        typer.Option(
+            "--sfz", help="Named SFZ bank (repeatable, e.g. --sfz sso --sfz vsco2-ce)."
+        ),
     ] = None,
     ir: Annotated[
         list[str] | None,
-        typer.Option("--ir", help="Named OpenAIR impulse response from IR_REGISTRY (repeatable)."),
+        typer.Option(
+            "--ir", help="Named OpenAIR impulse response from IR_REGISTRY (repeatable)."
+        ),
     ] = None,
     studio: Annotated[
         bool,
-        typer.Option("--studio", help="Download the curated studio-tier multi-sample SFZ starter pack."),
+        typer.Option(
+            "--studio",
+            help="Download the curated studio-tier multi-sample SFZ starter pack.",
+        ),
     ] = False,
     directory: Annotated[
         Path | None,
         typer.Option("--dir", help=_DIR_OPTION_HELP),
     ] = None,
-    force: Annotated[bool, typer.Option(help="Force re-download even if already present.")] = False,
+    force: Annotated[
+        bool, typer.Option(help="Force re-download even if already present.")
+    ] = False,
     offline: Annotated[
         bool,
-        typer.Option("--offline", help="Use cached assets only; fail if a requested asset is missing."),
+        typer.Option(
+            "--offline",
+            help="Use cached assets only; fail if a requested asset is missing.",
+        ),
     ] = False,
     dry_run: Annotated[
         bool,
-        typer.Option("--dry-run", help="Preview planned downloads, paths, cache status, and size estimates without network or disk writes."),
+        typer.Option(
+            "--dry-run",
+            help="Preview planned downloads, paths, cache status, and size estimates without network or disk writes.",
+        ),
     ] = False,
     json_out: Annotated[
         bool,
         typer.Option("--json", help="Print structured JSON output."),
     ] = False,
-    quiet: Annotated[bool, typer.Option("-q", "--quiet", help="Suppress progress bars and status output.")] = False,
+    quiet: Annotated[
+        bool,
+        typer.Option("-q", "--quiet", help="Suppress progress bars and status output."),
+    ] = False,
 ) -> None:
     """Download curated SF2 SoundFont, SFZ soundbanks, OpenAIR IRs, or the studio SFZ pack."""
     use_json = _enable_json_if_requested(ctx, json_out)
@@ -1269,7 +1411,9 @@ def fetch_assets(
     status_lines: list[str] = []
     if not quiet and not use_json:
         if defaulted_sf2:
-            status_lines.append(f"No asset flag specified; defaulting to SoundFont '{DEFAULT_SOUNDFONT}'.")
+            status_lines.append(
+                f"No asset flag specified; defaulting to SoundFont '{DEFAULT_SOUNDFONT}'."
+            )
         status_lines.append(f"Assets directory: {assets_dir}")
 
     fetched_items: list[dict[str, object]] = []
@@ -1288,9 +1432,18 @@ def fetch_assets(
             studio_handled = set(studio_paths)
             for bank_name, bank_dir in studio_paths.items():
                 n_sfz = len(list(bank_dir.rglob("*.sfz"))) if bank_dir.is_dir() else 0
-                fetched_items.append({"name": bank_name, "kind": "sfz", "path": str(bank_dir), "sfz_patch_count": n_sfz})
+                fetched_items.append(
+                    {
+                        "name": bank_name,
+                        "kind": "sfz",
+                        "path": str(bank_dir),
+                        "sfz_patch_count": n_sfz,
+                    }
+                )
                 if not quiet and not use_json:
-                    status_lines.append(f"Ready SFZ bank '{bank_name}': {bank_dir} ({n_sfz} .sfz patches)")
+                    status_lines.append(
+                        f"Ready SFZ bank '{bank_name}': {bank_dir} ({n_sfz} .sfz patches)"
+                    )
         for item in plan:
             if item.kind == "sfz":
                 if item.name in studio_handled:
@@ -1303,10 +1456,18 @@ def fetch_assets(
                     kwargs["offline"] = offline_opt
                 bank_dir = ensure_sfz_bank(item.name, **kwargs)
                 n_sfz = len(list(bank_dir.rglob("*.sfz"))) if bank_dir.is_dir() else 0
-                fetched_items.append({**item.to_dict(), "path": str(bank_dir), "sfz_patch_count": n_sfz})
-                result_compat["sfz"] = {"name": item.name, "path": str(bank_dir), "sfz_patch_count": n_sfz}
+                fetched_items.append(
+                    {**item.to_dict(), "path": str(bank_dir), "sfz_patch_count": n_sfz}
+                )
+                result_compat["sfz"] = {
+                    "name": item.name,
+                    "path": str(bank_dir),
+                    "sfz_patch_count": n_sfz,
+                }
                 if not quiet and not use_json:
-                    status_lines.append(f"Ready SFZ bank '{item.name}': {bank_dir} ({n_sfz} .sfz patches)")
+                    status_lines.append(
+                        f"Ready SFZ bank '{item.name}': {bank_dir} ({n_sfz} .sfz patches)"
+                    )
             elif item.kind == "ir":
                 kwargs = {"cache_dir": directory, "force": force}
                 sig_params = inspect.signature(ensure_ir).parameters
@@ -1316,10 +1477,18 @@ def fetch_assets(
                     kwargs["offline"] = offline_opt
                 ir_path = ensure_ir(item.name, **kwargs)
                 size_bytes = ir_path.stat().st_size if ir_path.is_file() else 0
-                fetched_items.append({**item.to_dict(), "path": str(ir_path), "size_bytes": size_bytes})
-                result_compat["ir"] = {"name": item.name, "path": str(ir_path), "size_bytes": size_bytes}
+                fetched_items.append(
+                    {**item.to_dict(), "path": str(ir_path), "size_bytes": size_bytes}
+                )
+                result_compat["ir"] = {
+                    "name": item.name,
+                    "path": str(ir_path),
+                    "size_bytes": size_bytes,
+                }
                 if not quiet and not use_json:
-                    status_lines.append(f"Ready IR '{item.name}': {ir_path} ({_format_bytes(size_bytes)})")
+                    status_lines.append(
+                        f"Ready IR '{item.name}': {ir_path} ({_format_bytes(size_bytes)})"
+                    )
             elif item.kind == "sf2":
                 kwargs = {"cache_dir": directory, "force": force}
                 sig_params = inspect.signature(ensure_soundfont).parameters
@@ -1329,10 +1498,18 @@ def fetch_assets(
                     kwargs["offline"] = offline_opt
                 sf_path = ensure_soundfont(item.name, **kwargs)
                 size_bytes = sf_path.stat().st_size if sf_path.is_file() else 0
-                fetched_items.append({**item.to_dict(), "path": str(sf_path), "size_bytes": size_bytes})
-                result_compat["soundfont"] = {"name": item.name, "path": str(sf_path), "size_bytes": size_bytes}
+                fetched_items.append(
+                    {**item.to_dict(), "path": str(sf_path), "size_bytes": size_bytes}
+                )
+                result_compat["soundfont"] = {
+                    "name": item.name,
+                    "path": str(sf_path),
+                    "size_bytes": size_bytes,
+                }
                 if not quiet and not use_json:
-                    status_lines.append(f"Ready SF2 '{item.name}': {sf_path} ({size_bytes / 1e6:.2f} MB)")
+                    status_lines.append(
+                        f"Ready SF2 '{item.name}': {sf_path} ({size_bytes / 1e6:.2f} MB)"
+                    )
 
     if use_json:
         _emit_json(
@@ -1378,15 +1555,29 @@ def _format_fidelity(info: dict[str, object]) -> str:
 @app.command()
 def banks(
     ctx: typer.Context,
-    directory: Annotated[Path | None, typer.Option("--dir", help="Soundbanks directory to inspect.")] = None,
+    directory: Annotated[
+        Path | None, typer.Option("--dir", help="Soundbanks directory to inspect.")
+    ] = None,
     tier: Annotated[
         Literal["studio", "standard", "starter", "legacy"] | None,
-        typer.Option("--tier", help="Filter by quality tier (studio, standard, starter, legacy)."),
+        typer.Option(
+            "--tier", help="Filter by quality tier (studio, standard, starter, legacy)."
+        ),
     ] = None,
-    kind: Annotated[str | None, typer.Option(help="Filter by bank kind (starter-sfz, sf2, sfz, ir).")] = None,
-    query: Annotated[str | None, typer.Option("--query", "-q", help="Filter soundbanks by substring.")] = None,
-    ready_only: Annotated[bool, typer.Option("--ready-only", help="Show only ready/cached soundbanks.")] = False,
-    json_out: Annotated[bool, typer.Option("--json", help="Print JSON output instead of text.")] = False,
+    kind: Annotated[
+        str | None,
+        typer.Option(help="Filter by bank kind (starter-sfz, sf2, sfz, ir)."),
+    ] = None,
+    query: Annotated[
+        str | None,
+        typer.Option("--query", "-q", help="Filter soundbanks by substring."),
+    ] = None,
+    ready_only: Annotated[
+        bool, typer.Option("--ready-only", help="Show only ready/cached soundbanks.")
+    ] = False,
+    json_out: Annotated[
+        bool, typer.Option("--json", help="Print JSON output instead of text.")
+    ] = False,
 ) -> None:
     """List bundled starter SFZ patches and registered downloadable SF2/SFZ/IR soundbanks."""
     use_json = _enable_json_if_requested(ctx, json_out)
@@ -1429,13 +1620,17 @@ def banks(
         status = "READY" if info["cached"] else "available"
         tier_tag = str(info.get("tier", "standard"))
         fidelity = _format_fidelity(info)
-        typer.echo(f"{key:32s} [{tier_tag:8s}] [{status:9s}]{fidelity} {info['license']}")
+        typer.echo(
+            f"{key:32s} [{tier_tag:8s}] [{status:9s}]{fidelity} {info['license']}"
+        )
 
 
 @app.command()
 def genres(
     ctx: typer.Context,
-    json_out: Annotated[bool, typer.Option("--json", help="Print JSON output instead of text.")] = False,
+    json_out: Annotated[
+        bool, typer.Option("--json", help="Print JSON output instead of text.")
+    ] = False,
 ) -> None:
     """List curated music-genre soundbank & production palettes."""
     use_json = _enable_json_if_requested(ctx, json_out)
@@ -1444,39 +1639,71 @@ def genres(
         return
     for name, g in GENRE_PALETTES.items():
         ir_txt = f" | IR: {g.ir_name}" if g.ir_name else ""
-        typer.echo(f"{name:15s} | SFZ: {', '.join(g.sfz_banks)} | Synths: {', '.join(g.synths) or 'none'}{ir_txt}")
-        typer.echo(f"{'':15s} | Target: {g.target_lufs} LUFS, Groove: {g.default_groove} — {g.description}")
+        typer.echo(
+            f"{name:15s} | SFZ: {', '.join(g.sfz_banks)} | Synths: {', '.join(g.synths) or 'none'}{ir_txt}"
+        )
+        typer.echo(
+            f"{'':15s} | Target: {g.target_lufs} LUFS, Groove: {g.default_groove} — {g.description}"
+        )
 
 
 @app.command("fetch-genre")
 def fetch_genre(
     ctx: typer.Context,
-    genre: Annotated[str, typer.Argument(help="Genre palette name (e.g. orchestral, rock, jazz_lofi, acoustic_folk, electronic, hiphop_rnb).")],
-    directory: Annotated[Path | None, typer.Option("--dir", help=_DIR_OPTION_HELP)] = None,
-    include_ir: Annotated[bool, typer.Option("--include-ir", help="Also download the genre's curated OpenAIR convolution IR.")] = False,
-    force: Annotated[bool, typer.Option(help="Force re-download even if already present.")] = False,
+    genre: Annotated[
+        str,
+        typer.Argument(
+            help="Genre palette name (e.g. orchestral, rock, jazz_lofi, acoustic_folk, electronic, hiphop_rnb)."
+        ),
+    ],
+    directory: Annotated[
+        Path | None, typer.Option("--dir", help=_DIR_OPTION_HELP)
+    ] = None,
+    include_ir: Annotated[
+        bool,
+        typer.Option(
+            "--include-ir",
+            help="Also download the genre's curated OpenAIR convolution IR.",
+        ),
+    ] = False,
+    force: Annotated[
+        bool, typer.Option(help="Force re-download even if already present.")
+    ] = False,
     offline: Annotated[
         bool,
-        typer.Option("--offline", help="Use cached assets only; fail if a requested asset is missing."),
+        typer.Option(
+            "--offline",
+            help="Use cached assets only; fail if a requested asset is missing.",
+        ),
     ] = False,
     dry_run: Annotated[
         bool,
-        typer.Option("--dry-run", help="Preview genre SFZ banks, cache status, paths, and size estimates without downloading."),
+        typer.Option(
+            "--dry-run",
+            help="Preview genre SFZ banks, cache status, paths, and size estimates without downloading.",
+        ),
     ] = False,
     json_out: Annotated[
         bool,
         typer.Option("--json", help="Print structured JSON output."),
     ] = False,
-    quiet: Annotated[bool, typer.Option("-q", "--quiet", help="Suppress progress bars and status output.")] = False,
+    quiet: Annotated[
+        bool,
+        typer.Option("-q", "--quiet", help="Suppress progress bars and status output."),
+    ] = False,
 ) -> None:
     """Download all curated SFZ soundbanks (and optionally OpenAIR IR) for a music genre."""
     use_json = _enable_json_if_requested(ctx, json_out)
     pal = get_genre_palette(genre)
     assets_dir = get_assets_dir(directory, create=False)
     if dry_run:
-        plan = plan_genre_banks(pal.name, cache_dir=directory, force=force, include_ir=include_ir)
+        plan = plan_genre_banks(
+            pal.name, cache_dir=directory, force=force, include_ir=include_ir
+        )
         if use_json:
-            payload = summarize_asset_plan(plan, assets_dir=assets_dir, dry_run=True, genre=pal.name)
+            payload = summarize_asset_plan(
+                plan, assets_dir=assets_dir, dry_run=True, genre=pal.name
+            )
             _emit_json(payload)
         elif not quiet:
             _render_plan_text(plan, assets_dir=assets_dir, genre=pal.name)
@@ -1516,19 +1743,37 @@ def fetch_genre(
 @app.command()
 def sounds(
     ctx: typer.Context,
-    query: Annotated[str | None, typer.Option(help="Filter sounds by substring.")] = None,
+    query: Annotated[
+        str | None, typer.Option(help="Filter sounds by substring.")
+    ] = None,
     category: Annotated[
         str | None,
         typer.Option(
             help="Sound family (synths, kits, wavetables) or sample category (drums, drumsynth, basses, instruments, etc.)."
         ),
     ] = None,
-    limit: Annotated[int, typer.Option(min=1, max=200, help="Maximum Sample matches to print.")] = 25,
-    offset: Annotated[int, typer.Option(min=0, help="Number of matching samples to skip.")] = 0,
-    preview_id: Annotated[str | None, typer.Option("--preview", help="Render or play a preview of a sound ID.")] = None,
-    out: Annotated[Path | None, typer.Option("-o", "--out", help="Optional WAV output path when using --preview.")] = None,
-    play: Annotated[bool, typer.Option("--play", help="Play preview locally when using --preview.")] = False,
-    json_out: Annotated[bool, typer.Option("--json", help="Print JSON output instead of text.")] = False,
+    limit: Annotated[
+        int, typer.Option(min=1, max=200, help="Maximum Sample matches to print.")
+    ] = 25,
+    offset: Annotated[
+        int, typer.Option(min=0, help="Number of matching samples to skip.")
+    ] = 0,
+    preview_id: Annotated[
+        str | None,
+        typer.Option("--preview", help="Render or play a preview of a sound ID."),
+    ] = None,
+    out: Annotated[
+        Path | None,
+        typer.Option(
+            "-o", "--out", help="Optional WAV output path when using --preview."
+        ),
+    ] = None,
+    play: Annotated[
+        bool, typer.Option("--play", help="Play preview locally when using --preview.")
+    ] = False,
+    json_out: Annotated[
+        bool, typer.Option("--json", help="Print JSON output instead of text.")
+    ] = False,
 ) -> None:
     """Browse bundled samples/DrumSynth patches, vibewhl kits, synths, and wavetables."""
     from vibewhl.instruments.drum_kit import DRUM_PRESETS
@@ -1561,8 +1806,12 @@ def sounds(
     if q is None and cat_norm is None and offset == 0 and not use_json:
         total_bundled = sum(cats.values())
         typer.echo(f"Synths ({len(SYNTH_PRESETS)}): {', '.join(sorted(SYNTH_PRESETS))}")
-        typer.echo(f"vibewhl Procedural Kits ({len(DRUM_PRESETS)}): {', '.join(sorted(DRUM_PRESETS))}")
-        typer.echo(f"Bundled Wavetables ({len(list_wavetables())}): {', '.join(list_wavetables())}")
+        typer.echo(
+            f"vibewhl Procedural Kits ({len(DRUM_PRESETS)}): {', '.join(sorted(DRUM_PRESETS))}"
+        )
+        typer.echo(
+            f"Bundled Wavetables ({len(list_wavetables())}): {', '.join(list_wavetables())}"
+        )
         typer.echo(f"Bundled Sounds ({total_bundled}):")
         for cat, cnt in cats.items():
             typer.echo(f"  - {cat:16s} {cnt:4d}")
@@ -1633,14 +1882,20 @@ def sounds(
     if include_synths and offset == 0:
         typer.echo(f"Synths ({len(synths)}): {', '.join(synths) if synths else 'none'}")
     if include_kits and offset == 0:
-        typer.echo(f"vibewhl Procedural Kits ({len(kits)}): {', '.join(kits) if kits else 'none'}")
+        typer.echo(
+            f"vibewhl Procedural Kits ({len(kits)}): {', '.join(kits) if kits else 'none'}"
+        )
     if include_wavetables and offset == 0:
-        typer.echo(f"Bundled Wavetables ({len(wavetables)}): {', '.join(wavetables) if wavetables else 'none'}")
+        typer.echo(
+            f"Bundled Wavetables ({len(wavetables)}): {', '.join(wavetables) if wavetables else 'none'}"
+        )
     if include_samples:
         if offset == 0:
             typer.echo(f"Sample matches ({total} total, showing up to {limit}):")
         else:
-            typer.echo(f"Sample matches ({total} total, offset {offset}, showing {len(page)}):")
+            typer.echo(
+                f"Sample matches ({total} total, offset {offset}, showing {len(page)}):"
+            )
         for entry in page:
             typer.echo(f"  [{entry.kind:9s}] {entry.id}")
     if preview_id is not None:
@@ -1650,13 +1905,29 @@ def sounds(
 @app.command()
 def catalog(
     ctx: typer.Context,
-    query: Annotated[str | None, typer.Argument(help="Filter by substring (name, tag, or preset).")] = None,
-    full: Annotated[bool, typer.Option("--full", help="Show untruncated presets and full parameter details in text mode.")] = False,
+    query: Annotated[
+        str | None, typer.Argument(help="Filter by substring (name, tag, or preset).")
+    ] = None,
+    full: Annotated[
+        bool,
+        typer.Option(
+            "--full",
+            help="Show untruncated presets and full parameter details in text mode.",
+        ),
+    ] = False,
     kind: Annotated[
         str | None,
-        typer.Option("--kind", help="Filter by kind (all, instruments, effects, fx_chain_stage, standalone, mastering_preset)."),
+        typer.Option(
+            "--kind",
+            help="Filter by kind (all, instruments, effects, fx_chain_stage, standalone, mastering_preset).",
+        ),
     ] = None,
-    json_out: Annotated[bool, typer.Option("--json", help="Print full structured JSON catalog instead of text.")] = False,
+    json_out: Annotated[
+        bool,
+        typer.Option(
+            "--json", help="Print full structured JSON catalog instead of text."
+        ),
+    ] = False,
 ) -> None:
     """List built-in instrument engines and FXChain stages with parameters and presets."""
     from vibewhl.core.catalog import effect_catalog, instrument_catalog
@@ -1687,44 +1958,74 @@ def catalog(
         for name, entry in instruments.items():
             presets = entry.get("presets") or []
             if full:
-                preset_txt = f" | presets ({len(presets)}): {', '.join(presets)}" if presets else ""
-                typer.echo(f"  {name:20s} [{entry.get('render_kind', '?')}] {entry.get('description', '')}{preset_txt}")
-                params = entry.get("parameters") or []
-                if params:
-                    typer.echo(f"    parameters: {', '.join(_format_param(p) for p in params)}")
-                render_params = entry.get("render_parameters") or []
-                if render_params:
-                    typer.echo(f"    render_parameters: {', '.join(_format_param(p) for p in render_params)}")
-            else:
                 preset_txt = (
-                    f" | presets: {', '.join(presets[:12])}" + (f" (+{len(presets) - 12} more)" if len(presets) > 12 else "")
+                    f" | presets ({len(presets)}): {', '.join(presets)}"
                     if presets
                     else ""
                 )
-                typer.echo(f"  {name:20s} [{entry.get('render_kind', '?')}] {entry.get('description', '')}{preset_txt}")
+                typer.echo(
+                    f"  {name:20s} [{entry.get('render_kind', '?')}] {entry.get('description', '')}{preset_txt}"
+                )
+                params = entry.get("parameters") or []
+                if params:
+                    typer.echo(
+                        f"    parameters: {', '.join(_format_param(p) for p in params)}"
+                    )
+                render_params = entry.get("render_parameters") or []
+                if render_params:
+                    typer.echo(
+                        f"    render_parameters: {', '.join(_format_param(p) for p in render_params)}"
+                    )
+            else:
+                preset_txt = (
+                    f" | presets: {', '.join(presets[:12])}"
+                    + (f" (+{len(presets) - 12} more)" if len(presets) > 12 else "")
+                    if presets
+                    else ""
+                )
+                typer.echo(
+                    f"  {name:20s} [{entry.get('render_kind', '?')}] {entry.get('description', '')}{preset_txt}"
+                )
 
     if include_effects:
         typer.echo(f"Effects ({len(effects)}):")
         for name, entry in effects.items():
             if full:
                 presets = entry.get("presets") or []
-                preset_txt = f" | presets ({len(presets)}): {', '.join(presets)}" if presets else ""
-                typer.echo(f"  {name:24s} [{entry.get('kind', '?')}] {entry.get('description', '')}{preset_txt}")
+                preset_txt = (
+                    f" | presets ({len(presets)}): {', '.join(presets)}"
+                    if presets
+                    else ""
+                )
+                typer.echo(
+                    f"  {name:24s} [{entry.get('kind', '?')}] {entry.get('description', '')}{preset_txt}"
+                )
                 params = entry.get("parameters") or []
                 if params:
-                    typer.echo(f"    parameters: {', '.join(_format_param(p) for p in params)}")
+                    typer.echo(
+                        f"    parameters: {', '.join(_format_param(p) for p in params)}"
+                    )
             else:
-                req = [p["name"] for p in entry.get("parameters", []) if p.get("required")]
+                req = [
+                    p["name"] for p in entry.get("parameters", []) if p.get("required")
+                ]
                 req_txt = f" | required: {', '.join(req)}" if req else ""
-                typer.echo(f"  {name:24s} [{entry.get('kind', '?')}] {entry.get('description', '')}{req_txt}")
+                typer.echo(
+                    f"  {name:24s} [{entry.get('kind', '?')}] {entry.get('description', '')}{req_txt}"
+                )
 
 
 @app.command()
 def analyze(
     ctx: typer.Context,
     wav_path: Annotated[Path, typer.Argument(help="Path to a WAV file to analyze.")],
-    json_out: Annotated[bool, typer.Option("--json", help="Print JSON report instead of summary text.")] = False,
-    output: Annotated[Path | None, typer.Option("-o", "--output", help="Optional path to write report.json.")] = None,
+    json_out: Annotated[
+        bool, typer.Option("--json", help="Print JSON report instead of summary text.")
+    ] = False,
+    output: Annotated[
+        Path | None,
+        typer.Option("-o", "--output", help="Optional path to write report.json."),
+    ] = None,
     curve_mode: Annotated[
         str,
         typer.Option(
@@ -1769,8 +2070,16 @@ def analyze(
             try:
                 baseline_data = json.loads(compare.read_text(encoding="utf-8"))
                 diff = compare_reports(baseline_data, report)
-            except (OSError, json.JSONDecodeError, ValueError, TypeError, KeyError) as exc:
-                raise RuntimeError(f"Failed to load baseline report {compare}: {exc}") from exc
+            except (
+                OSError,
+                json.JSONDecodeError,
+                ValueError,
+                TypeError,
+                KeyError,
+            ) as exc:
+                raise RuntimeError(
+                    f"Failed to load baseline report {compare}: {exc}"
+                ) from exc
         else:
             baseline_report = analyze_audio(compare)
             diff = compare_reports(baseline_report, report)

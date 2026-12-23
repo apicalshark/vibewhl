@@ -54,7 +54,17 @@ def test_new_faust_synth_preset_compiles_and_renders(preset: str) -> None:
 
 
 def test_vibe_daw_preset_aliases_resolve() -> None:
-    for alias in ("epiano", "pluck_guitar", "bass808", "reese", "pad", "strings", "bell", "lead", "choir"):
+    for alias in (
+        "epiano",
+        "pluck_guitar",
+        "bass808",
+        "reese",
+        "pad",
+        "strings",
+        "bell",
+        "lead",
+        "choir",
+    ):
         assert alias in SYNTH_PRESETS
 
 
@@ -72,14 +82,22 @@ def test_sample_wavetable_synth_morph_and_render() -> None:
     assert buf.peak_dbfs() > -25.0
 
 
-def _sideband_snr_db(sig: np.ndarray, center_hz: float, *, half_width_hz: float = 12.0, bg_span_hz: float = 60.0) -> float:
+def _sideband_snr_db(
+    sig: np.ndarray,
+    center_hz: float,
+    *,
+    half_width_hz: float = 12.0,
+    bg_span_hz: float = 60.0,
+) -> float:
     """Measure narrowband peak SNR (dB) around `center_hz` relative to adjacent local floor."""
     n = sig.size
     win = np.hanning(n)
     mag = np.abs(np.fft.rfft(sig.astype(np.float64) * win)) + 1e-15
     freqs = np.fft.rfftfreq(n, 1.0 / SAMPLE_RATE)
     peak_mask = np.abs(freqs - center_hz) <= half_width_hz
-    bg_mask = (np.abs(freqs - center_hz) > half_width_hz) & (np.abs(freqs - center_hz) <= bg_span_hz)
+    bg_mask = (np.abs(freqs - center_hz) > half_width_hz) & (
+        np.abs(freqs - center_hz) <= bg_span_hz
+    )
     peak_val = float(np.max(mag[peak_mask]))
     floor_val = float(np.median(mag[bg_mask]))
     return float(20.0 * np.log10(peak_val / floor_val))
@@ -102,13 +120,17 @@ def test_wavetable_resonant_filter_sweep_has_no_zipper_sidebands() -> None:
     # Block stepping at 128 samples injects strong sidebands at f0 +/- 375 Hz.
     for sb_hz in (f0 - 375.0, f0 + 375.0):
         snr = _sideband_snr_db(out[0], sb_hz)
-        assert snr < 12.0, f"Detected 375 Hz zipper sideband at {sb_hz} Hz: {snr:.1f} dB SNR"
+        assert snr < 12.0, (
+            f"Detected 375 Hz zipper sideband at {sb_hz} Hz: {snr:.1f} dB SNR"
+        )
 
     # Max resonance (Q=14.0) and mismatched cutoff_curve_hz lengths remain finite and well-shaped.
     out_max_q = _apply_resonant_lowpass(stereo, fc_curve, resonance_q=14.0)
     assert np.all(np.isfinite(out_max_q))
     out_short = _apply_resonant_lowpass(stereo, fc_curve[: n // 2], resonance_q=8.0)
-    out_long = _apply_resonant_lowpass(stereo, np.concatenate([fc_curve, fc_curve[:100]]), resonance_q=8.0)
+    out_long = _apply_resonant_lowpass(
+        stereo, np.concatenate([fc_curve, fc_curve[:100]]), resonance_q=8.0
+    )
     assert out_short.shape == stereo.shape and np.all(np.isfinite(out_short))
     assert out_long.shape == stereo.shape and np.all(np.isfinite(out_long))
 

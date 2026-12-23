@@ -215,17 +215,41 @@ def render_drumsynth(
     path_or_id: str | Path,
     *,
     tuning_semitones: Annotated[
-        float, Param(unit="semitones", description="Additional pitch shift on top of patch tuning")
+        float,
+        Param(
+            unit="semitones",
+            description="Additional pitch shift on top of patch tuning",
+        ),
     ] = 0.0,
     stretch: Annotated[
-        float, Param(min=0.2, max=10.0, unit="x", description="Time-stretch multiplier on top of patch Stretch")
+        float,
+        Param(
+            min=0.2,
+            max=10.0,
+            unit="x",
+            description="Time-stretch multiplier on top of patch Stretch",
+        ),
     ] = 1.0,
-    seed: Annotated[int, Param(description="Deterministic RNG seed for noise components")] = 42,
+    seed: Annotated[
+        int, Param(description="Deterministic RNG seed for noise components")
+    ] = 42,
     normalize_peak: Annotated[
-        float, Param(min=0.0, max=1.0, unit="amplitude", description="Target peak amplitude (<= 0 disables normalization)")
+        float,
+        Param(
+            min=0.0,
+            max=1.0,
+            unit="amplitude",
+            description="Target peak amplitude (<= 0 disables normalization)",
+        ),
     ] = 0.9,
     stereo_width: Annotated[
-        float, Param(min=0.0, max=1.0, unit="ratio", description="Decorrelated stereo noise width")
+        float,
+        Param(
+            min=0.0,
+            max=1.0,
+            unit="ratio",
+            description="Decorrelated stereo noise width",
+        ),
     ] = 0.0,
 ) -> AudioBuffer:
     """Synthesize a DrumSynth `.ds` patch into a canonical AudioBuffer.
@@ -251,7 +275,9 @@ def render_drumsynth(
     sections = _parse_ds_ini(text)
     gen: dict[str, Any] = sections.get("general", {})
 
-    patch_stretch = float(np.clip(_get_float(gen, "stretch", 100.0) * 0.01 * stretch, 0.2, 10.0))
+    patch_stretch = float(
+        np.clip(_get_float(gen, "stretch", 100.0) * 0.01 * stretch, 0.2, 10.0)
+    )
     time_scale = patch_stretch * (SAMPLE_RATE / _DS_BASE_SR)
 
     master_tune_semi = _get_float(gen, "tuning", 0.0) + float(tuning_semitones)
@@ -441,7 +467,12 @@ def render_drumsynth(
         a_sm = float(np.exp(-1.0 / (0.002 * SAMPLE_RATE)))
         zi_sm = signal.lfilter_zi([1.0 - a_sm], [1.0, -a_sm]) * fc_t[0]
         fc_t, _ = signal.lfilter([1.0 - a_sm], [1.0, -a_sm], fc_t, zi=zi_sm)
-        q_res = 0.7 + float(np.clip(_get_float(gen, "resonance", 0.0), 0.0, 100.0)) / 100.0 * 7.3
+        q_res = (
+            0.7
+            + float(np.clip(_get_float(gen, "resonance", 0.0), 0.0, 100.0))
+            / 100.0
+            * 7.3
+        )
         is_hp = _get_int(gen, "highpass", 0) == 1
         coeffs = _rbj_section_coeffs(fc_t, 1 if is_hp else 0, q_res)
         stacked = tuple(c[np.newaxis, :] for c in coeffs)

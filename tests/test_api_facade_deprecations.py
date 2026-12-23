@@ -78,7 +78,9 @@ def test_dedicated_submodules_export_moved_symbols_without_warnings() -> None:
 def test_all_deprecated_root_exports_resolve_with_warning_naming_submodule() -> None:
     assert len(vibewhl._DEPRECATED_EXPORTS) >= 150
     for name, target_module in vibewhl._DEPRECATED_EXPORTS.items():
-        assert name not in vibewhl.__all__, f"{name} should not be in both __all__ and _DEPRECATED_EXPORTS"
+        assert name not in vibewhl.__all__, (
+            f"{name} should not be in both __all__ and _DEPRECATED_EXPORTS"
+        )
         with pytest.warns(DeprecationWarning, match=target_module.replace(".", r"\.")):
             obj = getattr(vibewhl, name)
         expected = getattr(importlib.import_module(target_module), name)
@@ -92,6 +94,7 @@ def test_track_and_bus_trim_db_pre_fx_and_fader_db_post_fx(tmp_path: Path) -> No
     """Both Track and Bus apply trim_db before insert FX and fader_db after insert FX."""
     n = 4800
     const_half = AudioBuffer(np.full((2, n), 0.5, dtype=np.float32))
+
     # Nonlinear hard-clip waveshaper (drive=0.5 -> 5x input, clipped at [-1, 1]).
     # Pre-FX -12 dB: 0.5 * 0.2512 * 5 = 0.628 (unclipped).
     # Post-FX -12 dB: clip(0.5 * 5, -1, 1) * 0.2512 = 1.0 * 0.2512 = 0.2512.
@@ -108,7 +111,9 @@ def test_track_and_bus_trim_db_pre_fx_and_fader_db_post_fx(tmp_path: Path) -> No
     res_t_fader = s_t_fader.render(tmp_path / "t_fader")
 
     assert float(np.mean(res_t_trim.stems["t"].data[:, :n])) > 0.50
-    assert float(np.mean(res_t_fader.stems["t"].data[:, :n])) == pytest.approx(0.2512, abs=0.02)
+    assert float(np.mean(res_t_fader.stems["t"].data[:, :n])) == pytest.approx(
+        0.2512, abs=0.02
+    )
 
     # Bus: trim_db vs fader_db (identical pre-FX / post-FX semantics!)
     s_b_trim = Session(bpm=120.0, bars=0.25)
@@ -121,11 +126,17 @@ def test_track_and_bus_trim_db_pre_fx_and_fader_db_post_fx(tmp_path: Path) -> No
     s_b_fader.add_track("t", const_half, bus="b")
     res_b_fader = s_b_fader.render(tmp_path / "b_fader")
 
-    assert np.allclose(res_b_trim.bus_stems["b"].data, res_t_trim.stems["t"].data, atol=1e-6)
-    assert np.allclose(res_b_fader.bus_stems["b"].data, res_t_fader.stems["t"].data, atol=1e-6)
+    assert np.allclose(
+        res_b_trim.bus_stems["b"].data, res_t_trim.stems["t"].data, atol=1e-6
+    )
+    assert np.allclose(
+        res_b_fader.bus_stems["b"].data, res_t_fader.stems["t"].data, atol=1e-6
+    )
 
 
-def test_gain_db_deprecated_alias_preserves_legacy_routing_bit_compatibly(tmp_path: Path) -> None:
+def test_gain_db_deprecated_alias_preserves_legacy_routing_bit_compatibly(
+    tmp_path: Path,
+) -> None:
     n = 4800
     const_half = AudioBuffer(np.full((2, n), 0.5, dtype=np.float32))
     fx = FXChain().waveshaper(drive=0.5, mix=1.0)
@@ -176,7 +187,14 @@ def test_canonical_studio_console_and_deprecated_configure_genre_console() -> No
         warnings.simplefilter("always", DeprecationWarning)
         session = create_studio_session(bpm=120.0, bars=4.0, genre="jazz_lofi")
     assert caught == []
-    assert set(session.buses) == {"drums", "bass", "keys", "leads", "aux_room", "aux_echo"}
+    assert set(session.buses) == {
+        "drums",
+        "bass",
+        "keys",
+        "leads",
+        "aux_room",
+        "aux_echo",
+    }
 
     from vibewhl.genres import configure_genre_console
 
@@ -238,9 +256,7 @@ def test_example_scripts_have_no_local_note_wrappers_and_parse_cleanly() -> None
     for path in example_files:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         local_defs = {
-            node.name
-            for node in tree.body
-            if isinstance(node, ast.FunctionDef)
+            node.name for node in tree.body if isinstance(node, ast.FunctionDef)
         }
         assert "_n" not in local_defs, f"{path.name} still defines _n()"
         assert "n" not in local_defs, f"{path.name} still defines n()"

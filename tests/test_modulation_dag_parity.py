@@ -62,7 +62,9 @@ class _DummyToneInstrument:
         out = np.zeros((2, n), dtype=np.float32)
         for note in notes:
             s0 = max(0, timeline.beats_to_samples(note.start_beat))
-            s1 = min(n, timeline.beats_to_samples(note.start_beat + note.duration_beats))
+            s1 = min(
+                n, timeline.beats_to_samples(note.start_beat + note.duration_beats)
+            )
             if s1 <= s0:
                 continue
             freq = 440.0 * (2.0 ** ((note.pitch - 69) / 12.0))
@@ -170,7 +172,9 @@ def test_nested_modulator_cycle_detection_raises_value_error(tmp_path: Path) -> 
 # ---------------------------------------------------------------------------
 
 
-def test_adsr_retriggers_from_pattern_clip_notes_without_manual_gates(tmp_path: Path) -> None:
+def test_adsr_retriggers_from_pattern_clip_notes_without_manual_gates(
+    tmp_path: Path,
+) -> None:
     tl = Timeline(bpm=120.0)
     n = tl.beats_to_samples(4.0)
 
@@ -219,21 +223,24 @@ def test_adsr_retriggers_from_pattern_clip_notes_without_manual_gates(tmp_path: 
 # ---------------------------------------------------------------------------
 
 
-def test_bus_keyed_sidechain_modes_on_track_and_envelope_follower_taps(tmp_path: Path) -> None:
+def test_bus_keyed_sidechain_modes_on_track_and_envelope_follower_taps(
+    tmp_path: Path,
+) -> None:
     dur = 2.0  # 1 bar @ 120 BPM
     n = round(dur * SAMPLE_RATE)
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
 
     # Synth has both 250 Hz (low-mid) and 4000 Hz (high) steady tones.
     synth_sig = (
-        0.25 * np.sin(2.0 * np.pi * 250.0 * t)
-        + 0.25 * np.sin(2.0 * np.pi * 4000.0 * t)
+        0.25 * np.sin(2.0 * np.pi * 250.0 * t) + 0.25 * np.sin(2.0 * np.pi * 4000.0 * t)
     ).astype(np.float32)
     synth_buf = AudioBuffer(np.vstack([synth_sig, synth_sig]))
 
     # Drum kick active only in second half at 250 Hz (loud) -> feeds "drums" bus.
     kick_sig = np.zeros(n, dtype=np.float32)
-    kick_sig[n // 2 :] = (0.75 * np.sin(2.0 * np.pi * 250.0 * t[n // 2 :])).astype(np.float32)
+    kick_sig[n // 2 :] = (0.75 * np.sin(2.0 * np.pi * 250.0 * t[n // 2 :])).astype(
+        np.float32
+    )
     kick_buf = AudioBuffer(np.vstack([kick_sig, kick_sig]))
 
     # 1. Multiband sidechain: Bus("drums") ducks only 100..600 Hz of Track("synth")
@@ -259,7 +266,9 @@ def test_bus_keyed_sidechain_modes_on_track_and_envelope_follower_taps(tmp_path:
     second_half = AudioBuffer(mb_stem.data[:, n // 2 + n // 8 : n - n // 8])
     # Low-mid (250 Hz) is significantly ducked; high (4000 Hz) is untouched.
     assert _band_rms(second_half, 250.0) < _band_rms(first_half, 250.0) * 0.55
-    assert _band_rms(second_half, 4000.0) == pytest.approx(_band_rms(first_half, 4000.0), rel=0.1)
+    assert _band_rms(second_half, 4000.0) == pytest.approx(
+        _band_rms(first_half, 4000.0), rel=0.1
+    )
 
     # 2. Dynamic EQ sidechain: Bus("drums") cuts 250 Hz bell on Track("synth")
     deq_sess = Session(bpm=120.0, bars=1.0)
@@ -283,7 +292,9 @@ def test_bus_keyed_sidechain_modes_on_track_and_envelope_follower_taps(tmp_path:
     deq_first = AudioBuffer(deq_stem.data[:, n // 8 : n // 2 - n // 8])
     deq_second = AudioBuffer(deq_stem.data[:, n // 2 + n // 8 : n - n // 8])
     assert _band_rms(deq_second, 250.0) < _band_rms(deq_first, 250.0) * 0.65
-    assert _band_rms(deq_second, 4000.0) == pytest.approx(_band_rms(deq_first, 4000.0), rel=0.1)
+    assert _band_rms(deq_second, 4000.0) == pytest.approx(
+        _band_rms(deq_first, 4000.0), rel=0.1
+    )
 
     # 3. Fullband sidechain: Bus("drums") ducks Track("synth")
     fb_sess = Session(bpm=120.0, bars=1.0)
@@ -334,9 +345,14 @@ def test_bus_keyed_sidechain_modes_on_track_and_envelope_follower_taps(tmp_path:
         depth=-12.0,
         trigger="bus:drums",
     )
-    ef_bundle = ef_sess.render(tmp_path / "ef_taps", target_lufs=-14.0, save_bus_stems=True)
+    ef_bundle = ef_sess.render(
+        tmp_path / "ef_taps", target_lufs=-14.0, save_bus_stems=True
+    )
     # post_fx key is +12 dB louder than pre_fx key -> pad_post gets a bigger gain boost.
-    assert ef_bundle.stems["pad_post"].rms_dbfs() > ef_bundle.stems["pad_pre"].rms_dbfs() + 2.0
+    assert (
+        ef_bundle.stems["pad_post"].rms_dbfs()
+        > ef_bundle.stems["pad_pre"].rms_dbfs() + 2.0
+    )
     # reverb_ret is ducked by drums bus in the second half when kick plays.
     rev_stem = ef_bundle.bus_stems["reverb_ret"]
     rev_first = AudioBuffer(rev_stem.data[:, n // 8 : n // 2 - n // 8])
@@ -344,7 +360,9 @@ def test_bus_keyed_sidechain_modes_on_track_and_envelope_follower_taps(tmp_path:
     assert rev_second.rms_dbfs() < rev_first.rms_dbfs() - 3.0
 
 
-def test_unified_dag_cycle_detection_across_tracks_buses_and_sidechains(tmp_path: Path) -> None:
+def test_unified_dag_cycle_detection_across_tracks_buses_and_sidechains(
+    tmp_path: Path,
+) -> None:
     dur = 1.0
     # Track -> Bus -> Track sidechain cycle
     cyc1 = Session(bpm=120.0, bars=0.5)
@@ -405,10 +423,14 @@ def test_fxstage_mix_enabled_and_parallel_weight_modulation(tmp_path: Path) -> N
     assert chain_en.get_stage(0).get_param("enabled") == pytest.approx(0.0)
     en_curve = np.zeros(n, dtype=np.float32)
     en_curve[n // 2 :] = 1.0
-    out_en = chain_en.process(tone, param_curves={0: {"enabled": en_curve}}, timeline=tl)
+    out_en = chain_en.process(
+        tone, param_curves={0: {"enabled": en_curve}}, timeline=tl
+    )
     en_first = float(np.sqrt(np.mean(out_en.data[:, : n // 4] ** 2)))
     en_second = float(np.sqrt(np.mean(out_en.data[:, 3 * n // 4 :] ** 2)))
-    assert en_first == pytest.approx(float(np.sqrt(np.mean(tone.data[:, : n // 4] ** 2))), rel=1e-3)
+    assert en_first == pytest.approx(
+        float(np.sqrt(np.mean(tone.data[:, : n // 4] ** 2))), rel=1e-3
+    )
     assert en_second > en_first * 3.0
 
     # 3. Modulate ParallelFX branch weights smoothly via Session universal targets
@@ -439,9 +461,10 @@ def test_fxstage_mix_enabled_and_parallel_weight_modulation(tmp_path: Path) -> N
     w0 = np.linspace(1.0, 0.0, n, dtype=np.float32)
     w1 = np.linspace(0.0, 1.0, n, dtype=np.float32)
     par_out = par.process(tone, weight_curves={0: w0, 1: w1})
-    assert float(np.sqrt(np.mean(par_out.data[:, 7 * n // 8 :] ** 2))) > float(
-        np.sqrt(np.mean(par_out.data[:, : n // 8] ** 2))
-    ) * 4.0
+    assert (
+        float(np.sqrt(np.mean(par_out.data[:, 7 * n // 8 :] ** 2)))
+        > float(np.sqrt(np.mean(par_out.data[:, : n // 8] ** 2))) * 4.0
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -475,7 +498,9 @@ def test_bus_strip_parity_fader_phase_solo_and_order(tmp_path: Path) -> None:
     assert info["buses"]["vox_inv"]["phase_invert"] is True
     assert info["buses"]["vox_inv"]["solo"] is False
 
-    bundle = sess.render(tmp_path / "bus_parity", target_lufs=-14.0, save_bus_stems=True)
+    bundle = sess.render(
+        tmp_path / "bus_parity", target_lufs=-14.0, save_bus_stems=True
+    )
     # Phase invert negates the bus output exactly.
     assert np.allclose(
         bundle.bus_stems["vox_inv"].data,
@@ -483,7 +508,10 @@ def test_bus_strip_parity_fader_phase_solo_and_order(tmp_path: Path) -> None:
         atol=1e-5,
     )
     # Pre-fader bus send is ~12 dB louder than post-fader bus send under fader_db=-12.
-    assert bundle.bus_stems["pre_aux"].rms_dbfs() > bundle.bus_stems["post_aux"].rms_dbfs() + 10.0
+    assert (
+        bundle.bus_stems["pre_aux"].rms_dbfs()
+        > bundle.bus_stems["post_aux"].rms_dbfs() + 10.0
+    )
 
     # 2. Bus.solo isolates the soloed bus and its feeder tracks while muting others
     solo_sess = Session(bpm=120.0, bars=0.5)
@@ -494,17 +522,38 @@ def test_bus_strip_parity_fader_phase_solo_and_order(tmp_path: Path) -> None:
     solo_sess.add_track("direct_bass", _sine(60.0, dur, amp=0.3))
     solo_bundle = solo_sess.render(tmp_path / "bus_solo", target_lufs=-14.0)
     # Master mix should contain 440 Hz (vox) and negligible 100 Hz / 60 Hz.
-    assert _band_rms(solo_bundle.mix, 440.0, bw_hz=40.0) > _band_rms(solo_bundle.mix, 100.0, bw_hz=30.0) * 20.0
-    assert _band_rms(solo_bundle.mix, 440.0, bw_hz=40.0) > _band_rms(solo_bundle.mix, 60.0, bw_hz=20.0) * 20.0
+    assert (
+        _band_rms(solo_bundle.mix, 440.0, bw_hz=40.0)
+        > _band_rms(solo_bundle.mix, 100.0, bw_hz=30.0) * 20.0
+    )
+    assert (
+        _band_rms(solo_bundle.mix, 440.0, bw_hz=40.0)
+        > _band_rms(solo_bundle.mix, 60.0, bw_hz=20.0) * 20.0
+    )
 
     # 3. Bus strip order matches Track: pre-insert trim_db before nonlinear FX vs post-insert fader_db
     s_bus = Session(bpm=120.0, bars=0.5)
-    s_bus.add_bus("b", trim_db=12.0, fx=FXChain().distortion(drive_db=18.0), fader_db=-6.0, pan=0.35, width=1.2)
+    s_bus.add_bus(
+        "b",
+        trim_db=12.0,
+        fx=FXChain().distortion(drive_db=18.0),
+        fader_db=-6.0,
+        pan=0.35,
+        width=1.2,
+    )
     s_bus.add_track("t", vox_sig, bus="b")
     b_out = s_bus.render(tmp_path / "order_bus", target_lufs=-14.0, save_bus_stems=True)
 
     s_trk = Session(bpm=120.0, bars=0.5)
-    s_trk.add_track("t", vox_sig, trim_db=12.0, fx=FXChain().distortion(drive_db=18.0), fader_db=-6.0, pan=0.35, width=1.2)
+    s_trk.add_track(
+        "t",
+        vox_sig,
+        trim_db=12.0,
+        fx=FXChain().distortion(drive_db=18.0),
+        fader_db=-6.0,
+        pan=0.35,
+        width=1.2,
+    )
     t_out = s_trk.render(tmp_path / "order_trk", target_lufs=-14.0)
 
     # Identical strip order -> Bus stem matches Track stem sample-for-sample!
@@ -518,11 +567,14 @@ def test_bus_strip_parity_fader_phase_solo_and_order(tmp_path: Path) -> None:
         "bus:vox.fader_db",
         AutomationLane.from_pairs([(0.0, -12.0), (2.0, 0.0)], curve="linear"),
     )
-    m_out = s_mod.render(tmp_path / "bus_fader_mod", target_lufs=-14.0, save_bus_stems=True)
+    m_out = s_mod.render(
+        tmp_path / "bus_fader_mod", target_lufs=-14.0, save_bus_stems=True
+    )
     n_b = m_out.bus_stems["vox"].num_samples
-    assert float(np.sqrt(np.mean(m_out.bus_stems["vox"].data[:, 3 * n_b // 4 :] ** 2))) > float(
-        np.sqrt(np.mean(m_out.bus_stems["vox"].data[:, : n_b // 4] ** 2))
-    ) * 2.0
+    assert (
+        float(np.sqrt(np.mean(m_out.bus_stems["vox"].data[:, 3 * n_b // 4 :] ** 2)))
+        > float(np.sqrt(np.mean(m_out.bus_stems["vox"].data[:, : n_b // 4] ** 2))) * 2.0
+    )
 
 
 def test_upstream_envelope_follower_in_modulator_route_populates_trigger() -> None:

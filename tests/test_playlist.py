@@ -43,7 +43,9 @@ def _sample_pattern() -> Pattern:
     p = Pattern(name="riff")
     p.add_note(60, 0.0, 0.5, velocity=100)
     p.add_note("E4", 0.5, 0.5, velocity=90, pan=-0.5, fine_pitch_cents=25.0)
-    p.add_note(NoteEvent(pitch=67, start_beat=1.0, duration_beats=1.0, velocity=80, slide=True))
+    p.add_note(
+        NoteEvent(pitch=67, start_beat=1.0, duration_beats=1.0, velocity=80, slide=True)
+    )
     return p
 
 
@@ -55,7 +57,9 @@ def test_pattern_builders_and_transforms_are_pure() -> None:
     t = p.transpose(12)
     assert [n.pitch for n in t.notes] == [72, 76, 79]
     assert [n.pitch for n in p.notes] == [60, 64, 67]  # original untouched
-    assert t.notes[1].pan == -0.5 and t.notes[1].fine_pitch_cents == 25.0  # expression preserved
+    assert (
+        t.notes[1].pan == -0.5 and t.notes[1].fine_pitch_cents == 25.0
+    )  # expression preserved
 
     s = p.shift(1.5)
     assert [n.start_beat for n in s.notes] == [1.5, 2.0, 2.5]
@@ -81,7 +85,9 @@ def test_pattern_builders_and_transforms_are_pure() -> None:
 
     h1 = p.humanize(seed=7)
     h2 = p.humanize(seed=7)
-    assert [n.start_beat for n in h1.notes] == [n.start_beat for n in h2.notes]  # deterministic
+    assert [n.start_beat for n in h1.notes] == [
+        n.start_beat for n in h2.notes
+    ]  # deterministic
     assert h1.notes[2].slide is True  # expression fields preserved through humanize
 
 
@@ -99,7 +105,10 @@ def test_pattern_chance_resolution_is_seeded() -> None:
 
 
 def test_pattern_from_steps_shapes() -> None:
-    p = Pattern.from_steps([60, None, (62, 80), 0, {"pitch": 64, "velocity": 70, "pan": 0.5}], step_beats=0.25)
+    p = Pattern.from_steps(
+        [60, None, (62, 80), 0, {"pitch": 64, "velocity": 70, "pan": 0.5}],
+        step_beats=0.25,
+    )
     assert [(n.pitch, n.start_beat, n.velocity) for n in p.notes] == [
         (60, 0.0, 100),
         (62, 0.5, 80),
@@ -111,7 +120,11 @@ def test_pattern_from_steps_shapes() -> None:
     assert [n.pitch for n in drums.notes] == [36, 36]
 
     multi = Pattern.from_steps([[60, None], [48, 48]], step_beats=1.0, rotation=1)
-    assert sorted((n.pitch, n.start_beat) for n in multi.notes) == [(48, 0.0), (48, 1.0), (60, 1.0)]
+    assert sorted((n.pitch, n.start_beat) for n in multi.notes) == [
+        (48, 0.0),
+        (48, 1.0),
+        (60, 1.0),
+    ]
 
 
 def test_default_pattern_clip_keeps_terminal_pedal_and_pitch_bend() -> None:
@@ -137,14 +150,27 @@ def test_pattern_euclidean_maximally_even_and_rotation() -> None:
         hits = {round(n.start_beat / 0.25) for n in p.notes}
         return [1 if i in hits else 0 for i in range(steps)]
 
-    for pulses, steps in [(3, 8), (5, 8), (5, 16), (7, 16), (2, 5), (4, 16), (0, 8), (8, 8)]:
+    for pulses, steps in [
+        (3, 8),
+        (5, 8),
+        (5, 16),
+        (7, 16),
+        (2, 5),
+        (4, 16),
+        (0, 8),
+        (8, 8),
+    ]:
         p = Pattern.euclidean(pulses, steps, pitch=36)
         b = bits(p, steps)
         assert sum(b) == pulses
         if 0 < pulses < steps:
             hits = [i for i, v in enumerate(b) if v]
-            gaps = [hits[i + 1] - hits[i] for i in range(len(hits) - 1)] + [steps - hits[-1] + hits[0]]
-            assert max(gaps) - min(gaps) <= 1, f"E({pulses},{steps}) not maximally even: {b}"
+            gaps = [hits[i + 1] - hits[i] for i in range(len(hits) - 1)] + [
+                steps - hits[-1] + hits[0]
+            ]
+            assert max(gaps) - min(gaps) <= 1, (
+                f"E({pulses},{steps}) not maximally even: {b}"
+            )
     assert bits(Pattern.euclidean(4, 16), 16) == [1, 0, 0, 0] * 4
     rotated = Pattern.euclidean(4, 16, rotation=1)
     assert bits(rotated, 16)[0] == 0 and bits(rotated, 16)[3] == 1
@@ -166,6 +192,7 @@ def test_pattern_cc_and_pitch_bend_lanes() -> None:
 def test_instrument_track_renders_pattern_clips_to_one_stem(tmp_path) -> None:
     session = Session(bpm=120.0, bars=2.0)
     pat = Pattern().add_note(60, 0.0, 1.0).add_note(64, 1.0, 1.0).add_note(67, 2.0, 1.0)
+
     class CapturingSynth:
         def __init__(self) -> None:
             self.delegate = WavetableSynth("moog")
@@ -194,7 +221,12 @@ def test_instrument_track_renders_pattern_clips_to_one_stem(tmp_path) -> None:
     assert len(info["tracks"]["keys"]["clips"]) == 2
     assert info["tracks"]["keys"]["instrument"] == "CapturingSynth"
     assert [(note.start_beat, note.pitch) for note in instrument.rendered_notes] == [
-        (0.0, 60), (1.0, 64), (2.0, 67), (4.0, 72), (5.0, 76), (6.0, 79)
+        (0.0, 60),
+        (1.0, 64),
+        (2.0, 67),
+        (4.0, 72),
+        (5.0, 76),
+        (6.0, 79),
     ]
 
 
@@ -204,7 +236,14 @@ def test_multi_clip_audio_track_click_free_trim(tmp_path) -> None:
     session.add_track(
         "sfx",
         clips=[
-            AudioClip(src, 1.0, trim_start_sec=0.1, trim_end_sec=0.3, fade_in_ms=5.0, fade_out_ms=5.0),
+            AudioClip(
+                src,
+                1.0,
+                trim_start_sec=0.1,
+                trim_end_sec=0.3,
+                fade_in_ms=5.0,
+                fade_out_ms=5.0,
+            ),
             AudioClip(src, 3.0, trim_start_sec=0.0, trim_end_sec=0.1, gain_db=-6.0),
         ],
     )
@@ -212,7 +251,9 @@ def test_multi_clip_audio_track_click_free_trim(tmp_path) -> None:
     stem = bundle.stems["sfx"].data[0]
     tl = session.timeline
     start_idx = tl.beats_to_samples(1.0)
-    assert stem[start_idx] == pytest.approx(0.0, abs=1e-6)  # declick fade starts at zero
+    assert stem[start_idx] == pytest.approx(
+        0.0, abs=1e-6
+    )  # declick fade starts at zero
     assert stem[start_idx + 4800] == pytest.approx(0.5, abs=0.01)
     # Click-free boundary: max sample-to-sample jump stays small (no step discontinuity).
     boundary = stem[start_idx - 5 : start_idx + 4800]
@@ -308,7 +349,9 @@ def test_session_inspect_reports_playlist_and_automation_clip(tmp_path) -> None:
     tl = session.timeline
     assert abs(stem[100]) > 0.4  # starts at 0 dB
     fade_sample = tl.beats_to_samples(0.5)
-    assert 0.0 < abs(stem[fade_sample]) < abs(stem[100])  # fade is active while source still plays
+    assert (
+        0.0 < abs(stem[fade_sample]) < abs(stem[100])
+    )  # fade is active while source still plays
 
 
 def test_preset_pattern_roundtrip_and_sfz_soundfont_kinds(tmp_path) -> None:
@@ -324,7 +367,9 @@ def test_preset_pattern_roundtrip_and_sfz_soundfont_kinds(tmp_path) -> None:
     )
 
     pat = Pattern(name="riff")
-    pat.add_note(60, 0.0, 0.5, velocity=90, pan=-0.25, fine_pitch_cents=15.0, chance=0.75)
+    pat.add_note(
+        60, 0.0, 0.5, velocity=90, pan=-0.25, fine_pitch_cents=15.0, chance=0.75
+    )
     pat.add_cc(64, 127, beat=0.0)
     pat.add_pitch_bend(-1.5, beat=0.25)
     preset = preset_from_pattern(pat, tags=["test"])
@@ -337,11 +382,15 @@ def test_preset_pattern_roundtrip_and_sfz_soundfont_kinds(tmp_path) -> None:
     assert pat2.cc_events[0].controller == 64
     assert pat2.pitch_bends[0].semitones == -1.5
 
-    sfz_preset = Preset(name="piano", kind="sfz", instrument=str(get_starter_sfz("piano")))
+    sfz_preset = Preset(
+        name="piano", kind="sfz", instrument=str(get_starter_sfz("piano"))
+    )
     inst = build_instrument_from_preset(sfz_preset)
     assert isinstance(inst, SFZInstrument)
     # Alias kind works too.
-    alias = Preset(name="piano2", kind="sfz_instrument", instrument=str(get_starter_sfz("piano")))
+    alias = Preset(
+        name="piano2", kind="sfz_instrument", instrument=str(get_starter_sfz("piano"))
+    )
     assert isinstance(build_instrument_from_preset(alias), SFZInstrument)
     with pytest.raises(ValueError, match="requires"):
         build_instrument_from_preset(Preset(name="bad", kind="sfz"))
@@ -351,7 +400,9 @@ def test_preset_pattern_roundtrip_and_sfz_soundfont_kinds(tmp_path) -> None:
         build_instrument_from_preset(preset)
 
 
-def test_expand_pattern_clip_with_offset_beats_and_slice_preserves_cc_and_bends() -> None:
+def test_expand_pattern_clip_with_offset_beats_and_slice_preserves_cc_and_bends() -> (
+    None
+):
     pat = Pattern(name="lead")
     pat.add_note(60, 0.0, 1.0).add_note(64, 2.0, 1.0).add_note(67, 3.0, 1.0)
     pat.add_cc(64, 127, beat=2.5)
@@ -382,8 +433,13 @@ def test_pattern_transpose_shift_validation_and_from_steps_tokens() -> None:
         p.shift(-1.0)
 
     # Flat list of single-char step tokens is one lane, not N 1-step lanes.
-    flat = Pattern.from_steps(["x", ".", ".", "x"], pitch=36, step_beats=0.5, velocities=[110, 0, 0, 80])
-    assert [(n.pitch, n.start_beat, n.velocity) for n in flat.notes] == [(36, 0.0, 110), (36, 1.5, 80)]
+    flat = Pattern.from_steps(
+        ["x", ".", ".", "x"], pitch=36, step_beats=0.5, velocities=[110, 0, 0, 80]
+    )
+    assert [(n.pitch, n.start_beat, n.velocity) for n in flat.notes] == [
+        (36, 0.0, 110),
+        (36, 1.5, 80),
+    ]
 
     # Binary string "1010" and bool cells [True, False, True].
     binary = Pattern.from_steps("1010", pitch=42, step_beats=0.25)
@@ -392,12 +448,20 @@ def test_pattern_transpose_shift_validation_and_from_steps_tokens() -> None:
     assert [n.start_beat for n in bools.notes] == [0.0, 1.0]
 
 
-def test_audioclip_tempo_ramp_and_slice_stretched_reversed_and_sections_reorder() -> None:
+def test_audioclip_tempo_ramp_and_slice_stretched_reversed_and_sections_reorder() -> (
+    None
+):
     from vibewhl import SectionsLane, Timeline
 
     # Tempo ramp: beat 0..4 at 60 BPM (1 s/beat), beat 4..8 at 120 BPM (0.5 s/beat).
-    tl = Timeline(bpm=60.0, tempo_points=[(0.0, 60.0), (4.0, 60.0), (4.0, 120.0), (8.0, 120.0)])
-    src = AudioBuffer(np.linspace(0.0, 1.0, 48000 * 4, dtype=np.float32)[np.newaxis, :].repeat(2, axis=0))
+    tl = Timeline(
+        bpm=60.0, tempo_points=[(0.0, 60.0), (4.0, 60.0), (4.0, 120.0), (8.0, 120.0)]
+    )
+    src = AudioBuffer(
+        np.linspace(0.0, 1.0, 48000 * 4, dtype=np.float32)[np.newaxis, :].repeat(
+            2, axis=0
+        )
+    )
     clip = AudioClip(src, start_beat=4.0, length_beats=2.0)
     assert clip.end_beat_for(tl) == pytest.approx(6.0, abs=1e-4)
     assert clip.segment_duration_seconds(tl) == pytest.approx(1.0, abs=1e-4)
@@ -406,8 +470,12 @@ def test_audioclip_tempo_ramp_and_slice_stretched_reversed_and_sections_reorder(
     # Stretched + reversed AudioClip slicing maps timeline seconds back to source bounds.
     tl120 = Timeline(bpm=120.0)
     pl = Playlist()
-    pl.add_clip("fx", AudioClip(src, start_beat=0.0, stretch_rate=2.0, reverse=True))  # 4s src -> 2s (4 beats)
-    sliced = pl.slice_range(0.0, 2.0, timeline=tl120)  # first 1s of reversed output = last 2s of source
+    pl.add_clip(
+        "fx", AudioClip(src, start_beat=0.0, stretch_rate=2.0, reverse=True)
+    )  # 4s src -> 2s (4 beats)
+    sliced = pl.slice_range(
+        0.0, 2.0, timeline=tl120
+    )  # first 1s of reversed output = last 2s of source
     sc = sliced.clips_for("fx")[0]
     assert isinstance(sc, AudioClip)
     assert sc.trim_start_sec == pytest.approx(2.0, abs=1e-3)

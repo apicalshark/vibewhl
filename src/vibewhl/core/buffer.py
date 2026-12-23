@@ -51,11 +51,7 @@ def _measure_true_peak_linear(
     if n == 0 or frames_ch.size == 0:
         return 0.0
     pad = int(min(8192, max(0, n - 1))) if oversample > 1 and n > 1 else 0
-    work = (
-        np.pad(frames_ch, ((pad, pad), (0, 0)), mode="reflect")
-        if pad
-        else frames_ch
-    )
+    work = np.pad(frames_ch, ((pad, pad), (0, 0)), mode="reflect") if pad else frames_ch
     if oversample > 1:
         os_audio = soxr.resample(
             np.ascontiguousarray(work, dtype=np.float32),
@@ -181,7 +177,9 @@ def _encode_m4a_frames(
     proc = subprocess.run(cmd, input=pcm, capture_output=True, check=False)
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"ffmpeg .m4a encoding failed (exit {proc.returncode}): {err}")
+        raise RuntimeError(
+            f"ffmpeg .m4a encoding failed (exit {proc.returncode}): {err}"
+        )
     return out
 
 
@@ -192,7 +190,11 @@ def validate_m4a_export(
     max_peak_dbfs: float | None = None,
 ) -> str:
     """Validate M4A export arguments and ffmpeg availability, returning the ffmpeg path."""
-    if not isinstance(bitrate, str) or not bitrate.strip() or bitrate.strip().startswith("-"):
+    if (
+        not isinstance(bitrate, str)
+        or not bitrate.strip()
+        or bitrate.strip().startswith("-")
+    ):
         raise ValueError(f"Invalid bitrate: {bitrate!r}")
     if not isinstance(codec, str) or not codec.strip() or codec.strip().startswith("-"):
         raise ValueError(f"Invalid codec: {codec!r}")
@@ -216,9 +218,7 @@ def validate_m4a_export(
 validate_m4a_export_options = validate_m4a_export
 
 
-def compute_m4a_peak_trim_db(
-    buf: AudioBuffer, max_peak_dbfs: float | None
-) -> float:
+def compute_m4a_peak_trim_db(buf: AudioBuffer, max_peak_dbfs: float | None) -> float:
     """Return attenuation in dB (<= 0.0) required to cap `buf` sample peak at `max_peak_dbfs`."""
     if max_peak_dbfs is None or buf.num_samples == 0:
         return 0.0
@@ -229,6 +229,8 @@ def compute_m4a_peak_trim_db(
     if peak <= ceil:
         return 0.0
     return float(20.0 * np.log10(ceil / peak))
+
+
 class AudioBuffer:
     """Canonical stereo audio buffer enforcing shape (2, N), float32, and 48000 Hz."""
 
@@ -354,7 +356,9 @@ class AudioBuffer:
         return cls(np.ascontiguousarray(frames_ch.T, dtype=np.float32))
 
     @classmethod
-    def from_frames_channels(cls, data: np.ndarray, sample_rate: int = SAMPLE_RATE) -> AudioBuffer:
+    def from_frames_channels(
+        cls, data: np.ndarray, sample_rate: int = SAMPLE_RATE
+    ) -> AudioBuffer:
         """Construct from a channel-last (N, C) array."""
         return cls.from_array(data, sample_rate=sample_rate, channels_last=True)
 
@@ -402,7 +406,9 @@ class AudioBuffer:
                     raise ValueError(msg)
                 elif clip_guard == "limit":
                     ceil = min(1.0 - 2.0 * lsb, 1.0 - 1e-5) if lsb > 0.0 else 1.0 - 1e-5
-                    frames = (frames.astype(np.float64) * (ceil / peak)).astype(np.float32)
+                    frames = (frames.astype(np.float64) * (ceil / peak)).astype(
+                        np.float32
+                    )
 
             frames = dither_for_subtype(
                 frames,
@@ -582,17 +588,23 @@ class AudioBuffer:
         if isinstance(self, (list, tuple)):
             for buf in self:
                 if not isinstance(buf, AudioBuffer):
-                    raise TypeError(f"layer() expected AudioBuffer, got {type(buf).__name__}")
+                    raise TypeError(
+                        f"layer() expected AudioBuffer, got {type(buf).__name__}"
+                    )
                 buffers.append(buf)
         elif isinstance(self, AudioBuffer):
             buffers.append(self)
         else:
-            raise TypeError(f"layer() expected AudioBuffer(s), got {type(self).__name__}")
+            raise TypeError(
+                f"layer() expected AudioBuffer(s), got {type(self).__name__}"
+            )
         for buf in (other, *others):
             if buf is None:
                 continue
             if not isinstance(buf, AudioBuffer):
-                raise TypeError(f"layer() expected AudioBuffer, got {type(buf).__name__}")
+                raise TypeError(
+                    f"layer() expected AudioBuffer, got {type(buf).__name__}"
+                )
             buffers.append(buf)
         if not buffers:
             raise ValueError("layer() requires at least one AudioBuffer")
@@ -601,7 +613,9 @@ class AudioBuffer:
         if (weights is not None or gains_db is not None) and (
             abs(weight - 1.0) > 1e-12 or gain is not None or abs(gain_db) > 1e-12
         ):
-            raise ValueError("layer(): weight/gain/gain_db cannot be combined with weights or gains_db")
+            raise ValueError(
+                "layer(): weight/gain/gain_db cannot be combined with weights or gains_db"
+            )
         n = len(buffers)
         if weights is not None:
             if len(weights) != n:
@@ -612,7 +626,11 @@ class AudioBuffer:
                 raise ValueError(f"layer(): {len(gains_db)} gains_db for {n} buffers")
             scales = [float(10.0 ** (float(g) / 20.0)) for g in gains_db]
         else:
-            other_scale = float(gain) if gain is not None else float(weight) * float(10.0 ** (gain_db / 20.0))
+            other_scale = (
+                float(gain)
+                if gain is not None
+                else float(weight) * float(10.0 ** (gain_db / 20.0))
+            )
             scales = [1.0] + [other_scale] * (n - 1)
         total = max(b.num_samples for b in buffers)
         out = np.zeros((CHANNELS, total), dtype=np.float32)
@@ -621,7 +639,9 @@ class AudioBuffer:
                 out[:, : buf.num_samples] += buf.data * np.float32(scale)
         return AudioBuffer(out)
 
-    def mix(self, other: AudioBuffer, offset_samples: int = 0, gain_db: float = 0.0) -> AudioBuffer:
+    def mix(
+        self, other: AudioBuffer, offset_samples: int = 0, gain_db: float = 0.0
+    ) -> AudioBuffer:
         """Sum `other` into a copy of this buffer starting at `offset_samples`."""
         if offset_samples < 0:
             raise ValueError(f"offset_samples must be >= 0, got {offset_samples}")

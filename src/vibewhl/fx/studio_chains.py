@@ -49,13 +49,26 @@ def transient_shaper(
     buf: AudioBuffer,
     *,
     attack: Annotated[
-        float, Param(min=-1.0, max=1.0, unit="ratio", description="Attack transient boost (>0) or soften (<0)")
+        float,
+        Param(
+            min=-1.0,
+            max=1.0,
+            unit="ratio",
+            description="Attack transient boost (>0) or soften (<0)",
+        ),
     ] = 0.35,
     sustain: Annotated[
-        float, Param(min=-1.0, max=1.0, unit="ratio", description="Sustain tail boost (>0) or tighten (<0)")
+        float,
+        Param(
+            min=-1.0,
+            max=1.0,
+            unit="ratio",
+            description="Sustain tail boost (>0) or tighten (<0)",
+        ),
     ] = 0.0,
     ceiling_db: Annotated[
-        float | None, Param(unit="dBFS", description="Optional output peak guard ceiling")
+        float | None,
+        Param(unit="dBFS", description="Optional output peak guard ceiling"),
     ] = None,
 ) -> AudioBuffer:
     """Level-independent differential-envelope transient shaper.
@@ -95,9 +108,10 @@ def transient_shaper(
     att_sig = np.clip((diff - dead) / (1.0 - dead), 0.0, 2.0)
     sus_sig = np.clip((-diff - dead) / (1.0 - dead), 0.0, 1.5)
 
-    gain_db = float(np.clip(attack, -1.0, 1.0)) * 5.0 * att_sig + float(
-        np.clip(sustain, -1.0, 1.0)
-    ) * 6.0 * sus_sig
+    gain_db = (
+        float(np.clip(attack, -1.0, 1.0)) * 5.0 * att_sig
+        + float(np.clip(sustain, -1.0, 1.0)) * 6.0 * sus_sig
+    )
     gain_lin = np.power(10.0, np.clip(gain_db, -12.0, 12.0) / 20.0)
     shaped = x * gain_lin[np.newaxis, :]
     if ceiling_db is not None:
@@ -111,13 +125,39 @@ def transient_shaper(
 def ducked_dark_echo(
     buf: AudioBuffer,
     *,
-    bpm: Annotated[float, Param(min=1.0, unit="BPM", description="Tempo in beats per minute")] = 120.0,
+    bpm: Annotated[
+        float, Param(min=1.0, unit="BPM", description="Tempo in beats per minute")
+    ] = 120.0,
     note: str = "4n",
-    feedback: Annotated[float, Param(min=0.0, max=0.85, unit="ratio", description="Ping-pong feedback amount")] = 0.35,
-    mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Echo return wet level")] = 0.25,
-    hp_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="Wet high-pass filter cutoff")] = 280.0,
-    lp_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="Wet low-pass filter cutoff")] = 6000.0,
-    duck_amount: Annotated[float, Param(min=0.0, max=0.85, unit="ratio", description="Dry-signal envelope ducking depth")] = 0.40,
+    feedback: Annotated[
+        float,
+        Param(min=0.0, max=0.85, unit="ratio", description="Ping-pong feedback amount"),
+    ] = 0.35,
+    mix: Annotated[
+        float,
+        Param(min=0.0, max=1.0, unit="ratio", description="Echo return wet level"),
+    ] = 0.25,
+    hp_hz: Annotated[
+        float,
+        Param(
+            min=20.0, max=21600.0, unit="Hz", description="Wet high-pass filter cutoff"
+        ),
+    ] = 280.0,
+    lp_hz: Annotated[
+        float,
+        Param(
+            min=20.0, max=21600.0, unit="Hz", description="Wet low-pass filter cutoff"
+        ),
+    ] = 6000.0,
+    duck_amount: Annotated[
+        float,
+        Param(
+            min=0.0,
+            max=0.85,
+            unit="ratio",
+            description="Dry-signal envelope ducking depth",
+        ),
+    ] = 0.40,
     wet_only: bool = False,
 ) -> AudioBuffer:
     """Tempo-synced dark filtered ping-pong echo that ducks cleanly under the dry signal.
@@ -127,7 +167,11 @@ def ducked_dark_echo(
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     if mix <= 0.0:
-        return AudioBuffer.silence(buf.num_samples) if wet_only else AudioBuffer(buf.data.copy())
+        return (
+            AudioBuffer.silence(buf.num_samples)
+            if wet_only
+            else AudioBuffer(buf.data.copy())
+        )
     delay_sec = note_value_to_seconds(note, bpm)
     # Render 100% wet dark filtered ping-pong delay
     wet_full = ping_pong_delay(
@@ -143,7 +187,9 @@ def ducked_dark_echo(
     # Envelope follower on dry signal ducks the echo return so leads stay crystal clear.
     # Level-normalized: duck depth is relative to program RMS, not an absolute threshold
     # (the old fixed x4 gain barely ducked quiet sources).
-    env_sig = 0.5 * (np.abs(buf.data[0].astype(np.float64)) + np.abs(buf.data[1].astype(np.float64)))
+    env_sig = 0.5 * (
+        np.abs(buf.data[0].astype(np.float64)) + np.abs(buf.data[1].astype(np.float64))
+    )
     dry_env = signal.sosfilt(
         signal.butter(1, 12.0, btype="lowpass", fs=SAMPLE_RATE, output="sos"),
         env_sig,
@@ -160,9 +206,15 @@ def ducked_dark_echo(
 def de_harsh_eq(
     buf: AudioBuffer,
     *,
-    harsh_cut_db: Annotated[float, Param(unit="dB", description="2.8 kHz ear-fatigue peak adjustment")] = -3.0,
-    mud_cut_db: Annotated[float, Param(unit="dB", description="300 Hz low-mid mud adjustment")] = -1.8,
-    cymbal_tame_db: Annotated[float, Param(unit="dB", description="9.5 kHz high-frequency sizzle adjustment")] = -2.0,
+    harsh_cut_db: Annotated[
+        float, Param(unit="dB", description="2.8 kHz ear-fatigue peak adjustment")
+    ] = -3.0,
+    mud_cut_db: Annotated[
+        float, Param(unit="dB", description="300 Hz low-mid mud adjustment")
+    ] = -1.8,
+    cymbal_tame_db: Annotated[
+        float, Param(unit="dB", description="9.5 kHz high-frequency sizzle adjustment")
+    ] = -2.0,
 ) -> AudioBuffer:
     """Studio anti-harshness EQ: carves 2.8 kHz ear-fatigue peak, 300 Hz mud, and 9.5 kHz fizz."""
     chain = (
@@ -178,10 +230,26 @@ def de_harsh_eq(
 
 
 def goal_knob(
-    name: Literal["warm", "brighter", "bass", "punch", "level", "dirty", "room", "echo", "de_harsh"],
-    amount: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="One-knob macro intensity")] = 0.5,
+    name: Literal[
+        "warm",
+        "brighter",
+        "bass",
+        "punch",
+        "level",
+        "dirty",
+        "room",
+        "echo",
+        "de_harsh",
+    ],
+    amount: Annotated[
+        float,
+        Param(min=0.0, max=1.0, unit="ratio", description="One-knob macro intensity"),
+    ] = 0.5,
     *,
-    bpm: Annotated[float, Param(min=1.0, unit="BPM", description="Tempo for tempo-synced echo macro")] = 120.0,
+    bpm: Annotated[
+        float,
+        Param(min=1.0, unit="BPM", description="Tempo for tempo-synced echo macro"),
+    ] = 120.0,
 ) -> FXChain:
     """Return an FXChain implementing one of the 9 LYNX-inspired one-knob mixing macros.
 
@@ -208,9 +276,13 @@ def goal_knob(
         chain.saturate(drive_db=drive_db, mix=0.25 + 0.55 * a)
         chain.lowpass(lp_hz).high_shelf(4500.0, -1.5 * a).gain(-0.8 * a)
     elif key == "brighter":
-        chain.high_shelf(8500.0, 3.2 * a).peak_eq(2800.0, -1.0 * a, q=2.0).gain(-1.3 * a)
+        chain.high_shelf(8500.0, 3.2 * a).peak_eq(2800.0, -1.0 * a, q=2.0).gain(
+            -1.3 * a
+        )
     elif key == "bass":
-        chain.low_shelf(90.0, 4.5 * a).peak_eq(300.0, -2.5 * a, q=1.2).mono_below(120.0).gain(-1.2 * a)
+        chain.low_shelf(90.0, 4.5 * a).peak_eq(300.0, -2.5 * a, q=1.2).mono_below(
+            120.0
+        ).gain(-1.2 * a)
     elif key == "punch":
         chain.transient_shaper(attack=0.75 * a, sustain=-0.15 * a, ceiling_db=-3.1)
     elif key == "level":
@@ -221,9 +293,9 @@ def goal_knob(
             release_ms=110.0,
         ).gain(min(2.7, 2.7 * a))
     elif key == "dirty":
-        chain.waveshaper(drive=0.3 + 0.9 * a, mode="asym", mix=min(0.8, 0.25 + 0.55 * a)).lowpass(
-            9500.0 - 2500.0 * a
-        )
+        chain.waveshaper(
+            drive=0.3 + 0.9 * a, mode="asym", mix=min(0.8, 0.25 + 0.55 * a)
+        ).lowpass(9500.0 - 2500.0 * a)
     elif key == "room":
         rt60 = 0.45 + 1.55 * a
         chain.convolution_reverb(
@@ -278,7 +350,9 @@ def _build_smash_room(_bpm: float) -> FXChain:
         .highpass(45.0)
         .compressor(threshold_db=-22.0, ratio=6.0, attack_ms=5.0, release_ms=90.0)
         .saturate(drive_db=6.0, mix=0.35)
-        .convolution_reverb(preset="tight_room", wet=0.22, dry=1.0, hp_hz=220.0, lp_hz=4800.0)
+        .convolution_reverb(
+            preset="tight_room", wet=0.22, dry=1.0, hp_hz=220.0, lp_hz=4800.0
+        )
     )
 
 
@@ -322,7 +396,9 @@ def _build_soft_felt(_bpm: float) -> FXChain:
         .peak_eq(2800.0, -3.0, q=1.8)
         .lowpass(5500.0)
         .saturate(drive_db=3.5, mix=0.22)
-        .convolution_reverb(preset="tight_room", wet=0.18, dry=1.0, hp_hz=220.0, lp_hz=4200.0)
+        .convolution_reverb(
+            preset="tight_room", wet=0.18, dry=1.0, hp_hz=220.0, lp_hz=4200.0
+        )
     )
 
 
@@ -380,7 +456,9 @@ def _build_canyon(bpm: float) -> FXChain:
         FXChain()
         .highpass(180.0)
         .lowpass(6200.0)
-        .convolution_reverb(preset="concert_hall", wet=0.42, dry=0.9, hp_hz=240.0, lp_hz=4800.0)
+        .convolution_reverb(
+            preset="concert_hall", wet=0.42, dry=0.9, hp_hz=240.0, lp_hz=4800.0
+        )
         .ducked_dark_echo(
             bpm=bpm, note="4n", feedback=0.42, mix=0.26, hp_hz=300.0, lp_hz=5000.0
         )
@@ -423,7 +501,14 @@ CHANNEL_CHAIN_PRESETS: dict[str, Callable[[float], FXChain]] = {
 def get_channel_chain(
     name: str,
     *,
-    bpm: Annotated[float, Param(min=1.0, unit="BPM", description="Tempo for tempo-synced stages in the preset")] = 120.0,
+    bpm: Annotated[
+        float,
+        Param(
+            min=1.0,
+            unit="BPM",
+            description="Tempo for tempo-synced stages in the preset",
+        ),
+    ] = 120.0,
 ) -> FXChain:
     """Build one of the 12 LYNX-inspired anti-harshness channel/bus FX chains."""
     key = name.strip().lower().replace(" ", "_")

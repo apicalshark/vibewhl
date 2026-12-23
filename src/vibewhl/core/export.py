@@ -39,7 +39,9 @@ _OGG_VALID_KBPS: frozenset[int] = frozenset(
 _PEDALBOARD_NAMED_QUALITIES: frozenset[str] = frozenset(
     {"best", "worst", "fastest", "slowest"}
 )
-_METADATA_KEYS: frozenset[str] = frozenset({"title", "artist", "album", "comment", "bpm"})
+_METADATA_KEYS: frozenset[str] = frozenset(
+    {"title", "artist", "album", "comment", "bpm"}
+)
 
 _EXTENSION_TO_FORMAT: dict[str, str] = {
     ".wav": "wav",
@@ -114,12 +116,16 @@ class ExportMetadata:
         for field_name in ("title", "artist", "album", "comment"):
             val = getattr(self, field_name)
             if val is not None and not isinstance(val, str):
-                raise ValueError(f"Metadata field {field_name!r} must be a string, got {type(val).__name__}")
+                raise ValueError(
+                    f"Metadata field {field_name!r} must be a string, got {type(val).__name__}"
+                )
         if self.bpm is not None:
             _format_bpm(self.bpm)
 
     @classmethod
-    def coerce(cls, value: ExportMetadata | Mapping[str, Any] | None) -> ExportMetadata | None:
+    def coerce(
+        cls, value: ExportMetadata | Mapping[str, Any] | None
+    ) -> ExportMetadata | None:
         """Coerce an ExportMetadata instance or dict-like mapping into ExportMetadata."""
         if value is None:
             return None
@@ -401,7 +407,9 @@ class ExportConfig:
         if self.dither_seed is not None and (
             isinstance(self.dither_seed, bool) or not isinstance(self.dither_seed, int)
         ):
-            raise ValueError(f"dither_seed must be an int or None, got {self.dither_seed!r}")
+            raise ValueError(
+                f"dither_seed must be an int or None, got {self.dither_seed!r}"
+            )
         coerced_meta = ExportMetadata.coerce(self.metadata)
         object.__setattr__(self, "metadata", coerced_meta)
         _validate_filename(self.filename)
@@ -409,7 +417,9 @@ class ExportConfig:
     @property
     def resolved_subtype(self) -> str | None:
         """Resolved soundfile subtype for lossless formats, or None for lossy formats."""
-        return _resolve_bit_depth_subtype(self.bit_depth, ExportFormat.parse(self.format))
+        return _resolve_bit_depth_subtype(
+            self.bit_depth, ExportFormat.parse(self.format)
+        )
 
     @property
     def resolved_quality(self) -> str | int | None:
@@ -463,6 +473,7 @@ def _prepare_frames(
 # ---------------------------------------------------------------------------
 # Pure-Python container metadata helpers (ID3v2.3, FLAC Vorbis Comment, OGG)
 # ---------------------------------------------------------------------------
+
 
 def _build_id3v23(tags: Mapping[str, str]) -> bytes:
     """Build a standards-compliant ID3v2.3 tag block from lowercase tag keys."""
@@ -583,7 +594,9 @@ def _inject_flac_vorbis_comments(path: Path, tags: Mapping[str, str]) -> None:
                             break
                         clen = struct.unpack_from("<I", payload, cpos)[0]
                         cpos += 4
-                        entry = payload[cpos : cpos + clen].decode("utf-8", errors="replace")
+                        entry = payload[cpos : cpos + clen].decode(
+                            "utf-8", errors="replace"
+                        )
                         cpos += clen
                         if "=" in entry:
                             k, v = entry.split("=", 1)
@@ -908,7 +921,10 @@ def read_audio_metadata(path: str | Path) -> dict[str, str]:
     """Read standard metadata tags (title, artist, album, comment, bpm) from an audio file."""
     p = Path(path)
     tags: dict[str, str] = {}
-    with contextlib.suppress(sf.LibsndfileError, OSError), sf.SoundFile(str(p), "r") as f:
+    with (
+        contextlib.suppress(sf.LibsndfileError, OSError),
+        sf.SoundFile(str(p), "r") as f,
+    ):
         for k, v in f.copy_metadata().items():
             if v:
                 tags[k.lower()] = v
@@ -949,6 +965,7 @@ def read_audio_metadata(path: str | Path) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 # Main export entry point
 # ---------------------------------------------------------------------------
+
 
 def _export_m4a_ffmpeg(
     frames: np.ndarray,
@@ -1014,11 +1031,17 @@ def export_buffer(
         eff_quality = config.quality
         eff_dither = config.dither
         eff_seed = config.dither_seed
-        eff_meta = ExportMetadata.coerce(metadata) if metadata is not None else config.metadata
+        eff_meta = (
+            ExportMetadata.coerce(metadata) if metadata is not None else config.metadata
+        )
     else:
         if quality is not None and bitrate is not None:
             raise ValueError("Pass either quality or bitrate, not both.")
-        fmt = ExportFormat.parse(format) if format is not None else ExportFormat.from_path(out)
+        fmt = (
+            ExportFormat.parse(format)
+            if format is not None
+            else ExportFormat.from_path(out)
+        )
         eff_sr = sample_rate
         eff_bit_depth = bit_depth
         eff_quality = bitrate if bitrate is not None else quality
@@ -1028,7 +1051,9 @@ def export_buffer(
 
     if not isinstance(eff_dither, bool):
         raise TypeError(f"dither must be a bool, got {type(eff_dither).__name__}")
-    if eff_seed is not None and (isinstance(eff_seed, bool) or not isinstance(eff_seed, int)):
+    if eff_seed is not None and (
+        isinstance(eff_seed, bool) or not isinstance(eff_seed, int)
+    ):
         raise ValueError(f"dither_seed must be an int or None, got {eff_seed!r}")
 
     _validate_sample_rate(eff_sr, fmt)

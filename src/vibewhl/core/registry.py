@@ -82,16 +82,23 @@ def param_meta(
     for name, param in sig.parameters.items():
         if name in ("self", "cls"):
             continue
-        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+        if param.kind in (
+            inspect.Parameter.VAR_POSITIONAL,
+            inspect.Parameter.VAR_KEYWORD,
+        ):
             continue
-        ann = "" if param.annotation is inspect.Parameter.empty else str(param.annotation)
+        ann = (
+            "" if param.annotation is inspect.Parameter.empty else str(param.annotation)
+        )
         choices: list[str] | None = None
         m = _LITERAL_RE.search(ann)
         if m:
             choices = [c.strip().strip("'\"") for c in m.group(1).split(",")]
         required = param.default is inspect.Parameter.empty
         default: Any = None if required else param.default
-        if callable(default) and not isinstance(default, (str, int, float, bool, type(None))):
+        if callable(default) and not isinstance(
+            default, (str, int, float, bool, type(None))
+        ):
             default = f"<{getattr(default, '__name__', type(default).__name__)}>"
 
         param_range: tuple[float | None, float | None] | None = None
@@ -251,7 +258,9 @@ class InstrumentRegistry:
         slicer_specs = BeatSlicer.default_parameter_specs()
         wt_specs = WavetableSynth.default_parameter_specs()
 
-        drum_tags = sorted({t for meta in DRUM_PRESETS.values() for t in (meta.tags or ())})
+        drum_tags = sorted(
+            {t for meta in DRUM_PRESETS.values() for t in (meta.tags or ())}
+        )
         drum_presets_qualified = [
             f"drum_kit:{pid}" if meta.category in ("fx", "texture") else pid
             for pid, meta in sorted(DRUM_PRESETS.items())
@@ -264,7 +273,9 @@ class InstrumentRegistry:
             "get_sfz_patch",
         }
         studio_methods = sorted(
-            m for m in dir(StudioBundle) if not m.startswith("_") and m not in _studio_helpers
+            m
+            for m in dir(StudioBundle)
+            if not m.startswith("_") and m not in _studio_helpers
         )
         drumsynth_patches = sorted(s.id for s in list_samples(category="drumsynth"))
 
@@ -328,7 +339,10 @@ class InstrumentRegistry:
                 "parameters": param_meta(
                     SFZInstrument.__init__,
                     specs=sfz_specs,
-                    extra_ranges={"active_keyswitch": (0.0, 127.0), "release_override": (0.002, None)},
+                    extra_ranges={
+                        "active_keyswitch": (0.0, 127.0),
+                        "release_override": (0.002, None),
+                    },
                 ),
                 "render_parameters": param_meta(
                     SFZInstrument.render,
@@ -593,11 +607,17 @@ class InstrumentRegistry:
                 "presets": list(_SMS_FUNCTIONS),
                 "parameters": param_meta(
                     synthesize_sms,
-                    extra_ranges={"harmonic_gain": (0.0, None), "noise_gain": (0.0, None)},
+                    extra_ranges={
+                        "harmonic_gain": (0.0, None),
+                        "noise_gain": (0.0, None),
+                    },
                 ),
                 "render_parameters": param_meta(
                     synthesize_sms,
-                    extra_ranges={"harmonic_gain": (0.0, None), "noise_gain": (0.0, None)},
+                    extra_ranges={
+                        "harmonic_gain": (0.0, None),
+                        "noise_gain": (0.0, None),
+                    },
                 ),
                 "render_kind": "resynthesis",
                 "description": "Spectral Modeling Synthesis (sinusoidal + stochastic FFT resynthesis).",
@@ -611,7 +631,9 @@ class InstrumentRegistry:
         """Return catalog metadata for a single registered instrument/generator."""
         cat = self.to_catalog()
         if name not in cat:
-            raise KeyError(f"Unknown instrument/generator '{name}'. Available: {', '.join(sorted(cat))}")
+            raise KeyError(
+                f"Unknown instrument/generator '{name}'. Available: {', '.join(sorted(cat))}"
+            )
         return cat[name]
 
     def list_entries(
@@ -625,10 +647,16 @@ class InstrumentRegistry:
         cat = self.to_catalog(query=query)
         if category is not None:
             c_low = category.lower()
-            cat = {k: v for k, v in cat.items() if str(v.get("category", "")).lower() == c_low}
+            cat = {
+                k: v
+                for k, v in cat.items()
+                if str(v.get("category", "")).lower() == c_low
+            }
         if kind is not None:
             k_low = kind.lower()
-            cat = {k: v for k, v in cat.items() if str(v.get("kind", "")).lower() == k_low}
+            cat = {
+                k: v for k, v in cat.items() if str(v.get("kind", "")).lower() == k_low
+            }
         return cat
 
 

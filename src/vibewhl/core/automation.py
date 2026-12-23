@@ -84,7 +84,9 @@ class AutomationLane:
         out[x_pos > xs[-1]] = ys[-1]
         return out.astype(np.float32)
 
-    def evaluate(self, timeline: Timeline, num_samples: int, default: float = 0.0) -> np.ndarray:
+    def evaluate(
+        self, timeline: Timeline, num_samples: int, default: float = 0.0
+    ) -> np.ndarray:
         """Sample the automation lane across `num_samples` as a float32 array."""
         if num_samples <= 0:
             return np.zeros(0, dtype=np.float32)
@@ -112,7 +114,9 @@ class AutomationLane:
         if len(pts) == 1:
             return np.full(num_samples, float(pts[0].value), dtype=np.float32)
 
-        xs = np.array([timeline.beats_to_samples(p.beat) for p in pts], dtype=np.float64)
+        xs = np.array(
+            [timeline.beats_to_samples(p.beat) for p in pts], dtype=np.float64
+        )
         ys = np.array([p.value for p in pts], dtype=np.float64)
 
         if self.curve == "linear":
@@ -149,7 +153,9 @@ class AutomationLane:
 
         return out.astype(np.float32)
 
-    def slice(self, start_beat: float, end_beat: float, timeline: Timeline | None = None) -> AutomationLane:
+    def slice(
+        self, start_beat: float, end_beat: float, timeline: Timeline | None = None
+    ) -> AutomationLane:
         """Return the lane over ``[start_beat, end_beat]``, rebased to beat zero."""
         if end_beat <= start_beat:
             return AutomationLane(curve=self.curve)
@@ -162,8 +168,12 @@ class AutomationLane:
             shift = self._uniform_smooth_shift()
             if shift is not None:
                 orig_pts, orig_start, orig_end = self._smooth_source
-                new_start = min(orig_end, max(orig_start, orig_start + float(start_beat) - shift))
-                new_end = min(orig_end, max(new_start, orig_start + float(end_beat) - shift))
+                new_start = min(
+                    orig_end, max(orig_start, orig_start + float(start_beat) - shift)
+                )
+                new_end = min(
+                    orig_end, max(new_start, orig_start + float(end_beat) - shift)
+                )
                 smooth_source = (orig_pts, new_start, new_end)
                 eval_pts = list(orig_pts)
                 query_offset = orig_start - shift
@@ -190,7 +200,9 @@ class AutomationLane:
             if self.curve == "step":
                 if b.beat == q_beat:
                     last = right
-                    while last + 1 < len(eval_pts) and eval_pts[last + 1].beat == q_beat:
+                    while (
+                        last + 1 < len(eval_pts) and eval_pts[last + 1].beat == q_beat
+                    ):
                         last += 1
                     return float(eval_pts[last].value)
                 return float(a.value)
@@ -204,14 +216,19 @@ class AutomationLane:
         selected = [AutomationPoint(0.0, value_at(start_beat))]
         selected.extend(
             AutomationPoint(float(p.beat - start_beat), float(p.value))
-            for p in pts if start_beat < p.beat < end_beat
+            for p in pts
+            if start_beat < p.beat < end_beat
         )
-        selected.append(AutomationPoint(float(end_beat - start_beat), value_at(end_beat)))
+        selected.append(
+            AutomationPoint(float(end_beat - start_beat), value_at(end_beat))
+        )
         return AutomationLane(
             points=selected,
             curve=self.curve,
             _smooth_source=smooth_source,
-            _smooth_points_snapshot=tuple(selected) if smooth_source is not None else None,
+            _smooth_points_snapshot=tuple(selected)
+            if smooth_source is not None
+            else None,
         )
 
 
@@ -238,7 +255,9 @@ def apply_pan_automation(
     """Apply a constant-power pan automation lane (`-1.0..+1.0`) sample-accurately to `buf`."""
     if buf.num_samples == 0 or not lane.points:
         return AudioBuffer(buf.data.copy())
-    pan_curve = np.clip(lane.evaluate(timeline, buf.num_samples, default=0.0), -1.0, 1.0)
+    pan_curve = np.clip(
+        lane.evaluate(timeline, buf.num_samples, default=0.0), -1.0, 1.0
+    )
     if pan_curve.size == 0:
         return AudioBuffer(buf.data.copy())
     angles = (pan_curve + 1.0) * (np.pi / 4.0)
@@ -274,7 +293,9 @@ def apply_gain_db_curve(buf: AudioBuffer, db_curve: np.ndarray) -> AudioBuffer:
     if curve.size < buf.num_samples:
         curve = np.pad(curve, (0, buf.num_samples - curve.size), mode="edge")
     lin = np.power(10.0, curve[: buf.num_samples] / 20.0)
-    return AudioBuffer((buf.data.astype(np.float64) * lin[np.newaxis, :]).astype(np.float32))
+    return AudioBuffer(
+        (buf.data.astype(np.float64) * lin[np.newaxis, :]).astype(np.float32)
+    )
 
 
 def apply_pan_curve(buf: AudioBuffer, pan_curve: np.ndarray) -> AudioBuffer:
@@ -290,7 +311,9 @@ def apply_pan_curve(buf: AudioBuffer, pan_curve: np.ndarray) -> AudioBuffer:
     angles = (pan + 1.0) * (np.pi / 4.0)
     gl = (np.cos(angles) * np.sqrt(2.0)).astype(np.float32)
     gr = (np.sin(angles) * np.sqrt(2.0)).astype(np.float32)
-    return AudioBuffer(np.vstack([buf.data[0] * gl, buf.data[1] * gr]).astype(np.float32))
+    return AudioBuffer(
+        np.vstack([buf.data[0] * gl, buf.data[1] * gr]).astype(np.float32)
+    )
 
 
 def apply_width_curve(buf: AudioBuffer, width_curve: np.ndarray) -> AudioBuffer:

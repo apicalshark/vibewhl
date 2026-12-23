@@ -49,7 +49,9 @@ SfxrPreset = Literal[
 _HAT_RATIOS = (2.0, 3.0, 4.16, 5.43, 6.79, 8.21)
 
 
-def _exp_env(n: int, attack_s: float, decay_s: float, floor: float = 1e-4) -> np.ndarray:
+def _exp_env(
+    n: int, attack_s: float, decay_s: float, floor: float = 1e-4
+) -> np.ndarray:
     att_n = max(1, round(attack_s * SAMPLE_RATE))
     dec_n = max(1, round(decay_s * SAMPLE_RATE))
     out = np.zeros(n, dtype=np.float64)
@@ -88,7 +90,9 @@ def _biquad_sos(
         bw = fc / max(0.3, q)
         low = float(np.clip(fc - bw * 0.5, 20.0, SAMPLE_RATE * 0.44))
         high = float(np.clip(fc + bw * 0.5, low + 20.0, SAMPLE_RATE * 0.48))
-        return signal.butter(2, [low, high], btype="bandpass", fs=SAMPLE_RATE, output="sos")
+        return signal.butter(
+            2, [low, high], btype="bandpass", fs=SAMPLE_RATE, output="sos"
+        )
     return signal.butter(2, fc, btype=btype, fs=SAMPLE_RATE, output="sos")
 
 
@@ -110,7 +114,9 @@ def synth_kick(
     n = round(dur * SAMPLE_RATE)
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     f_end = max(20.0, pitch_end)
-    f_curve = f_end + (pitch_start - f_end) * np.exp(-t / max(0.004, pitch_decay * 0.35))
+    f_curve = f_end + (pitch_start - f_end) * np.exp(
+        -t / max(0.004, pitch_decay * 0.35)
+    )
     phase = 2.0 * np.pi * np.cumsum(f_curve) / SAMPLE_RATE
     body = _waveshape(np.sin(phase) * _exp_env(n, 0.001, decay), drive)
 
@@ -141,7 +147,9 @@ def synth_hardcore_kick(
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     f_end = max(30.0, pitch_end)
     # Fast two-stage pitch drop for crisp "tok" attack + solid 56Hz sub body
-    f_curve = f_end + (pitch_start - f_end) * np.exp(-t / max(0.003, pitch_decay * 0.38))
+    f_curve = f_end + (pitch_start - f_end) * np.exp(
+        -t / max(0.003, pitch_decay * 0.38)
+    )
     phase = 2.0 * np.pi * np.cumsum(f_curve) / SAMPLE_RATE
     amp_env = _exp_env(n, 0.0005, decay, floor=5e-4)
     body = _waveshape(np.sin(phase) * amp_env, drive)
@@ -222,7 +230,9 @@ def synth_snare(
     rng = np.random.default_rng(seed)
     nz = rng.uniform(-1.0, 1.0, size=n)
     nz = signal.sosfilt(_biquad_sos("highpass", 1200.0 + brightness * 3000.0), nz)
-    nz_bright = signal.sosfilt(_biquad_sos("bandpass", 5000.0 + brightness * 3000.0, q=1.2), nz)
+    nz_bright = signal.sosfilt(
+        _biquad_sos("bandpass", 5000.0 + brightness * 3000.0, q=1.2), nz
+    )
     nz = nz + nz_bright * (snap * 0.8)
     nz *= _exp_env(n, 0.001, noise_decay) * 0.9
 
@@ -241,7 +251,9 @@ def synth_clap(
     n = round(dur * SAMPLE_RATE)
     rng = np.random.default_rng(seed)
     nz = rng.uniform(-1.0, 1.0, size=n)
-    nz = signal.sosfilt(_biquad_sos("bandpass", 1000.0 + brightness * 1500.0, q=1.1), nz)
+    nz = signal.sosfilt(
+        _biquad_sos("bandpass", 1000.0 + brightness * 1500.0, q=1.1), nz
+    )
 
     env = np.zeros(n, dtype=np.float64)
     for i in range(3):
@@ -249,7 +261,8 @@ def synth_clap(
         b_len = min(n - s_idx, max(1, round(spread * 0.9 * SAMPLE_RATE)))
         if b_len > 0:
             env[s_idx : s_idx + b_len] = np.maximum(
-                env[s_idx : s_idx + b_len], 0.9 * np.power(0.08, np.linspace(0.0, 1.0, b_len))
+                env[s_idx : s_idx + b_len],
+                0.9 * np.power(0.08, np.linspace(0.0, 1.0, b_len)),
             )
     t3_idx = round(spread * 3.0 * SAMPLE_RATE)
     tail_len = max(0, n - t3_idx)
@@ -279,13 +292,17 @@ def synth_hat(
     rng = np.random.default_rng(seed)
     nz = rng.uniform(-1.0, 1.0, size=n) * (1.0 - metal * 0.6)
     sig = metallic + nz
-    sig = signal.sosfilt(_biquad_sos("bandpass", 9000.0 + brightness * 3000.0, q=0.8), sig)
+    sig = signal.sosfilt(
+        _biquad_sos("bandpass", 9000.0 + brightness * 3000.0, q=0.8), sig
+    )
     sig = signal.sosfilt(_biquad_sos("highpass", 6000.0 + brightness * 2000.0), sig)
     sig *= _exp_env(n, 0.0008, decay)
     return _normalize_mono(sig)
 
 
-def synth_cymbal(*, decay: float = 1.6, brightness: float = 0.6, seed: int = 53) -> AudioBuffer:
+def synth_cymbal(
+    *, decay: float = 1.6, brightness: float = 0.6, seed: int = 53
+) -> AudioBuffer:
     """Crash / ride cymbal (built-in `samples/synth.ts`)."""
     dur = decay + 0.2
     n = round(dur * SAMPLE_RATE)
@@ -316,11 +333,15 @@ def synth_tonal_perc(
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
 
     f_curve = freq + freq * (bend - 1.0) * np.exp(-t / 0.006)
-    sig = np.sin(2.0 * np.pi * np.cumsum(f_curve) / SAMPLE_RATE) * _exp_env(n, 0.0008, decay)
+    sig = np.sin(2.0 * np.pi * np.cumsum(f_curve) / SAMPLE_RATE) * _exp_env(
+        n, 0.0008, decay
+    )
     if noise > 0.0:
         rng = np.random.default_rng(seed)
         c_n = min(n, round(0.05 * SAMPLE_RATE))
-        nz = signal.sosfilt(_biquad_sos("highpass", 3000.0), rng.uniform(-1.0, 1.0, size=c_n))
+        nz = signal.sosfilt(
+            _biquad_sos("highpass", 3000.0), rng.uniform(-1.0, 1.0, size=c_n)
+        )
         sig[:c_n] += nz * _exp_env(c_n, 0.0005, 0.02) * noise
     return _normalize_mono(sig)
 
@@ -330,7 +351,9 @@ def synth_shaker(*, decay: float = 0.09, seed: int = 71) -> AudioBuffer:
     dur = decay + 0.08
     n = round(dur * SAMPLE_RATE)
     rng = np.random.default_rng(seed)
-    nz = signal.sosfilt(_biquad_sos("bandpass", 7000.0, q=1.5), rng.uniform(-1.0, 1.0, size=n))
+    nz = signal.sosfilt(
+        _biquad_sos("bandpass", 7000.0, q=1.5), rng.uniform(-1.0, 1.0, size=n)
+    )
     sig = nz * _exp_env(n, decay * 0.4, decay * 0.6)
     return _normalize_mono(sig)
 
@@ -348,7 +371,9 @@ def synth_riser(*, seconds: float = 3.4, seed: int = 83) -> AudioBuffer:
     for i in range(chunks):
         s, e = int(edges[i]), int(edges[i + 1])
         if e > s:
-            out[s:e] = signal.sosfilt(_biquad_sos("bandpass", float(freqs[i]), q=2.5), nz[s:e])
+            out[s:e] = signal.sosfilt(
+                _biquad_sos("bandpass", float(freqs[i]), q=2.5), nz[s:e]
+            )
     env = np.power(1e-4, np.linspace(1.0, 0.0, n))
     fade = min(int(0.03 * SAMPLE_RATE), n // 8)
     if fade > 1:
@@ -368,12 +393,16 @@ def synth_downlifter(*, seconds: float = 2.5, seed: int = 89) -> AudioBuffer:
     for i in range(chunks):
         s, e = int(edges[i]), int(edges[i + 1])
         if e > s:
-            out[s:e] = signal.sosfilt(_biquad_sos("bandpass", float(freqs[i]), q=2.0), nz[s:e])
+            out[s:e] = signal.sosfilt(
+                _biquad_sos("bandpass", float(freqs[i]), q=2.0), nz[s:e]
+            )
     out *= _exp_env(n, 0.01, seconds)
 
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     f_sub = 30.0 + 80.0 * np.exp(-t / max(0.05, seconds * 0.35))
-    sub = np.sin(2.0 * np.pi * np.cumsum(f_sub) / SAMPLE_RATE) * _exp_env(n, 0.002, seconds * 0.7)
+    sub = np.sin(2.0 * np.pi * np.cumsum(f_sub) / SAMPLE_RATE) * _exp_env(
+        n, 0.002, seconds * 0.7
+    )
     return _normalize_mono(out + sub * 0.8)
 
 
@@ -383,7 +412,8 @@ def synth_impact(*, seconds: float = 3.0, seed: int = 101) -> AudioBuffer:
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     f_sub = 28.0 + 62.0 * np.exp(-t / 0.45)
     sub = _waveshape(
-        np.sin(2.0 * np.pi * np.cumsum(f_sub) / SAMPLE_RATE) * _exp_env(n, 0.001, 2.2), 0.3
+        np.sin(2.0 * np.pi * np.cumsum(f_sub) / SAMPLE_RATE) * _exp_env(n, 0.001, 2.2),
+        0.3,
     )
     rng = np.random.default_rng(seed)
     nz = signal.sosfilt(_biquad_sos("lowpass", 1200.0), rng.uniform(-1.0, 1.0, size=n))
@@ -427,7 +457,9 @@ def design_sound(kind: DesignKind, **params: float) -> AudioBuffer:
         "vinyl": synth_vinyl_crackle,
     }
     if kind not in dispatch:
-        raise ValueError(f"Unknown design kind '{kind}'. Valid: {', '.join(sorted(dispatch))}")
+        raise ValueError(
+            f"Unknown design kind '{kind}'. Valid: {', '.join(sorted(dispatch))}"
+        )
     return dispatch[kind](**params)
 
 
@@ -447,41 +479,257 @@ class DrumPresetMeta:
 DRUM_PRESETS: dict[str, DrumPresetMeta] = {
     meta.id: meta
     for meta in (
-        DrumPresetMeta("b-kick-punchy", "Punchy Kick", "kick", ("trap", "tight", "modern"), synth_kick),
-        DrumPresetMeta("b-kick-hard", "Hard Kick", "kick", ("drill", "aggressive", "clicky"), lambda: synth_kick(pitch_start=220, pitch_end=52, click=0.9, drive=0.5, decay=0.32)),
-        DrumPresetMeta("b-kick-hardcore", "Hardcore Kick", "kick", ("hardcore", "rave", "185bpm", "punchy"), synth_hardcore_kick),
-        DrumPresetMeta("b-kick-dusty", "Dusty Kick", "kick", ("boom bap", "lofi", "soft", "warm"), lambda: synth_kick(pitch_start=120, pitch_end=50, click=0.15, drive=0.35, decay=0.38)),
-        DrumPresetMeta("b-kick-house", "House Kick", "kick", ("house", "four on the floor", "round"), lambda: synth_kick(pitch_start=180, pitch_end=46, pitch_decay=0.04, decay=0.5, click=0.4)),
-        DrumPresetMeta("b-kick-boom", "Boom Kick", "kick", ("long", "subby", "cloud"), lambda: synth_kick(pitch_start=130, pitch_end=40, pitch_decay=0.09, decay=0.9, click=0.2, drive=0.1)),
-        DrumPresetMeta("b-808-clean", "Clean 808", "808", ("808", "clean", "round", "sub"), lambda: synth_bass808(drive=0.1, decay=1.8), 36),
-        DrumPresetMeta("b-808-dirty", "Distorted 808", "808", ("808", "distorted", "gritty", "emo", "rage"), lambda: synth_bass808(drive=0.75, decay=1.9, punch=0.7), 36),
-        DrumPresetMeta("b-808-long", "Long 808", "808", ("808", "long", "sliding", "drill"), lambda: synth_bass808(decay=3.2, drive=0.3), 36),
-        DrumPresetMeta("b-808-punchy", "Punchy 808", "808", ("808", "short", "punchy", "bouncy"), lambda: synth_bass808(decay=0.9, punch=1.0, click=0.6, drive=0.4), 36),
-        DrumPresetMeta("b-snare-trap", "Trap Snare", "snare", ("trap", "crisp"), synth_snare),
-        DrumPresetMeta("b-snare-crack", "Crack Snare", "snare", ("drill", "bright", "short", "snappy"), lambda: synth_snare(tone=230, noise_decay=0.12, brightness=0.95, snap=1.0, drive=0.3)),
-        DrumPresetMeta("b-snare-dusty", "Dusty Snare", "snare", ("boom bap", "lofi", "dark"), lambda: synth_snare(tone=170, noise_decay=0.22, brightness=0.2, snap=0.3, drive=0.4)),
-        DrumPresetMeta("b-snare-fat", "Fat Snare", "snare", ("emo", "big", "roomy", "pop punk"), lambda: synth_snare(tone=160, body_decay=0.16, noise_decay=0.32, brightness=0.5, snap=0.5)),
-        DrumPresetMeta("b-snare-hardcore", "Hardcore Hybrid Snare", "snare", ("hardcore", "rave", "rolls", "tight"), lambda: synth_snare(tone=215, body_decay=0.065, noise_decay=0.14, brightness=0.92, snap=0.95, drive=0.25)),
-        DrumPresetMeta("b-clap-wide", "Wide Clap", "clap", ("trap", "clap", "layer"), synth_clap),
-        DrumPresetMeta("b-clap-tight", "Tight Clap", "clap", ("short", "snappy"), lambda: synth_clap(decay=0.12, spread=0.008, brightness=0.8)),
-        DrumPresetMeta("b-clap-big", "Big Clap", "clap", ("reverb", "big", "house"), lambda: synth_clap(decay=0.45, spread=0.014, brightness=0.4)),
-        DrumPresetMeta("b-hat-tight", "Tight Hat", "hat", ("trap", "closed", "rolls"), synth_hat),
-        DrumPresetMeta("b-hat-crisp", "Crisp Hat", "hat", ("bright", "closed"), lambda: synth_hat(decay=0.03, brightness=1.0, metal=0.8)),
-        DrumPresetMeta("b-hat-dusty", "Dusty Hat", "hat", ("boom bap", "lofi", "dark", "closed"), lambda: synth_hat(decay=0.06, brightness=0.2, metal=0.3)),
-        DrumPresetMeta("b-openhat", "Open Hat", "openhat", ("open", "trap"), lambda: synth_hat(decay=0.32, brightness=0.7)),
-        DrumPresetMeta("b-openhat-long", "Long Open Hat", "openhat", ("open", "long", "washy"), lambda: synth_hat(decay=0.7, brightness=0.5)),
-        DrumPresetMeta("b-openhat-rave", "Rave Open Hat", "openhat", ("open", "rave", "hardcore", "offbeat"), lambda: synth_hat(decay=0.17, brightness=0.92, metal=0.75)),
-        DrumPresetMeta("b-crash", "Crash", "crash", ("cymbal", "transition"), synth_cymbal),
-        DrumPresetMeta("b-ride", "Ride", "crash", ("cymbal", "ride", "house"), lambda: synth_cymbal(decay=2.4, brightness=0.9)),
-        DrumPresetMeta("b-perc-rim", "Rimshot", "perc", ("rim", "click", "trap"), lambda: synth_tonal_perc(freq=1700, decay=0.035, noise=0.6, bend=1.2)),
-        DrumPresetMeta("b-perc-conga", "Conga", "perc", ("conga", "afro", "house"), lambda: synth_tonal_perc(freq=330, decay=0.18, noise=0.1)),
-        DrumPresetMeta("b-perc-tom", "Low Tom", "perc", ("tom", "fill"), lambda: synth_tonal_perc(freq=140, decay=0.32, noise=0.15, bend=2.0)),
-        DrumPresetMeta("b-perc-wood", "Woodblock", "perc", ("wood", "plugg", "click"), lambda: synth_tonal_perc(freq=900, decay=0.05, noise=0.2, bend=1.1)),
-        DrumPresetMeta("b-shaker", "Shaker", "perc", ("shaker", "groove"), synth_shaker),
-        DrumPresetMeta("b-fx-riser", "Noise Riser", "fx", ("riser", "build", "transition"), synth_riser),
-        DrumPresetMeta("b-fx-downlifter", "Downlifter", "fx", ("downlifter", "transition", "drop"), synth_downlifter),
-        DrumPresetMeta("b-fx-impact", "Sub Impact", "fx", ("impact", "boom", "drop"), synth_impact),
-        DrumPresetMeta("b-tex-vinyl", "Vinyl Crackle", "texture", ("vinyl", "lofi", "dust", "loop", "emo"), synth_vinyl_crackle),
+        DrumPresetMeta(
+            "b-kick-punchy",
+            "Punchy Kick",
+            "kick",
+            ("trap", "tight", "modern"),
+            synth_kick,
+        ),
+        DrumPresetMeta(
+            "b-kick-hard",
+            "Hard Kick",
+            "kick",
+            ("drill", "aggressive", "clicky"),
+            lambda: synth_kick(
+                pitch_start=220, pitch_end=52, click=0.9, drive=0.5, decay=0.32
+            ),
+        ),
+        DrumPresetMeta(
+            "b-kick-hardcore",
+            "Hardcore Kick",
+            "kick",
+            ("hardcore", "rave", "185bpm", "punchy"),
+            synth_hardcore_kick,
+        ),
+        DrumPresetMeta(
+            "b-kick-dusty",
+            "Dusty Kick",
+            "kick",
+            ("boom bap", "lofi", "soft", "warm"),
+            lambda: synth_kick(
+                pitch_start=120, pitch_end=50, click=0.15, drive=0.35, decay=0.38
+            ),
+        ),
+        DrumPresetMeta(
+            "b-kick-house",
+            "House Kick",
+            "kick",
+            ("house", "four on the floor", "round"),
+            lambda: synth_kick(
+                pitch_start=180, pitch_end=46, pitch_decay=0.04, decay=0.5, click=0.4
+            ),
+        ),
+        DrumPresetMeta(
+            "b-kick-boom",
+            "Boom Kick",
+            "kick",
+            ("long", "subby", "cloud"),
+            lambda: synth_kick(
+                pitch_start=130,
+                pitch_end=40,
+                pitch_decay=0.09,
+                decay=0.9,
+                click=0.2,
+                drive=0.1,
+            ),
+        ),
+        DrumPresetMeta(
+            "b-808-clean",
+            "Clean 808",
+            "808",
+            ("808", "clean", "round", "sub"),
+            lambda: synth_bass808(drive=0.1, decay=1.8),
+            36,
+        ),
+        DrumPresetMeta(
+            "b-808-dirty",
+            "Distorted 808",
+            "808",
+            ("808", "distorted", "gritty", "emo", "rage"),
+            lambda: synth_bass808(drive=0.75, decay=1.9, punch=0.7),
+            36,
+        ),
+        DrumPresetMeta(
+            "b-808-long",
+            "Long 808",
+            "808",
+            ("808", "long", "sliding", "drill"),
+            lambda: synth_bass808(decay=3.2, drive=0.3),
+            36,
+        ),
+        DrumPresetMeta(
+            "b-808-punchy",
+            "Punchy 808",
+            "808",
+            ("808", "short", "punchy", "bouncy"),
+            lambda: synth_bass808(decay=0.9, punch=1.0, click=0.6, drive=0.4),
+            36,
+        ),
+        DrumPresetMeta(
+            "b-snare-trap", "Trap Snare", "snare", ("trap", "crisp"), synth_snare
+        ),
+        DrumPresetMeta(
+            "b-snare-crack",
+            "Crack Snare",
+            "snare",
+            ("drill", "bright", "short", "snappy"),
+            lambda: synth_snare(
+                tone=230, noise_decay=0.12, brightness=0.95, snap=1.0, drive=0.3
+            ),
+        ),
+        DrumPresetMeta(
+            "b-snare-dusty",
+            "Dusty Snare",
+            "snare",
+            ("boom bap", "lofi", "dark"),
+            lambda: synth_snare(
+                tone=170, noise_decay=0.22, brightness=0.2, snap=0.3, drive=0.4
+            ),
+        ),
+        DrumPresetMeta(
+            "b-snare-fat",
+            "Fat Snare",
+            "snare",
+            ("emo", "big", "roomy", "pop punk"),
+            lambda: synth_snare(
+                tone=160, body_decay=0.16, noise_decay=0.32, brightness=0.5, snap=0.5
+            ),
+        ),
+        DrumPresetMeta(
+            "b-snare-hardcore",
+            "Hardcore Hybrid Snare",
+            "snare",
+            ("hardcore", "rave", "rolls", "tight"),
+            lambda: synth_snare(
+                tone=215,
+                body_decay=0.065,
+                noise_decay=0.14,
+                brightness=0.92,
+                snap=0.95,
+                drive=0.25,
+            ),
+        ),
+        DrumPresetMeta(
+            "b-clap-wide", "Wide Clap", "clap", ("trap", "clap", "layer"), synth_clap
+        ),
+        DrumPresetMeta(
+            "b-clap-tight",
+            "Tight Clap",
+            "clap",
+            ("short", "snappy"),
+            lambda: synth_clap(decay=0.12, spread=0.008, brightness=0.8),
+        ),
+        DrumPresetMeta(
+            "b-clap-big",
+            "Big Clap",
+            "clap",
+            ("reverb", "big", "house"),
+            lambda: synth_clap(decay=0.45, spread=0.014, brightness=0.4),
+        ),
+        DrumPresetMeta(
+            "b-hat-tight", "Tight Hat", "hat", ("trap", "closed", "rolls"), synth_hat
+        ),
+        DrumPresetMeta(
+            "b-hat-crisp",
+            "Crisp Hat",
+            "hat",
+            ("bright", "closed"),
+            lambda: synth_hat(decay=0.03, brightness=1.0, metal=0.8),
+        ),
+        DrumPresetMeta(
+            "b-hat-dusty",
+            "Dusty Hat",
+            "hat",
+            ("boom bap", "lofi", "dark", "closed"),
+            lambda: synth_hat(decay=0.06, brightness=0.2, metal=0.3),
+        ),
+        DrumPresetMeta(
+            "b-openhat",
+            "Open Hat",
+            "openhat",
+            ("open", "trap"),
+            lambda: synth_hat(decay=0.32, brightness=0.7),
+        ),
+        DrumPresetMeta(
+            "b-openhat-long",
+            "Long Open Hat",
+            "openhat",
+            ("open", "long", "washy"),
+            lambda: synth_hat(decay=0.7, brightness=0.5),
+        ),
+        DrumPresetMeta(
+            "b-openhat-rave",
+            "Rave Open Hat",
+            "openhat",
+            ("open", "rave", "hardcore", "offbeat"),
+            lambda: synth_hat(decay=0.17, brightness=0.92, metal=0.75),
+        ),
+        DrumPresetMeta(
+            "b-crash", "Crash", "crash", ("cymbal", "transition"), synth_cymbal
+        ),
+        DrumPresetMeta(
+            "b-ride",
+            "Ride",
+            "crash",
+            ("cymbal", "ride", "house"),
+            lambda: synth_cymbal(decay=2.4, brightness=0.9),
+        ),
+        DrumPresetMeta(
+            "b-perc-rim",
+            "Rimshot",
+            "perc",
+            ("rim", "click", "trap"),
+            lambda: synth_tonal_perc(freq=1700, decay=0.035, noise=0.6, bend=1.2),
+        ),
+        DrumPresetMeta(
+            "b-perc-conga",
+            "Conga",
+            "perc",
+            ("conga", "afro", "house"),
+            lambda: synth_tonal_perc(freq=330, decay=0.18, noise=0.1),
+        ),
+        DrumPresetMeta(
+            "b-perc-tom",
+            "Low Tom",
+            "perc",
+            ("tom", "fill"),
+            lambda: synth_tonal_perc(freq=140, decay=0.32, noise=0.15, bend=2.0),
+        ),
+        DrumPresetMeta(
+            "b-perc-wood",
+            "Woodblock",
+            "perc",
+            ("wood", "plugg", "click"),
+            lambda: synth_tonal_perc(freq=900, decay=0.05, noise=0.2, bend=1.1),
+        ),
+        DrumPresetMeta(
+            "b-shaker", "Shaker", "perc", ("shaker", "groove"), synth_shaker
+        ),
+        DrumPresetMeta(
+            "b-fx-riser",
+            "Noise Riser",
+            "fx",
+            ("riser", "build", "transition"),
+            synth_riser,
+        ),
+        DrumPresetMeta(
+            "b-fx-downlifter",
+            "Downlifter",
+            "fx",
+            ("downlifter", "transition", "drop"),
+            synth_downlifter,
+        ),
+        DrumPresetMeta(
+            "b-fx-impact", "Sub Impact", "fx", ("impact", "boom", "drop"), synth_impact
+        ),
+        DrumPresetMeta(
+            "b-tex-vinyl",
+            "Vinyl Crackle",
+            "texture",
+            ("vinyl", "lofi", "dust", "loop", "emo"),
+            synth_vinyl_crackle,
+        ),
     )
 }
 
@@ -489,7 +737,9 @@ DRUM_PRESETS: dict[str, DrumPresetMeta] = {
 def render_drum_preset(preset_id: str) -> AudioBuffer:
     """Render one of the 32 vibewhl built-in procedural presets."""
     if preset_id not in DRUM_PRESETS:
-        raise KeyError(f"Unknown Vibe preset '{preset_id}'. Available: {', '.join(sorted(DRUM_PRESETS))}")
+        raise KeyError(
+            f"Unknown Vibe preset '{preset_id}'. Available: {', '.join(sorted(DRUM_PRESETS))}"
+        )
     return DRUM_PRESETS[preset_id].factory()
 
 
@@ -498,29 +748,62 @@ def render_drum_preset(preset_id: str) -> AudioBuffer:
 
 def render_kicker(
     *,
-    start_freq_hz: Annotated[float, Param(min=0.0, unit="Hz", description="Initial pitch-sweep frequency")] = 150.0,
-    end_freq_hz: Annotated[float, Param(min=0.0, unit="Hz", description="Final body pitch frequency")] = 40.0,
-    decay_ms: Annotated[float, Param(min=50.0, unit="ms", description="Kick decay duration in milliseconds")] = 440.0,
-    distortion: Annotated[float, Param(min=0.0, unit="ratio", description="Hyperbolic tangent drive amount")] = 0.2,
-    gain: Annotated[float, Param(min=0.0, unit="gain", description="Linear output gain before normalization")] = 1.0,
-    env_slope: Annotated[float, Param(min=0.1, unit="exponent", description="Amplitude decay curve slope")] = 1.0,
-    freq_slope: Annotated[float, Param(min=0.05, unit="exponent", description="Pitch sweep curve slope")] = 1.0,
-    click: Annotated[float, Param(min=0.0, unit="ratio", description="Initial transient click level")] = 0.4,
-    noise: Annotated[float, Param(min=0.0, unit="ratio", description="Layered noise burst level")] = 0.0,
-    seed: Annotated[int, Param(description="Deterministic RNG seed for noise layer")] = 7,
+    start_freq_hz: Annotated[
+        float, Param(min=0.0, unit="Hz", description="Initial pitch-sweep frequency")
+    ] = 150.0,
+    end_freq_hz: Annotated[
+        float, Param(min=0.0, unit="Hz", description="Final body pitch frequency")
+    ] = 40.0,
+    decay_ms: Annotated[
+        float,
+        Param(min=50.0, unit="ms", description="Kick decay duration in milliseconds"),
+    ] = 440.0,
+    distortion: Annotated[
+        float,
+        Param(min=0.0, unit="ratio", description="Hyperbolic tangent drive amount"),
+    ] = 0.2,
+    gain: Annotated[
+        float,
+        Param(
+            min=0.0, unit="gain", description="Linear output gain before normalization"
+        ),
+    ] = 1.0,
+    env_slope: Annotated[
+        float,
+        Param(min=0.1, unit="exponent", description="Amplitude decay curve slope"),
+    ] = 1.0,
+    freq_slope: Annotated[
+        float, Param(min=0.05, unit="exponent", description="Pitch sweep curve slope")
+    ] = 1.0,
+    click: Annotated[
+        float, Param(min=0.0, unit="ratio", description="Initial transient click level")
+    ] = 0.4,
+    noise: Annotated[
+        float, Param(min=0.0, unit="ratio", description="Layered noise burst level")
+    ] = 0.0,
+    seed: Annotated[
+        int, Param(description="Deterministic RNG seed for noise layer")
+    ] = 7,
 ) -> AudioBuffer:
     """Procedural pitch-swept kick drum synthesizer."""
     dur = max(0.05, decay_ms / 1000.0)
     n = round(dur * SAMPLE_RATE)
     x = np.linspace(0.0, 1.0, n, dtype=np.float64)
-    f_curve = end_freq_hz + (start_freq_hz - end_freq_hz) * np.power(1.0 - x, max(0.15, freq_slope * 3.0))
+    f_curve = end_freq_hz + (start_freq_hz - end_freq_hz) * np.power(
+        1.0 - x, max(0.15, freq_slope * 3.0)
+    )
     amp_env = np.power(1.0 - x, max(0.15, env_slope * 1.5))
     phase = 2.0 * np.pi * np.cumsum(f_curve) / SAMPLE_RATE
     sig = np.sin(phase) * amp_env
 
     if click > 0.0:
         c_n = min(n, round(0.006 * SAMPLE_RATE))
-        sig[:c_n] += np.sin(np.linspace(0.0, np.pi * 6.0, c_n)) * np.linspace(1.0, 0.0, c_n) * click * 0.8
+        sig[:c_n] += (
+            np.sin(np.linspace(0.0, np.pi * 6.0, c_n))
+            * np.linspace(1.0, 0.0, c_n)
+            * click
+            * 0.8
+        )
     if noise > 0.0:
         rng = np.random.default_rng(seed)
         sig += rng.uniform(-1.0, 1.0, size=n) * amp_env * noise * 0.35
@@ -533,9 +816,12 @@ def render_kicker(
 def render_sfxr(
     preset: SfxrPreset = "laser",
     *,
-    seed: Annotated[int, Param(description="Deterministic RNG seed for preset variation")] = 42,
+    seed: Annotated[
+        int, Param(description="Deterministic RNG seed for preset variation")
+    ] = 42,
     duration_seconds: Annotated[
-        float | None, Param(min=0.0, unit="s", description="Optional override duration in seconds")
+        float | None,
+        Param(min=0.0, unit="s", description="Optional override duration in seconds"),
     ] = None,
 ) -> AudioBuffer:
     """Procedural retro 8-bit game SFX synthesizer."""
@@ -548,7 +834,9 @@ def render_sfxr(
         f2 = f1 * float(rng.uniform(1.33, 1.5))
         split = n // 3
         freqs = np.concatenate([np.full(split, f1), np.full(n - split, f2)])
-        sig = np.sign(np.sin(2.0 * np.pi * np.cumsum(freqs) / SAMPLE_RATE)) * _exp_env(n, 0.002, dur)
+        sig = np.sign(np.sin(2.0 * np.pi * np.cumsum(freqs) / SAMPLE_RATE)) * _exp_env(
+            n, 0.002, dur
+        )
     elif preset == "laser":
         dur = duration_seconds or 0.24
         n = round(dur * SAMPLE_RATE)
@@ -564,12 +852,18 @@ def render_sfxr(
         # Retro low-rate stepped noise
         step = int(rng.integers(8, 22))
         stepped = np.repeat(raw[::step], step)[:n]
-        sig = signal.sosfilt(_biquad_sos("lowpass", 1800.0), stepped) * _exp_env(n, 0.002, dur)
+        sig = signal.sosfilt(_biquad_sos("lowpass", 1800.0), stepped) * _exp_env(
+            n, 0.002, dur
+        )
     elif preset == "powerup":
         dur = duration_seconds or 0.42
         n = round(dur * SAMPLE_RATE)
-        freqs = np.geomspace(260.0, 1320.0, n) * (1.0 + 0.06 * np.sin(2.0 * np.pi * 18.0 * np.arange(n) / SAMPLE_RATE))
-        sig = np.sign(np.sin(2.0 * np.pi * np.cumsum(freqs) / SAMPLE_RATE)) * _exp_env(n, 0.005, dur)
+        freqs = np.geomspace(260.0, 1320.0, n) * (
+            1.0 + 0.06 * np.sin(2.0 * np.pi * 18.0 * np.arange(n) / SAMPLE_RATE)
+        )
+        sig = np.sign(np.sin(2.0 * np.pi * np.cumsum(freqs) / SAMPLE_RATE)) * _exp_env(
+            n, 0.005, dur
+        )
     elif preset == "hit":
         dur = duration_seconds or 0.14
         n = round(dur * SAMPLE_RATE)
@@ -581,12 +875,16 @@ def render_sfxr(
         dur = duration_seconds or 0.26
         n = round(dur * SAMPLE_RATE)
         freqs = np.geomspace(220.0, 660.0, n)
-        sig = np.sign(np.sin(2.0 * np.pi * np.cumsum(freqs) / SAMPLE_RATE)) * _exp_env(n, 0.002, dur)
+        sig = np.sign(np.sin(2.0 * np.pi * np.cumsum(freqs) / SAMPLE_RATE)) * _exp_env(
+            n, 0.002, dur
+        )
     elif preset == "blip":
         dur = duration_seconds or 0.10
         n = round(dur * SAMPLE_RATE)
         f = float(rng.uniform(440.0, 980.0))
-        sig = np.sign(np.sin(2.0 * np.pi * f * np.arange(n) / SAMPLE_RATE)) * _exp_env(n, 0.001, dur)
+        sig = np.sign(np.sin(2.0 * np.pi * f * np.arange(n) / SAMPLE_RATE)) * _exp_env(
+            n, 0.001, dur
+        )
     else:
         raise ValueError(f"Unknown Sfxr preset '{preset}'.")
 
@@ -646,8 +944,12 @@ class DrumPad:
         if first.buffer is not None:
             return first.buffer
         if first.generator is not None:
-            preview_note = NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100)
-            buf, _ = _render_live_pad_hit(first.generator, preview_note, Timeline(), self)
+            preview_note = NoteEvent(
+                pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100
+            )
+            buf, _ = _render_live_pad_hit(
+                first.generator, preview_note, Timeline(), self
+            )
             return buf
         return AudioBuffer.silence(0)
 
@@ -698,7 +1000,9 @@ def _render_live_pad_hit(
             fine_pitch_cents=float(note.fine_pitch_cents),
         )
         params = inspect.signature(render_fn).parameters
-        accepts_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        accepts_any = any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
         kwargs: dict[str, Any] = {}
         if "timeline" in params or accepts_any:
             kwargs["timeline"] = tl
@@ -710,7 +1014,11 @@ def _render_live_pad_hit(
         pos_params = [
             p
             for p in params.values()
-            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            if p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            )
         ]
         req_pos = [p for p in pos_params if p.default is inspect.Parameter.empty]
         if "note" in params and "timeline" in params:
@@ -808,7 +1116,8 @@ class DrumKit(ExpressiveInstrumentMixin):
         *,
         choke_groups: dict[int, Sequence[int]] | None = None,
         choke_fade_ms: Annotated[
-            float, Param(min=0.5, unit="ms", description="Choke group fade-out duration")
+            float,
+            Param(min=0.5, unit="ms", description="Choke group fade-out duration"),
         ] = 4.0,
     ) -> None:
         self._pad_configs: dict[int, DrumPad] = {}
@@ -842,10 +1151,18 @@ class DrumKit(ExpressiveInstrumentMixin):
         return {
             "gain": ParameterSpec("gain", 1.0, min_value=0.0, max_value=None),
             "cutoff_hz": ParameterSpec(
-                "cutoff_hz", SAMPLE_RATE * 0.45, min_value=25.0, max_value=SAMPLE_RATE * 0.45, unit="Hz"
+                "cutoff_hz",
+                SAMPLE_RATE * 0.45,
+                min_value=25.0,
+                max_value=SAMPLE_RATE * 0.45,
+                unit="Hz",
             ),
             "pitch_semitones": ParameterSpec(
-                "pitch_semitones", 0.0, min_value=-24.0, max_value=24.0, unit="semitones"
+                "pitch_semitones",
+                0.0,
+                min_value=-24.0,
+                max_value=24.0,
+                unit="semitones",
             ),
             "choke_fade_ms": ParameterSpec(
                 "choke_fade_ms", 4.0, min_value=0.5, max_value=None, unit="ms"
@@ -855,11 +1172,17 @@ class DrumKit(ExpressiveInstrumentMixin):
     def parameter_specs(self) -> dict[str, ParameterSpec]:
         specs = self.default_parameter_specs()
         specs["choke_fade_ms"] = ParameterSpec(
-            "choke_fade_ms", self.choke_fade_ms, min_value=0.5, max_value=None, unit="ms"
+            "choke_fade_ms",
+            self.choke_fade_ms,
+            min_value=0.5,
+            max_value=None,
+            unit="ms",
         )
         return specs
 
-    def to_preset(self, name: str | None = None, *, tags: list[str] | None = None) -> Preset:
+    def to_preset(
+        self, name: str | None = None, *, tags: list[str] | None = None
+    ) -> Preset:
         """Serialize this DrumKit to a lossless ``Preset`` preserving pads, velocity layers, and choke groups."""
         from vibewhl.core.presets import Preset, _fx_chain_to_specs
 
@@ -905,7 +1228,8 @@ class DrumKit(ExpressiveInstrumentMixin):
             pads=simple_pads,
             params={
                 "choke_groups": {
-                    str(k): [int(t) for t in v] for k, v in sorted(self.choke_groups.items())
+                    str(k): [int(t) for t in v]
+                    for k, v in sorted(self.choke_groups.items())
                 },
                 "choke_fade_ms": float(self.choke_fade_ms),
                 "pad_configs": pad_configs_data,
@@ -937,7 +1261,11 @@ class DrumKit(ExpressiveInstrumentMixin):
                     source: PadSource = str(layers_raw[0]["source"])
                 else:
                     source = [
-                        (int(ly.get("lovel", 0)), int(ly.get("hivel", 127)), str(ly["source"]))
+                        (
+                            int(ly.get("lovel", 0)),
+                            int(ly.get("hivel", 127)),
+                            str(ly["source"]),
+                        )
                         for ly in layers_raw
                     ]
                 fx_chain = None
@@ -969,7 +1297,9 @@ class DrumKit(ExpressiveInstrumentMixin):
             choke_fade_ms=choke_fade_ms,
         )
 
-    def set_choke_group(self, trigger_note: int, target_notes: Sequence[int]) -> DrumKit:
+    def set_choke_group(
+        self, trigger_note: int, target_notes: Sequence[int]
+    ) -> DrumKit:
         """Configure `trigger_note` to cleanly choke `target_notes` on hit."""
         self.choke_groups[int(trigger_note)] = [int(n) for n in target_notes]
         return self
@@ -1005,7 +1335,9 @@ class DrumKit(ExpressiveInstrumentMixin):
 
         if isinstance(source, DrumPad):
             if not source.layers:
-                raise ValueError(f"DrumPad for note {note_id} must have at least one layer.")
+                raise ValueError(
+                    f"DrumPad for note {note_id} must have at least one layer."
+                )
             if (
                 abs(float(gain_db)) > 1e-9
                 or abs(float(pan)) > 1e-9
@@ -1051,22 +1383,45 @@ class DrumKit(ExpressiveInstrumentMixin):
                     else:
                         raw = _resolve_pad_buffer(layer_src)
                         proc = _process_pad_buffer(
-                            raw, gain_db=gain_db, pan=pan, tune_semitones=tune_semitones, fx=fx
+                            raw,
+                            gain_db=gain_db,
+                            pan=pan,
+                            tune_semitones=tune_semitones,
+                            fx=fx,
                         )
-                        src_id = str(layer_src) if isinstance(layer_src, (str, Path)) else None
+                        src_id = (
+                            str(layer_src)
+                            if isinstance(layer_src, (str, Path))
+                            else None
+                        )
                         layers.append(
-                            DrumPadLayer(buffer=proc, lovel=int(lovel), hivel=int(hivel), source=src_id)
+                            DrumPadLayer(
+                                buffer=proc,
+                                lovel=int(lovel),
+                                hivel=int(hivel),
+                                source=src_id,
+                            )
                         )
                 else:
                     if _is_live_pad_source(item):
-                        layers.append(DrumPadLayer(buffer=None, lovel=0, hivel=127, generator=item))
+                        layers.append(
+                            DrumPadLayer(
+                                buffer=None, lovel=0, hivel=127, generator=item
+                            )
+                        )
                     else:
                         raw = _resolve_pad_buffer(item)
                         proc = _process_pad_buffer(
-                            raw, gain_db=gain_db, pan=pan, tune_semitones=tune_semitones, fx=fx
+                            raw,
+                            gain_db=gain_db,
+                            pan=pan,
+                            tune_semitones=tune_semitones,
+                            fx=fx,
                         )
                         src_id = str(item) if isinstance(item, (str, Path)) else None
-                        layers.append(DrumPadLayer(buffer=proc, lovel=0, hivel=127, source=src_id))
+                        layers.append(
+                            DrumPadLayer(buffer=proc, lovel=0, hivel=127, source=src_id)
+                        )
             pad_cfg = DrumPad(
                 layers=layers,
                 gain_db=float(gain_db),
@@ -1077,7 +1432,9 @@ class DrumKit(ExpressiveInstrumentMixin):
             )
         elif _is_live_pad_source(source):
             pad_cfg = DrumPad(
-                layers=[DrumPadLayer(buffer=None, lovel=0, hivel=127, generator=source)],
+                layers=[
+                    DrumPadLayer(buffer=None, lovel=0, hivel=127, generator=source)
+                ],
                 gain_db=float(gain_db),
                 pan=float(pan),
                 tune_semitones=float(tune_semitones),
@@ -1100,7 +1457,9 @@ class DrumKit(ExpressiveInstrumentMixin):
             )
 
         if not pad_cfg.layers:
-            raise ValueError(f"Pad configuration for note {note_id} must have at least one layer.")
+            raise ValueError(
+                f"Pad configuration for note {note_id} must have at least one layer."
+            )
         self._pad_configs[note_id] = pad_cfg
         self._lazy_default_pads.pop(note_id, None)
         return self
@@ -1108,7 +1467,9 @@ class DrumKit(ExpressiveInstrumentMixin):
     @property
     def pads(self) -> dict[int, AudioBuffer]:
         self._materialize_all_pads()
-        return {note_id: cfg.primary_buffer for note_id, cfg in self._pad_configs.items()}
+        return {
+            note_id: cfg.primary_buffer for note_id, cfg in self._pad_configs.items()
+        }
 
     @property
     def pad_configs(self) -> dict[int, DrumPad]:
@@ -1177,7 +1538,9 @@ class DrumKit(ExpressiveInstrumentMixin):
                 ch_pbs = [pb for pb in pitch_bends if int(pb.channel) == ch]
                 if ch_pbs:
                     curve = self._build_pitch_bend_curve(ch_pbs, tl, total_samples)
-                    pb_by_ch[ch] = curve if float(np.max(np.abs(curve))) > 1e-4 else None
+                    pb_by_ch[ch] = (
+                        curve if float(np.max(np.abs(curve))) > 1e-4 else None
+                    )
                 else:
                     pb_by_ch[ch] = None
 
@@ -1204,7 +1567,9 @@ class DrumKit(ExpressiveInstrumentMixin):
         # Active hits that may still be choked: list of [midi_note, bus_name, start_idx, seg_copy]
         scheduled: list[list[Any]] = []
         base_fade_ms = (
-            float(np.mean(choke_fade_auto)) if choke_fade_auto is not None else self.choke_fade_ms
+            float(np.mean(choke_fade_auto))
+            if choke_fade_auto is not None
+            else self.choke_fade_ms
         )
         fade_n = max(8, round((base_fade_ms / 1000.0) * SAMPLE_RATE))
 
@@ -1222,7 +1587,9 @@ class DrumKit(ExpressiveInstrumentMixin):
                     h_start = hit[2]
                     h_seg = hit[3]
                     if h_start + h_seg.shape[1] <= start_idx:
-                        _get_bus_arr(h_bus)[:, h_start : h_start + h_seg.shape[1]] += h_seg
+                        _get_bus_arr(h_bus)[:, h_start : h_start + h_seg.shape[1]] += (
+                            h_seg
+                        )
                     else:
                         still_active.append(hit)
                 scheduled = still_active
@@ -1240,11 +1607,15 @@ class DrumKit(ExpressiveInstrumentMixin):
                             rem = h_seg.shape[1] - cut_offset
                             f_len = min(fade_n, rem)
                             if f_len > 0:
-                                ramp = (
-                                    0.5
-                                    * (1.0 + np.cos(np.linspace(0.0, np.pi, f_len, dtype=np.float32)))
+                                ramp = 0.5 * (
+                                    1.0
+                                    + np.cos(
+                                        np.linspace(0.0, np.pi, f_len, dtype=np.float32)
+                                    )
                                 )
-                                h_seg[:, cut_offset : cut_offset + f_len] *= ramp[np.newaxis, :]
+                                h_seg[:, cut_offset : cut_offset + f_len] *= ramp[
+                                    np.newaxis, :
+                                ]
                             if cut_offset + f_len < h_seg.shape[1]:
                                 hit[3] = h_seg[:, : cut_offset + f_len]
 
@@ -1261,7 +1632,9 @@ class DrumKit(ExpressiveInstrumentMixin):
             rr_key = (pitch, matching_indices)
             rr_idx = rr_counter.get(rr_key, 0)
             rr_counter[rr_key] = rr_idx + 1
-            chosen_layer = pad_cfg.layers[matching_indices[rr_idx % len(matching_indices)]]
+            chosen_layer = pad_cfg.layers[
+                matching_indices[rr_idx % len(matching_indices)]
+            ]
 
             if chosen_layer.is_live:
                 pad_buf, handles_velocity = _render_live_pad_hit(
@@ -1277,20 +1650,29 @@ class DrumKit(ExpressiveInstrumentMixin):
             if max_len <= 0:
                 continue
 
-            tuning_semis = self._resolve_semitone_offset(pitch, pitch, note.fine_pitch_cents, tuning)
+            tuning_semis = self._resolve_semitone_offset(
+                pitch, pitch, note.fine_pitch_cents, tuning
+            )
             pb_curve = pb_by_ch.get(int(note.channel))
             has_pitch_mod = (
-                abs(tuning_semis) > 1e-4 or pb_curve is not None or pitch_auto is not None
+                abs(tuning_semis) > 1e-4
+                or pb_curve is not None
+                or pitch_auto is not None
             )
 
             if has_pitch_mod:
-                need_len = min(total_samples - start_idx, max(pad_buf.num_samples, max_len))
+                need_len = min(
+                    total_samples - start_idx, max(pad_buf.num_samples, max_len)
+                )
                 shift_curve = np.full(need_len, tuning_semis, dtype=np.float32)
                 if pb_curve is not None:
                     shift_curve += pb_curve[start_idx : start_idx + need_len]
                 if pitch_auto is not None:
                     shift_curve += pitch_auto[start_idx : start_idx + need_len]
-                seg = self._apply_pitch_bend_resample(pad_buf.data, shift_curve, need_len) * vel_gain
+                seg = (
+                    self._apply_pitch_bend_resample(pad_buf.data, shift_curve, need_len)
+                    * vel_gain
+                )
                 seg_len = seg.shape[1]
             else:
                 seg_len = max_len
@@ -1340,13 +1722,20 @@ class DrumKit(ExpressiveInstrumentMixin):
         *,
         timeline: Timeline | None = None,
         duration_beats: Annotated[
-            float | None, Param(min=0.0, unit="beats", description="Optional render length in beats")
+            float | None,
+            Param(min=0.0, unit="beats", description="Optional render length in beats"),
         ] = None,
         duration_seconds: Annotated[
-            float | None, Param(min=0.0, unit="s", description="Optional render length in seconds")
+            float | None,
+            Param(min=0.0, unit="s", description="Optional render length in seconds"),
         ] = None,
         tail_seconds: Annotated[
-            float, Param(min=0.0, unit="s", description="Extra decay tail appended after the last note")
+            float,
+            Param(
+                min=0.0,
+                unit="s",
+                description="Extra decay tail appended after the last note",
+            ),
         ] = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
@@ -1374,13 +1763,20 @@ class DrumKit(ExpressiveInstrumentMixin):
         *,
         timeline: Timeline | None = None,
         duration_beats: Annotated[
-            float | None, Param(min=0.0, unit="beats", description="Optional render length in beats")
+            float | None,
+            Param(min=0.0, unit="beats", description="Optional render length in beats"),
         ] = None,
         duration_seconds: Annotated[
-            float | None, Param(min=0.0, unit="s", description="Optional render length in seconds")
+            float | None,
+            Param(min=0.0, unit="s", description="Optional render length in seconds"),
         ] = None,
         tail_seconds: Annotated[
-            float, Param(min=0.0, unit="s", description="Extra decay tail appended after the last note")
+            float,
+            Param(
+                min=0.0,
+                unit="s",
+                description="Extra decay tail appended after the last note",
+            ),
         ] = 0.0,
         default_bus: str = "drums",
         per_pad: bool = False,

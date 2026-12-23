@@ -33,7 +33,9 @@ def _validate_crossovers(crossovers: Sequence[float]) -> list[float]:
     """Validate strictly ascending crossover frequencies inside (20.0, 20000.0) Hz."""
     freqs = [float(f) for f in crossovers]
     if not freqs:
-        raise ValueError("crossovers must contain at least one frequency in (20.0, 20000.0) Hz")
+        raise ValueError(
+            "crossovers must contain at least one frequency in (20.0, 20000.0) Hz"
+        )
     for f in freqs:
         if not np.isfinite(f) or not (_MIN_CROSSOVER_HZ < f < _MAX_CROSSOVER_HZ):
             raise ValueError(
@@ -139,7 +141,8 @@ class FrequencySplitFX:
     def __init__(
         self,
         crossovers: Sequence[float],
-        chains: Sequence[FXChain | Callable[[AudioBuffer], AudioBuffer] | None] | None = None,
+        chains: Sequence[FXChain | Callable[[AudioBuffer], AudioBuffer] | None]
+        | None = None,
         *,
         weights: Sequence[float] | None = None,
         mutes: Sequence[bool] | None = None,
@@ -204,7 +207,9 @@ class FrequencySplitFX:
         n = buf.num_samples
         dry = buf.data.astype(np.float64)
         if self.linear_phase:
-            bands = _split_linear_phase_bands(dry, self.crossovers, width_oct=self.width_oct)
+            bands = _split_linear_phase_bands(
+                dry, self.crossovers, width_oct=self.width_oct
+            )
         else:
             bands = _split_lr4_bands(dry, self.crossovers)
 
@@ -312,7 +317,9 @@ def _build_eq_processor(
     if hp_hz is not None and float(hp_hz) > 0.0:
         plugins.append(HighpassFilter(cutoff_frequency_hz=float(hp_hz)))
     if abs(float(low_db)) > 1e-6:
-        plugins.append(LowShelfFilter(cutoff_frequency_hz=float(low_hz), gain_db=float(low_db)))
+        plugins.append(
+            LowShelfFilter(cutoff_frequency_hz=float(low_hz), gain_db=float(low_db))
+        )
     if abs(float(peak_db)) > 1e-6:
         plugins.append(
             PeakFilter(
@@ -420,7 +427,9 @@ def haas_delay(
         raise ValueError(f"haas_delay delay_ms must be in [0.1, 40.0], got {delay_ms}")
     ch_norm = str(channel).lower()
     if ch_norm not in ("left", "right"):
-        raise ValueError(f"haas_delay channel must be 'left' or 'right', got {channel!r}")
+        raise ValueError(
+            f"haas_delay channel must be 'left' or 'right', got {channel!r}"
+        )
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
 
@@ -434,7 +443,9 @@ def haas_delay(
     ch_idx = 0 if ch_norm == "left" else 1
     delay_samples = d_ms * (float(SAMPLE_RATE) / 1000.0)
     sample_grid = np.arange(n, dtype=np.float64)
-    wet[ch_idx] = np.interp(sample_grid - delay_samples, sample_grid, dry[ch_idx], left=0.0, right=0.0)
+    wet[ch_idx] = np.interp(
+        sample_grid - delay_samples, sample_grid, dry[ch_idx], left=0.0, right=0.0
+    )
 
     if mix_clamped < 1.0:
         out = (1.0 - mix_clamped) * dry + mix_clamped * wet

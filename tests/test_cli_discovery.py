@@ -29,7 +29,11 @@ _PEDALBOARD_EFFECTS = (
 def test_every_effect_catalog_entry_has_non_empty_description() -> None:
     effects = effect_catalog()
     assert effects, "effect_catalog() should not be empty"
-    blank = [name for name, entry in effects.items() if not (entry.get("description") or "").strip()]
+    blank = [
+        name
+        for name, entry in effects.items()
+        if not (entry.get("description") or "").strip()
+    ]
     assert blank == [], f"Effects missing descriptions: {blank}"
     for name in _PEDALBOARD_EFFECTS:
         assert name in effects
@@ -73,7 +77,12 @@ def test_cli_sounds_query_filters_all_families() -> None:
     runner = CliRunner()
     res = runner.invoke(app, ["sounds", "--query", "supersaw"])
     assert res.exit_code == 0, res.output
-    for synth_name in ("supersaw", "hyper_supersaw", "kawaii_supersaw", "lynx_supersaw"):
+    for synth_name in (
+        "supersaw",
+        "hyper_supersaw",
+        "kawaii_supersaw",
+        "lynx_supersaw",
+    ):
         assert synth_name in res.output
     assert "instruments/supersaw_lead" in res.output
     assert "Synths (4):" in res.output
@@ -85,7 +94,9 @@ def test_cli_sounds_query_filters_all_families() -> None:
 def test_cli_sounds_categories_and_invalid_category() -> None:
     runner = CliRunner()
 
-    res_synths = runner.invoke(app, ["sounds", "--category", "synths", "--query", "supersaw"])
+    res_synths = runner.invoke(
+        app, ["sounds", "--category", "synths", "--query", "supersaw"]
+    )
     assert res_synths.exit_code == 0, res_synths.output
     assert "Synths (4):" in res_synths.output
     assert "Sample matches" not in res_synths.output
@@ -102,7 +113,11 @@ def test_cli_sounds_categories_and_invalid_category() -> None:
 
     res_bad = runner.invoke(app, ["sounds", "--category", "nonexistent"])
     assert res_bad.exit_code == 2
-    err_text = res_bad.stderr if hasattr(res_bad, "stderr") and res_bad.stderr else res_bad.output
+    err_text = (
+        res_bad.stderr
+        if hasattr(res_bad, "stderr") and res_bad.stderr
+        else res_bad.output
+    )
     assert "nonexistent" in err_text
     assert "synths" in err_text
     assert "kits" in err_text
@@ -131,7 +146,12 @@ def test_cli_sounds_default_and_json() -> None:
     res_q_json = runner.invoke(app, ["sounds", "--query", "supersaw", "--json"])
     assert res_q_json.exit_code == 0, res_q_json.output
     q_data = json.loads(res_q_json.output)
-    assert set(q_data["synths"]) == {"supersaw", "hyper_supersaw", "kawaii_supersaw", "lynx_supersaw"}
+    assert set(q_data["synths"]) == {
+        "supersaw",
+        "hyper_supersaw",
+        "kawaii_supersaw",
+        "lynx_supersaw",
+    }
     assert any(s["id"] == "instruments/supersaw_lead" for s in q_data["samples"])
 
 
@@ -139,14 +159,18 @@ def test_cli_banks_filters_json_and_errors(tmp_path: Path) -> None:
     runner = CliRunner()
 
     # --kind sf2
-    res_sf2 = runner.invoke(app, ["banks", "--dir", str(tmp_path), "--kind", "sf2", "--json"])
+    res_sf2 = runner.invoke(
+        app, ["banks", "--dir", str(tmp_path), "--kind", "sf2", "--json"]
+    )
     assert res_sf2.exit_code == 0, res_sf2.output
     sf2_data = json.loads(res_sf2.output)
     assert sf2_data
     assert all(k.startswith("sf2:") for k in sf2_data)
 
     # --kind sfz excludes starter-sfz
-    res_sfz = runner.invoke(app, ["banks", "--dir", str(tmp_path), "--kind", "sfz", "--json"])
+    res_sfz = runner.invoke(
+        app, ["banks", "--dir", str(tmp_path), "--kind", "sfz", "--json"]
+    )
     assert res_sfz.exit_code == 0, res_sfz.output
     sfz_data = json.loads(res_sfz.output)
     assert sfz_data
@@ -155,29 +179,48 @@ def test_cli_banks_filters_json_and_errors(tmp_path: Path) -> None:
     # --kind starter-sfz --ready-only
     res_starter = runner.invoke(
         app,
-        ["banks", "--dir", str(tmp_path), "--kind", "starter-sfz", "--ready-only", "--json"],
+        [
+            "banks",
+            "--dir",
+            str(tmp_path),
+            "--kind",
+            "starter-sfz",
+            "--ready-only",
+            "--json",
+        ],
     )
     assert res_starter.exit_code == 0, res_starter.output
     starter_data = json.loads(res_starter.output)
     assert starter_data
-    assert all(k.startswith("starter-sfz:") and v["cached"] is True for k, v in starter_data.items())
+    assert all(
+        k.startswith("starter-sfz:") and v["cached"] is True
+        for k, v in starter_data.items()
+    )
 
     # --query piano
-    res_piano = runner.invoke(app, ["banks", "--dir", str(tmp_path), "--query", "piano", "--json"])
+    res_piano = runner.invoke(
+        app, ["banks", "--dir", str(tmp_path), "--query", "piano", "--json"]
+    )
     assert res_piano.exit_code == 0, res_piano.output
     piano_data = json.loads(res_piano.output)
     assert piano_data
     assert all("piano" in f"{k} {json.dumps(v)}".lower() for k, v in piano_data.items())
 
     # --ready-only with downloadable sf2 in empty dir -> 0 matches
-    res_empty = runner.invoke(app, ["banks", "--dir", str(tmp_path), "--kind", "sf2", "--ready-only"])
+    res_empty = runner.invoke(
+        app, ["banks", "--dir", str(tmp_path), "--kind", "sf2", "--ready-only"]
+    )
     assert res_empty.exit_code == 0, res_empty.output
     assert "0 matches" in res_empty.output
 
     # Invalid --kind
     res_bad = runner.invoke(app, ["banks", "--dir", str(tmp_path), "--kind", "unknown"])
     assert res_bad.exit_code == 2
-    err_text = res_bad.stderr if hasattr(res_bad, "stderr") and res_bad.stderr else res_bad.output
+    err_text = (
+        res_bad.stderr
+        if hasattr(res_bad, "stderr") and res_bad.stderr
+        else res_bad.output
+    )
     assert "unknown" in err_text
     for valid_kind in ("starter-sfz", "sf2", "sfz", "ir"):
         assert valid_kind in err_text

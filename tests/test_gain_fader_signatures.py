@@ -16,7 +16,9 @@ from vibewhl.core.session import SendRoute, Session
 from vibewhl.fx.chain import FXChain
 
 
-def _sine_buffer(freq: float = 220.0, seconds: float = 0.5, amp: float = 0.5) -> AudioBuffer:
+def _sine_buffer(
+    freq: float = 220.0, seconds: float = 0.5, amp: float = 0.5
+) -> AudioBuffer:
     n = round(seconds * SAMPLE_RATE)
     t = np.arange(n, dtype=np.float32) / float(SAMPLE_RATE)
     wave = (amp * np.sin(2.0 * np.pi * freq * t)).astype(np.float32)
@@ -32,13 +34,17 @@ def _rms(buf: AudioBuffer) -> float:
 # ---------------------------------------------------------------------------
 
 
-def test_track_and_bus_gain_and_fader_parity_through_nonlinear_fx(tmp_path: Path) -> None:
+def test_track_and_bus_gain_and_fader_parity_through_nonlinear_fx(
+    tmp_path: Path,
+) -> None:
     """220 Hz sine through 24 dB distortion: Track and Bus match for both trim_db and fader_db."""
     sine = _sine_buffer(220.0, seconds=0.5, amp=0.5)
 
     # Track pre-FX trim_db=-12.0
     s_track_pre = Session(bpm=120.0, bars=0.25)
-    s_track_pre.add_track("t", sine, trim_db=-12.0, fx=FXChain().distortion(drive_db=24.0))
+    s_track_pre.add_track(
+        "t", sine, trim_db=-12.0, fx=FXChain().distortion(drive_db=24.0)
+    )
     b_track_pre = s_track_pre.render(tmp_path / "track_pre", target_lufs=-14.0)
 
     # Bus pre-FX trim_db=-12.0
@@ -53,7 +59,9 @@ def test_track_and_bus_gain_and_fader_parity_through_nonlinear_fx(tmp_path: Path
 
     # Track post-FX fader_db=-12.0
     s_track_post = Session(bpm=120.0, bars=0.25)
-    s_track_post.add_track("t", sine, fader_db=-12.0, fx=FXChain().distortion(drive_db=24.0))
+    s_track_post.add_track(
+        "t", sine, fader_db=-12.0, fx=FXChain().distortion(drive_db=24.0)
+    )
     b_track_post = s_track_post.render(tmp_path / "track_post", target_lufs=-14.0)
 
     # Bus post-FX fader_db=-12.0
@@ -123,12 +131,32 @@ def test_volume_targets_resolve_to_fader_db_on_tracks_and_buses() -> None:
     sess.add_track("lead", _sine_buffer())
 
     for alias in ("volume", "volume_db", "level", "fader", "fader_db"):
-        assert sess._resolve_target(f"lead.{alias}") == ("track", "lead", "fader_db", None)
-        assert sess._resolve_target(f"bus:sub.{alias}") == ("bus", "sub", "fader_db", None)
+        assert sess._resolve_target(f"lead.{alias}") == (
+            "track",
+            "lead",
+            "fader_db",
+            None,
+        )
+        assert sess._resolve_target(f"bus:sub.{alias}") == (
+            "bus",
+            "sub",
+            "fader_db",
+            None,
+        )
 
     for alias in ("gain", "gain_db"):
-        assert sess._resolve_target(f"lead.{alias}") == ("track", "lead", "gain_db", None)
-        assert sess._resolve_target(f"bus:sub.{alias}") == ("bus", "sub", "gain_db", None)
+        assert sess._resolve_target(f"lead.{alias}") == (
+            "track",
+            "lead",
+            "gain_db",
+            None,
+        )
+        assert sess._resolve_target(f"bus:sub.{alias}") == (
+            "bus",
+            "sub",
+            "gain_db",
+            None,
+        )
 
 
 def test_volume_modulation_matches_automation_clip_post_fx(tmp_path: Path) -> None:
@@ -145,7 +173,10 @@ def test_volume_modulation_matches_automation_clip_post_fx(tmp_path: Path) -> No
     # Session 2: AutomationClip(target="volume", lane=lane)
     s_clip = Session(bpm=120.0, bars=0.25)
     s_clip.add_track("t", sine, fx=FXChain().distortion(drive_db=24.0))
-    s_clip.add_clip("t", AutomationClip(lane=lane, target="volume", start_beat=0.0, length_beats=1.0))
+    s_clip.add_clip(
+        "t",
+        AutomationClip(lane=lane, target="volume", start_beat=0.0, length_beats=1.0),
+    )
     b_clip = s_clip.render(tmp_path / "clip_vol", target_lufs=-14.0)
 
     # Session 3: Bus modulation on "bus:sub.volume"

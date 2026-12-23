@@ -23,7 +23,9 @@ from vibewhl.theory.groove import GrooveTemplate
 from vibewhl.theory.tuning import TuningSystem
 
 
-def _dominant_freq_hz(buf: AudioBuffer, start_sec: float = 0.05, end_sec: float = 0.45) -> float:
+def _dominant_freq_hz(
+    buf: AudioBuffer, start_sec: float = 0.05, end_sec: float = 0.45
+) -> float:
     s0 = int(start_sec * SAMPLE_RATE)
     s1 = min(buf.num_samples, int(end_sec * SAMPLE_RATE))
     seg = buf.data[0, s0:s1].astype(np.float64)
@@ -405,6 +407,4 @@ def test_create_studio_session_forwards_meter_map_and_tuning() -> None:
     assert [
         {"bar": c["bar"], "numerator": c["numerator"], "denominator": c["denominator"]}
         for c in sess.inspect()["meter_map"]["changes"]
-    ] == [
-        {"bar": 0, "numerator": 7, "denominator": 8}
-    ]
+    ] == [{"bar": 0, "numerator": 7, "denominator": 8}]

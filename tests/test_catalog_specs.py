@@ -20,7 +20,9 @@ def test_catalogs_are_json_serializable_deterministic_and_zero_faust_compile(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def _forbid_render_engine(*args, **kwargs):
-        raise AssertionError("Catalog generation must not invoke dawdreamer.RenderEngine")
+        raise AssertionError(
+            "Catalog generation must not invoke dawdreamer.RenderEngine"
+        )
 
     monkeypatch.setattr(daw, "RenderEngine", _forbid_render_engine)
 
@@ -136,7 +138,9 @@ def test_effect_catalog_descriptions_ranges_no_duplication_and_subsystems() -> N
     # Zero empty descriptions and zero duplicated render_parameters across the catalog.
     for name, entry in ec.items():
         assert entry["description"].strip(), f"{name} has empty description"
-        assert entry["render_parameters"] == [], f"{name} should not duplicate parameters into render_parameters"
+        assert entry["render_parameters"] == [], (
+            f"{name} should not duplicate parameters into render_parameters"
+        )
 
     # Omitted public subsystems registered
     for name in (
@@ -195,7 +199,9 @@ def test_static_faust_parser_parity_with_dawdreamer_all_presets() -> None:
         assert set(static) == set(compiled), f"Synth preset '{preset}' keys mismatch"
         for param_name, spec in static.items():
             for field in ("default", "min", "max", "step"):
-                assert spec[field] == pytest.approx(compiled[param_name][field], rel=1e-5, abs=1e-5)
+                assert spec[field] == pytest.approx(
+                    compiled[param_name][field], rel=1e-5, abs=1e-5
+                )
 
     for preset in sorted(SFX_PRESETS):
         compiled = SFX.parameter_specs(preset)
@@ -203,7 +209,9 @@ def test_static_faust_parser_parity_with_dawdreamer_all_presets() -> None:
         assert set(static) == set(compiled), f"SFX preset '{preset}' keys mismatch"
         for param_name, spec in static.items():
             for field in ("default", "min", "max", "step"):
-                assert spec[field] == pytest.approx(compiled[param_name][field], rel=1e-5, abs=1e-5)
+                assert spec[field] == pytest.approx(
+                    compiled[param_name][field], rel=1e-5, abs=1e-5
+                )
 
 
 def test_synth_and_sfx_parameter_specs_custom_dsp_and_backward_compat() -> None:

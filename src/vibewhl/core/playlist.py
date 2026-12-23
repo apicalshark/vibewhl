@@ -818,7 +818,8 @@ def clip_summary(clip: Clip, timeline: Timeline | None = None) -> dict[str, Any]
                 "groove_amount": float(clip.groove_amount),
                 "groove_quantize": float(clip.groove_quantize),
                 "midi_fx_stages": [
-                    st.name for st in (clip.midi_fx.stages if clip.midi_fx is not None else [])
+                    st.name
+                    for st in (clip.midi_fx.stages if clip.midi_fx is not None else [])
                 ],
             }
         )

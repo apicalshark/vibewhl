@@ -160,9 +160,7 @@ def test_render_preview_preroll_preserves_reverb_tail_and_sidechain() -> None:
         release_ms=200.0,
     )
 
-    sc_with = sc_session.render_preview(
-        bars=(2, 3), tracks=["bass"], preroll_beats=4.0
-    )
+    sc_with = sc_session.render_preview(bars=(2, 3), tracks=["bass"], preroll_beats=4.0)
     sc_without = sc_session.render_preview(
         bars=(2, 3), tracks=["bass"], preroll_beats=0.0
     )
@@ -403,16 +401,33 @@ def test_render_preview_64_bar_4_track_performance() -> None:
         base = bar * 4.0
         for beat in range(4):
             drum_notes.append(
-                NoteEvent(pitch=36, start_beat=base + beat, duration_beats=0.5, velocity=110)
+                NoteEvent(
+                    pitch=36, start_beat=base + beat, duration_beats=0.5, velocity=110
+                )
             )
         bass_notes.append(
-            NoteEvent(pitch=36 + (bar % 4) * 2, start_beat=base, duration_beats=3.5, velocity=100)
+            NoteEvent(
+                pitch=36 + (bar % 4) * 2,
+                start_beat=base,
+                duration_beats=3.5,
+                velocity=100,
+            )
         )
         pad_notes.append(
-            NoteEvent(pitch=60 + (bar % 4) * 2, start_beat=base, duration_beats=3.8, velocity=80)
+            NoteEvent(
+                pitch=60 + (bar % 4) * 2,
+                start_beat=base,
+                duration_beats=3.8,
+                velocity=80,
+            )
         )
         lead_notes.append(
-            NoteEvent(pitch=72 + (bar % 7), start_beat=base + 0.5, duration_beats=1.0, velocity=95)
+            NoteEvent(
+                pitch=72 + (bar % 7),
+                start_beat=base + 0.5,
+                duration_beats=1.0,
+                velocity=95,
+            )
         )
 
     session.add_aux(

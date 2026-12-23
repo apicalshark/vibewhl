@@ -60,7 +60,9 @@ class _RecordingInstrument:
         t = np.arange(n_samples, dtype=np.float32) / float(SAMPLE_RATE)
         for n in notes:
             start = tl.beats_to_samples(float(n.start_beat))
-            end = min(n_samples, tl.beats_to_samples(float(n.start_beat + n.duration_beats)))
+            end = min(
+                n_samples, tl.beats_to_samples(float(n.start_beat + n.duration_beats))
+            )
             if end <= start or start >= n_samples:
                 continue
             freq = 440.0 * (2.0 ** ((float(n.pitch) - 69.0) / 12.0))
@@ -85,46 +87,88 @@ def test_builtin_arpeggiator_modes_and_octaves() -> None:
         NoteEvent(pitch=64, start_beat=0.0, duration_beats=1.0, velocity=95),
         NoteEvent(pitch=67, start_beat=0.0, duration_beats=1.0, velocity=90),
     ]
-    up = MidiFXChain().arpeggiator(rate_beats=0.25, mode="up", octaves=1).process_notes(chord)
+    up = (
+        MidiFXChain()
+        .arpeggiator(rate_beats=0.25, mode="up", octaves=1)
+        .process_notes(chord)
+    )
     assert [n.pitch for n in up] == [60, 64, 67, 60]
     assert [n.start_beat for n in up] == pytest.approx([0.0, 0.25, 0.5, 0.75])
 
-    down = MidiFXChain().arp(rate_beats=0.25, mode="down", octaves=1).process_notes(chord)
+    down = (
+        MidiFXChain().arp(rate_beats=0.25, mode="down", octaves=1).process_notes(chord)
+    )
     assert [n.pitch for n in down] == [67, 64, 60, 67]
 
-    up_down = MidiFXChain().arpeggiator(rate_beats=0.25, mode="up_down", octaves=1).process_notes(chord)
+    up_down = (
+        MidiFXChain()
+        .arpeggiator(rate_beats=0.25, mode="up_down", octaves=1)
+        .process_notes(chord)
+    )
     assert [n.pitch for n in up_down] == [60, 64, 67, 64]
 
-    two_oct = MidiFXChain().arpeggiator(rate_beats=0.125, mode="up", octaves=2).process_notes(chord)
+    two_oct = (
+        MidiFXChain()
+        .arpeggiator(rate_beats=0.125, mode="up", octaves=2)
+        .process_notes(chord)
+    )
     assert [n.pitch for n in two_oct[:6]] == [60, 64, 67, 72, 76, 79]
 
-    rand_a = MidiFXChain(seed=99).arpeggiator(rate_beats=0.25, mode="random").process_notes(chord)
-    rand_b = MidiFXChain(seed=99).arpeggiator(rate_beats=0.25, mode="random").process_notes(chord)
+    rand_a = (
+        MidiFXChain(seed=99)
+        .arpeggiator(rate_beats=0.25, mode="random")
+        .process_notes(chord)
+    )
+    rand_b = (
+        MidiFXChain(seed=99)
+        .arpeggiator(rate_beats=0.25, mode="random")
+        .process_notes(chord)
+    )
     assert rand_a == rand_b
 
 
-def test_builtin_chord_generator_scale_velocity_length_probability_chop_flam_humanize() -> None:
+def test_builtin_chord_generator_scale_velocity_length_probability_chop_flam_humanize() -> (
+    None
+):
     base = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100)]
 
     # Chord generator by quality & pitch clamping near 127
-    chords = MidiFXChain().chord_generator(quality="min7", velocity_scale=0.8).process_notes(base)
+    chords = (
+        MidiFXChain()
+        .chord_generator(quality="min7", velocity_scale=0.8)
+        .process_notes(base)
+    )
     assert [n.pitch for n in chords] == [60, 63, 67, 70]
     assert chords[0].velocity == 100
     assert all(n.velocity == 80 for n in chords[1:])
 
     high = [NoteEvent(pitch=125, start_beat=0.0, duration_beats=1.0, velocity=120)]
-    clamped_chords = MidiFXChain().chord_generator(intervals=(0, 4, 7)).process_notes(high)
+    clamped_chords = (
+        MidiFXChain().chord_generator(intervals=(0, 4, 7)).process_notes(high)
+    )
     assert all(0 <= n.pitch <= 127 for n in clamped_chords)
     assert clamped_chords[-1].pitch == 127
 
     # Scale quantizer
     chromatic = [
-        NoteEvent(pitch=61, start_beat=0.0, duration_beats=0.5, velocity=90),  # C# -> C (nearest/down) or D (up)
-        NoteEvent(pitch=66, start_beat=0.5, duration_beats=0.5, velocity=90),  # F# -> F (nearest/down) or G (up)
+        NoteEvent(
+            pitch=61, start_beat=0.0, duration_beats=0.5, velocity=90
+        ),  # C# -> C (nearest/down) or D (up)
+        NoteEvent(
+            pitch=66, start_beat=0.5, duration_beats=0.5, velocity=90
+        ),  # F# -> F (nearest/down) or G (up)
     ]
-    q_nearest = MidiFXChain().scale_quantizer(key="C", mode="major", direction="nearest").process_notes(chromatic)
+    q_nearest = (
+        MidiFXChain()
+        .scale_quantizer(key="C", mode="major", direction="nearest")
+        .process_notes(chromatic)
+    )
     assert [n.pitch for n in q_nearest] == [60, 65]
-    q_up = MidiFXChain().scale_quantizer(key=Key("C", "major"), direction="up").process_notes(chromatic)
+    q_up = (
+        MidiFXChain()
+        .scale_quantizer(key=Key("C", "major"), direction="up")
+        .process_notes(chromatic)
+    )
     assert [n.pitch for n in q_up] == [62, 67]
 
     # Velocity processor clamping 1..127
@@ -144,22 +188,46 @@ def test_builtin_chord_generator_scale_velocity_length_probability_chop_flam_hum
     assert dropped_zero == []
 
     # Random probability determinism and 0/1 bounds
-    many = [NoteEvent(pitch=60 + (i % 12), start_beat=i * 0.25, duration_beats=0.2, velocity=100) for i in range(16)]
-    assert MidiFXChain().random_probability(probability=0.0, seed=1).process_notes(many) == []
-    p1 = MidiFXChain().random_probability(probability=0.5, velocity_jitter=10, pitch_offsets=(0, 12), seed=123).process_notes(many)
-    p2 = MidiFXChain().random_probability(probability=0.5, velocity_jitter=10, pitch_offsets=(0, 12), seed=123).process_notes(many)
+    many = [
+        NoteEvent(
+            pitch=60 + (i % 12), start_beat=i * 0.25, duration_beats=0.2, velocity=100
+        )
+        for i in range(16)
+    ]
+    assert (
+        MidiFXChain().random_probability(probability=0.0, seed=1).process_notes(many)
+        == []
+    )
+    p1 = (
+        MidiFXChain()
+        .random_probability(
+            probability=0.5, velocity_jitter=10, pitch_offsets=(0, 12), seed=123
+        )
+        .process_notes(many)
+    )
+    p2 = (
+        MidiFXChain()
+        .random_probability(
+            probability=0.5, velocity_jitter=10, pitch_offsets=(0, 12), seed=123
+        )
+        .process_notes(many)
+    )
     assert p1 == p2
     assert 0 < len(p1) < len(many)
     assert all(0 <= n.pitch <= 127 and 1 <= n.velocity <= 127 for n in p1)
 
     # Reuse of workflow chop_notes / flam_notes / humanize_notes
-    assert MidiFXChain().note_chop(step_beats=0.25, gate=0.8).process_notes(base) == chop_notes(
-        base, step_beats=0.25, gate=0.8
-    )
-    assert MidiFXChain().note_flam(offset_beats=0.05, grace_velocity_scale=0.6).process_notes(base) == flam_notes(
+    assert MidiFXChain().note_chop(step_beats=0.25, gate=0.8).process_notes(
+        base
+    ) == chop_notes(base, step_beats=0.25, gate=0.8)
+    assert MidiFXChain().note_flam(
+        offset_beats=0.05, grace_velocity_scale=0.6
+    ).process_notes(base) == flam_notes(
         base, offset_beats=0.05, grace_velocity_scale=0.6
     )
-    assert MidiFXChain().humanizer(timing_beats=0.01, velocity_range=6, seed=7).process_notes(base) == humanize_notes(
+    assert MidiFXChain().humanizer(
+        timing_beats=0.01, velocity_range=6, seed=7
+    ).process_notes(base) == humanize_notes(
         base, timing_beats=0.01, velocity_range=6, seed=7
     )
 
@@ -206,7 +274,10 @@ def test_cc_and_pitch_bend_preserved_through_all_builtin_stages() -> None:
         NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100),
         NoteEvent(pitch=63, start_beat=0.0, duration_beats=1.0, velocity=95),
     ]
-    cc = [CCEvent(controller=64, value=127, beat=0.0), CCEvent(controller=11, value=90, beat=0.5)]
+    cc = [
+        CCEvent(controller=64, value=127, beat=0.0),
+        CCEvent(controller=11, value=90, beat=0.5),
+    ]
     bends = [PitchBendEvent(semitones=1.5, beat=0.25)]
 
     chain = (
@@ -240,10 +311,18 @@ def test_custom_stage_callable_sanitization_and_non_mutation() -> None:
         # Deliberately attempt in-place mutation and return out-of-range + zero-duration notes.
         notes[0].pitch = 200
         return [
-            notes[0].model_copy(update={"pitch": 150, "velocity": 0, "duration_beats": 0.5}),
-            notes[0].model_copy(update={"pitch": -10, "velocity": 200, "duration_beats": 0.25}),
-            notes[0].model_copy(update={"pitch": 64, "velocity": 90, "duration_beats": 0.0}),
-            notes[0].model_copy(update={"pitch": 65, "velocity": 90, "duration_beats": -0.5}),
+            notes[0].model_copy(
+                update={"pitch": 150, "velocity": 0, "duration_beats": 0.5}
+            ),
+            notes[0].model_copy(
+                update={"pitch": -10, "velocity": 200, "duration_beats": 0.25}
+            ),
+            notes[0].model_copy(
+                update={"pitch": 64, "velocity": 90, "duration_beats": 0.0}
+            ),
+            notes[0].model_copy(
+                update={"pitch": 65, "velocity": 90, "duration_beats": -0.5}
+            ),
         ]
 
     chain = MidiFXChain().add_stage(unruly_custom, name="custom")
@@ -259,7 +338,9 @@ def test_custom_stage_callable_sanitization_and_non_mutation() -> None:
     assert [(n.pitch, n.velocity) for n in out_notes] == [(0, 127), (127, 1)]
 
 
-def test_session_clip_then_track_ordering_non_destructive_and_deterministic(tmp_path: Path) -> None:
+def test_session_clip_then_track_ordering_non_destructive_and_deterministic(
+    tmp_path: Path,
+) -> None:
     shared_pattern = Pattern(
         notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=2.0, velocity=80)],
         cc_events=[CCEvent(controller=11, value=100, beat=0.0)],
@@ -269,7 +350,11 @@ def test_session_clip_then_track_ordering_non_destructive_and_deterministic(tmp_
     pattern_before = [n.model_copy(deep=True) for n in shared_pattern.notes]
 
     # Clip 1 has a chord generator + velocity boost; Clip 2 reuses shared_pattern untouched
-    clip_fx = MidiFXChain(seed=11).chord_generator(intervals=(0, 4, 7)).velocity_processor(offset=20)
+    clip_fx = (
+        MidiFXChain(seed=11)
+        .chord_generator(intervals=(0, 4, 7))
+        .velocity_processor(offset=20)
+    )
     track_fx = (
         MidiFXChain(seed=22)
         .arpeggiator(rate_beats=0.5, mode="up")
@@ -320,7 +405,9 @@ def test_session_clip_then_track_ordering_non_destructive_and_deterministic(tmp_
             "lead",
             instrument=Synth("pluck"),
             midi_fx=track_fx,
-            clips=[PatternClip(pattern=shared_pattern, start_beat=0.0, midi_fx=clip_fx)],
+            clips=[
+                PatternClip(pattern=shared_pattern, start_beat=0.0, midi_fx=clip_fx)
+            ],
         )
         return s
 
@@ -348,10 +435,16 @@ def test_session_clip_then_track_ordering_non_destructive_and_deterministic(tmp_
     assert shared_pattern.notes == pattern_before
 
 
-def test_backward_compatibility_without_midi_fx_and_empty_post_fx(tmp_path: Path) -> None:
-    pat = Pattern(notes=[NoteEvent(pitch=64, start_beat=0.0, duration_beats=1.0, velocity=90)])
+def test_backward_compatibility_without_midi_fx_and_empty_post_fx(
+    tmp_path: Path,
+) -> None:
+    pat = Pattern(
+        notes=[NoteEvent(pitch=64, start_beat=0.0, duration_beats=1.0, velocity=90)]
+    )
     # Omitting midi_fx on PatternClip and Track works identically
-    n_expanded, cc, bends = expand_pattern_clip(PatternClip(pattern=pat, start_beat=0.0))
+    n_expanded, cc, bends = expand_pattern_clip(
+        PatternClip(pattern=pat, start_beat=0.0)
+    )
     assert len(n_expanded) == 1
     assert n_expanded[0].pitch == 64
     assert cc == [] and bends == []

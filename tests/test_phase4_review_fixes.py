@@ -63,7 +63,9 @@ class TestWavetableFixes:
         # Any harmonic k with k * freq_c8 > SAMPLE_RATE / 2 must have ~0 energy
         for k in range(1, spec.size):
             if k * freq_c8 > SAMPLE_RATE * 0.5:
-                assert spec[k] < 1e-4, f"Harmonic {k} ({k * freq_c8:.1f} Hz) exceeds Nyquist"
+                assert spec[k] < 1e-4, (
+                    f"Harmonic {k} ({k * freq_c8:.1f} Hz) exceeds Nyquist"
+                )
 
     def test_render_voice_selects_mipmap_for_upward_bend_and_unison(self) -> None:
         import numpy as np
@@ -95,7 +97,9 @@ class TestWavetableFixes:
         from vibewhl.core.timeline import NoteEvent, Timeline
         from vibewhl.instruments.wavetable import WavetableSynth
 
-        synth = WavetableSynth("saw", wavetable_b="tri", morph_mod=np.array([], dtype=np.float32))
+        synth = WavetableSynth(
+            "saw", wavetable_b="tri", morph_mod=np.array([], dtype=np.float32)
+        )
         notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5)]
         buf = synth.render(
             notes,
@@ -121,7 +125,9 @@ class TestDrumKitFixes:
         kit = DrumKit({})
         kit.set_pad(36, raw, tune_semitones=-36.0)
         tuned = kit.pads[36]
-        expected_len = round(4800 * (SAMPLE_RATE / 6000.0))  # 38400, NOT 28800 (8000 Hz clamp)
+        expected_len = round(
+            4800 * (SAMPLE_RATE / 6000.0)
+        )  # 38400, NOT 28800 (8000 Hz clamp)
         assert abs(tuned.num_samples - expected_len) <= 16
 
     def test_empty_drum_pad_rejected_without_mutating_existing_pad(self) -> None:
@@ -139,10 +145,15 @@ class TestDrumKitFixes:
         # Both pads and pad_configs still point to original valid pad, and render succeeds
         assert kit.pads[36].num_samples == 1000
         assert len(kit.pad_configs[36].layers) == 1
-        buf = kit.render([NoteEvent(pitch=36, start_beat=0.0, duration_beats=0.25)], timeline=Timeline(bpm=120.0))
+        buf = kit.render(
+            [NoteEvent(pitch=36, start_beat=0.0, duration_beats=0.25)],
+            timeline=Timeline(bpm=120.0),
+        )
         assert float(np.max(np.abs(buf.data))) > 0.1
 
-    def test_set_pad_drum_pad_roundtrip_no_double_processing_and_rejects_kwargs(self) -> None:
+    def test_set_pad_drum_pad_roundtrip_no_double_processing_and_rejects_kwargs(
+        self,
+    ) -> None:
         import numpy as np
 
         from vibewhl.core.buffer import AudioBuffer
@@ -294,7 +305,9 @@ class TestSFZFixes:
         late_rms = float(np.sqrt(np.mean(buf.data[:, 28000:42000] ** 2)))
         assert late_rms > early_rms * 5.0
 
-    def test_keyswitch_derived_from_release_regions_when_enabled(self, tmp_path) -> None:
+    def test_keyswitch_derived_from_release_regions_when_enabled(
+        self, tmp_path
+    ) -> None:
         import numpy as np
 
         from vibewhl.core.buffer import SAMPLE_RATE
@@ -331,7 +344,9 @@ class TestSFZFixes:
         )
         assert float(np.max(np.abs(buf_sw.data))) > 0.1
 
-    def test_oneshot_downward_pitch_bend_extends_beyond_unbent_length(self, tmp_path) -> None:
+    def test_oneshot_downward_pitch_bend_extends_beyond_unbent_length(
+        self, tmp_path
+    ) -> None:
         import numpy as np
 
         from vibewhl.core.timeline import NoteEvent, PitchBendEvent, Timeline
@@ -341,7 +356,9 @@ class TestSFZFixes:
         tone = np.full((2000, 2), 0.5, dtype=np.float32)
         self._write_wav(tmp_path / "shot.wav", tone)
         sfz = tmp_path / "shot.sfz"
-        sfz.write_text("<region> sample=shot.wav key=60 loop_mode=one_shot\n", encoding="utf-8")
+        sfz.write_text(
+            "<region> sample=shot.wav key=60 loop_mode=one_shot\n", encoding="utf-8"
+        )
         inst = SFZInstrument(sfz)
         buf = inst.render(
             [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5)],
@@ -381,7 +398,9 @@ class TestSFZFixes:
         tail_rms = float(np.sqrt(np.mean(buf.data[:, 20000:23000] ** 2)))
         assert tail_rms > 0.05
 
-    def test_explicit_lpf_2p_high_cutoff_with_resonance_is_not_bypassed(self, tmp_path) -> None:
+    def test_explicit_lpf_2p_high_cutoff_with_resonance_is_not_bypassed(
+        self, tmp_path
+    ) -> None:
         import numpy as np
 
         from vibewhl.core.buffer import SAMPLE_RATE
@@ -400,8 +419,12 @@ class TestSFZFixes:
         )
         notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5)]
         tl = Timeline(bpm=120.0)
-        b_no = SFZInstrument(sfz_no_flt).render(notes, timeline=tl, duration_beats=0.5, tail_seconds=0.0)
-        b_res = SFZInstrument(sfz_hi_res).render(notes, timeline=tl, duration_beats=0.5, tail_seconds=0.0)
+        b_no = SFZInstrument(sfz_no_flt).render(
+            notes, timeline=tl, duration_beats=0.5, tail_seconds=0.0
+        )
+        b_res = SFZInstrument(sfz_hi_res).render(
+            notes, timeline=tl, duration_beats=0.5, tail_seconds=0.0
+        )
         assert float(np.max(np.abs(b_no.data - b_res.data))) > 1e-2
 
     def test_missing_sample_does_not_choke_earlier_voice(self, tmp_path) -> None:
@@ -434,7 +457,9 @@ class TestSFZFixes:
         after_rms = float(np.sqrt(np.mean(buf.data[:, 16000:24000] ** 2)))
         assert after_rms > 0.1
 
-    def test_release_region_chokes_voice_started_between_note_on_and_off(self, tmp_path) -> None:
+    def test_release_region_chokes_voice_started_between_note_on_and_off(
+        self, tmp_path
+    ) -> None:
         import numpy as np
 
         from vibewhl.core.buffer import SAMPLE_RATE
@@ -511,14 +536,18 @@ class TestSFZFixes:
         peak = float(np.max(np.abs(buf.data)))
         assert peak < 0.85
 
-    def test_corrupt_release_sample_does_not_invoke_ffmpeg_or_fail_attacks(self, tmp_path) -> None:
+    def test_corrupt_release_sample_does_not_invoke_ffmpeg_or_fail_attacks(
+        self, tmp_path
+    ) -> None:
         import numpy as np
 
         from vibewhl.core.buffer import SAMPLE_RATE
         from vibewhl.core.timeline import NoteEvent, Timeline
         from vibewhl.instruments.sfz import SFZInstrument
 
-        self._write_wav(tmp_path / "atk.wav", np.full((SAMPLE_RATE // 4, 2), 0.5, dtype=np.float32))
+        self._write_wav(
+            tmp_path / "atk.wav", np.full((SAMPLE_RATE // 4, 2), 0.5, dtype=np.float32)
+        )
         (tmp_path / "bad_rel.wav").write_bytes(b"not a valid audio file at all")
         sfz = tmp_path / "corrupt_rel.sfz"
         sfz.write_text(
@@ -537,7 +566,9 @@ class TestSFZFixes:
 
 
 class TestFaustSynthFixes:
-    def test_cc_curve_sr_holds_default_before_first_event_and_applies_at_beat_zero(self) -> None:
+    def test_cc_curve_sr_holds_default_before_first_event_and_applies_at_beat_zero(
+        self,
+    ) -> None:
         import numpy as np
 
         from vibewhl.core.timeline import CCEvent, Timeline
@@ -554,7 +585,10 @@ class TestFaustSynthFixes:
 
         # Event at beat 0.0 -> applies immediately at sample 0
         c_zero = _build_cc_curve_sr(
-            [CCEvent(beat=0.0, controller=74, value=127), CCEvent(beat=1.0, controller=74, value=0)],
+            [
+                CCEvent(beat=0.0, controller=74, value=127),
+                CCEvent(beat=1.0, controller=74, value=0),
+            ],
             74,
             0,
             tl,
@@ -585,8 +619,12 @@ effect = _, _;
         tl = Timeline(bpm=120.0)  # 1 beat = 0.5s
         # Note A: 0.0..2.0 (1.0s), Note B steals lane 0 at 0.25..0.50 (0.125s..0.25s)
         notes = [
-            NoteEvent(pitch=60, start_beat=0.0, duration_beats=2.0, fine_pitch_cents=1.0),
-            NoteEvent(pitch=72, start_beat=0.25, duration_beats=0.25, fine_pitch_cents=1.0),
+            NoteEvent(
+                pitch=60, start_beat=0.0, duration_beats=2.0, fine_pitch_cents=1.0
+            ),
+            NoteEvent(
+                pitch=72, start_beat=0.25, duration_beats=0.25, fine_pitch_cents=1.0
+            ),
         ]
         buf = synth.render(notes, timeline=tl, duration_beats=2.0)
         # After beat 0.75 (0.375s = sample 18000), Note B has ended and Note A was stolen -> must be silent
@@ -613,7 +651,14 @@ effect = _, _;
         # Start at sample 10, end at sample 40 (wholly inside [0, 64) block)
         start_beat = 10.0 / (0.5 * SAMPLE_RATE)
         dur_beats = 30.0 / (0.5 * SAMPLE_RATE)
-        notes = [NoteEvent(pitch=69, start_beat=start_beat, duration_beats=dur_beats, fine_pitch_cents=1.0)]
+        notes = [
+            NoteEvent(
+                pitch=69,
+                start_beat=start_beat,
+                duration_beats=dur_beats,
+                fine_pitch_cents=1.0,
+            )
+        ]
         buf = synth.render(notes, timeline=tl, duration_seconds=0.05)
         assert float(np.max(np.abs(buf.data))) > 0.1
 
@@ -633,7 +678,15 @@ effect = *(0.2), *(0.2);
 """
         synth = Synth("test_fx", dsp_code=dsp, num_voices=2)
         tl = Timeline(bpm=120.0)
-        notes = [NoteEvent(pitch=69, start_beat=0.0, duration_beats=0.5, velocity=127, fine_pitch_cents=1.0)]
+        notes = [
+            NoteEvent(
+                pitch=69,
+                start_beat=0.0,
+                duration_beats=0.5,
+                velocity=127,
+                fine_pitch_cents=1.0,
+            )
+        ]
         buf = synth.render(notes, timeline=tl, duration_beats=0.5)
         # Global effect multiplies by 0.2 -> peak must be ~0.2, not ~1.0
         peak = float(np.max(np.abs(buf.data)))
@@ -648,7 +701,11 @@ effect = *(0.2), *(0.2);
         tl = Timeline(bpm=120.0)
         synth = Synth("supersaw")
         # Channel 0 note plays at full volume; channel 1 has CC7=0 (muted)
-        notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100, channel=0)]
+        notes = [
+            NoteEvent(
+                pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100, channel=0
+            )
+        ]
         buf_clean = synth.render(notes, timeline=tl, duration_beats=0.5)
         buf_other_ch_cc = synth.render(
             notes,
@@ -780,7 +837,11 @@ effect = _, _;
         synth = Synth("test_oob", dsp_code=dsp, num_voices=1)
         tl = Timeline(bpm=120.0)
         # Note starts at beat 2.0 (1.0s), render duration is only 0.5s
-        notes = [NoteEvent(pitch=69, start_beat=2.0, duration_beats=1.0, fine_pitch_cents=1.0)]
+        notes = [
+            NoteEvent(
+                pitch=69, start_beat=2.0, duration_beats=1.0, fine_pitch_cents=1.0
+            )
+        ]
         buf = synth.render(notes, timeline=tl, duration_seconds=0.5)
         assert float(np.max(np.abs(buf.data))) < 1e-6
 
@@ -801,7 +862,10 @@ class TestPhase4Round2DrumAndWavetable:
         # Installed pad must remain untouched and renderable
         assert len(kit.pad_configs[36].layers) == 1
         assert kit.pads[36].num_samples == 500
-        buf = kit.render([NoteEvent(pitch=36, start_beat=0.0, duration_beats=0.25)], timeline=Timeline(bpm=120.0))
+        buf = kit.render(
+            [NoteEvent(pitch=36, start_beat=0.0, duration_beats=0.25)],
+            timeline=Timeline(bpm=120.0),
+        )
         assert float(np.max(np.abs(buf.data))) > 0.1
 
     def test_custom_wavetable_high_freq_fallback_is_fundamental_only(self) -> None:
@@ -873,7 +937,10 @@ class TestPhase4Round2SFZ:
         tone = np.sin(2.0 * np.pi * 8000.0 * t).astype(np.float32)
         self._write_wav(tmp_path / "hi.wav", np.column_stack([tone, tone]))
         sfz = tmp_path / "flt_ch.sfz"
-        sfz.write_text("<region> sample=hi.wav key=60 cutoff=400 cutoff_cc74=6000\n", encoding="utf-8")
+        sfz.write_text(
+            "<region> sample=hi.wav key=60 cutoff=400 cutoff_cc74=6000\n",
+            encoding="utf-8",
+        )
         inst = SFZInstrument(sfz)
         tl = Timeline(bpm=120.0)
         notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, channel=0)]
@@ -913,16 +980,22 @@ class TestPhase4Round2SFZ:
         )
         assert float(np.max(np.abs(b_clean.data - b_other_ch.data))) < 1e-6
 
-    def test_oneshot_bend_does_not_scan_entire_song_for_short_sample(self, tmp_path) -> None:
+    def test_oneshot_bend_does_not_scan_entire_song_for_short_sample(
+        self, tmp_path
+    ) -> None:
         import numpy as np
 
         from vibewhl.core.timeline import NoteEvent, PitchBendEvent, Timeline
         from vibewhl.instruments import sfz as sfz_mod
 
         # Short 2000-sample one-shot in a 10-second render; bend only occurs at 5s (well after one-shot ends)
-        self._write_wav(tmp_path / "shot.wav", np.full((2000, 2), 0.5, dtype=np.float32))
+        self._write_wav(
+            tmp_path / "shot.wav", np.full((2000, 2), 0.5, dtype=np.float32)
+        )
         sfz = tmp_path / "shot.sfz"
-        sfz.write_text("<region> sample=shot.wav key=60 loop_mode=one_shot\n", encoding="utf-8")
+        sfz.write_text(
+            "<region> sample=shot.wav key=60 loop_mode=one_shot\n", encoding="utf-8"
+        )
         inst = sfz_mod.SFZInstrument(sfz)
 
         called_lens: list[int] = []
@@ -948,7 +1021,9 @@ class TestPhase4Round2SFZ:
         # _apply_pitch_bend_resample should not even be called with a 480000-sample window!
         assert not called_lens or max(called_lens) < 10000
 
-    def test_release_regions_respect_seq_length_and_seq_position(self, tmp_path) -> None:
+    def test_release_regions_respect_seq_length_and_seq_position(
+        self, tmp_path
+    ) -> None:
         import numpy as np
 
         from vibewhl.core.timeline import NoteEvent, Timeline
@@ -981,14 +1056,18 @@ class TestPhase4Round2SFZ:
         assert float(buf.data[0, s1 + 100]) == pytest.approx(0.2, abs=1e-3)
         assert float(buf.data[0, s2 + 100]) == pytest.approx(0.7, abs=1e-3)
 
-    def test_release_only_keyswitch_overlapping_attack_pitch_does_not_silence_attack(self, tmp_path) -> None:
+    def test_release_only_keyswitch_overlapping_attack_pitch_does_not_silence_attack(
+        self, tmp_path
+    ) -> None:
         import numpy as np
 
         from vibewhl.core.buffer import SAMPLE_RATE
         from vibewhl.core.timeline import NoteEvent, Timeline
         from vibewhl.instruments.sfz import SFZInstrument
 
-        self._write_wav(tmp_path / "atk.wav", np.full((SAMPLE_RATE // 4, 2), 0.6, dtype=np.float32))
+        self._write_wav(
+            tmp_path / "atk.wav", np.full((SAMPLE_RATE // 4, 2), 0.6, dtype=np.float32)
+        )
         self._write_wav(tmp_path / "rel.wav", np.full((1000, 2), 0.2, dtype=np.float32))
         sfz = tmp_path / "overlap_sw.sfz"
         # Release region declares sw_lokey=60 sw_hikey=60 overlapping playable attack key=60
@@ -1057,7 +1136,9 @@ effect = _, _;
         # Note 2 must use default timbre (~0.2), so its RMS is ~5x lower than Note 1 (~1.0)
         assert rms2 < rms1 * 0.35
 
-    def test_same_line_process_rewrite_applies_effect_once_and_is_syntax_aware(self) -> None:
+    def test_same_line_process_rewrite_applies_effect_once_and_is_syntax_aware(
+        self,
+    ) -> None:
         import numpy as np
 
         from vibewhl.core.timeline import NoteEvent, Timeline
@@ -1077,7 +1158,15 @@ effect = *(0.25), *(0.25);
         tl = Timeline(bpm=120.0)
         # Trigger expressive path with fine_pitch_cents
         buf = synth.render(
-            [NoteEvent(pitch=69, start_beat=0.0, duration_beats=0.5, velocity=127, fine_pitch_cents=1.0)],
+            [
+                NoteEvent(
+                    pitch=69,
+                    start_beat=0.0,
+                    duration_beats=0.5,
+                    velocity=127,
+                    fine_pitch_cents=1.0,
+                )
+            ],
             timeline=tl,
             duration_beats=0.5,
             tail_seconds=0.0,
@@ -1105,9 +1194,19 @@ effect = *(fx_gain), *(fx_gain);
         synth = Synth(preset="fx_auto", dsp_code=dsp, num_voices=2)
         tl = Timeline(bpm=120.0)
         n_samples = tl.beats_to_samples(0.5)
-        notes = [NoteEvent(pitch=69, start_beat=0.0, duration_beats=0.5, velocity=127, fine_pitch_cents=1.0)]
+        notes = [
+            NoteEvent(
+                pitch=69,
+                start_beat=0.0,
+                duration_beats=0.5,
+                velocity=127,
+                fine_pitch_cents=1.0,
+            )
+        ]
 
-        b_default = synth.render(notes, timeline=tl, duration_beats=0.5, tail_seconds=0.0)
+        b_default = synth.render(
+            notes, timeline=tl, duration_beats=0.5, tail_seconds=0.0
+        )
         b_auto = synth.render(
             notes,
             timeline=tl,
@@ -1126,7 +1225,9 @@ effect = *(fx_gain), *(fx_gain);
                 timeline=tl,
                 duration_beats=0.5,
                 tail_seconds=0.0,
-                param_automation={"does_not_exist": np.zeros(n_samples, dtype=np.float32)},
+                param_automation={
+                    "does_not_exist": np.zeros(n_samples, dtype=np.float32)
+                },
             )
 
     def test_multichannel_nonlinear_effect_applied_once_to_summed_mix(self) -> None:
@@ -1151,18 +1252,40 @@ effect = clip, clip;
 
         # Default polyphonic path: two channels summing 0.4 + 0.4 = 0.8 must clip to 0.5
         notes_poly = [
-            NoteEvent(pitch=69, start_beat=0.0, duration_beats=0.5, velocity=127, channel=0),
-            NoteEvent(pitch=69, start_beat=0.0, duration_beats=0.5, velocity=127, channel=1),
+            NoteEvent(
+                pitch=69, start_beat=0.0, duration_beats=0.5, velocity=127, channel=0
+            ),
+            NoteEvent(
+                pitch=69, start_beat=0.0, duration_beats=0.5, velocity=127, channel=1
+            ),
         ]
-        b_poly = synth.render(notes_poly, timeline=tl, duration_beats=0.5, tail_seconds=0.0)
+        b_poly = synth.render(
+            notes_poly, timeline=tl, duration_beats=0.5, tail_seconds=0.0
+        )
         assert 0.48 <= float(np.max(np.abs(b_poly.data))) <= 0.51
 
         # Expressive path: same two channels summing 0.4 + 0.4 = 0.8 must also clip to 0.5
         notes_expr = [
-            NoteEvent(pitch=69, start_beat=0.0, duration_beats=0.5, velocity=127, channel=0, fine_pitch_cents=1.0),
-            NoteEvent(pitch=69, start_beat=0.0, duration_beats=0.5, velocity=127, channel=1, fine_pitch_cents=1.0),
+            NoteEvent(
+                pitch=69,
+                start_beat=0.0,
+                duration_beats=0.5,
+                velocity=127,
+                channel=0,
+                fine_pitch_cents=1.0,
+            ),
+            NoteEvent(
+                pitch=69,
+                start_beat=0.0,
+                duration_beats=0.5,
+                velocity=127,
+                channel=1,
+                fine_pitch_cents=1.0,
+            ),
         ]
-        b_expr = synth.render(notes_expr, timeline=tl, duration_beats=0.5, tail_seconds=0.0)
+        b_expr = synth.render(
+            notes_expr, timeline=tl, duration_beats=0.5, tail_seconds=0.0
+        )
         assert 0.48 <= float(np.max(np.abs(b_expr.data))) <= 0.51
 
         # Per-channel CC7=0 on channel 1 still silences channel 1 before global effect -> peak ~0.4
@@ -1176,7 +1299,9 @@ effect = clip, clip;
         peak_cc7 = float(np.max(np.abs(b_cc7.data)))
         assert 0.35 <= peak_cc7 <= 0.43
 
-    def test_replacement_note_respects_full_faust_name_timbre_param_override(self) -> None:
+    def test_replacement_note_respects_full_faust_name_timbre_param_override(
+        self,
+    ) -> None:
         import numpy as np
 
         from vibewhl.core.timeline import NoteEvent, NoteExpression, Timeline
@@ -1253,7 +1378,10 @@ class TestPhase4Round3ReviewFixes:
         returned.layers[0].hivel = 10
         returned.layers[0].buffer = other_buf
 
-        buf = kit.render([NoteEvent(pitch=36, start_beat=0.0, duration_beats=0.25, velocity=64)], timeline=Timeline(bpm=120.0))
+        buf = kit.render(
+            [NoteEvent(pitch=36, start_beat=0.0, duration_beats=0.25, velocity=64)],
+            timeline=Timeline(bpm=120.0),
+        )
         assert float(np.max(np.abs(buf.data))) > 0.2
 
     def test_wavetable_binary_mipmap_fallback_for_path_qualified_name(self) -> None:
@@ -1281,7 +1409,9 @@ class TestPhase4Round3ReviewFixes:
         assert peak_low > 1e-4
         assert peak_high == pytest.approx(peak_low * 3.0, rel=1e-3)
 
-    def test_sfz_pitch_shift_allows_minus_36_semitones_without_8000hz_floor(self, tmp_path) -> None:
+    def test_sfz_pitch_shift_allows_minus_36_semitones_without_8000hz_floor(
+        self, tmp_path
+    ) -> None:
         import numpy as np
 
         from vibewhl.instruments.sfz import SFZInstrument
@@ -1294,15 +1424,21 @@ class TestPhase4Round3ReviewFixes:
         # -36 semitones -> ratio 1/8 -> 8x longer (~8000 samples), NOT clamped at 8000 Hz (6x = 6000 samples)
         assert shifted.shape[1] >= 7800
 
-    def test_sfz_attack_keyswitch_does_not_overwrite_distinct_release_keyswitch(self, tmp_path) -> None:
+    def test_sfz_attack_keyswitch_does_not_overwrite_distinct_release_keyswitch(
+        self, tmp_path
+    ) -> None:
         import numpy as np
         import soundfile as sf
 
         from vibewhl.core.timeline import NoteEvent, Timeline
         from vibewhl.instruments.sfz import SFZInstrument
 
-        sf.write(str(tmp_path / "atk.wav"), np.full((1000, 2), 0.1, dtype=np.float32), 48000)
-        sf.write(str(tmp_path / "rel.wav"), np.full((1000, 2), 0.6, dtype=np.float32), 48000)
+        sf.write(
+            str(tmp_path / "atk.wav"), np.full((1000, 2), 0.1, dtype=np.float32), 48000
+        )
+        sf.write(
+            str(tmp_path / "rel.wav"), np.full((1000, 2), 0.6, dtype=np.float32), 48000
+        )
         sfz_file = tmp_path / "split_sw.sfz"
         # Attack sw range is 24..25; release sw range is 28..29 with sw_default=28
         sfz_file.write_text(
@@ -1327,16 +1463,24 @@ class TestPhase4Round3ReviewFixes:
         rel_idx = tl.beats_to_samples(0.5)
         assert float(np.max(np.abs(buf.data[:, rel_idx : rel_idx + 500]))) > 0.4
 
-    def test_sfz_release_triggers_do_not_perturb_attack_random_selection(self, tmp_path) -> None:
+    def test_sfz_release_triggers_do_not_perturb_attack_random_selection(
+        self, tmp_path
+    ) -> None:
         import numpy as np
         import soundfile as sf
 
         from vibewhl.core.timeline import NoteEvent, Timeline
         from vibewhl.instruments.sfz import SFZInstrument
 
-        sf.write(str(tmp_path / "a1.wav"), np.full((1000, 2), 0.2, dtype=np.float32), 48000)
-        sf.write(str(tmp_path / "a2.wav"), np.full((1000, 2), 0.8, dtype=np.float32), 48000)
-        sf.write(str(tmp_path / "rel.wav"), np.full((100, 2), 0.0, dtype=np.float32), 48000)
+        sf.write(
+            str(tmp_path / "a1.wav"), np.full((1000, 2), 0.2, dtype=np.float32), 48000
+        )
+        sf.write(
+            str(tmp_path / "a2.wav"), np.full((1000, 2), 0.8, dtype=np.float32), 48000
+        )
+        sf.write(
+            str(tmp_path / "rel.wav"), np.full((100, 2), 0.0, dtype=np.float32), 48000
+        )
         sfz_file = tmp_path / "rand_iso.sfz"
         sfz_file.write_text(
             "<region> sample=a1.wav key=60 lorand=0.0 hirand=0.5\n"
@@ -1351,8 +1495,16 @@ class TestPhase4Round3ReviewFixes:
             NoteEvent(pitch=60, start_beat=0.25, duration_beats=0.1, velocity=127),
             NoteEvent(pitch=60, start_beat=0.5, duration_beats=0.1, velocity=127),
         ]
-        b_no_rel = inst.render(notes, timeline=tl, enable_release_triggers=False, duration_beats=1.0, seed=7)
-        b_with_rel = inst.render(notes, timeline=tl, enable_release_triggers=True, duration_beats=1.0, seed=7)
+        b_no_rel = inst.render(
+            notes,
+            timeline=tl,
+            enable_release_triggers=False,
+            duration_beats=1.0,
+            seed=7,
+        )
+        b_with_rel = inst.render(
+            notes, timeline=tl, enable_release_triggers=True, duration_beats=1.0, seed=7
+        )
         assert float(np.max(np.abs(b_no_rel.data - b_with_rel.data))) < 1e-6
 
     def test_faust_precision_qualifier_and_1in_effect_and_wrapper_params(self) -> None:
@@ -1405,7 +1557,11 @@ effect = *(g_a), *(g_b);
             timeline=tl,
             duration_beats=0.5,
             tail_seconds=0.0,
-            param_automation={"/Sequencer/DSP2/dawdreamer/fx_b/level": np.full(n_samp, 0.4, dtype=np.float32)},
+            param_automation={
+                "/Sequencer/DSP2/dawdreamer/fx_b/level": np.full(
+                    n_samp, 0.4, dtype=np.float32
+                )
+            },
         )
         assert float(np.max(np.abs(b2.data[0]))) == pytest.approx(0.4, abs=0.03)
         assert float(np.max(np.abs(b2.data[1]))) == pytest.approx(0.2, abs=0.03)
@@ -1423,7 +1579,9 @@ cutoff = hslider("cutoff", 500, 100, 10000, 1);
 effect = fi.lowpass(2, cutoff), fi.lowpass(2, cutoff);
 """
         s3 = Synth(preset="fx_cc74", dsp_code=dsp_fx_cc, num_voices=2)
-        notes_in = [NoteEvent(pitch=69, start_beat=0.0, duration_beats=0.5, velocity=127)]
+        notes_in = [
+            NoteEvent(pitch=69, start_beat=0.0, duration_beats=0.5, velocity=127)
+        ]
         b_dark = s3.render(
             notes_in,
             timeline=tl,
@@ -1440,9 +1598,16 @@ effect = fi.lowpass(2, cutoff), fi.lowpass(2, cutoff);
 
         # Valid voice-only key accepted even when note starts past duration_beats (no expressive lane rendered)
         s3.render(
-            [NoteEvent(pitch=69, start_beat=5.0, duration_beats=0.5, velocity=127, fine_pitch_cents=1.0)],
+            [
+                NoteEvent(
+                    pitch=69,
+                    start_beat=5.0,
+                    duration_beats=0.5,
+                    velocity=127,
+                    fine_pitch_cents=1.0,
+                )
+            ],
             timeline=tl,
             duration_beats=0.5,
             param_automation={"voice_only": np.full(n_samp, 0.7, dtype=np.float32)},
         )
-

@@ -18,7 +18,13 @@ from vibewhl.fx.routing import parallel_saturate
 from vibewhl.fx.saturation import multiband_saturator
 
 
-def _sine(freq_hz: float, duration_sec: float = 1.0, *, db_fs: float = -3.0, phase: float = 0.0) -> AudioBuffer:
+def _sine(
+    freq_hz: float,
+    duration_sec: float = 1.0,
+    *,
+    db_fs: float = -3.0,
+    phase: float = 0.0,
+) -> AudioBuffer:
     n = round(SAMPLE_RATE * duration_sec)
     t = np.arange(n, dtype=np.float64) / float(SAMPLE_RATE)
     amp = float(10.0 ** (db_fs / 20.0))
@@ -69,18 +75,27 @@ class TestAliasingSuppression:
     @pytest.mark.parametrize(
         ("name", "fn"),
         [
-            ("analog_saturate", lambda b, os: analog_saturate(b, drive_db=6.0, mix=0.35, oversample=os)),
+            (
+                "analog_saturate",
+                lambda b, os: analog_saturate(b, drive_db=6.0, mix=0.35, oversample=os),
+            ),
             (
                 "console_strip",
-                lambda b, os: console_strip(b, ratio=1.0, threshold_db=0.0, warmth=0.5, oversample=os),
+                lambda b, os: console_strip(
+                    b, ratio=1.0, threshold_db=0.0, warmth=0.5, oversample=os
+                ),
             ),
             (
                 "optical_leveler",
-                lambda b, os: optical_leveler(b, harmonics=0.5, makeup_db=6.0, oversample=os),
+                lambda b, os: optical_leveler(
+                    b, harmonics=0.5, makeup_db=6.0, oversample=os
+                ),
             ),
             (
                 "parallel_saturate",
-                lambda b, os: parallel_saturate(b, drive_db=14.0, mix=0.25, oversample=os),
+                lambda b, os: parallel_saturate(
+                    b, drive_db=14.0, mix=0.25, oversample=os
+                ),
             ),
             (
                 "master_tape_warmth",
@@ -99,11 +114,15 @@ class TestAliasingSuppression:
             ),
             (
                 "waveshaper_tanh",
-                lambda b, os: waveshaper(b, drive=0.5, mode="tanh", mix=1.0, oversample=os),
+                lambda b, os: waveshaper(
+                    b, drive=0.5, mode="tanh", mix=1.0, oversample=os
+                ),
             ),
             (
                 "waveshaper_fold",
-                lambda b, os: waveshaper(b, drive=0.5, mode="fold", mix=1.0, oversample=os),
+                lambda b, os: waveshaper(
+                    b, drive=0.5, mode="fold", mix=1.0, oversample=os
+                ),
             ),
         ],
     )
@@ -125,15 +144,21 @@ class TestAliasingSuppression:
         [
             (
                 "waveshaper_asym",
-                lambda b, os: waveshaper(b, drive=0.5, mode="asym", mix=1.0, oversample=os),
+                lambda b, os: waveshaper(
+                    b, drive=0.5, mode="asym", mix=1.0, oversample=os
+                ),
             ),
             (
                 "waveshaper_hard",
-                lambda b, os: waveshaper(b, drive=0.5, mode="hard", mix=1.0, oversample=os),
+                lambda b, os: waveshaper(
+                    b, drive=0.5, mode="hard", mix=1.0, oversample=os
+                ),
             ),
         ],
     )
-    def test_piecewise_nonlinearities_reduce_aliasing_by_at_least_30_db(self, name: str, fn) -> None:
+    def test_piecewise_nonlinearities_reduce_aliasing_by_at_least_30_db(
+        self, name: str, fn
+    ) -> None:
         src = _sine(5000.0, 1.0, db_fs=-3.0)
         out_4x = fn(src, 4)
         out_1x = fn(src, 1)
@@ -149,11 +174,21 @@ class TestAliasingSuppression:
 
     def test_slew_distortion_reduces_aliasing_monotonically(self) -> None:
         src = _sine(5000.0, 1.0, db_fs=-3.0)
-        a1 = _total_aliasing_dbc(slew_distortion(src, max_slew=0.15, drive=1.5, oversample=1), 5000.0)
-        a2 = _total_aliasing_dbc(slew_distortion(src, max_slew=0.15, drive=1.5, oversample=2), 5000.0)
-        a4 = _total_aliasing_dbc(slew_distortion(src, max_slew=0.15, drive=1.5, oversample=4), 5000.0)
-        a8 = _total_aliasing_dbc(slew_distortion(src, max_slew=0.15, drive=1.5, oversample=8), 5000.0)
-        assert a1 - a4 >= 10.0, f"slew_distortion 4x vs 1x reduction too small: {a1 - a4:.2f} dB"
+        a1 = _total_aliasing_dbc(
+            slew_distortion(src, max_slew=0.15, drive=1.5, oversample=1), 5000.0
+        )
+        a2 = _total_aliasing_dbc(
+            slew_distortion(src, max_slew=0.15, drive=1.5, oversample=2), 5000.0
+        )
+        a4 = _total_aliasing_dbc(
+            slew_distortion(src, max_slew=0.15, drive=1.5, oversample=4), 5000.0
+        )
+        a8 = _total_aliasing_dbc(
+            slew_distortion(src, max_slew=0.15, drive=1.5, oversample=8), 5000.0
+        )
+        assert a1 - a4 >= 10.0, (
+            f"slew_distortion 4x vs 1x reduction too small: {a1 - a4:.2f} dB"
+        )
         assert a1 > a2 > a4 > a8
 
 
@@ -171,11 +206,17 @@ class TestSubBassPhaseAlignmentAndDCBlock:
         phase_diff_deg = abs(float(np.angle(p_half / p_full, deg=True)))
         gain_err_db = abs(float(20.0 * np.log10(abs(p_half) / abs(p_full))))
 
-        assert phase_diff_deg < 1.0, f"analog_saturate 20 Hz phase diff {phase_diff_deg:.3f} deg >= 1 deg"
-        assert gain_err_db < 0.1, f"analog_saturate 20 Hz gain error {gain_err_db:.4f} dB >= 0.1 dB"
+        assert phase_diff_deg < 1.0, (
+            f"analog_saturate 20 Hz phase diff {phase_diff_deg:.3f} deg >= 1 deg"
+        )
+        assert gain_err_db < 0.1, (
+            f"analog_saturate 20 Hz gain error {gain_err_db:.4f} dB >= 0.1 dB"
+        )
 
     @pytest.mark.parametrize("warmth", [0.5, -0.5])
-    def test_console_strip_20hz_warmth_blend_phase_and_gain(self, warmth: float) -> None:
+    def test_console_strip_20hz_warmth_blend_phase_and_gain(
+        self, warmth: float
+    ) -> None:
         src = _sine(20.0, 2.0, db_fs=-40.0)
         out_partial = console_strip(src, ratio=1.0, threshold_db=0.0, warmth=warmth)
         out_full = console_strip(src, ratio=1.0, threshold_db=0.0, warmth=1.0)
@@ -225,7 +266,9 @@ class TestSlewInvariance:
 
         slopes: dict[int, float] = {}
         for factor in (1, 2, 4, 8):
-            out = slew_distortion(buf, max_slew=0.05, drive=2.0, mix=1.0, oversample=factor)
+            out = slew_distortion(
+                buf, max_slew=0.05, drive=2.0, mix=1.0, oversample=factor
+            )
             seg = out.data[0, 4096:-4096].astype(np.float64)
             # Measure steady slew-limited ramp slope as median of |diff| * SAMPLE_RATE.
             slopes[factor] = float(np.median(np.abs(np.diff(seg))) * SAMPLE_RATE)
@@ -252,7 +295,9 @@ class TestEdgeTransientsSilenceAndValidation:
 
         # Non-zero-phase sine wave must not produce boundary clicks.
         src = _sine(1000.0, 0.25, db_fs=-3.0, phase=np.pi / 2.0)
-        out_sine = oversampled_process(src.data.astype(np.float64), lambda s: s, oversample=4)
+        out_sine = oversampled_process(
+            src.data.astype(np.float64), lambda s: s, oversample=4
+        )
         assert out_sine.shape == src.data.shape
         edge_err = max(
             float(np.max(np.abs(out_sine[:, :16] - src.data[:, :16]))),
@@ -269,7 +314,9 @@ class TestEdgeTransientsSilenceAndValidation:
             called = True
             return sig
 
-        res = oversampled_process(silent.data.astype(np.float64), _should_not_run, oversample=4)
+        res = oversampled_process(
+            silent.data.astype(np.float64), _should_not_run, oversample=4
+        )
         assert not called
         assert np.all(res == 0.0)
 

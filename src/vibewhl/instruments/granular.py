@@ -40,7 +40,9 @@ def _make_grain_window(length: int, window_type: WindowType) -> np.ndarray:
     n = max(2, int(length))
     wt = window_type.lower()
     if wt == "hann":
-        win = 0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(n, dtype=np.float64) / float(n))
+        win = 0.5 - 0.5 * np.cos(
+            2.0 * np.pi * np.arange(n, dtype=np.float64) / float(n)
+        )
     elif wt == "tukey":
         win = tukey(n, alpha=0.5, sym=False)
     elif wt == "gaussian":
@@ -126,7 +128,9 @@ class GranularSynth:
         self.window: WindowType = wt  # type: ignore[assignment]
         self.stereo_spread: float = float(np.clip(stereo_spread, 0.0, 1.0))
         self.filter_type: str = str(filter_type).lower()
-        self.cutoff_hz: float | None = float(cutoff_hz) if cutoff_hz is not None else None
+        self.cutoff_hz: float | None = (
+            float(cutoff_hz) if cutoff_hz is not None else None
+        )
         self.resonance_db: float = max(0.0, float(resonance_db))
         self.attack_s: float = max(0.001, float(attack_s))
         self.decay_s: float = max(0.0, float(decay_s))
@@ -205,14 +209,18 @@ class GranularSynth:
 
             grain_out_len = max(8, round(cur_grain_ms * 0.001 * SAMPLE_RATE))
             if grain_out_len not in window_cache:
-                window_cache[grain_out_len] = _make_grain_window(grain_out_len, self.window)
+                window_cache[grain_out_len] = _make_grain_window(
+                    grain_out_len, self.window
+                )
             win = window_cache[grain_out_len]
 
             # Source span needed for this grain at pitch_ratio
             src_span = max(1.0, (grain_out_len - 1) * pitch_ratio)
             max_src_start = max(0.0, float(src_len - 1) - src_span)
             src_start = norm_pos * max_src_start
-            read_pos = src_start + np.arange(grain_out_len, dtype=np.float64) * pitch_ratio
+            read_pos = (
+                src_start + np.arange(grain_out_len, dtype=np.float64) * pitch_ratio
+            )
             # Wrap/clamp safely inside source buffer
             if src_len > 1:
                 read_pos = np.clip(read_pos, 0.0, float(src_len - 1))
@@ -246,7 +254,9 @@ class GranularSynth:
             # Advance to next grain onset (with slight deterministic jitter when spray > 0)
             hop = float(SAMPLE_RATE) / cur_density
             if cur_spray > 1e-6:
-                hop *= float(rng.uniform(1.0 - 0.15 * cur_spray, 1.0 + 0.15 * cur_spray))
+                hop *= float(
+                    rng.uniform(1.0 - 0.15 * cur_spray, 1.0 + 0.15 * cur_spray)
+                )
             t_pos += max(4.0, hop)
             _ = idx_global  # keep reference clear
 
@@ -272,7 +282,9 @@ class GranularSynth:
                 fc_curve = np.full(voice_n, base_fc, dtype=np.float64)
             if has_cc74 and cc74_curve is not None:
                 # Map CC74 (0..1, centered at 0.5) to ±2 octaves
-                fc_curve = fc_curve * np.power(2.0, (cc74_curve.astype(np.float64) - 0.5) * 4.0)
+                fc_curve = fc_curve * np.power(
+                    2.0, (cc74_curve.astype(np.float64) - 0.5) * 4.0
+                )
             fc_curve = np.clip(fc_curve, 25.0, SAMPLE_RATE * 0.45)
             voice = _apply_sfz_filter(
                 voice,
@@ -306,7 +318,9 @@ class GranularSynth:
             total_sec = tl.beats_to_seconds(duration_beats) + float(tail_seconds)
         elif notes:
             end_beat = max(n.start_beat + n.duration_beats for n in notes)
-            total_sec = tl.beats_to_seconds(end_beat) + max(self.release_s, float(tail_seconds))
+            total_sec = tl.beats_to_seconds(end_beat) + max(
+                self.release_s, float(tail_seconds)
+            )
         else:
             return AudioBuffer.silence(0)
 
@@ -323,10 +337,14 @@ class GranularSynth:
         cutoff_src = auto.get("cutoff_hz", auto.get("cutoff"))
 
         pos_full = _eval_automation_curve(pos_src, tl, total_samples, "position")
-        grain_ms_full = _eval_automation_curve(grain_ms_src, tl, total_samples, "grain_ms")
+        grain_ms_full = _eval_automation_curve(
+            grain_ms_src, tl, total_samples, "grain_ms"
+        )
         density_full = _eval_automation_curve(density_src, tl, total_samples, "density")
         spray_full = _eval_automation_curve(spray_src, tl, total_samples, "spray")
-        spread_full = _eval_automation_curve(spread_src, tl, total_samples, "stereo_spread")
+        spread_full = _eval_automation_curve(
+            spread_src, tl, total_samples, "stereo_spread"
+        )
         cutoff_full = _eval_automation_curve(cutoff_src, tl, total_samples, "cutoff_hz")
 
         # Per-channel CC1, CC11, CC74, CC64, and pitch-bend caches
@@ -340,7 +358,11 @@ class GranularSynth:
             if not cc_events:
                 return None
             if channel not in cc1_by_channel:
-                ch_ev = [c for c in cc_events if c.controller == 1 and int(c.channel) == channel]
+                ch_ev = [
+                    c
+                    for c in cc_events
+                    if c.controller == 1 and int(c.channel) == channel
+                ]
                 cc1_by_channel[channel] = (
                     _build_cc_curve(ch_ev, 1, 0, tl, total_samples) if ch_ev else None
                 )
@@ -350,9 +372,15 @@ class GranularSynth:
             if not cc_events:
                 return None
             if channel not in cc11_by_channel:
-                ch_ev = [c for c in cc_events if c.controller == 11 and int(c.channel) == channel]
+                ch_ev = [
+                    c
+                    for c in cc_events
+                    if c.controller == 11 and int(c.channel) == channel
+                ]
                 cc11_by_channel[channel] = (
-                    _build_cc_curve(ch_ev, 11, 127, tl, total_samples) if ch_ev else None
+                    _build_cc_curve(ch_ev, 11, 127, tl, total_samples)
+                    if ch_ev
+                    else None
                 )
             return cc11_by_channel[channel]
 
@@ -360,9 +388,15 @@ class GranularSynth:
             if not cc_events:
                 return None
             if channel not in cc74_by_channel:
-                ch_ev = [c for c in cc_events if c.controller == 74 and int(c.channel) == channel]
+                ch_ev = [
+                    c
+                    for c in cc_events
+                    if c.controller == 74 and int(c.channel) == channel
+                ]
                 cc74_by_channel[channel] = (
-                    _build_cc_curve(ch_ev, 74, 64, tl, total_samples, hold_default_before_first=True)
+                    _build_cc_curve(
+                        ch_ev, 74, 64, tl, total_samples, hold_default_before_first=True
+                    )
                     if ch_ev
                     else None
                 )
@@ -384,7 +418,9 @@ class GranularSynth:
                 ch_pbs = [pb for pb in pitch_bends if int(pb.channel) == channel]
                 if ch_pbs:
                     curve = _build_pitch_bend_curve(ch_pbs, tl, total_samples)
-                    pb_by_channel[channel] = curve if float(np.max(np.abs(curve))) > 1e-4 else None
+                    pb_by_channel[channel] = (
+                        curve if float(np.max(np.abs(curve))) > 1e-4 else None
+                    )
                 else:
                     pb_by_channel[channel] = None
             return pb_by_channel[channel]
@@ -425,25 +461,41 @@ class GranularSynth:
                 voice_n=voice_n,
                 start_idx=start_idx,
                 rng=rng,
-                pos_curve=eff_pos_full[start_idx : start_idx + voice_n] if eff_pos_full is not None else None,
+                pos_curve=eff_pos_full[start_idx : start_idx + voice_n]
+                if eff_pos_full is not None
+                else None,
                 grain_ms_curve=(
-                    grain_ms_full[start_idx : start_idx + voice_n] if grain_ms_full is not None else None
+                    grain_ms_full[start_idx : start_idx + voice_n]
+                    if grain_ms_full is not None
+                    else None
                 ),
                 density_curve=(
-                    density_full[start_idx : start_idx + voice_n] if density_full is not None else None
+                    density_full[start_idx : start_idx + voice_n]
+                    if density_full is not None
+                    else None
                 ),
                 spray_curve=(
-                    spray_full[start_idx : start_idx + voice_n] if spray_full is not None else None
+                    spray_full[start_idx : start_idx + voice_n]
+                    if spray_full is not None
+                    else None
                 ),
                 spread_curve=(
-                    spread_full[start_idx : start_idx + voice_n] if spread_full is not None else None
+                    spread_full[start_idx : start_idx + voice_n]
+                    if spread_full is not None
+                    else None
                 ),
-                pb_curve=pb_ch[start_idx : start_idx + voice_n] if pb_ch is not None else None,
+                pb_curve=pb_ch[start_idx : start_idx + voice_n]
+                if pb_ch is not None
+                else None,
                 cutoff_curve=(
-                    cutoff_full[start_idx : start_idx + voice_n] if cutoff_full is not None else None
+                    cutoff_full[start_idx : start_idx + voice_n]
+                    if cutoff_full is not None
+                    else None
                 ),
                 cc74_curve=(
-                    cc74_full[start_idx : start_idx + voice_n] if cc74_full is not None else None
+                    cc74_full[start_idx : start_idx + voice_n]
+                    if cc74_full is not None
+                    else None
                 ),
             )
 
@@ -464,6 +516,8 @@ class GranularSynth:
         over = mag > 0.8
         if np.any(over):
             out = out.copy()
-            out[over] = np.sign(out[over]) * (0.8 + 0.2 * np.tanh((mag[over] - 0.8) / 0.2))
+            out[over] = np.sign(out[over]) * (
+                0.8 + 0.2 * np.tanh((mag[over] - 0.8) / 0.2)
+            )
 
         return AudioBuffer(out.astype(np.float32))

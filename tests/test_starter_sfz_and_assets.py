@@ -78,14 +78,22 @@ def test_soundbank_registry_urls_are_pinned_and_versioned() -> None:
     ):
         for name, spec in registry.items():
             assert spec.version, f"{reg_name}[{name}] missing version"
-            assert spec.version != "latest", f"{reg_name}[{name}] must not use unpinned 'latest' version"
-            assert spec.url.startswith("https://"), f"{reg_name}[{name}] URL must use https://: {spec.url}"
+            assert spec.version != "latest", (
+                f"{reg_name}[{name}] must not use unpinned 'latest' version"
+            )
+            assert spec.url.startswith("https://"), (
+                f"{reg_name}[{name}] URL must use https://: {spec.url}"
+            )
             for mirror in spec.mirrors:
-                assert mirror.startswith("https://"), f"{reg_name}[{name}] mirror must use https://: {mirror}"
+                assert mirror.startswith("https://"), (
+                    f"{reg_name}[{name}] mirror must use https://: {mirror}"
+                )
             assert _SHA256_LOWER_RE.fullmatch(spec.sha256), (
                 f"{reg_name}[{name}] must pin a 64-character lowercase hex sha256; got {spec.sha256!r}"
             )
-            assert "/refs/heads/" not in spec.url, f"{name} uses unpinned branch archive URL"
+            assert "/refs/heads/" not in spec.url, (
+                f"{name} uses unpinned branch archive URL"
+            )
             assert "/main/" not in spec.url, f"{name} uses unpinned main branch URL"
 
 
@@ -177,7 +185,9 @@ def test_download_atomic_enforces_https_redirects_and_sha256(
     # 4. HTTPS-to-HTTP redirect downgrade rejected with no file left behind
     def downgrade_handler(request: httpx.Request) -> httpx.Response:
         if str(request.url) == "https://example.com/start":
-            return httpx.Response(302, headers={"Location": "http://example.com/cleartext.bin"})
+            return httpx.Response(
+                302, headers={"Location": "http://example.com/cleartext.bin"}
+            )
         return httpx.Response(200, content=payload)
 
     monkeypatch.setattr(httpx, "Client", make_client_factory(downgrade_handler))
@@ -195,7 +205,9 @@ def test_download_atomic_enforces_https_redirects_and_sha256(
     # 5. Excessive redirect chain (> 5 hops) rejected
     def loop_handler(request: httpx.Request) -> httpx.Response:
         hop = int(request.url.path.rsplit("/", 1)[-1])
-        return httpx.Response(302, headers={"Location": f"https://example.com/hop/{hop + 1}"})
+        return httpx.Response(
+            302, headers={"Location": f"https://example.com/hop/{hop + 1}"}
+        )
 
     monkeypatch.setattr(httpx, "Client", make_client_factory(loop_handler))
     dest_loop = tmp_path / "loop.bin"
@@ -271,7 +283,9 @@ def test_sfz_manifest_version_invalidation_and_zip_slip_guard(
 
     # Stale manifest version -> invalidated
     manifest_path.write_text(
-        json.dumps({"name": spec.name, "version": "outdated-sha", "sha256": spec.sha256}),
+        json.dumps(
+            {"name": spec.name, "version": "outdated-sha", "sha256": spec.sha256}
+        ),
         encoding="utf-8",
     )
     assert _is_sfz_bank_ready(bank_dir, spec) is False
@@ -306,7 +320,9 @@ def test_sfz_manifest_version_invalidation_and_zip_slip_guard(
 def test_all_bundled_starter_sfz_patches_render_offline() -> None:
     patches = list_starter_sfz()
     assert len(patches) >= 11
-    assert {"piano", "steel_guitar", "strings", "cello", "violin", "drum_kit"}.issubset(patches)
+    assert {"piano", "steel_guitar", "strings", "cello", "violin", "drum_kit"}.issubset(
+        patches
+    )
 
     tl = Timeline(bpm=120.0)
     for name in ("piano", "steel_guitar", "strings", "drum_kit"):
@@ -314,7 +330,9 @@ def test_all_bundled_starter_sfz_patches_render_offline() -> None:
         assert path.exists()
         inst = SFZInstrument(path)
         pitch = 36 if name == "drum_kit" else 60
-        notes = [NoteEvent(pitch=pitch, start_beat=0.0, duration_beats=1.0, velocity=100)]
+        notes = [
+            NoteEvent(pitch=pitch, start_beat=0.0, duration_beats=1.0, velocity=100)
+        ]
         buf = inst.render(notes, timeline=tl, duration_beats=1.5, tail_seconds=0.0)
         assert buf.num_samples == tl.beats_to_samples(1.5)
         assert np.all(np.isfinite(buf.data))
@@ -331,8 +349,12 @@ def test_extract_zip_safe_valid_archive_including_small_high_ratio_and_empty_fil
 ) -> None:
     zip_path = tmp_path / "valid.zip"
     extract_dir = tmp_path / "extracted"
-    sfz_text = "<region> sample=violin.wav\n" * 4000  # ~108 KiB, compresses at high ratio (< 1 MiB)
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    sfz_text = (
+        "<region> sample=violin.wav\n" * 4000
+    )  # ~108 KiB, compresses at high ratio (< 1 MiB)
+    with zipfile.ZipFile(
+        zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
+    ) as zf:
         zf.writestr("bank/", "")
         zf.writestr("bank/violin.sfz", sfz_text)
         zf.writestr("bank/empty.txt", b"")
@@ -341,13 +363,17 @@ def test_extract_zip_safe_valid_archive_including_small_high_ratio_and_empty_fil
     _extract_zip_safe(zip_path, extract_dir)
     assert (extract_dir / "bank" / "violin.sfz").read_text(encoding="utf-8") == sfz_text
     assert (extract_dir / "bank" / "empty.txt").read_bytes() == b""
-    assert (extract_dir / "bank" / "sub" / "sample.bin").read_bytes() == b"\x01\x02\x03\x04"
+    assert (
+        extract_dir / "bank" / "sub" / "sample.bin"
+    ).read_bytes() == b"\x01\x02\x03\x04"
 
 
 def test_extract_zip_safe_rejects_high_ratio_archive(tmp_path: Path) -> None:
     zip_path = tmp_path / "bomb.zip"
     extract_dir = tmp_path / "extract_bomb"
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    with zipfile.ZipFile(
+        zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
+    ) as zf:
         zf.writestr("zeros.bin", b"\x00" * (4 * 1024 * 1024))
 
     with pytest.raises(RuntimeError, match="compression ratio"):
@@ -355,7 +381,9 @@ def test_extract_zip_safe_rejects_high_ratio_archive(tmp_path: Path) -> None:
     assert not (extract_dir / "zeros.bin").exists()
 
 
-def test_extract_zip_safe_rejects_entry_count_entry_size_and_total_size(tmp_path: Path) -> None:
+def test_extract_zip_safe_rejects_entry_count_entry_size_and_total_size(
+    tmp_path: Path,
+) -> None:
     # 1. Excessive entry count
     many_zip = tmp_path / "many.zip"
     with zipfile.ZipFile(many_zip, "w") as zf:
@@ -380,7 +408,9 @@ def test_extract_zip_safe_rejects_entry_count_entry_size_and_total_size(tmp_path
         zf.writestr("part2.bin", b"B" * 2048)
     out_total = tmp_path / "out_total"
     with pytest.raises(RuntimeError, match="maximum total extracted size"):
-        _extract_zip_safe(big_total_zip, out_total, max_entry_bytes=4096, max_total_bytes=3000)
+        _extract_zip_safe(
+            big_total_zip, out_total, max_entry_bytes=4096, max_total_bytes=3000
+        )
     assert not (out_total / "part1.bin").exists()
     assert not (out_total / "part2.bin").exists()
 
@@ -395,7 +425,9 @@ def test_extract_zip_safe_streaming_catches_spoofed_header_and_cleans_up(
 
     orig_open = zipfile.ZipFile.open
 
-    def spoofed_open(self: zipfile.ZipFile, name: str | zipfile.ZipInfo, mode: str = "r"):
+    def spoofed_open(
+        self: zipfile.ZipFile, name: str | zipfile.ZipInfo, mode: str = "r"
+    ):
         filename = name.filename if isinstance(name, zipfile.ZipInfo) else name
         if filename == "second.bin":
             return io.BytesIO(b"\x5a" * (200 * 1024))
@@ -565,12 +597,15 @@ def test_asset_spec_max_bytes_propagated_to_download_atomic(
     assert seen_max_bytes == [123_456, 234_567, 345_678]
 
 
-def test_asset_and_synth_lookup_errors_include_fuzzy_suggestions(tmp_path: Path) -> None:
+def test_asset_and_synth_lookup_errors_include_fuzzy_suggestions(
+    tmp_path: Path,
+) -> None:
     from vibewhl.assets import ensure_ir, ensure_sfz_bank, ensure_soundfont
     from vibewhl.instruments.faust_synths import SYNTH_PRESETS, Synth
 
     with pytest.raises(
-        ValueError, match=r"Unknown SoundFont 'generaluser-g'.*Did you mean:.*'generaluser-gs'"
+        ValueError,
+        match=r"Unknown SoundFont 'generaluser-g'.*Did you mean:.*'generaluser-gs'",
     ):
         ensure_soundfont("generaluser-g", cache_dir=tmp_path)
 
@@ -597,4 +632,3 @@ def test_asset_and_synth_lookup_errors_include_fuzzy_suggestions(tmp_path: Path)
     assert "'supersaw'" in synth_msg
     if len(SYNTH_PRESETS) > 12:
         assert f"of {len(SYNTH_PRESETS)})" in synth_msg
-

@@ -133,7 +133,9 @@ def test_session_render_caches_trigger_track_assemblies(tmp_path: Path) -> None:
 
     sess.add_bus("drums")
     sess.add_bus("music")
-    sess.add_aux("verb", fx=FXChain().reverb(room_size=0.3, wet_level=0.2, dry_level=0.8))
+    sess.add_aux(
+        "verb", fx=FXChain().reverb(room_size=0.3, wet_level=0.2, dry_level=0.8)
+    )
 
     sess.add_track("kick", audio=_pulse(dur, 55.0), bus="drums")
     for idx in range(1, 10):
@@ -170,14 +172,20 @@ def test_session_render_caches_trigger_track_assemblies(tmp_path: Path) -> None:
     sess._assemble_track_source = wrapped_assemble.__get__(sess, Session)  # type: ignore[method-assign]
     bundle_cached = sess.render(tmp_path / "cached", target_lufs=-14.0)
 
-    assert len(calls) == 10, f"Expected 10 track assemblies (1 for kick + 9 others), got {len(calls)}: {calls}"
+    assert len(calls) == 10, (
+        f"Expected 10 track assemblies (1 for kick + 9 others), got {len(calls)}: {calls}"
+    )
     assert calls.count("kick") == 1
 
     # Compare against uncached _trigger_buffer behavior for bit-identical audio
     orig_trigger = Session._trigger_buffer
 
-    def uncached_trigger(self: Session, trigger: Any, total: int, **kwargs: Any) -> AudioBuffer | None:
-        return orig_trigger(self, trigger, total, tl=kwargs.get("tl"), source_cache=None)
+    def uncached_trigger(
+        self: Session, trigger: Any, total: int, **kwargs: Any
+    ) -> AudioBuffer | None:
+        return orig_trigger(
+            self, trigger, total, tl=kwargs.get("tl"), source_cache=None
+        )
 
     sess._assemble_track_source = orig_assemble.__get__(sess, Session)  # type: ignore[method-assign]
     sess._trigger_buffer = uncached_trigger.__get__(sess, Session)  # type: ignore[method-assign]
@@ -188,7 +196,9 @@ def test_session_render_caches_trigger_track_assemblies(tmp_path: Path) -> None:
         assert np.array_equal(stem_buf.data, bundle_uncached.stems[stem_name].data)
 
 
-def test_session_render_bypasses_trigger_cache_when_synth_curves_present(tmp_path: Path) -> None:
+def test_session_render_bypasses_trigger_cache_when_synth_curves_present(
+    tmp_path: Path,
+) -> None:
     """When a trigger track has synth parameter curves, the main loop must re-assemble with param_curves."""
 
     class _DummySynth:
@@ -227,7 +237,9 @@ def test_session_render_bypasses_trigger_cache_when_synth_curves_present(tmp_pat
     seen_calls: list[tuple[str, bool]] = []
     orig_assemble = Session._assemble_track_source
 
-    def wrapped(self: Session, track: Any, tl: Any, total: int, param_curves: Any = None) -> AudioBuffer:
+    def wrapped(
+        self: Session, track: Any, tl: Any, total: int, param_curves: Any = None
+    ) -> AudioBuffer:
         seen_calls.append((track.name, param_curves is not None))
         return orig_assemble(self, track, tl, total, param_curves)
 
@@ -239,7 +251,9 @@ def test_session_render_bypasses_trigger_cache_when_synth_curves_present(tmp_pat
     assert sorted(lead_calls) == [False, True]
 
 
-def test_analyze_audio_skips_true_peak_when_supplied(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_analyze_audio_skips_true_peak_when_supplied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     buf = _sine(440.0, 1.0, amp=0.25)
     baseline = analyze_audio(buf)
 
@@ -320,7 +334,9 @@ def test_parallel_staging_runs_concurrently_and_rolls_back_on_worker_error(
     lock = threading.Lock()
     orig_save_wav = AudioBuffer.save_wav
 
-    def instrumented_save_wav(self: AudioBuffer, path: str | Path, subtype: str = "PCM_24") -> Path:
+    def instrumented_save_wav(
+        self: AudioBuffer, path: str | Path, subtype: str = "PCM_24"
+    ) -> Path:
         nonlocal active, peak_concurrency
         with lock:
             active += 1
@@ -340,7 +356,9 @@ def test_parallel_staging_runs_concurrently_and_rolls_back_on_worker_error(
         write_report=True,
         export_m4a=has_ffmpeg,
     )
-    assert peak_concurrency >= 2, f"Expected concurrent WAV staging, peak_concurrency={peak_concurrency}"
+    assert peak_concurrency >= 2, (
+        f"Expected concurrent WAV staging, peak_concurrency={peak_concurrency}"
+    )
     assert bundle.mix_path.exists()
     assert bundle.report_path is not None and bundle.report_path.exists()
     assert (out_dir / "bus_stems" / "drums.wav").exists()
@@ -354,7 +372,9 @@ def test_parallel_staging_runs_concurrently_and_rolls_back_on_worker_error(
     prev_stem_bytes = (out_dir / "stems" / "t0.wav").read_bytes()
 
     # 2. Worker failure during staging must leave all previous outputs intact
-    def failing_save_wav(self: AudioBuffer, path: str | Path, subtype: str = "PCM_24") -> Path:
+    def failing_save_wav(
+        self: AudioBuffer, path: str | Path, subtype: str = "PCM_24"
+    ) -> Path:
         if Path(path).name == "t3.wav":
             raise OSError("simulated disk write error")
         return orig_save_wav(self, path, subtype=subtype)
