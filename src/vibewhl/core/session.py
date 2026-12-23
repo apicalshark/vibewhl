@@ -6803,6 +6803,13 @@ class Session:
                     exports=exports,
                     export_m4a=export_m4a,
                     m4a_bitrate=m4a_bitrate,
+                    m4a_codec=m4a_codec,
+                    m4a_max_peak_dbfs=m4a_max_peak_dbfs,
+                    effective_mix_subtype=effective_mix_subtype,
+                    stem_subtype=stem_subtype,
+                    dither=norm_dither,
+                    dither_seed=dither_seed,
+                    clip_guard=clip_guard,
                     metadata=metadata,
                     include_metadata=include_metadata,
                 )
@@ -6811,8 +6818,8 @@ class Session:
                 if cfg.format == ExportFormat.M4A:
                     validate_m4a_export(
                         bitrate=str(cfg.resolved_quality or m4a_bitrate),
-                        codec=m4a_codec,
-                        max_peak_dbfs=m4a_max_peak_dbfs,
+                        codec=cfg.m4a_codec if cfg.m4a_codec is not None else m4a_codec,
+                        max_peak_dbfs=cfg.m4a_max_peak_dbfs,
                     )
 
         # Validate master_look/master_chain and bus DAG before mutating out_dir
@@ -6972,6 +6979,7 @@ class Session:
         # any cached (N, 2) transpose safely.
         mix_mastered = mix_mastered.as_readonly()
 
+        primary_m4a_cfg: ExportConfig | None = None
         if use_multi_export:
             final_exports: dict[str, Path] = {
                 key: out_root / filename for key, filename, _, _ in mix_export_plan
@@ -6981,8 +6989,8 @@ class Session:
                 for _, filename, cfg, _ in mix_export_plan
                 if cfg.format == ExportFormat.WAV
             ]
-            m4a_paths = [
-                out_root / filename
+            m4a_entries = [
+                (out_root / filename, cfg)
                 for _, filename, cfg, _ in mix_export_plan
                 if cfg.format == ExportFormat.M4A
             ]
@@ -6991,7 +6999,8 @@ class Session:
                 if wav_paths
                 else (out_root / mix_export_plan[0][1])
             )
-            final_m4a_path: Path | None = m4a_paths[0] if m4a_paths else None
+            final_m4a_path: Path | None = m4a_entries[0][0] if m4a_entries else None
+            primary_m4a_cfg = m4a_entries[0][1] if m4a_entries else None
         else:
             final_mix_path = out_root / "mix.wav"
             final_m4a_path = out_root / "mix.m4a" if export_m4a else None
@@ -6999,11 +7008,24 @@ class Session:
             if final_m4a_path is not None:
                 final_exports["m4a"] = final_m4a_path
 
-        m4a_trim_db: float | None = (
-            compute_m4a_peak_trim_db(mix_mastered, m4a_max_peak_dbfs)
-            if final_m4a_path is not None
-            else None
-        )
+        if final_m4a_path is not None:
+            resolved_m4a_max_peak = (
+                primary_m4a_cfg.m4a_max_peak_dbfs
+                if primary_m4a_cfg is not None
+                else m4a_max_peak_dbfs
+            )
+            resolved_m4a_sr = (
+                primary_m4a_cfg.sample_rate
+                if primary_m4a_cfg is not None
+                else mix_mastered.sample_rate
+            )
+            m4a_trim_db: float | None = compute_m4a_peak_trim_db(
+                mix_mastered,
+                resolved_m4a_max_peak,
+                sample_rate=resolved_m4a_sr,
+            )
+        else:
+            m4a_trim_db = None
         report_obj: AudioAnalysisReport | None = None
         report_diff_obj: ReportDiff | None = None
         final_report_diff_path: Path | None = None
@@ -7351,6 +7373,13 @@ class Session:
         exports: ExportConfig | Sequence[ExportConfig] | None,
         export_m4a: bool,
         m4a_bitrate: str,
+        m4a_codec: str = "aac",
+        m4a_max_peak_dbfs: float | None = None,
+        effective_mix_subtype: str = "PCM_24",
+        stem_subtype: str = "PCM_24",
+        dither: DitherMode = "auto",
+        dither_seed: int | None = 0,
+        clip_guard: ClipGuard = "warn",
         metadata: ExportMetadata | Mapping[str, Any] | None,
         include_metadata: bool,
     ) -> tuple[
@@ -7388,6 +7417,52 @@ class Session:
                 bpm=cfg.metadata.bpm if cfg.metadata.bpm is not None else base_meta.bpm,
             )
 
+        def _apply_session_defaults(
+            cfg: ExportConfig, *, wav_default_subtype: str
+        ) -> ExportConfig:
+            fmt = ExportFormat.parse(cfg.format)
+            eff_bit_depth = (
+                wav_default_subtype
+                if fmt == ExportFormat.WAV and cfg.bit_depth is None
+                else cfg.bit_depth
+            )
+            eff_quality = (
+                m4a_bitrate
+                if fmt == ExportFormat.M4A and cfg.quality is None
+                else cfg.quality
+            )
+            eff_dither = cfg.dither if cfg.dither is not None else dither
+            eff_dither_seed = (
+                cfg.dither_seed if cfg.dither_seed is not None else dither_seed
+            )
+            eff_clip_guard = (
+                cfg.clip_guard if cfg.clip_guard is not None else clip_guard
+            )
+            eff_m4a_codec = (
+                (cfg.m4a_codec if cfg.m4a_codec is not None else m4a_codec)
+                if fmt == ExportFormat.M4A
+                else None
+            )
+            eff_m4a_max_peak = (
+                (
+                    cfg.m4a_max_peak_dbfs
+                    if cfg.m4a_max_peak_dbfs is not None
+                    else m4a_max_peak_dbfs
+                )
+                if fmt == ExportFormat.M4A
+                else None
+            )
+            return replace(
+                cfg,
+                bit_depth=eff_bit_depth,
+                quality=eff_quality,
+                dither=eff_dither,
+                dither_seed=eff_dither_seed,
+                clip_guard=eff_clip_guard,
+                m4a_codec=eff_m4a_codec,
+                m4a_max_peak_dbfs=eff_m4a_max_peak,
+            )
+
         if exports is None:
             configs: list[ExportConfig] = [ExportConfig(format=ExportFormat.WAV)]
         elif isinstance(exports, ExportConfig):
@@ -7415,7 +7490,14 @@ class Session:
                 for c in configs
             )
             if not has_default_m4a:
-                configs.append(ExportConfig(format=ExportFormat.M4A, quality=m4a_bitrate))
+                configs.append(
+                    ExportConfig(
+                        format=ExportFormat.M4A,
+                        quality=m4a_bitrate,
+                        m4a_codec=m4a_codec,
+                        m4a_max_peak_dbfs=m4a_max_peak_dbfs,
+                    )
+                )
 
         def _disambig_tag(cfg: ExportConfig) -> str:
             parts = [f"{cfg.sample_rate}hz"]
@@ -7425,8 +7507,13 @@ class Session:
                 parts.append(re.sub(r"[^a-z0-9]+", "", str(cfg.resolved_quality).lower()))
             return "_".join(parts)
 
+        mix_configs = [
+            _apply_session_defaults(cfg, wav_default_subtype=effective_mix_subtype)
+            for cfg in configs
+        ]
+
         unnamed_fmt_counts: dict[ExportFormat, int] = {}
-        for cfg in configs:
+        for cfg in mix_configs:
             if cfg.filename is None:
                 fmt = ExportFormat.parse(cfg.format)
                 unnamed_fmt_counts[fmt] = unnamed_fmt_counts.get(fmt, 0) + 1
@@ -7436,7 +7523,7 @@ class Session:
         seen_keys: set[str] = set()
         mix_plan: list[tuple[str, str, ExportConfig, ExportMetadata | None]] = []
 
-        for cfg in configs:
+        for cfg in mix_configs:
             fmt = ExportFormat.parse(cfg.format)
             if cfg.filename is not None:
                 filename = cfg.filename
@@ -7467,15 +7554,22 @@ class Session:
             selected_cfgs: list[ExportConfig],
         ) -> list[tuple[str, str, ExportConfig, ExportMetadata | None]]:
             if not selected_cfgs:
-                default_cfg = ExportConfig(format=ExportFormat.WAV)
-                return [("wav", ".wav", default_cfg, None)]
+                default_cfg = _apply_session_defaults(
+                    ExportConfig(format=ExportFormat.WAV),
+                    wav_default_subtype=stem_subtype,
+                )
+                return [("wav", ".wav", default_cfg, base_meta)]
+            resolved_cfgs = [
+                _apply_session_defaults(c, wav_default_subtype=stem_subtype)
+                for c in selected_cfgs
+            ]
             fmt_counts: dict[ExportFormat, int] = {}
-            for c in selected_cfgs:
+            for c in resolved_cfgs:
                 fmt = ExportFormat.parse(c.format)
                 fmt_counts[fmt] = fmt_counts.get(fmt, 0) + 1
             plan: list[tuple[str, str, ExportConfig, ExportMetadata | None]] = []
             seen_suffixes: set[str] = set()
-            for c in selected_cfgs:
+            for c in resolved_cfgs:
                 fmt = ExportFormat.parse(c.format)
                 if fmt_counts[fmt] == 1:
                     suffix = f".{fmt.value}"
