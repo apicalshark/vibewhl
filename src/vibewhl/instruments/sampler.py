@@ -107,34 +107,6 @@ def _adsr_envelope(
     return env
 
 
-def _tile_with_crossfade(src: np.ndarray, target_len: int) -> np.ndarray:
-    """Loop `src` `(2, M)` to `target_len` with smooth raised-cosine seam crossfades."""
-    src_len = src.shape[1]
-    if src_len >= target_len:
-        return src[:, :target_len].copy()
-    xf = min(256, src_len // 8)
-    if xf < 2:
-        reps = (target_len + src_len - 1) // src_len
-        return np.tile(src, (1, reps))[:, :target_len]
-
-    out = np.zeros((2, target_len), dtype=np.float32)
-    head = min(src_len, target_len)
-    out[:, :head] = src[:, :head]
-    pos = head
-    fade_in = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, xf, dtype=np.float32)))
-    fade_out = 1.0 - fade_in
-    while pos < target_len:
-        c = min(xf, src_len, pos)
-        out[:, pos - c : pos] = out[:, pos - c : pos] * fade_out[:c] + src[:, :c] * fade_in[:c]
-        rem = min(src_len - c, target_len - pos)
-        if rem > 0:
-            out[:, pos : pos + rem] = src[:, c : c + rem]
-            pos += rem
-        else:
-            break
-    return out
-
-
 def _apply_declick_fadeout(seg: np.ndarray, max_fade: int = 96) -> None:
     """Apply a short in-place raised-cosine fade-out to prevent truncation clicks."""
     n = seg.shape[1]

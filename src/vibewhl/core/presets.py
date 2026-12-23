@@ -523,15 +523,6 @@ def _validate_preset_paths(
                         )
 
 
-def _preset_path(preset: Preset) -> str | None:
-    if preset.instrument:
-        return preset.instrument
-    for key in _FALLBACK_PATH_KEYS:
-        if preset.params.get(key):
-            return str(preset.params[key])
-    return None
-
-
 def build_instrument_from_preset(
     preset: Preset,
     *,

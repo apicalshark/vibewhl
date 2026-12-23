@@ -1753,16 +1753,6 @@ class FXChain:
         )
         return self
 
-    def _parallel(
-        self,
-        chains: Sequence[FXChain | Callable[[AudioBuffer], AudioBuffer] | None] | None = None,
-        weights: Sequence[float] | None = None,
-        *,
-        enabled: bool = True,
-        mix: float = 1.0,
-    ) -> FXChain:
-        return self._add_parallel_stage(chains, weights, enabled=enabled, mix=mix)
-
     def _add_frequency_split_stage(
         self,
         crossovers: Sequence[float],
@@ -4493,7 +4483,6 @@ _NON_STAGE_METHODS = {
     "move_stage",
     "clear_stages",
     "remove_modulation",
-    "_coerce_stage",
     "reorder_stage",
     "bypass_stage",
     "set_stage_enabled",
@@ -4507,18 +4496,9 @@ _NON_STAGE_METHODS = {
     "add_parallel",
     "split_parallel",
     "stage_method_names",
-    "_parallel",
-    "_add_parallel_stage",
     "frequency_split",
-    "_add_frequency_split_stage",
     "mid_side",
-    "_add_mid_side_stage",
     "stages",
-    "_resolve_stage_index",
-    "_infer_name",
-    "_process_stage",
-    "_process_stage_modulated",
-    "_compile_param_curves",
 }
 
 

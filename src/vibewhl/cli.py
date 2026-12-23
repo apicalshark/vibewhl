@@ -52,8 +52,6 @@ __all__ = [
     "app",
 ]
 
-_DEFAULT_SOUNDFONT = DEFAULT_SOUNDFONT
-
 
 class CLIExitCode(IntEnum):
     """Semantic process exit codes for the vibewhl CLI."""

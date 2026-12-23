@@ -25,7 +25,6 @@ _FAUST_HSLIDER_RE = re.compile(
     rf"\bhslider\(\s*\"([^\"]+)\"\s*,\s*({_FAUST_NUM})\s*,\s*({_FAUST_NUM})\s*,\s*({_FAUST_NUM})\s*,\s*({_FAUST_NUM})\s*\)"
 )
 _POLY_VOICE_PARAMS = frozenset({"freq", "gain", "gate"})
-_GOAL_KNOB_PRESETS = ("bass", "brighter", "de_harsh", "dirty", "echo", "level", "punch", "room", "warm")
 
 
 @dataclass(frozen=True)
