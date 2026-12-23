@@ -110,6 +110,9 @@ def _seconds_to_beats(timeline: Timeline, seconds: float) -> float:
     return 0.5 * (lo + hi)
 
 
+_MAX_WARP_SAMPLES: int = SAMPLE_RATE * 1800  # 30 minutes at 48 kHz (~659 MiB stereo float32)
+
+
 def _apply_warp(buf: AudioBuffer, markers: list[tuple[float, float]]) -> AudioBuffer:
     """Pitch-preserving piecewise time warp. Markers are (source_sec, dest_sec) on the trimmed segment."""
     if len(markers) < 2:
@@ -118,6 +121,8 @@ def _apply_warp(buf: AudioBuffer, markers: list[tuple[float, float]]) -> AudioBu
         )
     src_times = np.array([m[0] for m in markers], dtype=np.float64)
     dst_times = np.array([m[1] for m in markers], dtype=np.float64)
+    if not (np.all(np.isfinite(src_times)) and np.all(np.isfinite(dst_times))):
+        raise ValueError("AudioClip warp_markers must contain only finite timestamps")
     if (
         src_times[0] < 0
         or dst_times[0] < 0
@@ -130,6 +135,12 @@ def _apply_warp(buf: AudioBuffer, markers: list[tuple[float, float]]) -> AudioBu
     out_len = round(float(dst_times[-1]) * SAMPLE_RATE)
     if out_len <= 0:
         return AudioBuffer.silence(0)
+    if out_len > _MAX_WARP_SAMPLES:
+        raise ValueError(
+            f"AudioClip warp output length ({out_len} samples / "
+            f"{out_len / SAMPLE_RATE:.1f}s) exceeds maximum allowed limit "
+            f"({_MAX_WARP_SAMPLES} samples / {_MAX_WARP_SAMPLES / SAMPLE_RATE:.1f}s)"
+        )
     if buf.num_samples == 0:
         return AudioBuffer.silence(out_len)
 

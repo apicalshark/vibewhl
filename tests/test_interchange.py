@@ -575,3 +575,266 @@ def test_dawproject_rejects_zip_bomb_limits(tmp_path: Path, monkeypatch: pytest.
     monkeypatch.setattr(dp, "_MAX_XML_BYTES", 512)
     with pytest.raises(ValueError, match="exceeds maximum allowed size|exceeded uncompressed size limit"):
         import_dawproject(archive_big_xml)
+
+
+def test_dawproject_rejects_oversized_decoded_audio_flac(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Small compressed FLAC exceeding per-clip or cumulative decoded PCM caps fails fast."""
+    import vibewhl.core.dawproject as dp
+
+    # Create a tiny compressed 10-second silent FLAC (~a few KB on disk, 480,000 samples decoded)
+    flac_path = tmp_path / "silent_10s.flac"
+    sf.write(str(flac_path), np.zeros((SAMPLE_RATE * 10, 2), dtype=np.float32), SAMPLE_RATE, format="FLAC")
+    assert flac_path.stat().st_size < 16384  # Highly compressed
+
+    xml_one = """<?xml version="1.0" encoding="UTF-8"?>
+<Project version="1.0">
+  <Application name="Test" version="1.0"/>
+  <Transport>
+    <Tempo id="t1" unit="bpm" value="120"/>
+    <TimeSignature id="ts1" numerator="4" denominator="4"/>
+  </Transport>
+  <Structure>
+    <Track id="trk1" name="AudioTrack" contentType="audio">
+      <Channel id="ch1" name="AudioTrack" role="regular" audioChannels="2"/>
+    </Track>
+  </Structure>
+  <Arrangement id="arr1">
+    <Lanes id="l0" timeUnit="beats">
+      <Lanes id="l1" track="trk1" timeUnit="beats">
+        <Clips id="c1" timeUnit="beats">
+          <Clip name="SilentFLAC" time="0" duration="4">
+            <Audio id="a1" duration="10" channels="2" sampleRate="48000">
+              <File path="audio/silent_10s.flac" external="false"/>
+            </Audio>
+          </Clip>
+        </Clips>
+      </Lanes>
+    </Lanes>
+  </Arrangement>
+</Project>
+"""
+    archive_one = tmp_path / "flac_bomb.dawproject"
+    with zipfile.ZipFile(archive_one, "w") as zf:
+        zf.writestr("project.xml", xml_one)
+        zf.write(flac_path, arcname="audio/silent_10s.flac")
+
+    # Exceed per-clip decoded sample limit
+    monkeypatch.setattr(dp, "_MAX_AUDIO_CLIP_SAMPLES", SAMPLE_RATE * 5)
+    with pytest.raises(ValueError, match="decoded sample count exceeds"):
+        import_dawproject(archive_one)
+    monkeypatch.undo()
+
+    # Exceed cumulative decoded sample limit across multiple distinct clips
+    xml_two = xml_one.replace(
+        "</Clips>",
+        """          <Clip name="SilentFLAC2" time="4" duration="4">
+            <Audio id="a2" duration="10" channels="2" sampleRate="48000">
+              <File path="audio/silent_10s_b.flac" external="false"/>
+            </Audio>
+          </Clip>
+        </Clips>""",
+    )
+    archive_two = tmp_path / "flac_cumulative.dawproject"
+    with zipfile.ZipFile(archive_two, "w") as zf:
+        zf.writestr("project.xml", xml_two)
+        zf.write(flac_path, arcname="audio/silent_10s.flac")
+        zf.write(flac_path, arcname="audio/silent_10s_b.flac")
+
+    monkeypatch.setattr(dp, "_MAX_AUDIO_CLIP_SAMPLES", SAMPLE_RATE * 12)
+    monkeypatch.setattr(dp, "_MAX_AUDIO_TOTAL_SAMPLES", SAMPLE_RATE * 15)
+    with pytest.raises(ValueError, match="decoded sample count exceeds|cumulative decoded audio exceeds"):
+        import_dawproject(archive_two)
+
+
+def test_audio_buffer_load_wav_max_samples_and_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AudioBuffer.load_wav enforces max_samples, channel counts, and chunked OGG/resampling bounds."""
+    from types import SimpleNamespace
+
+    # 1-second 44.1 kHz mono WAV -> ~48,000 samples at 48 kHz
+    wav_44k = tmp_path / "one_sec_44k.wav"
+    sf.write(str(wav_44k), np.zeros((44100, 1), dtype=np.float32), 44100, subtype="PCM_16")
+    buf = AudioBuffer.load_wav(wav_44k, max_samples=SAMPLE_RATE)
+    assert buf.num_samples == SAMPLE_RATE
+    with pytest.raises(ValueError, match="decoded sample count exceeds"):
+        AudioBuffer.load_wav(wav_44k, max_samples=SAMPLE_RATE // 2)
+
+    # Multi-channel (>2) file rejected before full decode
+    wav_4ch = tmp_path / "four_ch.wav"
+    sf.write(str(wav_4ch), np.zeros((1024, 4), dtype=np.float32), SAMPLE_RATE, subtype="PCM_16")
+    with pytest.raises(ValueError, match="unsupported channel count"):
+        AudioBuffer.load_wav(wav_4ch, max_samples=SAMPLE_RATE)
+
+    # Streaming OGG Vorbis file bounded even when sf.info().frames reports 0 (unknown length)
+    ogg_path = tmp_path / "stream.ogg"
+    sf.write(str(ogg_path), np.zeros((SAMPLE_RATE * 2, 2), dtype=np.float32), SAMPLE_RATE, format="OGG")
+    monkeypatch.setattr(
+        sf,
+        "info",
+        lambda _p: SimpleNamespace(samplerate=SAMPLE_RATE, channels=2, frames=0),
+    )
+    with pytest.raises(ValueError, match="decoded sample count exceeds"):
+        AudioBuffer.load_wav(ogg_path, max_samples=SAMPLE_RATE)
+
+
+@pytest.mark.parametrize(
+    "case_name,project_xml",
+    [
+        (
+            "oversized_clip_time",
+            """<?xml version="1.0" encoding="UTF-8"?>
+<Project version="1.0">
+  <Transport><Tempo value="120"/><TimeSignature numerator="4" denominator="4"/></Transport>
+  <Structure><Track id="t1" name="T1"><Channel id="c1" role="regular"/></Track></Structure>
+  <Arrangement>
+    <Lanes timeUnit="beats">
+      <Lanes track="t1" timeUnit="beats">
+        <Clips timeUnit="beats">
+          <Clip name="Huge" time="100000000" duration="1">
+            <Notes><Note time="0" duration="1" key="60" vel="0.8"/></Notes>
+          </Clip>
+        </Clips>
+      </Lanes>
+    </Lanes>
+  </Arrangement>
+</Project>""",
+        ),
+        (
+            "oversized_automation_point",
+            """<?xml version="1.0" encoding="UTF-8"?>
+<Project version="1.0">
+  <Transport><Tempo value="120"/><TimeSignature numerator="4" denominator="4"/></Transport>
+  <Structure>
+    <Track id="t1" name="T1">
+      <Channel id="c1" role="regular"><Volume id="v1" unit="decibel" value="0"/></Channel>
+    </Track>
+  </Structure>
+  <Arrangement>
+    <Lanes timeUnit="beats">
+      <Points timeUnit="beats">
+        <Target parameter="v1"/>
+        <RealPoint time="100000000" value="0"/>
+      </Points>
+    </Lanes>
+  </Arrangement>
+</Project>""",
+        ),
+        (
+            "oversized_tempo_automation",
+            """<?xml version="1.0" encoding="UTF-8"?>
+<Project version="1.0">
+  <Transport><Tempo value="120"/><TimeSignature numerator="4" denominator="4"/></Transport>
+  <Arrangement>
+    <TempoAutomation>
+      <RealPoint time="100000000" value="120"/>
+    </TempoAutomation>
+  </Arrangement>
+</Project>""",
+        ),
+        (
+            "oversized_meter_automation",
+            """<?xml version="1.0" encoding="UTF-8"?>
+<Project version="1.0">
+  <Transport><Tempo value="120"/><TimeSignature numerator="4" denominator="4"/></Transport>
+  <Arrangement>
+    <TimeSignatureAutomation>
+      <TimeSignaturePoint time="100000000" numerator="4" denominator="4"/>
+    </TimeSignatureAutomation>
+  </Arrangement>
+</Project>""",
+        ),
+        (
+            "oversized_marker",
+            """<?xml version="1.0" encoding="UTF-8"?>
+<Project version="1.0">
+  <Transport><Tempo value="120"/><TimeSignature numerator="4" denominator="4"/></Transport>
+  <Arrangement>
+    <Markers timeUnit="beats">
+      <Marker time="100000000" name="FarAway"/>
+    </Markers>
+  </Arrangement>
+</Project>""",
+        ),
+        (
+            "low_bpm_bypass",
+            """<?xml version="1.0" encoding="UTF-8"?>
+<Project version="1.0">
+  <Transport><Tempo value="1.0"/><TimeSignature numerator="4" denominator="4"/></Transport>
+  <Arrangement/>
+</Project>""",
+        ),
+        (
+            "slow_bpm_moderate_beats_exceeds_sample_cap",
+            """<?xml version="1.0" encoding="UTF-8"?>
+<Project version="1.0">
+  <Transport><Tempo value="10.0"/><TimeSignature numerator="4" denominator="4"/></Transport>
+  <Structure><Track id="t1" name="T1"><Channel id="c1" role="regular"/></Track></Structure>
+  <Arrangement>
+    <Lanes timeUnit="beats">
+      <Lanes track="t1" timeUnit="beats">
+        <Clips timeUnit="beats">
+          <Clip name="LongSlow" time="2000" duration="4">
+            <Notes><Note time="0" duration="1" key="60" vel="0.8"/></Notes>
+          </Clip>
+        </Clips>
+      </Lanes>
+    </Lanes>
+  </Arrangement>
+</Project>""",
+        ),
+    ],
+)
+def test_dawproject_rejects_oversized_timeline_and_bpm(
+    tmp_path: Path, case_name: str, project_xml: str
+) -> None:
+    """Crafted XML with huge timestamps or abusive BPM fails fast with ValueError."""
+    archive = tmp_path / f"{case_name}.dawproject"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("project.xml", project_xml)
+    with pytest.raises(ValueError):
+        import_dawproject(archive)
+
+
+def test_dawproject_rejects_oversized_warp_markers(tmp_path: Path) -> None:
+    """Crafted <Warp> marker with huge destination time fails fast on import."""
+    wav_path = tmp_path / "short.wav"
+    sf.write(str(wav_path), np.zeros((4800, 2), dtype=np.float32), SAMPLE_RATE, subtype="PCM_16")
+
+    project_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<Project version="1.0">
+  <Transport><Tempo value="120"/><TimeSignature numerator="4" denominator="4"/></Transport>
+  <Structure>
+    <Track id="t1" name="WarpTrack" contentType="audio">
+      <Channel id="c1" name="WarpTrack" role="regular" audioChannels="2"/>
+    </Track>
+  </Structure>
+  <Arrangement>
+    <Lanes timeUnit="beats">
+      <Lanes track="t1" timeUnit="beats">
+        <Clips timeUnit="beats">
+          <Clip name="WarpClip" time="0" duration="2">
+            <Warps contentTimeUnit="seconds">
+              <Audio duration="0.1" channels="2" sampleRate="48000">
+                <File path="audio/short.wav" external="false"/>
+              </Audio>
+              <Warp contentTime="0.0" time="0.0"/>
+              <Warp contentTime="0.1" time="10000000"/>
+            </Warps>
+          </Clip>
+        </Clips>
+      </Lanes>
+    </Lanes>
+  </Arrangement>
+</Project>
+"""
+    archive = tmp_path / "warp_dos.dawproject"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("project.xml", project_xml)
+        zf.write(wav_path, arcname="audio/short.wav")
+
+    with pytest.raises(ValueError, match="Warp marker.*exceeds maximum allowed warp duration"):
+        import_dawproject(archive)
+
