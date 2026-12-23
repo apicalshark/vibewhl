@@ -5,25 +5,46 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import tempfile
+import threading
+import time
 import uuid
 import zipfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
 
 from platformdirs import user_data_dir
 
 from vibewhl.core._suggestions import format_unknown_name_error
 
+if TYPE_CHECKING:
+    import httpx
+
 BANK_MANIFEST_FILENAME = ".vibewhl-bank.json"
 MAX_REDIRECTS = 5
 _REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+DEFAULT_MAX_WORKERS = 4
+DEFAULT_HTTP_MAX_CONNECTIONS = 16
+DEFAULT_HTTP_MAX_KEEPALIVE_CONNECTIONS = 8
+DEFAULT_USER_AGENT = "vibewhl-assets/1.0 (+https://github.com/apicalshark/vibewhl)"
+
+_ASSET_LOCKS_GUARD = threading.Lock()
+_ASSET_LOCKS: dict[Path, threading.Lock] = {}
+
+QualityTier = Literal["studio", "standard", "starter", "legacy"]
+
+
+class OfflineAssetError(RuntimeError):
+    """Raised when an asset is missing from local cache while offline mode is enabled."""
 
 
 def _validate_https_url(url: str) -> str:
@@ -59,7 +80,7 @@ ProgressCallback = Callable[[ProgressEvent], None]
 
 @dataclass(frozen=True)
 class AssetSpec:
-    """Metadata for a downloadable, version-locked soundbank asset."""
+    """Metadata for a downloadable, version-locked soundbank or IR asset."""
 
     name: str
     filename: str
@@ -72,12 +93,33 @@ class AssetSpec:
     max_bytes: int | None = None
     expected_download_bytes: int | None = None
     expected_unpacked_bytes: int | None = None
+    tier: QualityTier = "standard"
+    category: str = ""
+    description: str = ""
+    attribution: str = ""
+    velocity_layers: int | None = None
+    round_robins: int | None = None
+    sample_rate_hz: int | None = None
+    bit_depth: int | None = None
+    audio_format: str = ""
 
     def __post_init__(self) -> None:
         _validate_https_url(self.url)
         for mirror in self.mirrors:
             _validate_https_url(mirror)
         _validate_sha256(self.sha256)
+
+
+@dataclass(frozen=True)
+class StudioRoleSpec:
+    """Canonical studio instrument role mapped to a curated multi-sample SFZ bank."""
+
+    role: str
+    bank: str
+    patch_query: str
+    description: str
+    fallback_gm_program: int | None = None
+    fallback_channel: int = 0
 
 
 @dataclass(frozen=True)
@@ -134,6 +176,13 @@ SOUNDFONT_REGISTRY: dict[str, AssetSpec] = {
         version="684543d5e5ef",
         sha256="9575028c7a1f589f5770fccc8cff2734566af40cd26ed836944e9a5152688cfe",
         min_bytes=20_000_000,
+        tier="standard",
+        category="gm-soundfont",
+        description="Compact 31 MB General MIDI + Roland GS SoundFont for fast sketching and CI.",
+        attribution="S. Christian Collins (GeneralUser GS v2.0.3)",
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="SF2",
     ),
     "fluidr3-gm": AssetSpec(
         name="fluidr3-gm",
@@ -143,6 +192,13 @@ SOUNDFONT_REGISTRY: dict[str, AssetSpec] = {
         version="v3.1",
         sha256="74594e8f4250680adf590507a306655a299935343583256f3b722c48a1bc1cb0",
         min_bytes=100_000_000,
+        tier="standard",
+        category="gm-soundfont",
+        description="Classic 148 MB MIT-licensed General MIDI SoundFont.",
+        attribution="Frank Wen (FluidR3 GM v3.1)",
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="SF2",
     ),
     "sgm-v2.01": AssetSpec(
         name="sgm-v2.01",
@@ -152,6 +208,13 @@ SOUNDFONT_REGISTRY: dict[str, AssetSpec] = {
         version="2.01",
         sha256="86f2dc4b6983257ce7f983e62afedd22ea35e6e53e3f391360d9f125ce1ea088",
         min_bytes=200_000_000,
+        tier="legacy",
+        category="gm-soundfont",
+        description="Legacy 235 MB General MIDI SoundFont (retained for backward compatibility; prefer musescore-general or studio SFZ banks).",
+        attribution="Shan (SGM-V2.01)",
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="SF2",
     ),
     "musescore-general": AssetSpec(
         name="musescore-general",
@@ -161,6 +224,13 @@ SOUNDFONT_REGISTRY: dict[str, AssetSpec] = {
         version="0.2.0",
         sha256="ee51d2c4b1525e70f19a45909c4fd7a2e26d91d115fa89dbf5a6bc413d8b9bf3",
         min_bytes=150_000_000,
+        tier="studio",
+        category="gm-soundfont",
+        description="Studio-grade 205 MB MIT-licensed orchestral and band SoundFont (default StudioBundle SF2).",
+        attribution="S. Christian Collins & Frank Wen (MuseScore General)",
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="SF2",
     ),
 }
 
@@ -173,6 +243,14 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="825e240ee518",
         sha256="add9d7774c2ec42cdd4a4f4e96d67eec6299e0cd07268e9fb00cb2d52bde081e",
         min_bytes=5_000_000,
+        tier="legacy",
+        category="orchestra",
+        description="Compact legacy orchestral SFZ library (mostly single-velocity; prefer vsco2-ce + vcsl for studio realism).",
+        attribution="Mattias Westlund / Peter Eastman (Sonatina Symphonic Orchestra)",
+        velocity_layers=1,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="WAV",
     ),
     "vsco2-ce": AssetSpec(
         name="vsco2-ce",
@@ -182,6 +260,15 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="440300901dfe",
         sha256="9c92356b50e417e392b764e8ed760a653a1e0275117e83e026c0ddce6f89568f",
         min_bytes=10_000_000,
+        tier="studio",
+        category="orchestra",
+        description="Multi-velocity, round-robin chamber orchestra (strings, brass, woodwinds, percussion, keys).",
+        attribution="Versilian Studios (VSCO 2 Community Edition, CC0)",
+        velocity_layers=3,
+        round_robins=2,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="WAV",
     ),
     "salamander-piano": AssetSpec(
         name="salamander-piano",
@@ -191,6 +278,14 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="3382bf9496bb",
         sha256="4f64bc2dadf2eb893e7fb824c2982c03962025e1c82ab9e593e2f7269c50a476",
         min_bytes=10_000_000,
+        tier="studio",
+        category="piano",
+        description="Yamaha C5 concert grand piano recorded with 16 velocity layers, hammer/release resonances, and lossless 48 kHz/24-bit FLAC.",
+        attribution="Alexander Holm (Salamander Grand Piano, CC-BY 3.0)",
+        velocity_layers=16,
+        sample_rate_hz=48000,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "splendid-piano": AssetSpec(
         name="splendid-piano",
@@ -200,6 +295,14 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="1c595d827b7f",
         sha256="41119612d311ef8e3b3d0ddef72a9bba4e549baf63ba2b63481a3ff97f66b683",
         min_bytes=10_000_000,
+        tier="studio",
+        category="piano",
+        description="Steinway concert grand piano with multi-velocity dynamics in lossless FLAC.",
+        attribution="Splendid Grand Piano (Public Domain)",
+        velocity_layers=4,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="FLAC",
     ),
     "virtuosity-drums": AssetSpec(
         name="virtuosity-drums",
@@ -209,6 +312,15 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="9f04cf9a7345",
         sha256="40f14a0ebabfabfe0852f3938dd9660c3f3104dcc2c4da945e20f862ac3de5dc",
         min_bytes=5_000_000,
+        tier="studio",
+        category="drums",
+        description="Acoustic studio drum kit with multi-velocity layers, round-robins, and hi-hat choke groups.",
+        attribution="Versilian Studios & Karoryfer Samples (CC0)",
+        velocity_layers=8,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-meatbass": AssetSpec(
         name="karoryfer-meatbass",
@@ -218,6 +330,15 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="ac9e859564bd",
         sha256="d65218770d786535812ddabff7626e300c0159d2e48b0167ffbaaed41216ed32",
         min_bytes=5_000_000,
+        tier="studio",
+        category="bass",
+        description="Deeply sampled acoustic upright double bass with velocity layers and round-robin plucks.",
+        attribution="Karoryfer Samples (CC0)",
+        velocity_layers=4,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-emilyguitar": AssetSpec(
         name="karoryfer-emilyguitar",
@@ -227,6 +348,15 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="b4920dc662fd",
         sha256="66d8bdf802842df23ee56edb265b8a1e5f8ac2686616b5d0a22eb5e85e5183f1",
         min_bytes=5_000_000,
+        tier="studio",
+        category="guitar",
+        description="Multi-velocity, round-robin acoustic and clean electric guitar.",
+        attribution="Karoryfer Samples (CC0)",
+        velocity_layers=4,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-growlybass": AssetSpec(
         name="karoryfer-growlybass",
@@ -236,6 +366,15 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="4f483268fc66",
         sha256="3571f2132189b0ab1f526f18d79b92c2cbc6774bb3dbd910b15f77ef1b5a53fe",
         min_bytes=5_000_000,
+        tier="studio",
+        category="bass",
+        description="Squier Jazz electric bass with multi-velocity fingered/picked layers and round-robin alternations.",
+        attribution="Karoryfer Samples (CC0)",
+        velocity_layers=4,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-shinyguitar": AssetSpec(
         name="karoryfer-shinyguitar",
@@ -245,6 +384,15 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="57243cca8527",
         sha256="33770fa740eb306dd8ef2cc863604e45c99dc296b135786a39563683ea8f10fa",
         min_bytes=5_000_000,
+        tier="studio",
+        category="guitar",
+        description="Hollowbody jazz archtop guitar with velocity layers and round-robins.",
+        attribution="Karoryfer Samples (CC0)",
+        velocity_layers=4,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-black-green-guitars": AssetSpec(
         name="karoryfer-black-green-guitars",
@@ -254,6 +402,15 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="b3b3249d37dc",
         sha256="22de5cb8a5ab7a3d6bb2b6690f17349db237a1c1281ee07acfbf8b2d4b265233",
         min_bytes=5_000_000,
+        tier="studio",
+        category="guitar",
+        description="Dual rock/indie electric guitars with palm mutes, sustains, velocity layers, and round-robins.",
+        attribution="Karoryfer Samples (CC0)",
+        velocity_layers=4,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "jrhodes3c": AssetSpec(
         name="jrhodes3c",
@@ -263,6 +420,14 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="a61459a0cbf9",
         sha256="73aa5bb965fb893a5098c01ec2f177a5c9bea49e7cb515f58fa47d43daab5dda",
         min_bytes=2_000_000,
+        tier="studio",
+        category="epiano",
+        description="1977 Fender Rhodes Mark I Stage 73 electric piano with 5 velocity layers and authentic bark.",
+        attribution="Jeff Learman (jRhodes3c)",
+        velocity_layers=5,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="FLAC",
     ),
     "freepats-spanish-guitar": AssetSpec(
         name="freepats-spanish-guitar",
@@ -272,6 +437,14 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="6f4eb1b092ac",
         sha256="1674843edd574c1627f214949e0c21e3704005922d6810ed36f278d1e645c1d9",
         min_bytes=2_000_000,
+        tier="studio",
+        category="guitar",
+        description="Nylon-string classical acoustic guitar recorded chromatically with natural dynamics.",
+        attribution="FreePats Project (CC-BY 3.0)",
+        velocity_layers=3,
+        sample_rate_hz=48000,
+        bit_depth=24,
+        audio_format="WAV",
     ),
     "freepats-clean-guitar": AssetSpec(
         name="freepats-clean-guitar",
@@ -281,6 +454,14 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="192cf0d9bf2c",
         sha256="b4c4cf44aa930c9693f6a8ff54b49dbfcd3c3ef8a9ead84599c38092cb3be453",
         min_bytes=2_000_000,
+        tier="studio",
+        category="guitar",
+        description="Clean direct-injected electric guitar ready for amp/cabinet modeling.",
+        attribution="FreePats Project (CC0)",
+        velocity_layers=3,
+        sample_rate_hz=48000,
+        bit_depth=24,
+        audio_format="WAV",
     ),
     "freepats-synth-perc": AssetSpec(
         name="freepats-synth-perc",
@@ -290,6 +471,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="39bbabce8e0e",
         sha256="8475d71fce20555237c7cb46404b769baa7699375d4f6021d8dcff2292356b17",
         min_bytes=500_000,
+        tier="studio",
+        category="drums",
+        description="Vintage analog electronic drum and percussion hits.",
+        attribution="FreePats Project (CC0)",
+        sample_rate_hz=48000,
+        bit_depth=24,
+        audio_format="WAV",
     ),
     "freepats-button-accordion": AssetSpec(
         name="freepats-button-accordion",
@@ -299,6 +487,12 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="d70d16456fd9",
         sha256="d2fe7c2e726ef2f638f5be1973cec336ddc9997dcf1a75a38b15548cce982b29",
         min_bytes=1_000_000,
+        category="keys",
+        description="FreePats chromatic button accordion (CC0).",
+        velocity_layers=2,
+        sample_rate_hz=48000,
+        bit_depth=24,
+        audio_format="WAV",
     ),
     # --- Catalog expanded from https://sfzinstruments.github.io/ (CC & Free FOSS) ---
     "aliexpress-erhu": AssetSpec(
@@ -309,6 +503,12 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="6615047b2fd0",
         sha256="89b038a738e5babde9303331f24b8b923ddb5b5b37905ddd5be7024bc43216fa",
         min_bytes=5_000_000,
+        category="strings",
+        description="Bowed two-string Chinese erhu fiddle (CC0).",
+        velocity_layers=2,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="WAV",
     ),
     "body-percussion": AssetSpec(
         name="body-percussion",
@@ -318,6 +518,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="4ac9d8966679",
         sha256="5a4a9dbf23c4f499c8a113e1be7f3a4128d8968c9ca279e192a8724ddd200c9f",
         min_bytes=5_000_000,
+        category="percussion",
+        description="Acoustic claps, snaps, and body percussion hits (CC0).",
+        velocity_layers=2,
+        round_robins=2,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="WAV",
     ),
     "cithara-barbarica": AssetSpec(
         name="cithara-barbarica",
@@ -327,6 +534,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="a47c10dc4a26",
         sha256="fe2d645befa03c69346a2b18f5e43f23ec20e35736d061e100b39bfdfe193c83",
         min_bytes=5_000_000,
+        category="plucked",
+        description="10-string medieval plucked lyre (CC0).",
+        velocity_layers=2,
+        round_robins=2,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="WAV",
     ),
     "discord-sfz-gm": AssetSpec(
         name="discord-sfz-gm",
@@ -336,6 +550,12 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="7a9c478fe331",
         sha256="7f298c8275ab67ec0e2021a5a1c0d50c376a5d011729ac46d3dd46f632d478dd",
         min_bytes=5_000_000,
+        category="gm-sfz",
+        description="Open-source General MIDI multi-instrument SFZ soundbank.",
+        velocity_layers=1,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="WAV",
     ),
     "drumgizmo-drskit": AssetSpec(
         name="drumgizmo-drskit",
@@ -345,6 +565,15 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="b01448990a31",
         sha256="43e3b0798c076dd3707e72e6289841a3a10388cf6cda425719065f199975e398",
         min_bytes=5_000_000,
+        tier="studio",
+        category="drums",
+        description="Multi-mic acoustic studio drum kit with close, overhead, and room perspectives.",
+        attribution="DrumGizmo Project (CC-BY 4.0)",
+        velocity_layers=12,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="WAV",
     ),
     "drumgizmo-muldjordkit": AssetSpec(
         name="drumgizmo-muldjordkit",
@@ -354,6 +583,15 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="fc165714974a",
         sha256="98ed34f4d5fbb47c72cd760c458db0528aa71f28d7dd219652a145d5d8ce3259",
         min_bytes=5_000_000,
+        tier="studio",
+        category="drums",
+        description="Punchy multi-mic rock/metal acoustic drum kit.",
+        attribution="DrumGizmo Project (CC-BY 4.0)",
+        velocity_layers=10,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="WAV",
     ),
     "dsmolken-double-bass": AssetSpec(
         name="dsmolken-double-bass",
@@ -363,6 +601,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="c2985eb64710",
         sha256="c0797f6a09b0148148542f630ba7024cab4fc1020be8beb502aae3174f4056ae",
         min_bytes=5_000_000,
+        category="bass",
+        description="D. Smolken acoustic double bass (CC0).",
+        velocity_layers=3,
+        round_robins=2,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="WAV",
     ),
     "ethan-winer-collection": AssetSpec(
         name="ethan-winer-collection",
@@ -372,6 +617,12 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="173e3f897a92",
         sha256="f8b97815bd262e05e9fbd38ae64f2e5916c15f547fd710c349842ae138011879",
         min_bytes=3_793_152,
+        category="orchestra",
+        description="Compact public-domain orchestral and acoustic instrument collection.",
+        velocity_layers=1,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="WAV",
     ),
     "flamestudios-banjo": AssetSpec(
         name="flamestudios-banjo",
@@ -381,6 +632,12 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="a773f1625db5",
         sha256="53cfecbfe6c28239b6e9baf6c864d9b580c21ca9b6de0cae9cc8aae3983c2d55",
         min_bytes=5_000_000,
+        category="plucked",
+        description="Kay 5-string closed-back bluegrass banjo (GPL-3.0).",
+        velocity_layers=3,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="WAV",
     ),
     "ganjo": AssetSpec(
         name="ganjo",
@@ -390,6 +647,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="ccff5cd5cd3b",
         sha256="192f381bd5e19330afc5c203ab5aa348361fb97ee4890f96b62f395ca0fd90be",
         min_bytes=5_000_000,
+        category="plucked",
+        description="6-string guitar-banjo hybrid (CC0).",
+        velocity_layers=2,
+        round_robins=2,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="WAV",
     ),
     "greg-sullivan-epianos": AssetSpec(
         name="greg-sullivan-epianos",
@@ -399,6 +663,14 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="8c3e581acda3",
         sha256="c36a5c9092688b9419d7d3ab330d9b317856c3752c3696bdc7e0b65dd4d79bdf",
         min_bytes=4_809_472,
+        tier="studio",
+        category="epiano",
+        description="Vintage electric pianos: Yamaha CP80, Hohner Pianet T, and Wurlitzer EP200.",
+        attribution="Greg Sullivan (CC-BY 3.0)",
+        velocity_layers=4,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="FLAC",
     ),
     "gtown-church": AssetSpec(
         name="gtown-church",
@@ -408,6 +680,12 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="6a1454ad43c2",
         sha256="890c9edebe6fbecfa87390e29f9bdba1809022a581ac982c4ec996299edb12c7",
         min_bytes=5_000_000,
+        category="orchestra",
+        description="Acoustic instruments recorded in Grebbestad church, Sweden.",
+        velocity_layers=2,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="WAV",
     ),
     "headroom-piano": AssetSpec(
         name="headroom-piano",
@@ -417,6 +695,14 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="2a7df3f72522",
         sha256="13ca4be08891e630ef5df8a19969287070451a361260f4ce921af5fa37de8f22",
         min_bytes=5_000_000,
+        tier="studio",
+        category="piano",
+        description="Intimate Yamaha C3 grand piano with warm studio room capture.",
+        attribution="Bengt Nilsson (CC-BY 4.0)",
+        velocity_layers=5,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "hungarian-zither": AssetSpec(
         name="hungarian-zither",
@@ -426,6 +712,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="973d9445ba89",
         sha256="7e9c76474a4fb19611414243489a0b04497a081e9ef7ade716d1b23daf484dec",
         min_bytes=5_000_000,
+        category="plucked",
+        description="Eastern European plucked Hungarian zither (CC0).",
+        velocity_layers=2,
+        round_robins=2,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="WAV",
     ),
     "ixox-flute": AssetSpec(
         name="ixox-flute",
@@ -435,6 +728,14 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="0cc54468bb0d",
         sha256="60a0f8f0514ce0de920853433c05fcb3524bab435d5822c3c95caa0cf0d1da5a",
         min_bytes=2_377_472,
+        tier="studio",
+        category="woodwinds",
+        description="Expressive multi-velocity concert flute with breath and vibrato articulations.",
+        attribution="Xavier Hosxe (Ixox Flute, CC-BY 4.0)",
+        velocity_layers=3,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="FLAC",
     ),
     "jlearman-steeldrum": AssetSpec(
         name="jlearman-steeldrum",
@@ -444,6 +745,12 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="dc15a36ad69a",
         sha256="ae65eeba3971ef910ac138c0221cef3f86a4de7578eedeb381f05e1050e085f6",
         min_bytes=5_000_000,
+        category="mallets",
+        description="Chromatic C tenor Caribbean steel drum (Unlicense).",
+        velocity_layers=3,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="FLAC",
     ),
     "jrhodes3d": AssetSpec(
         name="jrhodes3d",
@@ -453,6 +760,12 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="4508215a0ec6",
         sha256="0835dc211b53a943b01fadeb18e2f15ee660db82c82e817f35a016537e52ac53",
         min_bytes=5_000_000,
+        category="epiano",
+        description="1977 Fender Rhodes Mark I Stage 73 full unlooped decays.",
+        velocity_layers=5,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="FLAC",
     ),
     "karoryfer-272-merry-orks": AssetSpec(
         name="karoryfer-272-merry-orks",
@@ -462,6 +775,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="a437e2c02014",
         sha256="d8551750346f1aaacdeccedcd4e2e8f0442697291181cdaf23f59e40633b59ce",
         min_bytes=5_000_000,
+        category="vocals",
+        description="Expressive female metal vocal phrases and sustains (CC0).",
+        velocity_layers=2,
+        round_robins=2,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="WAV",
     ),
     "karoryfer-bear-sax": AssetSpec(
         name="karoryfer-bear-sax",
@@ -471,6 +791,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="7abb3c652525",
         sha256="db588fdc41dfe7fea91ef0b058dc53a0b950d6a4501a932d2769540cd314e6e0",
         min_bytes=5_000_000,
+        category="brass",
+        description="1926 Conn baritone saxophone (CC0).",
+        velocity_layers=3,
+        round_robins=2,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-big-little-bass": AssetSpec(
         name="karoryfer-big-little-bass",
@@ -480,6 +807,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="4e92bdf54dcd",
         sha256="d01227750fd6aa8bb89e6a29d3bd6fa720fd09c2af8b4cf2e34fee6564e57474",
         min_bytes=5_000_000,
+        category="bass",
+        description="Compact acoustic/electric bass with velocity layers (CC0).",
+        velocity_layers=3,
+        round_robins=2,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-big-rusty-drums": AssetSpec(
         name="karoryfer-big-rusty-drums",
@@ -489,6 +823,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="f07ce00df34a",
         sha256="e1f9944f43570ffe0c4d1d57750805c605e3df63dc943b622f5d6dc7b35e2781",
         min_bytes=5_000_000,
+        category="drums",
+        description="1980s Polish oversized acoustic drum kit (CC0).",
+        velocity_layers=4,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-bigcat-cello": AssetSpec(
         name="karoryfer-bigcat-cello",
@@ -498,6 +839,15 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="6fd75fbfc1db",
         sha256="bfa5774cc7c37cfed90060668f50f48ce8baca8f9947979efb43d24d84924bb9",
         min_bytes=5_000_000,
+        tier="studio",
+        category="strings",
+        description="Expressive solo cello with sustains, spiccato, pizzicato, and multi-velocity dynamics.",
+        attribution="Karoryfer Samples & Bigcat Instruments (CC0)",
+        velocity_layers=3,
+        round_robins=2,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-black-blue-basses": AssetSpec(
         name="karoryfer-black-blue-basses",
@@ -507,6 +857,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="6e7d674cdb41",
         sha256="6607b1d697a8a19f2f07826ebc6f0435f80a769d76c03f044a64a6b8f34dd562",
         min_bytes=5_000_000,
+        category="bass",
+        description="Dual 5-string electric basses with velocity layers (CC0).",
+        velocity_layers=4,
+        round_robins=2,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-caveman-cosmonaut": AssetSpec(
         name="karoryfer-caveman-cosmonaut",
@@ -516,6 +873,12 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="9de9bcfcbc6d",
         sha256="df90e20f714cd6b70214702a004c8811e04218f5aeb655ce8d5dc8b323d4c78b",
         min_bytes=5_000_000,
+        category="synth",
+        description="1983 Polish Unitra B-11 transistor organ synth (CC0).",
+        velocity_layers=1,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-cowsynth": AssetSpec(
         name="karoryfer-cowsynth",
@@ -525,6 +888,12 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="5a5b5afc2dab",
         sha256="7406ae9c39cbc0a6d072d6fc8676f910096faec84e1325eda777c936d7e198cb",
         min_bytes=3_516_160,
+        category="synth",
+        description="Bagpipe-oscillator experimental synthesizer (CC0).",
+        velocity_layers=1,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-ergo": AssetSpec(
         name="karoryfer-ergo",
@@ -534,6 +903,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="c3232f03608e",
         sha256="52553284afec587057516f4301527fef56f73a77668d6faf5617a7efe7baba9a",
         min_bytes=5_000_000,
+        category="bass",
+        description="Ergo electric upright bass with round-robins (CC0).",
+        velocity_layers=3,
+        round_robins=2,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-fashionbass": AssetSpec(
         name="karoryfer-fashionbass",
@@ -543,6 +919,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="0703973b300a",
         sha256="14aebbf78d7ba5d03c734a6dfddd24167676d39eb7a52ed0ab9ed5a77a426656",
         min_bytes=5_000_000,
+        category="bass",
+        description="Jazz electric bass with velocity layers and round-robins (CC0).",
+        velocity_layers=4,
+        round_robins=2,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-frankensnare": AssetSpec(
         name="karoryfer-frankensnare",
@@ -552,6 +935,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="9151c2d79fcb",
         sha256="b5bf548cebd99689f91a2c543b2ede66e0484a3b982cabd8de9f6f4adf5a77ae",
         min_bytes=5_000_000,
+        category="drums",
+        description="Multi-snare acoustic snare drum collection (CC0).",
+        velocity_layers=4,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-gogodze-phu-1": AssetSpec(
         name="karoryfer-gogodze-phu-1",
@@ -561,6 +951,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="7452f62060cd",
         sha256="58bb3b75fd9d58de18aae2d192e75a5e87cbf555c895f181b9f5010ea2ad5ef0",
         min_bytes=5_000_000,
+        category="percussion",
+        description="Ghanaian Bobobo drums and cajon percussion (CC0).",
+        velocity_layers=4,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-gogodze-phu-2": AssetSpec(
         name="karoryfer-gogodze-phu-2",
@@ -570,6 +967,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="69a0274cdc39",
         sha256="c90a1711bfcf5651ef0b6855ab59f32ab16e5a4debe89cd63229b306a950a509",
         min_bytes=5_000_000,
+        category="drums",
+        description="Variable-fidelity acoustic drum kit (CC0).",
+        velocity_layers=4,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-hat-with-the-phat": AssetSpec(
         name="karoryfer-hat-with-the-phat",
@@ -579,6 +983,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="afa76f2c9c88",
         sha256="3b30d45fac5e13037dcd57585ffa80f216cb5a1071ce4c8383185f227a7002ee",
         min_bytes=5_000_000,
+        category="drums",
+        description="Giant ride-cymbal hi-hat multi-sample instrument (CC0).",
+        velocity_layers=4,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-horse-pulse": AssetSpec(
         name="karoryfer-horse-pulse",
@@ -588,6 +999,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="6f4749d54512",
         sha256="849ab8815cdb3cc7a3f82ca459e08ebb23fcbe4fa9e62af239462ee2a961dade",
         min_bytes=5_000_000,
+        category="strings",
+        description="Pizzicato bass tagelharpa bowed/plucked strings (CC0).",
+        velocity_layers=3,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-pastabass": AssetSpec(
         name="karoryfer-pastabass",
@@ -597,6 +1015,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="90135cd026db",
         sha256="5b779e3ba1276dfb022bd4dea190555ab818918feb559ae3b131c3ef81a85c1f",
         min_bytes=5_000_000,
+        category="bass",
+        description="Squier Bass VI baritone electric bass (CC0).",
+        velocity_layers=3,
+        round_robins=2,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-scarypiano": AssetSpec(
         name="karoryfer-scarypiano",
@@ -606,6 +1031,12 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="46305e8cb712",
         sha256="b876c2f4d8bdacbf59a069de5342f88e977bceb53a637dbd1fda0b81c6b4474b",
         min_bytes=5_000_000,
+        category="piano",
+        description="Processed experimental acoustic piano textures (CC0).",
+        velocity_layers=2,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-sneakybass": AssetSpec(
         name="karoryfer-sneakybass",
@@ -615,6 +1046,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="cc1a67e5c913",
         sha256="0bf79e489216c977817c0eb904b3073fec5bacd6bb30f1fc7367b4cb7d344f80",
         min_bytes=5_000_000,
+        category="bass",
+        description="Quiet pizzicato double bass with round-robins (CC0).",
+        velocity_layers=3,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-squidpipes": AssetSpec(
         name="karoryfer-squidpipes",
@@ -624,6 +1062,12 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="b258528c8f49",
         sha256="2a17b80a6af14f516f6706e704b57591ed463d6659f1aa31999ddbe8103b933e",
         min_bytes=5_000_000,
+        category="woodwinds",
+        description="Experimental multi-sampled bagpipes (CC0).",
+        velocity_layers=2,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-string-cyborgs": AssetSpec(
         name="karoryfer-string-cyborgs",
@@ -633,6 +1077,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="f2238b3e36ae",
         sha256="fe09fee9c5793c68ed9a6fbc74ee12a760e0dde301660a69ebc9d7d11cb3b2ce",
         min_bytes=5_000_000,
+        category="strings",
+        description="Hybrid acoustic/machine string ensemble (CC0).",
+        velocity_layers=3,
+        round_robins=2,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-swagbass": AssetSpec(
         name="karoryfer-swagbass",
@@ -642,6 +1093,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="9d10fcae71af",
         sha256="e09ca246b3328ad6e6e4ffde9824f5ed5c34e40f7d09537f01e43a1f94e26a3f",
         min_bytes=5_000_000,
+        category="bass",
+        description="Punchy electric bass with velocity layers (CC0).",
+        velocity_layers=4,
+        round_robins=2,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-swirly-drums": AssetSpec(
         name="karoryfer-swirly-drums",
@@ -651,6 +1109,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="c40dafe0011c",
         sha256="63dc956d62bc5fd21f83a340b264b0868fb301221b3e0639712cf39d5816cdce",
         min_bytes=5_000_000,
+        category="drums",
+        description="Brushed punk/indie acoustic drum kit (CC0).",
+        velocity_layers=4,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-unruly-drums": AssetSpec(
         name="karoryfer-unruly-drums",
@@ -660,6 +1125,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="9bf75c2a1392",
         sha256="de4b013be7b8913977ade2ff523e2ff9efb00ff199e38125d62ee63fe88402f7",
         min_bytes=5_000_000,
+        category="drums",
+        description="All-snare experimental acoustic drum kit (CC0).",
+        velocity_layers=4,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-war-tuba": AssetSpec(
         name="karoryfer-war-tuba",
@@ -669,6 +1141,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="5b62dd6ef6b0",
         sha256="811ed58faada591f82559fcb25914d1b4a70c292f3dd116cd4865a14db98e588",
         min_bytes=5_000_000,
+        category="brass",
+        description="Folk-punk acoustic tuba (CC0).",
+        velocity_layers=3,
+        round_robins=2,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "karoryfer-weresax": AssetSpec(
         name="karoryfer-weresax",
@@ -678,6 +1157,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="a4d756b21d2a",
         sha256="9176013e04c34e3363c1b25e323377c36626a0638f94f5a87e6f53b0579daef1",
         min_bytes=5_000_000,
+        category="brass",
+        description="Expressive alto saxophone (CC0).",
+        velocity_layers=3,
+        round_robins=2,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "kinwie-dim-cabasa": AssetSpec(
         name="kinwie-dim-cabasa",
@@ -687,6 +1173,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="016457e51a3e",
         sha256="499bbff879165cac8f562826c5bb8369ce5bbd95f5764bdc71aadb69a03219d5",
         min_bytes=2_690_816,
+        category="percussion",
+        description="Acoustic cabasa percussion in 24-bit/48 kHz FLAC (CC-BY 4.0).",
+        velocity_layers=3,
+        round_robins=4,
+        sample_rate_hz=48000,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "legato-vocal-tutorial": AssetSpec(
         name="legato-vocal-tutorial",
@@ -696,6 +1189,12 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="fac6461ee4c7",
         sha256="87553561fbd969365dd37a0c58b9452fa2ee54dc5a262ba88f8d1c215d770d8a",
         min_bytes=5_000_000,
+        category="vocals",
+        description="Legato vocal sample set for SFZ synthesis (CC0).",
+        velocity_layers=1,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="WAV",
     ),
     "mf-tin-whistle": AssetSpec(
         name="mf-tin-whistle",
@@ -705,6 +1204,14 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="2.0",
         sha256="6ebac7d1d77c579167e5a3b1534e6bdceb732cf11f587a33376f7a932fb40c21",
         min_bytes=2_000_000,
+        tier="standard",
+        category="woodwinds",
+        description="Celtic Tin Whistle in D (Ogg Vorbis SFZ).",
+        attribution="Markus Fiedler (CC BY-NC-SA 3.0)",
+        velocity_layers=2,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="OGG",
     ),
     "mslp-vibes": AssetSpec(
         name="mslp-vibes",
@@ -714,6 +1221,14 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="1.0",
         sha256="01c7da3dc7702bd6712cd00a2f76cfbc0b09f0dd2d3c04b9b5a01baf2d3db4dc",
         min_bytes=2_000_000,
+        tier="standard",
+        category="mallets",
+        description="Multi-sampled studio vibraphone from Bandshed Records MSLP.",
+        attribution="Bandshed Records (CC-BY 3.0)",
+        velocity_layers=3,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="WAV",
     ),
     "mtg-solo-sax": AssetSpec(
         name="mtg-solo-sax",
@@ -723,6 +1238,14 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="b494d256549b",
         sha256="ea91b5b7ac3199701155a49a22fc4f221bd7c74865ebdad5f12a917352b6d291",
         min_bytes=5_000_000,
+        tier="studio",
+        category="brass",
+        description="Complete solo saxophone quartet (soprano, alto, tenor, baritone) with chromatic multisampling.",
+        attribution="Music Technology Group, UPF (CC-BY 4.0)",
+        velocity_layers=3,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="FLAC",
     ),
     "osiris-piano": AssetSpec(
         name="osiris-piano",
@@ -732,6 +1255,14 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="18c6afccb60c",
         sha256="da17b6837bb1227dcf629297701686aef99df37169ba2c57ea276750f630428c",
         min_bytes=5_000_000,
+        tier="studio",
+        category="piano",
+        description="Characterful CC0 studio upright/grand piano with multi-velocity dynamics.",
+        attribution="Versilian Studios & Karoryfer Samples (CC0)",
+        velocity_layers=4,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "rickenbacker-4001": AssetSpec(
         name="rickenbacker-4001",
@@ -741,6 +1272,12 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="9049f4d88a8c",
         sha256="f8f2b9af50be1db2e94e335d0c08401fbe86c5e9bfd9d764a409968733ed98f0",
         min_bytes=5_000_000,
+        category="bass",
+        description="Rickenbacker 4001 electric bass (fingered, muted, slap).",
+        velocity_layers=3,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="WAV",
     ),
     "sams-sonor": AssetSpec(
         name="sams-sonor",
@@ -750,6 +1287,13 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="ef3e32058924",
         sha256="fcbca4dd398666f2908995218394c3af938817580304316f618dead41eaaff2c",
         min_bytes=5_000_000,
+        category="drums",
+        description="Sam Greene Sonor Force 3001 acoustic drum kit (CC-BY-SA 4.0).",
+        velocity_layers=5,
+        round_robins=2,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="WAV",
     ),
     "sm-drums": AssetSpec(
         name="sm-drums",
@@ -759,6 +1303,15 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="32cfbff5df7f",
         sha256="ed91580104f2c5b95f31987f48d0549503f075cb05c07946562a88a669848176",
         min_bytes=5_000_000,
+        tier="studio",
+        category="drums",
+        description="Deeply sampled studio acoustic drum kit with extensive velocity layers, round-robins, and multi-mic room captures.",
+        attribution="SM Drums Project (Public Domain)",
+        velocity_layers=32,
+        round_robins=4,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "vcsl": AssetSpec(
         name="vcsl",
@@ -768,6 +1321,15 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="v1.2.2-RC",
         sha256="d7bd399a124ad36f40233a1288c1ec2499567d67ae34745b1c9c107fbe081698",
         min_bytes=10_000_000,
+        tier="studio",
+        category="orchestra",
+        description="CC0 orchestral and world expansion: pitched percussion, mallets, harpsichord, keyboards, strings, and brass.",
+        attribution="Versilian Studios Community (CC0)",
+        velocity_layers=3,
+        round_robins=2,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="WAV",
     ),
     "wilkinson-naked-drums": AssetSpec(
         name="wilkinson-naked-drums",
@@ -777,6 +1339,15 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="407732a54860",
         sha256="a58f73d1c143f77809e45395965895b513890fa2cc7f902172e407862fcc7f11",
         min_bytes=5_000_000,
+        tier="studio",
+        category="drums",
+        description="Raw, unprocessed multi-mic studio drum kit with 10x round-robin hits for zero machine-gunning.",
+        attribution="Wilkinson Audio (CC-BY 4.0)",
+        velocity_layers=8,
+        round_robins=10,
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="FLAC",
     ),
     "zamenhof-stickmusterstuch": AssetSpec(
         name="zamenhof-stickmusterstuch",
@@ -786,6 +1357,12 @@ SFZ_BANK_REGISTRY: dict[str, AssetSpec] = {
         version="338133ee7fe6",
         sha256="900aeec72be154d22b854165135ede3a7dc1a5952e16eadb18462b4f422fe067",
         min_bytes=5_000_000,
+        category="experimental",
+        description="Experimental percussion and sound-design samples (CC0).",
+        velocity_layers=2,
+        sample_rate_hz=44100,
+        bit_depth=16,
+        audio_format="WAV",
     ),
 }
 
@@ -798,6 +1375,13 @@ IR_REGISTRY: dict[str, AssetSpec] = {
         version="openair-v1",
         sha256="c441b6aa44043edf281585f3de86e166ecaf9cfe7ebacb157558ceadd2b3c901",
         min_bytes=100_000,
+        tier="studio",
+        category="reverb-ir",
+        description="Real symphony concert hall stereo impulse response (~1.9s RT60, orchestral and cinematic mixes).",
+        attribution="University of York OpenAIR Library (CC-BY 4.0)",
+        sample_rate_hz=48000,
+        bit_depth=16,
+        audio_format="WAV",
     ),
     "openair-york-minster": AssetSpec(
         name="openair-york-minster",
@@ -807,6 +1391,13 @@ IR_REGISTRY: dict[str, AssetSpec] = {
         version="openair-v1",
         sha256="2fbf0285a8d4bb083b32d052d2e0359e1bc59cc426ec93098ad4e322862afb63",
         min_bytes=500_000,
+        tier="studio",
+        category="reverb-ir",
+        description="Grand Gothic cathedral ORTF 48 kHz stereo impulse response for lush choir, organ, and cinematic tails.",
+        attribution="University of York OpenAIR Library (CC-BY 4.0)",
+        sample_rate_hz=48000,
+        bit_depth=24,
+        audio_format="WAV",
     ),
     "openair-hamilton-mausoleum": AssetSpec(
         name="openair-hamilton-mausoleum",
@@ -816,6 +1407,13 @@ IR_REGISTRY: dict[str, AssetSpec] = {
         version="openair-v1",
         sha256="395dc0ba9003aeaaa52a66f425c5d0316748805ab9fc1af4f9936503f1e22a92",
         min_bytes=500_000,
+        tier="studio",
+        category="reverb-ir",
+        description="Ultra-long stone reverberation chamber ORTF 48 kHz impulse response for ambient pads and sound design.",
+        attribution="University of York OpenAIR Library (CC-BY 4.0)",
+        sample_rate_hz=48000,
+        bit_depth=24,
+        audio_format="WAV",
     ),
     "openair-st-albans-chapel": AssetSpec(
         name="openair-st-albans-chapel",
@@ -825,21 +1423,279 @@ IR_REGISTRY: dict[str, AssetSpec] = {
         version="openair-v1",
         sha256="be670d833feaf274e601ad026b4f32f126c71fa8eb9b386e855ed9f0035410aa",
         min_bytes=200_000,
+        tier="studio",
+        category="reverb-ir",
+        description="Warm medium stone chapel ORTF stereo impulse response for chamber strings, acoustic guitar, and vocals.",
+        attribution="University of York OpenAIR Library (CC-BY 4.0)",
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="WAV",
     ),
     "openair-terrys-typing-room": AssetSpec(
         name="openair-terrys-typing-room",
         filename="terrys_typing_ortf.wav",
         url="https://webfiles.york.ac.uk/OPENAIR/IRs/terrys-typing-room/stereo/terrys_typing_ortf.wav",
-        license="CC-BY 4.0 (University of York OpenAIR — Terry's Typing Room, ORTF 48 kHz)",
+        license="CC-BY 4.0 (University of York OpenAIR — Terry's Typing Room, ORTF 96 kHz)",
         version="openair-v1",
         sha256="7067e9dd04938cd32d56a92c59afc7696a7fdac325ffb44e1c095f5da1031b3e",
         min_bytes=500_000,
+        tier="studio",
+        category="reverb-ir",
+        description="Tight live acoustic room ORTF 96 kHz impulse response for drums, rock, jazz, and studio glue.",
+        attribution="University of York OpenAIR Library (CC-BY 4.0)",
+        sample_rate_hz=96000,
+        bit_depth=24,
+        audio_format="WAV",
+    ),
+    "openair-genesis-drum-room": AssetSpec(
+        name="openair-genesis-drum-room",
+        filename="genesis_drum_room_snare_ir.wav",
+        url="https://webfiles.york.ac.uk/OPENAIR/IRs/genesis-6-studio-live-room-drum-set/b-format/snare_ir.wav",
+        license="CC-BY 4.0 (University of York OpenAIR — Genesis 6 Studio Live Room Drum Set)",
+        version="openair-v1",
+        sha256="c844570f434497c4e31ea47f13fb0409845dd0a4b2d28d0c8ef616c179309bec",
+        min_bytes=500_000,
+        tier="studio",
+        category="reverb-ir",
+        description="Studio live drum room impulse response captured in Genesis 6 Studio (tight punchy acoustic kit glue).",
+        attribution="University of York OpenAIR Library (CC-BY 4.0)",
+        sample_rate_hz=96000,
+        bit_depth=24,
+        audio_format="WAV",
+    ),
+    "openair-spokane-chamber": AssetSpec(
+        name="openair-spokane-chamber",
+        filename="spokane_womans_club_ir.wav",
+        url="https://webfiles.york.ac.uk/OPENAIR/IRs/spokane-womans-club/stereo/spokane_womans_club_ir.wav",
+        license="CC-BY 4.0 (University of York OpenAIR — Spokane Woman's Club Wood Chamber)",
+        version="openair-v1",
+        sha256="75414f9e4ca34839f809932f877c82ea46363502ca6e291360afe551fb9e0c90",
+        min_bytes=500_000,
+        tier="studio",
+        category="reverb-ir",
+        description="Warm small wood-paneled chamber stereo impulse response ideal for jazz, acoustic folk, and piano.",
+        attribution="University of York OpenAIR Library (CC-BY 4.0)",
+        sample_rate_hz=44100,
+        bit_depth=24,
+        audio_format="WAV",
+    ),
+    "openair-dixon-studio-booth": AssetSpec(
+        name="openair-dixon-studio-booth",
+        filename="dixon_studio_r1_rir.wav",
+        url="https://webfiles.york.ac.uk/OPENAIR/IRs/dixon-studio-theatre-university-york/b-format/r1_rir_bformat.wav",
+        license="CC-BY 4.0 (University of York OpenAIR — Dixon Studio Theatre Dry Booth, University of York)",
+        version="openair-v1",
+        sha256="c8291a400c8c46f470dd2960fcaec09d56ac3c5ec3b9fb91059265200fd967e2",
+        min_bytes=500_000,
+        tier="studio",
+        category="reverb-ir",
+        description="Dry, controlled studio vocal booth and close-room impulse response for vocals, hip-hop, and tight pop mixes.",
+        attribution="University of York OpenAIR Library (CC-BY 4.0)",
+        sample_rate_hz=96000,
+        bit_depth=16,
+        audio_format="WAV",
     ),
 }
 
 DEFAULT_SOUNDFONT = "generaluser-gs"
-STUDIO_SOUNDFONT = "sgm-v2.01"
+STUDIO_SOUNDFONT = "musescore-general"
 BUNDLED_SFZ_DIR: Path = Path(__file__).resolve().parent / "data" / "sfz"
+
+STUDIO_SFZ_DEFAULTS: dict[str, StudioRoleSpec] = {
+    "grand_piano": StudioRoleSpec(
+        role="grand_piano",
+        bank="salamander-piano",
+        patch_query="Salamander",
+        description="Yamaha C5 Concert Grand Piano (16 velocity layers, 48 kHz/24-bit FLAC).",
+        fallback_gm_program=0,
+    ),
+    "steinway_piano": StudioRoleSpec(
+        role="steinway_piano",
+        bank="splendid-piano",
+        patch_query="Splendid",
+        description="Steinway Concert Grand Piano (Public Domain, multi-velocity FLAC).",
+        fallback_gm_program=0,
+    ),
+    "electric_piano": StudioRoleSpec(
+        role="electric_piano",
+        bank="jrhodes3c",
+        patch_query="jRhodes",
+        description="1977 Fender Rhodes Mark I Stage 73 (5 velocity layers, MIT/Open).",
+        fallback_gm_program=4,
+    ),
+    "strings": StudioRoleSpec(
+        role="strings",
+        bank="vsco2-ce",
+        patch_query="Violin",
+        description="Versilian Studios Chamber Orchestra CE multi-velocity strings (CC0).",
+        fallback_gm_program=48,
+    ),
+    "cello": StudioRoleSpec(
+        role="cello",
+        bank="karoryfer-bigcat-cello",
+        patch_query="cello",
+        description="Karoryfer & Bigcat expressive solo cello (CC0).",
+        fallback_gm_program=42,
+    ),
+    "brass": StudioRoleSpec(
+        role="brass",
+        bank="vsco2-ce",
+        patch_query="Horn",
+        description="Versilian Studios Chamber Orchestra CE French horns & brass (CC0).",
+        fallback_gm_program=60,
+    ),
+    "flute": StudioRoleSpec(
+        role="flute",
+        bank="ixox-flute",
+        patch_query="flute",
+        description="Ixox multi-velocity concert flute (CC-BY 4.0).",
+        fallback_gm_program=73,
+    ),
+    "saxophone": StudioRoleSpec(
+        role="saxophone",
+        bank="mtg-solo-sax",
+        patch_query="sax",
+        description="MTG Solo Saxophones (soprano, alto, tenor, baritone, CC-BY 4.0).",
+        fallback_gm_program=66,
+    ),
+    "acoustic_drums": StudioRoleSpec(
+        role="acoustic_drums",
+        bank="sm-drums",
+        patch_query="SM",
+        description="SM Drums v1.2 deeply sampled acoustic studio kit (Public Domain).",
+        fallback_gm_program=16,
+        fallback_channel=9,
+    ),
+    "studio_drums": StudioRoleSpec(
+        role="studio_drums",
+        bank="virtuosity-drums",
+        patch_query="virtuosity",
+        description="Versilian + Karoryfer acoustic studio drum kit with round-robins (CC0).",
+        fallback_gm_program=16,
+        fallback_channel=9,
+    ),
+    "multi_mic_drums": StudioRoleSpec(
+        role="multi_mic_drums",
+        bank="wilkinson-naked-drums",
+        patch_query="naked",
+        description="Wilkinson Audio multi-mic studio kit with 10x round-robin (CC-BY 4.0).",
+        fallback_gm_program=16,
+        fallback_channel=9,
+    ),
+    "electronic_drums": StudioRoleSpec(
+        role="electronic_drums",
+        bank="freepats-synth-perc",
+        patch_query="perc",
+        description="FreePats vintage analog synth percussion (CC0).",
+        fallback_gm_program=25,
+        fallback_channel=9,
+    ),
+    "electric_bass": StudioRoleSpec(
+        role="electric_bass",
+        bank="karoryfer-growlybass",
+        patch_query="growly",
+        description="Karoryfer Squier Jazz electric bass with velocity layers & round-robins (CC0).",
+        fallback_gm_program=33,
+    ),
+    "upright_bass": StudioRoleSpec(
+        role="upright_bass",
+        bank="karoryfer-meatbass",
+        patch_query="meatbass",
+        description="Karoryfer acoustic upright double bass with round-robins (CC0).",
+        fallback_gm_program=32,
+    ),
+    "rock_guitar": StudioRoleSpec(
+        role="rock_guitar",
+        bank="karoryfer-black-green-guitars",
+        patch_query="guitar",
+        description="Karoryfer rock/indie electric guitars with palm mutes & round-robins (CC0).",
+        fallback_gm_program=29,
+    ),
+    "jazz_guitar": StudioRoleSpec(
+        role="jazz_guitar",
+        bank="karoryfer-shinyguitar",
+        patch_query="shiny",
+        description="Karoryfer hollowbody jazz archtop guitar (CC0).",
+        fallback_gm_program=26,
+    ),
+    "classical_guitar": StudioRoleSpec(
+        role="classical_guitar",
+        bank="freepats-spanish-guitar",
+        patch_query="guitar",
+        description="FreePats nylon-string classical acoustic guitar (CC-BY 3.0).",
+        fallback_gm_program=24,
+    ),
+    "clean_guitar": StudioRoleSpec(
+        role="clean_guitar",
+        bank="freepats-clean-guitar",
+        patch_query="guitar",
+        description="FreePats direct-injected clean electric guitar (CC0).",
+        fallback_gm_program=27,
+    ),
+    "bright_piano": StudioRoleSpec(
+        role="bright_piano",
+        bank="splendid-piano",
+        patch_query="Splendid",
+        description="Bright Steinway concert grand piano for pop/rock chords (Public Domain, FLAC).",
+        fallback_gm_program=1,
+    ),
+    "timpani": StudioRoleSpec(
+        role="timpani",
+        bank="vsco2-ce",
+        patch_query="Timpani",
+        description="Versilian Studios Chamber Orchestra CE orchestral timpani (CC0).",
+        fallback_gm_program=47,
+    ),
+    "harp": StudioRoleSpec(
+        role="harp",
+        bank="vsco2-ce",
+        patch_query="Harp",
+        description="Versilian Studios Chamber Orchestra CE concert harp (CC0).",
+        fallback_gm_program=46,
+    ),
+    "brass_section": StudioRoleSpec(
+        role="brass_section",
+        bank="vsco2-ce",
+        patch_query="Trumpet",
+        description="Versilian Studios Chamber Orchestra CE symphonic brass section (CC0).",
+        fallback_gm_program=61,
+    ),
+    "choir": StudioRoleSpec(
+        role="choir",
+        bank="vsco2-ce",
+        patch_query="Choir",
+        description="Versilian Studios Chamber Orchestra CE vocal/choir textures (CC0).",
+        fallback_gm_program=52,
+    ),
+    "synth_lead": StudioRoleSpec(
+        role="synth_lead",
+        bank="jrhodes3c",
+        patch_query="jRhodes",
+        description="Expressive vintage electric keyboard lead fallback (MIT/Open).",
+        fallback_gm_program=80,
+    ),
+}
+
+STUDIO_IR_DEFAULTS: dict[str, str] = {
+    "concert_hall": "openair-usina-symphony",
+    "cathedral": "openair-york-minster",
+    "ambient_hall": "openair-hamilton-mausoleum",
+    "chapel": "openair-st-albans-chapel",
+    "studio_room": "openair-terrys-typing-room",
+    "drum_room": "openair-genesis-drum-room",
+    "chamber": "openair-spokane-chamber",
+    "vocal_booth": "openair-dixon-studio-booth",
+}
+
+STUDIO_STARTER_PACK: tuple[str, ...] = (
+    "salamander-piano",
+    "vsco2-ce",
+    "sm-drums",
+    "jrhodes3c",
+    "karoryfer-growlybass",
+    "karoryfer-meatbass",
+    "karoryfer-black-green-guitars",
+)
 
 
 def list_starter_sfz() -> dict[str, Path]:
@@ -904,6 +1760,88 @@ _DEFAULT_MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024
 _ZIP_RATIO_CHECK_MIN_BYTES = 1024 * 1024
 
 
+def _is_offline(offline: bool | None) -> bool:
+    """Return True when offline mode is enabled via argument or VIBEWHL_OFFLINE."""
+    if offline is not None:
+        return bool(offline)
+    raw = os.environ.get("VIBEWHL_OFFLINE", "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _is_retryable_status(status_code: int) -> bool:
+    return status_code in (408, 429) or 500 <= status_code < 600
+
+
+def _retry_delay(
+    attempt: int,
+    *,
+    backoff_base: float,
+    backoff_max: float,
+    retry_after: str | None = None,
+) -> float:
+    if backoff_base <= 0.0:
+        return 0.0
+    if retry_after:
+        try:
+            parsed = float(retry_after.strip())
+            if parsed >= 0.0:
+                return min(backoff_max, parsed)
+        except ValueError:
+            pass
+    base = min(backoff_max, backoff_base * (2**attempt))
+    return base + random.uniform(0.0, 0.25 * base)
+
+
+def create_http_client(
+    *,
+    timeout: float = 120.0,
+    max_connections: int = DEFAULT_HTTP_MAX_CONNECTIONS,
+    max_keepalive_connections: int = DEFAULT_HTTP_MAX_KEEPALIVE_CONNECTIONS,
+) -> httpx.Client:
+    """Create a connection-pooled `httpx.Client` with manual HTTPS redirect handling."""
+    import httpx
+
+    return httpx.Client(
+        follow_redirects=False,
+        timeout=timeout,
+        limits=httpx.Limits(
+            max_connections=max_connections,
+            max_keepalive_connections=max_keepalive_connections,
+        ),
+    )
+
+
+@contextmanager
+def _managed_http_client(
+    client: httpx.Client | None = None,
+    *,
+    timeout: float = 120.0,
+    max_connections: int = DEFAULT_HTTP_MAX_CONNECTIONS,
+    max_keepalive_connections: int = DEFAULT_HTTP_MAX_KEEPALIVE_CONNECTIONS,
+) -> Iterator[httpx.Client]:
+    """Yield an explicit `httpx.Client` or manage a connection-pooled default client."""
+    if client is not None:
+        yield client
+        return
+    with create_http_client(
+        timeout=timeout,
+        max_connections=max_connections,
+        max_keepalive_connections=max_keepalive_connections,
+    ) as managed_client:
+        yield managed_client
+
+
+def _get_path_lock(path: Path) -> threading.Lock:
+    """Return a process-wide lock scoped to a canonical target path."""
+    key = path.resolve()
+    with _ASSET_LOCKS_GUARD:
+        lock = _ASSET_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _ASSET_LOCKS[key] = lock
+        return lock
+
+
 def _download_atomic(
     url: str,
     dest: Path,
@@ -915,10 +1853,13 @@ def _download_atomic(
     timeout: float = 120.0,
     on_progress: ProgressCallback | None = None,
     asset_name: str | None = None,
+    client: httpx.Client | None = None,
+    max_retries: int = 3,
+    backoff_base: float = 0.5,
+    backoff_max: float = 30.0,
 ) -> tuple[Path, str]:
     import httpx
 
-    dest.parent.mkdir(parents=True, exist_ok=True)
     candidates = (url, *mirrors)
     for candidate in candidates:
         _validate_https_url(candidate)
@@ -928,112 +1869,145 @@ def _download_atomic(
     last_error: Exception | None = None
     label = asset_name or dest.name
 
-    for candidate in candidates:
-        tmp_path: Path | None = None
-        try:
-            current_url = candidate
-            with httpx.Client(follow_redirects=False, timeout=timeout) as client:
-                for hop in range(MAX_REDIRECTS + 1):
-                    _validate_https_url(current_url)
-                    with client.stream("GET", current_url) as resp:
-                        if resp.status_code in _REDIRECT_STATUS_CODES:
-                            location = resp.headers.get("location")
-                            if not location:
-                                raise RuntimeError(
-                                    f"Redirect response ({resp.status_code}) from {current_url} missing Location header."
-                                )
-                            next_url = str(resp.url.join(location))
-                            _validate_https_url(next_url)
-                            if hop >= MAX_REDIRECTS:
-                                raise RuntimeError(
-                                    f"Too many redirects (>{MAX_REDIRECTS}) while downloading {candidate}."
-                                )
-                            current_url = next_url
-                            continue
-
-                        resp.raise_for_status()
-                        total: int | None = None
-                        content_length_hdr = resp.headers.get("content-length")
-                        if content_length_hdr is not None:
-                            try:
-                                content_length = int(content_length_hdr.strip())
-                            except ValueError:
-                                content_length = None
-                            if content_length is not None:
-                                if content_length > max_bytes:
+    with _managed_http_client(client, timeout=timeout) as active_client:
+        for candidate in candidates:
+            for attempt in range(max_retries + 1):
+                tmp_path: Path | None = None
+                try:
+                    current_url = candidate
+                    for hop in range(MAX_REDIRECTS + 1):
+                        _validate_https_url(current_url)
+                        with active_client.stream(
+                            "GET",
+                            current_url,
+                            headers={"User-Agent": DEFAULT_USER_AGENT},
+                            follow_redirects=False,
+                            timeout=timeout,
+                        ) as resp:
+                            if resp.status_code in _REDIRECT_STATUS_CODES:
+                                location = resp.headers.get("location")
+                                if not location:
                                     raise RuntimeError(
-                                        f"Asset at {candidate} exceeds maximum allowed size "
-                                        f"({content_length} bytes > {max_bytes} bytes)."
+                                        f"Redirect response ({resp.status_code}) from {current_url} missing Location header."
                                     )
-                                if content_length > 0:
-                                    total = content_length
-                        if on_progress is not None:
-                            on_progress(
-                                ProgressEvent(
-                                    phase="download",
-                                    asset=label,
-                                    completed=0,
-                                    total=total,
-                                    done=False,
-                                )
-                            )
-                        hasher = hashlib.sha256()
-                        written = 0
-                        with tempfile.NamedTemporaryFile(
-                            mode="wb",
-                            dir=dest.parent,
-                            prefix=f".{dest.name}.",
-                            suffix=".tmp",
-                            delete=False,
-                        ) as tmp_fh:
-                            tmp_path = Path(tmp_fh.name)
-                            for chunk in resp.iter_bytes(chunk_size=65536):
-                                if chunk:
-                                    written += len(chunk)
-                                    if written > max_bytes:
+                                next_url = str(resp.url.join(location))
+                                _validate_https_url(next_url)
+                                if hop >= MAX_REDIRECTS:
+                                    raise RuntimeError(
+                                        f"Too many redirects (>{MAX_REDIRECTS}) while downloading {candidate}."
+                                    )
+                                current_url = next_url
+                                continue
+
+                            resp.raise_for_status()
+                            total: int | None = None
+                            content_length_hdr = resp.headers.get("content-length")
+                            if content_length_hdr is not None:
+                                try:
+                                    content_length = int(content_length_hdr.strip())
+                                except ValueError:
+                                    content_length = None
+                                if content_length is not None:
+                                    if content_length > max_bytes:
                                         raise RuntimeError(
-                                            f"Downloaded asset from {candidate} exceeds maximum allowed size "
-                                            f"({written} bytes > {max_bytes} bytes)."
+                                            f"Asset at {candidate} exceeds maximum allowed size "
+                                            f"({content_length} bytes > {max_bytes} bytes)."
                                         )
-                                    tmp_fh.write(chunk)
-                                    hasher.update(chunk)
-                                    if on_progress is not None:
-                                        on_progress(
-                                            ProgressEvent(
-                                                phase="download",
-                                                asset=label,
-                                                completed=written,
-                                                total=total,
-                                                done=False,
-                                            )
-                                        )
-                        if written < min_bytes:
-                            raise RuntimeError(
-                                f"Downloaded asset from {candidate} is too small ({written} bytes < {min_bytes} bytes)."
-                            )
-                        digest = hasher.hexdigest()
-                        if digest != expected_sha256:
-                            raise RuntimeError(
-                                f"SHA-256 mismatch for {candidate}: expected {expected_sha256}, got {digest}."
-                            )
-                        tmp_path.replace(dest)
-                        tmp_path = None
-                        if on_progress is not None:
-                            on_progress(
-                                ProgressEvent(
-                                    phase="download",
-                                    asset=label,
-                                    completed=written,
-                                    total=total,
-                                    done=True,
+                                    if content_length > 0:
+                                        total = content_length
+                            if on_progress is not None:
+                                on_progress(
+                                    ProgressEvent(
+                                        phase="download",
+                                        asset=label,
+                                        completed=0,
+                                        total=total,
+                                        done=False,
+                                    )
                                 )
-                            )
-                        return dest, digest
-        except (httpx.HTTPError, OSError, RuntimeError, ValueError) as exc:
-            last_error = exc
-        finally:
-            if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
+                            hasher = hashlib.sha256()
+                            written = 0
+                            with tempfile.NamedTemporaryFile(
+                                mode="wb",
+                                dir=dest.parent,
+                                prefix=f".{dest.name}.",
+                                suffix=".tmp",
+                                delete=False,
+                            ) as tmp_fh:
+                                tmp_path = Path(tmp_fh.name)
+                                for chunk in resp.iter_bytes(chunk_size=65536):
+                                    if chunk:
+                                        written += len(chunk)
+                                        if written > max_bytes:
+                                            raise RuntimeError(
+                                                f"Downloaded asset from {candidate} exceeds maximum allowed size "
+                                                f"({written} bytes > {max_bytes} bytes)."
+                                            )
+                                        tmp_fh.write(chunk)
+                                        hasher.update(chunk)
+                                        if on_progress is not None:
+                                            on_progress(
+                                                ProgressEvent(
+                                                    phase="download",
+                                                    asset=label,
+                                                    completed=written,
+                                                    total=total,
+                                                    done=False,
+                                                )
+                                            )
+                            if written < min_bytes:
+                                raise RuntimeError(
+                                    f"Downloaded asset from {candidate} is too small ({written} bytes < {min_bytes} bytes)."
+                                )
+                            digest = hasher.hexdigest()
+                            if digest != expected_sha256:
+                                raise RuntimeError(
+                                    f"SHA-256 mismatch for {candidate}: expected {expected_sha256}, got {digest}."
+                                )
+                            tmp_path.replace(dest)
+                            tmp_path = None
+                            if on_progress is not None:
+                                on_progress(
+                                    ProgressEvent(
+                                        phase="download",
+                                        asset=label,
+                                        completed=written,
+                                        total=total,
+                                        done=True,
+                                    )
+                                )
+                            return dest, digest
+                except httpx.HTTPStatusError as exc:
+                    last_error = exc
+                    if _is_retryable_status(exc.response.status_code) and attempt < max_retries:
+                        delay = _retry_delay(
+                            attempt,
+                            backoff_base=backoff_base,
+                            backoff_max=backoff_max,
+                            retry_after=exc.response.headers.get("retry-after"),
+                        )
+                        if delay > 0.0:
+                            time.sleep(delay)
+                        continue
+                    break
+                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    last_error = exc
+                    if attempt < max_retries:
+                        delay = _retry_delay(
+                            attempt,
+                            backoff_base=backoff_base,
+                            backoff_max=backoff_max,
+                        )
+                        if delay > 0.0:
+                            time.sleep(delay)
+                        continue
+                    break
+                except (httpx.HTTPError, OSError, RuntimeError, ValueError) as exc:
+                    last_error = exc
+                    break
+                finally:
+                    if tmp_path is not None:
+                        tmp_path.unlink(missing_ok=True)
 
     assert last_error is not None
     raise last_error
@@ -1222,6 +2196,8 @@ def ensure_soundfont(
     cache_dir: str | Path | None = None,
     force: bool = False,
     on_progress: ProgressCallback | None = None,
+    client: httpx.Client | None = None,
+    offline: bool | None = None,
 ) -> Path:
     """Ensure a named General MIDI SoundFont is cached locally and verified."""
     if name not in SOUNDFONT_REGISTRY:
@@ -1231,27 +2207,36 @@ def ensure_soundfont(
 
     spec = SOUNDFONT_REGISTRY[name]
     expected_sha256 = _validate_sha256(spec.sha256)
-    dest = get_assets_dir(cache_dir, create=True) / "soundfonts" / spec.filename
-    if (
-        not force
-        and dest.exists()
-        and dest.stat().st_size >= spec.min_bytes
-        and _sha256_file(dest) == expected_sha256
-    ):
-        return dest
+    offline_mode = _is_offline(offline)
+    dest = get_assets_dir(cache_dir, create=not offline_mode) / "soundfonts" / spec.filename
+    with _get_path_lock(dest):
+        if (
+            not force
+            and dest.exists()
+            and dest.stat().st_size >= spec.min_bytes
+            and _sha256_file(dest) == expected_sha256
+        ):
+            return dest
 
-    download_kwargs = {"max_bytes": spec.max_bytes} if spec.max_bytes is not None else {}
-    path, _ = _download_atomic(
-        spec.url,
-        dest,
-        min_bytes=spec.min_bytes,
-        sha256=expected_sha256,
-        mirrors=spec.mirrors,
-        on_progress=on_progress,
-        asset_name=name,
-        **download_kwargs,
-    )
-    return path
+        if offline_mode:
+            raise OfflineAssetError(
+                f"Offline mode is enabled and SoundFont '{name}' is not cached at {dest}. "
+                f"Disable VIBEWHL_OFFLINE / --offline to download it."
+            )
+
+        download_kwargs = {"max_bytes": spec.max_bytes} if spec.max_bytes is not None else {}
+        path, _ = _download_atomic(
+            spec.url,
+            dest,
+            min_bytes=spec.min_bytes,
+            sha256=expected_sha256,
+            mirrors=spec.mirrors,
+            on_progress=on_progress,
+            asset_name=name,
+            client=client,
+            **download_kwargs,
+        )
+        return path
 
 
 def ensure_studio_soundfont(
@@ -1259,14 +2244,43 @@ def ensure_studio_soundfont(
     cache_dir: str | Path | None = None,
     force: bool = False,
     on_progress: ProgressCallback | None = None,
+    client: httpx.Client | None = None,
+    offline: bool | None = None,
 ) -> Path:
-    """Ensure the high-resolution studio SoundFont (`SGM-V2.01.sf2`) is cached locally."""
+    """Ensure the studio-grade MIT SoundFont (`MuseScore_General.sf2`) is cached locally."""
     return ensure_soundfont(
         STUDIO_SOUNDFONT,
         cache_dir=cache_dir,
         force=force,
         on_progress=on_progress,
+        client=client,
+        offline=offline,
     )
+
+
+def ensure_studio_pack(
+    banks: tuple[str, ...] | list[str] | None = None,
+    *,
+    cache_dir: str | Path | None = None,
+    force: bool = False,
+    on_progress: ProgressCallback | None = None,
+    client: httpx.Client | None = None,
+    offline: bool | None = None,
+) -> dict[str, Path]:
+    """Download and extract the curated studio-tier multi-sample SFZ pack."""
+    selected = tuple(banks) if banks is not None else STUDIO_STARTER_PACK
+    with _managed_http_client(client) as active_client:
+        return {
+            bank: ensure_sfz_bank(
+                bank,
+                cache_dir=cache_dir,
+                force=force,
+                on_progress=on_progress,
+                client=active_client,
+                offline=offline,
+            )
+            for bank in selected
+        }
 
 
 def ensure_sfz_bank(
@@ -1275,6 +2289,8 @@ def ensure_sfz_bank(
     cache_dir: str | Path | None = None,
     force: bool = False,
     on_progress: ProgressCallback | None = None,
+    client: httpx.Client | None = None,
+    offline: bool | None = None,
 ) -> Path:
     """Ensure a curated, version-locked multi-sample SFZ bank is downloaded and extracted locally."""
     if name not in SFZ_BANK_REGISTRY:
@@ -1284,49 +2300,57 @@ def ensure_sfz_bank(
 
     spec = SFZ_BANK_REGISTRY[name]
     expected_sha256 = _validate_sha256(spec.sha256)
-    root = get_assets_dir(cache_dir, create=True)
+    offline_mode = _is_offline(offline)
+    root = get_assets_dir(cache_dir, create=not offline_mode)
     bank_dir = root / "sfz" / name
-    if not force and _is_sfz_bank_ready(bank_dir, spec):
-        return bank_dir
+    with _get_path_lock(bank_dir):
+        if not force and _is_sfz_bank_ready(bank_dir, spec):
+            return bank_dir
 
-    download_kwargs = {"max_bytes": spec.max_bytes} if spec.max_bytes is not None else {}
-    zip_path = root / "sfz" / spec.filename
-    if (
-        not force
-        and zip_path.exists()
-        and zip_path.stat().st_size >= spec.min_bytes
-        and _sha256_file(zip_path) == expected_sha256
-    ):
-        digest = expected_sha256
-    else:
-        _, digest = _download_atomic(
-            spec.url,
-            zip_path,
-            min_bytes=spec.min_bytes,
-            sha256=expected_sha256,
-            mirrors=spec.mirrors,
-            timeout=300.0,
-            on_progress=on_progress,
-            asset_name=name,
-            **download_kwargs,
+        download_kwargs = {"max_bytes": spec.max_bytes} if spec.max_bytes is not None else {}
+        zip_path = root / "sfz" / spec.filename
+        if (
+            not force
+            and zip_path.exists()
+            and zip_path.stat().st_size >= spec.min_bytes
+            and _sha256_file(zip_path) == expected_sha256
+        ):
+            digest = expected_sha256
+        else:
+            if offline_mode:
+                raise OfflineAssetError(
+                    f"Offline mode is enabled and SFZ bank '{name}' is not cached at {bank_dir}. "
+                    f"Disable VIBEWHL_OFFLINE / --offline to download it."
+                )
+            _, digest = _download_atomic(
+                spec.url,
+                zip_path,
+                min_bytes=spec.min_bytes,
+                sha256=expected_sha256,
+                mirrors=spec.mirrors,
+                timeout=300.0,
+                on_progress=on_progress,
+                asset_name=name,
+                client=client,
+                **download_kwargs,
+            )
+
+        if bank_dir.exists():
+            shutil.rmtree(bank_dir)
+        _extract_zip_safe(zip_path, bank_dir, on_progress=on_progress, asset_name=name)
+        if zip_path.exists():
+            zip_path.unlink()
+
+        manifest = {
+            "name": spec.name,
+            "version": spec.version,
+            "sha256": digest,
+            "url": spec.url,
+        }
+        (bank_dir / BANK_MANIFEST_FILENAME).write_text(
+            json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
         )
-
-    if bank_dir.exists():
-        shutil.rmtree(bank_dir)
-    _extract_zip_safe(zip_path, bank_dir, on_progress=on_progress, asset_name=name)
-    if zip_path.exists():
-        zip_path.unlink()
-
-    manifest = {
-        "name": spec.name,
-        "version": spec.version,
-        "sha256": digest,
-        "url": spec.url,
-    }
-    (bank_dir / BANK_MANIFEST_FILENAME).write_text(
-        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
-    )
-    return bank_dir
+        return bank_dir
 
 
 def ensure_ir(
@@ -1335,6 +2359,8 @@ def ensure_ir(
     cache_dir: str | Path | None = None,
     force: bool = False,
     on_progress: ProgressCallback | None = None,
+    client: httpx.Client | None = None,
+    offline: bool | None = None,
 ) -> Path:
     """Ensure a curated on-demand OpenAIR convolution impulse response WAV is cached locally."""
     if name not in IR_REGISTRY:
@@ -1344,7 +2370,9 @@ def ensure_ir(
 
     spec = IR_REGISTRY[name]
     expected_sha256 = _validate_sha256(spec.sha256)
-    dest = get_assets_dir(cache_dir, create=True) / "irs" / spec.filename
+    offline_mode = _is_offline(offline)
+    dest = get_assets_dir(cache_dir, create=not offline_mode) / "irs" / spec.filename
+
     def valid_audio(path: Path) -> bool:
         try:
             import soundfile as sf
@@ -1354,34 +2382,76 @@ def ensure_ir(
         except (OSError, RuntimeError, ValueError):
             return False
 
+    with _get_path_lock(dest):
+        if (
+            not force
+            and dest.exists()
+            and dest.stat().st_size >= spec.min_bytes
+            and _sha256_file(dest) == expected_sha256
+            and valid_audio(dest)
+        ):
+            return dest
+        if offline_mode:
+            raise OfflineAssetError(
+                f"Offline mode is enabled and OpenAIR IR '{name}' is not cached at {dest}. "
+                f"Disable VIBEWHL_OFFLINE / --offline to download it."
+            )
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        candidate = dest.parent / f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex}.candidate"
+        download_kwargs = {"max_bytes": spec.max_bytes} if spec.max_bytes is not None else {}
+        try:
+            _download_atomic(
+                spec.url,
+                candidate,
+                min_bytes=spec.min_bytes,
+                sha256=expected_sha256,
+                mirrors=spec.mirrors,
+                on_progress=on_progress,
+                asset_name=name,
+                client=client,
+                **download_kwargs,
+            )
+            if not valid_audio(candidate):
+                raise RuntimeError(
+                    f"Downloaded OpenAIR IR '{name}' is not a decodable mono/stereo/true-stereo audio file."
+                )
+            candidate.replace(dest)
+            return dest
+        finally:
+            candidate.unlink(missing_ok=True)
+
+
+def is_sfz_bank_cached(
+    name: str,
+    *,
+    cache_dir: str | Path | None = None,
+) -> Path | None:
+    """Return the cached SFZ bank directory if already ready on disk, else ``None`` (never downloads)."""
+    spec = SFZ_BANK_REGISTRY.get(name)
+    if spec is None:
+        return None
+    bank_dir = get_assets_dir(cache_dir, create=False) / "sfz" / name
+    return bank_dir if _is_sfz_bank_ready(bank_dir, spec) else None
+
+
+def is_ir_cached(
+    name: str,
+    *,
+    cache_dir: str | Path | None = None,
+) -> Path | None:
+    """Return the cached OpenAIR IR path if already valid on disk, else ``None`` (never downloads)."""
+    spec = IR_REGISTRY.get(name)
+    if spec is None:
+        return None
+    expected_sha256 = _validate_sha256(spec.sha256)
+    dest = get_assets_dir(cache_dir, create=False) / "irs" / spec.filename
     if (
-        not force
-        and dest.exists()
+        dest.exists()
         and dest.stat().st_size >= spec.min_bytes
         and _sha256_file(dest) == expected_sha256
-        and valid_audio(dest)
     ):
         return dest
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    candidate = dest.parent / f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex}.candidate"
-    download_kwargs = {"max_bytes": spec.max_bytes} if spec.max_bytes is not None else {}
-    try:
-        _download_atomic(
-            spec.url,
-            candidate,
-            min_bytes=spec.min_bytes,
-            sha256=expected_sha256,
-            mirrors=spec.mirrors,
-            on_progress=on_progress,
-            asset_name=name,
-            **download_kwargs,
-        )
-        if not valid_audio(candidate):
-            raise RuntimeError(f"Downloaded OpenAIR IR '{name}' is not a decodable mono/stereo/true-stereo audio file.")
-        candidate.replace(dest)
-        return dest
-    finally:
-        candidate.unlink(missing_ok=True)
+    return None
 
 
 def _path_disk_bytes(path: Path) -> int:
@@ -1573,67 +2643,107 @@ def summarize_asset_plan(
     return payload
 
 
+def _spec_metadata(
+    spec: AssetSpec,
+    *,
+    kind: str,
+    cached: bool,
+    path: Path,
+    cached_bytes: int,
+) -> dict[str, Any]:
+    return {
+        "kind": kind,
+        "version": spec.version,
+        "cached": cached,
+        "license": spec.license,
+        "path": str(path),
+        "min_bytes": spec.min_bytes,
+        "expected_download_bytes": spec.expected_download_bytes,
+        "expected_unpacked_bytes": spec.expected_unpacked_bytes,
+        "cached_bytes": cached_bytes,
+        "sha256_pinned": spec.sha256 is not None,
+        "tier": spec.tier,
+        "category": spec.category,
+        "description": spec.description,
+        "attribution": spec.attribution,
+        "velocity_layers": spec.velocity_layers,
+        "round_robins": spec.round_robins,
+        "sample_rate_hz": spec.sample_rate_hz,
+        "bit_depth": spec.bit_depth,
+        "audio_format": spec.audio_format,
+        "url": spec.url,
+    }
+
+
 def list_soundbanks(
     cache_dir: str | Path | None = None,
-) -> dict[str, dict[str, str | bool | int | None]]:
-    """Return status of bundled starter SFZ patches and registered downloadable SF2/SFZ/IR assets."""
+    *,
+    tier: QualityTier | None = None,
+    kind: Literal["sfz", "sf2", "ir"] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Return status and fidelity metadata for bundled starter SFZ patches and registered SF2/SFZ/IR assets."""
     root = get_assets_dir(cache_dir, create=False)
-    out: dict[str, dict[str, str | bool | int | None]] = {}
-    for name, path in list_starter_sfz().items():
-        out[f"starter-sfz:{name}"] = {
-            "kind": "sfz",
-            "version": "bundled",
-            "cached": True,
-            "license": "GPLv2 (Bundled offline starter SFZ wrapping bundled samples)",
-            "path": str(path),
-            "min_bytes": 0,
-            "expected_download_bytes": None,
-            "expected_unpacked_bytes": None,
-            "cached_bytes": _path_disk_bytes(path),
-            "sha256_pinned": False,
-        }
-    for k, spec in SOUNDFONT_REGISTRY.items():
-        p = root / "soundfonts" / spec.filename
-        cached_bytes = _path_disk_bytes(p)
-        out[f"sf2:{k}"] = {
-            "kind": "sf2",
-            "version": spec.version,
-            "cached": p.exists() and cached_bytes >= spec.min_bytes,
-            "license": spec.license,
-            "path": str(p),
-            "min_bytes": spec.min_bytes,
-            "expected_download_bytes": spec.expected_download_bytes,
-            "expected_unpacked_bytes": spec.expected_unpacked_bytes,
-            "cached_bytes": cached_bytes,
-            "sha256_pinned": spec.sha256 is not None,
-        }
-    for k, spec in SFZ_BANK_REGISTRY.items():
-        d = root / "sfz" / k
-        out[f"sfz:{k}"] = {
-            "kind": "sfz",
-            "version": spec.version,
-            "cached": _is_sfz_bank_ready(d, spec),
-            "license": spec.license,
-            "path": str(d),
-            "min_bytes": spec.min_bytes,
-            "expected_download_bytes": spec.expected_download_bytes,
-            "expected_unpacked_bytes": spec.expected_unpacked_bytes,
-            "cached_bytes": _path_disk_bytes(d),
-            "sha256_pinned": spec.sha256 is not None,
-        }
-    for k, spec in IR_REGISTRY.items():
-        p = root / "irs" / spec.filename
-        cached_bytes = _path_disk_bytes(p)
-        out[f"ir:{k}"] = {
-            "kind": "ir",
-            "version": spec.version,
-            "cached": p.exists() and cached_bytes >= spec.min_bytes,
-            "license": spec.license,
-            "path": str(p),
-            "min_bytes": spec.min_bytes,
-            "expected_download_bytes": spec.expected_download_bytes,
-            "expected_unpacked_bytes": spec.expected_unpacked_bytes,
-            "cached_bytes": cached_bytes,
-            "sha256_pinned": spec.sha256 is not None,
-        }
+    out: dict[str, dict[str, Any]] = {}
+    if kind in (None, "sfz") and tier in (None, "starter"):
+        for name, path in list_starter_sfz().items():
+            out[f"starter-sfz:{name}"] = {
+                "kind": "sfz",
+                "version": "bundled",
+                "cached": True,
+                "license": "GPLv2 (Bundled offline starter SFZ wrapping bundled samples)",
+                "path": str(path),
+                "min_bytes": 0,
+                "expected_download_bytes": None,
+                "expected_unpacked_bytes": None,
+                "cached_bytes": _path_disk_bytes(path),
+                "sha256_pinned": False,
+                "tier": "starter",
+                "category": "starter-sfz",
+                "description": f"Offline bundled starter SFZ patch '{name}'.",
+                "attribution": "vibewhl bundled starter library",
+                "velocity_layers": 1,
+                "round_robins": None,
+                "sample_rate_hz": 44100,
+                "bit_depth": 16,
+                "audio_format": "OGG/WAV",
+                "url": "",
+            }
+    if kind in (None, "sf2"):
+        for k, spec in SOUNDFONT_REGISTRY.items():
+            if tier is not None and spec.tier != tier:
+                continue
+            p = root / "soundfonts" / spec.filename
+            cached_bytes = _path_disk_bytes(p)
+            out[f"sf2:{k}"] = _spec_metadata(
+                spec,
+                kind="sf2",
+                cached=p.exists() and cached_bytes >= spec.min_bytes,
+                path=p,
+                cached_bytes=cached_bytes,
+            )
+    if kind in (None, "sfz"):
+        for k, spec in SFZ_BANK_REGISTRY.items():
+            if tier is not None and spec.tier != tier:
+                continue
+            d = root / "sfz" / k
+            out[f"sfz:{k}"] = _spec_metadata(
+                spec,
+                kind="sfz",
+                cached=_is_sfz_bank_ready(d, spec),
+                path=d,
+                cached_bytes=_path_disk_bytes(d),
+            )
+    if kind in (None, "ir"):
+        for k, spec in IR_REGISTRY.items():
+            if tier is not None and spec.tier != tier:
+                continue
+            p = root / "irs" / spec.filename
+            cached_bytes = _path_disk_bytes(p)
+            out[f"ir:{k}"] = _spec_metadata(
+                spec,
+                kind="ir",
+                cached=p.exists() and cached_bytes >= spec.min_bytes,
+                path=p,
+                cached_bytes=cached_bytes,
+            )
     return out

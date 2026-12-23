@@ -226,7 +226,13 @@ def _matches(entry: dict[str, Any], query: str) -> bool:
 
 def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     """Return structured metadata for every built-in instrument engine, keyed by engine name."""
-    from vibewhl.assets import SFZ_BANK_REGISTRY, SOUNDFONT_REGISTRY, list_starter_sfz
+    from vibewhl.assets import (
+        SFZ_BANK_REGISTRY,
+        SOUNDFONT_REGISTRY,
+        STUDIO_SFZ_DEFAULTS,
+        STUDIO_SOUNDFONT,
+        list_starter_sfz,
+    )
     from vibewhl.instruments.drum_kit import (
         DRUM_PRESETS,
         DesignKind,
@@ -252,10 +258,21 @@ def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     from vibewhl.instruments.wavetable import WavetableSynth
 
     drum_tags = sorted({t for meta in DRUM_PRESETS.values() for t in (meta.tags or ())})
-    _studio_helpers = {"load_sfz", "list_sfz_patches", "resolve_sfz_patch", "find_sfz_patch", "get_sfz_patch"}
+    _studio_helpers = {
+        "STUDIO_METHOD_ROLES",
+        "load_sfz",
+        "list_sfz_patches",
+        "resolve_sfz_patch",
+        "find_sfz_patch",
+        "get_sfz_patch",
+        "studio_roles",
+        "load_studio_instrument",
+    }
     studio_methods = sorted(
         m for m in dir(StudioBundle) if not m.startswith("_") and m not in _studio_helpers
     )
+    studio_sfz_banks = sorted(k for k, spec in SFZ_BANK_REGISTRY.items() if spec.tier == "studio")
+    studio_sf2_banks = sorted(k for k, spec in SOUNDFONT_REGISTRY.items() if spec.tier == "studio")
     synth_preset_params = {
         preset: parse_faust_hsliders(dsp, exclude=_POLY_VOICE_PARAMS)
         for preset, dsp in sorted(SYNTH_PRESETS.items())
@@ -287,27 +304,30 @@ def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             "kind": "instrument",
             "engine": "sf2",
             "category": "soundfont",
-            "tags": ["sf2", "soundfont", "gm"],
+            "tags": ["sf2", "soundfont", "gm", "studio"],
             "presets": sorted(SOUNDFONT_REGISTRY),
+            "studio_presets": studio_sf2_banks,
+            "default_studio_soundfont": STUDIO_SOUNDFONT,
             "capabilities": _derive_capabilities(SoundFont.render),
             "parameters": _param_meta(SoundFont.__init__),
             "render_parameters": _param_meta(SoundFont.render),
             "render_kind": "notes",
-            "description": "General MIDI SF2 playback (vendored meltysynth / optional fluidsynth).",
+            "description": "General MIDI & studio SF2 playback (vendored meltysynth / optional fluidsynth).",
         },
         "SFZInstrument": {
             "name": "SFZInstrument",
             "kind": "instrument",
             "engine": "sfz",
             "category": "sfz",
-            "tags": ["sfz", "multi-sample"],
+            "tags": ["sfz", "multi-sample", "studio", "velocity-layered", "round-robin"],
             "presets": sorted(list_starter_sfz()),
             "banks": sorted(SFZ_BANK_REGISTRY),
+            "studio_banks": studio_sfz_banks,
             "capabilities": _derive_capabilities(SFZInstrument.render),
             "parameters": _param_meta(SFZInstrument.__init__),
             "render_parameters": _param_meta(SFZInstrument.render),
             "render_kind": "notes",
-            "description": "Pure-Python multi-sample SFZ playback.",
+            "description": "Pure-Python multi-sample SFZ playback with velocity layers, round-robins, and keyswitches.",
         },
         "DrumKit": {
             "name": "DrumKit",
@@ -395,13 +415,14 @@ def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             "kind": "instrument",
             "engine": "sf2",
             "category": "studio",
-            "tags": ["sf2", "studio", "cinematic"],
+            "tags": ["sf2", "sfz", "studio", "cinematic"],
             "presets": studio_methods,
+            "studio_roles": sorted(STUDIO_SFZ_DEFAULTS),
             "capabilities": _derive_capabilities(None),
             "parameters": _param_meta(StudioBundle.__init__),
             "render_parameters": [],
             "render_kind": "named_methods",
-            "description": "Dry studio/cinematic SF2 & SFZ instruments (named methods; pair with FXChain/configure_genre_console).",
+            "description": "Dry studio/cinematic SF2 & multi-sample SFZ instruments (named methods & studio roles; pair with FXChain/configure_genre_console).",
         },
         "render_drumsynth": {
             "name": "render_drumsynth",
@@ -458,6 +479,36 @@ def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     }
     if query:
         entries = {k: v for k, v in entries.items() if _matches(v, query)}
+    return entries
+
+
+def soundbank_catalog(
+    query: str | None = None,
+    *,
+    tier: str | None = None,
+    kind: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Return structured fidelity & licensing metadata for registered SFZ banks, SoundFonts, starter SFZs, and OpenAIR IRs."""
+    from vibewhl.assets import list_soundbanks
+
+    entries = list_soundbanks(tier=tier, kind=kind)  # type: ignore[arg-type]
+    if query:
+        q = query.strip().lower()
+        entries = {
+            k: v
+            for k, v in entries.items()
+            if q
+            in " ".join(
+                [
+                    k,
+                    str(v.get("category", "")),
+                    str(v.get("tier", "")),
+                    str(v.get("description", "")),
+                    str(v.get("license", "")),
+                    str(v.get("attribution", "")),
+                ]
+            ).lower()
+        }
     return entries
 
 

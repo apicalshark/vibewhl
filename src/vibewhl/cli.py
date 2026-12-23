@@ -19,11 +19,13 @@ import typer
 
 from vibewhl.assets import (
     DEFAULT_SOUNDFONT,
+    STUDIO_STARTER_PACK,
     AssetPlanItem,
     ProgressEvent,
     ensure_ir,
     ensure_sfz_bank,
     ensure_soundfont,
+    ensure_studio_pack,
     get_assets_dir,
     list_soundbanks,
     plan_assets,
@@ -597,11 +599,19 @@ def fetch_assets(
         list[str] | None,
         typer.Option("--ir", help="Named OpenAIR impulse response from IR_REGISTRY (repeatable)."),
     ] = None,
+    studio: Annotated[
+        bool,
+        typer.Option("--studio", help="Download the curated studio-tier multi-sample SFZ starter pack."),
+    ] = False,
     directory: Annotated[
         Path | None,
         typer.Option("--dir", help=_DIR_OPTION_HELP),
     ] = None,
     force: Annotated[bool, typer.Option(help="Force re-download even if already present.")] = False,
+    offline: Annotated[
+        bool,
+        typer.Option("--offline", help="Use cached assets only; fail if a requested asset is missing."),
+    ] = False,
     dry_run: Annotated[
         bool,
         typer.Option("--dry-run", help="Preview planned downloads, paths, cache status, and size estimates without network or disk writes."),
@@ -612,21 +622,24 @@ def fetch_assets(
     ] = False,
     quiet: Annotated[bool, typer.Option("-q", "--quiet", help="Suppress progress bars and status output.")] = False,
 ) -> None:
-    """Download curated SF2 SoundFont, SFZ soundbanks, and/or OpenAIR impulse responses."""
+    """Download curated SF2 SoundFont, SFZ soundbanks, OpenAIR IRs, or the studio SFZ pack."""
     if no_soundfont and soundfont is not None:
         raise typer.BadParameter("Cannot combine --soundfont with --no-soundfont.")
 
     sfz_list = list(sfz or [])
+    if studio:
+        sfz_list = [*STUDIO_STARTER_PACK, *sfz_list]
     ir_list = list(ir or [])
     defaulted_sf2 = False
     if soundfont is not None:
         sf_list = [soundfont]
-    elif no_soundfont or sfz_list or ir_list:
+    elif no_soundfont or sfz_list or ir_list or studio:
         sf_list = []
     else:
         sf_list = [DEFAULT_SOUNDFONT]
         defaulted_sf2 = True
 
+    offline_opt: bool | None = True if offline else None
     assets_dir = get_assets_dir(directory, create=False)
     plan = plan_assets(
         soundfonts=sf_list,
@@ -661,11 +674,31 @@ def fetch_assets(
     result_compat: dict[str, Any] = {}
     with _CLIProgressReporter() as reporter:
         progress_cb = None if (quiet or json_out) else reporter
+        studio_handled: set[str] = set()
+        if studio:
+            studio_kwargs: dict[str, Any] = {"cache_dir": directory, "force": force}
+            sig_params = inspect.signature(ensure_studio_pack).parameters
+            if "on_progress" in sig_params:
+                studio_kwargs["on_progress"] = progress_cb
+            if "offline" in sig_params and offline_opt is not None:
+                studio_kwargs["offline"] = offline_opt
+            studio_paths = ensure_studio_pack(**studio_kwargs)
+            studio_handled = set(studio_paths)
+            for bank_name, bank_dir in studio_paths.items():
+                n_sfz = len(list(bank_dir.rglob("*.sfz"))) if bank_dir.is_dir() else 0
+                fetched_items.append({"name": bank_name, "kind": "sfz", "path": str(bank_dir), "sfz_patch_count": n_sfz})
+                if not quiet and not json_out:
+                    typer.echo(f"Ready SFZ bank '{bank_name}': {bank_dir} ({n_sfz} .sfz patches)")
         for item in plan:
             if item.kind == "sfz":
+                if item.name in studio_handled:
+                    continue
                 kwargs: dict[str, Any] = {"cache_dir": directory, "force": force}
-                if "on_progress" in inspect.signature(ensure_sfz_bank).parameters:
+                sig_params = inspect.signature(ensure_sfz_bank).parameters
+                if "on_progress" in sig_params:
                     kwargs["on_progress"] = progress_cb
+                if "offline" in sig_params and offline_opt is not None:
+                    kwargs["offline"] = offline_opt
                 bank_dir = ensure_sfz_bank(item.name, **kwargs)
                 n_sfz = len(list(bank_dir.rglob("*.sfz"))) if bank_dir.is_dir() else 0
                 fetched_items.append({**item.to_dict(), "path": str(bank_dir), "sfz_patch_count": n_sfz})
@@ -674,8 +707,11 @@ def fetch_assets(
                     typer.echo(f"Ready SFZ bank '{item.name}': {bank_dir} ({n_sfz} .sfz patches)")
             elif item.kind == "ir":
                 kwargs = {"cache_dir": directory, "force": force}
-                if "on_progress" in inspect.signature(ensure_ir).parameters:
+                sig_params = inspect.signature(ensure_ir).parameters
+                if "on_progress" in sig_params:
                     kwargs["on_progress"] = progress_cb
+                if "offline" in sig_params and offline_opt is not None:
+                    kwargs["offline"] = offline_opt
                 ir_path = ensure_ir(item.name, **kwargs)
                 size_bytes = ir_path.stat().st_size if ir_path.is_file() else 0
                 fetched_items.append({**item.to_dict(), "path": str(ir_path), "size_bytes": size_bytes})
@@ -684,8 +720,11 @@ def fetch_assets(
                     typer.echo(f"Ready IR '{item.name}': {ir_path} ({_format_bytes(size_bytes)})")
             elif item.kind == "sf2":
                 kwargs = {"cache_dir": directory, "force": force}
-                if "on_progress" in inspect.signature(ensure_soundfont).parameters:
+                sig_params = inspect.signature(ensure_soundfont).parameters
+                if "on_progress" in sig_params:
                     kwargs["on_progress"] = progress_cb
+                if "offline" in sig_params and offline_opt is not None:
+                    kwargs["offline"] = offline_opt
                 sf_path = ensure_soundfont(item.name, **kwargs)
                 size_bytes = sf_path.stat().st_size if sf_path.is_file() else 0
                 fetched_items.append({**item.to_dict(), "path": str(sf_path), "size_bytes": size_bytes})
@@ -709,12 +748,37 @@ _VALID_BANK_KINDS: tuple[str, ...] = ("starter-sfz", "sf2", "sfz", "ir")
 _SOUND_FAMILY_CATEGORIES: tuple[str, ...] = ("synths", "kits", "wavetables")
 
 
+def _format_fidelity(info: dict[str, object]) -> str:
+    parts: list[str] = []
+    vel = info.get("velocity_layers")
+    rr = info.get("round_robins")
+    sr = info.get("sample_rate_hz")
+    bits = info.get("bit_depth")
+    fmt = info.get("audio_format")
+    if isinstance(vel, int) and vel >= 1:
+        parts.append(f"{vel}vel")
+    if isinstance(rr, int) and rr > 1:
+        parts.append(f"{rr}xRR")
+    if isinstance(sr, int) and sr > 0:
+        sr_txt = f"{sr / 1000:g}kHz"
+        if isinstance(bits, int) and bits > 0:
+            sr_txt = f"{bits}b/{sr_txt}"
+        parts.append(sr_txt)
+    if isinstance(fmt, str) and fmt:
+        parts.append(fmt)
+    return f" ({', '.join(parts)})" if parts else ""
+
+
 @app.command()
 @_cli_error_boundary
 def banks(
     directory: Annotated[Path | None, typer.Option("--dir", help="Soundbanks directory to inspect.")] = None,
+    tier: Annotated[
+        Literal["studio", "standard", "starter", "legacy"] | None,
+        typer.Option("--tier", help="Filter by quality tier (studio, standard, starter, legacy)."),
+    ] = None,
     kind: Annotated[str | None, typer.Option(help="Filter by bank kind (starter-sfz, sf2, sfz, ir).")] = None,
-    query: Annotated[str | None, typer.Option(help="Filter soundbanks by substring.")] = None,
+    query: Annotated[str | None, typer.Option("--query", "-q", help="Filter soundbanks by substring.")] = None,
     ready_only: Annotated[bool, typer.Option("--ready-only", help="Show only ready/cached soundbanks.")] = False,
     json_out: Annotated[bool, typer.Option("--json", help="Print JSON output instead of text.")] = False,
 ) -> None:
@@ -730,7 +794,7 @@ def banks(
             raise typer.Exit(code=2)
 
     q = query.strip().lower() if query and query.strip() else None
-    all_banks = list_soundbanks(cache_dir=directory)
+    all_banks = list_soundbanks(cache_dir=directory, tier=tier)
     filtered: dict[str, dict[str, Any]] = {}
     for key, info in all_banks.items():
         if kind_norm is not None and key.split(":", 1)[0] != kind_norm:
@@ -738,7 +802,10 @@ def banks(
         if ready_only and not info["cached"]:
             continue
         if q is not None:
-            haystack = f"{key} {info.get('license', '')} {info.get('version', '')}".lower()
+            haystack = (
+                f"{key} {info.get('category', '')} {info.get('description', '')} "
+                f"{info.get('license', '')} {info.get('version', '')}"
+            ).lower()
             if q not in haystack:
                 continue
         filtered[key] = info
@@ -753,7 +820,9 @@ def banks(
 
     for key, info in filtered.items():
         status = "READY" if info["cached"] else "available"
-        typer.echo(f"{key:32s} [{status:9s}] {info['license']}")
+        tier_tag = str(info.get("tier", "standard"))
+        fidelity = _format_fidelity(info)
+        typer.echo(f"{key:32s} [{tier_tag:8s}] [{status:9s}]{fidelity} {info['license']}")
 
 
 @app.command()
@@ -766,7 +835,8 @@ def genres(
         _emit_json({name: asdict(g) for name, g in GENRE_PALETTES.items()})
         return
     for name, g in GENRE_PALETTES.items():
-        typer.echo(f"{name:15s} | SFZ: {', '.join(g.sfz_banks)} | Synths: {', '.join(g.synths) or 'none'}")
+        ir_txt = f" | IR: {g.ir_name}" if g.ir_name else ""
+        typer.echo(f"{name:15s} | SFZ: {', '.join(g.sfz_banks)} | Synths: {', '.join(g.synths) or 'none'}{ir_txt}")
         typer.echo(f"{'':15s} | Target: {g.target_lufs} LUFS, Groove: {g.default_groove} — {g.description}")
 
 
@@ -775,7 +845,12 @@ def genres(
 def fetch_genre(
     genre: Annotated[str, typer.Argument(help="Genre palette name (e.g. orchestral, rock, jazz_lofi, acoustic_folk, electronic, hiphop_rnb).")],
     directory: Annotated[Path | None, typer.Option("--dir", help=_DIR_OPTION_HELP)] = None,
+    include_ir: Annotated[bool, typer.Option("--include-ir", help="Also download the genre's curated OpenAIR convolution IR.")] = False,
     force: Annotated[bool, typer.Option(help="Force re-download even if already present.")] = False,
+    offline: Annotated[
+        bool,
+        typer.Option("--offline", help="Use cached assets only; fail if a requested asset is missing."),
+    ] = False,
     dry_run: Annotated[
         bool,
         typer.Option("--dry-run", help="Preview genre SFZ banks, cache status, paths, and size estimates without downloading."),
@@ -786,11 +861,11 @@ def fetch_genre(
     ] = False,
     quiet: Annotated[bool, typer.Option("-q", "--quiet", help="Suppress progress bars and status output.")] = False,
 ) -> None:
-    """Download all curated SFZ soundbanks for a music genre into the resolved soundbanks directory."""
+    """Download all curated SFZ soundbanks (and optionally OpenAIR IR) for a music genre."""
     pal = get_genre_palette(genre)
     assets_dir = get_assets_dir(directory, create=False)
     if dry_run:
-        plan = plan_genre_banks(pal.name, cache_dir=directory, force=force)
+        plan = plan_genre_banks(pal.name, cache_dir=directory, force=force, include_ir=include_ir)
         if json_out:
             payload = summarize_asset_plan(plan, assets_dir=assets_dir, dry_run=True, genre=pal.name)
             _emit_json(payload)
@@ -801,11 +876,17 @@ def fetch_genre(
     if not quiet and not json_out:
         typer.echo(f"Assets directory: {assets_dir}")
 
+    offline_opt: bool | None = True if offline else None
     with _CLIProgressReporter() as reporter:
         progress_cb = None if (quiet or json_out) else reporter
         kwargs: dict[str, Any] = {"cache_dir": directory, "force": force}
-        if "on_progress" in inspect.signature(ensure_genre_banks).parameters:
+        sig_params = inspect.signature(ensure_genre_banks).parameters
+        if "on_progress" in sig_params:
             kwargs["on_progress"] = progress_cb
+        if "include_ir" in sig_params and include_ir:
+            kwargs["include_ir"] = True
+        if "offline" in sig_params and offline_opt is not None:
+            kwargs["offline"] = offline_opt
         paths = ensure_genre_banks(genre, **kwargs)
 
     if json_out:

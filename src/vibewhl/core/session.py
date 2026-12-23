@@ -2693,7 +2693,7 @@ class Session:
                 if tl.meter_map is not None
                 else {"beats_per_bar": self.beats_per_bar, "changes": []}
             ),
-            "tuning_system": self._tuning_for_inspect(),
+            "tuning_system": self._tuning_for_inspect(self.tuning_system),
             "tracks": tracks,
             "buses": {
                 name: {
