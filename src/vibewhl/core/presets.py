@@ -7,11 +7,11 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.timeline import CCEvent, NoteEvent, NoteExpression, PitchBendEvent
-from vibewhl.fx.chain import ALLOWED_PRESET_STAGES, FXChain
+from vibewhl.fx.chain import ALLOWED_PRESET_STAGES, SUPPORTED_FX_STAGES, FXChain
 from vibewhl.instruments.drum_kit import DrumKit
 from vibewhl.instruments.faust_synths import Synth
 from vibewhl.instruments.sampler import BeatSlicer, SampleInstrument
@@ -39,6 +39,23 @@ class FXStageSpec(BaseModel):
 
     type: str
     params: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_stage_and_params(self) -> FXStageSpec:
+        if self.type not in SUPPORTED_FX_STAGES:
+            valid = ", ".join(sorted(SUPPORTED_FX_STAGES))
+            raise ValueError(
+                f"Unknown FXChain stage '{self.type}'. Supported stages: {valid}"
+            )
+        chain = FXChain()
+        method = getattr(chain, self.type)
+        try:
+            method(**self.params)
+        except (TypeError, ValueError, FileNotFoundError) as exc:
+            raise ValueError(
+                f"Invalid parameters for FXChain stage '{self.type}': {exc}"
+            ) from exc
+        return self
 
 
 class NoteSpec(BaseModel):
@@ -168,10 +185,20 @@ def build_fx_chain_from_preset(preset: Preset) -> FXChain:
     for stage in preset.effects:
         stage_type = stage.type
         if not isinstance(stage_type, str) or stage_type.startswith("_") or stage_type not in ALLOWED_PRESET_STAGES:
-            raise ValueError(f"Unknown or disallowed FXChain stage '{stage_type}' in preset '{preset.name}'.")
+            valid = ", ".join(sorted(SUPPORTED_FX_STAGES))
+            raise ValueError(
+                f"Unknown or disallowed FXChain stage '{stage_type}' in preset '{preset.name}'. "
+                f"Supported stages: {valid}"
+            )
         method = getattr(chain, stage_type)
         params = _validate_stage_params(stage_type, method, stage.params, preset.name)
-        method(**params)
+        try:
+            method(**params)
+        except (TypeError, ValueError, FileNotFoundError) as exc:
+            raise ValueError(
+                f"Invalid parameters for FXChain stage '{stage_type}' "
+                f"in preset '{preset.name}': {exc}"
+            ) from exc
     return chain
 
 

@@ -16,6 +16,38 @@ from vibewhl.fx.validation import (
     validate_range,
 )
 
+MULTIBAND_SATURATOR_STYLES: frozenset[str] = frozenset(
+    {"tube", "tape", "transistor", "fuzz"}
+)
+
+
+def validate_multiband_saturator_params(
+    *,
+    crossover_hz: Sequence[float] = (120.0, 800.0, 4000.0),
+    style: str = "tube",
+    oversample: int = 2,
+) -> tuple[list[float], str]:
+    """Validate ``multiband_saturator`` crossover frequencies, style, and oversample factor."""
+    style_key = str(style).strip().lower()
+    if style_key not in MULTIBAND_SATURATOR_STYLES:
+        raise ValueError(
+            f"Unknown multiband_saturator style '{style}'. Valid: tube, tape, transistor, fuzz"
+        )
+    freqs = [float(f) for f in crossover_hz]
+    if len(freqs) != 3:
+        raise ValueError(
+            f"multiband_saturator requires exactly 3 crossover frequencies, got {len(freqs)}"
+        )
+    if not (20.0 <= freqs[0] < freqs[1] < freqs[2] < SAMPLE_RATE * 0.45):
+        raise ValueError(
+            f"crossover_hz must be strictly ascending in 20 Hz..Nyquist, got {freqs}"
+        )
+    if int(oversample) < 1:
+        raise ValueError(
+            f"multiband_saturator oversample must be >= 1, got {oversample!r}"
+        )
+    return freqs, style_key
+
 
 def _lr_sos(freq_hz: float, *, high: bool) -> np.ndarray:
     """Fourth-order Linkwitz-Riley (two cascaded 2nd-order Butterworth sections)."""
@@ -146,15 +178,12 @@ def multiband_saturator(
     drive_db = validate_drive_db("drive_db", drive_db)
     factor = validate_oversample(oversample)
     mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
+    freqs, style_key = validate_multiband_saturator_params(
+        crossover_hz=crossover_hz, style=style, oversample=factor
+    )
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
-    style_key = str(style).strip().lower()
-    valid_styles = {"tube", "tape", "transistor", "fuzz"}
-    if style_key not in valid_styles:
-        raise ValueError(
-            f"Unknown multiband_saturator style '{style}'. Valid: tube, tape, transistor, fuzz"
-        )
-    freqs = [validate_finite(f"crossover_hz[{i}]", f, unit="Hz") for i, f in enumerate(crossover_hz)]
+    freqs = [validate_finite(f"crossover_hz[{i}]", f, unit="Hz") for i, f in enumerate(freqs)]
     if len(freqs) != 3:
         raise ValueError(
             f"multiband_saturator requires exactly 3 crossover frequencies, got {len(freqs)}"

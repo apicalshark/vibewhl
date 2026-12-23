@@ -33,7 +33,11 @@ from vibewhl.core.analysis import (
     compare_reports,
 )
 from vibewhl.core.automation import AutomationLane, AutomationPoint
-from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.buffer import (
+    SAMPLE_RATE,
+    AudioBuffer,
+    validate_m4a_export_options,
+)
 from vibewhl.core.catalog import effect_catalog, instrument_catalog
 from vibewhl.core.interchange import InterchangeIssue, InterchangeReport
 from vibewhl.core.midi_fx import MidiFXChain, MidiFXStage
@@ -99,6 +103,8 @@ from vibewhl.core.session import (
     Session,
     SidechainRoute,
     Track,
+    ValidationIssue,
+    ValidationReport,
 )
 from vibewhl.core.sms_synth import (
     JointStereoSMSModel,
@@ -136,7 +142,7 @@ from vibewhl.fx.amp_cab import (
     generate_cabinet_ir,
     guitar_amp,
 )
-from vibewhl.fx.chain import FXChain, FXStage, ParallelFX
+from vibewhl.fx.chain import SUPPORTED_FX_STAGES, FXChain, FXStage, ParallelFX
 from vibewhl.fx.console import console_strip
 from vibewhl.fx.dynamics import optical_leveler
 from vibewhl.fx.effects import (
@@ -297,6 +303,7 @@ __all__ = [
     "RHYTHM_PATTERNS",
     "SAMPLE_RATE",
     "SFX",
+    "SUPPORTED_FX_STAGES",
     "SYNTH_PRESETS",
     "TUNING_PRESETS",
     "WORLD_SYNTH_PRESETS",
@@ -380,6 +387,8 @@ __all__ = [
     "Timeline",
     "Track",
     "TuningSystem",
+    "ValidationIssue",
+    "ValidationReport",
     "WavetableSynth",
     "__version__",
     "analyze_audio",
@@ -507,6 +516,7 @@ __all__ = [
     "transient_shaper",
     "tritone_substitute",
     "tuplet_events",
+    "validate_m4a_export_options",
     "vibrato",
     "vocoder",
     "voice_lead",

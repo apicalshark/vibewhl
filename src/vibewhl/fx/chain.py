@@ -42,6 +42,8 @@ from vibewhl.fx.reverb import (
     convolve_reverb,
     mono_below_hz,
     ping_pong_delay,
+    validate_convolution_reverb_params,
+    validate_shimmer_reverb_preset,
 )
 from vibewhl.fx.validation import (
     MAX_GAIN_DB,
@@ -1203,6 +1205,15 @@ class FXChain:
             val = float(tail_sec)
             if not np.isfinite(val) or val < 0.0:
                 raise ValueError(f"tail_sec must be a non-negative finite duration in seconds; got {tail_sec}")
+        validate_convolution_reverb_params(
+            preset=preset,
+            rt60_sec=rt60_sec,
+            pre_delay_ms=pre_delay_ms,
+            hp_hz=hp_hz,
+            lp_hz=lp_hz,
+            ir_path=ir_path,
+            ir_name=ir_name,
+        )
         return self.add_stage(
             lambda b: convolve_reverb(
                 b,
@@ -1378,6 +1389,7 @@ class FXChain:
         q: float = 1.5,
     ) -> FXChain:
         """Resonant LP/HP/BP filter (vibewhl `filter` / dual filter)."""
+        _ext_fx.validate_resonant_filter_params(mode=mode, cutoff_hz=cutoff_hz, q=q)
         return self.add_stage(
             lambda b: _ext_fx.resonant_filter(b, mode=mode, cutoff_hz=cutoff_hz, q=q)
         )
@@ -1401,6 +1413,7 @@ class FXChain:
         oversample: int = 4,
     ) -> FXChain:
         """Non-linear waveshaper distortion (waveshaper)."""
+        _ext_fx.validate_waveshaper_params(mode=mode)
         return self.add_stage(
             lambda b: _ext_fx.waveshaper(
                 b, drive=drive, mode=mode, mix=mix, oversample=oversample
@@ -1506,6 +1519,10 @@ class FXChain:
         phase_deg: float = 0.0,
     ) -> FXChain:
         """Tempo-synced stereo pendulum auto-panner."""
+        if rate_hz is None:
+            _ext_fx.note_value_to_seconds(note, float(bpm or 120.0))
+        elif not np.isfinite(float(rate_hz)) or float(rate_hz) <= 0.0:
+            raise ValueError(f"auto_pan rate_hz must be > 0, got {rate_hz!r}")
         return self.add_stage(
             lambda b: _ext_fx.auto_pan(
                 b, bpm=bpm, note=note, rate_hz=rate_hz, depth=depth, phase_deg=phase_deg
@@ -1526,6 +1543,16 @@ class FXChain:
         silence_after_sec: float = 0.0,
     ) -> FXChain:
         """Vinyl brake / tape power-off pitch-down halt."""
+        _ext_fx.validate_tape_stop_params(
+            start_sec=start_sec,
+            duration_sec=duration_sec,
+            start_beat=start_beat,
+            duration_beats=duration_beats,
+            timeline=timeline,
+            curve=curve,
+            silence_after_beats=silence_after_beats,
+            silence_after_sec=silence_after_sec,
+        )
         return self.add_stage(
             lambda b: _ext_fx.tape_stop(
                 b,
@@ -1554,6 +1581,7 @@ class FXChain:
         mix: float = 1.0,
     ) -> FXChain:
         """Glitch / bitcrush stutter fill within a beat window."""
+        _ext_fx.note_value_to_seconds(slice_note, timeline.bpm)
         return self.add_stage(
             lambda b: _ext_fx.stutter_glitch(
                 b,
@@ -1614,6 +1642,7 @@ class FXChain:
         hop: int = 512,
     ) -> FXChain:
         """Click-free time-varying LP/HP/BP filter sweep driven by AutomationLane(s)."""
+        _ext_fx.validate_automated_filter_params(mode=mode)
         return self.add_stage(
             lambda b: _ext_fx.automated_filter(
                 b,
@@ -1637,6 +1666,12 @@ class FXChain:
         fade_ms: float = 15.0,
     ) -> FXChain:
         """Abruptly mute audio (including all reverb/delay tails) to exact digital silence (0.0)."""
+        _ext_fx.validate_hard_cut_params(
+            cut_sec=cut_sec,
+            cut_beat=cut_beat,
+            timeline=timeline,
+            fade_ms=fade_ms,
+        )
         return self.add_stage(
             lambda b: _ext_fx.hard_cut(
                 b, cut_sec=cut_sec, cut_beat=cut_beat, timeline=timeline, fade_ms=fade_ms
@@ -1653,6 +1688,8 @@ class FXChain:
         fade_ms: float = 10.0,
     ) -> FXChain:
         """Apply `fn` (an FXChain or callable) only within `[start_beat, end_beat)`."""
+        if not callable(fn):
+            raise TypeError(f"windowed() fn must be callable, got {type(fn).__name__}")
         return self.add_stage(
             lambda b: _ext_fx.windowed_fx(
                 b,
@@ -1809,8 +1846,9 @@ class FXChain:
         oversample: int = 4,
     ) -> FXChain:
         """Program-dependent LA-2A-style optical leveler."""
-        from vibewhl.fx.dynamics import optical_leveler
+        from vibewhl.fx.dynamics import optical_leveler, validate_optical_leveler_params
 
+        validate_optical_leveler_params(mode=mode)
         return self.add_stage(
             lambda b: optical_leveler(
                 b,
@@ -1839,26 +1877,19 @@ class FXChain:
         auto_gain: bool = True,
     ) -> FXChain:
         """4-band Linkwitz-Riley crossover saturator with soxr oversampling."""
-        from vibewhl.fx.saturation import multiband_saturator
+        from vibewhl.fx.saturation import (
+            multiband_saturator,
+            validate_multiband_saturator_params,
+        )
 
         drive_db = validate_drive_db("drive_db", drive_db)
         oversample = validate_int_range(
             "oversample", oversample, min_value=MIN_OVERSAMPLE, max_value=MAX_OVERSAMPLE
         )
         mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
-        freqs = [
-            validate_finite(f"crossover_hz[{i}]", f, unit="Hz")
-            for i, f in enumerate(crossover_hz)
-        ]
-        if len(freqs) != 3:
-            raise ValueError(
-                f"multiband_saturator requires exactly 3 crossover frequencies, got {len(freqs)}"
-            )
-        if not (0.0 < freqs[0] < freqs[1] < freqs[2] < SAMPLE_RATE * 0.45):
-            raise ValueError(
-                f"crossover_hz must be strictly ascending below Nyquist, got {freqs}"
-            )
-
+        validate_multiband_saturator_params(
+            crossover_hz=crossover_hz, style=style, oversample=oversample
+        )
         return self.add_stage(
             lambda b: multiband_saturator(
                 b,
@@ -1892,6 +1923,7 @@ class FXChain:
             raise ValueError(
                 "FXChain.shimmer_reverb: cannot specify both 'mix' and legacy 'wet'/'dry' parameters"
             )
+        validate_shimmer_reverb_preset(preset)
         return self.add_stage(
             lambda b: shimmer_reverb(
                 b,
@@ -1928,6 +1960,7 @@ class FXChain:
             raise ValueError(
                 "FXChain.supermassive_reverb: cannot specify both 'mix' and legacy 'wet'/'dry' parameters"
             )
+        validate_shimmer_reverb_preset(preset)
         return self.add_stage(
             lambda b: _supermassive_reverb(
                 b,
@@ -2737,3 +2770,4 @@ _wrap_stage_methods()
 
 # Read-only allowlist of public fluent FX stage method names safe for preset dispatch.
 ALLOWED_PRESET_STAGES: frozenset[str] = frozenset(_ORIGINAL_METHODS)
+SUPPORTED_FX_STAGES: frozenset[str] = ALLOWED_PRESET_STAGES

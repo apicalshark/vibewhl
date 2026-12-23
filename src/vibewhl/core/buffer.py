@@ -43,6 +43,9 @@ def validate_m4a_export(
     return ffmpeg_bin
 
 
+validate_m4a_export_options = validate_m4a_export
+
+
 def compute_m4a_peak_trim_db(
     buf: AudioBuffer, max_peak_dbfs: float | None
 ) -> float:
@@ -56,8 +59,6 @@ def compute_m4a_peak_trim_db(
     if peak <= ceil:
         return 0.0
     return float(20.0 * np.log10(ceil / peak))
-
-
 class AudioBuffer:
     """Canonical stereo audio buffer enforcing shape (2, N), float32, and 48000 Hz."""
 

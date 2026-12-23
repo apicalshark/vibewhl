@@ -19,9 +19,10 @@ import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, overload
 
 import numpy as np
+from pydantic import BaseModel, Field, computed_field
 
 from vibewhl.core.analysis import (
     AudioAnalysisReport,
@@ -45,6 +46,7 @@ from vibewhl.core.buffer import (
     AudioBuffer,
     compute_m4a_peak_trim_db,
     validate_m4a_export,
+    validate_m4a_export_options,
 )
 from vibewhl.core.meter import MeterMap
 from vibewhl.core.midi_fx import MidiFXChain
@@ -311,6 +313,104 @@ class RenderBundle:
     mix_m4a_path: Path | None = None
     report_diff: ReportDiff | None = None
     report_diff_path: Path | None = None
+
+
+class ValidationIssue(BaseModel):
+    """A single preflight validation error, warning, or informational finding."""
+
+    severity: Literal["error", "warning", "info"] = "error"
+    code: str
+    location: str
+    message: str
+    hint: str = ""
+
+
+class ValidationReport(BaseModel):
+    """Structured preflight validation report returned by ``Session.validate()``."""
+
+    issues: list[ValidationIssue] = Field(default_factory=list)
+
+    @computed_field
+    @property
+    def ok(self) -> bool:
+        """True when zero error-severity issues were found."""
+        return not any(issue.severity == "error" for issue in self.issues)
+
+    @property
+    def errors(self) -> list[ValidationIssue]:
+        return [issue for issue in self.issues if issue.severity == "error"]
+
+    @property
+    def warnings(self) -> list[ValidationIssue]:
+        return [issue for issue in self.issues if issue.severity == "warning"]
+
+    def add_error(
+        self, code: str, location: str, message: str, hint: str = ""
+    ) -> None:
+        self.issues.append(
+            ValidationIssue(
+                severity="error",
+                code=code,
+                location=location,
+                message=message,
+                hint=hint,
+            )
+        )
+
+    def add_warning(
+        self, code: str, location: str, message: str, hint: str = ""
+    ) -> None:
+        self.issues.append(
+            ValidationIssue(
+                severity="warning",
+                code=code,
+                location=location,
+                message=message,
+                hint=hint,
+            )
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump()
+
+    def to_json(self) -> str:
+        return self.model_dump_json(indent=2)
+
+    def summary(self) -> str:
+        if self.ok:
+            if not self.issues:
+                return "Session validation passed (0 issues)."
+            header = (
+                f"Session validation passed with {len(self.warnings)} warning(s):"
+            )
+        else:
+            header = (
+                f"Session validation failed with {len(self.errors)} error(s)"
+                + (
+                    f" and {len(self.warnings)} warning(s)"
+                    if self.warnings
+                    else ""
+                )
+                + ":"
+            )
+        lines = [header]
+        for issue in self.issues:
+            line = (
+                f"  [{issue.severity.upper()}] ({issue.code}) "
+                f"{issue.location}: {issue.message}"
+            )
+            if issue.hint:
+                line += f" | Hint: {issue.hint}"
+            lines.append(line)
+        return "\n".join(lines)
+
+    def raise_for_errors(self) -> None:
+        errs = self.errors
+        if not errs:
+            return
+        if all(e.code == "missing_ffmpeg" for e in errs):
+            raise RuntimeError(self.summary())
+        raise ValueError(self.summary())
 
 
 @dataclass
@@ -1094,10 +1194,29 @@ class Session:
         return names
 
     @staticmethod
-    def _synth_parameter_defaults(obj: Any) -> dict[str, float]:
+    def _synth_parameter_defaults(
+        obj: Any, *, allow_compile: bool = True
+    ) -> dict[str, float]:
         inst = getattr(obj, "instrument", None)
         if inst is None:
             return {}
+        if not allow_compile:
+            defaults: dict[str, float] = {}
+            dsp_code = getattr(inst, "dsp_code", None)
+            if isinstance(dsp_code, str) and dsp_code:
+                for raw_name in re.findall(
+                    r'\b(?:hslider|vslider|nentry|button|checkbox)\s*\(\s*"([^"]+)"',
+                    dsp_code,
+                ):
+                    short = raw_name.split("[", 1)[0].strip()
+                    if short:
+                        defaults[short] = 0.0
+            inst_params = getattr(inst, "params", None)
+            if isinstance(inst_params, Mapping):
+                for k, v in inst_params.items():
+                    if isinstance(v, (int, float, np.integer, np.floating)):
+                        defaults[str(k)] = float(v)
+            return defaults
         getter = getattr(inst, "parameter_defaults", None)
         if callable(getter):
             try:
@@ -1106,11 +1225,13 @@ class Session:
                 return {}
         return {}
 
-    def _resolve_synth_parameter(self, owner: str, param: str) -> str | None:
+    def _resolve_synth_parameter(
+        self, owner: str, param: str, *, allow_compile: bool = True
+    ) -> str | None:
         obj = self.tracks.get(owner)
         if obj is None:
             return None
-        defaults = self._synth_parameter_defaults(obj)
+        defaults = self._synth_parameter_defaults(obj, allow_compile=allow_compile)
         raw = str(param).strip()
         if raw in defaults:
             return raw
@@ -1186,6 +1307,7 @@ class Session:
         *,
         default_owner_kind: str | None = None,
         default_owner: str | None = None,
+        allow_faust_compile: bool = True,
     ) -> tuple[str, str, str, Any]:
         """Resolve a universal target string to ``(owner_kind, owner, category, extra)``.
 
@@ -1332,9 +1454,13 @@ class Session:
                 raise ValueError(
                     f"Synth parameter target '{raw_target}' requires a Track with an instrument"
                 )
-            defaults = self._synth_parameter_defaults(self.tracks[owner])
+            defaults = self._synth_parameter_defaults(
+                self.tracks[owner], allow_compile=allow_faust_compile
+            )
             if defaults:
-                resolved = self._resolve_synth_parameter(owner, synth_param)
+                resolved = self._resolve_synth_parameter(
+                    owner, synth_param, allow_compile=allow_faust_compile
+                )
                 if resolved is None:
                     raise ValueError(
                         f"Synth on track '{owner}' has no Faust hslider parameter '{synth_param}'. "
@@ -1387,7 +1513,9 @@ class Session:
             # Unprefixed ``bass.cutoff`` may target a Faust Synth hslider when
             # the owner is an instrument track without a matching FX stage.
             if owner_kind == "track" and not low.startswith("fx"):
-                resolved = self._resolve_synth_parameter(owner, r)
+                resolved = self._resolve_synth_parameter(
+                    owner, r, allow_compile=allow_faust_compile
+                )
                 if resolved is not None:
                     return owner_kind, owner, "synth", resolved
             raise ValueError(
@@ -2169,9 +2297,443 @@ class Session:
             lines.append(f"Post-Master FX: {info['post_master_fx_stages']}")
         return "\n".join(lines)
 
+    def validate(
+        self,
+        *,
+        master_look: str | None = None,
+        export_m4a: bool = False,
+        m4a_bitrate: str = "320k",
+        m4a_codec: str = "aac",
+    ) -> ValidationReport:
+        """Preflight-validate Session routing, modulations, instruments, and export tools.
+
+        Performs zero Faust compilation, zero audio synthesis, and zero disk writes.
+        """
+        report = ValidationReport()
+        tl = self.timeline
+        total_beats = float(self.bars) * float(tl.beats_per_bar)
+
+        # 1. Master look
+        if master_look is not None:
+            try:
+                resolve_master_look(master_look)
+            except ValueError as exc:
+                report.add_error(
+                    code="invalid_master_look",
+                    location="master_look",
+                    message=str(exc),
+                    hint="Pass a valid MASTER_LOOKS key or None.",
+                )
+
+        non_aux_buses = sorted(
+            name for name, b in self.buses.items() if not b.is_aux
+        )
+        all_buses = sorted(self.buses.keys())
+        all_tracks = sorted(self.tracks.keys())
+
+        # 2. Track routing, sends, and pattern instruments
+        for name, track in self.tracks.items():
+            if track.bus != "master":
+                if track.bus not in self.buses:
+                    avail = ", ".join(["master", *non_aux_buses])
+                    report.add_error(
+                        code="unknown_track_bus",
+                        location=f"track:{name}.bus",
+                        message=f"Track '{name}' routes to unknown Bus '{track.bus}'.",
+                        hint=f"Call add_bus('{track.bus}') or route to one of: {avail}.",
+                    )
+                elif self.buses[track.bus].is_aux:
+                    avail = ", ".join(["master", *non_aux_buses])
+                    report.add_error(
+                        code="aux_track_bus_target",
+                        location=f"track:{name}.bus",
+                        message=(
+                            f"Track '{name}' cannot route its main output to Aux bus "
+                            f"'{track.bus}'."
+                        ),
+                        hint=(
+                            f"Send to '{track.bus}' via sends={{'{track.bus}': -6.0}} "
+                            f"and set bus to one of: {avail}."
+                        ),
+                    )
+
+            try:
+                track_sends = _normalize_sends(track.sends)
+            except TypeError as exc:
+                report.add_error(
+                    code="invalid_track_send",
+                    location=f"track:{name}.sends",
+                    message=str(exc),
+                    hint="Pass sends as dict[str, float | SendRoute] or list[SendRoute].",
+                )
+                track_sends = {}
+            for send in track_sends.values():
+                if send.target not in self.buses:
+                    avail = ", ".join(all_buses) or "(none)"
+                    report.add_error(
+                        code="unknown_track_send",
+                        location=f"track:{name}.sends.{send.target}",
+                        message=(
+                            f"Track '{name}' sends to unknown Bus '{send.target}'."
+                        ),
+                        hint=(
+                            f"Call add_aux('{send.target}') / add_bus('{send.target}') "
+                            f"or choose from: {avail}."
+                        ),
+                    )
+
+            clips = self._merged_clips(track)
+            live_pattern_clips = [
+                c
+                for c in clips
+                if isinstance(c, PatternClip)
+                and not c.mute
+                and not self.playlist.sections.is_muted_at(float(c.start_beat))
+                and float(c.start_beat) < total_beats
+            ]
+            if live_pattern_clips and track.instrument is None:
+                report.add_error(
+                    code="missing_pattern_instrument",
+                    location=f"track:{name}.instrument",
+                    message=(
+                        f"Track '{name}' has {len(live_pattern_clips)} live PatternClip(s) "
+                        "but no instrument."
+                    ),
+                    hint="Pass instrument= to add_track() or add_instrument_track().",
+                )
+
+        # 3. Bus output_bus and sends
+        for b_name, bus in self.buses.items():
+            if (
+                bus.output_bus is not None
+                and bus.output_bus != "master"
+                and bus.output_bus not in self.buses
+            ):
+                avail = ", ".join(["master", *all_buses])
+                report.add_error(
+                    code="unknown_bus_output",
+                    location=f"bus:{b_name}.output_bus",
+                    message=(
+                        f"Bus '{b_name}' routes to unknown Bus '{bus.output_bus}'."
+                    ),
+                    hint=f"Call add_bus('{bus.output_bus}') or route to one of: {avail}.",
+                )
+            try:
+                bus_sends = _normalize_sends(bus.sends)
+            except TypeError as exc:
+                report.add_error(
+                    code="invalid_bus_send",
+                    location=f"bus:{b_name}.sends",
+                    message=str(exc),
+                    hint="Pass sends as dict[str, float | SendRoute] or list[SendRoute].",
+                )
+                bus_sends = {}
+            for send in bus_sends.values():
+                if send.target != "master" and send.target not in self.buses:
+                    avail = ", ".join(all_buses) or "(none)"
+                    report.add_error(
+                        code="unknown_bus_send",
+                        location=f"bus:{b_name}.sends.{send.target}",
+                        message=(
+                            f"Bus '{b_name}' sends to unknown Bus '{send.target}'."
+                        ),
+                        hint=(
+                            f"Call add_aux('{send.target}') / add_bus('{send.target}') "
+                            f"or choose from: {avail}."
+                        ),
+                    )
+
+        # 4. Sidechain routes (unknown targets/triggers and bus-to-track sidechains)
+        valid_sc_names = ", ".join(sorted(set(all_tracks) | set(all_buses))) or "(none)"
+        for idx, route in enumerate(self.sidechains):
+            target_is_track = route.target in self.tracks
+            target_is_bus = route.target in self.buses
+            trigger_is_track = route.trigger in self.tracks
+            trigger_is_bus = route.trigger in self.buses
+
+            if not (target_is_track or target_is_bus):
+                report.add_error(
+                    code="unknown_sidechain_target",
+                    location=f"sidechain[{idx}].target",
+                    message=(
+                        f"Sidechain route targets unknown Track/Bus '{route.target}'."
+                    ),
+                    hint=f"Use an existing Track or Bus name: {valid_sc_names}.",
+                )
+            if not (trigger_is_track or trigger_is_bus):
+                report.add_error(
+                    code="unknown_sidechain_trigger",
+                    location=f"sidechain[{idx}].trigger",
+                    message=(
+                        f"Sidechain route uses unknown trigger Track/Bus '{route.trigger}'."
+                    ),
+                    hint=f"Use an existing Track or Bus name: {valid_sc_names}.",
+                )
+            if target_is_track and trigger_is_bus and not trigger_is_track:
+                report.add_error(
+                    code="bus_to_track_sidechain",
+                    location=f"sidechain[{idx}]",
+                    message=(
+                        f"Sidechain route cannot trigger Track '{route.target}' from Bus "
+                        f"'{route.trigger}' because Tracks are rendered before Buses."
+                    ),
+                    hint=(
+                        f"Route Track '{route.target}' into a submix Bus and sidechain that "
+                        "Bus, or use a Track as the sidechain trigger."
+                    ),
+                )
+
+        # 5. Modulations (session, track, bus, and non-legacy AutomationClips)
+        bus_mod_send_edges: list[tuple[str, str]] = []
+
+        def _check_modulation(
+            ctx_kind: str | None,
+            ctx_owner: str | None,
+            route: ModulationRoute,
+            location: str,
+        ) -> None:
+            if not route.enabled:
+                return
+            if route.source is None:
+                report.add_error(
+                    code="missing_modulation_source",
+                    location=f"{location}.source",
+                    message=f"Modulation route for '{route.target}' has no source.",
+                    hint="Provide an LFO, EnvelopeFollower, ADSRModulator, MacroKnob, or AutomationLane.",
+                )
+            if route.mode is not None and route.mode not in (
+                "add",
+                "replace",
+                "multiply",
+            ):
+                report.add_error(
+                    code="invalid_modulation_mode",
+                    location=f"{location}.mode",
+                    message=(
+                        f"Unknown modulation mode '{route.mode}' on '{route.target}'."
+                    ),
+                    hint="Use one of: add, replace, multiply.",
+                )
+            if route.trigger is not None and not isinstance(
+                route.trigger, AudioBuffer
+            ):
+                if isinstance(route.trigger, str):
+                    if route.trigger not in self.tracks:
+                        avail_tracks = ", ".join(all_tracks) or "(none)"
+                        extra_note = (
+                            " (Modulation triggers must be Track names or AudioBuffers, not Buses.)"
+                            if route.trigger in self.buses
+                            else ""
+                        )
+                        report.add_error(
+                            code="unknown_modulation_trigger",
+                            location=f"{location}.trigger",
+                            message=(
+                                f"Modulation route for '{route.target}' references unknown "
+                                f"trigger Track '{route.trigger}'.{extra_note}"
+                            ),
+                            hint=f"Pass an AudioBuffer or an existing Track name: {avail_tracks}.",
+                        )
+                else:
+                    report.add_error(
+                        code="invalid_modulation_trigger",
+                        location=f"{location}.trigger",
+                        message=(
+                            f"Modulation trigger for '{route.target}' must be a Track name, "
+                            f"AudioBuffer, or None; got {type(route.trigger).__name__}."
+                        ),
+                        hint="Pass a Track name string, an AudioBuffer, or None.",
+                    )
+            try:
+                okind, owner, cat, extra = self._resolve_target(
+                    route.target,
+                    default_owner_kind=ctx_kind,
+                    default_owner=ctx_owner,
+                    allow_faust_compile=False,
+                )
+            except ValueError as exc:
+                report.add_error(
+                    code="invalid_modulation_target",
+                    location=f"{location}.target",
+                    message=str(exc),
+                    hint="Check target owner name, FX stage index/name, and parameter name.",
+                )
+                return
+            if cat == "send":
+                send_dst = str(extra)
+                if send_dst not in self.buses:
+                    avail = ", ".join(all_buses) or "(none)"
+                    report.add_error(
+                        code="unknown_modulation_send_target",
+                        location=f"{location}.target",
+                        message=(
+                            f"Modulation target '{route.target}' references unknown send "
+                            f"destination Bus '{send_dst}'."
+                        ),
+                        hint=(
+                            f"Call add_aux('{send_dst}') / add_bus('{send_dst}') "
+                            f"or target an existing Bus: {avail}."
+                        ),
+                    )
+                elif okind == "bus":
+                    bus_mod_send_edges.append((owner, send_dst))
+
+        for idx, route in enumerate(self.modulations):
+            _check_modulation(None, None, route, f"modulation[{idx}]")
+        for tname, track in self.tracks.items():
+            for idx, route in enumerate(track.modulations):
+                _check_modulation(
+                    "track", tname, route, f"track:{tname}.modulations[{idx}]"
+                )
+        for bname, bus in self.buses.items():
+            for idx, route in enumerate(bus.modulations):
+                _check_modulation(
+                    "bus", bname, route, f"bus:{bname}.modulations[{idx}]"
+                )
+        for tname, track in self.tracks.items():
+            for idx, ac in enumerate(self._merged_clips(track)):
+                if not isinstance(ac, AutomationClip) or ac.mute:
+                    continue
+                if self.playlist.sections.is_muted_at(float(ac.start_beat)):
+                    continue
+                target_raw = ac.target.strip()
+                if self._legacy_clip_category(tname, target_raw) is not None:
+                    continue
+                if not ac.lane.points:
+                    continue
+                _check_modulation(
+                    "track",
+                    tname,
+                    ModulationRoute(target=target_raw, source=ac.lane),
+                    f"track:{tname}.clips[{idx}]",
+                )
+
+        # 6. Bus DAG cycle detection (using valid bus edges so all issues are reported together)
+        if self.buses:
+            names = list(self.buses)
+            index = {n: i for i, n in enumerate(names)}
+            adj: dict[str, set[str]] = {n: set() for n in names}
+            deps: dict[str, set[str]] = {n: set() for n in names}
+            self_loops: set[str] = set()
+
+            def _add_valid_edge(src: str, dst: str) -> None:
+                if src not in self.buses or dst not in self.buses:
+                    return
+                if src == dst:
+                    self_loops.add(src)
+                    return
+                if dst not in adj[src]:
+                    adj[src].add(dst)
+                    deps[dst].add(src)
+
+            for b_name, bus in self.buses.items():
+                if bus.output_bus is not None and bus.output_bus != "master":
+                    _add_valid_edge(b_name, str(bus.output_bus))
+                try:
+                    b_sends = _normalize_sends(bus.sends).values()
+                except TypeError:
+                    b_sends = ()
+                for send in b_sends:
+                    if send.target in self.buses:
+                        _add_valid_edge(b_name, send.target)
+            for src, dst in bus_mod_send_edges:
+                _add_valid_edge(src, dst)
+            for route in self.sidechains:
+                if route.target in self.buses and route.trigger in self.buses:
+                    _add_valid_edge(route.trigger, route.target)
+
+            for node in sorted(self_loops, key=lambda x: index[x]):
+                report.add_error(
+                    code="bus_routing_cycle",
+                    location=f"bus:{node}",
+                    message=f"Bus routing cycle detected: {node} -> {node}.",
+                    hint="Remove the self-referencing output_bus, send, or sidechain edge.",
+                )
+
+            import heapq
+
+            heap: list[tuple[int, int, str]] = []
+            for n in names:
+                if not deps[n]:
+                    priority = 1 if self.buses[n].is_aux else 0
+                    heapq.heappush(heap, (priority, index[n], n))
+            order: list[str] = []
+            while heap:
+                _, _, n = heapq.heappop(heap)
+                order.append(n)
+                for nxt in adj[n]:
+                    deps[nxt].discard(n)
+                    if not deps[nxt]:
+                        priority = 1 if self.buses[nxt].is_aux else 0
+                        heapq.heappush(heap, (priority, index[nxt], nxt))
+            if len(order) != len(names):
+                remaining = [n for n in names if n not in set(order)]
+                rem_set = set(remaining)
+                color: dict[str, int] = {}
+                stack: list[str] = []
+                cycle_path: list[str] | None = None
+
+                def _dfs(node: str) -> list[str] | None:
+                    color[node] = 1
+                    stack.append(node)
+                    for nxt in sorted(adj[node], key=lambda x: index[x]):
+                        if nxt not in rem_set:
+                            continue
+                        state = color.get(nxt, 0)
+                        if state == 0:
+                            found = _dfs(nxt)
+                            if found is not None:
+                                return found
+                        elif state == 1:
+                            start = stack.index(nxt)
+                            return stack[start:] + [nxt]
+                    stack.pop()
+                    color[node] = 2
+                    return None
+
+                for n in remaining:
+                    if color.get(n, 0) == 0:
+                        cycle_path = _dfs(n)
+                        if cycle_path is not None:
+                            break
+                cycle_nodes = (
+                    cycle_path
+                    if cycle_path is not None
+                    else remaining + [remaining[0]]
+                )
+                cycle_desc = " -> ".join(cycle_nodes)
+                report.add_error(
+                    code="bus_routing_cycle",
+                    location="buses",
+                    message=f"Bus routing cycle detected: {cycle_desc}.",
+                    hint="Break the cycle in Bus.output_bus, Bus.sends, or bus sidechains.",
+                )
+
+        # 7. Export preflight (M4A / ffmpeg)
+        if export_m4a:
+            try:
+                validate_m4a_export_options(bitrate=m4a_bitrate, codec=m4a_codec)
+            except ValueError as exc:
+                report.add_error(
+                    code="invalid_m4a_export_option",
+                    location="export.m4a",
+                    message=str(exc),
+                    hint="Pass a valid bitrate (e.g. '320k') and codec (e.g. 'aac').",
+                )
+            except RuntimeError as exc:
+                report.add_error(
+                    code="missing_ffmpeg",
+                    location="export.m4a",
+                    message=str(exc),
+                    hint="Install ffmpeg and ensure it is available on PATH, or set export_m4a=False.",
+                )
+
+        return report
+
+    @overload
     def render(
         self,
-        out_dir: str | Path,
+        out_dir: str | Path | None = None,
         *,
         target_lufs: float = -10.5,
         ceiling_dbtp: float = -1.0,
@@ -2184,8 +2746,50 @@ class Session:
         m4a_bitrate: str = "320k",
         m4a_codec: str = "aac",
         m4a_max_peak_dbfs: float | None = None,
-    ) -> RenderBundle:
+        dry_run: Literal[False] = False,
+    ) -> RenderBundle: ...
+
+    @overload
+    def render(
+        self,
+        out_dir: str | Path | None = None,
+        *,
+        target_lufs: float = -10.5,
+        ceiling_dbtp: float = -1.0,
+        master_look: str | None = None,
+        post_master_fx: FXChain | None = None,
+        save_bus_stems: bool | Sequence[str] = False,
+        write_report: bool = False,
+        report_curve_mode: CurveMode = "full",
+        export_m4a: bool = False,
+        m4a_bitrate: str = "320k",
+        m4a_codec: str = "aac",
+        m4a_max_peak_dbfs: float | None = None,
+        dry_run: Literal[True],
+    ) -> ValidationReport: ...
+
+    def render(
+        self,
+        out_dir: str | Path | None = None,
+        *,
+        target_lufs: float = -10.5,
+        ceiling_dbtp: float = -1.0,
+        master_look: str | None = None,
+        post_master_fx: FXChain | None = None,
+        save_bus_stems: bool | Sequence[str] = False,
+        write_report: bool = False,
+        report_curve_mode: CurveMode = "full",
+        export_m4a: bool = False,
+        m4a_bitrate: str = "320k",
+        m4a_codec: str = "aac",
+        m4a_max_peak_dbfs: float | None = None,
+        dry_run: bool = False,
+    ) -> RenderBundle | ValidationReport:
         """Render all tracks, buses, aux returns, automation, sidechains, and master bus.
+
+        Runs ``self.validate(...)`` before any DSP, Faust compilation, or file staging.
+        When ``dry_run=True``, returns the :class:`ValidationReport` immediately without
+        rendering audio or touching ``out_dir``.
 
         ``post_master_fx`` (kwarg overrides the ``Session.post_master_fx`` field) runs
         *after* LUFS/true-peak mastering -- e.g. ``FXChain().hard_cut(...)`` to gate
@@ -2196,7 +2800,15 @@ class Session:
         ``os.replace``-d into place, so an unprocessed mix never appears at the
         final path.
         """
-        # Validate M4A export, master_look, report_curve_mode, and bus DAG before synthesizing or mutating out_dir
+        validation = self.validate(
+            master_look=master_look,
+            export_m4a=export_m4a,
+            m4a_bitrate=m4a_bitrate,
+            m4a_codec=m4a_codec,
+        )
+        if dry_run:
+            return validation
+        validation.raise_for_errors()
         if export_m4a:
             validate_m4a_export(
                 bitrate=m4a_bitrate,
@@ -2204,6 +2816,10 @@ class Session:
                 max_peak_dbfs=m4a_max_peak_dbfs,
             )
         _validate_curve_options(report_curve_mode)
+        if out_dir is None:
+            raise ValueError("out_dir is required when dry_run=False")
+
+        # Validate master_look and bus DAG before mutating out_dir or writing stems
         resolved_look = resolve_master_look(master_look)
         tl = self.timeline
         mod_entries = self._collect_modulation_entries(tl)
@@ -2399,6 +3015,23 @@ class Session:
 
         # 2. Track-level Sidechain Routes (applies to both post-fader stem and pre-fader tap)
         for route in self.sidechains:
+            if route.target not in self.tracks and route.target not in self.buses:
+                raise ValueError(
+                    f"Sidechain route targets unknown Track/Bus '{route.target}'."
+                )
+            if route.trigger not in self.tracks and route.trigger not in self.buses:
+                raise ValueError(
+                    f"Sidechain route uses unknown trigger Track/Bus '{route.trigger}'."
+                )
+            if (
+                route.target in self.tracks
+                and route.trigger in self.buses
+                and route.trigger not in self.tracks
+            ):
+                raise ValueError(
+                    f"Sidechain route cannot trigger Track '{route.target}' from Bus "
+                    f"'{route.trigger}'."
+                )
             if route.target in rendered_stems and route.trigger in rendered_stems:
                 rendered_stems[route.target] = sidechain_duck(
                     target=rendered_stems[route.target],
@@ -2435,7 +3068,11 @@ class Session:
             pre_tap = rendered_prefader.get(name, stem)
             for send in _effective_sends("track", name, track.sends).values():
                 target_bus = self.buses.get(send.target)
-                if target_bus is None or target_bus.mute:
+                if target_bus is None:
+                    raise ValueError(
+                        f"Track '{name}' sends to unknown Bus '{send.target}'."
+                    )
+                if target_bus.mute:
                     continue
                 src = pre_tap if send.pre_fader else stem
                 scaled = _apply_send_gain(src, "track", name, send)
@@ -2448,14 +3085,19 @@ class Session:
                 else:
                     _accum_inplace(bus_accum[send.target], scaled)
 
-            if (
-                track.bus != "master"
-                and track.bus in self.buses
-                and not self.buses[track.bus].is_aux
-            ):
-                _accum_inplace(bus_accum[track.bus], stem)
-            else:
+            if track.bus == "master":
                 _accum_inplace(mix_raw, stem)
+            else:
+                target_bus = self.buses.get(track.bus)
+                if target_bus is None:
+                    raise ValueError(
+                        f"Track '{name}' routes to unknown Bus '{track.bus}'."
+                    )
+                if target_bus.is_aux:
+                    raise ValueError(
+                        f"Track '{name}' cannot route main output to Aux bus '{track.bus}'."
+                    )
+                _accum_inplace(bus_accum[track.bus], stem)
 
         rendered_prefader.clear()
 
@@ -2501,6 +3143,14 @@ class Session:
             # Bus-level Sidechain Routes (e.g. duck entire "inst" bus against "drums")
             for route in self.sidechains:
                 if route.target == b_name:
+                    if (
+                        route.trigger not in self.tracks
+                        and route.trigger not in self.buses
+                    ):
+                        raise ValueError(
+                            f"Sidechain route for Bus '{b_name}' uses unknown trigger "
+                            f"'{route.trigger}'."
+                        )
                     trig = _resolve_trigger(route.trigger)
                     if trig is not None:
                         b_buf = sidechain_duck(
@@ -2516,8 +3166,14 @@ class Session:
 
             # Bus sends (post-fader by default, or pre-fader).
             for send in _effective_sends("bus", b_name, bus.sends).values():
+                if send.target == "master":
+                    continue
                 target_bus = self.buses.get(send.target)
-                if target_bus is None or target_bus.mute:
+                if target_bus is None:
+                    raise ValueError(
+                        f"Bus '{b_name}' sends to unknown Bus '{send.target}'."
+                    )
+                if target_bus.mute:
                     continue
                 src = bus_pre_fader if send.pre_fader else b_buf
                 scaled = _apply_send_gain(src, "bus", b_name, send)
