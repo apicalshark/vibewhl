@@ -10,6 +10,7 @@ Inspired by professional studio consoles and studio console's mix engine:
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 import os
@@ -142,12 +143,18 @@ class SendRoute:
     gain_db: float = 0.0
     pre_fader: bool = False
     sidechain_only: bool = False
+    pan: float | None = None
 
     def __post_init__(self) -> None:
         self.target = str(self.target)
         self.gain_db = float(self.gain_db)
         self.pre_fader = bool(self.pre_fader)
         self.sidechain_only = bool(self.sidechain_only)
+        if self.pan is not None:
+            p = float(self.pan)
+            if not math.isfinite(p):
+                raise ValueError(f"SendRoute.pan must be finite, got {self.pan!r}")
+            self.pan = float(np.clip(p, -1.0, 1.0))
 
 
 @dataclass
@@ -234,19 +241,26 @@ def _normalize_sends(sends: SendsSpec) -> dict[str, SendRoute]:
                     gain_db=value.gain_db,
                     pre_fader=value.pre_fader,
                     sidechain_only=value.sidechain_only,
+                    pan=value.pan,
                 )
                 out[route.target] = route
             elif isinstance(value, (int, float, np.floating)):
                 out[key_s] = SendRoute(target=key_s, gain_db=float(value))
             elif isinstance(value, (tuple, list)) and len(value) >= 1:
-                # Convenience tuple form: (gain_db, pre_fader[, sidechain_only])
+                # Convenience tuple form: (gain_db, pre_fader[, sidechain_only[, pan]])
                 gain = float(value[0])
                 pre = bool(value[1]) if len(value) > 1 else False
                 sc = bool(value[2]) if len(value) > 2 else False
+                send_pan = float(value[3]) if len(value) > 3 and value[3] is not None else None
                 out[key_s] = SendRoute(
-                    target=key_s, gain_db=gain, pre_fader=pre, sidechain_only=sc
+                    target=key_s,
+                    gain_db=gain,
+                    pre_fader=pre,
+                    sidechain_only=sc,
+                    pan=send_pan,
                 )
             elif isinstance(value, Mapping):
+                raw_pan = value.get("pan")
                 route = SendRoute(
                     target=str(value.get("target", key_s) or key_s),
                     gain_db=float(value.get("gain_db", value.get("gain", 0.0))),
@@ -254,6 +268,7 @@ def _normalize_sends(sends: SendsSpec) -> dict[str, SendRoute]:
                     sidechain_only=bool(
                         value.get("sidechain_only", value.get("sidechain", False))
                     ),
+                    pan=None if raw_pan is None else float(raw_pan),
                 )
                 out[route.target] = route
             else:
@@ -271,6 +286,7 @@ def _normalize_sends(sends: SendsSpec) -> dict[str, SendRoute]:
             gain_db=item.gain_db,
             pre_fader=item.pre_fader,
             sidechain_only=item.sidechain_only,
+            pan=item.pan,
         )
         out[route.target] = route
     return out
@@ -402,6 +418,18 @@ class Track:
         return self.freeze_state.mode if self.freeze_state is not None else None
 
     @property
+    def freeze_include_fx(self) -> bool:
+        """Whether insert FX/trim/phase were baked into the frozen audio."""
+        return bool(
+            self.freeze_state is not None and self.freeze_state.mode == "pre_fader"
+        )
+
+    @property
+    def freeze_hash(self) -> str | None:
+        """Deterministic SHA-256 content hash of the current freeze, or ``None``."""
+        return self.freeze_state.fingerprint if self.freeze_state is not None else None
+
+    @property
     def frozen_audio(self) -> AudioBuffer | None:
         """Cached frozen AudioBuffer, or None if unfrozen."""
         return self.freeze_state.audio if self.freeze_state is not None else None
@@ -469,6 +497,33 @@ def _track_set_gain_db(self: Track, value: float) -> None:
 
 
 Track.gain_db = property(_track_get_gain_db, _track_set_gain_db)  # type: ignore[assignment]
+
+
+@dataclass
+class VCAGroup:
+    """Voltage-Controlled Amplifier (VCA) fader group linking member Track/Bus faders.
+
+    VCA gain is applied additively in dB at each member's fader stage (before
+    post-fader sends and after pre-fader taps), so riding a VCA fader scales
+    dry member stems and post-fader aux sends equally without shifting wet/dry
+    balance.
+    """
+
+    name: str
+    members: list[str] = field(default_factory=list)
+    fader_db: float = 0.0
+    mute: bool = False
+    solo: bool = False
+    volume_automation: AutomationLane | None = None
+
+    def __post_init__(self) -> None:
+        self.name = str(self.name).strip()
+        if not self.name:
+            raise ValueError("VCAGroup name cannot be empty")
+        self.members = list(dict.fromkeys(str(m) for m in self.members))
+        self.fader_db = float(self.fader_db)
+        self.mute = bool(self.mute)
+        self.solo = bool(self.solo)
 
 
 @dataclass
@@ -619,6 +674,7 @@ class Session:
     tuning: TuningProtocol | Callable[[int], float] | None = None
     tracks: dict[str, Track] = field(default_factory=dict)
     buses: dict[str, Bus] = field(default_factory=dict)
+    vca_groups: dict[str, VCAGroup] = field(default_factory=dict)
     sidechains: list[SidechainRoute] = field(default_factory=list)
     master_fx: FXChain | None = None
     master_gain_db: float = 0.0
@@ -931,6 +987,10 @@ class Session:
                 for sc in self.sidechains
                 if sc.target != name and sc.trigger != name
             ]
+        for vca in self.vca_groups.values():
+            vca.members = [
+                m for m in vca.members if m not in (name, f"track:{name}")
+            ]
         return removed
 
     def rename_track(self, old_name: str, new_name: str) -> Track:
@@ -1021,6 +1081,15 @@ class Session:
                     sc.target = new_name
                 if sc.trigger == old_name:
                     sc.trigger = new_name
+        for vca in self.vca_groups.values():
+            vca.members = [
+                (
+                    new_name
+                    if m == old_name
+                    else (f"track:{new_name}" if m == f"track:{old_name}" else m)
+                )
+                for m in vca.members
+            ]
         return track
 
     def _render_track_for_freeze(
@@ -1108,7 +1177,8 @@ class Session:
         self,
         name: str,
         *,
-        mode: FreezeMode = "source_only",
+        mode: FreezeMode | None = None,
+        include_fx: bool | None = None,
         cache_dir: str | Path | None = None,
         force: bool = False,
     ) -> Track:
@@ -1124,6 +1194,9 @@ class Session:
             ``width``, and sends live. ``"pre_fader"`` additionally bakes ``trim_db``,
             ``track.fx``, and ``phase_invert`` while keeping ``fader_db``, ``pan``,
             ``width``, ``volume_automation``, and sends live.
+        include_fx:
+            Convenience boolean alias for ``mode``: ``True`` maps to ``"pre_fader"``
+            and ``False`` maps to ``"source_only"``.
         cache_dir:
             Optional directory for persistent float32 WAV + JSON sidecar caching across
             runs. Defaults to ``self.cache_dir`` when omitted.
@@ -1132,7 +1205,17 @@ class Session:
         """
         if name not in self.tracks:
             raise KeyError(f"Unknown track '{name}'")
-        norm_mode = validate_freeze_mode(mode)
+        if mode is not None and include_fx is not None:
+            norm_mode = validate_freeze_mode(mode)
+            expected = "pre_fader" if include_fx else "source_only"
+            if norm_mode != expected:
+                raise ValueError(
+                    f"Conflicting freeze_track() arguments: mode={mode!r} vs include_fx={include_fx!r}"
+                )
+        elif include_fx is not None:
+            norm_mode = "pre_fader" if include_fx else "source_only"
+        else:
+            norm_mode = validate_freeze_mode(mode if mode is not None else "source_only")
         track = self.tracks[name]
 
         if norm_mode == "pre_fader":
@@ -1497,6 +1580,8 @@ class Session:
         tl: Timeline,
         total: int,
         param_curves: dict[tuple[Any, ...], np.ndarray] | None = None,
+        *,
+        total_beats: float | None = None,
     ) -> AudioBuffer:
         """Sum legacy audio + instrument PatternClips + AudioClips into one fixed-size buffer."""
         if total <= 0:
@@ -1525,15 +1610,19 @@ class Session:
         if track.audio is not None:
             _accumulate(track.audio, track.offset_samples)
 
-        total_beats = tl.bars_to_beats(self.bars)
+        total_beats_eff = (
+            float(total_beats)
+            if total_beats is not None
+            else tl.bars_to_beats(self.bars)
+        )
         sections = self.playlist.sections
         live_pattern_clips = [
             c
             for c in pattern_clips
             if not c.mute
-            and float(c.start_beat) < total_beats
+            and float(c.start_beat) < total_beats_eff
             and sections.has_unmuted_overlap(
-                float(c.start_beat), min(float(c.end_beat), total_beats)
+                float(c.start_beat), min(float(c.end_beat), total_beats_eff)
             )
         ]
         if live_pattern_clips:
@@ -1557,7 +1646,7 @@ class Session:
                 n, cc, bends = filter_events_for_muted_sections(
                     n, cc, bends, sections
                 )
-                notes.extend(e for e in n if float(e.start_beat) < total_beats)
+                notes.extend(e for e in n if float(e.start_beat) < total_beats_eff)
                 cc_events.extend(cc)
                 pitch_bends.extend(bends)
             if notes:
@@ -1571,7 +1660,7 @@ class Session:
                     notes, cc_events, pitch_bends = filter_events_for_muted_sections(
                         notes, cc_events, pitch_bends, sections
                     )
-                    notes = [e for e in notes if float(e.start_beat) < total_beats]
+                    notes = [e for e in notes if float(e.start_beat) < total_beats_eff]
             if notes:
                 synth_automation: dict[str, Any] = {}
                 if param_curves:
@@ -1643,7 +1732,7 @@ class Session:
                         track.instrument,
                         span_notes,
                         tl,
-                        total_beats,
+                        total_beats_eff,
                         cc_events=cc_events,
                         pitch_bends=pitch_bends,
                         param_automation=synth_automation or None,
@@ -1659,7 +1748,7 @@ class Session:
                 overlap_mode=track.overlap_mode,
                 section_muted=lambda c: not sections.has_unmuted_overlap(
                     float(c.start_beat),
-                    min(float(c.end_beat_for(tl)), total_beats),
+                    min(float(c.end_beat_for(tl)), total_beats_eff),
                 ),
             )
             clips_buf = mask_audio_for_muted_sections(
@@ -1671,6 +1760,476 @@ class Session:
             _accumulate(clips_buf, 0)
 
         return AudioBuffer(acc)
+
+    @classmethod
+    def _fingerprint_value(cls, value: Any, *, _depth: int = 0) -> Any:
+        """Convert an arbitrary Python/DSP object into a deterministic JSON-serializable fingerprint."""
+        if _depth > 6:
+            return type(value).__qualname__
+        if value is None or isinstance(value, (bool, int, str)):
+            return value
+        if isinstance(value, (float, np.floating)):
+            fval = float(value)
+            return repr(fval) if not math.isfinite(fval) else fval
+        if isinstance(value, np.integer):
+            return int(value)
+        if isinstance(value, np.bool_):
+            return bool(value)
+        if isinstance(value, Path):
+            return str(value)
+        if isinstance(value, AudioBuffer):
+            digest = hashlib.sha256(value.data.tobytes()).hexdigest()
+            return {"__audio_buffer__": [list(value.data.shape), digest]}
+        if isinstance(value, np.ndarray):
+            digest = hashlib.sha256(np.ascontiguousarray(value).tobytes()).hexdigest()
+            return {"__ndarray__": [list(value.shape), str(value.dtype), digest]}
+        if isinstance(value, Mapping):
+            return {
+                str(k): cls._fingerprint_value(v, _depth=_depth + 1)
+                for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
+            }
+        if isinstance(value, (list, tuple)):
+            return [cls._fingerprint_value(v, _depth=_depth + 1) for v in value]
+        if isinstance(value, (set, frozenset)):
+            items = [cls._fingerprint_value(v, _depth=_depth + 1) for v in value]
+            return sorted(items, key=lambda x: json.dumps(x, sort_keys=True))
+        if isinstance(value, Enum):
+            return f"{type(value).__qualname__}.{value.name}"
+        if callable(value) and not hasattr(value, "__dict__"):
+            return f"{type(value).__qualname__}:{getattr(value, '__qualname__', repr(value))}"
+        obj_dict = getattr(value, "__dict__", None)
+        if isinstance(obj_dict, Mapping):
+            _ignored_counter_names = {
+                "calls",
+                "count",
+                "render_count",
+                "call_count",
+                "render_calls",
+                "invocations",
+            }
+            fields: dict[str, Any] = {}
+            for k in sorted(obj_dict):
+                ks = str(k)
+                if ks.startswith("_"):
+                    continue
+                if ks in _ignored_counter_names or ks.endswith(
+                    ("_count", "_calls", "_invocations")
+                ):
+                    continue
+                v = obj_dict[k]
+                if callable(v) and not hasattr(v, "__dict__"):
+                    continue
+                fields[ks] = cls._fingerprint_value(v, _depth=_depth + 1)
+            return {"__type__": f"{type(value).__module__}.{type(value).__qualname__}", "fields": fields}
+        return f"{type(value).__qualname__}:{value!r}"
+
+    def _compute_track_freeze_hash(
+        self, track: Track, *, include_fx: bool
+    ) -> str:
+        """Compute a deterministic SHA-256 content hash for ``track``."""
+        tl = self.timeline
+        clips_payload: list[dict[str, Any]] = []
+        uses_chords = bool(track.follow_chords)
+        for clip in self._merged_clips(track):
+            sec_muted = self.playlist.sections.is_muted_at(float(clip.start_beat))
+            if isinstance(clip, PatternClip):
+                if clip.follow_chords:
+                    uses_chords = True
+                pat = clip.pattern
+                clips_payload.append(
+                    {
+                        "type": "PatternClip",
+                        "start_beat": float(clip.start_beat),
+                        "length_beats": (
+                            None
+                            if clip.length_beats is None
+                            else float(clip.length_beats)
+                        ),
+                        "offset_beats": float(clip.offset_beats),
+                        "transpose": int(clip.transpose),
+                        "gain_db": float(clip.gain_db),
+                        "mute": bool(clip.mute),
+                        "section_muted": bool(sec_muted),
+                        "follow_chords": bool(clip.follow_chords),
+                        "seed": clip.seed,
+                        "groove": self._fingerprint_value(clip.groove),
+                        "groove_amount": float(clip.groove_amount),
+                        "groove_quantize": float(clip.groove_quantize),
+                        "midi_fx": self._fingerprint_value(clip.midi_fx),
+                        "pattern": {
+                            "name": pat.name,
+                            "length_beats": (
+                                None
+                                if pat.length_beats is None
+                                else float(pat.length_beats)
+                            ),
+                            "notes": [
+                                self._fingerprint_value(n) for n in pat.notes
+                            ],
+                            "cc_events": [
+                                self._fingerprint_value(c) for c in pat.cc_events
+                            ],
+                            "pitch_bends": [
+                                self._fingerprint_value(b) for b in pat.pitch_bends
+                            ],
+                        },
+                    }
+                )
+            elif isinstance(clip, AudioClip):
+                clips_payload.append(
+                    {
+                        "type": "AudioClip",
+                        "start_beat": float(clip.start_beat),
+                        "trim_start_sec": float(clip.trim_start_sec),
+                        "trim_end_sec": (
+                            None
+                            if clip.trim_end_sec is None
+                            else float(clip.trim_end_sec)
+                        ),
+                        "gain_db": float(clip.gain_db),
+                        "pan": float(clip.pan),
+                        "fade_in_ms": float(clip.fade_in_ms),
+                        "fade_out_ms": float(clip.fade_out_ms),
+                        "declick": bool(clip.declick),
+                        "stretch_rate": float(clip.stretch_rate),
+                        "reverse": bool(clip.reverse),
+                        "warp_markers": (
+                            None
+                            if clip.warp_markers is None
+                            else [[float(a), float(b)] for a, b in clip.warp_markers]
+                        ),
+                        "mute": bool(clip.mute),
+                        "section_muted": bool(sec_muted),
+                        "length_beats": (
+                            None
+                            if clip.length_beats is None
+                            else float(clip.length_beats)
+                        ),
+                        "source": self._fingerprint_value(clip.source),
+                    }
+                )
+
+        chord_lane_payload: list[dict[str, Any]] = []
+        if uses_chords:
+            for blk in self.playlist.chord_lane.blocks:
+                chord_lane_payload.append(
+                    {
+                        "start_beat": float(blk.start_beat),
+                        "duration_beats": float(blk.duration_beats),
+                        "chord": (
+                            blk.chord.symbol
+                            if hasattr(blk.chord, "symbol")
+                            else str(blk.chord)
+                        ),
+                    }
+                )
+
+        midi_fx_payload: list[dict[str, Any]] = []
+        if track.midi_fx is not None:
+            for st in getattr(track.midi_fx, "_stages", ()):
+                midi_fx_payload.append(
+                    {
+                        "name": getattr(st, "name", type(st).__name__),
+                        "enabled": bool(getattr(st, "enabled", True)),
+                        "params": self._fingerprint_value(
+                            getattr(st, "params", {})
+                        ),
+                    }
+                )
+
+        tuning_obj = self.tuning if self.tuning is not None else self.tuning_system
+        payload: dict[str, Any] = {
+            "version": 1,
+            "include_fx": bool(include_fx),
+            "timeline": {
+                "bpm": float(self.bpm),
+                "bars": float(self.bars),
+                "beats_per_bar": int(self.beats_per_bar),
+                "tempo_points": [
+                    [float(b), float(v)] for b, v in self.tempo_points
+                ],
+                "meter_map": (
+                    [
+                        [
+                            int(mc.bar),
+                            int(mc.numerator),
+                            int(mc.denominator),
+                            list(mc.accent_grouping)
+                            if mc.accent_grouping is not None
+                            else None,
+                        ]
+                        for mc in tl.meter_map.changes
+                    ]
+                    if tl.meter_map is not None
+                    else None
+                ),
+            },
+            "offset_samples": int(track.offset_samples),
+            "audio": (
+                None
+                if track.audio is None
+                else self._fingerprint_value(track.audio)
+            ),
+            "clips": clips_payload,
+            "follow_chords": bool(track.follow_chords),
+            "chord_lane": chord_lane_payload,
+            "tuning": {
+                "inspect": self._tuning_for_inspect(tuning_obj),
+                "fingerprint": (
+                    None
+                    if tuning_obj is None
+                    else self._fingerprint_value(tuning_obj)
+                ),
+            },
+            "instrument": (
+                None
+                if track.instrument is None
+                else self._fingerprint_value(track.instrument)
+            ),
+            "midi_fx": midi_fx_payload,
+        }
+        if include_fx:
+            payload["trim_db"] = float(track.trim_db)
+            payload["phase_invert"] = bool(track.phase_invert)
+            payload["fx"] = self._fx_stage_details(track.fx)
+
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode()).hexdigest()
+
+    @staticmethod
+    def _invalidate_track_freeze(track: Track) -> None:
+        """Clear cached freeze state on ``track`` without mutating its live source/FX."""
+        track.freeze_state = None
+
+    def bounce_in_place(
+        self,
+        track_name: str,
+        *,
+        include_fx: bool = False,
+        tail_beats: float = 0.0,
+        target_track: str | None = None,
+        keep_source: bool = True,
+    ) -> AudioClip:
+        """Render ``track_name`` (and optional insert FX + tail) into an editable ``AudioClip``.
+
+        - When ``target_track`` is omitted and ``keep_source=True``, creates a new
+          audio track (``<track_name>_bounced``) inheriting console routing.
+        - When ``target_track`` is omitted and ``keep_source=False``, replaces
+          ``track_name`` in-place with the bounced ``AudioClip``.
+        - When ``target_track`` names a distinct track, places the clip there (creating
+          the track if needed) and mutes ``track_name`` when ``keep_source=False``.
+        """
+        if track_name not in self.tracks:
+            raise KeyError(f"Unknown track '{track_name}'")
+        tail = float(tail_beats)
+        if not math.isfinite(tail) or tail < 0.0:
+            raise ValueError(
+                f"bounce_in_place() tail_beats must be finite and >= 0, got {tail_beats!r}"
+            )
+        if target_track == track_name and keep_source:
+            raise ValueError(
+                "bounce_in_place() cannot target the source track when keep_source=True; "
+                "pass keep_source=False or a different target_track."
+            )
+
+        src = self.tracks[track_name]
+        tl = self.timeline
+        base_beats = tl.bars_to_beats(self.bars)
+        render_beats = base_beats + tail
+        render_samples = tl.beats_to_samples(render_beats)
+
+        param_curves, fx_curves = self._build_curves(
+            tl,
+            render_samples,
+            target_nodes={("track", track_name)},
+        )
+        bounced = self._assemble_track_source(
+            src,
+            tl,
+            render_samples,
+            param_curves,
+            total_beats=render_beats,
+        )
+        if include_fx:
+            trim_curve = param_curves.get(("track", track_name, "trim_db", None))
+            if trim_curve is None:
+                trim_curve = param_curves.get(("track", track_name, "gain_db", None))
+            if trim_curve is not None:
+                bounced = apply_gain_db_curve(bounced, trim_curve)
+            elif abs(float(src.trim_db)) > 1e-12:
+                bounced = bounced.apply_gain_db(float(src.trim_db))
+            if src.fx is not None:
+                bounced = src.fx.process(
+                    bounced,
+                    param_curves=self._fx_curves_for(fx_curves, "track", track_name),
+                    timeline=tl,
+                ).pad_or_trim(render_samples)
+            if src.phase_invert:
+                bounced = AudioBuffer(-bounced.data)
+        bounced = bounced.pad_or_trim(render_samples)
+
+        clip = AudioClip(
+            source=bounced,
+            start_beat=0.0,
+            fade_in_ms=0.0,
+            fade_out_ms=0.0,
+            declick=False,
+        )
+
+        if target_track is None and not keep_source:
+            self._invalidate_track_freeze(src)
+            src.audio = None
+            src.offset_samples = 0
+            src.instrument = None
+            src.midi_fx = None
+            src.clips = [clip]
+            if include_fx:
+                src.fx = None
+                src.trim_db = 0.0
+                src.phase_invert = False
+            return clip
+
+        if target_track is None:
+            candidate = f"{track_name}_bounced"
+            suffix = 2
+            while candidate in self.tracks:
+                candidate = f"{track_name}_bounced_{suffix}"
+                suffix += 1
+            dest_name = candidate
+        else:
+            dest_name = str(target_track)
+
+        if dest_name == track_name:
+            self._invalidate_track_freeze(src)
+            src.audio = None
+            src.offset_samples = 0
+            src.instrument = None
+            src.midi_fx = None
+            src.clips = [clip]
+            if include_fx:
+                src.fx = None
+                src.trim_db = 0.0
+                src.phase_invert = False
+            return clip
+
+        if dest_name in self.tracks:
+            self.tracks[dest_name].clips.append(clip)
+        else:
+            self.add_track(
+                dest_name,
+                clips=[clip],
+                trim_db=0.0 if include_fx else float(src.trim_db),
+                fader_db=float(src.fader_db),
+                pan=float(src.pan),
+                width=float(src.width),
+                phase_invert=False if include_fx else bool(src.phase_invert),
+                fx=None if include_fx else copy.deepcopy(src.fx),
+                bus=src.bus,
+                sends=_snapshot_sends(src.sends),
+                volume_automation=copy.deepcopy(src.volume_automation),
+                pan_automation=copy.deepcopy(src.pan_automation),
+                width_automation=copy.deepcopy(src.width_automation),
+            )
+
+        if not keep_source:
+            src.mute = True
+
+        return clip
+
+    def _validate_vca_member(self, member: str) -> str:
+        raw = str(member).strip()
+        if not raw:
+            raise ValueError("VCA member name cannot be empty")
+        if raw.startswith("track:"):
+            tname = raw[6:].strip()
+            if tname not in self.tracks:
+                raise KeyError(f"Unknown track '{tname}' for VCA group")
+            return f"track:{tname}"
+        if raw.startswith("bus:"):
+            bname = raw[4:].strip()
+            if bname not in self.buses:
+                raise KeyError(f"Unknown bus '{bname}' for VCA group")
+            return f"bus:{bname}"
+        if raw not in self.tracks and raw not in self.buses:
+            raise KeyError(
+                f"Unknown track or bus '{raw}' for VCA group; add it first."
+            )
+        return raw
+
+    def add_vca_group(
+        self,
+        name: str,
+        members: Sequence[str] = (),
+        *,
+        fader_db: float = 0.0,
+        mute: bool = False,
+        solo: bool = False,
+        volume_automation: AutomationLane | None = None,
+        overwrite: bool = False,
+    ) -> VCAGroup:
+        """Register a :class:`VCAGroup` linking member Track/Bus faders."""
+        vca_name = str(name).strip()
+        if not vca_name:
+            raise ValueError("VCA group name cannot be empty")
+        if vca_name in self.vca_groups and not overwrite:
+            raise ValueError(
+                f"VCA group '{vca_name}' already exists; pass overwrite=True to replace."
+            )
+        validated = [self._validate_vca_member(m) for m in members]
+        group = VCAGroup(
+            name=vca_name,
+            members=validated,
+            fader_db=fader_db,
+            mute=mute,
+            solo=solo,
+            volume_automation=volume_automation,
+        )
+        self.vca_groups[vca_name] = group
+        return group
+
+    def assign_vca(
+        self,
+        vca_name: str,
+        *members: str | Sequence[str],
+    ) -> VCAGroup:
+        """Assign one or more Track/Bus names to an existing :class:`VCAGroup`."""
+        if vca_name not in self.vca_groups:
+            raise KeyError(f"Unknown VCA group '{vca_name}'")
+        group = self.vca_groups[vca_name]
+        flat: list[str] = []
+        for item in members:
+            if isinstance(item, str):
+                flat.append(item)
+            else:
+                flat.extend(str(x) for x in item)
+        for m in flat:
+            validated = self._validate_vca_member(m)
+            if validated not in group.members:
+                group.members.append(validated)
+        return group
+
+    def _vca_groups_for(self, owner_kind: str, owner: str) -> list[VCAGroup]:
+        """Return all VCA groups that include ``(owner_kind, owner)``."""
+        if not self.vca_groups:
+            return []
+        qualified = f"{owner_kind}:{owner}"
+        out: list[VCAGroup] = []
+        for vca in self.vca_groups.values():
+            if qualified in vca.members or owner in vca.members:
+                out.append(vca)
+        return out
+
+    def _is_effectively_muted(self, owner_kind: str, owner: str) -> bool:
+        obj = self.tracks[owner] if owner_kind == "track" else self.buses[owner]
+        if obj.mute:
+            return True
+        return any(vca.mute for vca in self._vca_groups_for(owner_kind, owner))
+
+    def _is_effectively_soloed(self, owner_kind: str, owner: str) -> bool:
+        obj = self.tracks[owner] if owner_kind == "track" else self.buses[owner]
+        if obj.solo:
+            return True
+        return any(vca.solo for vca in self._vca_groups_for(owner_kind, owner))
 
     def export_midi(
         self,
@@ -2103,6 +2662,10 @@ class Session:
             if other.output_bus == name:
                 other.output_bus = None
             other.sends = _remove_send_target(other.sends, name)
+        for vca in self.vca_groups.values():
+            vca.members = [
+                m for m in vca.members if m not in (name, f"bus:{name}")
+            ]
 
         if drop_auto_clips:
             for tname, clip_ids in drop_auto_clips.items():
@@ -2211,6 +2774,15 @@ class Session:
             if other.output_bus == old_name:
                 other.output_bus = new_name
             other.sends = _rename_send_target(other.sends, old_name, new_name)
+        for vca in self.vca_groups.values():
+            vca.members = [
+                (
+                    new_name
+                    if m == old_name
+                    else (f"bus:{new_name}" if m == f"bus:{old_name}" else m)
+                )
+                for m in vca.members
+            ]
 
         def _rewrite_bus_routes(
             routes: list[ModulationRoute], owner_hits: set[int], send_hits: set[int]
@@ -3124,7 +3696,7 @@ class Session:
         owner: str | None = None
         rest = raw
         m = re.match(
-            r"^(track|bus|aux|post_master_fx|post_master|master|mod|modulator):",
+            r"^(track|bus|aux|vca|post_master_fx|post_master|master|mod|modulator):",
             raw,
             flags=re.IGNORECASE,
         )
@@ -3134,6 +3706,37 @@ class Session:
                 owner_kind, owner, rest = "master", "master", raw[m.end() :]
             elif tag in ("post_master", "post_master_fx"):
                 owner_kind, owner, rest = "post_master", "post_master", raw[m.end() :]
+            elif tag == "vca":
+                vca_tail = raw[m.end() :].strip()
+                vca_name: str | None = None
+                vca_rest = ""
+                for cand in sorted(self.vca_groups, key=len, reverse=True):
+                    if vca_tail == cand:
+                        vca_name, vca_rest = cand, ""
+                        break
+                    if vca_tail.startswith((cand + ".", cand + ":")):
+                        vca_name, vca_rest = cand, vca_tail[len(cand) + 1 :]
+                        break
+                if vca_name is None:
+                    parts = re.split(r"[.:]", vca_tail, maxsplit=1)
+                    vca_name = parts[0].strip()
+                    vca_rest = parts[1].strip() if len(parts) > 1 else ""
+                if vca_name not in self.vca_groups:
+                    raise ValueError(
+                        f"Unknown VCA group '{vca_name}' in target '{raw_target}'. "
+                        "Register it with add_vca_group() first."
+                    )
+                vca_low = vca_rest.strip().lower()
+                if (
+                    vca_low == ""
+                    or vca_low in self._PARAM_FADER
+                    or vca_low in self._PARAM_GAIN
+                ):
+                    return "vca", vca_name, "fader_db", None
+                raise ValueError(
+                    f"Unsupported VCA target '{raw_target}': VCA groups support 'fader_db' "
+                    f"(e.g. 'vca:{vca_name}.fader_db')"
+                )
             elif tag in ("mod", "modulator"):
                 mod_tail = raw[m.end() :]
                 sep_idxs = [idx for idx, ch in enumerate(mod_tail) if ch in ".:"]
@@ -3192,6 +3795,7 @@ class Session:
                 "fx",
                 "send",
                 "sends",
+                "send_pan",
                 "gain_db",
                 "gain",
                 "trim_db",
@@ -3314,6 +3918,14 @@ class Session:
             return owner_kind, owner, "pan", None
         if low in self._PARAM_WIDTH:
             return owner_kind, owner, "width", None
+        if low.startswith(("send_pan:", "send_pan.")):
+            sep_pos = min(idx for idx, ch in enumerate(r) if ch in ".:")
+            send_target = r[sep_pos + 1 :].strip()
+            if not send_target:
+                raise ValueError(
+                    f"Send pan target '{raw_target}' is missing the destination bus name"
+                )
+            return owner_kind, owner, "send_pan", send_target
         if low.startswith(("send:", "send.", "sends:")):
             sep_pos = min(idx for idx, ch in enumerate(r) if ch in ".:")
             send_target = r[sep_pos + 1 :].strip()
@@ -3422,6 +4034,11 @@ class Session:
             if mod is None:
                 raise ValueError(f"Unknown modulator '{owner}'")
             return _modulator_base_param(mod, str(extra))
+        if owner_kind == "vca":
+            vca = self.vca_groups.get(owner)
+            if vca is None:
+                raise ValueError(f"Unknown VCA group '{owner}'")
+            return float(vca.fader_db)
         if owner_kind == "master":
             if category == "gain_db":
                 return float(self.master_gain_db)
@@ -3458,6 +4075,15 @@ class Session:
                         route = candidate
                         break
             return float(route.gain_db) if route is not None else 0.0
+        if category == "send_pan":
+            sends = _normalize_sends(obj.sends)
+            route = sends.get(str(extra))
+            if route is None:
+                for key, candidate in sends.items():
+                    if key.lower() == str(extra).lower():
+                        route = candidate
+                        break
+            return float(route.pan) if (route is not None and route.pan is not None) else 0.0
         if category == "fx":
             stage_idx, param = extra
             assert obj.fx is not None
@@ -4217,7 +4843,7 @@ class Session:
                 if dep_node is not None:
                     mod_trigger_deps.setdefault(owner, set()).add(dep_node)
                 continue
-            if okind in ("track", "bus") and cat == "send" and str(extra) in self.buses:
+            if okind in ("track", "bus") and cat in ("send", "send_pan") and str(extra) in self.buses:
                 add_edge((okind, owner), ("bus", str(extra)))
             if okind in ("track", "bus"):
                 target_node = (okind, owner)
@@ -4299,6 +4925,7 @@ class Session:
                         "gain_db": val.gain_db,
                         "pre_fader": val.pre_fader,
                         "sidechain_only": val.sidechain_only,
+                        "pan": val.pan,
                     }
                 elif hasattr(val, "target") and hasattr(val, "gain_db"):
                     out[str(key)] = {
@@ -4306,6 +4933,7 @@ class Session:
                         "gain_db": float(val.gain_db),
                         "pre_fader": bool(getattr(val, "pre_fader", False)),
                         "sidechain_only": bool(getattr(val, "sidechain_only", False)),
+                        "pan": getattr(val, "pan", None),
                     }
                 else:
                     out[str(key)] = copy.deepcopy(val)
@@ -4317,6 +4945,7 @@ class Session:
                     "gain_db": float(getattr(val, "gain_db", 0.0)),
                     "pre_fader": bool(getattr(val, "pre_fader", False)),
                     "sidechain_only": bool(getattr(val, "sidechain_only", False)),
+                    "pan": getattr(val, "pan", None),
                 }
                 for val in sends
             ]
@@ -4711,7 +5340,9 @@ class Session:
         filter_name: str | None = None
         if owner is not None:
             raw_owner = str(owner).strip()
-            m = re.match(r"^(track|bus|aux|master):(.*)$", raw_owner, flags=re.IGNORECASE)
+            m = re.match(
+                r"^(track|bus|aux|vca|master):(.*)$", raw_owner, flags=re.IGNORECASE
+            )
             if m:
                 tag = m.group(1).lower()
                 tail = m.group(2).strip()
@@ -4777,6 +5408,21 @@ class Session:
                         f"{prefix}.sends:{send_target}",
                     ]
                 targets.append(entry)
+                pan_entry: dict[str, Any] = {
+                    "target": f"{prefix}.send_pan:{send_target}",
+                    "owner_kind": "track",
+                    "owner": name,
+                    "category": "send_pan",
+                    "param": send_target,
+                    "send_target": send_target,
+                    "base": self._json_safe(
+                        float(route.pan) if route.pan is not None else 0.0
+                    ),
+                }
+                if include_aliases:
+                    pan_entry["aliases"] = []
+                    pan_entry["target_aliases"] = [f"{prefix}.send_pan.{send_target}"]
+                targets.append(pan_entry)
 
             targets.extend(
                 self._collect_fx_targets(
@@ -4850,6 +5496,21 @@ class Session:
                         f"{prefix}.sends:{send_target}",
                     ]
                 targets.append(entry)
+                pan_entry = {
+                    "target": f"{prefix}.send_pan:{send_target}",
+                    "owner_kind": "bus",
+                    "owner": name,
+                    "category": "send_pan",
+                    "param": send_target,
+                    "send_target": send_target,
+                    "base": self._json_safe(
+                        float(route.pan) if route.pan is not None else 0.0
+                    ),
+                }
+                if include_aliases:
+                    pan_entry["aliases"] = []
+                    pan_entry["target_aliases"] = [f"{prefix}.send_pan.{send_target}"]
+                targets.append(pan_entry)
 
             targets.extend(
                 self._collect_fx_targets(
@@ -4857,7 +5518,25 @@ class Session:
                 )
             )
 
-        # 3. Master FX targets
+        # 3. VCA group targets
+        for v_name, vca in self.vca_groups.items():
+            if not _matches("vca", v_name):
+                continue
+            v_entry: dict[str, Any] = {
+                "target": f"vca:{v_name}.fader_db",
+                "owner_kind": "vca",
+                "owner": v_name,
+                "category": "fader_db",
+                "param": "fader_db",
+                "base": self._json_safe(float(vca.fader_db)),
+            }
+            if include_aliases:
+                aliases = sorted(self._PARAM_FADER - {"fader_db"})
+                v_entry["aliases"] = aliases
+                v_entry["target_aliases"] = [f"vca:{v_name}.{a}" for a in aliases]
+            targets.append(v_entry)
+
+        # 4. Master FX targets
         if _matches("master", "master"):
             targets.extend(
                 self._collect_fx_targets(
@@ -4909,6 +5588,9 @@ class Session:
                 "tuning": self._tuning_for_inspect(t.tuning)["name"]
                 if t.tuning is not None
                 else None,
+                "is_frozen": t.is_frozen,
+                "freeze_include_fx": t.freeze_include_fx if t.is_frozen else None,
+                "freeze_hash": t.freeze_hash,
                 "clips": [clip_summary(c, tl) for c in self._merged_clips(t)],
             }
         playlist_clips: dict[str, Any] = {
@@ -4984,6 +5666,16 @@ class Session:
                     "fx_stage_details": self._fx_stage_details(b.fx),
                 }
                 for name, b in self.buses.items()
+            },
+            "vca_groups": {
+                name: {
+                    "members": list(v.members),
+                    "fader_db": self._json_safe(v.fader_db),
+                    "mute": v.mute,
+                    "solo": v.solo,
+                    "has_volume_automation": v.volume_automation is not None,
+                }
+                for name, v in self.vca_groups.items()
             },
             "sidechains": [
                 {
@@ -5119,7 +5811,7 @@ class Session:
                     flags.append("M")
                 if t["solo"]:
                     flags.append("S")
-                if t.get("frozen"):
+                if t.get("frozen") or t.get("is_frozen"):
                     flags.append(
                         "F:pre" if t.get("freeze_mode") == "pre_fader" else "F"
                     )
@@ -5145,6 +5837,19 @@ class Session:
                 lines.append(
                     f"  - {name} ({kind} -> {out_b}): trim={b['trim_db']:+.1f}dB "
                     f"fader={b['fader_db']:+.1f}dB pan={b['pan']:+.2f}{fx_s}"
+                )
+        if info.get("vca_groups"):
+            lines.append(f"VCA Groups ({len(info['vca_groups'])}):")
+            for vname, v in info["vca_groups"].items():
+                vflags = []
+                if v["mute"]:
+                    vflags.append("M")
+                if v["solo"]:
+                    vflags.append("S")
+                vflag_s = f" [{','.join(vflags)}]" if vflags else ""
+                lines.append(
+                    f"  - {vname}: fader={v['fader_db']:+.1f}dB "
+                    f"members={v['members']}{vflag_s}"
                 )
         if info["sidechains"]:
             lines.append(
@@ -5964,9 +6669,13 @@ class Session:
                     f"Sidechain route uses unknown trigger Track/Bus '{sc.trigger}'."
                 )
 
-        # Solo-in-Place across both Tracks and Buses.
-        solo_tracks = {name for name, t in self.tracks.items() if t.solo}
-        solo_buses = {name for name, b in self.buses.items() if b.solo}
+        # Solo-in-Place across both Tracks and Buses (including VCA mute/solo).
+        solo_tracks = {
+            name for name in self.tracks if self._is_effectively_soloed("track", name)
+        }
+        solo_buses = {
+            name for name in self.buses if self._is_effectively_soloed("bus", name)
+        }
         any_solo = bool(solo_tracks or solo_buses)
         active_tracks: set[str]
         active_buses: set[str]
@@ -5976,12 +6685,20 @@ class Session:
             active_tracks = (
                 set(needed_tracks)
                 if needed_tracks is not None
-                else {n for n, t in self.tracks.items() if not t.mute}
+                else {
+                    n
+                    for n in self.tracks
+                    if not self._is_effectively_muted("track", n)
+                }
             )
             active_buses = (
                 set(needed_buses)
                 if needed_buses is not None
-                else {n for n, b in self.buses.items() if not b.mute}
+                else {
+                    n
+                    for n in self.buses
+                    if not self._is_effectively_muted("bus", n)
+                }
             )
             tracks_to_master = (
                 set(audible_tracks) if audible_tracks is not None else set(active_tracks)
@@ -5990,8 +6707,12 @@ class Session:
                 set(audible_buses) if audible_buses is not None else set(active_buses)
             )
         elif not any_solo:
-            active_tracks = {n for n, t in self.tracks.items() if not t.mute}
-            active_buses = {n for n, b in self.buses.items() if not b.mute}
+            active_tracks = {
+                n for n in self.tracks if not self._is_effectively_muted("track", n)
+            }
+            active_buses = {
+                n for n in self.buses if not self._is_effectively_muted("bus", n)
+            }
             tracks_to_master = set(active_tracks)
             buses_to_master = set(active_buses)
         else:
@@ -6003,7 +6724,7 @@ class Session:
                 rev.setdefault(v, set()).add(u)
 
             for t_name, t in self.tracks.items():
-                if t.mute:
+                if self._is_effectively_muted("track", t_name):
                     continue
                 if t.bus != "master" and t.bus in self.buses and not self.buses[t.bus].is_aux:
                     _add_flow(("track", t_name), ("bus", t.bus))
@@ -6011,7 +6732,7 @@ class Session:
                     if not send.sidechain_only and send.target in self.buses:
                         _add_flow(("track", t_name), ("bus", send.target))
             for b_name, b in self.buses.items():
-                if b.mute:
+                if self._is_effectively_muted("bus", b_name):
                     continue
                 if b.output_bus is not None and b.output_bus != "master" and b.output_bus in self.buses:
                     _add_flow(("bus", b_name), ("bus", b.output_bus))
@@ -6020,7 +6741,11 @@ class Session:
                         _add_flow(("bus", b_name), ("bus", send.target))
 
             upstream_of_solo_bus: set[tuple[str, str]] = set()
-            q = [("bus", bn) for bn in solo_buses if not self.buses[bn].mute]
+            q = [
+                ("bus", bn)
+                for bn in solo_buses
+                if not self._is_effectively_muted("bus", bn)
+            ]
             while q:
                 cur = q.pop()
                 for prev in rev.get(cur, ()):
@@ -6030,8 +6755,16 @@ class Session:
 
             downstream_of_solo: set[tuple[str, str]] = set()
             q2 = [
-                *(("track", tn) for tn in solo_tracks if not self.tracks[tn].mute),
-                *(("bus", bn) for bn in solo_buses if not self.buses[bn].mute),
+                *(
+                    ("track", tn)
+                    for tn in solo_tracks
+                    if not self._is_effectively_muted("track", tn)
+                ),
+                *(
+                    ("bus", bn)
+                    for bn in solo_buses
+                    if not self._is_effectively_muted("bus", bn)
+                ),
             ]
             while q2:
                 cur = q2.pop()
@@ -6042,24 +6775,28 @@ class Session:
 
             active_tracks = {
                 n
-                for n, t in self.tracks.items()
-                if not t.mute and (t.solo or ("track", n) in upstream_of_solo_bus)
+                for n in self.tracks
+                if not self._is_effectively_muted("track", n)
+                and (
+                    n in solo_tracks
+                    or ("track", n) in upstream_of_solo_bus
+                )
             }
             active_buses = {
                 n
-                for n, b in self.buses.items()
-                if not b.mute
+                for n in self.buses
+                if not self._is_effectively_muted("bus", n)
                 and (
-                    b.solo
+                    n in solo_buses
                     or ("bus", n) in upstream_of_solo_bus
                     or ("bus", n) in downstream_of_solo
                 )
             }
-            tracks_to_master = {n for n in active_tracks if self.tracks[n].solo}
+            tracks_to_master = {n for n in active_tracks if n in solo_tracks}
             buses_to_master = {
                 n
                 for n in active_buses
-                if self.buses[n].solo or ("bus", n) in downstream_of_solo
+                if n in solo_buses or ("bus", n) in downstream_of_solo
             }
 
         rendered_stems: dict[str, AudioBuffer] = {}
@@ -6096,6 +6833,23 @@ class Session:
         ) -> np.ndarray | None:
             return param_curves.get((owner_kind, owner, category, extra))
 
+        def _apply_width_only(
+            buf: AudioBuffer,
+            owner_kind: str,
+            owner: str,
+            static_width: float,
+            *,
+            width_automation: AutomationLane | None = None,
+        ) -> AudioBuffer:
+            w_curve = _param_curve(owner_kind, owner, "width")
+            if w_curve is not None:
+                buf = apply_width_curve(buf, w_curve)
+            elif width_automation is not None:
+                buf = apply_width_automation(buf, width_automation, tl)
+            elif abs(float(static_width) - 1.0) > 1e-6:
+                buf = buf.apply_width(static_width)
+            return buf
+
         def _apply_width_pan(
             buf: AudioBuffer,
             owner_kind: str,
@@ -6106,13 +6860,13 @@ class Session:
             pan_automation: AutomationLane | None = None,
             width_automation: AutomationLane | None = None,
         ) -> AudioBuffer:
-            w_curve = _param_curve(owner_kind, owner, "width")
-            if w_curve is not None:
-                buf = apply_width_curve(buf, w_curve)
-            elif width_automation is not None:
-                buf = apply_width_automation(buf, width_automation, tl)
-            elif abs(float(static_width) - 1.0) > 1e-6:
-                buf = buf.apply_width(static_width)
+            buf = _apply_width_only(
+                buf,
+                owner_kind,
+                owner,
+                static_width,
+                width_automation=width_automation,
+            )
             p_curve = _param_curve(owner_kind, owner, "pan")
             if p_curve is not None:
                 buf = apply_pan_curve(buf, p_curve)
@@ -6137,6 +6891,23 @@ class Session:
                     return arr
             return None
 
+        def _send_pan_curve(
+            owner_kind: str, owner: str, target: str
+        ) -> np.ndarray | None:
+            curve = _param_curve(owner_kind, owner, "send_pan", target)
+            if curve is not None:
+                return curve
+            low = str(target).lower()
+            for (k, o, category, extra), arr in param_curves.items():
+                if (
+                    k == owner_kind
+                    and o == owner
+                    and category == "send_pan"
+                    and str(extra).lower() == low
+                ):
+                    return arr
+            return None
+
         def _apply_send_gain(
             src: AudioBuffer,
             owner_kind: str,
@@ -6149,16 +6920,23 @@ class Session:
                 gain = np.where(
                     np.isfinite(c64) & (c64 > -120.0), np.power(10.0, c64 / 20.0), 0.0
                 )
-                return AudioBuffer(
+                out = AudioBuffer(
                     (src.data.astype(np.float64) * gain[np.newaxis, :]).astype(
                         np.float32
                     )
                 )
-            if not np.isfinite(route.gain_db) or route.gain_db <= -120.0:
+            elif not np.isfinite(route.gain_db) or route.gain_db <= -120.0:
                 return AudioBuffer.silence(src.num_samples)
-            if abs(route.gain_db) > 1e-12:
-                return src.apply_gain_db(route.gain_db)
-            return src
+            elif abs(route.gain_db) > 1e-12:
+                out = src.apply_gain_db(route.gain_db)
+            else:
+                out = src
+            pan_curve = _send_pan_curve(owner_kind, owner, route.target)
+            if pan_curve is not None:
+                out = apply_pan_curve(out, pan_curve)
+            elif route.pan is not None:
+                out = out.apply_pan(route.pan)
+            return out
 
         def _effective_sends(
             owner_kind: str, owner: str, configured: Any
@@ -6167,7 +6945,7 @@ class Session:
             existing_lower = {k.lower(): k for k in out}
             for key in param_curves:
                 k, o, category, extra = key
-                if k == owner_kind and o == owner and category == "send":
+                if k == owner_kind and o == owner and category in ("send", "send_pan"):
                     target = str(extra)
                     if target.lower() not in existing_lower:
                         out[target] = SendRoute(target=target, gain_db=0.0)
@@ -6198,10 +6976,35 @@ class Session:
             curve = _param_curve(owner_kind, owner, "fader_db")
             if curve is None and owner_kind == "bus":
                 curve = _param_curve("bus", owner, "gain_db")
-            if curve is not None:
-                return apply_gain_db_curve(buf, curve)
-            if abs(float(static_fader_db)) > 1e-12:
-                return buf.apply_gain_db(float(static_fader_db))
+            vcas = self._vca_groups_for(owner_kind, owner)
+            if not vcas:
+                if curve is not None:
+                    return apply_gain_db_curve(buf, curve)
+                if abs(float(static_fader_db)) > 1e-12:
+                    return buf.apply_gain_db(float(static_fader_db))
+                return buf
+            combined: float | np.ndarray = (
+                curve.astype(np.float64)
+                if curve is not None
+                else float(static_fader_db)
+            )
+            for vca in vcas:
+                v_curve = _param_curve("vca", vca.name, "fader_db")
+                v_val: float | np.ndarray = (
+                    v_curve.astype(np.float64)
+                    if v_curve is not None
+                    else float(vca.fader_db)
+                )
+                if vca.volume_automation is not None and vca.volume_automation.points:
+                    v_auto = vca.volume_automation.evaluate(
+                        tl, total, default=0.0
+                    ).astype(np.float64)
+                    v_val = v_val + v_auto
+                combined = combined + v_val
+            if isinstance(combined, np.ndarray):
+                return apply_gain_db_curve(buf, combined)
+            if abs(float(combined)) > 1e-12:
+                return buf.apply_gain_db(float(combined))
             return buf
 
         def _accum_inplace(dst: AudioBuffer, src: AudioBuffer) -> None:
@@ -6237,6 +7040,10 @@ class Session:
                 default_track_tap="post_fx",
             )
 
+        # Pre-evaluate VCA group modulation curves before processing member tracks/buses.
+        if self.vca_groups:
+            _refresh_curves_for({("vca", v_name) for v_name in self.vca_groups})
+
         # Process Tracks and Buses in unified cycle-checked DAG topological order.
         for node_kind, node_name in render_order:
             if node_kind == "track":
@@ -6248,31 +7055,20 @@ class Session:
                     k == "track" and o == node_name and cat == "synth"
                     for (k, o, cat, _) in param_curves
                 )
+                used_frozen_source = False
+                used_frozen_fx = False
                 if track.is_frozen and track.frozen_audio is not None:
-                    aligned = track.frozen_audio.pad_or_trim(total)
-                    if track.freeze_mode == "pre_fader":
-                        rendered_post_fx[node_name] = aligned
-                        pre_fader = aligned
+                    fs = track.freeze_state
+                    cur_fp = track_freeze_fingerprint(self, track, fs.mode) if fs is not None else None
+                    if fs is not None and (fs.fingerprint is None or cur_fp == fs.fingerprint):
+                        aligned = track.frozen_audio.pad_or_trim(total)
+                        used_frozen_source = True
+                        used_frozen_fx = fs.mode == "pre_fader"
+                        if not used_frozen_fx:
+                            source_cache[node_name] = aligned
                     else:
-                        source_cache[node_name] = aligned
-                        # Pre-insert input trim (trim_db; legacy track gain_db aliases here).
-                        aligned = _apply_trim_param(
-                            aligned, "track", node_name, track.trim_db
-                        )
-                        if track.fx is not None:
-                            aligned = track.fx.process(
-                                aligned,
-                                param_curves=self._fx_curves_for(
-                                    fx_curves, "track", node_name
-                                ),
-                                timeline=tl,
-                            ).pad_or_trim(total)
-                        if track.phase_invert:
-                            aligned = AudioBuffer(-aligned.data)
-                        rendered_post_fx[node_name] = aligned.pad_or_trim(total)
-                        # Pre-fader tap: post-inserts/FX/phase, before post-insert fader/width/pan/volume.
-                        pre_fader = aligned
-                else:
+                        track.freeze_state = None
+                if not used_frozen_source:
                     if node_name in source_cache and not has_synth_mod:
                         aligned = source_cache[node_name]
                     else:
@@ -6281,6 +7077,7 @@ class Session:
                         )
                         if not has_synth_mod:
                             source_cache[node_name] = aligned
+                if not used_frozen_fx:
                     # Pre-insert input trim (trim_db; legacy track gain_db aliases here).
                     aligned = _apply_trim_param(
                         aligned, "track", node_name, track.trim_db
@@ -6295,12 +7092,30 @@ class Session:
                         ).pad_or_trim(total)
                     if track.phase_invert:
                         aligned = AudioBuffer(-aligned.data)
-                    rendered_post_fx[node_name] = aligned.pad_or_trim(total)
-                    # Pre-fader tap: post-inserts/FX/phase, before post-insert fader/width/pan/volume.
-                    pre_fader = aligned
-                aligned = _apply_fader_param(aligned, "track", node_name, track.fader_db)
+                rendered_post_fx[node_name] = aligned.pad_or_trim(total)
+                # Pre-fader tap: post-inserts/FX/phase, before post-insert fader/width/pan/volume.
+                pre_fader = aligned
+                track_sends = _effective_sends("track", node_name, track.sends)
+                needs_unpanned_post_fader = any(
+                    (not s.pre_fader)
+                    and (
+                        s.pan is not None
+                        or _send_pan_curve("track", node_name, s.target) is not None
+                    )
+                    for s in track_sends.values()
+                )
+                faded = _apply_fader_param(aligned, "track", node_name, track.fader_db)
+                post_fader_unpanned: AudioBuffer | None = None
+                if needs_unpanned_post_fader:
+                    post_fader_unpanned = _apply_width_only(
+                        faded,
+                        "track",
+                        node_name,
+                        track.width,
+                        width_automation=track.width_automation,
+                    )
                 aligned = _apply_width_pan(
-                    aligned,
+                    faded,
                     "track",
                     node_name,
                     track.width,
@@ -6312,6 +7127,10 @@ class Session:
                     aligned = apply_volume_automation(
                         aligned, track.volume_automation, tl
                     )
+                    if post_fader_unpanned is not None:
+                        post_fader_unpanned = apply_volume_automation(
+                            post_fader_unpanned, track.volume_automation, tl
+                        )
                 sections = self.playlist.sections
                 for ac in self._merged_clips(track):
                     if not isinstance(ac, AutomationClip) or ac.mute:
@@ -6339,12 +7158,21 @@ class Session:
                             continue
                         if legacy_cat == "volume":
                             aligned = apply_volume_automation(aligned, lane, tl)
+                            if post_fader_unpanned is not None:
+                                post_fader_unpanned = apply_volume_automation(
+                                    post_fader_unpanned, lane, tl
+                                )
                         elif legacy_cat == "pan":
                             aligned = apply_pan_automation(aligned, lane, tl)
                     else:
                         if not ac.lane.points:
                             continue
                         out_data = aligned.data.copy()
+                        unpanned_data = (
+                            post_fader_unpanned.data.copy()
+                            if post_fader_unpanned is not None
+                            else None
+                        )
                         n_samp = aligned.num_samples
                         for span_lo, span_hi in spans:
                             s0 = max(0, min(n_samp, tl.beats_to_samples(span_lo)))
@@ -6366,6 +7194,8 @@ class Session:
                                     np.float32
                                 )
                                 out_data[:, s0:s1] *= lin[np.newaxis, :]
+                                if unpanned_data is not None:
+                                    unpanned_data[:, s0:s1] *= lin[np.newaxis, :]
                             elif legacy_cat == "pan":
                                 pan_curve = np.clip(
                                     span_lane.evaluate(tl, n_samp, default=0.0),
@@ -6378,6 +7208,8 @@ class Session:
                                 out_data[0, s0:s1] *= gl
                                 out_data[1, s0:s1] *= gr
                         aligned = AudioBuffer(out_data)
+                        if unpanned_data is not None:
+                            post_fader_unpanned = AudioBuffer(unpanned_data)
 
                 effective_sends = _effective_sends("track", node_name, track.sends)
                 has_pre_fader_send = any(
@@ -6387,6 +7219,8 @@ class Session:
                 pre_fader_aligned = (
                     pre_fader.pad_or_trim(total) if has_pre_fader_send else None
                 )
+                if post_fader_unpanned is not None:
+                    post_fader_unpanned = post_fader_unpanned.pad_or_trim(total)
                 for route in self.sidechains:
                     if self._resolve_sidechain_target_node(route.target) == (
                         "track",
@@ -6401,19 +7235,32 @@ class Session:
                                 pre_fader_aligned = self._apply_sidechain_route(
                                     pre_fader_aligned, trig, route, total
                                 )
+                            if post_fader_unpanned is not None:
+                                post_fader_unpanned = self._apply_sidechain_route(
+                                    post_fader_unpanned, trig, route, total
+                                )
 
                 rendered_stems[node_name] = aligned
                 is_audible = audible_tracks is None or node_name in audible_tracks
 
-                for send in effective_sends.values():
+                for send in track_sends.values():
                     target_bus = self.buses.get(send.target)
                     if target_bus is None:
                         raise ValueError(
                             f"Track '{node_name}' sends to unknown Bus '{send.target}'."
                         )
-                    if target_bus.mute:
+                    if self._is_effectively_muted("bus", send.target):
                         continue
-                    src = pre_fader_aligned if send.pre_fader else aligned
+                    has_indep_pan = (
+                        send.pan is not None
+                        or _send_pan_curve("track", node_name, send.target) is not None
+                    )
+                    if send.pre_fader:
+                        src = pre_fader_aligned
+                    elif has_indep_pan and post_fader_unpanned is not None:
+                        src = post_fader_unpanned
+                    else:
+                        src = aligned
                     scaled = _apply_send_gain(src, "track", node_name, send)
                     if send.sidechain_only:
                         cur = sidechain_trigger_accum.get(send.target)
@@ -6456,7 +7303,9 @@ class Session:
                 b_name = node_name
                 bus = self.buses[b_name]
                 b_buf = bus_accum.pop(b_name)
-                if b_name not in active_buses or bus.mute:
+                if b_name not in active_buses or self._is_effectively_muted(
+                    "bus", b_name
+                ):
                     continue
                 b_is_audible = audible_buses is None or b_name in audible_buses
                 _refresh_curves_for({("bus", b_name)})
@@ -6472,9 +7321,27 @@ class Session:
                 if bus.phase_invert:
                     b_buf = AudioBuffer(-b_buf.data)
                 bus_pre_fader = b_buf
-                b_buf = _apply_fader_param(b_buf, "bus", b_name, bus.fader_db)
+                bus_sends = _effective_sends("bus", b_name, bus.sends)
+                bus_needs_unpanned_post_fader = any(
+                    (not s.pre_fader)
+                    and (
+                        s.pan is not None
+                        or _send_pan_curve("bus", b_name, s.target) is not None
+                    )
+                    for s in bus_sends.values()
+                )
+                b_faded = _apply_fader_param(b_buf, "bus", b_name, bus.fader_db)
+                bus_post_fader_unpanned: AudioBuffer | None = None
+                if bus_needs_unpanned_post_fader:
+                    bus_post_fader_unpanned = _apply_width_only(
+                        b_faded,
+                        "bus",
+                        b_name,
+                        bus.width,
+                        width_automation=bus.width_automation,
+                    )
                 b_buf = _apply_width_pan(
-                    b_buf,
+                    b_faded,
                     "bus",
                     b_name,
                     bus.width,
@@ -6484,6 +7351,10 @@ class Session:
                 )
                 if bus.volume_automation is not None:
                     b_buf = apply_volume_automation(b_buf, bus.volume_automation, tl)
+                    if bus_post_fader_unpanned is not None:
+                        bus_post_fader_unpanned = apply_volume_automation(
+                            bus_post_fader_unpanned, bus.volume_automation, tl
+                        )
 
                 for route in self.sidechains:
                     if self._resolve_sidechain_target_node(route.target) == (
@@ -6495,10 +7366,14 @@ class Session:
                             b_buf = self._apply_sidechain_route(
                                 b_buf, trig, route, total
                             )
+                            if bus_post_fader_unpanned is not None:
+                                bus_post_fader_unpanned = self._apply_sidechain_route(
+                                    bus_post_fader_unpanned, trig, route, total
+                                )
 
                 rendered_buses[b_name] = b_buf
 
-                for send in _effective_sends("bus", b_name, bus.sends).values():
+                for send in bus_sends.values():
                     if send.target == "master":
                         continue
                     target_bus = self.buses.get(send.target)
@@ -6506,9 +7381,18 @@ class Session:
                         raise ValueError(
                             f"Bus '{b_name}' sends to unknown Bus '{send.target}'."
                         )
-                    if target_bus.mute:
+                    if self._is_effectively_muted("bus", send.target):
                         continue
-                    src = bus_pre_fader if send.pre_fader else b_buf
+                    has_indep_pan = (
+                        send.pan is not None
+                        or _send_pan_curve("bus", b_name, send.target) is not None
+                    )
+                    if send.pre_fader:
+                        src = bus_pre_fader
+                    elif has_indep_pan and bus_post_fader_unpanned is not None:
+                        src = bus_post_fader_unpanned
+                    else:
+                        src = b_buf
                     scaled = _apply_send_gain(src, "bus", b_name, send)
                     if send.sidechain_only:
                         cur = sidechain_trigger_accum.get(send.target)
@@ -6651,15 +7535,20 @@ class Session:
     ) -> tuple[set[str], set[str], set[str], set[str]]:
         """Resolve ``(audible_tracks, needed_tracks, audible_buses, needed_buses)``."""
         if tracks is None:
-            any_solo = any(t.solo for t in self.tracks.values())
+            any_solo = any(
+                self._is_effectively_soloed("track", name) for name in self.tracks
+            )
             audible_tracks = {
                 name
-                for name, t in self.tracks.items()
-                if not t.mute and (not any_solo or t.solo)
+                for name in self.tracks
+                if not self._is_effectively_muted("track", name)
+                and (not any_solo or self._is_effectively_soloed("track", name))
             }
             needed_tracks = set(audible_tracks)
             audible_buses = {
-                name for name, b in self.buses.items() if not b.mute
+                name
+                for name in self.buses
+                if not self._is_effectively_muted("bus", name)
             }
             needed_buses = set(audible_buses)
             return audible_tracks, needed_tracks, audible_buses, needed_buses
@@ -6674,7 +7563,9 @@ class Session:
                 )
 
         audible_tracks = {
-            name for name in selected_list if not self.tracks[name].mute
+            name
+            for name in selected_list
+            if not self._is_effectively_muted("track", name)
         }
         mod_entries = self._collect_modulation_entries(tl)
 
@@ -6892,6 +7783,8 @@ class Session:
             return None
         if owner_kind == "bus" and owner not in needed_buses:
             return None
+        if owner_kind == "vca" and owner not in self.vca_groups:
+            return None
 
         new_sample_range: tuple[int, int] | None = None
         if route.sample_range is not None:
@@ -7043,10 +7936,20 @@ class Session:
         win_tracks: dict[str, Track] = {}
         for tname in needed_tracks:
             t = self.tracks[tname]
+            frozen_hit = False
+            frozen_with_fx = False
+            if t.is_frozen and t.frozen_audio is not None and t.freeze_state is not None:
+                cur_fp = track_freeze_fingerprint(self, t, t.freeze_state.mode)
+                if t.freeze_state.fingerprint is None or cur_fp == t.freeze_state.fingerprint:
+                    frozen_hit = True
+                    frozen_with_fx = t.freeze_state.mode == "pre_fader"
+                else:
+                    self._invalidate_track_freeze(t)
+
             sliced_audio: AudioBuffer | None = None
             new_offset = 0
             sliced_freeze_state: TrackFreezeState | None = None
-            if t.is_frozen and t.frozen_audio is not None and t.freeze_mode is not None:
+            if frozen_hit and t.frozen_audio is not None and t.freeze_mode is not None:
                 sliced_frozen = slice_frozen_buffer(
                     t.frozen_audio, render_start_sample, window_total_samples
                 )
@@ -7075,6 +7978,19 @@ class Session:
 
             t_mods: list[ModulationRoute] = []
             for r in t.modulations:
+                if frozen_hit:
+                    try:
+                        _, _, rcat, _ = self._resolve_target(
+                            r.target,
+                            default_owner_kind="track",
+                            default_owner=tname,
+                        )
+                    except ValueError:
+                        rcat = ""
+                    if rcat == "synth" or (
+                        frozen_with_fx and rcat in ("fx", "trim_db", "gain_db")
+                    ):
+                        continue
                 wr = self._window_modulation_route(
                     r,
                     ctx_kind="track",
@@ -7096,15 +8012,20 @@ class Session:
                 if s.target in needed_buses
             ]
 
+            win_clips = list(sliced_pl.clips_by_track.get(tname, []))
+            if frozen_hit:
+                win_clips = [c for c in win_clips if isinstance(c, AutomationClip)]
+                sliced_pl.clips_by_track[tname] = win_clips
+
             win_track = Track(
                 name=t.name,
                 audio=sliced_audio,
-                trim_db=t.trim_db,
+                trim_db=0.0 if frozen_with_fx else float(t.trim_db),
                 pan=t.pan,
                 width=t.width,
-                phase_invert=t.phase_invert,
+                phase_invert=False if frozen_with_fx else t.phase_invert,
                 offset_samples=new_offset,
-                fx=t.fx,
+                fx=None if frozen_with_fx else t.fx,
                 bus=t.bus if t.bus in needed_buses else "master",
                 sends=filtered_sends,
                 volume_automation=self._slice_automation_lane(
@@ -7119,8 +8040,8 @@ class Session:
                 mute=False,
                 solo=False if clear_solo else t.solo,
                 modulations=t_mods,
-                instrument=None if sliced_freeze_state is not None else t.instrument,
-                clips=list(sliced_pl.clips_by_track.get(tname, [])),
+                instrument=None if (frozen_hit or sliced_freeze_state is not None) else t.instrument,
+                clips=win_clips,
                 follow_chords=False,
                 fader_db=t.fader_db,
                 tuning=t.tuning,
@@ -7237,6 +8158,20 @@ class Session:
                     )
             win_meter_map = MeterMap(changes=tuple(shifted_changes))
 
+        win_vcas: dict[str, VCAGroup] = {
+            vname: VCAGroup(
+                name=v.name,
+                members=list(v.members),
+                fader_db=v.fader_db,
+                mute=False,
+                solo=False if clear_solo else v.solo,
+                volume_automation=self._slice_automation_lane(
+                    v.volume_automation, render_start_beat, render_end_beat, tl_orig
+                ),
+            )
+            for vname, v in self.vca_groups.items()
+        }
+
         win_session = Session(
             bpm=win_bpm,
             bars=win_bars,
@@ -7247,6 +8182,7 @@ class Session:
             tempo_points=win_tempo_points,
             tracks=win_tracks,
             buses=win_buses,
+            vca_groups=win_vcas,
             sidechains=win_sidechains,
             master_fx=self.master_fx,
             modulations=win_session_mods,

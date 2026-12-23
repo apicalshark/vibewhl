@@ -142,9 +142,21 @@ def _serialize_instrument(session: Session, track: Track) -> dict[str, Any] | No
         raw_vars = vars(inst)
     except TypeError:
         raw_vars = {}
+    _ignored_counter_names = {
+        "calls",
+        "count",
+        "render_count",
+        "call_count",
+        "render_calls",
+        "invocations",
+    }
     attrs: dict[str, Any] = {}
     for k, v in sorted(raw_vars.items()):
         if k.startswith("_"):
+            continue
+        if k in _ignored_counter_names or k.endswith(
+            ("_count", "_calls", "_invocations")
+        ):
             continue
         if isinstance(
             v, (bool, int, float, str, Path, np.integer, np.floating, AudioBuffer)

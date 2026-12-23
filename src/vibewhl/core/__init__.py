@@ -116,6 +116,7 @@ if TYPE_CHECKING:
         Session,
         SidechainRoute,
         Track,
+        VCAGroup,
     )
     from vibewhl.core.sms_synth import (
         JointStereoSMSModel,
@@ -231,6 +232,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     'Session': 'vibewhl.core.session',
     'SidechainRoute': 'vibewhl.core.session',
     'Track': 'vibewhl.core.session',
+    'VCAGroup': 'vibewhl.core.session',
     'JointStereoSMSModel': 'vibewhl.core.sms_synth',
     'MultiResSMSModel': 'vibewhl.core.sms_synth',
     'SMSChannelModel': 'vibewhl.core.sms_synth',
@@ -324,6 +326,7 @@ __all__ = [
     'Timeline',
     'Track',
     'TrackFreezeState',
+    'VCAGroup',
     'WarpMarker',
     'analyze_joint_stereo_sms',
     'analyze_multires_sms',
