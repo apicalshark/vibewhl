@@ -131,13 +131,29 @@ def test_gain_db_deprecated_alias_preserves_legacy_routing_bit_compatibly(tmp_pa
     fx = FXChain().waveshaper(drive=0.5, mix=1.0)
 
     # Direct Track & Bus constructors
-    with pytest.warns(DeprecationWarning, match="trim_db"):
+    with pytest.warns(DeprecationWarning, match="trim_db") as track_warn:
         tr = Track(name="kick", gain_db=-6.0)
     assert tr.trim_db == -6.0 and tr.fader_db == 0.0 and tr.gain_db == -6.0
+    assert len(track_warn) == 1
+    assert track_warn[0].filename != "<string>"
+    assert Path(track_warn[0].filename).resolve() == Path(__file__).resolve()
+    assert 'Track(name="kick", gain_db=-6.0)' in (
+        Path(track_warn[0].filename)
+        .read_text(encoding="utf-8")
+        .splitlines()[track_warn[0].lineno - 1]
+    )
 
-    with pytest.warns(DeprecationWarning, match="fader_db"):
+    with pytest.warns(DeprecationWarning, match="fader_db") as bus_warn:
         bus = Bus(name="drums", gain_db=-6.0)
     assert bus.fader_db == -6.0 and bus.trim_db == 0.0 and bus.gain_db == -6.0
+    assert len(bus_warn) == 1
+    assert bus_warn[0].filename != "<string>"
+    assert Path(bus_warn[0].filename).resolve() == Path(__file__).resolve()
+    assert 'Bus(name="drums", gain_db=-6.0)' in (
+        Path(bus_warn[0].filename)
+        .read_text(encoding="utf-8")
+        .splitlines()[bus_warn[0].lineno - 1]
+    )
 
     # Track gain_db -> trim_db (pre-FX)
     s_legacy_t = Session(bpm=120.0, bars=0.25)

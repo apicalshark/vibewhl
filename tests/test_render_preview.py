@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -455,3 +456,36 @@ def test_render_preview_64_bar_4_track_performance() -> None:
     assert res.audio.num_samples == expected_samples
     assert _rms(res.audio) > 1e-4
     assert elapsed < 3.0, f"8-bar preview took {elapsed:.2f}s (expected < 3.0s)"
+
+
+def test_render_preview_emits_no_gain_db_deprecation_warnings() -> None:
+    session = Session(bpm=120.0, bars=4.0)
+    tl = session.timeline
+    tone = _sine_buf(220.0, tl.bars_to_seconds(4.0), amp=0.4)
+
+    session.add_bus("music", fader_db=-3.0)
+    session.add_aux(
+        "hall",
+        fx=FXChain().convolution_reverb("concert_hall", wet=1.0, dry=0.0),
+        fader_db=-6.0,
+    )
+    session.add_track(
+        "pad",
+        tone,
+        trim_db=-2.0,
+        fader_db=-1.5,
+        bus="music",
+        sends={"hall": -8.0},
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        preview = session.render_preview(bars=(1, 3), preroll_beats=2.0)
+
+    gain_db_warnings = [
+        w
+        for w in caught
+        if issubclass(w.category, DeprecationWarning) and "gain_db" in str(w.message)
+    ]
+    assert gain_db_warnings == []
+    assert _rms(preview.audio) > 1e-3
