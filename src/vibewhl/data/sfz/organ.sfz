@@ -7,6 +7,6 @@ ampeg_release=0.25
 
 <region>
 sample=church_organ01.ogg
-pitch_keycenter=60
+pitch_keycenter=81
 lokey=36
 hikey=96
