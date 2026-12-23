@@ -26,12 +26,14 @@ _NOTE_NAMES: tuple[str, ...] = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#",
 
 
 def analyze_reference_timbre(buf: AudioBuffer | np.ndarray, *, sample_rate: int = SAMPLE_RATE) -> dict[str, Any]:
-    """Profile a reference clip using librosa (HPSS ratio, centroid, chroma, estimated BPM).
+    """Profile a reference clip using shared pitch/key/tempo estimation and librosa HPSS.
 
     `librosa` is imported lazily inside this function to respect vibewhl's import-order
     guardrail (`dawdreamer` must be imported before `numba`/`librosa`).
     """
     import librosa
+
+    from vibewhl.core.analysis import estimate_pitch_key_tempo
 
     data = (buf.data if isinstance(buf, AudioBuffer) else np.asarray(buf, dtype=np.float32)).astype(np.float32, copy=False)
     if data.ndim == 1:
@@ -42,7 +44,10 @@ def analyze_reference_timbre(buf: AudioBuffer | np.ndarray, *, sample_rate: int 
         side = 0.5 * (data[0] - data[1])
         mono = mid
 
-    # Cap HPSS/beat analysis to 12 s for snappy execution
+    # Shared full-clip pitch, key (with major/minor mode), and tempo estimation (no 12 s cap)
+    pkt = estimate_pitch_key_tempo(mono, sample_rate=sample_rate)
+
+    # Cap HPSS to 12 s for snappy harmonic/percussive separation
     max_n = min(mono.size, int(12 * sample_rate))
     seg = mono[:max_n]
     y_h, y_p = librosa.effects.hpss(seg)
@@ -52,15 +57,16 @@ def analyze_reference_timbre(buf: AudioBuffer | np.ndarray, *, sample_rate: int 
 
     cent = float(np.mean(librosa.feature.spectral_centroid(y=seg, sr=sample_rate)))
     rolloff = float(np.mean(librosa.feature.spectral_rolloff(y=seg, sr=sample_rate, roll_percent=0.85)))
-    chroma = np.mean(librosa.feature.chroma_stft(y=y_h, sr=sample_rate), axis=1)
-    top_idx = int(np.argmax(chroma))
-    tempo, _ = librosa.beat.beat_track(y=seg, sr=sample_rate)
-    bpm_est = float(np.asarray(tempo).reshape(-1)[0])
+    sm_db = float(20.0 * np.log10((np.sqrt(np.mean(side ** 2)) + 1e-12) / (np.sqrt(np.mean(mid ** 2)) + 1e-12)))
 
-    sm_db = float(20.0 * np.log10((np.sqrt(np.mean(side[:max_n] ** 2)) + 1e-12) / (np.sqrt(np.mean(mid[:max_n] ** 2)) + 1e-12)))
     return {
-        "estimated_bpm": round(bpm_est, 2),
-        "key_center_pc": _NOTE_NAMES[top_idx],
+        "estimated_bpm": pkt["estimated_bpm"] if pkt["estimated_bpm"] is not None else 0.0,
+        "key_center_pc": pkt["key_center_pc"] or _NOTE_NAMES[0],
+        "musical_key": pkt["musical_key"],
+        "f0_hz": pkt["f0_hz"],
+        "nearest_midi_note": pkt["nearest_midi_note"],
+        "cents_deviation": pkt["cents_deviation"],
+        "pitch_confidence": pkt["pitch_confidence"],
         "hp_ratio_db": round(hp_ratio_db, 2),
         "spectral_centroid_hz": round(cent, 1),
         "rolloff_85_hz": round(rolloff, 1),
