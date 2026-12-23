@@ -18,9 +18,26 @@ Read `GLOSSARY.md`, `SPEC.md`, and `reference/README.md` before designing or mod
    - `pm.pluck` does not exist in `stdfaust.lib`; use `pm.ks`.
    - Never pass `-double` in DawDreamer `FaustProcessor.compile_flags` (ABI mismatch with DawDreamer's `float32` buffers silently outputs `NaN`); use float32 `aa.*` or Python-side 2×/4× `soxr` oversampling instead.
 
+## Agent Session, CLI & Canonical Import Conventions
+
+7. **Gain Staging & Session Diagnostics:**
+   - Use `trim_db` (pre-FX input trim) on tracks and `fader_db` (post-FX output fader) on tracks/buses/auxes; never pass deprecated `gain_db=` to `Session.add_track()`, `Session.add_bus()`, `Session.add_aux()`, `Track`, or `Bus`.
+   - Validate and inspect sessions before rendering with `Session.validate()`, `Session.inspect()`, `Session.inspect_text()`, and `Session.list_targets()`.
+   - Mutate existing sessions cleanly with `Session.replace_track()` and `Session.remove_track()`.
+8. **Canonical Submodule Imports (Zero Deprecation Warnings):**
+   - Import specialized APIs from their canonical submodules rather than deprecated top-level `vibewhl` re-exports:
+     - `vibewhl.analysis` (`AudioAnalyzer`, `analyze_audio`, `compare_reports`)
+     - `vibewhl.genres` (`GENRE_PALETTES`, `configure_genre_console`, genre helpers)
+     - `vibewhl.foley` (procedural foley & transition generators)
+     - `vibewhl.core.midi_fx` (`MidiFXChain`)
+     - `vibewhl.instruments.parameterized_synths` (`SubtractiveSynth`, `FMSynth`, `DrawbarOrgan`)
+     - `vibewhl.instruments.granular` (`GranularSynth`)
+9. **CLI Execution & Offline Dry-Runs:**
+   - Render song scripts with `vibewhl render <script>`, compare/serialize loudness reports with `vibewhl analyze --compare` and `--curve-mode`, and preview asset downloads offline with `--dry-run` on `vibewhl fetch-assets` and `vibewhl fetch-genre`.
+
 ## Disk Hygiene (No Littering)
 
-7. **Never write anything to `~/.cache` or the Antigravity brain directory (`~/.gemini/antigravity/brain/`):**
+10. **Never write anything to `~/.cache` or the Antigravity brain directory (`~/.gemini/antigravity/brain/`):**
    - Downloaded SF2/SFZ soundbanks follow `get_assets_dir()` 4-step resolution order (and NEVER use `~/.cache/`):
      1. Explicit `assets_dir` / `--dir` argument
      2. `VIBEWHL_ASSETS_DIR` environment variable
