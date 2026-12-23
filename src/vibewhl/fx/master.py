@@ -176,7 +176,7 @@ MASTER_LOOKS: dict[str, MasterLook] = {
 
 
 def _lr4_lp(x: np.ndarray, fc: float) -> np.ndarray:
-    """Causal 4th-order Linkwitz-Riley low-pass (two cascaded 2nd-order Butterworth)."""
+    """Causal 4th-order Linkwitz-Riley low-pass (stacked 2-section SOS)."""
     from scipy import signal
 
     sos = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
@@ -184,7 +184,7 @@ def _lr4_lp(x: np.ndarray, fc: float) -> np.ndarray:
 
 
 def _lr4_hp(x: np.ndarray, fc: float) -> np.ndarray:
-    """Causal 4th-order Linkwitz-Riley high-pass (two cascaded 2nd-order Butterworth)."""
+    """Causal 4th-order Linkwitz-Riley high-pass (stacked 2-section SOS)."""
     from scipy import signal
 
     sos = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
@@ -193,7 +193,12 @@ def _lr4_hp(x: np.ndarray, fc: float) -> np.ndarray:
 
 def _lr4_allpass(x: np.ndarray, fc: float) -> np.ndarray:
     """Causal LR4 all-pass phase compensator matching a split at ``fc``."""
-    return _lr4_lp(x, fc) + _lr4_hp(x, fc)
+    from scipy import signal
+
+    sec = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")[0]
+    a0, a1, a2 = sec[3], sec[4], sec[5]
+    sos = np.array([[a2, a1, a0, 1.0, a1, a2]], dtype=np.float64)
+    return safe_sosfilt(sos, x, axis=1)
 
 
 def _causal_ar_envelope(
@@ -204,9 +209,24 @@ def _causal_ar_envelope(
 
     a_att = float(np.exp(-1.0 / max(1.0, (attack_ms / 1000.0) * SAMPLE_RATE)))
     a_rel = float(np.exp(-1.0 / max(1.0, (release_ms / 1000.0) * SAMPLE_RATE)))
+    if linked.dtype == np.float32:
+        # Tiny float32 anti-denormal offset prevents x86 subnormal stalls on silent tails
+        # without affecting threshold comparisons (>= 1e-4).
+        l32 = linked + np.float32(1e-25)
+        env_att = signal.lfilter(
+            np.array([1.0 - a_att], dtype=np.float32),
+            np.array([1.0, -a_att], dtype=np.float32),
+            l32,
+        )
+        env_rel = signal.lfilter(
+            np.array([1.0 - a_rel], dtype=np.float32),
+            np.array([1.0, -a_rel], dtype=np.float32),
+            env_att,
+        )
+        return np.maximum(env_att, env_rel, out=env_att)
     env_att = safe_lfilter([1.0 - a_att], [1.0, -a_att], linked)
     env_rel = safe_lfilter([1.0 - a_rel], [1.0, -a_rel], env_att)
-    return np.maximum(env_att, env_rel)
+    return np.maximum(env_att, env_rel, out=env_att)
 
 
 def _apply_3band_mbc(
@@ -235,47 +255,64 @@ def _apply_3band_mbc(
     ):
         return data.astype(np.float32, copy=True)
 
-    x = data.astype(np.float64)
+    x = data.astype(np.float64, copy=True)
+    # Period-32 impulse train at 1e-200 has spectral energy across DC, mid, and high bands
+    # so float64 LR4 states never decay into subnormals on sparse silent tails, while
+    # rounding to exact 0.0 when cast to float32 on silent prefixes.
+    x[:, 0::32] += 1e-200
     lo_cut = float(np.clip(low_hz, 30.0, 2000.0))
     hi_cut = float(np.clip(high_hz, max(lo_cut + 100.0, 500.0), 18000.0))
 
     b_lo_raw = _lr4_lp(x, lo_cut)
     rest = _lr4_hp(x, lo_cut)
-    b_mid = _lr4_lp(rest, hi_cut)
-    b_hi = _lr4_hp(rest, hi_cut)
-    b_lo = _lr4_allpass(b_lo_raw, hi_cut)
+    b_mid = _lr4_lp(rest, hi_cut).astype(np.float32)
+    b_hi = _lr4_hp(rest, hi_cut).astype(np.float32)
+    b_lo = _lr4_allpass(b_lo_raw, hi_cut).astype(np.float32)
 
-    def _comp_band(
+    def _comp_band_inplace(
         band: np.ndarray,
         ratio: float,
         rel_thresh_db: float,
         attack_ms: float,
         release_ms: float,
         abs_thresh: float | None = None,
-    ) -> np.ndarray:
+    ) -> None:
         if ratio <= 1.01:
-            return band
-        band_rms = float(np.sqrt(np.mean(band**2)))
+            return
+        sum_sq = float(np.dot(band[0], band[0])) + float(np.dot(band[1], band[1]))
+        band_rms = float(np.sqrt(max(0.0, sum_sq) / band.size))
         if band_rms <= 1e-6:
-            return band
+            return
         if abs_thresh is not None and abs_thresh > 0.0:
             thresh = min(float(abs_thresh), max(band_rms * float(10.0 ** (rel_thresh_db / 20.0)), 1e-4))
         else:
             thresh = max(band_rms * float(10.0 ** (rel_thresh_db / 20.0)), 1e-4)
-        linked = np.mean(np.abs(band), axis=0)
+        linked = np.abs(band[0])
+        linked += np.abs(band[1])
+        linked *= np.float32(0.5)
         env = _causal_ar_envelope(linked, attack_ms=attack_ms, release_ms=release_ms)
-        safe_env = np.maximum(env, 1e-12)
-        gain = np.where(
-            env > thresh,
-            (safe_env / thresh) ** (1.0 / float(ratio) - 1.0),
-            1.0,
-        )
-        return band * gain[np.newaxis, :]
+        thresh_f32 = np.float32(thresh)
+        mask = env > thresh_f32
+        if np.any(mask):
+            g = env[mask].astype(np.float32, copy=True)
+            g *= np.float32(1.0 / thresh)
+            np.log(g, out=g)
+            g *= np.float32(1.0 / float(ratio) - 1.0)
+            np.exp(g, out=g)
+            if g.size * 4 >= band.shape[1]:
+                gain_full = np.ones(band.shape[1], dtype=np.float32)
+                gain_full[mask] = g
+                band *= gain_full
+            else:
+                band[0, mask] *= g
+                band[1, mask] *= g
 
-    out = _comp_band(b_lo, ratio_lo, rel_thresh_db=-4.0, attack_ms=15.0, release_ms=120.0, abs_thresh=thresh_lo)
-    out += _comp_band(b_mid, ratio_mid, rel_thresh_db=-5.0, attack_ms=10.0, release_ms=90.0, abs_thresh=thresh_mid)
-    out += _comp_band(b_hi, ratio_hi, rel_thresh_db=-6.0, attack_ms=5.0, release_ms=60.0, abs_thresh=thresh_hi)
-    return out.astype(np.float32)
+    _comp_band_inplace(b_lo, ratio_lo, rel_thresh_db=-4.0, attack_ms=15.0, release_ms=120.0, abs_thresh=thresh_lo)
+    _comp_band_inplace(b_mid, ratio_mid, rel_thresh_db=-5.0, attack_ms=10.0, release_ms=90.0, abs_thresh=thresh_mid)
+    b_lo += b_mid
+    _comp_band_inplace(b_hi, ratio_hi, rel_thresh_db=-6.0, attack_ms=5.0, release_ms=60.0, abs_thresh=thresh_hi)
+    b_lo += b_hi
+    return b_lo
 
 
 def apply_3band_mbc(
@@ -719,15 +756,62 @@ def _master_bus_with_true_peak(
         ),
     ])
 
+    use_coarse_clipper = (
+        trailing_clipper is not None
+        and not trailing_clipper.is_plugin
+        and trailing_clipper.method_name == "soft_clipper"
+        and "ceiling_db" in trailing_clipper.params
+        and max(1, round(float(trailing_clipper.params.get("oversample", 4)))) > 1
+    )
+    coarse_ceil_db = (
+        float(trailing_clipper.params.get("ceiling_db", -0.9))
+        if use_coarse_clipper and trailing_clipper is not None
+        else -0.9
+    )
+    coarse_drive_db = (
+        float(trailing_clipper.params.get("drive_db", 0.0))
+        if use_coarse_clipper and trailing_clipper is not None
+        else 0.0
+    )
+    coarse_os = (
+        min(2, max(1, round(float(trailing_clipper.params.get("oversample", 4)))))
+        if use_coarse_clipper and trailing_clipper is not None
+        else 2
+    )
+    coarse_mix = (
+        float(trailing_clipper.mix)
+        if use_coarse_clipper and trailing_clipper is not None
+        else 1.0
+    )
+
     def _apply(
         gain_db: float,
         *,
         verify_tp: bool = False,
         best_verified_err: float | None = None,
+        coarse_clipper: bool = False,
     ) -> tuple[AudioBuffer, float, float | None, bool]:
         if trailing_clipper is not None:
             driven = work_buf.apply_gain_db(float(gain_db))
-            clipped = trailing_clipper.process(driven).pad_or_trim(buf.num_samples)
+            if coarse_clipper and use_coarse_clipper:
+                clip_in = driven.data
+                if abs(coarse_drive_db) > 1e-6:
+                    clip_in = (
+                        clip_in * np.float32(10.0 ** (coarse_drive_db / 20.0))
+                    ).astype(np.float32)
+                wet_arr = _oversampled_soft_clip(
+                    clip_in,
+                    coarse_ceil_db - 0.25,
+                    oversample=coarse_os,
+                    quality="MQ",
+                )
+                if coarse_mix < 1.0 - 1e-6:
+                    wet_arr = (
+                        (1.0 - coarse_mix) * driven.data + coarse_mix * wet_arr
+                    ).astype(np.float32)
+                clipped = AudioBuffer._from_trusted(wet_arr).pad_or_trim(buf.num_samples)
+            else:
+                clipped = trailing_clipper.process(driven).pad_or_trim(buf.num_samples)
             lim_only_board.reset()
             out = run_pedalboard(lim_only_board, clipped.data, SAMPLE_RATE, reset=True)
         elif trailing_glue is not None:
@@ -748,6 +832,11 @@ def _master_bus_with_true_peak(
         cand = AudioBuffer(out).pad_or_trim(buf.num_samples)
         lufs = _lufs_of(cand)
         if not np.isfinite(lufs):
+            return cand, lufs, None, False
+
+        # Skip 4x VHQ true-peak verification during coarse clipper search passes;
+        # the final 4x VHQ clipper pass always verifies true peak before returning.
+        if coarse_clipper and use_coarse_clipper:
             return cand, lufs, None, False
 
         # Stage 4x VHQ true-peak verification: only run inside the convergence band
@@ -804,6 +893,7 @@ def _master_bus_with_true_peak(
         cand, measured, tp4, trimmed = _apply(
             g,
             best_verified_err=best_err if best_tp4 is not None else None,
+            coarse_clipper=use_coarse_clipper,
         )
         if not np.isfinite(measured):
             break
@@ -888,9 +978,20 @@ def _master_bus_with_true_peak(
             "master_bus failed to produce a finite loudness measurement for non-silent audio"
         )
 
-    # Ensure best_buf has a verified 4x VHQ true-peak reading (reusing it if already verified).
-    trimmed_post = best_trimmed
-    if best_tp4 is None:
+    # When the inner loop searched with the coarse soft clipper, render the final
+    # candidate through the full 4x VHQ soft clipper and 4x VHQ true-peak verification.
+    needs_refine = best_trimmed
+    if use_coarse_clipper:
+        best_buf, best_lufs, best_tp4, best_trimmed = _apply(
+            best_g, verify_tp=True, coarse_clipper=False
+        )
+        if not np.isfinite(best_lufs) or best_tp4 is None:
+            raise RuntimeError(
+                "master_bus failed to produce a finite loudness measurement for non-silent audio"
+            )
+        best_err = abs(target_lufs - best_lufs)
+        needs_refine = True
+    elif best_tp4 is None:
         best_tp4 = measure_true_peak_dbtp(best_buf, oversample=4, quality="VHQ")
         if best_tp4 > ceiling_dbtp:
             trim_db = (ceiling_dbtp - 0.05) - best_tp4
@@ -898,22 +999,25 @@ def _master_bus_with_true_peak(
             best_tp4 = ceiling_dbtp - 0.05
             best_lufs = _lufs_of(best_buf)
             best_err = abs(target_lufs - best_lufs)
-            trimmed_post = True
+            needs_refine = True
 
     # Conditional 8x VHQ safety guard only when 4x peak is within 0.25 dB of ceiling.
     best_buf, best_lufs, final_tp, trimmed_tp8 = _apply_tp8_guard(best_buf, best_tp4, best_lufs)
     if trimmed_tp8:
         best_err = abs(target_lufs - best_lufs)
-        trimmed_post = True
+        needs_refine = True
 
-    # Allow one refinement pass if a true-peak trim moved LUFS outside tolerance.
-    if trimmed_post and best_err > tolerance_lufs:
+    # Allow one refinement pass if a true-peak trim or coarse-to-final clipper switch
+    # moved integrated loudness outside tolerance.
+    if needs_refine and best_err > tolerance_lufs:
         rem_err = target_lufs - best_lufs
         eff_slope = last_slope if (last_slope is not None and last_slope > 0.1) else 0.7
         refine_step = float(np.clip(rem_err / eff_slope, -6.0, 6.0))
         refine_g = float(np.clip(best_g + refine_step, min_gain_db, max_gain_db))
         if abs(refine_g - best_g) >= min_bracket_width_db:
-            r_cand, r_lufs, r_tp4, _ = _apply(refine_g, verify_tp=True)
+            r_cand, r_lufs, r_tp4, _ = _apply(
+                refine_g, verify_tp=True, coarse_clipper=False
+            )
             if np.isfinite(r_lufs) and r_tp4 is not None:
                 r_cand, r_lufs, r_final_tp, _ = _apply_tp8_guard(r_cand, r_tp4, r_lufs)
                 r_err = abs(target_lufs - r_lufs)

@@ -654,19 +654,33 @@ class AudioBuffer:
         from vibewhl.core.dsp import safe_sosfilt
 
         fc = float(np.clip(mono_below_hz, 20.0, SAMPLE_RATE * 0.45))
-        x = self._data.astype(np.float64)
-        sos_lp = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-        sos_hp = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
-        low = safe_sosfilt(np.vstack((sos_lp, sos_lp)), x, axis=1)
-        high = safe_sosfilt(np.vstack((sos_hp, sos_hp)), x, axis=1)
+        sec_lp = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+        a0, a1, a2 = sec_lp[0, 3], sec_lp[0, 4], sec_lp[0, 5]
+        sos_ap = np.array([[a2, a1, a0, 1.0, a1, a2]], dtype=np.float64)
 
-        low_mid = 0.5 * (low[0] + low[1])
-        low_mono = np.vstack([low_mid, low_mid])
+        l_f64 = self._data[0].astype(np.float64)
+        r_f64 = self._data[1].astype(np.float64)
+        mid = 0.5 * (l_f64 + r_f64)
+        mid_ap = safe_sosfilt(sos_ap, mid)
 
-        hi_mid = 0.5 * (high[0] + high[1])
-        hi_side = 0.5 * (high[0] - high[1]) * w
-        hi_wide = np.vstack([hi_mid + hi_side, hi_mid - hi_side])
-        return AudioBuffer((low_mono + hi_wide).astype(np.float32))
+        if w == 0.0:
+            mid_f32 = mid_ap.astype(np.float32)
+            out = np.empty_like(self._data)
+            out[0] = mid_f32
+            out[1] = mid_f32
+            return AudioBuffer._from_trusted(out)
+
+        side = 0.5 * (l_f64 - r_f64)
+        sec_hp = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
+        sos_hp = np.vstack((sec_hp, sec_hp))
+        side_hp = safe_sosfilt(sos_hp, side)
+        if w != 1.0:
+            side_hp *= w
+
+        out = np.empty_like(self._data)
+        out[0] = (mid_ap + side_hp).astype(np.float32)
+        out[1] = (mid_ap - side_hp).astype(np.float32)
+        return AudioBuffer._from_trusted(out)
 
     def pad_or_trim(self, num_samples: int) -> AudioBuffer:
         """Return a buffer of exact length `num_samples` (zero-padded or trimmed)."""

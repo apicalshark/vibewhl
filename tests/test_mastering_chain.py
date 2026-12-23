@@ -15,8 +15,12 @@ from vibewhl.fx.master import (
     MASTER_LOOKS,
     _apply_3band_mbc,
     _apply_master_look,
+    _lr4_allpass,
+    _lr4_hp,
+    _lr4_lp,
     _measure_integrated_lufs,
     _oversampled_soft_clip,
+    master_bus,
     measure_true_peak_dbtp,
 )
 
@@ -298,3 +302,160 @@ def test_session_render_post_master_fx_preserves_lufs_ceiling_and_single_look(
     assert abs(lufs - (-10.5)) <= 0.15, f"Post-master LUFS drifted: {lufs:.2f} LUFS"
     assert tp_8x <= -1.0, f"Post-master 8x true peak exceeded ceiling: {tp_8x:.2f} dBTP"
     assert look_calls == 1, f"MasterLook was applied {look_calls} times instead of once"
+
+
+def test_fused_lr4_filters_match_cascaded_reference_within_1e12() -> None:
+    """Fused _lr4_lp, _lr4_hp, and _lr4_allpass match multi-call float64 references within 1e-12."""
+    rng = np.random.default_rng(123)
+    n = 4 * SAMPLE_RATE
+    x = (0.25 * rng.standard_normal((2, n))).astype(np.float64)
+
+    for fc in (120.0, 200.0, 4000.0):
+        sos_lp = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+        sos_hp = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
+        ref_lp = signal.sosfilt(sos_lp, signal.sosfilt(sos_lp, x, axis=1), axis=1)
+        ref_hp = signal.sosfilt(sos_hp, signal.sosfilt(sos_hp, x, axis=1), axis=1)
+        ref_ap = ref_lp + ref_hp
+
+        assert float(np.max(np.abs(_lr4_lp(x, fc) - ref_lp))) <= 1e-12
+        assert float(np.max(np.abs(_lr4_hp(x, fc) - ref_hp))) <= 1e-12
+        assert float(np.max(np.abs(_lr4_allpass(x, fc) - ref_ap))) <= 1e-12
+
+
+@pytest.mark.parametrize("width", [0.0, 1.0, 1.5])
+def test_apply_width_mono_mid_side_matches_4pass_reference_within_1e6(width: float) -> None:
+    """Refactored AudioBuffer.apply_width matches 4-pass stereo LR4 reference within 1e-6."""
+    rng = np.random.default_rng(7)
+    n = 2 * SAMPLE_RATE
+    data = (0.2 * rng.standard_normal((2, n))).astype(np.float32)
+    buf = AudioBuffer(data)
+
+    fc = 120.0
+    x = data.astype(np.float64)
+    sos_lp = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+    sos_hp = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
+    low = signal.sosfilt(sos_lp, signal.sosfilt(sos_lp, x, axis=1), axis=1)
+    high = signal.sosfilt(sos_hp, signal.sosfilt(sos_hp, x, axis=1), axis=1)
+    low_mid = 0.5 * (low[0] + low[1])
+    hi_mid = 0.5 * (high[0] + high[1])
+    hi_side = 0.5 * (high[0] - high[1]) * width
+    expected = np.vstack([low_mid + hi_mid + hi_side, low_mid + hi_mid - hi_side]).astype(np.float32)
+
+    got = buf.apply_width(width, mono_below_hz=fc).data
+    assert float(np.max(np.abs(got - expected))) <= 1e-6
+
+
+def test_3band_mbc_dense_and_sparse_match_float64_reference() -> None:
+    """Refactored float32 _apply_3band_mbc matches float64 reference within 0.05 LU and 1e-4 RMS."""
+    rng = np.random.default_rng(99)
+    n = 3 * SAMPLE_RATE
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    sig_l = (
+        0.2 * np.sin(2.0 * np.pi * 80.0 * t)
+        + 0.15 * np.sin(2.0 * np.pi * 1000.0 * t)
+        + 0.1 * np.sin(2.0 * np.pi * 7000.0 * t)
+        + 0.03 * rng.standard_normal(n)
+    )
+    sig_r = (
+        0.2 * np.sin(2.0 * np.pi * 80.0 * t + 0.3)
+        + 0.15 * np.sin(2.0 * np.pi * 1050.0 * t + 0.5)
+        + 0.1 * np.sin(2.0 * np.pi * 7200.0 * t + 0.2)
+        + 0.03 * rng.standard_normal(n)
+    )
+    dense = np.vstack([sig_l, sig_r]).astype(np.float32)
+    sparse = np.zeros_like(dense)
+    sparse[:, : int(0.1 * SAMPLE_RATE)] = dense[:, : int(0.1 * SAMPLE_RATE)]
+
+    def _ref_mbc(arr: np.ndarray) -> np.ndarray:
+        x = arr.astype(np.float64)
+        b_lo_raw = _lr4_lp(x, 200.0)
+        rest = _lr4_hp(x, 200.0)
+        b_mid = _lr4_lp(rest, 4000.0)
+        b_hi = _lr4_hp(rest, 4000.0)
+        b_lo = _lr4_allpass(b_lo_raw, 4000.0)
+
+        def _comp(band: np.ndarray, ratio: float, rel_db: float, att: float, rel: float) -> np.ndarray:
+            rms = float(np.sqrt(np.mean(band**2)))
+            if rms <= 1e-6:
+                return band
+            thresh = max(rms * float(10.0 ** (rel_db / 20.0)), 1e-4)
+            linked = np.mean(np.abs(band), axis=0)
+            a_att = float(np.exp(-1.0 / max(1.0, (att / 1000.0) * SAMPLE_RATE)))
+            a_rel = float(np.exp(-1.0 / max(1.0, (rel / 1000.0) * SAMPLE_RATE)))
+            e_att = signal.lfilter([1.0 - a_att], [1.0, -a_att], linked)
+            e_rel = signal.lfilter([1.0 - a_rel], [1.0, -a_rel], e_att)
+            env = np.maximum(e_att, e_rel)
+            safe_env = np.maximum(env, 1e-12)
+            gain = np.where(env > thresh, (safe_env / thresh) ** (1.0 / ratio - 1.0), 1.0)
+            return band * gain[np.newaxis, :]
+
+        out = _comp(b_lo, 2.0, -4.0, 15.0, 120.0)
+        out += _comp(b_mid, 2.2, -5.0, 10.0, 90.0)
+        out += _comp(b_hi, 2.5, -6.0, 5.0, 60.0)
+        return out.astype(np.float32)
+
+    for arr in (dense, sparse):
+        got = _apply_3band_mbc(arr, ratio_lo=2.0, ratio_mid=2.2, ratio_hi=2.5)
+        ref = _ref_mbc(arr)
+        rms_err = float(np.sqrt(np.mean((got - ref) ** 2)))
+        lufs_err = abs(
+            _measure_integrated_lufs(AudioBuffer(got)) - _measure_integrated_lufs(AudioBuffer(ref))
+        )
+        assert rms_err <= 1e-4
+        assert lufs_err <= 0.05
+
+
+def test_hyper_loud_coarse_split_and_custom_soft_clipper_unmodified(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Built-in hyper-loud soft_clipper uses coarse inner passes + 4x VHQ final; custom FXStage runs unmodified."""
+    import vibewhl.fx.master as master_mod
+
+    n = 2 * SAMPLE_RATE
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    sig_l = (
+        0.22 * np.sin(2.0 * np.pi * 60.0 * t)
+        + 0.16 * np.sin(2.0 * np.pi * 440.0 * t)
+        + 0.10 * np.sin(2.0 * np.pi * 3200.0 * t)
+    ).astype(np.float32)
+    sig_r = (
+        0.22 * np.sin(2.0 * np.pi * 60.0 * t + 0.4)
+        + 0.16 * np.sin(2.0 * np.pi * 445.0 * t + 0.3)
+        + 0.10 * np.sin(2.0 * np.pi * 3300.0 * t + 0.2)
+    ).astype(np.float32)
+    buf = AudioBuffer(np.vstack([sig_l, sig_r]))
+
+    # 1. Built-in hyper-loud mastering uses coarse (quality != VHQ) inner passes and VHQ final pass
+    clip_calls: list[tuple[int, str]] = []
+    orig_clip = master_mod._oversampled_soft_clip
+
+    def _recording_clip(data: np.ndarray, ceil_db: float, *, oversample: int = 4, quality: str = "VHQ") -> np.ndarray:
+        clip_calls.append((oversample, quality))
+        return orig_clip(data, ceil_db, oversample=oversample, quality=quality)
+
+    monkeypatch.setattr(master_mod, "_oversampled_soft_clip", _recording_clip)
+
+    mastered = master_bus(buf, target_lufs=-7.0, ceiling_dbtp=-1.0, look="balanced")
+    lufs = _measure_integrated_lufs(mastered)
+    tp_8x = measure_true_peak_dbtp(mastered, oversample=8, quality="VHQ")
+
+    assert abs(lufs - (-7.0)) <= 0.15, f"Hyper-loud LUFS drifted: {lufs:.2f}"
+    assert tp_8x <= -1.0, f"Hyper-loud 8x true peak exceeded ceiling: {tp_8x:.2f}"
+    assert any(q != "VHQ" for _, q in clip_calls), "Expected coarse inner soft_clipper calls"
+    assert clip_calls[-1] == (4, "VHQ"), f"Expected final 4x VHQ clipper call, got {clip_calls[-1]}"
+
+    # 2. Custom user-supplied FXStage named 'soft_clipper' must run unmodified (never bypassed by coarse shortcut)
+    clip_calls.clear()
+    custom_calls = 0
+
+    def _custom_clipper(b: AudioBuffer) -> AudioBuffer:
+        nonlocal custom_calls
+        custom_calls += 1
+        return AudioBuffer(np.tanh(b.data).astype(np.float32))
+
+    custom_chain = FXChain().add_stage(_custom_clipper, name="soft_clipper")
+    mastered_custom = master_bus(buf, target_lufs=-7.0, ceiling_dbtp=-1.0, master_chain=custom_chain)
+    assert custom_calls >= 1, "Custom soft_clipper stage was not invoked"
+    assert not clip_calls, "Built-in coarse clipper shortcut should not run for custom FXStage"
+    assert measure_true_peak_dbtp(mastered_custom, oversample=8, quality="VHQ") <= -1.0
+
