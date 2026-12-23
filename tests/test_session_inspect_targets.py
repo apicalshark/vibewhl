@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -11,6 +12,7 @@ import pytest
 from vibewhl.core.buffer import AudioBuffer
 from vibewhl.core.meter import MeterChange, MeterMap
 from vibewhl.core.session import SendRoute, Session
+from vibewhl.core.timeline import NoteEvent
 from vibewhl.fx.chain import FXChain, FXStage, ParallelFX
 from vibewhl.instruments.faust_synths import Synth
 from vibewhl.instruments.wavetable import WavetableSynth
@@ -373,3 +375,55 @@ def test_inspect_json_safe_handles_nan_inf_and_numpy_arrays() -> None:
     # Non-finite stage params must not appear in list_targets()
     fx_targets = [t for t in parsed["targets"] if t["category"] == "fx"]
     assert [t["param"] for t in fx_targets] == ["ok_val"]
+
+
+def test_session_tuning_and_tuning_system_audio_diff_render_and_preview(
+    tmp_path: Path,
+) -> None:
+    tuning = TuningSystem.preset("24-TET")
+    sine_cycle = np.sin(
+        2.0 * np.pi * np.arange(2048, dtype=np.float32) / 2048.0
+    ).astype(np.float32)
+    notes = [
+        NoteEvent(pitch=64, start_beat=0.0, duration_beats=2.0, velocity=110),
+        NoteEvent(pitch=66, start_beat=4.0, duration_beats=2.0, velocity=110),
+    ]
+
+    def _make_engine() -> WavetableSynth:
+        return WavetableSynth(sine_cycle, attack_s=0.005, release_s=0.02)
+
+    sess_12tet = Session(bpm=120.0, bars=2.0, title="12tet")
+    sess_12tet.add_track("tone", instrument=_make_engine(), pattern=notes)
+
+    sess_tuning = Session(bpm=120.0, bars=2.0, tuning=tuning, title="19edo_tuning")
+    sess_tuning.add_track("tone", instrument=_make_engine(), pattern=notes)
+
+    with pytest.warns(DeprecationWarning, match="tuning"):
+        sess_alias = Session(
+            bpm=120.0, bars=2.0, tuning_system=tuning, title="19edo_alias"
+        )
+    sess_alias.add_track("tone", instrument=_make_engine(), pattern=notes)
+
+    assert sess_alias.tuning is tuning
+    assert sess_alias.inspect()["tuning_system"] == sess_tuning.inspect()["tuning_system"]
+
+    b_12tet = sess_12tet.render(tmp_path / "r_12tet")
+    b_tuning = sess_tuning.render(tmp_path / "r_tuning")
+    b_alias = sess_alias.render(tmp_path / "r_alias")
+
+    diff_tuning_vs_12tet = float(np.max(np.abs(b_tuning.mix.data - b_12tet.mix.data)))
+    diff_alias_vs_12tet = float(np.max(np.abs(b_alias.mix.data - b_12tet.mix.data)))
+    assert diff_tuning_vs_12tet > 0.1
+    assert diff_alias_vs_12tet > 0.1
+    assert np.allclose(b_alias.mix.data, b_tuning.mix.data, atol=1e-6)
+
+    p_12tet = sess_12tet.render_preview(bars=(0.0, 1.0))
+    p_tuning = sess_tuning.render_preview(bars=(0.0, 1.0))
+    p_alias = sess_alias.render_preview(bars=(0.0, 1.0))
+
+    preview_diff_tuning = float(np.max(np.abs(p_tuning.audio.data - p_12tet.audio.data)))
+    preview_diff_alias = float(np.max(np.abs(p_alias.audio.data - p_12tet.audio.data)))
+    assert preview_diff_tuning > 0.1
+    assert preview_diff_alias > 0.1
+    assert np.allclose(p_alias.audio.data, p_tuning.audio.data, atol=1e-6)
+
