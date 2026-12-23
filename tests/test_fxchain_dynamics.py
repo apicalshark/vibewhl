@@ -151,9 +151,13 @@ def test_fxchain_clipper_bounds_peaks_and_oversampling_reduces_aliasing() -> Non
     with pytest.raises(ValueError, match="oversample"):
         soft_clipper(buf, oversample=3)
     with pytest.raises(ValueError, match="oversample"):
-        FXChain().clipper(oversample=8)
-    with pytest.raises(TypeError, match="oversample"):
+        FXChain().clipper(oversample=16)
+    with pytest.raises(ValueError, match="oversample"):
         soft_clipper(buf, oversample=True)  # type: ignore[arg-type]
+    # 8x oversampling is now supported via validate_oversample
+    out_os8 = FXChain().clipper(ceiling_db=-1.0, drive_db=6.0, oversample=8).process(buf)
+    assert out_os8.shape == buf.shape
+    assert np.all(np.isfinite(out_os8.data))
 
 
 @pytest.mark.parametrize(

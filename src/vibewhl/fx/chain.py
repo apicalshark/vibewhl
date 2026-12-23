@@ -41,6 +41,7 @@ from vibewhl.core.catalog import Param
 from vibewhl.fx import effects as _ext_fx
 from vibewhl.fx import racks as _racks
 from vibewhl.fx._pedalboard import run_pedalboard
+from vibewhl.fx.oversample import oversampled_process, validate_oversample
 from vibewhl.fx.reverb import (
     analog_saturate,
     convolve_reverb,
@@ -51,17 +52,14 @@ from vibewhl.fx.reverb import (
 )
 from vibewhl.fx.validation import (
     MAX_GAIN_DB,
-    MAX_OVERSAMPLE,
     MAX_THRESHOLD_DB,
     MIN_GAIN_DB,
-    MIN_OVERSAMPLE,
     MIN_THRESHOLD_DB,
     validate_bpm,
     validate_db,
     validate_drive_db,
     validate_finite,
     validate_hz,
-    validate_int_range,
     validate_non_negative,
     validate_positive,
     validate_range,
@@ -1617,7 +1615,7 @@ class FXChain:
         self,
         ceiling_db: float = -1.0,
         drive_db: float = 0.0,
-        oversample: int = 2,
+        oversample: int = 4,
         mix: float = 1.0,
     ) -> FXChain:
         """Oversampled tanh soft clipper backed by :func:`vibewhl.fx.effects.soft_clipper`."""
@@ -1770,9 +1768,22 @@ class FXChain:
             float, Param(unit="dB", description="Input drive gain into hyperbolic tangent waveshaper")
         ] = 12.0,
     ) -> FXChain:
-        """Apply Pedalboard tanh waveshaping distortion."""
+        """Apply oversampled tanh waveshaping distortion."""
         drive_db = validate_drive_db("drive_db", drive_db)
-        return self.add_plugin(Distortion(drive_db=drive_db))
+        lin_gain = float(10.0 ** (drive_db / 20.0))
+        os_factor = 8 if drive_db > 15.0 else 4
+
+        def _process_distortion(buf: AudioBuffer) -> AudioBuffer:
+            if buf.num_samples == 0:
+                return AudioBuffer.silence(0)
+            wet = oversampled_process(
+                buf.data.astype(np.float64),
+                lambda sig: np.tanh(sig * lin_gain),
+                oversample=os_factor,
+            )
+            return AudioBuffer(wet.astype(np.float32))
+
+        return self.add_stage(_process_distortion, name="distortion")
 
     def gain(
         self,
@@ -2789,8 +2800,15 @@ class FXChain:
         drive_db: Annotated[float, Param(unit="dB", description="Per-band saturation drive")] = 6.0,
         mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix")] = 1.0,
         oversample: Annotated[
-            int, Param(min=1, max=4, choices=(1, 2, 4), unit="x", description="Oversampling factor (1, 2, or 4)")
-        ] = 2,
+            int,
+            Param(
+                min=1,
+                max=8,
+                choices=(1, 2, 4, 8),
+                unit="x",
+                description="Oversampling factor (1, 2, 4, or 8)",
+            ),
+        ] = 4,
         auto_gain: bool = True,
     ) -> FXChain:
         """4-band Linkwitz-Riley crossover saturator with soxr oversampling."""
@@ -2800,9 +2818,7 @@ class FXChain:
         )
 
         drive_db = validate_drive_db("drive_db", drive_db)
-        oversample = validate_int_range(
-            "oversample", oversample, min_value=MIN_OVERSAMPLE, max_value=MAX_OVERSAMPLE
-        )
+        oversample = validate_oversample(oversample)
         mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
         validate_multiband_saturator_params(
             crossover_hz=crossover_hz, style=style, oversample=oversample
@@ -4285,7 +4301,7 @@ _BUILTIN_STAGE_SPECS: tuple[dict[str, Any], ...] = (
     {'name': 'transient_shaper', 'defaults': {'attack': 0.35, 'sustain': 0.0, 'ceiling_db': None}, 'param_ranges': {'attack': (-1.0, 1.0), 'sustain': (-1.0, 1.0), 'ceiling_db': (-24.0, 0.0)}, 'category': 'dynamics', 'tags': ('transient', 'attack', 'sustain'), 'description': 'Level-independent differential-envelope transient shaper.'},
     {'name': 'console_strip', 'defaults': {'hpf_hz': 20.0, 'lpf_hz': 20000.0, 'low_db': 0.0, 'low_mid_db': 0.0, 'high_mid_db': 0.0, 'high_db': 0.0, 'low_hz': 80.0, 'low_mid_hz': 250.0, 'high_mid_hz': 2500.0, 'high_hz': 10000.0, 'low_mid_q': 0.9, 'high_mid_q': 1.1, 'threshold_db': -18.0, 'ratio': 2.0, 'attack_ms': 10.0, 'release_ms': 100.0, 'knee_db': 6.0, 'makeup_db': 0.0, 'warmth': 0.0, 'mix': 1.0}, 'param_ranges': {'hpf_hz': (20.0, 2000.0), 'lpf_hz': (1000.0, 20000.0), 'low_db': (-18.0, 18.0), 'low_mid_db': (-18.0, 18.0), 'high_mid_db': (-18.0, 18.0), 'high_db': (-18.0, 18.0), 'threshold_db': (-60.0, 0.0), 'ratio': (1.0, 20.0), 'attack_ms': (0.1, 200.0), 'release_ms': (10.0, 2000.0), 'knee_db': (0.0, 24.0), 'makeup_db': (-12.0, 24.0), 'warmth': (-1.0, 1.0), 'mix': (0.0, 1.0)}, 'param_aliases': {'hpf': 'hpf_hz', 'lpf': 'lpf_hz', 'threshold': 'threshold_db', 'ratio': 'ratio'}, 'category': 'channel-strip', 'tags': ('console', 'eq', 'compressor', 'warmth'), 'description': 'Clean-room SSL/Harrison-style channel/bus strip.', 'has_internal_mix': True},
     {'name': 'optical_leveler', 'defaults': {'threshold_db': -18.0, 'ratio': 3.0, 'attack_ms': 10.0, 'release_ms': 120.0, 'slow_release_ms': 1500.0, 'makeup_db': 0.0, 'mode': 'compress', 'mix': 1.0, 'harmonics': 0.15}, 'param_ranges': {'threshold_db': (-60.0, 0.0), 'ratio': (1.0, 20.0), 'attack_ms': (1.0, 100.0), 'release_ms': (20.0, 1000.0), 'slow_release_ms': (200.0, 5000.0), 'makeup_db': (-12.0, 24.0), 'mix': (0.0, 1.0), 'harmonics': (0.0, 1.0)}, 'param_aliases': {'threshold': 'threshold_db', 'attack': 'attack_ms', 'release': 'release_ms'}, 'category': 'dynamics', 'tags': ('compressor', 'limiter', 'optical', 'program-dependent'), 'description': 'Program-dependent LA-2A-style optical leveler.', 'has_internal_mix': True},
-    {'name': 'multiband_saturator', 'defaults': {'crossover_hz': (120.0, 800.0, 4000.0), 'style': 'tube', 'drive_db': 6.0, 'mix': 1.0, 'oversample': 2, 'auto_gain': True}, 'param_ranges': {'drive_db': (0.0, 36.0), 'mix': (0.0, 1.0), 'oversample': (1.0, 4.0)}, 'param_aliases': {'drive': 'drive_db', 'mode': 'style'}, 'category': 'distortion', 'tags': ('multiband', 'saturation', 'crossover', 'oversampling'), 'description': '4-band Linkwitz-Riley crossover saturator with soxr oversampling.', 'has_internal_mix': True},
+    {'name': 'multiband_saturator', 'defaults': {'crossover_hz': (120.0, 800.0, 4000.0), 'style': 'tube', 'drive_db': 6.0, 'mix': 1.0, 'oversample': 4, 'auto_gain': True}, 'param_ranges': {'drive_db': (0.0, 36.0), 'mix': (0.0, 1.0), 'oversample': (1.0, 8.0)}, 'param_aliases': {'drive': 'drive_db', 'mode': 'style'}, 'category': 'distortion', 'tags': ('multiband', 'saturation', 'crossover', 'oversampling'), 'description': '4-band Linkwitz-Riley crossover saturator with soxr oversampling.', 'has_internal_mix': True},
     {'name': 'shimmer_reverb', 'defaults': {'preset': 'shimmer', 'wet': 0.35, 'dry': 1.0, 'rt60_sec': 4.0, 'shift_semitones': 12.0, 'feedback': 0.55, 'hp_hz': 180.0, 'lp_hz': 8500.0}, 'param_ranges': {'wet': (0.0, 2.0), 'dry': (0.0, 2.0), 'rt60_sec': (0.5, 20.0), 'shift_semitones': (-24.0, 24.0), 'feedback': (0.0, 0.95), 'hp_hz': (20.0, 10000.0), 'lp_hz': (200.0, 22000.0)}, 'param_aliases': {'wet': 'wet', 'dry': 'dry', 'rt60': 'rt60_sec', 'shift': 'shift_semitones', 'fb': 'feedback'}, 'category': 'reverb', 'tags': ('reverb', 'shimmer', 'supermassive', 'pitch-shifted'), 'description': 'Shimmer / supermassive lush pitch-shifted feedback reverb.'},
     {'name': 'supermassive_reverb', 'defaults': {'preset': 'supermassive', 'wet': 0.35, 'dry': 1.0, 'rt60_sec': 8.0, 'shift_semitones': 12.0, 'feedback': 0.55, 'hp_hz': 180.0, 'lp_hz': 8500.0}, 'param_ranges': {'wet': (0.0, 2.0), 'dry': (0.0, 2.0), 'rt60_sec': (0.5, 30.0), 'shift_semitones': (-24.0, 24.0), 'feedback': (0.0, 0.95), 'hp_hz': (20.0, 10000.0), 'lp_hz': (200.0, 22000.0)}, 'param_aliases': {'wet': 'wet', 'dry': 'dry', 'rt60': 'rt60_sec', 'shift': 'shift_semitones', 'fb': 'feedback'}, 'category': 'reverb', 'tags': ('reverb', 'supermassive', 'shimmer'), 'description': 'Supermassive wall-of-sound shimmer reverb.'},
     {'name': 'future_bass_wobble', 'defaults': {'q': 1.1, 'hop': 64}, 'param_ranges': {'q': (0.2, 20.0), 'hop': (16.0, 1024.0)}, 'category': 'filter', 'tags': ('filter', 'wobble', 'lfo', 'future-bass'), 'description': 'Tempo-synced future-bass LFO lowpass wobble filter.'},

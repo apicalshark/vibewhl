@@ -26,7 +26,7 @@ def validate_multiband_saturator_params(
     *,
     crossover_hz: Sequence[float] = (120.0, 800.0, 4000.0),
     style: str = "tube",
-    oversample: int = 2,
+    oversample: int = 4,
 ) -> tuple[list[float], str]:
     """Validate ``multiband_saturator`` crossover frequencies, style, and oversample factor."""
     style_key = str(style).strip().lower()
@@ -105,20 +105,15 @@ def _saturate_curve(x: np.ndarray, style: str) -> np.ndarray:
         # Symmetric soft magnetic compression with gentle head saturation.
         return np.tanh(x * 0.95) * (1.0 / 0.95)
     if style == "transistor":
-        # Harder asymmetric clipping diode-like knee, normalized to unit slope at 0
-        # (raw slope was 1.25*1.4 = 1.75, boosting near-zero-crossing hiss relative to peaks).
+        # Harder asymmetric clipping diode-like knee with C-infinity zero-crossing blend,
+        # normalized to avoid boosting near-zero-crossing hiss relative to peaks.
         y = 1.25 * x
-        y = np.where(y >= 0.0, np.tanh(y * 1.4), np.tanh(y * 0.9) * 0.92)
-        return y / 1.75
+        w = 0.5 * (1.0 + np.tanh(y * 1.5))
+        return (w * np.tanh(y * 1.4) + (1.0 - w) * (np.tanh(y * 0.9) * 0.92)) / 1.75
     if style == "fuzz":
-        heavy = np.tanh(x * 4.0)
-        # |h|^0.65 has infinite slope at h=0 (27x gain at x=0.001); blend to a finite
-        # linear knee below |h|=eps with value+derivative matched at eps.
-        p_exp = 0.65
-        eps = 0.05
-        knee_slope = eps ** (p_exp - 1.0)
-        shaped = np.sign(heavy) * np.abs(heavy) ** p_exp
-        return np.where(np.abs(heavy) < eps, knee_slope * heavy, shaped)
+        # C-infinity heavy odd-harmonic fuzz without piecewise knee discontinuities.
+        t = np.tanh(x * 2.0)
+        return t + 0.25 * (t * t * t)
     raise ValueError(
         f"Unknown multiband_saturator style '{style}'. Valid: tube, tape, transistor, fuzz"
     )
@@ -164,8 +159,15 @@ def multiband_saturator(
     drive_db: Annotated[float, Param(unit="dB", description="Per-band saturation drive")] = 6.0,
     mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix")] = 1.0,
     oversample: Annotated[
-        int, Param(min=1, max=4, choices=(1, 2, 4), unit="x", description="Oversampling factor (1, 2, or 4)")
-    ] = 2,
+        int,
+        Param(
+            min=1,
+            max=8,
+            choices=(1, 2, 4, 8),
+            unit="x",
+            description="Oversampling factor (1, 2, 4, or 8)",
+        ),
+    ] = 4,
     auto_gain: bool = True,
 ) -> AudioBuffer:
     """Four-band Linkwitz-Riley crossover saturator with soxr oversampling.

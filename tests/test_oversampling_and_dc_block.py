@@ -7,10 +7,11 @@ import pytest
 from scipy.signal.windows import blackmanharris
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.fx.amp_cab import guitar_amp
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.console import console_strip
 from vibewhl.fx.dynamics import optical_leveler
-from vibewhl.fx.effects import slew_distortion, waveshaper
+from vibewhl.fx.effects import slew_distortion, soft_clipper, tape_delay, waveshaper
 from vibewhl.fx.master import MasterLook, _apply_master_look
 from vibewhl.fx.oversample import oversampled_process, validate_oversample
 from vibewhl.fx.reverb import analog_saturate
@@ -156,6 +157,48 @@ class TestAliasingSuppression:
         assert a1 - a4 >= 10.0, f"slew_distortion 4x vs 1x reduction too small: {a1 - a4:.2f} dB"
         assert a1 > a2 > a4 > a8
 
+    @pytest.mark.parametrize(
+        ("name", "fn"),
+        [
+            ("fxchain_distortion_12db", lambda b: FXChain().distortion(drive_db=12.0).process(b)),
+            ("fxchain_distortion_24db", lambda b: FXChain().distortion(drive_db=24.0).process(b)),
+            ("slew_distortion_default", lambda b: slew_distortion(b)),
+            ("guitar_amp_modern_high_gain", lambda b: guitar_amp(b, model="modern_high_gain")),
+            ("guitar_amp_british_crunch", lambda b: guitar_amp(b, model="british_crunch")),
+            ("guitar_amp_bass_tube", lambda b: guitar_amp(b, model="bass_tube")),
+            ("multiband_saturator_transistor", lambda b: multiband_saturator(b, style="transistor")),
+            ("multiband_saturator_fuzz", lambda b: multiband_saturator(b, style="fuzz")),
+            ("waveshaper_tanh_default", lambda b: waveshaper(b, drive=0.5, mode="tanh")),
+            ("waveshaper_hard_default", lambda b: waveshaper(b, drive=0.5, mode="hard")),
+            ("waveshaper_asym_default", lambda b: waveshaper(b, drive=0.5, mode="asym")),
+            ("waveshaper_tanh_high_drive", lambda b: waveshaper(b, drive=6.0, mode="tanh")),
+            ("waveshaper_hard_high_drive", lambda b: waveshaper(b, drive=6.0, mode="hard")),
+            ("soft_clipper_default", lambda b: soft_clipper(b)),
+            ("soft_clipper_12db", lambda b: soft_clipper(b, drive_db=12.0)),
+        ],
+    )
+    def test_all_seven_nonlinear_fx_below_minus_70_dbc(self, name: str, fn) -> None:
+        src = _sine(5000.0, 1.0, db_fs=-3.0)
+        out = fn(src)
+        alias_dbc = _total_aliasing_dbc(out, 5000.0)
+        assert alias_dbc < -70.0, f"{name}: aliasing {alias_dbc:.2f} dBc >= -70.0 dBc"
+
+    def test_tape_delay_4x_oversampling_below_minus_70_dbc(self) -> None:
+        src = _sine(5000.0, 1.5, db_fs=-3.0)
+        out = tape_delay(
+            src,
+            delay_seconds=0.05,
+            feedback=0.45,
+            wow=0.0,
+            flutter=0.0,
+            saturation=1.0,
+            mix=1.0,
+        )
+        # Measure settled steady-state region after echo feedback builds up.
+        settled = AudioBuffer(out.data[:, SAMPLE_RATE // 2 :])
+        alias_dbc = _total_aliasing_dbc(settled, 5000.0)
+        assert alias_dbc < -70.0, f"tape_delay saturation=1.0: aliasing {alias_dbc:.2f} dBc >= -70.0 dBc"
+
 
 class TestSubBassPhaseAlignmentAndDCBlock:
     """20 Hz small-signal dry/wet blend phase & gain alignment and DC offset removal."""
@@ -275,8 +318,13 @@ class TestEdgeTransientsSilenceAndValidation:
 
         for out in (
             waveshaper(silent, mode="tanh"),
+            waveshaper(silent, mode="hard"),
             waveshaper(silent, mode="asym"),
             slew_distortion(silent),
+            soft_clipper(silent),
+            guitar_amp(silent, model="modern_high_gain"),
+            tape_delay(silent, saturation=1.0),
+            FXChain().distortion(drive_db=18.0).process(silent),
             analog_saturate(silent),
             console_strip(silent, warmth=0.5),
             optical_leveler(silent, harmonics=0.5),
@@ -284,6 +332,45 @@ class TestEdgeTransientsSilenceAndValidation:
             multiband_saturator(silent),
         ):
             assert np.all(out.data == 0.0)
+
+    def test_edge_jump_ratios_and_post_burst_dc_decay_all_seven_fx(self) -> None:
+        # 1. Edge-jump ratio on a continuous 1 kHz sine should remain near 1.0 (no boundary clicks).
+        src = _sine(1000.0, 0.25, db_fs=-3.0)
+        for name, out in (
+            ("fxchain_distortion", FXChain().distortion(drive_db=12.0).process(src)),
+            ("soft_clipper", soft_clipper(src, drive_db=6.0)),
+            ("waveshaper_hard", waveshaper(src, drive=0.5, mode="hard")),
+            ("waveshaper_asym", waveshaper(src, drive=0.5, mode="asym")),
+            ("slew_distortion", slew_distortion(src)),
+            ("guitar_amp", guitar_amp(src, model="modern_high_gain")),
+            ("multiband_saturator", multiband_saturator(src, style="transistor")),
+            ("tape_delay", tape_delay(src, delay_seconds=0.05, saturation=1.0)),
+        ):
+            diffs = np.abs(np.diff(out.data[0].astype(np.float64)))
+            interior = float(np.max(diffs[64:-64]))
+            tail_edge = float(np.max(diffs[-16:]))
+            ratio = tail_edge / max(interior, 1e-12)
+            assert ratio < 1.25, f"{name}: boundary jump ratio {ratio:.3f} >= 1.25"
+
+        # 2. Post-burst silent tail must decay without lingering DC offset.
+        burst_len = SAMPLE_RATE // 4
+        tail_len = SAMPLE_RATE
+        burst = _sine(440.0, 0.25, db_fs=-3.0).data
+        padded = np.zeros((2, burst_len + tail_len), dtype=np.float32)
+        padded[:, :burst_len] = burst
+        burst_buf = AudioBuffer(padded)
+        for name, out in (
+            ("fxchain_distortion", FXChain().distortion(drive_db=18.0).process(burst_buf)),
+            ("soft_clipper", soft_clipper(burst_buf, drive_db=12.0)),
+            ("waveshaper_asym", waveshaper(burst_buf, drive=1.0, mode="asym")),
+            ("slew_distortion", slew_distortion(burst_buf)),
+            ("guitar_amp", guitar_amp(burst_buf, model="modern_high_gain")),
+            ("multiband_saturator_transistor", multiband_saturator(burst_buf, style="transistor")),
+            ("multiband_saturator_fuzz", multiband_saturator(burst_buf, style="fuzz")),
+            ("tape_delay", tape_delay(burst_buf, delay_seconds=0.05, feedback=0.3, saturation=1.0)),
+        ):
+            tail_dc = abs(float(np.mean(out.data[:, -SAMPLE_RATE // 4 :])))
+            assert tail_dc < 1e-3, f"{name}: post-burst tail DC residue {tail_dc:.6f} >= 1e-3"
 
     def test_short_and_empty_buffers(self) -> None:
         for n in (0, 1, 16):
@@ -311,6 +398,10 @@ class TestEdgeTransientsSilenceAndValidation:
             parallel_saturate(buf, oversample=bad)
         with pytest.raises(ValueError, match="oversample"):
             multiband_saturator(buf, oversample=bad)
+        with pytest.raises(ValueError, match="oversample"):
+            soft_clipper(buf, oversample=bad)
+        with pytest.raises(ValueError, match="oversample"):
+            guitar_amp(buf, oversample=bad)
 
     def test_fxchain_builders_accept_and_forward_oversample(self) -> None:
         src = _sine(5000.0, 0.25, db_fs=-3.0)
@@ -319,6 +410,10 @@ class TestEdgeTransientsSilenceAndValidation:
             .saturate(drive_db=6.0, mix=0.35, oversample=4)
             .waveshaper(drive=0.5, mode="tanh", mix=1.0, oversample=4)
             .slew_distortion(max_slew=0.15, drive=1.5, mix=1.0, oversample=4)
+            .clipper(ceiling_db=-1.0, drive_db=6.0, oversample=4)
+            .distortion(drive_db=12.0)
+            .guitar_amp(model="british_crunch", oversample=4)
+            .tape_delay(delay_seconds=0.05, saturation=0.5)
             .console_strip(ratio=1.0, threshold_db=0.0, warmth=0.5, oversample=4)
             .optical_leveler(harmonics=0.3, oversample=4)
             .multiband_saturator(style="tube", drive_db=6.0, oversample=4)

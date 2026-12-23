@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import numpy as np
-import soxr
 from scipy import signal
+from scipy.special import erf
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
-from vibewhl.fx.oversample import oversampled_process, validate_oversample
+from vibewhl.fx.oversample import (
+    oversample_pad_length,
+    oversampled_process,
+    validate_oversample,
+)
 from vibewhl.fx.validation import validate_bpm, validate_range, validate_time
 
 if TYPE_CHECKING:
@@ -388,6 +393,24 @@ def bass_booster(
     return AudioBuffer(np.clip(out, -4.0, 4.0).astype(np.float32))
 
 
+_INV_SQRT_PI: float = 1.0 / math.sqrt(math.pi)
+
+
+def _smooth_hard_clip(sig: np.ndarray, gain: float) -> np.ndarray:
+    """C-infinity Gaussian-convolved hard clipper with linear core and flat +/-1 ceiling."""
+    k = min(4.2, 36.0 / max(gain, 1.0))
+    u = sig * gain
+    p = u + 1.0
+    m = u - 1.0
+    kp = k * p
+    km = k * m
+    return 0.5 * (
+        p * erf(kp)
+        - m * erf(km)
+        + (np.exp(-kp * kp) - np.exp(-km * km)) * (_INV_SQRT_PI / k)
+    )
+
+
 def waveshaper(
     buf: AudioBuffer,
     *,
@@ -407,16 +430,22 @@ def waveshaper(
     x = buf.data.astype(np.float64)
     g = 1.0 + float(np.clip(drive, 0.0, 2.0)) * 8.0
 
+    # Escalate default 4x oversampling to 8x for high-drive or hard-clipping regimes
+    # so extreme harmonics remain below Nyquist without overriding explicit 1x/2x/8x calls.
+    effective_factor = 8 if (factor == 4 and (drive > 0.75 or mode == "hard")) else factor
+
     def _shape(sig: np.ndarray) -> np.ndarray:
         if mode == "tanh":
             return np.tanh(sig * g) / np.tanh(g)
         if mode == "fold":
             return np.sin(sig * g * np.pi * 0.5)
         if mode == "hard":
-            return np.clip(sig * g, -1.0, 1.0)
-        return np.where(sig >= 0.0, np.tanh(sig * g), np.tanh(sig * g * 0.5) * 0.85)
+            return _smooth_hard_clip(sig, g)
+        u = sig * g
+        w = 0.5 * (1.0 + np.tanh(u * 1.5))
+        return w * np.tanh(u) + (1.0 - w) * (np.tanh(u * 0.5) * 0.85)
 
-    wet = oversampled_process(x, _shape, oversample=factor)
+    wet = oversampled_process(x, _shape, oversample=effective_factor)
     if mode == "asym":
         blended = x * (1.0 - m) + wet * m
         # Asymmetric branches rectify to a DC offset; remove it post-blend (10 Hz one-pole
@@ -427,26 +456,22 @@ def waveshaper(
     return _wet_dry(x, wet, m)
 
 
-def _slew_limit_kernel(x_in, lim_val):
+def _slew_limit_kernel(x_in, lim_val, inv_knee):
     n = x_in.shape[1]
     y = np.empty((2, n), dtype=np.float64)
     for ch in range(2):
         prev = 0.0
         for i in range(n):
             err = x_in[ch, i] - prev
-            if err > lim_val:
-                err = lim_val
-            elif err < -lim_val:
-                err = -lim_val
-            prev = prev + err
+            prev = prev + lim_val * math.tanh(err * inv_knee)
             y[ch, i] = prev
     return y
 
 
-def _slew_limit_run(x: np.ndarray, lim: float) -> np.ndarray:
-    """True slew-rate limiter: y[n] = y[n-1] + clip(x[n]-y[n-1], +/-lim)."""
+def _slew_limit_run(x: np.ndarray, lim: float, knee: float) -> np.ndarray:
+    """Smooth analog slew-rate limiter: y[n] = y[n-1] + lim * tanh((x[n]-y[n-1]) / knee)."""
     kernel = _get_jit_kernel(_slew_limit_kernel)
-    return kernel(np.ascontiguousarray(x, dtype=np.float64), float(lim))
+    return kernel(np.ascontiguousarray(x, dtype=np.float64), float(lim), float(1.0 / knee))
 
 
 def slew_distortion(
@@ -466,10 +491,14 @@ def slew_distortion(
         return AudioBuffer(buf.data.copy())
     x = buf.data.astype(np.float64)
     drv = float(max(0.1, drive))
-    lim_os = float(np.clip(max_slew, 0.002, 2.0)) / float(factor)
+    lim_1x = float(np.clip(max_slew, 0.002, 2.0))
+    lim_os = lim_1x / float(factor)
+    # Fixed amplitude-domain knee (independent of oversampling factor) keeps the
+    # continuous-time ODE smooth and slew-rate invariant across 1x/2x/4x/8x.
+    knee = max(lim_1x, 0.25)
     wet = oversampled_process(
         x,
-        lambda sig: _slew_limit_run(sig * drv, lim_os),
+        lambda sig: _slew_limit_run(sig * drv, lim_os, knee),
         oversample=factor,
     )
     return _wet_dry(x, wet, m)
@@ -1389,9 +1418,6 @@ def future_bass_wobble(
     return AudioBuffer(out.astype(np.float32, copy=False))
 
 
-_VALID_CLIPPER_OVERSAMPLE = (1, 2, 4)
-
-
 def _validate_soft_clipper_params(
     *,
     ceiling_db: float,
@@ -1399,11 +1425,7 @@ def _validate_soft_clipper_params(
     oversample: int,
     mix: float,
 ) -> tuple[float, float, int, float]:
-    if isinstance(oversample, bool) or not isinstance(oversample, (int, np.integer)):
-        raise TypeError(f"soft_clipper oversample must be 1, 2, or 4, got {oversample!r}")
-    os_factor = int(oversample)
-    if os_factor not in _VALID_CLIPPER_OVERSAMPLE:
-        raise ValueError(f"soft_clipper oversample must be 1, 2, or 4, got {oversample!r}")
+    os_factor = validate_oversample(oversample)
     ceil_val = float(ceiling_db)
     drive_val = float(drive_db)
     mix_val = float(mix)
@@ -1417,13 +1439,13 @@ def soft_clipper(
     *,
     ceiling_db: float = -1.0,
     drive_db: float = 0.0,
-    oversample: int = 2,
+    oversample: int = 4,
     mix: float = 1.0,
 ) -> AudioBuffer:
     """Oversampled tanh soft clipper with configurable ceiling, drive, and wet/dry mix.
 
     Supports ``oversample`` factors of ``1`` (un-oversampled), ``2`` (2x ``soxr``),
-    or ``4`` (4x ``soxr``) to suppress harmonic aliasing above Nyquist.
+    ``4`` (4x ``soxr``), or ``8`` (8x ``soxr``) to suppress harmonic aliasing above Nyquist.
     """
     ceil_val, drive_val, os_factor, mix_val = _validate_soft_clipper_params(
         ceiling_db=ceiling_db,
@@ -1437,40 +1459,20 @@ def soft_clipper(
     if m <= 0.0:
         return AudioBuffer(buf.data.copy())
 
+    x = buf.data.astype(np.float64)
     lin_gain = float(10.0 ** (drive_val / 20.0))
-    driven = (buf.data * lin_gain).astype(np.float32)
     ceil_lin = float(10.0 ** (ceil_val / 20.0))
-    inv_ceil = np.float32(1.0 / max(1e-6, ceil_lin))
-    ceil_f32 = np.float32(ceil_lin)
+    inv_ceil = 1.0 / max(1e-6, ceil_lin)
+    effective_os = 8 if (os_factor == 4 and drive_val >= 15.0) else os_factor
 
-    if os_factor > 1:
-        os_frames = soxr.resample(
-            np.ascontiguousarray(driven.T, dtype=np.float32),
-            SAMPLE_RATE,
-            SAMPLE_RATE * os_factor,
-            quality="MQ",
-        )
-        os_frames *= inv_ceil
-        np.tanh(os_frames, out=os_frames)
-        os_frames *= ceil_f32
-        down = soxr.resample(os_frames, SAMPLE_RATE * os_factor, SAMPLE_RATE, quality="MQ")
-        wet_buf = AudioBuffer(np.ascontiguousarray(down.T, dtype=np.float32)).pad_or_trim(
-            buf.num_samples
-        )
-    else:
-        wet_arr = driven.copy()
-        wet_arr *= inv_ceil
-        np.tanh(wet_arr, out=wet_arr)
-        wet_arr *= ceil_f32
-        wet_buf = AudioBuffer(wet_arr)
-
-    if m >= 1.0:
-        return wet_buf
-    blended = (
-        buf.data.astype(np.float32) * np.float32(1.0 - m)
-        + wet_buf.data.astype(np.float32) * np.float32(m)
+    wet = oversampled_process(
+        x * lin_gain,
+        lambda sig: np.tanh(sig * inv_ceil) * ceil_lin,
+        oversample=effective_os,
     )
-    return AudioBuffer(blended.astype(np.float32))
+    if m >= 1.0:
+        return AudioBuffer(wet.astype(np.float32))
+    return _wet_dry(x, wet, m)
 
 
 @dataclass(frozen=True)
@@ -1858,27 +1860,16 @@ def tape_delay(
     f_amt = float(np.clip(flutter, 0.0, 1.0))
     sat = float(np.clip(saturation, 0.0, 1.0))
 
-    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    os_factor = 4
+    fs_os = SAMPLE_RATE * os_factor
     # Dual-LFO wow (~0.55 Hz) + flutter (~6.8 Hz) with subtle stereo tape-head phase offset
     wow_excursion = w_amt * 0.004  # up to +/-4.0 ms
     flutter_excursion = f_amt * 0.00065  # up to +/-0.65 ms
 
-    dly_l = (
-        base_sec
-        + wow_excursion * np.sin(2.0 * np.pi * 0.55 * t)
-        + flutter_excursion * np.sin(2.0 * np.pi * 6.8 * t)
-    ) * SAMPLE_RATE
-    dly_r = (
-        base_sec
-        + wow_excursion * np.sin(2.0 * np.pi * 0.55 * t + 0.45)
-        + flutter_excursion * np.sin(2.0 * np.pi * 6.8 * t + 0.9)
-    ) * SAMPLE_RATE
-    delays = np.maximum(1.0, np.vstack([dly_l, dly_r]))
-
     lp_fc = float(np.clip(lp_hz, 300.0, SAMPLE_RATE * 0.45))
     hp_fc = float(np.clip(hp_hz, 20.0, min(lp_fc * 0.5, 4000.0)))
-    lp_a = float(np.exp(-2.0 * np.pi * lp_fc / SAMPLE_RATE))
-    hp_a = float(np.exp(-2.0 * np.pi * hp_fc / SAMPLE_RATE))
+    lp_a = float(np.exp(-2.0 * np.pi * lp_fc / fs_os))
+    hp_a = float(np.exp(-2.0 * np.pi * hp_fc / fs_os))
 
     sat_drive = 1.0 + sat * 3.5
     # Guarantee unity-or-less small-signal loop gain so high feedback saturates warmly without exploding.
@@ -1886,18 +1877,36 @@ def tape_delay(
     if sat_drive * sat_norm > 1.0:
         sat_norm = 1.0 / sat_drive
 
-    buf_size = int(np.ceil(float(delays.max()))) + 4
+    pad_os = oversample_pad_length(n, os_factor) * os_factor
     kernel = _get_jit_kernel(_tape_delay_kernel)
-    wet = kernel(
-        np.ascontiguousarray(x, dtype=np.float64),
-        np.ascontiguousarray(delays, dtype=np.float64),
-        fb,
-        sat_drive,
-        sat_norm,
-        lp_a,
-        hp_a,
-        buf_size,
-    )
+
+    def _run_tape_delay(up: np.ndarray) -> np.ndarray:
+        n_os = up.shape[1]
+        t_os = (np.arange(n_os, dtype=np.float64) - float(pad_os)) / float(fs_os)
+        dly_l = (
+            base_sec
+            + wow_excursion * np.sin(2.0 * np.pi * 0.55 * t_os)
+            + flutter_excursion * np.sin(2.0 * np.pi * 6.8 * t_os)
+        ) * float(fs_os)
+        dly_r = (
+            base_sec
+            + wow_excursion * np.sin(2.0 * np.pi * 0.55 * t_os + 0.45)
+            + flutter_excursion * np.sin(2.0 * np.pi * 6.8 * t_os + 0.9)
+        ) * float(fs_os)
+        delays = np.maximum(1.0, np.vstack([dly_l, dly_r]))
+        buf_size = int(np.ceil(float(delays.max()))) + 4
+        return kernel(
+            np.ascontiguousarray(up, dtype=np.float64),
+            np.ascontiguousarray(delays, dtype=np.float64),
+            fb,
+            sat_drive,
+            sat_norm,
+            lp_a,
+            hp_a,
+            buf_size,
+        )
+
+    wet = oversampled_process(x, _run_tape_delay, oversample=os_factor)
     return _wet_dry(x, wet, m)
 
 

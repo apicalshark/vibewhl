@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
 import numpy as np
-import soxr
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.fx.oversample import (
+    oversample_pad_length,
+    oversampled_process,
+    validate_oversample,
+)
 
 
 @dataclass(frozen=True)
@@ -171,16 +176,9 @@ def _power_sag_envelope(x: np.ndarray, sag: float) -> np.ndarray:
 
 
 def _asymmetric_triode(x: np.ndarray, drive: float, asymmetry: float) -> np.ndarray:
-    """Asymmetric triode waveshaper generating warm even and odd harmonics."""
-    driven = x * drive
-    bias = asymmetry * 0.35
-    # Asymmetric soft-clip: positive half saturates slightly earlier (grid conduction).
-    pos = np.tanh((driven + bias) * (1.0 + asymmetry))
-    neg = np.tanh((driven + bias) * (1.0 - 0.35 * asymmetry)) / (1.0 - 0.35 * asymmetry)
-    shaped = np.where(driven + bias >= 0.0, pos, neg)
-    # Remove quiescent DC shift at x=0.
-    dc_zero = np.tanh(bias * (1.0 + asymmetry))
-    return shaped - dc_zero
+    """C-infinity asymmetric triode waveshaper generating warm even and odd harmonics."""
+    bias = asymmetry * 0.45
+    return np.tanh(x * drive + bias) - math.tanh(bias)
 
 
 def _amp_nonlinear_stage(
@@ -194,50 +192,51 @@ def _amp_nonlinear_stage(
     """Apply oversampled asymmetric preamp + sag-modulated power-amp saturation."""
     n = x.shape[1]
     fs_os = SAMPLE_RATE * os_factor
-
-    if os_factor > 1:
-        up = soxr.resample(
-            np.ascontiguousarray(x.T, dtype=np.float32),
-            SAMPLE_RATE,
-            fs_os,
-            quality="HQ",
-        ).T.astype(np.float64)
-        n_os = up.shape[1]
-        # Linearly upsample the smooth slow sag envelope to match oversampled length.
-        t_src = np.linspace(0.0, 1.0, n, dtype=np.float64)
-        t_dst = np.linspace(0.0, 1.0, n_os, dtype=np.float64)
-        rail = np.interp(t_dst, t_src, supply_env)[np.newaxis, :]
-    else:
-        up = x.astype(np.float64, copy=True)
-        rail = supply_env[np.newaxis, :]
+    pad = oversample_pad_length(n, os_factor)
+    env_work = np.pad(supply_env, (pad, pad), mode="reflect") if pad else supply_env
 
     dc_sos = signal.butter(1, 18.0, btype="highpass", fs=fs_os, output="sos")
+    couple_sos = (
+        signal.butter(1, 110.0, btype="highpass", fs=fs_os, output="sos")
+        if voicing.cascaded_stages >= 2
+        else None
+    )
+    miller_sos = (
+        signal.butter(2, 18000.0, btype="lowpass", fs=fs_os, output="sos")
+        if os_factor > 1
+        else None
+    )
 
-    # Stage 1: Preamp triode stage(s)
-    y = _asymmetric_triode(up, pre_drive, voicing.asymmetry)
-    y = signal.sosfilt(dc_sos, y, axis=1)
-    if voicing.cascaded_stages >= 2:
-        # Interstage coupling filter + second triode gain stage for modern high gain.
-        couple_sos = signal.butter(1, 110.0, btype="highpass", fs=fs_os, output="sos")
-        y = signal.sosfilt(couple_sos, y, axis=1)
-        y = _asymmetric_triode(y, 1.0 + 0.35 * np.sqrt(pre_drive), voicing.asymmetry * 0.8)
+    def _process(up: np.ndarray) -> np.ndarray:
+        n_os = up.shape[1]
+        if n_os == env_work.size:
+            rail = env_work[np.newaxis, :]
+        else:
+            t_src = np.linspace(0.0, 1.0, env_work.size, dtype=np.float64)
+            t_dst = np.linspace(0.0, 1.0, n_os, dtype=np.float64)
+            rail = np.interp(t_dst, t_src, env_work)[np.newaxis, :]
+
+        # Stage 1: Preamp triode stage(s)
+        y = _asymmetric_triode(up, pre_drive, voicing.asymmetry)
         y = signal.sosfilt(dc_sos, y, axis=1)
+        if couple_sos is not None:
+            # Interstage coupling filter + Miller capacitance lowpass + second triode stage.
+            y = signal.sosfilt(couple_sos, y, axis=1)
+            if miller_sos is not None:
+                y = signal.sosfilt(miller_sos, y, axis=1)
+            y = _asymmetric_triode(
+                y, 1.0 + 0.35 * math.sqrt(pre_drive), voicing.asymmetry * 0.8
+            )
+            y = signal.sosfilt(dc_sos, y, axis=1)
 
-    # Stage 2: Push-pull power amp with dynamic power-supply sag
-    power_in = y * voicing.power_drive
-    y = rail * np.tanh(power_in / rail)
+        if miller_sos is not None:
+            y = signal.sosfilt(miller_sos, y, axis=1)
 
-    if os_factor > 1:
-        down = soxr.resample(
-            np.ascontiguousarray(y.T, dtype=np.float32),
-            fs_os,
-            SAMPLE_RATE,
-            quality="HQ",
-        ).T.astype(np.float64)
-        if down.shape[1] < n:
-            down = np.pad(down, ((0, 0), (0, n - down.shape[1])))
-        return down[:, :n]
-    return y
+        # Stage 2: Push-pull power amp with dynamic power-supply sag
+        power_in = y * voicing.power_drive
+        return rail * np.tanh(power_in / rail)
+
+    return oversampled_process(x, _process, oversample=os_factor)
 
 
 def guitar_amp(
@@ -269,6 +268,7 @@ def guitar_amp(
         mix: Dry/wet blend in `0.0..1.0`.
         oversample: Oversampling factor around nonlinear waveshaping (default `4`).
     """
+    os_factor = validate_oversample(oversample)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
 
@@ -295,16 +295,18 @@ def guitar_amp(
     sag_amt = float(np.clip(sag, 0.0, 1.0))
     supply_env = _power_sag_envelope(conditioned, sag_amt)
 
-    # 3. 4x oversampled asymmetric preamp + sag-modulated power-amp saturation
+    # 3. Oversampled asymmetric preamp + sag-modulated power-amp saturation
     g = float(np.clip(gain, 0.0, 1.0))
     pre_drive = voicing.pre_drive_min + (voicing.pre_drive_max - voicing.pre_drive_min) * (g**1.5)
-    os_factor = int(max(1, min(8, oversample)))
+    effective_os = (
+        8 if (os_factor == 4 and (voicing.cascaded_stages >= 2 or pre_drive > 5.0)) else os_factor
+    )
     wet = _amp_nonlinear_stage(
         conditioned,
         supply_env,
         voicing=voicing,
         pre_drive=pre_drive,
-        os_factor=os_factor,
+        os_factor=effective_os,
     )
 
     # 4. 3-band amp tone stack + presence + gentle power-transformer HF rolloff
