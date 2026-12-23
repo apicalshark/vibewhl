@@ -632,12 +632,14 @@ class AudioBuffer:
 
         from scipy import signal
 
+        from vibewhl.core.dsp import safe_sosfilt
+
         fc = float(np.clip(mono_below_hz, 20.0, SAMPLE_RATE * 0.45))
         x = self._data.astype(np.float64)
         sos_lp = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
         sos_hp = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
-        low = signal.sosfilt(sos_lp, signal.sosfilt(sos_lp, x, axis=1), axis=1)
-        high = signal.sosfilt(sos_hp, signal.sosfilt(sos_hp, x, axis=1), axis=1)
+        low = safe_sosfilt(np.vstack((sos_lp, sos_lp)), x, axis=1)
+        high = safe_sosfilt(np.vstack((sos_hp, sos_hp)), x, axis=1)
 
         low_mid = 0.5 * (low[0] + low[1])
         low_mono = np.vstack([low_mid, low_mid])

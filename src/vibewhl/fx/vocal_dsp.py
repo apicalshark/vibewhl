@@ -8,6 +8,7 @@ import numpy as np
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.dsp import safe_sosfilt
 from vibewhl.theory.harmony import SCALES, pitch_class
 
 
@@ -170,8 +171,8 @@ def vocoder(
         if hi_k <= lo_k * 1.01:
             hi_k = min(SAMPLE_RATE * 0.48, lo_k * 1.05)
         sos = signal.butter(2, [lo_k, hi_k], btype="bandpass", fs=SAMPLE_RATE, output="sos")
-        m_band = signal.sosfilt(sos, mod, axis=1)
-        c_band = signal.sosfilt(sos, car, axis=1)
+        m_band = safe_sosfilt(sos, mod, axis=1)
+        c_band = safe_sosfilt(sos, car, axis=1)
         env = _attack_release_envelope(np.abs(m_band), attack_ms, release_ms)
         mod_envs.append(env)
         car_bands.append(c_band)

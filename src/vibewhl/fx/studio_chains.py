@@ -14,6 +14,7 @@ from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
+from vibewhl.core.dsp import safe_sosfilt
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.console import console_strip
 from vibewhl.fx.effects import note_value_to_seconds
@@ -82,8 +83,8 @@ def transient_shaper(
     # their ratio is scale-invariant across the full working dynamic range.
     sos_fast = signal.butter(1, 40.0, btype="lowpass", fs=SAMPLE_RATE, output="sos")
     sos_slow = signal.butter(1, 4.5, btype="lowpass", fs=SAMPLE_RATE, output="sos")
-    env_fast = signal.sosfilt(sos_fast, mono_abs)
-    env_slow = signal.sosfilt(sos_slow, mono_abs)
+    env_fast = safe_sosfilt(sos_fast, mono_abs)
+    env_slow = safe_sosfilt(sos_slow, mono_abs)
 
     # Scale-relative epsilon preserves exact level independence at -36 dBFS.
     peak_level = float(np.max(mono_abs)) if mono_abs.size else 0.0
@@ -144,7 +145,7 @@ def ducked_dark_echo(
     # Level-normalized: duck depth is relative to program RMS, not an absolute threshold
     # (the old fixed x4 gain barely ducked quiet sources).
     env_sig = 0.5 * (np.abs(buf.data[0].astype(np.float64)) + np.abs(buf.data[1].astype(np.float64)))
-    dry_env = signal.sosfilt(
+    dry_env = safe_sosfilt(
         signal.butter(1, 12.0, btype="lowpass", fs=SAMPLE_RATE, output="sos"),
         env_sig,
     )

@@ -10,6 +10,7 @@ from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
+from vibewhl.core.dsp import safe_sosfilt
 from vibewhl.fx.oversample import oversampled_process, validate_oversample
 from vibewhl.fx.validation import (
     validate_drive_db,
@@ -74,10 +75,10 @@ def _split_lr4(data: np.ndarray, crossover_hz: Sequence[float]) -> list[np.ndarr
         raise ValueError(f"crossover_hz must be strictly ascending in 20 Hz..Nyquist, got {freqs}")
 
     def _lp(x: np.ndarray, fc: float) -> np.ndarray:
-        return signal.sosfilt(_lr_sos(fc, high=False), x, axis=1)
+        return safe_sosfilt(_lr_sos(fc, high=False), x, axis=1)
 
     def _hp(x: np.ndarray, fc: float) -> np.ndarray:
-        return signal.sosfilt(_lr_sos(fc, high=True), x, axis=1)
+        return safe_sosfilt(_lr_sos(fc, high=True), x, axis=1)
 
     bone = _lp(data, freqs[0])
     rest1 = _hp(data, freqs[0])
@@ -90,8 +91,8 @@ def _split_lr4(data: np.ndarray, crossover_hz: Sequence[float]) -> list[np.ndarr
     # LR4(lp) + LR4(hp) for branches that skipped higher splits.
     ap1 = _lr_allpass_sos(freqs[1])
     ap2 = _lr_allpass_sos(freqs[2])
-    bone = signal.sosfilt(np.vstack((ap1, ap2)), bone, axis=1)
-    btwo = signal.sosfilt(ap2, btwo, axis=1)
+    bone = safe_sosfilt(np.vstack((ap1, ap2)), bone, axis=1)
+    btwo = safe_sosfilt(ap2, btwo, axis=1)
     return [bone, btwo, bthree, bfour]
 
 
@@ -221,7 +222,7 @@ def multiband_saturator(
     # carrying the burst's DC forever. (filtfilt was tried and rejected: its short
     # default padding rings badly on a 10 Hz highpass at buffer edges.)
     sos_hp = signal.butter(1, 10.0, btype="highpass", fs=SAMPLE_RATE, output="sos")
-    wet = signal.sosfilt(sos_hp, wet, axis=1)
+    wet = safe_sosfilt(sos_hp, wet, axis=1)
     wet = wet - np.clip(np.mean(wet, axis=1, keepdims=True), -5e-4, 5e-4)
     m = float(np.clip(mix, 0.0, 1.0))
     out = (1.0 - m) * dry_aligned + m * wet
