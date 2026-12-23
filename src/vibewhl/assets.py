@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
-import httpx
 from platformdirs import user_data_dir
 
 from vibewhl.core._suggestions import format_unknown_name_error
@@ -852,6 +851,9 @@ def _download_atomic(
     mirrors: tuple[str, ...] = (),
     timeout: float = 120.0,
 ) -> tuple[Path, str]:
+    import httpx
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
     candidates = (url, *mirrors)
     for candidate in candidates:
         _validate_https_url(candidate)
