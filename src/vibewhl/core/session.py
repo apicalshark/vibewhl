@@ -18,6 +18,7 @@ import shutil
 import stat
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
@@ -75,12 +76,15 @@ from vibewhl.core.playlist import (
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.fx.chain import _PARAM_ALIASES, FXChain, FXStage, ParallelFX
 from vibewhl.fx.master import (
+    _master_bus_with_true_peak,
     _measure_integrated_lufs,
     master_bus,
     measure_true_peak_dbtp,
     resolve_master_look,
 )
 from vibewhl.fx.routing import sidechain_duck
+
+_DEFAULT_MASTER_BUS = master_bus
 
 if TYPE_CHECKING:
     from vibewhl.instruments._tuning import TuningProtocol
@@ -4801,17 +4805,27 @@ class Session:
             tl, total, bus_order=bus_order, mod_entries=mod_entries
         )
 
-        # 5b. Iterative LUFS & 4x True-Peak Mastering
-        mix_mastered = master_bus(
-            mix_raw,
-            target_lufs=target_lufs,
-            ceiling_dbtp=ceiling_dbtp,
-            look=resolved_look,
-        )
+        # 5b. Iterative LUFS & 8x True-Peak Mastering
+        master_true_peak: float | None = None
+        if master_bus is _DEFAULT_MASTER_BUS:
+            mix_mastered, master_true_peak = _master_bus_with_true_peak(
+                mix_raw,
+                target_lufs=target_lufs,
+                ceiling_dbtp=ceiling_dbtp,
+                look=resolved_look,
+            )
+        else:
+            mix_mastered = master_bus(
+                mix_raw,
+                target_lufs=target_lufs,
+                ceiling_dbtp=ceiling_dbtp,
+                look=resolved_look,
+            )
         effective_post = (
             post_master_fx if post_master_fx is not None else self.post_master_fx
         )
         if effective_post is not None:
+            master_true_peak = None
             mix_mastered = effective_post.process(
                 mix_mastered, timeline=tl
             ).pad_or_trim(total)
@@ -4835,12 +4849,9 @@ class Session:
                     if tail_start < total:
                         mix_mastered.data[:, tail_start:] = 0.0
 
-        # Stage track stems, optional bus stems, and mix.wav together after
-        # mastering and post-master checks succeed, keeping backups until all
-        # outputs are published.
-        report_obj: AudioAnalysisReport | None = (
-            analyze_audio(mix_mastered) if write_report else None
-        )
+        # Stage track stems, optional bus stems, mix.wav, optional mix.m4a, and
+        # optional report.json concurrently after mastering and post-master
+        # checks succeed, keeping backups until all outputs are published.
         out_root.mkdir(parents=True, exist_ok=True)
         bus_stems_dir: Path | None = out_root / "bus_stems" if save_bus_stems else None
         final_mix_path = out_root / "mix.wav"
@@ -4848,19 +4859,29 @@ class Session:
         final_report_path: Path | None = (
             out_root / "report.json" if write_report else None
         )
-        report_diff_obj: ReportDiff | None = None
-        final_report_diff_path: Path | None = None
-        if report_obj is not None and final_report_path is not None and final_report_path.exists():
+        prev_report_data: dict[str, Any] | None = None
+        if final_report_path is not None and final_report_path.exists():
             try:
-                prev_report_data = json.loads(
+                loaded_prev = json.loads(
                     final_report_path.read_text(encoding="utf-8")
                 )
-                if isinstance(prev_report_data, dict):
-                    report_diff_obj = compare_reports(prev_report_data, report_obj)
-                    final_report_diff_path = out_root / "report_diff.json"
-            except (OSError, json.JSONDecodeError, ValueError, TypeError, KeyError):
-                report_diff_obj = None
-                final_report_diff_path = None
+                if isinstance(loaded_prev, dict):
+                    prev_report_data = loaded_prev
+            except (OSError, json.JSONDecodeError, ValueError, TypeError):
+                prev_report_data = None
+
+        # Mark mix_mastered read-only (zero-copy) so concurrent exporters share
+        # any cached (N, 2) transpose safely.
+        mix_mastered = mix_mastered.as_readonly()
+        m4a_trim_db: float | None = (
+            compute_m4a_peak_trim_db(mix_mastered, m4a_max_peak_dbfs)
+            if final_m4a_path is not None
+            else None
+        )
+        report_obj: AudioAnalysisReport | None = None
+        report_diff_obj: ReportDiff | None = None
+        final_report_diff_path: Path | None = None
+
         with tempfile.TemporaryDirectory(
             prefix=".render-stage-", dir=out_root
         ) as staging_root:
@@ -4868,15 +4889,18 @@ class Session:
             staged_stems_dir = stage_path / "stems"
             staged_stems_dir.mkdir()
             stem_filenames = _safe_stem_filename_map(list(rendered_stems), "stem-")
-            for s_name, stem in rendered_stems.items():
-                stem_target = _resolve_contained_stem_path(
-                    staged_stems_dir, stem_filenames[s_name]
+            stem_export_jobs: list[tuple[AudioBuffer, Path]] = [
+                (
+                    stem,
+                    _resolve_contained_stem_path(
+                        staged_stems_dir, stem_filenames[s_name]
+                    ),
                 )
-                stem.save_wav(stem_target)
-            if stems_dir.exists():
-                staged_stems_dir.chmod(stat.S_IMODE(stems_dir.stat().st_mode))
+                for s_name, stem in rendered_stems.items()
+            ]
 
             staged_bus_dir: Path | None = None
+            bus_export_jobs: list[tuple[AudioBuffer, Path]] = []
             if save_bus_stems and bus_stems_dir is not None:
                 if isinstance(save_bus_stems, str):
                     selected = {save_bus_stems}
@@ -4895,9 +4919,15 @@ class Session:
                     bus_target = _resolve_contained_stem_path(
                         staged_bus_dir, bus_filenames[b_name]
                     )
-                    b_buf.save_wav(bus_target)
-                if bus_stems_dir.exists():
-                    staged_bus_dir.chmod(stat.S_IMODE(bus_stems_dir.stat().st_mode))
+                    bus_export_jobs.append((b_buf, bus_target))
+
+            staged_m4a: Path | None = (
+                stage_path / "mix.m4a" if final_m4a_path is not None else None
+            )
+            staged_report: Path | None = (
+                stage_path / "report.json" if final_report_path is not None else None
+            )
+            staged_report_diff: Path | None = None
 
             tmp_fd, tmp_name = tempfile.mkstemp(
                 prefix=".mix-", suffix=".wav", dir=str(out_root)
@@ -4905,51 +4935,115 @@ class Session:
             os.close(tmp_fd)
             tmp_mix_path = Path(tmp_name)
             try:
-                mix_mastered.save_wav(tmp_mix_path)
+                export_tasks: list[Callable[[], Any]] = [
+                    (lambda b=stem, p=stem_path: b.save_wav(p))
+                    for stem, stem_path in stem_export_jobs
+                ]
+                export_tasks.extend(
+                    (lambda b=b_buf, p=bus_path: b.save_wav(p))
+                    for b_buf, bus_path in bus_export_jobs
+                )
+                export_tasks.append(lambda: mix_mastered.save_wav(tmp_mix_path))
+                if staged_m4a is not None:
+                    export_tasks.append(
+                        lambda p=staged_m4a: mix_mastered.save_m4a(
+                            p,
+                            bitrate=m4a_bitrate,
+                            codec=m4a_codec,
+                            max_peak_dbfs=m4a_max_peak_dbfs,
+                        )
+                    )
+
+                def _stage_report() -> tuple[AudioAnalysisReport, ReportDiff | None, Path | None]:
+                    rep = analyze_audio(
+                        mix_mastered, true_peak_dbtp=master_true_peak
+                    )
+                    if m4a_trim_db is not None:
+                        rep = replace(rep, m4a_trim_db=m4a_trim_db)
+                    assert staged_report is not None
+                    staged_report.write_text(
+                        rep.to_json(curve_mode=report_curve_mode) + "\n",
+                        encoding="utf-8",
+                    )
+                    diff_obj: ReportDiff | None = None
+                    diff_stage_path: Path | None = None
+                    if prev_report_data is not None:
+                        try:
+                            diff_obj = compare_reports(prev_report_data, rep)
+                            diff_stage_path = stage_path / "report_diff.json"
+                            diff_stage_path.write_text(
+                                diff_obj.to_json() + "\n",
+                                encoding="utf-8",
+                            )
+                        except (OSError, ValueError, TypeError, KeyError):
+                            diff_obj = None
+                            diff_stage_path = None
+                    return rep, diff_obj, diff_stage_path
+
+                total_tasks = len(export_tasks) + (1 if staged_report is not None else 0)
+                if total_tasks <= 1:
+                    for task in export_tasks:
+                        task()
+                    if staged_report is not None:
+                        report_obj, report_diff_obj, staged_report_diff = _stage_report()
+                else:
+                    max_workers = min(total_tasks, min(8, os.cpu_count() or 4))
+                    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                        futures: list[Future[Any]] = [
+                            pool.submit(task) for task in export_tasks
+                        ]
+                        report_future: (
+                            Future[tuple[AudioAnalysisReport, ReportDiff | None, Path | None]]
+                            | None
+                        ) = (
+                            pool.submit(_stage_report)
+                            if staged_report is not None
+                            else None
+                        )
+                        all_futures: list[Future[Any]] = list(futures)
+                        if report_future is not None:
+                            all_futures.append(report_future)
+                        try:
+                            for fut in futures:
+                                fut.result()
+                            if report_future is not None:
+                                (
+                                    report_obj,
+                                    report_diff_obj,
+                                    staged_report_diff,
+                                ) = report_future.result()
+                        except BaseException:
+                            for fut in all_futures:
+                                fut.cancel()
+                            raise
+
+                if report_diff_obj is not None and staged_report_diff is not None:
+                    final_report_diff_path = out_root / "report_diff.json"
+
+                if stems_dir.exists():
+                    staged_stems_dir.chmod(stat.S_IMODE(stems_dir.stat().st_mode))
+                if (
+                    staged_bus_dir is not None
+                    and bus_stems_dir is not None
+                    and bus_stems_dir.exists()
+                ):
+                    staged_bus_dir.chmod(stat.S_IMODE(bus_stems_dir.stat().st_mode))
                 # Preserve existing mix permissions when replacing; otherwise keep
                 # mkstemp's restrictive mode rather than forcing world-readable 0644.
                 if final_mix_path.exists():
                     tmp_mix_path.chmod(stat.S_IMODE(final_mix_path.stat().st_mode))
-
-                # Stage mix.m4a and report.json before publishing any outputs so
-                # encoding errors never trigger rollback of published files.
-                staged_m4a: Path | None = None
-                if final_m4a_path is not None:
-                    staged_m4a = stage_path / "mix.m4a"
-                    m4a_trim_db = compute_m4a_peak_trim_db(
-                        mix_mastered, m4a_max_peak_dbfs
-                    )
-                    mix_mastered.save_m4a(
-                        staged_m4a,
-                        bitrate=m4a_bitrate,
-                        codec=m4a_codec,
-                        max_peak_dbfs=m4a_max_peak_dbfs,
-                    )
-                    if final_m4a_path.exists():
-                        staged_m4a.chmod(
-                            stat.S_IMODE(final_m4a_path.stat().st_mode)
-                        )
-                    if report_obj is not None:
-                        report_obj = replace(report_obj, m4a_trim_db=m4a_trim_db)
-
-                staged_report: Path | None = None
-                staged_report_diff: Path | None = None
-                if report_obj is not None and final_report_path is not None:
-                    staged_report = stage_path / "report.json"
-                    staged_report.write_text(
-                        report_obj.to_json(curve_mode=report_curve_mode) + "\n",
-                        encoding="utf-8",
-                    )
-                    if final_report_path.exists():
-                        staged_report.chmod(
-                            stat.S_IMODE(final_report_path.stat().st_mode)
-                        )
-                    if report_diff_obj is not None and final_report_diff_path is not None:
-                        staged_report_diff = stage_path / "report_diff.json"
-                        staged_report_diff.write_text(
-                            report_diff_obj.to_json() + "\n",
-                            encoding="utf-8",
-                        )
+                if (
+                    staged_m4a is not None
+                    and final_m4a_path is not None
+                    and final_m4a_path.exists()
+                ):
+                    staged_m4a.chmod(stat.S_IMODE(final_m4a_path.stat().st_mode))
+                if (
+                    staged_report is not None
+                    and final_report_path is not None
+                    and final_report_path.exists()
+                ):
+                    staged_report.chmod(stat.S_IMODE(final_report_path.stat().st_mode))
 
                 backups: list[tuple[Path, Path | None]] = []
                 try:

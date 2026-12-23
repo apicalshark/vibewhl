@@ -442,7 +442,7 @@ def resolve_master_look(look: str | MasterLook | None) -> MasterLook | None:
     return look
 
 
-def master_bus(
+def _master_bus_with_true_peak(
     buf: AudioBuffer,
     *,
     target_lufs: Annotated[float, Param(unit="LUFS", description="Target integrated loudness")] = -10.5,
@@ -450,16 +450,11 @@ def master_bus(
     tolerance_lufs: Annotated[float, Param(min=0.01, unit="LU", description="Acceptable LUFS solver tolerance")] = 0.15,
     max_iters: Annotated[int, Param(min=1, unit="iters", description="Maximum loudness solver iterations")] = 16,
     look: str | MasterLook | None = None,
-) -> AudioBuffer:
-    """Master `buf` to `target_lufs` (±tolerance) while strictly enforcing `<= ceiling_dbtp`.
-
-    Uses optional LYNX-inspired MasterLook (7-band EQ + 3-band MBC + warmth/width),
-    pedalboard.BrickwallLimiter(true_peak=True) inside a bracketed monotone solver
-    (ADR 0003), and verifies final output with 8x soxr oversampled true-peak measurement.
-    """
+) -> tuple[AudioBuffer, float | None]:
+    """Master `buf` and also return the final verified true peak in dBTP (or None for silence)."""
     look_obj = resolve_master_look(look)
     if buf.num_samples == 0:
-        return AudioBuffer.silence(0)
+        return AudioBuffer.silence(0), None
 
     work_buf = _apply_master_look(buf, look_obj) if look_obj is not None else buf
 
@@ -472,7 +467,7 @@ def master_bus(
 
     initial_lufs = _lufs_of(work_buf)
     if not np.isfinite(initial_lufs):
-        return AudioBuffer(work_buf.data.copy())
+        return AudioBuffer._from_trusted(work_buf.data.copy()), None
 
     min_gain_db = -36.0
     max_gain_db = 54.0
@@ -570,16 +565,16 @@ def master_bus(
 
     def _apply_tp8_guard(
         cand: AudioBuffer, tp4: float, current_lufs: float
-    ) -> tuple[AudioBuffer, float, bool]:
+    ) -> tuple[AudioBuffer, float, float, bool]:
         """Run 8x VHQ true-peak guard only when 4x peak is within 0.25 dB of ceiling."""
         if tp4 < ceiling_dbtp - tp8_guard_margin_db:
-            return cand, current_lufs, False
+            return cand, current_lufs, tp4, False
         tp8 = measure_true_peak_dbtp(cand, oversample=8, quality="VHQ")
         if tp8 > ceiling_dbtp:
             trim_db = (ceiling_dbtp - 0.05) - tp8
             cand = cand.apply_gain_db(trim_db)
-            return cand, _lufs_of(cand), True
-        return cand, current_lufs, False
+            return cand, _lufs_of(cand), float(ceiling_dbtp - 0.05), True
+        return cand, current_lufs, float(tp8), False
 
     # Start at the linear gain estimate and solve with bracketed damped secant updates
     g = float(np.clip(target_lufs - initial_lufs, min_gain_db, max_gain_db))
@@ -699,7 +694,7 @@ def master_bus(
             trimmed_post = True
 
     # Conditional 8x VHQ safety guard only when 4x peak is within 0.25 dB of ceiling.
-    best_buf, best_lufs, trimmed_tp8 = _apply_tp8_guard(best_buf, best_tp4, best_lufs)
+    best_buf, best_lufs, final_tp, trimmed_tp8 = _apply_tp8_guard(best_buf, best_tp4, best_lufs)
     if trimmed_tp8:
         best_err = abs(target_lufs - best_lufs)
         trimmed_post = True
@@ -713,11 +708,12 @@ def master_bus(
         if abs(refine_g - best_g) >= min_bracket_width_db:
             r_cand, r_lufs, r_tp4, _ = _apply(refine_g, verify_tp=True)
             if np.isfinite(r_lufs) and r_tp4 is not None:
-                r_cand, r_lufs, _ = _apply_tp8_guard(r_cand, r_tp4, r_lufs)
+                r_cand, r_lufs, r_final_tp, _ = _apply_tp8_guard(r_cand, r_tp4, r_lufs)
                 r_err = abs(target_lufs - r_lufs)
                 if r_err < best_err:
                     best_buf = r_cand
                     best_err = r_err
+                    final_tp = r_final_tp
 
     if best_err > tolerance_lufs:
         warnings.warn(
@@ -727,4 +723,30 @@ def master_bus(
             UserWarning,
             stacklevel=2,
         )
-    return best_buf
+    return best_buf, float(final_tp)
+
+
+def master_bus(
+    buf: AudioBuffer,
+    *,
+    target_lufs: Annotated[float, Param(min=-40.0, max=0.0, unit="LUFS", description="Target integrated loudness")] = -10.5,
+    ceiling_dbtp: Annotated[float, Param(min=-12.0, max=0.0, unit="dBTP", description="Maximum true-peak ceiling")] = -1.0,
+    tolerance_lufs: Annotated[float, Param(min=0.01, unit="LU", description="Acceptable LUFS solver tolerance")] = 0.15,
+    max_iters: Annotated[int, Param(min=1, unit="iters", description="Maximum loudness solver iterations")] = 16,
+    look: str | MasterLook | None = None,
+) -> AudioBuffer:
+    """Master `buf` to `target_lufs` (±tolerance) while strictly enforcing `<= ceiling_dbtp`.
+
+    Uses optional LYNX-inspired MasterLook (7-band EQ + 3-band MBC + warmth/width),
+    pedalboard.BrickwallLimiter(true_peak=True) inside a bracketed monotone solver
+    (ADR 0003), and verifies final output with 8x soxr oversampled true-peak measurement.
+    """
+    mastered, _ = _master_bus_with_true_peak(
+        buf,
+        target_lufs=target_lufs,
+        ceiling_dbtp=ceiling_dbtp,
+        tolerance_lufs=tolerance_lufs,
+        max_iters=max_iters,
+        look=look,
+    )
+    return mastered

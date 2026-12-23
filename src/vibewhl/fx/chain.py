@@ -37,6 +37,7 @@ from pedalboard import (
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
 from vibewhl.fx import effects as _ext_fx
+from vibewhl.fx import racks as _racks
 from vibewhl.fx._pedalboard import run_pedalboard
 from vibewhl.fx.reverb import (
     analog_saturate,
@@ -586,6 +587,8 @@ _PARAM_ALIASES: dict[str, dict[str, str]] = {
         "ir": "ir_path",
     },
     "tempo_delay": {"fb": "feedback"},
+    "haas_delay": {"delay": "delay_ms", "wet": "mix"},
+    "channel_utility": {"gain": "gain_db"},
     "bitcrusher": {"bit_depth": "bits", "sample_rate": "sample_rate_div"},
     "flanger": {"rate": "rate_hz"},
     "phaser": {"rate": "rate_hz"},
@@ -921,6 +924,91 @@ class FXChain:
         mix: float = 1.0,
     ) -> FXChain:
         return self._add_parallel_stage(chains, weights, enabled=enabled, mix=mix)
+
+    def _add_frequency_split_stage(
+        self,
+        crossovers: Sequence[float],
+        chains: Sequence[FXChain | Callable[[AudioBuffer], AudioBuffer] | None] | None = None,
+        *,
+        weights: Sequence[float] | None = None,
+        mutes: Sequence[bool] | None = None,
+        solos: Sequence[bool] | None = None,
+        linear_phase: bool = False,
+        width_oct: float = 0.22,
+        enabled: bool = True,
+        mix: float = 1.0,
+        stage_mix: float | None = None,
+    ) -> FXChain:
+        container = _racks.FrequencySplitFX(
+            crossovers,
+            chains,
+            weights=weights,
+            mutes=mutes,
+            solos=solos,
+            linear_phase=linear_phase,
+            width_oct=width_oct,
+            enabled=True,
+            mix=1.0,
+        )
+        effective_mix = float(mix) if stage_mix is None else float(stage_mix)
+        self._stages.append(
+            FXStage(
+                processor=container,
+                is_plugin=False,
+                name="frequency_split",
+                enabled=enabled,
+                mix=effective_mix,
+                method_name="frequency_split",
+                params={
+                    "crossovers": list(container.crossovers),
+                    "chains": list(container.chains),
+                    "weights": list(container.weights),
+                    "mutes": list(container.mutes),
+                    "solos": list(container.solos),
+                    "linear_phase": container.linear_phase,
+                    "width_oct": container.width_oct,
+                },
+            )
+        )
+        return self
+
+    def _add_mid_side_stage(
+        self,
+        mid_chain: FXChain | Callable[[AudioBuffer], AudioBuffer] | None = None,
+        side_chain: FXChain | Callable[[AudioBuffer], AudioBuffer] | None = None,
+        *,
+        mid_gain_db: float = 0.0,
+        side_gain_db: float = 0.0,
+        enabled: bool = True,
+        mix: float = 1.0,
+        stage_mix: float | None = None,
+    ) -> FXChain:
+        container = _racks.MidSideFX(
+            mid_chain,
+            side_chain,
+            mid_gain_db=mid_gain_db,
+            side_gain_db=side_gain_db,
+            enabled=True,
+            mix=1.0,
+        )
+        effective_mix = float(mix) if stage_mix is None else float(stage_mix)
+        self._stages.append(
+            FXStage(
+                processor=container,
+                is_plugin=False,
+                name="mid_side",
+                enabled=enabled,
+                mix=effective_mix,
+                method_name="mid_side",
+                params={
+                    "mid_chain": container.mid_chain,
+                    "side_chain": container.side_chain,
+                    "mid_gain_db": container.mid_gain_db,
+                    "side_gain_db": container.side_gain_db,
+                },
+            )
+        )
+        return self
 
     def highpass(
         self,
@@ -1372,6 +1460,98 @@ class FXChain:
         """Adjust Mid/Side stereo width (`0.0`=mono, `1.0`=original, `1.5`=wide)."""
         width = validate_non_negative("width", width)
         return self.add_stage(lambda b: b.apply_width(width))
+
+    def mid_side_eq(
+        self,
+        *,
+        mid_hp_hz: float | None = None,
+        mid_low_hz: float = 120.0,
+        mid_low_db: float = 0.0,
+        mid_peak_hz: float = 1000.0,
+        mid_peak_db: float = 0.0,
+        mid_peak_q: float = 1.0,
+        mid_high_hz: float = 8000.0,
+        mid_high_db: float = 0.0,
+        side_hp_hz: float | None = None,
+        side_low_hz: float = 120.0,
+        side_low_db: float = 0.0,
+        side_peak_hz: float = 2500.0,
+        side_peak_db: float = 0.0,
+        side_peak_q: float = 1.0,
+        side_high_hz: float = 8000.0,
+        side_high_db: float = 0.0,
+    ) -> FXChain:
+        """Independent Mid/Side EQ with high-pass, low-shelf, peak, and high-shelf filters."""
+        return self.add_stage(
+            lambda b: _racks.mid_side_eq(
+                b,
+                mid_hp_hz=mid_hp_hz,
+                mid_low_hz=mid_low_hz,
+                mid_low_db=mid_low_db,
+                mid_peak_hz=mid_peak_hz,
+                mid_peak_db=mid_peak_db,
+                mid_peak_q=mid_peak_q,
+                mid_high_hz=mid_high_hz,
+                mid_high_db=mid_high_db,
+                side_hp_hz=side_hp_hz,
+                side_low_hz=side_low_hz,
+                side_low_db=side_low_db,
+                side_peak_hz=side_peak_hz,
+                side_peak_db=side_peak_db,
+                side_peak_q=side_peak_q,
+                side_high_hz=side_high_hz,
+                side_high_db=side_high_db,
+            )
+        )
+
+    def multiband_imager(
+        self,
+        crossovers: Sequence[float] = (140.0, 3500.0),
+        widths: Sequence[float] = (0.0, 1.0, 1.25),
+        *,
+        linear_phase: bool = False,
+    ) -> FXChain:
+        """Multiband stereo imager applying per-band width across configurable crossovers."""
+        return self.add_stage(
+            lambda b: _racks.multiband_imager(
+                b, crossovers=crossovers, widths=widths, linear_phase=linear_phase
+            )
+        )
+
+    def haas_delay(
+        self,
+        delay_ms: float = 12.0,
+        *,
+        channel: Literal["left", "right"] = "right",
+        mix: float = 1.0,
+    ) -> FXChain:
+        """Haas stereo widening delay (0.1..40.0 ms) with fractional-sample interpolation."""
+        return self.add_stage(
+            lambda b: _racks.haas_delay(b, delay_ms=delay_ms, channel=channel, mix=mix)
+        )
+
+    def channel_utility(
+        self,
+        *,
+        dc_block: bool = False,
+        swap_lr: bool = False,
+        mono: bool = False,
+        invert_left: bool = False,
+        invert_right: bool = False,
+        gain_db: float = 0.0,
+    ) -> FXChain:
+        """Channel utility: 10 Hz DC blocker, L/R swap, phase invert, mono sum, and trim gain."""
+        return self.add_stage(
+            lambda b: _racks.channel_utility(
+                b,
+                dc_block=dc_block,
+                swap_lr=swap_lr,
+                mono=mono,
+                invert_left=invert_left,
+                invert_right=invert_right,
+                gain_db=gain_db,
+            )
+        )
 
     def saturate(
         self,
@@ -2858,6 +3038,136 @@ FXChain.add_parallel = _parallel_descriptor  # type: ignore[attr-defined]
 FXChain.split_parallel = _parallel_descriptor  # type: ignore[attr-defined]
 
 
+class _FrequencySplitDescriptor:
+    """Allow both ``chain.frequency_split(...)`` and ``FXChain.frequency_split(...)``."""
+
+    def __get__(self, obj: Any, owner: type[FXChain] | None = None) -> Callable[..., Any]:
+        cls = owner or FXChain
+
+        if obj is None:
+            def class_frequency_split(
+                crossovers: Sequence[float],
+                chains: Sequence[Any] | None = None,
+                *,
+                weights: Sequence[float] | None = None,
+                mutes: Sequence[bool] | None = None,
+                solos: Sequence[bool] | None = None,
+                linear_phase: bool = False,
+                width_oct: float = 0.22,
+                enabled: bool = True,
+                mix: float = 1.0,
+                stage_mix: float | None = None,
+            ) -> FXChain:
+                """Create a new FXChain containing a multiband frequency-split rack."""
+                return cls()._add_frequency_split_stage(
+                    crossovers,
+                    chains,
+                    weights=weights,
+                    mutes=mutes,
+                    solos=solos,
+                    linear_phase=linear_phase,
+                    width_oct=width_oct,
+                    enabled=enabled,
+                    mix=mix,
+                    stage_mix=stage_mix,
+                )
+
+            return class_frequency_split
+
+        def instance_frequency_split(
+            crossovers: Sequence[float],
+            chains: Sequence[Any] | None = None,
+            *,
+            weights: Sequence[float] | None = None,
+            mutes: Sequence[bool] | None = None,
+            solos: Sequence[bool] | None = None,
+            linear_phase: bool = False,
+            width_oct: float = 0.22,
+            enabled: bool = True,
+            mix: float = 1.0,
+            stage_mix: float | None = None,
+        ) -> FXChain:
+            """Append a multiband frequency-split rack to this FXChain."""
+            return obj._add_frequency_split_stage(
+                crossovers,
+                chains,
+                weights=weights,
+                mutes=mutes,
+                solos=solos,
+                linear_phase=linear_phase,
+                width_oct=width_oct,
+                enabled=enabled,
+                mix=mix,
+                stage_mix=stage_mix,
+            )
+
+        return instance_frequency_split
+
+    def __set__(self, obj: Any, value: Any) -> None:  # pragma: no cover
+        raise AttributeError("FXChain.frequency_split is read-only")
+
+
+class _MidSideDescriptor:
+    """Allow both ``chain.mid_side(...)`` and ``FXChain.mid_side(...)``."""
+
+    def __get__(self, obj: Any, owner: type[FXChain] | None = None) -> Callable[..., Any]:
+        cls = owner or FXChain
+
+        if obj is None:
+            def class_mid_side(
+                mid_chain: Any = None,
+                side_chain: Any = None,
+                *,
+                mid_gain_db: float = 0.0,
+                side_gain_db: float = 0.0,
+                enabled: bool = True,
+                mix: float = 1.0,
+                stage_mix: float | None = None,
+            ) -> FXChain:
+                """Create a new FXChain containing a Mid/Side stereo routing rack."""
+                return cls()._add_mid_side_stage(
+                    mid_chain,
+                    side_chain,
+                    mid_gain_db=mid_gain_db,
+                    side_gain_db=side_gain_db,
+                    enabled=enabled,
+                    mix=mix,
+                    stage_mix=stage_mix,
+                )
+
+            return class_mid_side
+
+        def instance_mid_side(
+            mid_chain: Any = None,
+            side_chain: Any = None,
+            *,
+            mid_gain_db: float = 0.0,
+            side_gain_db: float = 0.0,
+            enabled: bool = True,
+            mix: float = 1.0,
+            stage_mix: float | None = None,
+        ) -> FXChain:
+            """Append a Mid/Side stereo routing rack to this FXChain."""
+            return obj._add_mid_side_stage(
+                mid_chain,
+                side_chain,
+                mid_gain_db=mid_gain_db,
+                side_gain_db=side_gain_db,
+                enabled=enabled,
+                mix=mix,
+                stage_mix=stage_mix,
+            )
+
+        return instance_mid_side
+
+    def __set__(self, obj: Any, value: Any) -> None:  # pragma: no cover
+        raise AttributeError("FXChain.mid_side is read-only")
+
+
+FXChain.frequency_split = _FrequencySplitDescriptor()  # type: ignore[attr-defined]
+FXChain.mid_side = _MidSideDescriptor()  # type: ignore[attr-defined]
+
+
 # Keep original unwrapped stage methods for rebuilding parameterized stage processors.
 _ORIGINAL_METHODS: dict[str, Callable[..., Any]] = {}
 
@@ -2868,6 +3178,25 @@ def _build_method_processor(method_name: str, params: dict[str, Any]) -> Any:
         fresh._add_parallel_stage(
             params.get("chains"),
             params.get("weights"),
+        )
+        return fresh._stages[0].processor
+    if method_name == "frequency_split":
+        fresh._add_frequency_split_stage(
+            params["crossovers"],
+            params.get("chains"),
+            weights=params.get("weights"),
+            mutes=params.get("mutes"),
+            solos=params.get("solos"),
+            linear_phase=bool(params.get("linear_phase", False)),
+            width_oct=float(params.get("width_oct", 0.22)),
+        )
+        return fresh._stages[0].processor
+    if method_name == "mid_side":
+        fresh._add_mid_side_stage(
+            params.get("mid_chain"),
+            params.get("side_chain"),
+            mid_gain_db=float(params.get("mid_gain_db", 0.0)),
+            side_gain_db=float(params.get("side_gain_db", 0.0)),
         )
         return fresh._stages[0].processor
     orig = _ORIGINAL_METHODS[method_name]
@@ -2902,6 +3231,10 @@ _NON_STAGE_METHODS = {
     "stage_method_names",
     "_parallel",
     "_add_parallel_stage",
+    "frequency_split",
+    "_add_frequency_split_stage",
+    "mid_side",
+    "_add_mid_side_stage",
     "stages",
     "_resolve_stage_index",
     "_infer_name",

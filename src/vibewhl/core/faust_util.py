@@ -86,7 +86,10 @@ class PooledFaustEngine:
     def set_playback_data(self, name: str, data: np.ndarray) -> Any:
         """Swap the audio buffer on a named PlaybackProcessor without recompiling."""
         pb = self.playback_processors[name]
-        pb.set_data(np.ascontiguousarray(data, dtype=np.float32))
+        arr = np.ascontiguousarray(data, dtype=np.float32)
+        if not arr.flags.writeable:
+            arr = arr.copy()
+        pb.set_data(arr)
         return pb
 
 
