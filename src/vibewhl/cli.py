@@ -16,10 +16,13 @@ from dataclasses import asdict, dataclass, is_dataclass
 from enum import IntEnum
 from pathlib import Path
 from types import TracebackType
-from typing import Annotated, Any, Literal, Self, TextIO
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, TextIO
 
 import typer
 from typer.core import TyperGroup
+
+if TYPE_CHECKING:
+    from vibewhl.core.buffer import AudioBuffer
 
 from vibewhl.assets import (
     DEFAULT_SOUNDFONT,

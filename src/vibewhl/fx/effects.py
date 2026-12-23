@@ -342,7 +342,6 @@ def resonant_filter(
     q: float = 1.5,
 ) -> AudioBuffer:
     """Resonant biquad LP/HP/BP filter (vibewhl `filter` / dual filter)."""
-    from scipy import signal
 
     validate_resonant_filter_params(mode=mode, cutoff_hz=cutoff_hz, q=q)
     if buf.num_samples == 0:
@@ -545,7 +544,6 @@ def dispersion(
     mix: float | None = None,
 ) -> AudioBuffer:
     """allpass dispersion: cascaded allpass phase disperser for punchy sci-fi/bass transients."""
-    from scipy import signal
 
     if mix is not None and amount is not None:
         raise ValueError("dispersion: cannot specify both 'mix' and legacy 'amount' parameters")
@@ -1134,7 +1132,6 @@ def dynamic_eq(
     RBJ bandpass detector + subtractive dynamic bell so quiet/untriggered audio
     passes transparently.
     """
-    from scipy import signal
 
     if buf.num_samples == 0 or max_cut_db <= 0.0 or ratio <= 1.0:
         return AudioBuffer(buf.data.copy())

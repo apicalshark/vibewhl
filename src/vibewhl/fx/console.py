@@ -51,7 +51,6 @@ def _biquad_shelf(freq_hz: float, gain_db: float, *, high: bool) -> np.ndarray:
 
 
 def _apply_biquad(data: np.ndarray, coeffs: np.ndarray) -> np.ndarray:
-    from scipy import signal
 
     if abs(coeffs[0] - 1.0) < 1e-12 and abs(coeffs[1]) < 1e-12 and abs(coeffs[2]) < 1e-12:
         return data

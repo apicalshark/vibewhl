@@ -71,7 +71,6 @@ def _lr_allpass_sos(freq_hz: float) -> np.ndarray:
 
 
 def _split_lr4(data: np.ndarray, crossover_hz: Sequence[float]) -> list[np.ndarray]:
-    from scipy import signal
 
     freqs = [float(f) for f in crossover_hz]
     if len(freqs) != 3:

@@ -106,7 +106,7 @@ def _generate_ir_cached(
     ``[L->L, L->R, R->L, R->R]`` for true-stereo convolution.  The default
     ``(2, N)`` result is preserved for backward compatibility.
     """
-    from scipy.signal import butter, sosfilt
+    from scipy.signal import butter
 
     if preset not in REVERB_PRESETS:
         valid = ", ".join(sorted(REVERB_PRESETS))
@@ -364,7 +364,7 @@ def _apply_ir(
     cosine fade-out when truncated before ``n + m - 1``.
     """
     from scipy.fft import irfft, next_fast_len, rfft
-    from scipy.signal import butter, sosfilt
+    from scipy.signal import butter
 
     validated_tail = _validate_tail_sec(tail_sec)
     n = buf.num_samples
@@ -736,7 +736,7 @@ def supermassive_reverb(
 
 def mono_below_hz(buf: AudioBuffer, cutoff_hz: float = 120.0) -> AudioBuffer:
     """Sum frequencies below `cutoff_hz` to rock-solid mono while preserving stereo highs."""
-    from scipy.signal import butter, sosfilt, sosfiltfilt
+    from scipy.signal import butter
 
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
@@ -767,7 +767,7 @@ def ping_pong_delay(
     lp_hz: float = 5500.0,
 ) -> AudioBuffer:
     """Filtered stereo ping-pong delay (L -> R -> L bouncing echoes)."""
-    from scipy.signal import butter, sosfilt
+    from scipy.signal import butter
 
     delay_seconds = validate_time("delay_seconds", delay_seconds, allow_zero=False, unit="s")
     feedback = validate_range("feedback", feedback, min_value=0.0, max_value=1.0)
@@ -826,7 +826,7 @@ def analog_saturate(
     oversample: int = 4,
 ) -> AudioBuffer:
     """Warm analog soft-clipping saturation with automatic level compensation."""
-    from scipy.signal import lfilter, lfilter_zi
+    from scipy.signal import lfilter_zi
 
     factor = validate_oversample(oversample)
     drive_db = validate_drive_db("drive_db", drive_db)
