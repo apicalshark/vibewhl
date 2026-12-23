@@ -40,8 +40,23 @@ from vibewhl import (
     save_preset,
 )
 from vibewhl.assets import DEFAULT_SOUNDFONT, ensure_soundfont
+from vibewhl.core.midi_fx import MidiFXChain
+from vibewhl.core.presets import (
+    build_midi_fx_chain_from_preset,
+    preset_from_midi_fx_chain,
+)
 from vibewhl.instruments.faust_sfx import SFX_PRESETS
 from vibewhl.instruments.foley import FOLEY_PRESETS
+from vibewhl.instruments.granular import GranularSynth
+from vibewhl.instruments.parameterized_synths import (
+    DrawbarOrgan,
+    FMOperator,
+    FMSynth,
+    SubtractiveSynth,
+    SynthModRoute,
+)
+from vibewhl.instruments.sampler import MultiZoneSampler, SampleZone
+from vibewhl.theory import Key
 
 
 def _write_test_wav(path: Path, freq: float = 261.625565, duration_s: float = 0.6) -> Path:
@@ -701,3 +716,328 @@ def test_instrument_catalog_triggers_zero_faust_jit(monkeypatch: pytest.MonkeyPa
     assert "cutoff" in specs
     cat = instrument_catalog()
     assert "Synth" in cat
+
+
+def test_structured_preset_roundtrip_new_instruments_and_midi_fx(tmp_path: Path) -> None:
+    """Lossless JSON Preset round-trip for SubtractiveSynth, FMSynth, DrawbarOrgan, GranularSynth, MultiZoneSampler, and MidiFXChain."""
+    tl = Timeline(bpm=120.0)
+    tone_wav = _write_test_wav(tmp_path / "tone_c4.wav", freq=261.625565, duration_s=0.6)
+    hi_wav = _write_test_wav(tmp_path / "tone_c5.wav", freq=523.251131, duration_s=0.6)
+    test_notes = [
+        NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100),
+        NoteEvent(pitch=64, start_beat=0.5, duration_beats=0.5, velocity=85),
+    ]
+
+    # 1. SubtractiveSynth (topology, sliders, SynthModRoute, no dsp_code)
+    sub = SubtractiveSynth(
+        preset="analog_bass",
+        osc1_waveform="pwm",
+        osc2_waveform="tri",
+        sub_waveform="square",
+        sub_octave=-2,
+        noise_type="pink",
+        noise_level=0.12,
+        unison_voices=3,
+        filter_mode="bp12",
+        cutoff=1150.0,
+        resonance=0.44,
+        lfo1_waveform="saw",
+        lfo2_waveform="square",
+        mod_routes=[
+            SynthModRoute("lfo1", "cutoff", 0.35, via="cc1"),
+            SynthModRoute("velocity", "pw", 0.2),
+        ],
+        num_voices=8,
+        oversample=2,
+    )
+    sub_p = preset_from_instrument(sub, name="sub_rt", tags=["bass", "subtractive"])
+    assert sub_p.kind == "subtractive_synth"
+    assert "dsp_code" not in sub_p.params
+    assert all(isinstance(r, dict) for r in sub_p.params["mod_routes"])
+    save_preset(sub_p, tmp_path / "sub_rt.json")
+    sub_rebuilt = build_instrument_from_preset(load_preset(tmp_path / "sub_rt.json"))
+    assert isinstance(sub_rebuilt, SubtractiveSynth)
+    assert sub_rebuilt.topology_key == sub.topology_key
+    assert sub_rebuilt.mod_routes == sub.mod_routes
+    assert sub_rebuilt.num_voices == 8
+    assert sub_rebuilt.oversample == 2
+    assert sub_rebuilt.params == pytest.approx(sub.params)
+
+    # 2. FMSynth (algorithm, 4 FMOperators, mod_routes, no dsp_code)
+    fm = FMSynth(
+        preset="epiano",
+        algorithm=3,
+        op1=FMOperator(ratio=1.0, detune_cents=2.5, level=0.9, velocity_sens=0.6, attack=0.004, decay=0.7, sustain=0.25, release=0.3),
+        op2=FMOperator(ratio=3.5, detune_cents=-3.0, level=0.55, velocity_sens=0.8, attack=0.002, decay=0.2, sustain=0.1, release=0.12),
+        op3=FMOperator(ratio=2.0, level=0.4, velocity_sens=0.7, attack=0.003, decay=0.3, sustain=0.15, release=0.2),
+        op4=FMOperator(ratio=1.0, level=0.5, velocity_sens=0.85, attack=0.002, decay=0.25, sustain=0.1, release=0.15, feedback=0.3),
+        feedback=0.42,
+        mod_index=2.35,
+        stereo_spread=0.5,
+        lfo1_waveform="tri",
+        lfo2_waveform="sine",
+        mod_routes=[SynthModRoute("lfo2", "op2_level", 0.18)],
+        num_voices=10,
+        oversample=2,
+    )
+    fm_p = fm.to_preset(name="fm_rt", tags=["fm", "keys"])
+    assert fm_p.kind == "fm_synth"
+    assert "dsp_code" not in fm_p.params
+    assert all(isinstance(fm_p.params[f"op{i}"], dict) for i in (1, 2, 3, 4))
+    assert all(isinstance(r, dict) for r in fm_p.params["mod_routes"])
+    save_preset(fm_p, tmp_path / "fm_rt.json")
+    fm_rebuilt = build_instrument_from_preset(load_preset(tmp_path / "fm_rt.json"))
+    assert isinstance(fm_rebuilt, FMSynth)
+    assert fm_rebuilt.algorithm == 3
+    assert fm_rebuilt.operators == fm.operators
+    assert fm_rebuilt.topology_key == fm.topology_key
+    assert fm_rebuilt.mod_routes == fm.mod_routes
+    assert fm_rebuilt.num_voices == 10
+    assert fm_rebuilt.oversample == 2
+    assert fm_rebuilt.params == pytest.approx(fm.params)
+
+    # 3. DrawbarOrgan (drawbars, percussion_harmonic, vibrato_mode, no dsp_code)
+    organ = DrawbarOrgan(
+        preset="gospel_full",
+        drawbars=(8.0, 6.0, 8.0, 4.0, 2.0, 5.0, 1.0, 3.0, 7.0),
+        key_click=0.42,
+        percussion_harmonic=3,
+        percussion_level=0.55,
+        percussion_decay=0.21,
+        vibrato_mode="vibrato",
+        vibrato_depth=0.48,
+        vibrato_rate=6.2,
+        rotary_speed=5.5,
+        rotary_depth=0.7,
+        drive=2.4,
+        attack=0.007,
+        release=0.06,
+        master_level=0.62,
+        num_voices=9,
+        oversample=2,
+    )
+    organ_p = organ.to_preset(name="organ_rt", tags=["organ"])
+    assert organ_p.kind == "drawbar_organ"
+    assert "dsp_code" not in organ_p.params
+    save_preset(organ_p, tmp_path / "organ_rt.json")
+    organ_rebuilt = build_instrument_from_preset(load_preset(tmp_path / "organ_rt.json"))
+    assert isinstance(organ_rebuilt, DrawbarOrgan)
+    assert organ_rebuilt.drawbars == pytest.approx(organ.drawbars)
+    assert organ_rebuilt.percussion_harmonic == 3
+    assert organ_rebuilt.vibrato_mode == "vibrato"
+    assert organ_rebuilt.topology_key == organ.topology_key
+    assert organ_rebuilt.num_voices == 9
+    assert organ_rebuilt.oversample == 2
+    assert organ_rebuilt.params == pytest.approx(organ.params)
+
+    # 4. GranularSynth (all granular, filter, ADSR, seed, and render equivalence)
+    gran = GranularSynth(
+        tone_wav,
+        root_note=62,
+        grain_ms=55.0,
+        density=22.0,
+        position=0.25,
+        scan_rate=0.15,
+        spray=0.08,
+        pitch_jitter=0.12,
+        window="gaussian",
+        stereo_spread=0.45,
+        filter_type="hpf_2p",
+        cutoff_hz=320.0,
+        resonance_db=2.5,
+        attack_s=0.03,
+        decay_s=0.12,
+        sustain=0.7,
+        release_s=0.18,
+        seed=99,
+    )
+    gran_p = preset_from_instrument(gran, name="gran_rt", tags=["granular"])
+    assert gran_p.kind == "granular"
+    save_preset(gran_p, tmp_path / "gran_rt.json")
+    gran_rebuilt = build_instrument_from_preset(load_preset(tmp_path / "gran_rt.json"))
+    assert isinstance(gran_rebuilt, GranularSynth)
+    assert gran_rebuilt.source == str(tone_wav)
+    assert gran_rebuilt.root_note == 62
+    assert gran_rebuilt.grain_ms == pytest.approx(55.0)
+    assert gran_rebuilt.density == pytest.approx(22.0)
+    assert gran_rebuilt.position == pytest.approx(0.25)
+    assert gran_rebuilt.scan_rate == pytest.approx(0.15)
+    assert gran_rebuilt.spray == pytest.approx(0.08)
+    assert gran_rebuilt.pitch_jitter == pytest.approx(0.12)
+    assert gran_rebuilt.window == "gaussian"
+    assert gran_rebuilt.stereo_spread == pytest.approx(0.45)
+    assert gran_rebuilt.filter_type == "hpf_2p"
+    assert gran_rebuilt.cutoff_hz == pytest.approx(320.0)
+    assert gran_rebuilt.resonance_db == pytest.approx(2.5)
+    assert gran_rebuilt.seed == 99
+    assert np.allclose(
+        gran.render(test_notes, timeline=tl, duration_beats=1.5).data,
+        gran_rebuilt.render(test_notes, timeline=tl, duration_beats=1.5).data,
+        atol=1e-5,
+    )
+
+    # 5. MultiZoneSampler (filter, ADSR, zones, and render equivalence)
+    mzs = MultiZoneSampler(
+        [
+            SampleZone(
+                tone_wav,
+                lokey=0,
+                hikey=63,
+                root_note=60,
+                lovel=1,
+                hivel=127,
+                rr_group=1,
+                loop=True,
+                loop_start=100,
+                loop_end=4000,
+                loop_crossfade_ms=12.0,
+                gain_db=-1.5,
+                pan=-0.2,
+                tune_cents=5.0,
+                attack_s=0.01,
+                release_s=0.15,
+            ),
+            SampleZone(
+                hi_wav,
+                lokey=64,
+                hikey=127,
+                root_note=72,
+                lovel=1,
+                hivel=127,
+                one_shot=True,
+                start_frac=0.05,
+                end_frac=0.95,
+                reverse=True,
+                pan=0.25,
+            ),
+        ],
+        attack_s=0.008,
+        decay_s=0.2,
+        sustain=0.8,
+        release_s=0.25,
+        filter_type="lpf_2p",
+        cutoff_hz=2800.0,
+        resonance_db=3.0,
+        flt_env_amount=0.4,
+        flt_attack_s=0.02,
+        flt_decay_s=0.3,
+        flt_sustain=0.5,
+        flt_release_s=0.35,
+    )
+    mzs_p = preset_from_instrument(mzs, name="mzs_rt", tags=["multisample"])
+    assert mzs_p.kind == "multi_zone_sampler"
+    save_preset(mzs_p, tmp_path / "mzs_rt.json")
+    mzs_rebuilt = build_instrument_from_preset(load_preset(tmp_path / "mzs_rt.json"))
+    assert isinstance(mzs_rebuilt, MultiZoneSampler)
+    assert len(mzs_rebuilt.zones) == 2
+    assert mzs_rebuilt.cutoff_hz == pytest.approx(2800.0)
+    assert mzs_rebuilt.resonance_db == pytest.approx(3.0)
+    assert mzs_rebuilt.flt_env_amount == pytest.approx(0.4)
+    assert mzs_rebuilt.flt_attack_s == pytest.approx(0.02)
+    assert mzs_rebuilt.zones[0].rr_group == 1
+    assert mzs_rebuilt.zones[0].loop is True
+    assert mzs_rebuilt.zones[1].reverse is True
+    assert np.allclose(
+        mzs.render(test_notes, timeline=tl, duration_beats=1.5).data,
+        mzs_rebuilt.render(test_notes, timeline=tl, duration_beats=1.5).data,
+        atol=1e-5,
+    )
+
+    # 6. MidiFXChain (chain seed, Key object, tuples, disabled stage, stage seed, behavioral equivalence)
+    mfx = (
+        MidiFXChain(seed=77)
+        .chord_generator(intervals=(0, 4, 7), velocity_scale=0.9, strum_beats=0.02, name="triad")
+        .scale_quantizer(key=Key("D", "dorian"), direction="up")
+        .arpeggiator(rate_beats=0.25, mode="up_down", octaves=2, gate=0.8, seed=123)
+        .velocity_processor(scale=0.95, offset=5, min_velocity=20, max_velocity=120, enabled=False)
+        .random_probability(probability=0.9, velocity_jitter=4, pitch_offsets=(-12, 0, 12), seed=456)
+        .humanizer(timing_beats=0.01, velocity_range=6, seed=789)
+    )
+    mfx_p = preset_from_midi_fx_chain(mfx, name="mfx_rt", tags=["midi", "arp"])
+    assert mfx_p.kind == "midi_fx_chain"
+    save_preset(mfx_p, tmp_path / "mfx_rt.json")
+    mfx_rebuilt = build_midi_fx_chain_from_preset(load_preset(tmp_path / "mfx_rt.json"))
+    assert isinstance(mfx_rebuilt, MidiFXChain)
+    assert mfx_rebuilt.seed == 77
+    assert len(mfx_rebuilt.stages) == len(mfx.stages)
+    assert mfx_rebuilt.stages[0].name == "triad"
+    assert mfx_rebuilt.stages[2].seed == 123
+    assert mfx_rebuilt.stages[3].enabled is False
+    assert mfx_rebuilt.process_notes(test_notes) == mfx.process_notes(test_notes)
+
+
+def test_parameterized_synth_starter_string_from_preset_backward_compat() -> None:
+    """Starter string lookups and **overrides must keep working on all parameterized synths."""
+    sub = SubtractiveSynth.from_preset("analog_bass", cutoff=920.0, num_voices=6)
+    assert isinstance(sub, SubtractiveSynth)
+    assert sub.params["cutoff"] == pytest.approx(920.0)
+    assert sub.num_voices == 6
+
+    fm = FMSynth.from_preset("epiano", mod_index=2.4, oversample=2)
+    assert isinstance(fm, FMSynth)
+    assert fm.params["mod_index"] == pytest.approx(2.4)
+    assert fm.oversample == 2
+
+    organ = DrawbarOrgan.from_preset("jazz_888", drive=2.1, rotary_speed=5.2)
+    assert isinstance(organ, DrawbarOrgan)
+    assert organ.params["drive"] == pytest.approx(2.1)
+    assert organ.params["rotary_speed"] == pytest.approx(5.2)
+
+    # Overrides also work when loading from a Preset object
+    sub_rebuilt = SubtractiveSynth.from_preset(sub.to_preset(), cutoff=1500.0)
+    assert sub_rebuilt.params["cutoff"] == pytest.approx(1500.0)
+
+
+def test_preset_rejects_in_memory_buffers_custom_midi_fx_and_dsp_code() -> None:
+    """Security & edge cases: reject in-memory AudioBuffer sources, custom MIDI FX stages, and raw dsp_code."""
+    buf = AudioBuffer.silence(4800)
+
+    # GranularSynth from in-memory AudioBuffer
+    with pytest.raises(ValueError, match="in-memory AudioBuffer"):
+        GranularSynth(buf).to_preset()
+
+    # MultiZoneSampler with an in-memory AudioBuffer zone
+    with pytest.raises(ValueError, match="in-memory AudioBuffer"):
+        MultiZoneSampler([SampleZone(buf)]).to_preset()
+
+    # MidiFXChain with custom callable stage on save
+    custom_mfx = MidiFXChain().add_stage(lambda notes: notes, name="my_lambda")
+    with pytest.raises(ValueError, match="unregistered or custom"):
+        custom_mfx.to_preset()
+    with pytest.raises(ValueError, match="unregistered or custom"):
+        preset_from_midi_fx_chain(custom_mfx)
+
+    # MidiFXChain allowlist check on load
+    for bad_stage in ("process", "add_stage", "_add_builtin", "nonexistent_stage"):
+        bad_mfx_preset = Preset(
+            name="bad_mfx",
+            kind="midi_fx_chain",
+            params={"seed": 0, "stages": [{"method_name": bad_stage, "params": {}}]},
+        )
+        with pytest.raises(ValueError, match="Unknown or disallowed MidiFXChain stage"):
+            MidiFXChain.from_preset(bad_mfx_preset)
+        with pytest.raises(ValueError, match="Unknown or disallowed MidiFXChain stage"):
+            build_midi_fx_chain_from_preset(bad_mfx_preset)
+
+    # Unexpected stage parameter rejected on load
+    bad_param_mfx = Preset(
+        name="bad_param_mfx",
+        kind="midi_fx_chain",
+        params={
+            "seed": 0,
+            "stages": [{"method_name": "arpeggiator", "params": {"bogus_kw": 1}}],
+        },
+    )
+    with pytest.raises(ValueError, match="Unexpected parameter"):
+        build_midi_fx_chain_from_preset(bad_param_mfx)
+
+    # Structured parameterized synth presets reject raw dsp_code
+    for kind, cls in (
+        ("subtractive_synth", SubtractiveSynth),
+        ("fm_synth", FMSynth),
+        ("drawbar_organ", DrawbarOrgan),
+    ):
+        bad_dsp = Preset(name="bad_dsp", kind=kind, params={"dsp_code": "process = _, _;"})
+        with pytest.raises(ValueError, match="dsp_code"):
+            cls.from_preset(bad_dsp)
+

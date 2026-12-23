@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.timeline import CCEvent, NoteEvent, NoteExpression, PitchBendEvent
 from vibewhl.fx.chain import (
@@ -20,17 +21,29 @@ from vibewhl.fx.chain import (
 from vibewhl.fx.master import MasterLook
 from vibewhl.instruments.drum_kit import DrumKit
 from vibewhl.instruments.faust_synths import Synth
-from vibewhl.instruments.sampler import BeatSlicer, SampleInstrument
+from vibewhl.instruments.granular import GranularSynth
+from vibewhl.instruments.parameterized_synths import (
+    DrawbarOrgan,
+    FMSynth,
+    SubtractiveSynth,
+)
+from vibewhl.instruments.sampler import BeatSlicer, MultiZoneSampler, SampleInstrument
 from vibewhl.instruments.sfz import SFZInstrument
 from vibewhl.instruments.soundfont import SoundFont
 from vibewhl.instruments.wavetable import WavetableSynth
 
 PresetKind = Literal[
     "synth",
+    "subtractive_synth",
+    "fm_synth",
+    "drawbar_organ",
     "drum_kit",
     "sampler",
+    "multi_zone_sampler",
+    "granular",
     "wavetable",
     "fx_chain",
+    "midi_fx_chain",
     "clip",
     "sfz",
     "sfz_instrument",
@@ -333,6 +346,21 @@ def build_fx_chain_from_preset(preset: Preset) -> FXChain:
     return _build_chain_from_specs(preset.effects, preset.name)
 
 
+def preset_from_midi_fx_chain(
+    chain: MidiFXChain,
+    name: str = "midi_fx_chain",
+    *,
+    tags: list[str] | None = None,
+) -> Preset:
+    """Capture a ``MidiFXChain`` as a lossless, JSON round-trippable ``kind='midi_fx_chain'`` Preset."""
+    return chain.to_preset(name=name, tags=tags)
+
+
+def build_midi_fx_chain_from_preset(preset: Preset) -> MidiFXChain:
+    """Instantiate a ``MidiFXChain`` from a ``kind='midi_fx_chain'`` Preset."""
+    return MidiFXChain.from_preset(preset)
+
+
 def _preset_path(preset: Preset) -> str | None:
     if preset.instrument:
         return preset.instrument
@@ -346,16 +374,39 @@ def build_instrument_from_preset(
     preset: Preset,
     *,
     allow_custom_dsp: bool = False,
-) -> Synth | DrumKit | SampleInstrument | BeatSlicer | WavetableSynth | SFZInstrument | SoundFont:
-    """Instantiate a vibewhl instrument from a `Preset` (lossless for all 7 playable engines)."""
+) -> (
+    Synth
+    | SubtractiveSynth
+    | FMSynth
+    | DrawbarOrgan
+    | DrumKit
+    | SampleInstrument
+    | MultiZoneSampler
+    | BeatSlicer
+    | GranularSynth
+    | WavetableSynth
+    | SFZInstrument
+    | SoundFont
+):
+    """Instantiate a vibewhl instrument from a `Preset` (lossless for all playable engines)."""
     if preset.kind == "synth":
         return Synth.from_preset(preset, allow_custom_dsp=allow_custom_dsp)
+    if preset.kind == "subtractive_synth":
+        return SubtractiveSynth.from_preset(preset)
+    if preset.kind == "fm_synth":
+        return FMSynth.from_preset(preset)
+    if preset.kind == "drawbar_organ":
+        return DrawbarOrgan.from_preset(preset)
     if preset.kind == "drum_kit":
         return DrumKit.from_preset(preset)
     if preset.kind == "sampler":
         return SampleInstrument.from_preset(preset)
+    if preset.kind == "multi_zone_sampler":
+        return MultiZoneSampler.from_preset(preset)
     if preset.kind == "beat_slicer":
         return BeatSlicer.from_preset(preset)
+    if preset.kind == "granular":
+        return GranularSynth.from_preset(preset)
     if preset.kind == "wavetable":
         return WavetableSynth.from_preset(preset)
     if preset.kind in ("sfz", "sfz_instrument"):
@@ -364,12 +415,26 @@ def build_instrument_from_preset(
         return SoundFont.from_preset(preset)
     raise ValueError(
         f"Preset kind '{preset.kind}' does not define an instrument; "
-        "use pattern_from_preset() for kind='pattern'."
+        "use pattern_from_preset() for kind='pattern' or "
+        "build_midi_fx_chain_from_preset() for kind='midi_fx_chain'."
     )
 
 
 def preset_from_instrument(
-    instrument: Synth | DrumKit | SampleInstrument | BeatSlicer | WavetableSynth | SFZInstrument | SoundFont,
+    instrument: (
+        Synth
+        | SubtractiveSynth
+        | FMSynth
+        | DrawbarOrgan
+        | DrumKit
+        | SampleInstrument
+        | MultiZoneSampler
+        | BeatSlicer
+        | GranularSynth
+        | WavetableSynth
+        | SFZInstrument
+        | SoundFont
+    ),
     name: str | None = None,
     *,
     tags: list[str] | None = None,

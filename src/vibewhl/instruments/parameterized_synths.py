@@ -12,7 +12,10 @@ from __future__ import annotations
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from vibewhl.core.presets import Preset
 
 from vibewhl.instruments._faust_stereo import FAUST_MS_WIDEN_DEF
 from vibewhl.instruments.faust_synths import Synth
@@ -789,14 +792,89 @@ class SubtractiveSynth(_ParameterizedFaustSynth):
             oversample=oversample,
         )
 
+    def to_preset(self, name: str | None = None, *, tags: list[str] | None = None) -> Preset:
+        """Serialize this ``SubtractiveSynth`` to a structured, DSP-code-free ``Preset``."""
+        from vibewhl.core.presets import Preset
+
+        (
+            _kind,
+            osc1_wf,
+            osc2_wf,
+            sub_wf,
+            sub_oct,
+            noise_type,
+            unison_voices,
+            filter_mode,
+            lfo1_wf,
+            lfo2_wf,
+            _route_topology,
+        ) = self.topology_key
+
+        mod_routes = [
+            {
+                "source": r.source,
+                "target": r.target,
+                "amount": float(self.params.get(f"mod_{idx}_amt", r.amount)),
+                "via": r.via,
+            }
+            for idx, r in enumerate(self.mod_routes)
+        ]
+
+        params: dict[str, Any] = {
+            "osc1_waveform": str(osc1_wf),
+            "osc2_waveform": str(osc2_wf),
+            "sub_waveform": str(sub_wf),
+            "sub_octave": int(sub_oct),
+            "noise_type": str(noise_type),
+            "unison_voices": int(unison_voices),
+            "filter_mode": str(filter_mode),
+            "lfo1_waveform": str(lfo1_wf),
+            "lfo2_waveform": str(lfo2_wf),
+            "mod_routes": mod_routes,
+            "num_voices": int(self.num_voices),
+            "oversample": int(self.oversample),
+        }
+        for key, val in self.params.items():
+            if not key.startswith("mod_"):
+                params[str(key)] = float(val)
+
+        return Preset(
+            name=name or self.preset,
+            kind="subtractive_synth",
+            tags=list(tags or []),
+            instrument=self.preset,
+            params=params,
+        )
+
     @classmethod
-    def from_preset(cls, preset: str, **overrides: Any) -> SubtractiveSynth:
-        """Instantiate a `SubtractiveSynth` from a curated starter preset with optional overrides."""
-        if preset not in SUBTRACTIVE_PRESETS:
-            valid = ", ".join(sorted(SUBTRACTIVE_PRESETS))
-            raise ValueError(f"Unknown SubtractiveSynth preset '{preset}'. Available: {valid}")
-        kwargs = {**SUBTRACTIVE_PRESETS[preset], **overrides}
-        return cls(**kwargs)
+    def from_preset(cls, preset: str | Preset, **overrides: Any) -> SubtractiveSynth:
+        """Instantiate a ``SubtractiveSynth`` from a curated starter name or a ``Preset`` object."""
+        from vibewhl.core.presets import Preset
+
+        if isinstance(preset, str):
+            if preset not in SUBTRACTIVE_PRESETS:
+                valid = ", ".join(sorted(SUBTRACTIVE_PRESETS))
+                raise ValueError(f"Unknown SubtractiveSynth preset '{preset}'. Available: {valid}")
+            kwargs = {**SUBTRACTIVE_PRESETS[preset], **overrides}
+            return cls(**kwargs)
+        if isinstance(preset, Preset):
+            if preset.kind != "subtractive_synth":
+                raise ValueError(
+                    "Expected Preset kind='subtractive_synth' for SubtractiveSynth.from_preset(), "
+                    f"got '{preset.kind}'."
+                )
+            raw = dict(preset.params)
+            if "dsp_code" in raw:
+                raise ValueError(
+                    f"SubtractiveSynth preset '{preset.name}' must not contain raw Faust 'dsp_code'."
+                )
+            if preset.instrument in SUBTRACTIVE_PRESETS and "preset" not in raw and "preset" not in overrides:
+                raw["preset"] = preset.instrument
+            raw.update(overrides)
+            return cls(**raw)
+        raise TypeError(
+            f"SubtractiveSynth.from_preset() expects a preset name (str) or Preset, got {type(preset).__name__}"
+        )
 
 
 _SUBTRACTIVE_DEFAULTS: dict[str, Any] = {
@@ -1255,14 +1333,85 @@ class FMSynth(_ParameterizedFaustSynth):
             oversample=oversample,
         )
 
+    def to_preset(self, name: str | None = None, *, tags: list[str] | None = None) -> Preset:
+        """Serialize this ``FMSynth`` to a structured, DSP-code-free ``Preset``."""
+        from vibewhl.core.presets import Preset
+
+        (_kind, _algo, lfo1_wf, lfo2_wf, _route_topology) = self.topology_key
+
+        mod_routes = [
+            {
+                "source": r.source,
+                "target": r.target,
+                "amount": float(self.params.get(f"mod_{idx}_amt", r.amount)),
+                "via": r.via,
+            }
+            for idx, r in enumerate(self.mod_routes)
+        ]
+
+        params: dict[str, Any] = {
+            "algorithm": int(self.algorithm),
+            "feedback": float(self.params["feedback"]),
+            "mod_index": float(self.params["mod_index"]),
+            "stereo_spread": float(self.params["stereo_spread"]),
+            "lfo1_rate": float(self.params["lfo1_rate"]),
+            "lfo1_waveform": str(lfo1_wf),
+            "lfo2_rate": float(self.params["lfo2_rate"]),
+            "lfo2_waveform": str(lfo2_wf),
+            "master_level": float(self.params["master_level"]),
+            "mod_routes": mod_routes,
+            "num_voices": int(self.num_voices),
+            "oversample": int(self.oversample),
+        }
+        for idx, op in enumerate(self.operators, start=1):
+            params[f"op{idx}"] = {
+                "ratio": float(self.params.get(f"op{idx}_ratio", op.ratio)),
+                "detune_cents": float(self.params.get(f"op{idx}_detune", op.detune_cents)),
+                "level": float(self.params.get(f"op{idx}_level", op.level)),
+                "velocity_sens": float(self.params.get(f"op{idx}_vel_sens", op.velocity_sens)),
+                "attack": float(self.params.get(f"op{idx}_attack", op.attack)),
+                "decay": float(self.params.get(f"op{idx}_decay", op.decay)),
+                "sustain": float(self.params.get(f"op{idx}_sustain", op.sustain)),
+                "release": float(self.params.get(f"op{idx}_release", op.release)),
+                "feedback": float(op.feedback),
+            }
+
+        return Preset(
+            name=name or self.preset,
+            kind="fm_synth",
+            tags=list(tags or []),
+            instrument=self.preset,
+            params=params,
+        )
+
     @classmethod
-    def from_preset(cls, preset: str, **overrides: Any) -> FMSynth:
-        """Instantiate an `FMSynth` from a curated starter preset with optional overrides."""
-        if preset not in FM_PRESETS:
-            valid = ", ".join(sorted(FM_PRESETS))
-            raise ValueError(f"Unknown FMSynth preset '{preset}'. Available: {valid}")
-        kwargs = {**FM_PRESETS[preset], **overrides}
-        return cls(**kwargs)
+    def from_preset(cls, preset: str | Preset, **overrides: Any) -> FMSynth:
+        """Instantiate an ``FMSynth`` from a curated starter name or a ``Preset`` object."""
+        from vibewhl.core.presets import Preset
+
+        if isinstance(preset, str):
+            if preset not in FM_PRESETS:
+                valid = ", ".join(sorted(FM_PRESETS))
+                raise ValueError(f"Unknown FMSynth preset '{preset}'. Available: {valid}")
+            kwargs = {**FM_PRESETS[preset], **overrides}
+            return cls(**kwargs)
+        if isinstance(preset, Preset):
+            if preset.kind != "fm_synth":
+                raise ValueError(
+                    f"Expected Preset kind='fm_synth' for FMSynth.from_preset(), got '{preset.kind}'."
+                )
+            raw = dict(preset.params)
+            if "dsp_code" in raw:
+                raise ValueError(
+                    f"FMSynth preset '{preset.name}' must not contain raw Faust 'dsp_code'."
+                )
+            if preset.instrument in FM_PRESETS and "preset" not in raw and "preset" not in overrides:
+                raw["preset"] = preset.instrument
+            raw.update(overrides)
+            return cls(**raw)
+        raise TypeError(
+            f"FMSynth.from_preset() expects a preset name (str) or Preset, got {type(preset).__name__}"
+        )
 
 
 # ===========================================================================
@@ -1539,14 +1688,69 @@ class DrawbarOrgan(_ParameterizedFaustSynth):
             oversample=oversample,
         )
 
+    def to_preset(self, name: str | None = None, *, tags: list[str] | None = None) -> Preset:
+        """Serialize this ``DrawbarOrgan`` to a structured, DSP-code-free ``Preset``."""
+        from vibewhl.core.presets import Preset
+
+        drawbars = [
+            float(self.params.get(bar_name, level))
+            for bar_name, level in zip(DRAWBAR_NAMES, self.drawbars, strict=True)
+        ]
+        params: dict[str, Any] = {
+            "drawbars": drawbars,
+            "key_click": float(self.params["key_click"]),
+            "percussion_harmonic": int(self.percussion_harmonic),
+            "percussion_level": float(self.params["percussion_level"]),
+            "percussion_decay": float(self.params["percussion_decay"]),
+            "vibrato_mode": str(self.vibrato_mode),
+            "vibrato_depth": float(self.params["vibrato_depth"]),
+            "vibrato_rate": float(self.params["vibrato_rate"]),
+            "rotary_speed": float(self.params["rotary_speed"]),
+            "rotary_depth": float(self.params["rotary_depth"]),
+            "drive": float(self.params["drive"]),
+            "attack": float(self.params["attack"]),
+            "release": float(self.params["release"]),
+            "master_level": float(self.params["master_level"]),
+            "num_voices": int(self.num_voices),
+            "oversample": int(self.oversample),
+        }
+        return Preset(
+            name=name or self.preset,
+            kind="drawbar_organ",
+            tags=list(tags or []),
+            instrument=self.preset,
+            params=params,
+        )
+
     @classmethod
-    def from_preset(cls, preset: str, **overrides: Any) -> DrawbarOrgan:
-        """Instantiate a `DrawbarOrgan` from a curated starter preset with optional overrides."""
-        if preset not in ORGAN_PRESETS:
-            valid = ", ".join(sorted(ORGAN_PRESETS))
-            raise ValueError(f"Unknown DrawbarOrgan preset '{preset}'. Available: {valid}")
-        kwargs = {**ORGAN_PRESETS[preset], **overrides}
-        return cls(**kwargs)
+    def from_preset(cls, preset: str | Preset, **overrides: Any) -> DrawbarOrgan:
+        """Instantiate a ``DrawbarOrgan`` from a curated starter name or a ``Preset`` object."""
+        from vibewhl.core.presets import Preset
+
+        if isinstance(preset, str):
+            if preset not in ORGAN_PRESETS:
+                valid = ", ".join(sorted(ORGAN_PRESETS))
+                raise ValueError(f"Unknown DrawbarOrgan preset '{preset}'. Available: {valid}")
+            kwargs = {**ORGAN_PRESETS[preset], **overrides}
+            return cls(**kwargs)
+        if isinstance(preset, Preset):
+            if preset.kind != "drawbar_organ":
+                raise ValueError(
+                    "Expected Preset kind='drawbar_organ' for DrawbarOrgan.from_preset(), "
+                    f"got '{preset.kind}'."
+                )
+            raw = dict(preset.params)
+            if "dsp_code" in raw:
+                raise ValueError(
+                    f"DrawbarOrgan preset '{preset.name}' must not contain raw Faust 'dsp_code'."
+                )
+            if preset.instrument in ORGAN_PRESETS and "preset" not in raw and "preset" not in overrides:
+                raw["preset"] = preset.instrument
+            raw.update(overrides)
+            return cls(**raw)
+        raise TypeError(
+            f"DrawbarOrgan.from_preset() expects a preset name (str) or Preset, got {type(preset).__name__}"
+        )
 
 
 __all__ = [

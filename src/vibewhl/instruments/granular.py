@@ -12,7 +12,10 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from vibewhl.core.presets import Preset
 
 import numpy as np
 from scipy.signal.windows import gaussian, tukey
@@ -116,6 +119,7 @@ class GranularSynth:
                 f"Unsupported granular window '{window}'. Expected 'hann', 'tukey', or 'gaussian'."
             )
         self.buffer: AudioBuffer = _resolve_audio_source(source)
+        self.source: str | None = str(source) if isinstance(source, (str, Path)) else None
         self.root_note: int = int(root_note)
         self.grain_ms: float = max(2.0, float(grain_ms))
         self.density: float = max(0.5, float(density))
@@ -133,6 +137,55 @@ class GranularSynth:
         self.sustain: float = float(np.clip(sustain, 0.0, 1.0))
         self.release_s: float = max(0.005, float(release_s))
         self.seed: int = int(seed)
+
+    def to_preset(self, name: str | None = None, *, tags: list[str] | None = None) -> Preset:
+        """Serialize this ``GranularSynth`` configuration to a lossless ``Preset``."""
+        from vibewhl.core.presets import Preset
+
+        if self.source is None:
+            raise ValueError(
+                "Cannot serialize GranularSynth constructed from an in-memory AudioBuffer without a source path/ID."
+            )
+        params: dict[str, Any] = {
+            "root_note": int(self.root_note),
+            "grain_ms": float(self.grain_ms),
+            "density": float(self.density),
+            "position": float(self.position),
+            "scan_rate": float(self.scan_rate),
+            "spray": float(self.spray),
+            "pitch_jitter": float(self.pitch_jitter),
+            "window": str(self.window),
+            "stereo_spread": float(self.stereo_spread),
+            "filter_type": str(self.filter_type),
+            "cutoff_hz": float(self.cutoff_hz) if self.cutoff_hz is not None else None,
+            "resonance_db": float(self.resonance_db),
+            "attack_s": float(self.attack_s),
+            "decay_s": float(self.decay_s),
+            "sustain": float(self.sustain),
+            "release_s": float(self.release_s),
+            "seed": int(self.seed),
+        }
+        return Preset(
+            name=name or Path(self.source).stem,
+            kind="granular",
+            tags=list(tags or []),
+            instrument=self.source,
+            params=params,
+        )
+
+    @classmethod
+    def from_preset(cls, preset: Preset) -> GranularSynth:
+        """Reconstruct a ``GranularSynth`` from a ``kind='granular'`` ``Preset``."""
+        if preset.kind != "granular":
+            raise ValueError(
+                f"Expected Preset kind='granular' for GranularSynth.from_preset(), got '{preset.kind}'."
+            )
+        raw = dict(preset.params)
+        source = preset.instrument or raw.pop("source", None)
+        if not source:
+            raise ValueError(f"Granular preset '{preset.name}' requires `instrument` sample ID/path.")
+        raw.pop("source", None)
+        return cls(str(source), **raw)
 
     def _render_voice(
         self,
