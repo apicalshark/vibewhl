@@ -129,6 +129,13 @@ from vibewhl.core.workflow import (
     humanize_notes,
     preset_for_role,
 )
+from vibewhl.fx.amp_cab import (
+    AMP_MODELS,
+    CABINET_PRESETS,
+    cabinet_ir,
+    generate_cabinet_ir,
+    guitar_amp,
+)
 from vibewhl.fx.chain import FXChain, FXStage, ParallelFX
 from vibewhl.fx.console import console_strip
 from vibewhl.fx.dynamics import optical_leveler
@@ -140,10 +147,13 @@ from vibewhl.fx.effects import (
     future_bass_wobble,
     hard_cut,
     multiband_compressor,
+    rotary_speaker,
     soft_clipper,
     stutter_glitch,
+    tape_delay,
     tape_stop,
     trance_gate,
+    vibrato,
     windowed_fx,
 )
 from vibewhl.fx.master import (
@@ -173,6 +183,7 @@ from vibewhl.fx.studio_chains import (
     goal_knob,
     transient_shaper,
 )
+from vibewhl.fx.vocal_dsp import formant_shift, pitch_correct, vocoder
 from vibewhl.instruments.drum_kit import (
     DRUM_PRESETS,
     DrumKit,
@@ -272,6 +283,8 @@ from vibewhl.theory import (
 )
 
 __all__ = [
+    "AMP_MODELS",
+    "CABINET_PRESETS",
     "CHANNEL_CHAIN_PRESETS",
     "DRUM_PRESETS",
     "FOLEY_PRESETS",
@@ -384,6 +397,7 @@ __all__ = [
     "build_anime_structure",
     "build_fx_chain_from_preset",
     "build_instrument_from_preset",
+    "cabinet_ir",
     "cartoon_pop",
     "chop_notes",
     "clock_tick",
@@ -408,13 +422,16 @@ __all__ = [
     "expression_swell",
     "extract_groove",
     "flam_notes",
+    "formant_shift",
     "future_bass_wobble",
+    "generate_cabinet_ir",
     "generate_ir",
     "get_assets_dir",
     "get_channel_chain",
     "get_genre_palette",
     "get_starter_sfz",
     "goal_knob",
+    "guitar_amp",
     "hard_cut",
     "humanize_notes",
     "import_midi",
@@ -447,6 +464,7 @@ __all__ = [
     "parse_kbm",
     "parse_scl",
     "pattern_from_preset",
+    "pitch_correct",
     "pitch_up_sweep",
     "polyrhythm_events",
     "power_down_glitch",
@@ -464,6 +482,7 @@ __all__ = [
     "reverse_crash",
     "reverse_engineer_mix",
     "reverse_suck",
+    "rotary_speaker",
     "save_preset",
     "shape_dynamics",
     "shimmer_reverb",
@@ -481,12 +500,15 @@ __all__ = [
     "synthesize_joint_stereo_sms",
     "synthesize_multires_sms",
     "synthesize_sms",
+    "tape_delay",
     "tape_stop",
     "time_stretch",
     "trance_gate",
     "transient_shaper",
     "tritone_substitute",
     "tuplet_events",
+    "vibrato",
+    "vocoder",
     "voice_lead",
     "water_drop",
     "white_noise_downlifter",

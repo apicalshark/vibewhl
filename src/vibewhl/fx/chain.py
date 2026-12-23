@@ -1732,6 +1732,222 @@ class FXChain:
             name="supermassive_reverb",
         )
 
+    def guitar_amp(
+        self,
+        model: Literal["clean_twin", "british_crunch", "modern_high_gain", "bass_tube"] = "british_crunch",
+        *,
+        gain: float = 0.5,
+        bass: float = 0.5,
+        mid: float = 0.5,
+        treble: float = 0.5,
+        presence: float = 0.5,
+        sag: float = 0.25,
+        output_db: float = 0.0,
+        mix: float = 1.0,
+        oversample: int = 4,
+    ) -> FXChain:
+        """Standalone guitar/bass tube amp with 4x oversampled waveshaping and 3-band tone stack."""
+        from vibewhl.fx.amp_cab import guitar_amp as _guitar_amp
+
+        return self.add_stage(
+            lambda b: _guitar_amp(
+                b,
+                model=model,
+                gain=gain,
+                bass=bass,
+                mid=mid,
+                treble=treble,
+                presence=presence,
+                sag=sag,
+                output_db=output_db,
+                mix=mix,
+                oversample=oversample,
+            ),
+            name="guitar_amp",
+        )
+
+    def cabinet_ir(
+        self,
+        preset: str = "4x12_vintage",
+        *,
+        ir_path: str | Path | None = None,
+        mix: float = 1.0,
+        output_db: float = 0.0,
+    ) -> FXChain:
+        """Minimum-phase speaker cabinet IR convolution with built-in presets or custom WAV IR."""
+        from vibewhl.fx.amp_cab import cabinet_ir as _cabinet_ir
+
+        return self.add_stage(
+            lambda b: _cabinet_ir(
+                b,
+                preset=preset,
+                ir_path=ir_path,
+                mix=mix,
+                output_db=output_db,
+            ),
+            name="cabinet_ir",
+        )
+
+    def vocoder(
+        self,
+        *,
+        carrier: AudioBuffer | Literal["saw", "noise", "saw_noise"] = "saw",
+        bands: int = 24,
+        low_hz: float = 80.0,
+        high_hz: float = 8000.0,
+        attack_ms: float = 5.0,
+        release_ms: float = 30.0,
+        formant_shift_bands: float = 0.0,
+        carrier_freq_hz: float = 110.0,
+        mix: float = 1.0,
+    ) -> FXChain:
+        """16-to-32-band Butterworth channel vocoder with external or internal carrier."""
+        from vibewhl.fx.vocal_dsp import vocoder as _vocoder
+
+        return self.add_stage(
+            lambda b: _vocoder(
+                b,
+                carrier=carrier,
+                bands=bands,
+                low_hz=low_hz,
+                high_hz=high_hz,
+                attack_ms=attack_ms,
+                release_ms=release_ms,
+                formant_shift_bands=formant_shift_bands,
+                carrier_freq_hz=carrier_freq_hz,
+                mix=mix,
+            ),
+            name="vocoder",
+        )
+
+    def pitch_correct(
+        self,
+        *,
+        key: str = "C",
+        scale: str = "major",
+        retune_speed: float = 0.8,
+        humanize: float = 0.0,
+        fmin: float = 65.0,
+        fmax: float = 1000.0,
+        mix: float = 1.0,
+    ) -> FXChain:
+        """Scale-quantized vocal pitch correction using `librosa.pyin` F0 tracking."""
+        from vibewhl.fx.vocal_dsp import pitch_correct as _pitch_correct
+
+        return self.add_stage(
+            lambda b: _pitch_correct(
+                b,
+                key=key,
+                scale=scale,
+                retune_speed=retune_speed,
+                humanize=humanize,
+                fmin=fmin,
+                fmax=fmax,
+                mix=mix,
+            ),
+            name="pitch_correct",
+        )
+
+    def formant_shift(
+        self,
+        semitones: float = 0.0,
+        *,
+        n_fft: int = 2048,
+        hop_length: int = 512,
+        cepstral_order: int = 40,
+        mix: float = 1.0,
+    ) -> FXChain:
+        """Cepstral spectral-envelope formant shifter preserving fundamental pitch."""
+        from vibewhl.fx.vocal_dsp import formant_shift as _formant_shift
+
+        return self.add_stage(
+            lambda b: _formant_shift(
+                b,
+                semitones=semitones,
+                n_fft=n_fft,
+                hop_length=hop_length,
+                cepstral_order=cepstral_order,
+                mix=mix,
+            ),
+            name="formant_shift",
+        )
+
+    def tape_delay(
+        self,
+        delay_seconds: float = 0.35,
+        feedback: float = 0.45,
+        *,
+        wow: float = 0.25,
+        flutter: float = 0.15,
+        saturation: float = 0.35,
+        lp_hz: float = 4800.0,
+        hp_hz: float = 160.0,
+        mix: float = 0.35,
+    ) -> FXChain:
+        """Analog tape delay with wow/flutter LFOs, feedback saturation, and LP/HP damping."""
+        return self.add_stage(
+            lambda b: _ext_fx.tape_delay(
+                b,
+                delay_seconds=delay_seconds,
+                feedback=feedback,
+                wow=wow,
+                flutter=flutter,
+                saturation=saturation,
+                lp_hz=lp_hz,
+                hp_hz=hp_hz,
+                mix=mix,
+            ),
+            name="tape_delay",
+        )
+
+    def rotary_speaker(
+        self,
+        speed: Literal["slow", "fast"] | float = "fast",
+        *,
+        horn_rate_hz: float | None = None,
+        drum_rate_hz: float | None = None,
+        crossover_hz: float = 800.0,
+        doppler_depth: float = 0.5,
+        am_depth: float = 0.45,
+        stereo_width: float = 0.85,
+        mix: float = 1.0,
+    ) -> FXChain:
+        """Split-band Leslie-style rotary speaker with horn/drum Doppler and AM stereo panning."""
+        return self.add_stage(
+            lambda b: _ext_fx.rotary_speaker(
+                b,
+                speed=speed,
+                horn_rate_hz=horn_rate_hz,
+                drum_rate_hz=drum_rate_hz,
+                crossover_hz=crossover_hz,
+                doppler_depth=doppler_depth,
+                am_depth=am_depth,
+                stereo_width=stereo_width,
+                mix=mix,
+            ),
+            name="rotary_speaker",
+        )
+
+    def vibrato(
+        self,
+        rate_hz: float = 5.5,
+        depth_cents: float = 25.0,
+        *,
+        stereo_phase_deg: float = 0.0,
+        mix: float = 1.0,
+    ) -> FXChain:
+        """LFO fractional-delay pitch vibrato."""
+        return self.add_stage(
+            lambda b: _ext_fx.vibrato(
+                b,
+                rate_hz=rate_hz,
+                depth_cents=depth_cents,
+                stereo_phase_deg=stereo_phase_deg,
+                mix=mix,
+            ),
+            name="vibrato",
+        )
+
     @staticmethod
     def _apply_stage_mix(stage: FXStage, dry: AudioBuffer, wet: AudioBuffer) -> AudioBuffer:
         if stage.mix >= 1.0:
