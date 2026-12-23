@@ -607,9 +607,6 @@ class Session:
                 )
             self.tuning = tuning_system
 
-    def __post_init__(self) -> None:
-        validate_tuning(self.tuning)
-
     @property
     def timeline(self) -> Timeline:
         return Timeline(
@@ -1411,7 +1408,7 @@ class Session:
 
             clips = self._merged_clips(track)
             for c in clips:
-                if getattr(c, "mute", False) or _section_muted(c):
+                if getattr(c, "mute", False) or sections.is_muted_at(float(c.start_beat)):
                     continue
                 if float(c.start_beat) >= total_beats:
                     continue
@@ -6825,8 +6822,6 @@ class Session:
             modulations=win_session_mods,
             post_master_fx=self.post_master_fx,
             playlist=sliced_pl,
-            tuning=self.tuning,
-            tuning_system=self.tuning_system,
         )
 
         if excluded_auto_clips:
