@@ -138,17 +138,41 @@ def _power_sag_envelope(x: np.ndarray, sag: float) -> np.ndarray:
     return np.clip(1.0 - drop, 0.55, 1.0)
 
 
-def _asymmetric_triode(x: np.ndarray, drive: float, asymmetry: float) -> np.ndarray:
-    """Asymmetric triode waveshaper generating warm even and odd harmonics."""
-    driven = x * drive
-    bias = asymmetry * 0.35
-    # Asymmetric soft-clip: positive half saturates slightly earlier (grid conduction).
-    pos = np.tanh((driven + bias) * (1.0 + asymmetry))
-    neg = np.tanh((driven + bias) * (1.0 - 0.35 * asymmetry)) / (1.0 - 0.35 * asymmetry)
-    shaped = np.where(driven + bias >= 0.0, pos, neg)
+_AMP_NONLINEAR_CHUNK_FRAMES = 32_768
+
+
+def _asymmetric_triode(
+    x: np.ndarray,
+    drive: float,
+    asymmetry: float,
+    *,
+    out: np.ndarray | None = None,
+) -> np.ndarray:
+    """Asymmetric triode waveshaper generating warm even and odd harmonics in float32."""
+    drive_f32 = np.float32(drive)
+    bias_f32 = np.float32(asymmetry * 0.35)
+    pos_scale = np.float32(1.0 + asymmetry)
+    neg_scale = 1.0 - 0.35 * asymmetry
+    neg_to_pos_ratio = np.float32(neg_scale / (1.0 + asymmetry))
+    inv_neg_scale = np.float32(1.0 / neg_scale)
     # Remove quiescent DC shift at x=0.
-    dc_zero = np.tanh(bias * (1.0 + asymmetry))
-    return shaped - dc_zero
+    dc_zero = np.float32(np.tanh(asymmetry * 0.35 * (1.0 + asymmetry)))
+
+    if out is None:
+        y = np.multiply(x, drive_f32, dtype=np.float32)
+    else:
+        np.multiply(x, drive_f32, out=out)
+        y = out
+
+    y += bias_f32
+    # Asymmetric soft-clip: positive half saturates slightly earlier (grid conduction).
+    neg_mask = y < 0.0
+    y *= pos_scale
+    y[neg_mask] *= neg_to_pos_ratio
+    np.tanh(y, out=y)
+    y[neg_mask] *= inv_neg_scale
+    y -= dc_zero
+    return y
 
 
 def _amp_nonlinear_stage(
@@ -161,43 +185,103 @@ def _amp_nonlinear_stage(
 ) -> np.ndarray:
     """Apply oversampled asymmetric preamp + sag-modulated power-amp saturation."""
     n = x.shape[1]
+    if n == 0:
+        return x.astype(np.float64, copy=True)
+
     fs_os = SAMPLE_RATE * os_factor
+    n_channels = x.shape[0]
+    supply_env_f32 = np.asarray(supply_env, dtype=np.float32)
 
     if os_factor > 1:
-        up = soxr.resample(
-            np.ascontiguousarray(x.T, dtype=np.float32),
-            SAMPLE_RATE,
-            fs_os,
-            quality="HQ",
-        ).T.astype(np.float64)
-        n_os = up.shape[1]
-        # Linearly upsample the smooth slow sag envelope to match oversampled length.
-        t_src = np.linspace(0.0, 1.0, n, dtype=np.float64)
-        t_dst = np.linspace(0.0, 1.0, n_os, dtype=np.float64)
-        rail = np.interp(t_dst, t_src, supply_env)[np.newaxis, :]
+        up_frames = np.asarray(
+            soxr.resample(
+                np.ascontiguousarray(x.T, dtype=np.float32),
+                SAMPLE_RATE,
+                fs_os,
+                quality="HQ",
+            ),
+            dtype=np.float32,
+        )
+        if not up_frames.flags.writeable or not up_frames.flags.c_contiguous:
+            up_frames = np.ascontiguousarray(up_frames, dtype=np.float32)
+        n_os = up_frames.shape[0]
+        if n_os == 0:
+            return np.zeros((n_channels, n), dtype=np.float64)
+        out_1x: np.ndarray | None = None
     else:
-        up = x.astype(np.float64, copy=True)
-        rail = supply_env[np.newaxis, :]
+        up_frames = None
+        n_os = n
+        out_1x = np.empty((n_channels, n), dtype=np.float64)
 
     dc_sos = signal.butter(1, 18.0, btype="highpass", fs=fs_os, output="sos")
-
-    # Stage 1: Preamp triode stage(s)
-    y = _asymmetric_triode(up, pre_drive, voicing.asymmetry)
-    y = safe_sosfilt(dc_sos, y, axis=1)
-    if voicing.cascaded_stages >= 2:
+    has_stage2 = voicing.cascaded_stages >= 2
+    if has_stage2:
         # Interstage coupling filter + second triode gain stage for modern high gain.
         couple_sos = signal.butter(1, 110.0, btype="highpass", fs=fs_os, output="sos")
-        y = safe_sosfilt(couple_sos, y, axis=1)
-        y = _asymmetric_triode(y, 1.0 + 0.35 * np.sqrt(pre_drive), voicing.asymmetry * 0.8)
-        y = safe_sosfilt(dc_sos, y, axis=1)
+        stage1_sos = np.vstack([dc_sos, couple_sos])
+        stage2_drive = 1.0 + 0.35 * float(np.sqrt(pre_drive))
+        stage2_asym = voicing.asymmetry * 0.8
+        zi_dc2 = np.zeros((dc_sos.shape[0], n_channels, 2), dtype=np.float64)
+    else:
+        stage1_sos = dc_sos
+        stage2_drive = 0.0
+        stage2_asym = 0.0
+        zi_dc2 = None
 
-    # Stage 2: Push-pull power amp with dynamic power-supply sag
-    power_in = y * voicing.power_drive
-    y = rail * np.tanh(power_in / rail)
+    zi_stage1 = np.zeros((stage1_sos.shape[0], n_channels, 2), dtype=np.float64)
+    power_drive_f32 = np.float32(voicing.power_drive)
 
-    if os_factor > 1:
+    chunk_frames = min(_AMP_NONLINEAR_CHUNK_FRAMES, n_os)
+    chunk_buf = np.empty((n_channels, chunk_frames), dtype=np.float32)
+    env_scale = (n - 1) / (n_os - 1) if (os_factor > 1 and n > 1 and n_os > 1) else 0.0
+    const_rail = np.float32(supply_env_f32[0])
+
+    for start in range(0, n_os, chunk_frames):
+        end = min(start + chunk_frames, n_os)
+        chunk_len = end - start
+        chunk = chunk_buf[:, :chunk_len]
+
+        if up_frames is not None:
+            chunk[:] = up_frames[start:end].T
+        else:
+            chunk[:] = x[:, start:end]
+
+        # Stage 1: Preamp triode stage(s) with stateful float64 highpass filtering
+        _asymmetric_triode(chunk, pre_drive, voicing.asymmetry, out=chunk)
+        y_f64, zi_stage1 = safe_sosfilt(stage1_sos, chunk, axis=1, zi=zi_stage1)
+        chunk[:] = y_f64
+        if has_stage2:
+            _asymmetric_triode(chunk, stage2_drive, stage2_asym, out=chunk)
+            y_f64, zi_dc2 = safe_sosfilt(dc_sos, chunk, axis=1, zi=zi_dc2)
+            chunk[:] = y_f64
+
+        # Stage 2: Push-pull power amp with dynamic power-supply sag
+        chunk *= power_drive_f32
+        if os_factor == 1:
+            rail_chunk: np.ndarray | np.float32 = supply_env_f32[start:end][np.newaxis, :]
+        elif n == 1 or n_os <= 1:
+            rail_chunk = const_rail
+        else:
+            pos = np.minimum(np.arange(start, end, dtype=np.float64) * env_scale, float(n - 1))
+            idx0 = pos.astype(np.intp)
+            idx1 = np.minimum(idx0 + 1, n - 1)
+            frac = (pos - idx0).astype(np.float32)
+            s0 = supply_env_f32[idx0]
+            rail_chunk = (s0 + frac * (supply_env_f32[idx1] - s0))[np.newaxis, :]
+
+        chunk /= rail_chunk
+        np.tanh(chunk, out=chunk)
+        chunk *= rail_chunk
+
+        if up_frames is not None:
+            up_frames[start:end] = chunk.T
+        else:
+            assert out_1x is not None
+            out_1x[:, start:end] = chunk
+
+    if up_frames is not None:
         down = soxr.resample(
-            np.ascontiguousarray(y.T, dtype=np.float32),
+            up_frames,
             fs_os,
             SAMPLE_RATE,
             quality="HQ",
@@ -205,7 +289,9 @@ def _amp_nonlinear_stage(
         if down.shape[1] < n:
             down = np.pad(down, ((0, 0), (0, n - down.shape[1])))
         return down[:, :n]
-    return y
+
+    assert out_1x is not None
+    return out_1x
 
 
 def guitar_amp(
