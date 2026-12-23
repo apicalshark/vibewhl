@@ -7,6 +7,7 @@ hosting, and zero proprietary binary parsers.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import stat
@@ -41,7 +42,10 @@ from vibewhl.core.pattern import Pattern
 from vibewhl.core.playlist import (
     AudioClip,
     AutomationClip,
+    ChordBlock,
+    KeyMarker,
     PatternClip,
+    Section,
 )
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.fx.chain import FXChain
@@ -55,6 +59,9 @@ __all__ = [
 ]
 
 DAWPROJECT_VERSION = "1.0"
+_VIBEWHL_SIDECAR_PATH = "vibewhl/extensions.json"
+_VIBEWHL_SIDECAR_SCHEMA_VERSION = 1
+_BAR_BEAT_EPS = 1e-5
 
 # Security limits for untrusted .dawproject ZIP/XML archives
 _MAX_ZIP_MEMBERS = 2048
@@ -71,6 +78,7 @@ _MAX_WARP_SECONDS = 1800.0  # 30 min max warp marker time
 _MIN_BPM = 10.0
 _MAX_BPM = 999.0
 _MAX_METER_NUMERATOR = 64
+_MAX_SIDECAR_BYTES = 4 * 1024 * 1024  # 4 MiB for vibewhl/extensions.json
 
 _METADATA_FIELDS: tuple[tuple[str, str], ...] = (
     ("title", "Title"),
@@ -1049,17 +1057,236 @@ def _export_sends(
         )
 
 
+def _require_finite_float(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(
+            f"Expected finite number for {field_name}, got {type(value).__name__}."
+        )
+    out = float(value)
+    if not math.isfinite(out):
+        raise ValueError(f"Expected finite number for {field_name}, got {value!r}.")
+    return out
+
+
+def _build_vibewhl_sidecar(session: Session) -> bytes:
+    """Serialize vibewhl-specific arrangement and gain-staging metadata to versioned JSON."""
+    payload: dict[str, Any] = {
+        "schema_version": _VIBEWHL_SIDECAR_SCHEMA_VERSION,
+        "session": {
+            "bars": float(session.bars),
+        },
+        "sections": [
+            {
+                "name": str(sec.name),
+                "start_beat": float(sec.start_beat),
+                "length_beats": float(sec.length_beats),
+                "mute": bool(sec.mute),
+            }
+            for sec in session.playlist.sections.sections
+        ],
+        "chord_lane": [
+            {
+                "start_beat": float(block.start_beat),
+                "duration_beats": float(block.duration_beats),
+                "chord": (
+                    block.chord.symbol
+                    if hasattr(block.chord, "symbol")
+                    else str(block.chord)
+                ),
+            }
+            for block in session.playlist.chord_lane.blocks
+        ],
+        "key_map": [
+            {
+                "start_beat": float(marker.start_beat),
+                "tonic": str(marker.tonic),
+                "mode": str(marker.mode),
+                "label": str(marker.label),
+            }
+            for marker in session.playlist.key_map.markers
+        ],
+        "tracks": {
+            track_name: {
+                "trim_db": float(track.trim_db),
+                "fader_db": float(track.fader_db),
+            }
+            for track_name, track in session.tracks.items()
+        },
+        "buses": {
+            bus_name: {
+                "trim_db": float(bus.trim_db),
+                "fader_db": float(bus.fader_db),
+            }
+            for bus_name, bus in session.buses.items()
+        },
+    }
+    return (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _parse_vibewhl_sidecar(raw_bytes: bytes) -> dict[str, Any]:
+    """Parse and validate ``vibewhl/extensions.json`` before mutating a Session."""
+    try:
+        decoded = raw_bytes.decode("utf-8")
+        data = json.loads(decoded)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Malformed JSON in '{_VIBEWHL_SIDECAR_PATH}': {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise TypeError(f"Expected JSON object in '{_VIBEWHL_SIDECAR_PATH}'.")
+
+    version = data.get("schema_version")
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise TypeError(
+            f"Missing or invalid 'schema_version' in '{_VIBEWHL_SIDECAR_PATH}'."
+        )
+    if version != _VIBEWHL_SIDECAR_SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported sidecar schema_version {version} in '{_VIBEWHL_SIDECAR_PATH}' "
+            f"(supported: {_VIBEWHL_SIDECAR_SCHEMA_VERSION})."
+        )
+
+    bars: float | None = None
+    session_meta = data.get("session")
+    if session_meta is not None:
+        if not isinstance(session_meta, dict):
+            raise TypeError("Sidecar 'session' field must be an object.")
+        if "bars" in session_meta:
+            bars = _require_finite_float(session_meta["bars"], "session.bars")
+            if bars <= 0.0:
+                raise ValueError(f"Sidecar 'session.bars' must be > 0, got {bars}.")
+
+    sections: list[Section] = []
+    raw_sections = data.get("sections", [])
+    if not isinstance(raw_sections, list):
+        raise TypeError("Sidecar 'sections' field must be a list.")
+    seen_section_names: set[str] = set()
+    for idx, item in enumerate(raw_sections):
+        if not isinstance(item, dict):
+            raise TypeError(f"Sidecar sections[{idx}] must be an object.")
+        name = item.get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"Sidecar sections[{idx}].name must be a non-empty string.")
+        if name in seen_section_names:
+            raise ValueError(f"Duplicate section name {name!r} in sidecar.")
+        seen_section_names.add(name)
+        start_beat = _require_finite_float(
+            item.get("start_beat"), f"sections[{idx}].start_beat"
+        )
+        length_beats = _require_finite_float(
+            item.get("length_beats"), f"sections[{idx}].length_beats"
+        )
+        mute = item.get("mute", False)
+        if not isinstance(mute, bool):
+            raise TypeError(f"Sidecar sections[{idx}].mute must be a boolean.")
+        sections.append(
+            Section(
+                name=name,
+                start_beat=start_beat,
+                length_beats=length_beats,
+                mute=mute,
+            )
+        )
+    sections.sort(key=lambda s: s.start_beat)
+
+    chord_blocks: list[ChordBlock] = []
+    raw_chords = data.get("chord_lane", [])
+    if not isinstance(raw_chords, list):
+        raise TypeError("Sidecar 'chord_lane' field must be a list.")
+    for idx, item in enumerate(raw_chords):
+        if not isinstance(item, dict):
+            raise TypeError(f"Sidecar chord_lane[{idx}] must be an object.")
+        start_beat = _require_finite_float(
+            item.get("start_beat"), f"chord_lane[{idx}].start_beat"
+        )
+        duration_beats = _require_finite_float(
+            item.get("duration_beats"), f"chord_lane[{idx}].duration_beats"
+        )
+        chord_sym = item.get("chord")
+        if not isinstance(chord_sym, str) or not chord_sym.strip():
+            raise ValueError(f"Sidecar chord_lane[{idx}].chord must be a non-empty string.")
+        chord_blocks.append(
+            ChordBlock(
+                start_beat=start_beat,
+                duration_beats=duration_beats,
+                chord=chord_sym,
+            )
+        )
+    chord_blocks.sort(key=lambda b: b.start_beat)
+
+    key_markers: list[KeyMarker] = []
+    raw_keys = data.get("key_map", [])
+    if not isinstance(raw_keys, list):
+        raise TypeError("Sidecar 'key_map' field must be a list.")
+    for idx, item in enumerate(raw_keys):
+        if not isinstance(item, dict):
+            raise TypeError(f"Sidecar key_map[{idx}] must be an object.")
+        start_beat = _require_finite_float(
+            item.get("start_beat"), f"key_map[{idx}].start_beat"
+        )
+        tonic = item.get("tonic")
+        mode = item.get("mode", "major")
+        label = item.get("label", "")
+        if not isinstance(tonic, str) or not tonic.strip():
+            raise ValueError(f"Sidecar key_map[{idx}].tonic must be a non-empty string.")
+        if not isinstance(mode, str) or not mode.strip():
+            raise ValueError(f"Sidecar key_map[{idx}].mode must be a non-empty string.")
+        if not isinstance(label, str):
+            raise TypeError(f"Sidecar key_map[{idx}].label must be a string.")
+        key_markers.append(
+            KeyMarker(
+                start_beat=start_beat,
+                tonic=tonic,
+                mode=mode,
+                label=label,
+            )
+        )
+    key_markers.sort(key=lambda m: float(m.start_beat))
+
+    def _parse_gain_map(raw_map: Any, field_name: str) -> dict[str, tuple[float, float]]:
+        if not isinstance(raw_map, dict):
+            raise TypeError(f"Sidecar '{field_name}' field must be an object.")
+        parsed: dict[str, tuple[float, float]] = {}
+        for name, entry in raw_map.items():
+            if not isinstance(name, str) or not isinstance(entry, dict):
+                raise TypeError(f"Sidecar {field_name}[{name!r}] must be an object.")
+            trim_db = _require_finite_float(
+                entry.get("trim_db"), f"{field_name}[{name!r}].trim_db"
+            )
+            fader_db = _require_finite_float(
+                entry.get("fader_db"), f"{field_name}[{name!r}].fader_db"
+            )
+            parsed[name] = (trim_db, fader_db)
+        return parsed
+
+    tracks = _parse_gain_map(data.get("tracks", {}), "tracks")
+    buses = _parse_gain_map(data.get("buses", {}), "buses")
+
+    return {
+        "bars": bars,
+        "sections": sections,
+        "chord_blocks": chord_blocks,
+        "key_markers": key_markers,
+        "tracks": tracks,
+        "buses": buses,
+    }
+
+
 def export_dawproject(
     session: Session,
     path: str | Path,
     *,
     metadata: Mapping[str, str] | None = None,
+    include_vibewhl_sidecar: bool = True,
 ) -> InterchangeReport:
     """Export a ``vibewhl.Session`` into a schema-valid ``.dawproject`` v1.0 ZIP archive.
 
     Packages ``metadata.xml``, ``project.xml``, and embedded 48 kHz stereo WAV files
-    under ``audio/`` written via ``AudioBuffer.save_wav``. Returns a structured
-    ``InterchangeReport`` detailing converted, approximated, and dropped features.
+    under ``audio/`` written via ``AudioBuffer.save_wav``. When
+    ``include_vibewhl_sidecar=True`` (the default), also writes a versioned
+    ``vibewhl/extensions.json`` sidecar preserving arrangement metadata and separate
+    ``trim_db`` / ``fader_db`` gain staging for lossless ``vibewhl`` round-trips.
+    Returns a structured ``InterchangeReport`` detailing converted, approximated,
+    and dropped features.
     """
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1228,6 +1455,21 @@ def export_dawproject(
                 "value": _fmt_float(float(bus.trim_db) + float(bus.fader_db)),
             },
         )
+        if abs(float(bus.trim_db)) > 1e-9:
+            sidecar_note = (
+                f" Preserved separately in {_VIBEWHL_SIDECAR_PATH}."
+                if include_vibewhl_sidecar
+                else ""
+            )
+            report.add_approximated(
+                "mixer",
+                f"bus:{bus_name}.trim_db",
+                (
+                    f"Pre-FX trim_db ({bus.trim_db:g} dB) folded with post-FX fader_db "
+                    f"({bus.fader_db:g} dB) into a single .dawproject v1.0 Volume for "
+                    f"external DAWs.{sidecar_note}"
+                ),
+            )
 
         if abs(bus.width - 1.0) > 1e-6:
             report.add_dropped(
@@ -1332,6 +1574,21 @@ def export_dawproject(
                 "value": _fmt_float(total_gain_db),
             },
         )
+        if abs(float(track.trim_db)) > 1e-9:
+            sidecar_note = (
+                f" Preserved separately in {_VIBEWHL_SIDECAR_PATH}."
+                if include_vibewhl_sidecar
+                else ""
+            )
+            report.add_approximated(
+                "mixer",
+                f"{track_name}.trim_db",
+                (
+                    f"Pre-FX trim_db ({track.trim_db:g} dB) folded with post-FX fader_db "
+                    f"({track.fader_db:g} dB) into a single .dawproject v1.0 Volume for "
+                    f"external DAWs.{sidecar_note}"
+                ),
+            )
 
         if abs(track.width - 1.0) > 1e-6:
             report.add_dropped(
@@ -1592,7 +1849,59 @@ def export_dawproject(
                 "Marker",
                 {"time": _fmt_float(sec.start_beat), "name": sec.name},
             )
+            if sec.mute:
+                if include_vibewhl_sidecar:
+                    report.add_approximated(
+                        "arrangement",
+                        f"section:{sec.name}.mute",
+                        (
+                            "Section.mute is not supported in .dawproject v1.0 Marker "
+                            f"elements for external DAWs; preserved in {_VIBEWHL_SIDECAR_PATH}."
+                        ),
+                    )
+                else:
+                    report.add_dropped(
+                        "arrangement",
+                        f"section:{sec.name}.mute",
+                        "Section.mute is not supported in .dawproject v1.0 Marker elements.",
+                    )
         report.add_converted(f"markers:{len(sections)}")
+
+    chord_blocks = session.playlist.chord_lane.blocks
+    if chord_blocks:
+        if include_vibewhl_sidecar:
+            report.add_approximated(
+                "arrangement",
+                f"chord_lane:{len(chord_blocks)}",
+                (
+                    "Playlist.chord_lane has no .dawproject v1.0 representation for "
+                    f"external DAWs; preserved in {_VIBEWHL_SIDECAR_PATH}."
+                ),
+            )
+        else:
+            report.add_dropped(
+                "arrangement",
+                f"chord_lane:{len(chord_blocks)}",
+                "Playlist.chord_lane is not supported in .dawproject v1.0.",
+            )
+
+    key_markers = session.playlist.key_map.markers
+    if key_markers:
+        if include_vibewhl_sidecar:
+            report.add_approximated(
+                "arrangement",
+                f"key_map:{len(key_markers)}",
+                (
+                    "Playlist.key_map has no .dawproject v1.0 representation for "
+                    f"external DAWs; preserved in {_VIBEWHL_SIDECAR_PATH}."
+                ),
+            )
+        else:
+            report.add_dropped(
+                "arrangement",
+                f"key_map:{len(key_markers)}",
+                "Playlist.key_map is not supported in .dawproject v1.0.",
+            )
 
     # <TempoAutomation>
     if session.tempo_points:
@@ -1675,6 +1984,9 @@ def export_dawproject(
         ) as zf:
             zf.writestr("metadata.xml", _xml_to_bytes(metadata_el))
             zf.writestr("project.xml", _xml_to_bytes(project_el))
+            if include_vibewhl_sidecar:
+                zf.writestr(_VIBEWHL_SIDECAR_PATH, _build_vibewhl_sidecar(session))
+                report.add_converted(f"sidecar:{_VIBEWHL_SIDECAR_PATH}")
             for arc_path, buf in audio_entries:
                 local_wav = tmp_root / Path(arc_path).name
                 buf.save_wav(local_wav)
@@ -2671,6 +2983,8 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
                         report.add_converted(f"markers:{len(raw_markers)}")
 
         # Compute session length in bars from imported content
+        for sec in session.playlist.sections.sections:
+            max_beat = max(max_beat, sec.end_beat)
         if tempo_points:
             max_beat = max(max_beat, max(b for b, _ in tempo_points))
         if meter_map is not None and meter_map.changes:
@@ -2683,9 +2997,10 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
         if max_beat > 0.0:
             if meter_map is not None:
                 end_bar, rem = meter_map.beats_to_bar_beat(max_beat)
-                session.bars = float(end_bar + (1 if rem > 1e-6 else 0))
+                session.bars = float(end_bar + (1 if rem > _BAR_BEAT_EPS else 0))
             else:
-                session.bars = float(math.ceil(max_beat / float(beats_per_bar)))
+                effective_max_beat = max(0.0, max_beat - _BAR_BEAT_EPS)
+                session.bars = float(math.ceil(effective_max_beat / float(beats_per_bar)))
             session.bars = max(1.0, session.bars)
         if session.bars > _MAX_SESSION_BARS:
             raise ValueError(
@@ -2702,5 +3017,53 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
                 f"allowed limit ({effective_max_samples} samples / "
                 f"{effective_max_samples / SAMPLE_RATE:.1f}s)."
             )
+
+        # Restore vibewhl sidecar extensions when present (bounded read + atomic validation)
+        if _VIBEWHL_SIDECAR_PATH in validated_members:
+            sidecar_bytes = _safe_read(
+                _VIBEWHL_SIDECAR_PATH, max_bytes=_MAX_SIDECAR_BYTES
+            )
+            try:
+                parsed_sidecar = _parse_vibewhl_sidecar(sidecar_bytes)
+            except (ValueError, TypeError) as exc:
+                report.add_dropped(
+                    "sidecar",
+                    _VIBEWHL_SIDECAR_PATH,
+                    f"{exc} Falling back to standard project.xml import.",
+                )
+            else:
+                for track_name, (trim_db, fader_db) in parsed_sidecar["tracks"].items():
+                    if track_name in session.tracks:
+                        session.tracks[track_name].trim_db = trim_db
+                        session.tracks[track_name].fader_db = fader_db
+                        report.add_converted(f"sidecar:track_gain:{track_name}")
+                for bus_name, (trim_db, fader_db) in parsed_sidecar["buses"].items():
+                    if bus_name in session.buses:
+                        session.buses[bus_name].trim_db = trim_db
+                        session.buses[bus_name].fader_db = fader_db
+                        report.add_converted(f"sidecar:bus_gain:{bus_name}")
+                if parsed_sidecar["sections"]:
+                    session.playlist.sections.sections = list(parsed_sidecar["sections"])
+                    report.add_converted(
+                        f"sidecar:sections:{len(parsed_sidecar['sections'])}"
+                    )
+                if parsed_sidecar["chord_blocks"]:
+                    session.playlist.chord_lane.blocks = list(
+                        parsed_sidecar["chord_blocks"]
+                    )
+                    report.add_converted(
+                        f"sidecar:chord_lane:{len(parsed_sidecar['chord_blocks'])}"
+                    )
+                if parsed_sidecar["key_markers"]:
+                    session.playlist.key_map.markers = list(
+                        parsed_sidecar["key_markers"]
+                    )
+                    report.add_converted(
+                        f"sidecar:key_map:{len(parsed_sidecar['key_markers'])}"
+                    )
+                if parsed_sidecar["bars"] is not None:
+                    session.bars = float(parsed_sidecar["bars"])
+                    report.add_converted(f"sidecar:bars:{session.bars:g}")
+                report.add_converted(f"sidecar:{_VIBEWHL_SIDECAR_PATH}")
 
     return session, report
