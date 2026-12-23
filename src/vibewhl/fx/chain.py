@@ -54,14 +54,17 @@ from vibewhl.fx.reverb import (
 )
 from vibewhl.fx.validation import (
     MAX_GAIN_DB,
+    MAX_OVERSAMPLE,
     MAX_THRESHOLD_DB,
     MIN_GAIN_DB,
+    MIN_OVERSAMPLE,
     MIN_THRESHOLD_DB,
     validate_bpm,
     validate_db,
     validate_drive_db,
     validate_finite,
     validate_hz,
+    validate_int_range,
     validate_non_negative,
     validate_positive,
     validate_range,
