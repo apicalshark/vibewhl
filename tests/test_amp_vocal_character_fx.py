@@ -335,6 +335,136 @@ def test_formant_shift_warps_spectral_envelope_without_changing_f0() -> None:
     assert abs(_estimate_f0_fft(shifted_down, fmin=100.0, fmax=220.0) - f0) < 3.0
 
 
+def test_pitch_correct_studio_fidelity_hnr_rms_formant_and_vuv_crossfade() -> None:
+    """Quantitative regression: phase-locked pitch_correct preserves HNR, RMS stability, and F3."""
+    dur = 1.0
+    n = round(dur * SAMPLE_RATE)
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    f0_in = 233.5
+    formants = [(700.0, 80.0, 1.0), (1400.0, 110.0, 0.7), (2600.0, 140.0, 0.5)]
+
+    sig = np.zeros(n, dtype=np.float64)
+    for h in range(1, int(8000 // f0_in) + 1):
+        fh = f0_in * h
+        env = sum(amp * np.exp(-0.5 * ((fh - fc) / bw) ** 2) for fc, bw, amp in formants) + 0.02 / h
+        sig += env * np.sin(2.0 * np.pi * fh * t)
+    sig = (sig / np.max(np.abs(sig)) * 0.5).astype(np.float32)
+    vowel_buf = AudioBuffer(np.vstack([sig, sig]))
+
+    out = pitch_correct(vowel_buf, key="A", scale="minor", retune_speed=1.0, humanize=0.0)
+    assert out.shape == vowel_buf.shape
+    assert np.all(np.isfinite(out.data))
+
+    def _hnr_db(x: np.ndarray, f0: float) -> float:
+        seg = x[int(0.15 * SAMPLE_RATE) : int(0.85 * SAMPLE_RATE)].astype(np.float64)
+        spec = np.abs(np.fft.rfft(seg * np.hanning(seg.size))) ** 2
+        freqs = np.fft.rfftfreq(seg.size, d=1.0 / SAMPLE_RATE)
+        band = (freqs >= 100.0) & (freqs <= 5000.0)
+        harm = np.zeros_like(band)
+        for h in range(1, int(5000 // f0) + 1):
+            harm |= np.abs(freqs - h * f0) <= 15.0
+        return float(10.0 * np.log10(np.sum(spec[band & harm]) / max(float(np.sum(spec[band & (~harm)])), 1e-20)))
+
+    def _f3_centroid(x: np.ndarray) -> float:
+        seg = x[int(0.15 * SAMPLE_RATE) : int(0.85 * SAMPLE_RATE)].astype(np.float64)
+        spec = np.abs(np.fft.rfft(seg * np.hanning(seg.size)))
+        freqs = np.fft.rfftfreq(seg.size, d=1.0 / SAMPLE_RATE)
+        mask = (freqs >= 2000.0) & (freqs <= 3200.0)
+        return float(np.sum(freqs[mask] * spec[mask]) / max(float(np.sum(spec[mask])), 1e-12))
+
+    def _rms_10ms_range_db(x: np.ndarray) -> float:
+        seg = x[int(0.15 * SAMPLE_RATE) : int(0.85 * SAMPLE_RATE)].astype(np.float64)
+        step = int(0.01 * SAMPLE_RATE)
+        frames = seg[: (seg.size // step) * step].reshape(-1, step)
+        db = 20.0 * np.log10(np.maximum(np.sqrt(np.mean(frames**2, axis=1)), 1e-12))
+        return float(np.max(db) - np.min(db))
+
+    f0_out = _estimate_f0_fft(out, fmin=180.0, fmax=280.0)
+    assert abs(f0_out - 220.0) < 3.0
+
+    hnr_loss = _hnr_db(vowel_buf.data[0], f0_in) - _hnr_db(out.data[0], f0_out)
+    rms_range = _rms_10ms_range_db(out.data[0])
+    f3_drift = abs(_f3_centroid(out.data[0]) - _f3_centroid(vowel_buf.data[0]))
+
+    assert hnr_loss < 5.0, f"HNR loss {hnr_loss:.2f} dB exceeds 5 dB limit"
+    assert rms_range < 2.0, f"10 ms RMS range {rms_range:.2f} dB exceeds 2 dB limit"
+    assert f3_drift < 30.0, f"F3 centroid drift {f3_drift:.1f} Hz exceeds 30 Hz limit"
+
+    # Voiced-to-unvoiced transition should stay smooth without boundary level spikes.
+    rng = np.random.default_rng(99)
+    sos_hp = signal.butter(4, 3500.0, btype="highpass", fs=SAMPLE_RATE, output="sos")
+    sibilant = signal.sosfilt(sos_hp, rng.standard_normal(n // 2))
+    sibilant = (sibilant / max(float(np.max(np.abs(sibilant))), 1e-9) * 0.25).astype(np.float32)
+    phrase = np.concatenate([sig[: n // 2], sibilant])
+    phrase_buf = AudioBuffer(np.vstack([phrase, phrase]))
+    phrase_out = pitch_correct(phrase_buf, key="A", scale="minor", retune_speed=1.0)
+    assert phrase_out.shape == phrase_buf.shape
+    assert np.all(np.isfinite(phrase_out.data))
+    assert float(np.max(np.abs(phrase_out.data))) < float(np.max(np.abs(phrase_buf.data))) * 1.5
+
+
+def test_vocoder_bandlimited_carrier_aliasing_and_lr4_passband_ripple() -> None:
+    """Quantitative regression: vocoder saw carrier aliasing < -60 dBc and 24-band ripple < 1 dB."""
+    from vibewhl.fx.vocal_dsp import _lr4_vocoder_bands, _synthesize_vocoder_carrier
+
+    for f0 in (110.0, 440.0, 1000.0, 1800.0):
+        car = _synthesize_vocoder_carrier("saw", SAMPLE_RATE, f0)[0]
+        win = signal.windows.blackmanharris(car.size)
+        spec = np.abs(np.fft.rfft(car * win)) ** 2
+        freqs = np.fft.rfftfreq(car.size, d=1.0 / SAMPLE_RATE)
+        harm = freqs < 20.0
+        for fo in (f0, f0 * 1.004, f0 * 2.002):
+            for k in range(1, int(SAMPLE_RATE * 0.5 // fo) + 1):
+                harm |= np.abs(freqs - k * fo) <= 6.0
+        alias_dbc = float(10.0 * np.log10(max(float(np.sum(spec[~harm])), 1e-25) / max(float(np.sum(spec[harm])), 1e-25)))
+        assert alias_dbc < -60.0, f"Vocoder saw aliasing at {f0} Hz was {alias_dbc:.2f} dBc (limit -60 dBc)"
+
+    # 24-band telescoping LR4 filterbank passband ripple on unit impulse
+    imp = np.zeros((2, SAMPLE_RATE), dtype=np.float64)
+    imp[:, SAMPLE_RATE // 2] = 1.0
+    edges = np.geomspace(80.0, 8000.0, 25)
+    bands = _lr4_vocoder_bands(imp, edges)
+    assert len(bands) == 24
+    summed = np.sum(bands, axis=0)[0]
+    mag = np.abs(np.fft.rfft(summed))
+    freqs = np.fft.rfftfreq(summed.size, d=1.0 / SAMPLE_RATE)
+    pb = (freqs >= 120.0) & (freqs <= 6000.0)
+    pb_db = 20.0 * np.log10(np.maximum(mag[pb], 1e-12))
+    ripple_db = float(np.max(pb_db) - np.min(pb_db))
+    assert ripple_db < 1.0, f"Vocoder 24-band LR4 passband ripple was {ripple_db:.3f} dB (limit 1 dB)"
+
+
+def test_formant_shift_default_cepstral_order_peak_accuracy() -> None:
+    """Quantitative regression: formant_shift at default settings tracks +4, -4, +7 st within 35 cents."""
+    rng = np.random.default_rng(0)
+    noise = rng.standard_normal(SAMPLE_RATE * 4)
+    b_pk, a_pk = signal.iirpeak(1000.0, Q=1000.0 / 80.0, fs=SAMPLE_RATE)
+    res = signal.lfilter(b_pk, a_pk, noise)
+    res = (res / max(float(np.max(np.abs(res))), 1e-9) * 0.5).astype(np.float32)
+    res_buf = AudioBuffer(np.vstack([res, res]))
+
+    for semi in (4.0, -4.0, 7.0):
+        shifted = formant_shift(res_buf, semitones=semi)
+        assert shifted.shape == res_buf.shape
+        assert np.all(np.isfinite(shifted.data))
+        f_psd, pxx = signal.welch(shifted.data[0].astype(np.float64), fs=SAMPLE_RATE, nperseg=4096)
+        mask = (f_psd >= 400.0) & (f_psd <= 2500.0)
+        f_m = f_psd[mask]
+        lp = np.log(np.maximum(pxx[mask], 1e-20))
+        idx = int(np.argmax(lp))
+        if 0 < idx < lp.size - 1:
+            delta = 0.5 * (lp[idx - 1] - lp[idx + 1]) / (lp[idx - 1] - 2.0 * lp[idx] + lp[idx + 1])
+            peak_hz = float(f_m[idx] + delta * (f_m[1] - f_m[0]))
+        else:
+            peak_hz = float(f_m[idx])
+        target_hz = 1000.0 * (2.0 ** (semi / 12.0))
+        cents_err = abs(1200.0 * np.log2(peak_hz / target_hz))
+        assert cents_err < 35.0, (
+            f"formant_shift({semi:+.0f} st) peak {peak_hz:.1f} Hz vs target {target_hz:.1f} Hz "
+            f"(error {cents_err:.1f} cents > 35 cents)"
+        )
+
+
 # ---------------------------------------------------------------------------
 # 4. Character Modulation & Tape Delay: tape_delay, rotary_speaker, vibrato
 # ---------------------------------------------------------------------------

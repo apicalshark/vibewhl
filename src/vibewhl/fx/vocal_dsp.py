@@ -62,33 +62,118 @@ def _attack_release_envelope(rectified: np.ndarray, attack_ms: float, release_ms
     ])
 
 
+_DEFAULT_CEPSTRAL_ORDER: int = max(32, round(SAMPLE_RATE / 480.0))
+
+
+def _cepstral_lifter(fft_size: int, cepstral_order: int) -> np.ndarray:
+    """Build a symmetric Gaussian low-quefrency lifter window for real-cepstrum envelope extraction."""
+    order = max(8, min(fft_size // 4, int(cepstral_order)))
+    q = np.minimum(np.arange(fft_size), fft_size - np.arange(fft_size)).astype(np.float64)
+    return np.exp(-0.5 * (q / float(order)) ** 2)
+
+
+def _cepstral_envelope(log_mag: np.ndarray, lifter: np.ndarray, fft_size: int) -> np.ndarray:
+    """Extract smooth log-magnitude spectral envelope via real cepstrum along axis 0."""
+    cep = np.fft.irfft(log_mag, n=fft_size, axis=0)
+    if log_mag.ndim == 2:
+        return np.fft.rfft(cep * lifter[:, np.newaxis], n=fft_size, axis=0).real
+    return np.fft.rfft(cep * lifter, n=fft_size, axis=0).real
+
+
+def _bandlimited_saw(freq_hz: float, t: np.ndarray) -> np.ndarray:
+    """Synthesize an alias-free bandlimited sawtooth wave via additive harmonics below Nyquist."""
+    n = t.size
+    if n == 0 or freq_hz <= 0.0:
+        return np.zeros(n, dtype=np.float64)
+
+    nyquist_limit = 0.48 * SAMPLE_RATE
+    k_max = int(np.floor(nyquist_limit / freq_hz))
+    if k_max < 1:
+        return np.zeros(n, dtype=np.float64)
+
+    theta = 2.0 * np.pi * freq_hz * t
+    c1 = np.cos(theta)
+    s1 = np.sin(theta)
+    ck = c1.copy()
+    sk = s1.copy()
+
+    out = np.zeros(n, dtype=np.float64)
+    # Mild raised-cosine roll-off on the top 10% of harmonics reduces Gibbs ringing without aliasing.
+    taper_start = max(1, int(np.floor(k_max * 0.9)))
+    taper_span = max(1, k_max - taper_start + 1)
+
+    for k in range(1, k_max + 1):
+        weight = 1.0 / float(k)
+        if k > taper_start and k_max >= 8:
+            u = float(k - taper_start) / float(taper_span)
+            weight *= 0.5 * (1.0 + np.cos(np.pi * u))
+        out += weight * sk
+        if k < k_max:
+            ck_next = ck * c1 - sk * s1
+            sk_next = sk * c1 + ck * s1
+            ck, sk = ck_next, sk_next
+
+    return (-2.0 / np.pi) * out
+
+
 def _synthesize_vocoder_carrier(
     mode: Literal["saw", "noise", "saw_noise"],
     num_samples: int,
     carrier_freq_hz: float,
 ) -> np.ndarray:
-    """Synthesize a rich harmonically dense internal stereo carrier."""
+    """Synthesize a rich harmonically dense bandlimited internal stereo carrier."""
     t = np.arange(num_samples, dtype=np.float64) / SAMPLE_RATE
     rng = np.random.default_rng(0x70C0DE)
 
     if mode == "noise":
         return rng.uniform(-0.7, 0.7, size=(2, num_samples))
 
-    # Rich detuned stereo sawtooth stack (octave + fifth harmonic richness for vocoding)
+    # Rich detuned stereo bandlimited sawtooth stack (octave + detune richness for vocoding)
     f0 = float(np.clip(carrier_freq_hz, 40.0, 2000.0))
     freqs_l = (f0, f0 * 1.004, f0 * 2.002)
     freqs_r = (f0 * 0.996, f0 * 1.000, f0 * 1.998)
     saw_l = np.zeros(num_samples, dtype=np.float64)
     saw_r = np.zeros(num_samples, dtype=np.float64)
     for fl, fr in zip(freqs_l, freqs_r, strict=True):
-        saw_l += 2.0 * ((fl * t) % 1.0) - 1.0
-        saw_r += 2.0 * ((fr * t) % 1.0) - 1.0
+        saw_l += _bandlimited_saw(fl, t)
+        saw_r += _bandlimited_saw(fr, t)
     carrier = np.vstack([saw_l, saw_r]) / 3.0
 
     if mode == "saw_noise":
         nz = rng.uniform(-1.0, 1.0, size=(2, num_samples))
         carrier = 0.85 * carrier + 0.15 * nz
     return carrier
+
+
+def _lr4_vocoder_bands(x: np.ndarray, edges: np.ndarray) -> list[np.ndarray]:
+    """Split ``x`` into ``len(edges) - 1`` constant-sum bands via a telescoping zero-phase LR4 tree.
+
+    Matches the O(N_bands) telescoping zero-phase LR4 pattern in ``effects._lr4_split_bands``:
+    each interior split is ``band = rem - LP4(rem, fc); rem = LP4(rem, fc)`` so the returned bands
+    sum identically to the bandlimited signal across ``[edges[0], edges[-1]]`` with flat passband.
+    """
+    use_filtfilt = x.shape[1] > 27
+
+    def _apply_sos(sig: np.ndarray, sos: np.ndarray) -> np.ndarray:
+        if use_filtfilt:
+            return signal.sosfiltfilt(sos, sig, axis=1)
+        return signal.sosfilt(sos, sig, axis=1)
+
+    # Outer passband limits (flat inside [f_lo, f_hi], sharp roll-off outside).
+    sos_hi = signal.butter(4, float(edges[-1]), btype="lowpass", fs=SAMPLE_RATE, output="sos")
+    sos_lo = signal.butter(4, float(edges[0]), btype="highpass", fs=SAMPLE_RATE, output="sos")
+    rem = _apply_sos(_apply_sos(x, sos_hi), sos_lo)
+
+    # Interior crossovers via telescoping zero-phase LR4 (exact unity sum).
+    bands_rev: list[np.ndarray] = []
+    for fc in reversed(edges[1:-1]):
+        sos_lp = signal.butter(2, float(fc), btype="lowpass", fs=SAMPLE_RATE, output="sos")
+        lp = _apply_sos(rem, sos_lp)
+        bands_rev.append(rem - lp)
+        rem = lp
+    bands_rev.append(rem)
+    bands_rev.reverse()
+    return bands_rev
 
 
 def vocoder(
@@ -104,7 +189,7 @@ def vocoder(
     carrier_freq_hz: float = 110.0,
     mix: float = 1.0,
 ) -> AudioBuffer:
-    """16-to-32-band Butterworth channel vocoder with per-band attack/release followers.
+    """16-to-32-band Linkwitz-Riley (LR4) channel vocoder with per-band attack/release followers.
 
     Args:
         buf: Modulator signal (e.g. vocal/speech) as canonical `(2, N)` float32 48 kHz buffer.
@@ -161,20 +246,9 @@ def vocoder(
 
     edges = np.geomspace(f_lo, f_hi, n_bands + 1)
 
-    mod_envs: list[np.ndarray] = []
-    car_bands: list[np.ndarray] = []
-    for k in range(n_bands):
-        lo_k = float(edges[k])
-        hi_k = float(edges[k + 1])
-        # Ensure strictly valid bandpass edges below Nyquist
-        if hi_k <= lo_k * 1.01:
-            hi_k = min(SAMPLE_RATE * 0.48, lo_k * 1.05)
-        sos = signal.butter(2, [lo_k, hi_k], btype="bandpass", fs=SAMPLE_RATE, output="sos")
-        m_band = signal.sosfilt(sos, mod, axis=1)
-        c_band = signal.sosfilt(sos, car, axis=1)
-        env = _attack_release_envelope(np.abs(m_band), attack_ms, release_ms)
-        mod_envs.append(env)
-        car_bands.append(c_band)
+    mod_bands = _lr4_vocoder_bands(mod, edges)
+    car_bands = _lr4_vocoder_bands(car, edges)
+    mod_envs = [_attack_release_envelope(np.abs(m_band), attack_ms, release_ms) for m_band in mod_bands]
 
     wet = np.zeros((2, n), dtype=np.float64)
     shift = float(formant_shift_bands)
@@ -211,6 +285,50 @@ def _nearest_scale_midi(midi_val: float, allowed_pcs: set[int]) -> float:
     return best_note
 
 
+def _hann_lobe(u: np.ndarray | float) -> np.ndarray:
+    """Normalized zero-phase DTFT main-lobe response of a periodic Hann window: ``sinc(u) / (1 - u^2)``."""
+    u_arr = np.asarray(u, dtype=np.float64)
+    out = np.empty_like(u_arr)
+    near_one = np.abs(np.abs(u_arr) - 1.0) < 1e-6
+    out[near_one] = 0.5
+    mask = ~near_one
+    um = u_arr[mask]
+    out[mask] = np.sinc(um) / (1.0 - um * um)
+    return out
+
+
+def _voiced_crossfade_mask(
+    voiced_frames: np.ndarray,
+    num_samples: int,
+    hop_length: int,
+    crossfade_ms: float = 8.0,
+) -> np.ndarray:
+    """Build a sample-level `[0, 1]` blend mask with short raised-cosine voiced/unvoiced crossfades."""
+    if num_samples == 0:
+        return np.zeros(0, dtype=np.float64)
+    n_frames = voiced_frames.size
+    if n_frames == 0:
+        return np.zeros(num_samples, dtype=np.float64)
+
+    # Map frame-level voiced flags to sample positions centered at each STFT hop.
+    sample_idx = np.arange(num_samples, dtype=np.float64)
+    frame_idx = np.clip(np.rint(sample_idx / float(hop_length)).astype(np.int64), 0, n_frames - 1)
+    raw_mask = voiced_frames[frame_idx].astype(np.float64)
+
+    # Smooth transitions with a short Hann (raised-cosine) moving average kernel.
+    xfade_samples = max(3, round(crossfade_ms * 1e-3 * SAMPLE_RATE))
+    if xfade_samples % 2 == 0:
+        xfade_samples += 1
+    if xfade_samples >= num_samples:
+        return raw_mask
+
+    kernel = np.hanning(xfade_samples + 2)[1:-1]
+    kernel /= float(np.sum(kernel))
+    pad = xfade_samples // 2
+    padded = np.pad(raw_mask, (pad, pad), mode="edge")
+    return np.clip(np.convolve(padded, kernel, mode="valid")[:num_samples], 0.0, 1.0)
+
+
 def _phase_vocoder_frame_shift(
     ch_data: np.ndarray,
     shift_ratios: np.ndarray,
@@ -218,8 +336,9 @@ def _phase_vocoder_frame_shift(
     *,
     n_fft: int = 2048,
     hop_length: int = 512,
+    cepstral_order: int = _DEFAULT_CEPSTRAL_ORDER,
 ) -> np.ndarray:
-    """Shift voiced STFT frames by per-frame pitch ratio while bypassing unvoiced frames verbatim."""
+    """Shift voiced STFT frames with identity phase locking, cepstral formant preservation, and V/UV crossfades."""
     n = ch_data.size
     _, _, stft_mat = signal.stft(
         ch_data,
@@ -238,53 +357,146 @@ def _phase_vocoder_frame_shift(
         ratios = np.interp(idx_src, np.arange(shift_ratios.size), shift_ratios)
         voiced = np.interp(idx_src, np.arange(voiced_mask.size), voiced_mask.astype(np.float64)) >= 0.5
     else:
-        ratios = shift_ratios
-        voiced = voiced_mask
+        ratios = shift_ratios.copy()
+        voiced = voiced_mask.copy()
 
-    out_stft = np.zeros_like(stft_mat)
+    # Extend voiced shift ratios 2 frames past voiced boundaries so the wet stream stays
+    # coherent across the time-domain voiced/unvoiced crossfade window.
+    active = voiced.copy()
+    ext_ratios = ratios.copy()
+    for t in range(1, n_frames):
+        if (not active[t]) and voiced[t - 1]:
+            active[t] = True
+            ext_ratios[t] = ext_ratios[t - 1]
+    for t in range(n_frames - 2, -1, -1):
+        if (not active[t]) and voiced[t + 1]:
+            active[t] = True
+            ext_ratios[t] = ext_ratios[t + 1]
+
     bin_indices = np.arange(n_bins, dtype=np.float64)
     omega_nom = 2.0 * np.pi * bin_indices / float(n_fft)
     expected_adv = omega_nom * float(hop_length)
+    # Zero-phase window centering factor (-1)^k converts causal Hann STFT lobes to constant phase.
+    zp_sign = np.where((np.arange(n_bins) & 1) == 0, 1.0, -1.0)
+    lifter = _cepstral_lifter(n_fft, cepstral_order)
 
+    # Precompute relative-floored cepstral envelopes with a zero-Nyquist 5-frame temporal
+    # smoother so inter-harmonic valley flicker does not modulate harmonic amplitudes.
+    mags = np.abs(stft_mat)
+    frame_peaks = np.maximum(np.max(mags, axis=0, keepdims=True), 1e-12)
+    log_mags = np.log(np.maximum(mags, frame_peaks * 1e-4))
+    env_logs = _cepstral_envelope(log_mags, lifter, n_fft)
+    if n_frames >= 2:
+        t_kernel = np.array([0.125, 0.25, 0.25, 0.25, 0.125], dtype=np.float64)
+        padded_env = np.pad(env_logs, ((0, 0), (2, 2)), mode="edge")
+        env_smooth = (
+            t_kernel[0] * padded_env[:, :-4]
+            + t_kernel[1] * padded_env[:, 1:-3]
+            + t_kernel[2] * padded_env[:, 2:-2]
+            + t_kernel[3] * padded_env[:, 3:-1]
+            + t_kernel[4] * padded_env[:, 4:]
+        )
+    else:
+        env_smooth = env_logs
+
+    out_stft = np.zeros_like(stft_mat)
     prev_in_phase = np.angle(stft_mat[:, 0])
-    out_phase = prev_in_phase.copy()
+    prev_out_zp_phase = np.angle(stft_mat[:, 0] * zp_sign)
+    prev_was_shifted = False
 
     for t in range(n_frames):
         frame = stft_mat[:, t]
-        in_mag = np.abs(frame)
+        in_mag = mags[:, t]
         in_phase = np.angle(frame)
+        in_zp = frame * zp_sign
+        in_zp_phase = np.angle(in_zp)
 
-        # Compute true instantaneous frequency per bin for phase coherence.
+        # True instantaneous frequency per bin.
         if t == 0:
             inst_omega = omega_nom
         else:
             dphi = in_phase - prev_in_phase - expected_adv
-            # Wrap to [-pi, pi]
             dphi = dphi - 2.0 * np.pi * np.round(dphi / (2.0 * np.pi))
             inst_omega = omega_nom + dphi / float(hop_length)
         prev_in_phase = in_phase
 
-        r = float(ratios[t])
-        if (not bool(voiced[t])) or abs(r - 1.0) < 1e-4:
-            # Clean bypass of unvoiced frames (breaths, plosives, sibilants)
+        r = float(ext_ratios[t])
+        if (not bool(active[t])) or abs(r - 1.0) < 1e-4:
             out_stft[:, t] = frame
-            out_phase = in_phase.copy()
+            prev_out_zp_phase = in_zp_phase.copy()
+            prev_was_shifted = False
             continue
 
-        # Map each output bin k_dst to source frequency k_src = k_dst / r
-        src_bins = bin_indices / r
-        valid = src_bins <= (n_bins - 1)
-        dst_mag = np.zeros(n_bins, dtype=np.float64)
-        dst_omega = omega_nom.copy()
-        if np.any(valid):
-            s_valid = src_bins[valid]
-            dst_mag[valid] = np.interp(s_valid, bin_indices, in_mag)
-            # Use nearest source bin's instantaneous frequency scaled by pitch ratio r
-            nearest_src = np.clip(np.rint(s_valid).astype(np.int64), 0, n_bins - 1)
-            dst_omega[valid] = inst_omega[nearest_src] * r
+        max_mag = float(np.max(in_mag))
+        if max_mag <= 1e-12:
+            out_stft[:, t] = 0.0
+            prev_out_zp_phase = np.zeros(n_bins, dtype=np.float64)
+            prev_was_shifted = False
+            continue
 
-        out_phase = out_phase + dst_omega * float(hop_length)
-        out_stft[:, t] = dst_mag * np.exp(1j * out_phase)
+        env_log = env_smooth[:, t]
+
+        # Detect harmonic peaks (5-point local maxima) and suppress Hann window sidelobes.
+        peak_thresh = max_mag * 1e-4
+        is_peak = np.zeros(n_bins, dtype=bool)
+        is_peak[2:-2] = (
+            (in_mag[2:-2] >= in_mag[1:-3])
+            & (in_mag[2:-2] > in_mag[3:-1])
+            & (in_mag[2:-2] >= in_mag[:-4])
+            & (in_mag[2:-2] > in_mag[4:])
+            & (in_mag[2:-2] > peak_thresh)
+        )
+        cand_peaks = np.flatnonzero(is_peak)
+        peaks = [
+            int(p)
+            for p in cand_peaks
+            if in_mag[p] >= 0.05 * float(np.max(in_mag[max(0, int(p) - 3) : min(n_bins, int(p) + 4)]))
+        ]
+        if not peaks:
+            out_stft[:, t] = frame
+            prev_out_zp_phase = in_zp_phase.copy()
+            prev_was_shifted = False
+            continue
+
+        out_zp = np.zeros(n_bins, dtype=np.complex128)
+        next_out_zp_phase = prev_out_zp_phase.copy()
+
+        for p in peaks:
+            # Peak instantaneous frequency (clamped to +/-0.55 bins of detected peak).
+            k_src_f = float(inst_omega[p]) * float(n_fft) / (2.0 * np.pi)
+            k_src_f = float(np.clip(k_src_f, float(p) - 0.55, float(p) + 0.55))
+            k_dst_f = k_src_f * r
+            dst_w_p = k_dst_f * (2.0 * np.pi / float(n_fft))
+            p_dst = round(k_dst_f)
+            if p_dst < 1 or p_dst >= n_bins - 1:
+                continue
+
+            # Identity phase locking: advance destination peak phase coherently across frames.
+            if (not prev_was_shifted) or t == 0:
+                phi_dst = float(in_zp_phase[p])
+            else:
+                phi_dst = float(prev_out_zp_phase[p_dst]) + dst_w_p * float(hop_length)
+            phi_dst = float(np.angle(np.exp(1j * phi_dst)))
+
+            # Recover true sinusoidal amplitude from Hann main-lobe attenuation at peak bin.
+            w_p = float(_hann_lobe(float(p) - k_src_f))
+            amp_p = float(in_mag[p]) / max(w_p, 0.25)
+
+            # Scalar spectral-envelope preservation gain per harmonic (preserves exact Hann shape).
+            env_src = float(np.interp(k_src_f, bin_indices, env_log))
+            env_dst = float(np.interp(k_dst_f, bin_indices, env_log))
+            env_gain = float(np.exp(np.clip(env_dst - env_src, -3.5, 3.5)))
+
+            lo_dst = max(1, p_dst - 8)
+            hi_dst = min(n_bins - 2, p_dst + 8)
+            dst_k = np.arange(lo_dst, hi_dst + 1, dtype=np.float64)
+            lobe = amp_p * env_gain * _hann_lobe(dst_k - k_dst_f)
+            out_zp[lo_dst : hi_dst + 1] += lobe * np.exp(1j * phi_dst)
+            next_out_zp_phase[max(1, p_dst - 2) : min(n_bins - 1, p_dst + 3)] = phi_dst
+
+        out_stft[:, t] = out_zp * zp_sign
+        prev_out_zp_phase = next_out_zp_phase
+        prev_was_shifted = True
 
     _, recon = signal.istft(
         out_stft,
@@ -297,7 +509,11 @@ def _phase_vocoder_frame_shift(
     )
     if recon.size < n:
         recon = np.pad(recon, (0, n - recon.size))
-    return recon[:n]
+    recon = recon[:n]
+
+    # Smoothly crossfade between shifted wet signal and dry bypass at voiced/unvoiced boundaries.
+    v_blend = _voiced_crossfade_mask(voiced, n, hop_length, crossfade_ms=8.0)
+    return ch_data * (1.0 - v_blend) + recon * v_blend
 
 
 def pitch_correct(
@@ -315,7 +531,8 @@ def pitch_correct(
 
     Tracks fundamental pitch via `librosa.pyin`, quantizes voiced frames to the
     nearest pitch in the chosen `vibewhl.theory` scale, and shifts voiced frames
-    via a phase-coherent STFT vocoder while bypassing unvoiced consonants cleanly.
+    via a phase-locked STFT vocoder with cepstral formant preservation while
+    crossfading cleanly across unvoiced consonants.
 
     Args:
         buf: Canonical `(2, N)` float32 48 kHz input buffer.
@@ -417,7 +634,7 @@ def formant_shift(
     semitones: float = 0.0,
     n_fft: int = 2048,
     hop_length: int = 512,
-    cepstral_order: int = 40,
+    cepstral_order: int = _DEFAULT_CEPSTRAL_ORDER,
     mix: float = 1.0,
 ) -> AudioBuffer:
     """Shift vocal/instrument formants independently of fundamental pitch via cepstral envelope warping.
@@ -433,7 +650,8 @@ def formant_shift(
             negative = deeper/larger vocal tract).
         n_fft: STFT FFT size (default `2048`).
         hop_length: STFT hop length in samples (default `512`).
-        cepstral_order: Low-quefrency lifter cutoff separating formants from pitch harmonics.
+        cepstral_order: Low-quefrency lifter cutoff separating formants from pitch harmonics
+            (defaults to ~2.08 ms quefrency, 100 samples at 48 kHz).
         mix: Dry/wet blend in `0.0..1.0`.
     """
     if buf.num_samples == 0:
@@ -447,7 +665,6 @@ def formant_shift(
     n = buf.num_samples
     fft_size = max(256, int(n_fft))
     hop = max(64, min(fft_size // 2, int(hop_length)))
-    order = max(8, min(fft_size // 4, int(cepstral_order)))
 
     dry = buf.data.astype(np.float64)
     if float(np.sqrt(np.mean(dry**2))) <= 1e-12:
@@ -456,17 +673,7 @@ def formant_shift(
     # Pad very short buffers to at least one full FFT window.
     padded = np.pad(dry, ((0, 0), (0, max(0, fft_size - n)))) if n < fft_size else dry
 
-    # Build smooth low-quefrency cepstral lifter window (symmetric for real cepstrum).
-    lifter = np.zeros(fft_size, dtype=np.float64)
-    lifter[0] = 1.0
-    taper = max(4, order // 4)
-    flat_end = max(1, order - taper)
-    lifter[1:flat_end] = 1.0
-    taper_vals = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, taper, dtype=np.float64)))
-    lifter[flat_end : flat_end + taper] = taper_vals
-    # Mirror to negative quefrencies for symmetric real cepstrum
-    lifter[fft_size - (flat_end + taper) + 1 : fft_size - flat_end + 1] = taper_vals[::-1]
-    lifter[fft_size - flat_end + 1 :] = 1.0
+    lifter = _cepstral_lifter(fft_size, cepstral_order)
 
     ratio = 2.0 ** (semi / 12.0)
     n_bins = fft_size // 2 + 1
@@ -492,8 +699,7 @@ def formant_shift(
         log_mag = np.log(np.maximum(mag, 1e-7))
 
         # Extract smooth spectral envelope via real cepstrum
-        cep = np.fft.irfft(log_mag, n=fft_size, axis=0)
-        env_log = np.fft.rfft(cep * lifter[:, np.newaxis], n=fft_size, axis=0).real
+        env_log = _cepstral_envelope(log_mag, lifter, fft_size)
         fine_log = log_mag - env_log
 
         # Vectorized linear interpolation of spectral envelope along frequency axis

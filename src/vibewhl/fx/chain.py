@@ -3161,7 +3161,7 @@ class FXChain:
         carrier_freq_hz: float = 110.0,
         mix: float = 1.0,
     ) -> FXChain:
-        """16-to-32-band Butterworth channel vocoder with external or internal carrier."""
+        """16-to-32-band Linkwitz-Riley (LR4) channel vocoder with external or internal carrier."""
         from vibewhl.fx.vocal_dsp import vocoder as _vocoder
 
         return self.add_stage(
@@ -3214,7 +3214,7 @@ class FXChain:
         *,
         n_fft: int = 2048,
         hop_length: int = 512,
-        cepstral_order: int = 40,
+        cepstral_order: int = max(32, round(SAMPLE_RATE / 480.0)),
         mix: float = 1.0,
     ) -> FXChain:
         """Cepstral spectral-envelope formant shifter preserving fundamental pitch."""
