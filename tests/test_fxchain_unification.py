@@ -4,8 +4,10 @@ eq3 band isolation, studio chain inspection, effect_catalog parity, and lossless
 
 from __future__ import annotations
 
+import inspect
 import json
 from pathlib import Path
+from typing import Annotated, get_args, get_origin, get_type_hints
 
 import numpy as np
 import pytest
@@ -20,6 +22,7 @@ from vibewhl import (
     AutomationLane,
     AutomationPoint,
     FXChain,
+    FXStage,
     FXStageDescriptor,
     Preset,
     Timeline,
@@ -31,6 +34,7 @@ from vibewhl import (
     preset_from_fx_chain,
     save_preset,
 )
+from vibewhl.core.catalog import Param
 from vibewhl.fx import chain as chain_mod
 
 ALL_56_PROCESSORS: tuple[str, ...] = (
@@ -444,3 +448,185 @@ def test_preset_from_fx_chain_rejects_unregistered_lambda_stage() -> None:
     ch = FXChain().add_stage(lambda b: b)
     with pytest.raises(ValueError, match="unregistered"):
         preset_from_fx_chain(ch)
+
+
+# ------------------------------------------------------------------ 8. Helper Consolidation Regressions
+
+
+def test_process_stage_wet_respects_supports_sidechain_context_flag() -> None:
+    src = _tone(440.0, duration=0.1, amp=0.4)
+    key = _tone(110.0, duration=0.1, amp=0.8)
+
+    disabled_name = "_test_custom_no_sidechain_context"
+    enabled_name = "_test_custom_with_sidechain_context"
+    disabled_factory_calls: list[dict[str, object]] = []
+    enabled_factory_calls: list[dict[str, object]] = []
+
+    def _disabled_factory(params: dict[str, object]) -> tuple[object, bool]:
+        disabled_factory_calls.append(dict(params))
+        return (lambda buf: AudioBuffer(buf.data * 0.25)), False
+
+    def _enabled_factory(params: dict[str, object]) -> tuple[object, bool]:
+        enabled_factory_calls.append(dict(params))
+        scale = 0.25 if params.get("trigger") is not None else 1.0
+        return (lambda buf: AudioBuffer(buf.data * scale)), False
+
+    try:
+        chain_mod.register_fx_stage(
+            FXStageDescriptor(
+                name=disabled_name,
+                factory=_disabled_factory,
+                defaults={"trigger": None},
+                supports_sidechain_context=False,
+                sidechain_param="trigger",
+            )
+        )
+        chain_mod.register_fx_stage(
+            FXStageDescriptor(
+                name=enabled_name,
+                factory=_enabled_factory,
+                defaults={"trigger": None},
+                supports_sidechain_context=True,
+                sidechain_param="trigger",
+            )
+        )
+
+        disabled_stage = FXStage(
+            processor=lambda buf: AudioBuffer(buf.data * 0.5),
+            is_plugin=False,
+            name=disabled_name,
+            method_name=disabled_name,
+            params={"trigger": None},
+        )
+        chain = FXChain()
+        wet_out = chain._process_stage_wet(disabled_stage, src, sidechain_trigger=key)
+        stage_out = chain._process_stage(disabled_stage, src, sidechain_trigger=key)
+        assert disabled_factory_calls == []
+        assert np.allclose(wet_out.data, src.data * 0.5, atol=1e-6)
+        assert np.allclose(stage_out.data, src.data * 0.5, atol=1e-6)
+
+        enabled_stage = FXStage(
+            processor=lambda buf: AudioBuffer(buf.data.copy()),
+            is_plugin=False,
+            name=enabled_name,
+            method_name=enabled_name,
+            params={"trigger": None},
+            mix=0.5,
+        )
+        wet_bound = chain._process_stage_wet(enabled_stage, src, sidechain_trigger=key)
+        stage_bound = chain._process_stage(enabled_stage, src, sidechain_trigger=key)
+        assert len(enabled_factory_calls) == 2
+        assert all(call["trigger"] is key for call in enabled_factory_calls)
+        assert np.allclose(wet_bound.data, src.data * 0.25, atol=1e-6)
+        assert np.allclose(stage_bound.data, 0.5 * src.data + 0.5 * (src.data * 0.25), atol=1e-6)
+    finally:
+        FX_STAGE_REGISTRY.pop(disabled_name, None)
+        FX_STAGE_REGISTRY.pop(enabled_name, None)
+
+
+def test_dual_stage_descriptors_class_vs_instance_and_fresh_chains() -> None:
+    # Bound class descriptors must create a fresh FXChain on every call.
+    bound_parallel = FXChain.parallel
+    p1 = bound_parallel([FXChain().gain(-3.0), None], weights=[0.5, 0.5], mix=0.8)
+    p2 = bound_parallel([FXChain().gain(-6.0), None], weights=[0.2, 0.8], mix=0.4)
+    assert p1 is not p2
+    assert len(p1.stages) == 1
+    assert len(p2.stages) == 1
+    assert p1.stages[0].mix == pytest.approx(0.8)
+    assert p2.stages[0].mix == pytest.approx(0.4)
+
+    for alias in ("add_parallel", "split_parallel"):
+        alias_fn = getattr(FXChain, alias)
+        a1 = alias_fn([FXChain().gain(-2.0), None])
+        a2 = alias_fn([FXChain().gain(-4.0), None])
+        assert a1 is not a2
+        assert len(a1.stages) == 1
+        assert len(a2.stages) == 1
+
+    bound_fs = FXChain.frequency_split
+    fs1 = bound_fs([300.0], [FXChain().gain(-1.0), None])
+    fs2 = bound_fs([1200.0], [None, FXChain().gain(-2.0)])
+    assert fs1 is not fs2
+    assert len(fs1.stages) == 1
+    assert len(fs2.stages) == 1
+    assert fs1.stages[0].params["crossovers"] == [300.0]
+    assert fs2.stages[0].params["crossovers"] == [1200.0]
+
+    bound_ms = FXChain.mid_side
+    ms1 = bound_ms(mid_gain_db=1.0, side_gain_db=-1.0)
+    ms2 = bound_ms(mid_gain_db=-2.0, side_gain_db=2.0)
+    assert ms1 is not ms2
+    assert len(ms1.stages) == 1
+    assert len(ms2.stages) == 1
+    assert ms1.stages[0].params["mid_gain_db"] == pytest.approx(1.0)
+    assert ms2.stages[0].params["mid_gain_db"] == pytest.approx(-2.0)
+
+    # Instance access appends in place and returns self.
+    inst = FXChain().gain(-1.0)
+    assert inst.parallel([FXChain().gain(-2.0), None], mix=0.5) is inst
+    assert inst.add_parallel([None]) is inst
+    assert inst.split_parallel([None]) is inst
+    assert inst.frequency_split([500.0], [None, None]) is inst
+    assert inst.mid_side(mid_gain_db=0.5) is inst
+    assert [s.method_name for s in inst.stages] == [
+        "gain",
+        "parallel",
+        "parallel",
+        "parallel",
+        "frequency_split",
+        "mid_side",
+    ]
+
+    # Class and instance wrappers share identical signatures (no self) and type hints.
+    for attr_name in ("parallel", "frequency_split", "mid_side"):
+        cls_fn = getattr(FXChain, attr_name)
+        inst_fn = getattr(FXChain(), attr_name)
+        cls_sig = inspect.signature(cls_fn)
+        inst_sig = inspect.signature(inst_fn)
+        assert "self" not in cls_sig.parameters
+        assert cls_sig == inst_sig
+        assert inspect.unwrap(cls_fn) is inspect.unwrap(inst_fn)
+        cls_hints = get_type_hints(inspect.unwrap(cls_fn), include_extras=True)
+        inst_hints = get_type_hints(inspect.unwrap(inst_fn), include_extras=True)
+        assert cls_hints == inst_hints
+
+    # Verify Annotated[..., Param(...)] metadata on parallel.mix is identical on class and instance.
+    for fn in (FXChain.parallel, FXChain().parallel):
+        mix_hint = get_type_hints(inspect.unwrap(fn), include_extras=True)["mix"]
+        assert get_origin(mix_hint) is Annotated
+        args = get_args(mix_hint)
+        assert args[0] is float
+        param_meta = next(m for m in args[1:] if isinstance(m, Param))
+        assert param_meta.range == [0.0, 1.0]
+        assert param_meta.unit == "ratio"
+        assert param_meta.description == "Dry/wet mix for parallel container"
+
+
+def test_effect_catalog_routing_stages_preserve_param_metadata() -> None:
+    cat = effect_catalog()
+
+    for name in ("parallel", "frequency_split", "mid_side"):
+        assert name in cat
+        assert cat[name]["kind"] == "fx_chain_stage"
+        param_names = [p["name"] for p in cat[name]["parameters"]]
+        assert "self" not in param_names
+
+    parallel_params = {p["name"]: p for p in cat["parallel"]["parameters"]}
+    assert parallel_params["chains"]["required"] is False
+    assert parallel_params["chains"]["default"] is None
+    assert parallel_params["mix"]["default"] == 1.0
+    assert parallel_params["mix"]["range"] == [0.0, 1.0]
+    assert parallel_params["mix"]["unit"] == "ratio"
+    assert parallel_params["mix"]["description"] == "Dry/wet mix for parallel container"
+
+    fs_params = {p["name"]: p for p in cat["frequency_split"]["parameters"]}
+    assert fs_params["crossovers"]["required"] is True
+    assert fs_params["chains"]["required"] is False
+    assert fs_params["linear_phase"]["default"] is False
+    assert fs_params["width_oct"]["default"] == pytest.approx(0.22)
+
+    ms_params = {p["name"]: p for p in cat["mid_side"]["parameters"]}
+    assert ms_params["mid_chain"]["required"] is False
+    assert ms_params["side_chain"]["required"] is False
+    assert ms_params["mid_gain_db"]["default"] == 0.0
+    assert ms_params["side_gain_db"]["default"] == 0.0

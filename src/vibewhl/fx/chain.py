@@ -429,7 +429,7 @@ class FXStage:
         else:
             next_params[key] = self._resolve_value(str(param), key, val_f)
         if self.method_name is not None:
-            processor = _build_method_processor(self.method_name, next_params)
+            processor, _ = _build_method_processor_and_flag(self.method_name, next_params)
         elif self.is_plugin:
             _validate_plugin_param(self.processor, key, next_params[key])
             processor = _rebuild_plugin(self.processor, self.plugin_config, next_params)
@@ -484,7 +484,7 @@ class FXStage:
                     )
                 self._clear_conflicting_blend_keys(new_params, key)
                 new_params[key] = self._resolve_value(str(raw_key), key, float(val))
-            return _build_method_processor(self.method_name, new_params)
+            return _build_method_processor_and_flag(self.method_name, new_params)[0]
         if self.is_plugin:
             params = dict(self.params)
             for raw_key, val in inner_overrides.items():
@@ -1357,11 +1357,14 @@ class FXChain:
 
     def _add_parallel_stage(
         self,
-        chains: Sequence[FXChain | Callable[[AudioBuffer], AudioBuffer] | None] | None,
+        chains: Sequence[FXChain | Callable[[AudioBuffer], AudioBuffer] | None] | None = None,
         weights: Sequence[float] | None = None,
         *,
         enabled: bool = True,
-        mix: float = 1.0,
+        mix: Annotated[
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix for parallel container"),
+        ] = 1.0,
     ) -> FXChain:
         if chains is None:
             raise ValueError("FXChain.parallel() requires chains=[...]")
@@ -3328,29 +3331,8 @@ class FXChain:
     ) -> AudioBuffer:
         if not stage.enabled or stage.mix <= 0.0 or current.num_samples == 0:
             return current
-        desc = FX_STAGE_REGISTRY.get(stage.method_name or stage.name)
-        if (
-            sidechain_trigger is not None
-            and desc is not None
-            and desc.supports_sidechain_context
-            and desc.sidechain_param is not None
-            and stage.params.get(desc.sidechain_param) is None
-        ):
-            bound_params = dict(stage.params)
-            bound_params[desc.sidechain_param] = sidechain_trigger
-            processor, is_plugin = desc.build_processor(bound_params)
-            temp = FXStage(
-                processor=processor,
-                is_plugin=is_plugin,
-                name=stage.name,
-                enabled=True,
-                mix=1.0,
-                method_name=stage.method_name,
-                params=bound_params,
-            )
-            wet = temp.process_wet(current)
-            return self._apply_stage_mix(stage, current, wet)
-        return stage.process(current)
+        wet = self._process_stage_wet(stage, current, sidechain_trigger=sidechain_trigger)
+        return self._apply_stage_mix(stage, current, wet)
 
     @staticmethod
     def _smooth_enabled_mask(on_mask: np.ndarray, ramp_samples: int = 32) -> np.ndarray:
@@ -3403,6 +3385,7 @@ class FXChain:
         if (
             sidechain_trigger is not None
             and desc is not None
+            and desc.supports_sidechain_context
             and desc.sidechain_param is not None
             and stage.params.get(desc.sidechain_param) is None
         ):
@@ -3894,213 +3877,68 @@ class FXChain:
         )
 
 
-class _ParallelDescriptor:
-    """Allow both ``chain.parallel([...])`` and ``FXChain.parallel([...])``."""
+class _DualStageDescriptor:
+    """Allow calling a routing stage both on an instance and on ``FXChain``."""
+
+    def __init__(
+        self,
+        method_name: str,
+        public_name: str,
+        class_doc: str,
+        instance_doc: str,
+    ) -> None:
+        self._method_name = method_name
+        self._public_name = public_name
+        self._class_doc = class_doc
+        self._instance_doc = instance_doc
 
     def __get__(self, obj: Any, owner: type[FXChain] | None = None) -> Callable[..., Any]:
         cls = owner or FXChain
+        impl = getattr(cls, self._method_name)
+        sig = inspect.signature(impl)
+        params = list(sig.parameters.values())
+        if params and params[0].name == "self":
+            sig = sig.replace(parameters=params[1:])
 
-        if obj is None:
-            def class_parallel(
-                chains: Sequence[Any] | None = None,
-                weights: Sequence[float] | None = None,
-                *,
-                enabled: bool = True,
-                mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix for parallel container")] = 1.0,
-            ) -> FXChain:
-                """Create a new FXChain containing a parallel multi-branch container."""
-                return cls()._add_parallel_stage(chains, weights, enabled=enabled, mix=mix)
+        @functools.wraps(impl)
+        def wrapper(*args: Any, **kwargs: Any) -> FXChain:
+            target = cls() if obj is None else obj
+            return getattr(target, self._method_name)(*args, **kwargs)
 
-            return class_parallel
-
-        def instance_parallel(
-            chains: Sequence[Any] | None = None,
-            weights: Sequence[float] | None = None,
-            *,
-            enabled: bool = True,
-            mix: float = 1.0,
-        ) -> FXChain:
-            """Append a parallel multi-branch container to this FXChain."""
-            return obj._add_parallel_stage(chains, weights, enabled=enabled, mix=mix)
-
-        return instance_parallel
+        wrapper.__name__ = self._public_name
+        wrapper.__doc__ = self._class_doc if obj is None else self._instance_doc
+        wrapper.__signature__ = sig  # type: ignore[attr-defined]
+        return wrapper
 
     def __set__(self, obj: Any, value: Any) -> None:  # pragma: no cover
-        raise AttributeError("FXChain.parallel is read-only")
+        raise AttributeError(f"FXChain.{self._public_name} is read-only")
 
 
-_parallel_descriptor = _ParallelDescriptor()
+_parallel_descriptor = _DualStageDescriptor(
+    "_add_parallel_stage",
+    "parallel",
+    "Create a new FXChain containing a parallel multi-branch container.",
+    "Append a parallel multi-branch container to this FXChain.",
+)
 FXChain.parallel = _parallel_descriptor  # type: ignore[assignment]
 FXChain.add_parallel = _parallel_descriptor  # type: ignore[attr-defined]
 FXChain.split_parallel = _parallel_descriptor  # type: ignore[attr-defined]
-
-
-class _FrequencySplitDescriptor:
-    """Allow both ``chain.frequency_split(...)`` and ``FXChain.frequency_split(...)``."""
-
-    def __get__(self, obj: Any, owner: type[FXChain] | None = None) -> Callable[..., Any]:
-        cls = owner or FXChain
-
-        if obj is None:
-            def class_frequency_split(
-                crossovers: Sequence[float],
-                chains: Sequence[Any] | None = None,
-                *,
-                weights: Sequence[float] | None = None,
-                mutes: Sequence[bool] | None = None,
-                solos: Sequence[bool] | None = None,
-                linear_phase: bool = False,
-                width_oct: float = 0.22,
-                enabled: bool = True,
-                mix: float = 1.0,
-                stage_mix: float | None = None,
-            ) -> FXChain:
-                """Create a new FXChain containing a multiband frequency-split rack."""
-                return cls()._add_frequency_split_stage(
-                    crossovers,
-                    chains,
-                    weights=weights,
-                    mutes=mutes,
-                    solos=solos,
-                    linear_phase=linear_phase,
-                    width_oct=width_oct,
-                    enabled=enabled,
-                    mix=mix,
-                    stage_mix=stage_mix,
-                )
-
-            return class_frequency_split
-
-        def instance_frequency_split(
-            crossovers: Sequence[float],
-            chains: Sequence[Any] | None = None,
-            *,
-            weights: Sequence[float] | None = None,
-            mutes: Sequence[bool] | None = None,
-            solos: Sequence[bool] | None = None,
-            linear_phase: bool = False,
-            width_oct: float = 0.22,
-            enabled: bool = True,
-            mix: float = 1.0,
-            stage_mix: float | None = None,
-        ) -> FXChain:
-            """Append a multiband frequency-split rack to this FXChain."""
-            return obj._add_frequency_split_stage(
-                crossovers,
-                chains,
-                weights=weights,
-                mutes=mutes,
-                solos=solos,
-                linear_phase=linear_phase,
-                width_oct=width_oct,
-                enabled=enabled,
-                mix=mix,
-                stage_mix=stage_mix,
-            )
-
-        return instance_frequency_split
-
-    def __set__(self, obj: Any, value: Any) -> None:  # pragma: no cover
-        raise AttributeError("FXChain.frequency_split is read-only")
-
-
-class _MidSideDescriptor:
-    """Allow both ``chain.mid_side(...)`` and ``FXChain.mid_side(...)``."""
-
-    def __get__(self, obj: Any, owner: type[FXChain] | None = None) -> Callable[..., Any]:
-        cls = owner or FXChain
-
-        if obj is None:
-            def class_mid_side(
-                mid_chain: Any = None,
-                side_chain: Any = None,
-                *,
-                mid_gain_db: float = 0.0,
-                side_gain_db: float = 0.0,
-                enabled: bool = True,
-                mix: float = 1.0,
-                stage_mix: float | None = None,
-            ) -> FXChain:
-                """Create a new FXChain containing a Mid/Side stereo routing rack."""
-                return cls()._add_mid_side_stage(
-                    mid_chain,
-                    side_chain,
-                    mid_gain_db=mid_gain_db,
-                    side_gain_db=side_gain_db,
-                    enabled=enabled,
-                    mix=mix,
-                    stage_mix=stage_mix,
-                )
-
-            return class_mid_side
-
-        def instance_mid_side(
-            mid_chain: Any = None,
-            side_chain: Any = None,
-            *,
-            mid_gain_db: float = 0.0,
-            side_gain_db: float = 0.0,
-            enabled: bool = True,
-            mix: float = 1.0,
-            stage_mix: float | None = None,
-        ) -> FXChain:
-            """Append a Mid/Side stereo routing rack to this FXChain."""
-            return obj._add_mid_side_stage(
-                mid_chain,
-                side_chain,
-                mid_gain_db=mid_gain_db,
-                side_gain_db=side_gain_db,
-                enabled=enabled,
-                mix=mix,
-                stage_mix=stage_mix,
-            )
-
-        return instance_mid_side
-
-    def __set__(self, obj: Any, value: Any) -> None:  # pragma: no cover
-        raise AttributeError("FXChain.mid_side is read-only")
-
-
-FXChain.frequency_split = _FrequencySplitDescriptor()  # type: ignore[attr-defined]
-FXChain.mid_side = _MidSideDescriptor()  # type: ignore[attr-defined]
+FXChain.frequency_split = _DualStageDescriptor(  # type: ignore[attr-defined]
+    "_add_frequency_split_stage",
+    "frequency_split",
+    "Create a new FXChain containing a multiband frequency-split rack.",
+    "Append a multiband frequency-split rack to this FXChain.",
+)
+FXChain.mid_side = _DualStageDescriptor(  # type: ignore[attr-defined]
+    "_add_mid_side_stage",
+    "mid_side",
+    "Create a new FXChain containing a Mid/Side stereo routing rack.",
+    "Append a Mid/Side stereo routing rack to this FXChain.",
+)
 
 
 # Keep original unwrapped stage methods for rebuilding parameterized stage processors.
 _ORIGINAL_METHODS: dict[str, Callable[..., Any]] = {}
-
-
-def _build_method_processor(method_name: str, params: dict[str, Any]) -> Any:
-    fresh = FXChain()
-    if method_name == "parallel":
-        fresh._add_parallel_stage(
-            params.get("chains"),
-            params.get("weights"),
-        )
-        return fresh._stages[0].processor
-    if method_name == "frequency_split":
-        fresh._add_frequency_split_stage(
-            params["crossovers"],
-            params.get("chains"),
-            weights=params.get("weights"),
-            mutes=params.get("mutes"),
-            solos=params.get("solos"),
-            linear_phase=bool(params.get("linear_phase", False)),
-            width_oct=float(params.get("width_oct", 0.22)),
-        )
-        return fresh._stages[0].processor
-    if method_name == "mid_side":
-        fresh._add_mid_side_stage(
-            params.get("mid_chain"),
-            params.get("side_chain"),
-            mid_gain_db=float(params.get("mid_gain_db", 0.0)),
-            side_gain_db=float(params.get("side_gain_db", 0.0)),
-        )
-        return fresh._stages[0].processor
-    orig = _ORIGINAL_METHODS[method_name]
-    orig(fresh, **params)
-    if not fresh._stages:
-        raise RuntimeError(f"FXChain.{method_name} did not create a stage")
-    return fresh._stages[0].processor
 
 
 _NON_STAGE_METHODS = {
