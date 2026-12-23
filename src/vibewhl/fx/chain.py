@@ -1789,12 +1789,57 @@ class FXChain:
         semitones: Annotated[
             float, Param(min=-72.0, max=72.0, unit="semitones", description="Pitch shift amount")
         ] = 0.0,
+        *,
+        formant_shift: Annotated[
+            float | None,
+            Param(
+                min=-24.0,
+                max=24.0,
+                unit="semitones",
+                description="Optional formant shift in semitones (0.0 preserves original formants)",
+            ),
+        ] = None,
+        algorithm: Annotated[
+            str,
+            Param(
+                description="Pitch-shift engine: 'pedalboard' (default), 'complex', 'tones', or 'beats'"
+            ),
+        ] = "pedalboard",
     ) -> FXChain:
-        """Shift audio pitch in semitones via Pedalboard PitchShift."""
+        """Shift audio pitch in semitones with optional formant preservation and algorithm selection."""
         semitones = validate_range(
             "semitones", semitones, min_value=-72.0, max_value=72.0, unit="semitones"
         )
-        return self.add_plugin(PitchShift(semitones=semitones))
+        algo = str(algorithm).strip().lower()
+        valid_algos = ("pedalboard", "complex", "tones", "beats", "elastic")
+        if algo not in valid_algos:
+            raise ValueError(
+                f"Unknown pitch_shift algorithm {algorithm!r}; expected one of: {', '.join(valid_algos)}"
+            )
+        if formant_shift is not None:
+            formant_shift = validate_range(
+                "formant_shift",
+                formant_shift,
+                min_value=-24.0,
+                max_value=24.0,
+                unit="semitones",
+            )
+        if algo == "pedalboard" and formant_shift is None:
+            return self.add_plugin(PitchShift(semitones=semitones))
+
+        warp_mode = "complex" if algo in ("pedalboard", "elastic") else algo
+
+        def _elastic_pitch_shift(buf: AudioBuffer) -> AudioBuffer:
+            from vibewhl.core.warp import pitch_shift_buffer
+
+            return pitch_shift_buffer(
+                buf,
+                semitones,
+                formant_shift=formant_shift,
+                warp_mode=warp_mode,
+            )
+
+        return self.add_stage(_elastic_pitch_shift, name="pitch_shift")
 
     def de_esser(
         self,
@@ -4252,7 +4297,7 @@ _BUILTIN_STAGE_SPECS: tuple[dict[str, Any], ...] = (
     {'name': 'reverb', 'defaults': {'room_size': 0.5, 'damping': 0.5, 'wet_level': 0.25, 'dry_level': 0.85, 'width': 1.0}, 'param_ranges': {'room_size': (0.0, 1.0), 'damping': (0.0, 1.0), 'wet_level': (0.0, 1.0), 'dry_level': (0.0, 1.0), 'width': (0.0, 1.0)}, 'param_aliases': {'wet': 'wet_level', 'dry': 'dry_level', 'room': 'room_size', 'size': 'room_size', 'damp': 'damping', 'width': 'width'}, 'category': 'reverb', 'tags': ('reverb', 'space'), 'description': 'Algorithmic Freeverb-style stereo reverb.'},
     {'name': 'distortion', 'defaults': {'drive_db': 12.0}, 'param_ranges': {'drive_db': (0.0, 60.0)}, 'param_aliases': {'drive': 'drive_db', 'gain': 'drive_db'}, 'category': 'distortion', 'tags': ('distortion',), 'description': 'Hyperbolic tangent overdrive distortion.'},
     {'name': 'gain', 'defaults': {'gain_db': 0.0}, 'param_ranges': {'gain_db': (-60.0, 36.0)}, 'param_aliases': {'gain': 'gain_db'}, 'category': 'utility', 'tags': ('level',), 'description': 'Linear output gain trim in dB.'},
-    {'name': 'pitch_shift', 'defaults': {'semitones': 0.0}, 'param_ranges': {'semitones': (-24.0, 24.0)}, 'param_aliases': {'pitch': 'semitones'}, 'category': 'pitch', 'tags': ('pitch',), 'description': 'Pitch shifter in semitones.'},
+    {'name': 'pitch_shift', 'defaults': {'semitones': 0.0, 'formant_shift': None, 'algorithm': 'pedalboard'}, 'param_ranges': {'semitones': (-24.0, 24.0), 'formant_shift': (-24.0, 24.0)}, 'param_aliases': {'pitch': 'semitones'}, 'category': 'pitch', 'tags': ('pitch', 'formant'), 'description': 'Pitch shifter in semitones with optional formant preservation and algorithm selection.'},
     {'name': 'de_esser', 'defaults': {'freq_hz': 6500.0, 'threshold_db': -24.0, 'ratio': 6.0, 'attack_ms': 2.0, 'release_ms': 40.0}, 'param_ranges': {'freq_hz': (2000.0, 12000.0), 'threshold_db': (-60.0, 0.0), 'ratio': (1.0, 20.0), 'attack_ms': (0.5, 50.0), 'release_ms': (5.0, 250.0)}, 'param_aliases': {'freq': 'freq_hz', 'threshold': 'threshold_db'}, 'category': 'dynamics', 'tags': ('dynamics', 'de-esser'), 'description': 'Split-band Faust de-esser attenuating sibilance while preserving low/mid body.'},
     {'name': 'convolution_reverb', 'defaults': {'preset': 'concert_hall', 'wet': 0.28, 'dry': 1.0, 'rt60_sec': None, 'pre_delay_ms': None, 'hp_hz': 250.0, 'lp_hz': 7500.0, 'ir_path': None, 'ir_name': None, 'true_stereo': True}, 'param_ranges': {'wet': (0.0, 2.0), 'dry': (0.0, 2.0), 'rt60_sec': (0.1, 20.0), 'pre_delay_ms': (0.0, 250.0), 'hp_hz': (20.0, 20000.0), 'lp_hz': (100.0, 22000.0)}, 'param_aliases': {'rt60': 'rt60_sec', 'pre_delay': 'pre_delay_ms', 'highpass': 'hp_hz', 'lowpass': 'lp_hz', 'ir': 'ir_path'}, 'category': 'reverb', 'tags': ('reverb', 'space', 'convolution'), 'description': 'True stereo convolution reverb with Abbey Road wet-return filtering.'},
     {'name': 'mono_below', 'defaults': {'cutoff_hz': 120.0}, 'param_ranges': {'cutoff_hz': (20.0, 500.0)}, 'param_aliases': {'cutoff': 'cutoff_hz', 'freq': 'cutoff_hz', 'frequency': 'cutoff_hz', 'cutoff_frequency_hz': 'cutoff_hz'}, 'category': 'stereo', 'tags': ('mono', 'bass'), 'description': 'Collapse low frequencies below cutoff_hz to mono for tight sub phase coherence.'},

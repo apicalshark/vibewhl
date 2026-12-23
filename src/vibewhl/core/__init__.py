@@ -122,6 +122,15 @@ if TYPE_CHECKING:
         PitchBendEvent,
         Timeline,
     )
+    from vibewhl.core.warp import (
+        VALID_WARP_MODES,
+        WarpMarker,
+        apply_warp_markers,
+        build_tempo_sync_markers,
+        pitch_shift_buffer,
+        rebase_warp_markers,
+        time_stretch_buffer,
+    )
 
 _LAZY_IMPORTS: dict[str, str] = {
     'AutomationLane': 'vibewhl.core.automation',
@@ -208,12 +217,20 @@ _LAZY_IMPORTS: dict[str, str] = {
     'NoteExpression': 'vibewhl.core.timeline',
     'PitchBendEvent': 'vibewhl.core.timeline',
     'Timeline': 'vibewhl.core.timeline',
+    'VALID_WARP_MODES': 'vibewhl.core.warp',
+    'WarpMarker': 'vibewhl.core.warp',
+    'apply_warp_markers': 'vibewhl.core.warp',
+    'build_tempo_sync_markers': 'vibewhl.core.warp',
+    'pitch_shift_buffer': 'vibewhl.core.warp',
+    'rebase_warp_markers': 'vibewhl.core.warp',
+    'time_stretch_buffer': 'vibewhl.core.warp',
 }
 
 __all__ = [
     'LFO',
     'SAMPLE_RATE',
     'VALID_DENOMINATORS',
+    'VALID_WARP_MODES',
     'ADSRModulator',
     'AccentLevel',
     'AudioBuffer',
@@ -268,6 +285,7 @@ __all__ = [
     'StepModulator',
     'Timeline',
     'Track',
+    'WarpMarker',
     'analyze_joint_stereo_sms',
     'analyze_multires_sms',
     'analyze_sms',
@@ -276,9 +294,11 @@ __all__ = [
     'apply_pan_automation',
     'apply_pan_curve',
     'apply_volume_automation',
+    'apply_warp_markers',
     'apply_width_automation',
     'apply_width_curve',
     'build_anime_structure',
+    'build_tempo_sync_markers',
     'default_accent_grouping',
     'effect_catalog',
     'evaluate_modulator',
@@ -289,12 +309,15 @@ __all__ = [
     'mrstft_mel_loss',
     'note_value_to_beats',
     'parse_faust_hsliders',
+    'pitch_shift_buffer',
     'read_audio_metadata',
+    'rebase_warp_markers',
     'reverse_engineer_mix',
     'stereo_metrics',
     'synthesize_joint_stereo_sms',
     'synthesize_multires_sms',
     'synthesize_sms',
+    'time_stretch_buffer',
 ]
 
 def __getattr__(name: str) -> Any:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -17,6 +18,21 @@ WAVETABLES_DIR: Path = DATA_DIR / "wavetables"
 
 AUDIO_EXTENSIONS: frozenset[str] = frozenset({".ogg", ".flac", ".wav"})
 DRUMSYNTH_EXTENSION: str = ".ds"
+_BPM_TAG_RE = re.compile(
+    r"(?:^|[\s_\-])(\d{2,3}(?:\.\d+)?)\s*bpm(?=$|[\s_\-.])", re.IGNORECASE
+)
+
+
+def parse_bpm_from_name(name: str) -> float | None:
+    """Extract a tempo tag in BPM from a sample filename stem, if present."""
+    match = _BPM_TAG_RE.search(str(name))
+    if match is None:
+        return None
+    val = float(match.group(1))
+    if 20.0 <= val <= 400.0:
+        return val
+    return None
+
 
 # BandLimitedWave mipmap table sizes (24 mipmap tables)
 _MIPMAP_LENS: tuple[int, ...] = tuple(
@@ -34,6 +50,7 @@ class SoundEntry:
     kind: Literal["audio", "drumsynth"]
     path: Path
     tags: tuple[str, ...] = ()
+    bpm: float | None = None
 
 
 @lru_cache(maxsize=1)
@@ -71,6 +88,7 @@ def _scan_library() -> tuple[SoundEntry, ...]:
                 kind=kind,
                 path=path,
                 tags=tokens,
+                bpm=parse_bpm_from_name(path.stem),
             )
         )
     return tuple(entries)
