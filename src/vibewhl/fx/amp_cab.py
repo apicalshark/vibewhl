@@ -11,6 +11,7 @@ import numpy as np
 import soxr
 from scipy import signal
 
+from vibewhl.core._biquad import coeffs_to_ba, rbj_biquad_coeffs
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 
 
@@ -105,55 +106,21 @@ CABINET_PRESETS: tuple[str, ...] = (
 
 
 def _biquad_low_shelf(fc: float, gain_db: float, fs: float = SAMPLE_RATE, slope: float = 0.75) -> tuple[np.ndarray, np.ndarray]:
-    if abs(gain_db) < 1e-4:
-        return np.array([1.0, 0.0, 0.0]), np.array([1.0, 0.0, 0.0])
-    a_lin = 10.0 ** (gain_db / 40.0)
-    w0 = 2.0 * np.pi * float(np.clip(fc, 20.0, fs * 0.45)) / fs
-    cos_w0 = np.cos(w0)
-    sin_w0 = np.sin(w0)
-    alpha = sin_w0 * 0.5 * np.sqrt(max(1e-6, (a_lin + 1.0 / a_lin) * (1.0 / slope - 1.0) + 2.0))
-    two_sqrt_a_alpha = 2.0 * np.sqrt(a_lin) * alpha
-    b0 = a_lin * ((a_lin + 1.0) - (a_lin - 1.0) * cos_w0 + two_sqrt_a_alpha)
-    b1 = 2.0 * a_lin * ((a_lin - 1.0) - (a_lin + 1.0) * cos_w0)
-    b2 = a_lin * ((a_lin + 1.0) - (a_lin - 1.0) * cos_w0 - two_sqrt_a_alpha)
-    a0 = (a_lin + 1.0) + (a_lin - 1.0) * cos_w0 + two_sqrt_a_alpha
-    a1 = -2.0 * ((a_lin - 1.0) + (a_lin + 1.0) * cos_w0)
-    a2 = (a_lin + 1.0) + (a_lin - 1.0) * cos_w0 - two_sqrt_a_alpha
-    return np.array([b0, b1, b2]) / a0, np.array([a0, a1, a2]) / a0
+    return coeffs_to_ba(
+        rbj_biquad_coeffs("low_shelf", fc, gain_db=gain_db, slope=slope, fs=fs, fc_min=20.0, bypass_db=1e-4)
+    )
 
 
 def _biquad_high_shelf(fc: float, gain_db: float, fs: float = SAMPLE_RATE, slope: float = 0.75) -> tuple[np.ndarray, np.ndarray]:
-    if abs(gain_db) < 1e-4:
-        return np.array([1.0, 0.0, 0.0]), np.array([1.0, 0.0, 0.0])
-    a_lin = 10.0 ** (gain_db / 40.0)
-    w0 = 2.0 * np.pi * float(np.clip(fc, 20.0, fs * 0.45)) / fs
-    cos_w0 = np.cos(w0)
-    sin_w0 = np.sin(w0)
-    alpha = sin_w0 * 0.5 * np.sqrt(max(1e-6, (a_lin + 1.0 / a_lin) * (1.0 / slope - 1.0) + 2.0))
-    two_sqrt_a_alpha = 2.0 * np.sqrt(a_lin) * alpha
-    b0 = a_lin * ((a_lin + 1.0) + (a_lin - 1.0) * cos_w0 + two_sqrt_a_alpha)
-    b1 = -2.0 * a_lin * ((a_lin - 1.0) + (a_lin + 1.0) * cos_w0)
-    b2 = a_lin * ((a_lin + 1.0) + (a_lin - 1.0) * cos_w0 - two_sqrt_a_alpha)
-    a0 = (a_lin + 1.0) - (a_lin - 1.0) * cos_w0 + two_sqrt_a_alpha
-    a1 = 2.0 * ((a_lin - 1.0) - (a_lin + 1.0) * cos_w0)
-    a2 = (a_lin + 1.0) - (a_lin - 1.0) * cos_w0 - two_sqrt_a_alpha
-    return np.array([b0, b1, b2]) / a0, np.array([a0, a1, a2]) / a0
+    return coeffs_to_ba(
+        rbj_biquad_coeffs("high_shelf", fc, gain_db=gain_db, slope=slope, fs=fs, fc_min=20.0, bypass_db=1e-4)
+    )
 
 
 def _biquad_peak(fc: float, gain_db: float, q: float = 1.0, fs: float = SAMPLE_RATE) -> tuple[np.ndarray, np.ndarray]:
-    if abs(gain_db) < 1e-4:
-        return np.array([1.0, 0.0, 0.0]), np.array([1.0, 0.0, 0.0])
-    a_lin = 10.0 ** (gain_db / 40.0)
-    w0 = 2.0 * np.pi * float(np.clip(fc, 20.0, fs * 0.45)) / fs
-    cos_w0 = np.cos(w0)
-    alpha = np.sin(w0) / (2.0 * max(0.1, q))
-    b0 = 1.0 + alpha * a_lin
-    b1 = -2.0 * cos_w0
-    b2 = 1.0 - alpha * a_lin
-    a0 = 1.0 + alpha / a_lin
-    a1 = -2.0 * cos_w0
-    a2 = 1.0 - alpha / a_lin
-    return np.array([b0, b1, b2]) / a0, np.array([a0, a1, a2]) / a0
+    return coeffs_to_ba(
+        rbj_biquad_coeffs("peak", fc, q=q, gain_db=gain_db, fs=fs, fc_min=20.0, q_min=0.1, bypass_db=1e-4)
+    )
 
 
 def _power_sag_envelope(x: np.ndarray, sag: float) -> np.ndarray:
