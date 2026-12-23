@@ -61,6 +61,16 @@ _MAX_ZIP_MEMBERS = 2048
 _MAX_ZIP_ENTRY_BYTES = 128 * 1024 * 1024  # 128 MiB per archive entry
 _MAX_ZIP_TOTAL_BYTES = 512 * 1024 * 1024  # 512 MiB cumulative uncompressed
 _MAX_XML_BYTES = 16 * 1024 * 1024  # 16 MiB per XML document
+_MAX_AUDIO_CLIP_SAMPLES = SAMPLE_RATE * 1800  # 30 min at 48 kHz (~659 MiB stereo float32)
+_MAX_AUDIO_TOTAL_SAMPLES = SAMPLE_RATE * 3600  # 60 min cumulative decoded PCM at 48 kHz
+_MAX_TIMELINE_BEATS = 65536.0
+_MAX_SESSION_BARS = 16384.0
+_MAX_SESSION_SECONDS = 7200.0  # 2 hours max imported session duration
+_MAX_SESSION_SAMPLES = round(_MAX_SESSION_SECONDS * SAMPLE_RATE)
+_MAX_WARP_SECONDS = 1800.0  # 30 min max warp marker time
+_MIN_BPM = 10.0
+_MAX_BPM = 999.0
+_MAX_METER_NUMERATOR = 64
 
 _METADATA_FIELDS: tuple[tuple[str, str], ...] = (
     ("title", "Title"),
@@ -1649,6 +1659,33 @@ def export_dawproject(
 # ---------------------------------------------------------------------------
 
 
+def _validate_beat_bound(beat: float, context: str) -> float:
+    if not math.isfinite(beat) or beat < 0.0 or beat > _MAX_TIMELINE_BEATS:
+        raise ValueError(
+            f"Imported timeline position ({beat} beats) in {context} exceeds "
+            f"maximum allowed limit ({_MAX_TIMELINE_BEATS} beats)."
+        )
+    return beat
+
+
+def _validate_seconds_bound(seconds: float, context: str) -> float:
+    if not math.isfinite(seconds) or seconds < 0.0 or seconds > _MAX_SESSION_SECONDS:
+        raise ValueError(
+            f"Imported timestamp ({seconds}s) in {context} exceeds "
+            f"maximum allowed limit ({_MAX_SESSION_SECONDS}s)."
+        )
+    return seconds
+
+
+def _validate_bpm(bpm: float, context: str) -> float:
+    if not math.isfinite(bpm) or bpm < _MIN_BPM or bpm > _MAX_BPM:
+        raise ValueError(
+            f"Imported BPM ({bpm}) in {context} is outside allowed range "
+            f"[{_MIN_BPM}, {_MAX_BPM}]."
+        )
+    return bpm
+
+
 def _parse_tempo_automation(
     tempo_auto_el: ET.Element | None,
     base_bpm: float,
@@ -1658,12 +1695,14 @@ def _parse_tempo_automation(
         return []
     raw_pts: list[tuple[float, float, str]] = []
     for pt in tempo_auto_el.findall("RealPoint"):
-        t = _parse_float(pt.attrib.get("time"), 0.0)
+        t = max(0.0, _parse_float(pt.attrib.get("time"), 0.0))
+        _validate_beat_bound(t, "TempoAutomation")
         v = _parse_float(pt.attrib.get("value"), base_bpm)
         if v <= 0.0:
             continue
+        _validate_bpm(v, "TempoAutomation")
         interp = pt.attrib.get("interpolation", "linear")
-        raw_pts.append((max(0.0, t), v, interp))
+        raw_pts.append((t, v, interp))
 
     if not raw_pts:
         return []
@@ -1695,7 +1734,13 @@ def _parse_time_signature_automation(
     raw_pts: list[tuple[float, int, int]] = []
     for pt in ts_auto_el.findall("TimeSignaturePoint"):
         beat = max(0.0, _parse_float(pt.attrib.get("time"), 0.0))
+        _validate_beat_bound(beat, "TimeSignatureAutomation")
         num = max(1, _parse_int(pt.attrib.get("numerator"), init_num))
+        if num > _MAX_METER_NUMERATOR:
+            raise ValueError(
+                f"Time signature numerator ({num}) exceeds maximum allowed limit "
+                f"({_MAX_METER_NUMERATOR})."
+            )
         den = _parse_int(pt.attrib.get("denominator"), init_den)
         if den not in (1, 2, 4, 8, 16, 32):
             report.add_dropped(
@@ -1734,6 +1779,11 @@ def _parse_time_signature_automation(
                 changes[-1] = MeterChange(bar=cur_bar, numerator=num, denominator=den)
             else:
                 cur_bar += bars_elapsed
+                if cur_bar > _MAX_SESSION_BARS:
+                    raise ValueError(
+                        f"Time signature change bar ({cur_bar}) exceeds maximum "
+                        f"allowed limit ({_MAX_SESSION_BARS} bars)."
+                    )
                 changes.append(MeterChange(bar=cur_bar, numerator=num, denominator=den))
             cur_beat = beat
             active_bpb = num * (4.0 / den)
@@ -1742,10 +1792,19 @@ def _parse_time_signature_automation(
     return MeterMap(changes=tuple(changes))
 
 
-def _time_to_beats(value: float, time_unit: str | None, timeline: Timeline) -> float:
+def _time_to_beats(
+    value: float,
+    time_unit: str | None,
+    timeline: Timeline,
+    *,
+    context: str = "timeline",
+) -> float:
     if time_unit == "seconds":
-        return timeline.seconds_to_beats(value)
-    return float(value)
+        _validate_seconds_bound(value, context)
+        beats = timeline.seconds_to_beats(value)
+    else:
+        beats = float(value)
+    return _validate_beat_bound(beats, context)
 
 
 def _parse_notes_and_expressions(
@@ -1761,15 +1820,22 @@ def _parse_notes_and_expressions(
         unit = el.attrib.get("timeUnit") or inherited_unit or "beats"
         if el.tag == "Notes":
             for n_el in el.findall("Note"):
-                t_raw = _parse_float(n_el.attrib.get("time"), 0.0)
+                t_raw = max(0.0, _parse_float(n_el.attrib.get("time"), 0.0))
                 d_raw = _parse_float(n_el.attrib.get("duration"), 0.25)
                 if unit == "seconds":
-                    start_b = timeline.seconds_to_beats(max(0.0, t_raw))
-                    end_b = timeline.seconds_to_beats(max(0.0, t_raw + max(1e-4, d_raw)))
+                    _validate_seconds_bound(t_raw, "Note.time")
+                    _validate_seconds_bound(t_raw + max(1e-4, d_raw), "Note.end")
+                    start_b = _validate_beat_bound(
+                        timeline.seconds_to_beats(t_raw), "Note.time"
+                    )
+                    end_b = _validate_beat_bound(
+                        timeline.seconds_to_beats(t_raw + max(1e-4, d_raw)), "Note.end"
+                    )
                     dur_b = max(1e-4, end_b - start_b)
                 else:
-                    start_b = max(0.0, t_raw)
+                    start_b = _validate_beat_bound(t_raw, "Note.time")
                     dur_b = max(1e-4, d_raw)
+                    _validate_beat_bound(start_b + dur_b, "Note.end")
                 key = max(0, min(127, _parse_int(n_el.attrib.get("key"), 60)))
                 ch = max(0, min(15, _parse_int(n_el.attrib.get("channel"), 0)))
                 vel_raw = _parse_float(n_el.attrib.get("vel"), 100.0 / 127.0)
@@ -1924,10 +1990,18 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
         if transport_el is not None:
             tempo_el = transport_el.find("Tempo")
             if tempo_el is not None:
-                bpm = max(1.0, _parse_float(tempo_el.attrib.get("value"), 120.0))
+                bpm = _validate_bpm(
+                    _parse_float(tempo_el.attrib.get("value"), 120.0),
+                    "Transport.Tempo",
+                )
             ts_el = transport_el.find("TimeSignature")
             if ts_el is not None:
                 init_num = max(1, _parse_int(ts_el.attrib.get("numerator"), 4))
+                if init_num > _MAX_METER_NUMERATOR:
+                    raise ValueError(
+                        f"Transport time signature numerator ({init_num}) exceeds "
+                        f"maximum allowed limit ({_MAX_METER_NUMERATOR})."
+                    )
                 cand_den = _parse_int(ts_el.attrib.get("denominator"), 4)
                 if cand_den in (1, 2, 4, 8, 16, 32):
                     init_den = cand_den
@@ -2236,11 +2310,13 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
 
         # <Arrangement>: Clips, Automation, Markers
         max_beat = 0.0
+        cumulative_audio_samples = 0
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_root = Path(tmpdir)
             extracted_audio_cache: dict[str, AudioBuffer] = {}
 
             def _load_embedded_audio(file_el: ET.Element, context: str) -> AudioBuffer | None:
+                nonlocal cumulative_audio_samples
                 if _parse_bool(file_el.attrib.get("external"), False):
                     report.add_dropped(
                         "audio",
@@ -2264,9 +2340,24 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
                         f"Referenced audio file '{norm_path}' not found in .dawproject archive.",
                     )
                     return None
+                remaining_samples = _MAX_AUDIO_TOTAL_SAMPLES - cumulative_audio_samples
+                if remaining_samples <= 0:
+                    raise ValueError(
+                        f"Archive '{archive_path}' cumulative decoded audio exceeds "
+                        f"maximum allowed limit ({_MAX_AUDIO_TOTAL_SAMPLES} samples at "
+                        f"{SAMPLE_RATE} Hz)."
+                    )
+                per_clip_limit = min(_MAX_AUDIO_CLIP_SAMPLES, remaining_samples)
                 local_path = tmp_root / f"audio_{len(extracted_audio_cache)}.wav"
                 local_path.write_bytes(_safe_read(norm_path))
-                buf = AudioBuffer.load_wav(local_path)
+                buf = AudioBuffer.load_wav(local_path, max_samples=per_clip_limit)
+                cumulative_audio_samples += buf.num_samples
+                if cumulative_audio_samples > _MAX_AUDIO_TOTAL_SAMPLES:
+                    raise ValueError(
+                        f"Archive '{archive_path}' cumulative decoded audio exceeds "
+                        f"maximum allowed limit ({_MAX_AUDIO_TOTAL_SAMPLES} samples at "
+                        f"{SAMPLE_RATE} Hz)."
+                    )
                 extracted_audio_cache[norm_path] = buf
                 return buf
 
@@ -2278,19 +2369,29 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
                 nonlocal max_beat
                 unit = inherited_unit or "beats"
                 start_raw = max(0.0, _parse_float(clip_el.attrib.get("time"), 0.0))
-                start_beat = _time_to_beats(start_raw, unit, tl)
+                start_beat = _time_to_beats(start_raw, unit, tl, context=f"Clip({track_name}).time")
                 dur_attr = clip_el.attrib.get("duration")
                 dur_beats: float | None = None
                 if dur_attr is not None:
                     d_raw = _parse_float(dur_attr, 0.0)
                     if d_raw > 0.0:
                         if unit == "seconds":
-                            dur_beats = max(
-                                1e-4,
-                                tl.seconds_to_beats(start_raw + d_raw) - start_beat,
+                            _validate_seconds_bound(d_raw, f"Clip({track_name}).duration")
+                            _validate_seconds_bound(
+                                start_raw + d_raw, f"Clip({track_name}).end"
                             )
+                            end_beat = _validate_beat_bound(
+                                tl.seconds_to_beats(start_raw + d_raw),
+                                f"Clip({track_name}).end",
+                            )
+                            dur_beats = max(1e-4, end_beat - start_beat)
                         else:
-                            dur_beats = d_raw
+                            dur_beats = _validate_beat_bound(
+                                d_raw, f"Clip({track_name}).duration"
+                            )
+                            _validate_beat_bound(
+                                start_beat + dur_beats, f"Clip({track_name}).end"
+                            )
                 mute = not _parse_bool(clip_el.attrib.get("enable"), True)
                 content_unit = clip_el.attrib.get("contentTimeUnit") or "beats"
                 clip_name = clip_el.attrib.get("name", track_name)
@@ -2319,6 +2420,7 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
                         length_beats=dur_beats,
                         mute=mute,
                     )
+                    _validate_beat_bound(pclip.end_beat, f"PatternClip({track_name}).end")
                     session.tracks[track_name].clips.append(pclip)
                     session.playlist.clips_by_track[track_name].append(pclip)
                     max_beat = max(max_beat, pclip.end_beat)
@@ -2328,14 +2430,24 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
                     if child.tag == "Warps":
                         audio_el = child.find("Audio")
                         warps = child.findall("Warp")
-                        if len(warps) >= 2:
-                            warp_markers = [
-                                (
-                                    _parse_float(w.attrib.get("contentTime"), 0.0),
-                                    _parse_float(w.attrib.get("time"), 0.0),
+                        parsed_warps: list[tuple[float, float]] = []
+                        for w in warps:
+                            c_time = _parse_float(w.attrib.get("contentTime"), 0.0)
+                            d_time = _parse_float(w.attrib.get("time"), 0.0)
+                            if (
+                                c_time < 0.0
+                                or d_time < 0.0
+                                or c_time > _MAX_WARP_SECONDS
+                                or d_time > _MAX_WARP_SECONDS
+                            ):
+                                raise ValueError(
+                                    f"Warp marker ({c_time}s -> {d_time}s) in clip "
+                                    f"'{clip_name}' exceeds maximum allowed warp duration "
+                                    f"({_MAX_WARP_SECONDS}s)."
                                 )
-                                for w in warps
-                            ]
+                            parsed_warps.append((c_time, d_time))
+                        if len(parsed_warps) >= 2:
+                            warp_markers = parsed_warps
                     else:
                         audio_el = child
                     if audio_el is None:
@@ -2350,10 +2462,14 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
                     play_start = max(
                         0.0, _parse_float(clip_el.attrib.get("playStart"), 0.0)
                     )
+                    _validate_seconds_bound(play_start, f"Clip({clip_name}).playStart")
                     play_stop_attr = clip_el.attrib.get("playStop")
                     play_stop: float | None = None
                     if play_stop_attr is not None:
                         cand_stop = _parse_float(play_stop_attr, buf.duration_seconds)
+                        _validate_seconds_bound(
+                            max(0.0, cand_stop), f"Clip({clip_name}).playStop"
+                        )
                         if cand_stop > play_start:
                             play_stop = cand_stop
 
@@ -2365,9 +2481,13 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
                         0.0, _parse_float(clip_el.attrib.get("fadeOutTime"), 0.0)
                     )
                     if fade_unit == "beats":
+                        _validate_beat_bound(fin_raw, f"Clip({clip_name}).fadeInTime")
+                        _validate_beat_bound(fout_raw, f"Clip({clip_name}).fadeOutTime")
                         fin_ms = tl.beats_to_seconds(fin_raw) * 1000.0
                         fout_ms = tl.beats_to_seconds(fout_raw) * 1000.0
                     else:
+                        _validate_seconds_bound(fin_raw, f"Clip({clip_name}).fadeInTime")
+                        _validate_seconds_bound(fout_raw, f"Clip({clip_name}).fadeOutTime")
                         fin_ms = fin_raw * 1000.0
                         fout_ms = fout_raw * 1000.0
 
@@ -2382,9 +2502,12 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
                         length_beats=dur_beats,
                         warp_markers=warp_markers,
                     )
+                    clip_end_beat = _validate_beat_bound(
+                        aclip.end_beat_for(tl), f"AudioClip({clip_name}).end"
+                    )
                     session.tracks[track_name].clips.append(aclip)
                     session.playlist.clips_by_track[track_name].append(aclip)
-                    max_beat = max(max_beat, aclip.end_beat_for(tl))
+                    max_beat = max(max_beat, clip_end_beat)
                     report.add_converted(f"audio_clip:{track_name}@{start_beat}")
 
             def _import_points_lane(
@@ -2510,6 +2633,7 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
                 max_beat,
                 meter_map.bar_start_beat(last_mc.bar) + last_mc.beats_per_bar,
             )
+        _validate_beat_bound(max_beat, "Session.length")
         if max_beat > 0.0:
             if meter_map is not None:
                 end_bar, rem = meter_map.beats_to_bar_beat(max_beat)
@@ -2517,5 +2641,20 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
             else:
                 session.bars = float(math.ceil(max_beat / float(beats_per_bar)))
             session.bars = max(1.0, session.bars)
+        if session.bars > _MAX_SESSION_BARS:
+            raise ValueError(
+                f"Imported session length ({session.bars} bars) exceeds maximum "
+                f"allowed limit ({_MAX_SESSION_BARS} bars)."
+            )
+        effective_max_samples = min(
+            _MAX_SESSION_SAMPLES, round(_MAX_SESSION_SECONDS * SAMPLE_RATE)
+        )
+        if session.total_samples > effective_max_samples:
+            raise ValueError(
+                f"Imported session duration ({session.total_samples} samples / "
+                f"{session.total_samples / SAMPLE_RATE:.1f}s) exceeds maximum "
+                f"allowed limit ({effective_max_samples} samples / "
+                f"{effective_max_samples / SAMPLE_RATE:.1f}s)."
+            )
 
     return session, report

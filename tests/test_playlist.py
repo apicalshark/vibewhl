@@ -419,3 +419,24 @@ def test_audioclip_tempo_ramp_and_slice_stretched_reversed_and_sections_reorder(
     lane.add_section("B", 4.0, 8.0)
     lane.reorder_sections(["B", "A"])
     assert [(s.name, s.start_beat) for s in lane.sections] == [("B", 0.0), ("A", 8.0)]
+
+
+def test_apply_warp_rejects_oversized_and_non_finite_destination_times() -> None:
+    from vibewhl.core.buffer import SAMPLE_RATE
+    from vibewhl.core.playlist import _MAX_WARP_SAMPLES, _apply_warp
+
+    buf = AudioBuffer.silence(4800)
+    oversized_sec = (_MAX_WARP_SAMPLES / SAMPLE_RATE) + 10.0
+
+    # Non-empty buffer with oversized destination time fails fast without allocating
+    with pytest.raises(ValueError, match="warp output length.*exceeds maximum allowed limit"):
+        _apply_warp(buf, [(0.0, 0.0), (0.1, oversized_sec)])
+
+    # Empty buffer also enforces the cap before AudioBuffer.silence(out_len)
+    with pytest.raises(ValueError, match="warp output length.*exceeds maximum allowed limit"):
+        _apply_warp(AudioBuffer.silence(0), [(0.0, 0.0), (0.1, 10_000_000.0)])
+
+    # Non-finite markers are rejected
+    with pytest.raises(ValueError, match="finite"):
+        _apply_warp(buf, [(0.0, 0.0), (0.1, float("inf"))])
+
