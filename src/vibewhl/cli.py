@@ -15,7 +15,26 @@ from typing import Annotated, Any, Literal, ParamSpec, TypeVar
 
 import typer
 
-_DEFAULT_SOUNDFONT = "generaluser-gs"
+from vibewhl.assets import (
+    DEFAULT_SOUNDFONT,
+    AssetPlanItem,
+    ensure_ir,
+    ensure_sfz_bank,
+    ensure_soundfont,
+    get_assets_dir,
+    list_soundbanks,
+    list_starter_sfz,
+    plan_assets,
+    summarize_asset_plan,
+)
+from vibewhl.instruments.genres import (
+    GENRE_PALETTES,
+    ensure_genre_banks,
+    get_genre_palette,
+    plan_genre_banks,
+)
+
+_DEFAULT_SOUNDFONT = DEFAULT_SOUNDFONT
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -283,13 +302,13 @@ def _check_ffmpeg() -> DoctorCheck:
             name="ffmpeg",
             required=False,
             status="ok",
-            detail=f"available ({ffmpeg_path})",
+            detail=f"FFmpeg: found at {ffmpeg_path} (.m4a export: ready)",
         )
     return DoctorCheck(
         name="ffmpeg",
         required=False,
         status="warn",
-        detail="not found on PATH (optional; required only for .m4a export)",
+        detail="FFmpeg: missing on PATH (.m4a export: unavailable)",
         hint="Install ffmpeg and add it to PATH to enable AudioBuffer.save_m4a().",
     )
 
@@ -334,6 +353,59 @@ def _run_doctor_checks() -> list[DoctorCheck]:
     ]
 
 
+def _format_bytes(num_bytes: int) -> str:
+    if num_bytes < 1_000:
+        return f"{num_bytes} B"
+    if num_bytes < 1_000_000:
+        return f"{num_bytes / 1e3:.1f} KB"
+    return f"{num_bytes / 1e6:.2f} MB"
+
+
+def _render_plan_text(
+    items: list[AssetPlanItem],
+    *,
+    assets_dir: Path,
+    genre: str | None = None,
+) -> None:
+    typer.echo("Dry-run plan (offline — no network calls, no files written):")
+    if genre is not None:
+        typer.echo(f"  Genre:      {genre}")
+    typer.echo(f"  Assets dir: {assets_dir}")
+    if not items:
+        typer.echo("  No assets selected.")
+        return
+
+    for item in items:
+        if not item.will_download:
+            status = "cached"
+        elif item.cached:
+            status = "re-download"
+        else:
+            status = "download"
+
+        if item.expected_download_bytes is not None:
+            size_parts = [f"expected download {_format_bytes(item.expected_download_bytes)}"]
+            if item.expected_unpacked_bytes is not None:
+                size_parts.append(f"unpacked {_format_bytes(item.expected_unpacked_bytes)}")
+            size_txt = ", ".join(size_parts)
+        else:
+            size_txt = f">= {_format_bytes(item.min_bytes)} (min_bytes lower bound)"
+
+        sha_txt = "sha256: pinned" if item.sha256_pinned else "sha256: unpinned"
+        typer.echo(f"  - {item.key} [{status}] ({size_txt}; {sha_txt})")
+        typer.echo(f"    dest: {item.destination}")
+        typer.echo(f"    url:  {item.url}")
+
+    summary = summarize_asset_plan(items, assets_dir=assets_dir, dry_run=True, genre=genre)
+    est_dl = int(summary["total_estimated_download_bytes"])
+    prefix = ">= " if summary["has_lower_bound_estimates"] else ""
+    bound_note = " (includes min_bytes lower bounds)" if summary["has_lower_bound_estimates"] else ""
+    typer.echo(
+        f"Total estimated download: {prefix}{_format_bytes(est_dl)}{bound_note} "
+        f"({summary['download_count']} to download, {summary['cached_count']} cached)"
+    )
+
+
 @app.command()
 def doctor(
     json_out: Annotated[bool, typer.Option("--json", help="Print structured JSON health report.")] = False,
@@ -341,11 +413,18 @@ def doctor(
     """Verify native DSP wheels, Faust JIT, soundbanks, and optional accelerator health."""
     checks = _run_doctor_checks()
     has_required_failure = any(check.required and check.status == "fail" for check in checks)
+    ffmpeg_path = shutil.which("ffmpeg")
+    m4a_export_ready = ffmpeg_path is not None
 
     if json_out:
         payload = {
             "ok": not has_required_failure,
             "checks": [check.to_dict() for check in checks],
+            "ffmpeg": {
+                "found": m4a_export_ready,
+                "path": ffmpeg_path,
+                "m4a_export_ready": m4a_export_ready,
+            },
         }
         _emit_json(payload)
     else:
@@ -364,56 +443,107 @@ def doctor(
 def fetch_assets(
     soundfont: Annotated[
         str | None,
-        typer.Option(help="Named SF2 SoundFont from registry (defaults to generaluser-gs when neither --sfz nor --ir is given)."),
+        typer.Option(help="Named SF2 SoundFont from registry (defaults to generaluser-gs when no asset flags are given)."),
     ] = None,
-    sfz: Annotated[str | None, typer.Option(help="Named SFZ bank (sso, vsco2-ce, salamander-piano).")] = None,
-    ir: Annotated[str | None, typer.Option(help="Named OpenAIR convolution IR (e.g. openair-york-minster).")] = None,
-    directory: Annotated[Path | None, typer.Option("--dir", help="Target soundbanks directory (default: ./soundbanks or VIBEWHL_ASSETS_DIR).")] = None,
+    no_soundfont: Annotated[
+        bool,
+        typer.Option("--no-soundfont", help="Explicitly skip the default SF2 SoundFont download."),
+    ] = False,
+    sfz: Annotated[
+        list[str] | None,
+        typer.Option("--sfz", help="Named SFZ bank (repeatable, e.g. --sfz sso --sfz vsco2-ce)."),
+    ] = None,
+    ir: Annotated[
+        list[str] | None,
+        typer.Option("--ir", help="Named OpenAIR impulse response from IR_REGISTRY (repeatable)."),
+    ] = None,
+    directory: Annotated[
+        Path | None,
+        typer.Option("--dir", help="Target soundbanks directory (default: ./soundbanks or VIBEWHL_ASSETS_DIR)."),
+    ] = None,
     force: Annotated[bool, typer.Option(help="Force re-download even if already present.")] = False,
-    json_out: Annotated[bool, typer.Option("--json", help="Print JSON output instead of text.")] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Preview planned downloads, paths, cache status, and size estimates without network or disk writes."),
+    ] = False,
+    json_out: Annotated[
+        bool,
+        typer.Option("--json", help="Print structured JSON output."),
+    ] = False,
 ) -> None:
-    """Download curated SF2 SoundFont, SFZ soundbanks, and/or OpenAIR IRs into a local soundbanks directory."""
-    from vibewhl.assets import DEFAULT_SOUNDFONT, ensure_ir, ensure_sfz_bank, ensure_soundfont
+    """Download curated SF2 SoundFont, SFZ soundbanks, and/or OpenAIR impulse responses."""
+    if no_soundfont and soundfont is not None:
+        raise typer.BadParameter("Cannot combine --soundfont with --no-soundfont.")
 
-    if soundfont is None and sfz is None and ir is None:
-        soundfont = DEFAULT_SOUNDFONT
+    sfz_list = list(sfz or [])
+    ir_list = list(ir or [])
+    if soundfont is not None:
+        sf_list = [soundfont]
+    elif no_soundfont or sfz_list or ir_list:
+        sf_list = []
+    else:
+        sf_list = [DEFAULT_SOUNDFONT]
 
-    result: dict[str, Any] = {}
-    text_lines: list[str] = []
+    assets_dir = get_assets_dir(directory, create=False)
+    plan = plan_assets(
+        soundfonts=sf_list,
+        sfz_banks=sfz_list,
+        irs=ir_list,
+        cache_dir=directory,
+        force=force,
+    )
 
-    if sfz:
-        bank_dir = ensure_sfz_bank(sfz, cache_dir=directory, force=force)
-        n_sfz = len(list(bank_dir.rglob("*.sfz"))) if bank_dir.exists() else 0
-        result["sfz"] = {
-            "name": sfz,
-            "path": str(bank_dir),
-            "sfz_patch_count": n_sfz,
-        }
-        text_lines.append(f"Ready SFZ bank '{sfz}': {bank_dir} ({n_sfz} .sfz patches)")
-    if ir:
-        ir_path = ensure_ir(ir, cache_dir=directory, force=force)
-        ir_size = ir_path.stat().st_size if ir_path.exists() else 0
-        result["ir"] = {
-            "name": ir,
-            "path": str(ir_path),
-            "size_bytes": ir_size,
-        }
-        text_lines.append(f"Ready IR '{ir}': {ir_path} ({ir_size / 1e6:.2f} MB)")
-    if soundfont:
-        path = ensure_soundfont(soundfont, cache_dir=directory, force=force)
-        sf_size = path.stat().st_size if path.exists() else 0
-        result["soundfont"] = {
-            "name": soundfont,
-            "path": str(path),
-            "size_bytes": sf_size,
-        }
-        text_lines.append(f"Ready SF2 '{soundfont}': {path} ({sf_size / 1e6:.2f} MB)")
+    if dry_run:
+        if json_out:
+            payload = summarize_asset_plan(plan, assets_dir=assets_dir, dry_run=True)
+            _emit_json(payload)
+        else:
+            _render_plan_text(plan, assets_dir=assets_dir)
+        return
+
+    if not plan:
+        if json_out:
+            payload = summarize_asset_plan([], assets_dir=assets_dir, dry_run=False)
+            _emit_json(payload)
+        else:
+            typer.echo("No assets selected.")
+        return
+
+    fetched_items: list[dict[str, object]] = []
+    result_compat: dict[str, Any] = {}
+    for item in plan:
+        if item.kind == "sfz":
+            bank_dir = ensure_sfz_bank(item.name, cache_dir=directory, force=force)
+            n_sfz = len(list(bank_dir.rglob("*.sfz"))) if bank_dir.is_dir() else 0
+            fetched_items.append({**item.to_dict(), "path": str(bank_dir), "sfz_patch_count": n_sfz})
+            result_compat["sfz"] = {"name": item.name, "path": str(bank_dir), "sfz_patch_count": n_sfz}
+            if not json_out:
+                typer.echo(f"Ready SFZ bank '{item.name}': {bank_dir} ({n_sfz} .sfz patches)")
+        elif item.kind == "ir":
+            ir_path = ensure_ir(item.name, cache_dir=directory, force=force)
+            size_bytes = ir_path.stat().st_size if ir_path.is_file() else 0
+            fetched_items.append({**item.to_dict(), "path": str(ir_path), "size_bytes": size_bytes})
+            result_compat["ir"] = {"name": item.name, "path": str(ir_path), "size_bytes": size_bytes}
+            if not json_out:
+                typer.echo(f"Ready IR '{item.name}': {ir_path} ({_format_bytes(size_bytes)})")
+        elif item.kind == "sf2":
+            sf_path = ensure_soundfont(item.name, cache_dir=directory, force=force)
+            size_bytes = sf_path.stat().st_size if sf_path.is_file() else 0
+            fetched_items.append({**item.to_dict(), "path": str(sf_path), "size_bytes": size_bytes})
+            result_compat["soundfont"] = {"name": item.name, "path": str(sf_path), "size_bytes": size_bytes}
+            if not json_out:
+                typer.echo(f"Ready SF2 '{item.name}': {sf_path} ({size_bytes / 1e6:.2f} MB)")
 
     if json_out:
-        _emit_json(result)
-        return
-    for line in text_lines:
-        typer.echo(line)
+        _emit_json(
+            {
+                "dry_run": False,
+                "assets_dir": str(assets_dir),
+                "item_count": len(fetched_items),
+                "items": fetched_items,
+                **result_compat,
+            }
+        )
 
 
 _VALID_BANK_KINDS: tuple[str, ...] = ("starter-sfz", "sf2", "sfz", "ir")
@@ -491,18 +621,34 @@ def fetch_genre(
     genre: Annotated[str, typer.Argument(help="Genre palette name (e.g. orchestral, rock, jazz_lofi, acoustic_folk, electronic, hiphop_rnb).")],
     directory: Annotated[Path | None, typer.Option("--dir", help="Target soundbanks directory (default: ./soundbanks or VIBEWHL_ASSETS_DIR).")] = None,
     force: Annotated[bool, typer.Option(help="Force re-download even if already present.")] = False,
-    json_out: Annotated[bool, typer.Option("--json", help="Print JSON output instead of text.")] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Preview genre SFZ banks, cache status, paths, and size estimates without downloading."),
+    ] = False,
+    json_out: Annotated[
+        bool,
+        typer.Option("--json", help="Print structured JSON output."),
+    ] = False,
 ) -> None:
     """Download all curated SFZ soundbanks for a music genre into the local soundbanks directory."""
-    from vibewhl.instruments.genres import ensure_genre_banks, get_genre_palette
-
     pal = get_genre_palette(genre)
-    paths = ensure_genre_banks(genre, cache_dir=directory, force=force)
+    assets_dir = get_assets_dir(directory, create=False)
+    if dry_run:
+        plan = plan_genre_banks(pal.name, cache_dir=directory, force=force)
+        if json_out:
+            payload = summarize_asset_plan(plan, assets_dir=assets_dir, dry_run=True, genre=pal.name)
+            _emit_json(payload)
+        else:
+            _render_plan_text(plan, assets_dir=assets_dir, genre=pal.name)
+        return
 
+    paths = ensure_genre_banks(genre, cache_dir=directory, force=force)
     if json_out:
         _emit_json(
             {
+                "dry_run": False,
                 "genre": pal.name,
+                "assets_dir": str(assets_dir),
                 "palette": asdict(pal),
                 "banks": {bank_name: str(p) for bank_name, p in paths.items()},
             }
@@ -536,7 +682,6 @@ def sounds(
         list_wavetables,
     )
 
-<<<<<<< HEAD
     cats = list_sample_categories()
     valid_categories = [*_SOUND_FAMILY_CATEGORIES, *cats.keys()]
     cat_norm: str | None = None
@@ -551,39 +696,7 @@ def sounds(
 
     q = query.strip().lower() if query and query.strip() else None
 
-    if q is None and cat_norm is None and not json_out:
-=======
-    if json_out:
-        matches = list_samples(category=category, query=query)
-        total = len(matches)
-        page = matches[offset : offset + limit]
-        payload: dict[str, Any] = {
-            "total": total,
-            "offset": offset,
-            "limit": limit,
-            "has_more": (offset + len(page)) < total,
-            "items": [
-                {
-                    "id": entry.id,
-                    "name": entry.name,
-                    "category": entry.category,
-                    "kind": entry.kind,
-                    "tags": list(entry.tags),
-                }
-                for entry in page
-            ],
-        }
-        if not query and not category:
-            payload["synths"] = sorted(SYNTH_PRESETS)
-            payload["drum_kits"] = sorted(DRUM_PRESETS)
-            payload["wavetables"] = list_wavetables()
-            payload["categories"] = list_sample_categories()
-        _emit_json(payload)
-        return
-
-    if not query and not category and offset == 0:
-        cats = list_sample_categories()
->>>>>>> pr/49
+    if q is None and cat_norm is None and offset == 0 and not json_out:
         total_bundled = sum(cats.values())
         typer.echo(f"Synths ({len(SYNTH_PRESETS)}): {', '.join(sorted(SYNTH_PRESETS))}")
         typer.echo(f"vibewhl Procedural Kits ({len(DRUM_PRESETS)}): {', '.join(sorted(DRUM_PRESETS))}")
@@ -593,7 +706,6 @@ def sounds(
             typer.echo(f"  - {cat:16s} {cnt:4d}")
         return
 
-<<<<<<< HEAD
     include_synths = cat_norm in (None, "synths")
     include_kits = cat_norm in (None, "kits")
     include_wavetables = cat_norm in (None, "wavetables")
@@ -621,48 +733,52 @@ def sounds(
     )
     sample_category = cat_norm if cat_norm in cats else None
     matches = list_samples(category=sample_category, query=q) if include_samples else []
+    total = len(matches)
+    page = matches[offset : offset + limit]
 
     if json_out:
-        payload: dict[str, object] = {
+        sample_items = [
+            {
+                "id": entry.id,
+                "name": entry.name,
+                "category": entry.category,
+                "kind": entry.kind,
+                "tags": list(entry.tags),
+            }
+            for entry in page
+        ]
+        payload: dict[str, Any] = {
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "has_more": (offset + len(page)) < total,
+            "items": sample_items,
             "synths": synths,
             "kits": kits,
             "wavetables": wavetables,
-            "samples": [
-                {
-                    "id": entry.id,
-                    "name": entry.name,
-                    "category": entry.category,
-                    "kind": entry.kind,
-                }
-                for entry in matches[:limit]
-            ],
-            "samples_total": len(matches),
+            "samples": sample_items,
+            "samples_total": total,
         }
         if q is None and cat_norm is None:
+            payload["drum_kits"] = sorted(DRUM_PRESETS)
+            payload["categories"] = cats
             payload["sample_categories"] = cats
-        typer.echo(json.dumps(payload, indent=2))
+        _emit_json(payload)
         return
 
-    if include_synths:
+    if include_synths and offset == 0:
         typer.echo(f"Synths ({len(synths)}): {', '.join(synths) if synths else 'none'}")
-    if include_kits:
+    if include_kits and offset == 0:
         typer.echo(f"vibewhl Procedural Kits ({len(kits)}): {', '.join(kits) if kits else 'none'}")
-    if include_wavetables:
+    if include_wavetables and offset == 0:
         typer.echo(f"Bundled Wavetables ({len(wavetables)}): {', '.join(wavetables) if wavetables else 'none'}")
     if include_samples:
-        typer.echo(f"Sample matches ({len(matches)} total, showing up to {limit}):")
-        for entry in matches[:limit]:
+        if offset == 0:
+            typer.echo(f"Sample matches ({total} total, showing up to {limit}):")
+        else:
+            typer.echo(f"Sample matches ({total} total, offset {offset}, showing {len(page)}):")
+        for entry in page:
             typer.echo(f"  [{entry.kind:9s}] {entry.id}")
-=======
-    matches = list_samples(category=category, query=query)
-    page = matches[offset : offset + limit]
-    if offset == 0:
-        typer.echo(f"Sample matches ({len(matches)} total, showing up to {limit}):")
-    else:
-        typer.echo(f"Sample matches ({len(matches)} total, offset {offset}, showing {len(page)}):")
-    for entry in page:
-        typer.echo(f"  [{entry.kind:9s}] {entry.id}")
->>>>>>> pr/49
 
 
 @app.command()

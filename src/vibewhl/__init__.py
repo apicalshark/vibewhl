@@ -21,6 +21,7 @@ except PackageNotFoundError:  # pragma: no cover - editable/uninstalled fallback
 if TYPE_CHECKING:
     from vibewhl.assets import (
         IR_REGISTRY,
+        AssetPlanItem,
         ensure_ir,
         ensure_sfz_bank,
         ensure_soundfont,
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
         get_starter_sfz,
         list_soundbanks,
         list_starter_sfz,
+        plan_assets,
     )
     from vibewhl.core.analysis import (
         AudioAnalysisReport,
@@ -260,6 +262,7 @@ if TYPE_CHECKING:
         configure_genre_console,
         ensure_genre_banks,
         get_genre_palette,
+        plan_genre_banks,
     )
     from vibewhl.instruments.sample_library import (
         SoundEntry,
@@ -319,6 +322,7 @@ if TYPE_CHECKING:
 
 _LAZY_IMPORTS: dict[str, str] = {
     'IR_REGISTRY': 'vibewhl.assets',
+    'AssetPlanItem': 'vibewhl.assets',
     'ensure_ir': 'vibewhl.assets',
     'ensure_sfz_bank': 'vibewhl.assets',
     'ensure_soundfont': 'vibewhl.assets',
@@ -326,6 +330,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     'get_starter_sfz': 'vibewhl.assets',
     'list_soundbanks': 'vibewhl.assets',
     'list_starter_sfz': 'vibewhl.assets',
+    'plan_assets': 'vibewhl.assets',
     'AudioAnalysisReport': 'vibewhl.core.analysis',
     'AudioAnalyzer': 'vibewhl.core.analysis',
     'ReportDiff': 'vibewhl.core.analysis',
@@ -504,6 +509,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     'configure_genre_console': 'vibewhl.instruments.genres',
     'ensure_genre_banks': 'vibewhl.instruments.genres',
     'get_genre_palette': 'vibewhl.instruments.genres',
+    'plan_genre_banks': 'vibewhl.instruments.genres',
     'SoundEntry': 'vibewhl.instruments.sample_library',
     'list_sample_categories': 'vibewhl.instruments.sample_library',
     'list_samples': 'vibewhl.instruments.sample_library',
@@ -575,6 +581,7 @@ __all__ = [
     'TUNING_PRESETS',
     'WORLD_SYNTH_PRESETS',
     'ADSRModulator',
+    'AssetPlanItem',
     'AudioAnalysisReport',
     'AudioAnalyzer',
     'AudioBuffer',
@@ -743,6 +750,8 @@ __all__ = [
     'pattern_from_preset',
     'pitch_correct',
     'pitch_up_sweep',
+    'plan_assets',
+    'plan_genre_banks',
     'polyrhythm_events',
     'power_down_glitch',
     'preset_for_role',

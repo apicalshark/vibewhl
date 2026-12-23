@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from vibewhl.assets import AssetPlanItem
     from vibewhl.core.session import Session
 
 
@@ -115,6 +116,19 @@ def get_genre_palette(genre: str) -> GenrePalette:
         valid = ", ".join(sorted(GENRE_PALETTES))
         raise ValueError(f"Unknown genre '{genre}'. Available: {valid}")
     return GENRE_PALETTES[key]
+
+
+def plan_genre_banks(
+    genre: str,
+    *,
+    cache_dir: str | Path | None = None,
+    force: bool = False,
+) -> list[AssetPlanItem]:
+    """Build an offline download plan for all curated SFZ banks in `genre`."""
+    from vibewhl.assets import plan_assets
+
+    pal = get_genre_palette(genre)
+    return plan_assets(sfz_banks=pal.sfz_banks, cache_dir=cache_dir, force=force)
 
 
 def ensure_genre_banks(

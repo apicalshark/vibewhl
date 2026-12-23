@@ -10,6 +10,7 @@ import shutil
 import tempfile
 import uuid
 import zipfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
@@ -54,12 +55,59 @@ class AssetSpec:
     mirrors: tuple[str, ...] = ()
     min_bytes: int = 1024
     max_bytes: int | None = None
+    expected_download_bytes: int | None = None
+    expected_unpacked_bytes: int | None = None
 
     def __post_init__(self) -> None:
         _validate_https_url(self.url)
         for mirror in self.mirrors:
             _validate_https_url(mirror)
         _validate_sha256(self.sha256)
+
+
+@dataclass(frozen=True)
+class AssetPlanItem:
+    """Offline preflight plan entry for a downloadable soundbank or IR asset."""
+
+    key: str
+    name: str
+    kind: str
+    version: str
+    license: str
+    url: str
+    destination: Path
+    cached: bool
+    will_download: bool
+    cached_bytes: int
+    min_bytes: int
+    expected_download_bytes: int | None
+    expected_unpacked_bytes: int | None
+    estimated_download_bytes: int
+    estimated_disk_bytes: int
+    size_estimate_kind: str
+    sha256_pinned: bool
+
+    def to_dict(self) -> dict[str, str | bool | int | None]:
+        """Serialize this plan entry into a JSON-compatible dictionary."""
+        return {
+            "key": self.key,
+            "name": self.name,
+            "kind": self.kind,
+            "version": self.version,
+            "license": self.license,
+            "url": self.url,
+            "destination": str(self.destination),
+            "cached": self.cached,
+            "will_download": self.will_download,
+            "cached_bytes": self.cached_bytes,
+            "min_bytes": self.min_bytes,
+            "expected_download_bytes": self.expected_download_bytes,
+            "expected_unpacked_bytes": self.expected_unpacked_bytes,
+            "estimated_download_bytes": self.estimated_download_bytes,
+            "estimated_disk_bytes": self.estimated_disk_bytes,
+            "size_estimate_kind": self.size_estimate_kind,
+            "sha256_pinned": self.sha256_pinned,
+        }
 
 
 SOUNDFONT_REGISTRY: dict[str, AssetSpec] = {
@@ -1234,10 +1282,201 @@ def ensure_ir(
         candidate.unlink(missing_ok=True)
 
 
-def list_soundbanks(cache_dir: str | Path | None = None) -> dict[str, dict[str, str | bool]]:
-    """Return status of bundled starter SFZ patches and registered downloadable SF2/SFZ banks."""
+def _path_disk_bytes(path: Path) -> int:
+    """Return total on-disk bytes for a file or directory without creating paths."""
+    try:
+        if path.is_file():
+            return path.stat().st_size
+        if path.is_dir():
+            total = 0
+            for child in path.rglob("*"):
+                try:
+                    if child.is_file():
+                        total += child.stat().st_size
+                except OSError:
+                    continue
+            return total
+    except OSError:
+        return 0
+    return 0
+
+
+def _dedupe_preserve_order(names: Sequence[str]) -> list[str]:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for name in names:
+        if name not in seen:
+            seen.add(name)
+            ordered.append(name)
+    return ordered
+
+
+def _build_asset_plan_item(
+    *,
+    key: str,
+    kind: str,
+    spec: AssetSpec,
+    destination: Path,
+    cached: bool,
+    cached_bytes: int,
+    force: bool,
+) -> AssetPlanItem:
+    will_download = force or not cached
+    if spec.expected_download_bytes is not None:
+        download_estimate = spec.expected_download_bytes
+        size_estimate_kind = "expected"
+    else:
+        download_estimate = spec.min_bytes
+        size_estimate_kind = "min_bytes_lower_bound"
+
+    if spec.expected_unpacked_bytes is not None:
+        disk_estimate = spec.expected_unpacked_bytes
+    else:
+        disk_estimate = download_estimate
+
+    return AssetPlanItem(
+        key=key,
+        name=spec.name,
+        kind=kind,
+        version=spec.version,
+        license=spec.license,
+        url=spec.url,
+        destination=destination,
+        cached=cached,
+        will_download=will_download,
+        cached_bytes=cached_bytes,
+        min_bytes=spec.min_bytes,
+        expected_download_bytes=spec.expected_download_bytes,
+        expected_unpacked_bytes=spec.expected_unpacked_bytes,
+        estimated_download_bytes=download_estimate if will_download else 0,
+        estimated_disk_bytes=disk_estimate if will_download else 0,
+        size_estimate_kind=size_estimate_kind,
+        sha256_pinned=spec.sha256 is not None,
+    )
+
+
+def plan_assets(
+    *,
+    soundfonts: Sequence[str] = (),
+    sfz_banks: Sequence[str] = (),
+    irs: Sequence[str] = (),
+    cache_dir: str | Path | None = None,
+    force: bool = False,
+) -> list[AssetPlanItem]:
+    """Build an offline download plan without making network requests or creating directories."""
     root = get_assets_dir(cache_dir, create=False)
-    out: dict[str, dict[str, str | bool]] = {}
+    items: list[AssetPlanItem] = []
+
+    for name in _dedupe_preserve_order(soundfonts):
+        if name not in SOUNDFONT_REGISTRY:
+            valid = ", ".join(sorted(SOUNDFONT_REGISTRY))
+            raise ValueError(f"Unknown SoundFont '{name}'. Available: {valid}")
+        spec = SOUNDFONT_REGISTRY[name]
+        dest = root / "soundfonts" / spec.filename
+        cached_bytes = _path_disk_bytes(dest)
+        cached = dest.is_file() and cached_bytes >= spec.min_bytes
+        items.append(
+            _build_asset_plan_item(
+                key=f"sf2:{name}",
+                kind="sf2",
+                spec=spec,
+                destination=dest,
+                cached=cached,
+                cached_bytes=cached_bytes,
+                force=force,
+            )
+        )
+
+    for name in _dedupe_preserve_order(sfz_banks):
+        if name not in SFZ_BANK_REGISTRY:
+            valid = ", ".join(sorted(SFZ_BANK_REGISTRY))
+            raise ValueError(f"Unknown SFZ bank '{name}'. Available: {valid}")
+        spec = SFZ_BANK_REGISTRY[name]
+        bank_dir = root / "sfz" / name
+        cached = _is_sfz_bank_ready(bank_dir, spec)
+        cached_bytes = _path_disk_bytes(bank_dir)
+        items.append(
+            _build_asset_plan_item(
+                key=f"sfz:{name}",
+                kind="sfz",
+                spec=spec,
+                destination=bank_dir,
+                cached=cached,
+                cached_bytes=cached_bytes,
+                force=force,
+            )
+        )
+
+    for name in _dedupe_preserve_order(irs):
+        if name not in IR_REGISTRY:
+            valid = ", ".join(sorted(IR_REGISTRY))
+            raise ValueError(f"Unknown OpenAIR IR '{name}'. Available: {valid}")
+        spec = IR_REGISTRY[name]
+        dest = root / "irs" / spec.filename
+        cached_bytes = _path_disk_bytes(dest)
+        cached = dest.is_file() and cached_bytes >= spec.min_bytes
+        items.append(
+            _build_asset_plan_item(
+                key=f"ir:{name}",
+                kind="ir",
+                spec=spec,
+                destination=dest,
+                cached=cached,
+                cached_bytes=cached_bytes,
+                force=force,
+            )
+        )
+
+    return items
+
+
+def summarize_asset_plan(
+    items: Sequence[AssetPlanItem],
+    *,
+    assets_dir: Path,
+    dry_run: bool,
+    genre: str | None = None,
+) -> dict[str, object]:
+    """Summarize planned or fetched asset items into a structured JSON payload."""
+    download_items = [item for item in items if item.will_download]
+    all_expected_dl = all(item.expected_download_bytes is not None for item in download_items)
+    all_expected_unpacked = all(item.expected_unpacked_bytes is not None for item in download_items)
+    payload: dict[str, object] = {
+        "dry_run": dry_run,
+        "assets_dir": str(assets_dir),
+        "item_count": len(items),
+        "download_count": len(download_items),
+        "cached_count": sum(1 for item in items if item.cached),
+        "total_cached_bytes": sum(item.cached_bytes for item in items),
+        "total_min_bytes": sum(item.min_bytes for item in download_items),
+        "total_expected_download_bytes": (
+            sum(item.expected_download_bytes or 0 for item in download_items)
+            if all_expected_dl
+            else None
+        ),
+        "total_expected_unpacked_bytes": (
+            sum(item.expected_unpacked_bytes or 0 for item in download_items)
+            if all_expected_unpacked
+            else None
+        ),
+        "total_estimated_download_bytes": sum(item.estimated_download_bytes for item in items),
+        "total_estimated_disk_bytes": sum(item.estimated_disk_bytes for item in items),
+        "has_lower_bound_estimates": any(
+            item.size_estimate_kind == "min_bytes_lower_bound" for item in download_items
+        ),
+        "items": [item.to_dict() for item in items],
+    }
+    if genre is not None:
+        payload["genre"] = genre
+    return payload
+
+
+def list_soundbanks(
+    cache_dir: str | Path | None = None,
+) -> dict[str, dict[str, str | bool | int | None]]:
+    """Return status of bundled starter SFZ patches and registered downloadable SF2/SFZ/IR assets."""
+    root = get_assets_dir(cache_dir, create=False)
+    out: dict[str, dict[str, str | bool | int | None]] = {}
     for name, path in list_starter_sfz().items():
         out[f"starter-sfz:{name}"] = {
             "kind": "sfz",
@@ -1245,15 +1484,26 @@ def list_soundbanks(cache_dir: str | Path | None = None) -> dict[str, dict[str, 
             "cached": True,
             "license": "GPLv2 (Bundled offline starter SFZ wrapping bundled samples)",
             "path": str(path),
+            "min_bytes": 0,
+            "expected_download_bytes": None,
+            "expected_unpacked_bytes": None,
+            "cached_bytes": _path_disk_bytes(path),
+            "sha256_pinned": False,
         }
     for k, spec in SOUNDFONT_REGISTRY.items():
         p = root / "soundfonts" / spec.filename
+        cached_bytes = _path_disk_bytes(p)
         out[f"sf2:{k}"] = {
             "kind": "sf2",
             "version": spec.version,
-            "cached": p.exists() and p.stat().st_size >= spec.min_bytes,
+            "cached": p.exists() and cached_bytes >= spec.min_bytes,
             "license": spec.license,
             "path": str(p),
+            "min_bytes": spec.min_bytes,
+            "expected_download_bytes": spec.expected_download_bytes,
+            "expected_unpacked_bytes": spec.expected_unpacked_bytes,
+            "cached_bytes": cached_bytes,
+            "sha256_pinned": spec.sha256 is not None,
         }
     for k, spec in SFZ_BANK_REGISTRY.items():
         d = root / "sfz" / k
@@ -1263,14 +1513,25 @@ def list_soundbanks(cache_dir: str | Path | None = None) -> dict[str, dict[str, 
             "cached": _is_sfz_bank_ready(d, spec),
             "license": spec.license,
             "path": str(d),
+            "min_bytes": spec.min_bytes,
+            "expected_download_bytes": spec.expected_download_bytes,
+            "expected_unpacked_bytes": spec.expected_unpacked_bytes,
+            "cached_bytes": _path_disk_bytes(d),
+            "sha256_pinned": spec.sha256 is not None,
         }
     for k, spec in IR_REGISTRY.items():
         p = root / "irs" / spec.filename
+        cached_bytes = _path_disk_bytes(p)
         out[f"ir:{k}"] = {
             "kind": "ir",
             "version": spec.version,
-            "cached": p.exists() and p.stat().st_size >= spec.min_bytes,
+            "cached": p.exists() and cached_bytes >= spec.min_bytes,
             "license": spec.license,
             "path": str(p),
+            "min_bytes": spec.min_bytes,
+            "expected_download_bytes": spec.expected_download_bytes,
+            "expected_unpacked_bytes": spec.expected_unpacked_bytes,
+            "cached_bytes": cached_bytes,
+            "sha256_pinned": spec.sha256 is not None,
         }
     return out
