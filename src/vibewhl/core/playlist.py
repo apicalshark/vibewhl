@@ -820,6 +820,9 @@ def clip_summary(clip: Clip, timeline: Timeline | None = None) -> dict[str, Any]
                 "midi_fx_stages": [
                     st.name for st in (clip.midi_fx.stages if clip.midi_fx is not None else [])
                 ],
+                "midi_fx_stage_details": (
+                    clip.midi_fx.inspect() if clip.midi_fx is not None else []
+                ),
             }
         )
     elif isinstance(clip, AudioClip):

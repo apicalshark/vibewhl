@@ -1133,6 +1133,70 @@ def _modulator_base_param(mod: Any, param: str) -> float:
     return 0.0
 
 
+def _modulator_params(mod: Any) -> list[tuple[str, float, list[str]]]:
+    """Return automatable ``(param_name, base_value, aliases)`` tuples for a modulator.
+
+    Every returned ``base_value`` is finite and matches :func:`_modulator_base_param`.
+    """
+    specs: list[tuple[str, list[str]]]
+    if isinstance(mod, LFO):
+        specs = [
+            ("rate_hz", ["freq", "freq_hz", "frequency", "hz", "rate"]),
+            ("phase", []),
+            ("depth", ["amount"]),
+        ]
+    elif isinstance(mod, EnvelopeFollower):
+        specs = [
+            ("sensitivity_db", ["sensitivity"]),
+            ("depth", ["amount"]),
+            ("offset", []),
+        ]
+    elif isinstance(mod, (ADSRModulator, StepModulator)):
+        specs = [("depth", ["amount"])]
+    elif isinstance(mod, MacroKnob):
+        specs = [("value", ["knob", "macro"])]
+    else:
+        specs = []
+        spec_getter = getattr(mod, "parameter_specs", None)
+        if callable(spec_getter):
+            try:
+                raw_specs = spec_getter()
+                if isinstance(raw_specs, Mapping):
+                    specs = [(str(k), []) for k in raw_specs]
+            except Exception:  # noqa: BLE001 - custom modulator probe
+                specs = []
+        if not specs:
+            def_getter = getattr(mod, "parameter_defaults", None)
+            if callable(def_getter):
+                try:
+                    raw_defs = def_getter()
+                    if isinstance(raw_defs, Mapping):
+                        specs = [(str(k), []) for k in raw_defs]
+                except Exception:  # noqa: BLE001 - custom modulator probe
+                    specs = []
+        if not specs:
+            for attr, aliases in (
+                ("rate_hz", ["freq", "freq_hz", "frequency", "hz", "rate"]),
+                ("phase", []),
+                ("sensitivity_db", ["sensitivity"]),
+                ("depth", ["amount"]),
+                ("offset", []),
+                ("value", ["knob", "macro"]),
+            ):
+                val = getattr(mod, attr, None)
+                if isinstance(val, (int, float, np.integer, np.floating)) and not isinstance(
+                    val, bool
+                ):
+                    specs.append((attr, aliases))
+
+    out: list[tuple[str, float, list[str]]] = []
+    for name, aliases in specs:
+        base = float(_modulator_base_param(mod, name))
+        if np.isfinite(base):
+            out.append((name, base, list(aliases)))
+    return out
+
+
 def evaluate_modulator(
     source: Any,
     timeline: Timeline,

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import itertools
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
@@ -46,6 +46,108 @@ def _validate_crossovers(crossovers: Sequence[float]) -> list[float]:
                 f"Crossover frequencies must be strictly ascending, got {freqs}"
             )
     return freqs
+
+
+def _is_chain_like_param(key: str, value: Any, *, has_inspect: bool = False) -> bool:
+    """Return True if a stage param holds sub-chain/rack objects expanded elsewhere."""
+    if hasattr(value, "_stages") or (hasattr(value, "processor") and hasattr(value, "params")):
+        return True
+    if callable(getattr(value, "inspect", None)):
+        return True
+    if isinstance(value, (list, tuple)):
+        if any(
+            hasattr(item, "_stages")
+            or (hasattr(item, "processor") and hasattr(item, "params"))
+            or callable(getattr(item, "inspect", None))
+            for item in value
+        ):
+            return True
+        if has_inspect and key == "chains":
+            return True
+    return bool(
+        has_inspect
+        and key in ("mid_chain", "side_chain")
+        and (value is None or callable(value))
+    )
+
+
+def _serialize_fx_stage_obj(idx: int, stage: Any) -> dict[str, Any]:
+    """Serialize one FXStage-like object for rack introspection without circular imports."""
+    nm = getattr(stage, "name", None)
+    if not nm:
+        raw_nm = getattr(stage, "__name__", None)
+        nm = raw_nm if raw_nm and raw_nm != "<lambda>" else type(stage).__name__
+    processor = getattr(stage, "processor", None)
+    inspect_fn = getattr(processor, "inspect", None)
+    proc_info: Mapping[str, Any] | None = None
+    if callable(inspect_fn):
+        res = inspect_fn()
+        if isinstance(res, Mapping):
+            proc_info = res
+    has_inspect = proc_info is not None
+
+    raw_params = getattr(stage, "params", None)
+    params_dict: dict[str, Any] = {}
+    if isinstance(raw_params, Mapping):
+        for k, v in raw_params.items():
+            key = str(k)
+            if _is_chain_like_param(key, v, has_inspect=has_inspect):
+                continue
+            params_dict[key] = v
+
+    enabled = bool(getattr(stage, "enabled", True))
+    mix = float(getattr(stage, "mix", 1.0))
+    if proc_info is not None:
+        if isinstance(proc_info.get("enabled"), bool):
+            enabled = bool(enabled and proc_info["enabled"])
+        proc_mix = proc_info.get("mix")
+        if isinstance(proc_mix, (int, float, np.integer, np.floating)) and not isinstance(
+            proc_mix, bool
+        ):
+            mix = mix * float(proc_mix)
+
+    entry: dict[str, Any] = {
+        "index": int(idx),
+        "name": str(nm),
+        "method_name": getattr(stage, "method_name", None),
+        "enabled": enabled,
+        "mix": mix,
+        "params": params_dict,
+    }
+    if proc_info is not None:
+        for k, v in proc_info.items():
+            key = str(k)
+            if key in ("index", "name", "method_name", "enabled", "mix", "params"):
+                continue
+            entry[key] = v
+    return entry
+
+
+def _serialize_fx_branch(branch: Any) -> dict[str, Any]:
+    """Recursively serialize a rack sub-chain (`None`, `FXChain`, `FXStage`, rack, or callable)."""
+    if branch is None:
+        return {"type": "dry", "stages": []}
+    inspect_fn = getattr(branch, "inspect", None)
+    if callable(inspect_fn):
+        info = inspect_fn()
+        if isinstance(info, Mapping):
+            out = dict(info)
+            out.setdefault("type", type(branch).__name__)
+            return out
+    stages = getattr(branch, "_stages", None)
+    if isinstance(stages, Sequence) and not isinstance(stages, (str, bytes)):
+        return {
+            "type": type(branch).__name__,
+            "stages": [_serialize_fx_stage_obj(i, st) for i, st in enumerate(stages)],
+        }
+    if hasattr(branch, "processor") and hasattr(branch, "params"):
+        return {
+            "type": type(branch).__name__,
+            "stages": [_serialize_fx_stage_obj(0, branch)],
+        }
+    raw_nm = getattr(branch, "__name__", None)
+    nm = raw_nm if raw_nm and raw_nm != "<lambda>" else type(branch).__name__
+    return {"type": "callable", "name": str(nm)}
 
 
 def _run_branch(branch: Any, buf: AudioBuffer, n: int) -> np.ndarray:
@@ -231,6 +333,37 @@ class FrequencySplitFX:
             out = (1.0 - self.mix) * dry + self.mix * out
         return AudioBuffer(out.astype(np.float32))
 
+    def inspect(self) -> dict[str, Any]:
+        """Return structured read-only rack settings and recursively serialized band chains."""
+        bands: list[dict[str, Any]] = []
+        num_crossovers = len(self.crossovers)
+        for idx, (branch, weight, muted, soloed) in enumerate(
+            zip(self.chains, self.weights, self.mutes, self.solos, strict=True)
+        ):
+            bands.append(
+                {
+                    "index": idx,
+                    "low_hz": None if idx == 0 else float(self.crossovers[idx - 1]),
+                    "high_hz": None if idx == num_crossovers else float(self.crossovers[idx]),
+                    "weight": float(weight),
+                    "mute": bool(muted),
+                    "solo": bool(soloed),
+                    **_serialize_fx_branch(branch),
+                }
+            )
+        return {
+            "type": "FrequencySplitFX",
+            "enabled": bool(self.enabled),
+            "mix": float(self.mix),
+            "crossovers": [float(f) for f in self.crossovers],
+            "weights": [float(w) for w in self.weights],
+            "mutes": [bool(m) for m in self.mutes],
+            "solos": [bool(s) for s in self.solos],
+            "linear_phase": bool(self.linear_phase),
+            "width_oct": float(self.width_oct),
+            "bands": bands,
+        }
+
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
         return self.process(buf)
 
@@ -292,6 +425,18 @@ class MidSideFX:
         if self.mix < 1.0:
             out = (1.0 - self.mix) * dry + self.mix * out
         return AudioBuffer(out.astype(np.float32))
+
+    def inspect(self) -> dict[str, Any]:
+        """Return structured read-only M/S rack settings and recursively serialized chains."""
+        return {
+            "type": "MidSideFX",
+            "enabled": bool(self.enabled),
+            "mix": float(self.mix),
+            "mid_gain_db": float(self.mid_gain_db),
+            "side_gain_db": float(self.side_gain_db),
+            "mid_chain": _serialize_fx_branch(self.mid_chain),
+            "side_chain": _serialize_fx_branch(self.side_chain),
+        }
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
         return self.process(buf)

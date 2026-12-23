@@ -68,6 +68,7 @@ from vibewhl.core.modulation import (
     MacroRouteDisabledError,
     ModulatorRoute,
     _modulator_base_param,
+    _modulator_params,
     evaluate_modulation_graph,
     evaluate_modulator,
     notes_to_gate_array,
@@ -95,6 +96,7 @@ from vibewhl.fx.master import (
     measure_true_peak_dbtp,
     resolve_master_look,
 )
+from vibewhl.fx.racks import _is_chain_like_param
 from vibewhl.fx.routing import multiband_sidechain_duck, sidechain_duck
 
 _DEFAULT_MASTER_BUS = master_bus
@@ -4017,19 +4019,37 @@ class Session:
             raw_nm = getattr(stage, "__name__", None)
             nm = raw_nm if raw_nm and raw_nm != "<lambda>" else type(stage).__name__
         processor = getattr(stage, "processor", None)
-        is_parallel = isinstance(processor, ParallelFX)
+        inspect_fn = getattr(processor, "inspect", None)
+        proc_info: Mapping[str, Any] | None = None
+        if callable(inspect_fn):
+            try:
+                res = inspect_fn()
+            except Exception:  # noqa: BLE001 - custom processor probe
+                res = None
+            if isinstance(res, Mapping):
+                proc_info = res
+        has_inspect = proc_info is not None
+
         raw_params = getattr(stage, "params", None)
         params_dict: dict[str, Any] = {}
         if isinstance(raw_params, Mapping):
             for k, v in raw_params.items():
-                if is_parallel and str(k) == "chains":
+                key = str(k)
+                if _is_chain_like_param(key, v, has_inspect=has_inspect):
                     continue
-                params_dict[str(k)] = cls._json_safe(v)
+                params_dict[key] = cls._json_safe(v)
+
         enabled = bool(getattr(stage, "enabled", True))
         mix = float(getattr(stage, "mix", 1.0))
-        if is_parallel:
-            enabled = bool(enabled and getattr(processor, "enabled", True))
-            mix = mix * float(getattr(processor, "mix", 1.0))
+        if proc_info is not None:
+            if isinstance(proc_info.get("enabled"), bool):
+                enabled = bool(enabled and proc_info["enabled"])
+            proc_mix = proc_info.get("mix")
+            if isinstance(proc_mix, (int, float, np.integer, np.floating)) and not isinstance(
+                proc_mix, bool
+            ):
+                mix = mix * float(proc_mix)
+
         entry: dict[str, Any] = {
             "index": int(idx),
             "name": str(nm),
@@ -4038,15 +4058,12 @@ class Session:
             "mix": cls._json_safe(mix),
             "params": params_dict,
         }
-        if is_parallel:
-            assert isinstance(processor, ParallelFX)
-            entry["weights"] = [cls._json_safe(float(w)) for w in processor.weights]
-            entry["branches"] = [
-                cls._serialize_parallel_branch(b_idx, branch, weight)
-                for b_idx, (branch, weight) in enumerate(
-                    zip(processor.chains, processor.weights, strict=True)
-                )
-            ]
+        if proc_info is not None:
+            for k, v in proc_info.items():
+                key = str(k)
+                if key in ("index", "name", "method_name", "enabled", "mix", "params"):
+                    continue
+                entry[key] = cls._json_safe(v)
         return entry
 
     @classmethod
@@ -4057,6 +4074,17 @@ class Session:
             cls._serialize_fx_stage(idx, stage)
             for idx, stage in enumerate(getattr(chain, "_stages", []))
         ]
+
+    @classmethod
+    def _midi_fx_stage_details(cls, chain: MidiFXChain | None) -> list[dict[str, Any]]:
+        if chain is None:
+            return []
+        inspect_fn = getattr(chain, "inspect", None)
+        if callable(inspect_fn):
+            raw = inspect_fn()
+            safe = cls._json_safe(raw)
+            return safe if isinstance(safe, list) else []
+        return []
 
     @classmethod
     def _instrument_details(cls, track: Track) -> dict[str, Any] | None:
@@ -4131,6 +4159,21 @@ class Session:
                     val, bool
                 ):
                     live_params[attr] = cls._json_safe(val)
+
+        inspect_fn = getattr(inst, "inspect", None)
+        if callable(inspect_fn):
+            try:
+                inst_extra = inspect_fn()
+            except Exception:  # noqa: BLE001 - custom instrument probe
+                inst_extra = None
+            if isinstance(inst_extra, Mapping):
+                for k, v in inst_extra.items():
+                    key = str(k)
+                    if key == "params" and isinstance(v, Mapping):
+                        for pk, pv in v.items():
+                            live_params[str(pk)] = cls._json_safe(pv)
+                    elif key != "class":
+                        details[key] = cls._json_safe(v)
 
         if live_params:
             details["params"] = live_params
@@ -4242,8 +4285,12 @@ class Session:
     ) -> list[dict[str, Any]]:
         if chain is None:
             return []
-        prefix = self._canonical_owner_prefix(owner_kind, owner)
-        sep = "" if prefix.endswith(":") else "."
+        if owner_kind == "post_master":
+            fx_prefix = "post_master_fx:"
+        else:
+            prefix = self._canonical_owner_prefix(owner_kind, owner)
+            sep = "" if prefix.endswith(":") else "."
+            fx_prefix = f"{prefix}{sep}fx:"
         entries: list[dict[str, Any]] = []
         for stage_idx, stage in enumerate(getattr(chain, "_stages", [])):
             stage_params = getattr(stage, "params", None)
@@ -4267,7 +4314,7 @@ class Session:
                 if not math.isfinite(base_val):
                     continue
                 seen_params.add(canon)
-                target_str = f"{prefix}{sep}fx:{stage_idx}.{canon}"
+                target_str = f"{fx_prefix}{stage_idx}.{canon}"
                 entry: dict[str, Any] = {
                     "target": target_str,
                     "owner_kind": owner_kind,
@@ -4282,7 +4329,7 @@ class Session:
                     aliases = self._stage_param_aliases(stage, canon)
                     entry["aliases"] = aliases
                     entry["target_aliases"] = [
-                        f"{prefix}{sep}fx:{stage_idx}.{alias}" for alias in aliases
+                        f"{fx_prefix}{stage_idx}.{alias}" for alias in aliases
                     ]
                 entries.append(entry)
         return entries
@@ -4292,10 +4339,11 @@ class Session:
         owner: str | None = None,
         include_aliases: bool = False,
     ) -> list[dict[str, Any]]:
-        """Enumerate valid canonical modulation targets for tracks, buses, and master.
+        """Enumerate valid canonical modulation targets for tracks, buses, master, post-master FX, and modulators.
 
         Every returned ``target`` string resolves cleanly in ``Session._resolve_target()``.
-        Pass ``owner`` (e.g. ``"lead"``, ``"track:lead"``, ``"bus:drums"``, ``"master"``)
+        Pass ``owner`` (e.g. ``"lead"``, ``"track:lead"``, ``"bus:drums"``, ``"master"``,
+        ``"post_master"``, ``"post_master_fx"``, ``"mod"``, ``"mod:lfo1"``)
         to filter results to a specific owner, and ``include_aliases=True`` to include
         accepted parameter aliases.
         """
@@ -4303,17 +4351,30 @@ class Session:
         filter_name: str | None = None
         if owner is not None:
             raw_owner = str(owner).strip()
-            m = re.match(r"^(track|bus|aux|master):(.*)$", raw_owner, flags=re.IGNORECASE)
+            m = re.match(
+                r"^(track|bus|aux|post_master_fx|post_master|master|mod|modulator):(.*)$",
+                raw_owner,
+                flags=re.IGNORECASE,
+            )
             if m:
                 tag = m.group(1).lower()
                 tail = m.group(2).strip()
                 if tag == "master":
                     filter_kind, filter_name = "master", "master"
+                elif tag in ("post_master", "post_master_fx"):
+                    filter_kind, filter_name = "post_master", "post_master"
+                elif tag in ("mod", "modulator"):
+                    filter_kind = "mod"
+                    filter_name = tail if tail else None
                 else:
                     filter_kind = "bus" if tag == "aux" else tag
                     filter_name = tail
             elif raw_owner.lower() == "master":
                 filter_kind, filter_name = "master", "master"
+            elif raw_owner.lower() in ("post_master", "post_master_fx"):
+                filter_kind, filter_name = "post_master", "post_master"
+            elif raw_owner.lower() in ("mod", "modulator"):
+                filter_kind, filter_name = "mod", None
             else:
                 filter_name = raw_owner
 
@@ -4449,13 +4510,75 @@ class Session:
                 )
             )
 
-        # 3. Master FX targets
+        # 3. Master strip & Master FX targets
         if _matches("master", "master"):
+            master_prefix = self._canonical_owner_prefix("master", "master")
+            master_sep = "" if master_prefix.endswith(":") else "."
+            master_specs = (
+                (
+                    "gain_db",
+                    float(self.master_gain_db),
+                    sorted(self._PARAM_GAIN - {"gain_db"}),
+                ),
+                (
+                    "width",
+                    float(self.master_width),
+                    sorted(self._PARAM_WIDTH - {"width"}),
+                ),
+            )
+            for cat, base_val, aliases in master_specs:
+                if not math.isfinite(base_val):
+                    continue
+                entry = {
+                    "target": f"{master_prefix}{master_sep}{cat}",
+                    "owner_kind": "master",
+                    "owner": "master",
+                    "category": cat,
+                    "param": cat,
+                    "base": self._json_safe(base_val),
+                }
+                if include_aliases:
+                    entry["aliases"] = aliases
+                    entry["target_aliases"] = [
+                        f"{master_prefix}{master_sep}{a}" for a in aliases
+                    ]
+                targets.append(entry)
             targets.extend(
                 self._collect_fx_targets(
                     "master", "master", self.master_fx, include_aliases=include_aliases
                 )
             )
+
+        # 4. Post-master FX targets
+        if _matches("post_master", "post_master"):
+            targets.extend(
+                self._collect_fx_targets(
+                    "post_master",
+                    "post_master",
+                    self.post_master_fx,
+                    include_aliases=include_aliases,
+                )
+            )
+
+        # 5. Registered modulator parameter targets
+        for mod_name, mod in self.modulators.items():
+            if not _matches("mod", mod_name):
+                continue
+            for param_name, base_val, aliases in _modulator_params(mod):
+                entry = {
+                    "target": f"mod:{mod_name}.{param_name}",
+                    "owner_kind": "mod",
+                    "owner": mod_name,
+                    "category": "param",
+                    "param": param_name,
+                    "base": self._json_safe(base_val),
+                }
+                if include_aliases:
+                    entry["aliases"] = aliases
+                    entry["target_aliases"] = [
+                        f"mod:{mod_name}.{a}" for a in aliases
+                    ]
+                targets.append(entry)
 
         return targets
 
@@ -4490,21 +4613,22 @@ class Session:
                 "fx_stages": self._fx_stage_names(t.fx),
                 "fx_stage_details": self._fx_stage_details(t.fx),
                 "midi_fx_stages": self._fx_stage_names(t.midi_fx),
+                "midi_fx_stage_details": self._midi_fx_stage_details(t.midi_fx),
                 "instrument": type(t.instrument).__name__
                 if t.instrument is not None
                 else None,
                 "instrument_details": self._instrument_details(t),
                 "has_audio": t.audio is not None,
                 "follow_chords": t.follow_chords,
-                "clips": [clip_summary(c, tl) for c in self._merged_clips(t)],
+                "clips": [self._json_safe(clip_summary(c, tl)) for c in self._merged_clips(t)],
             }
         playlist_clips: dict[str, Any] = {
-            track_name: [clip_summary(c, tl) for c in clips]
+            track_name: [self._json_safe(clip_summary(c, tl)) for c in clips]
             for track_name, clips in self.playlist.clips_by_track.items()
         }
         # Tracks may own clips not registered on the playlist (direct Track.clips appends).
         for name, t in self.tracks.items():
-            merged = [clip_summary(c, tl) for c in self._merged_clips(t)]
+            merged = [self._json_safe(clip_summary(c, tl)) for c in self._merged_clips(t)]
             if merged:
                 playlist_clips[name] = merged
         summary: dict[str, Any] = {
@@ -4713,9 +4837,13 @@ class Session:
                     t["fx_stages"], t.get("fx_stage_details", [])
                 )
                 fx_s = f" fx={fx_labels}" if fx_labels else ""
+                midi_fx_labels = self._format_fx_stages_text(
+                    t.get("midi_fx_stages", []), t.get("midi_fx_stage_details", [])
+                )
+                midi_fx_s = f" midi_fx={midi_fx_labels}" if midi_fx_labels else ""
                 lines.append(
                     f"  - {name}: bus={t['bus']} trim={t['trim_db']:+.1f}dB "
-                    f"fader={t['fader_db']:+.1f}dB pan={t['pan']:+.2f}{flag_s}{fx_s}"
+                    f"fader={t['fader_db']:+.1f}dB pan={t['pan']:+.2f}{flag_s}{fx_s}{midi_fx_s}"
                 )
         if info["buses"]:
             lines.append(f"Buses ({len(info['buses'])}):")

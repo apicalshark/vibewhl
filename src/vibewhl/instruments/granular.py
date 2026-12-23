@@ -20,6 +20,7 @@ from scipy.signal.windows import gaussian, tukey
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
+from vibewhl.instruments.protocol import ExpressiveInstrumentMixin, ParameterSpec
 from vibewhl.instruments.sampler import (
     _adsr_envelope,
     _resolve_audio_source,
@@ -85,7 +86,7 @@ def _eval_automation_curve(
     return arr[:total_samples]
 
 
-class GranularSynth:
+class GranularSynth(ExpressiveInstrumentMixin):
     """Playable polyphonic granular synthesizer driven by any AudioBuffer or sample source."""
 
     def __init__(
@@ -133,6 +134,82 @@ class GranularSynth:
         self.sustain: float = float(np.clip(sustain, 0.0, 1.0))
         self.release_s: float = max(0.005, float(release_s))
         self.seed: int = int(seed)
+
+    def parameter_specs(self) -> dict[str, ParameterSpec]:
+        """Return automatable parameter specifications matching render() param_automation hooks."""
+        return {
+            "position": ParameterSpec(
+                "position",
+                float(self.position),
+                min_value=0.0,
+                max_value=1.0,
+                description="Normalized source scan position",
+            ),
+            "grain_ms": ParameterSpec(
+                "grain_ms",
+                float(self.grain_ms),
+                min_value=2.0,
+                max_value=None,
+                unit="ms",
+                description="Grain duration in milliseconds",
+            ),
+            "density": ParameterSpec(
+                "density",
+                float(self.density),
+                min_value=0.5,
+                max_value=None,
+                unit="grains/s",
+                description="Grain trigger rate per second",
+            ),
+            "spray": ParameterSpec(
+                "spray",
+                float(self.spray),
+                min_value=0.0,
+                max_value=1.0,
+                description="Random grain position scatter",
+            ),
+            "stereo_spread": ParameterSpec(
+                "stereo_spread",
+                float(self.stereo_spread),
+                min_value=0.0,
+                max_value=1.0,
+                description="Per-grain stereo pan spread",
+            ),
+            "cutoff_hz": ParameterSpec(
+                "cutoff_hz",
+                float(self.cutoff_hz) if self.cutoff_hz is not None else 18000.0,
+                min_value=25.0,
+                max_value=float(SAMPLE_RATE * 0.45),
+                unit="Hz",
+                description="Multi-mode filter cutoff frequency",
+            ),
+        }
+
+    def parameter_defaults(self) -> dict[str, float]:
+        """Return effective numeric defaults for automatable GranularSynth parameters."""
+        return {name: float(spec.default) for name, spec in self.parameter_specs().items()}
+
+    def inspect(self) -> dict[str, Any]:
+        """Return read-only structural metadata for GranularSynth."""
+        return {
+            "root_note": int(self.root_note),
+            "grain_ms": float(self.grain_ms),
+            "density": float(self.density),
+            "position": float(self.position),
+            "scan_rate": float(self.scan_rate),
+            "spray": float(self.spray),
+            "pitch_jitter": float(self.pitch_jitter),
+            "window": str(self.window),
+            "stereo_spread": float(self.stereo_spread),
+            "filter_type": str(self.filter_type),
+            "cutoff_hz": float(self.cutoff_hz) if self.cutoff_hz is not None else None,
+            "resonance_db": float(self.resonance_db),
+            "attack_s": float(self.attack_s),
+            "decay_s": float(self.decay_s),
+            "sustain": float(self.sustain),
+            "release_s": float(self.release_s),
+            "seed": int(self.seed),
+        }
 
     def _render_voice(
         self,

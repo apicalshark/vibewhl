@@ -605,6 +605,23 @@ class ParallelFX:
             out = (1.0 - self.mix) * buf.data.astype(np.float64) + self.mix * out
         return AudioBuffer(out.astype(np.float32))
 
+    def inspect(self) -> dict[str, Any]:
+        """Return structured read-only parallel rack settings and serialized branches."""
+        return {
+            "type": "ParallelFX",
+            "enabled": bool(self.enabled),
+            "mix": float(self.mix),
+            "weights": [float(w) for w in self.weights],
+            "branches": [
+                {
+                    "index": idx,
+                    "weight": float(w),
+                    **_racks._serialize_fx_branch(branch),
+                }
+                for idx, (branch, w) in enumerate(zip(self.chains, self.weights, strict=True))
+            ],
+        }
+
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
         return self.process(buf)
 

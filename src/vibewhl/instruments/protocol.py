@@ -291,6 +291,10 @@ class ExpressiveInstrumentMixin:
         """Return ``{param_name: default_value}`` derived from :meth:`parameter_specs`."""
         return {name: float(spec.default) for name, spec in self.parameter_specs().items()}
 
+    def inspect(self) -> dict[str, Any]:
+        """Return optional read-only structural metadata for session inspection."""
+        return {}
+
     @staticmethod
     def _resolve_semitone_offset(
         pitch: int,
