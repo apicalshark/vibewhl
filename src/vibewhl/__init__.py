@@ -98,6 +98,7 @@ from vibewhl.core.reverse_engineer import (
 from vibewhl.core.session import (
     Bus,
     ModulationRoute,
+    PreviewResult,
     RenderBundle,
     SendRoute,
     Session,
@@ -361,6 +362,7 @@ __all__ = [
     "Playlist",
     "PolymeterOverlay",
     "Preset",
+    "PreviewResult",
     "ProcessorNode",
     "ProgramChangeEvent",
     "ProgressionPreset",

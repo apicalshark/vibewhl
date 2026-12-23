@@ -50,15 +50,18 @@ Use this workflow whenever composing, arranging, mixing, or mastering a track wi
   - `session.add_sidechain(target="bass", trigger="drums", ratio=4.5)`
 
 ## 4. Direct Audio Listening & Refine
-1. Verify session routing, buses, sidechains, and FX stages before rendering with `print(session.inspect_text())`, then run `session.render(out_dir=..., target_lufs=-12.0, ceiling_dbtp=-1.0)`.
+1. Verify session routing, buses, sidechains, and FX stages before rendering with `print(session.inspect_text())`, and during mixing iteration render fast pure-Python excerpts directly with `session.render_preview(...)` (zero `ffmpeg`, zero full-song render, zero stem churn):
+   - Audition a named section with pre-roll so reverb tails and sidechains sound natural:
+     `session.render_preview(section="Chorus", preroll_beats=4.0, out_path="outputs/_scratch/chorus.wav")`
+   - Audition a bar range or isolated stem (sidechain triggers are resolved automatically without leaking into the preview):
+     `session.render_preview(bars=(16, 24), tracks=["bass"], out_path="outputs/_scratch/bass_bar16_24.wav")`
 2. Run deterministic metering with `uv run vibewhl analyze <out_dir>/mix.wav` (or `--json -o report.json`) to check LUFS, true peak, stereo correlation, and spectral balance.
 3. **LISTEN DIRECTLY TO THE AUDIO VIA `read_file`:**
-   - Slice short 16–24s MP3/WAV excerpts of your rendered `mix.wav` (Intro, Verse, Chorus, Solo/Climax) and key isolated stems into `outputs/_scratch/` using `ffmpeg`.
-   - Call `read_file` directly on those audio files and perform an honest **ears-on A/B critique**:
+   - Call `read_file` directly on the rendered WAV excerpts in `outputs/_scratch/` (Intro, Verse, Chorus, Solo/Climax, and key isolated stems) and perform an honest **ears-on A/B critique**:
      - Do the soundbanks sound genuinely rich and genre-authentic (zero cheesy GM/N64 timbre)?
      - Does the arrangement have real layering, ear-candy, dynamic contrast (Verse space vs Chorus explosion), and stereo depth?
      - Is the low-end tight and clean, without mud (`low_mid`) or harshness (`upper_mid`/`presence`)?
-4. Iterate on soundbanks, arrangement details, EQ, and sends until your ears (`read_file`) and `vibewhl analyze` confirm cinema/studio grade.
+4. Iterate on soundbanks, arrangement details, EQ, and sends using `session.render_preview(...)` until your ears (`read_file`) and `vibewhl analyze` confirm cinema/studio grade, then run the full mastered `session.render(out_dir=..., target_lufs=-12.0, ceiling_dbtp=-1.0)` for final delivery.
 
 ## 5. Anti-Harshness Studio Toolkit (LYNX-Inspired Smooth Presets, Chains & Mastering Looks)
 - **Zero Ear Fatigue Rules**:
