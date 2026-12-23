@@ -10,9 +10,9 @@ from collections.abc import Callable
 from typing import Any, Literal
 
 import numpy as np
-from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.dsp import _rbj_section_coeffs, _timevarying_biquad_run
 from vibewhl.fx.reverb import convolve_reverb
 from vibewhl.instruments.drum_kit import synth_cymbal
 
@@ -31,7 +31,9 @@ def _normalize_stereo(
     return AudioBuffer(np.clip(stereo, -1.0, 1.0).astype(np.float32))
 
 
-def _fade_edges(arr: np.ndarray, fade_in_ms: float = 2.0, fade_out_ms: float = 4.0) -> np.ndarray:
+def _fade_edges(
+    arr: np.ndarray, fade_in_ms: float = 2.0, fade_out_ms: float = 4.0
+) -> np.ndarray:
     n = arr.shape[-1]
     out = arr.copy()
     fi = min(n // 4, max(0, round(fade_in_ms * 0.001 * SAMPLE_RATE)))
@@ -53,31 +55,30 @@ def _sweep_bandpass_noise(
     q: float = 2.0,
     hop: int = 512,
 ) -> np.ndarray:
-    """Click-free 50% Hann overlap-add sweeping resonant bandpass filter on stereo (2, N) noise."""
+    """Click-free continuous per-sample RBJ biquad sweeping bandpass filter on stereo (2, N) noise."""
+    _ = hop
     n = noise.shape[1]
-    win_len = hop * 2
-    window = np.hanning(win_len).astype(np.float64)
-    out = np.zeros_like(noise, dtype=np.float64)
-    norm = np.zeros(n, dtype=np.float64)
+    if n == 0:
+        return np.empty((2, 0), dtype=np.float64)
 
-    for start in range(0, n, hop):
-        end = min(n, start + win_len)
-        seg_len = end - start
-        if seg_len < 16:
-            break
-        frac = (start + seg_len * 0.5) / max(1.0, float(n))
-        fc = float(np.clip(f_start * ((f_end / f_start) ** frac), 40.0, SAMPLE_RATE * 0.45))
-        bw = fc / max(0.35, q)
-        lo = float(np.clip(fc - bw * 0.5, 25.0, SAMPLE_RATE * 0.43))
-        hi = float(np.clip(fc + bw * 0.5, lo + 30.0, SAMPLE_RATE * 0.47))
-        sos = signal.butter(2, [lo, hi], btype="bandpass", fs=SAMPLE_RATE, output="sos")
-        w = window[:seg_len]
-        filtered = signal.sosfilt(sos, noise[:, start:end], axis=1)
-        out[:, start:end] += filtered * w[np.newaxis, :]
-        norm[start:end] += w
+    f0 = max(20.0, float(f_start))
+    f1 = max(20.0, float(f_end))
+    frac = (np.arange(n, dtype=np.float64) + 0.5) / float(n)
+    fc = np.clip(f0 * np.power(f1 / f0, frac), 40.0, SAMPLE_RATE * 0.45)
+    bw = fc / max(0.35, float(q))
+    lo = np.clip(fc - bw * 0.5, 25.0, SAMPLE_RATE * 0.43)
+    hi = np.clip(fc + bw * 0.5, lo + 30.0, SAMPLE_RATE * 0.45)
 
-    norm = np.maximum(norm, 1e-6)
-    return out / norm[np.newaxis, :]
+    hp_coeffs = _rbj_section_coeffs(lo, 1, 0.70710678)
+    lp_coeffs = _rbj_section_coeffs(hi, 0, 0.70710678)
+    stacked = (
+        np.vstack([hp_coeffs[0], lp_coeffs[0]]),
+        np.vstack([hp_coeffs[1], lp_coeffs[1]]),
+        np.vstack([hp_coeffs[2], lp_coeffs[2]]),
+        np.vstack([hp_coeffs[3], lp_coeffs[3]]),
+        np.vstack([hp_coeffs[4], lp_coeffs[4]]),
+    )
+    return _timevarying_biquad_run(noise, stacked)
 
 
 # ------------------------------------------------------------------ Transitions & Risers
@@ -89,6 +90,8 @@ def metal_friction_riser(
     seed: int = 101,
 ) -> AudioBuffer:
     """Warm, cinematic low-pitched metallic whoosh/scrape riser (zero shrill 3-9kHz screech)."""
+    from scipy import signal
+
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     ramp = t / max(1e-6, duration_seconds)
@@ -133,6 +136,8 @@ def white_noise_riser(
     seed: int = 102,
 ) -> AudioBuffer:
     """Smooth stereo airy noise riser (warm broad Q, zero whistling resonance)."""
+    from scipy import signal
+
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     rng = np.random.default_rng(seed)
     nz = rng.uniform(-1.0, 1.0, size=(2, n))
@@ -154,6 +159,8 @@ def white_noise_downlifter(
     seed: int = 103,
 ) -> AudioBuffer:
     """Smooth stereo airy noise downlifter sweep."""
+    from scipy import signal
+
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     rng = np.random.default_rng(seed)
     nz = rng.uniform(-1.0, 1.0, size=(2, n))
@@ -174,6 +181,8 @@ def pitch_up_sweep(
     vibrato_depth: float = 0.010,
 ) -> AudioBuffer:
     """Warm exponential rave synth pitch-up sweep (capped at comfortable C6 ceiling)."""
+    from scipy import signal
+
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     ramp = t / max(1e-6, duration_seconds)
@@ -181,7 +190,11 @@ def pitch_up_sweep(
     # Accelerating vibrato rate from 3.5 Hz to 9 Hz
     vib_rate = 3.5 + 5.5 * ramp
     vib_ph = 2.0 * np.pi * np.cumsum(vib_rate) / SAMPLE_RATE
-    f_base = f_start * np.power(f_end / f_start, ramp) * (1.0 + vibrato_depth * np.sin(vib_ph))
+    f_base = (
+        f_start
+        * np.power(f_end / f_start, ramp)
+        * (1.0 + vibrato_depth * np.sin(vib_ph))
+    )
 
     def _saw(freq_arr: np.ndarray) -> np.ndarray:
         ph = (np.cumsum(freq_arr) / SAMPLE_RATE) % 1.0
@@ -195,7 +208,9 @@ def pitch_up_sweep(
     l_sig = signal.sosfilt(sos_lp, l_sig)
     r_sig = signal.sosfilt(sos_lp, r_sig)
     env = np.power(ramp, 1.35)
-    out = _fade_edges(np.vstack([l_sig, r_sig]) * env[np.newaxis, :], fade_in_ms=10.0, fade_out_ms=8.0)
+    out = _fade_edges(
+        np.vstack([l_sig, r_sig]) * env[np.newaxis, :], fade_in_ms=10.0, fade_out_ms=8.0
+    )
     return _normalize_stereo(out[0], out[1], peak_target=0.80)
 
 
@@ -206,7 +221,11 @@ def reverse_crash(
     seed: int = 105,
 ) -> AudioBuffer:
     """Smooth reverse crash cymbal crescendo with warm HF roll-off and clean cut at peak."""
-    cym = synth_cymbal(decay=max(0.3, duration_seconds), brightness=brightness, seed=seed)
+    from scipy import signal
+
+    cym = synth_cymbal(
+        decay=max(0.3, duration_seconds), brightness=brightness, seed=seed
+    )
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     trimmed = cym.pad_or_trim(n).data.astype(np.float64)
     # Reverse and shape crescendo cleanly
@@ -241,7 +260,9 @@ def reverse_suck(
     chord += rng.uniform(-1.0, 1.0, size=n) * np.exp(-t / 0.015) * 0.12
 
     dry_buf = AudioBuffer(np.vstack([chord, chord]).astype(np.float32))
-    wet_buf = convolve_reverb(dry_buf, preset="concert_hall", wet=1.0, dry=0.15, hp_hz=200.0, lp_hz=3800.0)
+    wet_buf = convolve_reverb(
+        dry_buf, preset="concert_hall", wet=1.0, dry=0.15, hp_hz=200.0, lp_hz=3800.0
+    )
     rev = wet_buf.data[:, ::-1].astype(np.float64)
     ramp = np.linspace(0.0, 1.0, n, dtype=np.float64)
     rev *= np.power(ramp, 1.4)[np.newaxis, :]
@@ -261,6 +282,8 @@ def slide_whistle(
     seed: int = 107,
 ) -> AudioBuffer:
     """Warm, playful breathy slide whistle (pitched comfortably below piercing 2-4 kHz zone)."""
+    from scipy import signal
+
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     u = np.clip(t / max(1e-6, duration_seconds), 0.0, 1.0)
@@ -293,7 +316,9 @@ def slide_whistle(
     # Soft breathy chiff air noise
     rng = np.random.default_rng(seed)
     air = rng.uniform(-1.0, 1.0, size=n)
-    sos_air = signal.butter(2, [700.0, 3200.0], btype="bandpass", fs=SAMPLE_RATE, output="sos")
+    sos_air = signal.butter(
+        2, [700.0, 3200.0], btype="bandpass", fs=SAMPLE_RATE, output="sos"
+    )
     air = signal.sosfilt(sos_air, air) * 0.045
 
     # Natural breath envelope
@@ -309,6 +334,8 @@ def boing(
     wobble_hz: float = 15.5,
 ) -> AudioBuffer:
     """Classic cartoon spring / jaw-harp boing bounce."""
+    from scipy import signal
+
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     u = t / max(1e-6, duration_seconds)
@@ -323,10 +350,17 @@ def boing(
 
     # Twangy spring harmonic waveform
     saw = 2.0 * ((ph / (2.0 * np.pi)) % 1.0) - 1.0
-    raw = 0.55 * np.sin(ph) + 0.35 * saw + 0.25 * np.sin(2.0 * ph) + 0.15 * np.sin(3.0 * ph)
+    raw = (
+        0.55 * np.sin(ph)
+        + 0.35 * saw
+        + 0.25 * np.sin(2.0 * ph)
+        + 0.15 * np.sin(3.0 * ph)
+    )
 
     # Resonant jaw-harp formant filter (sweeps slightly with wobble)
-    sos_bp = signal.butter(2, [280.0, 2400.0], btype="bandpass", fs=SAMPLE_RATE, output="sos")
+    sos_bp = signal.butter(
+        2, [280.0, 2400.0], btype="bandpass", fs=SAMPLE_RATE, output="sos"
+    )
     twang = signal.sosfilt(sos_bp, raw)
     sig = (raw * 0.45 + twang * 0.85) * np.exp(-u * 3.2)
     sig = _fade_edges(np.tanh(sig * 1.4), fade_in_ms=2.0, fade_out_ms=15.0)
@@ -364,6 +398,8 @@ def squeaky_toy(
     base_freq: float = 540.0,
 ) -> AudioBuffer:
     """Warm playful rubber-duck / clown-nose squeaky toy honk (non-piercing register)."""
+    from scipy import signal
+
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     u = np.clip(t / max(1e-6, duration_seconds), 0.0, 1.0)
@@ -374,12 +410,18 @@ def squeaky_toy(
     ph = 2.0 * np.pi * np.cumsum(freq) / SAMPLE_RATE
 
     # Warm nasal reed tone with smooth LPF
-    reed = np.tanh((np.sin(ph) + 0.42 * np.sin(2.0 * ph) + 0.22 * np.sin(3.0 * ph)) * 1.55)
-    sos_nasal = signal.butter(2, [450.0, 2400.0], btype="bandpass", fs=SAMPLE_RATE, output="sos")
+    reed = np.tanh(
+        (np.sin(ph) + 0.42 * np.sin(2.0 * ph) + 0.22 * np.sin(3.0 * ph)) * 1.55
+    )
+    sos_nasal = signal.butter(
+        2, [450.0, 2400.0], btype="bandpass", fs=SAMPLE_RATE, output="sos"
+    )
     shaped = signal.sosfilt(sos_nasal, reed) * 0.8 + reed * 0.20
 
     # Two-lobe squeeze-release amplitude contour
-    env = np.maximum(0.0, np.sin(np.pi * u)) ** 0.55 * (0.75 + 0.25 * np.cos(2.0 * np.pi * u))
+    env = np.maximum(0.0, np.sin(np.pi * u)) ** 0.55 * (
+        0.75 + 0.25 * np.cos(2.0 * np.pi * u)
+    )
     sig = _fade_edges(shaped * env, fade_in_ms=4.0, fade_out_ms=10.0)
     return _normalize_stereo(sig, peak_target=0.80)
 
@@ -394,6 +436,8 @@ def clock_tick(
     seed: int = 111,
 ) -> AudioBuffer:
     """Crisp warm mechanical stopwatch tick (or lower tock)."""
+    from scipy import signal
+
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     rng = np.random.default_rng(seed + (1 if is_tock else 0))
@@ -402,18 +446,23 @@ def clock_tick(
     f_over = 2150.0 if is_tock else 2700.0
 
     # Escapement double-click (primary impulse + 2.2ms secondary latch)
-    click1 = (np.sin(2.0 * np.pi * f_main * t) * 0.75 + np.sin(2.0 * np.pi * f_over * t) * 0.30) * np.exp(
-        -t / 0.0045
-    )
+    click1 = (
+        np.sin(2.0 * np.pi * f_main * t) * 0.75
+        + np.sin(2.0 * np.pi * f_over * t) * 0.30
+    ) * np.exp(-t / 0.0045)
     delay_s = round(0.0022 * SAMPLE_RATE)
     click2 = np.zeros(n, dtype=np.float64)
     if delay_s < n:
         t2 = t[: n - delay_s]
-        click2[delay_s:] = np.sin(2.0 * np.pi * (f_main * 1.15) * t2) * np.exp(-t2 / 0.0032) * 0.45
+        click2[delay_s:] = (
+            np.sin(2.0 * np.pi * (f_main * 1.15) * t2) * np.exp(-t2 / 0.0032) * 0.45
+        )
 
     nz = rng.uniform(-1.0, 1.0, size=n)
     nz = signal.sosfilt(
-        signal.butter(2, [1000.0, 4200.0], btype="bandpass", fs=SAMPLE_RATE, output="sos"),
+        signal.butter(
+            2, [1000.0, 4200.0], btype="bandpass", fs=SAMPLE_RATE, output="sos"
+        ),
         nz,
     )
     nz *= np.exp(-t / 0.0035) * 0.35
@@ -430,27 +479,37 @@ def quiz_correct(
     gap_seconds: float = 0.17,
 ) -> AudioBuffer:
     """Warm, joyful two-tone game-show Ding-Dong! chime (E5 -> C5, zero shrill ring)."""
+    from scipy import signal
+
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
 
-    def _bell(f: float, t_local: np.ndarray, decay_s: float) -> tuple[np.ndarray, np.ndarray]:
+    def _bell(
+        f: float, t_local: np.ndarray, decay_s: float
+    ) -> tuple[np.ndarray, np.ndarray]:
         env = np.exp(-t_local / decay_s) * np.minimum(1.0, t_local / 0.002)
         strike = np.exp(-t_local / 0.032)
         l_ch = (
             np.sin(2.0 * np.pi * f * t_local) * 0.74
-            + np.sin(2.0 * np.pi * f * 2.0 * t_local) * 0.24 * np.exp(-t_local / (decay_s * 0.6))
+            + np.sin(2.0 * np.pi * f * 2.0 * t_local)
+            * 0.24
+            * np.exp(-t_local / (decay_s * 0.6))
             + np.sin(2.0 * np.pi * f * 3.0 * t_local) * 0.10 * strike
         ) * env
         r_ch = (
             np.sin(2.0 * np.pi * f * 1.001 * t_local) * 0.74
-            + np.sin(2.0 * np.pi * f * 2.002 * t_local) * 0.24 * np.exp(-t_local / (decay_s * 0.6))
+            + np.sin(2.0 * np.pi * f * 2.002 * t_local)
+            * 0.24
+            * np.exp(-t_local / (decay_s * 0.6))
             + np.sin(2.0 * np.pi * f * 3.003 * t_local) * 0.10 * strike
         ) * env
         return l_ch, r_ch
 
     l_out, r_out = _bell(high_hz, t, decay_s=0.38)
     gap_n = min(n - 1, max(1, round(gap_seconds * SAMPLE_RATE)))
-    l2, r2 = _bell(low_hz, t[: n - gap_n], decay_s=max(0.25, duration_seconds - gap_seconds))
+    l2, r2 = _bell(
+        low_hz, t[: n - gap_n], decay_s=max(0.25, duration_seconds - gap_seconds)
+    )
     l_out[gap_n:] += l2 * 1.05
     r_out[gap_n:] += r2 * 1.05
 
@@ -466,6 +525,8 @@ def quiz_wrong(
     mode: Literal["buzzer", "siren"] = "buzzer",
 ) -> AudioBuffer:
     """Warm retro game-show wrong buzzer or low-pitched warning siren (non-piercing)."""
+    from scipy import signal
+
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
 
@@ -477,7 +538,9 @@ def quiz_wrong(
             wave = (2.0 * ph - 1.0) if idx % 2 == 0 else np.where(ph < 0.42, 1.0, -1.0)
             sig += wave * (0.38 if idx < 2 else 0.20)
         sig = np.tanh(sig * 2.2)
-        sos = signal.butter(2, [180.0, 2200.0], btype="bandpass", fs=SAMPLE_RATE, output="sos")
+        sos = signal.butter(
+            2, [180.0, 2200.0], btype="bandpass", fs=SAMPLE_RATE, output="sos"
+        )
         sig = signal.sosfilt(sos, sig)
         env = np.ones(n, dtype=np.float64)
         if duration_seconds >= 0.45:
@@ -494,8 +557,12 @@ def quiz_wrong(
         lfo = 0.5 * (1.0 - np.cos(2.0 * np.pi * 3.8 * t))
         freq = 340.0 + 320.0 * lfo
         ph = 2.0 * np.pi * np.cumsum(freq) / SAMPLE_RATE
-        raw = np.tanh((np.sin(ph) + 0.35 * np.sin(2.0 * ph) + 0.15 * np.sin(3.0 * ph)) * 1.5)
-        sos = signal.butter(2, [260.0, 2200.0], btype="bandpass", fs=SAMPLE_RATE, output="sos")
+        raw = np.tanh(
+            (np.sin(ph) + 0.35 * np.sin(2.0 * ph) + 0.15 * np.sin(3.0 * ph)) * 1.5
+        )
+        sos = signal.butter(
+            2, [260.0, 2200.0], btype="bandpass", fs=SAMPLE_RATE, output="sos"
+        )
         sig = _fade_edges(signal.sosfilt(sos, raw), fade_in_ms=6.0, fade_out_ms=16.0)
         return _normalize_stereo(sig, peak_target=0.78)
 
@@ -510,6 +577,8 @@ def power_down_glitch(
     seed: int = 114,
 ) -> AudioBuffer:
     """Chunky retro system power-down glitch with warm LPF after bitcrushing."""
+    from scipy import signal
+
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     u = t / max(1e-6, duration_seconds)
@@ -520,7 +589,9 @@ def power_down_glitch(
     ph = 2.0 * np.pi * np.cumsum(freq) / SAMPLE_RATE
     saw = 2.0 * ((ph / (2.0 * np.pi)) % 1.0) - 1.0
     tri = 1.0 - 4.0 * np.abs(((ph / (2.0 * np.pi)) % 1.0) - 0.5)
-    raw = (saw * 0.45 + tri * 0.45 + rng.uniform(-1.0, 1.0, size=n) * 0.08) * (1.0 - 0.75 * (u**2))
+    raw = (saw * 0.45 + tri * 0.45 + rng.uniform(-1.0, 1.0, size=n) * 0.08) * (
+        1.0 - 0.75 * (u**2)
+    )
 
     # Progressive bitcrushing & sample-rate decimation in chunks
     out_l = np.zeros(n, dtype=np.float64)
@@ -556,6 +627,8 @@ def coin_pendulum(
     seed: int = 115,
 ) -> AudioBuffer:
     """Warm metallic coin clink with stereo pendulum-panned decaying echoes."""
+    from scipy import signal
+
     n = max(64, round(duration_seconds * SAMPLE_RATE))
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     rng = np.random.default_rng(seed)
@@ -574,7 +647,9 @@ def coin_pendulum(
     # Soft metallic strike transient
     click = rng.uniform(-1.0, 1.0, size=n)
     click = signal.sosfilt(
-        signal.butter(2, [1800.0, 4800.0], btype="bandpass", fs=SAMPLE_RATE, output="sos"),
+        signal.butter(
+            2, [1800.0, 4800.0], btype="bandpass", fs=SAMPLE_RATE, output="sos"
+        ),
         click,
     )
     clink += click * np.exp(-t / 0.004) * 0.22
@@ -604,8 +679,6 @@ def coin_pendulum(
     return _normalize_stereo(out[0], out[1], peak_target=0.80)
 
 
-
-
 def water_drop(
     *,
     duration_seconds: float = 0.22,
@@ -624,7 +697,9 @@ def water_drop(
     # Rapid upward bubble pitch sweep
     f_inst = f_start * np.power(f_end / max(20.0, f_start), np.power(u, 0.55))
     phase = 2.0 * np.pi * np.cumsum(f_inst) / SAMPLE_RATE
-    env = np.exp(-t * (11.0 / max(0.08, duration_seconds))) * (1.0 - np.exp(-t / 0.0025))
+    env = np.exp(-t * (11.0 / max(0.08, duration_seconds))) * (
+        1.0 - np.exp(-t / 0.0025)
+    )
     sig = (np.sin(phase) + 0.18 * np.sin(2.0 * phase + 0.4)) * env
     # Subtle stereo Haas sparkle
     r_sig = np.roll(sig, 7)
@@ -641,6 +716,8 @@ def bed_squeak(
     seed: int = 0,
 ) -> AudioBuffer:
     """Classic Future Bass / Kawaii Bass twin-chirp rhythmic bed squeak."""
+    from scipy import signal
+
     rng = np.random.default_rng(seed)
     if duration is not None:
         duration_seconds = duration
@@ -660,12 +737,16 @@ def bed_squeak(
     )
     # Two-pulse envelope
     env = (
-        np.exp(-((u - 0.26) / 0.18) ** 2) * 0.95
-        + np.exp(-((u - 0.72) / 0.16) ** 2) * 0.80
+        np.exp(-(((u - 0.26) / 0.18) ** 2)) * 0.95
+        + np.exp(-(((u - 0.72) / 0.16) ** 2)) * 0.80
     )
     bp_lo = float(np.clip(base_hz * 0.65, 30.0, 10000.0))
-    bp_hi = float(np.clip(min(14000.0, base_hz * 3.2), bp_lo + 40.0, SAMPLE_RATE * 0.46))
-    sos_bp = signal.butter(2, [bp_lo, bp_hi], btype="bandpass", fs=SAMPLE_RATE, output="sos")
+    bp_hi = float(
+        np.clip(min(14000.0, base_hz * 3.2), bp_lo + 40.0, SAMPLE_RATE * 0.46)
+    )
+    sos_bp = signal.butter(
+        2, [bp_lo, bp_hi], btype="bandpass", fs=SAMPLE_RATE, output="sos"
+    )
     filt = signal.sosfilt(sos_bp, raw * env)
     r_sig = np.roll(filt, 9)
     r_sig[:9] = 0.0

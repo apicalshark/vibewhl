@@ -9,10 +9,7 @@ import pytest
 import soundfile as sf
 
 from vibewhl import (
-    LFO,
     SAMPLE_RATE,
-    SYNTH_PRESETS,
-    WORLD_SYNTH_PRESETS,
     AudioBuffer,
     AutomationLane,
     CCEvent,
@@ -23,8 +20,11 @@ from vibewhl import (
     SFZInstrument,
     Synth,
     Timeline,
-    WavetableSynth,
 )
+from vibewhl.core.modulation import LFO
+from vibewhl.instruments import WORLD_SYNTH_PRESETS
+from vibewhl.instruments.faust_synths import SYNTH_PRESETS
+from vibewhl.instruments.wavetable import WavetableSynth
 
 
 def _peak_freq_hz(mono: np.ndarray, sr: int = SAMPLE_RATE) -> float:
@@ -71,7 +71,9 @@ def test_synth_acid_303_param_automation_sweeps_centroid() -> None:
     late = buf.data[0, int(SAMPLE_RATE * 1.4) : int(SAMPLE_RATE * 1.85)]
     c_early = _spectral_centroid_hz(early)
     c_late = _spectral_centroid_hz(late)
-    assert c_late > c_early * 1.35, f"Expected cutoff sweep to brighten: early={c_early:.1f}, late={c_late:.1f}"
+    assert c_late > c_early * 1.35, (
+        f"Expected cutoff sweep to brighten: early={c_early:.1f}, late={c_late:.1f}"
+    )
 
 
 def test_synth_pitch_bend_and_microtonal_tuning() -> None:
@@ -92,9 +94,13 @@ effect = _, _;
     note = [NoteEvent(pitch=69, start_beat=0.0, duration_beats=2.0, velocity=110)]
 
     # 1. Microtonal tuning (+50 cents -> ~452.89 Hz instead of 440.0 Hz)
-    buf_micro = synth.render(note, timeline=tl, duration_beats=2.0, tuning=_QuarterToneTuning())
+    buf_micro = synth.render(
+        note, timeline=tl, duration_beats=2.0, tuning=_QuarterToneTuning()
+    )
     peak_micro = _peak_freq_hz(buf_micro.data[0, 4800:36000])
-    assert abs(peak_micro - 452.89) < 4.0, f"Expected ~452.89 Hz, got {peak_micro:.2f} Hz"
+    assert abs(peak_micro - 452.89) < 4.0, (
+        f"Expected ~452.89 Hz, got {peak_micro:.2f} Hz"
+    )
 
     # 2. PitchBendEvent (+2 semitones at beat 1.0 -> 493.88 Hz)
     bends = [
@@ -104,13 +110,15 @@ effect = _, _;
     buf_pb = synth.render(note, timeline=tl, duration_beats=2.0, pitch_bends=bends)
     early_hz = _peak_freq_hz(buf_pb.data[0, 2400:10000])
     late_hz = _peak_freq_hz(buf_pb.data[0, 28000:42000])
-    assert late_hz > early_hz + 35.0, f"Expected pitch bend up: early={early_hz:.1f}, late={late_hz:.1f}"
+    assert late_hz > early_hz + 35.0, (
+        f"Expected pitch bend up: early={early_hz:.1f}, late={late_hz:.1f}"
+    )
 
 
 def test_synth_slide_and_cc_events_and_oversample() -> None:
     tl = Timeline(bpm=120.0)
     # Per-note slide from A4 (440 Hz) to A5 (880 Hz) verified against non-slide jump control
-    sine_dsp = '''
+    sine_dsp = """
 import("stdfaust.lib");
 freq = hslider("freq", 440, 20, 20000, 0.01);
 gain = hslider("gain", 0.5, 0, 1, 0.01);
@@ -118,14 +126,18 @@ gate = button("gate");
 env = en.adsr(0.005, 0.05, 1.0, 0.05, gate);
 process = (os.osc(freq) * gain * env) <: _, _;
 effect = _, _;
-'''
+"""
     notes_slide = [
         NoteEvent(pitch=69, start_beat=0.0, duration_beats=1.0, velocity=110),
-        NoteEvent(pitch=81, start_beat=1.0, duration_beats=1.0, velocity=110, slide=True),
+        NoteEvent(
+            pitch=81, start_beat=1.0, duration_beats=1.0, velocity=110, slide=True
+        ),
     ]
     notes_jump = [
         NoteEvent(pitch=69, start_beat=0.0, duration_beats=1.0, velocity=110),
-        NoteEvent(pitch=81, start_beat=1.0, duration_beats=1.0, velocity=110, slide=False),
+        NoteEvent(
+            pitch=81, start_beat=1.0, duration_beats=1.0, velocity=110, slide=False
+        ),
     ]
     sine_synth = Synth("test_sine_slide", dsp_code=sine_dsp)
     buf_slide = sine_synth.render(notes_slide, timeline=tl, duration_beats=2.2)
@@ -137,12 +149,18 @@ effect = _, _;
     mid_hi = tl.seconds_to_samples(0.78)
     mid_slide_hz = _peak_freq_hz(buf_slide.data[0, mid_lo:mid_hi])
     mid_jump_hz = _peak_freq_hz(buf_jump.data[0, mid_lo:mid_hi])
-    assert 520.0 < mid_slide_hz < 760.0, f"Expected intermediate glide freq, got {mid_slide_hz:.1f} Hz"
-    assert mid_jump_hz > 830.0, f"Expected control jump near 880 Hz, got {mid_jump_hz:.1f} Hz"
+    assert 520.0 < mid_slide_hz < 760.0, (
+        f"Expected intermediate glide freq, got {mid_slide_hz:.1f} Hz"
+    )
+    assert mid_jump_hz > 830.0, (
+        f"Expected control jump near 880 Hz, got {mid_jump_hz:.1f} Hz"
+    )
     assert mid_jump_hz - mid_slide_hz > 100.0
 
     # CC64 sustain pedal extends short note into tail
-    short_note = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.25, velocity=110)]
+    short_note = [
+        NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.25, velocity=110)
+    ]
     buf_dry = Synth("supersaw").render(short_note, timeline=tl, duration_beats=2.0)
     buf_sus = Synth("supersaw").render(
         short_note,
@@ -155,7 +173,9 @@ effect = _, _;
     )
     tail_dry = float(np.sqrt(np.mean(buf_dry.data[:, 30000:40000] ** 2)))
     tail_sus = float(np.sqrt(np.mean(buf_sus.data[:, 30000:40000] ** 2)))
-    assert tail_sus > tail_dry * 2.0, f"Expected CC64 sustain to hold tail: dry={tail_dry}, sus={tail_sus}"
+    assert tail_sus > tail_dry * 2.0, (
+        f"Expected CC64 sustain to hold tail: dry={tail_dry}, sus={tail_sus}"
+    )
 
     # Safe 2x oversampling on acid_303 (no NaN, canonical length)
     buf_os = Synth("acid_303", oversample=2).render(
@@ -177,7 +197,11 @@ effect = _, _;
 @pytest.mark.parametrize("preset", sorted(WORLD_SYNTH_PRESETS))
 def test_world_synth_compiles_and_renders_clean_audio(preset: str) -> None:
     tl = Timeline(bpm=120.0)
-    pitch = 48 if preset in ("taiko", "gamelan_gong", "cello_bowed", "frame_drum", "djembe") else 64
+    pitch = (
+        48
+        if preset in ("taiko", "gamelan_gong", "cello_bowed", "frame_drum", "djembe")
+        else 64
+    )
     notes = [NoteEvent(pitch=pitch, start_beat=0.0, duration_beats=1.0, velocity=105)]
     buf = Synth(preset).render(notes, timeline=tl, duration_beats=1.5)
     assert buf.sample_rate == SAMPLE_RATE
@@ -200,7 +224,9 @@ _WORLD_PLUCKED_PRESETS = (
 )
 
 
-def _fundamental_freq_hz(mono: np.ndarray, expected_hz: float, sr: int = SAMPLE_RATE) -> float:
+def _fundamental_freq_hz(
+    mono: np.ndarray, expected_hz: float, sr: int = SAMPLE_RATE
+) -> float:
     win = np.hanning(mono.size)
     nfft = 1 << 18
     spec = np.abs(np.fft.rfft(mono * win, n=nfft))
@@ -225,7 +251,11 @@ def test_world_plucked_strings_pitch_accuracy(preset: str) -> None:
     synth = Synth(preset, params=params)
     for midi_pitch, label in ((60, "C4"), (69, "A4"), (72, "C5"), (84, "C6")):
         expected_hz = 440.0 * (2.0 ** ((midi_pitch - 69) / 12.0))
-        notes = [NoteEvent(pitch=midi_pitch, start_beat=0.0, duration_beats=2.0, velocity=110)]
+        notes = [
+            NoteEvent(
+                pitch=midi_pitch, start_beat=0.0, duration_beats=2.0, velocity=110
+            )
+        ]
         buf = synth.render(notes, timeline=tl, duration_beats=2.0)
         steady = buf.data[0, int(0.08 * SAMPLE_RATE) : int(0.58 * SAMPLE_RATE)]
         measured_hz = _fundamental_freq_hz(steady, expected_hz)
@@ -239,12 +269,18 @@ def test_world_plucked_strings_pitch_accuracy(preset: str) -> None:
 def test_vocal_formant_vowel_morphing() -> None:
     tl = Timeline(bpm=120.0)
     notes = [NoteEvent(pitch=57, start_beat=0.0, duration_beats=2.0, velocity=110)]
-    buf_i = Synth("vocal_formant", params={"vowel": 2.0}).render(notes, timeline=tl, duration_beats=2.0)
-    buf_u = Synth("vocal_formant", params={"vowel": 4.0}).render(notes, timeline=tl, duration_beats=2.0)
+    buf_i = Synth("vocal_formant", params={"vowel": 2.0}).render(
+        notes, timeline=tl, duration_beats=2.0
+    )
+    buf_u = Synth("vocal_formant", params={"vowel": 4.0}).render(
+        notes, timeline=tl, duration_beats=2.0
+    )
     # "i" (F2=2290 Hz) has a substantially higher spectral centroid than "u" (F2=870 Hz)
     c_i = _spectral_centroid_hz(buf_i.data[0, 10000:40000])
     c_u = _spectral_centroid_hz(buf_u.data[0, 10000:40000])
-    assert c_i > c_u * 1.25, f"Expected vowel 'i' brighter than 'u': i={c_i:.1f}, u={c_u:.1f}"
+    assert c_i > c_u * 1.25, (
+        f"Expected vowel 'i' brighter than 'u': i={c_i:.1f}, u={c_u:.1f}"
+    )
 
 
 # All 28 presets previously widened with fixed right-channel de.delay(N, D)
@@ -331,7 +367,11 @@ def test_widened_synth_presets_are_mono_compatible(preset: str) -> None:
 
     fund_mask = (freqs >= f0_hz * 0.95) & (freqs <= f0_hz * 1.05)
     fund_diff_db = float(
-        10.0 * np.log10((np.sum(spec_m[fund_mask] ** 2) + 1e-20) / (np.sum(spec_l[fund_mask] ** 2) + 1e-20))
+        10.0
+        * np.log10(
+            (np.sum(spec_m[fund_mask] ** 2) + 1e-20)
+            / (np.sum(spec_l[fund_mask] ** 2) + 1e-20)
+        )
     )
     assert abs(fund_diff_db) <= 3.0, (
         f"{preset} mono fundamental drifted {fund_diff_db:+.2f} dB vs L at {f0_hz:.1f} Hz"
@@ -339,9 +379,15 @@ def test_widened_synth_presets_are_mono_compatible(preset: str) -> None:
 
     band_mask = (freqs >= 100.0) & (freqs <= 8000.0)
     band_diff_db = float(
-        10.0 * np.log10((np.sum(spec_m[band_mask] ** 2) + 1e-20) / (np.sum(spec_l[band_mask] ** 2) + 1e-20))
+        10.0
+        * np.log10(
+            (np.sum(spec_m[band_mask] ** 2) + 1e-20)
+            / (np.sum(spec_l[band_mask] ** 2) + 1e-20)
+        )
     )
-    assert abs(band_diff_db) <= 3.0, f"{preset} mono band energy drifted {band_diff_db:+.2f} dB vs L"
+    assert abs(band_diff_db) <= 3.0, (
+        f"{preset} mono band energy drifted {band_diff_db:+.2f} dB vs L"
+    )
 
     mid_rms = float(np.sqrt(np.mean(mono**2)))
     side_rms = float(np.sqrt(np.mean(side**2)))
@@ -375,7 +421,9 @@ def test_widened_synth_top_level_parser_and_oversampling() -> None:
             )
             assert buf.sample_rate == SAMPLE_RATE
             assert buf.num_samples == tl.beats_to_samples(0.75)
-            assert np.all(np.isfinite(buf.data)), f"{preset} oversample={os_factor} produced NaN/Inf"
+            assert np.all(np.isfinite(buf.data)), (
+                f"{preset} oversample={os_factor} produced NaN/Inf"
+            )
             peak = float(np.max(np.abs(buf.data)))
             assert 0.005 < peak < 2.0, f"{preset} oversample={os_factor} peak={peak}"
 
@@ -389,7 +437,9 @@ def test_drumkit_choke_groups_and_per_pad_controls() -> None:
     tl = Timeline(bpm=120.0)
     # Create a long synthetic open-hat tone (1.0 s) and short closed-hat click (0.04 s)
     t_open = np.arange(SAMPLE_RATE, dtype=np.float32) / SAMPLE_RATE
-    open_hat = AudioBuffer(np.vstack([0.5 * np.sin(2 * np.pi * 6000 * t_open)] * 2).astype(np.float32))
+    open_hat = AudioBuffer(
+        np.vstack([0.5 * np.sin(2 * np.pi * 6000 * t_open)] * 2).astype(np.float32)
+    )
     closed_hat = AudioBuffer(np.zeros((2, int(0.04 * SAMPLE_RATE)), dtype=np.float32))
 
     kit = DrumKit(
@@ -431,10 +481,18 @@ def test_drumkit_choke_groups_and_per_pad_controls() -> None:
         duration_beats=1.5,
     )
     # Hard panned right -> R channel >> L channel
-    assert float(np.max(np.abs(buf2.data[1]))) > float(np.max(np.abs(buf2.data[0]))) * 10.0
+    assert (
+        float(np.max(np.abs(buf2.data[1]))) > float(np.max(np.abs(buf2.data[0]))) * 10.0
+    )
     # Second hit (velocity 120 -> hard_hit) much louder than first hit (velocity 50 -> soft_hit)
     h1_peak = float(np.max(np.abs(buf2.data[1, :2000])))
-    h2_peak = float(np.max(np.abs(buf2.data[1, tl.beats_to_samples(1.0) : tl.beats_to_samples(1.0) + 2000])))
+    h2_peak = float(
+        np.max(
+            np.abs(
+                buf2.data[1, tl.beats_to_samples(1.0) : tl.beats_to_samples(1.0) + 2000]
+            )
+        )
+    )
     assert h2_peak > h1_peak * 4.0
 
 
@@ -443,18 +501,27 @@ def test_sfz_pitch_bend_choke_filter_release_and_tuning(tmp_path: Path) -> None:
     sr = SAMPLE_RATE
     t_tone = np.arange(sr, dtype=np.float32) / sr
     # Bright saw-like multi-harmonic tone at 440 Hz (A4 = MIDI 69)
-    tone = sum(np.sin(2 * np.pi * 440.0 * k * t_tone) / k for k in range(1, 8)).astype(np.float32) * 0.35
+    tone = (
+        sum(np.sin(2 * np.pi * 440.0 * k * t_tone) / k for k in range(1, 8)).astype(
+            np.float32
+        )
+        * 0.35
+    )
     sf.write(str(tmp_path / "tone.wav"), tone, sr)
 
     # Long ringing open hat (0.8 s) and short silent closed hat (0.02 s)
     t_hat = np.arange(int(0.8 * sr), dtype=np.float32) / sr
     hat = (0.4 * np.sin(2 * np.pi * 5000.0 * t_hat)).astype(np.float32)
     sf.write(str(tmp_path / "open_hat.wav"), hat, sr)
-    sf.write(str(tmp_path / "closed_hat.wav"), np.zeros(int(0.02 * sr), dtype=np.float32), sr)
+    sf.write(
+        str(tmp_path / "closed_hat.wav"), np.zeros(int(0.02 * sr), dtype=np.float32), sr
+    )
 
     # Short damper release click (0.05 s)
     t_rel = np.arange(int(0.05 * sr), dtype=np.float32) / sr
-    rel_wav = (0.5 * np.sin(2 * np.pi * 1200.0 * t_rel) * np.linspace(1.0, 0.0, t_rel.size)).astype(np.float32)
+    rel_wav = (
+        0.5 * np.sin(2 * np.pi * 1200.0 * t_rel) * np.linspace(1.0, 0.0, t_rel.size)
+    ).astype(np.float32)
     sf.write(str(tmp_path / "release.wav"), rel_wav, sr)
 
     sfz_text = """
@@ -478,7 +545,9 @@ def test_sfz_pitch_bend_choke_filter_release_and_tuning(tmp_path: Path) -> None:
     )
     pk_pb = _peak_freq_hz(buf_pb.data[0, 4800:28000])
     expected_pb = 440.0 * (2.0 ** (3.0 / 12.0))
-    assert abs(pk_pb - expected_pb) < 6.0, f"Expected ~{expected_pb:.1f} Hz, got {pk_pb:.1f} Hz"
+    assert abs(pk_pb - expected_pb) < 6.0, (
+        f"Expected ~{expected_pb:.1f} Hz, got {pk_pb:.1f} Hz"
+    )
 
     # 2. Microtonal TuningSystem (+50 cents -> ~452.89 Hz)
     buf_tune = inst.render(
@@ -503,9 +572,10 @@ def test_sfz_pitch_bend_choke_filter_release_and_tuning(tmp_path: Path) -> None:
         duration_beats=1.1,
         cc_events=[CCEvent(controller=74, value=127, beat=0.0)],
     )
-    assert _spectral_centroid_hz(buf_bright.data[0, 2000:20000]) > _spectral_centroid_hz(
-        buf_dark.data[0, 2000:20000]
-    ) * 1.3
+    assert (
+        _spectral_centroid_hz(buf_bright.data[0, 2000:20000])
+        > _spectral_centroid_hz(buf_dark.data[0, 2000:20000]) * 1.3
+    )
 
     # 4. group / off_by choke group silences open hat (46) when closed hat (42) hits
     buf_open_only = inst.render(
@@ -522,10 +592,16 @@ def test_sfz_pitch_bend_choke_filter_release_and_tuning(tmp_path: Path) -> None:
         duration_beats=1.5,
     )
     choke_idx = tl.beats_to_samples(0.5)
-    open_after_rms = float(np.sqrt(np.mean(buf_open_only.data[:, choke_idx + 1000 :] ** 2)))
-    assert open_after_rms > 0.02, f"Expected unchoked open hat energy after choke point, got RMS={open_after_rms}"
+    open_after_rms = float(
+        np.sqrt(np.mean(buf_open_only.data[:, choke_idx + 1000 :] ** 2))
+    )
+    assert open_after_rms > 0.02, (
+        f"Expected unchoked open hat energy after choke point, got RMS={open_after_rms}"
+    )
     after_rms = float(np.sqrt(np.mean(buf_choke.data[:, choke_idx + 1000 :] ** 2)))
-    assert after_rms < 1e-4, f"Expected SFZ off_by choke to silence open hat, got RMS={after_rms}"
+    assert after_rms < 1e-4, (
+        f"Expected SFZ off_by choke to silence open hat, got RMS={after_rms}"
+    )
 
     # 5. Opt-in trigger=release adds release sample energy after note-off
     buf_no_rel = inst.render(
@@ -544,16 +620,28 @@ def test_sfz_pitch_bend_choke_filter_release_and_tuning(tmp_path: Path) -> None:
     )
     off_idx = tl.beats_to_samples(0.5)
     diff_rms = float(
-        np.sqrt(np.mean((buf_with_rel.data[:, off_idx : off_idx + 2000] - buf_no_rel.data[:, off_idx : off_idx + 2000]) ** 2))
+        np.sqrt(
+            np.mean(
+                (
+                    buf_with_rel.data[:, off_idx : off_idx + 2000]
+                    - buf_no_rel.data[:, off_idx : off_idx + 2000]
+                )
+                ** 2
+            )
+        )
     )
-    assert diff_rms > 0.05, f"Expected release trigger sample after note-off, diff_rms={diff_rms}"
+    assert diff_rms > 0.05, (
+        f"Expected release trigger sample after note-off, diff_rms={diff_rms}"
+    )
 
 
 def test_wavetable_custom_filter_adsr_modulation_and_tuning() -> None:
     tl = Timeline(bpm=120.0)
     # 1. Custom 1D numpy wavetable + bundled single-cycle WAV ("shapes/additive.wav")
     x = np.linspace(0.0, 2.0 * np.pi, 512, endpoint=False)
-    custom_wave = (np.sin(x) + 0.5 * np.sin(2 * x) + 0.25 * np.sin(3 * x)).astype(np.float32)
+    custom_wave = (np.sin(x) + 0.5 * np.sin(2 * x) + 0.25 * np.sin(3 * x)).astype(
+        np.float32
+    )
 
     wt = WavetableSynth(
         wavetable=custom_wave,
@@ -581,11 +669,17 @@ def test_wavetable_custom_filter_adsr_modulation_and_tuning() -> None:
     # Verify cutoff automation sweeps spectral centroid upward
     c_early = _spectral_centroid_hz(buf.data[0, 8000:18000])
     c_late = _spectral_centroid_hz(buf.data[0, 34000:44000])
-    assert c_late > c_early * 1.2, f"Expected Wavetable cutoff automation sweep: early={c_early:.1f}, late={c_late:.1f}"
+    assert c_late > c_early * 1.2, (
+        f"Expected Wavetable cutoff automation sweep: early={c_early:.1f}, late={c_late:.1f}"
+    )
 
     # 2. Microtonal tuning support on WavetableSynth
-    sine_tbl = np.sin(np.linspace(0.0, 2.0 * np.pi, 512, endpoint=False)).astype(np.float32)
-    wt_sine = WavetableSynth(wavetable=sine_tbl, unison_detune_cents=0.0, cutoff_hz=18000.0)
+    sine_tbl = np.sin(np.linspace(0.0, 2.0 * np.pi, 512, endpoint=False)).astype(
+        np.float32
+    )
+    wt_sine = WavetableSynth(
+        wavetable=sine_tbl, unison_detune_cents=0.0, cutoff_hz=18000.0
+    )
     buf_micro = wt_sine.render(
         [NoteEvent(pitch=69, start_beat=0.0, duration_beats=1.5, velocity=110)],
         timeline=tl,

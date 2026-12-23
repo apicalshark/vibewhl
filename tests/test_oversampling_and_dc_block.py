@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+import soxr
 from scipy.signal.windows import blackmanharris
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
@@ -16,10 +17,21 @@ from vibewhl.fx.master import MasterLook, _apply_master_look
 from vibewhl.fx.oversample import oversampled_process, validate_oversample
 from vibewhl.fx.reverb import analog_saturate
 from vibewhl.fx.routing import parallel_saturate
-from vibewhl.fx.saturation import multiband_saturator
+from vibewhl.fx.saturation import (
+    _oversampled_saturate,
+    _oversampled_saturate_bands,
+    _split_lr4,
+    multiband_saturator,
+)
 
 
-def _sine(freq_hz: float, duration_sec: float = 1.0, *, db_fs: float = -3.0, phase: float = 0.0) -> AudioBuffer:
+def _sine(
+    freq_hz: float,
+    duration_sec: float = 1.0,
+    *,
+    db_fs: float = -3.0,
+    phase: float = 0.0,
+) -> AudioBuffer:
     n = round(SAMPLE_RATE * duration_sec)
     t = np.arange(n, dtype=np.float64) / float(SAMPLE_RATE)
     amp = float(10.0 ** (db_fs / 20.0))
@@ -70,18 +82,27 @@ class TestAliasingSuppression:
     @pytest.mark.parametrize(
         ("name", "fn"),
         [
-            ("analog_saturate", lambda b, os: analog_saturate(b, drive_db=6.0, mix=0.35, oversample=os)),
+            (
+                "analog_saturate",
+                lambda b, os: analog_saturate(b, drive_db=6.0, mix=0.35, oversample=os),
+            ),
             (
                 "console_strip",
-                lambda b, os: console_strip(b, ratio=1.0, threshold_db=0.0, warmth=0.5, oversample=os),
+                lambda b, os: console_strip(
+                    b, ratio=1.0, threshold_db=0.0, warmth=0.5, oversample=os
+                ),
             ),
             (
                 "optical_leveler",
-                lambda b, os: optical_leveler(b, harmonics=0.5, makeup_db=6.0, oversample=os),
+                lambda b, os: optical_leveler(
+                    b, harmonics=0.5, makeup_db=6.0, oversample=os
+                ),
             ),
             (
                 "parallel_saturate",
-                lambda b, os: parallel_saturate(b, drive_db=14.0, mix=0.25, oversample=os),
+                lambda b, os: parallel_saturate(
+                    b, drive_db=14.0, mix=0.25, oversample=os
+                ),
             ),
             (
                 "master_tape_warmth",
@@ -100,11 +121,15 @@ class TestAliasingSuppression:
             ),
             (
                 "waveshaper_tanh",
-                lambda b, os: waveshaper(b, drive=0.5, mode="tanh", mix=1.0, oversample=os),
+                lambda b, os: waveshaper(
+                    b, drive=0.5, mode="tanh", mix=1.0, oversample=os
+                ),
             ),
             (
                 "waveshaper_fold",
-                lambda b, os: waveshaper(b, drive=0.5, mode="fold", mix=1.0, oversample=os),
+                lambda b, os: waveshaper(
+                    b, drive=0.5, mode="fold", mix=1.0, oversample=os
+                ),
             ),
         ],
     )
@@ -126,15 +151,21 @@ class TestAliasingSuppression:
         [
             (
                 "waveshaper_asym",
-                lambda b, os: waveshaper(b, drive=0.5, mode="asym", mix=1.0, oversample=os),
+                lambda b, os: waveshaper(
+                    b, drive=0.5, mode="asym", mix=1.0, oversample=os
+                ),
             ),
             (
                 "waveshaper_hard",
-                lambda b, os: waveshaper(b, drive=0.5, mode="hard", mix=1.0, oversample=os),
+                lambda b, os: waveshaper(
+                    b, drive=0.5, mode="hard", mix=1.0, oversample=os
+                ),
             ),
         ],
     )
-    def test_piecewise_nonlinearities_reduce_aliasing_by_at_least_30_db(self, name: str, fn) -> None:
+    def test_piecewise_nonlinearities_reduce_aliasing_by_at_least_30_db(
+        self, name: str, fn
+    ) -> None:
         src = _sine(5000.0, 1.0, db_fs=-3.0)
         out_4x = fn(src, 4)
         out_1x = fn(src, 1)
@@ -150,29 +181,72 @@ class TestAliasingSuppression:
 
     def test_slew_distortion_reduces_aliasing_monotonically(self) -> None:
         src = _sine(5000.0, 1.0, db_fs=-3.0)
-        a1 = _total_aliasing_dbc(slew_distortion(src, max_slew=0.15, drive=1.5, oversample=1), 5000.0)
-        a2 = _total_aliasing_dbc(slew_distortion(src, max_slew=0.15, drive=1.5, oversample=2), 5000.0)
-        a4 = _total_aliasing_dbc(slew_distortion(src, max_slew=0.15, drive=1.5, oversample=4), 5000.0)
-        a8 = _total_aliasing_dbc(slew_distortion(src, max_slew=0.15, drive=1.5, oversample=8), 5000.0)
-        assert a1 - a4 >= 10.0, f"slew_distortion 4x vs 1x reduction too small: {a1 - a4:.2f} dB"
+        a1 = _total_aliasing_dbc(
+            slew_distortion(src, max_slew=0.15, drive=1.5, oversample=1), 5000.0
+        )
+        a2 = _total_aliasing_dbc(
+            slew_distortion(src, max_slew=0.15, drive=1.5, oversample=2), 5000.0
+        )
+        a4 = _total_aliasing_dbc(
+            slew_distortion(src, max_slew=0.15, drive=1.5, oversample=4), 5000.0
+        )
+        a8 = _total_aliasing_dbc(
+            slew_distortion(src, max_slew=0.15, drive=1.5, oversample=8), 5000.0
+        )
+        assert a1 - a4 >= 10.0, (
+            f"slew_distortion 4x vs 1x reduction too small: {a1 - a4:.2f} dB"
+        )
         assert a1 > a2 > a4 > a8
 
     @pytest.mark.parametrize(
         ("name", "fn"),
         [
-            ("fxchain_distortion_12db", lambda b: FXChain().distortion(drive_db=12.0).process(b)),
-            ("fxchain_distortion_24db", lambda b: FXChain().distortion(drive_db=24.0).process(b)),
+            (
+                "fxchain_distortion_12db",
+                lambda b: FXChain().distortion(drive_db=12.0).process(b),
+            ),
+            (
+                "fxchain_distortion_24db",
+                lambda b: FXChain().distortion(drive_db=24.0).process(b),
+            ),
             ("slew_distortion_default", lambda b: slew_distortion(b)),
-            ("guitar_amp_modern_high_gain", lambda b: guitar_amp(b, model="modern_high_gain")),
-            ("guitar_amp_british_crunch", lambda b: guitar_amp(b, model="british_crunch")),
+            (
+                "guitar_amp_modern_high_gain",
+                lambda b: guitar_amp(b, model="modern_high_gain"),
+            ),
+            (
+                "guitar_amp_british_crunch",
+                lambda b: guitar_amp(b, model="british_crunch"),
+            ),
             ("guitar_amp_bass_tube", lambda b: guitar_amp(b, model="bass_tube")),
-            ("multiband_saturator_transistor", lambda b: multiband_saturator(b, style="transistor")),
-            ("multiband_saturator_fuzz", lambda b: multiband_saturator(b, style="fuzz")),
-            ("waveshaper_tanh_default", lambda b: waveshaper(b, drive=0.5, mode="tanh")),
-            ("waveshaper_hard_default", lambda b: waveshaper(b, drive=0.5, mode="hard")),
-            ("waveshaper_asym_default", lambda b: waveshaper(b, drive=0.5, mode="asym")),
-            ("waveshaper_tanh_high_drive", lambda b: waveshaper(b, drive=6.0, mode="tanh")),
-            ("waveshaper_hard_high_drive", lambda b: waveshaper(b, drive=6.0, mode="hard")),
+            (
+                "multiband_saturator_transistor",
+                lambda b: multiband_saturator(b, style="transistor"),
+            ),
+            (
+                "multiband_saturator_fuzz",
+                lambda b: multiband_saturator(b, style="fuzz"),
+            ),
+            (
+                "waveshaper_tanh_default",
+                lambda b: waveshaper(b, drive=0.5, mode="tanh"),
+            ),
+            (
+                "waveshaper_hard_default",
+                lambda b: waveshaper(b, drive=0.5, mode="hard"),
+            ),
+            (
+                "waveshaper_asym_default",
+                lambda b: waveshaper(b, drive=0.5, mode="asym"),
+            ),
+            (
+                "waveshaper_tanh_high_drive",
+                lambda b: waveshaper(b, drive=6.0, mode="tanh"),
+            ),
+            (
+                "waveshaper_hard_high_drive",
+                lambda b: waveshaper(b, drive=6.0, mode="hard"),
+            ),
             ("soft_clipper_default", lambda b: soft_clipper(b)),
             ("soft_clipper_12db", lambda b: soft_clipper(b, drive_db=12.0)),
         ],
@@ -197,7 +271,9 @@ class TestAliasingSuppression:
         # Measure settled steady-state region after echo feedback builds up.
         settled = AudioBuffer(out.data[:, SAMPLE_RATE // 2 :])
         alias_dbc = _total_aliasing_dbc(settled, 5000.0)
-        assert alias_dbc < -70.0, f"tape_delay saturation=1.0: aliasing {alias_dbc:.2f} dBc >= -70.0 dBc"
+        assert alias_dbc < -70.0, (
+            f"tape_delay saturation=1.0: aliasing {alias_dbc:.2f} dBc >= -70.0 dBc"
+        )
 
 
 class TestSubBassPhaseAlignmentAndDCBlock:
@@ -214,11 +290,17 @@ class TestSubBassPhaseAlignmentAndDCBlock:
         phase_diff_deg = abs(float(np.angle(p_half / p_full, deg=True)))
         gain_err_db = abs(float(20.0 * np.log10(abs(p_half) / abs(p_full))))
 
-        assert phase_diff_deg < 1.0, f"analog_saturate 20 Hz phase diff {phase_diff_deg:.3f} deg >= 1 deg"
-        assert gain_err_db < 0.1, f"analog_saturate 20 Hz gain error {gain_err_db:.4f} dB >= 0.1 dB"
+        assert phase_diff_deg < 1.0, (
+            f"analog_saturate 20 Hz phase diff {phase_diff_deg:.3f} deg >= 1 deg"
+        )
+        assert gain_err_db < 0.1, (
+            f"analog_saturate 20 Hz gain error {gain_err_db:.4f} dB >= 0.1 dB"
+        )
 
     @pytest.mark.parametrize("warmth", [0.5, -0.5])
-    def test_console_strip_20hz_warmth_blend_phase_and_gain(self, warmth: float) -> None:
+    def test_console_strip_20hz_warmth_blend_phase_and_gain(
+        self, warmth: float
+    ) -> None:
         src = _sine(20.0, 2.0, db_fs=-40.0)
         out_partial = console_strip(src, ratio=1.0, threshold_db=0.0, warmth=warmth)
         out_full = console_strip(src, ratio=1.0, threshold_db=0.0, warmth=1.0)
@@ -268,7 +350,9 @@ class TestSlewInvariance:
 
         slopes: dict[int, float] = {}
         for factor in (1, 2, 4, 8):
-            out = slew_distortion(buf, max_slew=0.05, drive=2.0, mix=1.0, oversample=factor)
+            out = slew_distortion(
+                buf, max_slew=0.05, drive=2.0, mix=1.0, oversample=factor
+            )
             seg = out.data[0, 4096:-4096].astype(np.float64)
             # Measure steady slew-limited ramp slope as median of |diff| * SAMPLE_RATE.
             slopes[factor] = float(np.median(np.abs(np.diff(seg))) * SAMPLE_RATE)
@@ -295,7 +379,9 @@ class TestEdgeTransientsSilenceAndValidation:
 
         # Non-zero-phase sine wave must not produce boundary clicks.
         src = _sine(1000.0, 0.25, db_fs=-3.0, phase=np.pi / 2.0)
-        out_sine = oversampled_process(src.data.astype(np.float64), lambda s: s, oversample=4)
+        out_sine = oversampled_process(
+            src.data.astype(np.float64), lambda s: s, oversample=4
+        )
         assert out_sine.shape == src.data.shape
         edge_err = max(
             float(np.max(np.abs(out_sine[:, :16] - src.data[:, :16]))),
@@ -312,7 +398,9 @@ class TestEdgeTransientsSilenceAndValidation:
             called = True
             return sig
 
-        res = oversampled_process(silent.data.astype(np.float64), _should_not_run, oversample=4)
+        res = oversampled_process(
+            silent.data.astype(np.float64), _should_not_run, oversample=4
+        )
         assert not called
         assert np.all(res == 0.0)
 
@@ -360,17 +448,28 @@ class TestEdgeTransientsSilenceAndValidation:
         padded[:, :burst_len] = burst
         burst_buf = AudioBuffer(padded)
         for name, out in (
-            ("fxchain_distortion", FXChain().distortion(drive_db=18.0).process(burst_buf)),
+            (
+                "fxchain_distortion",
+                FXChain().distortion(drive_db=18.0).process(burst_buf),
+            ),
             ("soft_clipper", soft_clipper(burst_buf, drive_db=12.0)),
             ("waveshaper_asym", waveshaper(burst_buf, drive=1.0, mode="asym")),
             ("slew_distortion", slew_distortion(burst_buf)),
             ("guitar_amp", guitar_amp(burst_buf, model="modern_high_gain")),
-            ("multiband_saturator_transistor", multiband_saturator(burst_buf, style="transistor")),
+            (
+                "multiband_saturator_transistor",
+                multiband_saturator(burst_buf, style="transistor"),
+            ),
             ("multiband_saturator_fuzz", multiband_saturator(burst_buf, style="fuzz")),
-            ("tape_delay", tape_delay(burst_buf, delay_seconds=0.05, feedback=0.3, saturation=1.0)),
+            (
+                "tape_delay",
+                tape_delay(burst_buf, delay_seconds=0.05, feedback=0.3, saturation=1.0),
+            ),
         ):
             tail_dc = abs(float(np.mean(out.data[:, -SAMPLE_RATE // 4 :])))
-            assert tail_dc < 1e-3, f"{name}: post-burst tail DC residue {tail_dc:.6f} >= 1e-3"
+            assert tail_dc < 1e-3, (
+                f"{name}: post-burst tail DC residue {tail_dc:.6f} >= 1e-3"
+            )
 
     def test_short_and_empty_buffers(self) -> None:
         for n in (0, 1, 16):
@@ -421,3 +520,126 @@ class TestEdgeTransientsSilenceAndValidation:
         out = chain_4x.process(src)
         assert out.shape == src.shape
         assert np.all(np.isfinite(out.data))
+
+
+class TestFloat32FramesFirstAndBatchedMultiband:
+    """Tests for float32 frames-major oversampling and 8-channel batched multiband."""
+
+    @pytest.mark.parametrize("factor", [1, 4])
+    def test_frames_first_and_channel_first_equivalence_and_layout(
+        self, factor: int
+    ) -> None:
+        src = _sine(1000.0, 0.25, db_fs=-3.0)
+        seen_cf: list[tuple[tuple[int, ...], np.dtype, bool]] = []
+        seen_ff: list[tuple[tuple[int, ...], np.dtype, bool]] = []
+
+        def _cb_cf(sig: np.ndarray) -> np.ndarray:
+            seen_cf.append((sig.shape, sig.dtype, sig.flags.c_contiguous))
+            return np.tanh(sig * np.float32(2.0))
+
+        def _cb_ff(sig: np.ndarray) -> np.ndarray:
+            seen_ff.append((sig.shape, sig.dtype, sig.flags.c_contiguous))
+            return np.tanh(sig * np.float32(2.0))
+
+        out_cf = oversampled_process(
+            src.data, _cb_cf, oversample=factor, frames_first=False
+        )
+        out_ff = oversampled_process(
+            src.data, _cb_ff, oversample=factor, frames_first=True
+        )
+
+        assert out_cf.dtype == np.float32
+        assert out_ff.dtype == np.float32
+        assert out_cf.flags.c_contiguous
+        assert out_ff.flags.c_contiguous
+        assert out_cf.shape == src.data.shape
+        assert out_ff.shape == src.data.shape
+
+        # Channel-first receives (2, M), frames-first receives (M, 2), both C-contiguous float32.
+        assert len(seen_cf) == 1
+        assert len(seen_ff) == 1
+        assert seen_cf[0][0][0] == 2
+        assert seen_ff[0][0][1] == 2
+        assert seen_cf[0][0] == (seen_ff[0][0][1], seen_ff[0][0][0])
+        assert seen_cf[0][1] == np.float32
+        assert seen_ff[0][1] == np.float32
+        assert seen_cf[0][2] is True
+        assert seen_ff[0][2] is True
+
+        np.testing.assert_allclose(out_ff, out_cf, rtol=1e-6, atol=1e-6)
+
+    @pytest.mark.parametrize("style", ["tube", "tape", "transistor", "fuzz"])
+    @pytest.mark.parametrize("auto_gain", [True, False])
+    def test_batched_multiband_matches_per_band_including_silent_bands(
+        self, style: str, auto_gain: bool
+    ) -> None:
+        rng = np.random.default_rng(123)
+        n = SAMPLE_RATE // 4
+        x = (rng.standard_normal((2, n)) * 0.25).astype(np.float64)
+        bands = _split_lr4(x, (120.0, 800.0, 4000.0))
+        # Explicitly silence one band to verify per-band silence gating in batched mode.
+        bands[1] = np.zeros_like(bands[1])
+
+        batched = _oversampled_saturate_bands(
+            bands,
+            style=style,
+            drive_db=8.0,
+            oversample=4,
+            auto_gain=auto_gain,
+        )
+        per_band = [
+            _oversampled_saturate(
+                band,
+                style=style,
+                drive_db=8.0,
+                oversample=4,
+                auto_gain=auto_gain,
+            )
+            for band in bands
+        ]
+
+        assert len(batched) == len(per_band) == 4
+        assert np.all(batched[1] == 0.0)
+        for idx, (b_out, p_out) in enumerate(zip(batched, per_band, strict=True)):
+            assert b_out.dtype == np.float32
+            np.testing.assert_allclose(
+                b_out,
+                p_out,
+                rtol=1e-5,
+                atol=1e-5,
+                err_msg=f"Mismatch in band {idx} for style={style}, auto_gain={auto_gain}",
+            )
+
+    def test_multiband_saturator_uses_single_8ch_soxr_pair(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rng = np.random.default_rng(7)
+        buf = AudioBuffer(
+            (rng.standard_normal((2, SAMPLE_RATE // 4)) * 0.2).astype(np.float32)
+        )
+        calls: list[tuple[tuple[int, ...], np.dtype, int, int]] = []
+        orig_resample = soxr.resample
+
+        def _spy_resample(
+            arr: np.ndarray, in_rate: int, out_rate: int, *args, **kwargs
+        ) -> np.ndarray:
+            calls.append((arr.shape, arr.dtype, in_rate, out_rate))
+            return orig_resample(arr, in_rate, out_rate, *args, **kwargs)
+
+        monkeypatch.setattr(soxr, "resample", _spy_resample)
+
+        out = multiband_saturator(
+            buf, style="tube", drive_db=6.0, oversample=4, auto_gain=True
+        )
+        assert out.shape == buf.shape
+        assert out.data.dtype == np.float32
+        assert len(calls) == 2
+        # First call: 8-channel float32 upsample; second call: 8-channel float32 downsample.
+        assert calls[0][0][1] == 8
+        assert calls[0][1] == np.float32
+        assert calls[0][2] == SAMPLE_RATE
+        assert calls[0][3] == SAMPLE_RATE * 4
+        assert calls[1][0][1] == 8
+        assert calls[1][1] == np.float32
+        assert calls[1][2] == SAMPLE_RATE * 4
+        assert calls[1][3] == SAMPLE_RATE

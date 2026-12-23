@@ -23,7 +23,9 @@ from vibewhl.theory.groove import GrooveTemplate
 from vibewhl.theory.tuning import TuningSystem
 
 
-def _dominant_freq_hz(buf: AudioBuffer, start_sec: float = 0.05, end_sec: float = 0.45) -> float:
+def _dominant_freq_hz(
+    buf: AudioBuffer, start_sec: float = 0.05, end_sec: float = 0.45
+) -> float:
     s0 = int(start_sec * SAMPLE_RATE)
     s1 = min(buf.num_samples, int(end_sec * SAMPLE_RATE))
     seg = buf.data[0, s0:s1].astype(np.float64)
@@ -312,7 +314,8 @@ def test_custom_instrument_without_tuning_renders_without_type_error(
         instrument=legacy,
         pattern=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0)],
     )
-    bundle = session.render(tmp_path / "out")
+    with pytest.warns(UserWarning, match=r"does not accept 'tuning'"):
+        bundle = session.render(tmp_path / "out")
     assert legacy.called is True
     assert bundle.mix.num_samples == session.total_samples
 
@@ -405,6 +408,128 @@ def test_create_studio_session_forwards_meter_map_and_tuning() -> None:
     assert [
         {"bar": c["bar"], "numerator": c["numerator"], "denominator": c["denominator"]}
         for c in sess.inspect()["meter_map"]["changes"]
-    ] == [
-        {"bar": 0, "numerator": 7, "denominator": 8}
+    ] == [{"bar": 0, "numerator": 7, "denominator": 8}]
+
+
+def test_session_tuning_system_alias_warnings_conflicts_and_property() -> None:
+    ts_ji = TuningSystem.preset("just_intonation")
+    ts_24 = TuningSystem.preset("24-TET")
+
+    with pytest.warns(DeprecationWarning, match="tuning"):
+        sess = Session(bpm=120.0, bars=1.0, tuning_system=ts_ji)
+    assert sess.tuning is ts_ji
+    assert sess.tuning_system is ts_ji
+
+    # Property setter warns and updates canonical tuning field
+    with pytest.warns(DeprecationWarning, match="tuning"):
+        sess.tuning_system = ts_24
+    assert sess.tuning is ts_24
+    assert sess.tuning_system is ts_24
+
+    # Passing the exact same object to both tuning and tuning_system is allowed (with warning)
+    with pytest.warns(DeprecationWarning, match="tuning"):
+        same_sess = Session(bpm=120.0, bars=1.0, tuning=ts_ji, tuning_system=ts_ji)
+    assert same_sess.tuning is ts_ji
+
+    # Passing distinct values raises ValueError immediately
+    with (
+        pytest.warns(DeprecationWarning, match="tuning"),
+        pytest.raises(ValueError, match="tuning"),
+    ):
+        Session(bpm=120.0, bars=1.0, tuning=ts_ji, tuning_system=ts_24)
+
+
+def test_session_tuning_and_tuning_system_render_and_preview_audio_parity(
+    tmp_path: Path,
+) -> None:
+    tuning = TuningSystem.preset("24-TET")
+    sine_cycle = np.sin(
+        2.0 * np.pi * np.arange(2048, dtype=np.float32) / 2048.0
+    ).astype(np.float32)
+    notes = [
+        NoteEvent(pitch=64, start_beat=0.0, duration_beats=2.0, velocity=110),
+        NoteEvent(pitch=66, start_beat=4.0, duration_beats=2.0, velocity=110),
     ]
+
+    def _make_engine() -> WavetableSynth:
+        return WavetableSynth(sine_cycle, attack_s=0.005, release_s=0.02)
+
+    sess_12tet = Session(bpm=120.0, bars=2.0, title="12tet_base")
+    sess_12tet.add_track("tone", instrument=_make_engine(), pattern=notes)
+
+    sess_tuning = Session(bpm=120.0, bars=2.0, tuning=tuning, title="24tet_canonical")
+    sess_tuning.add_track("tone", instrument=_make_engine(), pattern=notes)
+
+    with pytest.warns(DeprecationWarning, match="tuning"):
+        sess_alias = Session(
+            bpm=120.0, bars=2.0, tuning_system=tuning, title="24tet_deprecated"
+        )
+    sess_alias.add_track("tone", instrument=_make_engine(), pattern=notes)
+
+    full_12tet = sess_12tet.render(tmp_path / "full_12tet")
+    full_tuning = sess_tuning.render(tmp_path / "full_tuning")
+    full_alias = sess_alias.render(tmp_path / "full_alias")
+
+    # Full render parity between tuning and tuning_system, and non-zero diff vs 12-TET
+    assert np.allclose(full_alias.mix.data, full_tuning.mix.data, atol=1e-6)
+    assert float(np.max(np.abs(full_tuning.mix.data - full_12tet.mix.data))) > 0.1
+    assert float(np.max(np.abs(full_alias.mix.data - full_12tet.mix.data))) > 0.1
+
+    # Windowed preview (bar 1..2) preserves microtonal tuning for both fields
+    prev_12tet = sess_12tet.render_preview(bars=(1.0, 2.0))
+    prev_tuning = sess_tuning.render_preview(bars=(1.0, 2.0))
+    prev_alias = sess_alias.render_preview(bars=(1.0, 2.0))
+
+    assert np.allclose(prev_alias.audio.data, prev_tuning.audio.data, atol=1e-6)
+    assert float(np.max(np.abs(prev_tuning.audio.data - prev_12tet.audio.data))) > 0.1
+    assert float(np.max(np.abs(prev_alias.audio.data - prev_12tet.audio.data))) > 0.1
+
+    # Windowed preview (unmastered) matches the corresponding bar 1..2 window of the full render stem
+    s0 = sess_tuning.timeline.bars_to_samples(1.0)
+    s1 = sess_tuning.timeline.bars_to_samples(2.0)
+    full_window = full_tuning.stems["tone"].data[:, s0:s1]
+    assert np.allclose(prev_tuning.audio.data, full_window, atol=1e-5)
+    assert np.allclose(prev_alias.audio.data, full_window, atol=1e-5)
+
+    # Dominant frequency in bar 1..2 matches 24-TET pitch 66
+    expected_24tet_hz = tuning.note_to_hz(66)
+    assert abs(_dominant_freq_hz(prev_tuning.audio) - expected_24tet_hz) < 12.0
+    assert abs(_dominant_freq_hz(prev_alias.audio) - expected_24tet_hz) < 12.0
+
+
+def test_session_validate_tuning() -> None:
+    assert Session(bpm=120.0, bars=1.0).validate().ok is True
+    assert (
+        Session(bpm=120.0, bars=1.0, tuning=TuningSystem.preset("24-TET")).validate().ok
+        is True
+    )
+    assert (
+        Session(
+            bpm=120.0,
+            bars=1.0,
+            tuning=lambda midi: 440.0 * (2.0 ** ((midi - 69) / 12.0)),
+        )
+        .validate()
+        .ok
+        is True
+    )
+
+    bad_str = Session(bpm=120.0, bars=1.0, tuning="19-EDO")  # type: ignore[arg-type]
+    report_str = bad_str.validate()
+    assert report_str.ok is False
+    assert any(
+        e.code == "invalid_tuning" and e.location == "tuning" and e.hint
+        for e in report_str.errors
+    )
+
+    with pytest.warns(DeprecationWarning, match="tuning"):
+        bad_alias = Session(bpm=120.0, bars=1.0, tuning_system="19-EDO")
+    report_alias = bad_alias.validate()
+    assert report_alias.ok is False
+    assert any(e.code == "invalid_tuning" for e in report_alias.errors)
+
+    class _NonCallableNoteToHz:
+        note_to_hz = 440.0
+
+    bad_obj = Session(bpm=120.0, bars=1.0, tuning=_NonCallableNoteToHz())  # type: ignore[arg-type]
+    assert bad_obj.validate().ok is False

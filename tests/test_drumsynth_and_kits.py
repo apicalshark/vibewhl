@@ -54,7 +54,9 @@ def test_design_sound_kicker_and_sfxr() -> None:
     custom_kick = design_sound("kick", pitch_start=200.0, pitch_end=45.0, drive=0.4)
     assert custom_kick.peak_dbfs() > -6.0
 
-    kicker = render_kicker(start_freq_hz=180.0, end_freq_hz=42.0, decay_ms=350.0, distortion=0.35)
+    kicker = render_kicker(
+        start_freq_hz=180.0, end_freq_hz=42.0, decay_ms=350.0, distortion=0.35
+    )
     assert kicker.num_samples > 10000
     assert kicker.peak_dbfs() > -6.0
 
@@ -106,31 +108,51 @@ def _worst_alias_dbc(sig: np.ndarray, f0: float, sr: int = SAMPLE_RATE) -> float
 
 def test_drumsynth_polyblep_osc_aliasing_and_edge_cases() -> None:
     n = 32768
+    for f0 in (2500.0, 4013.0):
+        dt = f0 / SAMPLE_RATE
+        phase = 2.0 * np.pi * dt * np.arange(n, dtype=np.float64)
+        # 4x oversampled non-sine waveforms suppress worst aliases well below -50 dBc
+        for wave_type in (1, 2, 3, 4):
+            assert _worst_alias_dbc(_osc_wave(phase, wave_type, dt), f0) < -50.0
+
     f0 = 4013.0
     dt = f0 / SAMPLE_RATE
     phase = 2.0 * np.pi * dt * np.arange(n, dtype=np.float64)
 
-    # PolyBLAMP tri and PolyBLEP saw/square suppress worst aliases well below naive levels
-    # (naive saw ~ -16.6 dBc, naive square ~ -17.6 dBc at 4013 Hz).
-    assert _worst_alias_dbc(_osc_wave(phase, 2, dt), f0) < -40.0
-    assert _worst_alias_dbc(_osc_wave(phase, 3, dt), f0) < -24.0
-    assert _worst_alias_dbc(_osc_wave(phase, 4, dt), f0) < -24.0
-
     # Omitting dt falls back to phase differences with matching suppression
-    for wave_type in (2, 3, 4):
+    for wave_type in (1, 2, 3, 4):
         y_dt = _osc_wave(phase, wave_type, dt)
         y_fallback = _osc_wave(phase, wave_type)
         assert np.allclose(y_dt, y_fallback, atol=1e-10)
 
     # Extreme dt (>= 0.5), zero/negative dt, FM phase modulation, and short arrays stay finite
     fm_phase = phase + 3.0 * np.sin(phase * 1.7)
-    for wave_type in (2, 3, 4):
+    for wave_type in (1, 2, 3, 4):
         assert np.all(np.isfinite(_osc_wave(phase, wave_type, 0.8)))
         assert np.all(np.isfinite(_osc_wave(phase, wave_type, 0.0)))
         assert np.all(np.isfinite(_osc_wave(phase, wave_type, -0.6)))
         assert np.all(np.isfinite(_osc_wave(fm_phase, wave_type)))
         assert _osc_wave(np.array([], dtype=np.float64), wave_type).size == 0
-        assert np.all(np.isfinite(_osc_wave(np.array([0.5], dtype=np.float64), wave_type)))
+        assert np.all(
+            np.isfinite(_osc_wave(np.array([0.5], dtype=np.float64), wave_type))
+        )
+
+
+def test_drumsynth_overtone_2500hz_sawtooth_aliasing_regression(tmp_path: Path) -> None:
+    saw_patch = tmp_path / "overtone_saw_2500hz.ds"
+    saw_patch.write_text(
+        "[General]\nVersion=DrumSynth v2.0\nTuning=0\nStretch=100\nLevel=0\nFilter=0\n"
+        "[Tone]\nOn=0\n"
+        "[Overtones]\nOn=1\nLevel=128\nF1=2500\nF2=2500\nWave1=3\nWave2=0\n"
+        "Method=0\nParam=0\nTrack1=0\nTrack2=0\n"
+        "Envelope1=0,100 44100,100 44101,0\nEnvelope2=0,0 44100,0\n"
+        "[Distortion]\nOn=0\n",
+        encoding="latin-1",
+    )
+    buf = render_drumsynth(saw_patch)
+    mid = buf.data[0, 2000:34768]
+    # 1x 2-point PolyBLEP measured -28.52 dBc at 2500 Hz; 4x OS suppresses below -50 dBc (Check 9)
+    assert _worst_alias_dbc(mid, 2500.0) < -50.0
 
 
 def test_drumsynth_4x_oversampled_drive_and_lofi_preservation(tmp_path: Path) -> None:
@@ -176,7 +198,9 @@ def test_drumsynth_persample_filter_sweep_no_750hz_sideband(tmp_path: Path) -> N
     win = np.hanning(len(seg))
     spec = np.abs(np.fft.rfft(seg * win))
     freqs = np.fft.rfftfreq(len(seg), 1.0 / SAMPLE_RATE)
-    carrier_db = 20.0 * np.log10(max(float(spec[np.argmin(np.abs(freqs - 1000.0))]), 1e-12))
+    carrier_db = 20.0 * np.log10(
+        max(float(spec[np.argmin(np.abs(freqs - 1000.0))]), 1e-12)
+    )
     sb_lo_db = 20.0 * np.log10(
         max(float(np.max(spec[(freqs > 230.0) & (freqs < 270.0)])), 1e-12)
     )
@@ -189,7 +213,10 @@ def test_drumsynth_persample_filter_sweep_no_750hz_sideband(tmp_path: Path) -> N
 
     # High-pass resonant sweep also renders cleanly
     hp_patch = tmp_path / "filter_hp.ds"
-    hp_patch.write_text(lp_patch.read_text(encoding="latin-1").replace("HighPass=0", "HighPass=1"), encoding="latin-1")
+    hp_patch.write_text(
+        lp_patch.read_text(encoding="latin-1").replace("HighPass=0", "HighPass=1"),
+        encoding="latin-1",
+    )
     hp_buf = render_drumsynth(hp_patch)
     assert np.all(np.isfinite(hp_buf.data))
     assert hp_buf.peak_dbfs() > -12.0
