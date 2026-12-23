@@ -346,6 +346,33 @@ class Timeline(BaseModel):
             out[pos] = _eval_pos(b[pos])
         return out
 
+    def bpm_at_beats_array(self, beats: np.ndarray) -> np.ndarray:
+        """Vectorized instantaneous BPM at each beat position (supports ramps and steps)."""
+        b = np.asarray(beats, dtype=np.float64)
+        if not self.tempo_points:
+            return np.full(b.shape, float(self.bpm), dtype=np.float64)
+        if b.size == 0:
+            return np.empty_like(b, dtype=np.float64)
+        beat_knots, bpm_knots, _ = self._get_tempo_cache()
+        bk = np.asarray(beat_knots, dtype=np.float64)
+        bp = np.asarray(bpm_knots, dtype=np.float64)
+
+        slopes = np.zeros(len(bk), dtype=np.float64)
+        if len(bk) > 1:
+            diffs = bk[1:] - bk[:-1]
+            nonzero = diffs > 1e-9
+            slopes[:-1] = np.where(
+                nonzero, (bp[1:] - bp[:-1]) / np.where(nonzero, diffs, 1.0), 0.0
+            )
+
+        idx = np.searchsorted(bk, b, side="right") - 1
+        before = idx < 0
+        safe_idx = np.maximum(idx, 0)
+        res = bp[safe_idx] + (b - bk[safe_idx]) * slopes[safe_idx]
+        if np.any(before):
+            res = np.where(before, float(self.bpm), res)
+        return np.maximum(res, 1e-6)
+
     def seconds_to_beats_array(self, seconds: np.ndarray) -> np.ndarray:
         """Vectorized :meth:`seconds_to_beats` returning ``float64`` musical beats."""
         s = np.asarray(seconds, dtype=np.float64)
