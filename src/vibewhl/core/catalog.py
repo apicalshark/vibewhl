@@ -693,6 +693,11 @@ _EFFECT_TAGS: dict[str, tuple[str, list[str]]] = {
     "tape_delay": ("delay", ["delay", "tape", "echo", "wow", "flutter", "saturation"]),
     "rotary_speaker": ("modulation", ["rotary", "leslie", "doppler", "modulation"]),
     "vibrato": ("modulation", ["vibrato", "pitch", "modulation", "lfo"]),
+    "spectral_denoise": ("restoration", ["restoration", "denoise", "noise-reduction", "spectral"]),
+    "de_hum": ("restoration", ["restoration", "hum", "notch", "mains"]),
+    "de_click": ("restoration", ["restoration", "de-click", "impulse", "vinyl"]),
+    "de_reverb": ("restoration", ["restoration", "de-reverb", "room", "tail"]),
+    "de_plosive": ("restoration", ["restoration", "de-plosive", "vocal", "pop"]),
 }
 
 
@@ -727,6 +732,13 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
         windowed_fx,
     )
     from vibewhl.fx.master import MASTER_LOOKS, MasterLook, master_bus
+    from vibewhl.fx.restoration import (
+        de_click,
+        de_hum,
+        de_plosive,
+        de_reverb,
+        spectral_denoise,
+    )
     from vibewhl.fx.reverb import (
         convolve_reverb,
         generate_ir,
@@ -794,6 +806,11 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
         ("vocoder", "vocal", vocoder, []),
         ("pitch_correct", "vocal", pitch_correct, []),
         ("formant_shift", "vocal", formant_shift, []),
+        ("spectral_denoise", "restoration", spectral_denoise, []),
+        ("de_hum", "restoration", de_hum, []),
+        ("de_click", "restoration", de_click, []),
+        ("de_reverb", "restoration", de_reverb, []),
+        ("de_plosive", "restoration", de_plosive, []),
         ("tape_delay", "delay", tape_delay, []),
         ("rotary_speaker", "modulation", rotary_speaker, []),
         ("vibrato", "modulation", vibrato, []),

@@ -3638,6 +3638,156 @@ class FXChain(StageChainMixin[FXStage]):
             name="formant_shift",
         )
 
+    def spectral_denoise(
+        self,
+        *,
+        noise_profile: AudioBuffer | None = None,
+        reduction_db: float = 12.0,
+        floor_db: float = -24.0,
+        smoothing: float = 0.6,
+        n_fft: int = 2048,
+        hop_length: int = 512,
+        mix: float = 1.0,
+    ) -> FXChain:
+        """STFT Wiener-style broadband spectral denoiser with explicit or automatic noise-floor estimation."""
+        from vibewhl.fx.restoration import spectral_denoise as _spectral_denoise
+
+        red_db = validate_range("reduction_db", reduction_db, min_value=0.0, max_value=48.0, unit="dB")
+        fl_db = validate_range("floor_db", floor_db, min_value=-60.0, max_value=0.0, unit="dB")
+        smooth = validate_range("smoothing", smoothing, min_value=0.0, max_value=0.98)
+        fft_size = validate_int_range("n_fft", n_fft, min_value=256, max_value=16384)
+        hop = validate_int_range("hop_length", hop_length, min_value=32, max_value=fft_size // 2)
+        m = validate_range("mix", mix, min_value=0.0, max_value=1.0)
+        return self.add_stage(
+            lambda b: _spectral_denoise(
+                b,
+                noise_profile=noise_profile,
+                reduction_db=red_db,
+                floor_db=fl_db,
+                smoothing=smooth,
+                n_fft=fft_size,
+                hop_length=hop,
+                mix=m,
+            ),
+            name="spectral_denoise",
+        )
+
+    def de_hum(
+        self,
+        *,
+        base_hz: float = 60.0,
+        harmonics: int = 5,
+        q: float = 35.0,
+        depth_db: float = 24.0,
+        mix: float = 1.0,
+    ) -> FXChain:
+        """Cascaded narrow-Q IIR notch filter bank removing 50/60 Hz mains hum and harmonics."""
+        from vibewhl.fx.restoration import de_hum as _de_hum
+
+        f0 = validate_hz("base_hz", base_hz, min_hz=20.0, max_hz=500.0)
+        n_harm = validate_int_range("harmonics", harmonics, min_value=1, max_value=16)
+        q_val = validate_range("q", q, min_value=2.0, max_value=120.0)
+        depth = validate_range("depth_db", depth_db, min_value=0.0, max_value=60.0, unit="dB")
+        m = validate_range("mix", mix, min_value=0.0, max_value=1.0)
+        return self.add_stage(
+            lambda b: _de_hum(
+                b,
+                base_hz=f0,
+                harmonics=n_harm,
+                q=q_val,
+                depth_db=depth,
+                mix=m,
+            ),
+            name="de_hum",
+        )
+
+    def de_click(
+        self,
+        *,
+        sensitivity: float = 0.5,
+        max_click_ms: float = 2.0,
+        mix: float = 1.0,
+    ) -> FXChain:
+        """Impulse click/pop detector and smooth interpolator preserving musical transients."""
+        from vibewhl.fx.restoration import de_click as _de_click
+
+        sens = validate_range("sensitivity", sensitivity, min_value=0.0, max_value=1.0)
+        max_ms = validate_range("max_click_ms", max_click_ms, min_value=0.1, max_value=20.0, unit="ms")
+        m = validate_range("mix", mix, min_value=0.0, max_value=1.0)
+        return self.add_stage(
+            lambda b: _de_click(
+                b,
+                sensitivity=sens,
+                max_click_ms=max_ms,
+                mix=m,
+            ),
+            name="de_click",
+        )
+
+    def de_reverb(
+        self,
+        *,
+        amount: float = 0.5,
+        decay_ms: float = 250.0,
+        floor_db: float = -18.0,
+        n_fft: int = 2048,
+        hop_length: int = 512,
+        mix: float = 1.0,
+    ) -> FXChain:
+        """STFT late-reverberation suppressor attenuating room decay tails while preserving direct onsets."""
+        from vibewhl.fx.restoration import de_reverb as _de_reverb
+
+        amt = validate_range("amount", amount, min_value=0.0, max_value=1.0)
+        decay = validate_range("decay_ms", decay_ms, min_value=20.0, max_value=2000.0, unit="ms")
+        fl_db = validate_range("floor_db", floor_db, min_value=-48.0, max_value=0.0, unit="dB")
+        fft_size = validate_int_range("n_fft", n_fft, min_value=256, max_value=16384)
+        hop = validate_int_range("hop_length", hop_length, min_value=32, max_value=fft_size // 2)
+        m = validate_range("mix", mix, min_value=0.0, max_value=1.0)
+        return self.add_stage(
+            lambda b: _de_reverb(
+                b,
+                amount=amt,
+                decay_ms=decay,
+                floor_db=fl_db,
+                n_fft=fft_size,
+                hop_length=hop,
+                mix=m,
+            ),
+            name="de_reverb",
+        )
+
+    def de_plosive(
+        self,
+        *,
+        cutoff_hz: float = 120.0,
+        threshold_db: float = -18.0,
+        max_cut_db: float = 12.0,
+        attack_ms: float = 2.0,
+        release_ms: float = 60.0,
+        mix: float = 1.0,
+    ) -> FXChain:
+        """Dynamic low-band plosive tamer attenuating P/B vocal pops while preserving vocal body."""
+        from vibewhl.fx.restoration import de_plosive as _de_plosive
+
+        fc = validate_hz("cutoff_hz", cutoff_hz, min_hz=40.0, max_hz=400.0)
+        thresh = validate_range("threshold_db", threshold_db, min_value=-60.0, max_value=0.0, unit="dB")
+        max_cut = validate_range("max_cut_db", max_cut_db, min_value=0.0, max_value=30.0, unit="dB")
+        att = validate_range("attack_ms", attack_ms, min_value=0.2, max_value=50.0, unit="ms")
+        rel = validate_range("release_ms", release_ms, min_value=5.0, max_value=500.0, unit="ms")
+        m = validate_range("mix", mix, min_value=0.0, max_value=1.0)
+        return self.add_stage(
+            lambda b: _de_plosive(
+                b,
+                cutoff_hz=fc,
+                threshold_db=thresh,
+                max_cut_db=max_cut,
+                attack_ms=att,
+                release_ms=rel,
+                mix=m,
+            ),
+            name="de_plosive",
+        )
+
     def tape_delay(
         self,
         delay_seconds: float = 0.35,
@@ -4817,6 +4967,11 @@ _BUILTIN_STAGE_SPECS: tuple[dict[str, Any], ...] = (
     {'name': 'parallel', 'defaults': {'chains': (), 'weights': None}, 'category': 'routing', 'tags': ('parallel', 'split', 'patcher'), 'description': 'Parallel multi-chain FX container with linear branch weights.'},
     {'name': 'frequency_split', 'defaults': {'crossovers_hz': (200.0, 4000.0), 'bands': (), 'phase': 'minimum', 'taps': 1025}, 'category': 'routing', 'tags': ('multiband', 'crossover', 'split', 'lr4', 'linear-phase'), 'description': 'Multiband frequency-split FX rack with LR4 or linear-phase crossovers.'},
     {'name': 'mid_side', 'defaults': {'mid': None, 'side': None}, 'category': 'routing', 'tags': ('mid-side', 'stereo', 'split'), 'description': 'Mid/Side stereo matrix FX rack with independent mid and side chains.'},
+    {'name': 'spectral_denoise', 'defaults': {'noise_profile': None, 'reduction_db': 12.0, 'floor_db': -24.0, 'smoothing': 0.6, 'n_fft': 2048, 'hop_length': 512, 'mix': 1.0}, 'param_ranges': {'reduction_db': (0.0, 48.0), 'floor_db': (-60.0, 0.0), 'smoothing': (0.0, 0.98), 'n_fft': (256.0, 16384.0), 'hop_length': (32.0, 8192.0), 'mix': (0.0, 1.0)}, 'param_aliases': {'reduction': 'reduction_db', 'floor': 'floor_db', 'smooth': 'smoothing'}, 'category': 'restoration', 'tags': ('restoration', 'denoise', 'noise-reduction', 'spectral'), 'description': 'STFT Wiener-style broadband spectral denoiser with explicit or automatic noise-floor estimation.', 'has_internal_mix': True},
+    {'name': 'de_hum', 'defaults': {'base_hz': 60.0, 'harmonics': 5, 'q': 35.0, 'depth_db': 24.0, 'mix': 1.0}, 'param_ranges': {'base_hz': (20.0, 500.0), 'harmonics': (1.0, 16.0), 'q': (2.0, 120.0), 'depth_db': (0.0, 60.0), 'mix': (0.0, 1.0)}, 'param_aliases': {'freq': 'base_hz', 'freq_hz': 'base_hz', 'depth': 'depth_db'}, 'category': 'restoration', 'tags': ('restoration', 'hum', 'notch', 'mains'), 'description': 'Cascaded narrow-Q IIR notch filter bank removing 50/60 Hz mains hum and harmonics.', 'has_internal_mix': True},
+    {'name': 'de_click', 'defaults': {'sensitivity': 0.5, 'max_click_ms': 2.0, 'mix': 1.0}, 'param_ranges': {'sensitivity': (0.0, 1.0), 'max_click_ms': (0.1, 20.0), 'mix': (0.0, 1.0)}, 'param_aliases': {'max_ms': 'max_click_ms'}, 'category': 'restoration', 'tags': ('restoration', 'de-click', 'impulse', 'vinyl'), 'description': 'Impulse click/pop detector and cubic Hermite interpolator preserving musical transients.', 'has_internal_mix': True},
+    {'name': 'de_reverb', 'defaults': {'amount': 0.5, 'decay_ms': 250.0, 'floor_db': -18.0, 'n_fft': 2048, 'hop_length': 512, 'mix': 1.0}, 'param_ranges': {'amount': (0.0, 1.0), 'decay_ms': (20.0, 2000.0), 'floor_db': (-48.0, 0.0), 'n_fft': (256.0, 16384.0), 'hop_length': (32.0, 8192.0), 'mix': (0.0, 1.0)}, 'param_aliases': {'decay': 'decay_ms', 'floor': 'floor_db'}, 'category': 'restoration', 'tags': ('restoration', 'de-reverb', 'room', 'tail'), 'description': 'STFT late-reverberation suppressor attenuating room decay tails while preserving direct onsets.', 'has_internal_mix': True},
+    {'name': 'de_plosive', 'defaults': {'cutoff_hz': 120.0, 'threshold_db': -18.0, 'max_cut_db': 12.0, 'attack_ms': 2.0, 'release_ms': 60.0, 'mix': 1.0}, 'param_ranges': {'cutoff_hz': (40.0, 400.0), 'threshold_db': (-60.0, 0.0), 'max_cut_db': (0.0, 30.0), 'attack_ms': (0.2, 50.0), 'release_ms': (5.0, 500.0), 'mix': (0.0, 1.0)}, 'param_aliases': {'cutoff': 'cutoff_hz', 'freq': 'cutoff_hz', 'threshold': 'threshold_db', 'max_cut': 'max_cut_db', 'attack': 'attack_ms', 'release': 'release_ms'}, 'category': 'restoration', 'tags': ('restoration', 'de-plosive', 'vocal', 'pop'), 'description': 'Dynamic low-band plosive tamer attenuating P/B vocal pops while preserving vocal body.', 'has_internal_mix': True},
 )
 
 
