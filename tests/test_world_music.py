@@ -861,8 +861,10 @@ class TestSessionAndTrackTuning(unittest.TestCase):
         from vibewhl.core.buffer import AudioBuffer
         from vibewhl.core.session import Session, Track
 
-        with self.assertRaises(TypeError):
-            Session(tuning=12345)  # type: ignore[arg-type]
+        bad_sess = Session(tuning=12345)  # type: ignore[arg-type]
+        report = bad_sess.validate()
+        self.assertFalse(report.ok)
+        self.assertTrue(any(e.code == "invalid_tuning" for e in report.errors))
 
         with self.assertRaises(TypeError):
             Track(name="bad", tuning="not-a-tuning")  # type: ignore[arg-type]
