@@ -201,20 +201,25 @@ def test_effect_catalog_descriptions_ranges_no_duplication_and_subsystems() -> N
     assert set(knob["name"]["choices"]) == set(ec["goal_knob"]["presets"])
 
 
-def test_static_faust_parser_parity_with_dawdreamer_all_presets() -> None:
+_FAUST_PARITY_SHARDS = 8
+
+
+@pytest.mark.parametrize("shard", range(_FAUST_PARITY_SHARDS))
+def test_static_faust_parser_parity_with_dawdreamer_all_presets(shard: int) -> None:
     ic = instrument_catalog()
     synth_pp = ic["Synth"]["preset_parameters"]
     sfx_pp = ic["SFX"]["preset_parameters"]
 
-    assert set(synth_pp) == set(SYNTH_PRESETS)
-    assert set(sfx_pp) == {f"faust_sfx:{p}" for p in SFX_PRESETS}
+    if shard == 0:
+        assert set(synth_pp) == set(SYNTH_PRESETS)
+        assert set(sfx_pp) == {f"faust_sfx:{p}" for p in SFX_PRESETS}
 
-    synth_non_empty = [p for p, params in synth_pp.items() if params]
-    assert len(synth_non_empty) == 74
-    assert sum(len(params) for params in synth_pp.values()) == 117
-    assert sum(len(params) for params in sfx_pp.values()) == 18
+        synth_non_empty = [p for p, params in synth_pp.items() if params]
+        assert len(synth_non_empty) == 74
+        assert sum(len(params) for params in synth_pp.values()) == 117
+        assert sum(len(params) for params in sfx_pp.values()) == 18
 
-    for preset in sorted(SYNTH_PRESETS):
+    for preset in sorted(SYNTH_PRESETS)[shard::_FAUST_PARITY_SHARDS]:
         compiled = Synth(preset).parameter_specs()
         static = synth_pp[preset]
         assert set(static) == set(compiled), f"Synth preset '{preset}' keys mismatch"
@@ -224,7 +229,7 @@ def test_static_faust_parser_parity_with_dawdreamer_all_presets() -> None:
                     compiled[param_name][field], rel=1e-5, abs=1e-5
                 )
 
-    for preset in sorted(SFX_PRESETS):
+    for preset in sorted(SFX_PRESETS)[shard::_FAUST_PARITY_SHARDS]:
         compiled = SFX.parameter_specs(preset)
         static = sfx_pp[f"faust_sfx:{preset}"]
         assert set(static) == set(compiled), f"SFX preset '{preset}' keys mismatch"

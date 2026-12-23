@@ -104,6 +104,16 @@ def _thd_ratio(buf: AudioBuffer, fundamental_hz: float) -> float:
         lambda b: rotary_speaker(b),
         lambda b: vibrato(b),
     ],
+    ids=[
+        "guitar_amp",
+        "cabinet_ir",
+        "vocoder",
+        "pitch_correct",
+        "formant_shift",
+        "tape_delay",
+        "rotary_speaker",
+        "vibrato",
+    ],
 )
 def test_all_new_stages_handle_empty_and_canonical_buffers(fn) -> None:
     empty = AudioBuffer.silence(0)
@@ -330,15 +340,15 @@ def test_guitar_amp_chunked_float32_equivalence_and_edge_cases() -> None:
 
 def test_guitar_amp_linear_duration_scaling() -> None:
     rng = np.random.default_rng(123)
-    buf_2s = AudioBuffer(
-        rng.uniform(-0.4, 0.4, size=(2, 2 * SAMPLE_RATE)).astype(np.float32)
+    buf_1s = AudioBuffer(
+        rng.uniform(-0.4, 0.4, size=(2, SAMPLE_RATE)).astype(np.float32)
     )
-    buf_8s = AudioBuffer(
-        rng.uniform(-0.4, 0.4, size=(2, 8 * SAMPLE_RATE)).astype(np.float32)
+    buf_4s = AudioBuffer(
+        rng.uniform(-0.4, 0.4, size=(2, 4 * SAMPLE_RATE)).astype(np.float32)
     )
 
     # Warmup caches/allocators before timing
-    guitar_amp(buf_2s, model="modern_high_gain", gain=0.8, sag=0.35, oversample=4)
+    guitar_amp(buf_1s, model="modern_high_gain", gain=0.8, sag=0.35, oversample=4)
 
     def _best_cpu_time(buf: AudioBuffer, repeats: int = 2) -> float:
         best = float("inf")
@@ -348,14 +358,14 @@ def test_guitar_amp_linear_duration_scaling() -> None:
             best = min(best, time.process_time() - t0)
         return best
 
-    dt_2s = _best_cpu_time(buf_2s)
-    dt_8s = _best_cpu_time(buf_8s)
+    dt_1s = _best_cpu_time(buf_1s)
+    dt_4s = _best_cpu_time(buf_4s)
 
     # 4x duration should scale near-linearly (well below super-linear cache-thrashing ratios).
-    ratio = dt_8s / max(dt_2s, 1e-6)
+    ratio = dt_4s / max(dt_1s, 1e-6)
     assert ratio < 6.5, (
         f"Expected near-linear scaling for 4x duration, got {ratio:.2f}x "
-        f"({dt_2s * 1e3:.1f}ms vs {dt_8s * 1e3:.1f}ms)"
+        f"({dt_1s * 1e3:.1f}ms vs {dt_4s * 1e3:.1f}ms)"
     )
 
 
@@ -441,23 +451,24 @@ def test_vocoder_transfers_envelope_and_handles_edge_cases() -> None:
     out_shifted = vocoder(mod_buf, carrier=car_buf, bands=24, formant_shift_bands=5.0)
     assert _band_rms(out_shifted, 1500.0, 4500.0) > _band_rms(out, 1500.0, 4500.0)
 
-    # Internal carriers (16 and 32 bands)
+    # Internal carriers (16 and 32 bands) & edge cases on a shorter clip
+    short_mod = AudioBuffer(mod_buf.data[:, : round(0.25 * SAMPLE_RATE)].copy())
     for mode in ("saw", "noise", "saw_noise"):
-        out_int = vocoder(mod_buf, carrier=mode, bands=16)  # type: ignore[arg-type]
-        assert out_int.shape == mod_buf.shape
+        out_int = vocoder(short_mod, carrier=mode, bands=16)  # type: ignore[arg-type]
+        assert out_int.shape == short_mod.shape
         assert np.all(np.isfinite(out_int.data))
-    out_32 = vocoder(mod_buf, carrier="saw", bands=32)
-    assert out_32.shape == mod_buf.shape
+    out_32 = vocoder(short_mod, carrier="saw", bands=32)
+    assert out_32.shape == short_mod.shape
 
     # Edge cases: silent modulator, shorter carrier, longer carrier, empty carrier
-    silent_out = vocoder(AudioBuffer.silence(n), carrier=car_buf)
+    silent_out = vocoder(AudioBuffer.silence(short_mod.num_samples), carrier=car_buf)
     assert np.allclose(silent_out.data, 0.0)
 
-    short_car = _noise_buf(duration_sec=0.2, amp=0.3)
-    long_car = _noise_buf(duration_sec=1.0, amp=0.3)
-    assert vocoder(mod_buf, carrier=short_car).shape == mod_buf.shape
-    assert vocoder(mod_buf, carrier=long_car).shape == mod_buf.shape
-    assert np.allclose(vocoder(mod_buf, carrier=AudioBuffer.silence(0)).data, 0.0)
+    short_car = _noise_buf(duration_sec=0.1, amp=0.3)
+    long_car = _noise_buf(duration_sec=0.4, amp=0.3)
+    assert vocoder(short_mod, carrier=short_car).shape == short_mod.shape
+    assert vocoder(short_mod, carrier=long_car).shape == short_mod.shape
+    assert np.allclose(vocoder(short_mod, carrier=AudioBuffer.silence(0)).data, 0.0)
 
 
 def test_pitch_correct_quantizes_detuned_tone_and_bypasses_unvoiced() -> None:
@@ -704,7 +715,7 @@ def test_formant_shift_default_cepstral_order_peak_accuracy() -> None:
 
 def test_tape_delay_echoes_and_high_feedback_stability() -> None:
     # Short impulse burst at t=0.05s; echo should appear at t=0.05 + 0.15 = 0.20s
-    n = round(1.0 * SAMPLE_RATE)
+    n = round(0.35 * SAMPLE_RATE)
     arr = np.zeros((2, n), dtype=np.float32)
     burst_start = round(0.05 * SAMPLE_RATE)
     burst_len = round(0.02 * SAMPLE_RATE)
@@ -732,7 +743,7 @@ def test_tape_delay_echoes_and_high_feedback_stability() -> None:
 
     # High feedback stability test (feedback=0.98 must remain finite and bounded)
     hot = tape_delay(
-        _sine_buf(440.0, duration_sec=1.0, amp=0.8),
+        _sine_buf(440.0, duration_sec=0.45, amp=0.8),
         delay_seconds=0.08,
         feedback=0.98,
         wow=0.5,

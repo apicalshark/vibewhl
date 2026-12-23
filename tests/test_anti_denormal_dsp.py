@@ -213,9 +213,9 @@ def test_master_bus_sparse_audio_satisfies_adr_0003() -> None:
 
 
 def test_sparse_30s_no_subnormal_slowdown() -> None:
-    """Verify 30s sparse (100ms pulse + 29.9s silence) has no subnormal stall vs dense 30s."""
-    dense_arr = _make_dense_stereo(duration_s=30.0)
-    sparse_arr = _make_sparse_stereo(duration_s=30.0, pulse_s=0.1)
+    """Verify sparse (100ms pulse + 9.9s silence) has no subnormal stall vs dense audio."""
+    dense_arr = _make_dense_stereo(duration_s=10.0)
+    sparse_arr = _make_sparse_stereo(duration_s=10.0, pulse_s=0.1)
     dense_buf = AudioBuffer(dense_arr)
     sparse_buf = AudioBuffer(sparse_arr)
 

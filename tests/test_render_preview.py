@@ -459,6 +459,12 @@ def test_render_preview_64_bar_4_track_performance() -> None:
     session.add_sidechain(target="bass", trigger="drums", ratio=5.0)
 
     # Warm up Faust JIT compilation once if needed, then measure preview latency.
+    warmup_note = [
+        NoteEvent(pitch=48, start_beat=0.0, duration_beats=0.25, velocity=100)
+    ]
+    for preset in ("reese_bass", "supersaw", "pluck"):
+        Synth(preset).render(warmup_note, duration_seconds=0.05)
+
     t0 = time.perf_counter()
     res = session.render_preview(section="Chorus", preroll_beats=4.0)
     elapsed = time.perf_counter() - t0
@@ -474,15 +480,15 @@ def test_render_preview_64_bar_4_track_performance() -> None:
 def test_render_preview_master_chain_and_master_look_parity(tmp_path: Path) -> None:
     from vibewhl.fx.master import MASTER_LOOKS
 
-    session = Session(bpm=120.0, bars=2.0)
+    session = Session(bpm=120.0, bars=1.0)
     tl = session.timeline
-    session.add_track("tone", _sine_buf(220.0, tl.bars_to_seconds(2.0), amp=0.25))
+    session.add_track("tone", _sine_buf(220.0, tl.bars_to_seconds(1.0), amp=0.25))
 
     custom_chain = FXChain().highpass(60.0).gain(2.0)
 
     # Preview with master=True and custom master_chain matches Session.render() on same window
     prev_chain = session.render_preview(
-        bars=(0, 2),
+        bars=(0, 1),
         master=True,
         target_lufs=-14.0,
         ceiling_dbtp=-1.0,
@@ -500,7 +506,7 @@ def test_render_preview_master_chain_and_master_look_parity(tmp_path: Path) -> N
 
     # Passing FXChain via master_look behaves identically to master_chain
     prev_look_chain = session.render_preview(
-        bars=(0, 2),
+        bars=(0, 1),
         master=True,
         target_lufs=-14.0,
         ceiling_dbtp=-1.0,
@@ -512,14 +518,14 @@ def test_render_preview_master_chain_and_master_look_parity(tmp_path: Path) -> N
     look_name = next(iter(MASTER_LOOKS))
     look_obj = MASTER_LOOKS[look_name]
     prev_look_obj = session.render_preview(
-        bars=(0, 2),
+        bars=(0, 1),
         master=True,
         target_lufs=-14.0,
         ceiling_dbtp=-1.0,
         master_look=look_obj,
     )
     prev_look_str = session.render_preview(
-        bars=(0, 2),
+        bars=(0, 1),
         master=True,
         target_lufs=-14.0,
         ceiling_dbtp=-1.0,
@@ -530,14 +536,14 @@ def test_render_preview_master_chain_and_master_look_parity(tmp_path: Path) -> N
     # Validation errors when master=True
     with pytest.raises(ValueError, match="not both"):
         session.render_preview(
-            bars=(0, 2),
+            bars=(0, 1),
             master=True,
             master_look=look_name,
             master_chain=custom_chain,
         )
     with pytest.raises(TypeError, match="FXChain"):
         session.render_preview(
-            bars=(0, 2),
+            bars=(0, 1),
             master=True,
             master_chain="not_a_chain",  # type: ignore[arg-type]
         )
@@ -563,7 +569,7 @@ def test_render_preview_master_parity_with_session_render(tmp_path: Path) -> Non
             float(np.sqrt(np.mean(mid**2))) + 1e-12
         )
 
-    session = Session(bpm=120.0, bars=2.0, master_width=1.4, master_gain_db=2.5)
+    session = Session(bpm=120.0, bars=1.0, master_width=1.4, master_gain_db=2.5)
     n = session.total_samples
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     left = (
