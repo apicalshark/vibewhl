@@ -31,10 +31,10 @@ from pedalboard import (
 )
 
 import vibewhl as v
-from vibewhl.analysis import analyze_audio
 from vibewhl.assets import get_starter_sfz
+from vibewhl.core.analysis import analyze_audio
 from vibewhl.core.automation import AutomationPoint
-from vibewhl.foley import render_foley
+from vibewhl.instruments.foley import render_foley
 from vibewhl.fx.effects import automated_filter, future_bass_wobble, lomm
 from vibewhl.fx.master import MasterLook
 from vibewhl.fx.reverb import shimmer_reverb

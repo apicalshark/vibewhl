@@ -11,6 +11,7 @@ from typing import Any, Literal, Self
 
 import numpy as np
 import pedalboard.io as pb_io
+import soxr
 
 from vibewhl.core.buffer import CHANNELS, SAMPLE_RATE, AudioBuffer, validate_m4a_export
 from vibewhl.core.export import ExportFormat
@@ -63,6 +64,7 @@ class AudioStreamReader:
         *,
         target_sample_rate: int = SAMPLE_RATE,
         resampling_quality: Any | None = None,
+        allow_ffmpeg: bool = False,
     ) -> None:
         if (
             isinstance(target_sample_rate, bool)
@@ -78,6 +80,7 @@ class AudioStreamReader:
             raise FileNotFoundError(f"Audio file not found: {self._path}")
 
         self._target_sample_rate = int(target_sample_rate)
+        self._allow_ffmpeg = bool(allow_ffmpeg)
         self._frames_read: int = 0
         self._closed: bool = False
         self._eof: bool = False
@@ -124,12 +127,19 @@ class AudioStreamReader:
             raise
 
     def _open_ffmpeg_pipe(self) -> None:
+        if not self._allow_ffmpeg:
+            raise RuntimeError(
+                f"Cannot decode {self._path.name!r} natively with Pedalboard; optional host "
+                "'ffmpeg' fallback is disabled by default (ADR 0012). Pass allow_ffmpeg=True "
+                "to opt into host ffmpeg decoding, or use a native format "
+                "(WAV, FLAC, AIFF, OGG, MP3)."
+            )
         ffmpeg_bin = shutil.which("ffmpeg")
         if ffmpeg_bin is None:
             raise RuntimeError(
-                "ffmpeg executable not found on PATH; required to decode .m4a/.aac audio "
-                "on this platform. Install ffmpeg (e.g., 'apt install ffmpeg' or "
-                "'brew install ffmpeg')."
+                "Optional host 'ffmpeg' executable not found on PATH; required only for opt-in "
+                ".m4a/.aac decoding on this platform. Ensure 'ffmpeg' is installed and available "
+                "on PATH, or use a native format (WAV, FLAC, AIFF, OGG, MP3)."
             )
         cmd = [
             ffmpeg_bin,
@@ -360,6 +370,9 @@ class AudioStreamWriter:
         self._backend: Literal["pedalboard", "ffmpeg"] = "pedalboard"
         self._file: Any | None = None
         self._proc: subprocess.Popen[bytes] | None = None
+        self._resampler: soxr.ResampleStream | None = None
+        self._resampler_in_rate: int | None = None
+        self._input_mode: Literal["buffer", "array"] | None = None
 
         fmt = (
             ExportFormat.parse(format)
@@ -442,13 +455,66 @@ class AudioStreamWriter:
     def closed(self) -> bool:
         return self._closed
 
+    def _write_frames(self, arr: np.ndarray) -> int:
+        n = int(arr.shape[1])
+        if n == 0:
+            return 0
+        arr = np.ascontiguousarray(arr, dtype=np.float32)
+        if self._backend == "pedalboard":
+            assert self._file is not None
+            self._file.write(arr)
+        else:
+            assert self._proc is not None and self._proc.stdin is not None
+            pcm = np.ascontiguousarray(arr.T, dtype="<f4").tobytes()
+            self._proc.stdin.write(pcm)
+        self._frames_written += n
+        return n
+
     def write(self, audio: AudioBuffer | np.ndarray) -> int:
-        """Write an ``AudioBuffer`` or channel-first ``(C, N)`` float32 array chunk."""
+        """Write an ``AudioBuffer`` or channel-first ``(C, N)`` float32 array chunk.
+
+        When an ``AudioBuffer`` has ``sample_rate != self.sample_rate``, chunks are
+        resampled in constant memory via a stateful ``soxr.ResampleStream`` (``VHQ``)
+        and trailing frames are flushed on :meth:`close`.
+        """
         if self._closed:
             raise ValueError("I/O operation on closed AudioStreamWriter")
+        needs_resample = False
+        in_rate = self._sample_rate
         if isinstance(audio, AudioBuffer):
+            in_rate = int(audio.sample_rate)
+            needs_resample = in_rate != self._sample_rate
+            if needs_resample:
+                if self._input_mode == "array":
+                    raise ValueError(
+                        "Cannot mix AudioBuffer inputs requiring resampling with raw "
+                        "np.ndarray writes on the same AudioStreamWriter instance."
+                    )
+                if (
+                    self._resampler_in_rate is not None
+                    and self._resampler_in_rate != in_rate
+                ):
+                    raise ValueError(
+                        f"Cannot change AudioBuffer sample_rate mid-stream "
+                        f"({self._resampler_in_rate} Hz -> {in_rate} Hz)."
+                    )
+                self._input_mode = "buffer"
+            else:
+                if self._resampler is not None:
+                    raise ValueError(
+                        f"Cannot change AudioBuffer sample_rate mid-stream "
+                        f"({self._resampler_in_rate} Hz -> {in_rate} Hz)."
+                    )
+                if self._input_mode is None:
+                    self._input_mode = "buffer"
             arr = audio.data
         else:
+            if self._resampler is not None:
+                raise ValueError(
+                    "Cannot mix raw np.ndarray writes with resampled AudioBuffer "
+                    "writes on the same AudioStreamWriter instance."
+                )
+            self._input_mode = "array"
             arr = np.asarray(audio, dtype=np.float32)
             if arr.ndim == 1:
                 arr = arr[np.newaxis, :]
@@ -463,20 +529,30 @@ class AudioStreamWriter:
                     f"Expected {self._num_channels} channel(s), got {arr.shape[0]}"
                 )
 
-        n = int(arr.shape[1])
-        if n == 0:
+        if int(arr.shape[1]) == 0:
             return 0
 
-        arr = np.ascontiguousarray(arr, dtype=np.float32)
-        if self._backend == "pedalboard":
-            assert self._file is not None
-            self._file.write(arr)
-        else:
-            assert self._proc is not None and self._proc.stdin is not None
-            pcm = np.ascontiguousarray(arr.T, dtype="<f4").tobytes()
-            self._proc.stdin.write(pcm)
-        self._frames_written += n
-        return n
+        if needs_resample:
+            if self._resampler is None:
+                self._resampler = soxr.ResampleStream(
+                    in_rate,
+                    self._sample_rate,
+                    self._num_channels,
+                    dtype="float32",
+                    quality="VHQ",
+                )
+                self._resampler_in_rate = in_rate
+            frames_ch = np.ascontiguousarray(arr.T, dtype=np.float32)
+            resampled = self._resampler.resample_chunk(frames_ch, last=False)
+            if resampled.ndim == 1:
+                resampled = resampled[:, np.newaxis]
+            if resampled.shape[0] == 0:
+                return 0
+            return self._write_frames(
+                np.ascontiguousarray(resampled.T, dtype=np.float32)
+            )
+
+        return self._write_frames(arr)
 
     def flush(self) -> None:
         if self._closed:
@@ -487,28 +563,43 @@ class AudioStreamWriter:
             self._proc.stdin.flush()
 
     def close(self) -> None:
-        """Flush and close the underlying output stream."""
+        """Flush any resampler state and close the underlying output stream."""
         if self._closed:
             return
-        self._closed = True
-        if self._file is not None:
-            f = self._file
-            self._file = None
-            f.close()
-        if self._proc is not None:
-            proc = self._proc
-            self._proc = None
-            if proc.stdin is not None:
-                with contextlib.suppress(Exception):
-                    proc.stdin.close()
-            stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
-            if proc.stderr is not None:
-                with contextlib.suppress(Exception):
-                    proc.stderr.close()
-            rc = proc.wait()
-            if rc != 0:
-                err = stderr_bytes.decode("utf-8", errors="replace").strip()
-                raise RuntimeError(f"ffmpeg .m4a encoding failed (exit {rc}): {err}")
+        try:
+            if self._resampler is not None:
+                resampler = self._resampler
+                self._resampler = None
+                tail = resampler.resample_chunk(
+                    np.empty((0, self._num_channels), dtype=np.float32),
+                    last=True,
+                )
+                if tail.ndim == 1:
+                    tail = tail[:, np.newaxis]
+                if tail.shape[0] > 0:
+                    self._write_frames(np.ascontiguousarray(tail.T, dtype=np.float32))
+        finally:
+            self._closed = True
+            if self._file is not None:
+                f = self._file
+                self._file = None
+                f.close()
+            if self._proc is not None:
+                proc = self._proc
+                self._proc = None
+                if proc.stdin is not None:
+                    with contextlib.suppress(Exception):
+                        proc.stdin.close()
+                stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
+                if proc.stderr is not None:
+                    with contextlib.suppress(Exception):
+                        proc.stderr.close()
+                rc = proc.wait()
+                if rc != 0:
+                    err = stderr_bytes.decode("utf-8", errors="replace").strip()
+                    raise RuntimeError(
+                        f"ffmpeg .m4a encoding failed (exit {rc}): {err}"
+                    )
 
     def __enter__(self) -> Self:
         return self
@@ -521,9 +612,14 @@ def read_audio_file(
     path: str | Path,
     *,
     chunk_frames: int = SAMPLE_RATE,
+    allow_ffmpeg: bool = False,
 ) -> AudioBuffer:
     """Decode any supported audio file into a canonical 48 kHz stereo ``AudioBuffer``."""
-    with AudioStreamReader(path, target_sample_rate=SAMPLE_RATE) as reader:
+    with AudioStreamReader(
+        path,
+        target_sample_rate=SAMPLE_RATE,
+        allow_ffmpeg=allow_ffmpeg,
+    ) as reader:
         return reader.read_all(chunk_frames=chunk_frames)
 
 

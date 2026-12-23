@@ -6,7 +6,7 @@ trigger: always_on
 
 1. Enforce canonical `AudioBuffer` (`(2, N)`, `float32`, `48000` Hz) across all internal APIs.
 2. Zero external VST3/AU/DLL, zero GUI/X11, zero system package managers, zero text-to-audio diffusion models. All commands run via `uv run ...`.
-3. Import `dawdreamer` before `librosa`/`numba` to prevent LLVM `SIGSEGV` on Linux.
+3. On Linux, `vibewhl/__init__.py` installs `_DawdreamerLLVMImportGuard` so `dawdreamer` is pre-imported before `librosa`/`numba`/`llvmlite` to prevent LLVM `SIGSEGV`; still import `vibewhl` (or `dawdreamer`) before `librosa`/`numba` in standalone scripts.
 4. Use `pedalboard.BrickwallLimiter(..., true_peak=True)` (never `pedalboard.Limiter`) for mastering ceilings, verified with 8× `soxr` `VHQ` oversampled true-peak measurement and `±0.15 LU` loudness tolerance.
 5. Keep domain terms aligned with `GLOSSARY.md` and architectural rationale recorded in `docs/adr/`.
 6. Run `uv run pytest` and `uv run ruff check src tests` after every vertical slice.

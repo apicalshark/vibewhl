@@ -4,6 +4,9 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
+from vibewhl.assembly._session_freeze import (
+    track_freeze_fingerprint,
+)
 from vibewhl.assembly._session_models import (
     ModulationRoute,
     SendRoute,
@@ -22,9 +25,6 @@ from vibewhl.core.automation import (
 from vibewhl.core.buffer import (
     CHANNELS,
     AudioBuffer,
-)
-from vibewhl.core.freeze import (
-    track_freeze_fingerprint,
 )
 from vibewhl.core.playlist import (
     AutomationClip,

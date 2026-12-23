@@ -14,7 +14,7 @@ Build **`vibewhl`**, a self-contained, pure-Python headless Digital Audio Workst
    - **Vendored `py-meltysynth`** (`sinshu/py-meltysynth`, MIT — NOT on PyPI) as the default pure-Python SoundFont2 `.sf2` engine, with explicit opt-in `--extra fluidsynth` (`pyfluidsynth>=1.4.0`, `backend="fluidsynth"`) C-speed acceleration per ADR 0012.
 3. **Zero Text-to-Audio Diffusion:** Never use text-to-audio diffusion APIs. Every sound must be deterministically synthesized via Faust DSP or SF2/SFZ/sample playback.
 4. **Standardized Memory Buffer (`AudioBuffer`):** Every internal audio module MUST operate at **48,000 Hz**, **`float32`**, stereo NumPy arrays of shape **`(2, num_samples)`**. Resample (via `soxr`) and upmix mono buffers at module boundaries; transpose via explicit helpers when calling `(N, 2)` libraries (`soundfile`, `pyloudnorm`, `soxr`).
-5. **LLVM Import Safety:** `vibewhl/__init__.py` MUST import `dawdreamer` before any module that imports `librosa` or `numba` to avoid LLVM symbol-clash `SIGSEGV` on Linux.
+5. **LLVM Import Safety:** `vibewhl/__init__.py` MUST install `_DawdreamerLLVMImportGuard` (`_install_llvm_import_guard()`) at package import time so `dawdreamer` is automatically loaded before any `librosa`, `numba`, or `llvmlite` import to avoid LLVM symbol-clash `SIGSEGV` on Linux without eager startup cost.
 6. **Render Output (`Render Bundle`):** Every `Session.render()` call outputs:
    - `mix.wav` (mastered stereo **Mix**)
    - `stems/*.wav` (isolated **Stems** per **Track**)
@@ -46,66 +46,122 @@ vibewhl/
 │   └── skills/vibe-producer/SKILL.md
 ├── pyproject.toml
 ├── src/vibewhl/
-│   ├── __init__.py                 # Imports dawdreamer first; exports Session, Synth, SoundFont, SFX, FXChain, Playlist, Pattern, Section
+│   ├── __init__.py                 # Installs `_DawdreamerLLVMImportGuard`; exports Session, Synth, SoundFont, SFX, FXChain, Playlist, Pattern, Section, audio_to_midi, extract_groove_from_audio
 │   ├── cli.py                      # `vibewhl doctor`, `vibewhl init`, `vibewhl render`, `vibewhl preview`, `vibewhl fetch-assets`, `vibewhl banks`, `vibewhl genres`, `vibewhl fetch-genre`, `vibewhl sounds`, `vibewhl catalog`, `vibewhl analyze`, `vibewhl export-dawproject`, `vibewhl import-dawproject`
-│   ├── analysis.py                 # Canonical `vibewhl.analysis` facade (`AudioAnalyzer`, `analyze_audio`, `compare_reports`)
-│   ├── genres.py                   # Canonical `vibewhl.genres` facade (`GENRE_PALETTES`, `configure_genre_console`, genre generators)
-│   ├── foley.py                    # Canonical `vibewhl.foley` procedural foley & transition generators
+│   ├── cli_preview.py              # CLI preview rendering helpers for `vibewhl preview`
+│   ├── cli_templates.py            # Offline starter `Session` templates for `vibewhl init`
+│   ├── analysis.py                 # Deprecated v0.3.x compatibility shim -> `vibewhl.core` (ADR 0011)
+│   ├── genres.py                   # Deprecated v0.3.x compatibility shim -> `vibewhl.instruments` / `vibewhl.core` / `vibewhl.fx` / `vibewhl.theory` (ADR 0011)
+│   ├── foley.py                    # Deprecated v0.3.x compatibility shim -> `vibewhl.instruments` (ADR 0011)
 │   ├── assets.py                   # 4-step `get_assets_dir()` (`assets_dir` -> `VIBEWHL_ASSETS_DIR` -> existing `./soundbanks/` -> `platformdirs`, never `~/.cache/`) + 21 starter SFZ, 4 SF2, 69 SFZ banks
 │   ├── theory/                     # Layer 0: pure music theory, meter, tuning, groove, and note events (never imports `core`)
 │   │   ├── events.py               # Canonical `NoteEvent` & `NoteExpression` leaf primitives
 │   │   ├── meter.py                # Canonical `MeterMap`, `MeterChange`, `PolymeterOverlay`
 │   │   ├── harmony.py              # Pitch parsing, scales, chords, Roman numerals, voice leading
 │   │   ├── groove.py               # Groove templates, humanization, strumming, arpeggiation, rhythm patterns
-│   │   └── tuning.py               # 12-TET, Scala `.scl`/`.kbm`, maqam, raga, pelog/slendro tuning systems
-│   ├── core/                       # Layer 1: audio buffer, timeline, patterns, playlist, leaf DSP/params, preset schemas, analysis, export
+│   │   ├── tuning.py               # 12-TET, Scala `.scl`/`.kbm`, maqam, raga, pelog/slendro tuning systems
+│   │   └── _suggestions.py         # Leaf fuzzy-match error suggestion formatter
+│   ├── core/                       # Layer 1: audio buffer, timeline, patterns, playlist, streaming I/O, freeze, warp, score I/O, transcription, analysis, export
 │   │   ├── buffer.py               # AudioBuffer validating (2, N) float32 @ 48000 Hz + resampling/channel helpers
 │   │   ├── dsp.py                  # Shared leaf DSP/metering helpers (RBJ time-varying biquads, true-peak dBTP, LUFS, time-stretch)
 │   │   ├── params.py               # Shared leaf parameter metadata (`Param`, `ParameterSpec`)
 │   │   ├── timeline.py             # BPM, bars/beats <-> exact sample index conversion, `Timeline`, `CCEvent`, `PitchBendEvent`
+│   │   ├── automation.py           # Breakpoint `AutomationLane`, `AutomationPoint`, volume/pan/width curves
+│   │   ├── modulation.py           # `LFO`, `ADSRModulator`, `EnvelopeFollower`, `StepModulator`, `MacroKnob`, `ModulationGraph`
 │   │   ├── midi_fx.py              # `MidiFXChain` non-destructive MIDI FX processing
+│   │   ├── midi_io.py              # Standard MIDI File (SMF) Type-1 import/export preserving CC, pitch bend, tempo/meter
 │   │   ├── pattern.py              # Reusable `Pattern` note/CC/pitch-bend containers and pure value transforms
-│   │   ├── playlist.py             # Hybrid `Playlist`, `PatternClip`/`AudioClip`, `Section` lane, and `ChordLane`
+│   │   ├── playlist.py             # Hybrid `Playlist`, `PatternClip`/`AudioClip`/`AutomationClip`, `Section` lane, and `ChordLane`
 │   │   ├── presets.py              # Pure Pydantic preset schemas (`Preset`, `FXStageSpec`, `NoteSpec`, `CCSpec`, `PitchBendSpec`)
-│   │   └── analysis.py             # Deterministic `AudioAnalyzer` / `analyze_audio()` / `compare_reports()` metering for `vibewhl analyze`
+│   │   ├── analysis.py             # Deterministic `AudioAnalyzer` / `analyze_audio()` / `compare_reports()` metering for `vibewhl analyze`
+│   │   ├── musical_analysis.py     # Native librosa musical analysis (`analyze_musical`, `detect_tempo`, `detect_key`, `detect_onsets`)
+│   │   ├── transcription.py        # Canonical `audio_to_midi()` (melody/drums/harmony) and `extract_groove_from_audio()`
+│   │   ├── stream.py               # Constant-memory `AudioStreamReader` / `AudioStreamWriter` (`soxr.ResampleStream`, opt-in `allow_ffmpeg=False`)
+│   │   ├── freeze.py               # Deterministic Track Freeze serialization primitives & content-addressed disk cache (`FREEZE_CACHE_VERSION = 2`)
+│   │   ├── warp.py                 # Elastic audio `WarpMarker`, `apply_warp_markers`, `time_stretch_buffer`, `pitch_shift_buffer`
+│   │   ├── score_io.py             # Pure-Python MusicXML & ABC notation import/export (`ScoreData`, `import_score`, `export_score`)
+│   │   ├── interchange.py          # Structured `InterchangeReport` & `InterchangeIssue` fidelity diagnostics
+│   │   ├── export.py               # Unified multi-format `ExportConfig`, `ExportFormat`, `ExportMetadata`, `read_audio_metadata`
+│   │   ├── dither.py               # Deterministic TPDF & noise-shaped quantization dithering (`DitherMode`, `apply_dither`)
+│   │   ├── playback.py             # Optional local OS CLI / `sounddevice` auditioning (`play_audio`) with headless fallback
+│   │   ├── sms_synth.py            # Sinusoidal + Stochastic Spectral Modeling Synthesis (`SMSModel`, `analyze_sms`, `synthesize_sms`)
+│   │   ├── reverse_engineer.py     # Reference timbre analysis & candidate processor chain estimation (`reverse_engineer_mix`)
+│   │   ├── faust_util.py           # Shared Faust DSP compilation utilities
+│   │   ├── routing_types.py        # Shared `SendRoute` & `_normalize_sends` leaf types
+│   │   ├── validation.py           # `ValidationReport` & `ValidationIssue` schemas
+│   │   ├── _hooks.py               # Typed `Protocol` dependency-inversion hook registries for Layer 1
+│   │   ├── _biquad.py              # Shared RBJ biquad coefficient & filter internals
+│   │   ├── _chain_protocol.py      # Structural protocol for FX chain metadata
+│   │   ├── _dag.py                 # Cycle-detecting topological sort for mixer/modulation DAGs
+│   │   ├── _denormal.py            # Subnormal flush & anti-denormal safety helpers
+│   │   ├── _m4a.py                 # Optional host ffmpeg M4A encoding/validation helpers (ADR 0012)
+│   │   ├── _suggestions.py         # Core fuzzy-match suggestion formatter
+│   │   └── {session,dawproject,catalog,registry,workflow}.py  # Deprecated v0.3.x compatibility shims -> `vibewhl.assembly`
 │   ├── instruments/                # Layer 2: playable synthesis and sample engines
 │   │   ├── _vendor/meltysynth.py   # Vendored sinshu/py-meltysynth (MIT; excluded from boundary/lint checks)
+│   │   ├── protocol.py             # `InstrumentProtocol`, `ExpressiveInstrumentMixin`, `ParameterSpec`
+│   │   ├── rack.py                 # Multi-layer `InstrumentRack`, `RackLayer`, `MacroBinding`
+│   │   ├── studio.py               # `StudioBundle` unified soundbank & starter-patch loader
 │   │   ├── soundfont.py            # SF2 engine (vendored `py-meltysynth` default + opt-in `--extra fluidsynth` backend)
+│   │   ├── sfz.py                  # Pure-Python multi-sample `.sfz` parser & renderer (`SFZInstrument`, `SFZRegion`)
+│   │   ├── sampler.py              # `SampleInstrument`, `MultiZoneSampler`, `BeatSlicer`, `time_stretch`, `reverse_buffer`
+│   │   ├── sample_library.py       # Bundled sample & wavetable index (`load_sample`, `resolve_sample`, `list_samples`)
 │   │   ├── drum_kit.py             # `DrumKit` + 35 procedural `DRUM_PRESETS`
-│   │   ├── genres.py               # 8 curated `GENRE_PALETTES` (re-exported canonically via `vibewhl.genres` / `vibewhl genres`)
+│   │   ├── drumsynth.py            # Pure-Python `.ds` DrumSynth patch renderer (`render_drumsynth`)
+│   │   ├── foley.py                # Procedural foley & transition generators (`FOLEY_PRESETS`, `render_foley`)
+│   │   ├── genres.py               # 8 curated `GENRE_PALETTES` (canonical export via `vibewhl.instruments` / `vibewhl genres`)
 │   │   ├── parameterized_synths.py # `SubtractiveSynth`, `FMSynth`, `DrawbarOrgan`
 │   │   ├── granular.py             # `GranularSynth`
+│   │   ├── wavetable.py            # Bandlimited mipmap `WavetableSynth`
 │   │   ├── faust_synths.py         # 86 Faust synths (`SYNTH_PRESETS`: `supersaw`, `reese_bass`, `fm_bell`, `pluck`, `acid_303`, etc.; browse via `vibewhl sounds` / `vibewhl catalog`)
-│   │   └── faust_sfx.py            # 8 Faust SFX: riser, downlifter, sub_drop, impact, laser, wind, vinyl_crackle, shimmer
-│   ├── fx/                         # Layer 2: studio effects, routing, mastering, and FX preset builders
+│   │   ├── faust_world.py          # World physical-modeling & modal Faust presets (`WORLD_SYNTH_PRESETS`)
+│   │   ├── faust_sfx.py            # 8 Faust SFX: riser, downlifter, sub_drop, impact, laser, wind, vinyl_crackle, shimmer
+│   │   └── {_faust_stereo,_sample_index,_tuning}.py  # Internal stereo Faust, sample index, and tuning helpers
+│   ├── fx/                         # Layer 2: studio effects, restoration, routing, mastering, and FX preset builders
 │   │   ├── chain.py                # Chainable Pedalboard wrapper + Faust split-band de-esser (132 cataloged FX stages)
 │   │   ├── routing.py              # DawDreamer DAG sidechain ducking, parallel saturation, dynamic vocal pocket
 │   │   ├── master.py               # Iterative pyloudnorm LUFS (`±0.15 LU`) + BrickwallLimiter(true_peak=True) + 8x soxr VHQ dBTP verify + 10 `MASTER_LOOKS`
-│   │   └── presets.py              # Lossless `FXChain` <-> `Preset` serialization and allowlisted builders
+│   │   ├── restoration.py          # Spectral & time-domain audio restoration (`de_hum`, `de_click`, `de_plosive`, `spectral_denoise`, `de_reverb`)
+│   │   ├── effects.py              # Time-varying & creative DSP effects (`multiband_compressor`, `dynamic_eq`, `tape_delay`, `trance_gate`, etc.)
+│   │   ├── modular.py              # `MidSideFX`, `FrequencySplitFX`, `track_utility`, `mid_side_eq`, `multiband_imager`, `haas_delay`
+│   │   ├── reverb.py               # True-stereo `convolve_reverb`, `generate_ir`, `shimmer_reverb`, `supermassive_reverb`, `ping_pong_delay`
+│   │   ├── dynamics.py             # `optical_leveler` LA-2A-inspired dynamics processor
+│   │   ├── saturation.py           # `multiband_saturator` harmonic saturation
+│   │   ├── console.py              # `console_strip` channel-strip emulation
+│   │   ├── amp_cab.py              # `guitar_amp`, `cabinet_ir`, `AMP_MODELS`, `CABINET_PRESETS`
+│   │   ├── vocal_dsp.py            # `pitch_correct`, `formant_shift`, `vocoder`
+│   │   ├── studio_chains.py        # `goal_knob`, `get_track_chain`, `TRACK_CHAIN_PRESETS`, `de_harsh_eq`, `ducked_dark_echo`, `transient_shaper`
+│   │   ├── oversample.py           # `oversampled_process` reflection-padded `soxr` oversampling wrapper
+│   │   ├── presets.py              # Lossless `FXChain` <-> `Preset` serialization and allowlisted builders
+│   │   ├── validation.py           # FX parameter & stage validation helpers
+│   │   ├── racks.py                # Deprecated v0.3.x compatibility shim -> `vibewhl.fx.modular`
+│   │   └── {_builders,_builders_core,_builders_creative,_builders_extra,_builders_studio,_builders_temporal,_chain_typing,_descriptors,_descriptor_specs_a,_descriptor_specs_b,_descriptor_specs_c,_master_dsp,_pedalboard,_processing,_stage,_stage_meta,_stage_ops,_studio_dsp}.py  # Internal FXChain stage descriptors, builders, and mastering DSP leaves
 │   └── assembly/                   # Layer 3: multi-backend orchestration, discovery catalogs, registry, workflow, and `.dawproject` interchange
 │       ├── session.py              # Session (`trim_db`/`fader_db`, `replace_track`, `remove_track`, `Session.validate()`, `Session.inspect()`, `Session.inspect_text()`, `list_targets()`), Track, Bus -> Render Bundle
 │       ├── dawproject.py           # Pure-Python `.dawproject` v1.0 XML/ZIP import and export
 │       ├── catalog.py              # `instrument_catalog()` (20 instruments) & `effect_catalog()` (132 FX stages)
 │       ├── registry.py             # `InstrumentRegistry` & `get_instrument_registry()`
 │       ├── presets.py              # Multi-instrument `build_instrument_from_preset()` and preset assembly helpers
-│       └── workflow.py             # `create_studio_session()` 4-bus + 2-aux studio console template
+│       ├── workflow.py             # `create_studio_session()` 4-bus + 2-aux studio console template
+│       ├── _hooks.py               # Typed hook storage breaking `assembly.session` <-> `assembly.dawproject` cycle
+│       └── _session_{buses,export,freeze,inspect,inspect_views,mix_graph,mod_routes,models,modulation,preview,preview_window,render,routing,targets,tracks,typing,validation}.py  # Modular Session mixin decomposition (17 mixins)
 └── tests/
     ├── test_core_fx.py
     ├── test_instruments.py
-    └── test_import_boundaries.py   # Automated AST DAG & circular-import boundary enforcement
+    └── test_import_boundaries.py   # Automated AST DAG, dynamic-import & circular-import boundary enforcement
 ```
 
 ### Layer Dependency DAG (ADR 0010)
 All non-vendored modules under `src/vibewhl/` MUST strictly follow the acyclic dependency hierarchy:
 
 ```text
-theory (0) -> core (1) -> fx / instruments / assets (2) -> assembly (3) -> cli / root (4)
+theory (0) -> core (1) -> fx / instruments / assets (2; instruments -> fx allowed) -> assembly (3) -> cli / root (4)
 ```
 
-- **Downward-only runtime imports:** Higher layers may import lower layers; lower layers MUST NOT import higher layers (top-level or function-body). `if TYPE_CHECKING:` blocks and `src/vibewhl/instruments/_vendor/` are excluded.
+- **Downward-only runtime imports:** Higher layers may import lower layers; lower layers MUST NOT import higher layers (static or dynamic `importlib.import_module`/`__import__`/`sys.modules`; only the 6 deprecated `v0.3.x` `core -> assembly` shims are allowlisted). `if TYPE_CHECKING:` blocks and `src/vibewhl/instruments/_vendor/` are excluded.
 - **Zero runtime circular SCCs:** No circular dependency cycles across any non-vendored modules.
 - **Peer Layer 2 isolation:** `instruments` MUST NOT import private (`_`-prefixed) helpers from `fx`, and `fx` MUST NOT import `instruments`. Shared DSP and metering helpers belong in `vibewhl.core.dsp`.
-- **CI enforcement:** `uv run pytest tests/test_import_boundaries.py` verifies all boundary rules on every pull request.
+- **CI enforcement:** Both `PYTHONPATH=src uv run --no-sync lint-imports` (configured in `pyproject.toml`) and `uv run pytest tests/test_import_boundaries.py tests/test_architecture_contracts.py` verify all static and dynamic boundary rules on every pull request.
 
 ---
 

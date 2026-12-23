@@ -1896,9 +1896,9 @@ def compare_to_reference(
         target_kind: Literal["wav", "genre"] = "wav"
     else:
         assert genre is not None
-        from vibewhl.core._hooks import load_attr
+        from vibewhl.core._hooks import get_genre_palette_resolver
 
-        get_genre_palette = load_attr("vibewhl.instruments.genres", "get_genre_palette")
+        get_genre_palette = get_genre_palette_resolver()
         pal = get_genre_palette(genre)
         target_label = f"genre:{pal.name}"
         target_kind = "genre"

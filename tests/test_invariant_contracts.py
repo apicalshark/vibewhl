@@ -22,6 +22,8 @@ import tomllib
 from pathlib import Path
 
 from vibewhl.assembly.catalog import effect_catalog, instrument_catalog
+from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.stream import AudioStreamReader, read_audio_file
 from vibewhl.fx.master import MASTER_LOOKS, master_bus, measure_true_peak_dbtp
 from vibewhl.instruments.faust_synths import SYNTH_PRESETS
 from vibewhl.instruments.soundfont import SoundFont
@@ -306,3 +308,118 @@ def test_catalog_counts_and_roadmap_consistency() -> None:
         "Shipped Phase 6 interchange items in TODO.md must be checked [x]"
     )
     assert phase6_text.count("- [x]") >= 3
+
+
+def test_ffmpeg_opt_in_default_and_no_package_manager_strings() -> None:
+    """FFmpeg fallback must default to keyword-only allow_ffmpeg=False with no apt/brew strings."""
+    for fn, label in (
+        (AudioStreamReader.__init__, "AudioStreamReader.__init__"),
+        (read_audio_file, "read_audio_file"),
+        (AudioBuffer.load_wav, "AudioBuffer.load_wav"),
+    ):
+        sig = inspect.signature(fn)
+        assert "allow_ffmpeg" in sig.parameters, (
+            f"{label} missing allow_ffmpeg parameter"
+        )
+        param = sig.parameters["allow_ffmpeg"]
+        assert param.kind is inspect.Parameter.KEYWORD_ONLY, (
+            f"{label} allow_ffmpeg must be keyword-only"
+        )
+        assert param.default is False, f"{label} allow_ffmpeg must default to False"
+
+    src_root = REPO_ROOT / "src" / "vibewhl"
+    forbidden_re = re.compile(r"\b(?:apt(?:-get)?|brew)\s+install\b", re.IGNORECASE)
+    violations: list[str] = []
+    for py_file in sorted(src_root.rglob("*.py")):
+        if "_vendor" in py_file.parts:
+            continue
+        text = py_file.read_text(encoding="utf-8")
+        for match in forbidden_re.finditer(text):
+            line_no = text.count("\n", 0, match.start()) + 1
+            violations.append(
+                f"{py_file.relative_to(REPO_ROOT)}:L{line_no}: {match.group(0)!r}"
+            )
+    assert not violations, (
+        "System package manager install string(s) found under src/vibewhl/:\n"
+        + "\n".join(violations)
+    )
+
+
+def _node_emits_deprecation_warning(node: ast.AST) -> bool:
+    """Return True if an AST subtree references DeprecationWarning."""
+    return any(
+        isinstance(child, ast.Name) and child.id == "DeprecationWarning"
+        for child in ast.walk(node)
+    )
+
+
+def _is_module_level_deprecation_shim(tree: ast.Module) -> bool:
+    """Return True if a module emits a DeprecationWarning at module level or in __getattr__."""
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ClassDef):
+            continue
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if stmt.name == "__getattr__" and _node_emits_deprecation_warning(stmt):
+                return True
+            continue
+        if _node_emits_deprecation_warning(stmt):
+            return True
+    return False
+
+
+_LEGACY_COMPAT_SHIMS = frozenset(
+    {
+        "src/vibewhl/core/catalog.py",
+        "src/vibewhl/core/dawproject.py",
+        "src/vibewhl/core/meter.py",
+        "src/vibewhl/core/registry.py",
+        "src/vibewhl/core/session.py",
+        "src/vibewhl/core/workflow.py",
+    }
+)
+
+
+def test_no_duplicate_public_functions_within_same_package() -> None:
+    """Public sibling modules in the same package must not define duplicate top-level functions."""
+    src_root = REPO_ROOT / "src" / "vibewhl"
+    package_defs: dict[Path, dict[str, list[str]]] = {}
+
+    for py_file in sorted(src_root.rglob("*.py")):
+        if py_file.name.startswith("_") or "_vendor" in py_file.parts:
+            continue
+        rel_path = py_file.relative_to(REPO_ROOT).as_posix()
+        if rel_path in _LEGACY_COMPAT_SHIMS:
+            continue
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        if _is_module_level_deprecation_shim(tree):
+            continue
+
+        seen_in_file: set[str] = set()
+        pkg_dir = py_file.parent
+        for stmt in tree.body:
+            if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if stmt.name.startswith("_") or stmt.name in seen_in_file:
+                continue
+            # Explicit deprecation wrapper functions (e.g. core/musical_analysis.py:audio_to_midi)
+            # are allowed to delegate to a canonical sibling.
+            if _node_emits_deprecation_warning(stmt):
+                continue
+            seen_in_file.add(stmt.name)
+            package_defs.setdefault(pkg_dir, {}).setdefault(stmt.name, []).append(
+                rel_path
+            )
+
+    duplicates: list[str] = []
+    for pkg_dir, fn_map in sorted(package_defs.items()):
+        pkg_rel = pkg_dir.relative_to(REPO_ROOT).as_posix()
+        for fn_name, files in sorted(fn_map.items()):
+            if len(files) > 1:
+                duplicates.append(
+                    f"{pkg_rel}: duplicate public function '{fn_name}' in {files}"
+                )
+
+    assert not duplicates, (
+        "Duplicate public top-level functions found across sibling modules:\n"
+        + "\n".join(duplicates)
+    )

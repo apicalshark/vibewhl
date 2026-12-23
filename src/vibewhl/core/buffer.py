@@ -384,6 +384,7 @@ class AudioBuffer:
         path: str | Path,
         *,
         max_samples: int | None = None,
+        allow_ffmpeg: bool = False,
     ) -> AudioBuffer:
         """Read an audio file (WAV, FLAC, MP3, OGG, AIFF, or M4A) into a canonical AudioBuffer.
 
@@ -391,35 +392,38 @@ class AudioBuffer:
         before decoding and streams frames in bounded chunks so compressed or
         malformed files cannot exceed ``max_samples`` frames at canonical
         ``SAMPLE_RATE`` (48 kHz).
+
+        Pass ``allow_ffmpeg=True`` to opt into host ``ffmpeg`` decoding for
+        ``.m4a``/``.aac`` files on platforms without native Pedalboard support
+        (disabled by default per ADR 0012).
         """
         p = Path(path)
         path_str = str(p)
         if max_samples is None:
             if p.suffix.lower() in {".m4a", ".aac", ".mp4"}:
-                from vibewhl.core._hooks import load_attr
+                from vibewhl.core._hooks import get_stream_reader_handlers
 
-                audio_stream_reader = load_attr(
-                    "vibewhl.core.stream", "AudioStreamReader"
+                stream_read_all, _ = get_stream_reader_handlers()
+                return stream_read_all(
+                    p,
+                    target_sample_rate=SAMPLE_RATE,
+                    allow_ffmpeg=allow_ffmpeg,
                 )
-                with audio_stream_reader(p, target_sample_rate=SAMPLE_RATE) as reader:
-                    return reader.read_all()
             try:
                 frames_ch, sr = sf.read(path_str, dtype="float32", always_2d=True)
                 return cls.from_frames_channels(frames_ch, sample_rate=int(sr))
             except sf.LibsndfileError as sf_exc:
                 if not p.is_file():
                     raise
-                from vibewhl.core._hooks import load_attr
+                from vibewhl.core._hooks import get_stream_reader_handlers
 
-                audio_stream_reader = load_attr(
-                    "vibewhl.core.stream", "AudioStreamReader"
-                )
-                is_m4a_or_aac = load_attr("vibewhl.core.stream", "_is_m4a_or_aac_file")
+                stream_read_all, is_m4a_or_aac = get_stream_reader_handlers()
                 try:
-                    with audio_stream_reader(
-                        p, target_sample_rate=SAMPLE_RATE
-                    ) as reader:
-                        return reader.read_all()
+                    return stream_read_all(
+                        p,
+                        target_sample_rate=SAMPLE_RATE,
+                        allow_ffmpeg=allow_ffmpeg,
+                    )
                 except ValueError:
                     if not is_m4a_or_aac(p):
                         raise sf_exc from None
@@ -563,11 +567,9 @@ class AudioBuffer:
         ``pedalboard``, and ``soxr`` without requiring external binaries.
         M4A (AAC) remains optional via ``ffmpeg``.
         """
-        from vibewhl.core._hooks import load_attr
+        from vibewhl.core._hooks import get_export_handler
 
-        export_unset = load_attr("vibewhl.core.export", "_UNSET")
-        export_buffer = load_attr("vibewhl.core.export", "export_buffer")
-
+        export_buffer = get_export_handler()
         return export_buffer(
             self,
             path,
@@ -577,7 +579,7 @@ class AudioBuffer:
             quality=quality,
             bitrate=bitrate,
             dither=dither,
-            dither_seed=export_unset if dither_seed is _UNSET else dither_seed,
+            dither_seed=dither_seed,
             clip_guard=clip_guard,
             m4a_codec=m4a_codec,
             m4a_max_peak_dbfs=m4a_max_peak_dbfs,

@@ -1,31 +1,47 @@
-"""Track freeze state, deterministic source fingerprinting, and atomic disk stem cache."""
+"""Track freeze state, deterministic value serialization, and atomic disk stem cache.
+
+Layer 1 (`vibewhl.core`) owns the canonical deterministic serializer, asset content
+hashing, and atomic float32 WAV + JSON sidecar cache I/O without coupling upward to
+``vibewhl.assembly.session``.
+"""
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
+import inspect
 import json
 import os
 import re
 import stat
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
 import numpy as np
 import soundfile as sf
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 
-if TYPE_CHECKING:
-    from vibewhl.assembly.session import Session, Track
-
 FreezeMode = Literal["source_only", "pre_fader"]
 VALID_FREEZE_MODES: tuple[FreezeMode, ...] = ("source_only", "pre_fader")
-FREEZE_CACHE_VERSION = 1
+FREEZE_CACHE_VERSION = 2
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_FILE_HASH_CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming chunks
+_IGNORED_COUNTER_NAMES: frozenset[str] = frozenset(
+    {
+        "calls",
+        "count",
+        "render_count",
+        "call_count",
+        "render_calls",
+        "invocations",
+    }
+)
 
 
 @dataclass
@@ -69,6 +85,34 @@ def _hash_json(payload: Any) -> str:
     return _hash_bytes(encoded)
 
 
+def _hash_file_content(
+    path: Path,
+    *,
+    chunk_size: int = _FILE_HASH_CHUNK_BYTES,
+) -> dict[str, Any]:
+    """Compute a streaming SHA-256 content hash and byte size for ``path``."""
+    hasher = hashlib.sha256()
+    total_bytes = 0
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            total_bytes += len(chunk)
+    return {
+        "size": total_bytes,
+        "sha256": hasher.hexdigest(),
+    }
+
+
+def _serialize_path(path: Path) -> dict[str, Any]:
+    """Serialize a filesystem ``Path`` with streaming content SHA-256 + size when readable."""
+    if path.exists() and path.is_file():
+        return {"path": str(path), **_hash_file_content(path)}
+    return {"path": str(path)}
+
+
 def _hash_audio_buffer(buf: AudioBuffer | None) -> dict[str, Any] | None:
     if buf is None:
         return None
@@ -80,11 +124,33 @@ def _hash_audio_buffer(buf: AudioBuffer | None) -> dict[str, Any] | None:
     }
 
 
+def _is_ignored_field_name(name: str) -> bool:
+    return (
+        name.startswith("_")
+        or name in _IGNORED_COUNTER_NAMES
+        or name.endswith(("_count", "_calls", "_invocations"))
+    )
+
+
+def _qualified_type_name(value: Any) -> str:
+    cls = type(value)
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
 def _serialize_value(value: Any, *, _depth: int = 0) -> Any:
+    """Deterministically serialize an arbitrary Python/DSP value for freeze hashing.
+
+    Inspects dataclass fields and public ``__dict__`` attributes before falling back
+    to ``callable(value)`` so callable stateful objects such as ``LFO`` and
+    ``MacroKnob`` include all parameters. Never falls back to ``repr(value)`` so
+    heap addresses (``0x...``) can never leak into fingerprints.
+    """
     if _depth > 6:
-        return repr(value)
+        return {"type": _qualified_type_name(value), "truncated": True}
     if value is None or isinstance(value, (bool, int, str)):
         return value
+    if isinstance(value, np.bool_):
+        return bool(value)
     if isinstance(value, (float, np.floating)):
         fval = float(value)
         if not np.isfinite(fval):
@@ -92,8 +158,10 @@ def _serialize_value(value: Any, *, _depth: int = 0) -> Any:
         return round(fval, 9)
     if isinstance(value, np.integer):
         return int(value)
+    if isinstance(value, Enum):
+        return f"{_qualified_type_name(value)}.{value.name}"
     if isinstance(value, Path):
-        return str(value)
+        return _serialize_path(value)
     if isinstance(value, AudioBuffer):
         return _hash_audio_buffer(value)
     if isinstance(value, np.ndarray):
@@ -115,6 +183,55 @@ def _serialize_value(value: Any, *, _depth: int = 0) -> Any:
             [_serialize_value(v, _depth=_depth + 1) for v in value],
             key=lambda item: json.dumps(item, sort_keys=True),
         )
+
+    # Inspect dataclass instances before callable() so callable dataclasses (e.g. LFO)
+    # include all public parameters rather than collapsing to their class name.
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        dc_fields: dict[str, Any] = {}
+        for f in sorted(dataclasses.fields(value), key=lambda item: item.name):
+            if _is_ignored_field_name(f.name):
+                continue
+            dc_fields[f.name] = _serialize_value(
+                getattr(value, f.name), _depth=_depth + 1
+            )
+        # Also include any additional public __dict__ attributes not declared as fields.
+        raw_dict = getattr(value, "__dict__", None)
+        if isinstance(raw_dict, Mapping):
+            for k in sorted(raw_dict, key=str):
+                ks = str(k)
+                if ks in dc_fields or _is_ignored_field_name(ks):
+                    continue
+                v = raw_dict[k]
+                if callable(v) and not hasattr(v, "__dict__"):
+                    continue
+                dc_fields[ks] = _serialize_value(v, _depth=_depth + 1)
+        return {
+            "type": _qualified_type_name(value),
+            "fields": dc_fields,
+        }
+
+    # Inspect non-function/non-class instances with __dict__ before callable() so
+    # callable stateful objects (e.g. MacroKnob) serialize all public fields.
+    if (
+        not isinstance(value, type)
+        and not inspect.isroutine(value)
+        and isinstance(getattr(value, "__dict__", None), Mapping)
+    ):
+        obj_dict: Mapping[Any, Any] = value.__dict__
+        fields: dict[str, Any] = {}
+        for k in sorted(obj_dict, key=str):
+            ks = str(k)
+            if _is_ignored_field_name(ks):
+                continue
+            v = obj_dict[k]
+            if callable(v) and not hasattr(v, "__dict__"):
+                continue
+            fields[ks] = _serialize_value(v, _depth=_depth + 1)
+        return {
+            "type": _qualified_type_name(value),
+            "fields": fields,
+        }
+
     if callable(value):
         return {
             "callable_module": getattr(value, "__module__", ""),
@@ -122,63 +239,66 @@ def _serialize_value(value: Any, *, _depth: int = 0) -> Any:
                 value, "__qualname__", getattr(value, "__name__", type(value).__name__)
             ),
         }
+
+    # Slotted non-dataclass objects without __dict__: serialize public slot values
+    # deterministically without leaking heap addresses via repr().
+    slot_fields: dict[str, Any] = {}
+    for cls in type(value).__mro__:
+        slots = getattr(cls, "__slots__", ())
+        if isinstance(slots, str):
+            slots = (slots,)
+        for slot in slots:
+            if _is_ignored_field_name(slot) or slot in slot_fields:
+                continue
+            if hasattr(value, slot):
+                slot_fields[slot] = _serialize_value(
+                    getattr(value, slot), _depth=_depth + 1
+                )
     return {
-        "type": f"{type(value).__module__}.{type(value).__qualname__}",
-        "repr": repr(value),
+        "type": _qualified_type_name(value),
+        "fields": dict(sorted(slot_fields.items())),
     }
 
 
-def _serialize_instrument(session: Session, track: Track) -> dict[str, Any] | None:
-    inst = track.instrument
+def serialize_instrument_state(
+    inst: Any,
+    *,
+    details: Any = None,
+) -> dict[str, Any] | None:
+    """Serialize an instrument's public configuration and asset file content hashes."""
     if inst is None:
         return None
-    details: dict[str, Any] = {
+    payload: dict[str, Any] = {
         "module": type(inst).__module__,
         "class": type(inst).__qualname__,
-        "details": session._instrument_details(track),
+        "details": _serialize_value(details),
     }
-    # Capture public scalar/config attributes (e.g. custom or parameterized synths).
     try:
         raw_vars = vars(inst)
     except TypeError:
         raw_vars = {}
-    _ignored_counter_names = {
-        "calls",
-        "count",
-        "render_count",
-        "call_count",
-        "render_calls",
-        "invocations",
-    }
     attrs: dict[str, Any] = {}
     for k, v in sorted(raw_vars.items()):
-        if k.startswith("_"):
-            continue
-        if k in _ignored_counter_names or k.endswith(
-            ("_count", "_calls", "_invocations")
-        ):
+        if _is_ignored_field_name(k):
             continue
         if isinstance(
             v, (bool, int, float, str, Path, np.integer, np.floating, AudioBuffer)
         ) or (isinstance(v, (Mapping, list, tuple)) and len(v) <= 256):
             attrs[k] = _serialize_value(v)
     if attrs:
-        details["attrs"] = attrs
+        payload["attrs"] = attrs
 
     for path_attr in ("sf2_path", "sfz_path", "sample_path", "path"):
         p_val = getattr(inst, path_attr, None)
         if isinstance(p_val, (str, Path)):
             p = Path(p_val)
             if p.exists() and p.is_file():
-                st = p.stat()
-                details[f"{path_attr}_stat"] = {
-                    "size": int(st.st_size),
-                    "mtime_ns": int(st.st_mtime_ns),
-                }
-    return details
+                payload[f"{path_attr}_content"] = _hash_file_content(p)
+    return payload
 
 
-def _serialize_clip(clip: Any) -> dict[str, Any]:
+def serialize_clip(clip: Any) -> dict[str, Any]:
+    """Serialize a ``PatternClip``, ``AudioClip``, or ``AutomationClip`` for freeze hashing."""
     from vibewhl.core.playlist import AudioClip, AutomationClip, PatternClip
 
     base: dict[str, Any] = {
@@ -235,15 +355,40 @@ def _serialize_clip(clip: Any) -> dict[str, Any]:
             }
         )
     elif isinstance(clip, AudioClip):
+        source = getattr(clip, "source", None)
+        if isinstance(source, str) and Path(source).is_file():
+            source_serialized: Any = _serialize_path(Path(source))
+        elif isinstance(source, Path):
+            source_serialized = _serialize_path(source)
+        elif isinstance(source, AudioBuffer):
+            source_serialized = _hash_audio_buffer(source)
+        else:
+            source_serialized = _serialize_value(source)
         base.update(
             {
                 "offset_beats": _serialize_value(getattr(clip, "offset_beats", 0.0)),
                 "gain_db": _serialize_value(getattr(clip, "gain_db", 0.0)),
+                "fade_in_sec": _serialize_value(getattr(clip, "fade_in_sec", 0.0)),
+                "fade_out_sec": _serialize_value(getattr(clip, "fade_out_sec", 0.0)),
                 "fade_in_beats": _serialize_value(getattr(clip, "fade_in_beats", 0.0)),
                 "fade_out_beats": _serialize_value(
                     getattr(clip, "fade_out_beats", 0.0)
                 ),
-                "audio": _hash_audio_buffer(getattr(clip, "audio", None)),
+                "trim_start_sec": _serialize_value(
+                    getattr(clip, "trim_start_sec", 0.0)
+                ),
+                "trim_end_sec": _serialize_value(getattr(clip, "trim_end_sec", None)),
+                "pitch_semitones": _serialize_value(
+                    getattr(clip, "pitch_semitones", 0.0)
+                ),
+                "time_stretch_ratio": _serialize_value(
+                    getattr(clip, "time_stretch_ratio", 1.0)
+                ),
+                "warp_mode": _serialize_value(getattr(clip, "warp_mode", None)),
+                "warp_markers": _serialize_value(getattr(clip, "warp_markers", None)),
+                "reverse": bool(getattr(clip, "reverse", False)),
+                "loop": bool(getattr(clip, "loop", False)),
+                "source": source_serialized,
             }
         )
     elif isinstance(clip, AutomationClip):
@@ -264,16 +409,8 @@ def _serialize_clip(clip: Any) -> dict[str, Any]:
     return base
 
 
-def _serialize_fx_chain(session: Session, chain: Any) -> dict[str, Any] | None:
-    if chain is None:
-        return None
-    return {
-        "stages": session._fx_stage_names(chain),
-        "details": _serialize_value(session._fx_stage_details(chain)),
-    }
-
-
-def _serialize_midi_fx(chain: Any) -> list[dict[str, Any]] | None:
+def serialize_midi_fx(chain: Any) -> list[dict[str, Any]] | None:
+    """Serialize a ``MidiFXChain`` for freeze hashing."""
     if chain is None:
         return None
     stages = getattr(chain, "stages", [])
@@ -287,148 +424,6 @@ def _serialize_midi_fx(chain: Any) -> list[dict[str, Any]] | None:
             }
         )
     return out
-
-
-def timeline_signature(session: Session) -> str:
-    """Compute a deterministic SHA-256 signature of session timeline & tuning state."""
-    tl = session.timeline
-    meter_changes = (
-        [
-            {
-                "bar": int(mc.bar),
-                "numerator": int(mc.numerator),
-                "denominator": int(mc.denominator),
-                "beats_per_bar": _serialize_value(float(mc.beats_per_bar)),
-                "accent_grouping": list(mc.accent_grouping)
-                if mc.accent_grouping is not None
-                else None,
-            }
-            for mc in tl.meter_map.changes
-        ]
-        if tl.meter_map is not None
-        else []
-    )
-    payload = {
-        "version": FREEZE_CACHE_VERSION,
-        "sample_rate": SAMPLE_RATE,
-        "bpm": _serialize_value(session.bpm),
-        "bars": _serialize_value(session.bars),
-        "beats_per_bar": int(session.beats_per_bar),
-        "total_samples": int(session.total_samples),
-        "tempo_points": [
-            [_serialize_value(p[0]), _serialize_value(p[1])]
-            for p in session.tempo_points
-        ],
-        "meter_map": meter_changes,
-        "tuning": _serialize_value(
-            session._tuning_for_inspect(
-                session.tuning if session.tuning is not None else session.tuning_system
-            )
-        ),
-    }
-    return _hash_json(payload)
-
-
-def track_freeze_fingerprint(
-    session: Session,
-    track: Track,
-    mode: FreezeMode,
-) -> str:
-    """Compute a deterministic SHA-256 fingerprint for a track's frozen audio."""
-    from vibewhl.core.playlist import AudioClip, AutomationClip, PatternClip
-
-    clips = session._merged_clips(track)
-    source_clips = [
-        _serialize_clip(c) for c in clips if isinstance(c, (PatternClip, AudioClip))
-    ]
-    uses_chords = bool(track.follow_chords) or any(
-        isinstance(c, PatternClip) and bool(c.follow_chords) for c in clips
-    )
-    chord_lane = (
-        [
-            {
-                "start_beat": _serialize_value(b.start_beat),
-                "duration_beats": _serialize_value(b.duration_beats),
-                "chord": b.chord.symbol if hasattr(b.chord, "symbol") else str(b.chord),
-            }
-            for b in session.playlist.chord_lane.blocks
-        ]
-        if uses_chords
-        else []
-    )
-    muted_sections = [
-        {
-            "start_beat": _serialize_value(s.start_beat),
-            "length_beats": _serialize_value(s.length_beats),
-            "mute": bool(s.mute),
-        }
-        for s in session.playlist.sections.sections
-        if s.mute
-    ]
-
-    # Collect modulation routes relevant to the frozen boundary.
-    relevant_categories = (
-        {"synth"} if mode == "source_only" else {"synth", "trim_db", "gain_db", "fx"}
-    )
-    relevant_mods: list[dict[str, Any]] = []
-    for ctx_kind, ctx_owner, route in session._collect_modulation_entries(
-        session.timeline
-    ):
-        if not route.enabled:
-            continue
-        try:
-            okind, owner, cat, extra = session._resolve_target(
-                route.target,
-                default_owner_kind=ctx_kind,
-                default_owner=ctx_owner,
-            )
-        except ValueError:
-            continue
-        if okind == "track" and owner == track.name and cat in relevant_categories:
-            relevant_mods.append(
-                {
-                    "target": route.target,
-                    "category": cat,
-                    "extra": _serialize_value(extra),
-                    "source": _serialize_value(route.source),
-                    "depth": _serialize_value(route.depth),
-                    "base": _serialize_value(route.base),
-                    "mode": route.mode,
-                    "min_value": _serialize_value(route.min_value),
-                    "max_value": _serialize_value(route.max_value),
-                    "trigger": _serialize_value(route.trigger),
-                    "trigger_tap": route.trigger_tap,
-                }
-            )
-
-    relevant_auto_clips = [
-        _serialize_clip(c) for c in clips if isinstance(c, AutomationClip)
-    ]
-
-    payload: dict[str, Any] = {
-        "version": FREEZE_CACHE_VERSION,
-        "mode": mode,
-        "timeline_signature": timeline_signature(session),
-        "audio": _hash_audio_buffer(track.audio),
-        "offset_samples": int(track.offset_samples),
-        "instrument": _serialize_instrument(session, track),
-        "follow_chords": bool(track.follow_chords),
-        "chord_lane": chord_lane,
-        "muted_sections": muted_sections,
-        "midi_fx": _serialize_midi_fx(track.midi_fx),
-        "clips": source_clips,
-        "modulations": relevant_mods,
-    }
-    if mode == "pre_fader":
-        payload.update(
-            {
-                "trim_db": _serialize_value(track.trim_db),
-                "phase_invert": bool(track.phase_invert),
-                "fx": _serialize_fx_chain(session, track.fx),
-                "automation_clips": relevant_auto_clips,
-            }
-        )
-    return _hash_json(payload)
 
 
 def cache_paths_for(
@@ -569,85 +564,17 @@ def slice_frozen_buffer(
     return AudioBuffer(out)
 
 
-def find_unfrozen_pre_fader_trigger_deps(
-    session: Session,
-    track_name: str,
-) -> list[str]:
-    """Return unfrozen upstream track names referenced by ``track_name``'s pre-fader FX/trim modulations."""
-    unfrozen: list[str] = []
-    seen: set[str] = set()
-    tl = session.timeline
-    for ctx_kind, ctx_owner, route in session._collect_modulation_entries(tl):
-        if not route.enabled or route.trigger is None:
-            continue
-        try:
-            okind, owner, cat, _ = session._resolve_target(
-                route.target,
-                default_owner_kind=ctx_kind,
-                default_owner=ctx_owner,
-            )
-        except ValueError:
-            continue
-        if (
-            okind != "track"
-            or owner != track_name
-            or cat not in ("fx", "trim_db", "gain_db")
-        ):
-            continue
-        kind, val = session._parse_trigger_spec(
-            route.trigger, trigger_tap=route.trigger_tap
-        )
-        if kind in ("pre_fx", "post_fx"):
-            trig_track_name = str(val)
-            if (
-                trig_track_name != track_name
-                and trig_track_name in session.tracks
-                and not session.tracks[trig_track_name].is_frozen
-                and trig_track_name not in seen
-            ):
-                seen.add(trig_track_name)
-                unfrozen.append(trig_track_name)
-    return unfrozen
-
-
-def prune_track_modulations(
-    session: Session,
-    track_name: str,
-    categories: Sequence[str],
-) -> None:
-    """Remove modulation routes targeting ``track_name`` in the given categories."""
-    cat_set = set(categories)
-    tl = session.timeline
-
-    def _keep(
-        routes: list[Any],
-        *,
-        default_owner_kind: str | None = None,
-        default_owner: str | None = None,
-    ) -> list[Any]:
-        kept: list[Any] = []
-        for r in routes:
-            try:
-                okind, owner, cat, _ = session._resolve_target(
-                    r.target,
-                    default_owner_kind=default_owner_kind,
-                    default_owner=default_owner,
-                )
-            except ValueError:
-                kept.append(r)
-                continue
-            if okind == "track" and owner == track_name and cat in cat_set:
-                continue
-            kept.append(r)
-        return kept
-
-    _ = tl  # timeline not required for target resolution
-    session.modulations = _keep(session.modulations)
-    for tname, t in session.tracks.items():
-        t.modulations = _keep(
-            t.modulations, default_owner_kind="track", default_owner=tname
-        )
-    for bname, b in session.buses.items():
-        b.modulations = _keep(
-            b.modulations, default_owner_kind="bus", default_owner=bname
-        )
+__all__ = [
+    "FREEZE_CACHE_VERSION",
+    "VALID_FREEZE_MODES",
+    "FreezeMode",
+    "TrackFreezeState",
+    "cache_paths_for",
+    "load_cached_freeze",
+    "save_cached_freeze",
+    "serialize_clip",
+    "serialize_instrument_state",
+    "serialize_midi_fx",
+    "slice_frozen_buffer",
+    "validate_freeze_mode",
+]

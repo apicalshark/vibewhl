@@ -49,15 +49,12 @@ from vibewhl import (
 )
 from vibewhl.assets import ensure_soundfont
 from vibewhl.core.timeline import sustain_pedal_events
-from vibewhl.foley import (
+from vibewhl.fx.effects import stutter_glitch, trance_gate
+from vibewhl.instruments.drum_kit import synth_hardcore_kick
+from vibewhl.instruments.foley import (
     pitch_up_sweep,
     white_noise_downlifter,
     white_noise_riser,
-)
-from vibewhl.genres import (
-    stutter_glitch,
-    synth_hardcore_kick,
-    trance_gate,
 )
 from vibewhl.instruments.sample_library import load_sample
 

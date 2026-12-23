@@ -22,4 +22,4 @@ Two output and analysis capabilities were added on top of the core `48 kHz` `flo
 ## Consequences
 - Delivery rendering remains decoupled from internal `48 kHz` `float32` mixing: all resampling and quantization dithering happen strictly at the export boundary.
 - Deterministic RNG seeding in `dither.py` preserves bit-reproducible exports across runs.
-- Because `dither.py` and `reverse_engineer.py` use `numba`/`librosa`, they rely on ADR 0005 (`dawdreamer` imported first by `vibewhl/__init__.py`) to avoid Linux LLVM symbol collisions.
+- Because `dither.py` and `reverse_engineer.py` use `numba`/`librosa`, they rely on ADR 0005 (`_DawdreamerLLVMImportGuard` installed by `vibewhl/__init__.py`) to load `dawdreamer` first and avoid Linux LLVM symbol collisions.

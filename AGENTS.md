@@ -8,7 +8,7 @@ Read `GLOSSARY.md`, `SPEC.md`, and `reference/README.md` before designing or mod
 2. **Canonical Buffer Contract:** Every internal module accepts and returns `AudioBuffer` wrapping `np.ndarray` of shape **`(2, N)`**, dtype **`float32`**, sample rate **`48000` Hz**.
    - `pedalboard` and `dawdreamer` use `(2, N)` natively.
    - `soundfile`, `pyloudnorm`, and `soxr` require `(N, 2)` — always transpose via `buf.to_frames_channels()` / `AudioBuffer.from_frames_channels(...)` at module boundaries.
-3. **LLVM Import Order (Linux Crash Prevention):** Always `import dawdreamer` **before** `numba` or `librosa` (which imports `numba`/`llvmlite`) to avoid LLVM symbol-clash `SIGSEGV`. `vibewhl/__init__.py` enforces this at package import time; keep it first.
+3. **LLVM Import Order (Linux Crash Prevention):** Always load `dawdreamer` **before** `numba` or `librosa` (which imports `numba`/`llvmlite`) to avoid LLVM symbol-clash `SIGSEGV`. `vibewhl/__init__.py` installs a lazy `sys.meta_path` import guard (`_DawdreamerLLVMImportGuard`) at package import time that automatically pre-loads `dawdreamer` on the first `numba`/`llvmlite`/`librosa` import without paying LLVM startup cost on lightweight CLI commands; keep `_install_llvm_import_guard()` first.
 4. **Mastering Limiter Rule:** Never use `pedalboard.Limiter` as a mastering ceiling (it applies automatic makeup gain and hard-clips at 0 dBFS). Use `pedalboard.BrickwallLimiter(ceiling_db=..., true_peak=True)` plus `soxr` 8× `VHQ` oversampled ITU-R BS.1770 true-peak verification and a 2-pass/iterative gain loop for `±0.15 LU`.
 5. **SF2 Rendering:** `meltysynth` is NOT on PyPI; use the vendored MIT `sinshu/py-meltysynth` module and pass `array("f", bytes(4 * n))` (never raw `np.ndarray` to `render()`) wrapped zero-copy with `np.frombuffer`.
 6. **Faust DSP Rules:**
@@ -25,13 +25,12 @@ Read `GLOSSARY.md`, `SPEC.md`, and `reference/README.md` before designing or mod
    - Validate and inspect sessions before rendering with `Session.validate()`, `Session.inspect()`, `Session.inspect_text()`, and `Session.list_targets()`.
    - Mutate existing sessions cleanly with `Session.replace_track()` and `Session.remove_track()`.
 8. **Canonical Submodule Imports (Zero Deprecation Warnings):**
-   - Import specialized APIs from their canonical submodules rather than deprecated top-level `vibewhl` re-exports:
-     - `vibewhl.analysis` (`AudioAnalyzer`, `analyze_audio`, `compare_reports`)
-     - `vibewhl.genres` (`GENRE_PALETTES`, `configure_genre_console`, genre helpers)
-     - `vibewhl.foley` (procedural foley & transition generators)
-     - `vibewhl.core.midi_fx` (`MidiFXChain`)
-     - `vibewhl.instruments.parameterized_synths` (`SubtractiveSynth`, `FMSynth`, `DrawbarOrgan`)
-     - `vibewhl.instruments.granular` (`GranularSynth`)
+   - Import specialized APIs from their canonical subpackage facades (ADR 0011) rather than deprecated top-level `vibewhl` re-exports or deprecated facade modules:
+     - `vibewhl.core` (`AudioAnalyzer`, `analyze_audio`, `compare_reports`, `MidiFXChain`, `audio_to_midi`, `extract_groove_from_audio`)
+     - `vibewhl.instruments` (`GENRE_PALETTES`, `get_genre_palette`, `plan_genre_banks`, `ensure_genre_banks`, procedural foley generators, `SubtractiveSynth`, `FMSynth`, `DrawbarOrgan`, `GranularSynth`)
+     - `vibewhl.assembly` (`Session`, `create_studio_session`, `effect_catalog`, `instrument_catalog`, `export_dawproject`, `import_dawproject`)
+     - `vibewhl.fx` (`FXChain`, `master_bus`, `MASTER_LOOKS`, `get_track_chain`, restoration processors)
+     - `vibewhl.theory` (`Key`, `Chord`, `MeterMap`, `TuningSystem`, `GrooveTemplate`, `apply_groove`)
 9. **CLI Execution & Offline Dry-Runs:**
    - Render song scripts with `vibewhl render <script>`, compare/serialize loudness reports with `vibewhl analyze --compare` and `--curve-mode`, and preview asset downloads offline with `--dry-run` on `vibewhl fetch-assets` and `vibewhl fetch-genre`.
 
@@ -54,6 +53,7 @@ Read `GLOSSARY.md`, `SPEC.md`, and `reference/README.md` before designing or mod
 | :--- | :--- | :--- |
 | Lint check | `uv run --no-sync ruff check src tests scripts` | Exit 0 |
 | Format check | `uv run --no-sync ruff format --check src tests scripts` | Exit 0 |
+| Import layer DAG check | `PYTHONPATH=src uv run --no-sync lint-imports` | All 3 contracts kept (Exit 0) |
 | Type check | `uv run --no-sync mypy src/vibewhl` | Exit 0 |
 | Pre-commit hooks | `uv run pre-commit run --all-files` | All hooks pass (Exit 0) |
 | Milestone 1 (Core & FX) | `uv run pytest tests/test_core_fx.py` | Pass (`±0.15 LU`, `<= -1.0 dBTP` at 8× `VHQ`, sidechain ducking) |

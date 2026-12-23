@@ -43,7 +43,7 @@ from vibewhl import (
     note_to_midi,
 )
 from vibewhl.core.timeline import sustain_pedal_events
-from vibewhl.foley import (
+from vibewhl.instruments.foley import (
     boing,
     cartoon_pop,
     clock_tick,
@@ -63,7 +63,7 @@ from vibewhl.foley import (
 from vibewhl.fx.studio_chains import (
     de_harsh_eq,
     ducked_dark_echo,
-    get_channel_chain,
+    get_track_chain,
     goal_knob,
 )
 
@@ -1303,7 +1303,7 @@ def main() -> None:
     )
     session.add_bus(
         "drums_bus",
-        fx=get_channel_chain("tight_kit", bpm=BPM)
+        fx=get_track_chain("tight_kit", bpm=BPM)
         .highpass(90.0)
         .dynamic_eq(freq_hz=4600.0, q=1.5, threshold_db=-24.0, max_cut_db=3.5, ratio=3.0, attack_ms=6.0, release_ms=80.0)
         .automated_filter(mode="bandpass", cutoff_lane=bridge_low_lane, high_cutoff_lane=bridge_high_lane, timeline=tl),
@@ -1312,7 +1312,7 @@ def main() -> None:
     session.add_bus(
         "bass_bus",
         fader_db=-1.0,
-        fx=get_channel_chain("round_low", bpm=BPM)
+        fx=get_track_chain("round_low", bpm=BPM)
         .mono_below(130.0)
         .automated_filter(mode="bandpass", cutoff_lane=bridge_low_lane, high_cutoff_lane=bridge_high_lane, timeline=tl),
         volume_automation=climax_gate_lane,

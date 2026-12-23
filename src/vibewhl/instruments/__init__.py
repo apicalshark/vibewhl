@@ -5,6 +5,55 @@ from __future__ import annotations
 import importlib
 from typing import TYPE_CHECKING, Any
 
+from vibewhl.core._hooks import (
+    register_drumsynth_renderer as _register_drumsynth_renderer,
+)
+from vibewhl.core._hooks import (
+    register_genre_palette_resolver as _register_genre_palette_resolver,
+)
+from vibewhl.core._hooks import (
+    register_sample_library_handlers as _register_sample_library_handlers,
+)
+
+
+def _lazy_load_sample(name: str) -> Any:
+    from vibewhl.instruments.sample_library import load_sample
+
+    return load_sample(name)
+
+
+def _lazy_resolve_sample(name: str) -> Any:
+    from vibewhl.instruments.sample_library import resolve_sample
+
+    return resolve_sample(name)
+
+
+def _lazy_parse_bpm_from_name(name: str) -> float | None:
+    from vibewhl.instruments.sample_library import parse_bpm_from_name
+
+    return parse_bpm_from_name(name)
+
+
+def _lazy_render_drumsynth(path: Any) -> Any:
+    from vibewhl.instruments.drumsynth import render_drumsynth
+
+    return render_drumsynth(path)
+
+
+def _lazy_get_genre_palette(genre: str) -> Any:
+    from vibewhl.instruments.genres import get_genre_palette
+
+    return get_genre_palette(genre)
+
+
+_register_sample_library_handlers(
+    _lazy_load_sample,
+    _lazy_resolve_sample,
+    _lazy_parse_bpm_from_name,
+)
+_register_drumsynth_renderer(_lazy_render_drumsynth)
+_register_genre_palette_resolver(_lazy_get_genre_palette)
+
 if TYPE_CHECKING:
     from vibewhl.instruments.drum_kit import (
         DEFAULT_DRUM_MAP,

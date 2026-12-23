@@ -21,6 +21,7 @@ from scipy.ndimage import median_filter
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.timeline import NoteEvent, Timeline
+from vibewhl.theory.groove import GrooveTemplate, extract_groove
 
 TranscriptionMode = Literal["melody", "drums", "harmony"]
 
@@ -42,19 +43,20 @@ def resolve_audio_source(source: AudioBuffer | str | Path) -> tuple[AudioBuffer,
         raise TypeError(
             f"source must be an AudioBuffer, str, or Path, got {type(source).__name__}"
         )
-    from vibewhl.core._hooks import load_attr
+    from vibewhl.core._hooks import (
+        get_drumsynth_renderer,
+        get_sample_library_handlers,
+    )
 
     p = Path(source)
     if p.exists() and p.is_file():
         if p.suffix.lower() == ".ds":
-            render_drumsynth = load_attr(
-                "vibewhl.instruments.drumsynth", "render_drumsynth"
-            )
+            render_drumsynth = get_drumsynth_renderer()
             return render_drumsynth(p), p.stem
         return AudioBuffer.load_wav(p), p.stem
 
     key = str(source)
-    load_sample = load_attr("vibewhl.instruments.sample_library", "load_sample")
+    load_sample, _, _ = get_sample_library_handlers()
     buf = load_sample(key)
     return buf, Path(key).stem
 
@@ -537,6 +539,7 @@ def audio_to_midi(
     max_chord_notes: int = 4,
     chord_octave: int = 4,
     channel: int | None = None,
+    quantize_beats: float | None = None,
 ) -> Pattern:
     """Transcribe an audio buffer or file into a MIDI ``Pattern``.
 
@@ -623,11 +626,95 @@ def audio_to_midi(
             channel=0 if channel is None else int(channel),
         )
 
-    return Pattern(
+    pattern = Pattern(
         notes=notes,
         name=pat_name,
         length_beats=max(
             length_beats,
             max((n.start_beat + n.duration_beats for n in notes), default=0.0),
         ),
+    )
+    if quantize_beats is not None:
+        if quantize_beats <= 0.0:
+            raise ValueError(f"quantize_beats must be > 0, got {quantize_beats}")
+        pattern = pattern.quantize(float(quantize_beats))
+    return pattern
+
+
+def extract_groove_from_audio(
+    source: AudioBuffer | str | Path,
+    *,
+    name: str = "extracted",
+    timeline: Timeline | None = None,
+    bpm: float | None = None,
+    grid_beats: float = 0.25,
+    beats_per_bar: int = 4,
+) -> GrooveTemplate:
+    """Extract a ``GrooveTemplate`` directly from audio onsets and transient strengths.
+
+    Lazily imports ``librosa`` per ADR 0005, detects percussive/transient onset
+    positions and strengths, converts timestamps to musical beats using ``timeline``,
+    ``bpm``, or ``librosa.beat.beat_track``, and delegates statistical swing/accent
+    estimation to :func:`vibewhl.theory.groove.extract_groove`.
+    """
+    if grid_beats <= 0.0:
+        raise ValueError(f"grid_beats must be > 0, got {grid_beats}")
+    if beats_per_bar <= 0:
+        raise ValueError(f"beats_per_bar must be > 0, got {beats_per_bar}")
+
+    buf, _ = resolve_audio_source(source)
+    mono = to_mono_float32(buf)
+    if (
+        mono.size < 1024
+        or float(np.sqrt(np.mean(mono.astype(np.float64) ** 2))) <= 1e-6
+    ):
+        return GrooveTemplate(name=name, timing_jitter_beats=0.0, velocity_jitter=0)
+
+    import librosa
+
+    tl = resolve_analysis_timeline(
+        mono, sample_rate=buf.sample_rate, timeline=timeline, bpm=bpm
+    )
+    hop_length = 256
+    onset_env = librosa.onset.onset_strength(
+        y=mono, sr=buf.sample_rate, hop_length=hop_length
+    )
+    if onset_env.size == 0 or float(np.max(onset_env)) <= 1e-9:
+        return GrooveTemplate(name=name, timing_jitter_beats=0.0, velocity_jitter=0)
+
+    onset_frames = librosa.onset.onset_detect(
+        onset_envelope=onset_env,
+        sr=buf.sample_rate,
+        hop_length=hop_length,
+        units="frames",
+    )
+    if onset_frames.size == 0:
+        return GrooveTemplate(name=name, timing_jitter_beats=0.0, velocity_jitter=0)
+
+    onset_samples = librosa.frames_to_samples(onset_frames, hop_length=hop_length)
+    strengths = onset_env[np.clip(onset_frames, 0, onset_env.size - 1)]
+    max_strength = float(np.max(strengths))
+    if max_strength <= 1e-12:
+        return GrooveTemplate(name=name, timing_jitter_beats=0.0, velocity_jitter=0)
+
+    proxy_notes: list[NoteEvent] = []
+    for sample_idx, strength in zip(onset_samples, strengths, strict=False):
+        beat = tl.samples_to_beats(int(sample_idx))
+        ratio = float(np.clip(float(strength) / max_strength, 0.0, 1.0))
+        vel = int(np.clip(round(32.0 + 95.0 * ratio), 1, 127))
+        proxy_notes.append(
+            NoteEvent(
+                pitch=42,
+                start_beat=max(0.0, float(beat)),
+                duration_beats=float(grid_beats),
+                velocity=vel,
+                channel=9,
+            )
+        )
+
+    return extract_groove(
+        proxy_notes,
+        name=name,
+        grid_beats=grid_beats,
+        beats_per_bar=beats_per_bar,
     )

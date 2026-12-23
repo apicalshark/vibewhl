@@ -77,7 +77,10 @@ if TYPE_CHECKING:
         PitchBendEvent,
         Timeline,
     )
-    from vibewhl.core.transcription import audio_to_midi
+    from vibewhl.core.transcription import (
+        audio_to_midi,
+        extract_groove_from_audio,
+    )
     from vibewhl.fx.chain import FXChain
     from vibewhl.fx.master import (
         master_bus,
@@ -94,7 +97,6 @@ if TYPE_CHECKING:
         Chord,
         Key,
         apply_groove,
-        extract_groove_from_audio,
         midi_to_note,
         note_to_midi,
         voice_lead,
@@ -134,7 +136,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "apply_groove": "vibewhl.theory",
     "audio_to_midi": "vibewhl.core.transcription",
     "create_studio_session": "vibewhl.assembly.workflow",
-    "extract_groove_from_audio": "vibewhl.theory",
+    "extract_groove_from_audio": "vibewhl.core.transcription",
     "master_bus": "vibewhl.fx.master",
     "measure_true_peak_dbtp": "vibewhl.fx.master",
     "midi_to_note": "vibewhl.theory",

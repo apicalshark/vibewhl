@@ -6,6 +6,9 @@ import importlib
 import warnings
 from typing import TYPE_CHECKING, Any
 
+from vibewhl.fx._descriptors import (
+    register_fx_chain_factory as _register_fx_chain_factory,
+)
 from vibewhl.fx._master_dsp import register_master_bus as _register_master_bus
 
 
@@ -15,7 +18,14 @@ def _lazy_master_bus(*args: Any, **kwargs: Any) -> Any:
     return master_bus(*args, **kwargs)
 
 
+def _lazy_fx_chain_cls() -> Any:
+    from vibewhl.fx.chain import FXChain
+
+    return FXChain
+
+
 _register_master_bus(_lazy_master_bus)
+_register_fx_chain_factory(_lazy_fx_chain_cls)
 
 if TYPE_CHECKING:
     from vibewhl.fx.amp_cab import (

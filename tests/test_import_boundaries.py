@@ -35,6 +35,20 @@ LAYER_RANK: dict[str, int] = {
     "root": 4,
 }
 
+# Explicit deprecation allowlist for v0.3.x core -> assembly compatibility shims
+# (ADR 0011; scheduled for removal in v0.4.0). No other non-__init__ module may
+# dynamically import vibewhl.* via importlib.import_module, __import__, or sys.modules.
+DEPRECATED_DYNAMIC_CORE_SHIMS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("vibewhl.core.catalog", "vibewhl.assembly.catalog"),
+        ("vibewhl.core.dawproject", "vibewhl.assembly.dawproject"),
+        ("vibewhl.core.presets", "vibewhl.assembly.presets"),
+        ("vibewhl.core.registry", "vibewhl.assembly.registry"),
+        ("vibewhl.core.session", "vibewhl.assembly.session"),
+        ("vibewhl.core.workflow", "vibewhl.assembly.workflow"),
+    }
+)
+
 
 @dataclass(frozen=True)
 class ImportEdge:
@@ -43,6 +57,7 @@ class ImportEdge:
     lineno: int
     imported_names: tuple[str, ...]
     file_path: Path
+    dynamic: bool = False
 
 
 def _module_name_for_path(path: Path) -> str:
@@ -101,6 +116,30 @@ def _longest_known_module(candidate: str, known: dict[str, Path]) -> str | None:
     return None
 
 
+def _is_dynamic_import_call(node: ast.Call) -> str | None:
+    """Return dynamic import kind if ``node`` is ``importlib.import_module`` or ``__import__``."""
+    func = node.func
+    if isinstance(func, ast.Name):
+        if func.id in ("__import__", "import_module"):
+            return func.id
+    elif isinstance(func, ast.Attribute):
+        if (
+            func.attr == "import_module"
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "importlib"
+        ):
+            return "importlib.import_module"
+        if (
+            func.attr == "get"
+            and isinstance(func.value, ast.Attribute)
+            and func.value.attr == "modules"
+            and isinstance(func.value.value, ast.Name)
+            and func.value.value.id == "sys"
+        ):
+            return "sys.modules.get"
+    return None
+
+
 def _extract_runtime_imports(
     path: Path, current_mod: str, known: dict[str, Path]
 ) -> list[ImportEdge]:
@@ -108,13 +147,56 @@ def _extract_runtime_imports(
     is_pkg = path.name == "__init__.py"
     edges: list[ImportEdge] = []
 
-    def visit(node: ast.AST, in_type_checking: bool = False) -> None:
+    def _record_dynamic_target(
+        target_str: str | None, lineno: int, kind: str, in_pkg_getattr: bool
+    ) -> None:
+        if target_str is not None:
+            if target_str == "vibewhl" or target_str.startswith("vibewhl."):
+                target = _longest_known_module(target_str, known)
+                if target is not None and target != current_mod:
+                    edges.append(
+                        ImportEdge(
+                            src=current_mod,
+                            dst=target,
+                            lineno=lineno,
+                            imported_names=(f"{kind}({target_str!r})",),
+                            file_path=path,
+                            dynamic=True,
+                        )
+                    )
+        elif not in_pkg_getattr and kind in (
+            "importlib.import_module",
+            "import_module",
+            "__import__",
+        ):
+            # Unresolvable dynamic import in a non-__init__ module is treated as a violation.
+            edges.append(
+                ImportEdge(
+                    src=current_mod,
+                    dst="<dynamic>",
+                    lineno=lineno,
+                    imported_names=(f"{kind}(<non-literal>)",),
+                    file_path=path,
+                    dynamic=True,
+                )
+            )
+
+    def visit(
+        node: ast.AST,
+        in_type_checking: bool = False,
+        in_pkg_getattr: bool = False,
+    ) -> None:
         if isinstance(node, ast.If):
             is_tc = _is_type_checking_guard(node.test)
             for stmt in node.body:
-                visit(stmt, in_type_checking or is_tc)
+                visit(stmt, in_type_checking or is_tc, in_pkg_getattr)
             for stmt in node.orelse:
-                visit(stmt, in_type_checking)
+                visit(stmt, in_type_checking, in_pkg_getattr)
+            return
+
+        if isinstance(node, ast.FunctionDef) and is_pkg and node.name == "__getattr__":
+            for child in ast.iter_child_nodes(node):
+                visit(child, in_type_checking, True)
             return
 
         if not in_type_checking:
@@ -161,9 +243,32 @@ def _extract_runtime_imports(
                                 file_path=path,
                             )
                         )
+            elif isinstance(node, ast.Call):
+                kind = _is_dynamic_import_call(node)
+                if kind is not None:
+                    arg0 = node.args[0] if node.args else None
+                    if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                        _record_dynamic_target(
+                            arg0.value, node.lineno, kind, in_pkg_getattr
+                        )
+                    else:
+                        _record_dynamic_target(None, node.lineno, kind, in_pkg_getattr)
+            elif (
+                isinstance(node, ast.Subscript)
+                and isinstance(node.ctx, ast.Load)
+                and isinstance(node.value, ast.Attribute)
+                and node.value.attr == "modules"
+                and isinstance(node.value.value, ast.Name)
+                and node.value.value.id == "sys"
+            ):
+                sl = node.slice
+                if isinstance(sl, ast.Constant) and isinstance(sl.value, str):
+                    _record_dynamic_target(
+                        sl.value, node.lineno, "sys.modules[]", in_pkg_getattr
+                    )
 
         for child in ast.iter_child_nodes(node):
-            visit(child, in_type_checking)
+            visit(child, in_type_checking, in_pkg_getattr)
 
     visit(tree)
     return edges
@@ -234,6 +339,10 @@ def test_zero_runtime_circular_import_sccs() -> None:
     known, edges = _collect_graph()
     adj: dict[str, set[str]] = defaultdict(set)
     for edge in edges:
+        if edge.dst == "<dynamic>":
+            continue
+        if edge.dynamic and (edge.src, edge.dst) in DEPRECATED_DYNAMIC_CORE_SHIMS:
+            continue
         adj[edge.src].add(edge.dst)
 
     sccs = _tarjan_sccs(list(known), adj)
@@ -244,14 +353,22 @@ def test_zero_runtime_circular_import_sccs() -> None:
 
 
 def test_zero_upward_runtime_imports() -> None:
-    """No lower-layer module may import a higher-layer module at runtime."""
+    """No lower-layer module may import a higher-layer module at runtime (static or dynamic)."""
     _, edges = _collect_graph()
     violations: list[str] = []
     for edge in edges:
+        if edge.dynamic and (edge.src, edge.dst) in DEPRECATED_DYNAMIC_CORE_SHIMS:
+            continue
+        rel = edge.file_path.relative_to(SRC_ROOT.parent)
+        if edge.dst == "<dynamic>":
+            violations.append(
+                f"{rel}:L{edge.lineno} [dynamic] {edge.src} -> {edge.dst} "
+                f"({', '.join(edge.imported_names)})"
+            )
+            continue
         ls = _layer_of(edge.src)
         ld = _layer_of(edge.dst)
         if LAYER_RANK[ls] < LAYER_RANK[ld]:
-            rel = edge.file_path.relative_to(SRC_ROOT.parent)
             violations.append(
                 f"{rel}:L{edge.lineno} [{ls} -> {ld}] {edge.src} -> {edge.dst} "
                 f"({', '.join(edge.imported_names)})"
@@ -260,6 +377,51 @@ def test_zero_upward_runtime_imports() -> None:
         f"Found {len(violations)} upward runtime import violation(s):\n"
         + "\n".join(f"  - {v}" for v in sorted(violations))
     )
+
+
+def test_zero_unallowlisted_dynamic_vibewhl_imports() -> None:
+    """Dynamic importlib/__import__/sys.modules edges are limited to the 6 deprecated core shims."""
+    _, edges = _collect_graph()
+    unexpected: list[str] = []
+    for edge in edges:
+        if not edge.dynamic:
+            continue
+        if (edge.src, edge.dst) in DEPRECATED_DYNAMIC_CORE_SHIMS:
+            continue
+        rel = edge.file_path.relative_to(SRC_ROOT.parent)
+        unexpected.append(
+            f"{rel}:L{edge.lineno} {edge.src} -> {edge.dst} ({', '.join(edge.imported_names)})"
+        )
+    assert unexpected == [], (
+        "Found unallowlisted dynamic vibewhl import(s) (use typed hooks in core._hooks instead):\n"
+        + "\n".join(f"  - {u}" for u in sorted(unexpected))
+    )
+
+
+def test_dynamic_import_ast_gate_catches_importlib_dunder_import_and_sys_modules(
+    tmp_path: Path,
+) -> None:
+    """Synthetic fixture verifying dynamic import AST scanner catches all three bypasses."""
+    known = _discover_modules()
+    fixture = tmp_path / "sneaky.py"
+    fixture.write_text(
+        "import importlib\n"
+        "import sys\n"
+        "def f():\n"
+        "    importlib.import_module('vibewhl.core.buffer')\n"
+        "    __import__('vibewhl.core.timeline')\n"
+        "    sys.modules.get('vibewhl.core.pattern')\n"
+        "    sys.modules['vibewhl.core.stream']\n",
+        encoding="utf-8",
+    )
+    edges = _extract_runtime_imports(fixture, "vibewhl.theory.sneaky", known)
+    targets = {e.dst for e in edges if e.dynamic}
+    assert targets == {
+        "vibewhl.core.buffer",
+        "vibewhl.core.timeline",
+        "vibewhl.core.pattern",
+        "vibewhl.core.stream",
+    }
 
 
 def test_zero_private_instruments_to_fx_and_zero_fx_to_instruments() -> None:

@@ -10,18 +10,18 @@ import numpy as np
 import pytest
 
 import vibewhl
+import vibewhl.core
 import vibewhl.theory
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.playlist import AudioClip
 from vibewhl.core.timeline import NoteEvent, Timeline
-from vibewhl.core.transcription import audio_to_midi
+from vibewhl.core.transcription import audio_to_midi, extract_groove_from_audio
 from vibewhl.instruments.sampler import BeatSlicer
 from vibewhl.theory.groove import (
     GrooveTemplate,
     apply_groove,
     extract_groove,
-    extract_groove_from_audio,
 )
 
 _BUNDLED_909_LOOP = (
@@ -372,10 +372,11 @@ def test_validation_errors_and_lazy_reexports() -> None:
 
     assert "audio_to_midi" in vibewhl.__all__
     assert "extract_groove_from_audio" in vibewhl.__all__
-    assert "extract_groove_from_audio" in vibewhl.theory.__all__
+    assert "extract_groove_from_audio" in vibewhl.core.__all__
+    assert "extract_groove_from_audio" not in vibewhl.theory.__all__
     assert vibewhl.audio_to_midi is audio_to_midi
     assert vibewhl.extract_groove_from_audio is extract_groove_from_audio
-    assert vibewhl.theory.extract_groove_from_audio is extract_groove_from_audio
+    assert vibewhl.core.extract_groove_from_audio is extract_groove_from_audio
 
 
 def test_adr0005_transcription_coexists_with_faust_synth_in_fresh_process() -> None:

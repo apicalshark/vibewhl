@@ -3,6 +3,10 @@
 from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
+from vibewhl.assembly._session_freeze import (
+    timeline_signature,
+    track_freeze_fingerprint,
+)
 from vibewhl.assembly._session_models import (
     ModulationRoute,
     _normalize_sends,
@@ -21,10 +25,6 @@ from vibewhl.core.buffer import (
 )
 from vibewhl.core.dither import DitherMode, normalize_dither_mode
 from vibewhl.core.export import ExportConfig, ExportFormat, ExportMetadata
-from vibewhl.core.freeze import (
-    timeline_signature,
-    track_freeze_fingerprint,
-)
 from vibewhl.core.playlist import (
     AutomationClip,
     PatternClip,

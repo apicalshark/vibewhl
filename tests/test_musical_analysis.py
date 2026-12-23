@@ -327,7 +327,7 @@ def test_silent_and_invalid_inputs() -> None:
     assert transcribe_drums(silent, bpm=120.0).notes == []
     assert transcribe_harmony(silent, bpm=120.0).notes == []
 
-    with pytest.raises(ValueError, match="Unknown audio_to_midi mode"):
+    with pytest.raises(ValueError, match="Invalid transcription mode"):
         audio_to_midi(silent, mode="vocals")  # type: ignore[arg-type]
 
     with pytest.raises(ValueError, match="max_duration_sec"):
@@ -336,3 +336,13 @@ def test_silent_and_invalid_inputs() -> None:
     # Ensure AudioAnalysisReport remains backward-compatible and exported alongside new API
     assert hasattr(analysis_mod, "AudioAnalysisReport")
     assert hasattr(analysis_mod, "analyze_audio")
+
+
+def test_deprecated_musical_analysis_audio_to_midi_warns_and_delegates() -> None:
+    from vibewhl.core import musical_analysis as ma
+
+    silent = AudioBuffer(np.zeros((2, SAMPLE_RATE // 4), dtype=np.float32))
+    with pytest.warns(DeprecationWarning, match="transcription"):
+        pat = ma.audio_to_midi(silent, mode="melody", bpm=120.0)
+    assert isinstance(pat, Pattern)
+    assert pat.notes == []
