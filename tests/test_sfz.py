@@ -28,7 +28,9 @@ from vibewhl.instruments.sfz import (
 from vibewhl.instruments.studio import StudioBundle
 
 
-def _write_sine_wav(path: Path, freq_hz: float, dur_sec: float = 0.5, amp: float = 0.5) -> None:
+def _write_sine_wav(
+    path: Path, freq_hz: float, dur_sec: float = 0.5, amp: float = 0.5
+) -> None:
     t = np.arange(round(dur_sec * SAMPLE_RATE), dtype=np.float32) / SAMPLE_RATE
     sig = (amp * np.sin(2.0 * np.pi * freq_hz * t)).astype(np.float32)
     sf.write(str(path), np.column_stack([sig, sig]), SAMPLE_RATE)
@@ -72,7 +74,9 @@ lokey=c4 hikey=c5 pitch_keycenter=a4
         NoteEvent(pitch=69, start_beat=2.0, duration_beats=1.5, velocity=115),
     ]
     # Add sustain pedal & expression swell
-    ccs = sustain_pedal_events([0.0, 2.0]) + expression_swell(0.0, 4.0, start_val=40, peak_val=127)
+    ccs = sustain_pedal_events([0.0, 2.0]) + expression_swell(
+        0.0, 4.0, start_val=40, peak_val=127
+    )
     buf = inst.render(notes, timeline=tl, duration_beats=4.0, cc_events=ccs)
     assert buf.data.shape[0] == 2
     assert buf.rms_dbfs() > -35.0
@@ -100,10 +104,17 @@ def test_sfz_keyswitch_selection(tmp_path: Path) -> None:
     inst = SFZInstrument(sfz_file)
     tl = Timeline(bpm=120.0)
     notes = [
-        NoteEvent(pitch=25, start_beat=0.0, duration_beats=0.1, velocity=100),  # select staccato
+        NoteEvent(
+            pitch=25, start_beat=0.0, duration_beats=0.1, velocity=100
+        ),  # select staccato
         NoteEvent(pitch=60, start_beat=0.1, duration_beats=0.5, velocity=100),
     ]
-    buf = inst.render(notes, timeline=tl, duration_beats=1.0, cc_events=[CCEvent(controller=11, value=127, beat=0.0)])
+    buf = inst.render(
+        notes,
+        timeline=tl,
+        duration_beats=1.0,
+        cc_events=[CCEvent(controller=11, value=127, beat=0.0)],
+    )
     assert buf.peak_dbfs() > -12.0
 
 
@@ -136,8 +147,16 @@ def test_sfz_fil_keytrack_and_keytrack_alias(tmp_path: Path) -> None:
     assert inst_alias.regions[0].fil_keytrack == 100.0
 
     tl = Timeline(bpm=120.0)
-    low_buf = inst.render([NoteEvent(pitch=48, start_beat=0.0, duration_beats=0.5, velocity=100)], timeline=tl, tail_seconds=0.05)
-    high_buf = inst.render([NoteEvent(pitch=72, start_beat=0.0, duration_beats=0.5, velocity=100)], timeline=tl, tail_seconds=0.05)
+    low_buf = inst.render(
+        [NoteEvent(pitch=48, start_beat=0.0, duration_beats=0.5, velocity=100)],
+        timeline=tl,
+        tail_seconds=0.05,
+    )
+    high_buf = inst.render(
+        [NoteEvent(pitch=72, start_beat=0.0, duration_beats=0.5, velocity=100)],
+        timeline=tl,
+        tail_seconds=0.05,
+    )
 
     def _centroid(buf: object) -> float:
         spec = np.abs(np.fft.rfft(buf.data[0].astype(np.float64)))
@@ -165,8 +184,16 @@ def test_sfz_fil_veltrack_and_fileg_envelope(tmp_path: Path) -> None:
     )
     inst_vel = SFZInstrument(sfz_vel)
     tl = Timeline(bpm=120.0)
-    soft = inst_vel.render([NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.8, velocity=30)], timeline=tl, tail_seconds=0.05)
-    hard = inst_vel.render([NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.8, velocity=127)], timeline=tl, tail_seconds=0.05)
+    soft = inst_vel.render(
+        [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.8, velocity=30)],
+        timeline=tl,
+        tail_seconds=0.05,
+    )
+    hard = inst_vel.render(
+        [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.8, velocity=127)],
+        timeline=tl,
+        tail_seconds=0.05,
+    )
 
     def _hf_ratio(x: np.ndarray) -> float:
         spec = np.abs(np.fft.rfft(x.astype(np.float64))) ** 2
@@ -183,7 +210,11 @@ def test_sfz_fil_veltrack_and_fileg_envelope(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     inst_eg = SFZInstrument(sfz_eg)
-    eg_buf = inst_eg.render([NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=120)], timeline=tl, tail_seconds=0.05)
+    eg_buf = inst_eg.render(
+        [NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=120)],
+        timeline=tl,
+        tail_seconds=0.05,
+    )
     early_hf = _hf_ratio(eg_buf.data[0, : int(0.05 * sr)])
     late_hf = _hf_ratio(eg_buf.data[0, int(0.25 * sr) : int(0.40 * sr)])
     assert early_hf > late_hf * 3.0
@@ -191,7 +222,9 @@ def test_sfz_fil_veltrack_and_fileg_envelope(tmp_path: Path) -> None:
 
 def test_sfz_rejects_escaped_includes_samples_and_default_path(tmp_path: Path) -> None:
     outside_inc = tmp_path / "outside_marker.sfz"
-    outside_inc.write_text("<region> sample=from_outside.wav key=61\n", encoding="utf-8")
+    outside_inc.write_text(
+        "<region> sample=from_outside.wav key=61\n", encoding="utf-8"
+    )
     outside_wav = tmp_path / "outside_marker.wav"
     _write_sine_wav(outside_wav, 440.0, dur_sec=0.1, amp=0.5)
 
@@ -221,13 +254,17 @@ def test_sfz_rejects_escaped_includes_samples_and_default_path(tmp_path: Path) -
 
     # 4. Relative sample= escape alone
     sfz_rel_sample = bank_dir / "rel_sample.sfz"
-    sfz_rel_sample.write_text("<region> sample=../outside_marker.wav key=60\n", encoding="utf-8")
+    sfz_rel_sample.write_text(
+        "<region> sample=../outside_marker.wav key=60\n", encoding="utf-8"
+    )
     with pytest.raises(ValueError, match="escapes allowed root"):
         parse_sfz(sfz_rel_sample)
 
     # 5. Absolute sample= path
     sfz_abs_sample = bank_dir / "abs_sample.sfz"
-    sfz_abs_sample.write_text(f"<region> sample={outside_wav.as_posix()} key=60\n", encoding="utf-8")
+    sfz_abs_sample.write_text(
+        f"<region> sample={outside_wav.as_posix()} key=60\n", encoding="utf-8"
+    )
     with pytest.raises(ValueError, match="must be relative"):
         parse_sfz(sfz_abs_sample)
 
@@ -284,7 +321,9 @@ def test_sfz_rejects_symlinks_escaping_bank_root(tmp_path: Path) -> None:
         inst._load_sample(link_wav)
 
 
-def test_sfz_allows_nested_bank_root_and_bundled_starter_patches(tmp_path: Path) -> None:
+def test_sfz_allows_nested_bank_root_and_bundled_starter_patches(
+    tmp_path: Path,
+) -> None:
     # Multi-folder third-party bank layout: Programs/*.sfz -> ../Includes/ & ../Samples/
     bank_dir = tmp_path / "nested_bank"
     programs_dir = bank_dir / "Programs"
@@ -321,21 +360,35 @@ def test_sfz_allows_nested_bank_root_and_bundled_starter_patches(tmp_path: Path)
     # StudioBundle.load_sfz passes root_dir=bank_dir for both glob and substring lookup
     inst_glob = StudioBundle.load_sfz(bank_dir)
     assert inst_glob.root_dir == bank_dir.resolve()
-    assert inst_glob.render(notes, timeline=tl, duration_beats=0.5, tail_seconds=0.05).peak_dbfs() > -20.0
+    assert (
+        inst_glob.render(
+            notes, timeline=tl, duration_beats=0.5, tail_seconds=0.05
+        ).peak_dbfs()
+        > -20.0
+    )
 
     inst_query = StudioBundle.load_sfz(bank_dir, "Violin")
     assert inst_query.root_dir == bank_dir.resolve()
-    assert inst_query.render(notes, timeline=tl, duration_beats=0.5, tail_seconds=0.05).peak_dbfs() > -20.0
+    assert (
+        inst_query.render(
+            notes, timeline=tl, duration_beats=0.5, tail_seconds=0.05
+        ).peak_dbfs()
+        > -20.0
+    )
 
     # Escaping bank_dir itself is still rejected even with root_dir=bank_dir
     escaped_sfz = programs_dir / "Escaped.sfz"
-    escaped_sfz.write_text("<region> sample=../../outside.wav key=60\n", encoding="utf-8")
+    escaped_sfz.write_text(
+        "<region> sample=../../outside.wav key=60\n", encoding="utf-8"
+    )
     with pytest.raises(ValueError, match="escapes allowed root"):
         SFZInstrument(escaped_sfz, root_dir=bank_dir)
 
     # Bundled starter SFZ patches (using default_path=../samples/...) still render without explicit root_dir
     starter = SFZInstrument(get_starter_sfz("piano"))
-    starter_buf = starter.render(notes, timeline=tl, duration_beats=0.5, tail_seconds=0.05)
+    starter_buf = starter.render(
+        notes, timeline=tl, duration_beats=0.5, tail_seconds=0.05
+    )
     assert starter_buf.peak_dbfs() > -30.0
 
 
@@ -347,7 +400,9 @@ def test_sfz_preprocessor_rejects_diamond_include_dag(tmp_path: Path) -> None:
             f'#include "f{i + 1}.sfz"\n#include "f{i + 1}.sfz"\n',
             encoding="utf-8",
         )
-    (tmp_path / f"f{depth}.sfz").write_text("<region> sample=marker.wav\n", encoding="utf-8")
+    (tmp_path / f"f{depth}.sfz").write_text(
+        "<region> sample=marker.wav\n", encoding="utf-8"
+    )
 
     with pytest.raises(ValueError, match="#include count"):
         parse_sfz(tmp_path / "f0.sfz")
@@ -361,7 +416,9 @@ def test_sfz_preprocessor_rejects_deep_include_nesting(tmp_path: Path) -> None:
             f'#include "level_{i + 1}.sfz"\n',
             encoding="utf-8",
         )
-    (tmp_path / f"level_{depth}.sfz").write_text("<region> sample=note.wav\n", encoding="utf-8")
+    (tmp_path / f"level_{depth}.sfz").write_text(
+        "<region> sample=note.wav\n", encoding="utf-8"
+    )
 
     with pytest.raises(ValueError, match="#include depth"):
         parse_sfz(tmp_path / "level_0.sfz")
@@ -385,7 +442,9 @@ def test_sfz_preprocessor_rejects_chained_define_expansion(tmp_path: Path) -> No
         parse_sfz(sfz_file)
 
 
-def test_sfz_preprocessor_allows_direct_cycle_and_valid_multifile_bank(tmp_path: Path) -> None:
+def test_sfz_preprocessor_allows_direct_cycle_and_valid_multifile_bank(
+    tmp_path: Path,
+) -> None:
     """Direct #include cycles terminate safely and valid multi-file banks parse normally."""
     # Direct cycle: a.sfz -> b.sfz -> a.sfz
     (tmp_path / "a.sfz").write_text(
@@ -463,13 +522,17 @@ def test_sfz_pitch_bend_sfdr_and_alias_rejection() -> None:
 
     pb_12_const = np.full(16000, 12.0, dtype=np.float32)
     y14_const = _apply_pitch_bend_resample(stereo_14k, pb_12_const, 16000)
-    peak_const_db = 20.0 * math.log10(float(np.max(np.abs(y14_const[0, 2048:-2048]))) + 1e-15)
+    peak_const_db = 20.0 * math.log10(
+        float(np.max(np.abs(y14_const[0, 2048:-2048]))) + 1e-15
+    )
     assert peak_const_db < -100.0
 
     # Time-varying bend around +12 st (11.5 -> 12.5 st) through the Kaiser-sinc LUT
     pb_12_var = np.linspace(11.5, 12.5, 16000, dtype=np.float32)
     y14_var = _apply_pitch_bend_resample(stereo_14k, pb_12_var, 16000)
-    peak_var_db = 20.0 * math.log10(float(np.max(np.abs(y14_var[0, 2048:-2048]))) + 1e-15)
+    peak_var_db = 20.0 * math.log10(
+        float(np.max(np.abs(y14_var[0, 2048:-2048]))) + 1e-15
+    )
     assert peak_var_db < -100.0
 
 
@@ -477,10 +540,18 @@ def test_sfz_modulated_filter_sweep_smoothness() -> None:
     """Modulated SFZ filter sweeps with 32-sample blocks stay finite and free of large stepping clicks."""
     n = SAMPLE_RATE // 2
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
-    sig = (0.5 * np.sin(2.0 * np.pi * 300.0 * t) + 0.3 * np.sin(2.0 * np.pi * 2400.0 * t)).astype(np.float32)
+    sig = (
+        0.5 * np.sin(2.0 * np.pi * 300.0 * t) + 0.3 * np.sin(2.0 * np.pi * 2400.0 * t)
+    ).astype(np.float32)
     seg = np.vstack([sig, sig])
     fc_curve = np.geomspace(300.0, 10000.0, n, dtype=np.float64)
-    out = _apply_sfz_filter(seg, fil_type="lpf_2p", cutoff_hz=300.0, resonance_db=6.0, cutoff_curve_hz=fc_curve)
+    out = _apply_sfz_filter(
+        seg,
+        fil_type="lpf_2p",
+        cutoff_hz=300.0,
+        resonance_db=6.0,
+        cutoff_curve_hz=fc_curve,
+    )
     assert out.shape == seg.shape
     assert np.all(np.isfinite(out))
     # Verify no zipper click discontinuities at old 256-sample block boundaries
@@ -668,7 +739,9 @@ def test_sfz_round_robin_independent_per_velocity_layer(tmp_path: Path) -> None:
         NoteEvent(pitch=60, start_beat=1.0, duration_beats=0.3, velocity=40),
         NoteEvent(pitch=60, start_beat=1.5, duration_beats=0.3, velocity=100),
     ]
-    buf = inst.render(notes, timeline=tl, duration_beats=2.0, tail_seconds=0.0, gain=1.0)
+    buf = inst.render(
+        notes, timeline=tl, duration_beats=2.0, tail_seconds=0.0, gain=1.0
+    )
 
     def _dom_freq(start_b: float) -> float:
         s0 = tl.beats_to_samples(start_b) + 200
@@ -683,15 +756,25 @@ def test_sfz_round_robin_independent_per_velocity_layer(tmp_path: Path) -> None:
     assert abs(_dom_freq(1.5) - 1500.0) < 25.0
 
 
-def _sfz_sideband_snr_db(sig: np.ndarray, center_hz: float, *, half_width_hz: float = 10.0, bg_span_hz: float = 50.0) -> float:
+def _sfz_sideband_snr_db(
+    sig: np.ndarray,
+    center_hz: float,
+    *,
+    half_width_hz: float = 10.0,
+    bg_span_hz: float = 50.0,
+) -> float:
     """Measure narrowband peak SNR (dB) around `center_hz` relative to adjacent local floor."""
     n = sig.size
     win = np.hanning(n)
     mag = np.abs(np.fft.rfft(sig.astype(np.float64) * win)) + 1e-15
     freqs = np.fft.rfftfreq(n, 1.0 / SAMPLE_RATE)
     peak_mask = np.abs(freqs - center_hz) <= half_width_hz
-    bg_mask = (np.abs(freqs - center_hz) > half_width_hz) & (np.abs(freqs - center_hz) <= bg_span_hz)
-    return float(20.0 * np.log10(float(np.max(mag[peak_mask])) / float(np.median(mag[bg_mask]))))
+    bg_mask = (np.abs(freqs - center_hz) > half_width_hz) & (
+        np.abs(freqs - center_hz) <= bg_span_hz
+    )
+    return float(
+        20.0 * np.log10(float(np.max(mag[peak_mask])) / float(np.median(mag[bg_mask])))
+    )
 
 
 def test_sfz_resonant_filter_sweeps_have_no_zipper_sidebands(tmp_path: Path) -> None:
@@ -714,7 +797,9 @@ def test_sfz_resonant_filter_sweeps_have_no_zipper_sidebands(tmp_path: Path) -> 
     assert buf_eg.peak_dbfs() > -25.0
     for sb_hz in (f0 - 187.5, f0 + 187.5):
         snr = _sfz_sideband_snr_db(buf_eg.data[0], sb_hz)
-        assert snr < 12.0, f"Detected 187.5 Hz zipper sideband at {sb_hz} Hz (fileg): {snr:.1f} dB SNR"
+        assert snr < 12.0, (
+            f"Detected 187.5 Hz zipper sideband at {sb_hz} Hz (fileg): {snr:.1f} dB SNR"
+        )
 
     # 2. cutoff_cc74 resonant sweep
     sfz_cc = tmp_path / "sweep_cc74.sfz"
@@ -727,12 +812,16 @@ def test_sfz_resonant_filter_sweeps_have_no_zipper_sidebands(tmp_path: Path) -> 
         CCEvent(controller=74, value=round(127 * (1.0 - i / 40.0)), beat=2.0 * i / 40.0)
         for i in range(41)
     ]
-    buf_cc = SFZInstrument(sfz_cc).render(note, timeline=tl, duration_beats=2.0, cc_events=ccs)
+    buf_cc = SFZInstrument(sfz_cc).render(
+        note, timeline=tl, duration_beats=2.0, cc_events=ccs
+    )
     assert np.all(np.isfinite(buf_cc.data))
     assert buf_cc.peak_dbfs() > -25.0
     for sb_hz in (f0 - 187.5, f0 + 187.5):
         snr = _sfz_sideband_snr_db(buf_cc.data[0], sb_hz)
-        assert snr < 12.0, f"Detected 187.5 Hz zipper sideband at {sb_hz} Hz (cc74): {snr:.1f} dB SNR"
+        assert snr < 12.0, (
+            f"Detected 187.5 Hz zipper sideband at {sb_hz} Hz (cc74): {snr:.1f} dB SNR"
+        )
 
 
 def test_sfz_all_filter_types_timevarying_and_max_resonance(tmp_path: Path) -> None:
@@ -748,7 +837,16 @@ def test_sfz_all_filter_types_timevarying_and_max_resonance(tmp_path: Path) -> N
     seg = np.vstack([sig, sig])
     fc_curve = np.geomspace(4500.0, 300.0, n)
 
-    for fil_type in ("lpf_1p", "hpf_1p", "lpf_2p", "lpf_4p", "hpf_2p", "hpf_4p", "bpf_2p", "brf_2p"):
+    for fil_type in (
+        "lpf_1p",
+        "hpf_1p",
+        "lpf_2p",
+        "lpf_4p",
+        "hpf_2p",
+        "hpf_4p",
+        "bpf_2p",
+        "brf_2p",
+    ):
         out = _apply_sfz_filter(
             seg,
             fil_type=fil_type,
@@ -761,8 +859,20 @@ def test_sfz_all_filter_types_timevarying_and_max_resonance(tmp_path: Path) -> N
         assert np.all(np.isfinite(out)), f"Non-finite output for {fil_type}"
 
     # lpf_4p should attenuate the 6 kHz tone much more strongly than lpf_2p on the tail of the sweep.
-    out_2p = _apply_sfz_filter(seg, fil_type="lpf_2p", cutoff_hz=1200.0, resonance_db=0.0, cutoff_curve_hz=fc_curve)
-    out_4p = _apply_sfz_filter(seg, fil_type="lpf_4p", cutoff_hz=1200.0, resonance_db=0.0, cutoff_curve_hz=fc_curve)
+    out_2p = _apply_sfz_filter(
+        seg,
+        fil_type="lpf_2p",
+        cutoff_hz=1200.0,
+        resonance_db=0.0,
+        cutoff_curve_hz=fc_curve,
+    )
+    out_4p = _apply_sfz_filter(
+        seg,
+        fil_type="lpf_4p",
+        cutoff_hz=1200.0,
+        resonance_db=0.0,
+        cutoff_curve_hz=fc_curve,
+    )
     tail = slice(n // 2, n)
     win = np.hanning(n // 2)
     freqs = np.fft.rfftfreq(n // 2, 1.0 / SAMPLE_RATE)
@@ -774,7 +884,11 @@ def test_sfz_all_filter_types_timevarying_and_max_resonance(tmp_path: Path) -> N
     # brf_2p swept tightly around 1200 Hz should strongly notch 1200 Hz while passing 250 Hz.
     notch_curve = np.linspace(1195.0, 1205.0, n)
     out_notch = _apply_sfz_filter(
-        seg, fil_type="brf_2p", cutoff_hz=1200.0, resonance_db=6.0, cutoff_curve_hz=notch_curve
+        seg,
+        fil_type="brf_2p",
+        cutoff_hz=1200.0,
+        resonance_db=6.0,
+        cutoff_curve_hz=notch_curve,
     )
     assert np.all(np.isfinite(out_notch))
     spec_n = np.abs(np.fft.rfft(out_notch[0, n // 4 :]))
@@ -784,8 +898,20 @@ def test_sfz_all_filter_types_timevarying_and_max_resonance(tmp_path: Path) -> N
     assert tone_1200 < tone_250 * 0.15
 
     # Mismatched cutoff_curve_hz lengths remain finite and preserve shape.
-    out_short = _apply_sfz_filter(seg, fil_type="brf_2p", cutoff_hz=1200.0, resonance_db=6.0, cutoff_curve_hz=fc_curve[: n // 2])
-    out_long = _apply_sfz_filter(seg, fil_type="lpf_4p", cutoff_hz=1200.0, resonance_db=6.0, cutoff_curve_hz=np.concatenate([fc_curve, fc_curve[:64]]))
+    out_short = _apply_sfz_filter(
+        seg,
+        fil_type="brf_2p",
+        cutoff_hz=1200.0,
+        resonance_db=6.0,
+        cutoff_curve_hz=fc_curve[: n // 2],
+    )
+    out_long = _apply_sfz_filter(
+        seg,
+        fil_type="lpf_4p",
+        cutoff_hz=1200.0,
+        resonance_db=6.0,
+        cutoff_curve_hz=np.concatenate([fc_curve, fc_curve[:64]]),
+    )
     assert out_short.shape == seg.shape and np.all(np.isfinite(out_short))
     assert out_long.shape == seg.shape and np.all(np.isfinite(out_long))
 

@@ -7,22 +7,15 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pytest
 
-from vibewhl import (
-    SAMPLE_RATE,
-    SFX,
-    AudioBuffer,
-    FXChain,
-    NoteEvent,
-    Synth,
-    shimmer_reverb,
-    sidechain_duck,
-)
+from vibewhl import SAMPLE_RATE, SFX, AudioBuffer, CCEvent, FXChain, NoteEvent, Synth
 from vibewhl.core import faust_util
 from vibewhl.core.faust_util import (
     FaustEnginePool,
     clear_faust_engine_pool,
     get_faust_engine_pool_stats,
 )
+from vibewhl.fx.reverb import shimmer_reverb
+from vibewhl.fx.routing import sidechain_duck
 
 
 @pytest.fixture(autouse=True)
@@ -74,7 +67,9 @@ def test_pool_lru_eviction_and_clear() -> None:
     assert pool.stats() == {"size": 0, "max_size": 2, "hits": 0, "misses": 0}
 
 
-def test_consecutive_synth_renders_hit_cache_and_match_cold(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_consecutive_synth_renders_hit_cache_and_match_cold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     compile_calls = 0
     orig_make = faust_util.make_faust_processor_quiet
 
@@ -98,7 +93,9 @@ def test_consecutive_synth_renders_hit_cache_and_match_cold(monkeypatch: pytest.
     _ = synth_a.render(
         notes_a,
         duration_seconds=0.5,
-        param_automation={"cutoff": np.linspace(500.0, 5000.0, SAMPLE_RATE // 2, dtype=np.float32)},
+        param_automation={
+            "cutoff": np.linspace(500.0, 5000.0, SAMPLE_RATE // 2, dtype=np.float32)
+        },
     )
     cold_compiles = compile_calls
     assert cold_compiles >= 1
@@ -107,7 +104,9 @@ def test_consecutive_synth_renders_hit_cache_and_match_cold(monkeypatch: pytest.
     # Call 2 (warm, different notes, different scalar params, no automation): must hit cache!
     synth_b = Synth("supersaw", params={"cutoff": 4800.0})
     warm_b = synth_b.render(notes_b, duration_seconds=0.5)
-    assert compile_calls == cold_compiles, "Warm Synth.render should not recompile Faust DSP"
+    assert compile_calls == cold_compiles, (
+        "Warm Synth.render should not recompile Faust DSP"
+    )
     assert get_faust_engine_pool_stats()["misses"] == misses_after_first
     assert get_faust_engine_pool_stats()["hits"] >= 1
 
@@ -117,7 +116,9 @@ def test_consecutive_synth_renders_hit_cache_and_match_cold(monkeypatch: pytest.
     np.testing.assert_allclose(warm_b.data, cold_b.data, atol=1e-6)
 
 
-def test_consecutive_sfx_renders_hit_cache_and_match_cold(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_consecutive_sfx_renders_hit_cache_and_match_cold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     compile_calls = 0
     orig_make = faust_util.make_faust_processor_quiet
 
@@ -128,15 +129,21 @@ def test_consecutive_sfx_renders_hit_cache_and_match_cold(monkeypatch: pytest.Mo
 
     monkeypatch.setattr(faust_util, "make_faust_processor_quiet", counting_make)
 
-    _ = SFX.render("riser", duration_seconds=0.5, params={"f_start": 300.0, "f_end": 8000.0})
+    _ = SFX.render(
+        "riser", duration_seconds=0.5, params={"f_start": 300.0, "f_end": 8000.0}
+    )
     assert compile_calls == 1
 
-    warm = SFX.render("riser", duration_seconds=0.4, params={"f_start": 180.0, "f_end": 12000.0})
+    warm = SFX.render(
+        "riser", duration_seconds=0.4, params={"f_start": 180.0, "f_end": 12000.0}
+    )
     assert compile_calls == 1, "Warm SFX.render should reuse compiled engine"
     assert get_faust_engine_pool_stats()["hits"] == 1
 
     clear_faust_engine_pool()
-    cold = SFX.render("riser", duration_seconds=0.4, params={"f_start": 180.0, "f_end": 12000.0})
+    cold = SFX.render(
+        "riser", duration_seconds=0.4, params={"f_start": 180.0, "f_end": 12000.0}
+    )
     np.testing.assert_allclose(warm.data, cold.data, atol=1e-6)
 
 
@@ -166,12 +173,16 @@ def test_consecutive_sidechain_duck_hits_cache_and_matches_cold(
     _ = sidechain_duck(t1, k1, threshold_db=-20.0, ratio=8.0)
     assert compile_calls == 1
 
-    warm = sidechain_duck(t2, k2, threshold_db=-28.0, ratio=4.0, attack_ms=8.0, release_ms=90.0)
+    warm = sidechain_duck(
+        t2, k2, threshold_db=-28.0, ratio=4.0, attack_ms=8.0, release_ms=90.0
+    )
     assert compile_calls == 1, "Warm sidechain_duck should reuse compiled engine"
     assert get_faust_engine_pool_stats()["hits"] == 1
 
     clear_faust_engine_pool()
-    cold = sidechain_duck(t2, k2, threshold_db=-28.0, ratio=4.0, attack_ms=8.0, release_ms=90.0)
+    cold = sidechain_duck(
+        t2, k2, threshold_db=-28.0, ratio=4.0, attack_ms=8.0, release_ms=90.0
+    )
     np.testing.assert_allclose(warm.data, cold.data, atol=1e-6)
 
 
@@ -208,7 +219,9 @@ def test_consecutive_faust_reverb_hits_cache_matches_cold_and_zero_bleed(
     np.testing.assert_allclose(warm.data, cold.data, atol=1e-6)
 
 
-def test_consecutive_de_esser_hits_cache_and_matches_cold(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_consecutive_de_esser_hits_cache_and_matches_cold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     compile_calls = 0
     orig_make = faust_util.make_faust_processor_quiet
 
@@ -263,7 +276,9 @@ def test_expressive_12_panned_lanes_compile_once_not_12_times(
     first = synth.render(notes, duration_seconds=0.4)
     voice_compiles = [n for n in created_names if n.endswith("_expr")]
     fx_compiles = [n for n in created_names if n.endswith("_fx")]
-    assert len(voice_compiles) == 1, f"Expected 1 voice compile for 12 lanes, got {len(voice_compiles)}"
+    assert len(voice_compiles) == 1, (
+        f"Expected 1 voice compile for 12 lanes, got {len(voice_compiles)}"
+    )
     assert len(fx_compiles) <= 1
 
     # Second identical expressive render should compile 0 additional processors.
@@ -320,3 +335,229 @@ def test_pool_thread_safety() -> None:
     assert stats["hits"] + stats["misses"] == 64
     assert stats["hits"] > 0
     assert compile_count == stats["misses"]
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        lambda: Synth("supersaw"),
+        lambda: __import__(
+            "vibewhl.instruments.parameterized_synths", fromlist=["SubtractiveSynth"]
+        ).SubtractiveSynth(),
+        lambda: __import__(
+            "vibewhl.instruments.parameterized_synths", fromlist=["FMSynth"]
+        ).FMSynth(),
+        lambda: __import__(
+            "vibewhl.instruments.parameterized_synths", fromlist=["DrawbarOrgan"]
+        ).DrawbarOrgan(),
+    ],
+    ids=["supersaw", "subtractive", "fm", "drawbar_organ"],
+)
+def test_single_channel_cold_render_incurs_one_pool_miss(factory) -> None:
+    clear_faust_engine_pool()
+    synth = factory()
+    notes = [
+        NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100),
+        NoteEvent(pitch=64, start_beat=0.0, duration_beats=0.5, velocity=95),
+    ]
+    buf = synth.render(notes, duration_seconds=0.5)
+    assert buf.data.shape == (2, SAMPLE_RATE // 2)
+    stats = get_faust_engine_pool_stats()
+    assert stats["misses"] == 1
+    assert stats["size"] == 1
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        lambda: Synth("supersaw"),
+        lambda: __import__(
+            "vibewhl.instruments.parameterized_synths", fromlist=["SubtractiveSynth"]
+        ).SubtractiveSynth(),
+        lambda: __import__(
+            "vibewhl.instruments.parameterized_synths", fromlist=["FMSynth"]
+        ).FMSynth(),
+        lambda: __import__(
+            "vibewhl.instruments.parameterized_synths", fromlist=["DrawbarOrgan"]
+        ).DrawbarOrgan(),
+    ],
+    ids=["supersaw", "subtractive", "fm", "drawbar_organ"],
+)
+def test_unified_single_channel_matches_split_engine_reference(factory) -> None:
+    synth = factory()
+    notes = [
+        NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100),
+        NoteEvent(pitch=64, start_beat=0.0, duration_beats=0.5, velocity=95),
+        NoteEvent(pitch=67, start_beat=0.25, duration_beats=0.5, velocity=90),
+    ]
+
+    # Unified single-channel render (1 miss)
+    clear_faust_engine_pool()
+    unified = synth.render(notes, duration_seconds=0.75)
+    assert get_faust_engine_pool_stats()["misses"] == 1
+
+    # Split-engine reference forced via neutral CC11=127 (scaling factor 1.0) on DSP without cc11 hslider
+    clear_faust_engine_pool()
+    split_ref = synth.render(
+        notes,
+        duration_seconds=0.75,
+        cc_events=[CCEvent(beat=0.0, controller=11, value=127, channel=0)],
+    )
+    assert get_faust_engine_pool_stats()["misses"] == 2
+    np.testing.assert_allclose(unified.data, split_ref.data, atol=1e-6)
+
+
+def test_split_fallback_runs_global_fx_for_multichannel_expressive_cc7_cc11(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fx_calls = 0
+    orig_apply_fx = Synth._apply_global_faust_effect
+
+    def tracking_apply_fx(self, *args, **kwargs):
+        nonlocal fx_calls
+        fx_calls += 1
+        return orig_apply_fx(self, *args, **kwargs)
+
+    monkeypatch.setattr(Synth, "_apply_global_faust_effect", tracking_apply_fx)
+    synth = Synth("supersaw")
+
+    # 1. Single-channel standard render -> unified path (0 calls to _apply_global_faust_effect)
+    synth.render(
+        [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.25, velocity=100)],
+        duration_seconds=0.3,
+    )
+    assert fx_calls == 0
+
+    # 2. Multi-channel render -> split path
+    synth.render(
+        [
+            NoteEvent(
+                pitch=60, start_beat=0.0, duration_beats=0.25, velocity=100, channel=0
+            ),
+            NoteEvent(
+                pitch=64, start_beat=0.0, duration_beats=0.25, velocity=100, channel=1
+            ),
+        ],
+        duration_seconds=0.3,
+    )
+    assert fx_calls == 1
+
+    # 3. Expressive lane render -> split path
+    synth.render(
+        [
+            NoteEvent(
+                pitch=60, start_beat=0.0, duration_beats=0.25, velocity=100, pan=-0.5
+            )
+        ],
+        duration_seconds=0.3,
+    )
+    assert fx_calls == 2
+
+    # 4. Post-render CC7 -> split path
+    synth.render(
+        [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.25, velocity=100)],
+        duration_seconds=0.3,
+        cc_events=[CCEvent(beat=0.0, controller=7, value=80, channel=0)],
+    )
+    assert fx_calls == 3
+
+    # 5. Post-render CC11 (no cc11 hslider in supersaw) -> split path
+    synth.render(
+        [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.25, velocity=100)],
+        duration_seconds=0.3,
+        cc_events=[CCEvent(beat=0.0, controller=11, value=90, channel=0)],
+    )
+    assert fx_calls == 4
+
+
+def test_release_length_changes_reuse_pool_and_preserve_tails() -> None:
+    from vibewhl.instruments.parameterized_synths import SubtractiveSynth
+
+    clear_faust_engine_pool()
+    notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.2, velocity=100)]
+    tail_rms_values: list[float] = []
+
+    for amp_release in (0.1, 0.2, 0.3, 0.4):
+        synth = SubtractiveSynth(amp_release=amp_release)
+        buf = synth.render(notes, duration_seconds=0.7)
+        seg = buf.data[:, int(0.25 * SAMPLE_RATE) : int(0.6 * SAMPLE_RATE)]
+        tail_rms_values.append(float(np.sqrt(np.mean(seg**2))))
+
+    stats = get_faust_engine_pool_stats()
+    assert stats["misses"] == 1
+    assert stats["hits"] == 3
+    # Strictly increasing release tail energy as amp_release grows from 0.1s to 0.4s
+    assert (
+        tail_rms_values[0]
+        < tail_rms_values[1]
+        < tail_rms_values[2]
+        < tail_rms_values[3]
+    )
+
+
+def test_unified_engine_effect_params_automation_and_unknown_key() -> None:
+    from vibewhl.instruments.parameterized_synths import DrawbarOrgan
+
+    clear_faust_engine_pool()
+    notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100)]
+    n_samples = SAMPLE_RATE // 2
+
+    organ = DrawbarOrgan()
+    base = organ.render(notes, duration_seconds=0.5)
+    assert get_faust_engine_pool_stats()["misses"] == 1
+
+    # Effect param automation via /Polyphonic/Effect/... normalized path
+    auto = organ.render(
+        notes,
+        duration_seconds=0.5,
+        param_automation={
+            "/Polyphonic/Effect/drawbar_organ/rotary_speed": np.linspace(
+                0.8, 7.5, n_samples, dtype=np.float32
+            )
+        },
+    )
+    assert get_faust_engine_pool_stats()["misses"] == 1
+    assert not np.allclose(base.data, auto.data, atol=1e-4)
+
+    # Unknown param_automation key must raise ValueError on unified path
+    with pytest.raises(ValueError, match="has no Faust hslider parameter"):
+        organ.render(
+            notes,
+            duration_seconds=0.5,
+            param_automation={
+                "nonexistent_param_xyz": np.zeros(n_samples, dtype=np.float32)
+            },
+        )
+
+
+def test_parameter_specs_warms_pool_for_synth_and_sfx() -> None:
+    from vibewhl.instruments import faust_sfx, faust_synths
+
+    # Synth.parameter_specs() followed by Synth.render() -> 1 total miss
+    clear_faust_engine_pool()
+    faust_synths._COMPILED_PARAM_SPECS_CACHE.clear()
+    faust_synths._COMPILED_PARAM_DEFAULTS_CACHE.clear()
+    synth = Synth("supersaw")
+    specs = synth.parameter_specs()
+    assert "cutoff" in specs
+    assert get_faust_engine_pool_stats()["misses"] == 1
+
+    _ = synth.render(
+        [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100)],
+        duration_seconds=0.5,
+    )
+    stats = get_faust_engine_pool_stats()
+    assert stats["misses"] == 1
+    assert stats["hits"] == 1
+
+    # SFX.parameter_specs() followed by SFX.render() -> 1 total miss
+    clear_faust_engine_pool()
+    faust_sfx._COMPILED_SFX_PARAM_SPECS_CACHE.clear()
+    sfx_specs = SFX.parameter_specs("riser")
+    assert "duration" in sfx_specs
+    assert get_faust_engine_pool_stats()["misses"] == 1
+
+    _ = SFX.render("riser", duration_seconds=0.4)
+    sfx_stats = get_faust_engine_pool_stats()
+    assert sfx_stats["misses"] == 1
+    assert sfx_stats["hits"] == 1

@@ -30,7 +30,9 @@ from vibewhl.core.sms_synth import (
 )
 
 
-def _sine_buffer(seconds: float = 0.25, freq_hz: float = 440.0, amp: float = 0.3) -> AudioBuffer:
+def _sine_buffer(
+    seconds: float = 0.25, freq_hz: float = 440.0, amp: float = 0.3
+) -> AudioBuffer:
     n = round(seconds * SAMPLE_RATE)
     t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
     left = amp * np.sin(2.0 * np.pi * freq_hz * t)
@@ -175,7 +177,9 @@ def test_timeline_rejects_non_48khz_sample_rate() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_sms_resynthesis_from_44100hz_resamples_to_48khz_exact_duration_and_pitch() -> None:
+def test_sms_resynthesis_from_44100hz_resamples_to_48khz_exact_duration_and_pitch() -> (
+    None
+):
     src_sr = 44100
     duration_sec = 0.5
     n_src = round(duration_sec * src_sr)  # 22050 samples
@@ -201,7 +205,9 @@ def test_sms_resynthesis_from_44100hz_resamples_to_48khz_exact_duration_and_pitc
 
     # 2. synthesize_multires_sms
     mr_model = analyze_multires_sms(stereo_44k, sample_rate=src_sr)
-    out_mr = synthesize_multires_sms(mr_model, seed=42, low_gl_iters=10, high_gl_iters=10)
+    out_mr = synthesize_multires_sms(
+        mr_model, seed=42, low_gl_iters=10, high_gl_iters=10
+    )
     assert out_mr.sample_rate == SAMPLE_RATE
     assert out_mr.num_samples == expected_samples
     assert out_mr.duration_seconds == pytest.approx(duration_sec, abs=1e-4)

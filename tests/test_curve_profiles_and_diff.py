@@ -12,18 +12,14 @@ import pytest
 from typer.testing import CliRunner
 
 import vibewhl
-from vibewhl import (
-    SAMPLE_RATE,
-    AudioBuffer,
-    ReportDiff,
-    Session,
-    analyze_audio,
-    compare_reports,
-)
+from vibewhl import SAMPLE_RATE, AudioBuffer, Session
 from vibewhl.cli import app
+from vibewhl.core import ReportDiff, analyze_audio, compare_reports
 
 
-def _sine(freq_hz: float, duration_sec: float, amp: float = 0.25, *, pan: float = 0.0) -> AudioBuffer:
+def _sine(
+    freq_hz: float, duration_sec: float, amp: float = 0.25, *, pan: float = 0.0
+) -> AudioBuffer:
     n = round(duration_sec * SAMPLE_RATE)
     t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
     wave = (amp * np.sin(2.0 * np.pi * freq_hz * t)).astype(np.float32)
@@ -34,10 +30,12 @@ def _sine(freq_hz: float, duration_sec: float, amp: float = 0.25, *, pan: float 
 
 
 def test_top_level_exports() -> None:
-    assert hasattr(vibewhl, "ReportDiff")
-    assert hasattr(vibewhl, "compare_reports")
-    assert hasattr(vibewhl.analysis, "ReportDiff")
-    assert hasattr(vibewhl.analysis, "compare_reports")
+    assert hasattr(vibewhl.core, "ReportDiff")
+    assert hasattr(vibewhl.core, "compare_reports")
+    with pytest.warns(DeprecationWarning, match=r"vibewhl\.core"):
+        assert hasattr(vibewhl, "ReportDiff")
+    with pytest.warns(DeprecationWarning, match=r"vibewhl\.core"):
+        assert hasattr(vibewhl, "compare_reports")
 
 
 def test_curve_modes_and_payload_sizes_for_three_minute_report() -> None:
@@ -64,7 +62,9 @@ def test_curve_modes_and_payload_sizes_for_three_minute_report() -> None:
     ds_dict = report_180s.to_dict(curve_mode="downsampled", curve_max_points=60)
     ds_json = report_180s.to_json(curve_mode="downsampled", curve_max_points=60)
     assert len(ds_dict["short_term_lufs_curve"]) == 60
-    assert ds_dict["short_term_lufs_curve_hop_sec"] == pytest.approx(0.1 * (1771 / 60), abs=1e-3)
+    assert ds_dict["short_term_lufs_curve_hop_sec"] == pytest.approx(
+        0.1 * (1771 / 60), abs=1e-3
+    )
     assert len(ds_json.encode("utf-8")) < 2500
 
     # Custom curve_max_points works (including 1)
@@ -72,7 +72,9 @@ def test_curve_modes_and_payload_sizes_for_three_minute_report() -> None:
     assert len(ds_10["short_term_lufs_curve"]) == 10
     ds_1 = report_180s.to_dict(curve_mode="downsampled", curve_max_points=1)
     assert len(ds_1["short_term_lufs_curve"]) == 1
-    assert ds_1["short_term_lufs_curve"][0] == pytest.approx(float(np.mean(long_curve)), abs=0.02)
+    assert ds_1["short_term_lufs_curve"][0] == pytest.approx(
+        float(np.mean(long_curve)), abs=0.02
+    )
 
     # "none" omits short_term_lufs_curve and stays under 1,700 bytes
     none_dict = report_180s.to_dict(curve_mode="none")
@@ -128,12 +130,28 @@ def test_compare_reports_and_report_diff_methods() -> None:
     assert diff.rms_dbfs_delta > 4.0
     assert diff.sample_peak_dbfs_delta > 4.0
     assert diff.spectral_centroid_hz_delta > 400.0
-    assert set(diff.band_energy_db_delta.keys()) == {"sub", "bass", "low_mid", "mid", "upper_mid", "air"}
-    assert set(diff.band_energy_ratio_delta.keys()) == {"sub", "bass", "low_mid", "mid", "upper_mid", "air"}
+    assert set(diff.band_energy_db_delta.keys()) == {
+        "sub",
+        "bass",
+        "low_mid",
+        "mid",
+        "upper_mid",
+        "air",
+    }
+    assert set(diff.band_energy_ratio_delta.keys()) == {
+        "sub",
+        "bass",
+        "low_mid",
+        "mid",
+        "upper_mid",
+        "air",
+    }
     assert diff.band_energy_db_delta["mid"] > 10.0
     assert diff.baseline_click_count == 0
     assert diff.candidate_click_count >= 1
-    assert diff.click_count_delta == diff.candidate_click_count - diff.baseline_click_count
+    assert (
+        diff.click_count_delta == diff.candidate_click_count - diff.baseline_click_count
+    )
     assert diff.has_nan_or_inf_baseline is False
     assert diff.has_nan_or_inf_candidate is False
     assert diff.is_silent_baseline is False
@@ -179,7 +197,15 @@ def test_cli_analyze_curve_modes_and_compare(tmp_path: Path) -> None:
     out_ds = tmp_path / "report_ds.json"
     res_ds = runner.invoke(
         app,
-        ["analyze", str(wav_a), "--json", "--curve-mode", "downsampled", "-o", str(out_ds)],
+        [
+            "analyze",
+            str(wav_a),
+            "--json",
+            "--curve-mode",
+            "downsampled",
+            "-o",
+            str(out_ds),
+        ],
     )
     assert res_ds.exit_code == 0, res_ds.output
     data_ds = json.loads(res_ds.output)
@@ -213,9 +239,9 @@ def test_cli_analyze_curve_modes_and_compare(tmp_path: Path) -> None:
         ["analyze", str(wav_b), "--compare", str(out_none), "--json"],
     )
     assert res_cmp_from_json.exit_code == 0, res_cmp_from_json.output
-    assert json.loads(res_cmp_from_json.output)["integrated_lufs_delta"] == pytest.approx(
-        diff_data["integrated_lufs_delta"], abs=1e-6
-    )
+    assert json.loads(res_cmp_from_json.output)[
+        "integrated_lufs_delta"
+    ] == pytest.approx(diff_data["integrated_lufs_delta"], abs=1e-6)
 
     # Missing baseline exits 3 (EXIT_NOT_FOUND)
     res_missing = runner.invoke(
@@ -246,7 +272,9 @@ def test_session_render_curve_mode_and_automatic_diff(tmp_path: Path) -> None:
     sess1 = Session(bpm=120.0, bars=2, title="iter1")
     dur = sess1.timeline.bars_to_seconds(2)
     sess1.add_track("tone", audio=_sine(440.0, dur, amp=0.25))
-    b1 = sess1.render(out_dir, target_lufs=-16.0, write_report=True, report_curve_mode="none")
+    b1 = sess1.render(
+        out_dir, target_lufs=-16.0, write_report=True, report_curve_mode="none"
+    )
 
     assert b1.report is not None
     assert b1.report_path == out_dir / "report.json"
@@ -259,7 +287,9 @@ def test_session_render_curve_mode_and_automatic_diff(tmp_path: Path) -> None:
     # Render 2 to same out_dir with higher target_lufs and report_curve_mode="downsampled"
     sess2 = Session(bpm=120.0, bars=2, title="iter2")
     sess2.add_track("tone", audio=_sine(440.0, dur, amp=0.25))
-    b2 = sess2.render(out_dir, target_lufs=-12.0, write_report=True, report_curve_mode="downsampled")
+    b2 = sess2.render(
+        out_dir, target_lufs=-12.0, write_report=True, report_curve_mode="downsampled"
+    )
 
     assert b2.report is not None
     assert b2.report_diff is not None
@@ -314,8 +344,13 @@ def test_session_render_rollback_leaves_no_stale_report_diff(
     # Second render fails right when replacing report_diff.json -> full rollback
     real_replace = os.replace
 
-    def failing_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
-        if Path(dst).name == "report_diff.json" and Path(src).name == "report_diff.json":
+    def failing_replace(
+        src: str | os.PathLike[str], dst: str | os.PathLike[str]
+    ) -> None:
+        if (
+            Path(dst).name == "report_diff.json"
+            and Path(src).name == "report_diff.json"
+        ):
             raise OSError("Simulated atomic swap failure for report_diff.json")
         real_replace(src, dst)
 

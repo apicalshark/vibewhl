@@ -10,18 +10,16 @@ import pytest
 import soundfile as sf
 
 from vibewhl import (
-    MASTER_LOOKS,
     SAMPLE_RATE,
     AudioBuffer,
     AutomationLane,
     FXChain,
     Session,
-    apply_dither,
-    build_master_chain,
-    build_master_look_chain,
     master_bus,
     measure_true_peak_dbtp,
 )
+from vibewhl.core.dither import apply_dither
+from vibewhl.fx.master import MASTER_LOOKS, build_master_chain, build_master_look_chain
 
 
 def _musical_mix(duration_sec: float = 2.0, amp: float = 0.18) -> AudioBuffer:
@@ -88,22 +86,34 @@ def test_build_master_look_chain_inspect_modify_disable_reorder_and_determinism(
     assert chain_edited.stages[-2].name == "stereo_width"
 
     # Pass customized chain into master_bus and Session.render (both master_chain and master_look)
-    mastered_a = master_bus(src, target_lufs=-11.0, ceiling_dbtp=-1.0, master_chain=chain_edited)
-    mastered_b = master_bus(src, target_lufs=-11.0, ceiling_dbtp=-1.0, look=chain_edited)
+    mastered_a = master_bus(
+        src, target_lufs=-11.0, ceiling_dbtp=-1.0, master_chain=chain_edited
+    )
+    mastered_b = master_bus(
+        src, target_lufs=-11.0, ceiling_dbtp=-1.0, look=chain_edited
+    )
     assert np.array_equal(mastered_a.data, mastered_b.data)
-    lufs = float(pyln.Meter(SAMPLE_RATE).integrated_loudness(mastered_a.to_frames_channels()))
+    lufs = float(
+        pyln.Meter(SAMPLE_RATE).integrated_loudness(mastered_a.to_frames_channels())
+    )
     assert abs(lufs - (-11.0)) <= 0.25
     assert measure_true_peak_dbtp(mastered_a) <= -1.0
 
     sess = Session(bpm=120.0, bars=1.0, title="custom_look_chain")
     sess.add_track("mix", src.pad_or_trim(sess.total_samples))
-    b1 = sess.render(tmp_path / "r1", target_lufs=-11.0, ceiling_dbtp=-1.0, master_chain=chain_edited)
-    b2 = sess.render(tmp_path / "r2", target_lufs=-11.0, ceiling_dbtp=-1.0, master_look=chain_edited)
+    b1 = sess.render(
+        tmp_path / "r1", target_lufs=-11.0, ceiling_dbtp=-1.0, master_chain=chain_edited
+    )
+    b2 = sess.render(
+        tmp_path / "r2", target_lufs=-11.0, ceiling_dbtp=-1.0, master_look=chain_edited
+    )
     assert np.array_equal(b1.mix.data, b2.mix.data)
     assert measure_true_peak_dbtp(b1.mix) <= -1.0
 
 
-def test_build_master_chain_glue_and_hyper_loud_stages_optional_and_inspectable() -> None:
+def test_build_master_chain_glue_and_hyper_loud_stages_optional_and_inspectable() -> (
+    None
+):
     std_chain = build_master_chain("balanced", target_lufs=-10.5, ceiling_dbtp=-1.0)
     std_names = [s.name for s in std_chain.stages]
     assert "glue_compressor" in std_names
@@ -121,11 +131,15 @@ def test_build_master_chain_glue_and_hyper_loud_stages_optional_and_inspectable(
     assert hyper_names[-1] == "soft_clipper"
 
     src = _musical_mix(duration_sec=2.0, amp=0.25)
-    out_with_clipper = master_bus(src, target_lufs=-6.5, ceiling_dbtp=-1.0, master_chain=hyper_chain)
+    out_with_clipper = master_bus(
+        src, target_lufs=-6.5, ceiling_dbtp=-1.0, master_chain=hyper_chain
+    )
     hyper_no_clip = build_master_chain("loud", target_lufs=-6.0, ceiling_dbtp=-1.0)
     hyper_no_clip.set_enabled("soft_clipper", False)
     hyper_no_clip.set_enabled("ultrasonic_lowpass", False)
-    out_no_clipper = master_bus(src, target_lufs=-6.5, ceiling_dbtp=-1.0, master_chain=hyper_no_clip)
+    out_no_clipper = master_bus(
+        src, target_lufs=-6.5, ceiling_dbtp=-1.0, master_chain=hyper_no_clip
+    )
 
     assert not np.allclose(out_with_clipper.data, out_no_clipper.data)
     assert measure_true_peak_dbtp(out_with_clipper) <= -1.0
@@ -166,7 +180,7 @@ def test_session_render_bypass_mastering_skips_master_bus_and_preserves_artifact
     t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
     # Deliberately quiet mix (~-29 LUFS) so mastering would apply huge gain if NOT bypassed.
     quiet = AudioBuffer(np.vstack([0.04 * np.sin(2.0 * np.pi * 220.0 * t)] * 2))
-    sess.add_bus("music", gain_db=0.0)
+    sess.add_bus("music", fader_db=0.0)
     sess.add_track("tone", quiet, bus="music")
     sess.master_fx = FXChain().gain(-3.0)
 
@@ -266,7 +280,9 @@ def test_save_wav_tpdf_and_noise_shaped_dither_pcm16_removes_harmonic_distortion
     buf = AudioBuffer(np.vstack([sine, sine]))
 
     p_none = buf.save_wav(tmp_path / "none.wav", subtype="PCM_16", dither="none")
-    p_tpdf = buf.save_wav(tmp_path / "tpdf.wav", subtype="PCM_16", dither="tpdf", dither_seed=7)
+    p_tpdf = buf.save_wav(
+        tmp_path / "tpdf.wav", subtype="PCM_16", dither="tpdf", dither_seed=7
+    )
     p_shaped = buf.save_wav(
         tmp_path / "shaped.wav", subtype="PCM_16", dither="noise_shaped", dither_seed=7
     )
@@ -303,7 +319,9 @@ def test_save_wav_tpdf_and_noise_shaped_dither_pcm16_removes_harmonic_distortion
 
     # Noise shaping must lower in-band (0.5-4 kHz excluding 1 kHz tone) noise vs flat TPDF
     # and shift noise energy above 15 kHz.
-    def _band_power(x: np.ndarray, f_lo: float, f_hi: float, exclude_1k: bool = False) -> float:
+    def _band_power(
+        x: np.ndarray, f_lo: float, f_hi: float, exclude_1k: bool = False
+    ) -> float:
         spec = np.abs(np.fft.rfft(x * win)) ** 2
         mask = (freqs >= f_lo) & (freqs <= f_hi)
         if exclude_1k:
@@ -323,18 +341,29 @@ def test_dither_pcm24_determinism_float_skip_and_session_export(tmp_path: Path) 
     src = _musical_mix(duration_sec=0.5, amp=0.2)
 
     # Determinism for PCM_24
-    p1 = src.save_wav(tmp_path / "d1.wav", subtype="PCM_24", dither="tpdf", dither_seed=99)
-    p2 = src.save_wav(tmp_path / "d2.wav", subtype="PCM_24", dither="tpdf", dither_seed=99)
-    p3 = src.save_wav(tmp_path / "d3.wav", subtype="PCM_24", dither="tpdf", dither_seed=100)
+    p1 = src.save_wav(
+        tmp_path / "d1.wav", subtype="PCM_24", dither="tpdf", dither_seed=99
+    )
+    p2 = src.save_wav(
+        tmp_path / "d2.wav", subtype="PCM_24", dither="tpdf", dither_seed=99
+    )
+    p3 = src.save_wav(
+        tmp_path / "d3.wav", subtype="PCM_24", dither="tpdf", dither_seed=100
+    )
     assert p1.read_bytes() == p2.read_bytes()
     assert p1.read_bytes() != p3.read_bytes()
 
     # Floating-point subtypes automatically skip dither (compare decoded audio,
     # since libsndfile embeds a 1-second wall-clock timestamp in FLOAT/DOUBLE PEAK chunks).
     for fp_sub in ("FLOAT", "DOUBLE"):
-        pf_none = src.save_wav(tmp_path / f"{fp_sub}_none.wav", subtype=fp_sub, dither="none")
+        pf_none = src.save_wav(
+            tmp_path / f"{fp_sub}_none.wav", subtype=fp_sub, dither="none"
+        )
         pf_tpdf = src.save_wav(
-            tmp_path / f"{fp_sub}_tpdf.wav", subtype=fp_sub, dither="tpdf", dither_seed=42
+            tmp_path / f"{fp_sub}_tpdf.wav",
+            subtype=fp_sub,
+            dither="tpdf",
+            dither_seed=42,
         )
         arr_none, sr_none = sf.read(str(pf_none), dtype="float64")
         arr_tpdf, sr_tpdf = sf.read(str(pf_tpdf), dtype="float64")

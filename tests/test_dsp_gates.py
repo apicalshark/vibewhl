@@ -6,19 +6,19 @@ import numpy as np
 import pytest
 
 from vibewhl import (
-    MASTER_LOOKS,
     SAMPLE_RATE,
     AudioBuffer,
     AudioClip,
     AutomationLane,
     Session,
     Timeline,
-    analyze_audio,
-    automated_filter,
-    convolve_reverb,
     master_bus,
-    multiband_saturator,
 )
+from vibewhl.core import analyze_audio
+from vibewhl.fx.effects import automated_filter
+from vibewhl.fx.master import MASTER_LOOKS
+from vibewhl.fx.reverb import convolve_reverb
+from vibewhl.fx.saturation import multiband_saturator
 
 
 def _sine(freq_hz: float, duration_sec: float, amp: float = 0.25) -> AudioBuffer:
@@ -95,7 +95,9 @@ def test_gate_convolution_reverb_rt60_edc_decay() -> None:
 
     assert 0.45 <= rt60_short <= 1.25, f"Short RT60 out of bounds: {rt60_short:.2f}s"
     assert 1.35 <= rt60_long <= 2.75, f"Long RT60 out of bounds: {rt60_long:.2f}s"
-    assert rt60_long > rt60_short * 1.6, f"RT60 did not scale: short={rt60_short:.2f}s, long={rt60_long:.2f}s"
+    assert rt60_long > rt60_short * 1.6, (
+        f"RT60 did not scale: short={rt60_short:.2f}s, long={rt60_long:.2f}s"
+    )
 
 
 def test_gate_oversampled_saturation_thd_and_antialiasing() -> None:
@@ -119,16 +121,27 @@ def test_gate_oversampled_saturation_thd_and_antialiasing() -> None:
     spec = np.abs(np.fft.rfft(x * np.hanning(len(x))))
     freqs = np.fft.rfftfreq(len(x), d=1.0 / SAMPLE_RATE)
     fund_e = float(np.sum(spec[np.abs(freqs - f0) <= 50.0] ** 2))
-    harm_e = float(np.sum(spec[(np.abs(freqs - 2 * f0) <= 50.0) | (np.abs(freqs - 3 * f0) <= 50.0)] ** 2))
-    assert harm_e > fund_e * 1e-5, "Expected measurable harmonic distortion from multiband_saturator"
+    harm_e = float(
+        np.sum(
+            spec[(np.abs(freqs - 2 * f0) <= 50.0) | (np.abs(freqs - 3 * f0) <= 50.0)]
+            ** 2
+        )
+    )
+    assert harm_e > fund_e * 1e-5, (
+        "Expected measurable harmonic distortion from multiband_saturator"
+    )
 
     # Anti-aliasing ceiling: foldback below 6.3 kHz must stay well below naive hard clipping
     alias_sat_dbc = _measure_aliasing_dbc(sat, f0)
     naive_clip = AudioBuffer(np.clip(src.data * 8.0, -0.5, 0.5).astype(np.float32))
     alias_naive_dbc = _measure_aliasing_dbc(naive_clip, f0)
 
-    assert alias_naive_dbc > -25.0, f"Aliasing detector failed to catch naive clip: {alias_naive_dbc:.1f} dBc"
-    assert alias_sat_dbc < -40.0, f"Oversampled saturation aliasing too high: {alias_sat_dbc:.1f} dBc"
+    assert alias_naive_dbc > -25.0, (
+        f"Aliasing detector failed to catch naive clip: {alias_naive_dbc:.1f} dBc"
+    )
+    assert alias_sat_dbc < -40.0, (
+        f"Oversampled saturation aliasing too high: {alias_sat_dbc:.1f} dBc"
+    )
     assert alias_sat_dbc < alias_naive_dbc - 20.0
 
 
@@ -149,7 +162,9 @@ def test_gate_click_free_automation_and_audioclip_fades(tmp_path) -> None:
     sess.add_track(
         "pad",
         audio=src,
-        volume_automation=AutomationLane.from_pairs([(0.0, -12.0), (2.0, 0.0), (4.0, -6.0)]),
+        volume_automation=AutomationLane.from_pairs(
+            [(0.0, -12.0), (2.0, 0.0), (4.0, -6.0)]
+        ),
         pan_automation=AutomationLane.from_pairs([(0.0, -0.8), (2.0, 0.8), (4.0, 0.0)]),
     )
     bundle = sess.render(tmp_path / "auto", target_lufs=-14.0)
@@ -159,11 +174,19 @@ def test_gate_click_free_automation_and_audioclip_fades(tmp_path) -> None:
 
     # 3. AudioClip with declick=True smooths a non-zero boundary cut
     dc_block = AudioBuffer(np.full((2, SAMPLE_RATE // 2), 0.5, dtype=np.float32))
-    clip_declick = AudioClip(source=dc_block, start_beat=0.0, fade_in_ms=0.0, fade_out_ms=0.0, declick=True)
+    clip_declick = AudioClip(
+        source=dc_block, start_beat=0.0, fade_in_ms=0.0, fade_out_ms=0.0, declick=True
+    )
     rendered_declick = clip_declick.render_segment(tl)
     # Pad with silence to expose start/end boundary jumps
     padded = AudioBuffer(
-        np.hstack([np.zeros((2, 1024), dtype=np.float32), rendered_declick.data, np.zeros((2, 1024), dtype=np.float32)])
+        np.hstack(
+            [
+                np.zeros((2, 1024), dtype=np.float32),
+                rendered_declick.data,
+                np.zeros((2, 1024), dtype=np.float32),
+            ]
+        )
     )
     rep_clip = analyze_audio(padded)
     assert rep_clip.click_count == 0

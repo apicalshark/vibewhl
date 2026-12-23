@@ -12,13 +12,11 @@ import pedalboard.io as pb_io
 import pytest
 import soundfile as sf
 
-from vibewhl import (
-    SAMPLE_RATE,
-    AudioBuffer,
+from vibewhl import SAMPLE_RATE, AudioBuffer, Session
+from vibewhl.core.export import (
     ExportConfig,
     ExportFormat,
     ExportMetadata,
-    Session,
     read_audio_metadata,
 )
 
@@ -276,6 +274,84 @@ def test_export_aiff_ignores_unsupported_metadata_gracefully(tmp_path: Path) -> 
         assert sf_meta.get("comment") == "AIFF Comment"
 
 
+@pytest.mark.parametrize("bit_depth", [16, 24, 32])
+def test_export_aiff_id3_metadata_and_export_result_roundtrip(
+    tmp_path: Path,
+    bit_depth: int,
+) -> None:
+    from vibewhl.core.export import ExportResult, export_buffer
+
+    buf = _sine_buffer(0.25)
+    meta = ExportMetadata(
+        title="Mastered AIFF",
+        artist="vibewhl studio",
+        album="Complete Metadata Album",
+        comment="AIFF ID3 chunk test",
+        bpm=128.5,
+    )
+    out = tmp_path / f"master_{bit_depth}.aiff"
+    result = export_buffer(buf, out, bit_depth=bit_depth, dither=False, metadata=meta)
+
+    assert isinstance(result, ExportResult)
+    assert isinstance(result, os.PathLike)
+    assert result.path == out
+    assert result.format == ExportFormat.AIFF
+    assert os.fspath(result) == os.fspath(out)
+    assert Path(result) == out
+    assert result == out
+    with open(result, "rb") as fh:
+        assert fh.read(4) == b"FORM"
+
+    assert set(result.written_tags) == {"title", "artist", "album", "comment", "bpm"}
+    assert result.dropped_tags == ()
+    assert result.warnings == ()
+
+    tags = read_audio_metadata(result)
+    assert tags.get("title") == "Mastered AIFF"
+    assert tags.get("artist") == "vibewhl studio"
+    assert tags.get("album") == "Complete Metadata Album"
+    assert tags.get("comment") == "AIFF ID3 chunk test"
+    assert tags.get("bpm") == "128.5"
+
+    # File remains readable by soundfile with intact audio frames
+    with sf.SoundFile(str(result), "r") as f:
+        assert f.format == "AIFF"
+        assert f.samplerate == SAMPLE_RATE
+        assert f.channels == 2
+        assert f.frames > 0
+
+
+def test_export_result_reports_dropped_tags_and_warnings_when_container_rejects_tag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vibewhl.core.export as export_mod
+
+    # Simulate container metadata rejection without ID3 chunk rescue
+    monkeypatch.setattr(
+        export_mod, "_append_aiff_id3_chunk", lambda _path, _tags: set()
+    )
+
+    buf = _sine_buffer(0.2)
+    meta = ExportMetadata(
+        title="AIFF Title",
+        artist="AIFF Artist",
+        album="Rejected Album",
+        comment="AIFF Comment",
+        bpm=124.0,
+    )
+    out = tmp_path / "rejected_tags.aiff"
+    result = buf.export(out, metadata=meta)
+
+    assert isinstance(result, export_mod.ExportResult)
+    assert os.fspath(result) == os.fspath(out)
+    assert {"title", "artist", "comment"}.issubset(set(result.written_tags))
+    assert "album" in result.dropped_tags
+    assert "bpm" in result.dropped_tags
+    assert any("album" in w for w in result.warnings)
+    assert any("bpm" in w for w in result.warnings)
+
+
 # ---------------------------------------------------------------------------
 # 6. Fail-fast validation before writing partial files
 # ---------------------------------------------------------------------------
@@ -487,7 +563,11 @@ def test_session_render_atomic_rollback_on_publish_failure(
 
     def flaky_replace(src: str | os.PathLike, dst: str | os.PathLike) -> None:
         nonlocal failed_once
-        if not failed_once and Path(dst).name == "mix.flac" and Path(src).name == "mix.flac":
+        if (
+            not failed_once
+            and Path(dst).name == "mix.flac"
+            and Path(src).name == "mix.flac"
+        ):
             failed_once = True
             raise OSError("simulated disk failure during publish")
         real_replace(src, dst)

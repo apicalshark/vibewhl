@@ -29,11 +29,11 @@ from vibewhl import (
     Session,
     StudioBundle,
     apply_groove,
-    expression_swell,
     note_to_midi,
-    strum_chord,
     voice_lead,
 )
+from vibewhl.core.timeline import expression_swell
+from vibewhl.theory import strum_chord
 
 BPM = 116.0
 BEATS_PER_BAR = 4
@@ -551,7 +551,7 @@ def main() -> None:
         fx=FXChain().convolution_reverb(
             "concert_hall", wet=1.0, dry=0.0, pre_delay_ms=26.0, hp_hz=320.0, lp_hz=6800.0
         ),
-        gain_db=-7.2,
+        fader_db=-7.2,
     )
     session.add_bus(
         "strings",
@@ -583,28 +583,28 @@ def main() -> None:
     )
 
     # Concert Hall Stage Positioning (balanced stereo spread with rock-solid low-end mono core)
-    session.add_track("violins_1", vln1_buf, gain_db=+2.2, pan=-0.34, bus="strings", sends={"concert_hall": -6.0})
-    session.add_track("violins_2", vln2_buf, gain_db=-1.5, pan=-0.18, bus="strings", sends={"concert_hall": -6.5})
-    session.add_track("violas_sus", viola_sus_buf, gain_db=-3.0, pan=-0.04, bus="strings", sends={"concert_hall": -6.5})
-    session.add_track("violas_stacc", viola_stacc_buf, gain_db=-1.5, pan=-0.08, bus="strings", sends={"concert_hall": -8.0})
-    session.add_track("celli_sus", celli_sus_buf, gain_db=-2.8, pan=0.18, bus="strings", sends={"concert_hall": -8.0})
-    session.add_track("celli_stacc", celli_stacc_buf, gain_db=-1.5, pan=0.16, bus="strings", sends={"concert_hall": -8.5})
+    session.add_track("violins_1", vln1_buf, trim_db=+2.2, pan=-0.34, bus="strings", sends={"concert_hall": -6.0})
+    session.add_track("violins_2", vln2_buf, trim_db=-1.5, pan=-0.18, bus="strings", sends={"concert_hall": -6.5})
+    session.add_track("violas_sus", viola_sus_buf, trim_db=-3.0, pan=-0.04, bus="strings", sends={"concert_hall": -6.5})
+    session.add_track("violas_stacc", viola_stacc_buf, trim_db=-1.5, pan=-0.08, bus="strings", sends={"concert_hall": -8.0})
+    session.add_track("celli_sus", celli_sus_buf, trim_db=-2.8, pan=0.18, bus="strings", sends={"concert_hall": -8.0})
+    session.add_track("celli_stacc", celli_stacc_buf, trim_db=-1.5, pan=0.16, bus="strings", sends={"concert_hall": -8.5})
     session.add_track(
-        "contrabasses", basses_buf, gain_db=-2.8, pan=0.14, fx=FXChain().mono_below(180.0), bus="strings", sends={"concert_hall": -11.0}
+        "contrabasses", basses_buf, trim_db=-2.8, pan=0.14, fx=FXChain().mono_below(180.0), bus="strings", sends={"concert_hall": -11.0}
     )
 
-    session.add_track("flute_solo", flute_buf, gain_db=+0.8, pan=-0.16, bus="woodwinds", sends={"concert_hall": -6.0})
-    session.add_track("oboe_solo", oboe_buf, gain_db=+1.0, pan=0.14, bus="woodwinds", sends={"concert_hall": -6.0})
-    session.add_track("bassoon_solo", bassoon_buf, gain_db=-0.5, pan=0.20, bus="woodwinds", sends={"concert_hall": -7.0})
+    session.add_track("flute_solo", flute_buf, trim_db=+0.8, pan=-0.16, bus="woodwinds", sends={"concert_hall": -6.0})
+    session.add_track("oboe_solo", oboe_buf, trim_db=+1.0, pan=0.14, bus="woodwinds", sends={"concert_hall": -6.0})
+    session.add_track("bassoon_solo", bassoon_buf, trim_db=-0.5, pan=0.20, bus="woodwinds", sends={"concert_hall": -7.0})
 
-    session.add_track("french_horns", horns_buf, gain_db=+0.5, pan=-0.22, bus="brass", sends={"concert_hall": -5.5})
-    session.add_track("trumpets", trumpets_buf, gain_db=-0.5, pan=0.24, bus="brass", sends={"concert_hall": -5.5})
-    session.add_track("trombones", trombones_buf, gain_db=-2.5, pan=0.20, bus="brass", sends={"concert_hall": -6.5})
+    session.add_track("french_horns", horns_buf, trim_db=+0.5, pan=-0.22, bus="brass", sends={"concert_hall": -5.5})
+    session.add_track("trumpets", trumpets_buf, trim_db=-0.5, pan=0.24, bus="brass", sends={"concert_hall": -5.5})
+    session.add_track("trombones", trombones_buf, trim_db=-2.5, pan=0.20, bus="brass", sends={"concert_hall": -6.5})
 
     session.add_track(
         "concert_harp",
         harp_buf,
-        gain_db=+0.5,
+        trim_db=+0.5,
         pan=-0.36,
         volume_automation=AutomationLane.from_pairs([(0.0, -3.5), (16.0, 0.0), (72.0, +1.0)], curve="smooth"),
         sends={"concert_hall": -5.5},
@@ -612,7 +612,7 @@ def main() -> None:
     session.add_track(
         "harpsichord",
         harpsichord_buf,
-        gain_db=-4.0,
+        trim_db=-4.0,
         pan=0.30,
         fx=FXChain().highpass(200.0).lowpass(9500.0),
         sends={"concert_hall": -6.5},
@@ -621,16 +621,16 @@ def main() -> None:
     session.add_track(
         "mixed_chorus",
         chorus_buf,
-        gain_db=+10.5,
+        trim_db=+10.5,
         pan=0.0,
         fx=FXChain().highpass(260.0).lowpass(6500.0),
         sends={"concert_hall": -4.5},
     )
-    session.add_track("glockenspiel", glock_buf, gain_db=-1.5, pan=-0.28, sends={"concert_hall": -4.5})
+    session.add_track("glockenspiel", glock_buf, trim_db=-1.5, pan=-0.28, sends={"concert_hall": -4.5})
 
-    session.add_track("timpani", timpani_buf, gain_db=-1.5, pan=-0.06, bus="percussion", sends={"concert_hall": -8.0})
-    session.add_track("snare_bass_drum", perc_buf, gain_db=-2.5, pan=0.04, bus="percussion", sends={"concert_hall": -7.5})
-    session.add_track("cymbals", cymbals_buf, gain_db=-4.5, pan=0.16, bus="percussion", sends={"concert_hall": -5.5})
+    session.add_track("timpani", timpani_buf, trim_db=-1.5, pan=-0.06, bus="percussion", sends={"concert_hall": -8.0})
+    session.add_track("snare_bass_drum", perc_buf, trim_db=-2.5, pan=0.04, bus="percussion", sends={"concert_hall": -7.5})
+    session.add_track("cymbals", cymbals_buf, trim_db=-4.5, pan=0.16, bus="percussion", sends={"concert_hall": -5.5})
 
     # Natural, open orchestral mastering (-14.0 LUFS preserves JRPG symphonic dynamics!)
     session.master_fx = FXChain().highpass(28.0).mono_below(180.0).mono_below(150.0)

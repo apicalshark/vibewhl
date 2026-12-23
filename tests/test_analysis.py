@@ -8,16 +8,13 @@ import time
 import numpy as np
 import pytest
 
-from vibewhl import (
-    SAMPLE_RATE,
-    AudioAnalysisReport,
-    AudioAnalyzer,
-    AudioBuffer,
-    analyze_audio,
-)
+from vibewhl import SAMPLE_RATE, AudioBuffer
+from vibewhl.core import AudioAnalysisReport, AudioAnalyzer, analyze_audio
 
 
-def _sine(freq_hz: float, duration_sec: float, amp: float = 0.25, *, pan: float = 0.0) -> AudioBuffer:
+def _sine(
+    freq_hz: float, duration_sec: float, amp: float = 0.25, *, pan: float = 0.0
+) -> AudioBuffer:
     n = round(duration_sec * SAMPLE_RATE)
     t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
     wave = (amp * np.sin(2.0 * np.pi * freq_hz * t)).astype(np.float32)
@@ -53,7 +50,14 @@ def test_analyze_audio_loudness_dynamics_stereo_spectral_and_determinism() -> No
     assert r1.side_to_mid_ratio_db < -60.0
 
     # Spectral metrics: 1 kHz sits in "mid" band (500-2000 Hz)
-    assert set(r1.band_energy_db.keys()) == {"sub", "bass", "low_mid", "mid", "upper_mid", "air"}
+    assert set(r1.band_energy_db.keys()) == {
+        "sub",
+        "bass",
+        "low_mid",
+        "mid",
+        "upper_mid",
+        "air",
+    }
     assert r1.band_energy_db["mid"] > r1.band_energy_db["sub"] + 25.0
     assert r1.band_energy_db["mid"] > r1.band_energy_db["air"] + 25.0
     assert r1.spectral_centroid_hz == pytest.approx(1000.0, abs=50.0)
@@ -107,7 +111,15 @@ def test_analyze_audio_artifact_detectors() -> None:
 
     # 4. Silence and tail length detection
     tone = _sine(440.0, 0.5, amp=0.2)
-    padded = AudioBuffer(np.hstack([np.zeros((2, SAMPLE_RATE // 2), dtype=np.float32), tone.data, np.zeros((2, SAMPLE_RATE), dtype=np.float32)]))
+    padded = AudioBuffer(
+        np.hstack(
+            [
+                np.zeros((2, SAMPLE_RATE // 2), dtype=np.float32),
+                tone.data,
+                np.zeros((2, SAMPLE_RATE), dtype=np.float32),
+            ]
+        )
+    )
     rep_pad = analyze_audio(padded)
     assert rep_pad.leading_silence_sec == pytest.approx(0.5, abs=0.02)
     assert rep_pad.trailing_silence_sec == pytest.approx(1.0, abs=0.02)
@@ -184,7 +196,9 @@ def test_session_render_write_report_and_cli_analyze(tmp_path) -> None:
     assert "LUFS" in res_text.output
 
     out_json = tmp_path / "cli_report.json"
-    res_json = runner.invoke(app, ["analyze", str(bundle.mix_path), "--json", "--output", str(out_json)])
+    res_json = runner.invoke(
+        app, ["analyze", str(bundle.mix_path), "--json", "--output", str(out_json)]
+    )
     assert res_json.exit_code == 0, res_json.output
     parsed = json.loads(res_json.output)
     assert parsed["sample_rate"] == SAMPLE_RATE

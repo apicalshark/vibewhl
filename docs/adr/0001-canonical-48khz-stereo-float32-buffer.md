@@ -1,5 +1,8 @@
 # Canonical 48 kHz Stereo float32 AudioBuffer
 
+## Status
+Accepted
+
 Every internal `vibewhl` module exchanges audio exclusively as an `AudioBuffer` wrapping a C-contiguous `float32` NumPy array of shape `(2, num_samples)` at `48000` Hz. Mono sources are upmixed and non-48 kHz sources (such as 44.1 kHz SFZ/WAV samples) are resampled via `soxr` at module boundaries.
 
 ## Considered Options
