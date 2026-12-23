@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
@@ -21,6 +21,8 @@ from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
 from vibewhl.instruments.protocol import (
     ChannelMidiCache,
+    ExpressiveInstrumentMixin,
+    ParameterSpec,
     extend_for_sustain,
     resolve_render_timeline,
 )
@@ -29,6 +31,9 @@ from vibewhl.instruments.sampler import (
     _resolve_audio_source,
 )
 from vibewhl.instruments.sfz import _apply_sfz_filter
+
+if TYPE_CHECKING:
+    from vibewhl.core.presets import Preset
 
 WindowType = Literal["hann", "tukey", "gaussian"]
 
@@ -60,34 +65,7 @@ def _make_grain_window(length: int, window_type: WindowType) -> np.ndarray:
     return win.astype(np.float32)
 
 
-def _eval_automation_curve(
-    src: Any,
-    tl: Timeline,
-    total_samples: int,
-    target: str,
-) -> np.ndarray | None:
-    """Evaluate a modulator / AutomationLane / ndarray into a `(total_samples,)` float32 curve."""
-    if src is None:
-        return None
-    if isinstance(src, np.ndarray):
-        arr = np.asarray(src, dtype=np.float32).reshape(-1)
-    elif isinstance(src, (int, float)):
-        return np.full(total_samples, float(src), dtype=np.float32)
-    else:
-        from vibewhl.core.modulation import evaluate_modulator
-
-        arr = np.asarray(
-            evaluate_modulator(src, tl, total_samples, target=target),
-            dtype=np.float32,
-        ).reshape(-1)
-    if arr.size == 0:
-        return np.zeros(total_samples, dtype=np.float32)
-    if arr.size < total_samples:
-        arr = np.pad(arr, (0, total_samples - arr.size), mode="edge")
-    return arr[:total_samples]
-
-
-class GranularSynth:
+class GranularSynth(ExpressiveInstrumentMixin):
     """Playable polyphonic granular synthesizer driven by any AudioBuffer or sample source."""
 
     def __init__(
@@ -117,6 +95,7 @@ class GranularSynth:
             raise ValueError(
                 f"Unsupported granular window '{window}'. Expected 'hann', 'tukey', or 'gaussian'."
             )
+        self.source: str | None = str(source) if isinstance(source, (str, Path)) else None
         self.buffer: AudioBuffer = _resolve_audio_source(source)
         self.root_note: int = int(root_note)
         self.grain_ms: float = max(2.0, float(grain_ms))
@@ -135,6 +114,88 @@ class GranularSynth:
         self.sustain: float = float(np.clip(sustain, 0.0, 1.0))
         self.release_s: float = max(0.005, float(release_s))
         self.seed: int = int(seed)
+
+    @classmethod
+    def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
+        return {
+            "gain": ParameterSpec("gain", 1.0, min_value=0.0, max_value=None),
+            "position": ParameterSpec("position", 0.0, min_value=0.0, max_value=1.0),
+            "grain_ms": ParameterSpec("grain_ms", 65.0, min_value=2.0, max_value=None, unit="ms"),
+            "density": ParameterSpec("density", 18.0, min_value=0.5, max_value=None, unit="Hz"),
+            "spray": ParameterSpec("spray", 0.0, min_value=0.0, max_value=1.0),
+            "stereo_spread": ParameterSpec("stereo_spread", 0.0, min_value=0.0, max_value=1.0),
+            "cutoff_hz": ParameterSpec(
+                "cutoff_hz",
+                SAMPLE_RATE * 0.45,
+                min_value=25.0,
+                max_value=SAMPLE_RATE * 0.45,
+                unit="Hz",
+            ),
+        }
+
+    def parameter_specs(self) -> dict[str, ParameterSpec]:
+        return {
+            "gain": ParameterSpec("gain", 1.0, min_value=0.0, max_value=None),
+            "position": ParameterSpec("position", self.position, min_value=0.0, max_value=1.0),
+            "grain_ms": ParameterSpec("grain_ms", self.grain_ms, min_value=2.0, max_value=None, unit="ms"),
+            "density": ParameterSpec("density", self.density, min_value=0.5, max_value=None, unit="Hz"),
+            "spray": ParameterSpec("spray", self.spray, min_value=0.0, max_value=1.0),
+            "stereo_spread": ParameterSpec("stereo_spread", self.stereo_spread, min_value=0.0, max_value=1.0),
+            "cutoff_hz": ParameterSpec(
+                "cutoff_hz",
+                self.cutoff_hz if self.cutoff_hz is not None else SAMPLE_RATE * 0.45,
+                min_value=25.0,
+                max_value=SAMPLE_RATE * 0.45,
+                unit="Hz",
+            ),
+        }
+
+    def to_preset(self, name: str | None = None, *, tags: list[str] | None = None) -> Preset:
+        """Serialize this GranularSynth configuration to a lossless ``Preset``."""
+        from vibewhl.core.presets import Preset
+
+        if self.source is None:
+            raise ValueError(
+                "Cannot serialize GranularSynth constructed from an in-memory AudioBuffer without a source path/ID."
+            )
+        params: dict[str, Any] = {
+            "root_note": self.root_note,
+            "grain_ms": self.grain_ms,
+            "density": self.density,
+            "position": self.position,
+            "scan_rate": self.scan_rate,
+            "spray": self.spray,
+            "pitch_jitter": self.pitch_jitter,
+            "window": self.window,
+            "stereo_spread": self.stereo_spread,
+            "filter_type": self.filter_type,
+            "resonance_db": self.resonance_db,
+            "attack_s": self.attack_s,
+            "decay_s": self.decay_s,
+            "sustain": self.sustain,
+            "release_s": self.release_s,
+            "seed": self.seed,
+        }
+        if self.cutoff_hz is not None:
+            params["cutoff_hz"] = self.cutoff_hz
+        return Preset(
+            name=name or Path(self.source).stem,
+            kind="granular",
+            tags=list(tags or []),
+            instrument=self.source,
+            params=params,
+        )
+
+    @classmethod
+    def from_preset(cls, preset: Preset) -> GranularSynth:
+        """Reconstruct a ``GranularSynth`` from a ``Preset`` preserving all settings."""
+        if preset.kind != "granular":
+            raise ValueError(
+                f"GranularSynth.from_preset() requires kind='granular', got '{preset.kind}'."
+            )
+        if not preset.instrument:
+            raise ValueError(f"Granular preset '{preset.name}' requires `instrument` sample ID/path.")
+        return cls(preset.instrument, **preset.params)
 
     def _render_voice(
         self,
@@ -312,20 +373,18 @@ class GranularSynth:
         if total_samples <= 0 or self.buffer.num_samples < 2:
             return AudioBuffer.silence(max(0, total_samples))
 
-        auto = param_automation or {}
-        pos_src = auto.get("position", auto.get("scan_position"))
-        grain_ms_src = auto.get("grain_ms")
-        density_src = auto.get("density")
-        spray_src = auto.get("spray")
-        spread_src = auto.get("stereo_spread")
-        cutoff_src = auto.get("cutoff_hz", auto.get("cutoff"))
-
-        pos_full = _eval_automation_curve(pos_src, tl, total_samples, "position")
-        grain_ms_full = _eval_automation_curve(grain_ms_src, tl, total_samples, "grain_ms")
-        density_full = _eval_automation_curve(density_src, tl, total_samples, "density")
-        spray_full = _eval_automation_curve(spray_src, tl, total_samples, "spray")
-        spread_full = _eval_automation_curve(spread_src, tl, total_samples, "stereo_spread")
-        cutoff_full = _eval_automation_curve(cutoff_src, tl, total_samples, "cutoff_hz")
+        auto = self._evaluate_param_automation(
+            param_automation,
+            tl,
+            total_samples,
+            aliases={"scan_position": "position", "cutoff": "cutoff_hz"},
+        )
+        pos_full = auto.get("position")
+        grain_ms_full = auto.get("grain_ms")
+        density_full = auto.get("density")
+        spray_full = auto.get("spray")
+        spread_full = auto.get("stereo_spread")
+        cutoff_full = auto.get("cutoff_hz")
 
         midi_cache = ChannelMidiCache(cc_events, pitch_bends, tl, total_samples)
 
@@ -398,6 +457,9 @@ class GranularSynth:
                 voice[1] *= float(np.sin(angle)) * math.sqrt(2.0)
 
             out[:, start_idx : start_idx + voice_n] += voice
+
+        if "gain" in auto:
+            out = (out * auto["gain"][np.newaxis, :]).astype(np.float32)
 
         # Soft-knee ceiling for dense polyphonic grain clouds
         mag = np.abs(out)

@@ -91,8 +91,12 @@ def param_meta(
             choices = [c.strip().strip("'\"") for c in m.group(1).split(",")]
         required = param.default is inspect.Parameter.empty
         default: Any = None if required else param.default
-        if callable(default) and not isinstance(default, (str, int, float, bool, type(None))):
+        if type(default).__name__ == "_UnsetType":
+            default = None
+        elif callable(default) and not isinstance(default, (str, int, float, bool, type(None))):
             default = f"<{getattr(default, '__name__', type(default).__name__)}>"
+        elif isinstance(default, tuple):
+            default = list(default)
 
         param_range: tuple[float | None, float | None] | None = None
         if name in spec_map:
@@ -156,6 +160,11 @@ class InstrumentRegistry:
         from vibewhl.instruments.faust_synths import SYNTH_PRESETS
         from vibewhl.instruments.faust_world import WORLD_SYNTH_PRESETS
         from vibewhl.instruments.foley import FOLEY_PRESETS
+        from vibewhl.instruments.parameterized_synths import (
+            FM_PRESETS,
+            ORGAN_PRESETS,
+            SUBTRACTIVE_PRESETS,
+        )
         from vibewhl.instruments.sample_library import (
             list_sample_categories,
             list_wavetables,
@@ -164,6 +173,9 @@ class InstrumentRegistry:
         return {
             "faust_synths": SYNTH_PRESETS,
             "world_synths": WORLD_SYNTH_PRESETS,
+            "subtractive_presets": SUBTRACTIVE_PRESETS,
+            "fm_presets": FM_PRESETS,
+            "organ_presets": ORGAN_PRESETS,
             "faust_sfx": SFX_PRESETS,
             "foley": FOLEY_PRESETS,
             "drum_presets": DRUM_PRESETS,
@@ -232,22 +244,40 @@ class InstrumentRegistry:
         from vibewhl.instruments.faust_sfx import SFX, SFX_PRESETS
         from vibewhl.instruments.faust_synths import SYNTH_PRESETS, Synth
         from vibewhl.instruments.foley import FOLEY_PRESETS, render_foley
+        from vibewhl.instruments.granular import GranularSynth
+        from vibewhl.instruments.parameterized_synths import (
+            FM_PRESETS,
+            ORGAN_PRESETS,
+            SUBTRACTIVE_PRESETS,
+            DrawbarOrgan,
+            FMSynth,
+            SubtractiveSynth,
+        )
         from vibewhl.instruments.sample_library import (
             list_sample_categories,
             list_samples,
             list_wavetables,
         )
-        from vibewhl.instruments.sampler import BeatSlicer, SampleInstrument
+        from vibewhl.instruments.sampler import (
+            BeatSlicer,
+            MultiZoneSampler,
+            SampleInstrument,
+        )
         from vibewhl.instruments.sfz import SFZInstrument
         from vibewhl.instruments.soundfont import SoundFont
         from vibewhl.instruments.studio import StudioBundle
         from vibewhl.instruments.wavetable import WavetableSynth
 
         synth_specs = Synth.default_parameter_specs()
+        sub_specs = SubtractiveSynth.default_parameter_specs()
+        fm_specs = FMSynth.default_parameter_specs()
+        organ_specs = DrawbarOrgan.default_parameter_specs()
         sf2_specs = SoundFont.default_parameter_specs()
         sfz_specs = SFZInstrument.default_parameter_specs()
         drum_specs = DrumKit.default_parameter_specs()
         sampler_specs = SampleInstrument.default_parameter_specs()
+        mz_specs = MultiZoneSampler.default_parameter_specs()
+        granular_specs = GranularSynth.default_parameter_specs()
         slicer_specs = BeatSlicer.default_parameter_specs()
         wt_specs = WavetableSynth.default_parameter_specs()
 
@@ -295,6 +325,98 @@ class InstrumentRegistry:
                 "parameter_specs": _serialize_specs(synth_specs),
                 "render_kind": "notes",
                 "description": "Polyphonic Faust synthesizer (preset DSP or custom dsp_code).",
+            },
+            "SubtractiveSynth": {
+                "name": "SubtractiveSynth",
+                "kind": "instrument",
+                "engine": "faust",
+                "category": "synth",
+                "tags": ["faust", "polyphonic", "synth", "subtractive", "analog"],
+                "presets": sorted(SUBTRACTIVE_PRESETS),
+                "parameters": param_meta(
+                    SubtractiveSynth.__init__,
+                    specs=sub_specs,
+                    extra_ranges={
+                        "unison_voices": (1.0, 5.0),
+                        "num_voices": (1.0, None),
+                        "oversample": (1.0, 4.0),
+                    },
+                ),
+                "render_parameters": param_meta(
+                    SubtractiveSynth.render,
+                    specs=sub_specs,
+                    extra_ranges={
+                        "duration_beats": (0.0, None),
+                        "duration_seconds": (0.0, None),
+                        "tail_seconds": (0.0, None),
+                        "oversample": (1.0, 4.0),
+                        "slide_time_ms": (0.0, None),
+                    },
+                ),
+                "parameter_specs": _serialize_specs(sub_specs),
+                "render_kind": "notes",
+                "description": "Parameterized dual-oscillator + sub + noise analog subtractive Faust synthesizer with multi-mode filter and modulation matrix.",
+            },
+            "FMSynth": {
+                "name": "FMSynth",
+                "kind": "instrument",
+                "engine": "faust",
+                "category": "synth",
+                "tags": ["faust", "polyphonic", "synth", "fm", "4op"],
+                "presets": sorted(FM_PRESETS),
+                "parameters": param_meta(
+                    FMSynth.__init__,
+                    specs=fm_specs,
+                    extra_ranges={
+                        "algorithm": (1.0, 8.0),
+                        "num_voices": (1.0, None),
+                        "oversample": (1.0, 4.0),
+                    },
+                ),
+                "render_parameters": param_meta(
+                    FMSynth.render,
+                    specs=fm_specs,
+                    extra_ranges={
+                        "duration_beats": (0.0, None),
+                        "duration_seconds": (0.0, None),
+                        "tail_seconds": (0.0, None),
+                        "oversample": (1.0, 4.0),
+                        "slide_time_ms": (0.0, None),
+                    },
+                ),
+                "parameter_specs": _serialize_specs(fm_specs),
+                "render_kind": "notes",
+                "description": "Parameterized 4-operator phase-modulation FM Faust synthesizer with 8 routing algorithms and modulation matrix.",
+            },
+            "DrawbarOrgan": {
+                "name": "DrawbarOrgan",
+                "kind": "instrument",
+                "engine": "faust",
+                "category": "organ",
+                "tags": ["faust", "polyphonic", "organ", "drawbar", "tonewheel"],
+                "presets": sorted(ORGAN_PRESETS),
+                "parameters": param_meta(
+                    DrawbarOrgan.__init__,
+                    specs=organ_specs,
+                    extra_ranges={
+                        "num_voices": (1.0, None),
+                        "oversample": (1.0, 4.0),
+                    },
+                ),
+                "render_parameters": param_meta(
+                    DrawbarOrgan.render,
+                    specs=organ_specs,
+                    extra_ranges={
+                        "duration_beats": (0.0, None),
+                        "duration_seconds": (0.0, None),
+                        "tail_seconds": (0.0, None),
+                        "oversample": (1.0, 4.0),
+                        "slide_time_ms": (0.0, None),
+                    },
+                ),
+                "parameter_specs": _serialize_specs(organ_specs),
+                "render_kind": "notes",
+                "description": "Parameterized 9-drawbar tonewheel organ Faust synthesizer with key click, 2nd/3rd percussion, vibrato/chorus, and rotary speaker.",
             },
             "SoundFont": {
                 "name": "SoundFont",
@@ -395,6 +517,66 @@ class InstrumentRegistry:
                 "parameter_specs": _serialize_specs(sampler_specs),
                 "render_kind": "notes",
                 "description": "Pitched, trimmable, loopable sample playback.",
+            },
+            "MultiZoneSampler": {
+                "name": "MultiZoneSampler",
+                "kind": "instrument",
+                "engine": "sampler",
+                "category": "sampler",
+                "tags": ["sampler", "multi-zone", "sample", "round-robin"],
+                "presets": [],
+                "sample_categories": list_sample_categories(),
+                "parameters": param_meta(
+                    MultiZoneSampler.__init__,
+                    specs=mz_specs,
+                    extra_ranges={"resonance_db": (0.0, None)},
+                ),
+                "render_parameters": param_meta(
+                    MultiZoneSampler.render,
+                    specs=mz_specs,
+                    extra_ranges={
+                        "duration_beats": (0.0, None),
+                        "duration_seconds": (0.0, None),
+                        "tail_seconds": (0.0, None),
+                    },
+                ),
+                "parameter_specs": _serialize_specs(mz_specs),
+                "render_kind": "notes",
+                "description": "Programmatic in-memory multi-zone sampler with key/velocity layers, round-robin, crossfaded loops, and multi-mode filter.",
+            },
+            "GranularSynth": {
+                "name": "GranularSynth",
+                "kind": "instrument",
+                "engine": "granular",
+                "category": "synth",
+                "tags": ["granular", "synth", "sampler", "pad", "texture"],
+                "presets": [],
+                "sample_categories": list_sample_categories(),
+                "parameters": param_meta(
+                    GranularSynth.__init__,
+                    specs=granular_specs,
+                    extra_ranges={
+                        "root_note": (0.0, 127.0),
+                        "pitch_jitter": (0.0, None),
+                        "resonance_db": (0.0, None),
+                        "attack_s": (0.001, None),
+                        "decay_s": (0.0, None),
+                        "sustain": (0.0, 1.0),
+                        "release_s": (0.005, None),
+                    },
+                ),
+                "render_parameters": param_meta(
+                    GranularSynth.render,
+                    specs=granular_specs,
+                    extra_ranges={
+                        "duration_beats": (0.0, None),
+                        "duration_seconds": (0.0, None),
+                        "tail_seconds": (0.0, None),
+                    },
+                ),
+                "parameter_specs": _serialize_specs(granular_specs),
+                "render_kind": "notes",
+                "description": "Polyphonic deterministic granular synthesizer with scan position, spray, pitch jitter, stereo spread, and multi-mode filter.",
             },
             "BeatSlicer": {
                 "name": "BeatSlicer",

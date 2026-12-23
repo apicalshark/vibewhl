@@ -20,8 +20,14 @@ from vibewhl.fx.chain import (
 from vibewhl.fx.master import MasterLook
 from vibewhl.instruments.drum_kit import DrumKit
 from vibewhl.instruments.faust_synths import Synth
+from vibewhl.instruments.granular import GranularSynth
+from vibewhl.instruments.parameterized_synths import (
+    DrawbarOrgan,
+    FMSynth,
+    SubtractiveSynth,
+)
 from vibewhl.instruments.rack import MACRO_NAMES, InstrumentRack
-from vibewhl.instruments.sampler import BeatSlicer, SampleInstrument
+from vibewhl.instruments.sampler import BeatSlicer, MultiZoneSampler, SampleInstrument
 from vibewhl.instruments.sfz import SFZInstrument
 from vibewhl.instruments.soundfont import SoundFont
 from vibewhl.instruments.wavetable import WavetableSynth
@@ -32,6 +38,7 @@ PresetKind = Literal[
     "sampler",
     "wavetable",
     "fx_chain",
+    "midi_fx_chain",
     "clip",
     "sfz",
     "sfz_instrument",
@@ -39,6 +46,11 @@ PresetKind = Literal[
     "pattern",
     "beat_slicer",
     "instrument_rack",
+    "granular",
+    "multi_zone_sampler",
+    "subtractive_synth",
+    "fm_synth",
+    "drawbar_organ",
 ]
 
 ALLOWED_MIDI_FX_STAGES: frozenset[str] = frozenset(
@@ -729,6 +741,30 @@ def _validate_preset_paths(
                         )
 
 
+def preset_from_midi_fx_chain(
+    chain: MidiFXChain,
+    name: str = "midi_fx_chain",
+    *,
+    tags: list[str] | None = None,
+) -> Preset:
+    """Capture a ``MidiFXChain`` as a lossless, JSON round-trippable ``kind='midi_fx_chain'`` Preset."""
+    return chain.to_preset(name=name, tags=tags)
+
+
+def build_midi_fx_chain_from_preset(preset: Preset) -> MidiFXChain:
+    """Instantiate a ``MidiFXChain`` from a ``kind='midi_fx_chain'`` Preset."""
+    return MidiFXChain.from_preset(preset)
+
+
+def _preset_path(preset: Preset) -> str | None:
+    if preset.instrument:
+        return preset.instrument
+    for key in ("path", "sfz_path", "sf2_path", "source"):
+        if preset.params.get(key):
+            return str(preset.params[key])
+    return None
+
+
 def build_instrument_from_preset(
     preset: Preset,
     *,
@@ -744,6 +780,11 @@ def build_instrument_from_preset(
     | SFZInstrument
     | SoundFont
     | InstrumentRack
+    | GranularSynth
+    | MultiZoneSampler
+    | SubtractiveSynth
+    | FMSynth
+    | DrawbarOrgan
 ):
     """Instantiate a vibewhl instrument from a `Preset` (lossless for all playable engines)."""
     if preset.kind == "synth":
@@ -791,9 +832,19 @@ def build_instrument_from_preset(
             allow_external_paths=allow_external_paths,
             allowed_root=allowed_root,
         )
+    if preset.kind == "granular":
+        return GranularSynth.from_preset(preset)
+    if preset.kind == "multi_zone_sampler":
+        return MultiZoneSampler.from_preset(preset)
+    if preset.kind == "subtractive_synth":
+        return SubtractiveSynth.from_preset(preset)
+    if preset.kind == "fm_synth":
+        return FMSynth.from_preset(preset)
+    if preset.kind == "drawbar_organ":
+        return DrawbarOrgan.from_preset(preset)
     raise ValueError(
         f"Preset kind '{preset.kind}' does not define an instrument; "
-        "use pattern_from_preset() for kind='pattern'."
+        "use pattern_from_preset() for kind='pattern' or build_midi_fx_chain_from_preset() for kind='midi_fx_chain'."
     )
 
 
@@ -807,6 +858,11 @@ def preset_from_instrument(
         | SFZInstrument
         | SoundFont
         | InstrumentRack
+        | GranularSynth
+        | MultiZoneSampler
+        | SubtractiveSynth
+        | FMSynth
+        | DrawbarOrgan
     ),
     name: str | None = None,
     *,
