@@ -165,7 +165,7 @@ def test_lazy_librosa_import_and_dawdreamer_order() -> None:
     code = (
         "import sys\n"
         "import vibewhl.analysis\n"
-        "assert 'dawdreamer' in sys.modules, 'dawdreamer must be imported first'\n"
+        "assert 'dawdreamer' not in sys.modules, 'dawdreamer must be lazily imported'\n"
         "assert 'librosa' not in sys.modules, 'librosa must not be eagerly imported'\n"
         "assert 'numba' not in sys.modules, 'numba must not be eagerly imported'\n"
         "for sym in ('analyze_musical', 'detect_tempo', 'detect_key', 'detect_onsets', "
