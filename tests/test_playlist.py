@@ -419,3 +419,48 @@ def test_audioclip_tempo_ramp_and_slice_stretched_reversed_and_sections_reorder(
     lane.add_section("B", 4.0, 8.0)
     lane.reorder_sections(["B", "A"])
     assert [(s.name, s.start_beat) for s in lane.sections] == [("B", 0.0), ("A", 8.0)]
+
+
+def test_render_instrument_notes_tuning_forwarding_and_unsupported_warning() -> None:
+    from vibewhl.core.playlist import render_instrument_notes
+    from vibewhl.core.timeline import Timeline
+    from vibewhl.theory.tuning import TuningSystem
+
+    tl = Timeline(bpm=120.0)
+    notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0)]
+    tuning = TuningSystem.preset("24-TET")
+
+    class _NoTuningInstrument:
+        def __init__(self) -> None:
+            self.called = False
+
+        def render(self, notes, *, timeline=None, duration_beats=None):  # type: ignore[no-untyped-def]
+            self.called = True
+            return AudioBuffer.silence(tl.beats_to_samples(duration_beats or 4.0))
+
+    class _AcceptsTuningInstrument:
+        def __init__(self) -> None:
+            self.received_tuning = None
+
+        def render(self, notes, *, timeline=None, duration_beats=None, tuning=None):  # type: ignore[no-untyped-def]
+            self.received_tuning = tuning
+            return AudioBuffer.silence(tl.beats_to_samples(duration_beats or 4.0))
+
+    supporting = _AcceptsTuningInstrument()
+    render_instrument_notes(supporting, notes, tl, 4.0, tuning=tuning)
+    assert supporting.received_tuning is tuning
+
+    unsupported = _NoTuningInstrument()
+    with pytest.warns(UserWarning, match=r"_NoTuningInstrument\.render\(\) does not accept 'tuning'"):
+        buf = render_instrument_notes(unsupported, notes, tl, 4.0, tuning=tuning)
+    assert unsupported.called is True
+    assert buf.num_samples == tl.beats_to_samples(4.0)
+
+    # Playlist.add_key_marker forwards tuning to KeyMap
+    pl = Playlist()
+    marker = pl.add_key_marker(4.0, "D", "minor", label="mod", tuning=tuning)
+    assert marker.tuning is tuning
+    key = pl.key_at(4.0)
+    assert key is not None
+    assert key.tuning is tuning
+

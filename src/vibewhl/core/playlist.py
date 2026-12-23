@@ -772,8 +772,17 @@ def render_instrument_notes(
             kwargs["param_automation"] = dict(param_automation)
         else:
             omitted.append("param_automation")
-    if ("tuning" in params or accepts_any) and tuning is not None:
-        kwargs["tuning"] = tuning
+    if tuning is not None:
+        if "tuning" in params or accepts_any:
+            kwargs["tuning"] = tuning
+        else:
+            inst_name = type(instrument).__name__
+            warnings.warn(
+                f"{inst_name}.render() does not accept 'tuning'; "
+                f"rendering in default 12-TET instead.",
+                UserWarning,
+                stacklevel=2,
+            )
 
     if omitted:
         inst_name = type(instrument).__name__
@@ -1168,9 +1177,15 @@ class Playlist:
         return self.chord_lane.chord_at(beat)  # type: ignore[attr-defined]
 
     def add_key_marker(
-        self, start_beat: float, tonic: str, mode: str = "major", *, label: str = ""
+        self,
+        start_beat: float,
+        tonic: str,
+        mode: str = "major",
+        *,
+        label: str = "",
+        tuning: Any = None,
     ) -> KeyMarker:
-        return self.key_map.add(start_beat, tonic, mode, label=label)  # type: ignore[attr-defined]
+        return self.key_map.add(start_beat, tonic, mode, label=label, tuning=tuning)  # type: ignore[attr-defined]
 
     def key_at(self, beat: float) -> Key | None:
         return self.key_map.key_at(beat)  # type: ignore[attr-defined]
