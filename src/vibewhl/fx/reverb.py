@@ -2,13 +2,25 @@
 
 from __future__ import annotations
 
+import warnings
 from functools import lru_cache
 from pathlib import Path
+from typing import Annotated
 
 import numpy as np
-from scipy.signal import butter, fftconvolve, lfilter, lfilter_zi, sosfilt, sosfiltfilt
+from scipy.fft import irfft, next_fast_len, rfft
+from scipy.signal import butter, lfilter, lfilter_zi, sosfilt, sosfiltfilt
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import Param
+from vibewhl.fx.oversample import oversampled_process, validate_oversample
+from vibewhl.fx.validation import (
+    validate_drive_db,
+    validate_finite,
+    validate_hz,
+    validate_range,
+    validate_time,
+)
 
 # (rt60_sec, pre_delay_ms, er_level, damping_hz, seed)
 REVERB_PRESETS: dict[str, tuple[float, float, float, float, int]] = {
@@ -19,6 +31,65 @@ REVERB_PRESETS: dict[str, tuple[float, float, float, float, int]] = {
     "shimmer": (5.00, 35.0, 0.25, 7000.0, 505),
     "supermassive": (8.00, 55.0, 0.30, 6500.0, 606),
 }
+
+SHIMMER_REVERB_PRESETS: frozenset[str] = frozenset(
+    {"shimmer", "super", "supermassive", "super_massive", "massive"}
+)
+
+
+def validate_shimmer_reverb_preset(preset: str) -> str:
+    """Validate and normalize a ``shimmer_reverb`` preset name."""
+    key = str(preset).strip().lower()
+    if key not in SHIMMER_REVERB_PRESETS:
+        valid = ", ".join(sorted(SHIMMER_REVERB_PRESETS))
+        raise ValueError(
+            f"Unknown shimmer_reverb preset '{preset}'. Valid: {valid}"
+        )
+    return key
+
+
+def validate_convolution_reverb_params(
+    *,
+    preset: str = "concert_hall",
+    rt60_sec: float | None = None,
+    pre_delay_ms: float | None = None,
+    hp_hz: float = 250.0,
+    lp_hz: float = 7500.0,
+    ir_path: str | Path | None = None,
+    ir_name: str | None = None,
+) -> None:
+    """Eagerly validate convolution_reverb arguments without loading or convolving audio."""
+    if rt60_sec is not None and float(rt60_sec) <= 0.0:
+        raise ValueError(f"convolution_reverb rt60_sec must be > 0, got {rt60_sec!r}")
+    if pre_delay_ms is not None and float(pre_delay_ms) < 0.0:
+        raise ValueError(
+            f"convolution_reverb pre_delay_ms must be >= 0, got {pre_delay_ms!r}"
+        )
+    if float(hp_hz) < 0.0:
+        raise ValueError(f"convolution_reverb hp_hz must be >= 0, got {hp_hz!r}")
+    if float(lp_hz) <= 0.0:
+        raise ValueError(f"convolution_reverb lp_hz must be > 0, got {lp_hz!r}")
+
+    if ir_path is not None:
+        resolved = Path(ir_path)
+        if not resolved.is_file():
+            raise FileNotFoundError(
+                f"Impulse response file not found: {ir_path}"
+            )
+    elif ir_name is not None:
+        from vibewhl.assets import IR_REGISTRY
+
+        if ir_name not in IR_REGISTRY:
+            valid = ", ".join(sorted(IR_REGISTRY))
+            raise ValueError(
+                f"Unknown IR name '{ir_name}'. Available: {valid}"
+            )
+    else:
+        if preset not in REVERB_PRESETS:
+            valid = ", ".join(sorted(REVERB_PRESETS))
+            raise ValueError(
+                f"Unknown reverb preset '{preset}'. Available: {valid}"
+            )
 
 
 @lru_cache(maxsize=16)
@@ -89,6 +160,7 @@ def _generate_ir_cached(
         if ch_norm > 1e-9:
             ir[ch] = (ir[ch] / ch_norm).astype(np.float32)
     if not true_stereo:
+        ir.flags.writeable = False
         return ir
 
     # True-stereo 4-channel matrix [L->L, L->R, R->L, R->R]: the same-tune
@@ -118,15 +190,18 @@ def _generate_ir_cached(
     mat_norm = float(np.sqrt(np.sum(matrix.astype(np.float64) ** 2) / 2.0))
     if mat_norm > 1e-9:
         matrix = (matrix / mat_norm).astype(np.float32)
+    matrix.flags.writeable = False
     return matrix
 
 
 def generate_ir(
     preset: str = "concert_hall",
     *,
-    rt60_sec: float | None = None,
-    pre_delay_ms: float | None = None,
-    damping_hz: float | None = None,
+    rt60_sec: Annotated[float | None, Param(min=0.05, unit="s", description="Optional reverb decay time (RT60)")] = None,
+    pre_delay_ms: Annotated[float | None, Param(min=0.0, unit="ms", description="Optional pre-delay before wet onset")] = None,
+    damping_hz: Annotated[
+        float | None, Param(min=20.0, max=21600.0, unit="Hz", description="Optional high-frequency damping cutoff")
+    ] = None,
     true_stereo: bool = False,
 ) -> np.ndarray:
     """Return a writable copy of the cached generated impulse response."""
@@ -139,12 +214,21 @@ def generate_ir(
     ).copy()
 
 
-def _load_ir_channels(ir_path: str | Path) -> np.ndarray:
-    """Load a 2-channel or 4-channel convolution IR as float32 ``(C, M)`` at 48 kHz."""
+def _ir_file_cache_key(ir_path: str | Path) -> tuple[str, int, int]:
+    """Return a cache key ``(resolved_path, mtime_ns, size)`` for an IR file."""
+    resolved = Path(ir_path).resolve()
+    st = resolved.stat()
+    return (str(resolved), st.st_mtime_ns, st.st_size)
+
+
+@lru_cache(maxsize=16)
+def _load_ir_channels_cached(resolved_path: str, mtime_ns: int, size: int) -> np.ndarray:
+    """Load, resample, and normalize an IR file with bounded caching."""
+    del mtime_ns, size
     import soundfile as sf
     from scipy.signal import resample_poly
 
-    frames, sr = sf.read(str(ir_path), dtype="float32", always_2d=True)
+    frames, sr = sf.read(resolved_path, dtype="float32", always_2d=True)
     arr = frames.T.astype(np.float32)  # (C, M)
     channels = arr.shape[0]
     if channels not in (2, 4):
@@ -175,7 +259,13 @@ def _load_ir_channels(ir_path: str | Path) -> np.ndarray:
             ch_norm = float(np.sqrt(np.sum(arr[ch].astype(np.float64) ** 2)))
             if ch_norm > 1e-12:
                 arr[ch] = (arr[ch] / ch_norm).astype(np.float32)
+    arr.flags.writeable = False
     return arr
+
+
+def _load_ir_channels(ir_path: str | Path) -> np.ndarray:
+    """Load a 2-channel or 4-channel convolution IR as float32 ``(C, M)`` at 48 kHz."""
+    return _load_ir_channels_cached(*_ir_file_cache_key(ir_path))
 
 
 def stereo_ir_to_true_stereo(
@@ -217,6 +307,31 @@ def stereo_ir_to_true_stereo(
     return matrix
 
 
+@lru_cache(maxsize=16)
+def _ir_spectrum_cached(ir_cache_key: tuple[object, ...], n_fft: int) -> np.ndarray:
+    """Compute and cache ``rfft(ir, n=n_fft, axis=1)`` for a generated or file IR."""
+    kind = ir_cache_key[0]
+    if kind == "generated":
+        _, preset, rt60_sec, pre_delay_ms, damping_hz, true_stereo = ir_cache_key
+        ir = _generate_ir_cached(
+            preset,
+            rt60_sec=rt60_sec,
+            pre_delay_ms=pre_delay_ms,
+            damping_hz=damping_hz,
+            true_stereo=true_stereo,
+        )
+    elif kind == "file":
+        _, resolved_path, mtime_ns, size, promote_true_stereo = ir_cache_key
+        ir = _load_ir_channels_cached(resolved_path, mtime_ns, size)
+        if promote_true_stereo and ir.shape[0] == 2:
+            ir = stereo_ir_to_true_stereo(ir)
+    else:
+        raise ValueError(f"Unknown IR spectrum cache key kind: {kind!r}")
+    spec = rfft(ir, n=n_fft, axis=1)
+    spec.flags.writeable = False
+    return spec
+
+
 def _validate_tail_sec(tail_sec: float | None) -> float | None:
     """Validate optional tail_sec duration (must be finite and non-negative)."""
     if tail_sec is None:
@@ -233,6 +348,7 @@ def _apply_ir(
     *,
     hp_hz: float,
     lp_hz: float,
+    ir_cache_key: tuple[object, ...] | None = None,
     preserve_tail: bool = False,
     tail_sec: float | None = None,
 ) -> np.ndarray:
@@ -247,7 +363,7 @@ def _apply_ir(
     validated_tail = _validate_tail_sec(tail_sec)
     n = buf.num_samples
     m = ir.shape[1]
-    if m == 0:
+    if n == 0 or m == 0:
         return np.zeros((2, n), dtype=np.float32)
 
     full_len = n + m - 1
@@ -262,25 +378,29 @@ def _apply_ir(
         out_len = n
         apply_fade = False
 
-    if ir.ndim == 2 and ir.shape[0] == 4:
-        # [LL, LR, RL, RR]: L input -> LL to L + LR to R; R input -> RL to L + RR to R.
-        x_l = buf.data[0]
-        x_r = buf.data[1]
-        wet_l = fftconvolve(x_l, ir[0], mode="full")[:out_len] + fftconvolve(x_r, ir[2], mode="full")[:out_len]
-        wet_r = fftconvolve(x_l, ir[1], mode="full")[:out_len] + fftconvolve(x_r, ir[3], mode="full")[:out_len]
+    n_fft = next_fast_len(full_len, real=True)
+    x_spec = rfft(buf.data, n=n_fft, axis=1)
+    if ir_cache_key is not None:
+        h_spec = _ir_spectrum_cached(ir_cache_key, n_fft)
     else:
-        wet_l = fftconvolve(buf.data[0], ir[0], mode="full")[:out_len]
-        wet_r = fftconvolve(buf.data[1], ir[1], mode="full")[:out_len]
-    wet_arr = np.vstack([wet_l, wet_r]).astype(np.float32)
+        h_spec = rfft(ir, n=n_fft, axis=1)
+
+    if h_spec.ndim == 2 and h_spec.shape[0] == 4:
+        # [LL, LR, RL, RR]: L input -> LL to L + LR to R; R input -> RL to L + RR to R.
+        y_spec = np.empty(x_spec.shape, dtype=np.result_type(x_spec, h_spec))
+        y_spec[0] = x_spec[0] * h_spec[0] + x_spec[1] * h_spec[2]
+        y_spec[1] = x_spec[0] * h_spec[1] + x_spec[1] * h_spec[3]
+    else:
+        y_spec = x_spec * h_spec[:2]
+
+    wet_arr = irfft(y_spec, n=n_fft, axis=1)[:, :out_len].astype(np.float32, copy=False)
 
     if hp_hz > 20.0:
         sos_hp = butter(2, min(hp_hz, SAMPLE_RATE * 0.45), btype="high", fs=SAMPLE_RATE, output="sos")
-        wet_arr[0] = sosfilt(sos_hp, wet_arr[0]).astype(np.float32)
-        wet_arr[1] = sosfilt(sos_hp, wet_arr[1]).astype(np.float32)
+        wet_arr = sosfilt(sos_hp, wet_arr, axis=1).astype(np.float32)
     if lp_hz < SAMPLE_RATE * 0.45:
         sos_lp = butter(2, lp_hz, btype="low", fs=SAMPLE_RATE, output="sos")
-        wet_arr[0] = sosfilt(sos_lp, wet_arr[0]).astype(np.float32)
-        wet_arr[1] = sosfilt(sos_lp, wet_arr[1]).astype(np.float32)
+        wet_arr = sosfilt(sos_lp, wet_arr, axis=1).astype(np.float32)
 
     if apply_fade:
         fade_len = min(round(0.015 * SAMPLE_RATE), out_len - n)
@@ -293,16 +413,42 @@ def _apply_ir(
     return wet_arr
 
 
+def _resolve_wet_dry_mix(
+    mix: float | None,
+    wet: float | None,
+    dry: float | None,
+    *,
+    default_wet: float,
+    default_dry: float,
+    wet_name: str = "wet",
+    dry_name: str = "dry",
+    fn_name: str,
+) -> tuple[float, float]:
+    """Resolve canonical ``mix`` vs legacy ``wet``/``dry`` blend parameters."""
+    if mix is not None:
+        if wet is not None or dry is not None:
+            raise ValueError(
+                f"{fn_name}: cannot specify both 'mix' and legacy '{wet_name}'/'{dry_name}' parameters"
+            )
+        m = float(np.clip(mix, 0.0, 1.0))
+        return m, 1.0 - m
+    return (
+        default_wet if wet is None else float(wet),
+        default_dry if dry is None else float(dry),
+    )
+
+
 def convolve_reverb(
     buf: AudioBuffer,
     *,
     preset: str = "concert_hall",
-    wet: float = 0.28,
-    dry: float = 1.0,
-    rt60_sec: float | None = None,
-    pre_delay_ms: float | None = None,
-    hp_hz: float = 250.0,
-    lp_hz: float = 7500.0,
+    wet: Annotated[float | None, Param(min=0.0, unit="ratio", description="Wet reverb send level")] = None,
+    dry: Annotated[float | None, Param(min=0.0, unit="ratio", description="Dry pass-through level")] = None,
+    mix: Annotated[float | None, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix blend")] = None,
+    rt60_sec: Annotated[float | None, Param(min=0.05, unit="s", description="Optional reverb decay time (RT60)")] = None,
+    pre_delay_ms: Annotated[float | None, Param(min=0.0, unit="ms", description="Optional pre-delay before wet onset")] = None,
+    hp_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="Wet-return high-pass frequency")] = 250.0,
+    lp_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="Wet-return low-pass frequency")] = 7500.0,
     ir_path: str | Path | None = None,
     ir_name: str | None = None,
     true_stereo: bool = True,
@@ -322,9 +468,26 @@ def convolve_reverb(
     zero-padded dry audio, or ``tail_sec`` to extend output by up to
     ``tail_sec`` seconds with a smooth cosine fade-out when truncated.
     """
+    hp_hz = validate_hz("hp_hz", hp_hz, allow_zero=True)
+    lp_hz = validate_hz("lp_hz", lp_hz, allow_zero=False)
+    if wet is not None:
+        wet = validate_finite("wet", wet)
+    if dry is not None:
+        dry = validate_finite("dry", dry)
+    if mix is not None:
+        mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
+    if rt60_sec is not None:
+        rt60_sec = validate_time("rt60_sec", rt60_sec, allow_zero=False, unit="s")
+    if pre_delay_ms is not None:
+        pre_delay_ms = validate_time("pre_delay_ms", pre_delay_ms, allow_zero=True, unit="ms")
+    wet_eff, dry_eff = _resolve_wet_dry_mix(
+        mix, wet, dry, default_wet=0.28, default_dry=1.0, fn_name="convolve_reverb"
+    )
     _validate_tail_sec(tail_sec)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
+    if wet_eff == 0.0 and dry_eff == 1.0 and not preserve_tail and tail_sec is None:
+        return AudioBuffer(buf.data.copy())
 
     resolved_ir_path = ir_path
     if resolved_ir_path is None and ir_name is not None:
@@ -333,23 +496,27 @@ def convolve_reverb(
         resolved_ir_path = ensure_ir(ir_name)
 
     if resolved_ir_path is not None:
-        ir = _load_ir_channels(resolved_ir_path)
-        if ir_name is not None and true_stereo and ir.shape[0] == 2:
-            ir = stereo_ir_to_true_stereo(ir)
+        file_key = _ir_file_cache_key(resolved_ir_path)
+        ir = _load_ir_channels_cached(*file_key)
+        promote_true_stereo = bool(ir_name is not None and true_stereo and ir.shape[0] == 2)
+        ir_cache_key: tuple[object, ...] = ("file", *file_key, promote_true_stereo)
     else:
         # Generated IRs use the true-stereo matrix unless explicitly disabled.
-        ir = generate_ir(
-            preset=preset,
+        use_true_stereo = bool(true_stereo)
+        ir = _generate_ir_cached(
+            preset,
             rt60_sec=rt60_sec,
             pre_delay_ms=pre_delay_ms,
-            true_stereo=bool(true_stereo),
+            true_stereo=use_true_stereo,
         )
+        ir_cache_key = ("generated", preset, rt60_sec, pre_delay_ms, None, use_true_stereo)
 
     wet_arr = _apply_ir(
         buf,
         ir,
         hp_hz=hp_hz,
         lp_hz=lp_hz,
+        ir_cache_key=ir_cache_key,
         preserve_tail=preserve_tail,
         tail_sec=tail_sec,
     )
@@ -359,37 +526,8 @@ def convolve_reverb(
         dry_arr[:, : buf.num_samples] = buf.data
     else:
         dry_arr = buf.data
-    out = float(dry) * dry_arr + float(wet) * wet_arr
+    out = dry_eff * dry_arr + wet_eff * wet_arr
     return AudioBuffer(out.astype(np.float32))
-
-
-def _grain_pitch_shift(buf: AudioBuffer, semitones: float) -> AudioBuffer:
-    """Lightweight Hann-windowed granular pitch shifter (used for shimmer feedback)."""
-    if buf.num_samples == 0 or abs(semitones) < 1e-6:
-        return AudioBuffer(buf.data.copy())
-    n = buf.num_samples
-    ratio = float(2.0 ** (semitones / 12.0))
-    grain = 2048 if n >= 4096 else max(64, n // 4)
-    hop = max(1, grain // 4)
-    win = 0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(grain, dtype=np.float64) / float(grain))
-    seg_len = max(2, int(np.ceil(grain * ratio)))
-    # Pad tail with zeros so every grain stays time-aligned and constant-pitch through sample n-1.
-    src = np.pad(buf.data.astype(np.float64), ((0, 0), (0, seg_len)))
-    out = np.zeros((2, n), dtype=np.float64)
-    norm = np.zeros(n, dtype=np.float64)
-    x_old = np.linspace(0.0, 1.0, seg_len)
-    x_new = np.linspace(0.0, 1.0, grain)
-    for pos in range(0, n, hop):
-        chunk = src[:, pos : pos + seg_len]
-        resampled = np.vstack([np.interp(x_new, x_old, chunk[ch]) for ch in range(2)])
-        hi = min(n, pos + grain)
-        ln = hi - pos
-        if ln <= 0:
-            break
-        out[:, pos:hi] += resampled[:, :ln] * win[:ln][np.newaxis, :]
-        norm[pos:hi] += win[:ln]
-    norm = np.maximum(norm, 1e-3)
-    return AudioBuffer((out / norm[np.newaxis, :]).astype(np.float32))
 
 
 _FAUST_SHIMMER_DSP = """
@@ -442,16 +580,10 @@ def _run_faust_shimmer_reverb(
     lp_hz: float,
 ) -> np.ndarray:
     """Render Faust ``re.jpverb``/``re.greyhole`` + ``ef.transpose`` pitch-shifted feedback wet signal."""
-    import dawdreamer as daw
+    from vibewhl.core.faust_util import acquire_faust_engine
 
-    from vibewhl.core.faust_util import make_faust_processor_quiet
-
-    engine = daw.RenderEngine(SAMPLE_RATE, 512)
-    playback = engine.make_playback_processor("in", buf.data)
     proc_name = "supermassive_reverb" if supermassive else "shimmer_reverb"
-    fx = make_faust_processor_quiet(engine, proc_name)
-    fx.set_dsp_string(_FAUST_SUPERMASSIVE_DSP if supermassive else _FAUST_SHIMMER_DSP)
-    fx.compile()
+    dsp_code = _FAUST_SUPERMASSIVE_DSP if supermassive else _FAUST_SHIMMER_DSP
 
     hp = float(np.clip(hp_hz, 20.0, 2000.0))
     lp = float(np.clip(lp_hz, max(hp + 100.0, 500.0), 20000.0))
@@ -481,15 +613,28 @@ def _run_faust_shimmer_reverb(
             "lp_hz": lp,
             "size": float(np.clip(1.0 + 0.1 * t60_val, 0.8, 3.5)),
         }
-    for desc in fx.get_parameters_description():
-        name = desc["name"]
-        for key, val in params.items():
-            if name.endswith(f"/{key}"):
-                fx.set_parameter(name, val)
 
-    engine.load_graph([(playback, []), (fx, ["in"])])
-    engine.render(buf.duration_seconds)
-    out = engine.get_audio().astype(np.float32)
+    with acquire_faust_engine(
+        dsp_code,
+        sample_rate=SAMPLE_RATE,
+        block_size=512,
+        num_voices=0,
+        playback_names=("in",),
+        processor_name=proc_name,
+    ) as pooled:
+        engine = pooled.engine
+        fx = pooled.processor
+        playback = pooled.set_playback_data("in", buf.data)
+
+        for desc in pooled.params_desc:
+            name = desc["name"]
+            for key, val in params.items():
+                if name.endswith(f"/{key}"):
+                    fx.set_parameter(name, val)
+
+        engine.load_graph([(playback, []), (fx, ["in"])])
+        engine.render(buf.duration_seconds)
+        out = engine.get_audio().astype(np.float32)
     return AudioBuffer(out).pad_or_trim(buf.num_samples).data
 
 
@@ -497,13 +642,16 @@ def shimmer_reverb(
     buf: AudioBuffer,
     *,
     preset: str = "shimmer",
-    wet: float = 0.35,
-    dry: float = 1.0,
-    rt60_sec: float = 4.0,
-    shift_semitones: float = 12.0,
-    feedback: float = 0.55,
-    hp_hz: float = 180.0,
-    lp_hz: float = 8500.0,
+    wet: Annotated[float | None, Param(min=0.0, unit="ratio", description="Wet shimmer reverb level")] = None,
+    dry: Annotated[float | None, Param(min=0.0, unit="ratio", description="Dry pass-through level")] = None,
+    mix: Annotated[float | None, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix blend")] = None,
+    rt60_sec: Annotated[float, Param(min=0.5, max=30.0, unit="s", description="Reverb decay time (RT60)")] = 4.0,
+    shift_semitones: Annotated[
+        float, Param(min=-24.0, max=24.0, unit="semitones", description="Feedback pitch shift interval")
+    ] = 12.0,
+    feedback: Annotated[float, Param(min=0.0, max=0.78, unit="ratio", description="Shimmer feedback amount")] = 0.55,
+    hp_hz: Annotated[float, Param(min=20.0, max=2000.0, unit="Hz", description="Wet high-pass filter cutoff")] = 180.0,
+    lp_hz: Annotated[float, Param(min=500.0, max=20000.0, unit="Hz", description="Wet low-pass filter cutoff")] = 8500.0,
 ) -> AudioBuffer:
     """Faust-backed shimmer / supermassive lush reverb with pitch-shifted feedback.
 
@@ -511,13 +659,25 @@ def shimmer_reverb(
     (``preset='supermassive'``) coupled with ``ef.transpose`` inside a band-limited,
     soft-saturated feedback loop.
     """
+    key = validate_shimmer_reverb_preset(preset)
+    wet_eff, dry_eff = _resolve_wet_dry_mix(
+        mix, wet, dry, default_wet=0.35, default_dry=1.0, fn_name="shimmer_reverb"
+    )
+    rt60_eff = float(rt60_sec)
+    if rt60_eff < 0.5:
+        warnings.warn(
+            f"shimmer_reverb rt60_sec={rt60_eff} is below the 0.5s Faust floor; clamping to 0.5s.",
+            UserWarning,
+            stacklevel=2,
+        )
+        rt60_eff = 0.5
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
+    if wet_eff == 0.0 and dry_eff == 1.0:
+        return AudioBuffer(buf.data.copy())
     if float(np.max(np.abs(buf.data))) == 0.0:
         return AudioBuffer.silence(buf.num_samples)
-    key = str(preset).strip().lower()
     is_super = key in ("super", "supermassive", "super_massive", "massive")
-    rt60_eff = max(float(rt60_sec), 7.0 if is_super else 2.5)
     shift_eff = float(shift_semitones)
 
     wet_arr = _run_faust_shimmer_reverb(
@@ -534,7 +694,7 @@ def shimmer_reverb(
     peak = float(np.max(np.abs(wet_arr)))
     if peak > 1.0:
         wet_arr = wet_arr * (1.0 / peak)
-    out = float(dry) * buf.data.astype(np.float64) + float(wet) * wet_arr.astype(np.float64)
+    out = dry_eff * buf.data.astype(np.float64) + wet_eff * wet_arr.astype(np.float64)
     return AudioBuffer(out.astype(np.float32))
 
 
@@ -542,13 +702,16 @@ def supermassive_reverb(
     buf: AudioBuffer,
     *,
     preset: str = "supermassive",
-    wet: float = 0.35,
-    dry: float = 1.0,
-    rt60_sec: float = 8.0,
-    shift_semitones: float = 12.0,
-    feedback: float = 0.55,
-    hp_hz: float = 180.0,
-    lp_hz: float = 8500.0,
+    wet: Annotated[float | None, Param(min=0.0, unit="ratio", description="Wet reverb level")] = None,
+    dry: Annotated[float | None, Param(min=0.0, unit="ratio", description="Dry pass-through level")] = None,
+    mix: Annotated[float | None, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix blend")] = None,
+    rt60_sec: Annotated[float, Param(min=0.5, max=30.0, unit="s", description="Reverb decay time (RT60)")] = 8.0,
+    shift_semitones: Annotated[
+        float, Param(min=-24.0, max=24.0, unit="semitones", description="Feedback pitch shift interval")
+    ] = 12.0,
+    feedback: Annotated[float, Param(min=0.0, max=0.85, unit="ratio", description="Feedback density amount")] = 0.55,
+    hp_hz: Annotated[float, Param(min=20.0, max=2000.0, unit="Hz", description="Wet high-pass filter cutoff")] = 180.0,
+    lp_hz: Annotated[float, Param(min=500.0, max=20000.0, unit="Hz", description="Wet low-pass filter cutoff")] = 8500.0,
 ) -> AudioBuffer:
     """Supermassive wall-of-sound preset (shimmer reverb with long true-stereo decay)."""
     return shimmer_reverb(
@@ -556,6 +719,7 @@ def supermassive_reverb(
         preset=preset,
         wet=wet,
         dry=dry,
+        mix=mix,
         rt60_sec=rt60_sec,
         shift_semitones=shift_semitones,
         feedback=feedback,
@@ -595,56 +759,86 @@ def ping_pong_delay(
     lp_hz: float = 5500.0,
 ) -> AudioBuffer:
     """Filtered stereo ping-pong delay (L -> R -> L bouncing echoes)."""
+    delay_seconds = validate_time("delay_seconds", delay_seconds, allow_zero=False, unit="s")
+    feedback = validate_range("feedback", feedback, min_value=0.0, max_value=1.0)
+    mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
+    hp_hz = validate_hz("hp_hz", hp_hz, allow_zero=True)
+    lp_hz = validate_hz("lp_hz", lp_hz, allow_zero=False)
     if buf.num_samples == 0 or mix <= 0.0:
         return AudioBuffer(buf.data.copy())
     n = buf.num_samples
     d_samps = max(1, round(delay_seconds * SAMPLE_RATE))
     fb = float(np.clip(feedback, 0.0, 0.85))
-    mono_in = 0.5 * (buf.data[0] + buf.data[1])
+    nyq_limit = SAMPLE_RATE * 0.45
+    hp_cut = float(np.clip(hp_hz, 0.0, nyq_limit))
+    lp_cut = float(np.clip(lp_hz, 20.0, nyq_limit))
+    use_hp = hp_cut > 20.0
+    use_lp = lp_hz < nyq_limit
+    if use_hp and use_lp and hp_cut >= lp_cut:
+        hp_cut = max(20.0, lp_cut * 0.85)
+        use_hp = hp_cut > 20.0 and hp_cut < lp_cut
 
-    wet_l = np.zeros(n, dtype=np.float32)
-    wet_r = np.zeros(n, dtype=np.float32)
-    # Unroll taps (fast vectorized accumulation — zero Python sample loop!)
+    sos_hp = butter(2, hp_cut, btype="high", fs=SAMPLE_RATE, output="sos") if use_hp else None
+    sos_lp = butter(2, lp_cut, btype="low", fs=SAMPLE_RATE, output="sos") if use_lp else None
+
+    wet_l = np.zeros(n, dtype=np.float64)
+    wet_r = np.zeros(n, dtype=np.float64)
+    tap_sig = 0.5 * (buf.data[0].astype(np.float64) + buf.data[1].astype(np.float64))
+
+    # Filter the running feedback signal on each repeat so echoes darken progressively.
     tap_gain = 1.0
     tap_idx = 1
     while tap_idx * d_samps < n and tap_gain > 1e-4:
         offset = tap_idx * d_samps
+        tap_sig = tap_sig[: n - offset]
+        if sos_hp is not None:
+            tap_sig = sosfilt(sos_hp, tap_sig)
+        if sos_lp is not None:
+            tap_sig = sosfilt(sos_lp, tap_sig)
         if tap_idx % 2 == 1:
-            wet_l[offset:] += mono_in[: n - offset] * tap_gain
+            wet_l[offset:] += tap_sig
         else:
-            wet_r[offset:] += mono_in[: n - offset] * tap_gain
+            wet_r[offset:] += tap_sig
+        tap_sig = tap_sig * fb
         tap_gain *= fb
         tap_idx += 1
 
-    if hp_hz > 20.0:
-        sos_hp = butter(2, min(hp_hz, SAMPLE_RATE * 0.45), btype="high", fs=SAMPLE_RATE, output="sos")
-        wet_l = sosfilt(sos_hp, wet_l).astype(np.float32)
-        wet_r = sosfilt(sos_hp, wet_r).astype(np.float32)
-    if lp_hz < SAMPLE_RATE * 0.45:
-        sos_lp = butter(2, lp_hz, btype="low", fs=SAMPLE_RATE, output="sos")
-        wet_l = sosfilt(sos_lp, wet_l).astype(np.float32)
-        wet_r = sosfilt(sos_lp, wet_r).astype(np.float32)
-
     m = float(np.clip(mix, 0.0, 1.0))
-    out = buf.data * (1.0 - 0.35 * m) + np.vstack([wet_l, wet_r]) * m
-    return AudioBuffer(out)
+    out = (1.0 - m) * buf.data.astype(np.float64) + m * np.vstack([wet_l, wet_r])
+    return AudioBuffer(out.astype(np.float32))
 
 
-def analog_saturate(buf: AudioBuffer, *, drive_db: float = 6.0, mix: float = 0.35) -> AudioBuffer:
+def analog_saturate(
+    buf: AudioBuffer,
+    *,
+    drive_db: float = 6.0,
+    mix: float = 0.35,
+    oversample: int = 4,
+) -> AudioBuffer:
     """Warm analog soft-clipping saturation with automatic level compensation."""
+    factor = validate_oversample(oversample)
+    drive_db = validate_drive_db("drive_db", drive_db)
+    mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
     if buf.num_samples == 0 or mix <= 0.0:
         return AudioBuffer(buf.data.copy())
     drive = float(10.0 ** (drive_db / 20.0))
     # Subtle asymmetric even+odd harmonic warmth. Divide by `drive` for unity
     # small-signal slope (the old max(1, tanh(drive)) denominator left +2.6 dB at
-    # small levels); block the asymmetric term's DC locally.
-    driven = buf.data.astype(np.float64) * drive
-    wet = np.tanh(driven + 0.08 * (driven**2)) / drive
+    # small levels); block the asymmetric term's DC post-blend so dry/wet mixing
+    # remains phase-aligned at sub-bass frequencies.
+    dry = buf.data.astype(np.float64)
+
+    def _sat(sig: np.ndarray) -> np.ndarray:
+        driven = sig * drive
+        return np.tanh(driven + 0.08 * (driven**2)) / drive
+
+    wet = oversampled_process(dry, _sat, oversample=factor)
+    m = float(np.clip(mix, 0.0, 1.0))
+    blended = (1.0 - m) * dry + m * wet
     a_dc = float(np.exp(-2.0 * np.pi * 10.0 / SAMPLE_RATE))
     zi_dc = lfilter_zi([1.0 - a_dc], [1.0, -a_dc])
-    lp_wet, _ = lfilter(
-        [1.0 - a_dc], [1.0, -a_dc], wet, axis=1, zi=zi_dc[:, np.newaxis] * wet[:, :1]
+    lp_out, _ = lfilter(
+        [1.0 - a_dc], [1.0, -a_dc], blended, axis=1, zi=zi_dc[:, np.newaxis] * blended[:, :1]
     )
-    wet = wet - lp_wet
-    m = float(np.clip(mix, 0.0, 1.0))
-    return AudioBuffer(((1.0 - m) * buf.data + m * wet).astype(np.float32))
+    out = blended - lp_out
+    return AudioBuffer(out.astype(np.float32))

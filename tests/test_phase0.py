@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -67,10 +68,21 @@ def test_studiobundle_list_and_resolve_sfz_patches(tmp_path: Path, monkeypatch: 
     (bank / "Strings - Performance").mkdir(parents=True)
     (bank / "Strings - Performance" / "1st Violins Sustain.sfz").write_text("<region>\n", encoding="utf-8")
     (bank / "Cello Legato.sfz").write_text("<region>\n", encoding="utf-8")
-    (bank / ".extracted").write_text("legacy complete bank marker\n", encoding="utf-8")
-    monkeypatch.setenv("VIBEWHL_ASSETS_DIR", str(tmp_path / "soundbanks"))
+    from vibewhl import StudioBundle, assets
 
-    from vibewhl import StudioBundle
+    sso_spec = assets.SFZ_BANK_REGISTRY["sso"]
+    (bank / assets.BANK_MANIFEST_FILENAME).write_text(
+        json.dumps(
+            {
+                "name": sso_spec.name,
+                "version": sso_spec.version,
+                "sha256": sso_spec.sha256,
+                "url": sso_spec.url,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("VIBEWHL_ASSETS_DIR", str(tmp_path / "soundbanks"))
 
     patches = StudioBundle.list_sfz_patches("sso")
     assert len(patches) == 2
@@ -95,7 +107,18 @@ def test_registered_sfz_name_ignores_cwd_shadow_and_repairs_incomplete_cache(
     managed.mkdir(parents=True)
     managed_patch = managed / "Managed Violin.sfz"
     managed_patch.write_text("<region>\n", encoding="utf-8")
-    (managed / ".extracted").write_text("legacy complete bank marker\n", encoding="utf-8")
+    sso_spec = assets.SFZ_BANK_REGISTRY["sso"]
+    (managed / assets.BANK_MANIFEST_FILENAME).write_text(
+        json.dumps(
+            {
+                "name": sso_spec.name,
+                "version": sso_spec.version,
+                "sha256": sso_spec.sha256,
+                "url": sso_spec.url,
+            }
+        ),
+        encoding="utf-8",
+    )
 
     monkeypatch.chdir(tmp_path)
     shadow = tmp_path / "sso"

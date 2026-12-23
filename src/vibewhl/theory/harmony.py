@@ -6,6 +6,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from vibewhl.core._suggestions import format_unknown_name_error
 from vibewhl.theory.tuning import TuningSystem
 
 _NOTE_TO_SEMITONE: dict[str, int] = {
@@ -245,7 +246,10 @@ def note_to_midi(name: str) -> int:
     """Convert a scientific pitch name (e.g., 'C4', 'F#3', 'Bb2') to MIDI 0..127."""
     m = _NOTE_RE.match(name.strip().replace("♭", "b").replace("♯", "#"))
     if not m:
-        raise ValueError(f"Invalid note name: {name!r}")
+        raise ValueError(
+            f"Invalid note name: {name!r}. "
+            "Expected scientific pitch like 'C4', 'F#3', or 'Bb2' (A-G, optional #/b, octave -1..9)."
+        )
     letter, acc, oct_str = m.groups()
     pc = _NOTE_TO_SEMITONE[letter.upper() + acc]
     midi = (int(oct_str) + 1) * 12 + pc
@@ -268,7 +272,16 @@ def pitch_class(name: str) -> int:
     if len(key) >= 1:
         key = key[0].upper() + key[1:]
     if key not in _NOTE_TO_SEMITONE:
-        raise ValueError(f"Unknown pitch class: {name!r}")
+        raise ValueError(
+            format_unknown_name_error(
+                "pitch class",
+                name,
+                _NOTE_TO_SEMITONE,
+                prefix=f"Unknown pitch class: {name!r}.",
+                max_available=0,
+                extra_hint="Expected a note root like 'C', 'F#', or 'Bb'.",
+            )
+        )
     return _NOTE_TO_SEMITONE[key]
 
 
@@ -292,17 +305,32 @@ class Chord:
         if ":" in norm:
             hm = _HARTE_RE.match(norm)
             if not hm:
-                raise ValueError(f"Cannot parse Harte chord symbol: {symbol!r}")
+                raise ValueError(
+                    f"Cannot parse Harte chord symbol: {symbol!r}. "
+                    "Expected Harte syntax like 'C:maj', 'A:min7', or 'C:maj/3'."
+                )
             root_str, qual, bass_deg = hm.groups()
             if qual not in CHORD_INTERVALS:
                 raise ValueError(
-                    f"Unsupported Harte chord quality {qual!r} in {symbol!r}"
+                    format_unknown_name_error(
+                        "Harte chord quality",
+                        qual,
+                        (k for k in CHORD_INTERVALS if k),
+                        prefix=f"Unsupported Harte chord quality {qual!r} in {symbol!r}.",
+                        max_available=10,
+                    )
                 )
             root = pitch_class(root_str)
             if bass_deg:
                 if bass_deg not in _DEGREE_TO_SEMITONE:
                     raise ValueError(
-                        f"Unsupported Harte bass degree {bass_deg!r} in {symbol!r}"
+                        format_unknown_name_error(
+                            "Harte bass degree",
+                            bass_deg,
+                            _DEGREE_TO_SEMITONE,
+                            prefix=f"Unsupported Harte bass degree {bass_deg!r} in {symbol!r}.",
+                            max_available=12,
+                        )
                     )
                 bass = (root + _DEGREE_TO_SEMITONE[bass_deg]) % 12
             else:
@@ -317,10 +345,21 @@ class Chord:
 
         m = _CHORD_RE.match(norm)
         if not m:
-            raise ValueError(f"Cannot parse chord symbol: {symbol!r}")
+            raise ValueError(
+                f"Cannot parse chord symbol: {symbol!r}. "
+                "Expected a chord symbol like 'Cmaj7', 'F#m9', 'G7sus4', 'D/F#', or 'C:min7'."
+            )
         root_str, qual, bass_str = m.groups()
         if qual not in CHORD_INTERVALS:
-            raise ValueError(f"Unsupported chord quality {qual!r} in {symbol!r}")
+            raise ValueError(
+                format_unknown_name_error(
+                    "chord quality",
+                    qual,
+                    (k for k in CHORD_INTERVALS if k),
+                    prefix=f"Unsupported chord quality {qual!r} in {symbol!r}.",
+                    max_available=10,
+                )
+            )
         root = pitch_class(root_str)
         bass = pitch_class(bass_str) if bass_str else root
         return cls(

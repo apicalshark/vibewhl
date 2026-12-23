@@ -5,9 +5,10 @@ from __future__ import annotations
 import math
 from bisect import bisect_right
 from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
-from pydantic import BaseModel, Field, PrivateAttr
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 from vibewhl.core.buffer import SAMPLE_RATE
 from vibewhl.core.meter import MeterMap
@@ -35,7 +36,21 @@ class NoteEvent(BaseModel):
     as a glide/portamento target from the previous note.
     """
 
-    pitch: int = Field(ge=0, le=127, description="MIDI note number (0..127)")
+    pitch: int = Field(
+        ge=0, le=127, description="MIDI note number (0..127) or note name (e.g. 'C4')"
+    )
+
+    @field_validator("pitch", mode="before")
+    @classmethod
+    def _coerce_pitch(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            s = v.strip()
+            if s.lstrip("+-").isdigit():
+                return int(s)
+            from vibewhl.theory.harmony import note_to_midi
+
+            return note_to_midi(s)
+        return v
     start_beat: float = Field(ge=0.0, description="Onset time in beats (0-indexed)")
     duration_beats: float = Field(gt=0.0, description="Duration in beats")
     velocity: int = Field(
@@ -286,45 +301,102 @@ class Timeline(BaseModel):
                 return b0 + (bpm0 / slope) * math.expm1(dt * slope / 60.0)
         return b0 + dt * (bpm0 / 60.0)
 
+    def beats_to_seconds_array(self, beats: np.ndarray) -> np.ndarray:
+        """Vectorized :meth:`beats_to_seconds` returning ``float64`` seconds."""
+        b = np.asarray(beats, dtype=np.float64)
+        if not self.tempo_points:
+            return b * self.seconds_per_beat
+        if b.size == 0:
+            return np.empty_like(b, dtype=np.float64)
+        beat_knots, bpm_knots, cum_sec = self._get_tempo_cache()
+        bk = np.asarray(beat_knots, dtype=np.float64)
+        bp = np.asarray(bpm_knots, dtype=np.float64)
+        cs = np.asarray(cum_sec, dtype=np.float64)
+
+        slopes = np.zeros(len(bk), dtype=np.float64)
+        if len(bk) > 1:
+            slopes[:-1] = (bp[1:] - bp[:-1]) / np.maximum(1e-9, bk[1:] - bk[:-1])
+
+        def _eval_pos(bp_val: np.ndarray) -> np.ndarray:
+            idx = np.maximum(np.searchsorted(bk, bp_val, side="right") - 1, 0)
+            bpm0 = bp[idx]
+            sec = cs[idx]
+            seg_len = bp_val - bk[idx]
+            dbpm = seg_len * slopes[idx]
+            ramp = np.abs(dbpm) >= 1e-6
+            if np.all(ramp):
+                return sec + seg_len * 60.0 * np.log((bpm0 + dbpm) / bpm0) / dbpm
+            res = sec + seg_len * (60.0 / bpm0)
+            if np.any(ramp):
+                bpm0_r = bpm0[ramp]
+                dbpm_r = dbpm[ramp]
+                res[ramp] = (
+                    sec[ramp]
+                    + seg_len[ramp] * 60.0 * np.log((bpm0_r + dbpm_r) / bpm0_r) / dbpm_r
+                )
+            return res
+
+        neg = b <= 0.0
+        if not np.any(neg):
+            return _eval_pos(b)
+        out = np.empty_like(b, dtype=np.float64)
+        out[neg] = b[neg] * self.seconds_per_beat
+        pos = ~neg
+        if np.any(pos):
+            out[pos] = _eval_pos(b[pos])
+        return out
+
     def seconds_to_beats_array(self, seconds: np.ndarray) -> np.ndarray:
         """Vectorized :meth:`seconds_to_beats` returning ``float64`` musical beats."""
         s = np.asarray(seconds, dtype=np.float64)
         if not self.tempo_points:
             return s * (self.bpm / 60.0)
+        if s.size == 0:
+            return np.empty_like(s, dtype=np.float64)
         beat_knots, bpm_knots, cum_sec = self._get_tempo_cache()
         bk = np.asarray(beat_knots, dtype=np.float64)
         bp = np.asarray(bpm_knots, dtype=np.float64)
         cs = np.asarray(cum_sec, dtype=np.float64)
-        out = np.empty_like(s, dtype=np.float64)
-        neg = s <= 0.0
-        if np.any(neg):
-            out[neg] = s[neg] * (self.bpm / 60.0)
-        pos = ~neg
-        if np.any(pos):
-            sp = s[pos]
+
+        slopes = np.zeros(len(bk), dtype=np.float64)
+        if len(bk) > 1:
+            seg_lens = bk[1:] - bk[:-1]
+            dbpms = bp[1:] - bp[:-1]
+            valid = (seg_lens > 0.0) & (np.abs(dbpms) >= 1e-6)
+            slopes[:-1] = np.where(valid, dbpms / np.where(valid, seg_lens, 1.0), 0.0)
+
+        def _eval_pos(sp: np.ndarray) -> np.ndarray:
             idx = np.maximum(np.searchsorted(cs, sp, side="right") - 1, 0)
             b0 = bk[idx]
             bpm0 = bp[idx]
             dt = sp - cs[idx]
+            slope = slopes[idx]
+            ramp = slope != 0.0
+            if np.all(ramp):
+                return b0 + (bpm0 / slope) * np.expm1(dt * slope / 60.0)
             res = b0 + dt * (bpm0 / 60.0)
-            has_next = idx + 1 < len(bk)
-            if np.any(has_next):
-                nxt = np.minimum(idx + 1, len(bk) - 1)
-                seg_len = bk[nxt] - b0
-                dbpm = bp[nxt] - bpm0
-                ramp = has_next & (seg_len > 0.0) & (np.abs(dbpm) >= 1e-6)
-                if np.any(ramp):
-                    slope = dbpm[ramp] / seg_len[ramp]
-                    res[ramp] = b0[ramp] + (bpm0[ramp] / slope) * np.expm1(
-                        dt[ramp] * slope / 60.0
-                    )
-            out[pos] = res
+            if np.any(ramp):
+                sl = slope[ramp]
+                res[ramp] = b0[ramp] + (bpm0[ramp] / sl) * np.expm1(
+                    dt[ramp] * sl / 60.0
+                )
+            return res
+
+        neg = s <= 0.0
+        if not np.any(neg):
+            return _eval_pos(s)
+        out = np.empty_like(s, dtype=np.float64)
+        out[neg] = s[neg] * (self.bpm / 60.0)
+        pos = ~neg
+        if np.any(pos):
+            out[pos] = _eval_pos(s[pos])
         return out
 
     def samples_to_beats(self, samples: float) -> float:
         return self.seconds_to_beats(float(samples) / float(self.sample_rate))
 
-    def _bars_to_beats(self, bars: float) -> float:
+    def bars_to_beats(self, bars: float) -> float:
+        """Convert bar count (supports fractional bars) to cumulative quarter-note beats."""
         if self.meter_map is None:
             return float(bars) * self.beats_per_bar
         if bars < 0:
@@ -335,6 +407,9 @@ class Timeline(BaseModel):
         if frac == 0.0:
             return start
         return start + frac * self.meter_map.meter_at_bar(whole_bar).beats_per_bar
+
+    def _bars_to_beats(self, bars: float) -> float:
+        return self.bars_to_beats(bars)
 
     def bar_beat_to_beats(self, bar: int, beat: float = 0.0) -> float:
         """Convert 0-indexed ``bar`` and quarter-note ``beat`` offset to cumulative beats."""
@@ -350,7 +425,7 @@ class Timeline(BaseModel):
         return self.meter_map.beats_to_bar_beat(beats)
 
     def bars_to_seconds(self, bars: float) -> float:
-        return self.beats_to_seconds(self._bars_to_beats(bars))
+        return self.beats_to_seconds(self.bars_to_beats(bars))
 
     def seconds_to_samples(self, seconds: float) -> int:
         return round(seconds * self.sample_rate)
@@ -372,3 +447,7 @@ class Timeline(BaseModel):
         return self.beats_to_seconds(
             note.start_beat + note.duration_beats
         ) - self.beats_to_seconds(note.start_beat)
+
+    def note_duration_samples(self, note: NoteEvent) -> int:
+        return self.seconds_to_samples(self.note_duration_seconds(note))
+

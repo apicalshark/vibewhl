@@ -67,23 +67,21 @@ class AutomationLane:
     ) -> np.ndarray:
         if len(pts) == 1:
             return np.full(x_pos.shape, float(pts[0].value), dtype=np.float32)
-        xs = np.array([timeline.beats_to_seconds(p.beat) * timeline.sample_rate for p in pts], dtype=np.float64)
+        beats = np.array([p.beat for p in pts], dtype=np.float64)
+        xs = timeline.beats_to_seconds_array(beats) * float(timeline.sample_rate)
         ys = np.array([p.value for p in pts], dtype=np.float64)
-        out = np.empty(x_pos.shape, dtype=np.float64)
-        out[x_pos <= xs[0]] = ys[0]
-        out[x_pos >= xs[-1]] = ys[-1]
-        for i in range(len(pts) - 1):
-            x0, x1 = xs[i], xs[i + 1]
-            y0, y1 = ys[i], ys[i + 1]
-            mask = (x_pos >= x0) & (x_pos <= x1)
-            if not np.any(mask):
-                continue
-            if x1 <= x0:
-                out[mask] = y0
-            else:
-                t = (x_pos[mask] - x0) / (x1 - x0)
-                s = t * t * (3.0 - 2.0 * t)
-                out[mask] = y0 + s * (y1 - y0)
+        idx = np.clip(np.searchsorted(xs, x_pos, side="right") - 1, 0, len(xs) - 2)
+        x0 = xs[idx]
+        x1 = xs[idx + 1]
+        y0 = ys[idx]
+        y1 = ys[idx + 1]
+        dx = x1 - x0
+        safe_dx = np.where(dx > 0.0, dx, 1.0)
+        t = np.where(dx > 0.0, np.clip((x_pos - x0) / safe_dx, 0.0, 1.0), 0.0)
+        s = t * t * (3.0 - 2.0 * t)
+        out = np.where(dx > 0.0, y0 + s * (y1 - y0), y0)
+        out[x_pos < xs[0]] = ys[0]
+        out[x_pos > xs[-1]] = ys[-1]
         return out.astype(np.float32)
 
     def evaluate(self, timeline: Timeline, num_samples: int, default: float = 0.0) -> np.ndarray:
@@ -107,10 +105,7 @@ class AutomationLane:
                 else:
                     b_local = timeline.seconds_to_beats_array(idx / sr)
                     b_orig = np.clip(b_local - shift + win_start, win_start, win_end)
-                    x_orig = np.array(
-                        [timeline.beats_to_seconds(float(b)) * sr for b in b_orig],
-                        dtype=np.float64,
-                    )
+                    x_orig = timeline.beats_to_seconds_array(b_orig) * sr
                 return self._eval_smooth_at_positions(orig_pts, timeline, x_orig)
 
         pts = sorted(self.points, key=lambda p: p.beat)

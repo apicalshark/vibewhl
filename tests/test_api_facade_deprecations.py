@@ -1,0 +1,246 @@
+"""Tests for curated root API facade, deprecation shims, unified trim/fader, and NoteEvent pitch names."""
+
+from __future__ import annotations
+
+import ast
+import importlib
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pytest
+from pydantic import ValidationError
+
+import vibewhl
+from vibewhl import (
+    AudioBuffer,
+    Bus,
+    FXChain,
+    NoteEvent,
+    Pattern,
+    Session,
+    Track,
+    create_studio_session,
+)
+
+
+def test_root_all_is_curated_to_at_most_40_core_symbols() -> None:
+    assert len(vibewhl.__all__) <= 40
+    core_required = {
+        "__version__",
+        "SAMPLE_RATE",
+        "AudioBuffer",
+        "Timeline",
+        "NoteEvent",
+        "Pattern",
+        "Session",
+        "Track",
+        "Bus",
+        "FXChain",
+        "Synth",
+        "DrumKit",
+        "SoundFont",
+        "SFZInstrument",
+        "StudioBundle",
+        "Key",
+        "Chord",
+        "apply_groove",
+        "create_studio_session",
+    }
+    assert core_required.issubset(set(vibewhl.__all__))
+    for name in vibewhl.__all__:
+        assert hasattr(vibewhl, name), f"Missing exported symbol {name}"
+
+
+def test_dedicated_submodules_export_moved_symbols_without_warnings() -> None:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        import vibewhl.analysis as analysis_mod
+        import vibewhl.foley as foley_mod
+        import vibewhl.genres as genres_mod
+
+        assert callable(foley_mod.boing)
+        assert callable(foley_mod.white_noise_riser)
+        assert "boing" in foley_mod.__all__
+
+        assert callable(genres_mod.get_genre_palette)
+        assert callable(genres_mod.anime_piano_comp)
+        assert "GENRE_PALETTES" in genres_mod.__all__
+
+        assert callable(analysis_mod.analyze_audio)
+        assert callable(analysis_mod.analyze_sms)
+        assert callable(analysis_mod.reverse_engineer_mix)
+        assert "AudioAnalysisReport" in analysis_mod.__all__
+
+    assert caught == []
+
+
+def test_all_deprecated_root_exports_resolve_with_warning_naming_submodule() -> None:
+    assert len(vibewhl._DEPRECATED_EXPORTS) >= 150
+    for name, target_module in vibewhl._DEPRECATED_EXPORTS.items():
+        assert name not in vibewhl.__all__, f"{name} should not be in both __all__ and _DEPRECATED_EXPORTS"
+        with pytest.warns(DeprecationWarning, match=target_module.replace(".", r"\.")):
+            obj = getattr(vibewhl, name)
+        expected = getattr(importlib.import_module(target_module), name)
+        assert obj is expected
+
+    with pytest.raises(AttributeError):
+        _ = vibewhl.definitely_not_a_vibewhl_symbol  # type: ignore[attr-defined]
+
+
+def test_track_and_bus_trim_db_pre_fx_and_fader_db_post_fx(tmp_path: Path) -> None:
+    """Both Track and Bus apply trim_db before insert FX and fader_db after insert FX."""
+    n = 4800
+    const_half = AudioBuffer(np.full((2, n), 0.5, dtype=np.float32))
+    # Nonlinear hard-clip waveshaper (drive=0.5 -> 5x input, clipped at [-1, 1]).
+    # Pre-FX -12 dB: 0.5 * 0.2512 * 5 = 0.628 (unclipped).
+    # Post-FX -12 dB: clip(0.5 * 5, -1, 1) * 0.2512 = 1.0 * 0.2512 = 0.2512.
+    def _clip_fx() -> FXChain:
+        return FXChain().waveshaper(drive=0.5, mix=1.0)
+
+    # Track: trim_db vs fader_db
+    s_t_trim = Session(bpm=120.0, bars=0.25)
+    s_t_trim.add_track("t", const_half, trim_db=-12.0, fx=_clip_fx())
+    res_t_trim = s_t_trim.render(tmp_path / "t_trim")
+
+    s_t_fader = Session(bpm=120.0, bars=0.25)
+    s_t_fader.add_track("t", const_half, fader_db=-12.0, fx=_clip_fx())
+    res_t_fader = s_t_fader.render(tmp_path / "t_fader")
+
+    assert float(np.mean(res_t_trim.stems["t"].data[:, :n])) > 0.50
+    assert float(np.mean(res_t_fader.stems["t"].data[:, :n])) == pytest.approx(0.2512, abs=0.02)
+
+    # Bus: trim_db vs fader_db (identical pre-FX / post-FX semantics!)
+    s_b_trim = Session(bpm=120.0, bars=0.25)
+    s_b_trim.add_bus("b", trim_db=-12.0, fx=_clip_fx())
+    s_b_trim.add_track("t", const_half, bus="b")
+    res_b_trim = s_b_trim.render(tmp_path / "b_trim")
+
+    s_b_fader = Session(bpm=120.0, bars=0.25)
+    s_b_fader.add_bus("b", fader_db=-12.0, fx=_clip_fx())
+    s_b_fader.add_track("t", const_half, bus="b")
+    res_b_fader = s_b_fader.render(tmp_path / "b_fader")
+
+    assert np.allclose(res_b_trim.bus_stems["b"].data, res_t_trim.stems["t"].data, atol=1e-6)
+    assert np.allclose(res_b_fader.bus_stems["b"].data, res_t_fader.stems["t"].data, atol=1e-6)
+
+
+def test_gain_db_deprecated_alias_preserves_legacy_routing_bit_compatibly(tmp_path: Path) -> None:
+    n = 4800
+    const_half = AudioBuffer(np.full((2, n), 0.5, dtype=np.float32))
+    fx = FXChain().waveshaper(drive=0.5, mix=1.0)
+
+    # Direct Track & Bus constructors
+    with pytest.warns(DeprecationWarning, match="trim_db"):
+        tr = Track(name="kick", gain_db=-6.0)
+    assert tr.trim_db == -6.0 and tr.fader_db == 0.0 and tr.gain_db == -6.0
+
+    with pytest.warns(DeprecationWarning, match="fader_db"):
+        bus = Bus(name="drums", gain_db=-6.0)
+    assert bus.fader_db == -6.0 and bus.trim_db == 0.0 and bus.gain_db == -6.0
+
+    # Track gain_db -> trim_db (pre-FX)
+    s_legacy_t = Session(bpm=120.0, bars=0.25)
+    with pytest.warns(DeprecationWarning, match="trim_db"):
+        s_legacy_t.add_track("t", const_half, gain_db=-12.0, fx=fx)
+    s_new_t = Session(bpm=120.0, bars=0.25)
+    s_new_t.add_track("t", const_half, trim_db=-12.0, fx=fx)
+    assert np.array_equal(
+        s_legacy_t.render(tmp_path / "lt").mix.data,
+        s_new_t.render(tmp_path / "nt").mix.data,
+    )
+
+    # Bus gain_db -> fader_db (post-FX)
+    s_legacy_b = Session(bpm=120.0, bars=0.25)
+    with pytest.warns(DeprecationWarning, match="fader_db"):
+        s_legacy_b.add_bus("b", gain_db=-12.0, fx=fx)
+    s_legacy_b.add_track("t", const_half, bus="b")
+
+    s_new_b = Session(bpm=120.0, bars=0.25)
+    s_new_b.add_bus("b", fader_db=-12.0, fx=fx)
+    s_new_b.add_track("t", const_half, bus="b")
+    assert np.array_equal(
+        s_legacy_b.render(tmp_path / "lb").mix.data,
+        s_new_b.render(tmp_path / "nb").mix.data,
+    )
+
+    # Aux gain_db -> fader_db (post-FX)
+    s_aux = Session(bpm=120.0, bars=0.25)
+    with pytest.warns(DeprecationWarning, match="fader_db"):
+        aux = s_aux.add_aux("reverb", gain_db=-6.0)
+    assert aux.fader_db == -6.0 and aux.trim_db == 0.0
+
+
+def test_canonical_studio_console_and_deprecated_configure_genre_console() -> None:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        session = create_studio_session(bpm=120.0, bars=4.0, genre="jazz_lofi")
+    assert caught == []
+    assert set(session.buses) == {"drums", "bass", "keys", "leads", "aux_room", "aux_echo"}
+
+    from vibewhl.genres import configure_genre_console
+
+    legacy_session = Session(bpm=120.0, bars=4.0)
+    with pytest.warns(DeprecationWarning, match="create_studio_session"):
+        pal = configure_genre_console(legacy_session, "jazz_lofi")
+    assert pal.name == "jazz_lofi"
+
+
+def test_humanize_deprecations_and_bit_compatibility() -> None:
+    notes = [
+        NoteEvent(pitch="C4", start_beat=0.0, duration_beats=0.5, velocity=90),
+        NoteEvent(pitch="E4", start_beat=0.5, duration_beats=0.5, velocity=95),
+        NoteEvent(pitch="G4", start_beat=1.0, duration_beats=0.5, velocity=100),
+    ]
+    pat = Pattern(notes=notes)
+    canonical = pat.humanize(timing_beats=0.02, velocity_range=6, seed=77)
+
+    with pytest.warns(DeprecationWarning, match="timing_beats"):
+        legacy_kw1 = pat.humanize(timing_jitter_beats=0.02, velocity_range=6, seed=77)
+    with pytest.warns(DeprecationWarning, match="timing_beats"):
+        legacy_kw2 = pat.humanize(timing_jitter=0.02, velocity_range=6, seed=77)
+    with pytest.warns(DeprecationWarning, match="velocity_range"):
+        legacy_kw3 = pat.humanize(timing_beats=0.02, vel_jitter=6, seed=77)
+    with pytest.warns(DeprecationWarning, match="velocity_range"):
+        legacy_kw4 = pat.humanize(timing_beats=0.02, velocity_jitter=6, seed=77)
+
+    for variant in (legacy_kw1, legacy_kw2, legacy_kw3, legacy_kw4):
+        assert variant.notes == canonical.notes
+
+    from vibewhl.core.workflow import humanize_notes
+
+    with pytest.warns(DeprecationWarning, match="Pattern.humanize"):
+        legacy_fn = humanize_notes(notes, timing_beats=0.02, velocity_range=6, seed=77)
+    assert legacy_fn == canonical.notes
+
+
+def test_note_event_accepts_note_names_and_serializes_int() -> None:
+    ev = NoteEvent(pitch="C4", start_beat=0.0, duration_beats=1.0)
+    assert ev.pitch == 60
+    assert type(ev.pitch) is int
+    assert ev.model_dump()["pitch"] == 60
+    assert '"pitch":60' in ev.model_dump_json()
+
+    assert NoteEvent(pitch="F#3", start_beat=0.0, duration_beats=0.5).pitch == 54
+    assert NoteEvent(pitch="Bb2", start_beat=0.0, duration_beats=0.5).pitch == 46
+    assert NoteEvent(pitch=64, start_beat=0.0, duration_beats=0.5).pitch == 64
+
+    with pytest.raises(ValidationError):
+        NoteEvent(pitch="not_a_note", start_beat=0.0, duration_beats=1.0)
+    with pytest.raises(ValidationError):
+        NoteEvent(pitch="G10", start_beat=0.0, duration_beats=1.0)
+
+
+def test_example_scripts_have_no_local_note_wrappers_and_parse_cleanly() -> None:
+    examples_dir = Path(__file__).resolve().parent.parent / "examples"
+    example_files = sorted(examples_dir.glob("*.py"))
+    assert len(example_files) == 7
+    for path in example_files:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        local_defs = {
+            node.name
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+        }
+        assert "_n" not in local_defs, f"{path.name} still defines _n()"
+        assert "n" not in local_defs, f"{path.name} still defines n()"
