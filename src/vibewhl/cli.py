@@ -1457,6 +1457,7 @@ def render(
 
     Session.render = _hooked_render  # type: ignore[method-assign]
     ns: dict[str, Any] = {}
+    standalone_buf: AudioBuffer | None = None
     try:
         with stdout_ctx:
             try:
@@ -1506,33 +1507,38 @@ def render(
                         if dry_run:
                             captured_reports.append(ValidationReport())
                         else:
-                            if out is not None and out_is_file:
-                                out_path = out
-                            else:
-                                base_dir = out if out is not None else (script_resolved.parent / "outputs")
-                                out_path = base_dir / f"mix.{norm_fmt.value}"
-                            exported = export_buffer(buf_obj, out_path, format=norm_fmt)
-                            captured_stdout = script_stdout_buf.getvalue()
-                            if use_json:
-                                audio_payload: dict[str, Any] = {
-                                    "script": str(script),
-                                    "format": norm_fmt.value,
-                                    "path": str(exported),
-                                    "duration_seconds": buf_obj.duration_seconds,
-                                    "sample_rate": buf_obj.sample_rate,
-                                }
-                                if captured_stdout:
-                                    audio_payload["script_stdout"] = captured_stdout
-                                _emit_json(audio_payload)
-                            else:
-                                typer.echo(f"Rendered: {exported} ({buf_obj.duration_seconds:.2f}s)")
-                            return
+                            standalone_buf = buf_obj
     finally:
         Session.render = original_render  # type: ignore[method-assign]
         if added_sys_path and script_dir in sys.path:
             sys.path.remove(script_dir)
 
     captured_stdout = script_stdout_buf.getvalue()
+
+    if standalone_buf is not None:
+        if out is not None and out_is_file:
+            out_path = out
+        else:
+            base_dir = out if out is not None else (script_resolved.parent / "outputs")
+            out_path = base_dir / f"mix.{norm_fmt.value}"
+        exported = export_buffer(standalone_buf, out_path, format=norm_fmt)
+        if use_json:
+            if captured_stdout:
+                sys.stderr.write(captured_stdout)
+            audio_payload: dict[str, Any] = {
+                "script": str(script),
+                "format": norm_fmt.value,
+                "path": str(exported),
+                "exports": {norm_fmt.value: str(exported)},
+                "duration_seconds": standalone_buf.duration_seconds,
+                "sample_rate": standalone_buf.sample_rate,
+            }
+            if captured_stdout:
+                audio_payload["script_stdout"] = captured_stdout
+            _emit_json(audio_payload)
+        else:
+            typer.echo(f"Rendered: {exported} ({standalone_buf.duration_seconds:.2f}s)")
+        return
 
     if dry_run:
         report = captured_reports[0] if captured_reports else ValidationReport()
@@ -1552,10 +1558,13 @@ def render(
         return
 
     if use_json:
+        if captured_stdout:
+            sys.stderr.write(captured_stdout)
         bundles_payload = []
         for bundle in captured_bundles:
             export_path = bundle.exports.get(norm_fmt.value, bundle.mix_path)
             b_entry: dict[str, Any] = {
+                "format": norm_fmt.value,
                 "mix_path": str(bundle.mix_path),
                 "mix_m4a_path": str(bundle.mix_m4a_path) if bundle.mix_m4a_path else None,
                 "export_path": str(export_path),

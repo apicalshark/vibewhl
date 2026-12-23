@@ -330,3 +330,133 @@ def test_analyze_text_and_json_backward_compat(tmp_path: Path) -> None:
     res_missing = runner.invoke(cli.app, ["analyze", str(tmp_path / "missing.wav"), "--json"])
     assert res_missing.exit_code == 3
     assert "file not found" in res_missing.output.lower()
+
+
+def test_all_registered_cli_commands_expose_ctx_and_json_option() -> None:
+    import inspect
+
+    import typer
+
+    commands = cli.app.registered_commands
+    assert len(commands) == 13
+    for cmd_info in commands:
+        fn = cmd_info.callback
+        assert fn is not None
+        sig = inspect.signature(fn)
+        assert "ctx" in sig.parameters, f"Command {fn.__name__} missing ctx parameter"
+        assert "json_out" in sig.parameters, f"Command {fn.__name__} missing json_out parameter"
+        json_param = sig.parameters["json_out"]
+        # Verify --json is declared in the Annotated OptionInfo metadata
+        annotation_str = str(json_param.annotation)
+        assert "--json" in annotation_str or isinstance(json_param.default, typer.models.OptionInfo), (
+            f"Command {fn.__name__} json_out parameter does not expose --json"
+        )
+
+
+@pytest.mark.parametrize("template", ["house", "ambient", "sfx"])
+def test_init_templates_render_json_isolates_stdout(tmp_path: Path, template: str) -> None:
+    proj_dir = tmp_path / f"proj_{template}"
+    init_res = runner.invoke(cli.app, ["init", str(proj_dir), "--template", template, "--json"])
+    assert init_res.exit_code == 0, init_res.output
+    init_data = json.loads(init_res.stdout)
+    script = Path(init_data["script_path"])
+    assert script.is_file()
+
+    render_res = runner.invoke(cli.app, ["render", str(script), "--json"])
+    assert render_res.exit_code == 0, render_res.output
+    data = json.loads(render_res.stdout)
+    assert data["script"] == str(script)
+    assert data["format"] == "wav"
+    assert len(data["bundles"]) == 1
+    bundle = data["bundles"][0]
+    assert bundle["format"] == "wav"
+    assert Path(bundle["mix_path"]).is_file()
+    assert bundle["exports"]["wav"] == bundle["mix_path"]
+    assert "Mastered mix:" in render_res.stderr
+    assert render_res.stdout.lstrip().startswith("{")
+    assert "Mastered mix:" in data.get("script_stdout", "")
+
+
+def test_render_interactive_mode_preserves_script_stdout(tmp_path: Path) -> None:
+    proj_dir = tmp_path / "proj_sfx_text"
+    init_res = runner.invoke(cli.app, ["init", str(proj_dir), "--template", "sfx"])
+    assert init_res.exit_code == 0, init_res.output
+    script = proj_dir / "song.py"
+
+    render_res = runner.invoke(cli.app, ["render", str(script)])
+    assert render_res.exit_code == 0, render_res.output
+    assert "Mastered mix:" in render_res.stdout
+    assert "Render complete (1 bundle(s)):" in render_res.stdout
+
+
+def test_render_multi_format_without_ffmpeg_and_invalid_format(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from vibewhl.core.export import ExportFormat
+
+    proj_dir = tmp_path / "proj_fmt"
+    init_res = runner.invoke(cli.app, ["init", str(proj_dir), "--template", "sfx"])
+    assert init_res.exit_code == 0, init_res.output
+    script = proj_dir / "song.py"
+
+    # Prove native formats do not require ffmpeg
+    monkeypatch.setattr(cli.shutil, "which", lambda _cmd: None)
+
+    for fmt in ("wav", "flac", "mp3", "ogg", "aiff"):
+        out_dir = tmp_path / f"out_{fmt}"
+        res = runner.invoke(
+            cli.app,
+            ["render", str(script), "-o", str(out_dir), "--format", fmt, "--json"],
+        )
+        assert res.exit_code == 0, res.output
+        data = json.loads(res.stdout)
+        assert data["format"] == fmt
+        assert len(data["bundles"]) == 1
+        bundle = data["bundles"][0]
+        assert bundle["format"] == fmt
+        assert fmt in bundle["exports"]
+        exported_path = Path(bundle["exports"][fmt])
+        assert exported_path.is_file()
+        assert exported_path.suffix == f".{fmt}"
+        assert Path(bundle["mix_path"]).is_file()
+
+    # Single-file output infers format from extension without leaving stray mix.wav
+    single_out_dir = tmp_path / "single_flac"
+    single_flac = single_out_dir / "custom.flac"
+    res_single = runner.invoke(cli.app, ["render", str(script), "-o", str(single_flac), "--json"])
+    assert res_single.exit_code == 0, res_single.output
+    single_data = json.loads(res_single.stdout)
+    assert single_data["format"] == "flac"
+    assert single_flac.is_file()
+    assert list(single_out_dir.iterdir()) == [single_flac]
+
+    # Invalid format exits with INVALID_ARGUMENT (2) and lists all 6 ExportFormat values
+    res_invalid = runner.invoke(cli.app, ["render", str(script), "--format", "invalid", "--json"])
+    assert res_invalid.exit_code == int(cli.CLIExitCode.INVALID_ARGUMENT)
+    err_payload = json.loads(res_invalid.stdout)
+    assert err_payload["error_code"] == "INVALID_ARGUMENT"
+    assert err_payload["valid_values"] == [f.value for f in ExportFormat]
+
+    # Standalone AudioBuffer script supports multi-format export
+    buf_script = tmp_path / "buf_only.py"
+    buf_script.write_text(
+        "import numpy as np\n"
+        "from vibewhl.core.buffer import AudioBuffer\n"
+        "print('building buffer')\n"
+        "buf = AudioBuffer(np.zeros((2, 4800), dtype=np.float32))\n",
+        encoding="utf-8",
+    )
+    buf_out_dir = tmp_path / "buf_flac"
+    res_buf = runner.invoke(
+        cli.app,
+        ["render", str(buf_script), "-o", str(buf_out_dir), "--format", "flac", "--json"],
+    )
+    assert res_buf.exit_code == 0, res_buf.output
+    buf_data = json.loads(res_buf.stdout)
+    assert buf_data["format"] == "flac"
+    assert Path(buf_data["path"]).is_file()
+    assert Path(buf_data["path"]).suffix == ".flac"
+    assert buf_data["exports"] == {"flac": buf_data["path"]}
+    assert "building buffer" in res_buf.stderr
+
