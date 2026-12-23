@@ -6113,6 +6113,9 @@ class Session:
         window_total_samples: int,
         needed_tracks: set[str],
         needed_buses: set[str],
+        post_master_fx: FXChain | None = None,
+        pre_eval_mod_curves: Mapping[str, np.ndarray] | None = None,
+        dynamic_mod_names: set[str] | None = None,
     ) -> ModulationRoute | None:
         """Return a windowed copy of ``route`` if its target is active, else ``None``."""
         if not route.enabled:
@@ -6122,6 +6125,7 @@ class Session:
                 route.target,
                 default_owner_kind=ctx_kind,
                 default_owner=ctx_owner,
+                post_master_fx=post_master_fx,
             )
         except ValueError:
             return None
@@ -6151,11 +6155,40 @@ class Session:
                 )
             return replace(route, trigger=trig, sample_range=new_sample_range)
 
-        if isinstance(src, MacroKnob):
+        if isinstance(src, (MacroKnob, ADSRModulator)):
             return replace(route, sample_range=new_sample_range)
 
         if isinstance(src, (int, float, np.integer, np.floating)):
             return replace(route, sample_range=new_sample_range)
+
+        # Check if source references a registered Session modulator (by object or name).
+        reg_mod_name: str | None = None
+        if isinstance(src, str) and src in self.modulators:
+            reg_mod_name = src
+        else:
+            for mname, mobj in self.modulators.items():
+                if src is mobj:
+                    reg_mod_name = mname
+                    break
+
+        if reg_mod_name is not None:
+            if dynamic_mod_names is not None and reg_mod_name in dynamic_mod_names:
+                return replace(route, sample_range=new_sample_range)
+            if pre_eval_mod_curves is not None and reg_mod_name in pre_eval_mod_curves:
+                src_obj = self.modulators[reg_mod_name]
+                effective_mode = route.mode
+                if effective_mode is None:
+                    effective_mode = (
+                        "replace"
+                        if isinstance(src_obj, (AutomationLane, MacroKnob))
+                        else "add"
+                    )
+                return replace(
+                    route,
+                    source=pre_eval_mod_curves[reg_mod_name].copy(),
+                    mode=effective_mode,
+                    sample_range=new_sample_range,
+                )
 
         # Preserve exact phase/values across the active window by evaluating on tl_orig
         # and slicing [render_start_sample : req_end_sample]. Resolve mode before replacing
@@ -6198,6 +6231,113 @@ class Session:
             sample_range=new_sample_range,
         )
 
+    def _pre_evaluate_static_modulators(
+        self,
+        *,
+        tl_orig: Timeline,
+        render_start_sample: int,
+        req_end_sample: int,
+        needed_tracks: set[str],
+        needed_buses: set[str],
+        post_master_fx: FXChain | None = None,
+    ) -> tuple[dict[str, np.ndarray], set[str]]:
+        """Pre-evaluate timeline-only registered modulators on ``tl_orig`` and slice to the window.
+
+        Returns ``(pre_eval_mod_curves, dynamic_mod_names)`` where dynamic modulators
+        (``EnvelopeFollower``, ``ADSRModulator``, ``MacroKnob``, and any downstream
+        modulators driven by them) are deferred to live evaluation in ``win_session``.
+        """
+        if not self.modulators:
+            return {}, set()
+
+        mod_id_to_name = {id(m): nm for nm, m in self.modulators.items()}
+
+        def _mod_name(ref: Any) -> str | None:
+            if isinstance(ref, str) and ref in self.modulators:
+                return ref
+            return mod_id_to_name.get(id(ref))
+
+        dynamic_mods: set[str] = {
+            nm
+            for nm, m in self.modulators.items()
+            if isinstance(m, (EnvelopeFollower, ADSRModulator, MacroKnob))
+        }
+
+        all_mod_routes: list[ModulatorRoute] = []
+        raw_sources: list[tuple[str | None, str | None, ModulationRoute]] = [
+            (None, None, r) for r in self.modulations
+        ]
+        for tname in needed_tracks:
+            for r in self.tracks[tname].modulations:
+                raw_sources.append(("track", tname, r))
+        for bname in needed_buses:
+            for r in self.buses[bname].modulations:
+                raw_sources.append(("bus", bname, r))
+
+        for ctx_kind, ctx_owner, route in raw_sources:
+            if not route.enabled or route.source is None:
+                continue
+            try:
+                okind, owner, _, extra = self._resolve_target(
+                    route.target,
+                    default_owner_kind=ctx_kind,
+                    default_owner=ctx_owner,
+                    post_master_fx=post_master_fx,
+                )
+            except ValueError:
+                continue
+            if okind != "mod":
+                continue
+            all_mod_routes.append(
+                ModulatorRoute(
+                    source=route.source,
+                    target=owner,
+                    param=str(extra),
+                    depth=float(route.depth),
+                    base=route.base,
+                    mode=route.mode,
+                    enabled=route.enabled,
+                    min_value=route.min_value,
+                    max_value=route.max_value,
+                    target_key=route.target,
+                )
+            )
+            if isinstance(route.source, (EnvelopeFollower, ADSRModulator, MacroKnob)):
+                dynamic_mods.add(owner)
+
+        # Propagate dynamic status downstream through mod-to-mod routes.
+        changed = True
+        while changed:
+            changed = False
+            for mr in all_mod_routes:
+                src_name = _mod_name(mr.source)
+                if src_name in dynamic_mods and mr.target not in dynamic_mods:
+                    dynamic_mods.add(mr.target)
+                    changed = True
+
+        static_registry = {
+            nm: m for nm, m in self.modulators.items() if nm not in dynamic_mods
+        }
+        if not static_registry:
+            return {}, dynamic_mods
+
+        static_routes = [
+            mr for mr in all_mod_routes if mr.target in static_registry
+        ]
+        full_curves = evaluate_modulation_graph(
+            static_registry,
+            static_routes,
+            tl_orig,
+            req_end_sample,
+        )
+        sliced_curves: dict[str, np.ndarray] = {}
+        for nm, arr in full_curves.items():
+            ctrl_arr = np.asarray(arr, dtype=np.float32).reshape(-1)
+            if ctrl_arr.size < req_end_sample:
+                ctrl_arr = np.pad(ctrl_arr, (0, req_end_sample - ctrl_arr.size))
+            sliced_curves[nm] = ctrl_arr[render_start_sample:req_end_sample].copy()
+        return sliced_curves, dynamic_mods
+
     def _build_preview_session(
         self,
         *,
@@ -6210,6 +6350,7 @@ class Session:
         needed_tracks: set[str],
         needed_buses: set[str],
         clear_solo: bool,
+        post_master_fx: FXChain | None = None,
     ) -> Session:
         """Build a non-destructive windowed Session for ``[render_start_beat, render_end_beat)``."""
         win_bpm, win_tempo_points = self._rebase_tempo_points(
@@ -6217,6 +6358,15 @@ class Session:
         )
         win_beats = render_end_beat - render_start_beat
         win_bars = win_beats / float(self.beats_per_bar)
+
+        pre_eval_mod_curves, dynamic_mod_names = self._pre_evaluate_static_modulators(
+            tl_orig=tl_orig,
+            render_start_sample=render_start_sample,
+            req_end_sample=req_end_sample,
+            needed_tracks=needed_tracks,
+            needed_buses=needed_buses,
+            post_master_fx=post_master_fx,
+        )
 
         # Build a temporary Playlist with merged clips for needed_tracks (plus universal
         # AutomationClips from all tracks), propagating Track.follow_chords and skipping
@@ -6241,19 +6391,20 @@ class Session:
                         selected_clips.append(clip)
                     elif self._legacy_clip_category(tname, clip.target) is None:
                         # Universal AutomationClip hosted on another track may target
-                        # an active track/bus.
+                        # an active track/bus/master/post_master/modulator.
                         try:
                             okind, owner, _, _ = self._resolve_target(
                                 clip.target,
                                 default_owner_kind="track",
                                 default_owner=tname,
+                                post_master_fx=post_master_fx,
                             )
                         except ValueError:
                             continue
                         if (
                             (okind == "track" and owner in needed_tracks)
                             or (okind == "bus" and owner in needed_buses)
-                            or okind == "master"
+                            or okind in ("master", "post_master", "mod")
                         ):
                             selected_clips.append(clip)
                 elif tname in needed_tracks:
@@ -6305,6 +6456,9 @@ class Session:
                     window_total_samples=window_total_samples,
                     needed_tracks=needed_tracks,
                     needed_buses=needed_buses,
+                    post_master_fx=post_master_fx,
+                    pre_eval_mod_curves=pre_eval_mod_curves,
+                    dynamic_mod_names=dynamic_mod_names,
                 )
                 if wr is not None:
                     t_mods.append(wr)
@@ -6316,15 +6470,16 @@ class Session:
                 if s.target in needed_buses
             ]
 
-            win_tracks[tname] = Track(
-                name=t.name,
+            # Clone via dataclasses.replace() so non-windowed fields (e.g. trim_db,
+            # fader_db, midi_fx, phase_invert) are preserved. Pass gain_db=None so
+            # replace() does not read the deprecated Track.gain_db property into the
+            # gain_db InitVar. Because Track._playlist has init=False, the clone starts
+            # detached (_playlist=None) and assigning clips never mutates self.playlist.
+            win_tracks[tname] = replace(
+                t,
+                gain_db=None,
                 audio=sliced_audio,
-                gain_db=t.gain_db,
-                pan=t.pan,
-                width=t.width,
-                phase_invert=t.phase_invert,
                 offset_samples=new_offset,
-                fx=t.fx,
                 bus=t.bus if t.bus in needed_buses else "master",
                 sends=filtered_sends,
                 volume_automation=self._slice_automation_lane(
@@ -6339,10 +6494,8 @@ class Session:
                 mute=False,
                 solo=False if clear_solo else t.solo,
                 modulations=t_mods,
-                instrument=t.instrument,
                 clips=list(sliced_pl.clips_by_track.get(tname, [])),
                 follow_chords=False,
-                fader_db=t.fader_db,
             )
 
         win_buses: dict[str, Bus] = {}
@@ -6360,6 +6513,9 @@ class Session:
                     window_total_samples=window_total_samples,
                     needed_tracks=needed_tracks,
                     needed_buses=needed_buses,
+                    post_master_fx=post_master_fx,
+                    pre_eval_mod_curves=pre_eval_mod_curves,
+                    dynamic_mod_names=dynamic_mod_names,
                 )
                 if wr is not None:
                     b_mods.append(wr)
@@ -6374,12 +6530,9 @@ class Session:
                 if b.output_bus in needed_buses or b.output_bus in (None, "master")
                 else None
             )
-            win_buses[bname] = Bus(
-                name=b.name,
-                fx=b.fx,
-                gain_db=b.gain_db,
-                pan=b.pan,
-                width=b.width,
+            win_buses[bname] = replace(
+                b,
+                gain_db=None,
                 sends=filtered_b_sends,
                 volume_automation=self._slice_automation_lane(
                     b.volume_automation, render_start_beat, render_end_beat, tl_orig
@@ -6390,8 +6543,8 @@ class Session:
                 width_automation=self._slice_automation_lane(
                     b.width_automation, render_start_beat, render_end_beat, tl_orig
                 ),
-                is_aux=b.is_aux,
                 mute=False,
+                solo=False if clear_solo else b.solo,
                 output_bus=out_bus,
                 modulations=b_mods,
             )
@@ -6408,6 +6561,9 @@ class Session:
                 window_total_samples=window_total_samples,
                 needed_tracks=needed_tracks,
                 needed_buses=needed_buses,
+                post_master_fx=post_master_fx,
+                pre_eval_mod_curves=pre_eval_mod_curves,
+                dynamic_mod_names=dynamic_mod_names,
             )
             if wr is not None:
                 win_session_mods.append(wr)
@@ -6454,19 +6610,17 @@ class Session:
                     )
             win_meter_map = MeterMap(changes=tuple(shifted_changes))
 
-        win_session = Session(
+        win_session = replace(
+            self,
             bpm=win_bpm,
             bars=win_bars,
-            beats_per_bar=self.beats_per_bar,
-            meter_map=win_meter_map,
-            title=self.title,
             tempo_points=win_tempo_points,
+            meter_map=win_meter_map,
             tracks=win_tracks,
             buses=win_buses,
             sidechains=win_sidechains,
-            master_fx=self.master_fx,
             modulations=win_session_mods,
-            post_master_fx=self.post_master_fx,
+            modulators=dict(self.modulators),
             playlist=sliced_pl,
         )
 
@@ -6480,9 +6634,11 @@ class Session:
                 ]
                 if not lane.points:
                     continue
-                _, _, cat, _ = win_session._resolve_target(ac.target.strip())
+                _, _, cat, _ = win_session._resolve_target(
+                    ac.target.strip(), post_master_fx=post_master_fx
+                )
                 clip_mode: Literal["add", "replace"] = (
-                    "add" if cat in ("gain_db", "fader_db") else "replace"
+                    "add" if cat in ("gain_db", "trim_db", "fader_db") else "replace"
                 )
                 win_session.modulations.append(
                     ModulationRoute(
@@ -6501,6 +6657,137 @@ class Session:
 
         return win_session
 
+    @staticmethod
+    def _resolve_mastering_spec(
+        master_look: str | MasterLook | FXChain | None,
+        master_chain: FXChain | None,
+    ) -> tuple[MasterLook | None, FXChain | None]:
+        """Validate and resolve ``(master_look, master_chain)`` into ``(resolved_look, effective_master_chain)``."""
+        if master_chain is not None and master_look is not None:
+            raise ValueError("Pass either 'master_look' or 'master_chain', not both.")
+        if isinstance(master_look, FXChain):
+            return None, master_look
+        return resolve_master_look(master_look), master_chain
+
+    def _apply_mastering_pipeline(
+        self,
+        mix_raw: AudioBuffer,
+        *,
+        total: int,
+        tl: Timeline,
+        target_lufs: float,
+        ceiling_dbtp: float,
+        resolved_look: MasterLook | None,
+        effective_master_chain: FXChain | None,
+        bypass_mastering: bool,
+        effective_post: FXChain | None,
+        param_curves: Mapping[tuple[Any, ...], np.ndarray],
+        fx_curves: Mapping[tuple[str, str, int], dict[str, np.ndarray]],
+    ) -> tuple[AudioBuffer, float | None]:
+        """Run mastering, master strip width/gain/modulation, ``post_master_fx``, and ceiling checks."""
+        # Iterative LUFS & 8x True-Peak Mastering
+        master_true_peak: float | None = None
+        if bypass_mastering:
+            mix_mastered = mix_raw
+        elif master_bus is _DEFAULT_MASTER_BUS:
+            mix_mastered, master_true_peak = _master_bus_with_true_peak(
+                mix_raw,
+                target_lufs=target_lufs,
+                ceiling_dbtp=ceiling_dbtp,
+                look=resolved_look,
+                master_chain=effective_master_chain,
+            )
+        elif effective_master_chain is not None:
+            mix_mastered = master_bus(
+                mix_raw,
+                target_lufs=target_lufs,
+                ceiling_dbtp=ceiling_dbtp,
+                look=resolved_look,
+                master_chain=effective_master_chain,
+            )
+        else:
+            mix_mastered = master_bus(
+                mix_raw,
+                target_lufs=target_lufs,
+                ceiling_dbtp=ceiling_dbtp,
+                look=resolved_look,
+            )
+
+        # Master strip width/gain modulation + optional post_master_fx with modulation
+        master_strip_modified = False
+        post_modified = False
+        master_w_curve = param_curves.get(("master", "master", "width", None))
+        if master_w_curve is not None:
+            mix_mastered = apply_width_curve(mix_mastered, master_w_curve)
+            master_strip_modified = True
+            post_modified = True
+        elif abs(float(self.master_width) - 1.0) > 1e-6:
+            mix_mastered = mix_mastered.apply_width(self.master_width)
+            master_strip_modified = True
+            post_modified = True
+
+        master_g_curve = param_curves.get(("master", "master", "gain_db", None))
+        if master_g_curve is not None:
+            mix_mastered = apply_gain_db_curve(mix_mastered, master_g_curve)
+            master_strip_modified = True
+            post_modified = True
+        elif abs(float(self.master_gain_db)) > 1e-12:
+            mix_mastered = mix_mastered.apply_gain_db(self.master_gain_db)
+            master_strip_modified = True
+            post_modified = True
+
+        if effective_post is not None:
+            mix_mastered = effective_post.process(
+                mix_mastered,
+                param_curves=self._fx_curves_for(
+                    fx_curves, "post_master", "post_master"
+                ),
+                timeline=tl,
+            ).pad_or_trim(total)
+            post_modified = True
+
+        if post_modified:
+            master_true_peak = None
+            if not bypass_mastering:
+                if effective_post is not None and not master_strip_modified:
+                    nonzero_frames = np.flatnonzero(
+                        np.any(mix_mastered.data != 0.0, axis=0)
+                    )
+                    tail_start = (
+                        int(nonzero_frames[-1]) + 1 if nonzero_frames.size > 0 else 0
+                    )
+                    if tail_start > 0:
+                        post_peak = measure_true_peak_dbtp(
+                            mix_mastered, oversample=8, quality="VHQ"
+                        )
+                        post_lufs = _measure_integrated_lufs(mix_mastered)
+                        needs_relimit = post_peak > ceiling_dbtp or (
+                            np.isfinite(post_lufs)
+                            and abs(post_lufs - target_lufs) > 0.15
+                        )
+                        if needs_relimit:
+                            mix_mastered = master_bus(
+                                mix_mastered,
+                                target_lufs=target_lufs,
+                                ceiling_dbtp=ceiling_dbtp,
+                                look=None,
+                            ).pad_or_trim(total)
+                            if tail_start < total:
+                                mix_mastered.data[:, tail_start:] = 0.0
+                else:
+                    post_peak = measure_true_peak_dbtp(
+                        mix_mastered, oversample=4, quality="VHQ"
+                    )
+                    if post_peak > ceiling_dbtp:
+                        attenuation = 10.0 ** (
+                            ((ceiling_dbtp - 0.02) - post_peak) / 20.0
+                        )
+                        mix_mastered = AudioBuffer(
+                            (mix_mastered.data * attenuation).astype(np.float32)
+                        )
+
+        return mix_mastered, master_true_peak
+
     def render_preview(
         self,
         *,
@@ -6513,7 +6800,8 @@ class Session:
         out_path: str | Path | None = None,
         target_lufs: float = -10.5,
         ceiling_dbtp: float = -1.0,
-        master_look: str | None = None,
+        master_look: str | MasterLook | FXChain | None = None,
+        master_chain: FXChain | None = None,
         post_master_fx: FXChain | None = None,
     ) -> PreviewResult:
         """Render a fast windowed preview with optional pre-roll and track subsetting.
@@ -6538,7 +6826,12 @@ class Session:
             raise ValueError(
                 f"render_preview() preroll_beats must be >= 0, got {preroll}"
             )
-        resolved_look = resolve_master_look(master_look) if master else None
+        resolved_look, effective_master_chain = self._resolve_mastering_spec(
+            master_look, master_chain
+        )
+        effective_post = (
+            post_master_fx if post_master_fx is not None else self.post_master_fx
+        )
         tl_orig = self.timeline
         self._bus_order(tl_orig)
 
@@ -6571,9 +6864,11 @@ class Session:
                 needed_tracks=needed_tracks,
                 needed_buses=needed_buses,
                 clear_solo=tracks is not None,
+                post_master_fx=effective_post,
             )
             tl_win = win_session.timeline
             win_bus_order = win_session._bus_order(tl_win)
+            captured_curves: dict[str, Any] = {}
             mix_raw, _, _ = win_session._render_mix_graph(
                 tl_win,
                 window_total_samples,
@@ -6582,6 +6877,8 @@ class Session:
                 needed_tracks=needed_tracks,
                 audible_buses=audible_buses,
                 needed_buses=needed_buses,
+                post_master_fx=effective_post,
+                out_curves=captured_curves,
             )
             trimmed = AudioBuffer(
                 mix_raw.data[
@@ -6589,38 +6886,57 @@ class Session:
                 ].copy()
             ).pad_or_trim(target_samples)
 
-            if master:
-                preview_audio = master_bus(
-                    trimmed,
-                    target_lufs=target_lufs,
-                    ceiling_dbtp=ceiling_dbtp,
-                    look=resolved_look,
+            def _slice_post_preroll(curve: np.ndarray) -> np.ndarray:
+                arr = np.asarray(curve, dtype=np.float32).reshape(-1)
+                end = preroll_samples + target_samples
+                if arr.size == 0:
+                    return np.zeros(target_samples, dtype=np.float32)
+                if arr.size < end:
+                    arr = np.pad(arr, (0, end - arr.size), mode="edge")
+                return arr[preroll_samples:end].copy()
+
+            raw_param_curves: dict[tuple[Any, ...], np.ndarray] = captured_curves.get(
+                "param", {}
+            )
+            sliced_param_curves: dict[tuple[Any, ...], np.ndarray] = {
+                k: _slice_post_preroll(v)
+                for k, v in raw_param_curves.items()
+                if k[0] == "master"
+            }
+            raw_fx_curves: dict[tuple[str, str, int], dict[str, np.ndarray]] = (
+                captured_curves.get("fx", {})
+            )
+            sliced_fx_curves: dict[tuple[str, str, int], dict[str, np.ndarray]] = {
+                k: {pname: _slice_post_preroll(pcurve) for pname, pcurve in pmap.items()}
+                for k, pmap in raw_fx_curves.items()
+                if k[0] == "post_master"
+            }
+
+            if effective_post is not None:
+                post_bpm, post_tp = self._rebase_tempo_points(
+                    req_start_beat, req_end_beat
                 )
-                effective_post = (
-                    post_master_fx
-                    if post_master_fx is not None
-                    else self.post_master_fx
+                tl_post = Timeline(
+                    bpm=post_bpm,
+                    beats_per_bar=self.beats_per_bar,
+                    tempo_points=post_tp,
                 )
-                if effective_post is not None:
-                    post_bpm, post_tp = self._rebase_tempo_points(
-                        req_start_beat, req_end_beat
-                    )
-                    tl_post = Timeline(
-                        bpm=post_bpm,
-                        beats_per_bar=self.beats_per_bar,
-                        tempo_points=post_tp,
-                    )
-                    preview_audio = effective_post.process(
-                        preview_audio, timeline=tl_post
-                    ).pad_or_trim(target_samples)
-                    post_peak = measure_true_peak_dbtp(preview_audio)
-                    if post_peak > ceiling_dbtp:
-                        attenuation = 10.0 ** ((ceiling_dbtp - post_peak) / 20.0)
-                        preview_audio = AudioBuffer(
-                            (preview_audio.data * attenuation).astype(np.float32)
-                        )
             else:
-                preview_audio = trimmed
+                tl_post = tl_win
+
+            preview_audio, _ = self._apply_mastering_pipeline(
+                trimmed,
+                total=target_samples,
+                tl=tl_post,
+                target_lufs=target_lufs,
+                ceiling_dbtp=ceiling_dbtp,
+                resolved_look=resolved_look,
+                effective_master_chain=effective_master_chain,
+                bypass_mastering=not master,
+                effective_post=effective_post,
+                param_curves=sliced_param_curves,
+                fx_curves=sliced_fx_curves,
+            )
 
         final_out_path: Path | None = None
         if out_path is not None:
@@ -6816,12 +7132,9 @@ class Session:
                     )
 
         # Validate master_look/master_chain and bus DAG before mutating out_dir
-        if isinstance(master_look, FXChain):
-            resolved_look: MasterLook | None = None
-            effective_master_chain: FXChain | None = master_look
-        else:
-            resolved_look = resolve_master_look(master_look)
-            effective_master_chain = master_chain
+        resolved_look, effective_master_chain = self._resolve_mastering_spec(
+            master_look, master_chain
+        )
         tl = self.timeline
         mod_entries = self._collect_modulation_entries(
             tl, post_master_fx=effective_post
@@ -6848,106 +7161,20 @@ class Session:
             captured_curves.get("fx", {})
         )
 
-        # 5b. Iterative LUFS & 8x True-Peak Mastering
-        master_true_peak: float | None = None
-        if bypass_mastering:
-            mix_mastered = mix_raw
-        elif master_bus is _DEFAULT_MASTER_BUS:
-            mix_mastered, master_true_peak = _master_bus_with_true_peak(
-                mix_raw,
-                target_lufs=target_lufs,
-                ceiling_dbtp=ceiling_dbtp,
-                look=resolved_look,
-                master_chain=effective_master_chain,
-            )
-        elif effective_master_chain is not None:
-            mix_mastered = master_bus(
-                mix_raw,
-                target_lufs=target_lufs,
-                ceiling_dbtp=ceiling_dbtp,
-                look=resolved_look,
-                master_chain=effective_master_chain,
-            )
-        else:
-            mix_mastered = master_bus(
-                mix_raw,
-                target_lufs=target_lufs,
-                ceiling_dbtp=ceiling_dbtp,
-                look=resolved_look,
-            )
-
-        # Master strip width/gain modulation + optional post_master_fx with modulation
-        master_strip_modified = False
-        post_modified = False
-        master_w_curve = param_curves.get(("master", "master", "width", None))
-        if master_w_curve is not None:
-            mix_mastered = apply_width_curve(mix_mastered, master_w_curve)
-            master_strip_modified = True
-            post_modified = True
-        elif abs(float(self.master_width) - 1.0) > 1e-6:
-            mix_mastered = mix_mastered.apply_width(self.master_width)
-            master_strip_modified = True
-            post_modified = True
-
-        master_g_curve = param_curves.get(("master", "master", "gain_db", None))
-        if master_g_curve is not None:
-            mix_mastered = apply_gain_db_curve(mix_mastered, master_g_curve)
-            master_strip_modified = True
-            post_modified = True
-        elif abs(float(self.master_gain_db)) > 1e-12:
-            mix_mastered = mix_mastered.apply_gain_db(self.master_gain_db)
-            master_strip_modified = True
-            post_modified = True
-
-        if effective_post is not None:
-            mix_mastered = effective_post.process(
-                mix_mastered,
-                param_curves=self._fx_curves_for(
-                    fx_curves, "post_master", "post_master"
-                ),
-                timeline=tl,
-            ).pad_or_trim(total)
-            post_modified = True
-
-        if post_modified:
-            master_true_peak = None
-            if not bypass_mastering:
-                if effective_post is not None and not master_strip_modified:
-                    nonzero_frames = np.flatnonzero(
-                        np.any(mix_mastered.data != 0.0, axis=0)
-                    )
-                    tail_start = (
-                        int(nonzero_frames[-1]) + 1 if nonzero_frames.size > 0 else 0
-                    )
-                    if tail_start > 0:
-                        post_peak = measure_true_peak_dbtp(
-                            mix_mastered, oversample=8, quality="VHQ"
-                        )
-                        post_lufs = _measure_integrated_lufs(mix_mastered)
-                        needs_relimit = post_peak > ceiling_dbtp or (
-                            np.isfinite(post_lufs)
-                            and abs(post_lufs - target_lufs) > 0.15
-                        )
-                        if needs_relimit:
-                            mix_mastered = master_bus(
-                                mix_mastered,
-                                target_lufs=target_lufs,
-                                ceiling_dbtp=ceiling_dbtp,
-                                look=None,
-                            ).pad_or_trim(total)
-                            if tail_start < total:
-                                mix_mastered.data[:, tail_start:] = 0.0
-                else:
-                    post_peak = measure_true_peak_dbtp(
-                        mix_mastered, oversample=4, quality="VHQ"
-                    )
-                    if post_peak > ceiling_dbtp:
-                        attenuation = 10.0 ** (
-                            ((ceiling_dbtp - 0.02) - post_peak) / 20.0
-                        )
-                        mix_mastered = AudioBuffer(
-                            (mix_mastered.data * attenuation).astype(np.float32)
-                        )
+        # 5b. Iterative LUFS & 8x True-Peak Mastering + master strip + post_master_fx
+        mix_mastered, master_true_peak = self._apply_mastering_pipeline(
+            mix_raw,
+            total=total,
+            tl=tl,
+            target_lufs=target_lufs,
+            ceiling_dbtp=ceiling_dbtp,
+            resolved_look=resolved_look,
+            effective_master_chain=effective_master_chain,
+            bypass_mastering=bypass_mastering,
+            effective_post=effective_post,
+            param_curves=param_curves,
+            fx_curves=fx_curves,
+        )
 
         # Stage track stems, optional bus stems, mix outputs, and optional
         # report.json concurrently after mastering and post-master checks
