@@ -876,37 +876,13 @@ class Session:
         if name not in self.tracks:
             raise KeyError(f"Unknown track '{name}'")
         # Classify routes and AutomationClips before mutating self.tracks so target ownership is exact.
-        drop_session = self._routes_matching(
-            self.modulations,
-            owner_kind="track",
-            owner=name,
-            trigger_name=name,
-        )
-        drop_per_track = {
-            tname: self._routes_matching(
-                t.modulations,
+        drop_session, drop_per_track, drop_per_bus, drop_auto_clips = (
+            self._collect_matching_targets(
                 owner_kind="track",
                 owner=name,
                 trigger_name=name,
-                default_owner_kind="track",
-                default_owner=tname,
+                skip_track=name,
             )
-            for tname, t in self.tracks.items()
-            if tname != name
-        }
-        drop_per_bus = {
-            bname: self._routes_matching(
-                b.modulations,
-                owner_kind="track",
-                owner=name,
-                trigger_name=name,
-                default_owner_kind="bus",
-                default_owner=bname,
-            )
-            for bname, b in self.buses.items()
-        }
-        drop_auto_clips = self._automation_clips_matching(
-            owner_kind="track", owner=name
         )
 
         removed = self.tracks.pop(name)
@@ -914,125 +890,48 @@ class Session:
         removed._playlist = None
         removed.__dict__["clips"] = list(removed_clips)
 
-        if drop_auto_clips:
-            for tname, clip_ids in drop_auto_clips.items():
-                if tname in self.playlist.clips_by_track:
-                    self.playlist.clips_by_track[tname] = [
-                        c
-                        for c in self.playlist.clips_by_track[tname]
-                        if id(c) not in clip_ids
-                    ]
-
-        if drop_session:
-            self.modulations = [
-                r for r in self.modulations if id(r) not in drop_session
-            ]
-        for tname, drop_ids in drop_per_track.items():
-            if drop_ids:
-                self.tracks[tname].modulations = [
-                    r for r in self.tracks[tname].modulations if id(r) not in drop_ids
-                ]
-        for bname, drop_ids in drop_per_bus.items():
-            if drop_ids:
-                self.buses[bname].modulations = [
-                    r for r in self.buses[bname].modulations if id(r) not in drop_ids
-                ]
-        if name not in self.buses:
-            self.sidechains = [
-                sc
-                for sc in self.sidechains
-                if sc.target != name and sc.trigger != name
-            ]
+        self._apply_removal_cleanup(
+            name,
+            drop_session=drop_session,
+            drop_per_track=drop_per_track,
+            drop_per_bus=drop_per_bus,
+            drop_auto_clips=drop_auto_clips,
+            opposite_collection=self.buses,
+        )
         return removed
 
     def rename_track(self, old_name: str, new_name: str) -> Track:
         """Rename a Track and cascade the rename across clips, modulations, and sidechains."""
-        if old_name not in self.tracks:
-            raise KeyError(f"Unknown track '{old_name}'")
-        new_name = str(new_name).strip()
-        if not new_name:
-            raise ValueError("Track name cannot be empty")
+        new_name = self._validate_channel_rename(
+            self.tracks, old_name, new_name, kind="track"
+        )
         if new_name == old_name:
             return self.tracks[old_name]
-        if new_name in self.tracks:
-            raise ValueError(f"Track '{new_name}' already exists")
 
         # Resolve modulation and AutomationClip ownership before renaming.
-        session_hits = self._routes_matching(
-            self.modulations, owner_kind="track", owner=old_name
-        )
-        track_hits = {
-            tname: self._routes_matching(
-                t.modulations,
-                owner_kind="track",
-                owner=old_name,
-                default_owner_kind="track",
-                default_owner=tname,
-            )
-            for tname, t in self.tracks.items()
-        }
-        bus_hits = {
-            bname: self._routes_matching(
-                b.modulations,
-                owner_kind="track",
-                owner=old_name,
-                default_owner_kind="bus",
-                default_owner=bname,
-            )
-            for bname, b in self.buses.items()
-        }
-        clip_owner_hits = self._automation_clips_matching(
-            owner_kind="track", owner=old_name
+        session_hits, track_hits, bus_hits, clip_owner_hits = (
+            self._collect_matching_targets(owner_kind="track", owner=old_name)
         )
 
         track = self.tracks[old_name]
-        rebuilt: dict[str, Track] = {}
-        for k, v in self.tracks.items():
-            rebuilt[new_name if k == old_name else k] = v
-        self.tracks = rebuilt
+        self.tracks = self._rebuild_renamed_map(self.tracks, old_name, new_name)
         track.name = new_name
 
         if old_name in self.playlist.clips_by_track:
             clips = self.playlist.clips_by_track.pop(old_name)
             self.playlist.clips_by_track[new_name] = clips
 
-        for r in self.modulations:
-            if id(r) in session_hits:
-                r.target = self._rewrite_owner_target(
-                    r.target, old_name, new_name, owner_kind="track"
-                )
-            if isinstance(r.trigger, str) and r.trigger == old_name:
-                r.trigger = new_name
-        for tname, hits in track_hits.items():
-            eff_name = new_name if tname == old_name else tname
-            for r in self.tracks[eff_name].modulations:
-                if id(r) in hits:
-                    r.target = self._rewrite_owner_target(
-                        r.target, old_name, new_name, owner_kind="track"
-                    )
-                if isinstance(r.trigger, str) and r.trigger == old_name:
-                    r.trigger = new_name
-        for bname, hits in bus_hits.items():
-            for r in self.buses[bname].modulations:
-                if id(r) in hits:
-                    r.target = self._rewrite_owner_target(
-                        r.target, old_name, new_name, owner_kind="track"
-                    )
-                if isinstance(r.trigger, str) and r.trigger == old_name:
-                    r.trigger = new_name
-        for orig_tname, clip_ids in clip_owner_hits.items():
-            eff_tname = new_name if orig_tname == old_name else orig_tname
-            for c in self.playlist.clips_by_track.get(eff_tname, []):
-                if isinstance(c, AutomationClip) and id(c) in clip_ids:
-                    c.target = self._rewrite_owner_target(
-                        c.target, old_name, new_name, owner_kind="track"
-                    )
-        if old_name not in self.buses:
-            for sc in self.sidechains:
-                if sc.target == old_name:
-                    sc.target = new_name
-                if sc.trigger == old_name:
-                    sc.trigger = new_name
+        self._apply_rename_cascade(
+            old_name,
+            new_name,
+            owner_kind="track",
+            session_owner_hits=session_hits,
+            track_owner_hits=track_hits,
+            bus_owner_hits=bus_hits,
+            clip_owner_hits=clip_owner_hits,
+            opposite_collection=self.buses,
+            rewrite_triggers=True,
+        )
         return track
 
     def add_instrument_track(
@@ -1435,6 +1334,76 @@ class Session:
             meter_map=self.meter_map,
         )
 
+    def _add_bus_impl(
+        self,
+        name: str,
+        *,
+        is_aux: bool,
+        method_name: str,
+        fx: FXChain | None = None,
+        trim_db: float = 0.0,
+        fader_db: float = 0.0,
+        gain_db: float | None = None,
+        pan: float = 0.0,
+        width: float = 1.0,
+        phase_invert: bool = False,
+        sends: SendsSpec = None,
+        volume_automation: AutomationLane | None = None,
+        pan_automation: AutomationLane | None = None,
+        width_automation: AutomationLane | None = None,
+        output_bus: str | None = None,
+        modulations: Sequence[ModulationRoute] | None = None,
+        mute: bool = False,
+        solo: bool = False,
+        overwrite: bool = False,
+    ) -> Bus:
+        existed = name in self.buses
+        if existed and not overwrite:
+            raise ValueError(
+                f"Bus '{name}' already exists; pass overwrite=True or use replace_bus()"
+            )
+        if gain_db is not None:
+            warnings.warn(
+                f"Session.{method_name}() argument 'gain_db' is deprecated and applies post-FX "
+                "(output fader). Use 'fader_db' for post-FX level or 'trim_db' for pre-FX input trim.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
+            if (
+                abs(float(fader_db)) > 1e-12
+                and abs(float(fader_db) - float(gain_db)) > 1e-12
+            ):
+                raise ValueError(
+                    f"{method_name}() received both 'fader_db' and deprecated 'gain_db' with different values."
+                )
+            fader_db = float(gain_db)
+        bus = Bus(
+            name=name,
+            fx=fx,
+            trim_db=trim_db,
+            fader_db=fader_db,
+            pan=pan,
+            width=width,
+            phase_invert=phase_invert,
+            sends=_snapshot_sends(sends),
+            volume_automation=volume_automation,
+            pan_automation=pan_automation,
+            width_automation=width_automation,
+            output_bus=output_bus,
+            modulations=list(modulations or []),
+            is_aux=is_aux,
+            mute=mute,
+            solo=solo,
+        )
+        self.buses[name] = bus
+        if existed:
+            if is_aux:
+                for track in self.tracks.values():
+                    if track.bus == name:
+                        track.bus = "master"
+            self._prune_invalid_modulations()
+        return bus
+
     def add_bus(
         self,
         name: str,
@@ -1462,48 +1431,27 @@ class Session:
         ``"master"``/``None`` for the master mix.
         Raises ``ValueError`` if ``name`` already exists unless ``overwrite=True``.
         """
-        existed = name in self.buses
-        if existed and not overwrite:
-            raise ValueError(
-                f"Bus '{name}' already exists; pass overwrite=True or use replace_bus()"
-            )
-        if gain_db is not None:
-            warnings.warn(
-                "Session.add_bus() argument 'gain_db' is deprecated and applies post-FX "
-                "(output fader). Use 'fader_db' for post-FX level or 'trim_db' for pre-FX input trim.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-            if (
-                abs(float(fader_db)) > 1e-12
-                and abs(float(fader_db) - float(gain_db)) > 1e-12
-            ):
-                raise ValueError(
-                    "add_bus() received both 'fader_db' and deprecated 'gain_db' with different values."
-                )
-            fader_db = float(gain_db)
-        bus = Bus(
-            name=name,
+        return self._add_bus_impl(
+            name,
+            is_aux=False,
+            method_name="add_bus",
             fx=fx,
             trim_db=trim_db,
             fader_db=fader_db,
+            gain_db=gain_db,
             pan=pan,
             width=width,
             phase_invert=phase_invert,
-            sends=_snapshot_sends(sends),
+            sends=sends,
             volume_automation=volume_automation,
             pan_automation=pan_automation,
             width_automation=width_automation,
             output_bus=output_bus,
-            modulations=list(modulations or []),
-            is_aux=False,
+            modulations=modulations,
             mute=mute,
             solo=solo,
+            overwrite=overwrite,
         )
-        self.buses[name] = bus
-        if existed:
-            self._prune_invalid_modulations()
-        return bus
 
     def add_aux(
         self,
@@ -1530,51 +1478,27 @@ class Session:
 
         Raises ``ValueError`` if ``name`` already exists unless ``overwrite=True``.
         """
-        existed = name in self.buses
-        if existed and not overwrite:
-            raise ValueError(
-                f"Bus '{name}' already exists; pass overwrite=True or use replace_bus()"
-            )
-        if gain_db is not None:
-            warnings.warn(
-                "Session.add_aux() argument 'gain_db' is deprecated and applies post-FX "
-                "(output fader). Use 'fader_db' for post-FX level or 'trim_db' for pre-FX input trim.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-            if (
-                abs(float(fader_db)) > 1e-12
-                and abs(float(fader_db) - float(gain_db)) > 1e-12
-            ):
-                raise ValueError(
-                    "add_aux() received both 'fader_db' and deprecated 'gain_db' with different values."
-                )
-            fader_db = float(gain_db)
-        aux = Bus(
-            name=name,
+        return self._add_bus_impl(
+            name,
+            is_aux=True,
+            method_name="add_aux",
             fx=fx,
             trim_db=trim_db,
             fader_db=fader_db,
+            gain_db=gain_db,
             pan=pan,
             width=width,
             phase_invert=phase_invert,
-            sends=_snapshot_sends(sends),
+            sends=sends,
             volume_automation=volume_automation,
             pan_automation=pan_automation,
             width_automation=width_automation,
             output_bus=output_bus,
-            modulations=list(modulations or []),
-            is_aux=True,
+            modulations=modulations,
             mute=mute,
             solo=solo,
+            overwrite=overwrite,
         )
-        self.buses[name] = aux
-        if existed:
-            for track in self.tracks.values():
-                if track.bus == name:
-                    track.bus = "master"
-            self._prune_invalid_modulations()
-        return aux
 
     def replace_bus(
         self,
@@ -1622,34 +1546,13 @@ class Session:
         """Remove a Bus/Aux and cascade cleanup across tracks, buses, sends, modulations, automation clips, and sidechains."""
         if name not in self.buses:
             raise KeyError(f"Unknown bus '{name}'")
-        drop_session = self._routes_matching(
-            self.modulations, owner_kind="bus", owner=name, send_target=name
-        )
-        drop_per_track = {
-            tname: self._routes_matching(
-                t.modulations,
+        drop_session, drop_per_track, drop_per_bus, drop_auto_clips = (
+            self._collect_matching_targets(
                 owner_kind="bus",
                 owner=name,
                 send_target=name,
-                default_owner_kind="track",
-                default_owner=tname,
+                skip_bus=name,
             )
-            for tname, t in self.tracks.items()
-        }
-        drop_per_bus = {
-            bname: self._routes_matching(
-                b.modulations,
-                owner_kind="bus",
-                owner=name,
-                send_target=name,
-                default_owner_kind="bus",
-                default_owner=bname,
-            )
-            for bname, b in self.buses.items()
-            if bname != name
-        }
-        drop_auto_clips = self._automation_clips_matching(
-            owner_kind="bus", owner=name, send_target=name
         )
 
         removed = self.buses.pop(name)
@@ -1662,103 +1565,33 @@ class Session:
                 other.output_bus = None
             other.sends = _remove_send_target(other.sends, name)
 
-        if drop_auto_clips:
-            for tname, clip_ids in drop_auto_clips.items():
-                if tname in self.playlist.clips_by_track:
-                    self.playlist.clips_by_track[tname] = [
-                        c
-                        for c in self.playlist.clips_by_track[tname]
-                        if id(c) not in clip_ids
-                    ]
-
-        if drop_session:
-            self.modulations = [
-                r for r in self.modulations if id(r) not in drop_session
-            ]
-        for tname, drop_ids in drop_per_track.items():
-            if drop_ids:
-                self.tracks[tname].modulations = [
-                    r for r in self.tracks[tname].modulations if id(r) not in drop_ids
-                ]
-        for bname, drop_ids in drop_per_bus.items():
-            if drop_ids:
-                self.buses[bname].modulations = [
-                    r for r in self.buses[bname].modulations if id(r) not in drop_ids
-                ]
-        if name not in self.tracks:
-            self.sidechains = [
-                sc
-                for sc in self.sidechains
-                if sc.target != name and sc.trigger != name
-            ]
+        self._apply_removal_cleanup(
+            name,
+            drop_session=drop_session,
+            drop_per_track=drop_per_track,
+            drop_per_bus=drop_per_bus,
+            drop_auto_clips=drop_auto_clips,
+            opposite_collection=self.tracks,
+        )
         return removed
 
     def rename_bus(self, old_name: str, new_name: str) -> Bus:
         """Rename a Bus/Aux and cascade across track.bus, sends, output_bus, modulations, automation clips, and sidechains."""
-        if old_name not in self.buses:
-            raise KeyError(f"Unknown bus '{old_name}'")
-        new_name = str(new_name).strip()
-        if not new_name:
-            raise ValueError("Bus name cannot be empty")
+        new_name = self._validate_channel_rename(
+            self.buses, old_name, new_name, kind="bus"
+        )
         if new_name == old_name:
             return self.buses[old_name]
-        if new_name in self.buses:
-            raise ValueError(f"Bus '{new_name}' already exists")
 
-        session_owner_hits = self._routes_matching(
-            self.modulations, owner_kind="bus", owner=old_name
+        session_owner_hits, track_owner_hits, bus_owner_hits, clip_owner_hits = (
+            self._collect_matching_targets(owner_kind="bus", owner=old_name)
         )
-        session_send_hits = self._routes_matching(
-            self.modulations, send_target=old_name
+        session_send_hits, track_send_hits, bus_send_hits, clip_send_hits = (
+            self._collect_matching_targets(send_target=old_name)
         )
-        track_owner_hits = {
-            tname: self._routes_matching(
-                t.modulations,
-                owner_kind="bus",
-                owner=old_name,
-                default_owner_kind="track",
-                default_owner=tname,
-            )
-            for tname, t in self.tracks.items()
-        }
-        track_send_hits = {
-            tname: self._routes_matching(
-                t.modulations,
-                send_target=old_name,
-                default_owner_kind="track",
-                default_owner=tname,
-            )
-            for tname, t in self.tracks.items()
-        }
-        bus_owner_hits = {
-            bname: self._routes_matching(
-                b.modulations,
-                owner_kind="bus",
-                owner=old_name,
-                default_owner_kind="bus",
-                default_owner=bname,
-            )
-            for bname, b in self.buses.items()
-        }
-        bus_send_hits = {
-            bname: self._routes_matching(
-                b.modulations,
-                send_target=old_name,
-                default_owner_kind="bus",
-                default_owner=bname,
-            )
-            for bname, b in self.buses.items()
-        }
-        clip_owner_hits = self._automation_clips_matching(
-            owner_kind="bus", owner=old_name
-        )
-        clip_send_hits = self._automation_clips_matching(send_target=old_name)
 
         bus = self.buses[old_name]
-        rebuilt: dict[str, Bus] = {}
-        for k, v in self.buses.items():
-            rebuilt[new_name if k == old_name else k] = v
-        self.buses = rebuilt
+        self.buses = self._rebuild_renamed_map(self.buses, old_name, new_name)
         bus.name = new_name
 
         for track in self.tracks.values():
@@ -1770,52 +1603,20 @@ class Session:
                 other.output_bus = new_name
             other.sends = _rename_send_target(other.sends, old_name, new_name)
 
-        def _rewrite_bus_routes(
-            routes: list[ModulationRoute], owner_hits: set[int], send_hits: set[int]
-        ) -> None:
-            for r in routes:
-                if id(r) in owner_hits:
-                    r.target = self._rewrite_owner_target(
-                        r.target, old_name, new_name, owner_kind="bus"
-                    )
-                if id(r) in send_hits:
-                    r.target = self._rewrite_send_target(r.target, old_name, new_name)
-
-        _rewrite_bus_routes(self.modulations, session_owner_hits, session_send_hits)
-        for tname in self.tracks:
-            _rewrite_bus_routes(
-                self.tracks[tname].modulations,
-                track_owner_hits[tname],
-                track_send_hits[tname],
-            )
-        for bname in list(bus_owner_hits):
-            eff_name = new_name if bname == old_name else bname
-            _rewrite_bus_routes(
-                self.buses[eff_name].modulations,
-                bus_owner_hits[bname],
-                bus_send_hits[bname],
-            )
-        for tname, clips in self.playlist.clips_by_track.items():
-            owner_ids = clip_owner_hits.get(tname, set())
-            send_ids = clip_send_hits.get(tname, set())
-            if not owner_ids and not send_ids:
-                continue
-            for c in clips:
-                if isinstance(c, AutomationClip):
-                    if id(c) in owner_ids:
-                        c.target = self._rewrite_owner_target(
-                            c.target, old_name, new_name, owner_kind="bus"
-                        )
-                    if id(c) in send_ids:
-                        c.target = self._rewrite_send_target(
-                            c.target, old_name, new_name
-                        )
-        if old_name not in self.tracks:
-            for sc in self.sidechains:
-                if sc.target == old_name:
-                    sc.target = new_name
-                if sc.trigger == old_name:
-                    sc.trigger = new_name
+        self._apply_rename_cascade(
+            old_name,
+            new_name,
+            owner_kind="bus",
+            session_owner_hits=session_owner_hits,
+            track_owner_hits=track_owner_hits,
+            bus_owner_hits=bus_owner_hits,
+            clip_owner_hits=clip_owner_hits,
+            opposite_collection=self.tracks,
+            session_send_hits=session_send_hits,
+            track_send_hits=track_send_hits,
+            bus_send_hits=bus_send_hits,
+            clip_send_hits=clip_send_hits,
+        )
         return bus
 
     def add_modulator(self, name: str, modulator: Any) -> Any:
@@ -2487,6 +2288,205 @@ class Session:
             flags=re.IGNORECASE,
         )
         return pattern.sub(lambda m: f"{m.group(1)}{new_name}", str(raw_target).strip())
+
+    @staticmethod
+    def _validate_channel_rename(
+        collection: Mapping[str, Any], old_name: str, new_name: str, *, kind: str
+    ) -> str:
+        if old_name not in collection:
+            raise KeyError(f"Unknown {kind} '{old_name}'")
+        cleaned = str(new_name).strip()
+        label = kind.capitalize()
+        if not cleaned:
+            raise ValueError(f"{label} name cannot be empty")
+        if cleaned != old_name and cleaned in collection:
+            raise ValueError(f"{label} '{cleaned}' already exists")
+        return cleaned
+
+    @staticmethod
+    def _rebuild_renamed_map(
+        mapping: dict[str, Any], old_name: str, new_name: str
+    ) -> dict[str, Any]:
+        return {(new_name if k == old_name else k): v for k, v in mapping.items()}
+
+    def _collect_matching_targets(
+        self,
+        *,
+        owner_kind: str | None = None,
+        owner: str | None = None,
+        send_target: str | None = None,
+        trigger_name: str | None = None,
+        skip_track: str | None = None,
+        skip_bus: str | None = None,
+    ) -> tuple[set[int], dict[str, set[int]], dict[str, set[int]], dict[str, set[int]]]:
+        """Classify matching routes across session/track/bus modulations and playlist AutomationClips."""
+        session_hits = self._routes_matching(
+            self.modulations,
+            owner_kind=owner_kind,
+            owner=owner,
+            send_target=send_target,
+            trigger_name=trigger_name,
+        )
+        track_hits = {
+            tname: self._routes_matching(
+                t.modulations,
+                owner_kind=owner_kind,
+                owner=owner,
+                send_target=send_target,
+                trigger_name=trigger_name,
+                default_owner_kind="track",
+                default_owner=tname,
+            )
+            for tname, t in self.tracks.items()
+            if tname != skip_track
+        }
+        bus_hits = {
+            bname: self._routes_matching(
+                b.modulations,
+                owner_kind=owner_kind,
+                owner=owner,
+                send_target=send_target,
+                trigger_name=trigger_name,
+                default_owner_kind="bus",
+                default_owner=bname,
+            )
+            for bname, b in self.buses.items()
+            if bname != skip_bus
+        }
+        clip_hits = self._automation_clips_matching(
+            owner_kind=owner_kind,
+            owner=owner,
+            send_target=send_target,
+        )
+        return session_hits, track_hits, bus_hits, clip_hits
+
+    def _apply_removal_cleanup(
+        self,
+        name: str,
+        *,
+        drop_session: set[int],
+        drop_per_track: dict[str, set[int]],
+        drop_per_bus: dict[str, set[int]],
+        drop_auto_clips: dict[str, set[int]],
+        opposite_collection: Mapping[str, Any],
+    ) -> None:
+        """Prune pre-classified AutomationClips, modulations, and sidechains after channel removal."""
+        if drop_auto_clips:
+            for tname, clip_ids in drop_auto_clips.items():
+                if tname in self.playlist.clips_by_track:
+                    self.playlist.clips_by_track[tname] = [
+                        c
+                        for c in self.playlist.clips_by_track[tname]
+                        if id(c) not in clip_ids
+                    ]
+
+        if drop_session:
+            self.modulations = [
+                r for r in self.modulations if id(r) not in drop_session
+            ]
+        for tname, drop_ids in drop_per_track.items():
+            if drop_ids:
+                self.tracks[tname].modulations = [
+                    r for r in self.tracks[tname].modulations if id(r) not in drop_ids
+                ]
+        for bname, drop_ids in drop_per_bus.items():
+            if drop_ids:
+                self.buses[bname].modulations = [
+                    r for r in self.buses[bname].modulations if id(r) not in drop_ids
+                ]
+        if name not in opposite_collection:
+            self.sidechains = [
+                sc
+                for sc in self.sidechains
+                if sc.target != name and sc.trigger != name
+            ]
+
+    def _apply_rename_cascade(
+        self,
+        old_name: str,
+        new_name: str,
+        *,
+        owner_kind: str,
+        session_owner_hits: set[int],
+        track_owner_hits: dict[str, set[int]],
+        bus_owner_hits: dict[str, set[int]],
+        clip_owner_hits: dict[str, set[int]],
+        opposite_collection: Mapping[str, Any],
+        rewrite_triggers: bool = False,
+        session_send_hits: set[int] | None = None,
+        track_send_hits: dict[str, set[int]] | None = None,
+        bus_send_hits: dict[str, set[int]] | None = None,
+        clip_send_hits: dict[str, set[int]] | None = None,
+    ) -> None:
+        """Rewrite pre-classified modulation routes, AutomationClips, and sidechains after channel rename."""
+
+        def _rewrite_routes(
+            routes: list[ModulationRoute],
+            owner_hits: set[int],
+            send_hits: set[int] | None,
+        ) -> None:
+            for r in routes:
+                if id(r) in owner_hits:
+                    r.target = self._rewrite_owner_target(
+                        r.target, old_name, new_name, owner_kind=owner_kind
+                    )
+                if send_hits and id(r) in send_hits:
+                    r.target = self._rewrite_send_target(r.target, old_name, new_name)
+                if (
+                    rewrite_triggers
+                    and isinstance(r.trigger, str)
+                    and r.trigger == old_name
+                ):
+                    r.trigger = new_name
+
+        _rewrite_routes(self.modulations, session_owner_hits, session_send_hits)
+        for tname, hits in track_owner_hits.items():
+            eff_name = (
+                new_name if (owner_kind == "track" and tname == old_name) else tname
+            )
+            _rewrite_routes(
+                self.tracks[eff_name].modulations,
+                hits,
+                track_send_hits[tname] if track_send_hits is not None else None,
+            )
+        for bname, hits in bus_owner_hits.items():
+            eff_name = (
+                new_name if (owner_kind == "bus" and bname == old_name) else bname
+            )
+            _rewrite_routes(
+                self.buses[eff_name].modulations,
+                hits,
+                bus_send_hits[bname] if bus_send_hits is not None else None,
+            )
+
+        clip_tracks = set(clip_owner_hits) | (
+            set(clip_send_hits) if clip_send_hits else set()
+        )
+        for orig_tname in clip_tracks:
+            eff_tname = (
+                new_name
+                if (owner_kind == "track" and orig_tname == old_name)
+                else orig_tname
+            )
+            owner_ids = clip_owner_hits.get(orig_tname, set())
+            send_ids = clip_send_hits.get(orig_tname, set()) if clip_send_hits else set()
+            for c in self.playlist.clips_by_track.get(eff_tname, []):
+                if isinstance(c, AutomationClip):
+                    if id(c) in owner_ids:
+                        c.target = self._rewrite_owner_target(
+                            c.target, old_name, new_name, owner_kind=owner_kind
+                        )
+                    if id(c) in send_ids:
+                        c.target = self._rewrite_send_target(
+                            c.target, old_name, new_name
+                        )
+
+        if old_name not in opposite_collection:
+            for sc in self.sidechains:
+                if sc.target == old_name:
+                    sc.target = new_name
+                if sc.trigger == old_name:
+                    sc.trigger = new_name
 
     # ------------------------------------------------------------------ Universal routing helpers
     _PARAM_GAIN: ClassVar[frozenset[str]] = frozenset({"gain_db", "gain"})
@@ -4287,6 +4287,63 @@ class Session:
                 entries.append(entry)
         return entries
 
+    def _collect_channel_targets(
+        self,
+        owner_kind: str,
+        name: str,
+        channel: Track | Bus,
+        *,
+        include_aliases: bool,
+    ) -> list[dict[str, Any]]:
+        """Collect canonical channel, send, and FX modulation targets for a Track or Bus."""
+        prefix = self._canonical_owner_prefix(owner_kind, name)
+        collected: list[dict[str, Any]] = []
+        channel_specs = (
+            ("trim_db", float(channel.trim_db), sorted(self._PARAM_TRIM - {"trim_db"})),
+            ("gain_db", float(channel.gain_db), sorted(self._PARAM_GAIN - {"gain_db"})),
+            ("fader_db", float(channel.fader_db), sorted(self._PARAM_FADER - {"fader_db"})),
+            ("pan", float(channel.pan), sorted(self._PARAM_PAN - {"pan"})),
+            ("width", float(channel.width), sorted(self._PARAM_WIDTH - {"width"})),
+        )
+        for cat, base_val, aliases in channel_specs:
+            entry: dict[str, Any] = {
+                "target": f"{prefix}.{cat}",
+                "owner_kind": owner_kind,
+                "owner": name,
+                "category": cat,
+                "param": cat,
+                "base": self._json_safe(base_val),
+            }
+            if include_aliases:
+                entry["aliases"] = aliases
+                entry["target_aliases"] = [f"{prefix}.{a}" for a in aliases]
+            collected.append(entry)
+
+        for send_target, route in _normalize_sends(channel.sends).items():
+            entry = {
+                "target": f"{prefix}.send:{send_target}",
+                "owner_kind": owner_kind,
+                "owner": name,
+                "category": "send",
+                "param": send_target,
+                "send_target": send_target,
+                "base": self._json_safe(float(route.gain_db)),
+            }
+            if include_aliases:
+                entry["aliases"] = []
+                entry["target_aliases"] = [
+                    f"{prefix}.send.{send_target}",
+                    f"{prefix}.sends:{send_target}",
+                ]
+            collected.append(entry)
+
+        collected.extend(
+            self._collect_fx_targets(
+                owner_kind, name, channel.fx, include_aliases=include_aliases
+            )
+        )
+        return collected
+
     def list_targets(
         self,
         owner: str | None = None,
@@ -4330,54 +4387,15 @@ class Session:
         for name, track in self.tracks.items():
             if not _matches("track", name):
                 continue
-            prefix = self._canonical_owner_prefix("track", name)
-            channel_specs = (
-                ("trim_db", float(track.trim_db), sorted(self._PARAM_TRIM - {"trim_db"})),
-                ("gain_db", float(track.gain_db), sorted(self._PARAM_GAIN - {"gain_db"})),
-                ("fader_db", float(track.fader_db), sorted(self._PARAM_FADER - {"fader_db"})),
-                ("pan", float(track.pan), sorted(self._PARAM_PAN - {"pan"})),
-                ("width", float(track.width), sorted(self._PARAM_WIDTH - {"width"})),
-            )
-            for cat, base_val, aliases in channel_specs:
-                entry: dict[str, Any] = {
-                    "target": f"{prefix}.{cat}",
-                    "owner_kind": "track",
-                    "owner": name,
-                    "category": cat,
-                    "param": cat,
-                    "base": self._json_safe(base_val),
-                }
-                if include_aliases:
-                    entry["aliases"] = aliases
-                    entry["target_aliases"] = [f"{prefix}.{a}" for a in aliases]
-                targets.append(entry)
-
-            for send_target, route in _normalize_sends(track.sends).items():
-                entry = {
-                    "target": f"{prefix}.send:{send_target}",
-                    "owner_kind": "track",
-                    "owner": name,
-                    "category": "send",
-                    "param": send_target,
-                    "send_target": send_target,
-                    "base": self._json_safe(float(route.gain_db)),
-                }
-                if include_aliases:
-                    entry["aliases"] = []
-                    entry["target_aliases"] = [
-                        f"{prefix}.send.{send_target}",
-                        f"{prefix}.sends:{send_target}",
-                    ]
-                targets.append(entry)
-
             targets.extend(
-                self._collect_fx_targets(
-                    "track", name, track.fx, include_aliases=include_aliases
+                self._collect_channel_targets(
+                    "track", name, track, include_aliases=include_aliases
                 )
             )
 
             synth_defaults = self._synth_parameter_defaults(track)
             if synth_defaults:
+                prefix = self._canonical_owner_prefix("track", name)
                 for param_name in synth_defaults:
                     base_val = self._target_base("track", name, "synth", param_name)
                     if not math.isfinite(base_val):
@@ -4403,49 +4421,9 @@ class Session:
         for name, bus in self.buses.items():
             if not _matches("bus", name):
                 continue
-            prefix = self._canonical_owner_prefix("bus", name)
-            channel_specs = (
-                ("trim_db", float(bus.trim_db), sorted(self._PARAM_TRIM - {"trim_db"})),
-                ("gain_db", float(bus.gain_db), sorted(self._PARAM_GAIN - {"gain_db"})),
-                ("fader_db", float(bus.fader_db), sorted(self._PARAM_FADER - {"fader_db"})),
-                ("pan", float(bus.pan), sorted(self._PARAM_PAN - {"pan"})),
-                ("width", float(bus.width), sorted(self._PARAM_WIDTH - {"width"})),
-            )
-            for cat, base_val, aliases in channel_specs:
-                entry = {
-                    "target": f"{prefix}.{cat}",
-                    "owner_kind": "bus",
-                    "owner": name,
-                    "category": cat,
-                    "param": cat,
-                    "base": self._json_safe(base_val),
-                }
-                if include_aliases:
-                    entry["aliases"] = aliases
-                    entry["target_aliases"] = [f"{prefix}.{a}" for a in aliases]
-                targets.append(entry)
-
-            for send_target, route in _normalize_sends(bus.sends).items():
-                entry = {
-                    "target": f"{prefix}.send:{send_target}",
-                    "owner_kind": "bus",
-                    "owner": name,
-                    "category": "send",
-                    "param": send_target,
-                    "send_target": send_target,
-                    "base": self._json_safe(float(route.gain_db)),
-                }
-                if include_aliases:
-                    entry["aliases"] = []
-                    entry["target_aliases"] = [
-                        f"{prefix}.send.{send_target}",
-                        f"{prefix}.sends:{send_target}",
-                    ]
-                targets.append(entry)
-
             targets.extend(
-                self._collect_fx_targets(
-                    "bus", name, bus.fx, include_aliases=include_aliases
+                self._collect_channel_targets(
+                    "bus", name, bus, include_aliases=include_aliases
                 )
             )
 
