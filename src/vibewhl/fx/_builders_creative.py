@@ -35,7 +35,13 @@ if TYPE_CHECKING:
     from vibewhl.fx.chain import FXChain
 
 
-class _FXBuilders1Mixin:
+if TYPE_CHECKING:
+    from vibewhl.fx._chain_typing import _FXChainMixinHost
+else:
+    _FXChainMixinHost = object
+
+
+class _FXBuilders1Mixin(_FXChainMixinHost):
     """Mixin providing fluent FXChain stage builder methods."""
 
     def haas_delay(

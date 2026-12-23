@@ -206,12 +206,12 @@ class FXStage:
                 return AudioBuffer(buf.data.copy())
             out = run_pedalboard([self.processor], buf.data, SAMPLE_RATE, reset=reset)
             return AudioBuffer(out).pad_or_trim(buf.num_samples)
-        out = self.processor(buf)
-        if not isinstance(out, AudioBuffer):
-            out = AudioBuffer.from_array(np.asarray(out))
+        raw_out = self.processor(buf)
+        if not isinstance(raw_out, AudioBuffer):
+            raw_out = AudioBuffer.from_array(np.asarray(raw_out))
         # Callable stages may legitimately EXTEND length (reverb/delay tails);
         # length preservation is the chain mixer's job (see process()).
-        return out
+        return raw_out
 
     def process(self, buf: AudioBuffer, *, reset: bool = True) -> AudioBuffer:
         if buf.num_samples == 0:

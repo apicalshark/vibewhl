@@ -16,11 +16,11 @@ import tempfile
 import traceback
 import zipfile
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import asdict, dataclass, is_dataclass, replace
 from enum import IntEnum
 from pathlib import Path
 from types import TracebackType
-from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, TextIO
+from typing import TYPE_CHECKING, Annotated, Any, BinaryIO, Literal, Self, TextIO, cast
 
 import typer
 from typer.core import TyperGroup
@@ -350,12 +350,11 @@ def _map_script_error_to_cli_error(exc: CLIScriptError) -> tuple[CLIError, CLIEx
     if isinstance(orig, (FileNotFoundError, ValueError, KeyError, OSError)):
         base_err, exit_code = _map_exception_to_cli_error(orig)
         return (
-            base_err.model_copy(
-                update={
-                    "exception_type": exc_type,
-                    "file": err_file,
-                    "line": err_line,
-                }
+            replace(
+                base_err,
+                exception_type=exc_type,
+                file=err_file,
+                line=err_line,
             ),
             exit_code,
         )
@@ -727,7 +726,7 @@ def _save_default_preview(buf: AudioBuffer, sound_id: str) -> Path:
             delete=False,
         ) as fh:
             tmp_path = Path(fh.name)
-            buf.save_wav_file(fh, name=tmp_path.name)
+            buf.save_wav_file(cast(BinaryIO, fh), name=tmp_path.name)
         return tmp_path
     except BaseException:
         if tmp_path is not None:
@@ -1144,7 +1143,7 @@ def _render_plan_text(
     summary = summarize_asset_plan(
         items, assets_dir=assets_dir, dry_run=True, genre=genre
     )
-    est_dl = int(summary["total_estimated_download_bytes"])
+    est_dl = int(cast(int, summary["total_estimated_download_bytes"]))
     prefix = ">= " if summary["has_lower_bound_estimates"] else ""
     bound_note = (
         " (includes min_bytes lower bounds)"
@@ -1159,7 +1158,7 @@ def _render_plan_text(
 
 @app.command()
 def doctor(
-    ctx: typer.Context = None,
+    ctx: typer.Context = None,  # type: ignore[assignment]
     json_out: Annotated[
         bool, typer.Option("--json", help="Print structured JSON health report.")
     ] = False,
@@ -1402,10 +1401,11 @@ def render(
 
     def _export_bundle_format(bundle: RenderBundle, target_file: Path) -> Path:
         exported = export_buffer(bundle.mix, target_file, format=norm_fmt)
-        bundle.exports[norm_fmt.value] = exported
+        exported_path = Path(exported)
+        bundle.exports[norm_fmt.value] = exported_path
         if norm_fmt == ExportFormat.M4A:
-            bundle.mix_m4a_path = exported
-        return exported
+            bundle.mix_m4a_path = exported_path
+        return exported_path
 
     def _render_partial(
         session_obj: Session,
@@ -1431,13 +1431,14 @@ def render(
             base_dir = Path(out) if out is not None else Path(target_dir)
             target_file = base_dir / f"mix.{norm_fmt.value}"
         exported = export_buffer(preview_res.audio, target_file, format=norm_fmt)
+        exported_path = Path(exported)
         bundle = RenderBundle(
             mix=preview_res.audio,
             stems={},
-            mix_path=exported,
+            mix_path=exported_path,
             stems_dir=None,  # type: ignore[arg-type]
-            mix_m4a_path=exported if norm_fmt == ExportFormat.M4A else None,
-            exports={norm_fmt.value: exported},
+            mix_m4a_path=exported_path if norm_fmt == ExportFormat.M4A else None,
+            exports={norm_fmt.value: exported_path},
         )
         return bundle
 
@@ -1462,7 +1463,7 @@ def render(
                 exported = _export_bundle_format(bundle, target_file)
                 bundle.mix_path = exported
             bundle.stems = {}
-            bundle.stems_dir = None  # type: ignore[arg-type]
+            bundle.stems_dir = None  # type: ignore[assignment]
             return bundle
 
     def _render_session(
@@ -1532,7 +1533,7 @@ def render(
         else contextlib.nullcontext()
     )
 
-    Session.render = _hooked_render  # type: ignore[method-assign]
+    Session.render = _hooked_render  # type: ignore[method-assign,assignment]
     ns: dict[str, Any] = {}
     standalone_buf: AudioBuffer | None = None
     try:

@@ -1,7 +1,7 @@
 """Session mixin: _SessionRoutingMixin."""
 
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -18,8 +18,13 @@ from vibewhl.core.modulation import (
 from vibewhl.core.timeline import Timeline
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 
+if TYPE_CHECKING:
+    from vibewhl.assembly._session_typing import _SessionMixinHost
+else:
+    _SessionMixinHost = object
 
-class _SessionRoutingMixin:
+
+class _SessionRoutingMixin(_SessionMixinHost):
     """Internal Session mixin."""
 
     def _resolve_sidechain_target_node(self, target: str) -> tuple[str, str] | None:

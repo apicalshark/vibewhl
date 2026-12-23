@@ -66,7 +66,6 @@ if TYPE_CHECKING:
     from vibewhl.fx.modular import (
         FrequencySplitFX,
         MidSideFX,
-        channel_utility,
         haas_delay,
         mid_side_eq,
         multiband_imager,
@@ -97,12 +96,10 @@ if TYPE_CHECKING:
     )
     from vibewhl.fx.saturation import multiband_saturator
     from vibewhl.fx.studio_chains import (
-        CHANNEL_CHAIN_PRESETS,
         GOAL_KNOB_NAMES,
         TRACK_CHAIN_PRESETS,
         de_harsh_eq,
         ducked_dark_echo,
-        get_channel_chain,
         get_track_chain,
         goal_knob,
         transient_shaper,
@@ -194,7 +191,6 @@ __all__ = [
     "ALLOWED_PRESET_STAGES",
     "AMP_MODELS",
     "CABINET_PRESETS",
-    "CHANNEL_CHAIN_PRESETS",
     "FX_STAGE_REGISTRY",
     "GOAL_KNOB_NAMES",
     "MASTER_LOOKS",
@@ -215,7 +211,6 @@ __all__ = [
     "build_master_chain",
     "build_master_look_chain",
     "cabinet_ir",
-    "channel_utility",
     "console_strip",
     "convolve_reverb",
     "de_click",
@@ -230,7 +225,6 @@ __all__ = [
     "future_bass_wobble",
     "generate_cabinet_ir",
     "generate_ir",
-    "get_channel_chain",
     "get_track_chain",
     "goal_knob",
     "guitar_amp",

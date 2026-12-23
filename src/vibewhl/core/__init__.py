@@ -6,6 +6,21 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from vibewhl.assembly.dawproject import (
+        export_dawproject,
+        import_dawproject,
+    )
+    from vibewhl.assembly.session import (
+        Bus,
+        ModulationRoute,
+        PreviewResult,
+        RenderBundle,
+        SendRoute,
+        Session,
+        SidechainRoute,
+        Track,
+        VCAGroup,
+    )
     from vibewhl.core.analysis import (
         ISO_THIRD_OCTAVE_CENTERS_HZ,
         AudioAnalysisReport,
@@ -44,10 +59,6 @@ if TYPE_CHECKING:
         instrument_catalog,
         midi_fx_catalog,
         parse_faust_hsliders,
-    )
-    from vibewhl.core.dawproject import (
-        export_dawproject,
-        import_dawproject,
     )
     from vibewhl.core.dither import (
         DitherMode,
@@ -180,17 +191,6 @@ if TYPE_CHECKING:
         import_score,
         parse_abc,
         parse_musicxml,
-    )
-    from vibewhl.core.session import (
-        Bus,
-        ModulationRoute,
-        PreviewResult,
-        RenderBundle,
-        SendRoute,
-        Session,
-        SidechainRoute,
-        Track,
-        VCAGroup,
     )
     from vibewhl.core.sms_synth import (
         JointStereoSMSModel,

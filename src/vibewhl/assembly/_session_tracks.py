@@ -2,7 +2,7 @@
 
 import warnings
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -38,8 +38,13 @@ from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F
 from vibewhl.fx.chain import FXChain
 from vibewhl.instruments._tuning import TuningProtocol
 
+if TYPE_CHECKING:
+    from vibewhl.assembly._session_typing import _SessionMixinHost
+else:
+    _SessionMixinHost = object
 
-class _SessionTracksMixin:
+
+class _SessionTracksMixin(_SessionMixinHost):
     """Internal Session mixin."""
 
     def add_track(

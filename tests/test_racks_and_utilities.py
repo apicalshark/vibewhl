@@ -411,9 +411,7 @@ def test_track_utility_dc_block_swap_phase_cancel_mono_and_gain() -> None:
     inv_r = FXChain().track_utility(invert_right=True).process(mono_buf)
     assert np.allclose(inv_r.data[0] + inv_r.data[1], 0.0, atol=1e-6)
 
-    cancelled = (
-        FXChain().track_utility(invert_right=True, mono=True).process(mono_buf)
-    )
+    cancelled = FXChain().track_utility(invert_right=True, mono=True).process(mono_buf)
     assert np.max(np.abs(cancelled.data)) < 1e-6
 
     inv_l = track_utility(mono_buf, invert_left=True)

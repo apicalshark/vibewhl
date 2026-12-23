@@ -23,8 +23,8 @@ from vibewhl.assets import (
 if TYPE_CHECKING:
     import httpx
 
+    from vibewhl.assembly.session import Session
     from vibewhl.assets import AssetPlanItem, ProgressCallback
-    from vibewhl.core.session import Session
 
 
 def _build_genre_third_octave_target(

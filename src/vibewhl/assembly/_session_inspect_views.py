@@ -2,7 +2,7 @@
 
 import math
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from vibewhl.assembly._session_models import (
     _normalize_sends,
@@ -15,8 +15,13 @@ from vibewhl.core.playlist import (
 )
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 
+if TYPE_CHECKING:
+    from vibewhl.assembly._session_typing import _SessionMixinHost
+else:
+    _SessionMixinHost = object
 
-class _SessionInspectViewsMixin:
+
+class _SessionInspectViewsMixin(_SessionMixinHost):
     """Internal Session mixin."""
 
     def list_targets(
@@ -179,7 +184,11 @@ class _SessionInspectViewsMixin:
             prefix = self._canonical_owner_prefix("bus", name)
             channel_specs = (
                 ("trim_db", float(bus.trim_db), sorted(self._PARAM_TRIM - {"trim_db"})),
-                ("gain_db", float(bus.gain_db), sorted(self._PARAM_GAIN - {"gain_db"})),
+                (
+                    "gain_db",
+                    float(bus.fader_db),
+                    sorted(self._PARAM_GAIN - {"gain_db"}),
+                ),
                 (
                     "fader_db",
                     float(bus.fader_db),
@@ -437,7 +446,7 @@ class _SessionInspectViewsMixin:
                 name: {
                     "is_aux": b.is_aux,
                     "trim_db": self._json_safe(b.trim_db),
-                    "gain_db": self._json_safe(b.gain_db),
+                    "gain_db": self._json_safe(b.fader_db),
                     "fader_db": self._json_safe(b.fader_db),
                     "pan": self._json_safe(b.pan),
                     "width": self._json_safe(b.width),

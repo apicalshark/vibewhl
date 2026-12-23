@@ -1,5 +1,6 @@
 """Session mixin: _SessionRenderMixin."""
 
+import functools
 import json
 import os
 import shutil
@@ -9,7 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Literal, overload
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 
@@ -45,8 +46,13 @@ from vibewhl.fx.master import (
     master_bus,
 )
 
+if TYPE_CHECKING:
+    from vibewhl.assembly._session_typing import _SessionMixinHost
+else:
+    _SessionMixinHost = object
 
-class _SessionRenderMixin:
+
+class _SessionRenderMixin(_SessionMixinHost):
     """Internal Session mixin."""
 
     @overload
@@ -402,11 +408,12 @@ class _SessionRenderMixin:
                     stem_path = _resolve_contained_stem_path(staged_stems_dir, fname)
                     final_stem_exports[s_name] = {"wav": stems_dir / fname}
                     if use_default_wav_opts and stem_subtype == "PCM_24":
-                        export_tasks.append(lambda b=stem, p=stem_path: b.save_wav(p))
+                        export_tasks.append(functools.partial(stem.save_wav, stem_path))
                     else:
                         export_tasks.append(
-                            lambda b=stem, p=stem_path: b.save_wav(
-                                p,
+                            functools.partial(
+                                stem.save_wav,
+                                stem_path,
                                 subtype=stem_subtype,
                                 clip_guard=clip_guard,
                                 dither=norm_dither,
@@ -421,12 +428,13 @@ class _SessionRenderMixin:
                         )
                         if use_default_wav_opts and stem_subtype == "PCM_24":
                             export_tasks.append(
-                                lambda b=b_buf, p=bus_path: b.save_wav(p)
+                                functools.partial(b_buf.save_wav, bus_path)
                             )
                         else:
                             export_tasks.append(
-                                lambda b=b_buf, p=bus_path: b.save_wav(
-                                    p,
+                                functools.partial(
+                                    b_buf.save_wav,
+                                    bus_path,
                                     subtype=stem_subtype,
                                     clip_guard=clip_guard,
                                     dither=norm_dither,
@@ -440,11 +448,14 @@ class _SessionRenderMixin:
                 tmp_mix_path = Path(tmp_name)
                 staged_mix_files.append((tmp_mix_path, final_mix_path))
                 if use_default_wav_opts and effective_mix_subtype == "PCM_24":
-                    export_tasks.append(lambda p=tmp_mix_path: mix_mastered.save_wav(p))
+                    export_tasks.append(
+                        functools.partial(mix_mastered.save_wav, tmp_mix_path)
+                    )
                 else:
                     export_tasks.append(
-                        lambda p=tmp_mix_path: mix_mastered.save_wav(
-                            p,
+                        functools.partial(
+                            mix_mastered.save_wav,
+                            tmp_mix_path,
                             subtype=effective_mix_subtype,
                             clip_guard=clip_guard,
                             dither=norm_dither,
@@ -455,8 +466,9 @@ class _SessionRenderMixin:
                     staged_m4a = stage_path / "mix.m4a"
                     staged_mix_files.append((staged_m4a, final_m4a_path))
                     export_tasks.append(
-                        lambda p=staged_m4a: mix_mastered.save_m4a(
-                            p,
+                        functools.partial(
+                            mix_mastered.save_m4a,
+                            staged_m4a,
                             bitrate=m4a_bitrate,
                             codec=m4a_codec,
                             max_peak_dbfs=m4a_max_peak_dbfs,
@@ -473,8 +485,11 @@ class _SessionRenderMixin:
                         )
                         per_stem[fmt_key] = stems_dir / fname
                         export_tasks.append(
-                            lambda b=stem, p=stem_path, c=cfg, m=eff_meta: b.export(
-                                p, config=c, metadata=m
+                            functools.partial(
+                                stem.export,
+                                stem_path,
+                                config=cfg,
+                                metadata=eff_meta,
                             )
                         )
                     final_stem_exports[s_name] = per_stem
@@ -489,8 +504,11 @@ class _SessionRenderMixin:
                                 staged_bus_dir, fname
                             )
                             export_tasks.append(
-                                lambda b=b_buf, p=bus_path, c=cfg, m=eff_meta: b.export(
-                                    p, config=c, metadata=m
+                                functools.partial(
+                                    b_buf.export,
+                                    bus_path,
+                                    config=cfg,
+                                    metadata=eff_meta,
                                 )
                             )
 
@@ -499,8 +517,11 @@ class _SessionRenderMixin:
                     final_file = out_root / filename
                     staged_mix_files.append((staged_file, final_file))
                     export_tasks.append(
-                        lambda p=staged_file, c=cfg, m=eff_meta: mix_mastered.export(
-                            p, config=c, metadata=m
+                        functools.partial(
+                            mix_mastered.export,
+                            staged_file,
+                            config=cfg,
+                            metadata=eff_meta,
                         )
                     )
 

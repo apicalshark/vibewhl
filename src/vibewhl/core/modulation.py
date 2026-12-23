@@ -1161,8 +1161,8 @@ class MacroKnob:
             )
 
         if raw_curve is None:
-            v = self.map_value(target) if target is not None else self.value
-            return np.full(n, float(v), dtype=np.float32)
+            scalar_val = self.map_value(target) if target is not None else self.value
+            return np.full(n, float(scalar_val), dtype=np.float32)
 
         v_arr = np.clip(_align_curve(raw_curve, n), 0.0, 1.0)
         if target is None:

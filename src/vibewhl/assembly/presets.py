@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any
+from typing import Any, TypeAlias
 
 from vibewhl.core.presets import (
     ALLOWED_MIDI_FX_STAGES,
@@ -44,7 +44,7 @@ from vibewhl.instruments.sfz import SFZInstrument
 from vibewhl.instruments.soundfont import SoundFont
 from vibewhl.instruments.wavetable import WavetableSynth
 
-PlayableInstrument = (
+PlayableInstrument: TypeAlias = (
     Synth
     | DrumKit
     | SampleInstrument
@@ -300,22 +300,6 @@ def _preset_path(preset: Preset) -> str | None:
             return str(preset.params[key])
     return None
 
-
-PlayableInstrument = (
-    Synth
-    | DrumKit
-    | SampleInstrument
-    | BeatSlicer
-    | WavetableSynth
-    | SFZInstrument
-    | SoundFont
-    | InstrumentRack
-    | GranularSynth
-    | MultiZoneSampler
-    | SubtractiveSynth
-    | FMSynth
-    | DrawbarOrgan
-)
 
 _InstrumentPresetBuilder = Callable[
     [Preset, bool, bool, str | Path | None], PlayableInstrument

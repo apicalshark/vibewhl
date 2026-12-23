@@ -2,6 +2,7 @@
 
 import warnings
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 from vibewhl.assembly._session_models import (
     Bus,
@@ -21,8 +22,13 @@ from vibewhl.core.playlist import (
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import FXChain
 
+if TYPE_CHECKING:
+    from vibewhl.assembly._session_typing import _SessionMixinHost
+else:
+    _SessionMixinHost = object
 
-class _SessionBusesMixin:
+
+class _SessionBusesMixin(_SessionMixinHost):
     """Internal Session mixin."""
 
     def add_bus(

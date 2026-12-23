@@ -18,8 +18,8 @@ from vibewhl.core.pattern import Pattern
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 
 if TYPE_CHECKING:
+    from vibewhl.assembly.session import Session
     from vibewhl.core.playlist import Playlist
-    from vibewhl.core.session import Session
 
 _BasePath = type(Path())
 
@@ -886,7 +886,7 @@ def export_midi(
 ) -> Path:
     """Export notes, Patterns, a Playlist, or a Session to a Type-1 MIDI file."""
     from vibewhl.core.playlist import Playlist
-    from vibewhl.core.session import Session
+    from vibewhl.core.session import Session  # type: ignore[attr-defined]
 
     active_report = (
         report

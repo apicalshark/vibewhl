@@ -28,7 +28,7 @@ class ValidationReport(BaseModel):
 
     issues: list[ValidationIssue] = Field(default_factory=list)
 
-    @computed_field
+    @computed_field  # type: ignore[prop-decorator]
     @property
     def ok(self) -> bool:
         """True when zero error-severity issues were found."""

@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import Mapping
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
 
@@ -15,8 +15,13 @@ from vibewhl.core.modulation import (
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import FXChain
 
+if TYPE_CHECKING:
+    from vibewhl.assembly._session_typing import _SessionMixinHost
+else:
+    _SessionMixinHost = object
 
-class _SessionTargetsMixin:
+
+class _SessionTargetsMixin(_SessionMixinHost):
     """Internal Session mixin."""
 
     _PARAM_GAIN: ClassVar[frozenset[str]] = frozenset({"gain_db", "gain"})

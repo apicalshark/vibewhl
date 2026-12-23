@@ -131,10 +131,10 @@ class ParallelFX:
                     branch.process(AudioBuffer(buf.data.copy())).pad_or_trim(n).data
                 )
             elif callable(branch):
-                branch_out = branch(AudioBuffer(buf.data.copy()))
-                if not isinstance(branch_out, AudioBuffer):
-                    branch_out = AudioBuffer.from_array(np.asarray(branch_out))
-                branch_out = branch_out.pad_or_trim(n).data
+                raw_branch_out = branch(AudioBuffer(buf.data.copy()))
+                if not isinstance(raw_branch_out, AudioBuffer):
+                    raw_branch_out = AudioBuffer.from_array(np.asarray(raw_branch_out))
+                branch_out = raw_branch_out.pad_or_trim(n).data
             else:
                 raise TypeError(
                     f"ParallelFX branch {type(branch).__name__} is not processible"

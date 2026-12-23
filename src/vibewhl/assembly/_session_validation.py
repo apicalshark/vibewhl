@@ -1,7 +1,7 @@
 """Session mixin: _SessionValidationMixin."""
 
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, cast
 
 from vibewhl.assembly._session_models import (
     ModulationRoute,
@@ -36,8 +36,15 @@ from vibewhl.fx.master import (
     resolve_master_look,
 )
 
+if TYPE_CHECKING:
+    from vibewhl.assembly._session_models import SendRoute
+    from vibewhl.assembly._session_typing import _SessionMixinHost
+    from vibewhl.assembly.session import Session
+else:
+    _SessionMixinHost = object
 
-class _SessionValidationMixin:
+
+class _SessionValidationMixin(_SessionMixinHost):
     """Internal Session mixin."""
 
     def validate(
@@ -302,7 +309,7 @@ class _SessionValidationMixin:
             if track.freeze_state is not None:
                 fs = track.freeze_state
                 cur_total = self.total_samples
-                cur_tl_sig = timeline_signature(self)
+                cur_tl_sig = timeline_signature(cast("Session", self))
                 if fs.num_samples != cur_total or (
                     fs.timeline_signature is not None
                     and fs.timeline_signature != cur_tl_sig
@@ -318,7 +325,8 @@ class _SessionValidationMixin:
                     )
                 elif (
                     fs.fingerprint is not None
-                    and fs.fingerprint != track_freeze_fingerprint(self, track, fs.mode)
+                    and fs.fingerprint
+                    != track_freeze_fingerprint(cast("Session", self), track, fs.mode)
                 ):
                     report.add_warning(
                         code="stale_frozen_track",
@@ -545,17 +553,17 @@ class _SessionValidationMixin:
                 elif okind == "bus":
                     bus_mod_send_edges.append((owner, send_dst))
 
-        for idx, route in enumerate(self.modulations):
-            _check_modulation(None, None, route, f"modulation[{idx}]")
+        for idx, mod_route in enumerate(self.modulations):
+            _check_modulation(None, None, mod_route, f"modulation[{idx}]")
         for tname, track in self.tracks.items():
-            for idx, route in enumerate(track.modulations):
+            for idx, mod_route in enumerate(track.modulations):
                 _check_modulation(
-                    "track", tname, route, f"track:{tname}.modulations[{idx}]"
+                    "track", tname, mod_route, f"track:{tname}.modulations[{idx}]"
                 )
         for bname, bus in self.buses.items():
-            for idx, route in enumerate(bus.modulations):
+            for idx, mod_route in enumerate(bus.modulations):
                 _check_modulation(
-                    "bus", bname, route, f"bus:{bname}.modulations[{idx}]"
+                    "bus", bname, mod_route, f"bus:{bname}.modulations[{idx}]"
                 )
         for tname, track in self.tracks.items():
             for idx, ac in enumerate(self._merged_clips(track)):
@@ -598,6 +606,7 @@ class _SessionValidationMixin:
             for b_name, bus in self.buses.items():
                 if bus.output_bus is not None and bus.output_bus != "master":
                     _add_valid_edge(b_name, str(bus.output_bus))
+                b_sends: Iterable[SendRoute]
                 try:
                     b_sends = _normalize_sends(bus.sends).values()
                 except TypeError:

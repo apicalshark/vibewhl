@@ -19,7 +19,7 @@ import soundfile as sf
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 
 if TYPE_CHECKING:
-    from vibewhl.core.session import Session, Track
+    from vibewhl.assembly.session import Session, Track
 
 FreezeMode = Literal["source_only", "pre_fader"]
 VALID_FREEZE_MODES: tuple[FreezeMode, ...] = ("source_only", "pre_fader")

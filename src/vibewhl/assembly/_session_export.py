@@ -4,7 +4,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from vibewhl.core.buffer import (
     ClipGuard,
@@ -28,8 +28,13 @@ from vibewhl.core.playlist import (
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 
+if TYPE_CHECKING:
+    from vibewhl.assembly._session_typing import _SessionMixinHost
+else:
+    _SessionMixinHost = object
 
-class _SessionExportMixin:
+
+class _SessionExportMixin(_SessionMixinHost):
     """Internal Session mixin."""
 
     def export_midi(
@@ -216,7 +221,7 @@ class _SessionExportMixin:
                     KeySignatureEvent(key=key_str, beat=float(marker.start_beat))
                 )
             if derived_keys:
-                resolved_keys = derived_keys
+                resolved_keys = list(derived_keys)
 
         out_path = _export_midi_file(
             tracks_notes,
@@ -314,6 +319,7 @@ class _SessionExportMixin:
                 )
                 else cfg.dither_seed
             )
+            eff_codec: str | None
             if fmt == ExportFormat.M4A:
                 eff_codec = m4a_codec if cfg.m4a_codec is None else cfg.m4a_codec
                 eff_max_peak = (

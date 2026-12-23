@@ -6,7 +6,7 @@ import tempfile
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 
@@ -45,8 +45,13 @@ from vibewhl.fx.master import (
     resolve_master_look,
 )
 
+if TYPE_CHECKING:
+    from vibewhl.assembly._session_typing import _SessionMixinHost
+else:
+    _SessionMixinHost = object
 
-class _SessionPreviewMixin:
+
+class _SessionPreviewMixin(_SessionMixinHost):
     """Internal Session mixin."""
 
     def _build_preview_session(
@@ -149,7 +154,9 @@ class _SessionPreviewMixin:
                 and t.frozen_audio is not None
                 and t.freeze_state is not None
             ):
-                cur_fp = track_freeze_fingerprint(self, t, t.freeze_state.mode)
+                cur_fp = track_freeze_fingerprint(
+                    cast(Any, self), t, t.freeze_state.mode
+                )
                 if (
                     t.freeze_state.fingerprint is None
                     or cur_fp == t.freeze_state.fingerprint
@@ -398,7 +405,7 @@ class _SessionPreviewMixin:
             post_master_fx if post_master_fx is not None else self.post_master_fx
         )
         win_session = replace(
-            self,
+            cast(Any, self),
             tuning_system=None,
             bpm=win_bpm,
             bars=win_bars,

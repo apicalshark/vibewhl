@@ -301,15 +301,35 @@ class RackLayer:
     key_range: tuple[int, int] = (0, 127)
     velocity_range: tuple[int, int] = (0, 127)
     selector_range: tuple[int, int] = (0, 127)
-    key_fade: tuple[float, float] | float = (0.0, 0.0)
-    velocity_fade: tuple[float, float] | float = (0.0, 0.0)
-    selector_fade: tuple[float, float] | float = (0.0, 0.0)
+    key_fade: tuple[float, float] = (0.0, 0.0)
+    velocity_fade: tuple[float, float] = (0.0, 0.0)
+    selector_fade: tuple[float, float] = (0.0, 0.0)
     midi_fx: MidiFXChain | None = None
     fx: FXChain | None = None
     gain_db: float = 0.0
     pan: float = 0.0
     mute: bool = False
     solo: bool = False
+
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            instrument: InstrumentProtocol,
+            name: str = "",
+            key_range: tuple[int, int] = (0, 127),
+            velocity_range: tuple[int, int] = (0, 127),
+            selector_range: tuple[int, int] = (0, 127),
+            key_fade: tuple[float, float] | float = (0.0, 0.0),
+            velocity_fade: tuple[float, float] | float = (0.0, 0.0),
+            selector_fade: tuple[float, float] | float = (0.0, 0.0),
+            midi_fx: MidiFXChain | None = None,
+            fx: FXChain | None = None,
+            gain_db: float = 0.0,
+            pan: float = 0.0,
+            mute: bool = False,
+            solo: bool = False,
+        ) -> None: ...
 
     def __post_init__(self) -> None:
         if not isinstance(self.instrument, InstrumentProtocol):
@@ -1004,9 +1024,9 @@ class InstrumentRack(ExpressiveInstrumentMixin):
                 out_data[0] *= (np.cos(angle) * np.sqrt(2.0)).astype(np.float32)
                 out_data[1] *= (np.sin(angle) * np.sqrt(2.0)).astype(np.float32)
             elif abs(layer.pan) > 1e-6:
-                angle = (layer.pan + 1.0) * (math.pi * 0.25)
-                out_data[0] *= np.float32(math.cos(angle) * math.sqrt(2.0))
-                out_data[1] *= np.float32(math.sin(angle) * math.sqrt(2.0))
+                pan_angle = (layer.pan + 1.0) * (math.pi * 0.25)
+                out_data[0] *= np.float32(math.cos(pan_angle) * math.sqrt(2.0))
+                out_data[1] *= np.float32(math.sin(pan_angle) * math.sqrt(2.0))
 
             acc += out_data
 
@@ -1170,11 +1190,14 @@ class InstrumentRack(ExpressiveInstrumentMixin):
             )
             for bspec in preset.macro_bindings
         ]
+        macros_map: dict[str | int, float] | None = (
+            {k: v for k, v in preset.macros.items()} if preset.macros else None
+        )
         return cls(
             layers=layers,
             name=preset.name,
             fx=rack_fx,
-            macros=preset.macros or None,
+            macros=macros_map,
             macro_bindings=bindings,
             chain_selector=preset.chain_selector,
         )

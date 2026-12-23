@@ -421,7 +421,7 @@ _parallel_descriptor = _DualStageDescriptor(
     "Create a new FXChain containing a parallel multi-branch container.",
     "Append a parallel multi-branch container to this FXChain.",
 )
-FXChain.parallel = _parallel_descriptor  # type: ignore[assignment]
+FXChain.parallel = _parallel_descriptor  # type: ignore[attr-defined]
 FXChain.add_parallel = _parallel_descriptor  # type: ignore[attr-defined]
 FXChain.split_parallel = _parallel_descriptor  # type: ignore[attr-defined]
 FXChain.frequency_split = _DualStageDescriptor(  # type: ignore[attr-defined]

@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
@@ -36,8 +36,13 @@ from vibewhl.fx.chain import FXChain
 from vibewhl.fx.effects import dynamic_eq
 from vibewhl.fx.routing import multiband_sidechain_duck, sidechain_duck
 
+if TYPE_CHECKING:
+    from vibewhl.assembly._session_typing import _SessionMixinHost
+else:
+    _SessionMixinHost = object
 
-class _SessionModulationMixin:
+
+class _SessionModulationMixin(_SessionMixinHost):
     """Internal Session mixin."""
 
     def _track_note_gate(

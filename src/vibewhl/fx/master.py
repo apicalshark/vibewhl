@@ -889,6 +889,7 @@ class MasterPipeline:
                 warning_stacklevel=warning_stacklevel,
             )
         elif effective_master_chain is not None:
+            assert master_bus_fn is not None
             work = master_bus_fn(
                 buf,
                 target_lufs=self.target_lufs,
@@ -897,6 +898,7 @@ class MasterPipeline:
                 master_chain=effective_master_chain,
             )
         else:
+            assert master_bus_fn is not None
             work = master_bus_fn(
                 buf,
                 target_lufs=self.target_lufs,
@@ -963,6 +965,7 @@ class MasterPipeline:
                                 trimmed_tail[:, tail_start:] = 0.0
                                 work = AudioBuffer._from_trusted(trimmed_tail)
                         else:
+                            assert master_bus_fn is not None
                             work = master_bus_fn(
                                 work,
                                 target_lufs=self.target_lufs,

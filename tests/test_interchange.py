@@ -48,9 +48,9 @@ def test_public_exports_present() -> None:
 
     assert hasattr(dawproject_mod, "export_dawproject")
     assert hasattr(dawproject_mod, "import_dawproject")
-    with pytest.warns(DeprecationWarning, match=r"vibewhl\.assembly\.dawproject"):
+    with pytest.warns(DeprecationWarning, match=r"vibewhl\.assembly"):
         assert hasattr(vibewhl, "export_dawproject")
-    with pytest.warns(DeprecationWarning, match=r"vibewhl\.assembly\.dawproject"):
+    with pytest.warns(DeprecationWarning, match=r"vibewhl\.assembly"):
         assert hasattr(vibewhl, "import_dawproject")
     assert hasattr(Session, "export_dawproject")
     assert hasattr(Session, "from_dawproject")

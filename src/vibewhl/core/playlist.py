@@ -70,7 +70,7 @@ def _validate_start(name: str, value: float) -> float:
 class PatternClip(Clip):
     """A placed instance of a reusable Pattern (shared unless cloned by the caller)."""
 
-    pattern: Pattern | list[NoteEvent]
+    pattern: Pattern
     start_beat: float
     length_beats: float | None = None
     offset_beats: float = 0.0
@@ -84,6 +84,26 @@ class PatternClip(Clip):
     groove_amount: float = 1.0
     groove_quantize: float = 0.0
     midi_fx: MidiFXChain | None = None
+
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            pattern: Pattern | list[NoteEvent],
+            start_beat: float,
+            length_beats: float | None = None,
+            offset_beats: float = 0.0,
+            transpose: int = 0,
+            gain_db: float = 0.0,
+            mute: bool = False,
+            follow_chords: bool = False,
+            seed: int = 0,
+            track_lane: str | None = None,
+            groove: str | GrooveTemplate | None = None,
+            groove_amount: float = 1.0,
+            groove_quantize: float = 0.0,
+            midi_fx: MidiFXChain | None = None,
+        ) -> None: ...
 
     def __post_init__(self) -> None:
         self.start_beat = _validate_start("PatternClip.start_beat", self.start_beat)
@@ -353,7 +373,7 @@ class AudioClip(Clip):
     declick: bool = True
     stretch_rate: float = 1.0
     reverse: bool = False
-    warp_markers: list[tuple[float, float] | WarpMarker] | None = None
+    warp_markers: list[tuple[float, float]] | None = None
     mute: bool = False
     length_beats: float | None = None
     loop: bool = False
@@ -371,6 +391,41 @@ class AudioClip(Clip):
     detune_cents: float = 0.0
     formant_shift: float | None = None
     warp_units: Literal["seconds", "beats"] = "seconds"
+
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            source: AudioBuffer | str | Path,
+            start_beat: float,
+            trim_start_sec: float = 0.0,
+            trim_end_sec: float | None = None,
+            gain_db: float = 0.0,
+            pan: float = 0.0,
+            fade_in_ms: float = 2.0,
+            fade_out_ms: float = 4.0,
+            declick: bool = True,
+            stretch_rate: float = 1.0,
+            reverse: bool = False,
+            warp_markers: Sequence[tuple[float, float] | WarpMarker] | None = None,
+            mute: bool = False,
+            length_beats: float | None = None,
+            loop: bool = False,
+            loop_start_beats: float | None = None,
+            loop_end_beats: float | None = None,
+            loop_crossfade_ms: float = 2.0,
+            pitch_semitones: float = 0.0,
+            fade_curve: FadeCurve = "cosine",
+            source_bpm: float | None = None,
+            tempo_sync: bool = False,
+            beat_warp_markers: list[tuple[float, float]] | None = None,
+            follow_tempo: bool = False,
+            warp_mode: str = "complex",
+            transpose_semitones: float = 0.0,
+            detune_cents: float = 0.0,
+            formant_shift: float | None = None,
+            warp_units: Literal["seconds", "beats"] = "seconds",
+        ) -> None: ...
 
     def __post_init__(self) -> None:
         self.start_beat = _validate_start("AudioClip.start_beat", self.start_beat)
@@ -1597,7 +1652,9 @@ def clip_summary(clip: Clip, timeline: Timeline | None = None) -> dict[str, Any]
 
 
 def _copy_clip_shifted(clip: Clip, new_start: float) -> Clip:
-    return dataclasses.replace(clip, start_beat=float(new_start))
+    if isinstance(clip, (PatternClip, AudioClip, AutomationClip)):
+        return dataclasses.replace(clip, start_beat=float(new_start))
+    raise TypeError(f"Unsupported Clip subclass: {type(clip).__name__}")
 
 
 @dataclass(frozen=True)
@@ -1795,9 +1852,19 @@ class Playlist:
     """Arrangement container: clips per Track, a Sections lane, and a Chord Lane."""
 
     clips_by_track: dict[str, list[Clip]] = field(default_factory=dict)
-    sections: SectionsLane | list[Section] = field(default_factory=SectionsLane)
-    chord_lane: ChordLane | list[ChordBlock] = field(default_factory=ChordLane)
-    key_map: KeyMap | list[KeyMarker] = field(default_factory=KeyMap)
+    sections: SectionsLane = field(default_factory=SectionsLane)
+    chord_lane: ChordLane = field(default_factory=ChordLane)
+    key_map: KeyMap = field(default_factory=KeyMap)
+
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            clips_by_track: dict[str, list[Clip]] = ...,
+            sections: SectionsLane | list[Section] = ...,
+            chord_lane: ChordLane | list[ChordBlock] = ...,
+            key_map: KeyMap | list[KeyMarker] = ...,
+        ) -> None: ...
 
     def __post_init__(self) -> None:
         if isinstance(self.sections, list):
@@ -1887,11 +1954,11 @@ class Playlist:
             for lst in self.clips_by_track.values():
                 lst.clear()
             return removed
-        lst = self.clips_by_track.get(track_name)
-        if lst is None:
+        track_clips = self.clips_by_track.get(track_name)
+        if track_clips is None:
             return 0
-        removed = len(lst)
-        lst.clear()
+        removed = len(track_clips)
+        track_clips.clear()
         return removed
 
     def all_clips(self) -> list[tuple[str, Clip]]:

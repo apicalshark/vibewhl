@@ -210,7 +210,7 @@ def _session_set_tuning_system(self: Session, value: Any | None) -> None:
     self.tuning = value
 
 
-Session.tuning_system = property(_session_get_tuning_system, _session_set_tuning_system)  # type: ignore[assignment]
+Session.tuning_system = property(_session_get_tuning_system, _session_set_tuning_system)  # type: ignore[attr-defined]
 
 
 __all__ = [

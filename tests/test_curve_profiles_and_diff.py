@@ -30,11 +30,11 @@ def _sine(
 
 
 def test_top_level_exports() -> None:
-    assert hasattr(vibewhl.analysis, "ReportDiff")
-    assert hasattr(vibewhl.analysis, "compare_reports")
-    with pytest.warns(DeprecationWarning, match=r"vibewhl\.analysis"):
+    assert hasattr(vibewhl.core, "ReportDiff")
+    assert hasattr(vibewhl.core, "compare_reports")
+    with pytest.warns(DeprecationWarning, match=r"vibewhl\.core"):
         assert hasattr(vibewhl, "ReportDiff")
-    with pytest.warns(DeprecationWarning, match=r"vibewhl\.analysis"):
+    with pytest.warns(DeprecationWarning, match=r"vibewhl\.core"):
         assert hasattr(vibewhl, "compare_reports")
 
 

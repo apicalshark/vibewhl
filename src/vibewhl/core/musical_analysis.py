@@ -197,7 +197,7 @@ def _prepare_mono_audio(
 ) -> tuple[np.ndarray, int, float, float]:
     """Normalize input audio to 1D float32 mono and apply optional duration cap."""
     if isinstance(audio, (str, Path)):
-        buf = AudioBuffer.load(audio)
+        buf = AudioBuffer.load_wav(audio)
         sr = buf.sample_rate
         data = buf.data
     elif isinstance(audio, AudioBuffer):

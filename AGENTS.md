@@ -54,6 +54,7 @@ Read `GLOSSARY.md`, `SPEC.md`, and `reference/README.md` before designing or mod
 | :--- | :--- | :--- |
 | Lint check | `uv run --no-sync ruff check src tests scripts` | Exit 0 |
 | Format check | `uv run --no-sync ruff format --check src tests scripts` | Exit 0 |
+| Type check | `uv run --no-sync mypy src/vibewhl` | Exit 0 |
 | Pre-commit hooks | `uv run pre-commit run --all-files` | All hooks pass (Exit 0) |
 | Milestone 1 (Core & FX) | `uv run pytest tests/test_core_fx.py` | Pass (`±0.15 LU`, `<= -1.0 dBTP` at 8× `VHQ`, sidechain ducking) |
 | Milestone 2 (Instruments & SFX) | `uv run pytest tests/test_instruments.py` | Pass (SF2 + 5 Faust synths + 8 SFX + 8-bar mix) |

@@ -115,7 +115,13 @@ def _run_faust_de_esser(
     return AudioBuffer(out).pad_or_trim(buf.num_samples)
 
 
-class _FXBuilders0Mixin:
+if TYPE_CHECKING:
+    from vibewhl.fx._chain_typing import _FXChainMixinHost
+else:
+    _FXChainMixinHost = object
+
+
+class _FXBuilders0Mixin(_FXChainMixinHost):
     """Mixin providing fluent FXChain stage builder methods."""
 
     def highpass(

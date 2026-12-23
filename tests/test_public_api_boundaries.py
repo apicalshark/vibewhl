@@ -166,7 +166,9 @@ def test_deprecated_top_level_shims_emit_deprecation_warning_on_import(
 
 
 def test_fallback_version_matches_pyproject_toml() -> None:
-    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    pyproject = tomllib.loads(
+        (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    )
     declared_version = pyproject["project"]["version"]
     init_text = (REPO_ROOT / "src" / "vibewhl" / "__init__.py").read_text(
         encoding="utf-8"
@@ -208,6 +210,4 @@ def test_no_deprecated_root_imports_remain_in_tests() -> None:
                 for alias in node.names:
                     if alias.name in deprecated:
                         offenders.append(f"{path.name}:{node.lineno}:{alias.name}")
-    assert not offenders, (
-        f"Deprecated top-level imports remain in tests/: {offenders}"
-    )
+    assert not offenders, f"Deprecated top-level imports remain in tests/: {offenders}"

@@ -214,12 +214,12 @@ class AutomationLane:
         safe_dx = np.where(dx > 0.0, dx, 1.0)
         t = np.where(dx > 0.0, np.clip((x_pos - x0) / safe_dx, 0.0, 1.0), 0.0)
 
-        seg_specs = [
+        seg_specs: list[tuple[CurveType, float]] = [
             (
-                pts[i].curve if pts[i].curve is not None else default_curve,
-                float(pts[i].tension),
+                p.curve if p.curve is not None else default_curve,
+                float(p.tension),
             )
-            for i in range(len(pts) - 1)
+            for p in pts[:-1]
         ]
         unique_specs = set(seg_specs)
         if len(unique_specs) == 1:
@@ -305,9 +305,8 @@ class AutomationLane:
         for i in range(len(pts) - 1):
             x0, x1 = xs[i], xs[i + 1]
             y0, y1 = ys[i], ys[i + 1]
-            seg_curve: CurveType = (
-                pts[i].curve if pts[i].curve is not None else self.curve
-            )
+            pt_curve = pts[i].curve
+            seg_curve: CurveType = pt_curve if pt_curve is not None else self.curve
             seg_tension = float(pts[i].tension)
             i0 = max(0, int(np.ceil(x0)))
             # Step curves hold y0 on [x0, x1): the sample at x1 already belongs to y1.

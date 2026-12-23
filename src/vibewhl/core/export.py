@@ -509,10 +509,29 @@ class ExportConfig:
     clip_guard: ClipGuard | None = None
     m4a_codec: str | None = None
     m4a_max_peak_dbfs: float | None = None
-    metadata: ExportMetadata | Mapping[str, Any] | None = None
+    metadata: ExportMetadata | None = None
     filename: str | None = None
     include_stems: bool = False
     include_bus_stems: bool = False
+
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            format: ExportFormat | str = ExportFormat.WAV,
+            sample_rate: int = SAMPLE_RATE,
+            bit_depth: int | str | None = None,
+            quality: str | float | None = None,
+            dither: DitherMode | bool | None = None,
+            dither_seed: int | None = 0,
+            clip_guard: ClipGuard | None = None,
+            m4a_codec: str | None = None,
+            m4a_max_peak_dbfs: float | None = None,
+            metadata: ExportMetadata | Mapping[str, Any] | None = None,
+            filename: str | None = None,
+            include_stems: bool = False,
+            include_bus_stems: bool = False,
+        ) -> None: ...
 
     def __post_init__(self) -> None:
         fmt = ExportFormat.parse(self.format)
@@ -1250,7 +1269,7 @@ def export_buffer(
         eff_bit_depth = config.bit_depth
         eff_quality = config.quality
         eff_dither = config.resolved_dither
-        eff_seed = 0 if config.dither_seed is None else config.dither_seed
+        eff_seed: int | None = 0 if config.dither_seed is None else config.dither_seed
         eff_clip_guard = config.resolved_clip_guard
         eff_m4a_codec = config.m4a_codec
         eff_m4a_max_peak_dbfs = config.m4a_max_peak_dbfs

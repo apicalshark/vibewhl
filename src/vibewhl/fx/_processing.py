@@ -17,10 +17,13 @@ from vibewhl.fx.validation import validate_non_negative
 
 if TYPE_CHECKING:
     from vibewhl.core.timeline import Timeline
+    from vibewhl.fx._chain_typing import _FXChainMixinHost
     from vibewhl.fx.chain import FXChain
+else:
+    _FXChainMixinHost = object
 
 
-class _FXChainProcessingMixin:
+class _FXChainProcessingMixin(_FXChainMixinHost):
     """Mixin implementing FXChain audio processing, modulation, and streaming."""
 
     @staticmethod
@@ -467,8 +470,8 @@ class _FXChainProcessingMixin:
             seg = pad_in[:, p0 : p0 + block]
             if seg.shape[1] < block:
                 seg = np.pad(seg, ((0, 0), (0, block - seg.shape[1])))
-            idx = min(n - 1, max(0, center))
-            overrides = {p: float(v[idx]) for p, v in varying.items()}
+            sample_idx = min(n - 1, max(0, center))
+            overrides = {p: float(v[sample_idx]) for p, v in varying.items()}
             try:
                 block_overrides = {**const_overrides, **overrides}
                 if temp_stage is None:
@@ -483,9 +486,9 @@ class _FXChainProcessingMixin:
                     AudioBuffer(seg.copy()),
                     sidechain_trigger=sidechain_trigger,
                 )
-                wet = wet_buf.data.astype(np.float32)
+                wet_arr = wet_buf.data.astype(np.float32)
             except (KeyError, ValueError, TypeError, RuntimeError):
-                wet = (
+                wet_arr = (
                     stage.process_wet(AudioBuffer(seg.copy()))
                     .pad_or_trim(block)
                     .data.astype(np.float32)
@@ -494,7 +497,7 @@ class _FXChainProcessingMixin:
             valid_end = min(pad_in.shape[1], p0 + block)
             if valid_end > p0:
                 ln = valid_end - p0
-                out_pad[:, p0:valid_end] += wet[:, :ln] * w[:ln][np.newaxis, :]
+                out_pad[:, p0:valid_end] += wet_arr[:, :ln] * w[:ln][np.newaxis, :]
                 win_acc[p0:valid_end] += w[:ln]
             center += hop
         denom = np.maximum(win_acc[hop : hop + n], 1e-6)
@@ -592,7 +595,7 @@ class _FXChainProcessingMixin:
         """Clear internal DSP state on all Pedalboard plugin stages."""
         for stage in self._stages:
             stage.reset()
-        return self
+        return self  # type: ignore[return-value]
 
     @staticmethod
     def _is_stage_stream_safe(stage: FXStage) -> tuple[bool, str]:
@@ -683,7 +686,10 @@ class _FXChainProcessingMixin:
                     continue
                 _flush_pb()
                 current = self._process_stage_modulated(
-                    stage, current, stage_curves, sidechain_trigger=sidechain_trigger
+                    stage,
+                    current,
+                    stage_curves,  # type: ignore[arg-type]
+                    sidechain_trigger=sidechain_trigger,
                 )
                 continue
             if stage.mix <= 0.0:
@@ -752,44 +758,29 @@ class _FXChainProcessingMixin:
             ) as writer,
         ):
             for chunk in reader.iter_chunks(chunk_frames):
-                processed = self.process(
-                    chunk,
-                    reset=first_chunk,
-                    allow_stateful_callables=allow_stateful_callables,
+                writer.write(
+                    self.process(
+                        chunk,
+                        reset=first_chunk,
+                        allow_stateful_callables=allow_stateful_callables,
+                    )
                 )
                 first_chunk = False
-                writer.write(processed)
 
             remaining_tail = round(tail_sec * SAMPLE_RATE)
             while remaining_tail > 0:
                 n = min(chunk_frames, remaining_tail)
-                silence = AudioBuffer.silence(n)
-                processed = self.process(
-                    silence,
-                    reset=first_chunk,
-                    allow_stateful_callables=allow_stateful_callables,
+                writer.write(
+                    self.process(
+                        AudioBuffer.silence(n),
+                        reset=first_chunk,
+                        allow_stateful_callables=allow_stateful_callables,
+                    )
                 )
                 first_chunk = False
-                writer.write(processed)
                 remaining_tail -= n
 
         return out
 
-    def __call__(
-        self,
-        buf: AudioBuffer,
-        *,
-        param_curves: dict[Any, dict[str, Any]] | None = None,
-        timeline: Timeline | None = None,
-        sidechain_trigger: AudioBuffer | None = None,
-        reset: bool = True,
-        allow_stateful_callables: bool = False,
-    ) -> AudioBuffer:
-        return self.process(
-            buf,
-            param_curves=param_curves,
-            timeline=timeline,
-            sidechain_trigger=sidechain_trigger,
-            reset=reset,
-            allow_stateful_callables=allow_stateful_callables,
-        )
+    def __call__(self, buf: AudioBuffer, **kwargs: Any) -> AudioBuffer:
+        return self.process(buf, **kwargs)

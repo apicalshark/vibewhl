@@ -63,6 +63,7 @@ Issues = "https://github.com/apicalshark/vibewhl/issues"
 [dependency-groups]
 dev = [
     "import-linter>=2.0",
+    "mypy>=1.15.0",
     "pytest>=8.0.0",
     "pytest-xdist>=3.6.0",
     "ruff>=0.8.0",
@@ -153,3 +154,38 @@ ignored_imports = [
     "vibewhl.cli -> vibewhl.instruments._vendor.meltysynth",
     "vibewhl.instruments.soundfont -> vibewhl.instruments._vendor.meltysynth",
 ]
+
+[tool.mypy]
+python_version = "3.11"
+exclude = ["^src/vibewhl/instruments/_vendor/"]
+
+[[tool.mypy.overrides]]
+module = [
+    "dawdreamer",
+    "dawdreamer.*",
+    "fluidsynth",
+    "fluidsynth.*",
+    "librosa",
+    "librosa.*",
+    "mido",
+    "mido.*",
+    "numba",
+    "numba.*",
+    "pedalboard",
+    "pedalboard.*",
+    "pyfluidsynth",
+    "pyfluidsynth.*",
+    "pyloudnorm",
+    "pyloudnorm.*",
+    "scipy",
+    "scipy.*",
+    "sounddevice",
+    "sounddevice.*",
+    "soundfile",
+    "soundfile.*",
+    "soxr",
+    "soxr.*",
+    "yaml",
+    "yaml.*",
+]
+ignore_missing_imports = true

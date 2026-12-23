@@ -88,7 +88,9 @@ def test_all_deprecated_root_exports_resolve_with_warning_naming_submodule() -> 
         )
         with pytest.warns(DeprecationWarning, match=target_module.replace(".", r"\.")):
             obj = getattr(vibewhl, name)
-        expected = getattr(importlib.import_module(target_module), name)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            expected = getattr(importlib.import_module(target_module), name)
         assert obj is expected
 
     with pytest.raises(AttributeError):

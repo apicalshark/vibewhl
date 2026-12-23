@@ -5,7 +5,7 @@ import math
 from collections.abc import Mapping, Sequence
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -18,8 +18,13 @@ from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F
 from vibewhl.fx.chain import _PARAM_ALIASES, FXChain, FXStage, ParallelFX
 from vibewhl.fx.modular import _is_chain_like_param
 
+if TYPE_CHECKING:
+    from vibewhl.assembly._session_typing import _SessionMixinHost
+else:
+    _SessionMixinHost = object
 
-class _SessionInspectMixin:
+
+class _SessionInspectMixin(_SessionMixinHost):
     """Internal Session mixin."""
 
     @staticmethod

@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
@@ -28,8 +28,13 @@ from vibewhl.core.timeline import Timeline
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import FXChain
 
+if TYPE_CHECKING:
+    from vibewhl.assembly._session_typing import _SessionMixinHost
+else:
+    _SessionMixinHost = object
 
-class _SessionPreviewWindowMixin:
+
+class _SessionPreviewWindowMixin(_SessionMixinHost):
     """Internal Session mixin."""
 
     def _resolve_preview_range(
@@ -197,7 +202,7 @@ class _SessionPreviewWindowMixin:
                 env_triggers.setdefault((okind, owner), set()).add(route.trigger)
 
         # 1. Reachable audible buses from audible_tracks.
-        audible_buses: set[str] = set()
+        audible_buses = set()
         queue: list[str] = []
         for tname in audible_tracks:
             t = self.tracks[tname]

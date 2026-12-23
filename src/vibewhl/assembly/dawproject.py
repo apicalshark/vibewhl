@@ -17,7 +17,7 @@ import zipfile
 from collections import defaultdict
 from collections.abc import Callable, Mapping
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from xml.parsers import expat
 
 from pedalboard import (
@@ -952,7 +952,7 @@ def _export_pattern_clip(
         bend_groups: dict[int, list[PitchBendEvent]] = defaultdict(list)
         for pb in export_bends:
             bend_groups[int(pb.channel)].append(pb)
-        for ch, events in sorted(bend_groups.items()):
+        for ch, bend_events in sorted(bend_groups.items()):
             pts_el = ET.SubElement(
                 inner_lanes,
                 "Points",
@@ -963,13 +963,13 @@ def _export_pattern_clip(
                 "Target",
                 {"expression": "pitchBend", "channel": str(ch)},
             )
-            for ev in sorted(events, key=lambda e: e.beat):
+            for pb_ev in sorted(bend_events, key=lambda e: e.beat):
                 ET.SubElement(
                     pts_el,
                     "RealPoint",
                     {
-                        "time": _fmt_float(ev.beat),
-                        "value": _fmt_float(ev.semitones),
+                        "time": _fmt_float(pb_ev.beat),
+                        "value": _fmt_float(pb_ev.semitones),
                         "interpolation": "linear",
                     },
                 )
@@ -2708,28 +2708,30 @@ def import_dawproject(
                 return
 
             t_id = el.attrib.get("id", "")
-            ch_el = el.find("Channel")
+            track_ch_el = el.find("Channel")
             role = (
-                ch_el.attrib.get("role", "regular") if ch_el is not None else "regular"
+                track_ch_el.attrib.get("role", "regular")
+                if track_ch_el is not None
+                else "regular"
             )
             raw_name = (
                 el.attrib.get("name")
-                or (ch_el.attrib.get("name") if ch_el is not None else None)
+                or (track_ch_el.attrib.get("name") if track_ch_el is not None else None)
                 or "Track"
             )
-            ch_id = ch_el.attrib.get("id", "") if ch_el is not None else ""
+            ch_id = track_ch_el.attrib.get("id", "") if track_ch_el is not None else ""
 
             if role == "master":
                 if ch_id:
                     channel_id_to_target[ch_id] = ("master", "master")
                 if t_id:
                     track_id_to_target[t_id] = ("master", "master")
-                if ch_el is not None:
-                    master_vol_db = _parse_channel_volume_db(ch_el)
+                if track_ch_el is not None:
+                    master_vol_db = _parse_channel_volume_db(track_ch_el)
                     if master_vol_db is not None:
                         session.master_gain_db = master_vol_db
                     session.master_fx = _import_fx_chain(
-                        ch_el.find("Devices"), "master", report
+                        track_ch_el.find("Devices"), "master", report
                     )
                 for child_track in el.findall("Track"):
                     _visit_structure_node(child_track, parent_bus_name=None)
@@ -2738,13 +2740,15 @@ def import_dawproject(
             if role in ("submix", "effect"):
                 bname = _unique_name(raw_name, used_bus_names)
                 vol_db, pan_val, mute, solo = (
-                    _register_channel_params(ch_el, "bus", bname)
-                    if ch_el is not None
+                    _register_channel_params(track_ch_el, "bus", bname)
+                    if track_ch_el is not None
                     else (0.0, 0.0, False, False)
                 )
                 fx = (
-                    _import_fx_chain(ch_el.find("Devices"), f"bus:{bname}", report)
-                    if ch_el is not None
+                    _import_fx_chain(
+                        track_ch_el.find("Devices"), f"bus:{bname}", report
+                    )
+                    if track_ch_el is not None
                     else None
                 )
                 session.buses[bname] = Bus(
@@ -2764,7 +2768,9 @@ def import_dawproject(
                     (
                         "bus",
                         bname,
-                        ch_el.attrib.get("destination") if ch_el is not None else None,
+                        track_ch_el.attrib.get("destination")
+                        if track_ch_el is not None
+                        else None,
                         parent_bus_name,
                     )
                 )
@@ -2776,13 +2782,13 @@ def import_dawproject(
             # Regular track
             tname = _unique_name(raw_name, used_track_names)
             vol_db, pan_val, mute, solo = (
-                _register_channel_params(ch_el, "track", tname)
-                if ch_el is not None
+                _register_channel_params(track_ch_el, "track", tname)
+                if track_ch_el is not None
                 else (0.0, 0.0, False, False)
             )
             fx = (
-                _import_fx_chain(ch_el.find("Devices"), tname, report)
-                if ch_el is not None
+                _import_fx_chain(track_ch_el.find("Devices"), tname, report)
+                if track_ch_el is not None
                 else None
             )
             session.tracks[tname] = Track(
@@ -2802,7 +2808,9 @@ def import_dawproject(
                 (
                     "track",
                     tname,
-                    ch_el.attrib.get("destination") if ch_el is not None else None,
+                    track_ch_el.attrib.get("destination")
+                    if track_ch_el is not None
+                    else None,
                     parent_bus_name,
                 )
             )
@@ -2853,7 +2861,7 @@ def import_dawproject(
                     f"{name}->send:{dest_ref}",
                     "Send destination channel could not be resolved to a Bus.",
                 )
-            target_obj.sends = routes
+            target_obj.sends = dict[str, float | SendRoute](routes)
 
         # <Arrangement>: Clips, Automation, Markers
         max_beat = 0.0
@@ -3122,14 +3130,18 @@ def import_dawproject(
                     interp_raw = (
                         (rp.attrib.get("interpolation") or "linear").strip().lower()
                     )
-                    pt_curve = "step" if interp_raw == "hold" else "linear"
+                    pt_curve: Literal["step", "linear"] = (
+                        "step" if interp_raw == "hold" else "linear"
+                    )
                     points.append(AutomationPoint(beat=beat, value=val, curve=pt_curve))
                     interps.add(interp_raw)
                     max_beat = max(max_beat, beat)
 
                 if not points:
                     return
-                curve = "step" if interps == {"hold"} else "linear"
+                curve: Literal["step", "linear"] = (
+                    "step" if interps == {"hold"} else "linear"
+                )
                 lane = AutomationLane(points=points, curve=curve)
                 owner_obj: Track | Bus = (
                     session.tracks[owner_name]

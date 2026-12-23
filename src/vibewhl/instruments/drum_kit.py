@@ -1130,7 +1130,7 @@ class DrumKit(ExpressiveInstrumentMixin):
         self,
         pads: dict[int, PadSource] | None = None,
         *,
-        choke_groups: dict[int, Sequence[int]] | None = None,
+        choke_groups: Mapping[int, Sequence[int]] | None = None,
         choke_fade_ms: Annotated[
             float,
             Param(min=0.5, unit="ms", description="Choke group fade-out duration"),
@@ -1525,6 +1525,7 @@ class DrumKit(ExpressiveInstrumentMixin):
                 output_bus=bus_tag,
             )
         else:
+            assert isinstance(source, (str, Path, AudioBuffer))
             raw = _resolve_pad_buffer(source)
             proc = _process_pad_buffer(
                 raw, gain_db=gain_db, pan=pan, tune_semitones=tune_semitones, fx=fx

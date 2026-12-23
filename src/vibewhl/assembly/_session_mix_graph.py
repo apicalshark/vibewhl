@@ -1,6 +1,6 @@
 """Session mixin: _SessionMixGraphMixin."""
 
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
@@ -33,8 +33,14 @@ from vibewhl.core.timeline import Timeline
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import FXChain
 
+if TYPE_CHECKING:
+    from vibewhl.assembly._session_typing import _SessionMixinHost
+    from vibewhl.assembly.session import Session
+else:
+    _SessionMixinHost = object
 
-class _SessionMixGraphMixin:
+
+class _SessionMixGraphMixin(_SessionMixinHost):
     """Internal Session mixin."""
 
     def _render_mix_graph(
@@ -349,7 +355,7 @@ class _SessionMixGraphMixin:
                 if track.is_frozen and track.frozen_audio is not None:
                     fs = track.freeze_state
                     cur_fp = (
-                        track_freeze_fingerprint(self, track, fs.mode)
+                        track_freeze_fingerprint(cast("Session", self), track, fs.mode)
                         if fs is not None
                         else None
                     )
@@ -540,6 +546,7 @@ class _SessionMixGraphMixin:
                         or _send_pan_curve("track", node_name, send.target) is not None
                     )
                     if send.pre_fader:
+                        assert pre_fader_aligned is not None
                         src = pre_fader_aligned
                     elif has_indep_pan and post_fader_unpanned is not None:
                         src = post_fader_unpanned

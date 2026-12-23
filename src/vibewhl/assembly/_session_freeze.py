@@ -8,7 +8,7 @@ import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
@@ -40,8 +40,13 @@ from vibewhl.core.playlist import (
 )
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 
+if TYPE_CHECKING:
+    from vibewhl.assembly._session_typing import _SessionMixinHost
+else:
+    _SessionMixinHost = object
 
-class _SessionFreezeMixin:
+
+class _SessionFreezeMixin(_SessionMixinHost):
     """Internal Session mixin."""
 
     def _render_track_for_freeze(
@@ -100,7 +105,7 @@ class _SessionFreezeMixin:
         """Warn and refresh any frozen tracks whose timeline length or tempo/meter changed."""
         names = list(self.tracks.keys()) if track_names is None else list(track_names)
         cur_total = self.total_samples
-        cur_tl_sig = timeline_signature(self)
+        cur_tl_sig = timeline_signature(cast(Any, self))
         for name in names:
             track = self.tracks.get(name)
             if track is None or track.freeze_state is None:
@@ -173,7 +178,7 @@ class _SessionFreezeMixin:
         track = self.tracks[name]
 
         if norm_mode == "pre_fader":
-            unfrozen_deps = find_unfrozen_pre_fader_trigger_deps(self, name)
+            unfrozen_deps = find_unfrozen_pre_fader_trigger_deps(cast(Any, self), name)
             if unfrozen_deps:
                 deps_s = ", ".join(repr(d) for d in unfrozen_deps)
                 raise ValueError(
@@ -183,8 +188,8 @@ class _SessionFreezeMixin:
                 )
 
         total = self.total_samples
-        tl_sig = timeline_signature(self)
-        fingerprint = track_freeze_fingerprint(self, track, norm_mode)
+        tl_sig = timeline_signature(cast(Any, self))
+        fingerprint = track_freeze_fingerprint(cast(Any, self), track, norm_mode)
         resolved_cache_dir = (
             Path(cache_dir)
             if cache_dir is not None
@@ -280,7 +285,7 @@ class _SessionFreezeMixin:
         track = self.tracks[name]
 
         if norm_mode == "pre_fader":
-            unfrozen_deps = find_unfrozen_pre_fader_trigger_deps(self, name)
+            unfrozen_deps = find_unfrozen_pre_fader_trigger_deps(cast(Any, self), name)
             if unfrozen_deps:
                 deps_s = ", ".join(repr(d) for d in unfrozen_deps)
                 raise ValueError(
@@ -290,7 +295,7 @@ class _SessionFreezeMixin:
                 )
 
         total = self.total_samples
-        tl_sig = timeline_signature(self)
+        tl_sig = timeline_signature(cast(Any, self))
         fs = track.freeze_state
         if (
             fs is not None
@@ -299,7 +304,8 @@ class _SessionFreezeMixin:
             and (fs.timeline_signature is None or fs.timeline_signature == tl_sig)
             and (
                 fs.fingerprint is None
-                or fs.fingerprint == track_freeze_fingerprint(self, track, norm_mode)
+                or fs.fingerprint
+                == track_freeze_fingerprint(cast(Any, self), track, norm_mode)
             )
         ):
             rendered = AudioBuffer(fs.audio.data.copy())
@@ -315,7 +321,7 @@ class _SessionFreezeMixin:
             track.instrument = None
             track.midi_fx = None
             track.follow_chords = False
-            track.clips = remaining_clips
+            track.clips = list(remaining_clips)
             if track._playlist is None and name in self.playlist.clips_by_track:
                 self.playlist.clips_by_track[name] = list(remaining_clips)
             track.freeze_state = None
@@ -324,10 +330,10 @@ class _SessionFreezeMixin:
                 track.trim_db = 0.0
                 track.phase_invert = False
                 prune_track_modulations(
-                    self, name, ("synth", "fx", "trim_db", "gain_db")
+                    cast(Any, self), name, ("synth", "fx", "trim_db", "gain_db")
                 )
             else:
-                prune_track_modulations(self, name, ("synth",))
+                prune_track_modulations(cast(Any, self), name, ("synth",))
             return track
 
         target_name = (

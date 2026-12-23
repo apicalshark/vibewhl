@@ -206,7 +206,7 @@ def _stretch_complex_data(
         total_pad = min_work_len - n
         pad_left = total_pad // 2
         pad_right = total_pad - pad_left
-        pad_mode = "reflect" if n > 1 else "edge"
+        pad_mode: Literal["reflect", "edge"] = "reflect" if n > 1 else "edge"
         work = np.pad(data, ((0, 0), (pad_left, pad_right)), mode=pad_mode)
 
     n_fft, hop = _choose_fft_params(work.shape[1], preferred_n_fft=preferred_n_fft)

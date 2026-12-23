@@ -17,7 +17,13 @@ if TYPE_CHECKING:
     from vibewhl.core.timeline import Timeline
 
 
-class _FXChainStageOpsMixin:
+if TYPE_CHECKING:
+    from vibewhl.fx._chain_typing import _FXChainMixinHost
+else:
+    _FXChainMixinHost = object
+
+
+class _FXChainStageOpsMixin(_FXChainMixinHost):
     """Mixin providing stage coercion, modulation, and rack-stage helpers."""
 
     def _coerce_stage(

@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import Sequence
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from vibewhl.assembly._session_models import (
     ModulationRoute,
@@ -16,8 +16,13 @@ from vibewhl.core.playlist import (
 )
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 
+if TYPE_CHECKING:
+    from vibewhl.assembly._session_typing import _SessionMixinHost
+else:
+    _SessionMixinHost = object
 
-class _SessionModRoutesMixin:
+
+class _SessionModRoutesMixin(_SessionMixinHost):
     """Internal Session mixin."""
 
     def add_modulator(self, name: str, modulator: Any) -> Any:

@@ -412,13 +412,13 @@ class Pattern:
                 )
             cc.append(e.model_copy(deep=True, update={"beat": new_beat}))
         bends: list[PitchBendEvent] = []
-        for e in self.pitch_bends:
-            new_beat = e.beat + delta
+        for pb in self.pitch_bends:
+            new_beat = pb.beat + delta
             if new_beat < 0.0:
                 raise ValueError(
-                    f"shift({delta:+g}) moves pitch bend at beat {e.beat} below 0"
+                    f"shift({delta:+g}) moves pitch bend at beat {pb.beat} below 0"
                 )
-            bends.append(e.model_copy(deep=True, update={"beat": new_beat}))
+            bends.append(pb.model_copy(deep=True, update={"beat": new_beat}))
         length = None if self.length_beats is None else self.length_beats + delta
         if length is not None and length < 0.0:
             raise ValueError(
@@ -706,6 +706,7 @@ class Pattern:
         for i, cell in enumerate(cells):
             if cell is None or cell is False or cell in ("", ".", "-", "0"):
                 continue
+            extra: dict[str, Any]
             if cell is True:
                 pitch, vel, extra = lane_pitch, default_velocity, {}
             elif isinstance(cell, str):

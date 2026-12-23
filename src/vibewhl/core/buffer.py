@@ -752,14 +752,14 @@ class AudioBuffer:
             raise TypeError(
                 f"layer() expected AudioBuffer(s), got {type(self).__name__}"
             )
-        for buf in (other, *others):
-            if buf is None:
+        for extra_buf in (other, *others):
+            if extra_buf is None:
                 continue
-            if not isinstance(buf, AudioBuffer):
+            if not isinstance(extra_buf, AudioBuffer):
                 raise TypeError(
-                    f"layer() expected AudioBuffer, got {type(buf).__name__}"
+                    f"layer() expected AudioBuffer, got {type(extra_buf).__name__}"
                 )
-            buffers.append(buf)
+            buffers.append(extra_buf)
         if not buffers:
             raise ValueError("layer() requires at least one AudioBuffer")
         if weights is not None and gains_db is not None:

@@ -166,9 +166,9 @@ def test_adr_governance_status_and_index() -> None:
         )
 
     # ADR 0007 preset count matches live SYNTH_PRESETS
-    adr_0007 = (
-        ADR_DIR / "0007-pure-python-sfz-and-curated-cinema-banks.md"
-    ).read_text(encoding="utf-8")
+    adr_0007 = (ADR_DIR / "0007-pure-python-sfz-and-curated-cinema-banks.md").read_text(
+        encoding="utf-8"
+    )
     assert f"`{len(SYNTH_PRESETS)}` `SYNTH_PRESETS`" in adr_0007, (
         f"ADR 0007 should reflect {len(SYNTH_PRESETS)} SYNTH_PRESETS"
     )
@@ -229,8 +229,7 @@ def test_mastering_invariants_across_docs_and_runtime() -> None:
             )
         if "quality" in kw:
             assert (
-                isinstance(kw["quality"], ast.Constant)
-                and kw["quality"].value == "VHQ"
+                isinstance(kw["quality"], ast.Constant) and kw["quality"].value == "VHQ"
             ), (
                 f"master.py:{call.lineno} calls measure_true_peak_dbtp with non-VHQ quality"
             )

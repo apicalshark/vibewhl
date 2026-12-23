@@ -414,7 +414,7 @@ def _track_set_gain_db(self: Track, value: float) -> None:
     self.trim_db = float(value)
 
 
-Track.gain_db = property(_track_get_gain_db, _track_set_gain_db)  # type: ignore[assignment]
+Track.gain_db = property(_track_get_gain_db, _track_set_gain_db)  # type: ignore[attr-defined]
 
 
 @dataclass
@@ -498,7 +498,7 @@ def _bus_set_gain_db(self: Bus, value: float) -> None:
     self.fader_db = float(value)
 
 
-Bus.gain_db = property(_bus_get_gain_db, _bus_set_gain_db)  # type: ignore[assignment]
+Bus.gain_db = property(_bus_get_gain_db, _bus_set_gain_db)  # type: ignore[attr-defined]
 
 
 @dataclass
