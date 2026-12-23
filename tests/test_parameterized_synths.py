@@ -292,6 +292,151 @@ def test_fm_ratio_feedback_velocity_and_mod_matrix() -> None:
     assert _spectral_centroid_hz(b1.data) > _spectral_centroid_hz(b0.data) * 1.5
 
 
+def _blackman_harris_window(n: int) -> np.ndarray:
+    k = np.arange(n, dtype=np.float64)
+    return (
+        0.35875
+        - 0.48829 * np.cos(2.0 * np.pi * k / (n - 1))
+        + 0.14128 * np.cos(4.0 * np.pi * k / (n - 1))
+        - 0.01168 * np.cos(6.0 * np.pi * k / (n - 1))
+    )
+
+
+def _nyquist_band_peak_dbc(audio: np.ndarray, *, sr: int = SAMPLE_RATE, low_hz: float = 23500.0) -> float:
+    mono = np.mean(audio, axis=0).astype(np.float64)
+    seg = mono[int(mono.size * 0.25) : int(mono.size * 0.75)]
+    mag = np.abs(np.fft.rfft(seg * _blackman_harris_window(seg.size)))
+    freqs = np.fft.rfftfreq(seg.size, d=1.0 / sr)
+    peak_all = float(np.max(mag)) + 1e-30
+    nyq_mags = mag[freqs >= low_hz]
+    nyq_peak = float(np.max(nyq_mags)) + 1e-30
+    return float(20.0 * np.log10(nyq_peak / peak_all))
+
+
+def _harmonic_aliasing_peak_dbc(
+    audio: np.ndarray,
+    fundamental_hz: float,
+    *,
+    sr: int = SAMPLE_RATE,
+    guard_hz: float = 40.0,
+) -> float:
+    mono = np.mean(audio, axis=0).astype(np.float64)
+    seg = mono[int(mono.size * 0.25) : int(mono.size * 0.75)]
+    mag = np.abs(np.fft.rfft(seg * _blackman_harris_window(seg.size)))
+    freqs = np.fft.rfftfreq(seg.size, d=1.0 / sr)
+    peak_all = float(np.max(mag)) + 1e-30
+    mask = freqs >= 50.0
+    max_harmonic = int((sr / 2.0) / fundamental_hz) + 2
+    for k in range(1, max_harmonic):
+        mask &= np.abs(freqs - k * fundamental_hz) > guard_hz
+    alias_peak = float(np.max(mag[mask])) + 1e-30
+    return float(20.0 * np.log10(alias_peak / peak_all))
+
+
+def test_fm_defaults_to_4x_oversampling_and_preserves_overrides() -> None:
+    tl = Timeline(bpm=120.0)
+    notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100)]
+
+    fm_default = FMSynth()
+    assert fm_default.oversample == 4
+    assert "mem" in fm_default.dsp_code
+
+    for preset in sorted(FM_PRESETS):
+        assert FMSynth.from_preset(preset).oversample == 4
+        assert FMSynth(preset=preset).oversample == 4
+
+    # Other parameterized synths keep their existing default oversample=1
+    assert SubtractiveSynth().oversample == 1
+    assert DrawbarOrgan().oversample == 1
+
+    # Explicit overrides in constructor, from_preset, and render remain supported
+    for factor in (1, 2, 4):
+        fm_ctor = FMSynth(oversample=factor)
+        assert fm_ctor.oversample == factor
+        fm_preset = FMSynth.from_preset("fm_brass", oversample=factor)
+        assert fm_preset.oversample == factor
+        buf = fm_default.render(notes, timeline=tl, duration_beats=0.5, oversample=factor)
+        _assert_canonical_clean(buf, tl.beats_to_samples(0.5))
+
+
+@pytest.mark.parametrize("preset", ("fm_brass", "fm_bass"))
+@pytest.mark.parametrize("pitch", (60, 72, 84))
+def test_fm_presets_no_nyquist_spike_across_c4_to_c6(preset: str, pitch: int) -> None:
+    tl = Timeline(bpm=120.0)
+    synth = FMSynth.from_preset(preset)
+    buf = synth.render(
+        [NoteEvent(pitch=pitch, start_beat=0.0, duration_beats=1.5, velocity=110)],
+        timeline=tl,
+        duration_beats=2.0,
+    )
+    _assert_canonical_clean(buf, tl.beats_to_samples(2.0))
+    nyq_dbc = _nyquist_band_peak_dbc(buf.data)
+    assert nyq_dbc < -80.0, f"{preset} MIDI {pitch} emitted {nyq_dbc:.2f} dBc near Nyquist"
+
+
+def test_fm_op4_feedback_sweep_enriches_harmonics_without_nyquist_oscillation() -> None:
+    tl = Timeline(bpm=120.0)
+    notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.5, velocity=127)]
+
+    def _make_op4_only(fb: float, *, oversample: int = 4) -> FMSynth:
+        return FMSynth(
+            algorithm=8,
+            op1=FMOperator(level=0.0),
+            op2=FMOperator(level=0.0),
+            op3=FMOperator(level=0.0),
+            op4=FMOperator(ratio=1.0, level=0.9, attack=0.005, decay=0.1, sustain=1.0, release=0.1),
+            feedback=fb,
+            stereo_spread=0.0,
+            oversample=oversample,
+        )
+
+    buf_0 = _make_op4_only(0.0).render(notes, timeline=tl, duration_beats=1.6)
+    c0 = _spectral_centroid_hz(buf_0.data)
+
+    prev_centroid = c0
+    for fb in (0.50, 0.70):
+        buf = _make_op4_only(fb).render(notes, timeline=tl, duration_beats=1.6)
+        _assert_canonical_clean(buf, tl.beats_to_samples(1.6))
+        centroid = _spectral_centroid_hz(buf.data)
+        assert centroid > prev_centroid * 1.15, f"Expected harmonic enrichment at feedback={fb}"
+        prev_centroid = centroid
+        nyq_dbc = _nyquist_band_peak_dbc(buf.data)
+        assert nyq_dbc < -80.0, f"Op4 feedback={fb} emitted {nyq_dbc:.2f} dBc near Nyquist"
+
+    # Even at oversample=1, 2-sample averaged feedback suppresses period-2 Nyquist bifurcation
+    buf_os1_50 = _make_op4_only(0.50, oversample=1).render(notes, timeline=tl, duration_beats=1.6)
+    assert _nyquist_band_peak_dbc(buf_os1_50.data) < -80.0
+
+    # At the 0.92 clamp limit, output remains finite, rich, and free of period-2 oscillation
+    buf_92 = _make_op4_only(0.92).render(notes, timeline=tl, duration_beats=1.6)
+    _assert_canonical_clean(buf_92, tl.beats_to_samples(1.6))
+    assert _spectral_centroid_hz(buf_92.data) > prev_centroid
+    assert _nyquist_band_peak_dbc(buf_92.data, low_hz=23800.0) < -80.0
+
+
+@pytest.mark.parametrize(("pitch", "f0_hz"), ((72, 523.2511306), (84, 1046.5022612)))
+def test_fm_two_operator_aliasing_below_minus_80_dbc_on_c5_and_c6(pitch: int, f0_hz: float) -> None:
+    tl = Timeline(bpm=120.0)
+    fm = FMSynth(
+        algorithm=5,
+        op1=FMOperator(ratio=1.0, level=0.9, velocity_sens=0.0, attack=0.005, decay=0.1, sustain=1.0, release=0.1),
+        op2=FMOperator(ratio=4.0, level=1.0, velocity_sens=0.0, attack=0.005, decay=0.1, sustain=1.0, release=0.1),
+        op3=FMOperator(level=0.0),
+        op4=FMOperator(level=0.0),
+        feedback=0.0,
+        mod_index=3.0,
+        stereo_spread=0.0,
+    )
+    buf = fm.render(
+        [NoteEvent(pitch=pitch, start_beat=0.0, duration_beats=1.5, velocity=127)],
+        timeline=tl,
+        duration_beats=1.6,
+    )
+    _assert_canonical_clean(buf, tl.beats_to_samples(1.6))
+    alias_dbc = _harmonic_aliasing_peak_dbc(buf.data, f0_hz)
+    assert alias_dbc < -80.0, f"2-op FM MIDI {pitch} aliasing peak {alias_dbc:.2f} dBc exceeded -80 dBc"
+
+
 # ---------------------------------------------------------------------------
 # 4. DrawbarOrgan: registrations, key click, 2nd/3rd percussion, vibrato/chorus, rotary
 # ---------------------------------------------------------------------------

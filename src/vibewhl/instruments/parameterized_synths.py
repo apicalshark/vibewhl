@@ -896,11 +896,12 @@ def _build_fm_dsp(topology_key: tuple[Any, ...]) -> str:
             ]
         )
 
-    # Operator 4 self-feedback (bounded in [-1, 1] by sin, fb_amt clamped <= 0.92)
+    # Operator 4 self-feedback (2-sample averaged to suppress Nyquist bifurcation;
+    # bounded in [-1, 1] by sin, fb_amt clamped <= 0.92)
     routing_lines: list[str] = [
         "fb_clamped = max(0.0, min(0.92, feedback + mod_feedback));",
         "mod_scale = max(0.0, min(8.0, mod_index + mod_mod_index * 4.0)) * 0.5;",
-        "op4_raw = (+(op4_ph) : *(2.0 * ma.PI) : sin) ~ *(fb_clamped * 0.45);",
+        "op4_raw = (+(op4_ph) : *(2.0 * ma.PI) : sin) ~ ((_ <: _, mem) : + : *(0.5) : *(fb_clamped * 0.45));",
         "op4 = op4_raw * op4_amp;",
     ]
 
@@ -1142,7 +1143,7 @@ class FMSynth(_ParameterizedFaustSynth):
         master_level: float = _UNSET,
         mod_routes: Sequence[SynthModRoute | Mapping[str, Any]] | None = _UNSET,
         num_voices: int = 12,
-        oversample: int = 1,
+        oversample: int = 4,
     ) -> None:
         base_ops = (
             FMOperator(ratio=1.0, level=0.85, velocity_sens=0.5, attack=0.005, decay=0.35, sustain=0.65, release=0.25),
