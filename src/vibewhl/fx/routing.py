@@ -12,7 +12,7 @@ from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
 from vibewhl.core.faust_util import acquire_faust_engine
 from vibewhl.fx._pedalboard import run_pedalboard
-from vibewhl.fx.oversample import oversampled_process, validate_oversample
+from vibewhl.fx.oversample import _rms_float64, oversampled_process, validate_oversample
 from vibewhl.fx.validation import (
     MAX_THRESHOLD_DB,
     MIN_THRESHOLD_DB,
@@ -113,22 +113,20 @@ def parallel_saturate(
     if mix_clamped <= 0.0:
         return AudioBuffer(buf.data.copy())
 
-    dry = buf.data.astype(np.float64)
+    dry = buf.data
     os_rate = SAMPLE_RATE * factor
 
     def _distort(sig: np.ndarray) -> np.ndarray:
-        return run_pedalboard(
-            [Distortion(drive_db=drive_db)], sig.astype(np.float32), os_rate
-        ).astype(np.float64)
+        return run_pedalboard([Distortion(drive_db=drive_db)], sig, os_rate)
 
     wet = oversampled_process(dry, _distort, oversample=factor)
     # Unity-RMS makeup: normalize wet to dry RMS so mix is a pure blend, not a gain knob.
-    dry_rms = float(np.sqrt(np.mean(dry**2)))
-    wet_rms = float(np.sqrt(np.mean(wet**2)))
+    dry_rms = _rms_float64(dry)
+    wet_rms = _rms_float64(wet)
     if wet_rms > 1e-12 and dry_rms > 1e-12:
-        wet = wet * (dry_rms / wet_rms)
-    blended = (1.0 - mix_clamped) * dry + mix_clamped * wet
-    return AudioBuffer(blended.astype(np.float32))
+        wet = wet * np.float32(dry_rms / wet_rms)
+    blended = np.float32(1.0 - mix_clamped) * dry + np.float32(mix_clamped) * wet
+    return AudioBuffer(blended.astype(np.float32, copy=False))
 
 
 def dynamic_vocal_pocket(

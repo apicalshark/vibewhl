@@ -404,27 +404,33 @@ def waveshaper(
     m = float(np.clip(mix, 0.0, 1.0))
     if m <= 0.0:
         return AudioBuffer(buf.data.copy())
-    x = buf.data.astype(np.float64)
     g = 1.0 + float(np.clip(drive, 0.0, 2.0)) * 8.0
+    g32 = np.float32(g)
+    tanh_g32 = np.float32(np.tanh(g))
+    fold_scale32 = np.float32(g * np.pi * 0.5)
 
     def _shape(sig: np.ndarray) -> np.ndarray:
         if mode == "tanh":
-            return np.tanh(sig * g) / np.tanh(g)
+            return np.tanh(sig * g32) / tanh_g32
         if mode == "fold":
-            return np.sin(sig * g * np.pi * 0.5)
+            return np.sin(sig * fold_scale32)
         if mode == "hard":
-            return np.clip(sig * g, -1.0, 1.0)
-        return np.where(sig >= 0.0, np.tanh(sig * g), np.tanh(sig * g * 0.5) * 0.85)
+            return np.clip(sig * g32, np.float32(-1.0), np.float32(1.0))
+        return np.where(
+            sig >= np.float32(0.0),
+            np.tanh(sig * g32),
+            np.tanh(sig * np.float32(g * 0.5)) * np.float32(0.85),
+        )
 
-    wet = oversampled_process(x, _shape, oversample=factor)
+    wet = oversampled_process(buf.data, _shape, oversample=factor, frames_first=True)
     if mode == "asym":
-        blended = x * (1.0 - m) + wet * m
+        blended = buf.data.astype(np.float64) * (1.0 - m) + wet.astype(np.float64) * m
         # Asymmetric branches rectify to a DC offset; remove it post-blend (10 Hz one-pole
         # DC blocker) so dry/wet mixing stays phase-aligned at sub-bass frequencies.
         lp_sos = signal.butter(1, 10.0, btype="lowpass", fs=SAMPLE_RATE, output="sos")
         blended = blended - signal.sosfilt(lp_sos, blended, axis=1)
         return _wet_dry(blended, blended, 1.0)
-    return _wet_dry(x, wet, m)
+    return _wet_dry(buf.data, wet, m)
 
 
 def _slew_limit_kernel(x_in, lim_val):
@@ -464,15 +470,14 @@ def slew_distortion(
     m = float(np.clip(mix, 0.0, 1.0))
     if m <= 0.0:
         return AudioBuffer(buf.data.copy())
-    x = buf.data.astype(np.float64)
     drv = float(max(0.1, drive))
     lim_os = float(np.clip(max_slew, 0.002, 2.0)) / float(factor)
     wet = oversampled_process(
-        x,
+        buf.data,
         lambda sig: _slew_limit_run(sig * drv, lim_os),
         oversample=factor,
     )
-    return _wet_dry(x, wet, m)
+    return _wet_dry(buf.data, wet, m)
 
 
 def lomm(

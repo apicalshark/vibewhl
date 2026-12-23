@@ -310,16 +310,25 @@ def apply_tape_warmth(
     if warmth <= 1e-4:
         return AudioBuffer(buf.data.copy())
     w = float(np.clip(warmth, 0.0, 1.0))
-    drive = 1.0 + 0.85 * w
-    norm = float(np.tanh(drive))
+    drive = np.float32(1.0 + 0.85 * w)
+    inv_norm = np.float32(1.0 / float(np.tanh(float(drive))))
+    c06 = np.float32(0.06)
 
     def _tape_sat(sig: np.ndarray) -> np.ndarray:
-        d = sig * drive
-        return np.tanh(d + 0.06 * (d**2)) / norm
+        chunk = 65536
+        for start in range(0, sig.shape[0], chunk):
+            sl = sig[start : start + chunk]
+            d = sl * drive
+            sq = d * d
+            sq *= c06
+            d += sq
+            np.tanh(d, out=d)
+            d *= inv_norm
+            sl[...] = d
+        return sig
 
-    dry_tape = buf.data.astype(np.float64)
-    sat = oversampled_process(dry_tape, _tape_sat, oversample=factor)
-    blended = (1.0 - 0.45 * w) * dry_tape + (0.45 * w) * sat
+    sat = oversampled_process(buf.data, _tape_sat, oversample=factor, frames_first=True)
+    blended = (1.0 - 0.45 * w) * buf.data.astype(np.float64) + (0.45 * w) * sat.astype(np.float64)
     sos_lp = signal.butter(
         2, 15500.0 - 2000.0 * w, btype="lowpass", fs=SAMPLE_RATE, output="sos"
     )

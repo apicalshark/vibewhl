@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+import soxr
 from scipy.signal.windows import blackmanharris
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
@@ -15,7 +16,12 @@ from vibewhl.fx.master import MasterLook, _apply_master_look
 from vibewhl.fx.oversample import oversampled_process, validate_oversample
 from vibewhl.fx.reverb import analog_saturate
 from vibewhl.fx.routing import parallel_saturate
-from vibewhl.fx.saturation import multiband_saturator
+from vibewhl.fx.saturation import (
+    _oversampled_saturate,
+    _oversampled_saturate_bands,
+    _split_lr4,
+    multiband_saturator,
+)
 
 
 def _sine(freq_hz: float, duration_sec: float = 1.0, *, db_fs: float = -3.0, phase: float = 0.0) -> AudioBuffer:
@@ -326,3 +332,112 @@ class TestEdgeTransientsSilenceAndValidation:
         out = chain_4x.process(src)
         assert out.shape == src.shape
         assert np.all(np.isfinite(out.data))
+
+
+class TestFloat32FramesFirstAndBatchedMultiband:
+    """Tests for float32 frames-major oversampling and 8-channel batched multiband."""
+
+    @pytest.mark.parametrize("factor", [1, 4])
+    def test_frames_first_and_channel_first_equivalence_and_layout(self, factor: int) -> None:
+        src = _sine(1000.0, 0.25, db_fs=-3.0)
+        seen_cf: list[tuple[tuple[int, ...], np.dtype, bool]] = []
+        seen_ff: list[tuple[tuple[int, ...], np.dtype, bool]] = []
+
+        def _cb_cf(sig: np.ndarray) -> np.ndarray:
+            seen_cf.append((sig.shape, sig.dtype, sig.flags.c_contiguous))
+            return np.tanh(sig * np.float32(2.0))
+
+        def _cb_ff(sig: np.ndarray) -> np.ndarray:
+            seen_ff.append((sig.shape, sig.dtype, sig.flags.c_contiguous))
+            return np.tanh(sig * np.float32(2.0))
+
+        out_cf = oversampled_process(src.data, _cb_cf, oversample=factor, frames_first=False)
+        out_ff = oversampled_process(src.data, _cb_ff, oversample=factor, frames_first=True)
+
+        assert out_cf.dtype == np.float32
+        assert out_ff.dtype == np.float32
+        assert out_cf.flags.c_contiguous
+        assert out_ff.flags.c_contiguous
+        assert out_cf.shape == src.data.shape
+        assert out_ff.shape == src.data.shape
+
+        # Channel-first receives (2, M), frames-first receives (M, 2), both C-contiguous float32.
+        assert len(seen_cf) == 1
+        assert len(seen_ff) == 1
+        assert seen_cf[0][0][0] == 2
+        assert seen_ff[0][0][1] == 2
+        assert seen_cf[0][0] == (seen_ff[0][0][1], seen_ff[0][0][0])
+        assert seen_cf[0][1] == np.float32
+        assert seen_ff[0][1] == np.float32
+        assert seen_cf[0][2] is True
+        assert seen_ff[0][2] is True
+
+        np.testing.assert_allclose(out_ff, out_cf, rtol=1e-6, atol=1e-6)
+
+    @pytest.mark.parametrize("style", ["tube", "tape", "transistor", "fuzz"])
+    @pytest.mark.parametrize("auto_gain", [True, False])
+    def test_batched_multiband_matches_per_band_including_silent_bands(
+        self, style: str, auto_gain: bool
+    ) -> None:
+        rng = np.random.default_rng(123)
+        n = SAMPLE_RATE // 4
+        x = (rng.standard_normal((2, n)) * 0.25).astype(np.float64)
+        bands = _split_lr4(x, (120.0, 800.0, 4000.0))
+        # Explicitly silence one band to verify per-band silence gating in batched mode.
+        bands[1] = np.zeros_like(bands[1])
+
+        batched = _oversampled_saturate_bands(
+            bands,
+            style=style,
+            drive_db=8.0,
+            oversample=4,
+            auto_gain=auto_gain,
+        )
+        per_band = [
+            _oversampled_saturate(
+                band,
+                style=style,
+                drive_db=8.0,
+                oversample=4,
+                auto_gain=auto_gain,
+            )
+            for band in bands
+        ]
+
+        assert len(batched) == len(per_band) == 4
+        assert np.all(batched[1] == 0.0)
+        for idx, (b_out, p_out) in enumerate(zip(batched, per_band, strict=True)):
+            assert b_out.dtype == np.float32
+            np.testing.assert_allclose(
+                b_out,
+                p_out,
+                rtol=1e-5,
+                atol=1e-5,
+                err_msg=f"Mismatch in band {idx} for style={style}, auto_gain={auto_gain}",
+            )
+
+    def test_multiband_saturator_uses_single_8ch_soxr_pair(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rng = np.random.default_rng(7)
+        buf = AudioBuffer((rng.standard_normal((2, SAMPLE_RATE // 4)) * 0.2).astype(np.float32))
+        calls: list[tuple[tuple[int, ...], np.dtype, int, int]] = []
+        orig_resample = soxr.resample
+
+        def _spy_resample(arr: np.ndarray, in_rate: int, out_rate: int, *args, **kwargs) -> np.ndarray:
+            calls.append((arr.shape, arr.dtype, in_rate, out_rate))
+            return orig_resample(arr, in_rate, out_rate, *args, **kwargs)
+
+        monkeypatch.setattr(soxr, "resample", _spy_resample)
+
+        out = multiband_saturator(buf, style="tube", drive_db=6.0, oversample=4, auto_gain=True)
+        assert out.shape == buf.shape
+        assert out.data.dtype == np.float32
+        assert len(calls) == 2
+        # First call: 8-channel float32 upsample; second call: 8-channel float32 downsample.
+        assert calls[0][0][1] == 8
+        assert calls[0][1] == np.float32
+        assert calls[0][2] == SAMPLE_RATE
+        assert calls[0][3] == SAMPLE_RATE * 4
+        assert calls[1][0][1] == 8
+        assert calls[1][1] == np.float32
+        assert calls[1][2] == SAMPLE_RATE * 4
+        assert calls[1][3] == SAMPLE_RATE
