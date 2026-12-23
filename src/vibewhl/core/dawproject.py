@@ -17,6 +17,7 @@ from collections import defaultdict
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
+from xml.parsers import expat
 
 from pedalboard import (
     Compressor as PbCompressor,
@@ -60,8 +61,6 @@ _MAX_ZIP_MEMBERS = 2048
 _MAX_ZIP_ENTRY_BYTES = 128 * 1024 * 1024  # 128 MiB per archive entry
 _MAX_ZIP_TOTAL_BYTES = 512 * 1024 * 1024  # 512 MiB cumulative uncompressed
 _MAX_XML_BYTES = 16 * 1024 * 1024  # 16 MiB per XML document
-_XML_FORBIDDEN_DECL_RE = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
-_XML_FORBIDDEN_TEXT_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 
 _METADATA_FIELDS: tuple[tuple[str, str], ...] = (
     ("title", "Title"),
@@ -229,26 +228,49 @@ def _read_zip_member_bounded(
 
 
 def _parse_xml_bytes_safe(data: bytes, *, context: str) -> ET.Element:
-    """Reject oversized XML and DTD/ENTITY declarations before calling ElementTree."""
+    """Reject oversized XML and parser-level DTD/ENTITY/NOTATION declarations."""
     if len(data) > _MAX_XML_BYTES:
         raise ValueError(
             f"XML document {context!r} exceeds maximum allowed size "
             f"({len(data)} > {_MAX_XML_BYTES} bytes)."
         )
-    if _XML_FORBIDDEN_DECL_RE.search(data):
+
+    expat_parser = expat.ParserCreate(namespace_separator="}")
+
+    def _reject_doctype(*_args: object) -> None:
         raise ValueError(
-            f"Disallowed XML <!DOCTYPE/<!ENTITY declaration rejected in {context!r}."
+            f"Disallowed XML <!DOCTYPE declaration rejected in {context!r}."
         )
-    # Also inspect decoded text for UTF-16 / BOM-encoded XML declarations
-    for encoding in ("utf-8", "utf-16"):
-        try:
-            text = data.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-        if _XML_FORBIDDEN_TEXT_RE.search(text):
-            raise ValueError(
-                f"Disallowed XML <!DOCTYPE/<!ENTITY declaration rejected in {context!r}."
-            )
+
+    def _reject_entity(*_args: object) -> None:
+        raise ValueError(
+            f"Disallowed XML <!ENTITY declaration rejected in {context!r}."
+        )
+
+    def _reject_external_entity(*_args: object) -> int:
+        raise ValueError(
+            f"Disallowed external XML ENTITY reference rejected in {context!r}."
+        )
+
+    def _reject_notation(*_args: object) -> None:
+        raise ValueError(
+            f"Disallowed XML <!NOTATION declaration (DOCTYPE/ENTITY) rejected in {context!r}."
+        )
+
+    expat_parser.StartDoctypeDeclHandler = _reject_doctype
+    expat_parser.EntityDeclHandler = _reject_entity
+    expat_parser.UnparsedEntityDeclHandler = _reject_entity
+    expat_parser.ExternalEntityRefHandler = _reject_external_entity
+    expat_parser.NotationDeclHandler = _reject_notation
+
+    try:
+        expat_parser.Parse(data, True)
+    except expat.ExpatError as exc:
+        err = ET.ParseError(str(exc))
+        err.code = exc.code
+        err.position = (exc.lineno, exc.offset)
+        raise err from exc
+
     return ET.fromstring(data)
 
 
