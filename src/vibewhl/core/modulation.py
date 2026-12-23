@@ -14,6 +14,7 @@ from typing import Any, Literal
 
 import numpy as np
 
+from vibewhl.core._dag import topological_sort_with_cycle
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.timeline import Timeline
 
@@ -1223,13 +1224,10 @@ def evaluate_modulation_graph(
     ``target`` modulator's ``param``. Raises ``ValueError`` if any cyclic
     dependency is detected (including via ``MacroKnob.automation``).
     """
-    import heapq
-
     from vibewhl.core.automation import AutomationLane
 
     names = list(modulators.keys())
     obj_to_name: dict[int, str] = {id(mod): name for name, mod in modulators.items()}
-    index = {name: i for i, name in enumerate(names)}
     adj: dict[str, set[str]] = {name: set() for name in names}
     deps: dict[str, set[str]] = {name: set() for name in names}
     incoming: dict[str, list[ModulatorRoute]] = {name: [] for name in names}
@@ -1264,51 +1262,10 @@ def evaluate_modulation_graph(
             _add_edge(src_name, dst_name)
         incoming[dst_name].append(route)
 
-    heap: list[tuple[int, str]] = [
-        (index[name], name) for name in names if not deps[name]
-    ]
-    heapq.heapify(heap)
-    order: list[str] = []
-    while heap:
-        _, name = heapq.heappop(heap)
-        order.append(name)
-        for nxt in adj[name]:
-            deps[nxt].discard(name)
-            if not deps[nxt]:
-                heapq.heappush(heap, (index[nxt], nxt))
-
-    if len(order) != len(names):
-        remaining = [name for name in names if name not in set(order)]
-        rem_set = set(remaining)
-        color: dict[str, int] = {}
-        stack: list[str] = []
-        cycle_path: list[str] | None = None
-
-        def _dfs(node: str) -> list[str] | None:
-            color[node] = 1
-            stack.append(node)
-            for nxt in sorted(adj[node], key=lambda x: index[x]):
-                if nxt not in rem_set:
-                    continue
-                state = color.get(nxt, 0)
-                if state == 0:
-                    found = _dfs(nxt)
-                    if found is not None:
-                        return found
-                elif state == 1:
-                    start = stack.index(nxt)
-                    return [*stack[start:], nxt]
-            stack.pop()
-            color[node] = 2
-            return None
-
-        for name in remaining:
-            if color.get(name, 0) == 0:
-                cycle_path = _dfs(name)
-                if cycle_path is not None:
-                    break
-        cycle_nodes = cycle_path if cycle_path is not None else [*remaining, remaining[0]]
-        raise ValueError(f"Modulation cycle detected: {' -> '.join(cycle_nodes)}")
+    result = topological_sort_with_cycle(names, adj, deps)
+    if result.cycle is not None:
+        raise ValueError(f"Modulation cycle detected: {' -> '.join(result.cycle)}")
+    order = result.order
 
     n = max(0, int(num_samples))
     trig_map = triggers or {}
