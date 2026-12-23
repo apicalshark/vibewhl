@@ -15,7 +15,7 @@ import sys
 import tempfile
 import traceback
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, is_dataclass
 from enum import IntEnum
 from pathlib import Path
@@ -24,6 +24,16 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, TextIO
 
 import typer
 from typer.core import TyperGroup
+
+try:
+    from typer._click import exceptions as _click_exceptions
+except ImportError:  # pragma: no cover - fallback for Typer < 0.29 backed by click
+    import click as _click_exceptions  # type: ignore[no-redef]
+
+_BadParameter = _click_exceptions.BadParameter
+_ClickException = _click_exceptions.ClickException
+_NoSuchOption = _click_exceptions.NoSuchOption
+_UsageError = _click_exceptions.UsageError
 
 if TYPE_CHECKING:
     from vibewhl.core.buffer import AudioBuffer
@@ -77,6 +87,7 @@ class CLIError:
     category: Literal[
         "invalid_argument",
         "file_not_found",
+        "file_exists",
         "corrupt_audio",
         "io_error",
         "runtime_error",
@@ -475,6 +486,18 @@ def _map_exception_to_cli_error(exc: Exception) -> tuple[CLIError, CLIExitCode]:
             CLIExitCode.RUNTIME_ERROR,
         )
 
+    if isinstance(exc, FileExistsError):
+        raw = str(exc) or getattr(exc, "filename", "") or "Target file already exists."
+        return (
+            CLIError(
+                error_code="FILE_EXISTS",
+                category="file_exists",
+                message=_single_line(raw),
+                hint="Pass '--force' to overwrite existing files, or choose a different target path.",
+            ),
+            CLIExitCode.RUNTIME_ERROR,
+        )
+
     if isinstance(exc, OSError):
         raw = str(exc) or exc.__class__.__name__
         return (
@@ -504,14 +527,128 @@ def _map_exception_to_cli_error(exc: Exception) -> tuple[CLIError, CLIExitCode]:
     )
 
 
+def _args_request_json(args: Sequence[str] | None) -> bool:
+    """Return True if '--json' appears anywhere before '--' in CLI arguments."""
+    tokens = sys.argv[1:] if args is None else args
+    for token in tokens:
+        if token == "--":
+            return False
+        if token == "--json":
+            return True
+    return False
+
+
+def _extract_click_choice_values(exc: Exception) -> list[str] | None:
+    """Extract allowed choice values from a Click/Typer BadParameter exception."""
+    if not isinstance(exc, _BadParameter):
+        return None
+    param = getattr(exc, "param", None)
+    if param is None:
+        return None
+
+    type_desc = getattr(param, "type_descriptor", None)
+    if type_desc is not None and getattr(type_desc, "is_choice", False):
+        raw_choices = getattr(type_desc, "choices", None)
+        if raw_choices:
+            return [str(choice) for choice in raw_choices]
+
+    param_type = getattr(param, "type", None)
+    raw_choices = getattr(param_type, "choices", None)
+    if raw_choices:
+        return [str(choice) for choice in raw_choices]
+    return None
+
+
+def _map_click_exception_to_cli_error(exc: Exception) -> tuple[CLIError, CLIExitCode]:
+    """Translate a Click/Typer parsing or usage error into a CLIError and exit code 2."""
+    format_message = getattr(exc, "format_message", None)
+    raw_message = format_message() if callable(format_message) else str(exc)
+    message = _single_line(str(raw_message)) or "Invalid command-line argument."
+    valid_values = _extract_click_choice_values(exc)
+    if valid_values:
+        hint = "Choose one of the valid values and retry."
+    elif isinstance(exc, _NoSuchOption) or "No such command" in message:
+        hint = "Run with '--help' to see available commands and options."
+    else:
+        hint = "Check command arguments and retry, or run with '--help' for usage."
+    return (
+        CLIError(
+            error_code="INVALID_ARGUMENT",
+            category="invalid_argument",
+            message=message,
+            hint=hint,
+            valid_values=valid_values,
+        ),
+        CLIExitCode.INVALID_ARGUMENT,
+    )
+
+
 class VibewhlGroup(TyperGroup):
     """Root TyperGroup providing a unified CLI error boundary for all commands."""
+
+    _json_requested: bool = False
+
+    def main(
+        self,
+        args: Sequence[str] | None = None,
+        prog_name: str | None = None,
+        complete_var: str | None = None,
+        standalone_mode: bool = True,
+        windows_expand_args: bool = True,
+        **extra: Any,
+    ) -> Any:
+        prev_json_requested = self._json_requested
+        json_requested = _args_request_json(args)
+        self._json_requested = json_requested
+        try:
+            return super().main(
+                args=args,
+                prog_name=prog_name,
+                complete_var=complete_var,
+                standalone_mode=standalone_mode,
+                windows_expand_args=windows_expand_args,
+                **extra,
+            )
+        except (_BadParameter, _UsageError, _ClickException) as exc:
+            if not json_requested:
+                raise
+            cli_error, exit_code = _map_click_exception_to_cli_error(exc)
+            typer.echo(cli_error.to_json())
+            if standalone_mode:
+                sys.exit(int(exit_code))
+            return int(exit_code)
+        finally:
+            self._json_requested = prev_json_requested
+
+    def make_context(
+        self,
+        info_name: str | None,
+        args: list[str],
+        parent: Any = None,
+        **extra: Any,
+    ) -> Any:
+        json_requested = self._json_requested or _args_request_json(args)
+        try:
+            return super().make_context(info_name, args, parent=parent, **extra)
+        except (_BadParameter, _UsageError, _ClickException) as exc:
+            if not json_requested:
+                raise
+            cli_error, exit_code = _map_click_exception_to_cli_error(exc)
+            typer.echo(cli_error.to_json())
+            raise typer.Exit(code=int(exit_code)) from None
 
     def invoke(self, ctx: Any) -> Any:
         try:
             return super().invoke(ctx)
         except typer.Exit:
             raise
+        except (_BadParameter, _UsageError, _ClickException) as exc:
+            state = ctx.obj if isinstance(ctx.obj, _CLIState) else _CLIState()
+            if not (state.json_out or self._json_requested):
+                raise
+            cli_error, exit_code = _map_click_exception_to_cli_error(exc)
+            typer.echo(cli_error.to_json())
+            raise typer.Exit(code=int(exit_code)) from None
         except Exception as exc:
             if not _is_cli_handled_exception(exc):
                 raise
@@ -521,7 +658,7 @@ class VibewhlGroup(TyperGroup):
                     raise exc.original
                 raise
             cli_error, exit_code = _map_exception_to_cli_error(exc)
-            if state.json_out:
+            if state.json_out or self._json_requested:
                 typer.echo(cli_error.to_json())
             else:
                 typer.echo(cli_error.to_plain_text(), err=True)
@@ -2379,8 +2516,16 @@ def _load_session_from_script(script_path: Path) -> Any:
     )
 
 
+def _serialize_interchange_report(report: Any) -> dict[str, Any]:
+    """Serialize an InterchangeReport model including its computed is_lossless property."""
+    data: dict[str, Any] = report.model_dump()
+    data["is_lossless"] = report.is_lossless
+    return data
+
+
 @app.command("export-dawproject")
 def export_dawproject_cmd(
+    ctx: typer.Context,
     source: Annotated[
         Path,
         typer.Argument(
@@ -2391,23 +2536,33 @@ def export_dawproject_cmd(
         Path,
         typer.Argument(help="Destination .dawproject file path."),
     ],
+    json_out: Annotated[
+        bool,
+        typer.Option("--json", help="Print structured JSON output."),
+    ] = False,
 ) -> None:
     """Export a vibewhl Session to a .dawproject v1.0 archive."""
     from vibewhl.assembly.dawproject import export_dawproject, import_dawproject
 
+    use_json = _enable_json_if_requested(ctx, json_out)
     if not source.exists():
-        typer.echo(f"Source file not found: {source}", err=True)
-        raise typer.Exit(code=1)
+        raise FileNotFoundError(f"Source file not found: {source}")
 
-    try:
-        if source.suffix.lower() == ".dawproject":
-            session, _ = import_dawproject(source)
-        else:
-            session = _load_session_from_script(source)
-        report = export_dawproject(session, output)
-    except Exception as exc:
-        typer.echo(f"Export failed: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
+    if source.suffix.lower() == ".dawproject":
+        session, _ = import_dawproject(source)
+    else:
+        session = _load_session_from_script(source)
+    report = export_dawproject(session, output)
+
+    if use_json:
+        _emit_json(
+            {
+                "source": str(source),
+                "output": str(output),
+                "report": _serialize_interchange_report(report),
+            }
+        )
+        return
 
     typer.echo(f"Exported: {output}")
     typer.echo(report.summary())
@@ -2415,6 +2570,7 @@ def export_dawproject_cmd(
 
 @app.command("import-dawproject")
 def import_dawproject_cmd(
+    ctx: typer.Context,
     archive: Annotated[
         Path,
         typer.Argument(help="Path to a .dawproject archive to import."),
@@ -2427,26 +2583,42 @@ def import_dawproject_cmd(
             help="Optional path to write the imported Session inspection JSON.",
         ),
     ] = None,
+    json_out: Annotated[
+        bool,
+        typer.Option("--json", help="Print structured JSON output."),
+    ] = False,
 ) -> None:
     """Import a .dawproject v1.0 archive into a vibewhl Session and print compatibility summary."""
     from vibewhl.assembly.dawproject import import_dawproject
 
+    use_json = _enable_json_if_requested(ctx, json_out)
     if not archive.exists():
-        typer.echo(f"Archive not found: {archive}", err=True)
-        raise typer.Exit(code=1)
+        raise FileNotFoundError(f"Archive not found: {archive}")
 
-    try:
-        session, report = import_dawproject(archive)
-    except Exception as exc:
-        typer.echo(f"Import failed: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
+    session, report = import_dawproject(archive)
 
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(
             json.dumps(session.inspect(), indent=2) + "\n", encoding="utf-8"
         )
-        typer.echo(f"Wrote session inspection: {output}")
+        if not use_json:
+            typer.echo(f"Wrote session inspection: {output}")
+
+    if use_json:
+        _emit_json(
+            {
+                "archive": str(archive),
+                "output": str(output) if output is not None else None,
+                "title": session.title,
+                "bpm": session.bpm,
+                "bars": session.bars,
+                "track_count": len(session.tracks),
+                "bus_count": len(session.buses),
+                "report": _serialize_interchange_report(report),
+            }
+        )
+        return
 
     typer.echo(
         f"Imported '{session.title}': {len(session.tracks)} tracks, "

@@ -496,3 +496,112 @@ def test_save_default_preview_cleans_up_temp_file_on_write_error(
     assert list(tmp_dir.iterdir()) == []
 
 
+# --- Unified CLI error boundary for Click/Typer parsing errors & FILE_EXISTS ---
+
+
+def test_click_bad_parameter_choice_and_range_emit_json_error() -> None:
+    # Choice option error with global --json populates valid_values
+    res_tier = runner.invoke(app, ["--json", "banks", "--tier", "bogus"])
+    assert res_tier.exit_code == int(cli.CLIExitCode.INVALID_ARGUMENT)
+    assert res_tier.stderr == ""
+    payload_tier = json.loads(res_tier.stdout)
+    assert payload_tier["error_code"] == "INVALID_ARGUMENT"
+    assert payload_tier["category"] == "invalid_argument"
+    assert payload_tier["valid_values"] == ["studio", "standard", "starter", "legacy"]
+    assert payload_tier["hint"]
+
+    # Range option error with local --json
+    res_dur = runner.invoke(app, ["preview", "b-kick-house", "--duration", "999", "--json"])
+    assert res_dur.exit_code == int(cli.CLIExitCode.INVALID_ARGUMENT)
+    assert res_dur.stderr == ""
+    payload_dur = json.loads(res_dur.stdout)
+    assert payload_dur["error_code"] == "INVALID_ARGUMENT"
+    assert payload_dur["category"] == "invalid_argument"
+    assert "30" in payload_dur["message"]
+
+
+def test_click_usage_and_root_option_errors_emit_json_and_respect_separator() -> None:
+    # Unknown subcommand with global --json
+    res_cmd = runner.invoke(app, ["--json", "no-such-command"])
+    assert res_cmd.exit_code == int(cli.CLIExitCode.INVALID_ARGUMENT)
+    assert res_cmd.stderr == ""
+    payload_cmd = json.loads(res_cmd.stdout)
+    assert payload_cmd["error_code"] == "INVALID_ARGUMENT"
+    assert payload_cmd["category"] == "invalid_argument"
+
+    # Unknown root option before --json (handled in VibewhlGroup.make_context)
+    res_root = runner.invoke(app, ["--not-a-real-flag", "--json"])
+    assert res_root.exit_code == int(cli.CLIExitCode.INVALID_ARGUMENT)
+    assert res_root.stderr == ""
+    payload_root = json.loads(res_root.stdout)
+    assert payload_root["error_code"] == "INVALID_ARGUMENT"
+    assert payload_root["category"] == "invalid_argument"
+
+    # --json after '--' must NOT activate JSON error mode
+    res_after_sep = runner.invoke(app, ["banks", "--", "--json"])
+    assert res_after_sep.exit_code == int(cli.CLIExitCode.INVALID_ARGUMENT)
+    assert res_after_sep.stdout == ""
+    assert res_after_sep.stderr != ""
+
+    # Without --json, Click/Rich stderr behavior is preserved
+    res_plain = runner.invoke(app, ["banks", "--tier", "bogus"])
+    assert res_plain.exit_code == int(cli.CLIExitCode.INVALID_ARGUMENT)
+    assert res_plain.stdout == ""
+    assert res_plain.stderr != ""
+
+
+def test_click_choice_type_compat_extracts_valid_values() -> None:
+    class _FakeChoice:
+        choices = ("alpha", "beta", "gamma")
+
+    class _FakeParam:
+        type = _FakeChoice()
+
+        def get_error_hint(self, ctx=None) -> str:
+            return "'--mode'"
+
+    exc = cli._BadParameter("Invalid choice", param=_FakeParam())  # type: ignore[arg-type]
+    err, code = cli._map_click_exception_to_cli_error(exc)
+    assert code == cli.CLIExitCode.INVALID_ARGUMENT
+    assert err.error_code == "INVALID_ARGUMENT"
+    assert err.category == "invalid_argument"
+    assert err.valid_values == ["alpha", "beta", "gamma"]
+
+
+def test_init_twice_without_force_emits_file_exists_json(tmp_path: Path) -> None:
+    proj_dir = tmp_path / "existing_proj"
+    first = runner.invoke(app, ["init", str(proj_dir), "--json"])
+    assert first.exit_code == 0, first.output
+
+    second = runner.invoke(app, ["init", str(proj_dir), "--json"])
+    assert second.exit_code == int(cli.CLIExitCode.RUNTIME_ERROR)
+    assert second.stderr == ""
+    payload = json.loads(second.stdout)
+    assert payload["error_code"] == "FILE_EXISTS"
+    assert payload["category"] == "file_exists"
+    assert "--force" in payload["hint"]
+
+
+def test_direct_subprocess_cli_json_parsing_error() -> None:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from vibewhl.cli import app; app()",
+            "--json",
+            "banks",
+            "--tier",
+            "bogus",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == int(cli.CLIExitCode.INVALID_ARGUMENT)
+    assert proc.stderr == ""
+    payload = json.loads(proc.stdout)
+    assert payload["error_code"] == "INVALID_ARGUMENT"
+    assert payload["category"] == "invalid_argument"
+    assert payload["valid_values"] == ["studio", "standard", "starter", "legacy"]
+
+
