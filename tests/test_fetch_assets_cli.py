@@ -264,6 +264,7 @@ def test_download_atomic_progress_with_and_without_content_length_and_mirror_fal
         return _cm()
 
     monkeypatch.setattr(httpx.Client, "stream", fake_stream_with_len)
+    monkeypatch.setattr("vibewhl.assets.time.sleep", lambda _sec: None)
     events: list[ProgressEvent] = []
     dest = tmp_path / "dl" / "asset.bin"
     out_path, digest = _download_atomic(

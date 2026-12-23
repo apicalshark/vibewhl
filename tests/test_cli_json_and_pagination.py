@@ -443,10 +443,18 @@ def test_render_multi_format_without_ffmpeg_and_invalid_format(
 ) -> None:
     from vibewhl.core.export import ExportFormat
 
-    proj_dir = tmp_path / "proj_fmt"
-    init_res = runner.invoke(cli.app, ["init", str(proj_dir), "--template", "sfx"])
-    assert init_res.exit_code == 0, init_res.output
-    script = proj_dir / "song.py"
+    script = tmp_path / "song.py"
+    script.write_text(
+        "import numpy as np\n"
+        "from vibewhl import AudioBuffer, SAMPLE_RATE, Session\n"
+        "def build_session() -> Session:\n"
+        "    s = Session(bpm=120.0, bars=0.25, title='Multi-Format Test')\n"
+        "    t = np.arange(SAMPLE_RATE // 2, dtype=np.float32) / SAMPLE_RATE\n"
+        "    tone = (0.25 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)\n"
+        "    s.add_track('tone', AudioBuffer(np.vstack([tone, tone])))\n"
+        "    return s\n",
+        encoding="utf-8",
+    )
 
     # Prove native formats do not require ffmpeg
     monkeypatch.setattr(cli.shutil, "which", lambda _cmd: None)

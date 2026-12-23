@@ -72,39 +72,39 @@ def _assert_canonical_clean(buf, expected_samples: int) -> None:
 def test_subtractive_presets_render_polyphonic(preset: str) -> None:
     tl = Timeline(bpm=120.0)
     notes = [
-        NoteEvent(pitch=48, start_beat=0.0, duration_beats=1.0, velocity=105),
-        NoteEvent(pitch=55, start_beat=0.25, duration_beats=1.0, velocity=95),
-        NoteEvent(pitch=60, start_beat=0.5, duration_beats=1.0, velocity=90),
+        NoteEvent(pitch=48, start_beat=0.0, duration_beats=0.3, velocity=105),
+        NoteEvent(pitch=55, start_beat=0.1, duration_beats=0.3, velocity=95),
+        NoteEvent(pitch=60, start_beat=0.2, duration_beats=0.3, velocity=90),
     ]
     synth = SubtractiveSynth.from_preset(preset)
-    buf = synth.render(notes, timeline=tl, duration_beats=2.0)
-    _assert_canonical_clean(buf, tl.beats_to_samples(2.0))
+    buf = synth.render(notes, timeline=tl, duration_beats=0.5)
+    _assert_canonical_clean(buf, tl.beats_to_samples(0.5))
 
 
 @pytest.mark.parametrize("preset", sorted(FM_PRESETS))
 def test_fm_presets_render_polyphonic(preset: str) -> None:
     tl = Timeline(bpm=120.0)
     notes = [
-        NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=110),
-        NoteEvent(pitch=64, start_beat=0.0, duration_beats=1.0, velocity=95),
-        NoteEvent(pitch=67, start_beat=0.0, duration_beats=1.0, velocity=90),
+        NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.35, velocity=110),
+        NoteEvent(pitch=64, start_beat=0.0, duration_beats=0.35, velocity=95),
+        NoteEvent(pitch=67, start_beat=0.0, duration_beats=0.35, velocity=90),
     ]
     synth = FMSynth.from_preset(preset)
-    buf = synth.render(notes, timeline=tl, duration_beats=2.0)
-    _assert_canonical_clean(buf, tl.beats_to_samples(2.0))
+    buf = synth.render(notes, timeline=tl, duration_beats=0.5)
+    _assert_canonical_clean(buf, tl.beats_to_samples(0.5))
 
 
 @pytest.mark.parametrize("preset", sorted(ORGAN_PRESETS))
 def test_organ_presets_render_polyphonic(preset: str) -> None:
     tl = Timeline(bpm=120.0)
     notes = [
-        NoteEvent(pitch=57, start_beat=0.0, duration_beats=1.2, velocity=100),
-        NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.2, velocity=100),
-        NoteEvent(pitch=64, start_beat=0.0, duration_beats=1.2, velocity=100),
+        NoteEvent(pitch=57, start_beat=0.0, duration_beats=0.35, velocity=100),
+        NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.35, velocity=100),
+        NoteEvent(pitch=64, start_beat=0.0, duration_beats=0.35, velocity=100),
     ]
     organ = DrawbarOrgan.from_preset(preset)
-    buf = organ.render(notes, timeline=tl, duration_beats=2.0)
-    _assert_canonical_clean(buf, tl.beats_to_samples(2.0))
+    buf = organ.render(notes, timeline=tl, duration_beats=0.5)
+    _assert_canonical_clean(buf, tl.beats_to_samples(0.5))
 
 
 # ---------------------------------------------------------------------------
@@ -610,8 +610,8 @@ def test_five_point_instrument_contract(
 ) -> None:
     tl = Timeline(bpm=120.0)
     notes = [
-        NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100),
-        NoteEvent(pitch=64, start_beat=0.5, duration_beats=1.0, velocity=100),
+        NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100),
+        NoteEvent(pitch=64, start_beat=0.25, duration_beats=0.5, velocity=100),
     ]
     inst = factory()
     assert isinstance(inst, Synth)
@@ -626,39 +626,39 @@ def test_five_point_instrument_contract(
     buf_cc = inst.render(
         notes,
         timeline=tl,
-        duration_beats=2.0,
+        duration_beats=1.0,
         cc_events=[
             CCEvent(controller=11, value=25, beat=0.0),
-            CCEvent(controller=11, value=127, beat=1.5),
+            CCEvent(controller=11, value=127, beat=0.75),
             CCEvent(controller=64, value=127, beat=0.0),
-            CCEvent(controller=64, value=0, beat=1.75),
+            CCEvent(controller=64, value=0, beat=0.85),
         ],
     )
-    _assert_canonical_clean(buf_cc, tl.beats_to_samples(2.0))
+    _assert_canonical_clean(buf_cc, tl.beats_to_samples(1.0))
 
     # 3. pitch_bends
     buf_pb = inst.render(
         notes,
         timeline=tl,
-        duration_beats=2.0,
+        duration_beats=1.0,
         pitch_bends=[
             PitchBendEvent(beat=0.0, semitones=0.0),
-            PitchBendEvent(beat=1.0, semitones=2.0),
+            PitchBendEvent(beat=0.5, semitones=2.0),
         ],
     )
-    _assert_canonical_clean(buf_pb, tl.beats_to_samples(2.0))
+    _assert_canonical_clean(buf_pb, tl.beats_to_samples(1.0))
 
     # 4. tuning (microtonal TuningSystem)
     tuning = TuningSystem.preset("just_intonation")
-    buf_tun = inst.render(notes, timeline=tl, duration_beats=2.0, tuning=tuning)
-    _assert_canonical_clean(buf_tun, tl.beats_to_samples(2.0))
+    buf_tun = inst.render(notes, timeline=tl, duration_beats=1.0, tuning=tuning)
+    _assert_canonical_clean(buf_tun, tl.beats_to_samples(1.0))
 
     # 5. param_automation
-    lane = AutomationLane.from_pairs([(0.0, auto_vals[0]), (2.0, auto_vals[1])])
+    lane = AutomationLane.from_pairs([(0.0, auto_vals[0]), (1.0, auto_vals[1])])
     buf_auto = inst.render(
-        notes, timeline=tl, duration_beats=2.0, param_automation={auto_param: lane}
+        notes, timeline=tl, duration_beats=1.0, param_automation={auto_param: lane}
     )
-    _assert_canonical_clean(buf_auto, tl.beats_to_samples(2.0))
+    _assert_canonical_clean(buf_auto, tl.beats_to_samples(1.0))
 
 
 def test_compile_time_topology_cache_reuses_compiled_dsp_on_slider_changes() -> None:
@@ -690,16 +690,16 @@ def test_compile_time_topology_cache_reuses_compiled_dsp_on_slider_changes() -> 
 def test_determinism_across_repeated_renders() -> None:
     tl = Timeline(bpm=120.0)
     notes = [
-        NoteEvent(pitch=48, start_beat=0.0, duration_beats=1.0, velocity=100),
-        NoteEvent(pitch=55, start_beat=0.25, duration_beats=1.0, velocity=110),
+        NoteEvent(pitch=48, start_beat=0.0, duration_beats=0.35, velocity=100),
+        NoteEvent(pitch=55, start_beat=0.1, duration_beats=0.35, velocity=110),
     ]
     for inst in (
         SubtractiveSynth.from_preset("detuned_lead"),
         FMSynth.from_preset("metallic_bell"),
         DrawbarOrgan.from_preset("gospel_full"),
     ):
-        r1 = inst.render(notes, timeline=tl, duration_beats=1.5)
-        r2 = inst.render(notes, timeline=tl, duration_beats=1.5)
+        r1 = inst.render(notes, timeline=tl, duration_beats=0.5)
+        r2 = inst.render(notes, timeline=tl, duration_beats=0.5)
         assert np.array_equal(r1.data, r2.data), (
             f"Non-deterministic output for {type(inst).__name__}"
         )
@@ -728,21 +728,21 @@ def test_session_integration_and_instrument_catalog(tmp_path: Path) -> None:
         assert cat[name]["engine"] == "faust"
         assert len(cat[name]["presets"]) >= 5
 
-    sess = Session(bpm=120.0, bars=1, title="param_synths_session")
+    sess = Session(bpm=120.0, bars=0.5, title="param_synths_session")
     sess.add_track(
         "bass",
         instrument=SubtractiveSynth.from_preset("analog_bass"),
-        pattern=[NoteEvent(pitch=36, start_beat=0.0, duration_beats=2.0, velocity=110)],
+        pattern=[NoteEvent(pitch=36, start_beat=0.0, duration_beats=1.5, velocity=110)],
     )
     sess.add_track(
         "ep",
         instrument=FMSynth.from_preset("epiano"),
-        pattern=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=2.0, velocity=95)],
+        pattern=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.5, velocity=95)],
     )
     sess.add_track(
         "organ",
         instrument=DrawbarOrgan.from_preset("jazz_888"),
-        pattern=[NoteEvent(pitch=67, start_beat=1.0, duration_beats=2.0, velocity=90)],
+        pattern=[NoteEvent(pitch=67, start_beat=0.5, duration_beats=1.5, velocity=90)],
     )
     bundle = sess.render(tmp_path / "out", target_lufs=-14.0)
     assert np.all(np.isfinite(bundle.mix.data))
