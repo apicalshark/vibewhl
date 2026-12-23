@@ -485,3 +485,199 @@ def test_session_integration_and_instrument_catalog(tmp_path: Path) -> None:
     bundle = sess.render(tmp_path / "out", target_lufs=-14.0)
     assert np.all(np.isfinite(bundle.mix.data))
     assert bundle.mix.peak_dbfs() > -30.0
+
+
+# ---------------------------------------------------------------------------
+# 6. SubtractiveSynth fidelity regressions: aliasing, DC offset, zippering, LFO slew
+# ---------------------------------------------------------------------------
+
+
+def _aliasing_dbc(audio: np.ndarray, f0_hz: float, sr: int = SAMPLE_RATE) -> float:
+    """Measure strongest non-harmonic peak (in dBc relative to f0) in the steady-state middle."""
+    mono = np.mean(audio, axis=0).astype(np.float64)
+    seg = mono[int(0.15 * sr) : int(0.85 * sr)]
+    win = np.hanning(seg.size)
+    spec = np.abs(np.fft.rfft(seg * win))
+    freqs = np.fft.rfftfreq(seg.size, d=1.0 / sr)
+    fund_mask = np.abs(freqs - f0_hz) < 35.0
+    fund_peak = float(np.max(spec[fund_mask]))
+    non_harm = freqs > 40.0
+    for k in range(1, int((sr / 2.0) / f0_hz) + 1):
+        non_harm &= np.abs(freqs - k * f0_hz) > 40.0
+    alias_peak = float(np.max(spec[non_harm]))
+    return float(20.0 * np.log10(max(alias_peak, 1e-12) / max(fund_peak, 1e-12)))
+
+
+def test_subtractive_default_oversampling_and_explicit_overrides() -> None:
+    tl = Timeline(bpm=120.0)
+    notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100)]
+
+    default_synth = SubtractiveSynth()
+    assert default_synth.oversample == 4
+    assert SubtractiveSynth.from_preset("analog_bass").oversample == 4
+
+    for os_factor in (1, 2, 4):
+        explicit_synth = SubtractiveSynth(oversample=os_factor)
+        assert explicit_synth.oversample == os_factor
+        buf_init = explicit_synth.render(notes, timeline=tl, duration_beats=0.5)
+        _assert_canonical_clean(buf_init, tl.beats_to_samples(0.5))
+
+        buf_override = default_synth.render(notes, timeline=tl, duration_beats=0.5, oversample=os_factor)
+        _assert_canonical_clean(buf_override, tl.beats_to_samples(0.5))
+
+
+@pytest.mark.parametrize("waveform", ("saw", "square", "pwm"))
+def test_subtractive_high_register_driven_aliasing_below_minus_62_dbc(waveform: str) -> None:
+    tl = Timeline(bpm=120.0)
+    # D#7 (MIDI 99, ~2489.02 Hz) at drive=4.0 with default SubtractiveSynth settings
+    midi_pitch = 99
+    f0_hz = 440.0 * (2.0 ** ((midi_pitch - 69) / 12.0))
+    synth = SubtractiveSynth(
+        osc1_waveform=waveform,
+        osc1_level=1.0,
+        osc1_pw=0.25,
+        osc2_level=0.0,
+        sub_level=0.0,
+        cutoff=16000.0,
+        resonance=0.0,
+        filter_env_amount=0.0,
+        filter_keytrack=0.0,
+        drive=4.0,
+        amp_attack=0.005,
+        amp_sustain=1.0,
+    )
+    buf = synth.render(
+        [NoteEvent(pitch=midi_pitch, start_beat=0.0, duration_beats=2.0, velocity=110)],
+        timeline=tl,
+        duration_beats=2.0,
+    )
+    _assert_canonical_clean(buf, tl.beats_to_samples(2.0))
+    aliasing_dbc = _aliasing_dbc(buf.data, f0_hz)
+    assert aliasing_dbc <= -62.0, f"{waveform} D#7 drive=4.0 aliasing {aliasing_dbc:.2f} dBc > -62 dBc"
+
+
+@pytest.mark.parametrize(
+    "waveform,pitch,drive",
+    [
+        ("pwm", 60, 1.0),  # C4 PWM pw=0.25
+        ("pwm", 99, 4.0),  # D#7 PWM pw=0.25 driven
+        ("saw", 60, 4.0),  # C4 driven saw
+    ],
+)
+def test_subtractive_dc_blocker_removes_pwm_and_driven_offset(
+    waveform: str,
+    pitch: int,
+    drive: float,
+) -> None:
+    tl = Timeline(bpm=120.0)
+    synth = SubtractiveSynth(
+        osc1_waveform=waveform,
+        osc1_level=1.0,
+        osc1_pw=0.25,
+        osc2_level=0.0,
+        sub_level=0.0,
+        cutoff=16000.0,
+        resonance=0.0,
+        filter_env_amount=0.0,
+        filter_keytrack=0.0,
+        drive=drive,
+        amp_attack=0.005,
+        amp_sustain=1.0,
+    )
+    buf = synth.render(
+        [NoteEvent(pitch=pitch, start_beat=0.0, duration_beats=2.0, velocity=110)],
+        timeline=tl,
+        duration_beats=2.0,
+    )
+    _assert_canonical_clean(buf, tl.beats_to_samples(2.0))
+    steady = buf.data[:, int(0.2 * SAMPLE_RATE) : int(0.9 * SAMPLE_RATE)]
+    dc_offset = float(np.max(np.abs(np.mean(steady, axis=1))))
+    assert dc_offset < 0.005, f"Steady-state DC offset {dc_offset:.5f} >= 0.005"
+
+
+@pytest.mark.parametrize("oversample", (1, 4))
+def test_subtractive_cutoff_sweep_has_no_block_boundary_zippering(oversample: int) -> None:
+    tl = Timeline(bpm=120.0)
+    synth = SubtractiveSynth(
+        osc1_waveform="saw",
+        osc1_level=1.0,
+        osc2_level=0.0,
+        sub_level=0.0,
+        cutoff=200.0,
+        resonance=0.75,
+        filter_env_amount=0.0,
+        filter_keytrack=0.0,
+        amp_attack=0.005,
+        amp_sustain=1.0,
+        oversample=oversample,
+    )
+    lane = AutomationLane.from_pairs([(0.0, 200.0), (2.0, 6000.0)])
+    buf = synth.render(
+        [NoteEvent(pitch=48, start_beat=0.0, duration_beats=2.0, velocity=110)],
+        timeline=tl,
+        duration_beats=2.0,
+        param_automation={"cutoff": lane},
+    )
+    _assert_canonical_clean(buf, tl.beats_to_samples(2.0))
+
+    mono = np.mean(buf.data, axis=0).astype(np.float64)
+    d2 = np.abs(np.diff(mono, n=2))
+    idx = np.arange(d2.size) + 1
+    block = Synth.AUTOMATION_BLOCK_SIZE
+    valid = (idx >= block) & (idx < mono.size - block)
+    near_boundary = valid & ((idx % block <= 2) | (idx % block >= block - 2))
+    interior = valid & (~near_boundary)
+    ratio = float(np.mean(d2[near_boundary]) / max(float(np.mean(d2[interior])), 1e-12))
+    assert ratio < 1.2, f"512-sample boundary zipper ratio {ratio:.3f}x >= 1.2x (oversample={oversample})"
+
+
+def test_subtractive_square_lfo_cutoff_modulation_click_free() -> None:
+    tl = Timeline(bpm=120.0)
+    notes = [NoteEvent(pitch=48, start_beat=0.0, duration_beats=2.0, velocity=110)]
+
+    ref_synth = SubtractiveSynth(
+        osc1_waveform="saw",
+        osc1_level=1.0,
+        osc2_level=0.0,
+        sub_level=0.0,
+        cutoff=4000.0,
+        resonance=0.6,
+        filter_env_amount=0.0,
+        filter_keytrack=0.0,
+        amp_attack=0.005,
+        amp_sustain=1.0,
+    )
+    lfo_synth = SubtractiveSynth(
+        osc1_waveform="saw",
+        osc1_level=1.0,
+        osc2_level=0.0,
+        sub_level=0.0,
+        cutoff=1000.0,
+        resonance=0.6,
+        filter_env_amount=0.0,
+        filter_keytrack=0.0,
+        lfo1_waveform="square",
+        lfo1_rate=4.0,
+        mod_routes=[SynthModRoute("lfo1", "cutoff", 0.5)],
+        amp_attack=0.005,
+        amp_sustain=1.0,
+    )
+
+    ref_buf = ref_synth.render(notes, timeline=tl, duration_beats=2.0)
+    lfo_buf = lfo_synth.render(notes, timeline=tl, duration_beats=2.0)
+    _assert_canonical_clean(lfo_buf, tl.beats_to_samples(2.0))
+
+    start_i = int(0.1 * SAMPLE_RATE)
+    end_i = int(0.9 * SAMPLE_RATE)
+    ref_seg = np.mean(ref_buf.data, axis=0)[start_i:end_i].astype(np.float64)
+    lfo_seg = np.mean(lfo_buf.data, axis=0)[start_i:end_i].astype(np.float64)
+
+    ref_max_slew = float(np.max(np.abs(np.diff(ref_seg))))
+    lfo_max_slew = float(np.max(np.abs(np.diff(lfo_seg))))
+    lfo_peak = float(np.max(np.abs(lfo_seg)))
+
+    assert lfo_max_slew < lfo_peak, f"Single-sample jump {lfo_max_slew:.4f} exceeds signal peak {lfo_peak:.4f}"
+    assert lfo_max_slew <= ref_max_slew * 1.35, (
+        f"Square LFO slew {lfo_max_slew:.4f} exceeds normal audio slew {ref_max_slew:.4f}"
+    )
+
