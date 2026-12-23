@@ -191,6 +191,190 @@ def test_granular_synth_windows_filter_automation_cc_pb_tuning() -> None:
     assert abs(_dominant_freq(tuned_out) - 440.0) < 20.0
 
 
+def test_granular_synth_pitch_shift_sfdr_and_harmonic_antialiasing() -> None:
+    tl = Timeline(bpm=120.0)
+    n_src = SAMPLE_RATE * 2
+    t = np.arange(n_src, dtype=np.float64) / float(SAMPLE_RATE)
+
+    # 3 kHz sine shifted by +5, +7, and +19 semitones achieves >= 90 dB SFDR
+    # on both the constant-pitch soxr VHQ path and the varying-pitch Kaiser sinc LUT path.
+    sine_3k = (0.5 * np.sin(2.0 * np.pi * 3000.0 * t)).astype(np.float32)
+    sine_buf = AudioBuffer(np.vstack([sine_3k, sine_3k]))
+
+    for semis in (5, 7, 19):
+        f_target = 3000.0 * (2.0 ** (semis / 12.0))
+        note = [NoteEvent(pitch=60 + semis, start_beat=0.0, duration_beats=2.0, velocity=127)]
+        gs = GranularSynth(
+            sine_buf,
+            grain_ms=500.0,
+            density=4.0,
+            attack_s=0.001,
+            decay_s=0.0,
+            sustain=1.0,
+            release_s=0.005,
+        )
+        for pbs in (
+            None,
+            [PitchBendEvent(beat=0.0, semitones=0.0), PitchBendEvent(beat=1.8, semitones=0.001)],
+        ):
+            out = gs.render(note, timeline=tl, duration_seconds=0.45, pitch_bends=pbs)
+            seg = out.data[0, 2000:20000]
+            spec = np.abs(np.fft.rfft(seg * np.hanning(seg.size)))
+            freqs = np.fft.rfftfreq(seg.size, d=1.0 / SAMPLE_RATE)
+            fund_mask = np.abs(freqs - f_target) < 150.0
+            fund_peak = float(np.max(spec[fund_mask]))
+            spur_peak = float(np.max(spec[~fund_mask & (freqs > 20.0)]))
+            sfdr_db = 20.0 * np.log10(fund_peak / max(spur_peak, 1e-15))
+            assert sfdr_db >= 90.0, f"Expected >= 90 dB SFDR at +{semis} st, got {sfdr_db:.2f} dB"
+
+    # 1.1 kHz bandlimited harmonic tone shifted by +7 and +12 semitones keeps folded aliasing < -80 dBc
+    harm = np.zeros(n_src, dtype=np.float64)
+    for k in range(1, 21):
+        harm += (1.0 / float(k)) * np.sin(2.0 * np.pi * 1100.0 * k * t)
+    harm = (0.4 * harm / np.max(np.abs(harm))).astype(np.float32)
+    harm_buf = AudioBuffer(np.vstack([harm, harm]))
+
+    for semis in (7, 12):
+        ratio = 2.0 ** (semis / 12.0)
+        f0 = 1100.0 * ratio
+        note = [NoteEvent(pitch=60 + semis, start_beat=0.0, duration_beats=2.0, velocity=127)]
+        gs_h = GranularSynth(
+            harm_buf,
+            grain_ms=500.0,
+            density=4.0,
+            attack_s=0.001,
+            decay_s=0.0,
+            sustain=1.0,
+            release_s=0.005,
+        )
+        for pbs in (
+            None,
+            [PitchBendEvent(beat=0.0, semitones=0.0), PitchBendEvent(beat=1.8, semitones=0.001)],
+        ):
+            out_h = gs_h.render(note, timeline=tl, duration_seconds=0.45, pitch_bends=pbs)
+            seg = out_h.data[0, 2000:20000]
+            spec = np.abs(np.fft.rfft(seg * np.hanning(seg.size)))
+            freqs = np.fft.rfftfreq(seg.size, d=1.0 / SAMPLE_RATE)
+            fund_peak = float(np.max(spec[np.abs(freqs - f0) < 100.0]))
+            non_harm = freqs > 50.0
+            for k in range(1, 30):
+                if k * f0 < SAMPLE_RATE * 0.5:
+                    non_harm &= np.abs(freqs - k * f0) > 100.0
+            alias_peak = float(np.max(spec[non_harm]))
+            alias_dbc = 20.0 * np.log10(max(alias_peak, 1e-15) / fund_peak)
+            assert alias_dbc < -80.0, f"Expected < -80 dBc aliasing at +{semis} st, got {alias_dbc:.2f} dBc"
+
+
+def test_granular_synth_ola_normalization_short_sample_and_oversampled_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tl = Timeline(bpm=120.0)
+    note = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=2.0, velocity=127)]
+
+    # Constant 0.5 signal with default grain_ms=65.0, density=18.0 across all 3 windows
+    const_buf = AudioBuffer(np.full((2, SAMPLE_RATE), 0.5, dtype=np.float32))
+    for wt in ("hann", "tukey", "gaussian"):
+        gs = GranularSynth(
+            const_buf,
+            window=wt,  # type: ignore[arg-type]
+            attack_s=0.001,
+            decay_s=0.0,
+            sustain=1.0,
+            release_s=0.005,
+        )
+        out = gs.render(note, timeline=tl, duration_seconds=1.0)
+        seg = out.data[0, round(0.1 * SAMPLE_RATE) : round(0.9 * SAMPLE_RATE)]
+        ripple_db = float(20.0 * np.log10(np.max(seg) / max(float(np.min(seg)), 1e-12)))
+        gain_err_db = float(abs(20.0 * np.log10(float(np.mean(seg)) / 0.5)))
+        assert ripple_db < 0.5, f"{wt} ripple {ripple_db:.3f} dB >= 0.5 dB"
+        assert gain_err_db < 0.5, f"{wt} gain error {gain_err_db:.3f} dB >= 0.5 dB"
+
+    # High overlap (100 ms, 80 Hz) stays at unity gain with no +3.01 dB overshoot
+    gs_hi = GranularSynth(
+        const_buf,
+        grain_ms=100.0,
+        density=80.0,
+        attack_s=0.001,
+        decay_s=0.0,
+        sustain=1.0,
+        release_s=0.005,
+    )
+    out_hi = gs_hi.render(note, timeline=tl, duration_seconds=1.0)
+    seg_hi = out_hi.data[0, round(0.15 * SAMPLE_RATE) : round(0.85 * SAMPLE_RATE)]
+    assert float(np.max(seg_hi)) < 0.53
+    assert abs(float(20.0 * np.log10(float(np.mean(seg_hi)) / 0.5))) < 0.5
+
+    # Short 512-sample 440 Hz sine shifted +12 st with grain_ms=65.0 keeps DC-to-RMS < 1%
+    t512 = np.arange(512, dtype=np.float64) / float(SAMPLE_RATE)
+    w512 = (0.5 * np.sin(2.0 * np.pi * 440.0 * t512)).astype(np.float32)
+    short_buf = AudioBuffer(np.vstack([w512, w512]))
+    gs_short = GranularSynth(
+        short_buf,
+        grain_ms=65.0,
+        attack_s=0.001,
+        decay_s=0.0,
+        sustain=1.0,
+        release_s=0.005,
+    )
+    out_short = gs_short.render(
+        [NoteEvent(pitch=72, start_beat=0.0, duration_beats=2.0, velocity=127)],
+        timeline=tl,
+        duration_seconds=1.0,
+    )
+    seg_s = out_short.data[0, round(0.1 * SAMPLE_RATE) : round(0.9 * SAMPLE_RATE)]
+    dc_to_rms = abs(float(np.mean(seg_s))) / float(np.sqrt(np.mean(seg_s**2)))
+    assert dc_to_rms < 0.01, f"Short-sample DC-to-RMS {dc_to_rms * 100:.2f}% >= 1%"
+
+    # Six simultaneous 3 kHz voices at full scale stay <= 1.0 peak with aliased odd harmonics < -70 dBc
+    t1 = np.arange(SAMPLE_RATE, dtype=np.float64) / float(SAMPLE_RATE)
+    w_full = np.sin(2.0 * np.pi * 3000.0 * t1).astype(np.float32)
+    buf_full = AudioBuffer(np.vstack([w_full, w_full]))
+    gs_poly = GranularSynth(
+        buf_full,
+        grain_ms=500.0,
+        density=4.0,
+        attack_s=0.001,
+        decay_s=0.0,
+        sustain=1.0,
+        release_s=0.005,
+    )
+    six_notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=2.0, velocity=127) for _ in range(6)]
+    out_poly = gs_poly.render(six_notes, timeline=tl, duration_seconds=0.45)
+    assert float(np.max(np.abs(out_poly.data))) <= 1.0 + 1e-6
+    seg_p = out_poly.data[0, 2000:20000]
+    spec = np.abs(np.fft.rfft(seg_p * np.hanning(seg_p.size)))
+    freqs = np.fft.rfftfreq(seg_p.size, d=1.0 / SAMPLE_RATE)
+    fund_3k = float(np.max(spec[np.abs(freqs - 3000.0) < 100.0]))
+    alias_mask = (
+        (freqs > 50.0)
+        & (np.abs(freqs - 3000.0) > 150.0)
+        & (np.abs(freqs - 9000.0) > 150.0)
+        & (np.abs(freqs - 15000.0) > 150.0)
+        & (np.abs(freqs - 21000.0) > 150.0)
+    )
+    alias_dbc = 20.0 * np.log10(max(float(np.max(spec[alias_mask])), 1e-15) / fund_3k)
+    assert alias_dbc < -70.0
+
+    # Low-level renders (peak <= 0.8) must bypass oversampled_process completely
+    import vibewhl.instruments.granular as granular_mod
+
+    def _fail_if_called(*args: object, **kwargs: object) -> np.ndarray:
+        raise AssertionError("oversampled_process should not be called when peak <= 0.8")
+
+    monkeypatch.setattr(granular_mod, "oversampled_process", _fail_if_called)
+    quiet_out = GranularSynth(const_buf, attack_s=0.001, decay_s=0.0, sustain=1.0, release_s=0.005).render(
+        note, timeline=tl, duration_seconds=0.25
+    )
+    assert float(np.max(np.abs(quiet_out.data))) <= 0.8
+
+    # Varying-pitch path determinism (pitch_jitter > 0)
+    gs_jit1 = GranularSynth(short_buf, grain_ms=65.0, pitch_jitter=0.5, spray=0.1, seed=99)
+    gs_jit2 = GranularSynth(short_buf, grain_ms=65.0, pitch_jitter=0.5, spray=0.1, seed=99)
+    j1 = gs_jit1.render(note, timeline=tl, duration_seconds=0.5)
+    j2 = gs_jit2.render(note, timeline=tl, duration_seconds=0.5)
+    assert np.array_equal(j1.data, j2.data)
+
+
 # ------------------------------------------------------------------ MultiZoneSampler & SampleInstrument
 
 
