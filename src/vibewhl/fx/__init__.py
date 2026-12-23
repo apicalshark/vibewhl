@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from vibewhl.fx.chain import (
         ALLOWED_PRESET_STAGES,
         FX_STAGE_REGISTRY,
+        SUPPORTED_FX_STAGES,
         FXChain,
         FXStage,
         FXStageDescriptor,
@@ -103,6 +104,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     'guitar_amp': 'vibewhl.fx.amp_cab',
     'ALLOWED_PRESET_STAGES': 'vibewhl.fx.chain',
     'FX_STAGE_REGISTRY': 'vibewhl.fx.chain',
+    'SUPPORTED_FX_STAGES': 'vibewhl.fx.chain',
     'FXStageDescriptor': 'vibewhl.fx.chain',
     'GOAL_KNOB_NAMES': 'vibewhl.fx.studio_chains',
     'register_fx_stage': 'vibewhl.fx.chain',
@@ -170,6 +172,7 @@ __all__ = [
     'FX_STAGE_REGISTRY',
     'GOAL_KNOB_NAMES',
     'MASTER_LOOKS',
+    'SUPPORTED_FX_STAGES',
     'FXChain',
     'FXStage',
     'FXStageDescriptor',
