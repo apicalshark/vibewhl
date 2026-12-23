@@ -314,7 +314,8 @@ def test_custom_instrument_without_tuning_renders_without_type_error(
         instrument=legacy,
         pattern=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0)],
     )
-    bundle = session.render(tmp_path / "out")
+    with pytest.warns(UserWarning, match=r"does not accept 'tuning'"):
+        bundle = session.render(tmp_path / "out")
     assert legacy.called is True
     assert bundle.mix.num_samples == session.total_samples
 

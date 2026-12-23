@@ -257,7 +257,8 @@ def test_save_m4a_true_peak_trim_and_bitrate_adaptive_cutoff(
     assert measure_true_peak_dbtp(tone) == pytest.approx(0.79, abs=0.05)
 
     out_320 = tmp_path / "tone_320k.m4a"
-    tone.save_m4a(out_320, bitrate="320k", max_peak_dbfs=-2.8)
+    with pytest.warns(UserWarning, match=r"save_m4a trimmed true peak"):
+        tone.save_m4a(out_320, bitrate="320k", max_peak_dbfs=-2.8)
     cmd_320, pcm_320 = captured[-1]
     assert "-cutoff" not in cmd_320
     assert "-aac_pns" in cmd_320
@@ -273,7 +274,8 @@ def test_save_m4a_true_peak_trim_and_bitrate_adaptive_cutoff(
     )
     assert isp_tone.peak_dbfs() < -2.8
     assert measure_true_peak_dbtp(isp_tone) > -2.8
-    isp_tone.save_m4a(tmp_path / "isp.m4a", bitrate="256k", max_peak_dbfs=-2.8)
+    with pytest.warns(UserWarning, match=r"save_m4a trimmed true peak"):
+        isp_tone.save_m4a(tmp_path / "isp.m4a", bitrate="256k", max_peak_dbfs=-2.8)
     cmd_256, pcm_256 = captured[-1]
     assert "-cutoff" not in cmd_256
     isp_piped = AudioBuffer.from_frames_channels(
@@ -557,15 +559,16 @@ def test_session_render_multi_export_preserves_fidelity_and_metadata(
     isp = _isp_buffer(seconds=1.0, sample_amp=0.85)
     isp_sess = Session(bpm=120.0, bars=0.5, title="ISP M4A")
     isp_sess.add_track("isp", isp)
-    m4a_bundle = isp_sess.render(
-        tmp_path / "m4a_meta",
-        bypass_mastering=True,
-        export_m4a=True,
-        m4a_codec="aac_at",
-        m4a_max_peak_dbfs=-1.0,
-        metadata={"title": "ISP Master"},
-        write_report=True,
-    )
+    with pytest.warns(UserWarning, match=r"save_m4a trimmed true peak"):
+        m4a_bundle = isp_sess.render(
+            tmp_path / "m4a_meta",
+            bypass_mastering=True,
+            export_m4a=True,
+            m4a_codec="aac_at",
+            m4a_max_peak_dbfs=-1.0,
+            metadata={"title": "ISP Master"},
+            write_report=True,
+        )
     assert m4a_bundle.mix_m4a_path is not None and m4a_bundle.mix_m4a_path.exists()
     cmd, pcm = captured_cmds[-1]
     assert cmd[cmd.index("-c:a") + 1] == "aac_at"

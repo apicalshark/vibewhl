@@ -365,24 +365,25 @@ def test_session_render_multi_export_per_config_overrides_and_inheritance(
     sess.add_track("tone", _sine_buffer(seconds=2.0, freq_hz=440.0, amplitude=amp))
 
     out_dir = tmp_path / "overrides"
-    bundle = sess.render(
-        out_dir,
-        bypass_mastering=True,
-        write_report=True,
-        clip_guard="limit",
-        dither_seed=42,
-        m4a_codec="aac_at",
-        m4a_max_peak_dbfs=-3.0,
-        exports=[
-            ExportConfig(format="wav", bit_depth=16, dither="noise_shaped"),
-            ExportConfig(
-                format="m4a",
-                sample_rate=44100,
-                quality="256k",
-                m4a_max_peak_dbfs=-1.5,
-            ),
-        ],
-    )
+    with pytest.warns(UserWarning, match=r"save_m4a trimmed true peak"):
+        bundle = sess.render(
+            out_dir,
+            bypass_mastering=True,
+            write_report=True,
+            clip_guard="limit",
+            dither_seed=42,
+            m4a_codec="aac_at",
+            m4a_max_peak_dbfs=-3.0,
+            exports=[
+                ExportConfig(format="wav", bit_depth=16, dither="noise_shaped"),
+                ExportConfig(
+                    format="m4a",
+                    sample_rate=44100,
+                    quality="256k",
+                    m4a_max_peak_dbfs=-1.5,
+                ),
+            ],
+        )
 
     # WAV inherited clip_guard="limit" and dither_seed=42 while overriding bit_depth & dither
     wav_path = bundle.exports["wav"]

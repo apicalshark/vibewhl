@@ -154,7 +154,8 @@ def test_freeze_track_hash_invalidation_on_clip_bpm_and_instrument_change(
     assert inst.render_calls == 3
     session.bpm = 140.0
     assert session._compute_track_freeze_hash(track, include_fx=True) != h2
-    session.render(tmp_path / "after_bpm", bypass_mastering=True)
+    with pytest.warns(UserWarning, match=r"out of sync.*refreshing frozen buffer"):
+        session.render(tmp_path / "after_bpm", bypass_mastering=True)
     assert inst.render_calls == 4
 
     # 3) Clip change invalidates freeze
@@ -349,13 +350,22 @@ def test_vca_group_static_and_automated_preserves_wet_dry_ratio(tmp_path: Path) 
         return s
 
     base = _build_session(0.0).render(
-        tmp_path / "base", bypass_mastering=True, save_bus_stems=True
+        tmp_path / "base",
+        bypass_mastering=True,
+        save_bus_stems=True,
+        mix_subtype="FLOAT",
     )
     static_down = _build_session(-12.0).render(
-        tmp_path / "static_down", bypass_mastering=True, save_bus_stems=True
+        tmp_path / "static_down",
+        bypass_mastering=True,
+        save_bus_stems=True,
+        mix_subtype="FLOAT",
     )
     auto_down = _build_session(-12.0, use_automation=True).render(
-        tmp_path / "auto_down", bypass_mastering=True, save_bus_stems=True
+        tmp_path / "auto_down",
+        bypass_mastering=True,
+        save_bus_stems=True,
+        mix_subtype="FLOAT",
     )
 
     for label, pulled in (("static", static_down), ("automated", auto_down)):
@@ -488,7 +498,12 @@ def test_send_pan_none_preserves_existing_behavior_and_send_pan_modulation(
             SendRoute(target="pre_aux", gain_db=0.0, pre_fader=True, pan=None),
         ],
     )
-    res = s.render(tmp_path / "pan_none", bypass_mastering=True, save_bus_stems=True)
+    res = s.render(
+        tmp_path / "pan_none",
+        bypass_mastering=True,
+        save_bus_stems=True,
+        mix_subtype="FLOAT",
+    )
     assert _rms_db(res.bus_stems["post_aux"].data[0]) > -10.0
     assert _rms_db(res.bus_stems["post_aux"].data[1]) < -100.0
     assert _rms_db(res.bus_stems["pre_aux"].data[0]) == pytest.approx(
@@ -513,7 +528,12 @@ def test_send_pan_none_preserves_existing_behavior_and_send_pan_modulation(
         ),
         mode="replace",
     )
-    mod_res = s.render(tmp_path / "pan_mod", bypass_mastering=True, save_bus_stems=True)
+    mod_res = s.render(
+        tmp_path / "pan_mod",
+        bypass_mastering=True,
+        save_bus_stems=True,
+        mix_subtype="FLOAT",
+    )
     assert _rms_db(mod_res.bus_stems["post_aux"].data[0]) < -100.0
     assert _rms_db(mod_res.bus_stems["post_aux"].data[1]) > -10.0
 

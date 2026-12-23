@@ -221,12 +221,12 @@ def test_fxchain_remove_reorder_bypass_and_modulation_sync() -> None:
     chain.modulate_param("peak_eq", "gain_db", lfo_a, depth=2.0, timeline=tl)
     chain.modulate_param("distortion", "drive_db", lfo_b, depth=4.0, timeline=tl)
 
-    # Bypass stage fluent return & no phantom stages
-    ret = chain.bypass_stage("distortion")
+    # Enable/disable stage fluent return & no phantom stages
+    ret = chain.set_enabled("distortion", False)
     assert ret is chain
     assert len(chain) == 4
     assert chain.get_stage("distortion").enabled is False
-    chain.bypass_stage("distortion", False)
+    chain.set_enabled("distortion", True)
     assert chain.get_stage("distortion").enabled is True
     assert len(chain) == 4
 
@@ -242,7 +242,7 @@ def test_fxchain_remove_reorder_bypass_and_modulation_sync() -> None:
     assert mod_map == {(0, "gain_db"), (1, "gain_db"), (2, "drive_db")}
 
     # Reorder backward: move peak_eq (1) -> 0: [peak_eq(0), gain(1), distortion(2)]
-    ret = chain.reorder_stage("peak_eq", 0)
+    ret = chain.move_stage("peak_eq", 0)
     assert ret is chain
     assert [st.name for st in chain.stages] == ["peak_eq", "gain", "distortion"]
     mod_map = {(_stage_idx(m), m["param"]) for m in chain._param_modulations}
@@ -252,7 +252,7 @@ def test_fxchain_remove_reorder_bypass_and_modulation_sync() -> None:
     assert depths_by_stage == {0: 2.0, 1: 3.0, 2: 4.0}
 
     # Reorder forward with negative index: move peak_eq (0) -> -1 (index 2): [gain(0), distortion(1), peak_eq(2)]
-    chain.reorder_stage(0, -1)
+    chain.move_stage(0, -1)
     assert [st.name for st in chain.stages] == ["gain", "distortion", "peak_eq"]
     depths_by_stage = {_stage_idx(m): m["depth"] for m in chain._param_modulations}
     assert depths_by_stage == {0: 3.0, 1: 4.0, 2: 2.0}
@@ -263,16 +263,16 @@ def test_fxchain_remove_reorder_bypass_and_modulation_sync() -> None:
     out = chain.process(dry, timeline=tl)
     assert out.shape == dry.shape and np.all(np.isfinite(out.data))
 
-    # Bypassing all stages produces dry signal
+    # Disabling all stages produces dry signal
     for i in range(len(chain)):
-        chain.bypass_stage(i, True)
+        chain.set_enabled(i, False)
     assert np.array_equal(chain.process(dry, timeline=tl).data, dry.data)
 
     # Error handling for out-of-range reorder index
     with pytest.raises(IndexError):
-        chain.reorder_stage(0, 99)
+        chain.move_stage(0, 99)
     with pytest.raises(IndexError):
-        chain.reorder_stage(0, -99)
+        chain.move_stage(0, -99)
 
 
 def test_shimmer_reverb_honors_rt60_down_to_floor_and_warns_below() -> None:

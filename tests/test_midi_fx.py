@@ -72,7 +72,8 @@ class _RecordingInstrument:
 
 def test_public_exports_and_studio_deduplication() -> None:
     assert hasattr(vibewhl.core, "MidiFXChain")
-    assert hasattr(vibewhl.fx, "MidiFXChain")
+    with pytest.warns(DeprecationWarning, match=r"vibewhl\.core"):
+        assert hasattr(vibewhl.fx, "MidiFXChain")
     with pytest.warns(DeprecationWarning, match=r"vibewhl\.core"):
         assert hasattr(vibewhl, "MidiFXChain")
     with pytest.warns(DeprecationWarning, match=r"vibewhl\.core"):

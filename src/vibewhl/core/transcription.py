@@ -396,7 +396,28 @@ def _transcribe_harmony(
     if harm_rms <= _SILENCE_RMS:
         return []
 
-    chroma = librosa.feature.chroma_cqt(y=y_harm, sr=sample_rate, hop_length=hop_length)
+    # Choose fmin/n_octaves so CQT octave decimation stays >= 1024 samples
+    # without emitting librosa's "n_fft=1024 is too large" UserWarning.
+    c1_hz = float(librosa.note_to_hz("C1"))
+    fmin_hz = c1_hz
+    n_octaves = 7
+    min_cqt_samples = 1024
+    while n_octaves > 2 and (y_harm.size >> n_octaves) < min_cqt_samples:
+        fmin_hz *= 2.0
+        n_octaves -= 1
+    if (y_harm.size >> n_octaves) < min_cqt_samples:
+        n_fft = min(2048, 1 << (y_harm.size.bit_length() - 1))
+        chroma = librosa.feature.chroma_stft(
+            y=y_harm, sr=sample_rate, n_fft=max(256, n_fft), hop_length=hop_length
+        )
+    else:
+        chroma = librosa.feature.chroma_cqt(
+            y=y_harm,
+            sr=sample_rate,
+            hop_length=hop_length,
+            fmin=fmin_hz,
+            n_octaves=n_octaves,
+        )
     n_frames = chroma.shape[1]
     if n_frames == 0:
         return []

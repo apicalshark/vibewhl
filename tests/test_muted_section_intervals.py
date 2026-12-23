@@ -237,7 +237,9 @@ def test_spanning_clips_resume_cleanly_after_muted_middle_section(
         ],
     )
 
-    bundle = session.render(tmp_path / "resume", bypass_mastering=True)
+    bundle = session.render(
+        tmp_path / "resume", bypass_mastering=True, mix_subtype="FLOAT"
+    )
     dc_stem = bundle.stems["dc"]
     warped_stem = bundle.stems["warped"]
     lead_stem = bundle.stems["lead"]
@@ -493,7 +495,9 @@ def test_note_gate_and_automation_clips_respect_muted_intervals(tmp_path: Path) 
         trigger="keys",
     )
 
-    bundle = session.render(tmp_path / "auto", bypass_mastering=True)
+    bundle = session.render(
+        tmp_path / "auto", bypass_mastering=True, mix_subtype="FLOAT"
+    )
     # Inside muted section B [8, 16), neither the universal nor legacy AutomationClip attenuates the track audio
     for name in ("tone", "legacy_tone"):
         stem = bundle.stems[name]

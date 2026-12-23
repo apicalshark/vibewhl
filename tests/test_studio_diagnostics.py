@@ -223,6 +223,7 @@ def test_session_render_stem_diagnostics_and_masking(tmp_path: Path) -> None:
         target_lufs=-14.0,
         write_report=True,
         write_stem_diagnostics=True,
+        stem_subtype="FLOAT",
     )
 
     assert bundle.report is not None

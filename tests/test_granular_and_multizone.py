@@ -785,6 +785,7 @@ def test_drum_kit_live_pads_render_stems_and_session_integration(
         target_lufs=-14.0,
         ceiling_dbtp=-1.0,
         save_bus_stems=True,
+        stem_subtype="FLOAT",
     )
     assert bundle.mix_path.exists()
     assert "kick" in bundle.bus_stems

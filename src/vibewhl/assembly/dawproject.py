@@ -2111,7 +2111,8 @@ def export_dawproject(
                 report.add_converted(f"sidecar:{_VIBEWHL_SIDECAR_PATH}")
             for arc_path, buf in audio_entries:
                 local_wav = tmp_root / Path(arc_path).name
-                buf.save_wav(local_wav)
+                subtype = "FLOAT" if buf.peak_dbfs() > 0.0 else "PCM_24"
+                buf.save_wav(local_wav, subtype=subtype)
                 zf.write(local_wav, arcname=arc_path)
 
     return report

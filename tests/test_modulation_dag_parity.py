@@ -215,7 +215,9 @@ def test_adsr_retriggers_from_pattern_clip_notes_without_manual_gates(
         assert float(np.max(gain_curve[s_peak - 32 : s_peak + 32])) > 5.4
         assert float(gain_curve[s_sus]) < 2.2
 
-    bundle = sess.render(tmp_path / "adsr_pattern", target_lufs=-14.0)
+    bundle = sess.render(
+        tmp_path / "adsr_pattern", target_lufs=-14.0, stem_subtype="FLOAT"
+    )
     assert np.all(np.isfinite(bundle.mix.data))
 
 

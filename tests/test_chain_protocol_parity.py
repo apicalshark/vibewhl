@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 
 import pytest
@@ -107,7 +108,13 @@ def test_shared_stage_crud_aliases_iteration_and_inspect(
         assert isinstance(entry["params"], dict)
 
     # bypass_stage and backward-compatible bypass() alias
-    assert chain.bypass_stage(0, True) is chain
+    deprec_ctx = (
+        pytest.warns(DeprecationWarning)
+        if stage_cls is FXStage
+        else contextlib.nullcontext()
+    )
+    with deprec_ctx:
+        assert chain.bypass_stage(0, True) is chain
     assert chain.get_stage(0).enabled is False
     assert chain.bypass(0, False) is chain
     assert chain.get_stage(0).enabled is True
@@ -118,7 +125,13 @@ def test_shared_stage_crud_aliases_iteration_and_inspect(
 
     # reorder_stage, reorder, and move_stage
     names_before = [st.name for st in chain]
-    assert chain.reorder_stage(0, 2) is chain
+    reorder_ctx = (
+        pytest.warns(DeprecationWarning)
+        if stage_cls is FXStage
+        else contextlib.nullcontext()
+    )
+    with reorder_ctx:
+        assert chain.reorder_stage(0, 2) is chain
     assert [st.name for st in chain] == [
         names_before[1],
         names_before[2],
