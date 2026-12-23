@@ -223,6 +223,9 @@ def test_cli_error_dataclass_serialization() -> None:
         "message": "Unknown genre 'polka'.",
         "hint": "Run 'vibewhl genres'.",
         "valid_values": ["lofi", "synthwave"],
+        "exception_type": None,
+        "file": None,
+        "line": None,
     }
     assert ": " not in err.to_json()
     assert (
@@ -241,5 +244,8 @@ def test_cli_error_dataclass_serialization() -> None:
         "message": "Boom.",
         "hint": "",
         "valid_values": None,
+        "exception_type": None,
+        "file": None,
+        "line": None,
     }
     assert minimal.to_plain_text() == "Error [RUNTIME_ERROR]: Boom."

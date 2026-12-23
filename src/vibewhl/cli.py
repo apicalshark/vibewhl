@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
+import io
 import json
 import os
 import platform
@@ -11,7 +13,9 @@ import runpy
 import shutil
 import sys
 import tempfile
+import traceback
 import zipfile
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, is_dataclass
 from enum import IntEnum
 from pathlib import Path
@@ -24,6 +28,7 @@ from typer.core import TyperGroup
 if TYPE_CHECKING:
     from vibewhl.core.buffer import AudioBuffer
 
+from vibewhl.assembly.catalog import CATALOG_EFFECT_KINDS
 from vibewhl.assets import (
     DEFAULT_SOUNDFONT,
     STUDIO_STARTER_PACK,
@@ -38,7 +43,6 @@ from vibewhl.assets import (
     plan_assets,
     summarize_asset_plan,
 )
-from vibewhl.assembly.catalog import CATALOG_EFFECT_KINDS
 from vibewhl.instruments.genres import (
     GENRE_PALETTES,
     ensure_genre_banks,
@@ -50,6 +54,7 @@ __all__ = [
     "CLIError",
     "CLIExitCode",
     "CLIInvalidArgumentError",
+    "CLIScriptError",
     "app",
 ]
 
@@ -79,6 +84,9 @@ class CLIError:
     message: str
     hint: str = ""
     valid_values: list[str] | None = None
+    exception_type: str | None = None
+    file: str | None = None
+    line: int | None = None
 
     def to_json(self) -> str:
         """Serialize the error envelope to a compact JSON string."""
@@ -87,6 +95,9 @@ class CLIError:
     def to_plain_text(self) -> str:
         """Format the error as a concise single-line summary for stderr."""
         parts = [f"Error [{self.error_code}]: {self.message}"]
+        if self.file:
+            loc = f"{self.file}:{self.line}" if self.line is not None else self.file
+            parts.append(f"Location: {loc}")
         if self.valid_values and "Available:" not in self.message:
             parts.append(f"Valid values: {', '.join(self.valid_values)}")
         if self.hint:
@@ -109,6 +120,24 @@ class CLIInvalidArgumentError(ValueError):
         self.valid_values = valid_values
 
 
+class CLIScriptError(Exception):
+    """Wraps an exception raised while executing a user song script in ``render``."""
+
+    def __init__(
+        self,
+        original: BaseException,
+        *,
+        script_path: Path,
+        file: str | None = None,
+        line: int | None = None,
+    ) -> None:
+        super().__init__(str(original) or original.__class__.__name__)
+        self.original = original
+        self.script_path = script_path
+        self.file = file
+        self.line = line
+
+
 @dataclass
 class _CLIState:
     json_out: bool = False
@@ -122,6 +151,7 @@ _CAUGHT_CLI_EXCEPTIONS: tuple[type[BaseException], ...] = (
     KeyError,
     OSError,
     RuntimeError,
+    CLIScriptError,
 )
 
 
@@ -182,8 +212,162 @@ def _enable_json_if_requested(ctx: typer.Context | None, local_json: bool) -> bo
     return state.json_out
 
 
+def _extract_script_location(
+    exc: BaseException,
+    script_path: Path,
+) -> tuple[str | None, int | None]:
+    """Extract the most relevant (file, line) for an exception raised by a user script."""
+    if isinstance(exc, SyntaxError):
+        err_file = exc.filename or str(script_path)
+        return err_file, exc.lineno
+
+    tb = exc.__traceback__
+    if tb is None:
+        return str(script_path), None
+
+    frames = traceback.extract_tb(tb)
+    if not frames:
+        return str(script_path), None
+
+    script_resolved = str(script_path.resolve())
+    for frame in reversed(frames):
+        try:
+            frame_resolved = str(Path(frame.filename).resolve())
+        except OSError:
+            frame_resolved = frame.filename
+        if frame_resolved == script_resolved:
+            return frame.filename, frame.lineno
+
+    last = frames[-1]
+    return last.filename, last.lineno
+
+
+def _map_script_error_to_cli_error(exc: CLIScriptError) -> tuple[CLIError, CLIExitCode]:
+    """Translate a wrapped user-script exception into a structured CLIError."""
+    orig = exc.original
+    exc_type = orig.__class__.__name__
+    err_file = exc.file or str(exc.script_path)
+    err_line = exc.line
+    loc_suffix = f" at line {err_line}" if err_line is not None else ""
+
+    if isinstance(orig, SyntaxError):
+        detail = _single_line(orig.msg or str(orig) or "invalid syntax")
+        return (
+            CLIError(
+                error_code="SCRIPT_SYNTAX_ERROR",
+                category="runtime_error",
+                message=f"SyntaxError: {detail}",
+                hint=f"Fix the Python syntax error in {err_file}{loc_suffix}.",
+                exception_type=exc_type,
+                file=err_file,
+                line=err_line,
+            ),
+            CLIExitCode.RUNTIME_ERROR,
+        )
+
+    if isinstance(orig, NameError):
+        detail = _single_line(str(orig) or "undefined name")
+        return (
+            CLIError(
+                error_code="SCRIPT_ERROR",
+                category="runtime_error",
+                message=f"NameError: {detail}",
+                hint=(
+                    f"Check for undefined symbols or missing imports in {err_file}{loc_suffix}."
+                ),
+                exception_type=exc_type,
+                file=err_file,
+                line=err_line,
+            ),
+            CLIExitCode.RUNTIME_ERROR,
+        )
+
+    if isinstance(orig, ImportError):
+        detail = _single_line(str(orig) or "import failed")
+        return (
+            CLIError(
+                error_code="SCRIPT_ERROR",
+                category="runtime_error",
+                message=f"{exc_type}: {detail}",
+                hint=(
+                    f"Verify the imported module or symbol in {err_file}{loc_suffix} is installed and spelled correctly."
+                ),
+                exception_type=exc_type,
+                file=err_file,
+                line=err_line,
+            ),
+            CLIExitCode.RUNTIME_ERROR,
+        )
+
+    if isinstance(orig, TypeError):
+        detail = _single_line(str(orig) or "type error")
+        return (
+            CLIError(
+                error_code="SCRIPT_ERROR",
+                category="runtime_error",
+                message=f"TypeError: {detail}",
+                hint=(
+                    f"Check function arguments and types in {err_file}{loc_suffix} "
+                    "(run 'vibewhl catalog' to inspect instrument and effect signatures)."
+                ),
+                exception_type=exc_type,
+                file=err_file,
+                line=err_line,
+            ),
+            CLIExitCode.RUNTIME_ERROR,
+        )
+
+    if isinstance(orig, AttributeError):
+        detail = _single_line(str(orig) or "attribute error")
+        return (
+            CLIError(
+                error_code="SCRIPT_ERROR",
+                category="runtime_error",
+                message=f"AttributeError: {detail}",
+                hint=f"Check object attribute and method names in {err_file}{loc_suffix}.",
+                exception_type=exc_type,
+                file=err_file,
+                line=err_line,
+            ),
+            CLIExitCode.RUNTIME_ERROR,
+        )
+
+    if isinstance(orig, (FileNotFoundError, ValueError, KeyError, OSError)):
+        base_err, exit_code = _map_exception_to_cli_error(orig)
+        return (
+            base_err.model_copy(
+                update={
+                    "exception_type": exc_type,
+                    "file": err_file,
+                    "line": err_line,
+                }
+            ),
+            exit_code,
+        )
+
+    detail = _single_line(str(orig) or exc_type)
+    return (
+        CLIError(
+            error_code="SCRIPT_ERROR",
+            category="runtime_error",
+            message=f"{exc_type}: {detail}",
+            hint=(
+                f"Inspect {err_file}{loc_suffix}, or re-run with --debug or "
+                "VIBEWHL_DEBUG=1 for a full Python traceback."
+            ),
+            exception_type=exc_type,
+            file=err_file,
+            line=err_line,
+        ),
+        CLIExitCode.RUNTIME_ERROR,
+    )
+
+
 def _map_exception_to_cli_error(exc: Exception) -> tuple[CLIError, CLIExitCode]:
     """Translate a caught domain or I/O exception into a CLIError and semantic exit code."""
+    if isinstance(exc, CLIScriptError):
+        return _map_script_error_to_cli_error(exc)
+
     if isinstance(exc, FileNotFoundError):
         raw = str(exc) or getattr(exc, "filename", "") or "File not found."
         return (
@@ -333,6 +517,8 @@ class VibewhlGroup(TyperGroup):
                 raise
             state = ctx.obj if isinstance(ctx.obj, _CLIState) else _CLIState()
             if state.debug or _env_debug_enabled():
+                if isinstance(exc, CLIScriptError):
+                    raise exc.original
                 raise
             cli_error, exit_code = _map_exception_to_cli_error(exc)
             if state.json_out:
@@ -407,15 +593,15 @@ def _save_default_preview(buf: AudioBuffer, sound_id: str) -> Path:
         raise
 
 
-def _execute_preview(
+def _run_preview(
     sound_id: str,
     *,
     out: Path | None = None,
     play: bool = False,
     duration: float | None = None,
     note: str = "C4",
-    use_json: bool = False,
-) -> None:
+) -> tuple[dict[str, Any], str]:
+    """Render and optionally play/save a sound preview, returning (json_payload, plain_text)."""
     from vibewhl.cli_preview import render_preview
 
     result = render_preview(sound_id, duration=duration, note=note)
@@ -435,69 +621,7 @@ def _execute_preview(
         try:
             pb_res = play_audio(buf, wav_path=saved_path)
         except KeyboardInterrupt:
-            if use_json:
-                _emit_json(
-                    {
-                        "sound_id": result.sound_id,
-                        "kind": result.kind,
-                        "duration_seconds": buf.duration_seconds,
-                        "sample_rate": buf.sample_rate,
-                        "peak_dbfs": buf.peak_dbfs(),
-                        "played": False,
-                        "interrupted": True,
-                        "path": str(saved_path) if saved_path is not None else None,
-                    }
-                )
-            else:
-                typer.echo(f"{info}\nPlayback interrupted.")
-            return
-
-        if pb_res.interrupted:
-            if use_json:
-                _emit_json(
-                    {
-                        "sound_id": result.sound_id,
-                        "kind": result.kind,
-                        "duration_seconds": buf.duration_seconds,
-                        "sample_rate": buf.sample_rate,
-                        "peak_dbfs": buf.peak_dbfs(),
-                        "played": False,
-                        "interrupted": True,
-                        "backend": pb_res.backend,
-                        "path": str(saved_path) if saved_path is not None else None,
-                    }
-                )
-            else:
-                typer.echo(f"{info}\nPlayback interrupted ({pb_res.backend}).")
-            return
-
-        if pb_res.played:
-            if use_json:
-                _emit_json(
-                    {
-                        "sound_id": result.sound_id,
-                        "kind": result.kind,
-                        "duration_seconds": buf.duration_seconds,
-                        "sample_rate": buf.sample_rate,
-                        "peak_dbfs": buf.peak_dbfs(),
-                        "played": True,
-                        "backend": pb_res.backend,
-                        "path": str(saved_path) if saved_path is not None else None,
-                    }
-                )
-            else:
-                msg = f"{info} — played via {pb_res.backend}"
-                if saved_path is not None:
-                    msg += f" (saved: {saved_path})"
-                typer.echo(msg)
-            return
-
-        fallback_path = (
-            saved_path if saved_path is not None else _save_default_preview(buf, result.sound_id)
-        )
-        reason = pb_res.error or "no local audio playback backend available"
-        if use_json:
-            _emit_json(
+            return (
                 {
                     "sound_id": result.sound_id,
                     "kind": result.kind,
@@ -505,17 +629,51 @@ def _execute_preview(
                     "sample_rate": buf.sample_rate,
                     "peak_dbfs": buf.peak_dbfs(),
                     "played": False,
-                    "error": reason,
-                    "path": str(fallback_path),
-                }
+                    "interrupted": True,
+                    "path": str(saved_path) if saved_path is not None else None,
+                },
+                f"{info}\nPlayback interrupted.",
             )
-        else:
-            typer.echo(f"{info}\nPlayback unavailable ({reason}); wrote WAV preview to: {fallback_path}")
-        return
 
-    target = saved_path if saved_path is not None else _save_default_preview(buf, result.sound_id)
-    if use_json:
-        _emit_json(
+        if pb_res.interrupted:
+            return (
+                {
+                    "sound_id": result.sound_id,
+                    "kind": result.kind,
+                    "duration_seconds": buf.duration_seconds,
+                    "sample_rate": buf.sample_rate,
+                    "peak_dbfs": buf.peak_dbfs(),
+                    "played": False,
+                    "interrupted": True,
+                    "backend": pb_res.backend,
+                    "path": str(saved_path) if saved_path is not None else None,
+                },
+                f"{info}\nPlayback interrupted ({pb_res.backend}).",
+            )
+
+        if pb_res.played:
+            msg = f"{info} — played via {pb_res.backend}"
+            if saved_path is not None:
+                msg += f" (saved: {saved_path})"
+            return (
+                {
+                    "sound_id": result.sound_id,
+                    "kind": result.kind,
+                    "duration_seconds": buf.duration_seconds,
+                    "sample_rate": buf.sample_rate,
+                    "peak_dbfs": buf.peak_dbfs(),
+                    "played": True,
+                    "backend": pb_res.backend,
+                    "path": str(saved_path) if saved_path is not None else None,
+                },
+                msg,
+            )
+
+        fallback_path = (
+            saved_path if saved_path is not None else _save_default_preview(buf, result.sound_id)
+        )
+        reason = pb_res.error or "no local audio playback backend available"
+        return (
             {
                 "sound_id": result.sound_id,
                 "kind": result.kind,
@@ -523,11 +681,41 @@ def _execute_preview(
                 "sample_rate": buf.sample_rate,
                 "peak_dbfs": buf.peak_dbfs(),
                 "played": False,
-                "path": str(target),
-            }
+                "error": reason,
+                "path": str(fallback_path),
+            },
+            f"{info}\nPlayback unavailable ({reason}); wrote WAV preview to: {fallback_path}",
         )
+
+    target = saved_path if saved_path is not None else _save_default_preview(buf, result.sound_id)
+    return (
+        {
+            "sound_id": result.sound_id,
+            "kind": result.kind,
+            "duration_seconds": buf.duration_seconds,
+            "sample_rate": buf.sample_rate,
+            "peak_dbfs": buf.peak_dbfs(),
+            "played": False,
+            "path": str(target),
+        },
+        f"{info}\nSaved WAV preview: {target}",
+    )
+
+
+def _execute_preview(
+    sound_id: str,
+    *,
+    out: Path | None = None,
+    play: bool = False,
+    duration: float | None = None,
+    note: str = "C4",
+    use_json: bool = False,
+) -> None:
+    payload, text = _run_preview(sound_id, out=out, play=play, duration=duration, note=note)
+    if use_json:
+        _emit_json(payload)
     else:
-        typer.echo(f"{info}\nSaved WAV preview: {target}")
+        typer.echo(text)
 
 
 @app.callback()
@@ -857,50 +1045,197 @@ def init(
     typer.echo(f"Next step: vibewhl render {script_path}")
 
 
+class _DryRunComplete(Exception):
+    """Internal control-flow sentinel raised after Session.render(dry_run=True) completes."""
+
+
+def _parse_bars_option(raw: str) -> tuple[float, float]:
+    """Parse a ``--bars`` range string such as ``0:4``, ``1-4``, or ``0,4``."""
+    text = raw.strip()
+    parts = re.split(r"[:,\-]", text)
+    if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+        raise CLIInvalidArgumentError(
+            f"Invalid --bars range '{raw}'. Expected 'start:end' or 'start-end' (e.g. '0:4' or '1-4').",
+            hint="Pass two non-negative numbers with end > start, e.g. --bars 0:4 or --bars 1-4.",
+        )
+    try:
+        start = float(parts[0].strip())
+        end = float(parts[1].strip())
+    except ValueError as exc:
+        raise CLIInvalidArgumentError(
+            f"Invalid --bars range '{raw}': bar values must be numeric.",
+            hint="Pass two non-negative numbers with end > start, e.g. --bars 0:4 or --bars 1-4.",
+        ) from exc
+    if start < 0.0:
+        raise CLIInvalidArgumentError(
+            f"Invalid --bars range '{raw}': start bar must be >= 0 (got {start}).",
+            hint="Use a non-negative start bar, e.g. --bars 0:4.",
+        )
+    if end <= start:
+        raise CLIInvalidArgumentError(
+            f"Invalid --bars range '{raw}': end bar must be greater than start bar (got {start} to {end}).",
+            hint="Ensure the end bar is greater than the start bar, e.g. --bars 0:4.",
+        )
+    return (start, end)
+
+
+def _parse_tracks_option(raw: str) -> list[str]:
+    """Parse a comma-separated ``--tracks`` option into a non-empty list of track names."""
+    tracks = [item.strip() for item in raw.split(",") if item.strip()]
+    if not tracks:
+        raise CLIInvalidArgumentError(
+            f"Invalid --tracks value '{raw}': expected at least one track name.",
+            hint="Pass a comma-separated list of track names, e.g. --tracks drums,bass.",
+        )
+    return tracks
+
+
+def _discover_session_from_namespace(ns: Mapping[str, Any]) -> Any | None:
+    """Discover a Session from a script namespace via `session`, `build_session()`, `create_session()`, or values."""
+    from vibewhl.assembly.session import Session
+
+    for attr in ("session", "build_session", "create_session"):
+        obj = ns.get(attr)
+        if isinstance(obj, Session):
+            return obj
+        if callable(obj):
+            result = obj()
+            if isinstance(result, Session):
+                return result
+    return next((v for v in ns.values() if isinstance(v, Session)), None)
+
+
 @app.command()
 def render(
     ctx: typer.Context,
     script: Annotated[Path, typer.Argument(help="Path to a Python song script to execute and render.")],
-    out: Annotated[Path | None, typer.Option("-o", "--out", help="Output directory or file path (.wav or .m4a).")] = None,
-    fmt: Annotated[str | None, typer.Option("--format", help="Output format: wav or m4a.")] = None,
+    out: Annotated[
+        Path | None,
+        typer.Option("-o", "--out", help="Output directory or file path (.wav, .flac, .mp3, .ogg, .aiff, or .m4a)."),
+    ] = None,
+    fmt: Annotated[
+        str | None,
+        typer.Option("--format", help="Output format: wav, flac, mp3, ogg, aiff, or m4a."),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Validate session without rendering audio or writing output files."),
+    ] = False,
+    bars: Annotated[
+        str | None,
+        typer.Option("--bars", help="Bar range to render (e.g. '0:4' or '1-4')."),
+    ] = None,
+    tracks: Annotated[
+        str | None,
+        typer.Option("--tracks", help="Comma-separated track names to render (e.g. 'drums,bass')."),
+    ] = None,
     json_out: Annotated[bool, typer.Option("--json", help="Print structured JSON output.")] = False,
 ) -> None:
     """Execute a vibewhl song script and report rendered audio outputs."""
-    from vibewhl.assembly.session import RenderBundle, Session
+    from vibewhl.assembly.session import RenderBundle, Session, ValidationReport
     from vibewhl.core.buffer import AudioBuffer
+    from vibewhl.core.export import _EXTENSION_TO_FORMAT, ExportFormat, export_buffer
 
     use_json = _enable_json_if_requested(ctx, json_out)
+    state = _get_cli_state(ctx)
+    debug_active = state.debug or _env_debug_enabled()
+
     if not script.exists() or not script.is_file():
         raise FileNotFoundError(f"Script not found: {script}")
 
+    valid_formats = [f.value for f in ExportFormat]
     out_suffix = out.suffix.lower() if out is not None else ""
-    out_is_file = out is not None and out_suffix in (".wav", ".m4a")
-    explicit_fmt = fmt.strip().lower().lstrip(".") if fmt is not None else None
-    if explicit_fmt is not None and explicit_fmt not in ("wav", "m4a"):
-        raise CLIInvalidArgumentError(
-            f"Unsupported format '{fmt}'.",
-            hint="Choose one of the supported output formats and retry.",
-            valid_values=["wav", "m4a"],
-        )
+    out_is_file = out is not None and out_suffix in _EXTENSION_TO_FORMAT
+
+    explicit_fmt: ExportFormat | None = None
+    if fmt is not None:
+        try:
+            explicit_fmt = ExportFormat.parse(fmt)
+        except (ValueError, TypeError) as exc:
+            raise CLIInvalidArgumentError(
+                f"Unsupported format '{fmt}'.",
+                hint="Choose one of the supported output formats and retry.",
+                valid_values=valid_formats,
+            ) from exc
+
     if out_is_file:
-        ext_fmt = out_suffix.lstrip(".")
+        assert out is not None
+        ext_fmt = ExportFormat.from_path(out)
         if explicit_fmt is not None and explicit_fmt != ext_fmt:
             raise CLIInvalidArgumentError(
-                f"Conflicting --format '{explicit_fmt}' and output file extension '{out_suffix}'.",
+                f"Conflicting --format '{explicit_fmt.value}' and output file extension '{out_suffix}'.",
                 hint="Match --format to the output file extension or omit --format.",
-                valid_values=["wav", "m4a"],
+                valid_values=valid_formats,
             )
         norm_fmt = ext_fmt
     else:
-        norm_fmt = explicit_fmt or "wav"
+        norm_fmt = explicit_fmt or ExportFormat.WAV
 
-    if norm_fmt == "m4a" and shutil.which("ffmpeg") is None:
+    parsed_bars: tuple[float, float] | None = _parse_bars_option(bars) if bars is not None else None
+    parsed_tracks: list[str] | None = _parse_tracks_option(tracks) if tracks is not None else None
+    is_partial = parsed_bars is not None or parsed_tracks is not None
+
+    if not dry_run and norm_fmt == ExportFormat.M4A and shutil.which("ffmpeg") is None:
         raise RuntimeError(
             "ffmpeg is required for .m4a export, but 'ffmpeg' was not found on PATH."
         )
 
     captured_bundles: list[RenderBundle] = []
+    captured_reports: list[ValidationReport] = []
     original_render = Session.render
+
+    def _validate_requested_tracks(session_obj: Session) -> None:
+        if parsed_tracks is None:
+            return
+        available = sorted(session_obj.tracks.keys())
+        missing = [t for t in parsed_tracks if t not in session_obj.tracks]
+        if missing:
+            raise CLIInvalidArgumentError(
+                f"Unknown track(s) in --tracks: {', '.join(missing)}.",
+                hint="Choose track names defined in the session and retry.",
+                valid_values=available,
+            )
+
+    def _export_bundle_format(bundle: RenderBundle, target_file: Path) -> Path:
+        exported = export_buffer(bundle.mix, target_file, format=norm_fmt)
+        bundle.exports[norm_fmt.value] = exported
+        if norm_fmt == ExportFormat.M4A:
+            bundle.mix_m4a_path = exported
+        return exported
+
+    def _render_partial(
+        session_obj: Session,
+        target_dir: str | Path,
+        render_kwargs: dict[str, Any],
+    ) -> RenderBundle:
+        _validate_requested_tracks(session_obj)
+        preview_kwargs: dict[str, Any] = {
+            "bars": parsed_bars,
+            "tracks": parsed_tracks,
+            "master": not bool(render_kwargs.get("bypass_mastering", False)),
+        }
+        for key in ("target_lufs", "ceiling_dbtp", "post_master_fx"):
+            if key in render_kwargs:
+                preview_kwargs[key] = render_kwargs[key]
+        if isinstance(render_kwargs.get("master_look"), str):
+            preview_kwargs["master_look"] = render_kwargs["master_look"]
+
+        preview_res = session_obj.render_preview(**preview_kwargs)
+        if out is not None and out_is_file:
+            target_file = out
+        else:
+            base_dir = Path(out) if out is not None else Path(target_dir)
+            target_file = base_dir / f"mix.{norm_fmt.value}"
+        exported = export_buffer(preview_res.audio, target_file, format=norm_fmt)
+        bundle = RenderBundle(
+            mix=preview_res.audio,
+            stems={},
+            mix_path=exported,
+            stems_dir=None,  # type: ignore[arg-type]
+            mix_m4a_path=exported if norm_fmt == ExportFormat.M4A else None,
+            exports={norm_fmt.value: exported},
+        )
+        return bundle
 
     def _render_to_file(
         session_obj: Session,
@@ -912,33 +1247,65 @@ def render(
         kwargs_copy["export_m4a"] = False
         with tempfile.TemporaryDirectory(dir=target_file.parent, prefix=".vibewhl-render-") as tmp_dir:
             bundle = original_render(session_obj, Path(tmp_dir), **kwargs_copy)
-            if target_file.suffix.lower() == ".m4a":
-                bundle.mix.save_m4a(target_file)
-                bundle.mix_m4a_path = target_file
-                bundle.mix_path = target_file
-            else:
+            assert isinstance(bundle, RenderBundle)
+            if norm_fmt == ExportFormat.WAV:
                 shutil.move(str(bundle.mix_path), str(target_file))
                 bundle.mix_path = target_file
+                bundle.exports["wav"] = target_file
+            else:
+                exported = _export_bundle_format(bundle, target_file)
+                bundle.mix_path = exported
             bundle.stems = {}
-            bundle.stems_dir = None
+            bundle.stems_dir = None  # type: ignore[arg-type]
             return bundle
 
-    def _hooked_render(self: Session, out_dir: str | Path, **kwargs: Any) -> RenderBundle:
-        if out is not None and out_is_file:
-            bundle = _render_to_file(self, out, kwargs)
+    def _render_session(
+        session_obj: Session,
+        target_dir: str | Path,
+        render_kwargs: dict[str, Any],
+    ) -> RenderBundle | ValidationReport:
+        if dry_run or render_kwargs.get("dry_run"):
+            _validate_requested_tracks(session_obj)
+            dry_kwargs = dict(render_kwargs)
+            dry_kwargs["dry_run"] = True
+            report = original_render(session_obj, target_dir, **dry_kwargs)
+            assert isinstance(report, ValidationReport)
+            captured_reports.append(report)
+            return report
+
+        if is_partial:
+            bundle = _render_partial(session_obj, target_dir, render_kwargs)
             captured_bundles.append(bundle)
             return bundle
 
-        target_dir: str | Path = out if out is not None else out_dir
-        if norm_fmt == "m4a":
-            kwargs["export_m4a"] = True
-        bundle = original_render(self, target_dir, **kwargs)
-        if norm_fmt == "m4a" and bundle.mix_m4a_path is None:
-            m4a_path = bundle.mix_path.with_suffix(".m4a")
-            bundle.mix.save_m4a(m4a_path)
-            bundle.mix_m4a_path = m4a_path
+        if out is not None and out_is_file:
+            bundle = _render_to_file(session_obj, out, render_kwargs)
+            captured_bundles.append(bundle)
+            return bundle
+
+        dest_dir: str | Path = out if out is not None else target_dir
+        kwargs_copy = dict(render_kwargs)
+        if norm_fmt == ExportFormat.M4A:
+            kwargs_copy["export_m4a"] = True
+        bundle = original_render(session_obj, dest_dir, **kwargs_copy)
+        assert isinstance(bundle, RenderBundle)
+        bundle.exports.setdefault("wav", bundle.mix_path)
+        if norm_fmt == ExportFormat.M4A:
+            if bundle.mix_m4a_path is None:
+                _export_bundle_format(bundle, bundle.mix_path.with_suffix(".m4a"))
+            else:
+                bundle.exports["m4a"] = bundle.mix_m4a_path
+        elif norm_fmt != ExportFormat.WAV:
+            _export_bundle_format(bundle, bundle.mix_path.with_suffix(f".{norm_fmt.value}"))
         captured_bundles.append(bundle)
         return bundle
+
+    def _hooked_render(self: Session, out_dir: str | Path | None = None, **kwargs: Any) -> Any:
+        effective_dir = out_dir if out_dir is not None else (script_resolved.parent / "outputs")
+        result = _render_session(self, effective_dir, kwargs)
+        if dry_run and isinstance(result, ValidationReport):
+            raise _DryRunComplete()
+        return result
 
     script_resolved = script.resolve()
     script_dir = str(script_resolved.parent)
@@ -946,74 +1313,134 @@ def render(
     if added_sys_path:
         sys.path.insert(0, script_dir)
 
+    script_stdout_buf = io.StringIO()
+    stdout_ctx: contextlib.AbstractContextManager[Any] = (
+        contextlib.redirect_stdout(script_stdout_buf) if use_json else contextlib.nullcontext()
+    )
+
     Session.render = _hooked_render  # type: ignore[method-assign]
+    ns: dict[str, Any] = {}
     try:
-        ns = runpy.run_path(str(script_resolved), run_name="__main__")
-    except SystemExit as exc:
-        code = exc.code if isinstance(exc.code, int) else 1
-        if code != 0:
-            raise RuntimeError(f"Render failed: script exited with status {code}") from None
-        ns = {}
+        with stdout_ctx:
+            try:
+                ns = runpy.run_path(str(script_resolved), run_name="__main__")
+            except _DryRunComplete:
+                ns = {}
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 1
+                if code != 0:
+                    raise RuntimeError(f"Render failed: script exited with status {code}") from None
+                ns = {}
+            except CLIInvalidArgumentError:
+                raise
+            except Exception as exc:
+                if debug_active:
+                    raise
+                err_file, err_line = _extract_script_location(exc, script_resolved)
+                raise CLIScriptError(
+                    exc,
+                    script_path=script_resolved,
+                    file=err_file,
+                    line=err_line,
+                ) from exc
+
+            if not captured_bundles and not captured_reports and isinstance(ns, dict):
+                try:
+                    session_obj = _discover_session_from_namespace(ns)
+                except CLIInvalidArgumentError:
+                    raise
+                except Exception as exc:
+                    if debug_active:
+                        raise
+                    err_file, err_line = _extract_script_location(exc, script_resolved)
+                    raise CLIScriptError(
+                        exc,
+                        script_path=script_resolved,
+                        file=err_file,
+                        line=err_line,
+                    ) from exc
+
+                if session_obj is not None:
+                    fallback_dir = out if out is not None else (script_resolved.parent / "outputs")
+                    _render_session(session_obj, fallback_dir, {})
+                else:
+                    buf_obj = next((v for v in ns.values() if isinstance(v, AudioBuffer)), None)
+                    if buf_obj is not None:
+                        if dry_run:
+                            captured_reports.append(ValidationReport())
+                        else:
+                            if out is not None and out_is_file:
+                                out_path = out
+                            else:
+                                base_dir = out if out is not None else (script_resolved.parent / "outputs")
+                                out_path = base_dir / f"mix.{norm_fmt.value}"
+                            exported = export_buffer(buf_obj, out_path, format=norm_fmt)
+                            captured_stdout = script_stdout_buf.getvalue()
+                            if use_json:
+                                audio_payload: dict[str, Any] = {
+                                    "script": str(script),
+                                    "format": norm_fmt.value,
+                                    "path": str(exported),
+                                    "duration_seconds": buf_obj.duration_seconds,
+                                    "sample_rate": buf_obj.sample_rate,
+                                }
+                                if captured_stdout:
+                                    audio_payload["script_stdout"] = captured_stdout
+                                _emit_json(audio_payload)
+                            else:
+                                typer.echo(f"Rendered: {exported} ({buf_obj.duration_seconds:.2f}s)")
+                            return
     finally:
         Session.render = original_render  # type: ignore[method-assign]
         if added_sys_path and script_dir in sys.path:
             sys.path.remove(script_dir)
 
-    if not captured_bundles and isinstance(ns, dict):
-        session_obj = next((v for v in ns.values() if isinstance(v, Session)), None)
-        if session_obj is not None:
-            if out is not None and out_is_file:
-                bundle = _render_to_file(session_obj, out, {})
-            else:
-                fallback_dir = out if out is not None else (script_resolved.parent / "outputs")
-                bundle = original_render(
-                    session_obj,
-                    fallback_dir,
-                    export_m4a=(norm_fmt == "m4a"),
-                )
-            captured_bundles.append(bundle)
+    captured_stdout = script_stdout_buf.getvalue()
+
+    if dry_run:
+        report = captured_reports[0] if captured_reports else ValidationReport()
+        if use_json:
+            dry_payload: dict[str, Any] = {
+                "script": str(script),
+                "dry_run": True,
+                **report.to_dict(),
+            }
+            if captured_stdout:
+                dry_payload["script_stdout"] = captured_stdout
+            _emit_json(dry_payload)
         else:
-            buf_obj = next((v for v in ns.values() if isinstance(v, AudioBuffer)), None)
-            if buf_obj is not None:
-                if out is not None and out_is_file:
-                    out_path = out
-                else:
-                    base_dir = out if out is not None else (script_resolved.parent / "outputs")
-                    out_path = base_dir / f"mix.{norm_fmt}"
-                if norm_fmt == "m4a":
-                    buf_obj.save_m4a(out_path)
-                else:
-                    buf_obj.save_wav(out_path)
-                if use_json:
-                    _emit_json(
-                        {
-                            "script": str(script),
-                            "path": str(out_path),
-                            "duration_seconds": buf_obj.duration_seconds,
-                            "sample_rate": buf_obj.sample_rate,
-                        }
-                    )
-                else:
-                    typer.echo(f"Rendered: {out_path} ({buf_obj.duration_seconds:.2f}s)")
-                return
+            typer.echo(report.summary())
+        if not report.ok:
+            raise typer.Exit(code=int(CLIExitCode.RUNTIME_ERROR))
+        return
 
     if use_json:
-        _emit_json(
-            {
-                "script": str(script),
-                "bundles": [
-                    {
-                        "mix_path": str(bundle.mix_path),
-                        "mix_m4a_path": str(bundle.mix_m4a_path) if bundle.mix_m4a_path else None,
-                        "duration_seconds": bundle.mix.duration_seconds,
-                        "sample_rate": bundle.mix.sample_rate,
-                        "stems_dir": str(bundle.stems_dir) if bundle.stems_dir else None,
-                        "stem_count": len(bundle.stems),
-                    }
-                    for bundle in captured_bundles
-                ],
+        bundles_payload = []
+        for bundle in captured_bundles:
+            export_path = bundle.exports.get(norm_fmt.value, bundle.mix_path)
+            b_entry: dict[str, Any] = {
+                "mix_path": str(bundle.mix_path),
+                "mix_m4a_path": str(bundle.mix_m4a_path) if bundle.mix_m4a_path else None,
+                "export_path": str(export_path),
+                "exports": {k: str(v) for k, v in bundle.exports.items()},
+                "duration_seconds": bundle.mix.duration_seconds,
+                "sample_rate": bundle.mix.sample_rate,
+                "stems_dir": str(bundle.stems_dir) if bundle.stems_dir else None,
+                "stem_count": len(bundle.stems),
             }
-        )
+            bundles_payload.append(b_entry)
+        render_payload: dict[str, Any] = {
+            "script": str(script),
+            "format": norm_fmt.value,
+            "bundles": bundles_payload,
+        }
+        if parsed_bars is not None:
+            render_payload["bars"] = list(parsed_bars)
+        if parsed_tracks is not None:
+            render_payload["tracks"] = list(parsed_tracks)
+        if captured_stdout:
+            render_payload["script_stdout"] = captured_stdout
+        _emit_json(render_payload)
         return
 
     if not captured_bundles:
@@ -1022,9 +1449,11 @@ def render(
 
     typer.echo(f"Render complete ({len(captured_bundles)} bundle(s)):")
     for bundle in captured_bundles:
-        if bundle.mix_m4a_path is not None and bundle.mix_path == bundle.mix_m4a_path:
+        fmt_label = norm_fmt.value.upper()
+        exported_path = bundle.exports.get(norm_fmt.value)
+        if exported_path is not None and bundle.mix_path == exported_path:
             typer.echo(
-                f"  Mix (M4A): {bundle.mix_m4a_path} "
+                f"  Mix ({fmt_label}): {exported_path} "
                 f"({bundle.mix.duration_seconds:.2f}s, {bundle.mix.sample_rate} Hz)"
             )
         else:
@@ -1032,8 +1461,8 @@ def render(
                 f"  Mix (WAV): {bundle.mix_path} "
                 f"({bundle.mix.duration_seconds:.2f}s, {bundle.mix.sample_rate} Hz)"
             )
-            if bundle.mix_m4a_path is not None:
-                typer.echo(f"  Mix (M4A): {bundle.mix_m4a_path}")
+            if exported_path is not None and exported_path != bundle.mix_path:
+                typer.echo(f"  Mix ({fmt_label}): {exported_path}")
         if bundle.stems:
             typer.echo(f"  Stems ({len(bundle.stems)}): {bundle.stems_dir}")
 
@@ -1639,9 +2068,10 @@ def sounds(
             payload["drum_kits"] = sorted(DRUM_PRESETS)
             payload["categories"] = cats
             payload["sample_categories"] = cats
-        _emit_json(payload)
         if preview_id is not None:
-            _execute_preview(preview_id, out=out, play=play, use_json=False)
+            preview_payload, _ = _run_preview(preview_id, out=out, play=play)
+            payload["preview"] = preview_payload
+        _emit_json(payload)
         return
 
     if include_synths and offset == 0:
@@ -1934,22 +2364,15 @@ def _load_session_from_script(script_path: Path) -> Any:
     """Load a vibewhl.Session from a Python script defining `session` or `build_session()`."""
     import importlib.util
 
-    from vibewhl.assembly.session import Session
-
     spec = importlib.util.spec_from_file_location("_vibewhl_user_session", script_path)
     if spec is None or spec.loader is None:
         raise ValueError(f"Could not load Python module from: {script_path}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
 
-    for attr in ("session", "build_session", "create_session"):
-        obj = getattr(module, attr, None)
-        if isinstance(obj, Session):
-            return obj
-        if callable(obj):
-            result = obj()
-            if isinstance(result, Session):
-                return result
+    session = _discover_session_from_namespace(vars(module))
+    if session is not None:
+        return session
     raise ValueError(
         f"Script '{script_path}' must define a `session` Session instance or a "
         "`build_session()` / `create_session()` function returning a Session."
