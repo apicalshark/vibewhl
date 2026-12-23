@@ -7501,11 +7501,17 @@ class Session:
         path: str | Path,
         *,
         metadata: Mapping[str, str] | None = None,
+        include_vibewhl_sidecar: bool = True,
     ) -> Any:
         """Export this Session to a ``.dawproject`` v1.0 archive and return an ``InterchangeReport``."""
         from vibewhl.core.dawproject import export_dawproject
 
-        return export_dawproject(self, path, metadata=metadata)
+        return export_dawproject(
+            self,
+            path,
+            metadata=metadata,
+            include_vibewhl_sidecar=include_vibewhl_sidecar,
+        )
 
     @classmethod
     def from_dawproject(

@@ -73,13 +73,13 @@ def test_full_multitrack_roundtrip(tmp_path: Path) -> None:
     # Submix bus and Aux bus
     session.add_bus(
         "drums_bus",
-        gain_db=-1.5,
+        fader_db=-1.5,
         pan=-0.2,
         volume_automation=AutomationLane.from_pairs([(0.0, -3.0), (4.0, 0.0)], curve="linear"),
     )
     session.add_aux(
         "hall_aux",
-        gain_db=-4.0,
+        fader_db=-4.0,
         pan=0.1,
     )
 
@@ -105,7 +105,7 @@ def test_full_multitrack_roundtrip(tmp_path: Path) -> None:
     session.add_track(
         "lead",
         clips=[PatternClip(pattern=pat, start_beat=2.0, length_beats=4.0)],
-        gain_db=-2.5,
+        fader_db=-2.5,
         pan=0.35,
         bus="drums_bus",
         sends={"hall_aux": SendRoute(target="hall_aux", gain_db=-6.0, pre_fader=True)},
@@ -132,7 +132,7 @@ def test_full_multitrack_roundtrip(tmp_path: Path) -> None:
     session.add_track(
         "vox_audio",
         clips=[aclip],
-        gain_db=-3.0,
+        fader_db=-3.0,
         pan=-0.4,
         mute=True,
         sends={"hall_aux": SendRoute(target="hall_aux", gain_db=-9.0, pre_fader=False)},
@@ -575,3 +575,286 @@ def test_dawproject_rejects_zip_bomb_limits(tmp_path: Path, monkeypatch: pytest.
     monkeypatch.setattr(dp, "_MAX_XML_BYTES", 512)
     with pytest.raises(ValueError, match="exceeds maximum allowed size|exceeded uncompressed size limit"):
         import_dawproject(archive_big_xml)
+
+
+# ---------------------------------------------------------------------------
+# Versioned vibewhl sidecar, limit reporting, and bar-length accuracy tests
+# ---------------------------------------------------------------------------
+
+
+def test_sidecar_roundtrip_preserves_arrangement_and_gain_staging(tmp_path: Path) -> None:
+    """Sidecar round-trip preserves chord_lane, key_map, Section.mute, tail length, bars, and trim_db vs fader_db."""
+    session = Session(bpm=120.0, bars=4.0, title="Sidecar Roundtrip")
+    session.add_bus("music_bus", trim_db=-2.0, fader_db=-1.5)
+    pat = Pattern(
+        name="Pulse",
+        notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100)],
+        length_beats=1.0,
+    )
+    session.add_track(
+        "keys",
+        clips=[PatternClip(pattern=pat, start_beat=0.0, length_beats=1.0)],
+        trim_db=-3.5,
+        fader_db=-2.0,
+        bus="music_bus",
+    )
+    session.playlist.sections.add_section("Intro", start_beat=0.0, length_beats=8.0, mute=False)
+    session.playlist.sections.add_section("Drop", start_beat=8.0, length_beats=8.0, mute=True)
+    session.playlist.chord_lane.add_chord(0.0, "Am9", 8.0)
+    session.playlist.chord_lane.add_chord(8.0, "Fmaj7", 8.0)
+    session.playlist.key_map.add(0.0, "A", "minor", label="Main")
+    session.playlist.key_map.add(8.0, "C", "major", label="Relative")
+
+    archive = tmp_path / "sidecar_roundtrip.dawproject"
+    exp_report = session.export_dawproject(archive)
+
+    # Export reports external-DAW v1.0 limitations as approximated when sidecar is enabled
+    assert exp_report.is_lossless is False
+    approx_items = {issue.item for issue in exp_report.approximated}
+    assert "bus:music_bus.trim_db" in approx_items
+    assert "keys.trim_db" in approx_items
+    assert "section:Drop.mute" in approx_items
+    assert "chord_lane:2" in approx_items
+    assert "key_map:2" in approx_items
+    assert exp_report.dropped == []
+    assert "sidecar:vibewhl/extensions.json" in exp_report.converted
+
+    # Archive contains versioned sidecar and keeps project.xml strictly v1.0
+    with zipfile.ZipFile(archive, "r") as zf:
+        assert "vibewhl/extensions.json" in zf.namelist()
+        sidecar_data = json.loads(zf.read("vibewhl/extensions.json").decode("utf-8"))
+        assert sidecar_data["schema_version"] == 1
+        assert sidecar_data["session"]["bars"] == pytest.approx(4.0)
+        proj_xml = zf.read("project.xml").decode("utf-8")
+        assert "chord_lane" not in proj_xml
+        assert "key_map" not in proj_xml
+        assert "trim_db" not in proj_xml
+
+    imported, imp_report = Session.from_dawproject(archive)
+    assert imp_report.is_lossless is True
+    assert "sidecar:vibewhl/extensions.json" in imp_report.converted
+    assert imported.bars == pytest.approx(4.0)
+
+    # Gain staging split preserved on both track and bus
+    assert imported.tracks["keys"].trim_db == pytest.approx(-3.5)
+    assert imported.tracks["keys"].fader_db == pytest.approx(-2.0)
+    assert imported.buses["music_bus"].trim_db == pytest.approx(-2.0)
+    assert imported.buses["music_bus"].fader_db == pytest.approx(-1.5)
+
+    # Sections preserved including tail length (8.0 beats) and mute flag
+    secs = imported.playlist.sections.sections
+    assert [(s.name, s.start_beat, s.length_beats, s.mute) for s in secs] == [
+        ("Intro", 0.0, 8.0, False),
+        ("Drop", 8.0, 8.0, True),
+    ]
+
+    # Chord lane preserved
+    chords = imported.playlist.chord_lane.blocks
+    assert [(b.start_beat, b.duration_beats, b.chord.symbol) for b in chords] == [
+        (0.0, 8.0, "Am9"),
+        (8.0, 8.0, "Fmaj7"),
+    ]
+
+    # Key map preserved
+    keys = imported.playlist.key_map.markers
+    assert [(m.start_beat, m.tonic, m.mode, m.label) for m in keys] == [
+        (0.0, "A", "minor", "Main"),
+        (8.0, "C", "major", "Relative"),
+    ]
+
+
+def test_house_starter_roundtrip_preserves_exact_bars_with_and_without_sidecar(
+    tmp_path: Path,
+) -> None:
+    """Built-in House Starter template (124 BPM, 4.0 bars) round-trips to 4.0 bars with and without sidecar."""
+    from vibewhl.cli import _load_session_from_script
+    from vibewhl.cli_templates import scaffold_project
+
+    script_path = scaffold_project(tmp_path / "house_starter", template="house")
+    session = _load_session_from_script(script_path)
+    assert session.bpm == pytest.approx(124.0)
+    assert session.bars == pytest.approx(4.0)
+
+    for include_sidecar in (True, False):
+        archive = tmp_path / f"house_sidecar_{include_sidecar}.dawproject"
+        export_dawproject(session, archive, include_vibewhl_sidecar=include_sidecar)
+        with zipfile.ZipFile(archive, "r") as zf:
+            has_sidecar = "vibewhl/extensions.json" in zf.namelist()
+            assert has_sidecar is include_sidecar
+
+        imported, _ = import_dawproject(archive)
+        assert imported.bars == pytest.approx(4.0)
+
+
+def test_export_without_sidecar_reports_limits_and_includes_section_end_beats(
+    tmp_path: Path,
+) -> None:
+    """Export with include_vibewhl_sidecar=False logs dropped/approximated limits and imports section-aware bars."""
+    session = Session(bpm=120.0, bars=4.0, title="No Sidecar Limits")
+    session.add_bus("sub", trim_db=-1.0, fader_db=-2.0)
+    pat = Pattern(
+        notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100)],
+        length_beats=1.0,
+    )
+    session.add_track(
+        "lead",
+        clips=[PatternClip(pattern=pat, start_beat=0.0, length_beats=1.0)],
+        trim_db=-4.0,
+        fader_db=-1.0,
+        bus="sub",
+    )
+    session.playlist.sections.add_section("Intro", start_beat=0.0, length_beats=8.0)
+    session.playlist.sections.add_section("Drop", start_beat=8.0, length_beats=8.0, mute=True)
+    session.playlist.chord_lane.add_chord(0.0, "Am9", 4.0)
+    session.playlist.key_map.add(0.0, "A", "minor")
+
+    archive = tmp_path / "no_sidecar.dawproject"
+    exp_report = session.export_dawproject(archive, include_vibewhl_sidecar=False)
+
+    with zipfile.ZipFile(archive, "r") as zf:
+        assert "vibewhl/extensions.json" not in zf.namelist()
+
+    dropped_items = {issue.item for issue in exp_report.dropped}
+    approx_items = {issue.item for issue in exp_report.approximated}
+    assert "chord_lane:1" in dropped_items
+    assert "key_map:1" in dropped_items
+    assert "section:Drop.mute" in dropped_items
+    assert "lead.trim_db" in approx_items
+    assert "bus:sub.trim_db" in approx_items
+
+    # Standard XML import without sidecar includes section end beats in max_beat
+    # (Intro: 0..8, Drop: 8..12 -> max_beat=12.0 -> 3.0 bars, NOT 1.0 bar from the 1-beat clip)
+    imported, _ = import_dawproject(archive)
+    assert imported.bars == pytest.approx(3.0)
+    assert imported.tracks["lead"].fader_db == pytest.approx(-5.0)
+    assert imported.tracks["lead"].trim_db == pytest.approx(0.0)
+    assert imported.buses["sub"].fader_db == pytest.approx(-3.0)
+    assert imported.buses["sub"].trim_db == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize(
+    "bad_sidecar_bytes",
+    [
+        b"{not valid json",
+        json.dumps({"schema_version": 999, "session": {"bars": 4.0}}).encode("utf-8"),
+        json.dumps({"schema_version": 1, "session": {"bars": -2.0}}).encode("utf-8"),
+        json.dumps(
+            {
+                "schema_version": 1,
+                "chord_lane": [{"start_beat": 0.0, "duration_beats": 4.0, "chord": "NOT_A_CHORD_$$$"}],
+            }
+        ).encode("utf-8"),
+    ],
+)
+def test_import_malformed_or_unsupported_sidecar_falls_back_gracefully(
+    tmp_path: Path, bad_sidecar_bytes: bytes
+) -> None:
+    """Corrupted or unknown-version vibewhl/extensions.json falls back to project.xml with an InterchangeReport notice."""
+    session = Session(bpm=120.0, bars=2.0, title="Fallback Test")
+    pat = Pattern(
+        notes=[NoteEvent(pitch=64, start_beat=0.0, duration_beats=4.0, velocity=100)],
+        length_beats=4.0,
+    )
+    session.add_track(
+        "synth",
+        clips=[PatternClip(pattern=pat, start_beat=0.0, length_beats=4.0)],
+        fader_db=-3.0,
+    )
+
+    clean_archive = tmp_path / "clean.dawproject"
+    export_dawproject(session, clean_archive, include_vibewhl_sidecar=False)
+
+    corrupt_archive = tmp_path / "corrupt_sidecar.dawproject"
+    with zipfile.ZipFile(clean_archive, "r") as zin, zipfile.ZipFile(
+        corrupt_archive, "w"
+    ) as zout:
+        for item in zin.infolist():
+            zout.writestr(item, zin.read(item.filename))
+        zout.writestr("vibewhl/extensions.json", bad_sidecar_bytes)
+
+    imported, imp_report = import_dawproject(corrupt_archive)
+    assert imported.title == "Fallback Test"
+    assert "synth" in imported.tracks
+    assert imported.tracks["synth"].fader_db == pytest.approx(-3.0)
+    assert any(
+        issue.category == "sidecar" and "vibewhl/extensions.json" in issue.item
+        for issue in imp_report.dropped
+    )
+
+
+def test_sidecar_security_limits_and_symlink_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Enforce bounded JSON byte limits and symlink rejection on vibewhl/extensions.json."""
+    import stat
+
+    import vibewhl.core.dawproject as dp
+
+    # Oversized sidecar rejected via _MAX_SIDECAR_BYTES
+    big_sidecar_archive = tmp_path / "big_sidecar.dawproject"
+    with zipfile.ZipFile(big_sidecar_archive, "w") as zf:
+        zf.writestr("project.xml", '<Project version="1.0"><Transport/></Project>')
+        zf.writestr(
+            "vibewhl/extensions.json",
+            json.dumps({"schema_version": 1, "padding": "x" * 2048}),
+        )
+    monkeypatch.setattr(dp, "_MAX_SIDECAR_BYTES", 256)
+    with pytest.raises(
+        ValueError, match="exceeds maximum allowed size|exceeded uncompressed size limit"
+    ):
+        import_dawproject(big_sidecar_archive)
+    monkeypatch.undo()
+
+    # Symlinked sidecar rejected
+    symlink_sidecar_archive = tmp_path / "symlink_sidecar.dawproject"
+    with zipfile.ZipFile(symlink_sidecar_archive, "w") as zf:
+        zf.writestr("project.xml", '<Project version="1.0"><Transport/></Project>')
+        zi = zipfile.ZipInfo("vibewhl/extensions.json")
+        zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(zi, "/etc/passwd")
+    with pytest.raises(ValueError, match="[Ss]ymlink"):
+        import_dawproject(symlink_sidecar_archive)
+
+
+def test_meter_map_bar_calculation_uses_epsilon_tolerance(tmp_path: Path) -> None:
+    """Audio clip ending at 16.000004 beats under a MeterMap resolves to 4.0 bars without inflating to 5.0."""
+    project_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<Project version="1.0">
+  <Application name="ExternalDAW" version="1.0"/>
+  <Transport>
+    <Tempo id="t1" unit="bpm" value="124"/>
+    <TimeSignature id="ts1" numerator="4" denominator="4"/>
+  </Transport>
+  <Structure>
+    <Track id="trk1" name="Synth" contentType="notes" loaded="true">
+      <Channel id="ch1" name="Synth" role="regular" audioChannels="2">
+        <Volume id="v1" unit="decibel" value="0"/>
+      </Channel>
+    </Track>
+  </Structure>
+  <Arrangement id="arr1">
+    <Lanes id="l0" timeUnit="beats">
+      <Lanes id="l1" track="trk1" timeUnit="beats">
+        <Clips id="c1" timeUnit="beats">
+          <Clip name="FourBarsPlusEps" time="0" duration="16.000004" contentTimeUnit="beats">
+            <Notes id="n1">
+              <Note time="0" duration="1" key="60" vel="0.8"/>
+            </Notes>
+          </Clip>
+        </Clips>
+      </Lanes>
+    </Lanes>
+    <TimeSignatureAutomation id="tsa1" timeUnit="beats">
+      <Target parameter="ts1"/>
+      <TimeSignaturePoint time="0" numerator="4" denominator="4"/>
+    </TimeSignatureAutomation>
+  </Arrangement>
+</Project>
+"""
+    archive = tmp_path / "meter_eps.dawproject"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("project.xml", project_xml)
+
+    imported, _ = import_dawproject(archive)
+    assert imported.meter_map is not None
+    assert imported.bars == pytest.approx(4.0)
