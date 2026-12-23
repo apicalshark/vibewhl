@@ -31,8 +31,11 @@ jobs:
       - name: Sync lint dependencies
         run: uv sync --locked --only-group dev --no-install-project --quiet
 
-      - name: Run Ruff
-        run: uv run --no-sync ruff check src tests
+      - name: Run Ruff lint check
+        run: uv run --no-sync ruff check src tests scripts
+
+      - name: Run Ruff format check
+        run: uv run --no-sync ruff format --check src tests scripts
 
   test:
     name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
