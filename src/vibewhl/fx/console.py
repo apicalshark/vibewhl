@@ -7,11 +7,26 @@ EQ, VCA-style compressor, and optional subtle transformer warmth.
 
 from __future__ import annotations
 
+from typing import Annotated
+
 import numpy as np
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import Param
 from vibewhl.fx.oversample import oversampled_process, validate_oversample
+from vibewhl.fx.validation import (
+    MAX_THRESHOLD_DB,
+    MIN_THRESHOLD_DB,
+    validate_db,
+    validate_finite,
+    validate_hz,
+    validate_non_negative,
+    validate_positive,
+    validate_range,
+    validate_ratio,
+    validate_time,
+)
 
 
 def _biquad_peak(freq_hz: float, q: float, gain_db: float) -> np.ndarray:
@@ -120,27 +135,27 @@ def _vca_gain_curve(
 def console_strip(
     buf: AudioBuffer,
     *,
-    hpf_hz: float = 20.0,
-    lpf_hz: float = 20000.0,
-    low_db: float = 0.0,
-    low_mid_db: float = 0.0,
-    high_mid_db: float = 0.0,
-    high_db: float = 0.0,
-    low_hz: float = 80.0,
-    low_mid_hz: float = 250.0,
-    high_mid_hz: float = 2500.0,
-    high_hz: float = 10000.0,
-    low_mid_q: float = 0.9,
-    high_mid_q: float = 1.1,
-    threshold_db: float = -18.0,
-    ratio: float = 2.0,
-    attack_ms: float = 10.0,
-    release_ms: float = 100.0,
-    knee_db: float = 6.0,
-    makeup_db: float = 0.0,
-    warmth: float = 0.0,
-    mix: float = 1.0,
-    oversample: int = 4,
+    hpf_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="High-pass filter cutoff")] = 20.0,
+    lpf_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="Low-pass filter cutoff")] = 20000.0,
+    low_db: Annotated[float, Param(unit="dB", description="Low shelf EQ gain")] = 0.0,
+    low_mid_db: Annotated[float, Param(unit="dB", description="Low-mid peaking EQ gain")] = 0.0,
+    high_mid_db: Annotated[float, Param(unit="dB", description="High-mid peaking EQ gain")] = 0.0,
+    high_db: Annotated[float, Param(unit="dB", description="High shelf EQ gain")] = 0.0,
+    low_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="Low shelf frequency")] = 80.0,
+    low_mid_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="Low-mid band frequency")] = 250.0,
+    high_mid_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="High-mid band frequency")] = 2500.0,
+    high_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="High shelf frequency")] = 10000.0,
+    low_mid_q: Annotated[float, Param(min=0.1, unit="Q", description="Low-mid peaking Q")] = 0.9,
+    high_mid_q: Annotated[float, Param(min=0.1, unit="Q", description="High-mid peaking Q")] = 1.1,
+    threshold_db: Annotated[float, Param(unit="dB", description="VCA compressor threshold")] = -18.0,
+    ratio: Annotated[float, Param(min=1.0, unit="ratio", description="VCA compressor ratio")] = 2.0,
+    attack_ms: Annotated[float, Param(min=0.0, unit="ms", description="VCA compressor attack time")] = 10.0,
+    release_ms: Annotated[float, Param(min=0.0, unit="ms", description="VCA compressor release time")] = 100.0,
+    knee_db: Annotated[float, Param(min=0.0, unit="dB", description="Soft-knee width")] = 6.0,
+    makeup_db: Annotated[float, Param(unit="dB", description="Post-compressor makeup gain")] = 0.0,
+    warmth: Annotated[float, Param(min=-1.0, max=1.0, unit="ratio", description="Console harmonic warmth/saturation")] = 0.0,
+    mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet strip mix")] = 1.0,
+    oversample: Annotated[int, Param(min=1, max=8, unit="x", description="Nonlinear oversampling factor")] = 4,
 ) -> AudioBuffer:
     """Clean-room SSL/Harrison-style channel/bus strip.
 
@@ -151,9 +166,31 @@ def console_strip(
     guaranteed dry bypass.
     """
     factor = validate_oversample(oversample)
+    hpf_hz = validate_hz("hpf_hz", hpf_hz, allow_zero=True)
+    lpf_hz = validate_hz("lpf_hz", lpf_hz, allow_zero=False)
+    low_db = validate_db("low_db", low_db)
+    low_mid_db = validate_db("low_mid_db", low_mid_db)
+    high_mid_db = validate_db("high_mid_db", high_mid_db)
+    high_db = validate_db("high_db", high_db)
+    low_hz = validate_hz("low_hz", low_hz)
+    low_mid_hz = validate_hz("low_mid_hz", low_mid_hz)
+    high_mid_hz = validate_hz("high_mid_hz", high_mid_hz)
+    high_hz = validate_hz("high_hz", high_hz)
+    low_mid_q = validate_positive("low_mid_q", low_mid_q)
+    high_mid_q = validate_positive("high_mid_q", high_mid_q)
+    threshold_db = validate_db(
+        "threshold_db", threshold_db, min_db=MIN_THRESHOLD_DB, max_db=MAX_THRESHOLD_DB
+    )
+    ratio = validate_ratio("ratio", ratio)
+    attack_ms = validate_time("attack_ms", attack_ms, allow_zero=False, unit="ms")
+    release_ms = validate_time("release_ms", release_ms, allow_zero=False, unit="ms")
+    knee_db = validate_non_negative("knee_db", knee_db, unit="dB")
+    makeup_db = validate_db("makeup_db", makeup_db)
+    warmth = validate_finite("warmth", warmth)
+    mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
-    if float(mix) <= 0.0:
+    if mix <= 0.0:
         return AudioBuffer(buf.data.copy())
     dry = buf.data.astype(np.float64)
     x = dry.copy()

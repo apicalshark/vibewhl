@@ -445,3 +445,43 @@ def test_dynamic_eq_threshold_selectivity_and_transparency() -> None:
     assert in_cut_db > 4.0, f"Expected >4 dB cut at target freq, got {in_cut_db:.2f} dB"
     assert in_cut_db <= 6.5, f"Cut exceeded max_cut_db bound: {in_cut_db:.2f} dB"
     assert out_cut_db < 0.3, f"Out-of-band 200Hz tone should stay untouched, got {out_cut_db:.2f} dB"
+
+
+def test_ducked_dark_echo_wet_only_and_progressive_hf_rolloff() -> None:
+    """ducked_dark_echo(wet_only=True) has zero dry bleed and darkens on successive repeats."""
+    n = SAMPLE_RATE * 2
+    burst_len = 2048
+    t_b = np.arange(burst_len, dtype=np.float32) / SAMPLE_RATE
+    win = np.hanning(burst_len).astype(np.float32)
+    burst = win * (0.4 * np.sin(2.0 * np.pi * 1000.0 * t_b) + 0.4 * np.sin(2.0 * np.pi * 8000.0 * t_b))
+    sig = np.zeros(n, dtype=np.float32)
+    sig[:burst_len] = burst
+    src = AudioBuffer(np.vstack([sig, sig]))
+
+    bpm = 120.0  # 8n = 0.25s = 12000 samples
+    d_samps = round(0.25 * SAMPLE_RATE)
+    out = ducked_dark_echo(
+        src,
+        bpm=bpm,
+        note="8n",
+        feedback=0.65,
+        mix=1.0,
+        hp_hz=280.0,
+        lp_hz=3500.0,
+        duck_amount=0.0,
+        wet_only=True,
+    )
+    assert out.shape == src.shape
+    assert float(np.max(np.abs(out.data[:, :burst_len]))) < 1e-6
+
+    def _hf_lf_ratio(x: np.ndarray) -> float:
+        spec = np.abs(np.fft.rfft(x.astype(np.float64)))
+        freqs = np.fft.rfftfreq(len(x), 1.0 / SAMPLE_RATE)
+        lf = float(np.sqrt(np.mean(spec[(freqs >= 700.0) & (freqs <= 1300.0)] ** 2))) + 1e-15
+        hf = float(np.sqrt(np.mean(spec[(freqs >= 7000.0) & (freqs <= 9000.0)] ** 2)))
+        return hf / lf
+
+    tap1 = out.data[0, d_samps : d_samps + burst_len]
+    tap2 = out.data[1, 2 * d_samps : 2 * d_samps + burst_len]
+    assert _hf_lf_ratio(tap2) < _hf_lf_ratio(tap1) * 0.5
+

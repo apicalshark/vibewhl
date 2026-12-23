@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Literal
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import numpy as np
+import soxr
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import Param
 from vibewhl.fx.oversample import oversampled_process, validate_oversample
+from vibewhl.fx.validation import validate_bpm, validate_range, validate_time
 
 if TYPE_CHECKING:
     from vibewhl.core.automation import AutomationLane
@@ -32,13 +36,114 @@ _NOTE_BEATS: dict[str, float] = {
 }
 
 
+RESONANT_FILTER_MODES: frozenset[str] = frozenset({"lowpass", "highpass", "bandpass"})
+WAVESHAPER_MODES: frozenset[str] = frozenset({"tanh", "fold", "hard", "asym"})
+
+
+def validate_resonant_filter_params(
+    *,
+    mode: str = "lowpass",
+    cutoff_hz: float = 1200.0,
+    q: float = 1.5,
+) -> str:
+    """Validate ``resonant_filter`` arguments eagerly."""
+    if mode not in RESONANT_FILTER_MODES:
+        valid = ", ".join(sorted(RESONANT_FILTER_MODES))
+        raise ValueError(f"Unknown filter mode '{mode}'. Valid: {valid}")
+    if not np.isfinite(float(cutoff_hz)) or float(cutoff_hz) <= 0.0:
+        raise ValueError(f"resonant_filter cutoff_hz must be > 0, got {cutoff_hz!r}")
+    if not np.isfinite(float(q)) or float(q) <= 0.0:
+        raise ValueError(f"resonant_filter q must be > 0, got {q!r}")
+    return mode
+
+
+def validate_waveshaper_params(*, mode: str = "tanh") -> str:
+    """Validate ``waveshaper`` arguments eagerly."""
+    if mode not in WAVESHAPER_MODES:
+        valid = ", ".join(sorted(WAVESHAPER_MODES))
+        raise ValueError(f"Unknown waveshaper mode '{mode}'. Valid: {valid}")
+    return mode
+
+
+def validate_automated_filter_params(*, mode: str = "highpass") -> str:
+    """Validate ``automated_filter`` arguments eagerly."""
+    if mode not in RESONANT_FILTER_MODES:
+        valid = ", ".join(sorted(RESONANT_FILTER_MODES))
+        raise ValueError(f"Unknown automated_filter mode '{mode}'. Valid: {valid}")
+    return mode
+
+
+def validate_hard_cut_params(
+    *,
+    cut_sec: float | None = None,
+    cut_beat: float | None = None,
+    timeline: Timeline | None = None,
+    fade_ms: float = 15.0,
+) -> None:
+    """Validate ``hard_cut`` timing arguments eagerly."""
+    if cut_beat is not None and timeline is None:
+        raise ValueError("hard_cut() requires timeline= when cut_beat is specified")
+    if cut_sec is None and cut_beat is None:
+        raise ValueError("hard_cut() requires either cut_sec or cut_beat (with timeline)")
+    if cut_sec is not None and float(cut_sec) < 0.0:
+        raise ValueError(f"hard_cut() cut_sec must be >= 0, got {cut_sec!r}")
+    if cut_beat is not None and float(cut_beat) < 0.0:
+        raise ValueError(f"hard_cut() cut_beat must be >= 0, got {cut_beat!r}")
+    if float(fade_ms) < 0.0:
+        raise ValueError(f"hard_cut() fade_ms must be >= 0, got {fade_ms!r}")
+
+
+def validate_tape_stop_params(
+    *,
+    start_sec: float | None = None,
+    duration_sec: float | None = None,
+    start_beat: float | None = None,
+    duration_beats: float | None = None,
+    timeline: Timeline | None = None,
+    curve: float = 2.0,
+    silence_after_beats: float = 0.0,
+    silence_after_sec: float = 0.0,
+) -> None:
+    """Validate ``tape_stop`` timing arguments eagerly."""
+    if (
+        start_beat is not None
+        or duration_beats is not None
+        or float(silence_after_beats) > 0.0
+    ) and timeline is None:
+        raise ValueError(
+            "tape_stop() requires timeline= when start_beat, duration_beats, "
+            "or silence_after_beats is specified"
+        )
+    if start_sec is not None and float(start_sec) < 0.0:
+        raise ValueError(f"tape_stop() start_sec must be >= 0, got {start_sec!r}")
+    if start_beat is not None and float(start_beat) < 0.0:
+        raise ValueError(f"tape_stop() start_beat must be >= 0, got {start_beat!r}")
+    if duration_sec is not None and float(duration_sec) <= 0.0:
+        raise ValueError(f"tape_stop() duration_sec must be > 0, got {duration_sec!r}")
+    if duration_beats is not None and float(duration_beats) <= 0.0:
+        raise ValueError(
+            f"tape_stop() duration_beats must be > 0, got {duration_beats!r}"
+        )
+    if float(curve) <= 0.0:
+        raise ValueError(f"tape_stop() curve must be > 0, got {curve!r}")
+    if float(silence_after_beats) < 0.0:
+        raise ValueError(
+            f"tape_stop() silence_after_beats must be >= 0, got {silence_after_beats!r}"
+        )
+    if float(silence_after_sec) < 0.0:
+        raise ValueError(
+            f"tape_stop() silence_after_sec must be >= 0, got {silence_after_sec!r}"
+        )
+
+
 def note_value_to_seconds(note: str, bpm: float) -> float:
     """Convert musical note duration string (e.g. ``'8n.'``, ``'16n'``) to seconds at `bpm`."""
+    bpm_val = validate_bpm("bpm", bpm)
     key = note.strip().lower()
     if key not in _NOTE_BEATS:
         valid = ", ".join(sorted(_NOTE_BEATS))
         raise ValueError(f"Unknown note value '{note}'. Valid: {valid}")
-    return _NOTE_BEATS[key] * (60.0 / float(bpm))
+    return _NOTE_BEATS[key] * (60.0 / bpm_val)
 
 
 def _wet_dry(dry: np.ndarray, wet: np.ndarray, mix: float) -> AudioBuffer:
@@ -234,6 +339,7 @@ def resonant_filter(
     q: float = 1.5,
 ) -> AudioBuffer:
     """Resonant biquad LP/HP/BP filter (vibewhl `filter` / dual filter)."""
+    validate_resonant_filter_params(mode=mode, cutoff_hz=cutoff_hz, q=q)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     fc = float(np.clip(cutoff_hz, 25.0, SAMPLE_RATE * 0.45))
@@ -292,8 +398,7 @@ def waveshaper(
 ) -> AudioBuffer:
     """waveshaper non-linear transfer function distortion."""
     factor = validate_oversample(oversample)
-    if mode not in ("tanh", "fold", "hard", "asym"):
-        raise ValueError(f"Unknown waveshaper mode '{mode}'.")
+    validate_waveshaper_params(mode=mode)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     m = float(np.clip(mix, 0.0, 1.0))
@@ -373,13 +478,17 @@ def slew_distortion(
 def lomm(
     buf: AudioBuffer,
     *,
-    depth: float = 0.5,
+    depth: float | None = None,
+    mix: float | None = None,
     low_hz: float = 200.0,
     high_hz: float = 2500.0,
     up_ratio: float = 4.0,
     down_ratio: float = 4.0,
 ) -> AudioBuffer:
     """multiband dynamics (upward/downward 3-band upward/downward multiband dynamics processor)."""
+    if mix is not None and depth is not None:
+        raise ValueError("lomm: cannot specify both 'mix' and legacy 'depth' parameters")
+    eff_depth = float(np.clip(mix, 0.0, 1.0)) if mix is not None else (0.5 if depth is None else float(depth))
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     x = buf.data.astype(np.float64)
@@ -420,7 +529,7 @@ def lomm(
         return band * gain[np.newaxis, :]
 
     wet = _ott_band(b_lo) + _ott_band(b_mid) + _ott_band(b_hi)
-    return _wet_dry(x, wet, depth)
+    return _wet_dry(x, wet, eff_depth)
 
 
 def dispersion(
@@ -428,12 +537,16 @@ def dispersion(
     *,
     freq_hz: float = 800.0,
     stages: int = 8,
-    amount: float = 0.7,
+    amount: float | None = None,
+    mix: float | None = None,
 ) -> AudioBuffer:
     """allpass dispersion: cascaded allpass phase disperser for punchy sci-fi/bass transients."""
+    if mix is not None and amount is not None:
+        raise ValueError("dispersion: cannot specify both 'mix' and legacy 'amount' parameters")
+    eff_amount = float(np.clip(mix, 0.0, 1.0)) if mix is not None else (0.7 if amount is None else float(amount))
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
-    amt = float(np.clip(amount, 0.0, 0.99))
+    amt = float(np.clip(eff_amount, 0.0, 0.99))
     if amt <= 1e-6:
         return AudioBuffer(np.clip(buf.data, -4.0, 4.0).astype(np.float32))
     fc = float(np.clip(freq_hz, 40.0, SAMPLE_RATE * 0.45))
@@ -536,7 +649,7 @@ def auto_pan(
     if rate_hz is not None:
         freq = max(0.01, float(rate_hz))
     else:
-        cycle_sec = note_value_to_seconds(note, float(bpm or 120.0))
+        cycle_sec = note_value_to_seconds(note, 120.0 if bpm is None else bpm)
         freq = 1.0 / max(1e-4, cycle_sec)
 
     t = np.arange(buf.num_samples, dtype=np.float64) / SAMPLE_RATE
@@ -563,6 +676,16 @@ def tape_stop(
     silence_after_sec: float = 0.0,
 ) -> AudioBuffer:
     """Realistic vinyl brake / tape power-off pitch-down halt on a window of `buf`."""
+    validate_tape_stop_params(
+        start_sec=start_sec,
+        duration_sec=duration_sec,
+        start_beat=start_beat,
+        duration_beats=duration_beats,
+        timeline=timeline,
+        curve=curve,
+        silence_after_beats=silence_after_beats,
+        silence_after_sec=silence_after_sec,
+    )
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     n = buf.num_samples
@@ -731,10 +854,17 @@ def trance_gate(
     pattern: Sequence[float] | None = None,
 ) -> AudioBuffer:
     """Tempo-synced rhythmic gate/chopper for tight 16th/32nd staccato guitars & synths."""
+    bpm = validate_bpm("bpm", bpm)
+    duty = validate_range(
+        "duty", duty, min_value=0.0, max_value=1.0, min_inclusive=False, max_inclusive=True
+    )
+    depth = validate_range("depth", depth, min_value=0.0, max_value=1.0)
+    attack_ms = validate_time("attack_ms", attack_ms, allow_zero=True, unit="ms")
+    release_ms = validate_time("release_ms", release_ms, allow_zero=True, unit="ms")
+    step_sec = note_value_to_seconds(note, bpm)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     n = buf.num_samples
-    step_sec = note_value_to_seconds(note, bpm)
     step_n = max(16, round(step_sec * SAMPLE_RATE))
     d = float(np.clip(depth, 0.0, 1.0))
     duty_c = float(np.clip(duty, 0.05, 0.98))
@@ -768,8 +898,8 @@ def trance_gate(
 def _rbj_section_coeffs(
     fc_per_sample: np.ndarray, kind: int, q_val: float
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Vectorized RBJ coefficient arrays. kind: 0=LP2, 1=HP2, 2=BP2, 3=LP1, 4=HP1."""
-    fc = np.clip(fc_per_sample, 20.0, SAMPLE_RATE * 0.45)
+    """Vectorized RBJ coefficient arrays. kind: 0=LP2, 1=HP2, 2=BP2, 3=LP1, 4=HP1, 5=BRF2."""
+    fc = np.clip(np.asarray(fc_per_sample, dtype=np.float64), 20.0, SAMPLE_RATE * 0.45)
     w0 = 2.0 * np.pi * fc / SAMPLE_RATE
     cos_w0 = np.cos(w0)
     if kind in (3, 4):  # first-order sections via bilinear transform (prewarped)
@@ -796,6 +926,10 @@ def _rbj_section_coeffs(
     elif kind == 1:
         b0 = ((1.0 + cos_w0) * 0.5) / a0
         b1 = (-(1.0 + cos_w0)) / a0
+        b2 = b0
+    elif kind == 5:
+        b0 = 1.0 / a0
+        b1 = (-2.0 * cos_w0) / a0
         b2 = b0
     else:
         b0 = alpha / a0
@@ -868,6 +1002,7 @@ def automated_filter(
       `high_cutoff_lane` to sweep a resonant center frequency with bandwidth `fc / q`.
     - `hop` is accepted for backward compatibility and ignored.
     """
+    validate_automated_filter_params(mode=mode)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     n = buf.num_samples
@@ -952,6 +1087,12 @@ def hard_cut(
     fade_ms: float = 15.0,
 ) -> AudioBuffer:
     """Abruptly cut audio (including reverb/delay tails) to exact digital silence (0.0)."""
+    validate_hard_cut_params(
+        cut_sec=cut_sec,
+        cut_beat=cut_beat,
+        timeline=timeline,
+        fade_ms=fade_ms,
+    )
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     n = buf.num_samples
@@ -976,11 +1117,11 @@ def hard_cut(
 def windowed_fx(
     buf: AudioBuffer,
     *,
-    start_beat: float,
-    end_beat: float,
+    start_beat: Annotated[float, Param(min=0.0, unit="beats", description="Window start beat")],
+    end_beat: Annotated[float, Param(min=0.0, unit="beats", description="Window end beat")],
     timeline: Timeline,
     fn: Callable[[AudioBuffer], AudioBuffer],
-    fade_ms: float = 10.0,
+    fade_ms: Annotated[float, Param(min=0.0, unit="ms", description="Crossfade duration at window edges")] = 10.0,
 ) -> AudioBuffer:
     """Apply `fn` (e.g. an FXChain or effect callable) only within `[start_beat, end_beat)`."""
     if buf.num_samples == 0:
@@ -1155,8 +1296,8 @@ def future_bass_wobble(
     *,
     segments: Sequence[tuple[float, float, float, str, float, float, float]],
     timeline: Timeline,
-    q: float = 1.1,
-    hop: int = 64,
+    q: Annotated[float, Param(min=0.1, unit="Q", description="Low-pass filter resonance Q")] = 1.1,
+    hop: Annotated[int, Param(min=1, unit="samples", description="Legacy hop parameter (ignored)")] = 64,
 ) -> AudioBuffer:
     """Tempo-synced future-bass wobble: timbre-only LFO -> lowpass cutoff modulation.
 
@@ -1246,3 +1387,662 @@ def future_bass_wobble(
     wet = _wobble_lp_run(x, fc, q_val)
     out = (x * (1.0 - wet_mask[np.newaxis, :]) + wet * wet_mask[np.newaxis, :]) * amp_env[np.newaxis, :]
     return AudioBuffer(out.astype(np.float32, copy=False))
+
+
+_VALID_CLIPPER_OVERSAMPLE = (1, 2, 4)
+
+
+def _validate_soft_clipper_params(
+    *,
+    ceiling_db: float,
+    drive_db: float,
+    oversample: int,
+    mix: float,
+) -> tuple[float, float, int, float]:
+    if isinstance(oversample, bool) or not isinstance(oversample, (int, np.integer)):
+        raise TypeError(f"soft_clipper oversample must be 1, 2, or 4, got {oversample!r}")
+    os_factor = int(oversample)
+    if os_factor not in _VALID_CLIPPER_OVERSAMPLE:
+        raise ValueError(f"soft_clipper oversample must be 1, 2, or 4, got {oversample!r}")
+    ceil_val = float(ceiling_db)
+    drive_val = float(drive_db)
+    mix_val = float(mix)
+    if not (np.isfinite(ceil_val) and np.isfinite(drive_val) and np.isfinite(mix_val)):
+        raise ValueError("soft_clipper parameters ceiling_db, drive_db, and mix must be finite")
+    return ceil_val, drive_val, os_factor, mix_val
+
+
+def soft_clipper(
+    buf: AudioBuffer,
+    *,
+    ceiling_db: float = -1.0,
+    drive_db: float = 0.0,
+    oversample: int = 2,
+    mix: float = 1.0,
+) -> AudioBuffer:
+    """Oversampled tanh soft clipper with configurable ceiling, drive, and wet/dry mix.
+
+    Supports ``oversample`` factors of ``1`` (un-oversampled), ``2`` (2x ``soxr``),
+    or ``4`` (4x ``soxr``) to suppress harmonic aliasing above Nyquist.
+    """
+    ceil_val, drive_val, os_factor, mix_val = _validate_soft_clipper_params(
+        ceiling_db=ceiling_db,
+        drive_db=drive_db,
+        oversample=oversample,
+        mix=mix,
+    )
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+    m = float(np.clip(mix_val, 0.0, 1.0))
+    if m <= 0.0:
+        return AudioBuffer(buf.data.copy())
+
+    lin_gain = float(10.0 ** (drive_val / 20.0))
+    driven = (buf.data * lin_gain).astype(np.float32)
+    ceil_lin = float(10.0 ** (ceil_val / 20.0))
+    inv_ceil = np.float32(1.0 / max(1e-6, ceil_lin))
+    ceil_f32 = np.float32(ceil_lin)
+
+    if os_factor > 1:
+        os_frames = soxr.resample(
+            np.ascontiguousarray(driven.T, dtype=np.float32),
+            SAMPLE_RATE,
+            SAMPLE_RATE * os_factor,
+            quality="MQ",
+        )
+        os_frames *= inv_ceil
+        np.tanh(os_frames, out=os_frames)
+        os_frames *= ceil_f32
+        down = soxr.resample(os_frames, SAMPLE_RATE * os_factor, SAMPLE_RATE, quality="MQ")
+        wet_buf = AudioBuffer(np.ascontiguousarray(down.T, dtype=np.float32)).pad_or_trim(
+            buf.num_samples
+        )
+    else:
+        wet_arr = driven.copy()
+        wet_arr *= inv_ceil
+        np.tanh(wet_arr, out=wet_arr)
+        wet_arr *= ceil_f32
+        wet_buf = AudioBuffer(wet_arr)
+
+    if m >= 1.0:
+        return wet_buf
+    blended = (
+        buf.data.astype(np.float32) * np.float32(1.0 - m)
+        + wet_buf.data.astype(np.float32) * np.float32(m)
+    )
+    return AudioBuffer(blended.astype(np.float32))
+
+
+@dataclass(frozen=True)
+class MultibandBand:
+    """Per-band dynamics configuration for :func:`multiband_compressor`."""
+
+    threshold_db: float = -18.0
+    ratio: float = 2.0
+    attack_ms: float = 10.0
+    release_ms: float = 100.0
+    makeup_db: float = 0.0
+    bypass: bool = False
+
+
+_MB_BAND_FIELDS = frozenset(
+    {"threshold_db", "ratio", "attack_ms", "release_ms", "makeup_db", "bypass"}
+)
+
+
+def _expand_mbc_param(
+    value: Any,
+    num_bands: int,
+    name: str,
+    *,
+    is_bool: bool = False,
+) -> list[Any]:
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        items = list(value)
+        if len(items) != num_bands:
+            raise ValueError(
+                f"multiband_compressor '{name}' must have {num_bands} values for {num_bands} bands, "
+                f"got {len(items)}"
+            )
+        return [bool(v) if is_bool else float(v) for v in items]
+    scalar = bool(value) if is_bool else float(value)
+    return [scalar] * num_bands
+
+
+def _resolve_mbc_config(
+    *,
+    crossover_hz: Sequence[float],
+    bands: Sequence[MultibandBand | Mapping[str, Any]] | None,
+    threshold_db: float | Sequence[float],
+    ratio: float | Sequence[float],
+    attack_ms: float | Sequence[float],
+    release_ms: float | Sequence[float],
+    makeup_db: float | Sequence[float],
+    bypass: bool | Sequence[bool],
+    mix: float,
+) -> tuple[list[float], list[MultibandBand], float]:
+    if isinstance(crossover_hz, (str, bytes)) or not isinstance(crossover_hz, Sequence):
+        raise TypeError("multiband_compressor crossover_hz must be a sequence of 1 to 3 frequencies")
+    freqs = [float(f) for f in crossover_hz]
+    if len(freqs) not in (1, 2, 3):
+        raise ValueError(
+            f"multiband_compressor supports 2 to 4 bands (1 to 3 crossover frequencies), "
+            f"got {len(freqs)} crossover frequencies"
+        )
+    nyquist = SAMPLE_RATE * 0.5
+    for idx, fc in enumerate(freqs):
+        if not np.isfinite(fc) or fc <= 0.0 or fc >= nyquist:
+            raise ValueError(
+                f"multiband_compressor crossover frequencies must be strictly within "
+                f"(0, {nyquist:.1f}) Hz, got {freqs}"
+            )
+        if idx > 0 and fc <= freqs[idx - 1]:
+            raise ValueError(
+                f"multiband_compressor crossover frequencies must be strictly increasing, got {freqs}"
+            )
+
+    mix_val = float(mix)
+    if not np.isfinite(mix_val):
+        raise ValueError("multiband_compressor mix must be finite")
+
+    num_bands = len(freqs) + 1
+    resolved: list[MultibandBand] = []
+    if bands is not None:
+        if isinstance(bands, (str, bytes)) or not isinstance(bands, Sequence):
+            raise TypeError("multiband_compressor bands must be a sequence of band configurations")
+        if len(bands) != num_bands:
+            raise ValueError(
+                f"multiband_compressor expected {num_bands} bands for {len(freqs)} crossovers, "
+                f"got {len(bands)}"
+            )
+        for idx, spec in enumerate(bands):
+            if isinstance(spec, MultibandBand):
+                band_cfg = spec
+            elif isinstance(spec, Mapping):
+                unknown = set(spec) - _MB_BAND_FIELDS
+                if unknown:
+                    raise ValueError(
+                        f"multiband_compressor band {idx} has unknown keys: {sorted(unknown)}"
+                    )
+                band_cfg = MultibandBand(
+                    threshold_db=float(spec.get("threshold_db", -18.0)),
+                    ratio=float(spec.get("ratio", 2.0)),
+                    attack_ms=float(spec.get("attack_ms", 10.0)),
+                    release_ms=float(spec.get("release_ms", 100.0)),
+                    makeup_db=float(spec.get("makeup_db", 0.0)),
+                    bypass=bool(spec.get("bypass", False)),
+                )
+            else:
+                raise TypeError(
+                    f"multiband_compressor band {idx} must be a MultibandBand or mapping, "
+                    f"got {type(spec).__name__}"
+                )
+            resolved.append(band_cfg)
+    else:
+        thresholds = _expand_mbc_param(threshold_db, num_bands, "threshold_db")
+        ratios = _expand_mbc_param(ratio, num_bands, "ratio")
+        attacks = _expand_mbc_param(attack_ms, num_bands, "attack_ms")
+        releases = _expand_mbc_param(release_ms, num_bands, "release_ms")
+        makeups = _expand_mbc_param(makeup_db, num_bands, "makeup_db")
+        bypasses = _expand_mbc_param(bypass, num_bands, "bypass", is_bool=True)
+        for idx in range(num_bands):
+            resolved.append(
+                MultibandBand(
+                    threshold_db=thresholds[idx],
+                    ratio=ratios[idx],
+                    attack_ms=attacks[idx],
+                    release_ms=releases[idx],
+                    makeup_db=makeups[idx],
+                    bypass=bypasses[idx],
+                )
+            )
+
+    for idx, b in enumerate(resolved):
+        if not (
+            np.isfinite(b.threshold_db)
+            and np.isfinite(b.ratio)
+            and np.isfinite(b.attack_ms)
+            and np.isfinite(b.release_ms)
+            and np.isfinite(b.makeup_db)
+        ):
+            raise ValueError(f"multiband_compressor band {idx} has non-finite parameter values")
+        if b.ratio < 1.0:
+            raise ValueError(f"multiband_compressor band {idx} ratio must be >= 1.0, got {b.ratio}")
+        if b.attack_ms <= 0.0:
+            raise ValueError(
+                f"multiband_compressor band {idx} attack_ms must be > 0, got {b.attack_ms}"
+            )
+        if b.release_ms <= 0.0:
+            raise ValueError(
+                f"multiband_compressor band {idx} release_ms must be > 0, got {b.release_ms}"
+            )
+
+    return freqs, resolved, mix_val
+
+
+def _lr4_split_bands(x: np.ndarray, crossover_hz: Sequence[float]) -> list[np.ndarray]:
+    """Split ``x`` into ``len(crossover_hz) + 1`` bands via a telescoping zero-phase LR4 tree.
+
+    Because each split is ``hi = rem - LP4(rem, fc)`` and ``rem = LP4(rem, fc)``,
+    the returned bands sum identically to ``x`` with flat magnitude at every crossover.
+    """
+
+    def _lr4_lowpass(sig: np.ndarray, fc: float) -> np.ndarray:
+        sos = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+        if sig.shape[1] > 64:
+            return signal.sosfiltfilt(sos, sig, axis=1)
+        return signal.sosfilt(sos, sig, axis=1)
+
+    bands_rev: list[np.ndarray] = []
+    rem = x
+    for fc in reversed(crossover_hz):
+        lp = _lr4_lowpass(rem, fc)
+        bands_rev.append(rem - lp)
+        rem = lp
+    bands_rev.append(rem)
+    bands_rev.reverse()
+    return bands_rev
+
+
+def _compress_mbc_band(band: np.ndarray, cfg: MultibandBand) -> np.ndarray:
+    """Apply stereo-linked downward compression and makeup gain to a single band."""
+    if cfg.bypass:
+        return band
+    has_comp = cfg.ratio > 1.0
+    has_makeup = abs(cfg.makeup_db) > 0.0
+    if not has_comp and not has_makeup:
+        return band
+
+    n = band.shape[1]
+    if not has_comp:
+        makeup_lin = float(10.0 ** (cfg.makeup_db / 20.0))
+        return band * makeup_lin
+
+    # Stereo-linked 1 ms block envelope follower with asymmetric attack/release ballistics.
+    hop = 48  # 1.0 ms @ 48 kHz
+    n_blocks = (n + hop - 1) // hop
+    full_blocks = n // hop
+    rem = n - full_blocks * hop
+    blk_level = np.empty(n_blocks, dtype=np.float64)
+    if full_blocks > 0:
+        head = np.abs(band[:, : full_blocks * hop]).reshape(2, full_blocks, hop)
+        blk_level[:full_blocks] = head.mean(axis=0).max(axis=1)
+    if rem > 0:
+        tail = np.abs(band[:, full_blocks * hop :])
+        blk_level[full_blocks] = float(tail.mean(axis=0).max())
+
+    dt = hop / float(SAMPLE_RATE)
+    att_c = float(np.exp(-dt / max(1e-5, cfg.attack_ms * 0.001)))
+    rel_c = float(np.exp(-dt / max(1e-5, cfg.release_ms * 0.001)))
+    env_blk = np.empty(n_blocks, dtype=np.float64)
+    cur = 0.0
+    for i in range(n_blocks):
+        v = float(blk_level[i])
+        if v > cur:
+            cur = att_c * cur + (1.0 - att_c) * v
+        else:
+            cur = rel_c * cur + (1.0 - rel_c) * v
+        env_blk[i] = cur
+
+    env_db = 20.0 * np.log10(np.maximum(env_blk, 1e-12))
+    over_db = np.maximum(0.0, env_db - cfg.threshold_db)
+    gr_db_blk = -over_db * (1.0 - 1.0 / cfg.ratio) + cfg.makeup_db
+
+    if n_blocks == 1:
+        gain = np.full(n, float(10.0 ** (gr_db_blk[0] / 20.0)), dtype=np.float64)
+    else:
+        centers = (np.arange(n_blocks, dtype=np.float64) + 0.5) * hop
+        gr_db = np.interp(np.arange(n, dtype=np.float64), centers, gr_db_blk)
+        gain = np.power(10.0, gr_db / 20.0)
+    return band * gain[np.newaxis, :]
+
+
+def multiband_compressor(
+    buf: AudioBuffer,
+    *,
+    crossover_hz: Sequence[float] = (200.0, 4000.0),
+    bands: Sequence[MultibandBand | Mapping[str, Any]] | None = None,
+    threshold_db: float | Sequence[float] = -18.0,
+    ratio: float | Sequence[float] = 2.0,
+    attack_ms: float | Sequence[float] = 10.0,
+    release_ms: float | Sequence[float] = 100.0,
+    makeup_db: float | Sequence[float] = 0.0,
+    bypass: bool | Sequence[bool] = False,
+    mix: float = 1.0,
+) -> AudioBuffer:
+    """Parametric 2-to-4-band Linkwitz-Riley (LR4) multiband compressor.
+
+    Splits the input with a telescoping zero-phase LR4 crossover tree at
+    ``crossover_hz`` (1 to 3 strictly increasing frequencies below Nyquist),
+    compresses each band independently with stereo-linked attack/release
+    ballistics and makeup gain, and sums the bands back together.
+
+    When all bands have ``ratio=1.0`` and ``makeup_db=0.0`` (or ``bypass=True``),
+    the processor acts as a transparent identity.
+    """
+    freqs, band_cfgs, mix_val = _resolve_mbc_config(
+        crossover_hz=crossover_hz,
+        bands=bands,
+        threshold_db=threshold_db,
+        ratio=ratio,
+        attack_ms=attack_ms,
+        release_ms=release_ms,
+        makeup_db=makeup_db,
+        bypass=bypass,
+        mix=mix,
+    )
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+    m = float(np.clip(mix_val, 0.0, 1.0))
+    if m <= 0.0:
+        return AudioBuffer(buf.data.copy())
+
+    x = buf.data.astype(np.float64)
+    split = _lr4_split_bands(x, freqs)
+    wet = np.zeros_like(x)
+    for band, cfg in zip(split, band_cfgs, strict=True):
+        wet += _compress_mbc_band(band, cfg)
+
+    if m >= 1.0:
+        return AudioBuffer(wet.astype(np.float32))
+    out = x * (1.0 - m) + wet * m
+    return AudioBuffer(out.astype(np.float32))
+
+
+def _cubic_hermite_read(x: np.ndarray, read_pos: np.ndarray) -> np.ndarray:
+    """Vectorized 4-point cubic Hermite fractional-delay interpolation for `(2, N)` audio."""
+    n = x.shape[1]
+    pos = np.clip(read_pos, 0.0, float(n - 1))
+    i1 = np.floor(pos).astype(np.int64)
+    frac = pos - i1
+    i0 = np.clip(i1 - 1, 0, n - 1)
+    i2 = np.clip(i1 + 1, 0, n - 1)
+    i3 = np.clip(i1 + 2, 0, n - 1)
+
+    y = np.empty_like(x)
+    for ch in range(2):
+        p0 = x[ch, i0]
+        p1 = x[ch, i1]
+        p2 = x[ch, i2]
+        p3 = x[ch, i3]
+        c0 = p1
+        c1 = 0.5 * (p2 - p0)
+        c2 = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3
+        c3 = 0.5 * (p3 - p0) + 1.5 * (p1 - p2)
+        y[ch] = ((c3 * frac + c2) * frac + c1) * frac + c0
+    return y
+
+
+def _tape_delay_kernel(
+    x_in: np.ndarray,
+    dly: np.ndarray,
+    fb_val: float,
+    sat_drive: float,
+    sat_norm: float,
+    lp_a: float,
+    hp_a: float,
+    buf_size: int,
+) -> np.ndarray:
+    n = x_in.shape[1]
+    y = np.empty((2, n), dtype=np.float64)
+    line = np.zeros((2, buf_size), dtype=np.float64)
+    lp_state = np.zeros(2, dtype=np.float64)
+    hp_prev_in = np.zeros(2, dtype=np.float64)
+    hp_prev_out = np.zeros(2, dtype=np.float64)
+
+    for i in range(n):
+        w = i % buf_size
+        for ch in range(2):
+            rp = float(i) - dly[ch, i]
+            if rp < 0.0:
+                delayed = 0.0
+            else:
+                i0 = int(np.floor(rp)) % buf_size
+                i1 = (i0 + 1) % buf_size
+                frac = rp - np.floor(rp)
+                delayed = (1.0 - frac) * line[ch, i0] + frac * line[ch, i1]
+
+            # 1-pole LP damping in feedback path
+            lp_val = (1.0 - lp_a) * delayed + lp_a * lp_state[ch]
+            lp_state[ch] = lp_val
+
+            # 1-pole HP DC/rumble damping in feedback path
+            hp_val = hp_a * (hp_prev_out[ch] + lp_val - hp_prev_in[ch])
+            hp_prev_in[ch] = lp_val
+            hp_prev_out[ch] = hp_val
+
+            # Soft analog tape saturation in feedback loop (keeps high feedback bounded)
+            sat_val = np.tanh(hp_val * sat_drive) * sat_norm
+            y[ch, i] = sat_val
+            line[ch, w] = x_in[ch, i] + fb_val * sat_val
+    return y
+
+
+def tape_delay(
+    buf: AudioBuffer,
+    *,
+    delay_seconds: float = 0.35,
+    feedback: float = 0.45,
+    wow: float = 0.25,
+    flutter: float = 0.15,
+    saturation: float = 0.35,
+    lp_hz: float = 4800.0,
+    hp_hz: float = 160.0,
+    mix: float = 0.35,
+) -> AudioBuffer:
+    """Analog tape echo with dual-LFO wow/flutter, in-loop tape saturation, and LP/HP damping.
+
+    Args:
+        buf: Canonical `(2, N)` float32 48 kHz input buffer.
+        delay_seconds: Base echo delay time in seconds.
+        feedback: Echo feedback in `0.0..0.98` (bounded safely by in-loop tape saturation).
+        wow: Slow tape transport pitch warble (~0.55 Hz) in `0.0..1.0`.
+        flutter: Fast tape capstan flutter (~6.8 Hz) in `0.0..1.0`.
+        saturation: Analog tape head saturation in `0.0..1.0`.
+        lp_hz: High-frequency tape damping cutoff in Hz.
+        hp_hz: Low-frequency rumble/DC damping cutoff in Hz.
+        mix: Dry/wet blend in `0.0..1.0`.
+    """
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+
+    n = buf.num_samples
+    x = buf.data.astype(np.float64)
+    m = float(np.clip(mix, 0.0, 1.0))
+    if m <= 0.0:
+        return AudioBuffer(buf.data.copy())
+
+    base_sec = float(np.clip(delay_seconds, 0.01, 2.5))
+    fb = float(np.clip(feedback, 0.0, 0.98))
+    w_amt = float(np.clip(wow, 0.0, 1.0))
+    f_amt = float(np.clip(flutter, 0.0, 1.0))
+    sat = float(np.clip(saturation, 0.0, 1.0))
+
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    # Dual-LFO wow (~0.55 Hz) + flutter (~6.8 Hz) with subtle stereo tape-head phase offset
+    wow_excursion = w_amt * 0.004  # up to +/-4.0 ms
+    flutter_excursion = f_amt * 0.00065  # up to +/-0.65 ms
+
+    dly_l = (
+        base_sec
+        + wow_excursion * np.sin(2.0 * np.pi * 0.55 * t)
+        + flutter_excursion * np.sin(2.0 * np.pi * 6.8 * t)
+    ) * SAMPLE_RATE
+    dly_r = (
+        base_sec
+        + wow_excursion * np.sin(2.0 * np.pi * 0.55 * t + 0.45)
+        + flutter_excursion * np.sin(2.0 * np.pi * 6.8 * t + 0.9)
+    ) * SAMPLE_RATE
+    delays = np.maximum(1.0, np.vstack([dly_l, dly_r]))
+
+    lp_fc = float(np.clip(lp_hz, 300.0, SAMPLE_RATE * 0.45))
+    hp_fc = float(np.clip(hp_hz, 20.0, min(lp_fc * 0.5, 4000.0)))
+    lp_a = float(np.exp(-2.0 * np.pi * lp_fc / SAMPLE_RATE))
+    hp_a = float(np.exp(-2.0 * np.pi * hp_fc / SAMPLE_RATE))
+
+    sat_drive = 1.0 + sat * 3.5
+    # Guarantee unity-or-less small-signal loop gain so high feedback saturates warmly without exploding.
+    sat_norm = 1.0 / max(1.0, float(np.tanh(sat_drive)))
+    if sat_drive * sat_norm > 1.0:
+        sat_norm = 1.0 / sat_drive
+
+    buf_size = int(np.ceil(float(delays.max()))) + 4
+    kernel = _get_jit_kernel(_tape_delay_kernel)
+    wet = kernel(
+        np.ascontiguousarray(x, dtype=np.float64),
+        np.ascontiguousarray(delays, dtype=np.float64),
+        fb,
+        sat_drive,
+        sat_norm,
+        lp_a,
+        hp_a,
+        buf_size,
+    )
+    return _wet_dry(x, wet, m)
+
+
+def rotary_speaker(
+    buf: AudioBuffer,
+    *,
+    speed: Literal["slow", "fast"] | float = "fast",
+    horn_rate_hz: float | None = None,
+    drum_rate_hz: float | None = None,
+    crossover_hz: float = 800.0,
+    doppler_depth: float = 0.5,
+    am_depth: float = 0.45,
+    stereo_width: float = 0.85,
+    mix: float = 1.0,
+) -> AudioBuffer:
+    """Split-band Leslie-style rotary speaker with horn/drum Doppler pitch shift and AM stereo panning.
+
+    Args:
+        buf: Canonical `(2, N)` float32 48 kHz input buffer.
+        speed: Preset `"slow"` (Chorale) or `"fast"` (Tremolo), or numeric horn speed in Hz.
+        horn_rate_hz: Optional explicit high-frequency horn rotation rate in Hz.
+        drum_rate_hz: Optional explicit low-frequency drum rotation rate in Hz.
+        crossover_hz: Split frequency between bass drum and treble horn in Hz.
+        doppler_depth: Fractional-delay Doppler modulation depth in `0.0..1.0`.
+        am_depth: Directional microphone amplitude-modulation depth in `0.0..1.0`.
+        stereo_width: Stereo microphone phase separation in `0.0..1.0`.
+        mix: Dry/wet blend in `0.0..1.0`.
+    """
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+
+    m = float(np.clip(mix, 0.0, 1.0))
+    if m <= 0.0:
+        return AudioBuffer(buf.data.copy())
+
+    if isinstance(speed, str):
+        sp = speed.strip().lower()
+        if sp == "slow":
+            default_horn, default_drum = 0.8, 0.65
+        elif sp == "fast":
+            default_horn, default_drum = 6.2, 5.4
+        else:
+            raise ValueError(f"Unknown rotary_speaker speed '{speed}'. Valid: 'slow', 'fast', or float Hz")
+    else:
+        default_horn = float(np.clip(float(speed), 0.05, 20.0))
+        default_drum = default_horn * 0.85
+
+    h_rate = float(np.clip(horn_rate_hz if horn_rate_hz is not None else default_horn, 0.05, 20.0))
+    d_rate = float(np.clip(drum_rate_hz if drum_rate_hz is not None else default_drum, 0.05, 20.0))
+    fc = float(np.clip(crossover_hz, 150.0, 4000.0))
+    dopp = float(np.clip(doppler_depth, 0.0, 1.0))
+    am = float(np.clip(am_depth, 0.0, 1.0))
+    width = float(np.clip(stereo_width, 0.0, 1.0))
+
+    n = buf.num_samples
+    x = buf.data.astype(np.float64)
+    idx = np.arange(n, dtype=np.float64)
+    t = idx / SAMPLE_RATE
+
+    # Split into low (drum) and high (horn) bands
+    sos_lp = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+    sos_hp = signal.butter(2, fc, btype="highpass", fs=SAMPLE_RATE, output="sos")
+    drum_band = signal.sosfilt(sos_lp, x, axis=1)
+    horn_band = signal.sosfilt(sos_hp, x, axis=1)
+
+    phase_offset = np.pi * 0.5 * width
+
+    # Horn rotor: wider Doppler delay excursion + directional AM panning
+    horn_ph_l = 2.0 * np.pi * h_rate * t
+    horn_ph_r = horn_ph_l + phase_offset
+    horn_base_s = 0.0025 * SAMPLE_RATE
+    horn_amp_s = dopp * 0.0012 * SAMPLE_RATE
+    horn_rp_l = idx - (horn_base_s + horn_amp_s * np.sin(horn_ph_l))
+    horn_rp_r = idx - (horn_base_s + horn_amp_s * np.sin(horn_ph_r))
+    horn_wet = np.vstack([
+        np.interp(np.clip(horn_rp_l, 0.0, float(n - 1)), idx, horn_band[0]),
+        np.interp(np.clip(horn_rp_r, 0.0, float(n - 1)), idx, horn_band[1]),
+    ])
+    horn_am_l = 1.0 - am * 0.5 * (1.0 - np.cos(horn_ph_l))
+    horn_am_r = 1.0 - am * 0.5 * (1.0 - np.cos(horn_ph_r))
+    horn_wet[0] *= horn_am_l
+    horn_wet[1] *= horn_am_r
+
+    # Drum rotor: gentler Doppler excursion + counter-rotating stereo AM
+    drum_ph_l = 2.0 * np.pi * d_rate * t + 0.7
+    drum_ph_r = drum_ph_l - phase_offset
+    drum_base_s = 0.0018 * SAMPLE_RATE
+    drum_amp_s = dopp * 0.0006 * SAMPLE_RATE
+    drum_rp_l = idx - (drum_base_s + drum_amp_s * np.sin(drum_ph_l))
+    drum_rp_r = idx - (drum_base_s + drum_amp_s * np.sin(drum_ph_r))
+    drum_wet = np.vstack([
+        np.interp(np.clip(drum_rp_l, 0.0, float(n - 1)), idx, drum_band[0]),
+        np.interp(np.clip(drum_rp_r, 0.0, float(n - 1)), idx, drum_band[1]),
+    ])
+    drum_am_l = 1.0 - (am * 0.7) * 0.5 * (1.0 - np.cos(drum_ph_l))
+    drum_am_r = 1.0 - (am * 0.7) * 0.5 * (1.0 - np.cos(drum_ph_r))
+    drum_wet[0] *= drum_am_l
+    drum_wet[1] *= drum_am_r
+
+    wet = horn_wet + drum_wet
+    return _wet_dry(x, wet, m)
+
+
+def vibrato(
+    buf: AudioBuffer,
+    *,
+    rate_hz: float = 5.5,
+    depth_cents: float = 25.0,
+    stereo_phase_deg: float = 0.0,
+    mix: float = 1.0,
+) -> AudioBuffer:
+    """LFO-modulated fractional-delay pitch vibrato.
+
+    Args:
+        buf: Canonical `(2, N)` float32 48 kHz input buffer.
+        rate_hz: LFO modulation rate in Hz.
+        depth_cents: Peak pitch deviation in cents (`0.0..200.0`).
+        stereo_phase_deg: Right-channel LFO phase offset in degrees for stereo motion.
+        mix: Dry/wet blend in `0.0..1.0`.
+    """
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+
+    m = float(np.clip(mix, 0.0, 1.0))
+    cents = float(np.clip(depth_cents, 0.0, 200.0))
+    if m <= 0.0 or cents <= 1e-4:
+        return AudioBuffer(buf.data.copy())
+
+    n = buf.num_samples
+    x = buf.data.astype(np.float64)
+    rate = float(np.clip(rate_hz, 0.05, 25.0))
+    idx = np.arange(n, dtype=np.float64)
+    t = idx / SAMPLE_RATE
+
+    # Peak fractional pitch deviation delta = 2^(cents/1200) - 1 = 2*pi*rate*A
+    delta = (2.0 ** (cents / 1200.0)) - 1.0
+    amp_sec = min(0.020, delta / (2.0 * np.pi * rate))
+    base_sec = amp_sec + 0.002
+
+    ph_r = np.deg2rad(float(stereo_phase_deg))
+    dly_l = (base_sec + amp_sec * np.sin(2.0 * np.pi * rate * t)) * SAMPLE_RATE
+    dly_r = (base_sec + amp_sec * np.sin(2.0 * np.pi * rate * t + ph_r)) * SAMPLE_RATE
+
+    wet_l = _cubic_hermite_read(np.vstack([x[0], x[0]]), idx - dly_l)[0]
+    wet_r = _cubic_hermite_read(np.vstack([x[1], x[1]]), idx - dly_r)[1]
+    wet = np.vstack([wet_l, wet_r])
+    return _wet_dry(x, wet, m)
+
