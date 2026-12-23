@@ -2430,11 +2430,28 @@ class Session:
                 for k, v in inst_params.items():
                     if isinstance(v, (int, float, np.integer, np.floating)):
                         defaults[str(k)] = float(v)
+            if not defaults and not (isinstance(dsp_code, str) and dsp_code):
+                spec_getter = getattr(inst, "parameter_specs", None)
+                if callable(spec_getter):
+                    try:
+                        defaults = {
+                            str(k): float(v.default) for k, v in spec_getter().items()
+                        }
+                    except Exception:  # noqa: BLE001 - custom instrument probe
+                        defaults = {}
             return defaults
         getter = getattr(inst, "parameter_defaults", None)
         if callable(getter):
             try:
-                return {str(k): float(v) for k, v in getter().items()}
+                defaults = {str(k): float(v) for k, v in getter().items()}
+                if defaults:
+                    return defaults
+            except Exception:  # noqa: BLE001 - custom instrument probe
+                defaults = {}
+        spec_getter = getattr(inst, "parameter_specs", None)
+        if callable(spec_getter):
+            try:
+                return {str(k): float(v.default) for k, v in spec_getter().items()}
             except Exception:  # noqa: BLE001 - custom instrument probe
                 return {}
         return {}
@@ -2453,6 +2470,10 @@ class Session:
         for name in defaults:
             if name.lower() == low:
                 return name
+        if low == "cutoff" and "cutoff_hz" in defaults:
+            return "cutoff_hz"
+        if low == "cutoff_hz" and "cutoff" in defaults:
+            return "cutoff"
         return None
 
     def _resolve_fx_target(

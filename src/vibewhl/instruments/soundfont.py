@@ -13,10 +13,10 @@ import logging
 import threading
 import weakref
 from array import array
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, Any, Literal, Self
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
 
 import numpy as np
 
@@ -24,7 +24,12 @@ from vibewhl.assets import DEFAULT_SOUNDFONT, ensure_soundfont
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
+from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
 from vibewhl.instruments._vendor import meltysynth as ms
+from vibewhl.instruments.protocol import ExpressiveInstrumentMixin, ParameterSpec
+
+if TYPE_CHECKING:
+    from vibewhl.core.presets import Preset
 
 try:
     import fluidsynth as _fs  # type: ignore[import-untyped]
@@ -50,7 +55,7 @@ def _load_meltysynth_cached(resolved_path: str) -> ms.SoundFont:
     return ms.SoundFont.from_file(resolved_path)
 
 
-class SoundFont:
+class SoundFont(ExpressiveInstrumentMixin):
     """Deterministic multi-channel SoundFont2 instrument and drum renderer."""
 
     def __init__(
@@ -58,6 +63,9 @@ class SoundFont:
         sf2_path: str | Path,
         *,
         backend: Literal["auto", "fluidsynth", "meltysynth"] = "auto",
+        programs: dict[int, int] | None = None,
+        banks: dict[int, int] | None = None,
+        gain: float = 0.65,
     ) -> None:
         self.sf2_path = Path(sf2_path).expanduser().resolve()
         if not self.sf2_path.exists():
@@ -68,6 +76,9 @@ class SoundFont:
             self.backend = "fluidsynth" if _HAS_FLUIDSYNTH else "meltysynth"
         else:
             self.backend = backend
+        self.programs: dict[int, int] = {int(k): int(v) for k, v in (programs or {}).items()}
+        self.banks: dict[int, int] = {int(k): int(v) for k, v in (banks or {}).items()}
+        self.gain: float = float(gain)
         self._sf: ms.SoundFont | None = None
         self._fs_lock = threading.Lock()
         self._fs_synth: Any | None = None
@@ -127,6 +138,73 @@ class SoundFont:
     def default(cls, name: str = DEFAULT_SOUNDFONT) -> SoundFont:
         """Load an auto-cached General MIDI SoundFont by registry name."""
         return cls(ensure_soundfont(name))
+
+    @classmethod
+    def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
+        return {
+            "gain": ParameterSpec("gain", 0.65, min_value=0.0, max_value=None),
+            "expression": ParameterSpec("expression", 1.0, min_value=0.0, max_value=1.0),
+            "modulation": ParameterSpec("modulation", 0.0, min_value=0.0, max_value=1.0),
+            "cutoff_hz": ParameterSpec(
+                "cutoff_hz", SAMPLE_RATE * 0.45, min_value=25.0, max_value=SAMPLE_RATE * 0.45, unit="Hz"
+            ),
+        }
+
+    def parameter_specs(self) -> dict[str, ParameterSpec]:
+        specs = self.default_parameter_specs()
+        specs["gain"] = ParameterSpec("gain", self.gain, min_value=0.0, max_value=None)
+        return specs
+
+    def to_preset(self, name: str | None = None, *, tags: list[str] | None = None) -> Preset:
+        """Serialize this SoundFont configuration to a lossless ``Preset``."""
+        from vibewhl.core.presets import Preset
+
+        params: dict[str, Any] = {
+            "backend": self.backend,
+            "gain": self.gain,
+        }
+        if self.programs:
+            params["programs"] = {str(k): int(v) for k, v in sorted(self.programs.items())}
+        if self.banks:
+            params["banks"] = {str(k): int(v) for k, v in sorted(self.banks.items())}
+        return Preset(
+            name=name or self.sf2_path.stem,
+            kind="soundfont",
+            tags=list(tags or []),
+            instrument=str(self.sf2_path),
+            params=params,
+        )
+
+    @classmethod
+    def from_preset(cls, preset: Preset) -> SoundFont:
+        """Reconstruct a ``SoundFont`` from a ``Preset`` preserving programs, banks, gain, and backend."""
+        path = preset.instrument
+        if not path:
+            for key in ("path", "sf2_path", "source"):
+                if preset.params.get(key):
+                    path = str(preset.params[key])
+                    break
+        if not path:
+            raise ValueError(
+                f"SoundFont preset '{preset.name}' requires `instrument` (path to .sf2) or params['path']."
+            )
+        raw_programs = preset.params.get("programs") or {}
+        raw_banks = preset.params.get("banks") or {}
+        programs = (
+            {int(k): int(v) for k, v in raw_programs.items()}
+            if isinstance(raw_programs, Mapping)
+            else {}
+        )
+        banks = (
+            {int(k): int(v) for k, v in raw_banks.items()} if isinstance(raw_banks, Mapping) else {}
+        )
+        return cls(
+            path,
+            backend=str(preset.params.get("backend", "auto")),  # type: ignore[arg-type]
+            programs=programs or None,
+            banks=banks or None,
+            gain=float(preset.params.get("gain", 0.65)),
+        )
 
     def _build_events(
         self,
@@ -349,6 +427,7 @@ class SoundFont:
                 if ch == 9 and bank_val >= 128:
                     bank_val -= 128
                 synth.process_midi_message(ch, 0xB0, 0x00, int(np.clip(bank_val, 0, 127)))
+                synth.process_midi_message(ch, 0xB0, 32, 0)
             prog = int((programs or {}).get(ch, 0))
             synth.process_midi_message(ch, 0xC0, prog, 0)
 
@@ -398,6 +477,23 @@ class SoundFont:
         stereo = np.vstack([left, right]) * np.float32(gain)
         return AudioBuffer(stereo)
 
+    def _render_backend(
+        self,
+        events: list[tuple[int, int, str, int, int, int]],
+        total_samples: int,
+        programs: dict[int, int] | None,
+        banks: dict[int, int] | None,
+        gain: float,
+        bend_ranges: dict[int, float] | None = None,
+    ) -> AudioBuffer:
+        if self.backend == "fluidsynth" and _HAS_FLUIDSYNTH:
+            return self._render_fluidsynth(
+                events, total_samples, programs, banks, gain, bend_ranges=bend_ranges
+            )
+        return self._render_meltysynth(
+            events, total_samples, programs, banks=banks, gain=gain, bend_ranges=bend_ranges
+        )
+
     def render(
         self,
         notes: Sequence[NoteEvent],
@@ -411,12 +507,16 @@ class SoundFont:
         ] = None,
         programs: dict[int, int] | None = None,
         banks: dict[int, int] | None = None,
-        gain: Annotated[float, Param(min=0.0, unit="gain", description="Linear output gain multiplier")] = 0.65,
+        gain: Annotated[
+            float | None, Param(min=0.0, unit="gain", description="Linear output gain multiplier")
+        ] = None,
         tail_seconds: Annotated[
             float, Param(min=0.0, unit="s", description="Extra decay tail appended after the last note")
         ] = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
+        tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         """Render `notes` to a canonical (2, N) float32 @ 48 kHz AudioBuffer."""
         tl = timeline or Timeline()
@@ -439,22 +539,111 @@ class SoundFont:
         if total_samples <= 0:
             return AudioBuffer.silence(0)
 
+        eff_programs = {**self.programs, **(programs or {})} or None
+        eff_banks = {**self.banks, **(banks or {})} or None
+        eff_gain = self.gain if gain is None else float(gain)
+
         bend_ranges: dict[int, float] = {}
         if pitch_bends:
             for pb in pitch_bends:
                 bend_ranges[int(pb.channel)] = float(pb.bend_range)
 
-        events = self._build_events(
-            notes,
-            tl,
-            total_samples,
-            cc_events=cc_events,
-            pitch_bends=pitch_bends,
+        auto = self._evaluate_param_automation(
+            param_automation, tl, total_samples, aliases={"cutoff": "cutoff_hz"}
         )
-        if self.backend == "fluidsynth" and _HAS_FLUIDSYNTH:
-            return self._render_fluidsynth(
-                events, total_samples, programs, banks, gain, bend_ranges=bend_ranges or None
+
+        # Convert modulation automation into CC1 events if present
+        eff_cc: list[CCEvent] = list(cc_events or [])
+        if "modulation" in auto:
+            mod_arr = auto["modulation"]
+            step = max(1, total_samples // 64)
+            channels = sorted({int(n.channel) for n in notes}) if notes else [0]
+            for idx in range(0, total_samples, step):
+                beat = tl.samples_to_beats(idx)
+                val = int(np.clip(round(float(mod_arr[idx]) * 127.0), 0, 127))
+                for ch in channels:
+                    eff_cc.append(CCEvent(controller=1, value=val, beat=beat, channel=ch))
+
+        # Handle microtonal tuning and per-note fine_pitch_cents by grouping notes by fractional semitone offset
+        has_tuning = tuning is not None or any(abs(n.fine_pitch_cents) > 1e-4 for n in notes)
+        if has_tuning and notes:
+            groups: dict[float, list[NoteEvent]] = {}
+            for note in notes:
+                target_hz = resolve_note_hz(note.pitch, note.fine_pitch_cents, tuning)
+                total_offset = hz_to_semitone_offset(target_hz, note.pitch)
+                semi_shift = round(total_offset)
+                frac_semis = round(total_offset - semi_shift, 4)
+                shifted_pitch = int(np.clip(note.pitch + semi_shift, 0, 127))
+                adj_note = (
+                    note.model_copy(update={"pitch": shifted_pitch, "fine_pitch_cents": 0.0})
+                    if shifted_pitch != note.pitch
+                    else note
+                )
+                groups.setdefault(frac_semis, []).append(adj_note)
+
+            acc = np.zeros((2, total_samples), dtype=np.float32)
+            base_pbs = list(pitch_bends or [])
+            for frac_semis, grp_notes in groups.items():
+                if abs(frac_semis) > 1e-4:
+                    grp_channels = sorted({int(n.channel) for n in grp_notes})
+                    if base_pbs:
+                        grp_pbs = [
+                            pb.model_copy(update={"semitones": float(pb.semitones) + frac_semis})
+                            for pb in base_pbs
+                        ]
+                        covered_ch = {int(pb.channel) for pb in base_pbs}
+                        for ch in grp_channels:
+                            if ch not in covered_ch:
+                                grp_pbs.append(
+                                    PitchBendEvent(semitones=frac_semis, beat=0.0, channel=ch)
+                                )
+                    else:
+                        grp_pbs = [
+                            PitchBendEvent(semitones=frac_semis, beat=0.0, channel=ch)
+                            for ch in grp_channels
+                        ]
+                else:
+                    grp_pbs = base_pbs
+                events = self._build_events(
+                    grp_notes,
+                    tl,
+                    total_samples,
+                    cc_events=eff_cc or None,
+                    pitch_bends=grp_pbs or None,
+                )
+                acc += self._render_backend(
+                    events,
+                    total_samples,
+                    eff_programs,
+                    eff_banks,
+                    eff_gain,
+                    bend_ranges=bend_ranges or None,
+                ).data
+            stereo = acc
+        else:
+            events = self._build_events(
+                notes,
+                tl,
+                total_samples,
+                cc_events=eff_cc or None,
+                pitch_bends=pitch_bends,
             )
-        return self._render_meltysynth(
-            events, total_samples, programs, banks=banks, gain=gain, bend_ranges=bend_ranges or None
-        )
+            stereo = self._render_backend(
+                events,
+                total_samples,
+                eff_programs,
+                eff_banks,
+                eff_gain,
+                bend_ranges=bend_ranges or None,
+            ).data
+
+        if "gain" in auto and eff_gain > 1e-9:
+            stereo = (stereo * (auto["gain"] / np.float32(eff_gain))[np.newaxis, :]).astype(
+                np.float32
+            )
+        if "expression" in auto:
+            stereo = (stereo * auto["expression"][np.newaxis, :]).astype(np.float32)
+        if "cutoff_hz" in auto:
+            stereo = self._apply_block_lowpass(stereo, auto["cutoff_hz"])
+
+        return AudioBuffer(stereo)

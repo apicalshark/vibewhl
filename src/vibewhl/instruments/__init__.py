@@ -60,6 +60,11 @@ if TYPE_CHECKING:
         SubtractiveSynth,
         SynthModRoute,
     )
+    from vibewhl.instruments.protocol import (
+        ExpressiveInstrumentMixin,
+        InstrumentProtocol,
+        ParameterSpec,
+    )
     from vibewhl.instruments.sample_library import (
         SoundEntry,
         list_sample_categories,
@@ -130,6 +135,9 @@ _LAZY_IMPORTS: dict[str, str] = {
     "FMSynth": "vibewhl.instruments.parameterized_synths",
     "SubtractiveSynth": "vibewhl.instruments.parameterized_synths",
     "SynthModRoute": "vibewhl.instruments.parameterized_synths",
+    "ExpressiveInstrumentMixin": "vibewhl.instruments.protocol",
+    "InstrumentProtocol": "vibewhl.instruments.protocol",
+    "ParameterSpec": "vibewhl.instruments.protocol",
     "SoundEntry": "vibewhl.instruments.sample_library",
     "list_sample_categories": "vibewhl.instruments.sample_library",
     "list_samples": "vibewhl.instruments.sample_library",
@@ -170,10 +178,13 @@ __all__ = [
     "DrumKit",
     "DrumPad",
     "DrumPadLayer",
+    "ExpressiveInstrumentMixin",
     "FMOperator",
     "FMSynth",
     "GranularSynth",
+    "InstrumentProtocol",
     "MultiZoneSampler",
+    "ParameterSpec",
     "SFZInstrument",
     "SFZRegion",
     "SampleInstrument",

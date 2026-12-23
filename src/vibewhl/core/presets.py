@@ -11,7 +11,13 @@ from pydantic import BaseModel, Field, model_validator
 
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.timeline import CCEvent, NoteEvent, NoteExpression, PitchBendEvent
-from vibewhl.fx.chain import ALLOWED_PRESET_STAGES, SUPPORTED_FX_STAGES, FXChain
+from vibewhl.fx.chain import (
+    ALLOWED_PRESET_STAGES,
+    FX_STAGE_REGISTRY,
+    SUPPORTED_FX_STAGES,
+    FXChain,
+)
+from vibewhl.fx.master import MasterLook
 from vibewhl.instruments.drum_kit import DrumKit
 from vibewhl.instruments.faust_synths import Synth
 from vibewhl.instruments.sampler import BeatSlicer, SampleInstrument
@@ -35,18 +41,42 @@ PresetKind = Literal[
 
 
 class FXStageSpec(BaseModel):
-    """Single serializable FXChain method invocation."""
+    """Single serializable FXChain stage invocation."""
 
     type: str
     params: dict[str, Any] = Field(default_factory=dict)
+    enabled: bool = True
+    mix: float = Field(default=1.0, ge=0.0, le=1.0)
 
     @model_validator(mode="after")
     def _validate_stage_and_params(self) -> FXStageSpec:
-        if self.type not in SUPPORTED_FX_STAGES:
-            valid = ", ".join(sorted(SUPPORTED_FX_STAGES))
+        if self.type not in SUPPORTED_FX_STAGES and self.type not in FX_STAGE_REGISTRY:
+            valid = ", ".join(sorted(FX_STAGE_REGISTRY))
             raise ValueError(
                 f"Unknown FXChain stage '{self.type}'. Supported stages: {valid}"
             )
+        if self.type == "parallel":
+            raw_chains = self.params.get("chains", [])
+            if not isinstance(raw_chains, list) or not raw_chains:
+                raise ValueError(
+                    "Invalid parameters for FXChain stage 'parallel': 'chains' must be a non-empty list"
+                )
+            for branch in raw_chains:
+                if branch is None or isinstance(branch, FXChain):
+                    continue
+                if isinstance(branch, list):
+                    for item in branch:
+                        if isinstance(item, dict):
+                            FXStageSpec.model_validate(item)
+                        elif not isinstance(item, FXStageSpec):
+                            raise TypeError(
+                                f"Invalid parameters for FXChain stage 'parallel': unsupported branch item {type(item).__name__}"
+                            )
+                else:
+                    raise TypeError(
+                        f"Invalid parameters for FXChain stage 'parallel': unsupported branch {type(branch).__name__}"
+                    )
+            return self
         chain = FXChain()
         method = getattr(chain, self.type)
         try:
@@ -179,27 +209,126 @@ def _validate_stage_params(
     return validated
 
 
-def build_fx_chain_from_preset(preset: Preset) -> FXChain:
-    """Instantiate an `FXChain` from a preset's `effects` list."""
-    chain = FXChain()
-    for stage in preset.effects:
-        stage_type = stage.type
-        if not isinstance(stage_type, str) or stage_type.startswith("_") or stage_type not in ALLOWED_PRESET_STAGES:
-            valid = ", ".join(sorted(SUPPORTED_FX_STAGES))
+def _serialize_stage_value(value: Any, stage_name: str, key: str) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, MasterLook):
+        return value.name
+    if isinstance(value, FXChain):
+        return [spec.model_dump() for spec in _fx_chain_to_specs(value)]
+    if isinstance(value, (list, tuple)):
+        return [_serialize_stage_value(v, stage_name, key) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _serialize_stage_value(v, stage_name, key) for k, v in value.items()}
+    if hasattr(value, "item") and callable(value.item):
+        return value.item()
+    raise ValueError(
+        f"Cannot serialize parameter '{key}' of FXChain stage '{stage_name}' "
+        f"(unsupported type {type(value).__name__}) to JSON preset."
+    )
+
+
+def _fx_chain_to_specs(chain: FXChain) -> list[FXStageSpec]:
+    specs: list[FXStageSpec] = []
+    for stage in chain.stages:
+        stage_type = stage.method_name
+        if not stage_type or stage_type not in FX_STAGE_REGISTRY:
             raise ValueError(
-                f"Unknown or disallowed FXChain stage '{stage_type}' in preset '{preset.name}'. "
+                f"Cannot serialize unregistered FXChain stage '{stage.name}' to Preset. "
+                "Use registered declarative FXChain stage methods."
+            )
+        serialized_params = {
+            k: _serialize_stage_value(v, stage_type, k) for k, v in stage.params.items()
+        }
+        specs.append(
+            FXStageSpec(
+                type=stage_type,
+                params=serialized_params,
+                enabled=bool(stage.enabled),
+                mix=float(stage.mix),
+            )
+        )
+    return specs
+
+
+def preset_from_fx_chain(
+    chain: FXChain,
+    name: str = "fx_chain",
+    *,
+    tags: list[str] | None = None,
+) -> Preset:
+    """Capture an ``FXChain`` as a lossless, JSON round-trippable ``kind='fx_chain'`` Preset."""
+    return Preset(
+        name=name,
+        kind="fx_chain",
+        tags=list(tags or []),
+        effects=_fx_chain_to_specs(chain),
+    )
+
+
+def _build_chain_from_specs(specs: list[FXStageSpec], preset_name: str) -> FXChain:
+    chain = FXChain()
+    for stage in specs:
+        stage_type = stage.type
+        if stage_type == "parallel":
+            raw_chains = stage.params.get("chains", [])
+            rebuilt_branches: list[FXChain | None] = []
+            for branch in raw_chains:
+                if branch is None:
+                    rebuilt_branches.append(None)
+                elif isinstance(branch, FXChain):
+                    rebuilt_branches.append(branch)
+                elif isinstance(branch, list):
+                    branch_specs = [
+                        FXStageSpec.model_validate(item) if isinstance(item, dict) else item
+                        for item in branch
+                    ]
+                    rebuilt_branches.append(_build_chain_from_specs(branch_specs, preset_name))
+                else:
+                    raise ValueError(
+                        f"Unsupported parallel branch entry in preset '{preset_name}': {type(branch).__name__}"
+                    )
+            chain.parallel(
+                rebuilt_branches,
+                weights=stage.params.get("weights"),
+                enabled=stage.enabled,
+                mix=stage.mix,
+            )
+            continue
+
+        # Security allowlist: only registered FX_STAGE_REGISTRY stages are permitted.
+        if (
+            not isinstance(stage_type, str)
+            or stage_type.startswith("_")
+            or stage_type not in FX_STAGE_REGISTRY
+            or (stage_type not in ALLOWED_PRESET_STAGES and stage_type not in FX_STAGE_REGISTRY)
+        ):
+            valid = ", ".join(sorted(FX_STAGE_REGISTRY))
+            raise ValueError(
+                f"Unknown or disallowed FXChain stage '{stage_type}' in preset '{preset_name}'. "
                 f"Supported stages: {valid}"
             )
         method = getattr(chain, stage_type)
-        params = _validate_stage_params(stage_type, method, stage.params, preset.name)
+        params = _validate_stage_params(stage_type, method, stage.params, preset_name)
+        before = len(chain.stages)
         try:
             method(**params)
         except (TypeError, ValueError, FileNotFoundError) as exc:
             raise ValueError(
                 f"Invalid parameters for FXChain stage '{stage_type}' "
-                f"in preset '{preset.name}': {exc}"
+                f"in preset '{preset_name}': {exc}"
             ) from exc
+        for slot in chain.stages[before:]:
+            slot.enabled = bool(stage.enabled)
+            slot.mix = float(stage.mix)
     return chain
+
+
+def build_fx_chain_from_preset(preset: Preset) -> FXChain:
+    """Instantiate an `FXChain` from a preset's `effects` list, preserving enabled and mix."""
+    return _build_chain_from_specs(preset.effects, preset.name)
 
 
 def _preset_path(preset: Preset) -> str | None:
@@ -213,44 +342,43 @@ def _preset_path(preset: Preset) -> str | None:
 
 def build_instrument_from_preset(
     preset: Preset,
+    *,
+    allow_custom_dsp: bool = False,
 ) -> Synth | DrumKit | SampleInstrument | BeatSlicer | WavetableSynth | SFZInstrument | SoundFont:
-    """Instantiate a vibewhl instrument from a `Preset` (synth/drum/sampler/wavetable/sfz/soundfont)."""
+    """Instantiate a vibewhl instrument from a `Preset` (lossless for all 7 playable engines)."""
     if preset.kind == "synth":
-        return Synth(preset.instrument or "supersaw", params=preset.params)
+        return Synth.from_preset(preset, allow_custom_dsp=allow_custom_dsp)
     if preset.kind == "drum_kit":
-        return DrumKit(dict(preset.pads) if preset.pads else None)
+        return DrumKit.from_preset(preset)
     if preset.kind == "sampler":
-        if not preset.instrument:
-            raise ValueError(f"Sampler preset '{preset.name}' requires `instrument` sample ID/path.")
-        return SampleInstrument(preset.instrument, **preset.params)
+        return SampleInstrument.from_preset(preset)
     if preset.kind == "beat_slicer":
-        source = _preset_path(preset)
-        if not source:
-            raise ValueError(f"BeatSlicer preset '{preset.name}' requires `instrument` sample ID/path.")
-        slicer_params = {
-            k: v for k, v in preset.params.items() if k not in ("path", "sfz_path", "sf2_path", "source")
-        }
-        return BeatSlicer(source, **slicer_params)
+        return BeatSlicer.from_preset(preset)
     if preset.kind == "wavetable":
-        return WavetableSynth(preset.instrument or "moog", **preset.params)
+        return WavetableSynth.from_preset(preset)
     if preset.kind in ("sfz", "sfz_instrument"):
-        path = _preset_path(preset)
-        if not path:
-            raise ValueError(
-                f"SFZ preset '{preset.name}' requires `instrument` (path to .sfz) or params['sfz_path']."
-            )
-        return SFZInstrument(path)
+        return SFZInstrument.from_preset(preset)
     if preset.kind == "soundfont":
-        path = _preset_path(preset)
-        if not path:
-            raise ValueError(
-                f"SoundFont preset '{preset.name}' requires `instrument` (path to .sf2) or params['path']."
-            )
-        return SoundFont(path, backend=str(preset.params.get("backend", "auto")))
+        return SoundFont.from_preset(preset)
     raise ValueError(
         f"Preset kind '{preset.kind}' does not define an instrument; "
         "use pattern_from_preset() for kind='pattern'."
     )
+
+
+def preset_from_instrument(
+    instrument: Synth | DrumKit | SampleInstrument | BeatSlicer | WavetableSynth | SFZInstrument | SoundFont,
+    name: str | None = None,
+    *,
+    tags: list[str] | None = None,
+) -> Preset:
+    """Serialize any playable vibewhl instrument into a lossless JSON-serializable `Preset`."""
+    to_preset_fn = getattr(instrument, "to_preset", None)
+    if not callable(to_preset_fn):
+        raise TypeError(
+            f"Instrument {type(instrument).__name__} does not implement to_preset()"
+        )
+    return to_preset_fn(name=name, tags=tags)
 
 
 def notes_from_preset(preset: Preset) -> list[NoteEvent]:

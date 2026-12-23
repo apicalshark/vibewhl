@@ -19,9 +19,12 @@ if TYPE_CHECKING:
     )
     from vibewhl.fx.chain import (
         ALLOWED_PRESET_STAGES,
+        FX_STAGE_REGISTRY,
         FXChain,
         FXStage,
+        FXStageDescriptor,
         ParallelFX,
+        register_fx_stage,
     )
     from vibewhl.fx.console import console_strip
     from vibewhl.fx.dynamics import optical_leveler
@@ -77,6 +80,7 @@ if TYPE_CHECKING:
     from vibewhl.fx.saturation import multiband_saturator
     from vibewhl.fx.studio_chains import (
         CHANNEL_CHAIN_PRESETS,
+        GOAL_KNOB_NAMES,
         de_harsh_eq,
         ducked_dark_echo,
         get_channel_chain,
@@ -98,6 +102,10 @@ _LAZY_IMPORTS: dict[str, str] = {
     'generate_cabinet_ir': 'vibewhl.fx.amp_cab',
     'guitar_amp': 'vibewhl.fx.amp_cab',
     'ALLOWED_PRESET_STAGES': 'vibewhl.fx.chain',
+    'FX_STAGE_REGISTRY': 'vibewhl.fx.chain',
+    'FXStageDescriptor': 'vibewhl.fx.chain',
+    'GOAL_KNOB_NAMES': 'vibewhl.fx.studio_chains',
+    'register_fx_stage': 'vibewhl.fx.chain',
     'FXChain': 'vibewhl.fx.chain',
     'FXStage': 'vibewhl.fx.chain',
     'ParallelFX': 'vibewhl.fx.chain',
@@ -159,9 +167,12 @@ __all__ = [
     'AMP_MODELS',
     'CABINET_PRESETS',
     'CHANNEL_CHAIN_PRESETS',
+    'FX_STAGE_REGISTRY',
+    'GOAL_KNOB_NAMES',
     'MASTER_LOOKS',
     'FXChain',
     'FXStage',
+    'FXStageDescriptor',
     'FrequencySplitFX',
     'MasterLook',
     'MidSideFX',
@@ -204,6 +215,7 @@ __all__ = [
     'parallel_saturate',
     'ping_pong_delay',
     'pitch_correct',
+    'register_fx_stage',
     'rotary_speaker',
     'shimmer_reverb',
     'sidechain_duck',

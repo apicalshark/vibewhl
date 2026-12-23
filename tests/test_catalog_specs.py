@@ -68,19 +68,19 @@ def test_instrument_catalog_capabilities_world_tags_and_procedural_generators() 
     assert ic["SoundFont"]["capabilities"] == {
         "cc_events": True,
         "pitch_bends": True,
-        "tuning": False,
-        "param_automation": False,
+        "tuning": True,
+        "param_automation": True,
         "timeline": True,
     }
     assert ic["SFZInstrument"]["capabilities"] == {
         "cc_events": True,
         "pitch_bends": True,
         "tuning": True,
-        "param_automation": False,
+        "param_automation": True,
         "timeline": True,
     }
     assert ic["WavetableSynth"]["capabilities"] == {
-        "cc_events": False,
+        "cc_events": True,
         "pitch_bends": True,
         "tuning": True,
         "param_automation": True,
@@ -158,9 +158,9 @@ def test_effect_catalog_descriptions_ranges_no_duplication_and_subsystems() -> N
     # Spot-check verified ranges, units, descriptions, and clean annotations.
     comp = {p["name"]: p for p in ec["compressor"]["parameters"]}
     assert comp["threshold_db"]["unit"] == "dB"
-    assert comp["threshold_db"]["range"] is None
+    assert comp["threshold_db"]["range"] == [-60.0, 0.0]
     assert comp["threshold_db"]["annotation"] == "float"
-    assert comp["ratio"]["range"] == [1.0, None]
+    assert comp["ratio"]["range"] == [1.0, 20.0]
     assert comp["ratio"]["unit"] == "ratio"
 
     reverb = {p["name"]: p for p in ec["reverb"]["parameters"]}
@@ -168,7 +168,7 @@ def test_effect_catalog_descriptions_ranges_no_duplication_and_subsystems() -> N
     assert reverb["width"]["range"] == [0.0, 1.0]
 
     pitch = {p["name"]: p for p in ec["pitch_shift"]["parameters"]}
-    assert pitch["semitones"]["range"] == [-72.0, 72.0]
+    assert pitch["semitones"]["range"] == [-24.0, 24.0]
     assert pitch["semitones"]["unit"] == "semitones"
 
     knob = {p["name"]: p for p in ec["goal_knob"]["parameters"]}

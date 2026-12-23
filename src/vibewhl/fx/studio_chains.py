@@ -17,10 +17,23 @@ from vibewhl.core.catalog import Param
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.console import console_strip
 from vibewhl.fx.effects import note_value_to_seconds
-from vibewhl.fx.reverb import analog_saturate, convolve_reverb, ping_pong_delay
+from vibewhl.fx.reverb import ping_pong_delay
+
+GOAL_KNOB_NAMES: tuple[str, ...] = (
+    "warm",
+    "brighter",
+    "bass",
+    "punch",
+    "level",
+    "dirty",
+    "room",
+    "echo",
+    "de_harsh",
+)
 
 __all__ = [
     "CHANNEL_CHAIN_PRESETS",
+    "GOAL_KNOB_NAMES",
     "console_strip",
     "de_harsh_eq",
     "ducked_dark_echo",
@@ -192,18 +205,14 @@ def goal_knob(
     if key == "warm":
         drive_db = 2.0 + 10.0 * a
         lp_hz = 15900.0 - 3300.0 * a
-        chain.add_stage(lambda b, d=drive_db, m=0.25 + 0.55 * a: analog_saturate(b, drive_db=d, mix=m))
+        chain.saturate(drive_db=drive_db, mix=0.25 + 0.55 * a)
         chain.lowpass(lp_hz).high_shelf(4500.0, -1.5 * a).gain(-0.8 * a)
     elif key == "brighter":
         chain.high_shelf(8500.0, 3.2 * a).peak_eq(2800.0, -1.0 * a, q=2.0).gain(-1.3 * a)
     elif key == "bass":
         chain.low_shelf(90.0, 4.5 * a).peak_eq(300.0, -2.5 * a, q=1.2).mono_below(120.0).gain(-1.2 * a)
     elif key == "punch":
-        chain.add_stage(
-            lambda b, att=0.75 * a: transient_shaper(
-                b, attack=att, sustain=-0.15 * a, ceiling_db=-3.1
-            )
-        )
+        chain.transient_shaper(attack=0.75 * a, sustain=-0.15 * a, ceiling_db=-3.1)
     elif key == "level":
         chain.compressor(
             threshold_db=-12.0 - 12.0 * a,
@@ -217,35 +226,33 @@ def goal_knob(
         )
     elif key == "room":
         rt60 = 0.45 + 1.55 * a
-        chain.add_stage(
-            lambda b, r=rt60, w=0.15 + 0.35 * a: convolve_reverb(
-                b,
-                preset="tight_room",
-                rt60_sec=r,
-                pre_delay_ms=16.0,
-                wet=w,
-                dry=1.0,
-                hp_hz=200.0,
-                lp_hz=5200.0,
-            )
+        chain.convolution_reverb(
+            preset="tight_room",
+            rt60_sec=rt60,
+            pre_delay_ms=16.0,
+            wet=0.15 + 0.35 * a,
+            dry=1.0,
+            hp_hz=200.0,
+            lp_hz=5200.0,
         )
     elif key == "echo":
-        chain.add_stage(
-            lambda b, fb=0.20 + 0.35 * a, m=0.12 + 0.30 * a: ducked_dark_echo(
-                b, bpm=bpm, note="4n", feedback=fb, mix=m, hp_hz=280.0, lp_hz=6000.0, duck_amount=0.40
-            )
+        chain.ducked_dark_echo(
+            bpm=bpm,
+            note="4n",
+            feedback=0.20 + 0.35 * a,
+            mix=0.12 + 0.30 * a,
+            hp_hz=280.0,
+            lp_hz=6000.0,
+            duck_amount=0.40,
         )
     elif key == "de_harsh":
-        chain.add_stage(
-            lambda b: de_harsh_eq(
-                b,
-                harsh_cut_db=-4.0 * a,
-                mud_cut_db=-2.2 * a,
-                cymbal_tame_db=-3.5 * a,
-            )
+        chain.de_harsh_eq(
+            harsh_cut_db=-4.0 * a,
+            mud_cut_db=-2.2 * a,
+            cymbal_tame_db=-3.5 * a,
         )
     else:
-        valid = "warm, brighter, bass, punch, level, dirty, room, echo, de_harsh"
+        valid = ", ".join(GOAL_KNOB_NAMES)
         raise ValueError(f"Unknown goal knob '{name}'. Valid: {valid}")
     return chain
 
@@ -257,7 +264,7 @@ def _build_tight_kit(_bpm: float) -> FXChain:
     return (
         FXChain()
         .highpass(32.0)
-        .add_stage(lambda b: transient_shaper(b, attack=0.45, sustain=-0.20))
+        .transient_shaper(attack=0.45, sustain=-0.20)
         .peak_eq(300.0, -2.0, q=1.3)
         .peak_eq(2800.0, -1.8, q=2.0)
         .lowpass(15500.0)
@@ -339,10 +346,8 @@ def _build_wide_stage(bpm: float) -> FXChain:
         .peak_eq(2800.0, -3.0, q=2.0)
         .lowpass(12500.0)
         .stereo_width(1.30)
-        .add_stage(
-            lambda b: ducked_dark_echo(
-                b, bpm=bpm, note="8n.", feedback=0.28, mix=0.18, hp_hz=300.0, lp_hz=5500.0
-            )
+        .ducked_dark_echo(
+            bpm=bpm, note="8n.", feedback=0.28, mix=0.18, hp_hz=300.0, lp_hz=5500.0
         )
     )
 
@@ -364,10 +369,8 @@ def _build_clear_voice(bpm: float) -> FXChain:
         .peak_eq(2800.0, -2.2, q=2.2)
         .lowpass(13500.0)
         .compressor(threshold_db=-16.0, ratio=3.0, attack_ms=8.0, release_ms=90.0)
-        .add_stage(
-            lambda b: ducked_dark_echo(
-                b, bpm=bpm, note="4n", feedback=0.25, mix=0.16, hp_hz=320.0, lp_hz=5200.0
-            )
+        .ducked_dark_echo(
+            bpm=bpm, note="4n", feedback=0.25, mix=0.16, hp_hz=320.0, lp_hz=5200.0
         )
     )
 
@@ -378,10 +381,8 @@ def _build_canyon(bpm: float) -> FXChain:
         .highpass(180.0)
         .lowpass(6200.0)
         .convolution_reverb(preset="concert_hall", wet=0.42, dry=0.9, hp_hz=240.0, lp_hz=4800.0)
-        .add_stage(
-            lambda b: ducked_dark_echo(
-                b, bpm=bpm, note="4n", feedback=0.42, mix=0.26, hp_hz=300.0, lp_hz=5000.0
-            )
+        .ducked_dark_echo(
+            bpm=bpm, note="4n", feedback=0.42, mix=0.26, hp_hz=300.0, lp_hz=5000.0
         )
     )
 

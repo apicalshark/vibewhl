@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import librosa
 import numpy as np
@@ -17,12 +17,16 @@ from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
+from vibewhl.instruments.protocol import ExpressiveInstrumentMixin, ParameterSpec
 from vibewhl.instruments.sfz import (
     _apply_pitch_bend_resample,
     _apply_sfz_filter,
     _build_cc_curve,
     _build_pitch_bend_curve,
 )
+
+if TYPE_CHECKING:
+    from vibewhl.core.presets import Preset
 
 
 def reverse_buffer(buf: AudioBuffer) -> AudioBuffer:
@@ -289,7 +293,7 @@ def _sustained_end(sample_idx: int, downs: list[int], ups: list[int], total_samp
     return max(sample_idx, ups_after[0]) if ups_after[0] > sample_idx else sample_idx
 
 
-class SampleInstrument:
+class SampleInstrument(ExpressiveInstrumentMixin):
     """Pitched / one-shot / crossfade-looped audio sampler with filter, CC, pitch bend, and tuning."""
 
     def __init__(
@@ -319,11 +323,15 @@ class SampleInstrument:
         flt_release_s: float | None = None,
     ) -> None:
         buf = _resolve_audio_source(source)
-        s_idx = round(float(np.clip(start_frac, 0.0, 0.99)) * buf.num_samples)
-        e_idx = round(float(np.clip(end_frac, 0.01, 1.0)) * buf.num_samples)
+        self.source: str | None = str(source) if isinstance(source, (str, Path)) else None
+        self.start_frac = float(np.clip(start_frac, 0.0, 0.99))
+        self.end_frac = float(np.clip(end_frac, 0.01, 1.0))
+        self.reverse = bool(reverse)
+        s_idx = round(self.start_frac * buf.num_samples)
+        e_idx = round(self.end_frac * buf.num_samples)
         e_idx = max(s_idx + 1, min(buf.num_samples, e_idx))
         trimmed = AudioBuffer(buf.data[:, s_idx:e_idx].copy())
-        self.buffer: AudioBuffer = reverse_buffer(trimmed) if reverse else trimmed
+        self.buffer: AudioBuffer = reverse_buffer(trimmed) if self.reverse else trimmed
         self.root_note = int(root_note)
         self.loop = bool(loop)
         self.loop_start = int(loop_start) if loop_start is not None else None
@@ -342,6 +350,84 @@ class SampleInstrument:
         self.flt_decay_s = self.decay_s if flt_decay_s is None else float(flt_decay_s)
         self.flt_sustain = self.sustain if flt_sustain is None else float(flt_sustain)
         self.flt_release_s = self.release_s if flt_release_s is None else float(flt_release_s)
+
+    @classmethod
+    def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
+        return {
+            "gain": ParameterSpec("gain", 1.0, min_value=0.0, max_value=None),
+            "cutoff_hz": ParameterSpec(
+                "cutoff_hz", SAMPLE_RATE * 0.45, min_value=25.0, max_value=SAMPLE_RATE * 0.45, unit="Hz"
+            ),
+            "attack_s": ParameterSpec("attack_s", 0.003, min_value=0.0, max_value=None, unit="s"),
+            "decay_s": ParameterSpec("decay_s", 0.1, min_value=0.0, max_value=None, unit="s"),
+            "sustain": ParameterSpec("sustain", 1.0, min_value=0.0, max_value=1.0),
+            "release_s": ParameterSpec("release_s", 0.08, min_value=0.0, max_value=None, unit="s"),
+        }
+
+    def parameter_specs(self) -> dict[str, ParameterSpec]:
+        return {
+            "gain": ParameterSpec("gain", 1.0, min_value=0.0, max_value=None),
+            "cutoff_hz": ParameterSpec(
+                "cutoff_hz",
+                self.cutoff_hz if self.cutoff_hz is not None else SAMPLE_RATE * 0.45,
+                min_value=25.0,
+                max_value=SAMPLE_RATE * 0.45,
+                unit="Hz",
+            ),
+            "attack_s": ParameterSpec("attack_s", self.attack_s, min_value=0.0, max_value=None, unit="s"),
+            "decay_s": ParameterSpec("decay_s", self.decay_s, min_value=0.0, max_value=None, unit="s"),
+            "sustain": ParameterSpec("sustain", self.sustain, min_value=0.0, max_value=1.0),
+            "release_s": ParameterSpec("release_s", self.release_s, min_value=0.0, max_value=None, unit="s"),
+        }
+
+    def to_preset(self, name: str | None = None, *, tags: list[str] | None = None) -> Preset:
+        """Serialize this SampleInstrument configuration to a lossless ``Preset``."""
+        from vibewhl.core.presets import Preset
+
+        if self.source is None:
+            raise ValueError(
+                "Cannot serialize SampleInstrument constructed from an in-memory AudioBuffer without a source path/ID."
+            )
+        params: dict[str, Any] = {
+            "root_note": self.root_note,
+            "start_frac": self.start_frac,
+            "end_frac": self.end_frac,
+            "reverse": self.reverse,
+            "loop": self.loop,
+            "attack_s": self.attack_s,
+            "decay_s": self.decay_s,
+            "sustain": self.sustain,
+            "release_s": self.release_s,
+            "one_shot": self.one_shot,
+        }
+        if self.loop_start is not None:
+            params["loop_start"] = self.loop_start
+        if self.loop_end is not None:
+            params["loop_end"] = self.loop_end
+        if abs(self.loop_crossfade_ms - 10.0) > 1e-6:
+            params["loop_crossfade_ms"] = self.loop_crossfade_ms
+        if self.filter_type != "lpf_2p":
+            params["filter_type"] = self.filter_type
+        if self.cutoff_hz is not None:
+            params["cutoff_hz"] = self.cutoff_hz
+        if self.resonance_db > 0.0:
+            params["resonance_db"] = self.resonance_db
+        if abs(self.flt_env_amount) > 1e-6:
+            params["flt_env_amount"] = self.flt_env_amount
+        return Preset(
+            name=name or Path(self.source).stem,
+            kind="sampler",
+            tags=list(tags or []),
+            instrument=self.source,
+            params=params,
+        )
+
+    @classmethod
+    def from_preset(cls, preset: Preset) -> SampleInstrument:
+        """Reconstruct a ``SampleInstrument`` from a ``Preset`` preserving all settings."""
+        if not preset.instrument:
+            raise ValueError(f"Sampler preset '{preset.name}' requires `instrument` sample ID/path.")
+        return cls(preset.instrument, **preset.params)
 
     def _pitch_sample(
         self,
@@ -373,6 +459,7 @@ class SampleInstrument:
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         """Render pitched/looped `NoteEvent`s to a canonical stereo AudioBuffer."""
         tl = timeline or Timeline()
@@ -389,6 +476,14 @@ class SampleInstrument:
         total_samples = tl.seconds_to_samples(total_sec)
         if total_samples <= 0 or self.buffer.num_samples == 0:
             return AudioBuffer.silence(max(0, total_samples))
+
+        auto = self._evaluate_param_automation(
+            param_automation, tl, total_samples, aliases={"cutoff": "cutoff_hz"}
+        )
+        att_full = auto.get("attack_s")
+        dec_full = auto.get("decay_s")
+        sus_full = auto.get("sustain")
+        rel_full = auto.get("release_s")
 
         # Per-channel CC11, CC74, CC64, and pitch-bend caches
         cc11_by_channel: dict[int, np.ndarray | None] = {}
@@ -466,13 +561,18 @@ class SampleInstrument:
             if src_len == 0:
                 continue
 
+            att_s = float(att_full[start_idx]) if att_full is not None else self.attack_s
+            dec_s = float(dec_full[start_idx]) if dec_full is not None else self.decay_s
+            sus_v = float(sus_full[start_idx]) if sus_full is not None else self.sustain
+            rel_s = float(rel_full[start_idx]) if rel_full is not None else self.release_s
+
             ratio = float(2.0 ** (semis / 12.0))
             end_idx = tl.beats_to_samples(note.start_beat + note.duration_beats)
             if not self.one_shot:
                 sustain_downs, sustain_ups = _get_sustain(ch)
                 end_idx = _sustained_end(end_idx, sustain_downs, sustain_ups, total_samples)
             note_n = max(1, end_idx - start_idx)
-            rel_n = round(self.release_s * SAMPLE_RATE)
+            rel_n = round(rel_s * SAMPLE_RATE)
 
             pb_curve, pb_min_ratio = _get_pb(ch)
             max_frames = total_samples - start_idx
@@ -523,10 +623,10 @@ class SampleInstrument:
                 env = _adsr_envelope(
                     voice_len,
                     note_n,
-                    self.attack_s,
-                    self.decay_s,
-                    self.sustain,
-                    self.release_s,
+                    att_s,
+                    dec_s,
+                    sus_v,
+                    rel_s,
                 )
                 voice = voice * env[np.newaxis, :]
                 if voice_len <= note_n and voice_len == max_frames:
@@ -561,6 +661,11 @@ class SampleInstrument:
                 voice[1] *= float(np.sin(angle)) * math.sqrt(2.0)
 
             out[:, start_idx : start_idx + voice_len] += voice
+
+        if "gain" in auto:
+            out = (out * auto["gain"][np.newaxis, :]).astype(np.float32)
+        if "cutoff_hz" in auto:
+            out = self._apply_block_lowpass(out, auto["cutoff_hz"])
 
         return AudioBuffer(out)
 
@@ -608,7 +713,7 @@ class SampleZone:
         self.loop_crossfade_ms = max(0.0, float(self.loop_crossfade_ms))
 
 
-class MultiZoneSampler:
+class MultiZoneSampler(ExpressiveInstrumentMixin):
     """Programmatic in-memory multi-zone sampler with key/velocity splits, round-robin, crossfaded loops, and multi-mode filter."""
 
     def __init__(
@@ -683,6 +788,7 @@ class MultiZoneSampler:
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         """Render `notes` across matching key/velocity/round-robin zones."""
         tl = timeline or Timeline()
@@ -888,10 +994,18 @@ class MultiZoneSampler:
 
                 out[:, start_idx : start_idx + voice_len] += voice
 
+        auto = self._evaluate_param_automation(
+            param_automation, tl, total_samples, aliases={"cutoff": "cutoff_hz"}
+        )
+        if "gain" in auto:
+            out = (out * auto["gain"][np.newaxis, :]).astype(np.float32)
+        if "cutoff_hz" in auto:
+            out = self._apply_block_lowpass(out, auto["cutoff_hz"])
+
         return AudioBuffer(out)
 
 
-class BeatSlicer:
+class BeatSlicer(ExpressiveInstrumentMixin):
     """Transient or grid-based audio beat slicer with one-shot mode, choke groups, and per-slice FX."""
 
     def __init__(
@@ -908,9 +1022,12 @@ class BeatSlicer:
         choke_fade_ms: Annotated[float, Param(min=0.5, unit="ms", description="Choke fade-out duration")] = 4.0,
         slice_fx: dict[int, Any] | None = None,
     ) -> None:
+        self.source: str | None = str(source) if isinstance(source, (str, Path)) else None
+        self.num_slices: int | None = int(num_slices) if num_slices is not None else None
+        self.fade_ms: float = float(fade_ms)
         self.buffer = _resolve_audio_source(source)
         self.base_note = int(base_note)
-        self._fade_n = max(1, round(fade_ms * 0.001 * SAMPLE_RATE))
+        self._fade_n = max(1, round(self.fade_ms * 0.001 * SAMPLE_RATE))
         self.one_shot = bool(one_shot)
         self.choke_groups: dict[int, list[int]] = (
             {int(k): [int(t) for t in v] for k, v in choke_groups.items()}
@@ -919,7 +1036,72 @@ class BeatSlicer:
         )
         self.choke_fade_ms: float = max(0.5, float(choke_fade_ms))
         self.slice_fx: dict[int, Any] = {int(k): v for k, v in (slice_fx or {}).items()}
-        self.slices: list[AudioBuffer] = self._build_slices(num_slices, fade_ms)
+        self.slices: list[AudioBuffer] = self._build_slices(self.num_slices, self.fade_ms)
+
+    @classmethod
+    def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
+        return {
+            "gain": ParameterSpec("gain", 1.0, min_value=0.0, max_value=None),
+            "cutoff_hz": ParameterSpec(
+                "cutoff_hz", SAMPLE_RATE * 0.45, min_value=25.0, max_value=SAMPLE_RATE * 0.45, unit="Hz"
+            ),
+            "pitch_semitones": ParameterSpec(
+                "pitch_semitones", 0.0, min_value=-24.0, max_value=24.0, unit="semitones"
+            ),
+        }
+
+    def parameter_specs(self) -> dict[str, ParameterSpec]:
+        return self.default_parameter_specs()
+
+    def to_preset(self, name: str | None = None, *, tags: list[str] | None = None) -> Preset:
+        """Serialize this BeatSlicer configuration to a lossless ``Preset``."""
+        from vibewhl.core.presets import Preset
+
+        if self.source is None:
+            raise ValueError(
+                "Cannot serialize BeatSlicer constructed from an in-memory AudioBuffer without a source path/ID."
+            )
+        params: dict[str, Any] = {
+            "base_note": self.base_note,
+            "fade_ms": self.fade_ms,
+        }
+        if self.num_slices is not None:
+            params["num_slices"] = self.num_slices
+        if self.one_shot:
+            params["one_shot"] = True
+        if self.choke_groups:
+            params["choke_groups"] = {
+                str(k): [int(t) for t in v] for k, v in sorted(self.choke_groups.items())
+            }
+        if abs(self.choke_fade_ms - 4.0) > 1e-6:
+            params["choke_fade_ms"] = self.choke_fade_ms
+        return Preset(
+            name=name or Path(self.source).stem,
+            kind="beat_slicer",
+            tags=list(tags or []),
+            instrument=self.source,
+            params=params,
+        )
+
+    @classmethod
+    def from_preset(cls, preset: Preset) -> BeatSlicer:
+        """Reconstruct a ``BeatSlicer`` from a ``Preset`` preserving all settings."""
+        source = preset.instrument
+        if not source:
+            for key in ("path", "sfz_path", "sf2_path", "source"):
+                if preset.params.get(key):
+                    source = str(preset.params[key])
+                    break
+        if not source:
+            raise ValueError(f"BeatSlicer preset '{preset.name}' requires `instrument` sample ID/path.")
+        slicer_params = {
+            k: v for k, v in preset.params.items() if k not in ("path", "sfz_path", "sf2_path", "source")
+        }
+        if isinstance(slicer_params.get("choke_groups"), Mapping):
+            slicer_params["choke_groups"] = {
+                int(k): [int(t) for t in v] for k, v in slicer_params["choke_groups"].items()
+            }
+        return cls(source, **slicer_params)
 
     def set_choke_group(self, trigger_note: int, target_notes: Sequence[int]) -> BeatSlicer:
         """Configure `trigger_note` (MIDI note) to cleanly choke `target_notes` on hit."""
@@ -976,6 +1158,10 @@ class BeatSlicer:
         tail_seconds: Annotated[
             float, Param(min=0.0, unit="s", description="Extra decay tail appended after the last note")
         ] = 0.0,
+        cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
+        tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
     ) -> AudioBuffer:
         """Trigger slices via MIDI notes (`base_note + slice_index`)."""
         tl = timeline or Timeline()
@@ -1000,6 +1186,26 @@ class BeatSlicer:
         total_samples = tl.seconds_to_samples(total_sec)
         if total_samples <= 0 or not self.slices:
             return AudioBuffer.silence(max(0, total_samples))
+
+        auto = self._evaluate_param_automation(
+            param_automation, tl, total_samples, aliases={"cutoff": "cutoff_hz"}
+        )
+        pitch_auto = auto.get("pitch_semitones")
+
+        pb_by_ch: dict[int, np.ndarray | None] = {}
+        if pitch_bends:
+            for ch in {int(n.channel) for n in notes}:
+                ch_pbs = [pb for pb in pitch_bends if int(pb.channel) == ch]
+                if ch_pbs:
+                    curve = self._build_pitch_bend_curve(ch_pbs, tl, total_samples)
+                    pb_by_ch[ch] = curve if float(np.max(np.abs(curve))) > 1e-4 else None
+                else:
+                    pb_by_ch[ch] = None
+
+        sustain_by_ch: dict[int, tuple[list[int], list[int]]] = {}
+        if cc_events:
+            for ch in {int(n.channel) for n in notes}:
+                sustain_by_ch[ch] = self._extract_sustain_windows(cc_events, tl, channel=ch)
 
         sorted_notes = sorted(notes, key=lambda n: n.start_beat)
         present_pitches = {int(n.pitch) for n in sorted_notes}
@@ -1068,19 +1274,44 @@ class BeatSlicer:
             if not (0 <= idx < len(self.slices)):
                 continue
             sl = _get_slice(idx)
+            ch = int(note.channel)
             if self.one_shot:
                 max_len = min(sl.num_samples, total_samples - start_idx)
             else:
-                max_len = min(
-                    sl.num_samples,
-                    tl.note_duration_samples(note),
-                    total_samples - start_idx,
-                )
+                dur_n = tl.note_duration_samples(note)
+                if ch in sustain_by_ch:
+                    s_downs, s_ups = sustain_by_ch[ch]
+                    s_off = self._extend_for_sustain(
+                        start_idx + dur_n, s_downs, s_ups, total_samples
+                    )
+                    dur_n = max(dur_n, s_off - start_idx)
+                max_len = min(dur_n, total_samples - start_idx)
             if max_len <= 0:
                 continue
 
-            seg = sl.data[:, :max_len].copy()
-            if max_len < sl.num_samples:
+            tuning_semis = self._resolve_semitone_offset(
+                note.pitch, note.pitch, note.fine_pitch_cents, tuning
+            )
+            pb_curve = pb_by_ch.get(ch)
+            has_pitch_mod = (
+                abs(tuning_semis) > 1e-4 or pb_curve is not None or pitch_auto is not None
+            )
+
+            if has_pitch_mod:
+                shift_curve = np.full(max_len, tuning_semis, dtype=np.float32)
+                if pb_curve is not None:
+                    shift_curve += pb_curve[start_idx : start_idx + max_len]
+                if pitch_auto is not None:
+                    shift_curve += pitch_auto[start_idx : start_idx + max_len]
+                seg = self._apply_pitch_bend_resample(sl.data, shift_curve, max_len)
+                seg_len = seg.shape[1]
+            else:
+                seg_len = min(sl.num_samples, max_len)
+                seg = sl.data[:, :seg_len].copy()
+
+            if seg_len <= 0:
+                continue
+            if seg_len < sl.num_samples and not has_pitch_mod:
                 _apply_declick_fadeout(seg, max_fade=self._fade_n)
             vel_gain = float(np.clip(note.velocity, 1, 127)) / 127.0
             seg *= vel_gain
@@ -1093,9 +1324,16 @@ class BeatSlicer:
             if pitch in chokable_pitches:
                 scheduled.append([pitch, start_idx, seg])
             else:
-                out[:, start_idx : start_idx + max_len] += seg
+                out[:, start_idx : start_idx + seg_len] += seg
 
         for _, v_start, v_seg in scheduled:
             out[:, v_start : v_start + v_seg.shape[1]] += v_seg
+
+        if cc_events:
+            out = self._apply_expression_ccs(out, cc_events, tl, total_samples)
+        if "gain" in auto:
+            out = (out * auto["gain"][np.newaxis, :]).astype(np.float32)
+        if "cutoff_hz" in auto:
+            out = self._apply_block_lowpass(out, auto["cutoff_hz"])
 
         return AudioBuffer(out)

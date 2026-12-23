@@ -559,6 +559,38 @@ def instrument_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             "description": "Generate a custom procedural one-shot or texture (kick, 808, snare, hat, riser, etc.).",
         },
     }
+    from vibewhl.core.registry import get_instrument_registry
+
+    def _to_json_safe(obj: Any) -> Any:
+        if isinstance(obj, dict):
+            return {k: _to_json_safe(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [_to_json_safe(v) for v in obj]
+        return obj
+
+    reg_entries = get_instrument_registry().to_catalog()
+    for rname, rentry in reg_entries.items():
+        safe_rentry = _to_json_safe(rentry)
+        if rname in entries:
+            for extra_key in ("automatable_parameters", "parameter_specs", "namespace"):
+                if extra_key in safe_rentry and extra_key not in entries[rname]:
+                    entries[rname][extra_key] = safe_rentry[extra_key]
+            if safe_rentry.get("namespace") and safe_rentry.get("presets"):
+                entries[rname]["presets"] = safe_rentry["presets"]
+            spec_map = safe_rentry.get("parameter_specs") or {}
+            if spec_map and isinstance(entries[rname].get("parameters"), list):
+                for pmeta in entries[rname]["parameters"]:
+                    pspec = spec_map.get(pmeta.get("name"))
+                    if pspec and pmeta.get("range") is None:
+                        prange = pspec.get("range")
+                        if prange is not None:
+                            pmeta["range"] = prange
+                        if pmeta.get("unit") is None and pspec.get("unit"):
+                            pmeta["unit"] = pspec["unit"]
+                        if pmeta.get("step") is None and pspec.get("step") is not None:
+                            pmeta["step"] = pspec["step"]
+        else:
+            entries[rname] = safe_rentry
     if query:
         entries = {k: v for k, v in entries.items() if _matches(v, query)}
     return entries
@@ -665,10 +697,25 @@ _EFFECT_TAGS: dict[str, tuple[str, list[str]]] = {
 }
 
 
+def _stage_param_meta(fn: Any, desc: Any) -> list[dict[str, Any]]:
+    raw = _param_meta(fn)
+    out: list[dict[str, Any]] = []
+    for item in raw:
+        pname = item["name"]
+        if pname in ("enabled", "stage_mix"):
+            continue
+        if pname == "mix" and not desc.has_internal_mix and desc.name != "parallel":
+            continue
+        if pname in desc.param_ranges:
+            item["range"] = list(desc.param_ranges[pname])
+        out.append(item)
+    return out
+
+
 def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
-    """Return structured metadata for every FXChain stage, keyed by stage method name."""
+    """Return structured metadata for every registered FXChain stage, studio chain builder, and standalone processor."""
     from vibewhl.fx.amp_cab import cabinet_ir, guitar_amp
-    from vibewhl.fx.chain import FXChain
+    from vibewhl.fx.chain import FX_STAGE_REGISTRY, FXChain
     from vibewhl.fx.console import console_strip
     from vibewhl.fx.dynamics import optical_leveler
     from vibewhl.fx.effects import (
@@ -696,6 +743,7 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     from vibewhl.fx.saturation import multiband_saturator
     from vibewhl.fx.studio_chains import (
         CHANNEL_CHAIN_PRESETS,
+        GOAL_KNOB_NAMES,
         de_harsh_eq,
         ducked_dark_echo,
         get_channel_chain,
@@ -705,43 +753,26 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     from vibewhl.fx.vocal_dsp import formant_shift, pitch_correct, vocoder
 
     entries: dict[str, dict[str, Any]] = {}
-    skip = {
-        "add_plugin",
-        "add_stage",
-        "process",
-        "stages",
-        "add_parallel",
-        "split_parallel",
-        "add_param_modulation",
-        "automate_param",
-        "configure_stage",
-        "get_stage",
-        "modulate",
-        "modulate_param",
-        "set_enabled",
-        "set_mix",
-        "set_stage",
-        "set_stage_enabled",
-        "set_stage_mix",
-        "set_stage_param",
-    }
-    for name in sorted(dir(FXChain)):
-        if name.startswith("_") or name in skip:
-            continue
-        fn = getattr(FXChain, name)
-        if not callable(fn):
-            continue
-        category, tags = _EFFECT_TAGS.get(name, ("utility", []))
-        doc = (inspect.getdoc(fn) or "").splitlines()
+    for name in sorted(FX_STAGE_REGISTRY):
+        desc = FX_STAGE_REGISTRY[name]
+        fn = getattr(FXChain, name, None)
+        params = _stage_param_meta(fn, desc) if callable(fn) else []
+        presets = list(desc.presets)
+        if name == "master_bus" and not presets:
+            presets = sorted(MASTER_LOOKS)
+        category = desc.category
+        tags = list(desc.tags)
+        if category == "utility" and name in _EFFECT_TAGS:
+            category, tags = _EFFECT_TAGS[name]
         entries[name] = {
             "name": name,
             "kind": "fx_chain_stage",
             "category": category,
-            "tags": tags,
-            "presets": [],
-            "parameters": _param_meta(fn),
+            "tags": list(tags),
+            "presets": presets,
+            "parameters": params,
             "render_parameters": [],
-            "description": doc[0] if doc else "",
+            "description": desc.description,
         }
     extras: list[tuple[str, str, Any, list[str]]] = [
         ("master_bus", "mastering", master_bus, []),
@@ -771,8 +802,6 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
         ("ducked_dark_echo", "delay", ducked_dark_echo, []),
         ("future_bass_wobble", "filter", future_bass_wobble, []),
         ("windowed_fx", "utility", windowed_fx, []),
-        ("get_channel_chain", "channel-strip", get_channel_chain, sorted(CHANNEL_CHAIN_PRESETS)),
-        ("goal_knob", "macro", goal_knob, list(_GOAL_KNOB_PRESETS)),
     ]
     for name, category, fn, presets in extras:
         doc = (inspect.getdoc(fn) or "").splitlines()
@@ -787,6 +816,26 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             "render_parameters": [],
             "description": doc[0] if doc else "",
         }
+    entries["goal_knob"] = {
+        "name": "goal_knob",
+        "kind": "studio_chain_builder",
+        "category": "macro",
+        "tags": ["macro", "goal-knob", "studio-chain"],
+        "presets": list(GOAL_KNOB_NAMES),
+        "parameters": _param_meta(goal_knob),
+        "render_parameters": [],
+        "description": "One-knob LYNX-inspired mixing macro returning a declarative FXChain.",
+    }
+    entries["get_channel_chain"] = {
+        "name": "get_channel_chain",
+        "kind": "studio_chain_builder",
+        "category": "channel-strip",
+        "tags": ["channel-strip", "preset", "studio-chain"],
+        "presets": sorted(CHANNEL_CHAIN_PRESETS),
+        "parameters": _param_meta(get_channel_chain),
+        "render_parameters": [],
+        "description": "Named anti-harshness channel/bus FXChain preset builder.",
+    }
     entries["CHANNEL_CHAIN_PRESETS"] = {
         "name": "CHANNEL_CHAIN_PRESETS",
         "kind": "channel_chain_preset",

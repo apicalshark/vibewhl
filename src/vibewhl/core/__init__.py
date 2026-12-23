@@ -79,6 +79,10 @@ if TYPE_CHECKING:
         SectionsLane,
         build_anime_structure,
     )
+    from vibewhl.core.registry import (
+        InstrumentRegistry,
+        get_instrument_registry,
+    )
     from vibewhl.core.reverse_engineer import (
         ProcessorNode,
         ReverseEngineerResult,
@@ -169,6 +173,8 @@ _LAZY_IMPORTS: dict[str, str] = {
     'SectionLane': 'vibewhl.core.playlist',
     'SectionsLane': 'vibewhl.core.playlist',
     'build_anime_structure': 'vibewhl.core.playlist',
+    'InstrumentRegistry': 'vibewhl.core.registry',
+    'get_instrument_registry': 'vibewhl.core.registry',
     'ProcessorNode': 'vibewhl.core.reverse_engineer',
     'ReverseEngineerResult': 'vibewhl.core.reverse_engineer',
     'mrstft_mel_loss': 'vibewhl.core.reverse_engineer',
@@ -219,6 +225,7 @@ __all__ = [
     'ExportConfig',
     'ExportFormat',
     'ExportMetadata',
+    'InstrumentRegistry',
     'InterchangeIssue',
     'InterchangeReport',
     'JointStereoSMSModel',
@@ -269,6 +276,7 @@ __all__ = [
     'default_accent_grouping',
     'effect_catalog',
     'evaluate_modulator',
+    'get_instrument_registry',
     'instrument_catalog',
     'mrstft_mel_loss',
     'note_value_to_beats',
