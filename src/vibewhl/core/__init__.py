@@ -115,6 +115,11 @@ if TYPE_CHECKING:
         synthesize_multires_sms,
         synthesize_sms,
     )
+    from vibewhl.core.stream import (
+        AudioStreamReader,
+        AudioStreamWriter,
+        read_audio_file,
+    )
     from vibewhl.core.timeline import (
         CCEvent,
         NoteEvent,
@@ -203,6 +208,9 @@ _LAZY_IMPORTS: dict[str, str] = {
     'synthesize_joint_stereo_sms': 'vibewhl.core.sms_synth',
     'synthesize_multires_sms': 'vibewhl.core.sms_synth',
     'synthesize_sms': 'vibewhl.core.sms_synth',
+    'AudioStreamReader': 'vibewhl.core.stream',
+    'AudioStreamWriter': 'vibewhl.core.stream',
+    'read_audio_file': 'vibewhl.core.stream',
     'CCEvent': 'vibewhl.core.timeline',
     'NoteEvent': 'vibewhl.core.timeline',
     'NoteExpression': 'vibewhl.core.timeline',
@@ -218,6 +226,8 @@ __all__ = [
     'AccentLevel',
     'AudioBuffer',
     'AudioClip',
+    'AudioStreamReader',
+    'AudioStreamWriter',
     'AutomationClip',
     'AutomationLane',
     'AutomationPoint',
@@ -289,6 +299,7 @@ __all__ = [
     'mrstft_mel_loss',
     'note_value_to_beats',
     'parse_faust_hsliders',
+    'read_audio_file',
     'read_audio_metadata',
     'reverse_engineer_mix',
     'stereo_metrics',
