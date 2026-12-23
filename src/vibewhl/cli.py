@@ -175,7 +175,9 @@ def _env_debug_enabled() -> bool:
     }
 
 
-def _get_cli_state(ctx: typer.Context) -> _CLIState:
+def _get_cli_state(ctx: typer.Context | None) -> _CLIState:
+    if ctx is None:
+        return _CLIState(debug=_env_debug_enabled())
     if isinstance(ctx.obj, _CLIState):
         return ctx.obj
     state = _CLIState(debug=_env_debug_enabled())
@@ -183,7 +185,7 @@ def _get_cli_state(ctx: typer.Context) -> _CLIState:
     return state
 
 
-def _enable_json_if_requested(ctx: typer.Context, local_json: bool) -> bool:
+def _enable_json_if_requested(ctx: typer.Context | None, local_json: bool) -> bool:
     state = _get_cli_state(ctx)
     if local_json:
         state.json_out = True
@@ -789,7 +791,7 @@ def _render_plan_text(
 
 @app.command()
 def doctor(
-    ctx: typer.Context,
+    ctx: typer.Context = None,
     json_out: Annotated[bool, typer.Option("--json", help="Print structured JSON health report.")] = False,
 ) -> None:
     """Verify native DSP wheels, Faust JIT, soundbanks, and optional accelerator health."""

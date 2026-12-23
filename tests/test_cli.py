@@ -193,6 +193,22 @@ def test_doctor_text_and_json_happy_path() -> None:
         assert check["hint"] is None or isinstance(check["hint"], str)
 
 
+def test_doctor_direct_python_call_and_global_json_flag(capsys: pytest.CaptureFixture[str]) -> None:
+    cli.doctor()
+    text_out = capsys.readouterr().out
+    assert "Python" in text_out
+    assert "DawDreamer" in text_out
+
+    cli.doctor(json_out=True)
+    direct_payload = json.loads(capsys.readouterr().out)
+    assert direct_payload["ok"] is True
+
+    global_json_res = runner.invoke(app, ["--json", "doctor"])
+    assert global_json_res.exit_code == 0, global_json_res.output
+    global_payload = json.loads(global_json_res.stdout)
+    assert global_payload["ok"] is True
+
+
 def test_doctor_isolates_faust_compile_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     class _FailingProc:
         def set_dsp_string(self, code: str) -> None:
