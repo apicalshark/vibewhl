@@ -23,7 +23,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import InitVar, dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, overload
+from typing import Any, ClassVar, Literal, overload
 
 import numpy as np
 
@@ -98,11 +98,9 @@ from vibewhl.fx.master import (
     resolve_master_look,
 )
 from vibewhl.fx.routing import multiband_sidechain_duck, sidechain_duck
+from vibewhl.instruments._tuning import TuningProtocol, validate_tuning
 
 _DEFAULT_MASTER_BUS = master_bus
-
-if TYPE_CHECKING:
-    from vibewhl.instruments._tuning import TuningProtocol
 
 
 @dataclass
@@ -359,12 +357,14 @@ class Track:
     follow_chords: bool = False
     fader_db: float = 0.0
     midi_fx: MidiFXChain | None = None
+    tuning: TuningProtocol | Callable[[int], float] | None = None
     gain_db: InitVar[float | None] = None
     _playlist: Playlist | None = field(
         default=None, init=False, repr=False, compare=False
     )
 
     def __post_init__(self, gain_db: float | None) -> None:
+        validate_tuning(self.tuning)
         if gain_db is not None:
             warnings.warn(
                 "Track 'gain_db' is deprecated and applies pre-FX (input trim). "
@@ -572,6 +572,9 @@ class Session:
     playlist: Playlist = field(default_factory=Playlist)
     tuning_system: Any | None = None
 
+    def __post_init__(self) -> None:
+        validate_tuning(self.tuning)
+
     @property
     def timeline(self) -> Timeline:
         return Timeline(
@@ -603,6 +606,7 @@ class Session:
         offset_beats: float = 0.0,
         fx: FXChain | None = None,
         midi_fx: MidiFXChain | None = None,
+        tuning: TuningProtocol | Callable[[int], float] | None = None,
         bus: str = "master",
         sends: SendsSpec = None,
         volume_automation: AutomationLane | None = None,
@@ -703,6 +707,7 @@ class Session:
             follow_chords=follow_chords,
             fader_db=fader_db,
             midi_fx=midi_fx,
+            tuning=tuning,
         )
         if existed:
             old_track = self.tracks[name]
@@ -736,6 +741,7 @@ class Session:
         offset_beats: float = 0.0,
         fx: FXChain | None = None,
         midi_fx: MidiFXChain | None = None,
+        tuning: TuningProtocol | Callable[[int], float] | None = None,
         bus: str = "master",
         sends: SendsSpec = None,
         volume_automation: AutomationLane | None = None,
@@ -764,6 +770,7 @@ class Session:
             offset_beats=offset_beats,
             fx=fx,
             midi_fx=midi_fx,
+            tuning=tuning,
             bus=bus,
             sends=sends,
             volume_automation=volume_automation,
@@ -1203,17 +1210,74 @@ class Session:
                             and category == "synth"
                         ):
                             synth_automation[str(extra)] = arr
-                rendered = render_instrument_notes(
-                    track.instrument,
-                    notes,
-                    tl,
-                    total_beats,
-                    cc_events=cc_events,
-                    pitch_bends=pitch_bends,
-                    param_automation=synth_automation or None,
-                    tuning=self.tuning,
-                )
-                _accumulate(rendered, 0)
+                session_tuning = self.tuning
+                if (
+                    session_tuning is None
+                    and self.tuning_system is not None
+                    and (
+                        isinstance(self.tuning_system, TuningProtocol)
+                        or callable(self.tuning_system)
+                    )
+                ):
+                    session_tuning = self.tuning_system
+
+                tuning_spans: list[tuple[Any, list[NoteEvent]]] = []
+                if track.tuning is not None:
+                    tuning_spans.append((track.tuning, notes))
+                else:
+                    km_markers = (
+                        self.playlist.key_map.markers
+                        if hasattr(self.playlist.key_map, "markers")
+                        else list(self.playlist.key_map)
+                    )
+                    has_km_tuning = any(m.tuning is not None for m in km_markers)
+                    if not has_km_tuning:
+                        tuning_spans.append((session_tuning, notes))
+                    else:
+                        sorted_markers = sorted(
+                            km_markers, key=lambda m: float(m.start_beat)
+                        )
+                        for note in notes:
+                            active_marker = None
+                            nb = float(note.start_beat)
+                            for m in sorted_markers:
+                                if float(m.start_beat) <= nb + 1e-9:
+                                    active_marker = m
+                                else:
+                                    break
+                            eff_tuning = (
+                                active_marker.tuning
+                                if active_marker is not None
+                                and active_marker.tuning is not None
+                                else session_tuning
+                            )
+                            same_as_prev = False
+                            if tuning_spans:
+                                prev_tuning = tuning_spans[-1][0]
+                                if eff_tuning is prev_tuning:
+                                    same_as_prev = True
+                                else:
+                                    try:
+                                        same_as_prev = bool(eff_tuning == prev_tuning)
+                                    except (TypeError, ValueError):
+                                        same_as_prev = False
+                            if same_as_prev:
+                                tuning_spans[-1][1].append(note)
+                            else:
+                                tuning_spans.append((eff_tuning, [note]))
+
+                for span_tuning, span_notes in tuning_spans:
+                    rendered = render_instrument_notes(
+                        track.instrument,
+                        span_notes,
+                        tl,
+                        total_beats,
+                        cc_events=cc_events,
+                        pitch_bends=pitch_bends,
+                        param_automation=synth_automation or None,
+                        tuning=span_tuning,
+                    )
+                    _accumulate(rendered, 0)
 
         for ac in audio_clips:
             if ac.mute:
@@ -4381,6 +4445,9 @@ class Session:
                 "instrument_details": self._instrument_details(t),
                 "has_audio": t.audio is not None,
                 "follow_chords": t.follow_chords,
+                "tuning": self._tuning_for_inspect(t.tuning)["name"]
+                if t.tuning is not None
+                else None,
                 "clips": [clip_summary(c, tl) for c in self._merged_clips(t)],
             }
         playlist_clips: dict[str, Any] = {
@@ -4598,9 +4665,10 @@ class Session:
                     t["fx_stages"], t.get("fx_stage_details", [])
                 )
                 fx_s = f" fx={fx_labels}" if fx_labels else ""
+                tuning_s = f" tuning={t['tuning']}" if t.get("tuning") else ""
                 lines.append(
                     f"  - {name}: bus={t['bus']} trim={t['trim_db']:+.1f}dB "
-                    f"fader={t['fader_db']:+.1f}dB pan={t['pan']:+.2f}{flag_s}{fx_s}"
+                    f"fader={t['fader_db']:+.1f}dB pan={t['pan']:+.2f}{flag_s}{tuning_s}{fx_s}"
                 )
         if info["buses"]:
             lines.append(f"Buses ({len(info['buses'])}):")
@@ -6494,6 +6562,7 @@ class Session:
                 clips=list(sliced_pl.clips_by_track.get(tname, [])),
                 follow_chords=False,
                 fader_db=t.fader_db,
+                tuning=t.tuning,
             )
 
         win_buses: dict[str, Bus] = {}
@@ -6619,6 +6688,8 @@ class Session:
             modulations=win_session_mods,
             post_master_fx=self.post_master_fx,
             playlist=sliced_pl,
+            tuning=self.tuning,
+            tuning_system=self.tuning_system,
         )
 
         if excluded_auto_clips:

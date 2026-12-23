@@ -6,7 +6,9 @@ import math
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
+import numpy as np
 from pydantic import ValidationError
 
 from vibewhl.core.timeline import NoteEvent, Timeline
@@ -679,3 +681,193 @@ class TestReviewRegressionFixes(unittest.TestCase):
         rep.add_info("meta", "tempo", "Exported 120 BPM")
         self.assertTrue(rep.is_lossless)
         self.assertIn("i [meta] tempo", rep.summary())
+
+
+def _dominant_freq_hz(buf: Any, sr: int = 48000, start_s: float = 0.05, end_s: float = 0.45) -> float:
+    mono = buf.data.mean(axis=0)
+    lo = min(len(mono), int(start_s * sr))
+    hi = min(len(mono), int(end_s * sr))
+    seg = mono[lo:hi]
+    win = np.hanning(len(seg))
+    spec = np.abs(np.fft.rfft(seg * win))
+    freqs = np.fft.rfftfreq(len(seg), 1.0 / sr)
+    peak_idx = int(np.argmax(spec[1:]) + 1)
+    return float(freqs[peak_idx])
+
+
+class TestSessionAndTrackTuning(unittest.TestCase):
+    """Integration tests for Session/Track/KeyMarker microtonal tuning and inspection."""
+
+    def _make_sine_sfz(self, tmp_dir: Path) -> Any:
+        import soundfile as sf
+
+        from vibewhl.instruments.sfz import SFZInstrument
+
+        sr = 48000
+        t = np.arange(sr, dtype=np.float32) / sr
+        sine = (0.6 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+        wav_path = tmp_dir / "a4_sine.wav"
+        sf.write(str(wav_path), np.stack([sine, sine], axis=1), sr)
+        sfz_path = tmp_dir / "sine.sfz"
+        sfz_path.write_text(
+            "<region>\n"
+            "sample=a4_sine.wav\n"
+            "pitch_keycenter=69\n"
+            "lokey=0\n"
+            "hikey=127\n"
+            "loop_mode=loop_continuous\n"
+            "ampeg_attack=0.005\n"
+            "ampeg_release=0.02\n",
+            encoding="utf-8",
+        )
+        return SFZInstrument(sfz_path)
+
+    def test_session_tuning_renders_pitch_shifts_across_synth_sfz_wavetable(self) -> None:
+        from vibewhl.core.session import Session
+        from vibewhl.instruments.faust_synths import Synth
+        from vibewhl.instruments.wavetable import WavetableSynth
+
+        tuning_24tet = TuningSystem.preset("24-TET")
+        note = NoteEvent(pitch=66, start_beat=0.0, duration_beats=1.5, velocity=110)
+        expected_12tet = 440.0 * (2.0 ** ((66 - 69) / 12.0))
+        expected_24tet = tuning_24tet.note_to_hz(66)
+
+        sine_cycle = np.sin(
+            2.0 * np.pi * np.arange(2048, dtype=np.float32) / 2048.0
+        ).astype(np.float32)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_dir = Path(td)
+            engines: list[tuple[str, Any]] = [
+                ("synth", Synth("sub_bass")),
+                ("wavetable", WavetableSynth(sine_cycle, attack_s=0.005, release_s=0.02)),
+                ("sfz", self._make_sine_sfz(tmp_dir)),
+            ]
+            for name, engine in engines:
+                s_default = Session(bpm=120.0, bars=1.0, title=f"{name}_12tet")
+                s_default.add_track("tone", instrument=engine, pattern=[note])
+                b_default = s_default.render(tmp_dir / f"{name}_default")
+
+                s_micro = Session(
+                    bpm=120.0, bars=1.0, tuning=tuning_24tet, title=f"{name}_24tet"
+                )
+                s_micro.add_track("tone", instrument=engine, pattern=[note])
+                b_micro = s_micro.render(tmp_dir / f"{name}_micro")
+
+                f_def = _dominant_freq_hz(b_default.stems["tone"])
+                f_mic = _dominant_freq_hz(b_micro.stems["tone"])
+                self.assertAlmostEqual(f_def, expected_12tet, delta=12.0, msg=name)
+                self.assertAlmostEqual(f_mic, expected_24tet, delta=12.0, msg=name)
+
+    def test_track_tuning_overrides_session_and_key_marker_tuning(self) -> None:
+        from vibewhl.core.session import Session
+        from vibewhl.instruments.wavetable import WavetableSynth
+
+        session_tuning = TuningSystem.preset("24-TET")
+        marker_tuning = TuningSystem.preset("just_intonation")
+
+        def track_override_tuning(midi_note: int) -> float:
+            # Shift up by +200 cents (whole tone)
+            return 440.0 * (2.0 ** ((midi_note - 69 + 2) / 12.0))
+
+        sine_cycle = np.sin(
+            2.0 * np.pi * np.arange(2048, dtype=np.float32) / 2048.0
+        ).astype(np.float32)
+        wt = WavetableSynth(sine_cycle, attack_s=0.005, release_s=0.02)
+        note = NoteEvent(pitch=66, start_beat=0.0, duration_beats=1.5, velocity=110)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_dir = Path(td)
+            sess = Session(bpm=120.0, bars=1.0, tuning=session_tuning)
+            sess.playlist.add_key_marker(0.0, "C", "major", tuning=marker_tuning)
+            sess.add_track("overridden", instrument=wt, pattern=[note], tuning=track_override_tuning)
+            sess.add_track("inherited", instrument=wt, pattern=[note])
+            bundle = sess.render(tmp_dir / "override")
+
+            f_over = _dominant_freq_hz(bundle.stems["overridden"])
+            f_inh = _dominant_freq_hz(bundle.stems["inherited"])
+            self.assertAlmostEqual(f_over, track_override_tuning(66), delta=12.0)
+            self.assertAlmostEqual(f_inh, marker_tuning.note_to_hz(66), delta=12.0)
+
+    def test_mid_song_key_marker_tuning_splits_notes_by_span(self) -> None:
+        from vibewhl.core.session import Session
+        from vibewhl.instruments.wavetable import WavetableSynth
+
+        tuning_24tet = TuningSystem.preset("24-TET")
+        sine_cycle = np.sin(
+            2.0 * np.pi * np.arange(2048, dtype=np.float32) / 2048.0
+        ).astype(np.float32)
+        wt = WavetableSynth(sine_cycle, attack_s=0.005, release_s=0.02)
+
+        # At 120 BPM: beat 0..2 = 0.0..1.0s, beat 4..6 = 2.0..3.0s
+        notes = [
+            NoteEvent(pitch=66, start_beat=0.0, duration_beats=1.5, velocity=110),
+            NoteEvent(pitch=66, start_beat=4.0, duration_beats=1.5, velocity=110),
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_dir = Path(td)
+            sess = Session(bpm=120.0, bars=2.0)
+            sess.playlist.add_key_marker(0.0, "C", "major", tuning=tuning_24tet)
+            sess.playlist.add_key_marker(4.0, "C", "major", tuning=None)
+            sess.add_track("melody", instrument=wt, pattern=notes)
+            bundle = sess.render(tmp_dir / "mid_song")
+
+            stem = bundle.stems["melody"]
+            f_span1 = _dominant_freq_hz(stem, start_s=0.05, end_s=0.55)
+            f_span2 = _dominant_freq_hz(stem, start_s=2.05, end_s=2.55)
+            expected_12tet = 440.0 * (2.0 ** ((66 - 69) / 12.0))
+            expected_24tet = tuning_24tet.note_to_hz(66)
+
+            self.assertAlmostEqual(f_span1, expected_24tet, delta=12.0)
+            self.assertAlmostEqual(f_span2, expected_12tet, delta=12.0)
+
+    def test_session_inspect_and_inspect_text_report_session_and_track_tuning(self) -> None:
+        from vibewhl.core.buffer import AudioBuffer
+        from vibewhl.core.session import Session
+
+        tuning_24tet = TuningSystem.preset("24-TET", reference_hz=432.0)
+
+        def my_callable_tuning(midi_note: int) -> float:
+            return 440.0 * (2.0 ** ((midi_note - 69) / 12.0))
+
+        class _CallableObj:
+            def __call__(self, midi_note: int) -> float:
+                return 440.0 * (2.0 ** ((midi_note - 69) / 12.0))
+
+        sess = Session(bpm=120.0, bars=2.0, tuning=tuning_24tet, title="tuned")
+        sess.add_track("t_default", AudioBuffer.silence(4800))
+        sess.add_track("t_fn", AudioBuffer.silence(4800), tuning=my_callable_tuning)
+        sess.add_track("t_obj", AudioBuffer.silence(4800), tuning=_CallableObj())
+
+        info = sess.inspect()
+        ts = info["tuning_system"]
+        self.assertEqual(ts["name"], "24-TET")
+        self.assertEqual(ts["steps_per_period"], 24)
+        self.assertAlmostEqual(ts["reference_hz"], 432.0)
+        self.assertAlmostEqual(ts["period_cents"], 1200.0)
+
+        self.assertIsNone(info["tracks"]["t_default"]["tuning"])
+        self.assertEqual(info["tracks"]["t_fn"]["tuning"], "my_callable_tuning")
+        self.assertEqual(info["tracks"]["t_obj"]["tuning"], "_CallableObj")
+
+        text = sess.inspect_text()
+        self.assertIn("Tuning: 24-TET", text)
+        self.assertIn("tuning=my_callable_tuning", text)
+        self.assertIn("tuning=_CallableObj", text)
+        self.assertNotIn("t_default: bus=master trim=+0.0dB fader=+0.0dB pan=+0.00 tuning=", text)
+
+    def test_tuning_validation_rejects_invalid_values(self) -> None:
+        from vibewhl.core.buffer import AudioBuffer
+        from vibewhl.core.session import Session, Track
+
+        with self.assertRaises(TypeError):
+            Session(tuning=12345)  # type: ignore[arg-type]
+
+        with self.assertRaises(TypeError):
+            Track(name="bad", tuning="not-a-tuning")  # type: ignore[arg-type]
+
+        sess = Session()
+        with self.assertRaises(TypeError):
+            sess.add_track("bad_fn", AudioBuffer.silence(100), tuning=lambda: 440.0)  # type: ignore[arg-type]
+
