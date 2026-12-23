@@ -1423,6 +1423,20 @@ _COMPILED_PARAM_DEFAULTS_CACHE: dict[tuple[str, int], dict[str, float]] = {}
 _COMPILED_PARAM_SPECS_CACHE: dict[tuple[str, int], dict[str, dict[str, float]]] = {}
 
 
+def clear_faust_compile_cache() -> None:
+    """Clear the shared thread-safe Faust engine pool and reset its hit/miss stats."""
+    from vibewhl.core.faust_util import clear_faust_engine_pool
+
+    clear_faust_engine_pool()
+
+
+def faust_compile_cache_stats() -> dict[str, int]:
+    """Return hit/miss/size counts for the shared Faust engine pool."""
+    from vibewhl.core.faust_util import get_faust_engine_pool_stats
+
+    return get_faust_engine_pool_stats()
+
+
 def _build_cc_curve_sr(
     cc_events: Sequence[CCEvent] | None,
     controller: int,
@@ -1869,16 +1883,31 @@ class Synth:
             has_cc74 = any(c.controller == 74 for c in cc_events)
             if has_cc74:
                 cc74 = _build_cc_curve_sr(cc_events, 74, 64, tl, render_samples, render_sr)
-                desc = short_to_desc.get("cutoff")
-                if desc is not None and str(desc["name"]) not in resolved:
-                    lo = float(desc.get("min", 100.0))
-                    hi = float(desc.get("max", 10000.0))
-                    if lo > 0.0 and hi / max(lo, 1e-6) > 20.0:
-                        # Log-scaled frequency sweep for Hz cutoffs
-                        curve = lo * np.power(hi / lo, cc74.astype(np.float64))
-                        resolved[str(desc["name"])] = curve.astype(np.float32)
-                    else:
-                        resolved[str(desc["name"])] = (lo + cc74 * (hi - lo)).astype(np.float32)
+                cc74_desc = short_to_desc.get("cc74")
+                if cc74_desc is not None and str(cc74_desc["name"]) not in resolved:
+                    lo = float(cc74_desc.get("min", 0.0))
+                    hi = float(cc74_desc.get("max", 1.0))
+                    resolved[str(cc74_desc["name"])] = (lo + cc74 * (hi - lo)).astype(np.float32)
+                else:
+                    desc = short_to_desc.get("cutoff")
+                    if desc is not None and str(desc["name"]) not in resolved:
+                        lo = float(desc.get("min", 100.0))
+                        hi = float(desc.get("max", 10000.0))
+                        if lo > 0.0 and hi / max(lo, 1e-6) > 20.0:
+                            # Log-scaled frequency sweep for Hz cutoffs
+                            curve = lo * np.power(hi / lo, cc74.astype(np.float64))
+                            resolved[str(desc["name"])] = curve.astype(np.float32)
+                        else:
+                            resolved[str(desc["name"])] = (lo + cc74 * (hi - lo)).astype(np.float32)
+
+            has_cc11 = any(c.controller == 11 for c in cc_events)
+            if has_cc11:
+                cc11_desc = short_to_desc.get("cc11")
+                if cc11_desc is not None and str(cc11_desc["name"]) not in resolved:
+                    cc11 = _build_cc_curve_sr(cc_events, 11, 127, tl, render_samples, render_sr)
+                    lo = float(cc11_desc.get("min", 0.0))
+                    hi = float(cc11_desc.get("max", 1.0))
+                    resolved[str(cc11_desc["name"])] = (lo + cc11 * (hi - lo)).astype(np.float32)
 
         return resolved
 
@@ -2495,11 +2524,16 @@ class Synth:
             else:
                 ch_data = audio[:, :render_samples].copy()
 
-            # Apply channel-scoped CC11 Expression and CC7 Channel Volume before mixing
+            # Apply channel-scoped CC11 Expression and CC7 Channel Volume before mixing.
+            # Skip post-render CC11 scaling when the DSP already exposes a `cc11` slider
+            # (e.g. routed inside a modulation matrix) so CC11 is not double-applied.
             if ch_cc:
                 if any(c.controller == 11 for c in ch_cc):
-                    cc11 = _build_cc_curve_sr(ch_cc, 11, 127, tl, render_samples, render_sr)
-                    ch_data *= cc11[np.newaxis, :]
+                    from vibewhl.core.catalog import parse_faust_hsliders
+
+                    if "cc11" not in parse_faust_hsliders(voice_poly_dsp):
+                        cc11 = _build_cc_curve_sr(ch_cc, 11, 127, tl, render_samples, render_sr)
+                        ch_data *= cc11[np.newaxis, :]
                 if any(c.controller == 7 for c in ch_cc):
                     cc7 = _build_cc_curve_sr(ch_cc, 7, 100, tl, render_samples, render_sr)
                     ch_data *= cc7[np.newaxis, :]

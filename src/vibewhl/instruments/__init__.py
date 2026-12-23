@@ -10,6 +10,8 @@ if TYPE_CHECKING:
         DEFAULT_DRUM_MAP,
         DRUM_PRESETS,
         DrumKit,
+        DrumPad,
+        DrumPadLayer,
         design_sound,
         render_drum_preset,
         render_kicker,
@@ -18,7 +20,12 @@ if TYPE_CHECKING:
     )
     from vibewhl.instruments.drumsynth import render_drumsynth
     from vibewhl.instruments.faust_sfx import SFX, SFX_PRESETS
-    from vibewhl.instruments.faust_synths import SYNTH_PRESETS, Synth
+    from vibewhl.instruments.faust_synths import (
+        SYNTH_PRESETS,
+        Synth,
+        clear_faust_compile_cache,
+        faust_compile_cache_stats,
+    )
     from vibewhl.instruments.faust_world import WORLD_SYNTH_PRESETS
     from vibewhl.instruments.foley import (
         FOLEY_PRESETS,
@@ -39,6 +46,20 @@ if TYPE_CHECKING:
         white_noise_downlifter,
         white_noise_riser,
     )
+    from vibewhl.instruments.granular import GranularSynth
+    from vibewhl.instruments.parameterized_synths import (
+        DRAWBAR_NAMES,
+        DRAWBAR_RATIOS,
+        FM_ALGORITHMS,
+        FM_PRESETS,
+        ORGAN_PRESETS,
+        SUBTRACTIVE_PRESETS,
+        DrawbarOrgan,
+        FMOperator,
+        FMSynth,
+        SubtractiveSynth,
+        SynthModRoute,
+    )
     from vibewhl.instruments.sample_library import (
         SoundEntry,
         list_sample_categories,
@@ -50,11 +71,13 @@ if TYPE_CHECKING:
     )
     from vibewhl.instruments.sampler import (
         BeatSlicer,
+        MultiZoneSampler,
         SampleInstrument,
+        SampleZone,
         reverse_buffer,
         time_stretch,
     )
-    from vibewhl.instruments.sfz import SFZInstrument, parse_sfz
+    from vibewhl.instruments.sfz import SFZInstrument, SFZRegion, parse_sfz
     from vibewhl.instruments.soundfont import SoundFont
     from vibewhl.instruments.studio import StudioBundle
     from vibewhl.instruments.wavetable import WavetableSynth
@@ -63,6 +86,8 @@ _LAZY_IMPORTS: dict[str, str] = {
     "DEFAULT_DRUM_MAP": "vibewhl.instruments.drum_kit",
     "DRUM_PRESETS": "vibewhl.instruments.drum_kit",
     "DrumKit": "vibewhl.instruments.drum_kit",
+    "DrumPad": "vibewhl.instruments.drum_kit",
+    "DrumPadLayer": "vibewhl.instruments.drum_kit",
     "design_sound": "vibewhl.instruments.drum_kit",
     "render_drum_preset": "vibewhl.instruments.drum_kit",
     "render_kicker": "vibewhl.instruments.drum_kit",
@@ -73,6 +98,8 @@ _LAZY_IMPORTS: dict[str, str] = {
     "SFX_PRESETS": "vibewhl.instruments.faust_sfx",
     "SYNTH_PRESETS": "vibewhl.instruments.faust_synths",
     "Synth": "vibewhl.instruments.faust_synths",
+    "clear_faust_compile_cache": "vibewhl.instruments.faust_synths",
+    "faust_compile_cache_stats": "vibewhl.instruments.faust_synths",
     "WORLD_SYNTH_PRESETS": "vibewhl.instruments.faust_world",
     "FOLEY_PRESETS": "vibewhl.instruments.foley",
     "boing": "vibewhl.instruments.foley",
@@ -91,6 +118,18 @@ _LAZY_IMPORTS: dict[str, str] = {
     "squeaky_toy": "vibewhl.instruments.foley",
     "white_noise_downlifter": "vibewhl.instruments.foley",
     "white_noise_riser": "vibewhl.instruments.foley",
+    "GranularSynth": "vibewhl.instruments.granular",
+    "DRAWBAR_NAMES": "vibewhl.instruments.parameterized_synths",
+    "DRAWBAR_RATIOS": "vibewhl.instruments.parameterized_synths",
+    "FM_ALGORITHMS": "vibewhl.instruments.parameterized_synths",
+    "FM_PRESETS": "vibewhl.instruments.parameterized_synths",
+    "ORGAN_PRESETS": "vibewhl.instruments.parameterized_synths",
+    "SUBTRACTIVE_PRESETS": "vibewhl.instruments.parameterized_synths",
+    "DrawbarOrgan": "vibewhl.instruments.parameterized_synths",
+    "FMOperator": "vibewhl.instruments.parameterized_synths",
+    "FMSynth": "vibewhl.instruments.parameterized_synths",
+    "SubtractiveSynth": "vibewhl.instruments.parameterized_synths",
+    "SynthModRoute": "vibewhl.instruments.parameterized_synths",
     "SoundEntry": "vibewhl.instruments.sample_library",
     "list_sample_categories": "vibewhl.instruments.sample_library",
     "list_samples": "vibewhl.instruments.sample_library",
@@ -99,10 +138,13 @@ _LAZY_IMPORTS: dict[str, str] = {
     "load_wavetable": "vibewhl.instruments.sample_library",
     "resolve_sample": "vibewhl.instruments.sample_library",
     "BeatSlicer": "vibewhl.instruments.sampler",
+    "MultiZoneSampler": "vibewhl.instruments.sampler",
     "SampleInstrument": "vibewhl.instruments.sampler",
+    "SampleZone": "vibewhl.instruments.sampler",
     "reverse_buffer": "vibewhl.instruments.sampler",
     "time_stretch": "vibewhl.instruments.sampler",
     "SFZInstrument": "vibewhl.instruments.sfz",
+    "SFZRegion": "vibewhl.instruments.sfz",
     "parse_sfz": "vibewhl.instruments.sfz",
     "SoundFont": "vibewhl.instruments.soundfont",
     "StudioBundle": "vibewhl.instruments.studio",
@@ -111,26 +153,45 @@ _LAZY_IMPORTS: dict[str, str] = {
 
 __all__ = [
     "DEFAULT_DRUM_MAP",
+    "DRAWBAR_NAMES",
+    "DRAWBAR_RATIOS",
     "DRUM_PRESETS",
+    "FM_ALGORITHMS",
+    "FM_PRESETS",
     "FOLEY_PRESETS",
+    "ORGAN_PRESETS",
     "SFX",
     "SFX_PRESETS",
+    "SUBTRACTIVE_PRESETS",
     "SYNTH_PRESETS",
     "WORLD_SYNTH_PRESETS",
     "BeatSlicer",
+    "DrawbarOrgan",
     "DrumKit",
+    "DrumPad",
+    "DrumPadLayer",
+    "FMOperator",
+    "FMSynth",
+    "GranularSynth",
+    "MultiZoneSampler",
     "SFZInstrument",
+    "SFZRegion",
     "SampleInstrument",
+    "SampleZone",
     "SoundEntry",
     "SoundFont",
     "StudioBundle",
+    "SubtractiveSynth",
     "Synth",
+    "SynthModRoute",
     "WavetableSynth",
     "boing",
     "cartoon_pop",
+    "clear_faust_compile_cache",
     "clock_tick",
     "coin_pendulum",
     "design_sound",
+    "faust_compile_cache_stats",
     "list_sample_categories",
     "list_samples",
     "list_wavetables",

@@ -19,8 +19,12 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Sequence
-from dataclasses import dataclass, field
+import shutil
+import subprocess
+import threading
+from collections import OrderedDict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, fields
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Annotated, Any
 
@@ -47,6 +51,16 @@ _MAX_SFZ_INCLUDE_DEPTH = 16
 _MAX_SFZ_INCLUDES = 256
 _MAX_SFZ_EXPANDED_CHARS = 4 * 1024 * 1024
 
+_SFZ_SAMPLE_CACHE_MAXSIZE = 256
+_SFZ_SAMPLE_CACHE: OrderedDict[tuple[Path, int], tuple[np.ndarray, int]] = OrderedDict()
+_SFZ_SAMPLE_CACHE_LOCK = threading.Lock()
+
+
+def _clear_sfz_sample_cache() -> None:
+    """Clear the shared module-level SFZ decoded sample cache."""
+    with _SFZ_SAMPLE_CACHE_LOCK:
+        _SFZ_SAMPLE_CACHE.clear()
+
 
 def _parse_sfz_note(val: str) -> int:
     s = val.strip()
@@ -70,6 +84,7 @@ class SFZRegion:
     seq_position: int = 1
     volume_db: float = 0.0
     pan: float = 0.0  # -100..+100
+    width: float = 100.0  # -100..+100 stereo width (%)
     tune_cents: float = 0.0
     transpose: int = 0
     amp_veltrack: float = 100.0
@@ -118,6 +133,19 @@ class SFZRegion:
     hirand: float = 1.0
     amp_random: float = 0.0  # dB
     rt_decay: float = 0.0  # dB per second for release triggers
+    # LFO modulation opcodes
+    pitchlfo_freq: float = 0.0  # Hz
+    pitchlfo_depth: float = 0.0  # cents
+    pitchlfo_delay: float = 0.0  # seconds
+    pitchlfo_fade: float = 0.0  # seconds
+    amplfo_freq: float = 0.0  # Hz
+    amplfo_depth: float = 0.0  # dB
+    amplfo_delay: float = 0.0  # seconds
+    amplfo_fade: float = 0.0  # seconds
+    fillfo_freq: float = 0.0  # Hz
+    fillfo_depth: float = 0.0  # cents
+    fillfo_delay: float = 0.0  # seconds
+    fillfo_fade: float = 0.0  # seconds
 
 
 def _is_absolute_sfz_path(raw_rel: str) -> bool:
@@ -434,6 +462,7 @@ def parse_sfz(sfz_path: str | Path, root_dir: str | Path | None = None) -> list[
                     seq_position=max(1, _safe_int("seq_position", 1)),
                     volume_db=_safe_float("volume", 0.0),
                     pan=_safe_float("pan", 0.0),
+                    width=float(np.clip(_safe_float("width", 100.0), -100.0, 100.0)),
                     tune_cents=_safe_float("tune", 0.0),
                     transpose=_safe_int("transpose", 0),
                     amp_veltrack=_safe_float("amp_veltrack", 100.0),
@@ -483,6 +512,18 @@ def parse_sfz(sfz_path: str | Path, root_dir: str | Path | None = None) -> list[
                     hirand=float(np.clip(_safe_float("hirand", 1.0), 0.0, 1.0)),
                     amp_random=max(0.0, _safe_float("amp_random", 0.0)),
                     rt_decay=max(0.0, _safe_float("rt_decay", 0.0)),
+                    pitchlfo_freq=max(0.0, _safe_float("pitchlfo_freq", 0.0)),
+                    pitchlfo_depth=_safe_float("pitchlfo_depth", 0.0),
+                    pitchlfo_delay=max(0.0, _safe_float("pitchlfo_delay", 0.0)),
+                    pitchlfo_fade=max(0.0, _safe_float("pitchlfo_fade", 0.0)),
+                    amplfo_freq=max(0.0, _safe_float("amplfo_freq", 0.0)),
+                    amplfo_depth=_safe_float("amplfo_depth", 0.0),
+                    amplfo_delay=max(0.0, _safe_float("amplfo_delay", 0.0)),
+                    amplfo_fade=max(0.0, _safe_float("amplfo_fade", 0.0)),
+                    fillfo_freq=max(0.0, _safe_float("fillfo_freq", 0.0)),
+                    fillfo_depth=_safe_float("fillfo_depth", 0.0),
+                    fillfo_delay=max(0.0, _safe_float("fillfo_delay", 0.0)),
+                    fillfo_fade=max(0.0, _safe_float("fillfo_fade", 0.0)),
                 )
             )
     return regions
@@ -811,9 +852,51 @@ def _filter_eg_envelope(
     return env
 
 
+def _lfo_curve(
+    n_samples: int,
+    *,
+    freq_hz: float,
+    delay_s: float = 0.0,
+    fade_s: float = 0.0,
+) -> np.ndarray:
+    """Compute a sine LFO curve in [-1, 1] with optional delay and linear fade-in."""
+    if n_samples <= 0 or freq_hz <= 0.0:
+        return np.zeros(max(0, n_samples), dtype=np.float64)
+    t = np.arange(n_samples, dtype=np.float64) / float(SAMPLE_RATE)
+    delay = max(0.0, float(delay_s))
+    fade = max(0.0, float(fade_s))
+    active_t = np.maximum(0.0, t - delay)
+    wave = np.sin(2.0 * np.pi * float(freq_hz) * active_t)
+    if delay > 0.0:
+        wave = np.where(t >= delay, wave, 0.0)
+    if fade > 0.0:
+        ramp = np.clip((t - delay) / fade, 0.0, 1.0)
+        wave = wave * ramp
+    return wave
+
+
+def _normalize_stereo_array(buf: AudioBuffer | np.ndarray) -> np.ndarray:
+    """Convert an AudioBuffer or numpy array into canonical `(2, N)` float32."""
+    if isinstance(buf, AudioBuffer):
+        return np.ascontiguousarray(buf.data, dtype=np.float32)
+    arr = np.asarray(buf, dtype=np.float32)
+    if arr.ndim == 1:
+        return np.ascontiguousarray(np.vstack([arr, arr]), dtype=np.float32)
+    if arr.ndim == 2:
+        if arr.shape[0] == 2:
+            return np.ascontiguousarray(arr, dtype=np.float32)
+        if arr.shape[1] == 2:
+            return np.ascontiguousarray(arr.T, dtype=np.float32)
+        if arr.shape[0] == 1:
+            return np.ascontiguousarray(np.vstack([arr[0], arr[0]]), dtype=np.float32)
+        if arr.shape[1] == 1:
+            return np.ascontiguousarray(np.vstack([arr[:, 0], arr[:, 0]]), dtype=np.float32)
+    raise ValueError(f"Expected AudioBuffer or 1D/2D stereo/mono ndarray, got shape {arr.shape}")
+
+
 @dataclass
 class SFZInstrument:
-    """Pure-Python multi-sample SFZ renderer supporting velocity layers, round-robin, choke groups, filters, pitch bend, and microtonal tuning."""
+    """Pure-Python multi-sample SFZ renderer supporting velocity layers, round-robin, choke groups, filters, LFOs, pitch bend, and microtonal tuning."""
 
     sfz_path: Path
     root_dir: Path = field(init=False)
@@ -830,25 +913,124 @@ class SFZInstrument:
         self._sample_sr_cache = {}
         self._pitched_cache = {}
 
+    @classmethod
+    def from_regions(
+        cls,
+        regions: Sequence[SFZRegion | Mapping[str, Any]],
+        *,
+        sample_buffers: Mapping[str | Path, AudioBuffer | np.ndarray] | None = None,
+        name: str = "<memory>",
+        root_dir: str | Path | None = None,
+    ) -> SFZInstrument:
+        """Construct an in-memory `SFZInstrument` programmatically without disk `.sfz` files."""
+        inst = cls.__new__(cls)
+        inst.sfz_path = Path(name)
+        inst.root_dir = Path(root_dir).expanduser().resolve() if root_dir is not None else Path.cwd().resolve()
+        inst._sample_cache = {}
+        inst._sample_sr_cache = {}
+        inst._pitched_cache = {}
+
+        if sample_buffers:
+            for key, buf in sample_buffers.items():
+                stereo = _normalize_stereo_array(buf)
+                p = Path(key)
+                inst._sample_cache[p] = stereo
+                inst._sample_sr_cache[p] = SAMPLE_RATE
+                if p.is_absolute():
+                    resolved = p.resolve()
+                    inst._sample_cache[resolved] = stereo
+                    inst._sample_sr_cache[resolved] = SAMPLE_RATE
+
+        valid_fields = {f.name for f in fields(SFZRegion)}
+        note_fields = {
+            "lokey",
+            "hikey",
+            "pitch_keycenter",
+            "sw_lokey",
+            "sw_hikey",
+            "sw_last",
+            "sw_default",
+            "fil_keycenter",
+        }
+        parsed_regions: list[SFZRegion] = []
+        for reg in regions:
+            if isinstance(reg, SFZRegion):
+                parsed_regions.append(reg)
+                continue
+            if not isinstance(reg, Mapping):
+                raise TypeError(
+                    f"from_regions() expects SFZRegion or Mapping entries, got {type(reg).__name__}"
+                )
+            d = dict(reg)
+            if "volume" in d and "volume_db" not in d:
+                d["volume_db"] = d.pop("volume")
+            if "tune" in d and "tune_cents" not in d:
+                d["tune_cents"] = d.pop("tune")
+            if "key" in d:
+                k_val = d.pop("key")
+                k_midi = _parse_sfz_note(str(k_val)) if isinstance(k_val, str) else int(k_val)
+                d.setdefault("lokey", k_midi)
+                d.setdefault("hikey", k_midi)
+                d.setdefault("pitch_keycenter", k_midi)
+            sample_val = d.get("sample")
+            if isinstance(sample_val, AudioBuffer):
+                auto_key = Path(f"__mem_sample_{len(inst._sample_cache)}")
+                inst._sample_cache[auto_key] = _normalize_stereo_array(sample_val)
+                inst._sample_sr_cache[auto_key] = SAMPLE_RATE
+                d["sample"] = auto_key
+            elif sample_val is not None:
+                d["sample"] = Path(sample_val)
+            else:
+                raise ValueError("Region mapping in from_regions() must specify 'sample'.")
+
+            kwargs: dict[str, Any] = {}
+            for k, v in d.items():
+                if k not in valid_fields:
+                    continue
+                if k in note_fields and isinstance(v, str):
+                    kwargs[k] = _parse_sfz_note(v)
+                else:
+                    kwargs[k] = v
+            parsed_regions.append(SFZRegion(**kwargs))
+
+        inst.regions = parsed_regions
+        return inst
+
     def _load_sample(self, sample_path: Path, *, allow_ffmpeg: bool = True) -> np.ndarray:
-        """Load audio file as `(2, N)` float32 @ 48 kHz and cache in memory."""
-        resolved_sample = sample_path.resolve()
+        """Load audio file as read-only `(2, N)` float32 @ 48 kHz and cache across instances."""
+        if sample_path in self._sample_cache:
+            return self._sample_cache[sample_path]
+        resolved_sample = sample_path.expanduser().resolve()
+        if resolved_sample in self._sample_cache:
+            return self._sample_cache[resolved_sample]
         if not resolved_sample.is_relative_to(self.root_dir):
             raise ValueError(
                 f"SFZ sample path '{sample_path}' escapes allowed root '{self.root_dir}'"
             )
-        if resolved_sample in self._sample_cache:
-            return self._sample_cache[resolved_sample]
+
+        mtime_ns = resolved_sample.stat().st_mtime_ns
+        cache_key = (resolved_sample, mtime_ns)
+        with _SFZ_SAMPLE_CACHE_LOCK:
+            cached_entry = _SFZ_SAMPLE_CACHE.get(cache_key)
+            if cached_entry is not None:
+                _SFZ_SAMPLE_CACHE.move_to_end(cache_key)
+                stereo, orig_sr = cached_entry
+                self._sample_sr_cache[resolved_sample] = orig_sr
+                return stereo
+
         try:
             data, sr = sf.read(str(resolved_sample), dtype="float32", always_2d=True)
         except sf.LibsndfileError:
             if not allow_ffmpeg:
                 raise
-            import subprocess
-
+            ffmpeg_bin = shutil.which("ffmpeg")
+            if ffmpeg_bin is None:
+                raise RuntimeError(
+                    f"Cannot decode SFZ sample '{resolved_sample}' with soundfile and 'ffmpeg' was not found on PATH."
+                ) from None
             proc = subprocess.run(
                 [
-                    "ffmpeg",
+                    ffmpeg_bin,
                     "-v",
                     "error",
                     "-i",
@@ -869,22 +1051,27 @@ class SFZInstrument:
             raw = np.frombuffer(proc.stdout, dtype=np.float32)
             n_frames = len(raw) // 2
             stereo = np.ascontiguousarray(raw[: n_frames * 2].reshape(n_frames, 2).T, dtype=np.float32)
-            self._sample_cache[resolved_sample] = stereo
-            self._sample_sr_cache[resolved_sample] = SAMPLE_RATE
-            return stereo
-        orig_sr = int(sr)
-        if orig_sr != SAMPLE_RATE:
-            data = soxr.resample(
-                np.ascontiguousarray(data, dtype=np.float32),
-                orig_sr,
-                SAMPLE_RATE,
-                quality="VHQ",
-            ).astype(np.float32)
-        if data.shape[1] == 1:
-            stereo = np.vstack([data[:, 0], data[:, 0]])
+            orig_sr = SAMPLE_RATE
         else:
-            stereo = np.ascontiguousarray(data[:, :2].T, dtype=np.float32)
-        self._sample_cache[resolved_sample] = stereo
+            orig_sr = int(sr)
+            if orig_sr != SAMPLE_RATE:
+                data = soxr.resample(
+                    np.ascontiguousarray(data, dtype=np.float32),
+                    orig_sr,
+                    SAMPLE_RATE,
+                    quality="VHQ",
+                ).astype(np.float32)
+            if data.shape[1] == 1:
+                stereo = np.vstack([data[:, 0], data[:, 0]])
+            else:
+                stereo = np.ascontiguousarray(data[:, :2].T, dtype=np.float32)
+
+        stereo.setflags(write=False)
+        with _SFZ_SAMPLE_CACHE_LOCK:
+            _SFZ_SAMPLE_CACHE[cache_key] = (stereo, orig_sr)
+            _SFZ_SAMPLE_CACHE.move_to_end(cache_key)
+            while len(_SFZ_SAMPLE_CACHE) > _SFZ_SAMPLE_CACHE_MAXSIZE:
+                _SFZ_SAMPLE_CACHE.popitem(last=False)
         self._sample_sr_cache[resolved_sample] = orig_sr
         return stereo
 
@@ -1009,6 +1196,10 @@ class SFZInstrument:
             total_sec = tl.beats_to_seconds(duration_beats) + float(tail_seconds)
         elif notes:
             end_beat = max(n.start_beat + n.duration_beats for n in notes)
+            if cc_events:
+                pedal_ups = [c.beat for c in cc_events if c.controller == 64 and c.value < 64]
+                if pedal_ups:
+                    end_beat = max(end_beat, max(pedal_ups))
             total_sec = tl.beats_to_seconds(end_beat) + float(tail_seconds)
         else:
             return AudioBuffer.silence(0)
@@ -1022,8 +1213,17 @@ class SFZInstrument:
         if not attack_regions and not release_regions:
             return AudioBuffer.silence(total_samples)
 
-        cc1_curve = _build_cc_curve(cc_events, 1, 127, tl, total_samples)
-        cc11_curve = _build_cc_curve(cc_events, 11, 127, tl, total_samples)
+        cc1_cache: dict[int, np.ndarray] = {}
+        cc11_cache: dict[int, np.ndarray] = {}
+
+        def _get_cc_curve(
+            cache: dict[int, np.ndarray], channel: int, cc_num: int, default_val: int
+        ) -> np.ndarray:
+            if channel not in cache:
+                ch_cc = [c for c in (cc_events or []) if int(c.channel) == channel]
+                cache[channel] = _build_cc_curve(ch_cc or None, cc_num, default_val, tl, total_samples)
+            return cache[channel]
+
         cutoff_cc_cache: dict[tuple[int, int], np.ndarray] = {}
 
         def _get_cutoff_cc_curve(channel: int, cc_num: int) -> np.ndarray:
@@ -1053,14 +1253,24 @@ class SFZInstrument:
                         pb_cache[channel] = (curve if active else None, active, min_ratio)
             return pb_cache[channel]
 
-        sustain_releases: list[int] = sorted(
-            tl.beats_to_samples(c.beat) for c in (cc_events or []) if c.controller == 64 and c.value < 64
-        )
-        sustain_downs: list[int] = sorted(
-            tl.beats_to_samples(c.beat) for c in (cc_events or []) if c.controller == 64 and c.value >= 64
-        )
+        sustain_by_ch: dict[int, tuple[list[int], list[int]]] = {}
+        for c in cc_events or []:
+            if c.controller == 64:
+                downs, ups = sustain_by_ch.setdefault(int(c.channel), ([], []))
+                s_pos = tl.beats_to_samples(c.beat)
+                if c.value >= 64:
+                    downs.append(s_pos)
+                else:
+                    ups.append(s_pos)
+        for downs, ups in sustain_by_ch.values():
+            downs.sort()
+            ups.sort()
 
-        def _is_sustained(sample_idx: int) -> int | None:
+        def _is_sustained(channel: int, sample_idx: int) -> int | None:
+            entry = sustain_by_ch.get(channel)
+            if entry is None:
+                return None
+            sustain_downs, sustain_releases = entry
             downs_before = [d for d in sustain_downs if d <= sample_idx]
             if not downs_before:
                 return None
@@ -1106,13 +1316,17 @@ class SFZInstrument:
             is_release: bool = False,
             held_sec: float = 0.0,
         ) -> np.ndarray | None:
-            if not region.sample.exists() or s_start >= total_samples:
+            in_mem = region.sample in self._sample_cache
+            if (not in_mem and not region.sample.exists()) or s_start >= total_samples:
                 return None
             try:
                 raw = self._load_sample(region.sample, allow_ffmpeg=not is_release)
             except sf.LibsndfileError:
                 return None
-            orig_sr = self._sample_sr_cache.get(region.sample.resolve(), SAMPLE_RATE)
+            if in_mem:
+                orig_sr = self._sample_sr_cache.get(region.sample, SAMPLE_RATE)
+            else:
+                orig_sr = self._sample_sr_cache.get(region.sample.expanduser().resolve(), SAMPLE_RATE)
             sr_scale = float(SAMPLE_RATE) / float(orig_sr)
             offset_48k = round(region.offset * sr_scale) if region.offset > 0 else 0
             if 0 < offset_48k < raw.shape[1]:
@@ -1175,6 +1389,27 @@ class SFZInstrument:
                 pb_seg = ch_pb_curve[s_start : s_start + need]
                 voice_has_pb = pb_seg.size > 0 and float(np.max(np.abs(pb_seg))) > 1e-4
 
+            has_pitchlfo = (
+                not is_release
+                and region.pitchlfo_freq > 0.0
+                and abs(region.pitchlfo_depth) > 1e-4
+            )
+            if has_pitchlfo:
+                plfo_semis = (
+                    _lfo_curve(
+                        need,
+                        freq_hz=region.pitchlfo_freq,
+                        delay_s=region.pitchlfo_delay,
+                        fade_s=region.pitchlfo_fade,
+                    )
+                    * (float(region.pitchlfo_depth) / 100.0)
+                ).astype(np.float32)
+                if voice_has_pb and pb_seg is not None:
+                    pb_seg = pb_seg + plfo_semis[: pb_seg.size]
+                else:
+                    pb_seg = plfo_semis
+                    voice_has_pb = True
+
             if not is_release and region.loop_mode in ("loop_continuous", "loop_sustain"):
                 if voice_has_pb and pb_seg is not None:
                     pb_ratios = np.power(2.0, pb_seg.astype(np.float64) / 12.0)
@@ -1209,10 +1444,19 @@ class SFZInstrument:
                     sustain_pct=region.ampeg_sustain,
                 )
                 seg *= env[np.newaxis, :]
+            elif n_play < pitched.shape[1] and n_play > 16:
+                declick_n = min(64, n_play // 2)
+                ramp = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, declick_n, dtype=np.float32)))
+                seg[:, -declick_n:] *= ramp[np.newaxis, :]
 
-            # Filter opcode (static, keytrack/veltrack, filter EG, and/or CC-modulated cutoff)
+            # Filter opcode (static, keytrack/veltrack, filter EG, filter LFO, and/or CC-modulated cutoff)
             has_fileg = abs(region.fileg_depth) > 1e-4
-            if region.cutoff is not None or region.cutoff_cc or has_fileg:
+            has_fillfo = (
+                not is_release
+                and region.fillfo_freq > 0.0
+                and abs(region.fillfo_depth) > 1e-4
+            )
+            if region.cutoff is not None or region.cutoff_cc or has_fileg or has_fillfo:
                 base_fc = region.cutoff if region.cutoff is not None else 18000.0
                 static_cents = (
                     region.fil_keytrack * float(note.pitch - region.fil_keycenter)
@@ -1221,7 +1465,7 @@ class SFZInstrument:
                 note_fc = float(
                     np.clip(base_fc * (2.0 ** (static_cents / 1200.0)), 25.0, SAMPLE_RATE * 0.45)
                 )
-                if region.cutoff_cc or has_fileg:
+                if region.cutoff_cc or has_fileg or has_fillfo:
                     cents_mod = np.zeros(n_play, dtype=np.float64)
                     for cc_num, cents_depth in region.cutoff_cc.items():
                         cc_arr = _get_cutoff_cc_curve(int(note.channel), cc_num)[
@@ -1238,6 +1482,14 @@ class SFZInstrument:
                             release_s=region.fileg_release,
                         )
                         cents_mod += feg * float(region.fileg_depth)
+                    if has_fillfo:
+                        flfo = _lfo_curve(
+                            n_play,
+                            freq_hz=region.fillfo_freq,
+                            delay_s=region.fillfo_delay,
+                            fade_s=region.fillfo_fade,
+                        )
+                        cents_mod += flfo * float(region.fillfo_depth)
                     fc_curve = np.clip(
                         note_fc * np.power(2.0, cents_mod / 1200.0), 25.0, SAMPLE_RATE * 0.45
                     )
@@ -1255,6 +1507,19 @@ class SFZInstrument:
                         cutoff_hz=note_fc,
                         resonance_db=region.resonance,
                     )
+
+            # Amplitude LFO (tremolo in dB)
+            if not is_release and region.amplfo_freq > 0.0 and abs(region.amplfo_depth) > 1e-4:
+                alfo = _lfo_curve(
+                    n_play,
+                    freq_hz=region.amplfo_freq,
+                    delay_s=region.amplfo_delay,
+                    fade_s=region.amplfo_fade,
+                )
+                alfo_gain = np.power(10.0, (alfo * float(region.amplfo_depth)) / 20.0).astype(
+                    np.float32
+                )
+                seg *= alfo_gain[np.newaxis, :]
 
             # Velocity scaling (amp_velcurve_N or default/explicit veltrack) + velocity crossfades
             vel_norm = note.velocity / 127.0
@@ -1286,11 +1551,13 @@ class SFZInstrument:
             reg_gain = float(10.0 ** ((region.volume_db + amp_rand_db + rt_atten_db) / 20.0)) * vel_gain * gain
             seg *= reg_gain
 
-            expr = cc11_curve[s_start : s_start + n_play]
+            ch_cc11 = _get_cc_curve(cc11_cache, int(note.channel), 11, 127)
+            expr = ch_cc11[s_start : s_start + n_play]
             seg *= expr[np.newaxis, :]
 
             if region.xfin_hicc1 > region.xfin_locc1 or region.xfout_locc1 < region.xfout_hicc1:
-                cc1_val = cc1_curve[s_start : s_start + n_play] * 127.0
+                ch_cc1 = _get_cc_curve(cc1_cache, int(note.channel), 1, 127)
+                cc1_val = ch_cc1[s_start : s_start + n_play] * 127.0
                 xf_gain = np.ones(n_play, dtype=np.float32)
                 cc_use_power = region.xf_cccurve != "gain"
                 if region.xfin_hicc1 > region.xfin_locc1:
@@ -1308,6 +1575,13 @@ class SFZInstrument:
                     )
                     xf_gain *= np.sqrt(t_cc_out) if cc_use_power else t_cc_out
                 seg *= xf_gain[np.newaxis, :]
+
+            if abs(region.width - 100.0) > 1e-3:
+                w = float(region.width) / 100.0
+                mid = 0.5 * (seg[0] + seg[1])
+                side = 0.5 * (seg[0] - seg[1]) * w
+                seg[0] = mid + side
+                seg[1] = mid - side
 
             combined_pan = float(np.clip((region.pan / 100.0) + note.pan, -1.0, 1.0))
             if abs(combined_pan) > 1e-3:
@@ -1338,7 +1612,7 @@ class SFZInstrument:
             if s_on >= total_samples:
                 continue
 
-            ped_up = _is_sustained(s_off)
+            ped_up = _is_sustained(int(note.channel), s_off)
             if ped_up is not None:
                 s_off = max(s_off, ped_up)
 

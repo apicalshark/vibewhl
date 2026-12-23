@@ -167,6 +167,7 @@ class SoundFont:
         programs: dict[int, int] | None,
         banks: dict[int, int] | None,
         gain: float,
+        bend_ranges: dict[int, float] | None = None,
     ) -> AudioBuffer:
         with self._fs_lock:
             try:
@@ -222,6 +223,27 @@ class SoundFont:
                     bank = int((banks or {}).get(ch, default_bank))
                     prog = int((programs or {}).get(ch, 0))
                     synth.program_select(int(ch), sfid, bank, prog)
+
+                # Configure per-channel pitch-bend sensitivity when non-default bend_range is used
+                if (
+                    bend_ranges
+                    and fl is not None
+                    and synth_ptr is not None
+                    and hasattr(fl, "fluid_synth_pitch_wheel_sens")
+                ):
+                    try:
+                        fl.fluid_synth_pitch_wheel_sens.argtypes = [
+                            ctypes.c_void_p,
+                            ctypes.c_int,
+                            ctypes.c_int,
+                        ]
+                        fl.fluid_synth_pitch_wheel_sens.restype = ctypes.c_int
+                        for ch, br in bend_ranges.items():
+                            fl.fluid_synth_pitch_wheel_sens(
+                                synth_ptr, int(ch), int(np.clip(round(br), 1, 72))
+                            )
+                    except _CTYPES_ERRORS as exc:
+                        _LOG.debug("FluidSynth pitch_wheel_sens setup skipped: %s", exc)
 
                 left = np.zeros(total_samples, dtype=np.float32)
                 right = np.zeros(total_samples, dtype=np.float32)
@@ -306,6 +328,7 @@ class SoundFont:
         programs: dict[int, int] | None,
         banks: dict[int, int] | None = None,
         gain: float = 0.65,
+        bend_ranges: dict[int, float] | None = None,
     ) -> AudioBuffer:
         if self._sf is None:
             self._sf = _load_meltysynth_cached(str(self.sf2_path))
@@ -328,6 +351,17 @@ class SoundFont:
                 synth.process_midi_message(ch, 0xB0, 0x00, int(np.clip(bank_val, 0, 127)))
             prog = int((programs or {}).get(ch, 0))
             synth.process_midi_message(ch, 0xC0, prog, 0)
+
+        if bend_ranges:
+            for ch, br in bend_ranges.items():
+                if abs(br - 2.0) > 1e-4:
+                    semis = int(np.clip(int(br), 0, 127))
+                    cents = int(np.clip(round((br - semis) * 100.0), 0, 127))
+                    # RPN 0,0 = Pitch Bend Sensitivity
+                    synth.process_midi_message(int(ch), 0xB0, 101, 0)
+                    synth.process_midi_message(int(ch), 0xB0, 100, 0)
+                    synth.process_midi_message(int(ch), 0xB0, 6, semis)
+                    synth.process_midi_message(int(ch), 0xB0, 38, cents)
 
         left = np.zeros(total_samples, dtype=np.float32)
         right = np.zeros(total_samples, dtype=np.float32)
@@ -393,6 +427,10 @@ class SoundFont:
             total_sec = tl.beats_to_seconds(duration_beats) + float(tail_seconds)
         elif notes:
             end_beat = max(n.start_beat + n.duration_beats for n in notes)
+            if cc_events:
+                ped_ups = [c.beat for c in cc_events if c.controller == 64 and c.value < 64]
+                if ped_ups:
+                    end_beat = max(end_beat, max(ped_ups))
             total_sec = tl.beats_to_seconds(end_beat) + float(tail_seconds)
         else:
             return AudioBuffer.silence(0)
@@ -400,6 +438,11 @@ class SoundFont:
         total_samples = tl.seconds_to_samples(total_sec)
         if total_samples <= 0:
             return AudioBuffer.silence(0)
+
+        bend_ranges: dict[int, float] = {}
+        if pitch_bends:
+            for pb in pitch_bends:
+                bend_ranges[int(pb.channel)] = float(pb.bend_range)
 
         events = self._build_events(
             notes,
@@ -409,5 +452,9 @@ class SoundFont:
             pitch_bends=pitch_bends,
         )
         if self.backend == "fluidsynth" and _HAS_FLUIDSYNTH:
-            return self._render_fluidsynth(events, total_samples, programs, banks, gain)
-        return self._render_meltysynth(events, total_samples, programs, banks=banks, gain=gain)
+            return self._render_fluidsynth(
+                events, total_samples, programs, banks, gain, bend_ranges=bend_ranges or None
+            )
+        return self._render_meltysynth(
+            events, total_samples, programs, banks=banks, gain=gain, bend_ranges=bend_ranges or None
+        )
