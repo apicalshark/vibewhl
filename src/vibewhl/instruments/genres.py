@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from vibewhl.assets import AssetPlanItem
+    from vibewhl.assets import AssetPlanItem, ProgressCallback
     from vibewhl.core.session import Session
 
 
@@ -136,13 +136,19 @@ def ensure_genre_banks(
     *,
     cache_dir: str | Path | None = None,
     force: bool = False,
+    on_progress: ProgressCallback | None = None,
 ) -> dict[str, Path]:
     """Download and cache all curated SFZ banks for `genre`."""
     from vibewhl.assets import ensure_sfz_bank
 
     pal = get_genre_palette(genre)
     return {
-        bank: ensure_sfz_bank(bank, cache_dir=cache_dir, force=force)
+        bank: ensure_sfz_bank(
+            bank,
+            cache_dir=cache_dir,
+            force=force,
+            on_progress=on_progress,
+        )
         for bank in pal.sfz_banks
     }
 

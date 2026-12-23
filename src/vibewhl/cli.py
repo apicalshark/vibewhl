@@ -5,19 +5,22 @@ from __future__ import annotations
 import functools
 import json
 import platform
+import inspect
 import shutil
 import sys
 import zipfile
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
-from typing import Annotated, Any, Literal, ParamSpec, TypeVar
+from types import TracebackType
+from typing import Annotated, Any, Literal, ParamSpec, Self, TextIO, TypeVar
 
 import typer
 
 from vibewhl.assets import (
     DEFAULT_SOUNDFONT,
     AssetPlanItem,
+    ProgressEvent,
     ensure_ir,
     ensure_sfz_bank,
     ensure_soundfont,
@@ -440,6 +443,144 @@ def doctor(
         raise typer.Exit(code=1)
 
 
+_DIR_OPTION_HELP = (
+    "Target soundbanks directory "
+    "(precedence: --dir, VIBEWHL_ASSETS_DIR, existing ./soundbanks, OS user data dir)."
+)
+
+
+def _format_progress_bytes(num_bytes: int) -> str:
+    value = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024.0 or unit == "GB":
+            return f"{int(value)} B" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{num_bytes} B"
+
+
+class _CLIProgressReporter:
+    """Streams transfer and extraction progress to stderr (TTY progressbar or plain lines)."""
+
+    def __init__(self, stream: TextIO | None = None) -> None:
+        self._stream = stream
+        self._bar: Any = None
+        self._active_key: tuple[str, str] | None = None
+        self._last_completed = 0
+        self._unknown_active = False
+
+    def _out(self) -> TextIO:
+        return self._stream if self._stream is not None else sys.stderr
+
+    def _is_tty(self) -> bool:
+        out = self._out()
+        isatty = getattr(out, "isatty", None)
+        return bool(isatty and isatty())
+
+    def _close_bar(self) -> None:
+        if self._bar is not None:
+            self._bar.__exit__(None, None, None)
+            self._bar = None
+        if self._unknown_active:
+            out = self._out()
+            out.write("\n")
+            out.flush()
+            self._unknown_active = False
+        self._active_key = None
+        self._last_completed = 0
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self._close_bar()
+
+    def __call__(self, event: ProgressEvent) -> None:
+        if self._is_tty():
+            self._handle_tty(event)
+        else:
+            self._handle_non_tty(event)
+
+    def _label(self, event: ProgressEvent) -> str:
+        verb = "Downloading" if event.phase == "download" else "Extracting"
+        return f"{verb} {event.asset}"
+
+    def _item_text(self, event: ProgressEvent) -> str:
+        if event.phase == "download":
+            if event.total is not None:
+                return f"{_format_bytes(event.completed)} / {_format_bytes(event.total)}"
+            return _format_bytes(event.completed)
+        if event.total is not None:
+            return f"{event.completed} / {event.total} files"
+        return f"{event.completed} files"
+
+    def _handle_tty(self, event: ProgressEvent) -> None:
+        out = self._out()
+        key = (event.phase, event.asset)
+        is_restart = event.completed == 0 and not event.done
+        if self._active_key != key or is_restart:
+            self._close_bar()
+            self._active_key = key
+            self._last_completed = 0
+            if event.total is not None and event.total > 0:
+                self._bar = typer.progressbar(
+                    length=event.total,
+                    label=self._label(event),
+                    file=out,
+                    item_show_func=lambda x: x,
+                )
+                self._bar.__enter__()
+
+        if self._bar is not None:
+            delta = max(0, event.completed - self._last_completed)
+            self._last_completed = max(self._last_completed, event.completed)
+            self._bar.current_item = self._item_text(event)
+            if delta > 0:
+                self._bar.update(delta)
+            if event.done:
+                self._close_bar()
+            return
+
+        # Unknown total (e.g. missing Content-Length) or zero-length archive in TTY mode
+        status = f"\r{self._label(event)} ... {self._item_text(event)}"
+        if event.done:
+            out.write(f"{status} (done)\n")
+            out.flush()
+            self._unknown_active = False
+            self._active_key = None
+            self._last_completed = 0
+        else:
+            out.write(status)
+            out.flush()
+            self._unknown_active = True
+
+    def _handle_non_tty(self, event: ProgressEvent) -> None:
+        out = self._out()
+        key = (event.phase, event.asset)
+        if not event.done:
+            if self._active_key != key or event.completed == 0:
+                self._active_key = key
+                if event.phase == "download":
+                    suffix = f" ({_format_bytes(event.total)})" if event.total else ""
+                    out.write(f"Downloading {event.asset}{suffix}...\n")
+                else:
+                    suffix = f" ({event.total} files)" if event.total is not None else ""
+                    out.write(f"Extracting {event.asset}{suffix}...\n")
+                out.flush()
+            return
+
+        if event.phase == "download":
+            out.write(f"Downloaded {event.asset} ({_format_bytes(event.completed)}).\n")
+        else:
+            out.write(f"Extracted {event.asset} ({event.completed} files).\n")
+        out.flush()
+        self._active_key = None
+
+
 @app.command("fetch-assets")
 @_cli_error_boundary
 def fetch_assets(
@@ -461,7 +602,7 @@ def fetch_assets(
     ] = None,
     directory: Annotated[
         Path | None,
-        typer.Option("--dir", help="Target soundbanks directory (default: ./soundbanks or VIBEWHL_ASSETS_DIR)."),
+        typer.Option("--dir", help=_DIR_OPTION_HELP),
     ] = None,
     force: Annotated[bool, typer.Option(help="Force re-download even if already present.")] = False,
     dry_run: Annotated[
@@ -472,6 +613,7 @@ def fetch_assets(
         bool,
         typer.Option("--json", help="Print structured JSON output."),
     ] = False,
+    quiet: Annotated[bool, typer.Option("-q", "--quiet", help="Suppress progress bars and status output.")] = False,
 ) -> None:
     """Download curated SF2 SoundFont, SFZ soundbanks, and/or OpenAIR impulse responses."""
     if no_soundfont and soundfont is not None:
@@ -479,12 +621,14 @@ def fetch_assets(
 
     sfz_list = list(sfz or [])
     ir_list = list(ir or [])
+    defaulted_sf2 = False
     if soundfont is not None:
         sf_list = [soundfont]
     elif no_soundfont or sfz_list or ir_list:
         sf_list = []
     else:
         sf_list = [DEFAULT_SOUNDFONT]
+        defaulted_sf2 = True
 
     assets_dir = get_assets_dir(directory, create=False)
     plan = plan_assets(
@@ -499,7 +643,7 @@ def fetch_assets(
         if json_out:
             payload = summarize_asset_plan(plan, assets_dir=assets_dir, dry_run=True)
             _emit_json(payload)
-        else:
+        elif not quiet:
             _render_plan_text(plan, assets_dir=assets_dir)
         return
 
@@ -507,34 +651,50 @@ def fetch_assets(
         if json_out:
             payload = summarize_asset_plan([], assets_dir=assets_dir, dry_run=False)
             _emit_json(payload)
-        else:
+        elif not quiet:
             typer.echo("No assets selected.")
         return
 
+    if not quiet and not json_out:
+        if defaulted_sf2:
+            typer.echo(f"No asset flag specified; defaulting to SoundFont '{DEFAULT_SOUNDFONT}'.")
+        typer.echo(f"Assets directory: {assets_dir}")
+
     fetched_items: list[dict[str, object]] = []
     result_compat: dict[str, Any] = {}
-    for item in plan:
-        if item.kind == "sfz":
-            bank_dir = ensure_sfz_bank(item.name, cache_dir=directory, force=force)
-            n_sfz = len(list(bank_dir.rglob("*.sfz"))) if bank_dir.is_dir() else 0
-            fetched_items.append({**item.to_dict(), "path": str(bank_dir), "sfz_patch_count": n_sfz})
-            result_compat["sfz"] = {"name": item.name, "path": str(bank_dir), "sfz_patch_count": n_sfz}
-            if not json_out:
-                typer.echo(f"Ready SFZ bank '{item.name}': {bank_dir} ({n_sfz} .sfz patches)")
-        elif item.kind == "ir":
-            ir_path = ensure_ir(item.name, cache_dir=directory, force=force)
-            size_bytes = ir_path.stat().st_size if ir_path.is_file() else 0
-            fetched_items.append({**item.to_dict(), "path": str(ir_path), "size_bytes": size_bytes})
-            result_compat["ir"] = {"name": item.name, "path": str(ir_path), "size_bytes": size_bytes}
-            if not json_out:
-                typer.echo(f"Ready IR '{item.name}': {ir_path} ({_format_bytes(size_bytes)})")
-        elif item.kind == "sf2":
-            sf_path = ensure_soundfont(item.name, cache_dir=directory, force=force)
-            size_bytes = sf_path.stat().st_size if sf_path.is_file() else 0
-            fetched_items.append({**item.to_dict(), "path": str(sf_path), "size_bytes": size_bytes})
-            result_compat["soundfont"] = {"name": item.name, "path": str(sf_path), "size_bytes": size_bytes}
-            if not json_out:
-                typer.echo(f"Ready SF2 '{item.name}': {sf_path} ({size_bytes / 1e6:.2f} MB)")
+    with _CLIProgressReporter() as reporter:
+        progress_cb = None if (quiet or json_out) else reporter
+        for item in plan:
+            if item.kind == "sfz":
+                kwargs: dict[str, Any] = {"cache_dir": directory, "force": force}
+                if "on_progress" in inspect.signature(ensure_sfz_bank).parameters:
+                    kwargs["on_progress"] = progress_cb
+                bank_dir = ensure_sfz_bank(item.name, **kwargs)
+                n_sfz = len(list(bank_dir.rglob("*.sfz"))) if bank_dir.is_dir() else 0
+                fetched_items.append({**item.to_dict(), "path": str(bank_dir), "sfz_patch_count": n_sfz})
+                result_compat["sfz"] = {"name": item.name, "path": str(bank_dir), "sfz_patch_count": n_sfz}
+                if not quiet and not json_out:
+                    typer.echo(f"Ready SFZ bank '{item.name}': {bank_dir} ({n_sfz} .sfz patches)")
+            elif item.kind == "ir":
+                kwargs = {"cache_dir": directory, "force": force}
+                if "on_progress" in inspect.signature(ensure_ir).parameters:
+                    kwargs["on_progress"] = progress_cb
+                ir_path = ensure_ir(item.name, **kwargs)
+                size_bytes = ir_path.stat().st_size if ir_path.is_file() else 0
+                fetched_items.append({**item.to_dict(), "path": str(ir_path), "size_bytes": size_bytes})
+                result_compat["ir"] = {"name": item.name, "path": str(ir_path), "size_bytes": size_bytes}
+                if not quiet and not json_out:
+                    typer.echo(f"Ready IR '{item.name}': {ir_path} ({_format_bytes(size_bytes)})")
+            elif item.kind == "sf2":
+                kwargs = {"cache_dir": directory, "force": force}
+                if "on_progress" in inspect.signature(ensure_soundfont).parameters:
+                    kwargs["on_progress"] = progress_cb
+                sf_path = ensure_soundfont(item.name, **kwargs)
+                size_bytes = sf_path.stat().st_size if sf_path.is_file() else 0
+                fetched_items.append({**item.to_dict(), "path": str(sf_path), "size_bytes": size_bytes})
+                result_compat["soundfont"] = {"name": item.name, "path": str(sf_path), "size_bytes": size_bytes}
+                if not quiet and not json_out:
+                    typer.echo(f"Ready SF2 '{item.name}': {sf_path} ({size_bytes / 1e6:.2f} MB)")
 
     if json_out:
         _emit_json(
@@ -617,7 +777,7 @@ def genres(
 @_cli_error_boundary
 def fetch_genre(
     genre: Annotated[str, typer.Argument(help="Genre palette name (e.g. orchestral, rock, jazz_lofi, acoustic_folk, electronic, hiphop_rnb).")],
-    directory: Annotated[Path | None, typer.Option("--dir", help="Target soundbanks directory (default: ./soundbanks or VIBEWHL_ASSETS_DIR).")] = None,
+    directory: Annotated[Path | None, typer.Option("--dir", help=_DIR_OPTION_HELP)] = None,
     force: Annotated[bool, typer.Option(help="Force re-download even if already present.")] = False,
     dry_run: Annotated[
         bool,
@@ -627,8 +787,9 @@ def fetch_genre(
         bool,
         typer.Option("--json", help="Print structured JSON output."),
     ] = False,
+    quiet: Annotated[bool, typer.Option("-q", "--quiet", help="Suppress progress bars and status output.")] = False,
 ) -> None:
-    """Download all curated SFZ soundbanks for a music genre into the local soundbanks directory."""
+    """Download all curated SFZ soundbanks for a music genre into the resolved soundbanks directory."""
     pal = get_genre_palette(genre)
     assets_dir = get_assets_dir(directory, create=False)
     if dry_run:
@@ -636,11 +797,20 @@ def fetch_genre(
         if json_out:
             payload = summarize_asset_plan(plan, assets_dir=assets_dir, dry_run=True, genre=pal.name)
             _emit_json(payload)
-        else:
+        elif not quiet:
             _render_plan_text(plan, assets_dir=assets_dir, genre=pal.name)
         return
 
-    paths = ensure_genre_banks(genre, cache_dir=directory, force=force)
+    if not quiet and not json_out:
+        typer.echo(f"Assets directory: {assets_dir}")
+
+    with _CLIProgressReporter() as reporter:
+        progress_cb = None if (quiet or json_out) else reporter
+        kwargs: dict[str, Any] = {"cache_dir": directory, "force": force}
+        if "on_progress" in inspect.signature(ensure_genre_banks).parameters:
+            kwargs["on_progress"] = progress_cb
+        paths = ensure_genre_banks(genre, **kwargs)
+
     if json_out:
         _emit_json(
             {
@@ -652,9 +822,10 @@ def fetch_genre(
             }
         )
         return
-    typer.echo(f"Ready genre '{pal.name}' ({len(paths)} SFZ banks):")
-    for bank_name, p in paths.items():
-        typer.echo(f"  - {bank_name}: {p}")
+    if not quiet:
+        typer.echo(f"Ready genre '{pal.name}' ({len(paths)} SFZ banks):")
+        for bank_name, p in paths.items():
+            typer.echo(f"  - {bank_name}: {p}")
 
 
 @app.command()

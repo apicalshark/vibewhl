@@ -10,9 +10,10 @@ import shutil
 import tempfile
 import uuid
 import zipfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlparse
 
 from platformdirs import user_data_dir
@@ -40,6 +41,20 @@ def _validate_sha256(sha256: str | None) -> str:
             f"A valid 64-character hexadecimal SHA-256 digest is required; got {sha256!r}."
         )
     return sha256.lower()
+
+
+@dataclass(frozen=True)
+class ProgressEvent:
+    """Progress update emitted during asset download or archive extraction."""
+
+    phase: Literal["download", "extract"]
+    asset: str
+    completed: int
+    total: int | None = None
+    done: bool = False
+
+
+ProgressCallback = Callable[[ProgressEvent], None]
 
 
 @dataclass(frozen=True)
@@ -898,6 +913,8 @@ def _download_atomic(
     sha256: str | None = None,
     mirrors: tuple[str, ...] = (),
     timeout: float = 120.0,
+    on_progress: ProgressCallback | None = None,
+    asset_name: str | None = None,
 ) -> tuple[Path, str]:
     import httpx
 
@@ -909,6 +926,7 @@ def _download_atomic(
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     last_error: Exception | None = None
+    label = asset_name or dest.name
 
     for candidate in candidates:
         tmp_path: Path | None = None
@@ -934,17 +952,31 @@ def _download_atomic(
                             continue
 
                         resp.raise_for_status()
+                        total: int | None = None
                         content_length_hdr = resp.headers.get("content-length")
                         if content_length_hdr is not None:
                             try:
                                 content_length = int(content_length_hdr.strip())
                             except ValueError:
                                 content_length = None
-                            if content_length is not None and content_length > max_bytes:
-                                raise RuntimeError(
-                                    f"Asset at {candidate} exceeds maximum allowed size "
-                                    f"({content_length} bytes > {max_bytes} bytes)."
+                            if content_length is not None:
+                                if content_length > max_bytes:
+                                    raise RuntimeError(
+                                        f"Asset at {candidate} exceeds maximum allowed size "
+                                        f"({content_length} bytes > {max_bytes} bytes)."
+                                    )
+                                if content_length > 0:
+                                    total = content_length
+                        if on_progress is not None:
+                            on_progress(
+                                ProgressEvent(
+                                    phase="download",
+                                    asset=label,
+                                    completed=0,
+                                    total=total,
+                                    done=False,
                                 )
+                            )
                         hasher = hashlib.sha256()
                         written = 0
                         with tempfile.NamedTemporaryFile(
@@ -965,6 +997,16 @@ def _download_atomic(
                                         )
                                     tmp_fh.write(chunk)
                                     hasher.update(chunk)
+                                    if on_progress is not None:
+                                        on_progress(
+                                            ProgressEvent(
+                                                phase="download",
+                                                asset=label,
+                                                completed=written,
+                                                total=total,
+                                                done=False,
+                                            )
+                                        )
                         if written < min_bytes:
                             raise RuntimeError(
                                 f"Downloaded asset from {candidate} is too small ({written} bytes < {min_bytes} bytes)."
@@ -976,6 +1018,16 @@ def _download_atomic(
                             )
                         tmp_path.replace(dest)
                         tmp_path = None
+                        if on_progress is not None:
+                            on_progress(
+                                ProgressEvent(
+                                    phase="download",
+                                    asset=label,
+                                    completed=written,
+                                    total=total,
+                                    done=True,
+                                )
+                            )
                         return dest, digest
         except (httpx.HTTPError, OSError, RuntimeError, ValueError) as exc:
             last_error = exc
@@ -1009,6 +1061,8 @@ def _extract_zip_safe(
     max_total_bytes: int = 4 * 1024 * 1024 * 1024,
     max_entry_bytes: int = 1 * 1024 * 1024 * 1024,
     max_ratio: float = 100.0,
+    on_progress: ProgressCallback | None = None,
+    asset_name: str | None = None,
 ) -> None:
     """Extract a zip archive safely with zip-slip, entry-count, size, and ratio limits."""
     dest_existed = dest_dir.exists()
@@ -1016,6 +1070,7 @@ def _extract_zip_safe(
     resolved_root = dest_dir.resolve()
     created_files: list[Path] = []
     created_dirs: list[Path] = [] if dest_existed else [resolved_root]
+    label = asset_name or zip_path.name
 
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
@@ -1058,40 +1113,72 @@ def _extract_zip_safe(
                         )
                 resolved_entries.append((info, target))
 
+            total_entries = len(resolved_entries)
+            if on_progress is not None:
+                on_progress(
+                    ProgressEvent(
+                        phase="extract",
+                        asset=label,
+                        completed=0,
+                        total=total_entries,
+                        done=False,
+                    )
+                )
+
             total_written = 0
-            for info, target in resolved_entries:
+            for idx, (info, target) in enumerate(resolved_entries, start=1):
                 if info.is_dir():
                     _ensure_dir_tracked(target, resolved_root, created_dirs)
-                    continue
-                _ensure_dir_tracked(target.parent, resolved_root, created_dirs)
-                entry_written = 0
-                with zf.open(info, "r") as src, target.open("wb") as dst:
-                    created_files.append(target)
-                    while True:
-                        chunk = src.read(65536)
-                        if not chunk:
-                            break
-                        entry_written += len(chunk)
-                        total_written += len(chunk)
-                        if entry_written > max_entry_bytes:
-                            raise RuntimeError(
-                                f"Zip entry '{info.filename}' in '{zip_path.name}' exceeds "
-                                f"maximum entry size ({entry_written} bytes > {max_entry_bytes} bytes)."
-                            )
-                        if total_written > max_total_bytes:
-                            raise RuntimeError(
-                                f"Zip archive '{zip_path.name}' exceeds maximum total extracted size "
-                                f"({total_written} bytes > {max_total_bytes} bytes)."
-                            )
-                        if entry_written >= _ZIP_RATIO_CHECK_MIN_BYTES and (
-                            info.compress_size <= 0
-                            or (entry_written / info.compress_size) > max_ratio
-                        ):
-                            raise RuntimeError(
-                                f"Zip entry '{info.filename}' in '{zip_path.name}' exceeds "
-                                f"maximum compression ratio ({max_ratio:g}:1)."
-                            )
-                        dst.write(chunk)
+                else:
+                    _ensure_dir_tracked(target.parent, resolved_root, created_dirs)
+                    entry_written = 0
+                    with zf.open(info, "r") as src, target.open("wb") as dst:
+                        created_files.append(target)
+                        while True:
+                            chunk = src.read(65536)
+                            if not chunk:
+                                break
+                            entry_written += len(chunk)
+                            total_written += len(chunk)
+                            if entry_written > max_entry_bytes:
+                                raise RuntimeError(
+                                    f"Zip entry '{info.filename}' in '{zip_path.name}' exceeds "
+                                    f"maximum entry size ({entry_written} bytes > {max_entry_bytes} bytes)."
+                                )
+                            if total_written > max_total_bytes:
+                                raise RuntimeError(
+                                    f"Zip archive '{zip_path.name}' exceeds maximum total extracted size "
+                                    f"({total_written} bytes > {max_total_bytes} bytes)."
+                                )
+                            if entry_written >= _ZIP_RATIO_CHECK_MIN_BYTES and (
+                                info.compress_size <= 0
+                                or (entry_written / info.compress_size) > max_ratio
+                            ):
+                                raise RuntimeError(
+                                    f"Zip entry '{info.filename}' in '{zip_path.name}' exceeds "
+                                    f"maximum compression ratio ({max_ratio:g}:1)."
+                                )
+                            dst.write(chunk)
+                if on_progress is not None:
+                    on_progress(
+                        ProgressEvent(
+                            phase="extract",
+                            asset=label,
+                            completed=idx,
+                            total=total_entries,
+                            done=False,
+                        )
+                    )
+            if on_progress is not None:
+                on_progress(
+                    ProgressEvent(
+                        phase="extract",
+                        asset=label,
+                        completed=total_entries,
+                        total=total_entries,
+                        done=True,
+                    )
+                )
     except Exception:
         for file_path in created_files:
             file_path.unlink(missing_ok=True)
@@ -1134,6 +1221,7 @@ def ensure_soundfont(
     *,
     cache_dir: str | Path | None = None,
     force: bool = False,
+    on_progress: ProgressCallback | None = None,
 ) -> Path:
     """Ensure a named General MIDI SoundFont is cached locally and verified."""
     if name not in SOUNDFONT_REGISTRY:
@@ -1159,6 +1247,8 @@ def ensure_soundfont(
         min_bytes=spec.min_bytes,
         sha256=expected_sha256,
         mirrors=spec.mirrors,
+        on_progress=on_progress,
+        asset_name=name,
         **download_kwargs,
     )
     return path
@@ -1168,9 +1258,15 @@ def ensure_studio_soundfont(
     *,
     cache_dir: str | Path | None = None,
     force: bool = False,
+    on_progress: ProgressCallback | None = None,
 ) -> Path:
     """Ensure the high-resolution studio SoundFont (`SGM-V2.01.sf2`) is cached locally."""
-    return ensure_soundfont(STUDIO_SOUNDFONT, cache_dir=cache_dir, force=force)
+    return ensure_soundfont(
+        STUDIO_SOUNDFONT,
+        cache_dir=cache_dir,
+        force=force,
+        on_progress=on_progress,
+    )
 
 
 def ensure_sfz_bank(
@@ -1178,6 +1274,7 @@ def ensure_sfz_bank(
     *,
     cache_dir: str | Path | None = None,
     force: bool = False,
+    on_progress: ProgressCallback | None = None,
 ) -> Path:
     """Ensure a curated, version-locked multi-sample SFZ bank is downloaded and extracted locally."""
     if name not in SFZ_BANK_REGISTRY:
@@ -1209,12 +1306,14 @@ def ensure_sfz_bank(
             sha256=expected_sha256,
             mirrors=spec.mirrors,
             timeout=300.0,
+            on_progress=on_progress,
+            asset_name=name,
             **download_kwargs,
         )
 
     if bank_dir.exists():
         shutil.rmtree(bank_dir)
-    _extract_zip_safe(zip_path, bank_dir)
+    _extract_zip_safe(zip_path, bank_dir, on_progress=on_progress, asset_name=name)
     if zip_path.exists():
         zip_path.unlink()
 
@@ -1235,6 +1334,7 @@ def ensure_ir(
     *,
     cache_dir: str | Path | None = None,
     force: bool = False,
+    on_progress: ProgressCallback | None = None,
 ) -> Path:
     """Ensure a curated on-demand OpenAIR convolution impulse response WAV is cached locally."""
     if name not in IR_REGISTRY:
@@ -1272,6 +1372,8 @@ def ensure_ir(
             min_bytes=spec.min_bytes,
             sha256=expected_sha256,
             mirrors=spec.mirrors,
+            on_progress=on_progress,
+            asset_name=name,
             **download_kwargs,
         )
         if not valid_audio(candidate):
