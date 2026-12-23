@@ -20,10 +20,11 @@ import numpy as np
 import soundfile as sf
 from scipy import signal
 
+from vibewhl.core._biquad import _rbj_section_coeffs, coeffs_to_sos, rbj_biquad_coeffs
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
-from vibewhl.fx.effects import _rbj_section_coeffs, _timevarying_biquad_run
+from vibewhl.fx.effects import _timevarying_biquad_run
 from vibewhl.instruments._tuning import resolve_note_hz
 from vibewhl.instruments.protocol import ExpressiveInstrumentMixin, ParameterSpec
 from vibewhl.instruments.sample_library import (
@@ -185,19 +186,9 @@ def _adsr_curve(
 
 
 def _rbj_lowpass_sos(cutoff_hz: float, q: float) -> np.ndarray:
-    fc = float(np.clip(cutoff_hz, 30.0, SAMPLE_RATE * 0.45))
-    q_val = float(np.clip(q, 0.5, 14.0))
-    w0 = 2.0 * np.pi * fc / SAMPLE_RATE
-    cos_w0 = np.cos(w0)
-    sin_w0 = np.sin(w0)
-    alpha = sin_w0 / (2.0 * q_val)
-    b0 = (1.0 - cos_w0) * 0.5
-    b1 = 1.0 - cos_w0
-    b2 = (1.0 - cos_w0) * 0.5
-    a0 = 1.0 + alpha
-    a1 = -2.0 * cos_w0
-    a2 = 1.0 - alpha
-    return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
+    return coeffs_to_sos(
+        rbj_biquad_coeffs("lowpass", cutoff_hz, q=q, fc_min=30.0, q_min=0.5, q_max=14.0)
+    )
 
 
 def _apply_resonant_lowpass(

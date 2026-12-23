@@ -13,9 +13,10 @@ import numpy as np
 import soxr
 from scipy import signal
 
+from vibewhl.core._biquad import _rbj_section_coeffs
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
-from vibewhl.fx.effects import _rbj_section_coeffs, _timevarying_biquad_run
+from vibewhl.fx.effects import _timevarying_biquad_run
 
 _DS_BASE_SR = 44100.0
 

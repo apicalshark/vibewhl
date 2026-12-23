@@ -12,6 +12,7 @@ from typing import Annotated
 import numpy as np
 from scipy import signal
 
+from vibewhl.core._biquad import coeffs_to_sos_row, rbj_biquad_coeffs
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
 from vibewhl.fx.oversample import oversampled_process, validate_oversample
@@ -31,46 +32,22 @@ from vibewhl.fx.validation import (
 
 def _biquad_peak(freq_hz: float, q: float, gain_db: float) -> np.ndarray:
     """RBJ peaking-EQ biquad coefficients ``[b0, b1, b2, a0, a1, a2]``."""
-    fc = float(np.clip(freq_hz, 20.0, SAMPLE_RATE * 0.45))
-    q_val = max(0.1, float(q))
-    a = 10.0 ** (float(gain_db) / 40.0)
-    w0 = 2.0 * np.pi * fc / SAMPLE_RATE
-    alpha = np.sin(w0) / (2.0 * q_val)
-    cos_w0 = np.cos(w0)
-    b0 = 1.0 + alpha * a
-    b1 = -2.0 * cos_w0
-    b2 = 1.0 - alpha * a
-    a0 = 1.0 + alpha / a
-    a1 = -2.0 * cos_w0
-    a2 = 1.0 - alpha / a
-    return np.array([b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0], dtype=np.float64)
+    return coeffs_to_sos_row(
+        rbj_biquad_coeffs("peak", freq_hz, q=q, gain_db=gain_db, fc_min=20.0, q_min=0.1)
+    )
 
 
 def _biquad_shelf(freq_hz: float, gain_db: float, *, high: bool) -> np.ndarray:
     """RBJ low/high shelving biquad with slope 1.0."""
-    fc = float(np.clip(freq_hz, 20.0, SAMPLE_RATE * 0.45))
-    a = 10.0 ** (float(gain_db) / 40.0)
-    w0 = 2.0 * np.pi * fc / SAMPLE_RATE
-    cos_w0 = np.cos(w0)
-    sin_w0 = np.sin(w0)
-    alpha = sin_w0 / 2.0 * np.sqrt((a + 1.0 / a) * (1.0 / 1.0 - 1.0) + 2.0)
-    # Standard slope S=1 -> alpha = sin(w0)/2 * sqrt(2). RBJ uses:
-    two_sqrt_a_alpha = 2.0 * np.sqrt(a) * alpha
-    if not high:
-        b0 = a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha)
-        b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0)
-        b2 = a * ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha)
-        a0 = (a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha
-        a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0)
-        a2 = (a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha
-    else:
-        b0 = a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha)
-        b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0)
-        b2 = a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha)
-        a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha
-        a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos_w0)
-        a2 = (a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha
-    return np.array([b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0], dtype=np.float64)
+    return coeffs_to_sos_row(
+        rbj_biquad_coeffs(
+            "high_shelf" if high else "low_shelf",
+            freq_hz,
+            gain_db=gain_db,
+            slope=1.0,
+            fc_min=20.0,
+        )
+    )
 
 
 def _apply_biquad(data: np.ndarray, coeffs: np.ndarray) -> np.ndarray:

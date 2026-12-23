@@ -34,10 +34,11 @@ import soxr
 from scipy import signal, special
 
 from vibewhl.assets import BUNDLED_SFZ_DIR
+from vibewhl.core._biquad import _rbj_section_coeffs, coeffs_to_sos, rbj_biquad_coeffs
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
-from vibewhl.fx.effects import _rbj_section_coeffs, _timevarying_biquad_run
+from vibewhl.fx.effects import _timevarying_biquad_run
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
 from vibewhl.instruments.protocol import ExpressiveInstrumentMixin, ParameterSpec
 from vibewhl.theory.harmony import note_to_midi
@@ -680,51 +681,25 @@ def _apply_pitch_bend_resample(stereo: np.ndarray, pb_semitones: np.ndarray, out
 
 def _design_sfz_biquad(fil_type: str, cutoff_hz: float, resonance_db: float) -> np.ndarray:
     """Design a stable RBJ/Butterworth SOS filter for SFZ `fil_type`, `cutoff`, and `resonance`."""
-    fc = float(np.clip(cutoff_hz, 25.0, SAMPLE_RATE * 0.45))
-    q = float(np.clip(0.7071 * (10.0 ** (max(0.0, resonance_db) / 20.0)), 0.5, 12.0))
-    w0 = 2.0 * np.pi * fc / SAMPLE_RATE
-    cos_w0 = np.cos(w0)
-    sin_w0 = np.sin(w0)
-    alpha = sin_w0 / (2.0 * q)
-
     ft = fil_type.lower()
     if ft in ("lpf_1p", "hpf_1p"):
+        fc = float(np.clip(cutoff_hz, 25.0, SAMPLE_RATE * 0.45))
         btype = "highpass" if ft == "hpf_1p" else "lowpass"
         return signal.butter(1, fc, btype=btype, fs=SAMPLE_RATE, output="sos")
+
+    q = 0.7071 * (10.0 ** (max(0.0, resonance_db) / 20.0))
     if ft in ("hpf_2p", "hpf_4p"):
-        b0 = (1.0 + cos_w0) * 0.5
-        b1 = -(1.0 + cos_w0)
-        b2 = (1.0 + cos_w0) * 0.5
-        a0 = 1.0 + alpha
-        a1 = -2.0 * cos_w0
-        a2 = 1.0 - alpha
-        sos = np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
-        return np.vstack([sos, sos]) if ft == "hpf_4p" else sos
-    if ft == "bpf_2p":
-        b0 = alpha
-        b1 = 0.0
-        b2 = -alpha
-        a0 = 1.0 + alpha
-        a1 = -2.0 * cos_w0
-        a2 = 1.0 - alpha
-        return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
-    if ft == "brf_2p":
-        b0 = 1.0
-        b1 = -2.0 * cos_w0
-        b2 = 1.0
-        a0 = 1.0 + alpha
-        a1 = -2.0 * cos_w0
-        a2 = 1.0 - alpha
-        return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
-    # Default: lpf_2p (or lpf_4p)
-    b0 = (1.0 - cos_w0) * 0.5
-    b1 = 1.0 - cos_w0
-    b2 = (1.0 - cos_w0) * 0.5
-    a0 = 1.0 + alpha
-    a1 = -2.0 * cos_w0
-    a2 = 1.0 - alpha
-    sos = np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
-    return np.vstack([sos, sos]) if ft == "lpf_4p" else sos
+        filter_type, sections = "highpass", 2 if ft == "hpf_4p" else 1
+    elif ft == "bpf_2p":
+        filter_type, sections = "bandpass", 1
+    elif ft == "brf_2p":
+        filter_type, sections = "notch", 1
+    else:
+        filter_type, sections = "lowpass", 2 if ft == "lpf_4p" else 1
+    return coeffs_to_sos(
+        rbj_biquad_coeffs(filter_type, cutoff_hz, q=q, fc_min=25.0, q_min=0.5, q_max=12.0),
+        sections=sections,
+    )
 
 
 _SFZ_FILTER_SPEC: dict[str, tuple[int, int]] = {

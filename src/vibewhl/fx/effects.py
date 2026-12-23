@@ -10,6 +10,7 @@ import numpy as np
 import soxr
 from scipy import signal
 
+from vibewhl.core._biquad import _rbj_section_coeffs, coeffs_to_ba, rbj_biquad_coeffs
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
 from vibewhl.fx.oversample import oversampled_process, validate_oversample
@@ -342,22 +343,10 @@ def resonant_filter(
     validate_resonant_filter_params(mode=mode, cutoff_hz=cutoff_hz, q=q)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
-    fc = float(np.clip(cutoff_hz, 25.0, SAMPLE_RATE * 0.45))
-    q_val = float(np.clip(q, 0.1, 18.0))
-    w0 = 2.0 * np.pi * fc / SAMPLE_RATE
-    cos_w0 = np.cos(w0)
-    alpha = np.sin(w0) / (2.0 * q_val)
-
-    if mode == "lowpass":
-        b = np.array([(1.0 - cos_w0) * 0.5, 1.0 - cos_w0, (1.0 - cos_w0) * 0.5])
-    elif mode == "highpass":
-        b = np.array([(1.0 + cos_w0) * 0.5, -(1.0 + cos_w0), (1.0 + cos_w0) * 0.5])
-    elif mode == "bandpass":
-        b = np.array([alpha, 0.0, -alpha])
-    else:
-        raise ValueError(f"Unknown filter mode '{mode}'.")
-    a = np.array([1.0 + alpha, -2.0 * cos_w0, 1.0 - alpha])
-    out = signal.lfilter(b / a[0], a / a[0], buf.data.astype(np.float64), axis=1)
+    b, a = coeffs_to_ba(
+        rbj_biquad_coeffs(mode, cutoff_hz, q=q, fc_min=25.0, q_min=0.1, q_max=18.0)
+    )
+    out = signal.lfilter(b, a, buf.data.astype(np.float64), axis=1)
     return AudioBuffer(np.clip(out, -4.0, 4.0).astype(np.float32))
 
 
@@ -895,49 +884,6 @@ def trance_gate(
     return AudioBuffer(buf.data * gate[np.newaxis, :])
 
 
-def _rbj_section_coeffs(
-    fc_per_sample: np.ndarray, kind: int, q_val: float
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Vectorized RBJ coefficient arrays. kind: 0=LP2, 1=HP2, 2=BP2, 3=LP1, 4=HP1, 5=BRF2."""
-    fc = np.clip(np.asarray(fc_per_sample, dtype=np.float64), 20.0, SAMPLE_RATE * 0.45)
-    w0 = 2.0 * np.pi * fc / SAMPLE_RATE
-    cos_w0 = np.cos(w0)
-    if kind in (3, 4):  # first-order sections via bilinear transform (prewarped)
-        k = np.tan(w0 * 0.5)
-        denom = 1.0 + k
-        a1 = (k - 1.0) / denom
-        if kind == 3:
-            b0 = k / denom
-            b1 = b0.copy()
-        else:
-            b0 = 1.0 / denom
-            b1 = -b0
-        b2 = np.zeros_like(fc)
-        a2 = np.zeros_like(fc)
-        return b0, b1, b2, a1, a2
-    alpha = np.sin(w0) / (2.0 * max(0.05, float(q_val)))
-    a0 = 1.0 + alpha
-    a1 = (-2.0 * cos_w0) / a0
-    a2 = (1.0 - alpha) / a0
-    if kind == 0:
-        b0 = ((1.0 - cos_w0) * 0.5) / a0
-        b1 = (1.0 - cos_w0) / a0
-        b2 = b0
-    elif kind == 1:
-        b0 = ((1.0 + cos_w0) * 0.5) / a0
-        b1 = (-(1.0 + cos_w0)) / a0
-        b2 = b0
-    elif kind == 5:
-        b0 = 1.0 / a0
-        b1 = (-2.0 * cos_w0) / a0
-        b2 = b0
-    else:
-        b0 = alpha / a0
-        b1 = np.zeros_like(fc)
-        b2 = -alpha / a0
-    return b0, b1, b2, a1, a2
-
-
 def _timevarying_biquad_kernel(x_in, b0s_, b1s_, b2s_, a1s_, a2s_):
     n = x_in.shape[1]
     nsec = b0s_.shape[0]
@@ -1169,16 +1115,10 @@ def dynamic_eq(
         return AudioBuffer(buf.data.copy())
 
     n = buf.num_samples
-    fc = float(np.clip(freq_hz, 30.0, SAMPLE_RATE * 0.45))
-    q_val = float(np.clip(q, 0.25, 16.0))
-    w0 = 2.0 * np.pi * fc / SAMPLE_RATE
-    cos_w0 = np.cos(w0)
-    alpha = np.sin(w0) / (2.0 * q_val)
-
     # Constant 0 dB peak gain bandpass biquad (unity gain & 0 rad phase at freq_hz)
-    a0 = 1.0 + alpha
-    b = np.array([alpha / a0, 0.0, -alpha / a0], dtype=np.float64)
-    a = np.array([1.0, -2.0 * cos_w0 / a0, (1.0 - alpha) / a0], dtype=np.float64)
+    b, a = coeffs_to_ba(
+        rbj_biquad_coeffs("bandpass", freq_hz, q=q, fc_min=30.0, q_min=0.25, q_max=16.0)
+    )
     band32 = signal.lfilter(b, a, buf.data.astype(np.float64), axis=1).astype(np.float32)
 
     if trigger is not None:
