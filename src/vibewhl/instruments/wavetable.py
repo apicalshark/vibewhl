@@ -116,14 +116,46 @@ def _select_mipmap(mipmaps: tuple[np.ndarray, ...], freq_hz: float) -> np.ndarra
     return chosen
 
 
-def _sample_table(table: np.ndarray, phase: np.ndarray) -> np.ndarray:
+def _pad_cyclic_table(table: np.ndarray) -> np.ndarray:
+    """Return an `n + 1` sample float32 cyclic copy with `table[0]` appended."""
+    arr = np.asarray(table, dtype=np.float32).reshape(-1)
+    if arr.size == 0:
+        return arr
+    padded = np.empty(arr.size + 1, dtype=np.float32)
+    padded[:-1] = arr
+    padded[-1] = arr[0]
+    return padded
+
+
+def _sample_table(
+    table: np.ndarray,
+    phase: np.ndarray,
+    *,
+    padded: bool = False,
+) -> np.ndarray:
     """Linearly interpolate a periodic 1D wavetable at normalized phase in [0, 1)."""
-    n = table.size
-    pos = (phase % 1.0) * n
-    idx0 = np.floor(pos).astype(np.int64) % n
-    idx1 = (idx0 + 1) % n
-    frac = (pos - np.floor(pos)).astype(np.float32)
-    return table[idx0] * (1.0 - frac) + table[idx1] * frac
+    if padded:
+        tbl = table
+        n = tbl.size - 1
+    else:
+        tbl = _pad_cyclic_table(table)
+        n = table.size
+
+    pos = np.remainder(phase, 1.0)
+    pos *= n
+    floored = np.floor(pos)
+    pos -= floored
+    frac = pos.astype(np.float32)
+    idx0 = floored.astype(np.int32)
+    idx0[idx0 >= n] = 0
+
+    s0 = tbl[idx0]
+    idx0 += 1
+    s1 = tbl[idx0]
+    s1 -= s0
+    s1 *= frac
+    s1 += s0
+    return s1
 
 
 def _apply_sustain_pedal_seconds(
@@ -276,6 +308,14 @@ class WavetableSynth(ExpressiveInstrumentMixin):
 
         self._mipmaps_a = _load_wavetable_source(wavetable)
         self._mipmaps_b = _load_wavetable_source(wavetable_b) if has_b and wavetable_b is not None else None
+        self._padded_mipmaps_a: dict[int, np.ndarray] = {
+            id(tbl): _pad_cyclic_table(tbl) for tbl in self._mipmaps_a
+        }
+        self._padded_mipmaps_b: dict[int, np.ndarray] | None = (
+            {id(tbl): _pad_cyclic_table(tbl) for tbl in self._mipmaps_b}
+            if self._mipmaps_b is not None
+            else None
+        )
 
     @classmethod
     def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
@@ -375,7 +415,20 @@ class WavetableSynth(ExpressiveInstrumentMixin):
             r_det_phase = (freq_hz * det) * t
 
         tbl_a = _select_mipmap(self._mipmaps_a, max_freq_hz)
-        tbl_b = _select_mipmap(self._mipmaps_b, max_freq_hz) if self._mipmaps_b is not None else None
+        padded_a = self._padded_mipmaps_a.get(id(tbl_a))
+        if padded_a is None:
+            padded_a = _pad_cyclic_table(tbl_a)
+
+        padded_b: np.ndarray | None = None
+        if self._mipmaps_b is not None:
+            tbl_b = _select_mipmap(self._mipmaps_b, max_freq_hz)
+            padded_b = (
+                self._padded_mipmaps_b.get(id(tbl_b))
+                if self._padded_mipmaps_b is not None
+                else None
+            )
+            if padded_b is None:
+                padded_b = _pad_cyclic_table(tbl_b)
 
         m_arr: np.ndarray | float = (
             np.clip(morph_curve, 0.0, 1.0).astype(np.float32)
@@ -384,13 +437,14 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         )
 
         def _osc(ph: np.ndarray) -> np.ndarray:
-            sig = _sample_table(tbl_a, ph)
-            if tbl_b is not None and (isinstance(m_arr, np.ndarray) or m_arr > 1e-4):
-                    sig = sig * (1.0 - m_arr) + _sample_table(tbl_b, ph) * m_arr
+            sig = _sample_table(padded_a, ph, padded=True)
+            if padded_b is not None and (isinstance(m_arr, np.ndarray) or m_arr > 1e-4):
+                sig = sig * (1.0 - m_arr) + _sample_table(padded_b, ph, padded=True) * m_arr
             return sig
 
-        left = 0.6 * _osc(base_phase) + 0.4 * _osc(l_det_phase)
-        right = 0.6 * _osc(base_phase) + 0.4 * _osc(r_det_phase)
+        center = 0.6 * _osc(base_phase)
+        left = center + 0.4 * _osc(l_det_phase)
+        right = center + 0.4 * _osc(r_det_phase)
 
         amp_env = _adsr_curve(
             note_n,
