@@ -163,6 +163,100 @@ def test_master_bus_hits_lufs_and_true_peak_ceiling() -> None:
     assert tp_dbtp <= -1.0, f"True peak={tp_dbtp:.2f} dBTP"
 
 
+def test_master_bus_quiet_clip_clamps_early_with_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    import pyloudnorm as pyln
+
+    import vibewhl.fx.master as master_mod
+    from vibewhl.fx.master import master_bus, measure_true_peak_dbtp
+
+    # Quiet ~-68 LUFS stereo signal that cannot reach -10.5 LUFS even at the +54.0 dB gain clamp.
+    n = SAMPLE_RATE * 2
+    t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
+    sig_l = (4.5e-4 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    sig_r = (4.5e-4 * np.sin(2.0 * np.pi * 330.0 * t)).astype(np.float32)
+    quiet = AudioBuffer(np.vstack([sig_l, sig_r]))
+
+    orig_lufs = pyln.Meter.integrated_loudness
+    orig_tp = measure_true_peak_dbtp
+    lufs_calls = 0
+    tp_calls: list[int] = []
+
+    def _counted_lufs(self: pyln.Meter, data: np.ndarray) -> float:
+        nonlocal lufs_calls
+        lufs_calls += 1
+        return float(orig_lufs(self, data))
+
+    def _counted_tp(buf: AudioBuffer, oversample: int = 4, quality: str = "VHQ") -> float:
+        tp_calls.append(oversample)
+        return orig_tp(buf, oversample=oversample, quality=quality)
+
+    monkeypatch.setattr(pyln.Meter, "integrated_loudness", _counted_lufs)
+    monkeypatch.setattr(master_mod, "measure_true_peak_dbtp", _counted_tp)
+
+    with pytest.warns(UserWarning, match="could not reach target -10.5 LUFS"):
+        out = master_bus(quiet, target_lufs=-10.5, ceiling_dbtp=-1.0)
+
+    # 1 initial LUFS check + at most 2 solver evaluations (instead of 16).
+    assert lufs_calls <= 3, f"Expected <= 3 LUFS calls (initial + <=2 solver evals), got {lufs_calls}"
+    # Only a single 4x VHQ verification; 8x VHQ skipped because peak is well below ceiling.
+    assert tp_calls == [4], f"Expected single 4x VHQ check, got {tp_calls}"
+
+    # Verify LUFS and true-peak match a single-pass +54.0 dB reference within 0.05 dB.
+    monkeypatch.undo()
+    with pytest.warns(UserWarning, match="could not reach target -10.5 LUFS"):
+        ref = master_bus(quiet, target_lufs=-10.5, ceiling_dbtp=-1.0, max_iters=1)
+    meter = pyln.Meter(SAMPLE_RATE, filter_class="DeMan")
+    out_lufs = float(meter.integrated_loudness(out.to_frames_channels()))
+    ref_lufs = float(meter.integrated_loudness(ref.to_frames_channels()))
+    out_tp = measure_true_peak_dbtp(out, oversample=4, quality="VHQ")
+    ref_tp = measure_true_peak_dbtp(ref, oversample=4, quality="VHQ")
+    assert abs(out_lufs - ref_lufs) <= 0.05
+    assert abs(out_tp - ref_tp) <= 0.05
+    assert out_tp <= -1.0
+
+
+@pytest.mark.parametrize("target_lufs", [-14.0, -6.5])
+def test_master_bus_normal_hyper_loud_and_hf_synthetic_compliance(target_lufs: float) -> None:
+    import pyloudnorm as pyln
+
+    from vibewhl.fx.master import master_bus, measure_true_peak_dbtp
+
+    n = SAMPLE_RATE * 3
+    t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
+    # Dense signal with high-frequency content (12 kHz + 16 kHz) and sharp transients
+    left = (
+        0.10 * np.sin(2.0 * np.pi * 220.0 * t)
+        + 0.08 * np.sin(2.0 * np.pi * 12000.0 * t)
+        + 0.06 * np.sin(2.0 * np.pi * 16000.0 * t)
+    ).astype(np.float32)
+    right = (
+        0.10 * np.sin(2.0 * np.pi * 277.2 * t)
+        + 0.08 * np.sin(2.0 * np.pi * 12000.0 * t + 0.6)
+        + 0.06 * np.sin(2.0 * np.pi * 16000.0 * t + 1.1)
+    ).astype(np.float32)
+    for beat_s in (0.5, 1.0, 1.5, 2.0, 2.5):
+        idx = int(beat_s * SAMPLE_RATE)
+        env = np.exp(-np.arange(1200, dtype=np.float32) / 180.0)
+        pulse = 0.7 * env * np.sin(2.0 * np.pi * 90.0 * np.arange(1200, dtype=np.float32) / SAMPLE_RATE)
+        left[idx : idx + 1200] += pulse
+        right[idx : idx + 1200] += pulse
+
+    raw = AudioBuffer(np.vstack([left, right]))
+    tolerance = 0.15
+    ceiling = -1.0
+    out1 = master_bus(raw, target_lufs=target_lufs, ceiling_dbtp=ceiling, tolerance_lufs=tolerance)
+    out2 = master_bus(raw, target_lufs=target_lufs, ceiling_dbtp=ceiling, tolerance_lufs=tolerance)
+
+    # Reused Pedalboard chains must be deterministic with zero state leakage.
+    assert np.array_equal(out1.data, out2.data)
+
+    meter = pyln.Meter(SAMPLE_RATE, filter_class="DeMan")
+    lufs = float(meter.integrated_loudness(out1.to_frames_channels()))
+    tp4 = measure_true_peak_dbtp(out1, oversample=4, quality="VHQ")
+    assert abs(lufs - target_lufs) <= tolerance, f"target={target_lufs}: got {lufs:.3f} LUFS"
+    assert tp4 <= ceiling, f"target={target_lufs}: got {tp4:.3f} dBTP"
+
+
 
 
 def test_multiband_sidechain_duck_preserves_out_of_band() -> None:

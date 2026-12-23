@@ -455,12 +455,22 @@ def master_bus(
     if not np.isfinite(initial_lufs):
         return AudioBuffer(work_buf.data.copy())
 
+    min_gain_db = -36.0
+    max_gain_db = 54.0
+    tp_verify_band_lu = tolerance_lufs
+    min_bracket_width_db = 0.05
+    tp8_guard_margin_db = 0.25
+
     limiter_ceiling = ceiling_dbtp - 0.15
     # For hyper-loud wall-of-sound targets (> -8 LUFS), glue + ultrasonic clean before
     # makeup gain, then 4x VHQ oversampled soft-clipping before BrickwallLimiter(true_peak=True)
     # so dense HF climaxes (cymbal walls, risers) never trigger +3-4 dB ISP ducking.
     is_hyper_loud = target_lufs > -8.0
     pre_hyper_data: np.ndarray | None = None
+    gain_plugin: Gain | None = None
+    normal_board: Pedalboard | None = None
+    hyper_lim_board: Pedalboard | None = None
+
     if is_hyper_loud:
         ultrasonic_sos = signal.butter(4, 18500.0, btype="lowpass", fs=SAMPLE_RATE, output="sos")
         pre_cleaned = signal.sosfilt(
@@ -470,82 +480,224 @@ def master_bus(
             Compressor(threshold_db=-14.0, ratio=2.5, attack_ms=8.0, release_ms=55.0),
         ])
         pre_hyper_data = glue_board(pre_cleaned, SAMPLE_RATE).astype(np.float32)
+        hyper_lim_board = Pedalboard([
+            BrickwallLimiter(
+                ceiling_db=float(limiter_ceiling),
+                release_ms=35.0,
+                lookahead_ms=4.0,
+                true_peak=True,
+            ),
+        ])
+    else:
+        gain_plugin = Gain(gain_db=0.0)
+        normal_board = Pedalboard([
+            gain_plugin,
+            Compressor(threshold_db=-10.0, ratio=2.5, attack_ms=10.0, release_ms=80.0),
+            BrickwallLimiter(
+                ceiling_db=float(limiter_ceiling),
+                release_ms=80.0,
+                lookahead_ms=5.0,
+                true_peak=True,
+            ),
+        ])
 
-    def _apply(gain_db: float, ceil_db: float) -> tuple[AudioBuffer, float]:
+    def _apply(
+        gain_db: float,
+        *,
+        verify_tp: bool = False,
+        best_verified_err: float | None = None,
+    ) -> tuple[AudioBuffer, float, float | None, bool]:
         if is_hyper_loud:
             assert pre_hyper_data is not None
+            assert hyper_lim_board is not None
             lin_gain = float(10.0 ** (gain_db / 20.0))
             driven = (pre_hyper_data * lin_gain).astype(np.float32)
             # 4x VHQ oversampled soft clipper suppresses tanh aliasing & tames true-peak spikes
-            cleaned = _oversampled_soft_clip(driven, ceil_db, oversample=4, quality="VHQ")
-            lim_board = Pedalboard([
-                BrickwallLimiter(
-                    ceiling_db=float(ceil_db),
-                    release_ms=35.0,
-                    lookahead_ms=4.0,
-                    true_peak=True,
-                ),
-            ])
-            out = lim_board(cleaned, SAMPLE_RATE).astype(np.float32)
+            cleaned = _oversampled_soft_clip(driven, limiter_ceiling, oversample=4, quality="VHQ")
+            hyper_lim_board.reset()
+            out = hyper_lim_board(cleaned, SAMPLE_RATE, reset=True).astype(np.float32)
         else:
-            board = Pedalboard([
-                Gain(gain_db=float(gain_db)),
-                Compressor(threshold_db=-10.0, ratio=2.5, attack_ms=10.0, release_ms=80.0),
-                BrickwallLimiter(
-                    ceiling_db=float(ceil_db),
-                    release_ms=80.0,
-                    lookahead_ms=5.0,
-                    true_peak=True,
-                ),
-            ])
-            out = board(work_buf.data, SAMPLE_RATE).astype(np.float32)
-        cand = AudioBuffer(out).pad_or_trim(buf.num_samples)
-        # Same VHQ padded measurement as the final check (the old LQ in-loop check
-        # under-read HF peaks by >10 dB and let the post-loop trim break LUFS).
-        tp = measure_true_peak_dbtp(cand, oversample=4, quality="VHQ")
-        if tp > ceiling_dbtp:
-            cand = cand.apply_gain_db((ceiling_dbtp - 0.05) - tp)
-        lufs = _lufs_of(cand)
-        return cand, lufs
+            assert normal_board is not None
+            assert gain_plugin is not None
+            normal_board.reset()
+            gain_plugin.gain_db = float(gain_db)
+            out = normal_board(work_buf.data, SAMPLE_RATE, reset=True).astype(np.float32)
 
-    # Start at the linear gain estimate and bracket/bisect monotonically
-    g = float(np.clip(target_lufs - initial_lufs, -36.0, 54.0))
+        cand = AudioBuffer(out).pad_or_trim(buf.num_samples)
+        lufs = _lufs_of(cand)
+        if not np.isfinite(lufs):
+            return cand, lufs, None, False
+
+        # Stage 4x VHQ true-peak verification: only run inside the convergence band
+        # (or when explicitly requested / beating an already-verified best candidate).
+        should_verify_tp = (
+            verify_tp
+            or abs(target_lufs - lufs) <= tp_verify_band_lu
+            or (best_verified_err is not None and abs(target_lufs - lufs) < best_verified_err)
+        )
+        if not should_verify_tp:
+            return cand, lufs, None, False
+
+        tp4 = measure_true_peak_dbtp(cand, oversample=4, quality="VHQ")
+        trimmed = False
+        if tp4 > ceiling_dbtp:
+            trim_db = (ceiling_dbtp - 0.05) - tp4
+            cand = cand.apply_gain_db(trim_db)
+            tp4 = ceiling_dbtp - 0.05
+            lufs = _lufs_of(cand)
+            trimmed = True
+        return cand, lufs, tp4, trimmed
+
+    def _apply_tp8_guard(
+        cand: AudioBuffer, tp4: float, current_lufs: float
+    ) -> tuple[AudioBuffer, float, bool]:
+        """Run 8x VHQ true-peak guard only when 4x peak is within 0.25 dB of ceiling."""
+        if tp4 < ceiling_dbtp - tp8_guard_margin_db:
+            return cand, current_lufs, False
+        tp8 = measure_true_peak_dbtp(cand, oversample=8, quality="VHQ")
+        if tp8 > ceiling_dbtp:
+            trim_db = (ceiling_dbtp - 0.05) - tp8
+            cand = cand.apply_gain_db(trim_db)
+            return cand, _lufs_of(cand), True
+        return cand, current_lufs, False
+
+    # Start at the linear gain estimate and solve with bracketed damped secant updates
+    g = float(np.clip(target_lufs - initial_lufs, min_gain_db, max_gain_db))
     lo_g: float | None = None
+    lo_lufs: float | None = None
     hi_g: float | None = None
+    hi_lufs: float | None = None
+    prev_g: float | None = None
+    prev_lufs: float | None = None
+    last_slope: float | None = None
+
     best_buf: AudioBuffer | None = None
     best_err = float("inf")
+    best_lufs = float("-inf")
+    best_tp4: float | None = None
+    best_g = g
+    best_trimmed = False
 
     for _ in range(max_iters):
-        cand, measured = _apply(g, limiter_ceiling)
+        cand, measured, tp4, trimmed = _apply(
+            g,
+            best_verified_err=best_err if best_tp4 is not None else None,
+        )
         if not np.isfinite(measured):
             break
 
         err = target_lufs - measured
-        if abs(err) < best_err:
+        if abs(err) < best_err and (tp4 is not None or best_tp4 is None):
             best_err = abs(err)
             best_buf = cand
+            best_lufs = measured
+            best_tp4 = tp4
+            best_g = g
+            best_trimmed = trimmed
         if abs(err) <= tolerance_lufs:
             break
 
+        if prev_g is not None and prev_lufs is not None and abs(g - prev_g) > 1e-6:
+            slope = (measured - prev_lufs) / (g - prev_g)
+            if slope > 1e-4:
+                last_slope = slope
+
         if err > 0:
             lo_g = g
-            g = (lo_g + hi_g) * 0.5 if hi_g is not None else min(54.0, g + max(err * 2.5, 2.0))
+            lo_lufs = measured
         else:
             hi_g = g
-            g = (lo_g + hi_g) * 0.5 if lo_g is not None else max(-36.0, g + min(err * 1.5, -1.5))
+            hi_lufs = measured
+
+        if lo_g is not None and hi_g is not None:
+            width = hi_g - lo_g
+            if width < min_bracket_width_db:
+                break
+            margin = 0.1 * width
+            next_g: float | None = None
+
+            # Try secant step from the last two evaluations first
+            if prev_g is not None and prev_lufs is not None and abs(g - prev_g) > 1e-6:
+                sec_slope = (measured - prev_lufs) / (g - prev_g)
+                if sec_slope > 1e-4:
+                    sec_g = g + err / sec_slope
+                    if lo_g + margin <= sec_g <= hi_g - margin:
+                        next_g = sec_g
+
+            # Fall back to bracket regula falsi if within interior margin
+            if next_g is None and lo_lufs is not None and hi_lufs is not None:
+                bracket_slope = (hi_lufs - lo_lufs) / width
+                if bracket_slope > 1e-4:
+                    rf_g = lo_g + (target_lufs - lo_lufs) / bracket_slope
+                    if lo_g + margin <= rf_g <= hi_g - margin:
+                        next_g = rf_g
+
+            # Guaranteed bracket shrinkage via midpoint bisection fallback
+            if next_g is None:
+                next_g = 0.5 * (lo_g + hi_g)
+        else:
+            # Unbracketed expansion: damped secant when local slope is available
+            next_g = None
+            if prev_g is not None and prev_lufs is not None and abs(g - prev_g) > 1e-6:
+                sec_slope = (measured - prev_lufs) / (g - prev_g)
+                if sec_slope > 1e-3:
+                    damped_step = float(np.clip(0.9 * (err / sec_slope), -18.0, 18.0))
+                    if (err > 0 and damped_step > 0) or (err < 0 and damped_step < 0):
+                        next_g = float(np.clip(g + damped_step, min_gain_db, max_gain_db))
+
+            if next_g is None:
+                pos_mult = 1.8 if is_hyper_loud else 1.25
+                neg_mult = 1.3 if is_hyper_loud else 1.15
+                if err > 0:
+                    next_g = min(max_gain_db, g + max(err * pos_mult, 0.15))
+                else:
+                    next_g = max(min_gain_db, g + min(err * neg_mult, -0.15))
+
+        # Clamp-stall guard: stop immediately if gain cannot advance further
+        if abs(next_g - g) < 1e-6:
+            break
+
+        prev_g = g
+        prev_lufs = measured
+        g = next_g
 
     if best_buf is None:
         raise RuntimeError(
             "master_bus failed to produce a finite loudness measurement for non-silent audio"
         )
 
-    # Final strict 8x oversampled true-peak safety verification (BS.1770 Annex 2:
-    # 4x can under-read peaks near Nyquist; 8x closes most of that gap).
-    tp = measure_true_peak_dbtp(best_buf, oversample=8, quality="VHQ")
-    if tp > ceiling_dbtp:
-        trim_db = (ceiling_dbtp - 0.05) - tp
-        best_buf = best_buf.apply_gain_db(trim_db)
-        best_err = abs(target_lufs - _lufs_of(best_buf))
+    # Ensure best_buf has a verified 4x VHQ true-peak reading (reusing it if already verified).
+    trimmed_post = best_trimmed
+    if best_tp4 is None:
+        best_tp4 = measure_true_peak_dbtp(best_buf, oversample=4, quality="VHQ")
+        if best_tp4 > ceiling_dbtp:
+            trim_db = (ceiling_dbtp - 0.05) - best_tp4
+            best_buf = best_buf.apply_gain_db(trim_db)
+            best_tp4 = ceiling_dbtp - 0.05
+            best_lufs = _lufs_of(best_buf)
+            best_err = abs(target_lufs - best_lufs)
+            trimmed_post = True
+
+    # Conditional 8x VHQ safety guard only when 4x peak is within 0.25 dB of ceiling.
+    best_buf, best_lufs, trimmed_tp8 = _apply_tp8_guard(best_buf, best_tp4, best_lufs)
+    if trimmed_tp8:
+        best_err = abs(target_lufs - best_lufs)
+        trimmed_post = True
+
+    # Allow one refinement pass if a true-peak trim moved LUFS outside tolerance.
+    if trimmed_post and best_err > tolerance_lufs:
+        rem_err = target_lufs - best_lufs
+        eff_slope = last_slope if (last_slope is not None and last_slope > 0.1) else 0.7
+        refine_step = float(np.clip(rem_err / eff_slope, -6.0, 6.0))
+        refine_g = float(np.clip(best_g + refine_step, min_gain_db, max_gain_db))
+        if abs(refine_g - best_g) >= min_bracket_width_db:
+            r_cand, r_lufs, r_tp4, _ = _apply(refine_g, verify_tp=True)
+            if np.isfinite(r_lufs) and r_tp4 is not None:
+                r_cand, r_lufs, _ = _apply_tp8_guard(r_cand, r_tp4, r_lufs)
+                r_err = abs(target_lufs - r_lufs)
+                if r_err < best_err:
+                    best_buf = r_cand
+                    best_err = r_err
 
     if best_err > tolerance_lufs:
         logger.debug(
