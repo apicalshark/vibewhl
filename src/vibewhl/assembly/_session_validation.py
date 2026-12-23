@@ -710,7 +710,10 @@ class _SessionValidationMixin:
                     code="missing_ffmpeg",
                     location=location,
                     message=str(exc),
-                    hint="Install ffmpeg and ensure it is available on PATH, or disable M4A export.",
+                    hint=(
+                        "Provide an optional host 'ffmpeg' binary on PATH for opt-in M4A export, "
+                        "or set export_m4a=False to use zero-dependency WAV/FLAC/AIFF/OGG/MP3 export."
+                    ),
                 )
 
         if export_m4a:

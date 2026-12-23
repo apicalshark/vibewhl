@@ -225,7 +225,7 @@ def test_doctor_text_and_json_happy_path() -> None:
     for check in checks:
         assert set(check.keys()) == {"name", "required", "status", "detail", "hint"}
         assert isinstance(check["required"], bool)
-        assert check["status"] in {"ok", "warn", "fail"}
+        assert check["status"] in {"ok", "info", "warn", "fail"}
         assert isinstance(check["detail"], str) and check["detail"]
         assert check["hint"] is None or isinstance(check["hint"], str)
 
@@ -283,7 +283,7 @@ def test_doctor_isolates_faust_compile_failure(monkeypatch: pytest.MonkeyPatch) 
     assert "libfluidsynth" in by_name
 
 
-def test_doctor_optional_dependencies_warn_without_failing(
+def test_doctor_optional_dependencies_report_info_without_warnings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from vibewhl.instruments import soundfont as soundfont_mod
@@ -293,14 +293,17 @@ def test_doctor_optional_dependencies_warn_without_failing(
 
     res = runner.invoke(app, ["doctor", "--json"])
     assert res.exit_code == 0, res.output
+    assert "apt install" not in res.stdout.lower()
+    assert "brew install" not in res.stdout.lower()
     payload = json.loads(res.stdout)
     assert payload["ok"] is True
+    assert not any(c["status"] == "warn" for c in payload["checks"])
     by_name = {c["name"]: c for c in payload["checks"]}
     assert by_name["ffmpeg"]["required"] is False
-    assert by_name["ffmpeg"]["status"] == "warn"
+    assert by_name["ffmpeg"]["status"] == "info"
     assert by_name["ffmpeg"]["hint"]
     assert by_name["libfluidsynth"]["required"] is False
-    assert by_name["libfluidsynth"]["status"] == "warn"
+    assert by_name["libfluidsynth"]["status"] == "info"
     assert by_name["libfluidsynth"]["hint"]
 
     monkeypatch.setattr(cli.shutil, "which", lambda cmd: "/usr/bin/ffmpeg")

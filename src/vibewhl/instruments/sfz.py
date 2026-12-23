@@ -919,6 +919,7 @@ class SFZInstrument(ExpressiveInstrumentMixin):
     seed: int = 42
     cutoff_hz: float | None = None
     resonance_db: float = 0.0
+    allow_ffmpeg: bool = False
     _sample_cache: dict[Path, np.ndarray] = field(default_factory=dict, repr=False)
     _sample_sr_cache: dict[Path, int] = field(default_factory=dict, repr=False)
     _pitched_cache: dict[tuple[Path, int, float], np.ndarray] = field(
@@ -938,6 +939,7 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         seed: int = 42,
         cutoff_hz: float | None = None,
         resonance_db: float = 0.0,
+        allow_ffmpeg: bool = False,
     ) -> None:
         self.sfz_path = Path(sfz_path).expanduser().resolve()
         self.root_dir = _default_allowed_root(self.sfz_path, root_dir)
@@ -954,6 +956,7 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         self.seed = int(seed)
         self.cutoff_hz = float(cutoff_hz) if cutoff_hz is not None else None
         self.resonance_db = float(resonance_db)
+        self.allow_ffmpeg = bool(allow_ffmpeg)
         self._sample_cache = {}
         self._sample_sr_cache = {}
         self._pitched_cache = {}
@@ -1034,6 +1037,8 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             params["release_override"] = self.release_override
         if self.cutoff_hz is not None:
             params["cutoff_hz"] = self.cutoff_hz
+        if self.allow_ffmpeg:
+            params["allow_ffmpeg"] = True
         return Preset(
             name=name or self.sfz_path.stem,
             kind="sfz",
@@ -1097,6 +1102,7 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             "seed",
             "cutoff_hz",
             "resonance_db",
+            "allow_ffmpeg",
         }
         kwargs = {k: v for k, v in preset.params.items() if k in allowed}
         root_dir = (
@@ -1131,6 +1137,7 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         inst.seed = 42
         inst.cutoff_hz = None
         inst.resonance_db = 0.0
+        inst.allow_ffmpeg = False
         inst._sample_cache = {}
         inst._sample_sr_cache = {}
         inst._pitched_cache = {}
@@ -1208,7 +1215,7 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         return inst
 
     def _load_sample(
-        self, sample_path: Path, *, allow_ffmpeg: bool = True
+        self, sample_path: Path, *, allow_ffmpeg: bool = False
     ) -> np.ndarray:
         """Load audio file as read-only `(2, N)` float32 @ 48 kHz and cache across instances."""
         if sample_path in self._sample_cache:
@@ -1619,7 +1626,10 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             if (not in_mem and not region.sample.exists()) or s_start >= total_samples:
                 return None
             try:
-                raw = self._load_sample(region.sample, allow_ffmpeg=not is_release)
+                raw = self._load_sample(
+                    region.sample,
+                    allow_ffmpeg=self.allow_ffmpeg and not is_release,
+                )
             except sf.LibsndfileError:
                 return None
             if in_mem:

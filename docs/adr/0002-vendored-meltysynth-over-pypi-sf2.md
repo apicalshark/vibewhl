@@ -6,8 +6,8 @@
 
 - **`meltysynth` from PyPI**: Does not exist on PyPI (HTTP 404).
 - **`tinysoundfont` from PyPI**: Unconditionally depends on `pyaudio`, which has no Linux wheels and violates the zero-system-packages constraint (`portaudio19-dev`).
-- **`pyfluidsynth`**: Requires system `libfluidsynth` via `apt`/`brew`.
-- **`pyTinySoundFont` as sole backend**: Has a fast `abi3` Linux wheel but is unmaintained and lacks full MIDI channel/CC routing; kept only as an optional `--extra fast-sf2` accelerator.
+- **`pyfluidsynth` as a core dependency**: Rejected for core because it requires a host `libfluidsynth` shared library; isolated as an explicit opt-in `--extra fluidsynth` accelerator (`backend="fluidsynth"`) per [ADR 0012](./0012-optional-host-binaries-and-local-preview.md).
+- **`pyTinySoundFont`**: Has a fast `abi3` Linux wheel but is unmaintained and lacks full MIDI channel/CC routing; not adopted in favor of vendored `py-meltysynth` as the deterministic default and optional `--extra fluidsynth` for C-speed rendering.
 
 ## Consequences
 

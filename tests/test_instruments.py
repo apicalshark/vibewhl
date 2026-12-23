@@ -559,7 +559,7 @@ def test_soundfont_fluidsynth_calls_sfload_once_across_five_renders(
     tl = Timeline(bpm=120.0)
     notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100)]
 
-    with SoundFont.default() as sf:
+    with SoundFont.default(backend="fluidsynth") as sf:
         for prog in range(5):
             buf = sf.render(notes, timeline=tl, duration_beats=1.0, programs={0: prog})
             assert buf.num_samples > 0
@@ -600,7 +600,7 @@ def test_soundfont_close_context_manager_and_lazy_reinit(monkeypatch) -> None:
     tl = Timeline(bpm=120.0)
     notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100)]
 
-    sf = SoundFont.default()
+    sf = SoundFont.default(backend="fluidsynth")
     # Lazy: no synth created until first render
     assert sf._fs_synth is None
     assert sfload_calls == 0
@@ -648,7 +648,7 @@ def test_soundfont_recovers_after_render_exception_and_is_thread_safe(
     notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100)]
 
     # 1. Exception during render tears down cached synth so next render succeeds cleanly
-    with SoundFont.default() as sf:
+    with SoundFont.default(backend="fluidsynth") as sf:
         sf.render(notes, timeline=tl, duration_beats=0.5)
         first_synth = sf._fs_synth
         assert first_synth is not None
@@ -680,7 +680,7 @@ def test_soundfont_recovers_after_render_exception_and_is_thread_safe(
 
     monkeypatch.setattr(_fs.Synth, "sfload", counting_sfload)
 
-    with SoundFont.default() as shared_sf:
+    with SoundFont.default(backend="fluidsynth") as shared_sf:
 
         def _worker(prog: int) -> float:
             buf = shared_sf.render(
@@ -847,3 +847,97 @@ def test_soundfont_fluidsynth_7thorder_sinc_and_float32_and_meltysynth_banks(
         assert (9, 0xB0, 0x00, 0) in midi_msgs
         assert (0, 0xC0, 5, 0) in midi_msgs
         assert midi_msgs.index((0, 0xB0, 0x00, 2)) < midi_msgs.index((0, 0xC0, 5, 0))
+
+
+def test_soundfont_defaults_to_meltysynth_even_when_fluidsynth_available(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Default SoundFont(sf2_path) selects 'meltysynth' even when host libfluidsynth is present."""
+    from vibewhl.instruments import soundfont as sf_mod
+    from vibewhl.instruments.soundfont import SoundFont
+
+    dummy_sf2 = tmp_path / "dummy.sf2"
+    dummy_sf2.write_bytes(b"RIFF")
+
+    monkeypatch.setattr(sf_mod, "_HAS_FLUIDSYNTH", True)
+    sf_default = SoundFont(dummy_sf2)
+    assert sf_default.backend == "meltysynth"
+
+    sf_auto = SoundFont(dummy_sf2, backend="auto")
+    assert sf_auto.backend == "fluidsynth"
+
+    monkeypatch.setattr(sf_mod, "_HAS_FLUIDSYNTH", False)
+    sf_auto_fallback = SoundFont(dummy_sf2, backend="auto")
+    assert sf_auto_fallback.backend == "meltysynth"
+
+
+def test_soundfont_explicit_fluidsynth_raises_when_unavailable(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Explicit backend='fluidsynth' raises a clear error instead of silently falling back."""
+    import pytest
+
+    from vibewhl.instruments import soundfont as sf_mod
+    from vibewhl.instruments.soundfont import SoundFont
+
+    dummy_sf2 = tmp_path / "dummy.sf2"
+    dummy_sf2.write_bytes(b"RIFF")
+
+    monkeypatch.setattr(sf_mod, "_HAS_FLUIDSYNTH", False)
+    with pytest.raises(RuntimeError, match="fluidsynth") as exc_info:
+        SoundFont(dummy_sf2, backend="fluidsynth")
+    msg = str(exc_info.value).lower()
+    assert "--extra fluidsynth" in msg
+    assert "apt install" not in msg
+    assert "brew install" not in msg
+
+
+def test_sfz_sample_loading_disables_ffmpeg_by_default(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """SFZInstrument sample loading fails with LibsndfileError unless allow_ffmpeg=True."""
+    import shutil
+    import subprocess
+    import types
+
+    import numpy as np
+    import pytest
+    import soundfile as sf
+
+    from vibewhl.instruments.sfz import SFZInstrument
+
+    bad_sample = tmp_path / "unsupported.m4a"
+    bad_sample.write_bytes(b"not a valid libsndfile audio stream")
+    sfz_file = tmp_path / "patch.sfz"
+    sfz_file.write_text(
+        "<region> sample=unsupported.m4a lokey=60 hikey=60 pitch_keycenter=60\n",
+        encoding="utf-8",
+    )
+
+    ffmpeg_called = False
+
+    def _spy_which(name: str) -> str | None:
+        nonlocal ffmpeg_called
+        if name == "ffmpeg":
+            ffmpeg_called = True
+            return "/usr/bin/ffmpeg"
+        return None
+
+    def _fake_run(*_args: object, **_kwargs: object) -> types.SimpleNamespace:
+        pcm = np.array([0.25, -0.25, 0.5, -0.5], dtype=np.float32).tobytes()
+        return types.SimpleNamespace(stdout=pcm, returncode=0)
+
+    monkeypatch.setattr(shutil, "which", _spy_which)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    inst = SFZInstrument(sfz_file)
+    assert inst.allow_ffmpeg is False
+    with pytest.raises(sf.LibsndfileError):
+        inst._load_sample(bad_sample)
+    assert not ffmpeg_called
+
+    loaded = inst._load_sample(bad_sample, allow_ffmpeg=True)
+    assert ffmpeg_called
+    assert loaded.shape == (2, 2)
+    assert np.allclose(loaded[0], [0.25, 0.5])
+    assert np.allclose(loaded[1], [-0.25, -0.5])

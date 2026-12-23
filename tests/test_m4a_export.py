@@ -31,8 +31,11 @@ def test_save_m4a_missing_ffmpeg_raises(
 ) -> None:
     monkeypatch.setattr(shutil, "which", lambda _name: None)
     buf = _sine_buffer(0.1)
-    with pytest.raises(RuntimeError, match="ffmpeg"):
+    with pytest.raises(RuntimeError, match="ffmpeg") as exc_info:
         buf.save_m4a(tmp_path / "out.m4a")
+    msg = str(exc_info.value).lower()
+    assert "apt install" not in msg
+    assert "brew install" not in msg
 
 
 def test_save_m4a_invalid_args_raise(tmp_path: Path) -> None:

@@ -224,9 +224,9 @@ def validate_m4a_export(
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin is None:
         raise RuntimeError(
-            "ffmpeg executable not found on PATH; required for .m4a export. "
-            "Install ffmpeg (e.g., 'brew install ffmpeg' or 'apt install ffmpeg') "
-            "or disable M4A export with export_m4a=False."
+            "Optional host 'ffmpeg' executable not found on PATH; required only for opt-in .m4a export. "
+            "Ensure 'ffmpeg' is installed and available on PATH, or disable M4A export with export_m4a=False "
+            "(core WAV/FLAC/AIFF/OGG/MP3 export requires no external binaries)."
         )
     return ffmpeg_bin
 
