@@ -180,10 +180,73 @@ def test_canonical_studio_console_and_deprecated_configure_genre_console() -> No
 
     from vibewhl.genres import configure_genre_console
 
-    legacy_session = Session(bpm=120.0, bars=4.0)
+    legacy_session = Session(bpm=95.0, bars=4.0)
     with pytest.warns(DeprecationWarning, match="create_studio_session"):
         pal = configure_genre_console(legacy_session, "jazz_lofi")
     assert pal.name == "jazz_lofi"
+    assert pal.default_groove == "jazz_swing"
+    info = legacy_session.inspect()
+    assert "space" in info["buses"] and info["buses"]["space"]["is_aux"] is True
+    assert "delay" in info["buses"] and info["buses"]["delay"]["is_aux"] is True
+    assert "drums" in info["buses"] and "bass" in info["buses"] and "inst" in info["buses"]
+
+
+def test_deprecated_configure_genre_console_ir_fallback_and_cache_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    from vibewhl.assets import IR_REGISTRY
+    from vibewhl.genres import configure_genre_console
+    from vibewhl.instruments import genres as genres_mod
+
+    # Offline-safe default: empty cache never calls ensure_ir and falls back to synthetic preset
+    called_ir: list[str] = []
+    monkeypatch.setattr(
+        genres_mod,
+        "ensure_ir",
+        lambda name, **_kw: called_ir.append(name) or tmp_path / "ir.wav",
+    )
+    sess = Session(bpm=110.0, bars=1.0)
+    with pytest.warns(DeprecationWarning, match="create_studio_session"):
+        configure_genre_console(sess, "orchestral", cache_dir=tmp_path)
+    assert called_ir == []
+
+    # When use_real_ir=True fails offline, falls back cleanly to synthetic reverb_preset
+    def _fail_ir(_name: str, **_kw: object) -> Path:
+        raise httpx.ConnectError("offline")
+
+    monkeypatch.setattr(genres_mod, "ensure_ir", _fail_ir)
+    sess_fallback = Session(bpm=110.0, bars=1.0)
+    with pytest.warns(DeprecationWarning, match="create_studio_session"):
+        pal_fb = configure_genre_console(
+            sess_fallback, "rock", use_real_ir=True, cache_dir=tmp_path
+        )
+    assert pal_fb.ir_name == "openair-genesis-drum-room"
+    assert "space" in sess_fallback.inspect()["buses"]
+
+    # When cached on disk, configure_genre_console automatically binds the cached OpenAIR IR
+    bound_irs: list[tuple[Path | None, str | None]] = []
+    orig_conv = FXChain.convolution_reverb
+
+    def _spy_conv(self, preset="concert_hall", **kw):
+        bound_irs.append((kw.get("ir_path"), kw.get("ir_name")))
+        return orig_conv(self, preset, **kw)
+
+    monkeypatch.setattr(FXChain, "convolution_reverb", _spy_conv)
+    cached_ir = tmp_path / "irs" / IR_REGISTRY["openair-genesis-drum-room"].filename
+    cached_ir.parent.mkdir(parents=True, exist_ok=True)
+    cached_ir.write_bytes(b"RIFF" + b"0" * 16)
+    monkeypatch.setattr(
+        genres_mod,
+        "is_ir_cached",
+        lambda name, **_kw: cached_ir if name == "openair-genesis-drum-room" else None,
+    )
+
+    sess_cached = Session(bpm=120.0, bars=1.0)
+    with pytest.warns(DeprecationWarning, match="create_studio_session"):
+        configure_genre_console(sess_cached, "rock", cache_dir=tmp_path)
+    assert bound_irs == [(cached_ir, "openair-genesis-drum-room")]
 
 
 def test_humanize_deprecations_and_bit_compatibility() -> None:

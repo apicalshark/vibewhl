@@ -163,15 +163,15 @@ def test_eight_bar_arrangement_mixes_sf2_drums_faust_synths_and_riser(tmp_path: 
     # 4. 4-bar procedural riser leading into the bar-4 drop
     riser_buf = SFX.render("riser", duration_seconds=tl.bars_to_seconds(4.0))
 
-    session.add_track("drums", drums_8bar, gain_db=0.0)
-    session.add_track("bass", bass_buf, gain_db=-2.0, fx=FXChain().highpass(32.0))
+    session.add_track("drums", drums_8bar, trim_db=0.0)
+    session.add_track("bass", bass_buf, trim_db=-2.0, fx=FXChain().highpass(32.0))
     session.add_track(
         "lead",
         lead_buf,
-        gain_db=-4.0,
+        trim_db=-4.0,
         fx=FXChain().highpass(180.0).reverb(room_size=0.5, wet_level=0.22, dry_level=0.85),
     )
-    session.add_track("riser", riser_buf, gain_db=-6.0, offset_beats=0.0)
+    session.add_track("riser", riser_buf, trim_db=-6.0, offset_beats=0.0)
     session.add_sidechain(target="bass", trigger="drums", threshold_db=-22.0, ratio=7.0)
 
     bundle = session.render(

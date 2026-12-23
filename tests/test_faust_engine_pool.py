@@ -7,22 +7,15 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pytest
 
-from vibewhl import (
-    SAMPLE_RATE,
-    SFX,
-    AudioBuffer,
-    FXChain,
-    NoteEvent,
-    Synth,
-    shimmer_reverb,
-    sidechain_duck,
-)
+from vibewhl import SAMPLE_RATE, SFX, AudioBuffer, FXChain, NoteEvent, Synth
 from vibewhl.core import faust_util
 from vibewhl.core.faust_util import (
     FaustEnginePool,
     clear_faust_engine_pool,
     get_faust_engine_pool_stats,
 )
+from vibewhl.fx.reverb import shimmer_reverb
+from vibewhl.fx.routing import sidechain_duck
 
 
 @pytest.fixture(autouse=True)

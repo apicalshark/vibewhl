@@ -14,31 +14,22 @@ import pytest
 import soundfile as sf
 from typer.testing import CliRunner
 
-from vibewhl import (
+from vibewhl import SAMPLE_RATE, AudioBuffer, NoteEvent, StudioBundle, Timeline
+from vibewhl.assets import (
+    BANK_MANIFEST_FILENAME,
+    DEFAULT_SOUNDFONT,
     IR_REGISTRY,
-    SAMPLE_RATE,
+    SFZ_BANK_REGISTRY,
+    SOUNDFONT_REGISTRY,
     STUDIO_IR_DEFAULTS,
     STUDIO_SFZ_DEFAULTS,
     STUDIO_SOUNDFONT,
     STUDIO_STARTER_PACK,
-    AudioBuffer,
-    NoteEvent,
-    Session,
-    StudioBundle,
-    Timeline,
-    configure_genre_console,
-    instrument_catalog,
-    list_soundbanks,
-    soundbank_catalog,
-)
-from vibewhl.assets import (
-    BANK_MANIFEST_FILENAME,
-    DEFAULT_SOUNDFONT,
-    SFZ_BANK_REGISTRY,
-    SOUNDFONT_REGISTRY,
     _download_atomic,
+    list_soundbanks,
 )
 from vibewhl.cli import app
+from vibewhl.core.catalog import instrument_catalog, soundbank_catalog
 from vibewhl.instruments import genres as genres_mod
 from vibewhl.instruments import studio as studio_mod
 from vibewhl.instruments.genres import GENRE_PALETTES, ensure_genre_banks
@@ -356,47 +347,6 @@ def test_genre_palettes_reference_valid_studio_banks_and_irs(
             assert SFZ_BANK_REGISTRY[bank].tier == "studio", (
                 f"Genre {name} references non-studio bank {bank}"
             )
-
-    # Offline-safe default: empty cache never calls ensure_ir and falls back to synthetic preset
-    called_ir: list[str] = []
-    monkeypatch.setattr(
-        genres_mod,
-        "ensure_ir",
-        lambda name, **_kw: called_ir.append(name) or tmp_path / "ir.wav",
-    )
-    sess = Session(bpm=110.0, bars=1.0)
-    configure_genre_console(sess, "orchestral", cache_dir=tmp_path)
-    assert called_ir == []
-
-    # When use_real_ir=True fails offline, falls back cleanly to synthetic reverb_preset
-    def _fail_ir(_name: str, **_kw) -> Path:
-        raise httpx.ConnectError("offline")
-
-    monkeypatch.setattr(genres_mod, "ensure_ir", _fail_ir)
-    sess_fallback = Session(bpm=110.0, bars=1.0)
-    pal_fb = configure_genre_console(sess_fallback, "rock", use_real_ir=True, cache_dir=tmp_path)
-    assert pal_fb.ir_name == "openair-genesis-drum-room"
-    assert "space" in sess_fallback.inspect()["buses"]
-
-    # When cached on disk, configure_genre_console automatically binds the cached OpenAIR IR
-    from vibewhl.fx.chain import FXChain
-
-    bound_irs: list[tuple[Path | None, str | None]] = []
-    orig_conv = FXChain.convolution_reverb
-
-    def _spy_conv(self, preset="concert_hall", **kw):
-        bound_irs.append((kw.get("ir_path"), kw.get("ir_name")))
-        return orig_conv(self, preset, **kw)
-
-    monkeypatch.setattr(FXChain, "convolution_reverb", _spy_conv)
-    cached_ir = tmp_path / "irs" / IR_REGISTRY["openair-genesis-drum-room"].filename
-    cached_ir.parent.mkdir(parents=True, exist_ok=True)
-    cached_ir.write_bytes(b"RIFF" + b"0" * 16)
-    monkeypatch.setattr(genres_mod, "is_ir_cached", lambda name, **_kw: cached_ir if name == "openair-genesis-drum-room" else None)
-
-    sess_cached = Session(bpm=120.0, bars=1.0)
-    configure_genre_console(sess_cached, "rock", cache_dir=tmp_path)
-    assert bound_irs == [(cached_ir, "openair-genesis-drum-room")]
 
     # ensure_genre_banks(..., include_ir=True) fetches banks + IR via mocked helpers
     fetched_sfz: list[str] = []

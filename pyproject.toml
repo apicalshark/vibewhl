@@ -82,6 +82,9 @@ source-exclude = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+filterwarnings = [
+    "error::DeprecationWarning:vibewhl.*",
+]
 
 [tool.ruff]
 exclude = ["src/vibewhl/instruments/_vendor"]

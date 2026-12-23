@@ -9,10 +9,7 @@ import pytest
 import soundfile as sf
 
 from vibewhl import (
-    LFO,
     SAMPLE_RATE,
-    SYNTH_PRESETS,
-    WORLD_SYNTH_PRESETS,
     AudioBuffer,
     AutomationLane,
     CCEvent,
@@ -23,8 +20,11 @@ from vibewhl import (
     SFZInstrument,
     Synth,
     Timeline,
-    WavetableSynth,
 )
+from vibewhl.core.modulation import LFO
+from vibewhl.genres import WORLD_SYNTH_PRESETS
+from vibewhl.instruments.faust_synths import SYNTH_PRESETS
+from vibewhl.instruments.wavetable import WavetableSynth
 
 
 def _peak_freq_hz(mono: np.ndarray, sr: int = SAMPLE_RATE) -> float:

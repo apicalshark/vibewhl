@@ -12,14 +12,8 @@ import pytest
 from typer.testing import CliRunner
 
 import vibewhl
-from vibewhl import (
-    SAMPLE_RATE,
-    AudioBuffer,
-    ReportDiff,
-    Session,
-    analyze_audio,
-    compare_reports,
-)
+from vibewhl import SAMPLE_RATE, AudioBuffer, Session
+from vibewhl.analysis import ReportDiff, analyze_audio, compare_reports
 from vibewhl.cli import app
 
 
@@ -34,8 +28,8 @@ def _sine(freq_hz: float, duration_sec: float, amp: float = 0.25, *, pan: float 
 
 
 def test_top_level_exports() -> None:
-    assert hasattr(vibewhl, "ReportDiff")
-    assert hasattr(vibewhl, "compare_reports")
+    assert "ReportDiff" in vibewhl._DEPRECATED_EXPORTS
+    assert "compare_reports" in vibewhl._DEPRECATED_EXPORTS
     assert hasattr(vibewhl.analysis, "ReportDiff")
     assert hasattr(vibewhl.analysis, "compare_reports")
 

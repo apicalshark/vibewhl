@@ -15,15 +15,7 @@ import numpy as np
 import pytest
 from platformdirs import user_data_dir
 
-from vibewhl import (
-    NoteEvent,
-    SFZInstrument,
-    Timeline,
-    get_assets_dir,
-    get_starter_sfz,
-    list_soundbanks,
-    list_starter_sfz,
-)
+from vibewhl import NoteEvent, SFZInstrument, Timeline
 from vibewhl.assets import (
     BANK_MANIFEST_FILENAME,
     IR_REGISTRY,
@@ -36,6 +28,10 @@ from vibewhl.assets import (
     ensure_ir,
     ensure_sfz_bank,
     ensure_soundfont,
+    get_assets_dir,
+    get_starter_sfz,
+    list_soundbanks,
+    list_starter_sfz,
 )
 
 

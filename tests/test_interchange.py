@@ -13,29 +13,27 @@ from typer.testing import CliRunner
 
 import vibewhl
 from vibewhl import (
-    LFO,
     SAMPLE_RATE,
     AudioBuffer,
     AudioClip,
     AutomationLane,
     CCEvent,
     FXChain,
-    InterchangeReport,
-    MeterChange,
-    MeterMap,
     ModulationRoute,
     NoteEvent,
-    NoteExpression,
     Pattern,
     PatternClip,
     PitchBendEvent,
     SendRoute,
     Session,
     Synth,
-    export_dawproject,
-    import_dawproject,
 )
 from vibewhl.cli import app as cli_app
+from vibewhl.core.dawproject import export_dawproject, import_dawproject
+from vibewhl.core.interchange import InterchangeReport
+from vibewhl.core.modulation import LFO
+from vibewhl.core.timeline import NoteExpression
+from vibewhl.theory import MeterChange, MeterMap
 
 
 def _sine_buffer(freq_hz: float = 440.0, duration_sec: float = 0.5) -> AudioBuffer:
@@ -46,8 +44,8 @@ def _sine_buffer(freq_hz: float = 440.0, duration_sec: float = 0.5) -> AudioBuff
 
 
 def test_public_exports_present() -> None:
-    assert hasattr(vibewhl, "export_dawproject")
-    assert hasattr(vibewhl, "import_dawproject")
+    assert "export_dawproject" in vibewhl._DEPRECATED_EXPORTS
+    assert "import_dawproject" in vibewhl._DEPRECATED_EXPORTS
     assert hasattr(Session, "export_dawproject")
     assert hasattr(Session, "from_dawproject")
 
@@ -73,13 +71,13 @@ def test_full_multitrack_roundtrip(tmp_path: Path) -> None:
     # Submix bus and Aux bus
     session.add_bus(
         "drums_bus",
-        gain_db=-1.5,
+        fader_db=-1.5,
         pan=-0.2,
         volume_automation=AutomationLane.from_pairs([(0.0, -3.0), (4.0, 0.0)], curve="linear"),
     )
     session.add_aux(
         "hall_aux",
-        gain_db=-4.0,
+        fader_db=-4.0,
         pan=0.1,
     )
 
@@ -105,7 +103,7 @@ def test_full_multitrack_roundtrip(tmp_path: Path) -> None:
     session.add_track(
         "lead",
         clips=[PatternClip(pattern=pat, start_beat=2.0, length_beats=4.0)],
-        gain_db=-2.5,
+        trim_db=-2.5,
         pan=0.35,
         bus="drums_bus",
         sends={"hall_aux": SendRoute(target="hall_aux", gain_db=-6.0, pre_fader=True)},
@@ -132,7 +130,7 @@ def test_full_multitrack_roundtrip(tmp_path: Path) -> None:
     session.add_track(
         "vox_audio",
         clips=[aclip],
-        gain_db=-3.0,
+        trim_db=-3.0,
         pan=-0.4,
         mute=True,
         sends={"hall_aux": SendRoute(target="hall_aux", gain_db=-9.0, pre_fader=False)},

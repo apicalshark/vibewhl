@@ -25,11 +25,11 @@ def test_session_buses_aux_sends_pan_and_automation(tmp_path: Path) -> None:
     dur = session.timeline.bars_to_seconds(2.0)
 
     # Submix bus + Shared Convolution Hall Aux
-    session.add_bus("inst", fx=FXChain().highpass(60.0), gain_db=-1.0)
+    session.add_bus("inst", fx=FXChain().highpass(60.0), fader_db=-1.0)
     session.add_aux(
         "hall",
         fx=FXChain().convolution_reverb("concert_hall", wet=1.0, dry=0.0, hp_hz=300.0),
-        gain_db=-6.0,
+        fader_db=-6.0,
     )
 
     # Track panned left with volume crescendo automation and send to hall

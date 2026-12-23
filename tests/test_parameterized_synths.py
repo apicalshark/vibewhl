@@ -8,27 +8,29 @@ import numpy as np
 import pytest
 
 from vibewhl import (
-    FM_ALGORITHMS,
-    FM_PRESETS,
-    ORGAN_PRESETS,
     SAMPLE_RATE,
-    SUBTRACTIVE_PRESETS,
     AutomationLane,
     CCEvent,
-    DrawbarOrgan,
-    FMOperator,
-    FMSynth,
     NoteEvent,
     PitchBendEvent,
     Session,
-    SubtractiveSynth,
     Synth,
-    SynthModRoute,
     Timeline,
-    TuningSystem,
-    instrument_catalog,
 )
+from vibewhl.core.catalog import instrument_catalog
 from vibewhl.instruments import clear_faust_compile_cache, faust_compile_cache_stats
+from vibewhl.instruments.parameterized_synths import (
+    FM_ALGORITHMS,
+    FM_PRESETS,
+    ORGAN_PRESETS,
+    SUBTRACTIVE_PRESETS,
+    DrawbarOrgan,
+    FMOperator,
+    FMSynth,
+    SubtractiveSynth,
+    SynthModRoute,
+)
+from vibewhl.theory import TuningSystem
 
 
 def _spectral_centroid_hz(audio: np.ndarray, sr: int = SAMPLE_RATE) -> float:
