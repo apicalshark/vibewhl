@@ -5760,8 +5760,14 @@ class Session:
                                 out_data[1, s0:s1] *= gr
                         aligned = AudioBuffer(out_data)
 
+                effective_sends = _effective_sends("track", node_name, track.sends)
+                has_pre_fader_send = any(
+                    send.pre_fader for send in effective_sends.values()
+                )
                 aligned = aligned.pad_or_trim(total)
-                pre_fader_aligned = pre_fader.pad_or_trim(total)
+                pre_fader_aligned = (
+                    pre_fader.pad_or_trim(total) if has_pre_fader_send else None
+                )
                 for route in self.sidechains:
                     if self._resolve_sidechain_target_node(route.target) == (
                         "track",
@@ -5772,14 +5778,15 @@ class Session:
                             aligned = self._apply_sidechain_route(
                                 aligned, trig, route, total
                             )
-                            pre_fader_aligned = self._apply_sidechain_route(
-                                pre_fader_aligned, trig, route, total
-                            )
+                            if pre_fader_aligned is not None:
+                                pre_fader_aligned = self._apply_sidechain_route(
+                                    pre_fader_aligned, trig, route, total
+                                )
 
                 rendered_stems[node_name] = aligned
                 is_audible = audible_tracks is None or node_name in audible_tracks
 
-                for send in _effective_sends("track", node_name, track.sends).values():
+                for send in effective_sends.values():
                     target_bus = self.buses.get(send.target)
                     if target_bus is None:
                         raise ValueError(
