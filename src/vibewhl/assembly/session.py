@@ -1,0 +1,240 @@
+"""Multi-track Session mixing console emitting a complete Render Bundle.
+
+Inspired by professional studio consoles and studio console's mix engine:
+- Full channel strips per Track (gain, constant-power pan, M/S width, phase invert, FX, sends)
+- Submix Buses (`add_bus`) and shared Send/Return Aux Buses (`add_aux`)
+- Breakpoint Volume & Pan Automation (`AutomationLane`)
+- Solo-in-Place, Track & Bus Sidechain Routing, and 2-pass LUFS + 8x True-Peak Mastering
+"""
+
+from __future__ import annotations
+
+import warnings
+from collections.abc import Callable, Mapping
+from dataclasses import InitVar, dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from vibewhl.assembly._session_buses import _SessionBusesMixin
+from vibewhl.assembly._session_export import _SessionExportMixin
+from vibewhl.assembly._session_freeze import _SessionFreezeMixin
+from vibewhl.assembly._session_inspect import _SessionInspectMixin
+from vibewhl.assembly._session_inspect_views import _SessionInspectViewsMixin
+from vibewhl.assembly._session_mix_graph import _SessionMixGraphMixin
+from vibewhl.assembly._session_mod_routes import _SessionModRoutesMixin
+from vibewhl.assembly._session_models import (
+    _DEFAULT_MASTER_BUS,
+    Bus,
+    ModulationRoute,
+    PreviewResult,
+    RenderBundle,
+    SendRoute,
+    SidechainRoute,
+    Track,
+    VCAGroup,
+    _bus_get_gain_db,
+    _bus_set_gain_db,
+    _normalize_sends,
+    _remove_send_target,
+    _rename_send_target,
+    _resolve_contained_stem_path,
+    _safe_stem_filename_map,
+    _snapshot_sends,
+    _track_get_gain_db,
+    _track_set_gain_db,
+)
+from vibewhl.assembly._session_modulation import _SessionModulationMixin
+from vibewhl.assembly._session_preview import _SessionPreviewMixin
+from vibewhl.assembly._session_preview_window import _SessionPreviewWindowMixin
+from vibewhl.assembly._session_render import _SessionRenderMixin
+from vibewhl.assembly._session_routing import _SessionRoutingMixin
+from vibewhl.assembly._session_targets import _SessionTargetsMixin
+from vibewhl.assembly._session_tracks import _SessionTracksMixin
+from vibewhl.assembly._session_validation import _SessionValidationMixin
+from vibewhl.core.meter import MeterMap
+from vibewhl.core.playlist import Playlist
+from vibewhl.core.timeline import Timeline
+from vibewhl.core.validation import ValidationIssue, ValidationReport
+from vibewhl.fx.chain import FXChain
+from vibewhl.fx.master import master_bus
+
+if TYPE_CHECKING:
+    from vibewhl.instruments._tuning import TuningProtocol
+
+_DEPRECATED_SESSION_ALIASES: frozenset[str] = frozenset({"modulate"})
+
+
+class _SessionMeta(type):
+    """Metaclass hiding deprecated Session aliases from ``dir(Session)``."""
+
+    def __dir__(cls) -> list[str]:
+        return sorted(set(super().__dir__()) - _DEPRECATED_SESSION_ALIASES)
+
+
+@dataclass
+class Session(
+    _SessionTracksMixin,
+    _SessionFreezeMixin,
+    _SessionBusesMixin,
+    _SessionModRoutesMixin,
+    _SessionTargetsMixin,
+    _SessionModulationMixin,
+    _SessionRoutingMixin,
+    _SessionInspectMixin,
+    _SessionInspectViewsMixin,
+    _SessionValidationMixin,
+    _SessionMixGraphMixin,
+    _SessionPreviewWindowMixin,
+    _SessionPreviewMixin,
+    _SessionExportMixin,
+    _SessionRenderMixin,
+    metaclass=_SessionMeta,
+):
+    """Coordinates Timeline, Tracks, Buses, Aux Returns, Sidechains, Automation, and Mastering."""
+
+    bpm: float = 120.0
+    bars: float = 8.0
+    beats_per_bar: int = 4
+    title: str = "vibewhl session"
+    tempo_points: list[tuple[float, float]] = field(default_factory=list)
+    meter_map: MeterMap | None = None
+    tuning: TuningProtocol | Callable[[int], float] | None = None
+    tracks: dict[str, Track] = field(default_factory=dict)
+    buses: dict[str, Bus] = field(default_factory=dict)
+    vca_groups: dict[str, VCAGroup] = field(default_factory=dict)
+    sidechains: list[SidechainRoute] = field(default_factory=list)
+    master_fx: FXChain | None = None
+    master_gain_db: float = 0.0
+    master_width: float = 1.0
+    modulations: list[ModulationRoute] = field(default_factory=list)
+    modulators: dict[str, Any] = field(default_factory=dict)
+    post_master_fx: FXChain | None = None
+    playlist: Playlist = field(default_factory=Playlist)
+    cache_dir: str | Path | None = None
+    tuning_system: InitVar[Any | None] = None
+
+    def __post_init__(self, tuning_system: Any | None) -> None:
+        if tuning_system is not None:
+            warnings.warn(
+                "Session 'tuning_system' is deprecated; use 'tuning' instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            if (
+                self.tuning is not None
+                and self.tuning is not tuning_system
+                and self.tuning != tuning_system
+            ):
+                raise ValueError(
+                    "Session() received both 'tuning' and deprecated 'tuning_system' "
+                    "with different values."
+                )
+            self.tuning = tuning_system
+
+    @property
+    def timeline(self) -> Timeline:
+        return Timeline(
+            bpm=self.bpm,
+            beats_per_bar=self.beats_per_bar,
+            tempo_points=list(self.tempo_points),
+            meter_map=self.meter_map,
+        )
+
+    @property
+    def total_samples(self) -> int:
+        return self.timeline.bars_to_samples(self.bars)
+
+    def export_dawproject(
+        self,
+        path: str | Path,
+        *,
+        metadata: Mapping[str, str] | None = None,
+        include_vibewhl_sidecar: bool = True,
+    ) -> Any:
+        """Export this Session to a ``.dawproject`` v1.0 archive and return an ``InterchangeReport``."""
+        from vibewhl.assembly._hooks import get_dawproject_handlers
+
+        export_dawproject, _ = get_dawproject_handlers()
+        return export_dawproject(
+            self,
+            path,
+            metadata=metadata,
+            include_vibewhl_sidecar=include_vibewhl_sidecar,
+        )
+
+    @classmethod
+    def from_dawproject(
+        cls,
+        path: str | Path,
+        *,
+        placeholder_instrument: Callable[[], Any] | None = None,
+    ) -> tuple[Session, Any]:
+        """Import a ``.dawproject`` v1.0 archive into a new ``Session`` and ``InterchangeReport``."""
+        from vibewhl.assembly._hooks import get_dawproject_handlers
+
+        _, import_dawproject = get_dawproject_handlers()
+        return import_dawproject(path, placeholder_instrument=placeholder_instrument)
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "modulate":
+
+            def _modulate(*args: Any, **kwargs: Any) -> ModulationRoute:
+                warnings.warn(
+                    "Session.modulate() is deprecated; use Session.add_modulation() instead.",
+                    DeprecationWarning,
+                    stacklevel=2,
+                )
+                return self.add_modulation(*args, **kwargs)
+
+            return _modulate
+        raise AttributeError(
+            f"{type(self).__name__!r} object has no attribute {name!r}"
+        )
+
+    def __dir__(self) -> list[str]:
+        return sorted(set(super().__dir__()) - _DEPRECATED_SESSION_ALIASES)
+
+
+def _session_get_tuning_system(
+    self: Session,
+) -> TuningProtocol | Callable[[int], float] | None:
+    return self.tuning
+
+
+def _session_set_tuning_system(self: Session, value: Any | None) -> None:
+    warnings.warn(
+        "Session.tuning_system is deprecated; use 'tuning' instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    self.tuning = value
+
+
+Session.tuning_system = property(_session_get_tuning_system, _session_set_tuning_system)  # type: ignore[attr-defined]
+
+
+__all__ = [
+    "_DEFAULT_MASTER_BUS",
+    "Bus",
+    "ModulationRoute",
+    "PreviewResult",
+    "RenderBundle",
+    "SendRoute",
+    "Session",
+    "SidechainRoute",
+    "Track",
+    "VCAGroup",
+    "ValidationIssue",
+    "ValidationReport",
+    "_bus_get_gain_db",
+    "_bus_set_gain_db",
+    "_normalize_sends",
+    "_remove_send_target",
+    "_rename_send_target",
+    "_resolve_contained_stem_path",
+    "_safe_stem_filename_map",
+    "_snapshot_sends",
+    "_track_get_gain_db",
+    "_track_set_gain_db",
+    "master_bus",
+]

@@ -12,29 +12,25 @@ import pytest
 from pydantic import ValidationError
 
 from vibewhl import (
-    LFO,
     SAMPLE_RATE,
-    SUPPORTED_FX_STAGES,
     AudioBuffer,
     AutomationClip,
     AutomationLane,
-    AutomationPoint,
-    EnvelopeFollower,
     FXChain,
-    FXStageSpec,
     ModulationRoute,
     NoteEvent,
     Pattern,
-    Preset,
     Session,
     Synth,
     Timeline,
-    ValidationReport,
-    build_fx_chain_from_preset,
-    shimmer_reverb,
-    supermassive_reverb,
-    validate_m4a_export_options,
 )
+from vibewhl.core.automation import AutomationPoint
+from vibewhl.core.buffer import validate_m4a_export_options
+from vibewhl.core.modulation import LFO, EnvelopeFollower
+from vibewhl.core.presets import FXStageSpec, Preset, build_fx_chain_from_preset
+from vibewhl.core.session import ValidationReport
+from vibewhl.fx.chain import SUPPORTED_FX_STAGES
+from vibewhl.fx.reverb import shimmer_reverb, supermassive_reverb
 
 
 def _tone(seconds: float = 0.25, freq_hz: float = 220.0) -> AudioBuffer:
@@ -155,10 +151,14 @@ def test_session_validate_and_dry_run_do_not_compile_faust_or_write_disk(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def _forbid_render_engine(*_args: object, **_kwargs: object) -> object:
-        raise AssertionError("Faust/DawDreamer RenderEngine must not run during validate/dry_run")
+        raise AssertionError(
+            "Faust/DawDreamer RenderEngine must not run during validate/dry_run"
+        )
 
     def _forbid_param_defaults(self: object) -> dict[str, float]:
-        raise AssertionError("Synth.parameter_defaults() must not compile Faust during validate")
+        raise AssertionError(
+            "Synth.parameter_defaults() must not compile Faust during validate"
+        )
 
     monkeypatch.setattr(daw, "RenderEngine", _forbid_render_engine)
     monkeypatch.setattr(Synth, "parameter_defaults", _forbid_param_defaults)
@@ -383,7 +383,9 @@ def test_shimmer_reverb_rejects_unknown_preset_directly() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_preset_json_validation_rejects_unknown_stages_and_invalid_params() -> None:
+def test_preset_json_validation_rejects_unknown_stages_and_invalid_params(
+    tmp_path: Path,
+) -> None:
     assert "resonant_filter" in SUPPORTED_FX_STAGES
     assert "process" not in SUPPORTED_FX_STAGES
 
@@ -433,21 +435,55 @@ def test_preset_json_validation_rejects_unknown_stages_and_invalid_params() -> N
     with pytest.raises(ValidationError, match="Invalid parameters"):
         Preset.model_validate_json(bad_kwarg_json)
 
-    # Missing IR file in convolution_reverb preset
-    bad_ir_json = json.dumps(
+    # Disallowed ir_path in convolution_reverb preset must be rejected at parse time
+    # for both existing and missing paths without probing the filesystem.
+    existing_ir = tmp_path / "canary_ir.wav"
+    existing_ir.write_bytes(b"not-an-ir")
+    missing_ir = tmp_path / "definitely_missing_ir.wav"
+    for canary in (existing_ir, missing_ir):
+        bad_ir_json = json.dumps(
+            {
+                "name": "bad_ir",
+                "kind": "fx_chain",
+                "effects": [
+                    {
+                        "type": "convolution_reverb",
+                        "params": {"ir_path": str(canary)},
+                    }
+                ],
+            }
+        )
+        with pytest.raises(ValidationError) as exc_info:
+            Preset.model_validate_json(bad_ir_json)
+        assert "ir_path" in str(exc_info.value)
+        assert "Impulse response file not found" not in str(exc_info.value)
+
+    # Nested parallel branches must also reject convolution_reverb ir_path at parse time.
+    nested_ir_json = json.dumps(
         {
-            "name": "bad_ir",
+            "name": "bad_parallel_ir",
             "kind": "fx_chain",
             "effects": [
                 {
-                    "type": "convolution_reverb",
-                    "params": {"ir_path": "/definitely/missing/ir.wav"},
+                    "type": "parallel",
+                    "params": {
+                        "chains": [
+                            [
+                                {
+                                    "type": "convolution_reverb",
+                                    "params": {"ir_path": str(missing_ir)},
+                                }
+                            ]
+                        ]
+                    },
                 }
             ],
         }
     )
-    with pytest.raises(ValidationError, match="Impulse response file not found"):
-        Preset.model_validate_json(bad_ir_json)
+    with pytest.raises(ValidationError) as exc_info:
+        Preset.model_validate_json(nested_ir_json)
+    assert "ir_path" in str(exc_info.value)
+    assert "Impulse response file not found" not in str(exc_info.value)
 
     # Valid preset still validates and builds cleanly
     valid_json = json.dumps(
@@ -456,10 +492,16 @@ def test_preset_json_validation_rejects_unknown_stages_and_invalid_params() -> N
             "kind": "fx_chain",
             "effects": [
                 {"type": "highpass", "params": {"cutoff_hz": 100.0}},
-                {"type": "resonant_filter", "params": {"mode": "lowpass", "cutoff_hz": 1800.0}},
+                {
+                    "type": "resonant_filter",
+                    "params": {"mode": "lowpass", "cutoff_hz": 1800.0},
+                },
                 {"type": "waveshaper", "params": {"mode": "tanh", "drive": 0.4}},
                 {"type": "optical_leveler", "params": {"mode": "compress"}},
-                {"type": "multiband_saturator", "params": {"style": "tube", "crossover_hz": [120, 800, 4000]}},
+                {
+                    "type": "multiband_saturator",
+                    "params": {"style": "tube", "crossover_hz": [120, 800, 4000]},
+                },
                 {"type": "shimmer_reverb", "params": {"preset": "shimmer"}},
             ],
         }
@@ -476,3 +518,213 @@ def test_preset_json_validation_rejects_unknown_stages_and_invalid_params() -> N
     )
     with pytest.raises(ValueError, match="Unknown.*FXChain stage"):
         build_fx_chain_from_preset(unvalidated)
+
+
+# ---------------------------------------------------------------------------
+# 5. Unified preflight validation across exports, chains, racks, and samplers
+# ---------------------------------------------------------------------------
+
+
+def test_dry_run_and_validate_catch_export_curve_metadata_and_m4a_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vibewhl.core.export import ExportConfig, ExportFormat
+
+    s = Session(bpm=120.0, bars=1.0, title="export_probe")
+    s.add_track("tone", _tone(0.5))
+
+    out_dir = tmp_path / "should_not_exist"
+    dry_report = s.render(
+        out_dir,
+        dry_run=True,
+        report_curve_mode="bogus_mode",  # type: ignore[arg-type]
+        clip_guard="bogus_guard",  # type: ignore[arg-type]
+        dither="bogus_dither",  # type: ignore[arg-type]
+        metadata={"unknown_key": "value"},
+        exports=[
+            ExportConfig(format=ExportFormat.WAV, filename="dup.wav"),
+            ExportConfig(format=ExportFormat.WAV, filename="dup.wav"),
+            ExportConfig(format=ExportFormat.M4A, quality="320k"),
+        ],
+        m4a_codec="-bad_codec",
+    )
+    assert isinstance(dry_report, ValidationReport)
+    assert not dry_report.ok
+    assert not out_dir.exists()
+
+    codes = {e.code for e in dry_report.errors}
+    assert "invalid_report_curve_mode" in codes
+    assert "invalid_clip_guard" in codes
+    assert "invalid_dither_mode" in codes
+    assert "invalid_export_metadata" in codes
+    assert "invalid_export_plan" in codes
+    assert "invalid_m4a_export_option" in codes
+    for issue in dry_report.errors:
+        assert issue.code and issue.location and issue.message and issue.hint
+
+    # ExportFormat.M4A inside exports also checks ffmpeg availability even when export_m4a=False
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    m4a_report = s.render(
+        out_dir,
+        dry_run=True,
+        exports=[ExportConfig(format=ExportFormat.M4A, quality="256k")],
+    )
+    assert isinstance(m4a_report, ValidationReport)
+    assert not m4a_report.ok
+    assert [e.code for e in m4a_report.errors] == ["missing_ffmpeg"]
+    with pytest.raises(RuntimeError, match="ffmpeg"):
+        s.render(
+            out_dir,
+            exports=[ExportConfig(format=ExportFormat.M4A, quality="256k")],
+        )
+    assert not out_dir.exists()
+
+
+def test_validate_rejects_invalid_master_chain_and_post_master_fx_types(
+    tmp_path: Path,
+) -> None:
+    s = Session(bpm=120.0, bars=1.0)
+    s.add_track("tone", _tone(0.5))
+
+    rep = s.validate(
+        master_chain="not_a_chain",  # type: ignore[arg-type]
+        post_master_fx=12345,  # type: ignore[arg-type]
+    )
+    assert not rep.ok
+    by_loc = {e.location: e for e in rep.errors}
+    assert "master_chain" in by_loc
+    assert by_loc["master_chain"].code == "invalid_master_chain"
+    assert by_loc["master_chain"].hint
+    assert "post_master_fx" in by_loc
+    assert by_loc["post_master_fx"].code == "invalid_post_master_fx"
+
+    out_dir = tmp_path / "bad_master"
+    with pytest.raises(ValueError, match="invalid_master_chain"):
+        s.render(out_dir, master_chain="not_a_chain")  # type: ignore[arg-type]
+    assert not out_dir.exists()
+
+
+def test_validate_catches_mutated_midi_fx_stage_params_on_track_and_clip() -> None:
+    from vibewhl.core.midi_fx import MidiFXChain
+    from vibewhl.core.playlist import PatternClip
+
+    s = Session(bpm=120.0, bars=1.0)
+    pat = Pattern(notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0)])
+
+    track_midi = MidiFXChain().arpeggiator(mode="up")
+    track_midi.set_stage_param(0, "mode", "bogus_mode")
+
+    clip_midi = MidiFXChain().scale_quantizer(
+        key="C", mode="major", direction="nearest"
+    )
+    clip_midi.set_stage_param(0, "direction", "sideways")
+
+    s.add_track(
+        "lead",
+        instrument=Synth("supersaw"),
+        midi_fx=track_midi,
+    )
+    s.add_clip(
+        "lead",
+        PatternClip(pattern=pat, start_beat=0.0, midi_fx=clip_midi),
+    )
+
+    rep = s.validate()
+    assert not rep.ok
+    assert any(
+        e.code == "invalid_midi_fx_param"
+        and "track:lead.midi_fx" in e.location
+        and "up_down" in e.hint
+        for e in rep.errors
+    )
+    assert any(
+        e.code == "invalid_midi_fx_param"
+        and "track:lead.clips[0].midi_fx" in e.location
+        and "nearest" in e.hint
+        for e in rep.errors
+    )
+
+
+def test_validate_catches_mutated_fx_stages_racks_and_nested_chains() -> None:
+    from vibewhl.fx.chain import ParallelFX
+    from vibewhl.fx.modular import FrequencySplitFX, MidSideFX
+
+    assert "validate" not in SUPPORTED_FX_STAGES
+
+    # 1. Mutated lambda-wrapped haas_delay on track FX
+    track_fx = FXChain().haas_delay(delay_ms=12.0)
+    track_fx.set_stage_param(0, "delay_ms", 999.0)
+
+    # 2. Mutated FrequencySplitFX crossovers on bus FX
+    split_fx = FrequencySplitFX([200.0, 2000.0])
+    split_fx._crossovers = [2000.0, 200.0]
+    bus_fx = FXChain().add_stage(split_fx, name="split")
+
+    # 3. Mutated nested chain inside MidSideFX on master_fx
+    bad_side = FXChain().haas_delay(delay_ms=10.0, channel="center")  # type: ignore[arg-type]
+    ms_fx = MidSideFX(mid_chain=None, side_chain=bad_side)
+
+    # 4. Mutated ParallelFX weights on master_chain
+    par_fx = ParallelFX([FXChain(), None], weights=[0.5, 0.5])
+    par_fx.weights = [0.5]  # length mismatch
+
+    # 5. Mutated tape_warmth oversample on post_master_fx
+    post_fx = FXChain().tape_warmth(warmth=0.3, oversample=4)
+    post_fx.set_stage_param(0, "oversample", 99)
+
+    s = Session(bpm=120.0, bars=1.0, master_fx=FXChain().add_stage(ms_fx, name="ms"))
+    s.add_bus("drums", fx=bus_fx)
+    s.add_track("kick", _tone(0.5), bus="drums", fx=track_fx)
+
+    rep = s.validate(
+        master_chain=FXChain().add_stage(par_fx, name="par"),
+        post_master_fx=post_fx,
+    )
+    assert not rep.ok
+    locs = {e.location for e in rep.errors}
+    codes = {e.code for e in rep.errors}
+
+    assert any(loc.startswith("track:kick.fx") for loc in locs)
+    assert any(
+        loc.startswith("bus:drums.fx") and loc.endswith(".crossovers") for loc in locs
+    )
+    assert any(loc.startswith("master_fx") and "side_chain" in loc for loc in locs)
+    assert any(
+        loc.startswith("master_chain") and loc.endswith(".weights") for loc in locs
+    )
+    assert any(
+        loc.startswith("post_master_fx") and loc.endswith(".oversample") for loc in locs
+    )
+    assert "invalid_fx_stage_param" in codes
+    assert "invalid_frequency_split_crossovers" in codes
+    assert "invalid_parallel_weights" in codes
+
+
+def test_validate_flags_empty_multizone_sampler_on_live_pattern_track(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vibewhl.instruments.sampler import MultiZoneSampler
+
+    # Ensure zero Faust compilation during validate
+    def _forbid_render_engine(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("RenderEngine must not be called during validate()")
+
+    monkeypatch.setattr(daw, "RenderEngine", _forbid_render_engine)
+
+    sampler = MultiZoneSampler([])
+    direct_issues = sampler.validate()
+    assert len(direct_issues) == 1
+    assert direct_issues[0].code == "empty_sampler_zones"
+    assert direct_issues[0].hint
+
+    s = Session(bpm=120.0, bars=1.0)
+    pat = Pattern(notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0)])
+    s.add_track("keys", instrument=sampler, pattern=pat)
+
+    rep = s.validate()
+    assert any(
+        i.code == "empty_sampler_zones" and i.location == "track:keys.instrument.zones"
+        for i in rep.issues
+    )
+    dry_rep = s.render(dry_run=True)
+    assert any(i.code == "empty_sampler_zones" for i in dry_rep.issues)

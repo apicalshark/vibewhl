@@ -20,14 +20,18 @@ from vibewhl.fx.validation import NYQUIST_HZ
 NON_FINITE = [math.nan, math.inf, -math.inf]
 
 
-def _sine(freq_hz: float = 440.0, duration_sec: float = 0.05, amp: float = 0.25) -> AudioBuffer:
+def _sine(
+    freq_hz: float = 440.0, duration_sec: float = 0.05, amp: float = 0.25
+) -> AudioBuffer:
     n = int(SAMPLE_RATE * duration_sec)
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     sig = (amp * np.sin(2.0 * np.pi * freq_hz * t)).astype(np.float32)
     return AudioBuffer(np.vstack([sig, sig]))
 
 
-def _assert_validation_error(exc_info: pytest.ExceptionInfo[ValueError], param: str, bad_val: object) -> None:
+def _assert_validation_error(
+    exc_info: pytest.ExceptionInfo[ValueError], param: str, bad_val: object
+) -> None:
     msg = str(exc_info.value)
     assert param in msg, f"Expected parameter name '{param}' in error: {msg}"
     if isinstance(bad_val, float) and math.isnan(bad_val):
@@ -36,7 +40,9 @@ def _assert_validation_error(exc_info: pytest.ExceptionInfo[ValueError], param: 
         assert repr(bad_val) in msg or str(bad_val) in msg, (
             f"Expected bad value {bad_val!r} in error: {msg}"
         )
-    assert any(tok in msg for tok in ("[", "(")), f"Expected valid range in error: {msg}"
+    assert any(tok in msg for tok in ("[", "(")), (
+        f"Expected valid range in error: {msg}"
+    )
 
 
 # ------------------------------------------------------------------ 1. FXChain & FXStage.set_param
@@ -143,7 +149,7 @@ def test_fxstage_set_param_validates_fluent_and_raw_plugin_stages() -> None:
     _assert_validation_error(exc_info, "ratio", 0.5)
 
     # Raw add_plugin stage (method_name is None)
-    raw = FXChain().add_plugin(pedalboard.HighpassFilter(cutoff_frequency_hz=100.0))
+    raw = FXChain().add_processor(pedalboard.HighpassFilter(cutoff_frequency_hz=100.0))
     with pytest.raises(ValueError) as exc_info:
         raw[0].set_param("cutoff_frequency_hz", -5.0)
     _assert_validation_error(exc_info, "cutoff_frequency_hz", -5.0)
@@ -186,7 +192,9 @@ def test_fxstage_set_param_validates_fluent_and_raw_plugin_stages() -> None:
         ({"mix": 1.5}, "mix", 1.5),
     ],
 )
-def test_console_strip_validation(kwargs: dict[str, float], param: str, bad_val: float) -> None:
+def test_console_strip_validation(
+    kwargs: dict[str, float], param: str, bad_val: float
+) -> None:
     sine = _sine()
     with pytest.raises(ValueError) as exc_info:
         console_strip(sine, **kwargs)
@@ -206,14 +214,18 @@ def test_console_strip_valid_defaults_and_boundaries() -> None:
 
 
 @pytest.mark.parametrize("bad_drive", [-100.0, 100.0, 1000.0, *NON_FINITE])
-def test_multiband_saturator_and_analog_saturate_drive_validation(bad_drive: float) -> None:
+def test_multiband_saturator_and_analog_saturate_drive_validation(
+    bad_drive: float,
+) -> None:
     sine = _sine()
     with pytest.raises(ValueError) as exc_info:
         multiband_saturator(sine, drive_db=bad_drive)
     _assert_validation_error(exc_info, "drive_db", bad_drive)
 
     with pytest.raises(ValueError) as exc_info:
-        _oversampled_saturate(sine.data, style="tube", drive_db=bad_drive, oversample=2, auto_gain=True)
+        _oversampled_saturate(
+            sine.data, style="tube", drive_db=bad_drive, oversample=2, auto_gain=True
+        )
     _assert_validation_error(exc_info, "drive_db", bad_drive)
 
     with pytest.raises(ValueError) as exc_info:
@@ -230,7 +242,11 @@ def test_multiband_saturator_oversample_validation(bad_os: object) -> None:
 
     with pytest.raises(ValueError) as exc_info:
         _oversampled_saturate(
-            sine.data, style="tube", drive_db=6.0, oversample=bad_os, auto_gain=True  # type: ignore[arg-type]
+            sine.data,
+            style="tube",
+            drive_db=6.0,
+            oversample=bad_os,
+            auto_gain=True,  # type: ignore[arg-type]
         )
     _assert_validation_error(exc_info, "oversample", bad_os)
 
@@ -261,7 +277,9 @@ def test_saturation_valid_defaults() -> None:
         ({"release_ms": math.nan}, "release_ms", math.nan),
     ],
 )
-def test_sidechain_duck_validation(kwargs: dict[str, float], param: str, bad_val: float) -> None:
+def test_sidechain_duck_validation(
+    kwargs: dict[str, float], param: str, bad_val: float
+) -> None:
     sine = _sine()
     with pytest.raises(ValueError) as exc_info:
         sidechain_duck(sine, sine, **kwargs)

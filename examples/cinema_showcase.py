@@ -23,12 +23,11 @@ from vibewhl import (
     Session,
     StudioBundle,
     apply_groove,
-    expression_swell,
     note_to_midi,
-    strum_chord,
-    sustain_pedal_events,
     voice_lead,
 )
+from vibewhl.core.timeline import expression_swell, sustain_pedal_events
+from vibewhl.theory import strum_chord
 
 BPM = 78.0
 BEATS_PER_BAR = 3  # Lyrical 3/4 waltz / pastoral film-score meter
@@ -291,7 +290,7 @@ def main() -> None:
     session.add_aux(
         "concert_hall",
         fx=FXChain().convolution_reverb("concert_hall", wet=1.0, dry=0.0, pre_delay_ms=26.0, hp_hz=240.0, lp_hz=6800.0),
-        gain_db=-5.5,
+        fader_db=-5.5,
     )
     session.add_bus(
         "strings",
@@ -308,20 +307,20 @@ def main() -> None:
     )
 
     # Orchestral Concert Hall Stage Positioning (Pan L -> R)
-    session.add_track("grand_piano", piano_buf, gain_db=+1.5, pan=-0.12, fx=FXChain().highpass(45.0).peak_eq(260.0, -1.2, q=1.0), sends={"concert_hall": -7.5})
-    session.add_track("solo_cello", solo_cello_buf, gain_db=+0.5, pan=0.22, bus="strings", sends={"concert_hall": -6.0})
-    session.add_track("violins_1", vln_sus_buf, gain_db=+0.5, pan=-0.48, bus="strings", sends={"concert_hall": -5.0})
-    session.add_track("violins_pizz", vln_pizz_buf, gain_db=-1.0, pan=-0.42, bus="strings", sends={"concert_hall": -7.0})
-    session.add_track("violas", viola_buf, gain_db=-2.0, pan=-0.12, bus="strings", sends={"concert_hall": -5.5})
-    session.add_track("celli", celli_buf, gain_db=-0.5, pan=0.35, bus="strings", sends={"concert_hall": -6.5})
-    session.add_track("contrabasses", basses_buf, gain_db=-1.0, pan=0.52, fx=FXChain().mono_below(120.0), bus="strings", sends={"concert_hall": -9.0})
+    session.add_track("grand_piano", piano_buf, trim_db=+1.5, pan=-0.12, fx=FXChain().highpass(45.0).peak_eq(260.0, -1.2, q=1.0), sends={"concert_hall": -7.5})
+    session.add_track("solo_cello", solo_cello_buf, trim_db=+0.5, pan=0.22, bus="strings", sends={"concert_hall": -6.0})
+    session.add_track("violins_1", vln_sus_buf, trim_db=+0.5, pan=-0.48, bus="strings", sends={"concert_hall": -5.0})
+    session.add_track("violins_pizz", vln_pizz_buf, trim_db=-1.0, pan=-0.42, bus="strings", sends={"concert_hall": -7.0})
+    session.add_track("violas", viola_buf, trim_db=-2.0, pan=-0.12, bus="strings", sends={"concert_hall": -5.5})
+    session.add_track("celli", celli_buf, trim_db=-0.5, pan=0.35, bus="strings", sends={"concert_hall": -6.5})
+    session.add_track("contrabasses", basses_buf, trim_db=-1.0, pan=0.52, fx=FXChain().mono_below(120.0), bus="strings", sends={"concert_hall": -9.0})
 
-    session.add_track("alto_flute", flute_buf, gain_db=+0.5, pan=-0.18, bus="woodwinds", sends={"concert_hall": -5.5})
-    session.add_track("oboe", oboe_buf, gain_db=-0.5, pan=0.18, bus="woodwinds", sends={"concert_hall": -5.5})
-    session.add_track("french_horn", horn_buf, gain_db=+0.5, pan=-0.28, bus="brass_perc", sends={"concert_hall": -4.5})
-    session.add_track("concert_harp", harp_buf, gain_db=-1.0, pan=-0.55, sends={"concert_hall": -5.0})
-    session.add_track("celeste", celeste_buf, gain_db=-2.0, pan=0.42, sends={"concert_hall": -4.5})
-    session.add_track("timpani", timpani_buf, gain_db=-1.5, pan=-0.08, bus="brass_perc", sends={"concert_hall": -7.0})
+    session.add_track("alto_flute", flute_buf, trim_db=+0.5, pan=-0.18, bus="woodwinds", sends={"concert_hall": -5.5})
+    session.add_track("oboe", oboe_buf, trim_db=-0.5, pan=0.18, bus="woodwinds", sends={"concert_hall": -5.5})
+    session.add_track("french_horn", horn_buf, trim_db=+0.5, pan=-0.28, bus="brass_perc", sends={"concert_hall": -4.5})
+    session.add_track("concert_harp", harp_buf, trim_db=-1.0, pan=-0.55, sends={"concert_hall": -5.0})
+    session.add_track("celeste", celeste_buf, trim_db=-2.0, pan=0.42, sends={"concert_hall": -4.5})
+    session.add_track("timpani", timpani_buf, trim_db=-1.5, pan=-0.08, bus="brass_perc", sends={"concert_hall": -7.0})
 
     # Natural, open classical/film-score mastering target (-15 LUFS preserves full acoustic dynamics!)
     session.master_fx = FXChain().highpass(26.0).mono_below(130.0)

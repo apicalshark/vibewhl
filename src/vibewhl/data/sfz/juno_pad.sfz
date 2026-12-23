@@ -7,6 +7,7 @@ ampeg_release=0.90
 
 <region>
 sample=juno_pad01.ogg
-pitch_keycenter=60
+pitch_keycenter=72
+tune=-10
 lokey=36
 hikey=96

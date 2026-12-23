@@ -8,19 +8,34 @@ import dawdreamer as daw
 import pytest
 from typer.testing import CliRunner
 
-from vibewhl import SFX, Synth, effect_catalog, instrument_catalog
+from vibewhl import SFX, Synth
+from vibewhl.cli import _CATALOG_EFFECT_KINDS
 from vibewhl.cli import app as cli_app
-from vibewhl.core.catalog import parse_faust_hsliders
+from vibewhl.core import export_catalog, midi_fx_catalog
+from vibewhl.core.catalog import (
+    CATALOG_EFFECT_KINDS,
+    effect_catalog,
+    instrument_catalog,
+    parse_faust_hsliders,
+)
+from vibewhl.core.dither import DitherMode
+from vibewhl.core.export import ExportFormat
+from vibewhl.core.midi_fx import ArpMode, QuantizeDirection
+from vibewhl.core.registry import get_instrument_registry
+from vibewhl.fx.chain import FX_STAGE_REGISTRY
 from vibewhl.instruments.faust_sfx import SFX_PRESETS
 from vibewhl.instruments.faust_synths import SYNTH_PRESETS
 from vibewhl.instruments.faust_world import WORLD_SYNTH_PRESETS
+from vibewhl.theory.harmony import CHORD_INTERVALS
 
 
 def test_catalogs_are_json_serializable_deterministic_and_zero_faust_compile(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def _forbid_render_engine(*args, **kwargs):
-        raise AssertionError("Catalog generation must not invoke dawdreamer.RenderEngine")
+        raise AssertionError(
+            "Catalog generation must not invoke dawdreamer.RenderEngine"
+        )
 
     monkeypatch.setattr(daw, "RenderEngine", _forbid_render_engine)
 
@@ -28,12 +43,20 @@ def test_catalogs_are_json_serializable_deterministic_and_zero_faust_compile(
     ic2 = instrument_catalog()
     ec1 = effect_catalog()
     ec2 = effect_catalog()
+    mc1 = midi_fx_catalog()
+    mc2 = midi_fx_catalog()
+    xc1 = export_catalog()
+    xc2 = export_catalog()
 
     assert ic1 == ic2
     assert ec1 == ec2
+    assert mc1 == mc2
+    assert xc1 == xc2
     # Must round-trip cleanly as JSON.
     assert json.loads(json.dumps(ic1)) == ic1
     assert json.loads(json.dumps(ec1)) == ec1
+    assert json.loads(json.dumps(mc1)) == mc1
+    assert json.loads(json.dumps(xc1)) == xc1
 
 
 def test_instrument_catalog_capabilities_world_tags_and_procedural_generators() -> None:
@@ -136,7 +159,9 @@ def test_effect_catalog_descriptions_ranges_no_duplication_and_subsystems() -> N
     # Zero empty descriptions and zero duplicated render_parameters across the catalog.
     for name, entry in ec.items():
         assert entry["description"].strip(), f"{name} has empty description"
-        assert entry["render_parameters"] == [], f"{name} should not duplicate parameters into render_parameters"
+        assert entry["render_parameters"] == [], (
+            f"{name} should not duplicate parameters into render_parameters"
+        )
 
     # Omitted public subsystems registered
     for name in (
@@ -152,7 +177,7 @@ def test_effect_catalog_descriptions_ranges_no_duplication_and_subsystems() -> N
         assert name in ec, f"{name} missing from effect_catalog()"
         assert ec[name]["parameters"], f"{name} missing parameters"
 
-    assert len(ec["CHANNEL_CHAIN_PRESETS"]["presets"]) == 12
+    assert len(ec["CHANNEL_CHAIN_PRESETS"]["presets"]) == 14
     assert len(ec["goal_knob"]["presets"]) == 9
 
     # Spot-check verified ranges, units, descriptions, and clean annotations.
@@ -182,7 +207,7 @@ def test_static_faust_parser_parity_with_dawdreamer_all_presets() -> None:
     sfx_pp = ic["SFX"]["preset_parameters"]
 
     assert set(synth_pp) == set(SYNTH_PRESETS)
-    assert set(sfx_pp) == set(SFX_PRESETS)
+    assert set(sfx_pp) == {f"faust_sfx:{p}" for p in SFX_PRESETS}
 
     synth_non_empty = [p for p, params in synth_pp.items() if params]
     assert len(synth_non_empty) == 74
@@ -195,15 +220,19 @@ def test_static_faust_parser_parity_with_dawdreamer_all_presets() -> None:
         assert set(static) == set(compiled), f"Synth preset '{preset}' keys mismatch"
         for param_name, spec in static.items():
             for field in ("default", "min", "max", "step"):
-                assert spec[field] == pytest.approx(compiled[param_name][field], rel=1e-5, abs=1e-5)
+                assert spec[field] == pytest.approx(
+                    compiled[param_name][field], rel=1e-5, abs=1e-5
+                )
 
     for preset in sorted(SFX_PRESETS):
         compiled = SFX.parameter_specs(preset)
-        static = sfx_pp[preset]
+        static = sfx_pp[f"faust_sfx:{preset}"]
         assert set(static) == set(compiled), f"SFX preset '{preset}' keys mismatch"
         for param_name, spec in static.items():
             for field in ("default", "min", "max", "step"):
-                assert spec[field] == pytest.approx(compiled[param_name][field], rel=1e-5, abs=1e-5)
+                assert spec[field] == pytest.approx(
+                    compiled[param_name][field], rel=1e-5, abs=1e-5
+                )
 
 
 def test_synth_and_sfx_parameter_specs_custom_dsp_and_backward_compat() -> None:
@@ -261,3 +290,414 @@ def test_cli_catalog_command_works() -> None:
     res_world = runner.invoke(cli_app, ["catalog", "world"])
     assert res_world.exit_code == 0
     assert "Synth" in res_world.output
+
+
+def test_midi_fx_catalog_builders_aliases_presets_and_param_bounds() -> None:
+    mc = midi_fx_catalog()
+    expected_aliases = {
+        "arpeggiator": ["arp"],
+        "chord_generator": ["chord"],
+        "scale_quantizer": ["scale"],
+        "velocity_processor": ["velocity"],
+        "note_length": [],
+        "random_probability": ["probability"],
+        "humanizer": ["humanize"],
+        "note_chop": ["chop"],
+        "note_flam": ["flam"],
+    }
+    assert set(mc) == set(expected_aliases)
+    for name, aliases in expected_aliases.items():
+        entry = mc[name]
+        assert entry["kind"] == "midi_fx_stage"
+        assert entry["aliases"] == aliases
+        assert entry["description"].strip()
+        assert entry["parameters"]
+
+    # ArpMode (6 values), QuantizeDirection (3 values), CHORD_INTERVALS (67 keys)
+    from typing import get_args
+
+    arp_modes = list(get_args(ArpMode))
+    assert len(arp_modes) == 6
+    assert mc["arpeggiator"]["presets"] == arp_modes
+    arp_params = {p["name"]: p for p in mc["arpeggiator"]["parameters"]}
+    assert arp_params["mode"]["choices"] == arp_modes
+    assert arp_params["rate_beats"]["range"] == [1e-4, None]
+    assert arp_params["rate_beats"]["unit"] == "beats"
+    assert arp_params["octaves"]["range"] == [1, None]
+    assert arp_params["gate"]["range"] == [0.05, 1.0]
+    assert arp_params["gate"]["unit"] == "ratio"
+
+    q_dirs = list(get_args(QuantizeDirection))
+    assert len(q_dirs) == 3
+    assert mc["scale_quantizer"]["presets"] == q_dirs
+    sq_params = {p["name"]: p for p in mc["scale_quantizer"]["parameters"]}
+    assert sq_params["direction"]["choices"] == q_dirs
+
+    assert len(CHORD_INTERVALS) == 67
+    assert mc["chord_generator"]["presets"] == sorted(CHORD_INTERVALS)
+    cg_params = {p["name"]: p for p in mc["chord_generator"]["parameters"]}
+    assert cg_params["quality"]["choices"] == sorted(CHORD_INTERVALS)
+    assert cg_params["velocity_scale"]["range"] == [0.0, None]
+    assert cg_params["strum_beats"]["range"] == [0.0, None]
+
+    # Unbounded parameters must emit None for range; clamped parameters emit verified bounds.
+    vp_params = {p["name"]: p for p in mc["velocity_processor"]["parameters"]}
+    assert vp_params["scale"]["range"] is None
+    assert vp_params["offset"]["range"] is None
+    assert vp_params["min_velocity"]["range"] == [1, 127]
+    assert vp_params["max_velocity"]["range"] == [1, 127]
+    assert vp_params["curve"]["range"] == [0.05, None]
+    assert vp_params["fixed"]["range"] == [1, 127]
+
+    nl_params = {p["name"]: p for p in mc["note_length"]["parameters"]}
+    assert nl_params["scale"]["range"] is None
+    assert nl_params["add_beats"]["range"] is None
+    assert nl_params["fixed_beats"]["range"] == [0.0, None]
+
+    rp_params = {p["name"]: p for p in mc["random_probability"]["parameters"]}
+    assert rp_params["probability"]["range"] == [0.0, 1.0]
+    assert rp_params["velocity_jitter"]["range"] == [0, None]
+
+    hum_params = {p["name"]: p for p in mc["humanizer"]["parameters"]}
+    assert hum_params["timing_beats"]["range"] == [0.0, None]
+    assert hum_params["velocity_range"]["range"] == [0, None]
+
+    chop_params = {p["name"]: p for p in mc["note_chop"]["parameters"]}
+    assert chop_params["step_beats"]["range"] == [1e-4, None]
+    assert chop_params["gate"]["range"] == [0.1, 1.0]
+
+    flam_params = {p["name"]: p for p in mc["note_flam"]["parameters"]}
+    assert flam_params["offset_beats"]["range"] == [0.005, None]
+    assert flam_params["grace_velocity_scale"]["range"] == [0.1, 1.0]
+
+    # Query filtering works by alias and substring
+    assert "arpeggiator" in midi_fx_catalog("arp")
+    assert "note_flam" in midi_fx_catalog("flam")
+
+
+def test_effect_catalog_racks_mastering_helpers_and_param_bounds() -> None:
+    ec = effect_catalog()
+
+    # Standalone routing racks
+    for rack_name in ("FrequencySplitFX", "MidSideFX"):
+        assert rack_name in ec
+        assert ec[rack_name]["kind"] == "standalone"
+        assert ec[rack_name]["category"] == "routing"
+        assert ec[rack_name]["description"].strip()
+        assert ec[rack_name]["parameters"]
+
+    # Verified Param bounds & units on both FXChain stages and standalone rack containers
+    for key in ("frequency_split", "FrequencySplitFX"):
+        fs_params = {p["name"]: p for p in ec[key]["parameters"]}
+        assert fs_params["crossovers"]["range"] == [20.0, 20000.0]
+        assert fs_params["crossovers"]["unit"] == "Hz"
+        assert fs_params["width_oct"]["range"] == [0.0, None]
+        assert fs_params["width_oct"]["unit"] == "octaves"
+        assert fs_params["mix"]["range"] == [0.0, 1.0]
+        assert fs_params["mix"]["unit"] == "ratio"
+
+    for key in ("mid_side", "MidSideFX"):
+        ms_params = {p["name"]: p for p in ec[key]["parameters"]}
+        expected_gain_range = [-24.0, 24.0] if key == "mid_side" else None
+        assert ms_params["mid_gain_db"]["unit"] == "dB"
+        assert ms_params["mid_gain_db"]["range"] == expected_gain_range
+        assert ms_params["side_gain_db"]["unit"] == "dB"
+        assert ms_params["side_gain_db"]["range"] == expected_gain_range
+        assert ms_params["mix"]["range"] == [0.0, 1.0]
+        assert ms_params["mix"]["unit"] == "ratio"
+
+    # All 7 modular mastering helpers
+    mastering_helpers = (
+        "build_master_chain",
+        "build_master_look_chain",
+        "apply_3band_mbc",
+        "apply_soft_clipper",
+        "apply_tape_warmth",
+        "apply_ultrasonic_lowpass",
+        "measure_true_peak_dbtp",
+    )
+    master_filtered = effect_catalog("master")
+    for helper in mastering_helpers:
+        assert helper in ec, f"{helper} missing from effect_catalog()"
+        assert helper in master_filtered, (
+            f"{helper} missing from effect_catalog('master')"
+        )
+        assert ec[helper]["kind"] == "standalone"
+        assert ec[helper]["category"] == "mastering"
+        assert ec[helper]["description"].strip()
+        assert ec[helper]["parameters"]
+
+
+def test_export_catalog_formats_dither_metadata_and_functions() -> None:
+    from typing import get_args
+
+    xc = export_catalog()
+    expected_entries = {
+        "ExportFormat",
+        "ExportConfig",
+        "ExportMetadata",
+        "export_buffer",
+        "read_audio_metadata",
+        "DitherMode",
+        "apply_dither",
+        "dither_for_subtype",
+    }
+    assert set(xc) == expected_entries
+    for name, entry in xc.items():
+        assert entry["description"].strip(), f"{name} has empty description"
+
+    all_formats = [fmt.value for fmt in ExportFormat]
+    assert all_formats == ["wav", "flac", "mp3", "ogg", "aiff", "m4a"]
+    assert xc["ExportFormat"]["presets"] == all_formats
+    formats_meta = xc["ExportFormat"]["formats"]
+    assert set(formats_meta) == set(all_formats)
+    assert formats_meta["wav"]["lossless"] is True
+    assert formats_meta["wav"]["lossy"] is False
+    assert formats_meta["wav"]["supported_pcm_subtypes"] == [
+        "PCM_16",
+        "PCM_24",
+        "FLOAT",
+    ]
+    assert formats_meta["flac"]["supported_pcm_subtypes"] == ["PCM_16", "PCM_24"]
+    assert formats_meta["mp3"]["lossy"] is True
+    assert formats_meta["mp3"]["lossless"] is False
+    assert formats_meta["mp3"]["valid_sample_rates"] == [
+        8000,
+        11025,
+        12000,
+        16000,
+        22050,
+        24000,
+        32000,
+        44100,
+        48000,
+    ]
+    assert formats_meta["mp3"]["supported_pcm_subtypes"] == []
+    assert formats_meta["aiff"]["extensions"] == [".aif", ".aiff"]
+
+    assert xc["ExportMetadata"]["allowed_keys"] == [
+        "album",
+        "artist",
+        "bpm",
+        "comment",
+        "title",
+    ]
+    assert xc["ExportConfig"]["parameters"]
+    assert xc["export_buffer"]["parameters"]
+    assert xc["read_audio_metadata"]["parameters"]
+
+    dither_modes = list(get_args(DitherMode))
+    assert dither_modes == ["none", "auto", "tpdf", "noise_shaped"]
+    assert xc["DitherMode"]["presets"] == dither_modes
+    assert xc["DitherMode"]["supported_pcm_subtypes"]["PCM_16"] == 16
+    assert xc["DitherMode"]["supported_pcm_subtypes"]["PCM_24"] == 24
+    apply_dither_params = {p["name"]: p for p in xc["apply_dither"]["parameters"]}
+    assert apply_dither_params["mode"]["choices"] == dither_modes
+    dither_sub_params = {p["name"]: p for p in xc["dither_for_subtype"]["parameters"]}
+    assert dither_sub_params["mode"]["choices"] == dither_modes
+
+    # Query filtering
+    assert "DitherMode" in export_catalog("dither")
+    assert "ExportFormat" in export_catalog("flac")
+
+
+def test_cli_catalog_midi_fx_and_export_kinds() -> None:
+    runner = CliRunner()
+
+    # Full JSON includes all four top-level keys
+    res_all_json = runner.invoke(cli_app, ["catalog", "--json"])
+    assert res_all_json.exit_code == 0, res_all_json.output
+    data_all = json.loads(res_all_json.output)
+    assert set(data_all) == {"instruments", "effects", "midi_fx", "export"}
+    assert data_all["midi_fx"] == json.loads(json.dumps(midi_fx_catalog()))
+    assert data_all["export"] == json.loads(json.dumps(export_catalog()))
+
+    # --kind midi_fx in JSON and text modes
+    res_mfx_json = runner.invoke(cli_app, ["catalog", "--kind", "midi_fx", "--json"])
+    assert res_mfx_json.exit_code == 0, res_mfx_json.output
+    data_mfx = json.loads(res_mfx_json.output)
+    assert data_mfx["instruments"] == {}
+    assert data_mfx["effects"] == {}
+    assert data_mfx["export"] == {}
+    assert set(data_mfx["midi_fx"]) == set(midi_fx_catalog())
+
+    res_mfx_text = runner.invoke(cli_app, ["catalog", "--kind", "midi_fx"])
+    assert res_mfx_text.exit_code == 0, res_mfx_text.output
+    assert "MIDI FX (9):" in res_mfx_text.output
+    assert "arpeggiator" in res_mfx_text.output
+    assert "Instruments (" not in res_mfx_text.output
+    assert "Effects (" not in res_mfx_text.output
+    assert "Export (" not in res_mfx_text.output
+
+    # --kind export in JSON and text modes
+    res_exp_json = runner.invoke(cli_app, ["catalog", "--kind", "export", "--json"])
+    assert res_exp_json.exit_code == 0, res_exp_json.output
+    data_exp = json.loads(res_exp_json.output)
+    assert data_exp["instruments"] == {}
+    assert data_exp["effects"] == {}
+    assert data_exp["midi_fx"] == {}
+    assert set(data_exp["export"]) == set(export_catalog())
+
+    res_exp_text = runner.invoke(cli_app, ["catalog", "--kind", "export", "--full"])
+    assert res_exp_text.exit_code == 0, res_exp_text.output
+    assert "Export (8):" in res_exp_text.output
+    assert "ExportFormat" in res_exp_text.output
+    assert "DitherMode" in res_exp_text.output
+    assert "Instruments (" not in res_exp_text.output
+    assert "Effects (" not in res_exp_text.output
+    assert "MIDI FX (" not in res_exp_text.output
+
+
+def test_instrument_registry_and_catalog_zero_drift() -> None:
+    registry = get_instrument_registry()
+    rc = registry.to_catalog()
+    ic = instrument_catalog()
+
+    assert set(rc) == set(ic)
+    assert rc == ic
+
+    entry_names = set(registry.list_entries())
+    for name in (
+        "SubtractiveSynth",
+        "FMSynth",
+        "DrawbarOrgan",
+        "GranularSynth",
+        "MultiZoneSampler",
+    ):
+        assert name in ic
+        assert name in entry_names
+
+    leaked_studio_helpers = {
+        "STUDIO_METHOD_ROLES",
+        "load_studio_instrument",
+        "studio_roles",
+    }
+    assert not (set(ic["StudioBundle"]["presets"]) & leaked_studio_helpers)
+
+    cap_keys = {"cc_events", "pitch_bends", "tuning", "param_automation", "timeline"}
+    assert set(ic["sms_synth"]["capabilities"]) == cap_keys
+    sms_params = {p["name"]: p for p in ic["sms_synth"]["render_parameters"]}
+    assert sms_params["gl_iters"]["range"] == [1, 256]
+    assert sms_params["gl_iters"]["unit"] == "iterations"
+    assert sms_params["harmonic_gain"]["unit"] == "linear"
+
+
+def test_sfx_presets_and_preset_parameters_exact_key_overlap() -> None:
+    ic = instrument_catalog()
+    sfx_presets = set(ic["SFX"]["presets"])
+    sfx_pp = set(ic["SFX"]["preset_parameters"])
+    assert sfx_presets == sfx_pp
+    assert len(sfx_presets) == len(SFX_PRESETS)
+
+    registry = get_instrument_registry()
+    for prefix, sample_name in (
+        ("faust_sfx", min(SFX_PRESETS)),
+        ("drum_kit", "kick"),
+        ("sfxr", "laser"),
+        ("foley", "water_drop"),
+    ):
+        resolved = registry.resolve_sfx(f"{prefix}:{sample_name}")
+        assert resolved is not None
+
+
+def test_pr96_instruments_and_fx_stages_bound_coverage() -> None:
+    ic = instrument_catalog()
+    ec = effect_catalog()
+
+    unbounded_instrument_params: dict[str, set[str]] = {
+        "SubtractiveSynth": {"mod_routes"},
+        "FMSynth": {"op1", "op2", "op3", "op4", "mod_routes"},
+        "DrawbarOrgan": set(),
+        "GranularSynth": {"source"},
+        "MultiZoneSampler": {"zones"},
+    }
+    for name, allowed_unbounded in unbounded_instrument_params.items():
+        actual_unbounded = {
+            p["name"]
+            for p in ic[name]["parameters"]
+            if p.get("range") is None and p.get("choices") is None
+        }
+        assert actual_unbounded == allowed_unbounded, (
+            f"{name} unexpected unbounded params: {actual_unbounded ^ allowed_unbounded}"
+        )
+
+    pr96_fx_stages: dict[str, set[str]] = {
+        "cabinet_ir": {"ir_path"},
+        "channel_utility": {
+            "dc_block",
+            "swap_lr",
+            "mono",
+            "invert_left",
+            "invert_right",
+        },
+        "clipper": set(),
+        "formant_shift": set(),
+        "frequency_split": {"chains", "weights", "mutes", "solos", "linear_phase"},
+        "guitar_amp": set(),
+        "haas_delay": set(),
+        "limiter": {"true_peak"},
+        "mid_side": {"mid_chain", "side_chain"},
+        "mid_side_eq": set(),
+        "multiband_comp": set(),
+        "multiband_compressor": {"crossover_hz", "bands", "bypass"},
+        "multiband_imager": {"linear_phase"},
+        "noise_gate": set(),
+        "parallel": {"chains", "weights"},
+        "pitch_correct": {"key", "scale"},
+        "rotary_speaker": set(),
+        "soft_clipper": set(),
+        "tape_delay": set(),
+        "tape_warmth": set(),
+        "ultrasonic_lowpass": set(),
+        "vibrato": set(),
+        "vocoder": set(),
+    }
+    for stage, allowed_unbounded in pr96_fx_stages.items():
+        assert FX_STAGE_REGISTRY[stage].param_ranges, (
+            f"FX_STAGE_REGISTRY[{stage!r}] has empty param_ranges"
+        )
+        actual_unbounded = {
+            p["name"]
+            for p in ec[stage]["parameters"]
+            if p.get("range") is None and p.get("choices") is None
+        }
+        assert actual_unbounded == allowed_unbounded, (
+            f"FX stage {stage} unexpected unbounded params: {actual_unbounded ^ allowed_unbounded}"
+        )
+
+
+def test_standalone_effects_parity_with_fx_stage_registry() -> None:
+    ec = effect_catalog()
+    standalone_keys = [k for k in ec if k.startswith("standalone:")]
+    assert len(standalone_keys) >= 24
+
+    for key in standalone_keys:
+        stage = key.split(":", 1)[1]
+        if stage not in ec:
+            continue
+        stage_bounded = {
+            p["name"]
+            for p in ec[stage]["parameters"]
+            if p.get("range") is not None or p.get("choices") is not None
+        }
+        standalone_params = {p["name"]: p for p in ec[key]["parameters"]}
+        for pname in stage_bounded & set(standalone_params):
+            p = standalone_params[pname]
+            assert p.get("range") is not None or p.get("choices") is not None, (
+                f"{key}.{pname} is missing bounds present on FX stage {stage}"
+            )
+
+
+def test_cli_catalog_effect_kinds_parity() -> None:
+    ec = effect_catalog()
+    ec_kinds = {entry["kind"] for entry in ec.values()}
+    assert set(CATALOG_EFFECT_KINDS) == ec_kinds
+    assert set(_CATALOG_EFFECT_KINDS) == ec_kinds
+    assert "studio_chain_builder" in _CATALOG_EFFECT_KINDS
+    assert "channel_chain_preset" in _CATALOG_EFFECT_KINDS
+
+    runner = CliRunner()
+    for kind in ("studio_chain_builder", "channel_chain_preset"):
+        res = runner.invoke(cli_app, ["catalog", "--kind", kind])
+        assert res.exit_code == 0, res.output
+        assert "Effects (" in res.output
