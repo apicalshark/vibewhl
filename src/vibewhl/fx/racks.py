@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import itertools
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import numpy as np
 from pedalboard import (
@@ -18,6 +18,7 @@ from scipy import signal
 from scipy.fft import next_fast_len
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import Param
 from vibewhl.fx._pedalboard import run_pedalboard
 from vibewhl.fx.routing import _smooth_band_mask
 
@@ -138,16 +139,49 @@ class FrequencySplitFX:
 
     def __init__(
         self,
-        crossovers: Sequence[float],
+        crossovers: Annotated[
+            Sequence[float],
+            Param(
+                min=_MIN_CROSSOVER_HZ,
+                max=_MAX_CROSSOVER_HZ,
+                unit="Hz",
+                description="Strictly ascending crossover frequencies inside (20, 20000) Hz",
+            ),
+        ],
         chains: Sequence[FXChain | Callable[[AudioBuffer], AudioBuffer] | None] | None = None,
         *,
-        weights: Sequence[float] | None = None,
-        mutes: Sequence[bool] | None = None,
-        solos: Sequence[bool] | None = None,
-        linear_phase: bool = False,
-        width_oct: float = 0.22,
-        enabled: bool = True,
-        mix: float = 1.0,
+        weights: Annotated[
+            Sequence[float] | None,
+            Param(description="Per-band linear output gain weights"),
+        ] = None,
+        mutes: Annotated[
+            Sequence[bool] | None,
+            Param(description="Per-band mute flags"),
+        ] = None,
+        solos: Annotated[
+            Sequence[bool] | None,
+            Param(description="Per-band solo flags"),
+        ] = None,
+        linear_phase: Annotated[
+            bool,
+            Param(description="Use zero-phase FFT crossover masks instead of LR4 IIR filters"),
+        ] = False,
+        width_oct: Annotated[
+            float,
+            Param(
+                min=0.0,
+                unit="octaves",
+                description="Linear-phase FFT crossover transition width in octaves (> 0)",
+            ),
+        ] = 0.22,
+        enabled: Annotated[
+            bool,
+            Param(description="Enable or bypass the frequency-split rack"),
+        ] = True,
+        mix: Annotated[
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix ratio"),
+        ] = 1.0,
     ) -> None:
         self.crossovers: list[float] = _validate_crossovers(crossovers)
         num_bands = len(self.crossovers) + 1
@@ -247,10 +281,22 @@ class MidSideFX:
         mid_chain: FXChain | Callable[[AudioBuffer], AudioBuffer] | None = None,
         side_chain: FXChain | Callable[[AudioBuffer], AudioBuffer] | None = None,
         *,
-        mid_gain_db: float = 0.0,
-        side_gain_db: float = 0.0,
-        enabled: bool = True,
-        mix: float = 1.0,
+        mid_gain_db: Annotated[
+            float,
+            Param(unit="dB", description="Mid channel output gain trim in dB"),
+        ] = 0.0,
+        side_gain_db: Annotated[
+            float,
+            Param(unit="dB", description="Side channel output gain trim in dB"),
+        ] = 0.0,
+        enabled: Annotated[
+            bool,
+            Param(description="Enable or bypass the Mid/Side rack"),
+        ] = True,
+        mix: Annotated[
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix ratio"),
+        ] = 1.0,
     ) -> None:
         self.mid_chain: Any = mid_chain
         self.side_chain: Any = side_chain

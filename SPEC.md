@@ -54,7 +54,7 @@ vibewhl/
 │   │   ├── timeline.py             # BPM, bars/beats <-> exact sample index conversion, NoteEvent structures
 │   │   ├── pattern.py              # Reusable `Pattern` note/CC/pitch-bend containers and pure value transforms
 │   │   ├── playlist.py             # Hybrid `Playlist`, `PatternClip`/`AudioClip`, `Section` lane, and `ChordLane`
-│   │   ├── catalog.py              # `instrument_catalog()` (20 instruments) & `effect_catalog()` (110 FX stages)
+│   │   ├── catalog.py              # `instrument_catalog()` (20 instruments) & `effect_catalog()` (119 FX stages)
 │   │   ├── analysis.py             # Deterministic `AudioAnalyzer` / `analyze_audio()` metering for `vibewhl analyze`
 │   │   └── session.py              # Session, Track, Bus orchestration, `Session.inspect_text()` -> Render Bundle
 │   ├── instruments/

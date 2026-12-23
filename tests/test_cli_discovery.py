@@ -8,7 +8,12 @@ from pathlib import Path
 from typer.testing import CliRunner
 
 from vibewhl.cli import app
-from vibewhl.core.catalog import effect_catalog, instrument_catalog
+from vibewhl.core.catalog import (
+    effect_catalog,
+    export_catalog,
+    instrument_catalog,
+    midi_fx_catalog,
+)
 
 _PEDALBOARD_EFFECTS = (
     "highpass",
@@ -58,15 +63,19 @@ def test_cli_catalog_json() -> None:
     res = runner.invoke(app, ["catalog", "--json"])
     assert res.exit_code == 0, res.output
     data = json.loads(res.output)
-    assert set(data.keys()) == {"instruments", "effects"}
+    assert set(data.keys()) == {"instruments", "effects", "midi_fx", "export"}
     assert data["instruments"] == json.loads(json.dumps(instrument_catalog()))
     assert data["effects"] == json.loads(json.dumps(effect_catalog()))
+    assert data["midi_fx"] == json.loads(json.dumps(midi_fx_catalog()))
+    assert data["export"] == json.loads(json.dumps(export_catalog()))
 
     res_q = runner.invoke(app, ["catalog", "reverb", "--json"])
     assert res_q.exit_code == 0, res_q.output
     data_q = json.loads(res_q.output)
     assert data_q["instruments"] == json.loads(json.dumps(instrument_catalog("reverb")))
     assert data_q["effects"] == json.loads(json.dumps(effect_catalog("reverb")))
+    assert data_q["midi_fx"] == json.loads(json.dumps(midi_fx_catalog("reverb")))
+    assert data_q["export"] == json.loads(json.dumps(export_catalog("reverb")))
 
 
 def test_cli_sounds_query_filters_all_families() -> None:

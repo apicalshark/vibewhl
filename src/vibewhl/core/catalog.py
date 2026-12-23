@@ -1,4 +1,4 @@
-"""Agent-facing discovery catalogs: `instrument_catalog()` / `effect_catalog()`.
+"""Agent-facing discovery catalogs: `instrument_catalog()`, `effect_catalog()`, `midi_fx_catalog()`, `export_catalog()`.
 
 Read-only introspection (ADR 0008): structured metadata derived from the live
 registries, ``typing.Annotated[..., Param(...)]`` Python signatures, and static
@@ -13,7 +13,8 @@ import inspect
 import re
 import types
 from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, is_dataclass
+from enum import Enum
 from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
 
 _LITERAL_RE = re.compile(r"Literal\[(.+)\]")
@@ -104,6 +105,8 @@ def _extract_literal_choices(tp: Any) -> list[Any] | None:
 
 def _resolve_hints(fn: Any, sig: inspect.Signature) -> dict[str, Any]:
     unwrapped = inspect.unwrap(fn)
+    if inspect.isclass(unwrapped) and not is_dataclass(unwrapped):
+        unwrapped = inspect.unwrap(unwrapped.__init__)
     target = unwrapped
     with contextlib.suppress(NameError, TypeError, AttributeError, ValueError):
         return get_type_hints(target, include_extras=True)
@@ -171,6 +174,8 @@ def _param_meta(fn: Any) -> list[dict[str, Any]]:
         default: Any = None if required else param.default
         if type(default).__name__ == "_UnsetType":
             default = None
+        elif isinstance(default, Enum):
+            default = default.value
         elif callable(default) and not isinstance(default, (str, int, float, bool, type(None))):
             default = f"<{getattr(default, '__name__', type(default).__name__)}>"
         elif isinstance(default, tuple):
@@ -216,6 +221,7 @@ def _matches(entry: dict[str, Any], query: str) -> bool:
     hay = " ".join(
         [
             str(entry.get("name", "")),
+            " ".join(str(a) for a in entry.get("aliases", [])),
             " ".join(str(t) for t in entry.get("tags", [])),
             " ".join(preset_tag_tokens),
             " ".join(str(p) for p in entry.get("presets", [])),
@@ -704,7 +710,7 @@ def _stage_param_meta(fn: Any, desc: Any) -> list[dict[str, Any]]:
         pname = item["name"]
         if pname in ("enabled", "stage_mix"):
             continue
-        if pname == "mix" and not desc.has_internal_mix and desc.name != "parallel":
+        if pname == "mix" and not desc.has_internal_mix and desc.name not in ("parallel", "frequency_split", "mid_side"):
             continue
         if pname in desc.param_ranges:
             item["range"] = list(desc.param_ranges[pname])
@@ -727,7 +733,19 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
         vibrato,
         windowed_fx,
     )
-    from vibewhl.fx.master import MASTER_LOOKS, MasterLook, master_bus
+    from vibewhl.fx.master import (
+        MASTER_LOOKS,
+        MasterLook,
+        apply_3band_mbc,
+        apply_soft_clipper,
+        apply_tape_warmth,
+        apply_ultrasonic_lowpass,
+        build_master_chain,
+        build_master_look_chain,
+        master_bus,
+        measure_true_peak_dbtp,
+    )
+    from vibewhl.fx.racks import FrequencySplitFX, MidSideFX
     from vibewhl.fx.reverb import (
         convolve_reverb,
         generate_ir,
@@ -802,6 +820,15 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
         ("ducked_dark_echo", "delay", ducked_dark_echo, []),
         ("future_bass_wobble", "filter", future_bass_wobble, []),
         ("windowed_fx", "utility", windowed_fx, []),
+        ("FrequencySplitFX", "routing", FrequencySplitFX, []),
+        ("MidSideFX", "routing", MidSideFX, []),
+        ("build_master_chain", "mastering", build_master_chain, sorted(MASTER_LOOKS)),
+        ("build_master_look_chain", "mastering", build_master_look_chain, sorted(MASTER_LOOKS)),
+        ("apply_3band_mbc", "mastering", apply_3band_mbc, []),
+        ("apply_soft_clipper", "mastering", apply_soft_clipper, []),
+        ("apply_tape_warmth", "mastering", apply_tape_warmth, []),
+        ("apply_ultrasonic_lowpass", "mastering", apply_ultrasonic_lowpass, []),
+        ("measure_true_peak_dbtp", "mastering", measure_true_peak_dbtp, []),
     ]
     for name, category, fn, presets in extras:
         doc = (inspect.getdoc(fn) or "").splitlines()
@@ -856,6 +883,222 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
         "render_parameters": [],
         "description": "Named mastering looks for Session.render(master_look=...).",
     }
+    if query:
+        entries = {k: v for k, v in entries.items() if _matches(v, query)}
+    return entries
+
+
+def midi_fx_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
+    """Return structured metadata for every built-in fluent ``MidiFXChain`` stage builder."""
+    from vibewhl.core.midi_fx import ArpMode, MidiFXChain, QuantizeDirection
+    from vibewhl.theory.harmony import CHORD_INTERVALS
+
+    arp_modes = list(get_args(ArpMode))
+    quantize_directions = list(get_args(QuantizeDirection))
+    chord_qualities = sorted(CHORD_INTERVALS)
+
+    specs: tuple[tuple[str, str, list[str], list[str], list[str]], ...] = (
+        ("arpeggiator", "rhythm", ["midi", "midi_fx", "arpeggiator", "arp", "rhythm"], ["arp"], arp_modes),
+        ("chord_generator", "harmony", ["midi", "midi_fx", "chord", "harmony"], ["chord"], chord_qualities),
+        (
+            "scale_quantizer",
+            "pitch",
+            ["midi", "midi_fx", "scale", "quantize", "pitch"],
+            ["scale"],
+            quantize_directions,
+        ),
+        ("velocity_processor", "dynamics", ["midi", "midi_fx", "velocity", "dynamics"], ["velocity"], []),
+        ("note_length", "timing", ["midi", "midi_fx", "duration", "length", "timing"], [], []),
+        (
+            "random_probability",
+            "generative",
+            ["midi", "midi_fx", "probability", "random", "generative"],
+            ["probability"],
+            [],
+        ),
+        ("humanizer", "groove", ["midi", "midi_fx", "humanize", "timing", "groove"], ["humanize"], []),
+        ("note_chop", "rhythm", ["midi", "midi_fx", "chop", "slice", "rhythm"], ["chop"], []),
+        ("note_flam", "articulation", ["midi", "midi_fx", "flam", "grace", "articulation"], ["flam"], []),
+    )
+
+    entries: dict[str, dict[str, Any]] = {}
+    for name, category, tags, aliases, presets in specs:
+        fn = getattr(MidiFXChain, name)
+        doc = (inspect.getdoc(fn) or "").splitlines()
+        entries[name] = {
+            "name": name,
+            "kind": "midi_fx_stage",
+            "category": category,
+            "tags": list(tags),
+            "aliases": list(aliases),
+            "presets": list(presets),
+            "parameters": _param_meta(fn),
+            "description": doc[0] if doc else "",
+        }
+
+    if query:
+        entries = {k: v for k, v in entries.items() if _matches(v, query)}
+    return entries
+
+
+def export_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
+    """Return structured metadata for audio export formats, configs, metadata tags, and dithering."""
+    from vibewhl.core.dither import (
+        _FLOAT_SUBTYPES,
+        _SUBTYPE_BIT_DEPTHS,
+        DitherMode,
+        apply_dither,
+        dither_for_subtype,
+    )
+    from vibewhl.core.export import (
+        _EXTENSION_TO_FORMAT,
+        _LOSSLESS_FORMATS,
+        _LOSSY_FORMATS,
+        _MAX_SAMPLE_RATE,
+        _METADATA_KEYS,
+        _MIN_SAMPLE_RATE,
+        _MP3_VALID_CBR_KBPS,
+        _MP3_VALID_SAMPLE_RATES,
+        _OGG_VALID_KBPS,
+        _PEDALBOARD_NAMED_QUALITIES,
+        ExportConfig,
+        ExportFormat,
+        ExportMetadata,
+        export_buffer,
+        read_audio_metadata,
+    )
+
+    format_values = [fmt.value for fmt in ExportFormat]
+    dither_modes = list(get_args(DitherMode))
+    metadata_keys = sorted(_METADATA_KEYS)
+
+    format_specs: dict[str, dict[str, Any]] = {}
+    for fmt in ExportFormat:
+        val = fmt.value
+        is_lossless = val in _LOSSLESS_FORMATS
+        is_lossy = val in _LOSSY_FORMATS
+        extensions = sorted(ext for ext, mapped in _EXTENSION_TO_FORMAT.items() if mapped == val)
+        if val in ("wav", "aiff"):
+            pcm_subtypes = ["PCM_16", "PCM_24", "FLOAT"]
+        elif val == "flac":
+            pcm_subtypes = ["PCM_16", "PCM_24"]
+        else:
+            pcm_subtypes = []
+
+        valid_sample_rates: list[int] | None = sorted(_MP3_VALID_SAMPLE_RATES) if val == "mp3" else None
+        if val == "mp3":
+            valid_bitrates: list[int] | None = sorted(_MP3_VALID_CBR_KBPS)
+            named_qualities: list[str] | None = sorted(_PEDALBOARD_NAMED_QUALITIES)
+            default_quality: str | None = "320 kbps"
+        elif val == "ogg":
+            valid_bitrates = sorted(_OGG_VALID_KBPS)
+            named_qualities = sorted(_PEDALBOARD_NAMED_QUALITIES)
+            default_quality = "192 kbps"
+        elif val == "m4a":
+            valid_bitrates = None
+            named_qualities = None
+            default_quality = "320k"
+        else:
+            valid_bitrates = None
+            named_qualities = None
+            default_quality = None
+
+        format_specs[val] = {
+            "lossless": is_lossless,
+            "lossy": is_lossy,
+            "extensions": extensions,
+            "sample_rate_range": [_MIN_SAMPLE_RATE, _MAX_SAMPLE_RATE],
+            "valid_sample_rates": valid_sample_rates,
+            "supported_pcm_subtypes": pcm_subtypes,
+            "default_pcm_subtype": "PCM_24" if is_lossless else None,
+            "valid_bitrates_kbps": valid_bitrates,
+            "named_qualities": named_qualities,
+            "default_quality": default_quality,
+        }
+
+    def _first_doc(obj: Any) -> str:
+        lines = (inspect.getdoc(obj) or "").splitlines()
+        return lines[0] if lines else ""
+
+    entries: dict[str, dict[str, Any]] = {
+        "ExportFormat": {
+            "name": "ExportFormat",
+            "kind": "export_format",
+            "category": "format",
+            "tags": ["export", "format", "lossless", "lossy", *format_values],
+            "presets": format_values,
+            "formats": format_specs,
+            "parameters": [],
+            "description": "Supported audio export container formats (WAV, FLAC, MP3, OGG, AIFF, M4A).",
+        },
+        "ExportConfig": {
+            "name": "ExportConfig",
+            "kind": "export_config",
+            "category": "config",
+            "tags": ["export", "config", "sample-rate", "bit-depth", "dither"],
+            "presets": format_values,
+            "parameters": _param_meta(ExportConfig),
+            "description": _first_doc(ExportConfig),
+        },
+        "ExportMetadata": {
+            "name": "ExportMetadata",
+            "kind": "export_metadata",
+            "category": "metadata",
+            "tags": ["export", "metadata", "tags", "id3", "vorbis"],
+            "presets": metadata_keys,
+            "allowed_keys": metadata_keys,
+            "parameters": _param_meta(ExportMetadata),
+            "description": _first_doc(ExportMetadata),
+        },
+        "export_buffer": {
+            "name": "export_buffer",
+            "kind": "export_function",
+            "category": "export",
+            "tags": ["export", "audio", "write", *format_values],
+            "presets": format_values,
+            "parameters": _param_meta(export_buffer),
+            "description": _first_doc(export_buffer),
+        },
+        "read_audio_metadata": {
+            "name": "read_audio_metadata",
+            "kind": "export_function",
+            "category": "metadata",
+            "tags": ["export", "metadata", "read", "tags"],
+            "presets": metadata_keys,
+            "parameters": _param_meta(read_audio_metadata),
+            "description": _first_doc(read_audio_metadata),
+        },
+        "DitherMode": {
+            "name": "DitherMode",
+            "kind": "dither_mode",
+            "category": "dither",
+            "tags": ["dither", "tpdf", "noise-shaping", "quantization", "pcm"],
+            "presets": dither_modes,
+            "supported_pcm_subtypes": dict(sorted(_SUBTYPE_BIT_DEPTHS.items())),
+            "float_subtypes": sorted(_FLOAT_SUBTYPES),
+            "parameters": [],
+            "description": "Supported dithering modes (none, auto, tpdf, noise_shaped) and PCM subtype bit depths.",
+        },
+        "apply_dither": {
+            "name": "apply_dither",
+            "kind": "dither_function",
+            "category": "dither",
+            "tags": ["dither", "tpdf", "noise-shaping", "quantization"],
+            "presets": dither_modes,
+            "parameters": _param_meta(apply_dither),
+            "description": _first_doc(apply_dither),
+        },
+        "dither_for_subtype": {
+            "name": "dither_for_subtype",
+            "kind": "dither_function",
+            "category": "dither",
+            "tags": ["dither", "subtype", "pcm", "quantization"],
+            "presets": sorted(_SUBTYPE_BIT_DEPTHS),
+            "parameters": _param_meta(dither_for_subtype),
+            "description": _first_doc(dither_for_subtype),
+        },
+    }
+
     if query:
         entries = {k: v for k, v in entries.items() if _matches(v, query)}
     return entries

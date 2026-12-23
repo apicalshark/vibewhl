@@ -23,7 +23,9 @@ if TYPE_CHECKING:
     from vibewhl.core.catalog import (
         Param,
         effect_catalog,
+        export_catalog,
         instrument_catalog,
+        midi_fx_catalog,
         parse_faust_hsliders,
     )
     from vibewhl.core.dawproject import (
@@ -136,7 +138,9 @@ _LAZY_IMPORTS: dict[str, str] = {
     'AudioBuffer': 'vibewhl.core.buffer',
     'Param': 'vibewhl.core.catalog',
     'effect_catalog': 'vibewhl.core.catalog',
+    'export_catalog': 'vibewhl.core.catalog',
     'instrument_catalog': 'vibewhl.core.catalog',
+    'midi_fx_catalog': 'vibewhl.core.catalog',
     'parse_faust_hsliders': 'vibewhl.core.catalog',
     'export_dawproject': 'vibewhl.core.dawproject',
     'import_dawproject': 'vibewhl.core.dawproject',
@@ -282,10 +286,12 @@ __all__ = [
     'default_accent_grouping',
     'effect_catalog',
     'evaluate_modulator',
+    'export_catalog',
     'export_dawproject',
     'get_instrument_registry',
     'import_dawproject',
     'instrument_catalog',
+    'midi_fx_catalog',
     'mrstft_mel_loss',
     'note_value_to_beats',
     'parse_faust_hsliders',
