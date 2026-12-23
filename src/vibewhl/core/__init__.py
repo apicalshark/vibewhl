@@ -22,6 +22,7 @@ from vibewhl.core.meter import (
     PolymeterOverlay,
     default_accent_grouping,
 )
+from vibewhl.core.midi_fx import MidiFXChain, MidiFXStage
 from vibewhl.core.modulation import (
     LFO,
     ADSRModulator,
@@ -111,6 +112,8 @@ __all__ = [
     "MeterChange",
     "MeterChangeInput",
     "MeterMap",
+    "MidiFXChain",
+    "MidiFXStage",
     "ModulationRoute",
     "MultiResSMSModel",
     "NoteEvent",

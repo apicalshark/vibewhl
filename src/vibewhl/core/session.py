@@ -47,6 +47,7 @@ from vibewhl.core.buffer import (
     validate_m4a_export,
 )
 from vibewhl.core.meter import MeterMap
+from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.midi_io import KeySignatureEvent, ProgramChangeEvent
 from vibewhl.core.midi_io import export_midi as _export_midi_file
 from vibewhl.core.modulation import MacroRouteDisabledError, evaluate_modulator
@@ -256,6 +257,7 @@ class Track:
     clips: list[Clip] = field(default_factory=list)
     follow_chords: bool = False
     fader_db: float = 0.0
+    midi_fx: MidiFXChain | None = None
 
 
 @dataclass
@@ -355,6 +357,7 @@ class Session:
         phase_invert: bool = False,
         offset_beats: float = 0.0,
         fx: FXChain | None = None,
+        midi_fx: MidiFXChain | None = None,
         bus: str = "master",
         sends: SendsSpec = None,
         volume_automation: AutomationLane | None = None,
@@ -431,6 +434,7 @@ class Session:
             clips=clip_list,
             follow_chords=follow_chords,
             fader_db=fader_db,
+            midi_fx=midi_fx,
         )
         self.tracks[name] = track
         # Register clips on the Session playlist too (render/inspect merge both
@@ -479,6 +483,7 @@ class Session:
         follow_chords: bool = False,
         mute: bool = False,
         seed: int = 0,
+        midi_fx: MidiFXChain | None = None,
     ) -> list[PatternClip]:
         """Place a single-track or multi-track Pattern onto one or more Session Tracks."""
         if pattern.tracks:
@@ -510,6 +515,7 @@ class Session:
                 mute=mute,
                 seed=seed,
                 track_lane=lane_name if pattern.tracks else None,
+                midi_fx=midi_fx,
             )
             self.add_clip(target_track, clip)
             placed.append(clip)
@@ -594,6 +600,14 @@ class Session:
                 pitch_bends.extend(bends)
             if notes:
                 notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+                if track.midi_fx is not None:
+                    notes, cc_events, pitch_bends = track.midi_fx.process(
+                        notes,
+                        cc_events,
+                        pitch_bends,
+                    )
+                    notes = [e for e in notes if float(e.start_beat) < total_beats]
+            if notes:
                 synth_automation: dict[str, Any] = {}
                 if param_curves:
                     for (kind, owner, category, extra), arr in param_curves.items():
@@ -1859,7 +1873,7 @@ class Session:
         return sends
 
     @staticmethod
-    def _fx_stage_names(chain: FXChain | None) -> list[str]:
+    def _fx_stage_names(chain: FXChain | MidiFXChain | None) -> list[str]:
         if chain is None:
             return []
         names: list[str] = []
@@ -1928,6 +1942,7 @@ class Session:
                 "offset_samples": t.offset_samples,
                 "phase_invert": t.phase_invert,
                 "fx_stages": self._fx_stage_names(t.fx),
+                "midi_fx_stages": self._fx_stage_names(t.midi_fx),
                 "instrument": type(t.instrument).__name__
                 if t.instrument is not None
                 else None,

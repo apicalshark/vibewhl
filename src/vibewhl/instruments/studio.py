@@ -24,6 +24,7 @@ from vibewhl.assets import (
     get_assets_dir,
 )
 from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.midi_fx import humanize_notes
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.fx.chain import FXChain
 from vibewhl.instruments.sfz import SFZInstrument
@@ -32,29 +33,6 @@ from vibewhl.instruments.soundfont import SoundFont
 
 def _remap_channel(notes: Sequence[NoteEvent], channel: int) -> list[NoteEvent]:
     return [n.model_copy(update={"channel": channel}) for n in notes]
-
-
-def _humanize_notes(
-    notes: Sequence[NoteEvent],
-    *,
-    seed: int = 101,
-    timing_jitter_beats: float = 0.012,
-    vel_jitter: int = 5,
-) -> list[NoteEvent]:
-    rng = np.random.default_rng(seed)
-    out: list[NoteEvent] = []
-    for n in notes:
-        dt = float(rng.uniform(-timing_jitter_beats, timing_jitter_beats))
-        dv = int(rng.integers(-vel_jitter, vel_jitter + 1))
-        out.append(
-            n.model_copy(
-                update={
-                    "start_beat": max(0.0, n.start_beat + dt),
-                    "velocity": int(np.clip(n.velocity + dv, 1, 127)),
-                }
-            )
-        )
-    return out
 
 
 class StudioBundle:
@@ -489,7 +467,7 @@ class StudioBundle:
             .compressor(threshold_db=-15.0, ratio=3.0, attack_ms=6.0, release_ms=75.0)
         )
         take_l = self._render_prog(
-            _humanize_notes(notes, seed=101, timing_jitter_beats=0.012),
+            humanize_notes(notes, seed=101, timing_beats=0.012, velocity_range=5),
             program=30,
             timeline=timeline,
             duration_seconds=duration_seconds,
@@ -497,7 +475,7 @@ class StudioBundle:
             fx=cab_fx,
         )
         take_r = self._render_prog(
-            _humanize_notes(notes, seed=202, timing_jitter_beats=0.012),
+            humanize_notes(notes, seed=202, timing_beats=0.012, velocity_range=5),
             program=29,
             timeline=timeline,
             duration_seconds=duration_seconds,
