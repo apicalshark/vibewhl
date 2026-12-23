@@ -9,9 +9,9 @@ import shutil
 import sys
 import zipfile
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
-from typing import Annotated, Literal, ParamSpec, TypeVar
+from typing import Annotated, Any, Literal, ParamSpec, TypeVar
 
 import typer
 
@@ -40,6 +40,35 @@ app = typer.Typer(
     no_args_is_help=True,
     pretty_exceptions_enable=False,
 )
+
+_CATALOG_EFFECT_KINDS = ("fx_chain_stage", "standalone", "mastering_preset")
+_CATALOG_VALID_KINDS = ("all", "instrument", "instruments", "effect", "effects", *_CATALOG_EFFECT_KINDS)
+
+
+def _json_default(obj: Any) -> Any:
+    if isinstance(obj, Path):
+        return str(obj)
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return asdict(obj)
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
+def _emit_json(payload: Any) -> None:
+    typer.echo(json.dumps(payload, indent=2, default=_json_default))
+
+
+def _format_param(param: dict[str, Any]) -> str:
+    name = str(param.get("name", "?"))
+    ann = param.get("annotation")
+    sig = f"{name}: {ann}" if ann else name
+    if param.get("required"):
+        sig += " (required)"
+    else:
+        sig += f" = {param.get('default')!r}"
+    choices = param.get("choices")
+    if choices:
+        sig += f" [choices: {', '.join(str(c) for c in choices)}]"
+    return sig
 
 
 @app.callback()
@@ -318,7 +347,7 @@ def doctor(
             "ok": not has_required_failure,
             "checks": [check.to_dict() for check in checks],
         }
-        typer.echo(json.dumps(payload, indent=2))
+        _emit_json(payload)
     else:
         for check in checks:
             tag = f"[{check.status.upper()}]"
@@ -333,21 +362,58 @@ def doctor(
 @app.command("fetch-assets")
 @_cli_error_boundary
 def fetch_assets(
-    soundfont: Annotated[str | None, typer.Option(help="Named SF2 SoundFont from registry.")] = _DEFAULT_SOUNDFONT,
+    soundfont: Annotated[
+        str | None,
+        typer.Option(help="Named SF2 SoundFont from registry (defaults to generaluser-gs when neither --sfz nor --ir is given)."),
+    ] = None,
     sfz: Annotated[str | None, typer.Option(help="Named SFZ bank (sso, vsco2-ce, salamander-piano).")] = None,
+    ir: Annotated[str | None, typer.Option(help="Named OpenAIR convolution IR (e.g. openair-york-minster).")] = None,
     directory: Annotated[Path | None, typer.Option("--dir", help="Target soundbanks directory (default: ./soundbanks or VIBEWHL_ASSETS_DIR).")] = None,
     force: Annotated[bool, typer.Option(help="Force re-download even if already present.")] = False,
+    json_out: Annotated[bool, typer.Option("--json", help="Print JSON output instead of text.")] = False,
 ) -> None:
-    """Download curated SF2 SoundFont and/or SFZ soundbanks into a local soundbanks directory."""
-    from vibewhl.assets import ensure_sfz_bank, ensure_soundfont
+    """Download curated SF2 SoundFont, SFZ soundbanks, and/or OpenAIR IRs into a local soundbanks directory."""
+    from vibewhl.assets import DEFAULT_SOUNDFONT, ensure_ir, ensure_sfz_bank, ensure_soundfont
+
+    if soundfont is None and sfz is None and ir is None:
+        soundfont = DEFAULT_SOUNDFONT
+
+    result: dict[str, Any] = {}
+    text_lines: list[str] = []
 
     if sfz:
         bank_dir = ensure_sfz_bank(sfz, cache_dir=directory, force=force)
-        n_sfz = len(list(bank_dir.rglob("*.sfz")))
-        typer.echo(f"Ready SFZ bank '{sfz}': {bank_dir} ({n_sfz} .sfz patches)")
+        n_sfz = len(list(bank_dir.rglob("*.sfz"))) if bank_dir.exists() else 0
+        result["sfz"] = {
+            "name": sfz,
+            "path": str(bank_dir),
+            "sfz_patch_count": n_sfz,
+        }
+        text_lines.append(f"Ready SFZ bank '{sfz}': {bank_dir} ({n_sfz} .sfz patches)")
+    if ir:
+        ir_path = ensure_ir(ir, cache_dir=directory, force=force)
+        ir_size = ir_path.stat().st_size if ir_path.exists() else 0
+        result["ir"] = {
+            "name": ir,
+            "path": str(ir_path),
+            "size_bytes": ir_size,
+        }
+        text_lines.append(f"Ready IR '{ir}': {ir_path} ({ir_size / 1e6:.2f} MB)")
     if soundfont:
         path = ensure_soundfont(soundfont, cache_dir=directory, force=force)
-        typer.echo(f"Ready SF2 '{soundfont}': {path} ({path.stat().st_size / 1e6:.2f} MB)")
+        sf_size = path.stat().st_size if path.exists() else 0
+        result["soundfont"] = {
+            "name": soundfont,
+            "path": str(path),
+            "size_bytes": sf_size,
+        }
+        text_lines.append(f"Ready SF2 '{soundfont}': {path} ({sf_size / 1e6:.2f} MB)")
+
+    if json_out:
+        _emit_json(result)
+        return
+    for line in text_lines:
+        typer.echo(line)
 
 
 _VALID_BANK_KINDS: tuple[str, ...] = ("starter-sfz", "sf2", "sfz", "ir")
@@ -361,9 +427,9 @@ def banks(
     kind: Annotated[str | None, typer.Option(help="Filter by bank kind (starter-sfz, sf2, sfz, ir).")] = None,
     query: Annotated[str | None, typer.Option(help="Filter soundbanks by substring.")] = None,
     ready_only: Annotated[bool, typer.Option("--ready-only", help="Show only ready/cached soundbanks.")] = False,
-    json_out: Annotated[bool, typer.Option("--json", help="Print JSON instead of summary text.")] = False,
+    json_out: Annotated[bool, typer.Option("--json", help="Print JSON output instead of text.")] = False,
 ) -> None:
-    """List bundled starter SFZ patches and registered downloadable SF2/SFZ soundbanks."""
+    """List bundled starter SFZ patches and registered downloadable SF2/SFZ/IR soundbanks."""
     from vibewhl.assets import list_soundbanks
 
     kind_norm: str | None = None
@@ -378,7 +444,7 @@ def banks(
 
     q = query.strip().lower() if query and query.strip() else None
     all_banks = list_soundbanks(cache_dir=directory)
-    filtered: dict[str, dict[str, str | bool]] = {}
+    filtered: dict[str, dict[str, Any]] = {}
     for key, info in all_banks.items():
         if kind_norm is not None and key.split(":", 1)[0] != kind_norm:
             continue
@@ -391,7 +457,7 @@ def banks(
         filtered[key] = info
 
     if json_out:
-        typer.echo(json.dumps(filtered, indent=2))
+        _emit_json(filtered)
         return
 
     if not filtered:
@@ -405,10 +471,15 @@ def banks(
 
 @app.command()
 @_cli_error_boundary
-def genres() -> None:
+def genres(
+    json_out: Annotated[bool, typer.Option("--json", help="Print JSON output instead of text.")] = False,
+) -> None:
     """List curated music-genre soundbank & production palettes."""
     from vibewhl.instruments.genres import GENRE_PALETTES
 
+    if json_out:
+        _emit_json({name: asdict(g) for name, g in GENRE_PALETTES.items()})
+        return
     for name, g in GENRE_PALETTES.items():
         typer.echo(f"{name:15s} | SFZ: {', '.join(g.sfz_banks)} | Synths: {', '.join(g.synths) or 'none'}")
         typer.echo(f"{'':15s} | Target: {g.target_lufs} LUFS, Groove: {g.default_groove} — {g.description}")
@@ -420,12 +491,23 @@ def fetch_genre(
     genre: Annotated[str, typer.Argument(help="Genre palette name (e.g. orchestral, rock, jazz_lofi, acoustic_folk, electronic, hiphop_rnb).")],
     directory: Annotated[Path | None, typer.Option("--dir", help="Target soundbanks directory (default: ./soundbanks or VIBEWHL_ASSETS_DIR).")] = None,
     force: Annotated[bool, typer.Option(help="Force re-download even if already present.")] = False,
+    json_out: Annotated[bool, typer.Option("--json", help="Print JSON output instead of text.")] = False,
 ) -> None:
     """Download all curated SFZ soundbanks for a music genre into the local soundbanks directory."""
     from vibewhl.instruments.genres import ensure_genre_banks, get_genre_palette
 
     pal = get_genre_palette(genre)
     paths = ensure_genre_banks(genre, cache_dir=directory, force=force)
+
+    if json_out:
+        _emit_json(
+            {
+                "genre": pal.name,
+                "palette": asdict(pal),
+                "banks": {bank_name: str(p) for bank_name, p in paths.items()},
+            }
+        )
+        return
     typer.echo(f"Ready genre '{pal.name}' ({len(paths)} SFZ banks):")
     for bank_name, p in paths.items():
         typer.echo(f"  - {bank_name}: {p}")
@@ -442,7 +524,8 @@ def sounds(
         ),
     ] = None,
     limit: Annotated[int, typer.Option(min=1, max=200, help="Maximum Sample matches to print.")] = 25,
-    json_out: Annotated[bool, typer.Option("--json", help="Print JSON instead of summary text.")] = False,
+    offset: Annotated[int, typer.Option(min=0, help="Number of matching samples to skip.")] = 0,
+    json_out: Annotated[bool, typer.Option("--json", help="Print JSON output instead of text.")] = False,
 ) -> None:
     """Browse bundled samples/DrumSynth patches, vibewhl kits, synths, and wavetables."""
     from vibewhl.instruments.drum_kit import DRUM_PRESETS
@@ -453,6 +536,7 @@ def sounds(
         list_wavetables,
     )
 
+<<<<<<< HEAD
     cats = list_sample_categories()
     valid_categories = [*_SOUND_FAMILY_CATEGORIES, *cats.keys()]
     cat_norm: str | None = None
@@ -468,6 +552,38 @@ def sounds(
     q = query.strip().lower() if query and query.strip() else None
 
     if q is None and cat_norm is None and not json_out:
+=======
+    if json_out:
+        matches = list_samples(category=category, query=query)
+        total = len(matches)
+        page = matches[offset : offset + limit]
+        payload: dict[str, Any] = {
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "has_more": (offset + len(page)) < total,
+            "items": [
+                {
+                    "id": entry.id,
+                    "name": entry.name,
+                    "category": entry.category,
+                    "kind": entry.kind,
+                    "tags": list(entry.tags),
+                }
+                for entry in page
+            ],
+        }
+        if not query and not category:
+            payload["synths"] = sorted(SYNTH_PRESETS)
+            payload["drum_kits"] = sorted(DRUM_PRESETS)
+            payload["wavetables"] = list_wavetables()
+            payload["categories"] = list_sample_categories()
+        _emit_json(payload)
+        return
+
+    if not query and not category and offset == 0:
+        cats = list_sample_categories()
+>>>>>>> pr/49
         total_bundled = sum(cats.values())
         typer.echo(f"Synths ({len(SYNTH_PRESETS)}): {', '.join(sorted(SYNTH_PRESETS))}")
         typer.echo(f"vibewhl Procedural Kits ({len(DRUM_PRESETS)}): {', '.join(sorted(DRUM_PRESETS))}")
@@ -477,6 +593,7 @@ def sounds(
             typer.echo(f"  - {cat:16s} {cnt:4d}")
         return
 
+<<<<<<< HEAD
     include_synths = cat_norm in (None, "synths")
     include_kits = cat_norm in (None, "kits")
     include_wavetables = cat_norm in (None, "wavetables")
@@ -536,39 +653,83 @@ def sounds(
         typer.echo(f"Sample matches ({len(matches)} total, showing up to {limit}):")
         for entry in matches[:limit]:
             typer.echo(f"  [{entry.kind:9s}] {entry.id}")
+=======
+    matches = list_samples(category=category, query=query)
+    page = matches[offset : offset + limit]
+    if offset == 0:
+        typer.echo(f"Sample matches ({len(matches)} total, showing up to {limit}):")
+    else:
+        typer.echo(f"Sample matches ({len(matches)} total, offset {offset}, showing {len(page)}):")
+    for entry in page:
+        typer.echo(f"  [{entry.kind:9s}] {entry.id}")
+>>>>>>> pr/49
 
 
 @app.command()
 @_cli_error_boundary
 def catalog(
     query: Annotated[str | None, typer.Argument(help="Filter by substring (name, tag, or preset).")] = None,
-    json_out: Annotated[bool, typer.Option("--json", help="Print JSON catalog instead of summary text.")] = False,
+    full: Annotated[bool, typer.Option("--full", help="Show untruncated presets and full parameter details in text mode.")] = False,
+    kind: Annotated[
+        str | None,
+        typer.Option("--kind", help="Filter by kind (all, instruments, effects, fx_chain_stage, standalone, mastering_preset)."),
+    ] = None,
+    json_out: Annotated[bool, typer.Option("--json", help="Print full structured JSON catalog instead of text.")] = False,
 ) -> None:
     """List built-in instrument engines and FXChain stages with parameters and presets."""
     from vibewhl.core.catalog import effect_catalog, instrument_catalog
 
-    instruments = instrument_catalog(query)
-    effects = effect_catalog(query)
+    kind_norm = kind.strip().lower() if kind is not None else "all"
+    if kind_norm not in _CATALOG_VALID_KINDS:
+        typer.echo(
+            f"Invalid --kind '{kind}'. Valid values: {', '.join(_CATALOG_VALID_KINDS)}",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    include_instruments = kind_norm in ("all", "instrument", "instruments")
+    include_effects = kind_norm in ("all", "effect", "effects", *_CATALOG_EFFECT_KINDS)
+
+    instruments = instrument_catalog(query) if include_instruments else {}
+    effects = effect_catalog(query) if include_effects else {}
+    if kind_norm in _CATALOG_EFFECT_KINDS:
+        effects = {k: v for k, v in effects.items() if v.get("kind") == kind_norm}
 
     if json_out:
-        typer.echo(json.dumps({"instruments": instruments, "effects": effects}, indent=2))
+        _emit_json({"instruments": instruments, "effects": effects})
         return
 
-    typer.echo(f"Instruments ({len(instruments)}):")
-    for name, entry in instruments.items():
-        presets = entry.get("presets") or []
-        preset_txt = (
-            f" | presets: {', '.join(presets[:12])}" + (f" (+{len(presets) - 12} more)" if len(presets) > 12 else "")
-            if presets
-            else ""
-        )
-        typer.echo(f"  {name:20s} [{entry.get('render_kind', '?')}] {entry.get('description', '')}{preset_txt}")
+    if include_instruments:
+        typer.echo(f"Instruments ({len(instruments)}):")
+        for name, entry in instruments.items():
+            presets = entry.get("presets") or []
+            if full:
+                preset_txt = f" | presets ({len(presets)}): {', '.join(presets)}" if presets else ""
+                typer.echo(f"  {name:20s} [{entry.get('render_kind', '?')}] {entry.get('description', '')}{preset_txt}")
+                params = entry.get("parameters") or []
+                if params:
+                    typer.echo(f"    parameters: {', '.join(_format_param(p) for p in params)}")
+                render_params = entry.get("render_parameters") or []
+                if render_params:
+                    typer.echo(f"    render_parameters: {', '.join(_format_param(p) for p in render_params)}")
+            else:
+                preset_txt = f" | presets: {', '.join(presets[:12])}" + (f" (+{len(presets) - 12} more)" if len(presets) > 12 else "")
+                typer.echo(f"  {name:20s} [{entry.get('render_kind', '?')}] {entry.get('description', '')}{preset_txt}")
 
-    typer.echo(f"Effects ({len(effects)}):")
-    for name, entry in effects.items():
-        req = [p["name"] for p in entry.get("parameters", []) if p.get("required")]
-        req_txt = f" | required: {', '.join(req)}" if req else ""
-        typer.echo(f"  {name:24s} [{entry.get('kind', '?')}] {entry.get('description', '')}{req_txt}")
+    if include_effects:
+        typer.echo(f"Effects ({len(effects)}):")
+        for name, entry in effects.items():
+            if full:
+                presets = entry.get("presets") or []
+                preset_txt = f" | presets ({len(presets)}): {', '.join(presets)}" if presets else ""
+                typer.echo(f"  {name:24s} [{entry.get('kind', '?')}] {entry.get('description', '')}{preset_txt}")
+                params = entry.get("parameters") or []
+                if params:
+                    typer.echo(f"    parameters: {', '.join(_format_param(p) for p in params)}")
+            else:
+                req = [p["name"] for p in entry.get("parameters", []) if p.get("required")]
+                req_txt = f" | required: {', '.join(req)}" if req else ""
+                typer.echo(f"  {name:24s} [{entry.get('kind', '?')}] {entry.get('description', '')}{req_txt}")
 
 
 @app.command()
