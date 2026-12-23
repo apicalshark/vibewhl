@@ -331,7 +331,6 @@ class Session:
     modulations: list[ModulationRoute] = field(default_factory=list)
     post_master_fx: FXChain | None = None
     playlist: Playlist = field(default_factory=Playlist)
-    meter_map: MeterMap | None = None
 
     @property
     def timeline(self) -> Timeline:

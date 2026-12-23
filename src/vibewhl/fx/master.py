@@ -16,6 +16,7 @@ from pedalboard import (
     HighShelfFilter,
     LowShelfFilter,
     PeakFilter,
+    Pedalboard,
 )
 from scipy import signal
 

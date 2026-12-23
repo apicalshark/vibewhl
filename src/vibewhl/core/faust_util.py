@@ -287,4 +287,3 @@ def clear_faust_engine_pool() -> None:
 def get_faust_engine_pool_stats() -> dict[str, int]:
     """Return size, capacity, hit count, and miss count for the shared Faust engine pool."""
     return _DEFAULT_POOL.stats()
->>>>>>> pr/47
