@@ -11,15 +11,23 @@ from __future__ import annotations
 import dataclasses
 import inspect
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
 from vibewhl.core.automation import AutomationLane
-from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.buffer import (
+    SAMPLE_RATE,
+    AudioBuffer,
+    FadeCurve,
+    _crossfade_ramps,
+    _fade_ramp,
+    _validate_fade_curve,
+    _validate_finite_float,
+)
 from vibewhl.core.meter import MeterMap
 from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.pattern import Pattern, slice_notes_to_window
@@ -167,16 +175,73 @@ def _apply_warp(buf: AudioBuffer, markers: list[tuple[float, float]]) -> AudioBu
     return AudioBuffer(out)
 
 
+OverlapMode = Literal["crossfade", "sum"]
+_VALID_OVERLAP_MODES: frozenset[str] = frozenset({"crossfade", "sum"})
+
+
+def _validate_overlap_mode(mode: str) -> OverlapMode:
+    if mode not in _VALID_OVERLAP_MODES:
+        valid = ", ".join(sorted(_VALID_OVERLAP_MODES))
+        raise ValueError(f"Invalid overlap_mode {mode!r}; expected one of: {valid}")
+    return mode  # type: ignore[return-value]
+
+
+def _tile_loop_region(
+    seg: AudioBuffer, target_samples: int, loop_crossfade_ms: float
+) -> AudioBuffer:
+    """Tile `seg` to fill `target_samples` with optional seam micro-crossfades."""
+    if target_samples <= 0:
+        return AudioBuffer.silence(0)
+    src_len = seg.num_samples
+    if src_len <= 0:
+        return AudioBuffer.silence(target_samples)
+    if target_samples <= src_len:
+        return seg.pad_or_trim(target_samples)
+
+    xfade = min(
+        round(float(loop_crossfade_ms) * SAMPLE_RATE / 1000.0),
+        src_len // 2,
+    )
+    if xfade <= 0:
+        reps = (target_samples + src_len - 1) // src_len
+        tiled = np.tile(seg.data, (1, reps))[:, :target_samples]
+        return AudioBuffer._from_trusted(tiled.copy())
+
+    out = np.zeros((2, target_samples), dtype=np.float32)
+    first_end = min(src_len, target_samples)
+    out[:, :first_end] = seg.data[:, :first_end]
+
+    fade_out_ramp, fade_in_ramp = _crossfade_ramps(xfade, "equal_power")
+    stride = src_len - xfade
+    pos = stride
+    while pos < target_samples:
+        ov = min(xfade, target_samples - pos)
+        out[:, pos : pos + ov] = (
+            out[:, pos : pos + ov] * fade_out_ramp[np.newaxis, :ov]
+            + seg.data[:, :ov] * fade_in_ramp[np.newaxis, :ov]
+        )
+        body_start = pos + ov
+        body_end = min(pos + src_len, target_samples)
+        if body_end > body_start:
+            out[:, body_start:body_end] = seg.data[:, ov : body_end - pos]
+        pos += stride
+    return AudioBuffer(out)
+
+
 @dataclass
 class AudioClip(Clip):
-    """A placed audio segment with trim, fades/declick, gain, pan, stretch/reverse/warp.
+    """A placed audio segment with trim, fades/declick, gain, pan, stretch/reverse/warp/loop/pitch.
 
     ``stretch_rate`` follows ``instruments.sampler.time_stretch`` semantics:
     ``> 1.0`` plays faster (shorter, pitch-preserving). ``warp_markers``
     (when given) replace stretch with a piecewise-linear time remap.
     ``length_beats`` (optional) pads/trims the rendered segment to that
-    musical length. Fade/declick: a zero fade becomes a 1 ms micro-fade
-    when ``declick=True``; with ``declick=False`` a zero fade is truly zero.
+    musical length, or tiles the loop region when ``loop=True``.
+    ``pitch_semitones`` applies non-destructive pitch shifting via
+    ``pedalboard.PitchShift`` while preserving segment duration.
+    Fade/declick: a zero fade becomes a 1 ms micro-fade when ``declick=True``;
+    with ``declick=False`` a zero fade is truly zero. ``fade_curve`` selects
+    the fade ramp shape (``"cosine"``, ``"linear"``, ``"equal_power"``, ``"exp"``).
     """
 
     source: AudioBuffer | str | Path
@@ -193,6 +258,12 @@ class AudioClip(Clip):
     warp_markers: list[tuple[float, float]] | None = None
     mute: bool = False
     length_beats: float | None = None
+    loop: bool = False
+    loop_start_beats: float | None = None
+    loop_end_beats: float | None = None
+    loop_crossfade_ms: float = 2.0
+    pitch_semitones: float = 0.0
+    fade_curve: FadeCurve = "cosine"
 
     def __post_init__(self) -> None:
         self.start_beat = _validate_start("AudioClip.start_beat", self.start_beat)
@@ -214,6 +285,27 @@ class AudioClip(Clip):
             self.warp_markers = [(float(a), float(b)) for a, b in self.warp_markers]
         if float(self.fade_in_ms) < 0 or float(self.fade_out_ms) < 0:
             raise ValueError("AudioClip fades must be >= 0 ms")
+        self.pitch_semitones = _validate_finite_float(
+            "AudioClip.pitch_semitones", self.pitch_semitones
+        )
+        self.fade_curve = _validate_fade_curve(self.fade_curve)
+        if self.loop_start_beats is not None:
+            self.loop_start_beats = _validate_finite_float(
+                "AudioClip.loop_start_beats", self.loop_start_beats, min_value=0.0
+            )
+        if self.loop_end_beats is not None:
+            self.loop_end_beats = _validate_finite_float(
+                "AudioClip.loop_end_beats", self.loop_end_beats, min_value=0.0
+            )
+            lo_beats = self.loop_start_beats if self.loop_start_beats is not None else 0.0
+            if self.loop_end_beats <= lo_beats:
+                raise ValueError(
+                    f"AudioClip.loop_end_beats ({self.loop_end_beats}) must be > "
+                    f"loop_start_beats ({lo_beats})"
+                )
+        self.loop_crossfade_ms = _validate_finite_float(
+            "AudioClip.loop_crossfade_ms", self.loop_crossfade_ms, min_value=0.0
+        )
 
     @property
     def _trimmed_seconds(self) -> float:
@@ -255,7 +347,7 @@ class AudioClip(Clip):
         )
 
     def render_segment(self, timeline: Timeline | None = None) -> AudioBuffer:
-        """Render this clip's audio (trim/reverse/stretch-or-warp/gain/pan/fades), pre-placement."""
+        """Render this clip's audio (trim/reverse/stretch-or-warp/loop/pitch/gain/pan/fades), pre-placement."""
         assert isinstance(self.source, AudioBuffer)
         tl = timeline or Timeline()
         start = round(float(self.trim_start_sec) * SAMPLE_RATE)
@@ -268,7 +360,7 @@ class AudioClip(Clip):
         end = max(start, min(end, self.source.num_samples))
         seg = AudioBuffer(self.source.data[:, start:end].copy())
         if self.reverse:
-            seg = AudioBuffer(seg.data[:, ::-1].copy())
+            seg = seg.reverse()
         if self.warp_markers:
             seg = _apply_warp(seg, self.warp_markers)
         elif abs(float(self.stretch_rate) - 1.0) > 1e-9:
@@ -276,10 +368,66 @@ class AudioClip(Clip):
 
             seg = time_stretch(seg, rate=float(self.stretch_rate))
         if self.length_beats is not None:
-            target_samples = tl.beats_to_samples(
-                float(self.start_beat) + float(self.length_beats)
-            ) - tl.beats_to_samples(float(self.start_beat))
-            seg = seg.pad_or_trim(target_samples)
+            clip_start_samp = tl.beats_to_samples(float(self.start_beat))
+            target_samples = (
+                tl.beats_to_samples(float(self.start_beat) + float(self.length_beats))
+                - clip_start_samp
+            )
+            if self.loop:
+                if (
+                    self.loop_start_beats is not None
+                    or self.loop_end_beats is not None
+                ):
+                    loop_s0 = (
+                        0
+                        if self.loop_start_beats is None
+                        else tl.beats_to_samples(
+                            float(self.start_beat) + float(self.loop_start_beats)
+                        )
+                        - clip_start_samp
+                    )
+                    loop_s1 = (
+                        seg.num_samples
+                        if self.loop_end_beats is None
+                        else tl.beats_to_samples(
+                            float(self.start_beat) + float(self.loop_end_beats)
+                        )
+                        - clip_start_samp
+                    )
+                    if loop_s1 == seg.num_samples + 1:
+                        loop_s1 = seg.num_samples
+                    if (
+                        loop_s0 < 0
+                        or loop_s0 >= seg.num_samples
+                        or loop_s1 <= loop_s0
+                        or loop_s1 > seg.num_samples
+                    ):
+                        raise ValueError(
+                            f"AudioClip loop bounds [{self.loop_start_beats}, "
+                            f"{self.loop_end_beats}] beats (samples [{loop_s0}, {loop_s1})) "
+                            f"are out of range for segment of {seg.num_samples} samples"
+                        )
+                    loop_region = AudioBuffer._from_trusted(
+                        seg.data[:, loop_s0:loop_s1].copy()
+                    )
+                    seg = _tile_loop_region(
+                        loop_region, target_samples, float(self.loop_crossfade_ms)
+                    )
+                elif target_samples > seg.num_samples:
+                    seg = _tile_loop_region(
+                        seg, target_samples, float(self.loop_crossfade_ms)
+                    )
+                else:
+                    seg = seg.pad_or_trim(target_samples)
+            else:
+                seg = seg.pad_or_trim(target_samples)
+        if abs(float(self.pitch_semitones)) > 1e-9 and seg.num_samples > 0:
+            from pedalboard import PitchShift
+
+            shifted = PitchShift(semitones=float(self.pitch_semitones))(
+                seg.data, SAMPLE_RATE
+            )
+            seg = AudioBuffer(shifted).pad_or_trim(seg.num_samples)
         if abs(float(self.gain_db)) > 1e-12:
             seg = seg.apply_gain_db(float(self.gain_db))
         if abs(float(self.pan)) > 1e-12:
@@ -327,17 +475,75 @@ def _apply_declick_fades(seg: AudioBuffer, clip: AudioClip) -> AudioBuffer:
 
     fin = _fade_len(clip.fade_in_ms)
     if fin > 0:
-        ramp = 0.5 - 0.5 * np.cos(np.pi * np.arange(fin, dtype=np.float64) / float(fin))
+        ramp = _fade_ramp(fin, clip.fade_curve)
         data[:, :fin] *= ramp[np.newaxis, :].astype(np.float32)
     fout = _fade_len(clip.fade_out_ms)
     if fout > 0:
-        ramp = 0.5 - 0.5 * np.cos(
-            np.pi * np.arange(fout, dtype=np.float64) / float(fout)
-        )
+        ramp = _fade_ramp(fout, clip.fade_curve)
         data[:, seg.num_samples - fout :] *= ramp[::-1][np.newaxis, :].astype(
             np.float32
         )
     return AudioBuffer(data)
+
+
+def assemble_audio_clips(
+    clips: Sequence[AudioClip],
+    timeline: Timeline,
+    total_samples: int,
+    *,
+    overlap_mode: OverlapMode = "crossfade",
+    section_muted: Callable[[AudioClip], bool] | None = None,
+) -> AudioBuffer:
+    """Assemble active AudioClips onto a fixed-size stereo buffer.
+
+    Active clips are sorted by ``start_beat``. When ``overlap_mode="crossfade"``
+    (default), overlapping spans between consecutive clips receive equal-power
+    fade-out and fade-in curves. Pass ``overlap_mode="sum"`` to sum raw samples.
+    """
+    _validate_overlap_mode(overlap_mode)
+    if total_samples <= 0:
+        return AudioBuffer.silence(0)
+
+    active = [
+        clip
+        for clip in clips
+        if not clip.mute and not (section_muted is not None and section_muted(clip))
+    ]
+    active.sort(key=lambda c: float(c.start_beat))
+
+    acc = np.zeros((2, total_samples), dtype=np.float32)
+    prev_end = 0
+    for clip in active:
+        start_sample = timeline.beats_to_samples(float(clip.start_beat))
+        if start_sample >= total_samples:
+            continue
+        seg = clip.render_segment(timeline)
+        if seg.num_samples <= 0:
+            continue
+        src_start = max(0, -start_sample)
+        dst_start = max(0, start_sample)
+        count = min(seg.num_samples - src_start, total_samples - dst_start)
+        if count <= 0:
+            continue
+        seg_data = seg.data[:, src_start : src_start + count]
+        dst_end = dst_start + count
+
+        if overlap_mode == "crossfade" and dst_start < prev_end:
+            ov_end = min(prev_end, dst_end)
+            ov_len = ov_end - dst_start
+            if ov_len > 0:
+                fade_out_ramp, fade_in_ramp = _crossfade_ramps(ov_len, "equal_power")
+                acc[:, dst_start:ov_end] = (
+                    acc[:, dst_start:ov_end] * fade_out_ramp[np.newaxis, :]
+                    + seg_data[:, :ov_len] * fade_in_ramp[np.newaxis, :]
+                )
+            if dst_end > ov_end:
+                acc[:, ov_end:dst_end] += seg_data[:, ov_len:]
+        else:
+            acc[:, dst_start:dst_end] += seg_data
+        prev_end = max(prev_end, dst_end)
+
+    return AudioBuffer(acc)
 
 
 # --------------------------------------------------------------------- Sections
@@ -832,9 +1038,15 @@ def clip_summary(clip: Clip, timeline: Timeline | None = None) -> dict[str, Any]
                 "pan": float(clip.pan),
                 "fade_in_ms": float(clip.fade_in_ms),
                 "fade_out_ms": float(clip.fade_out_ms),
+                "fade_curve": clip.fade_curve,
                 "declick": bool(clip.declick),
                 "stretch_rate": float(clip.stretch_rate),
                 "reverse": bool(clip.reverse),
+                "loop": bool(clip.loop),
+                "loop_start_beats": clip.loop_start_beats,
+                "loop_end_beats": clip.loop_end_beats,
+                "loop_crossfade_ms": float(clip.loop_crossfade_ms),
+                "pitch_semitones": float(clip.pitch_semitones),
             }
         )
     elif isinstance(clip, AutomationClip):
@@ -1353,6 +1565,11 @@ class Playlist:
                         ),
                     )
                 elif isinstance(clip, AudioClip):
+                    if clip.loop:
+                        raise ValueError(
+                            "Playlist.slice_range() does not yet support looped "
+                            f"AudioClip at start_beat={clip.start_beat} on track '{track}'"
+                        )
                     if clip.warp_markers:
                         rendered = clip.render_segment(tl)
                         clip_start_sec = tl.beats_to_seconds(cs)
@@ -1481,22 +1698,21 @@ class Playlist:
         total_samples: int,
         *,
         clips: list[Clip] | None = None,
+        overlap_mode: OverlapMode = "crossfade",
     ) -> AudioBuffer:
-        """Sum a track's AudioClips into a placed buffer (standalone Playlist use)."""
+        """Assemble a track's AudioClips into a placed buffer (standalone Playlist use)."""
         use = [
             c
             for c in (self.clips_for(track_name) if clips is None else clips)
             if isinstance(c, AudioClip)
         ]
-        buf = AudioBuffer.silence(total_samples)
-        for clip in use:
-            if clip.mute or self.sections.is_muted_at(float(clip.start_beat)):  # type: ignore[attr-defined]
-                continue
-            seg = clip.render_segment(timeline)
-            buf = buf.mix(
-                seg, offset_samples=timeline.beats_to_samples(float(clip.start_beat))
-            )
-        return buf.pad_or_trim(total_samples)
+        return assemble_audio_clips(
+            use,
+            timeline,
+            total_samples,
+            overlap_mode=overlap_mode,
+            section_muted=lambda c: self.sections.is_muted_at(float(c.start_beat)),  # type: ignore[attr-defined]
+        )
 
 
 def build_anime_structure(

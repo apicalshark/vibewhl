@@ -28,9 +28,72 @@ SAMPLE_RATE: int = 48000
 CHANNELS: int = 2
 
 ClipGuard = Literal["warn", "limit", "raise", "none"]
+FadeCurve = Literal["cosine", "linear", "equal_power", "exp"]
 _VALID_CLIP_GUARDS: frozenset[str] = frozenset({"warn", "limit", "raise", "none"})
+_VALID_FADE_CURVES: frozenset[str] = frozenset({"cosine", "linear", "equal_power", "exp"})
 _FLOAT_WAV_SUBTYPES: frozenset[str] = frozenset({"FLOAT", "DOUBLE"})
 _BITRATE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kKmM])?\s*$")
+_EXP_FADE_K: float = 4.0
+
+
+def _validate_fade_curve(curve: str) -> FadeCurve:
+    if curve not in _VALID_FADE_CURVES:
+        valid = ", ".join(sorted(_VALID_FADE_CURVES))
+        raise ValueError(f"Invalid fade curve {curve!r}; expected one of: {valid}")
+    return curve  # type: ignore[return-value]
+
+
+def _validate_finite_float(name: str, value: float, *, min_value: float | None = None) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.floating)):
+        raise TypeError(f"{name} must be a finite number, got {value!r}")
+    v = float(value)
+    if not np.isfinite(v):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if min_value is not None and v < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {v}")
+    return v
+
+
+def _fade_ramp(num_samples: int, curve: FadeCurve = "cosine") -> np.ndarray:
+    """Return a 1D float64 fade-in ramp in [0, 1) of length `num_samples`."""
+    _validate_fade_curve(curve)
+    if num_samples <= 0:
+        return np.empty(0, dtype=np.float64)
+    t = np.arange(num_samples, dtype=np.float64) / float(num_samples)
+    if curve == "cosine":
+        return 0.5 - 0.5 * np.cos(np.pi * t)
+    if curve == "linear":
+        return t
+    if curve == "equal_power":
+        return np.sin(0.5 * np.pi * t)
+    return np.expm1(_EXP_FADE_K * t) / np.expm1(_EXP_FADE_K)
+
+
+def _crossfade_ramps(
+    num_samples: int, curve: FadeCurve = "equal_power"
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(fade_out, fade_in)`` float32 ramps of length ``num_samples``."""
+    _validate_fade_curve(curve)
+    if num_samples <= 0:
+        empty = np.empty(0, dtype=np.float32)
+        return empty, empty
+    if num_samples == 1:
+        t = np.array([0.5], dtype=np.float64)
+    else:
+        t = np.linspace(0.0, 1.0, num_samples, dtype=np.float64)
+    if curve == "equal_power":
+        fade_in = np.sin(0.5 * np.pi * t)
+        fade_out = np.cos(0.5 * np.pi * t)
+    elif curve == "linear":
+        fade_in = t
+        fade_out = 1.0 - t
+    elif curve == "cosine":
+        fade_in = 0.5 - 0.5 * np.cos(np.pi * t)
+        fade_out = 0.5 + 0.5 * np.cos(np.pi * t)
+    else:
+        fade_in = np.expm1(_EXP_FADE_K * t) / np.expm1(_EXP_FADE_K)
+        fade_out = fade_in[::-1].copy()
+    return fade_out.astype(np.float32), fade_in.astype(np.float32)
 
 
 def _validate_wav_export_options(clip_guard: str, dither: str) -> None:
@@ -632,3 +695,128 @@ class AudioBuffer:
         end = offset_samples + other.num_samples
         out[:, offset_samples:end] += other.data * scale
         return AudioBuffer(out)
+
+    def slice(
+        self, start_sec: float = 0.0, end_sec: float | None = None
+    ) -> AudioBuffer:
+        """Return a new AudioBuffer sliced to ``[start_sec, end_sec)``."""
+        start = _validate_finite_float("start_sec", start_sec, min_value=0.0)
+        if end_sec is not None:
+            end = _validate_finite_float("end_sec", end_sec, min_value=0.0)
+            if end < start:
+                raise ValueError(
+                    f"end_sec ({end}) must be >= start_sec ({start})"
+                )
+            s1 = min(self.num_samples, round(end * self.sample_rate))
+        else:
+            s1 = self.num_samples
+        s0 = min(self.num_samples, round(start * self.sample_rate))
+        s1 = max(s0, s1)
+        return AudioBuffer._from_trusted(self._data[:, s0:s1].copy())
+
+    def fade_in(
+        self, duration_ms: float, curve: FadeCurve = "cosine"
+    ) -> AudioBuffer:
+        """Return a new AudioBuffer with a fade-in of ``duration_ms`` using ``curve``."""
+        dur = _validate_finite_float("duration_ms", duration_ms, min_value=0.0)
+        _validate_fade_curve(curve)
+        out = self._data.copy()
+        n = min(self.num_samples, round(dur * self.sample_rate / 1000.0))
+        if n > 0:
+            ramp = _fade_ramp(n, curve).astype(np.float32)
+            out[:, :n] *= ramp[np.newaxis, :]
+        return AudioBuffer._from_trusted(out)
+
+    def fade_out(
+        self, duration_ms: float, curve: FadeCurve = "cosine"
+    ) -> AudioBuffer:
+        """Return a new AudioBuffer with a fade-out of ``duration_ms`` using ``curve``."""
+        dur = _validate_finite_float("duration_ms", duration_ms, min_value=0.0)
+        _validate_fade_curve(curve)
+        out = self._data.copy()
+        n = min(self.num_samples, round(dur * self.sample_rate / 1000.0))
+        if n > 0:
+            ramp = _fade_ramp(n, curve)[::-1].astype(np.float32)
+            out[:, self.num_samples - n :] *= ramp[np.newaxis, :]
+        return AudioBuffer._from_trusted(out)
+
+    def concat(self, *others: AudioBuffer) -> AudioBuffer:
+        """Return a new AudioBuffer concatenating ``self`` followed by ``others``."""
+        for buf in others:
+            if not isinstance(buf, AudioBuffer):
+                raise TypeError(
+                    f"concat() expected AudioBuffer, got {type(buf).__name__}"
+                )
+        if not others:
+            return AudioBuffer._from_trusted(self._data.copy())
+        out = np.concatenate([self._data, *(b._data for b in others)], axis=1)
+        return AudioBuffer._from_trusted(out)
+
+    def crossfade(
+        self,
+        other: AudioBuffer,
+        duration_ms: float,
+        curve: FadeCurve = "equal_power",
+    ) -> AudioBuffer:
+        """Return a new AudioBuffer joining ``self`` into ``other`` with a crossfade."""
+        if not isinstance(other, AudioBuffer):
+            raise TypeError(
+                f"crossfade() expected AudioBuffer, got {type(other).__name__}"
+            )
+        dur = _validate_finite_float("duration_ms", duration_ms, min_value=0.0)
+        _validate_fade_curve(curve)
+        if self.num_samples == 0:
+            return AudioBuffer._from_trusted(other._data.copy())
+        if other.num_samples == 0:
+            return AudioBuffer._from_trusted(self._data.copy())
+        xfade = min(
+            self.num_samples,
+            other.num_samples,
+            round(dur * self.sample_rate / 1000.0),
+        )
+        if xfade <= 0:
+            return self.concat(other)
+        total = self.num_samples + other.num_samples - xfade
+        out = np.zeros((CHANNELS, total), dtype=np.float32)
+        head_len = self.num_samples - xfade
+        if head_len > 0:
+            out[:, :head_len] = self._data[:, :head_len]
+        fade_out_ramp, fade_in_ramp = _crossfade_ramps(xfade, curve)
+        out[:, head_len : self.num_samples] = (
+            self._data[:, head_len:] * fade_out_ramp[np.newaxis, :]
+            + other._data[:, :xfade] * fade_in_ramp[np.newaxis, :]
+        )
+        if other.num_samples > xfade:
+            out[:, self.num_samples :] = other._data[:, xfade:]
+        return AudioBuffer(out)
+
+    def reverse(self) -> AudioBuffer:
+        """Return a time-reversed copy of this AudioBuffer."""
+        return AudioBuffer._from_trusted(self._data[:, ::-1].copy())
+
+    def normalize(self, target_dbfs: float = -1.0) -> AudioBuffer:
+        """Return a peak-normalized copy scaled to ``target_dbfs`` (silent buffers stay silent)."""
+        target = _validate_finite_float("target_dbfs", target_dbfs)
+        if self.num_samples == 0:
+            return AudioBuffer._from_trusted(self._data.copy())
+        peak = float(np.max(np.abs(self._data)))
+        if peak <= 1e-12:
+            return AudioBuffer._from_trusted(self._data.copy())
+        target_linear = float(10.0 ** (target / 20.0))
+        scale = target_linear / peak
+        out = (self._data.astype(np.float64) * scale).astype(np.float32)
+        return AudioBuffer(out)
+
+    def trim_silence(self, threshold_db: float = -60.0) -> AudioBuffer:
+        """Return a new AudioBuffer with leading and trailing silence below ``threshold_db`` removed."""
+        thresh_db = _validate_finite_float("threshold_db", threshold_db)
+        if self.num_samples == 0:
+            return AudioBuffer.silence(0)
+        thresh_linear = float(10.0 ** (thresh_db / 20.0))
+        active = np.max(np.abs(self._data), axis=0) > thresh_linear
+        indices = np.flatnonzero(active)
+        if indices.size == 0:
+            return AudioBuffer.silence(0)
+        start = int(indices[0])
+        end = int(indices[-1]) + 1
+        return AudioBuffer._from_trusted(self._data[:, start:end].copy())
