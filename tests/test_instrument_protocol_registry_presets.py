@@ -155,142 +155,222 @@ def _make_all_instruments(tmp_path: Path) -> list[tuple[str, Any, list[NoteEvent
     ]
 
 
+_ALL_TWELVE_INSTRUMENTS = (
+    "Synth",
+    "WavetableSynth",
+    "SFZInstrument",
+    "SoundFont",
+    "DrumKit",
+    "SampleInstrument",
+    "BeatSlicer",
+    "SubtractiveSynth",
+    "FMSynth",
+    "DrawbarOrgan",
+    "GranularSynth",
+    "MultiZoneSampler",
+)
+
+
+@pytest.fixture(scope="module")
+def _protocol_matrix_assets(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Path, Path]:
+    base = tmp_path_factory.mktemp("protocol_matrix_assets")
+    tone_wav = _write_test_wav(base / "tone_c4.wav")
+    sfz_path = _write_test_sfz(base)
+    return tone_wav, sfz_path
+
+
+def _make_protocol_instrument(
+    name: str, tone_wav: Path, sfz_path: Path
+) -> tuple[Any, list[NoteEvent]]:
+    melodic_notes = [
+        NoteEvent(
+            pitch=60, start_beat=0.0, duration_beats=0.4, velocity=100, channel=0
+        ),
+        NoteEvent(pitch=64, start_beat=0.4, duration_beats=0.4, velocity=95, channel=0),
+    ]
+    drum_notes = [
+        NoteEvent(
+            pitch=36, start_beat=0.0, duration_beats=0.25, velocity=110, channel=9
+        ),
+        NoteEvent(
+            pitch=38, start_beat=0.35, duration_beats=0.25, velocity=105, channel=9
+        ),
+    ]
+    slice_notes = [
+        NoteEvent(
+            pitch=48, start_beat=0.0, duration_beats=0.3, velocity=110, channel=0
+        ),
+        NoteEvent(
+            pitch=49, start_beat=0.35, duration_beats=0.3, velocity=105, channel=0
+        ),
+    ]
+    factories: dict[str, tuple[Any, list[NoteEvent]]] = {
+        "Synth": (Synth("supersaw"), melodic_notes),
+        "WavetableSynth": (WavetableSynth(), melodic_notes),
+        "SFZInstrument": (SFZInstrument(sfz_path), melodic_notes),
+        "SoundFont": (SoundFont.default(), melodic_notes),
+        "DrumKit": (DrumKit(), drum_notes),
+        "SampleInstrument": (
+            SampleInstrument(tone_wav, root_note=60),
+            melodic_notes,
+        ),
+        "BeatSlicer": (BeatSlicer(tone_wav, num_slices=4), slice_notes),
+        "SubtractiveSynth": (
+            SubtractiveSynth.from_preset("acid_pluck"),
+            melodic_notes,
+        ),
+        "FMSynth": (FMSynth.from_preset("epiano"), melodic_notes),
+        "DrawbarOrgan": (DrawbarOrgan.from_preset("jazz_888"), melodic_notes),
+        "GranularSynth": (
+            GranularSynth(tone_wav, root_note=60, position=0.1, spray=0.05),
+            melodic_notes,
+        ),
+        "MultiZoneSampler": (
+            MultiZoneSampler([SampleZone(tone_wav, lokey=0, hikey=127, root_note=60)]),
+            melodic_notes,
+        ),
+    }
+    return factories[name]
+
+
 # ---------------------------------------------------------------------------
 # 1. InstrumentProtocol compliance matrix across all 12 playable engines
 # ---------------------------------------------------------------------------
 
 
-def test_instrument_protocol_matrix_all_twelve_instruments(tmp_path: Path) -> None:
+@pytest.mark.parametrize("name", _ALL_TWELVE_INSTRUMENTS)
+def test_instrument_protocol_matrix_all_twelve_instruments(
+    name: str,
+    _protocol_matrix_assets: tuple[Path, Path],
+) -> None:
+    assert len(_ALL_TWELVE_INSTRUMENTS) == 12
     tl = Timeline(bpm=120.0, beats_per_bar=4)
-    duration_beats = 2.0
+    duration_beats = 1.0
     expected_samples = tl.beats_to_samples(duration_beats)
 
     cc_events = [
-        CCEvent(controller=64, value=127, beat=0.1, channel=0),
-        CCEvent(controller=64, value=0, beat=1.6, channel=0),
+        CCEvent(controller=64, value=127, beat=0.05, channel=0),
+        CCEvent(controller=64, value=0, beat=0.8, channel=0),
         CCEvent(controller=11, value=100, beat=0.0, channel=0),
-        CCEvent(controller=74, value=70, beat=0.5, channel=0),
+        CCEvent(controller=74, value=70, beat=0.25, channel=0),
     ]
     pitch_bends = [
         PitchBendEvent(semitones=0.0, beat=0.0, channel=0),
-        PitchBendEvent(semitones=2.0, beat=0.4, channel=0),
-        PitchBendEvent(semitones=-1.5, beat=1.2, channel=0),
+        PitchBendEvent(semitones=2.0, beat=0.2, channel=0),
+        PitchBendEvent(semitones=-1.5, beat=0.6, channel=0),
     ]
     # Non-12-TET tuning (detuned by +50 cents across the scale)
     detuned = TuningSystem.from_cents(
         [i * 100.0 + 50.0 for i in range(1, 13)], name="detuned_50c"
     )
 
-    instruments = _make_all_instruments(tmp_path)
-    assert len(instruments) == 12
+    tone_wav, sfz_path = _protocol_matrix_assets
+    inst, notes = _make_protocol_instrument(name, tone_wav, sfz_path)
 
-    for name, inst, notes in instruments:
-        # 1. Runtime protocol check
-        assert isinstance(inst, InstrumentProtocol), (
-            f"{name} does not satisfy InstrumentProtocol"
-        )
+    # 1. Runtime protocol check
+    assert isinstance(inst, InstrumentProtocol), (
+        f"{name} does not satisfy InstrumentProtocol"
+    )
 
-        # 2. Parameter metadata checks
-        defaults = inst.parameter_defaults()
-        specs = inst.parameter_specs()
-        assert isinstance(defaults, dict) and len(defaults) > 0, (
-            f"{name}: empty parameter_defaults()"
-        )
-        assert isinstance(specs, dict) and len(specs) > 0, (
-            f"{name}: empty parameter_specs()"
-        )
-        assert set(defaults.keys()) == set(specs.keys()), (
-            f"{name}: defaults/specs keys mismatch"
-        )
-        for pname, spec in specs.items():
-            assert isinstance(spec, ParameterSpec), f"{name}.{pname} not ParameterSpec"
-            assert np.isfinite(spec.default)
-            if spec.min_value is not None and spec.max_value is not None:
-                assert spec.min_value <= spec.max_value
+    # 2. Parameter metadata checks
+    defaults = inst.parameter_defaults()
+    specs = inst.parameter_specs()
+    assert isinstance(defaults, dict) and len(defaults) > 0, (
+        f"{name}: empty parameter_defaults()"
+    )
+    assert isinstance(specs, dict) and len(specs) > 0, (
+        f"{name}: empty parameter_specs()"
+    )
+    assert set(defaults.keys()) == set(specs.keys()), (
+        f"{name}: defaults/specs keys mismatch"
+    )
+    for pname, spec in specs.items():
+        assert isinstance(spec, ParameterSpec), f"{name}.{pname} not ParameterSpec"
+        assert np.isfinite(spec.default)
+        if spec.min_value is not None and spec.max_value is not None:
+            assert spec.min_value <= spec.max_value
 
-        # Baseline render (SFZInstrument appends tail_seconds by default, so allow >= expected_samples)
-        base = inst.render(notes, timeline=tl, duration_beats=duration_beats)
-        assert base.shape[0] == 2 and base.shape[1] >= expected_samples, (
-            f"{name}: bad base shape {base.shape}"
-        )
-        assert base.data.dtype == np.float32
-        assert base.sample_rate == SAMPLE_RATE
-        assert float(np.max(np.abs(base.data))) > 1e-4, f"{name}: silent base render"
+    # Baseline render (SFZInstrument appends tail_seconds by default, so allow >= expected_samples)
+    base = inst.render(notes, timeline=tl, duration_beats=duration_beats)
+    assert base.shape[0] == 2 and base.shape[1] >= expected_samples, (
+        f"{name}: bad base shape {base.shape}"
+    )
+    assert base.data.dtype == np.float32
+    assert base.sample_rate == SAMPLE_RATE
+    assert float(np.max(np.abs(base.data))) > 1e-4, f"{name}: silent base render"
 
-        ch = notes[0].channel
-        inst_cc = [
-            CCEvent(controller=ev.controller, value=ev.value, beat=ev.beat, channel=ch)
-            for ev in cc_events
-        ]
-        inst_pb = [
-            PitchBendEvent(semitones=ev.semitones, beat=ev.beat, channel=ch)
-            for ev in pitch_bends
-        ]
+    ch = notes[0].channel
+    inst_cc = [
+        CCEvent(controller=ev.controller, value=ev.value, beat=ev.beat, channel=ch)
+        for ev in cc_events
+    ]
+    inst_pb = [
+        PitchBendEvent(semitones=ev.semitones, beat=ev.beat, channel=ch)
+        for ev in pitch_bends
+    ]
 
-        # 3. cc_events support
-        cc_buf = inst.render(
-            notes, timeline=tl, duration_beats=duration_beats, cc_events=inst_cc
-        )
-        assert cc_buf.shape[0] == 2 and cc_buf.shape[1] >= expected_samples
-        assert cc_buf.data.dtype == np.float32
-        assert float(np.max(np.abs(cc_buf.data))) > 1e-4, (
-            f"{name}: silent cc_events render"
-        )
+    # 3. cc_events support
+    cc_buf = inst.render(
+        notes, timeline=tl, duration_beats=duration_beats, cc_events=inst_cc
+    )
+    assert cc_buf.shape[0] == 2 and cc_buf.shape[1] >= expected_samples
+    assert cc_buf.data.dtype == np.float32
+    assert float(np.max(np.abs(cc_buf.data))) > 1e-4, f"{name}: silent cc_events render"
 
-        # 4. pitch_bends support
-        pb_buf = inst.render(
-            notes, timeline=tl, duration_beats=duration_beats, pitch_bends=inst_pb
-        )
-        assert pb_buf.shape == base.shape
-        assert pb_buf.data.dtype == np.float32
-        assert float(np.max(np.abs(pb_buf.data))) > 1e-4, (
-            f"{name}: silent pitch_bends render"
-        )
-        assert not np.allclose(pb_buf.data, base.data, atol=1e-4), (
-            f"{name}: pitch_bends had no effect"
-        )
+    # 4. pitch_bends support
+    pb_buf = inst.render(
+        notes, timeline=tl, duration_beats=duration_beats, pitch_bends=inst_pb
+    )
+    assert pb_buf.shape == base.shape
+    assert pb_buf.data.dtype == np.float32
+    assert float(np.max(np.abs(pb_buf.data))) > 1e-4, (
+        f"{name}: silent pitch_bends render"
+    )
+    assert not np.allclose(pb_buf.data, base.data, atol=1e-4), (
+        f"{name}: pitch_bends had no effect"
+    )
 
-        # 5. tuning support
-        tun_buf = inst.render(
-            notes, timeline=tl, duration_beats=duration_beats, tuning=detuned
-        )
-        assert tun_buf.shape == base.shape
-        assert tun_buf.data.dtype == np.float32
-        assert float(np.max(np.abs(tun_buf.data))) > 1e-4, (
-            f"{name}: silent tuning render"
-        )
-        assert not np.allclose(tun_buf.data, base.data, atol=1e-4), (
-            f"{name}: tuning had no effect"
-        )
+    # 5. tuning support
+    tun_buf = inst.render(
+        notes, timeline=tl, duration_beats=duration_beats, tuning=detuned
+    )
+    assert tun_buf.shape == base.shape
+    assert tun_buf.data.dtype == np.float32
+    assert float(np.max(np.abs(tun_buf.data))) > 1e-4, f"{name}: silent tuning render"
+    assert not np.allclose(tun_buf.data, base.data, atol=1e-4), (
+        f"{name}: tuning had no effect"
+    )
 
-        # 6. param_automation support
-        if "gain" in defaults:
-            auto_param = "gain"
-            auto_curve = np.linspace(0.15, 0.45, expected_samples, dtype=np.float32)
-        elif "cutoff_hz" in defaults:
-            auto_param = "cutoff_hz"
-            auto_curve = np.linspace(400.0, 2000.0, expected_samples, dtype=np.float32)
-        elif "cutoff" in defaults:
-            auto_param = "cutoff"
-            auto_curve = np.linspace(400.0, 2000.0, expected_samples, dtype=np.float32)
-        else:
-            auto_param = "master_level"
-            auto_curve = np.linspace(0.15, 0.45, expected_samples, dtype=np.float32)
+    # 6. param_automation support
+    if "gain" in defaults:
+        auto_param = "gain"
+        auto_curve = np.linspace(0.15, 0.45, expected_samples, dtype=np.float32)
+    elif "cutoff_hz" in defaults:
+        auto_param = "cutoff_hz"
+        auto_curve = np.linspace(400.0, 2000.0, expected_samples, dtype=np.float32)
+    elif "cutoff" in defaults:
+        auto_param = "cutoff"
+        auto_curve = np.linspace(400.0, 2000.0, expected_samples, dtype=np.float32)
+    else:
+        auto_param = "master_level"
+        auto_curve = np.linspace(0.15, 0.45, expected_samples, dtype=np.float32)
 
-        auto_buf = inst.render(
-            notes,
-            timeline=tl,
-            duration_beats=duration_beats,
-            param_automation={auto_param: auto_curve},
-        )
-        assert auto_buf.shape == base.shape
-        assert auto_buf.data.dtype == np.float32
-        assert float(np.max(np.abs(auto_buf.data))) > 1e-4, (
-            f"{name}: silent param_automation render"
-        )
-        assert not np.allclose(auto_buf.data, base.data, atol=1e-4), (
-            f"{name}: param_automation had no effect"
-        )
+    auto_buf = inst.render(
+        notes,
+        timeline=tl,
+        duration_beats=duration_beats,
+        param_automation={auto_param: auto_curve},
+    )
+    assert auto_buf.shape == base.shape
+    assert auto_buf.data.dtype == np.float32
+    assert float(np.max(np.abs(auto_buf.data))) > 1e-4, (
+        f"{name}: silent param_automation render"
+    )
+    assert not np.allclose(auto_buf.data, base.data, atol=1e-4), (
+        f"{name}: param_automation had no effect"
+    )
 
 
 # ---------------------------------------------------------------------------

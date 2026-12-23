@@ -15,6 +15,7 @@ Verifies across all non-vendored modules under ``src/vibewhl/`` (excluding
 from __future__ import annotations
 
 import ast
+import functools
 import subprocess
 import sys
 from collections import defaultdict
@@ -169,6 +170,7 @@ def _extract_runtime_imports(
     return edges
 
 
+@functools.lru_cache(maxsize=1)
 def _collect_graph() -> tuple[dict[str, Path], list[ImportEdge]]:
     known = _discover_modules()
     all_edges: list[ImportEdge] = []

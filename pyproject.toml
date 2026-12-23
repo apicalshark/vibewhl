@@ -86,7 +86,7 @@ source-exclude = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-q --dist=worksteal"
 markers = [
     "runtime: tests that import runtime DSP stacks or spawn Python subprocesses",
 ]

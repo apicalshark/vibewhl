@@ -201,7 +201,10 @@ def test_effect_catalog_descriptions_ranges_no_duplication_and_subsystems() -> N
     assert set(knob["name"]["choices"]) == set(ec["goal_knob"]["presets"])
 
 
-def test_static_faust_parser_parity_with_dawdreamer_all_presets() -> None:
+_SYNTH_PRESET_PARITY_CHUNKS = 8
+
+
+def test_static_faust_parser_parity_with_dawdreamer_sfx_and_counts() -> None:
     ic = instrument_catalog()
     synth_pp = ic["Synth"]["preset_parameters"]
     sfx_pp = ic["SFX"]["preset_parameters"]
@@ -214,20 +217,29 @@ def test_static_faust_parser_parity_with_dawdreamer_all_presets() -> None:
     assert sum(len(params) for params in synth_pp.values()) == 117
     assert sum(len(params) for params in sfx_pp.values()) == 18
 
-    for preset in sorted(SYNTH_PRESETS):
-        compiled = Synth(preset).parameter_specs()
-        static = synth_pp[preset]
-        assert set(static) == set(compiled), f"Synth preset '{preset}' keys mismatch"
+    for preset in sorted(SFX_PRESETS):
+        compiled = SFX.parameter_specs(preset)
+        static = sfx_pp[f"faust_sfx:{preset}"]
+        assert set(static) == set(compiled), f"SFX preset '{preset}' keys mismatch"
         for param_name, spec in static.items():
             for field in ("default", "min", "max", "step"):
                 assert spec[field] == pytest.approx(
                     compiled[param_name][field], rel=1e-5, abs=1e-5
                 )
 
-    for preset in sorted(SFX_PRESETS):
-        compiled = SFX.parameter_specs(preset)
-        static = sfx_pp[f"faust_sfx:{preset}"]
-        assert set(static) == set(compiled), f"SFX preset '{preset}' keys mismatch"
+
+@pytest.mark.parametrize("chunk_idx", range(_SYNTH_PRESET_PARITY_CHUNKS))
+def test_static_faust_parser_parity_with_dawdreamer_all_presets(
+    chunk_idx: int,
+) -> None:
+    synth_pp = instrument_catalog()["Synth"]["preset_parameters"]
+    presets = sorted(SYNTH_PRESETS)[chunk_idx::_SYNTH_PRESET_PARITY_CHUNKS]
+    assert presets
+
+    for preset in presets:
+        compiled = Synth(preset).parameter_specs()
+        static = synth_pp[preset]
+        assert set(static) == set(compiled), f"Synth preset '{preset}' keys mismatch"
         for param_name, spec in static.items():
             for field in ("default", "min", "max", "step"):
                 assert spec[field] == pytest.approx(

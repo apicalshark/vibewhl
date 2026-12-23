@@ -93,6 +93,12 @@ jobs:
           path: soundbanks
           key: soundbanks-generaluser-v1
 
+      - name: Cache Numba JIT kernels
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/numba
+          key: numba-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('uv.lock') }}
+
       - name: Run doctor check
         env:
           VIBEWHL_ASSETS_DIR: ${{ github.workspace }}/soundbanks
@@ -101,10 +107,11 @@ jobs:
       - name: Run pytest
         env:
           VIBEWHL_ASSETS_DIR: ${{ github.workspace }}/soundbanks
+          VIBEWHL_NUMBA_CACHE_DIR: ${{ github.workspace }}/.cache/numba
           OMP_NUM_THREADS: "1"
           OPENBLAS_NUM_THREADS: "1"
           NUMBA_NUM_THREADS: "1"
-        run: uv run --no-sync --python ${{ matrix.python-version }} pytest -n auto
+        run: uv run --no-sync --python ${{ matrix.python-version }} pytest -n auto --dist=worksteal
 
   build:
     name: Build & Verify Distributions

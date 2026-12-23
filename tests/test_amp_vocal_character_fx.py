@@ -330,15 +330,15 @@ def test_guitar_amp_chunked_float32_equivalence_and_edge_cases() -> None:
 
 def test_guitar_amp_linear_duration_scaling() -> None:
     rng = np.random.default_rng(123)
-    buf_2s = AudioBuffer(
-        rng.uniform(-0.4, 0.4, size=(2, 2 * SAMPLE_RATE)).astype(np.float32)
+    buf_short = AudioBuffer(
+        rng.uniform(-0.4, 0.4, size=(2, SAMPLE_RATE // 2)).astype(np.float32)
     )
-    buf_8s = AudioBuffer(
-        rng.uniform(-0.4, 0.4, size=(2, 8 * SAMPLE_RATE)).astype(np.float32)
+    buf_long = AudioBuffer(
+        rng.uniform(-0.4, 0.4, size=(2, 2 * SAMPLE_RATE)).astype(np.float32)
     )
 
     # Warmup caches/allocators before timing
-    guitar_amp(buf_2s, model="modern_high_gain", gain=0.8, sag=0.35, oversample=4)
+    guitar_amp(buf_short, model="modern_high_gain", gain=0.8, sag=0.35, oversample=4)
 
     def _best_cpu_time(buf: AudioBuffer, repeats: int = 2) -> float:
         best = float("inf")
@@ -348,14 +348,14 @@ def test_guitar_amp_linear_duration_scaling() -> None:
             best = min(best, time.process_time() - t0)
         return best
 
-    dt_2s = _best_cpu_time(buf_2s)
-    dt_8s = _best_cpu_time(buf_8s)
+    dt_short = _best_cpu_time(buf_short)
+    dt_long = _best_cpu_time(buf_long)
 
     # 4x duration should scale near-linearly (well below super-linear cache-thrashing ratios).
-    ratio = dt_8s / max(dt_2s, 1e-6)
+    ratio = dt_long / max(dt_short, 1e-6)
     assert ratio < 6.5, (
         f"Expected near-linear scaling for 4x duration, got {ratio:.2f}x "
-        f"({dt_2s * 1e3:.1f}ms vs {dt_8s * 1e3:.1f}ms)"
+        f"({dt_short * 1e3:.1f}ms vs {dt_long * 1e3:.1f}ms)"
     )
 
 

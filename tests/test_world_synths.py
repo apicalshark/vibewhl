@@ -202,8 +202,8 @@ def test_world_synth_compiles_and_renders_clean_audio(preset: str) -> None:
         if preset in ("taiko", "gamelan_gong", "cello_bowed", "frame_drum", "djembe")
         else 64
     )
-    notes = [NoteEvent(pitch=pitch, start_beat=0.0, duration_beats=1.0, velocity=105)]
-    buf = Synth(preset).render(notes, timeline=tl, duration_beats=1.5)
+    notes = [NoteEvent(pitch=pitch, start_beat=0.0, duration_beats=0.4, velocity=105)]
+    buf = Synth(preset).render(notes, timeline=tl, duration_beats=0.5)
     assert buf.sample_rate == SAMPLE_RATE
     assert buf.data.dtype == np.float32
     assert buf.data.shape[0] == 2
@@ -253,10 +253,10 @@ def test_world_plucked_strings_pitch_accuracy(preset: str) -> None:
         expected_hz = 440.0 * (2.0 ** ((midi_pitch - 69) / 12.0))
         notes = [
             NoteEvent(
-                pitch=midi_pitch, start_beat=0.0, duration_beats=2.0, velocity=110
+                pitch=midi_pitch, start_beat=0.0, duration_beats=1.2, velocity=110
             )
         ]
-        buf = synth.render(notes, timeline=tl, duration_beats=2.0)
+        buf = synth.render(notes, timeline=tl, duration_beats=1.2)
         steady = buf.data[0, int(0.08 * SAMPLE_RATE) : int(0.58 * SAMPLE_RATE)]
         measured_hz = _fundamental_freq_hz(steady, expected_hz)
         cents_err = 1200.0 * float(np.log2(measured_hz / expected_hz))

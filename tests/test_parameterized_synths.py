@@ -72,39 +72,39 @@ def _assert_canonical_clean(buf, expected_samples: int) -> None:
 def test_subtractive_presets_render_polyphonic(preset: str) -> None:
     tl = Timeline(bpm=120.0)
     notes = [
-        NoteEvent(pitch=48, start_beat=0.0, duration_beats=1.0, velocity=105),
-        NoteEvent(pitch=55, start_beat=0.25, duration_beats=1.0, velocity=95),
-        NoteEvent(pitch=60, start_beat=0.5, duration_beats=1.0, velocity=90),
+        NoteEvent(pitch=48, start_beat=0.0, duration_beats=0.5, velocity=105),
+        NoteEvent(pitch=55, start_beat=0.125, duration_beats=0.5, velocity=95),
+        NoteEvent(pitch=60, start_beat=0.25, duration_beats=0.5, velocity=90),
     ]
     synth = SubtractiveSynth.from_preset(preset)
-    buf = synth.render(notes, timeline=tl, duration_beats=2.0)
-    _assert_canonical_clean(buf, tl.beats_to_samples(2.0))
+    buf = synth.render(notes, timeline=tl, duration_beats=1.0)
+    _assert_canonical_clean(buf, tl.beats_to_samples(1.0))
 
 
 @pytest.mark.parametrize("preset", sorted(FM_PRESETS))
 def test_fm_presets_render_polyphonic(preset: str) -> None:
     tl = Timeline(bpm=120.0)
     notes = [
-        NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=110),
-        NoteEvent(pitch=64, start_beat=0.0, duration_beats=1.0, velocity=95),
-        NoteEvent(pitch=67, start_beat=0.0, duration_beats=1.0, velocity=90),
+        NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=110),
+        NoteEvent(pitch=64, start_beat=0.0, duration_beats=0.5, velocity=95),
+        NoteEvent(pitch=67, start_beat=0.0, duration_beats=0.5, velocity=90),
     ]
     synth = FMSynth.from_preset(preset)
-    buf = synth.render(notes, timeline=tl, duration_beats=2.0)
-    _assert_canonical_clean(buf, tl.beats_to_samples(2.0))
+    buf = synth.render(notes, timeline=tl, duration_beats=1.0)
+    _assert_canonical_clean(buf, tl.beats_to_samples(1.0))
 
 
 @pytest.mark.parametrize("preset", sorted(ORGAN_PRESETS))
 def test_organ_presets_render_polyphonic(preset: str) -> None:
     tl = Timeline(bpm=120.0)
     notes = [
-        NoteEvent(pitch=57, start_beat=0.0, duration_beats=1.2, velocity=100),
-        NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.2, velocity=100),
-        NoteEvent(pitch=64, start_beat=0.0, duration_beats=1.2, velocity=100),
+        NoteEvent(pitch=57, start_beat=0.0, duration_beats=0.6, velocity=100),
+        NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.6, velocity=100),
+        NoteEvent(pitch=64, start_beat=0.0, duration_beats=0.6, velocity=100),
     ]
     organ = DrawbarOrgan.from_preset(preset)
-    buf = organ.render(notes, timeline=tl, duration_beats=2.0)
-    _assert_canonical_clean(buf, tl.beats_to_samples(2.0))
+    buf = organ.render(notes, timeline=tl, duration_beats=1.0)
+    _assert_canonical_clean(buf, tl.beats_to_samples(1.0))
 
 
 # ---------------------------------------------------------------------------
@@ -114,7 +114,7 @@ def test_organ_presets_render_polyphonic(preset: str) -> None:
 
 def test_subtractive_waveforms_produce_distinct_spectra() -> None:
     tl = Timeline(bpm=120.0)
-    notes = [NoteEvent(pitch=48, start_beat=0.0, duration_beats=1.0, velocity=110)]
+    notes = [NoteEvent(pitch=48, start_beat=0.0, duration_beats=0.5, velocity=110)]
     waveforms = ("sine", "tri", "square", "pwm", "saw")
     renders: dict[str, np.ndarray] = {}
     centroids: dict[str, float] = {}
@@ -133,8 +133,8 @@ def test_subtractive_waveforms_produce_distinct_spectra() -> None:
             filter_env_amount=0.0,
             filter_keytrack=0.0,
         )
-        buf = synth.render(notes, timeline=tl, duration_beats=1.0)
-        _assert_canonical_clean(buf, tl.beats_to_samples(1.0))
+        buf = synth.render(notes, timeline=tl, duration_beats=0.5)
+        _assert_canonical_clean(buf, tl.beats_to_samples(0.5))
         renders[wf] = buf.data
         centroids[wf] = _spectral_centroid_hz(buf.data)
 
@@ -148,7 +148,7 @@ def test_subtractive_waveforms_produce_distinct_spectra() -> None:
 
 def test_subtractive_filter_modes_produce_distinct_spectra() -> None:
     tl = Timeline(bpm=120.0)
-    notes = [NoteEvent(pitch=48, start_beat=0.0, duration_beats=1.0, velocity=110)]
+    notes = [NoteEvent(pitch=48, start_beat=0.0, duration_beats=0.5, velocity=110)]
     centroids: dict[str, float] = {}
     for mode in ("lp24", "lp12", "bp12", "hp12"):
         synth = SubtractiveSynth(
@@ -161,8 +161,8 @@ def test_subtractive_filter_modes_produce_distinct_spectra() -> None:
             filter_env_amount=0.0,
             filter_keytrack=0.0,
         )
-        buf = synth.render(notes, timeline=tl, duration_beats=1.0)
-        _assert_canonical_clean(buf, tl.beats_to_samples(1.0))
+        buf = synth.render(notes, timeline=tl, duration_beats=0.5)
+        _assert_canonical_clean(buf, tl.beats_to_samples(0.5))
         centroids[mode] = _spectral_centroid_hz(buf.data)
 
     # Lowpass < Bandpass < Highpass spectral centroid
@@ -219,7 +219,7 @@ def test_subtractive_unison_and_modulation_matrix() -> None:
 
 def test_fm_all_eight_algorithms_compile_and_differ() -> None:
     tl = Timeline(bpm=120.0)
-    notes = [NoteEvent(pitch=57, start_beat=0.0, duration_beats=1.0, velocity=115)]
+    notes = [NoteEvent(pitch=57, start_beat=0.0, duration_beats=0.5, velocity=115)]
     ops = {
         "op1": FMOperator(
             ratio=1.0, level=0.85, attack=0.002, decay=0.4, sustain=0.6, release=0.2
@@ -243,8 +243,8 @@ def test_fm_all_eight_algorithms_compile_and_differ() -> None:
     renders: dict[int, np.ndarray] = {}
     for algo_id in FM_ALGORITHMS:
         fm = FMSynth(algorithm=algo_id, mod_index=2.2, **ops)
-        buf = fm.render(notes, timeline=tl, duration_beats=1.0)
-        _assert_canonical_clean(buf, tl.beats_to_samples(1.0))
+        buf = fm.render(notes, timeline=tl, duration_beats=0.5)
+        _assert_canonical_clean(buf, tl.beats_to_samples(0.5))
         renders[algo_id] = buf.data
 
     # Every pair of the 8 algorithms must produce a measurably distinct waveform
@@ -430,7 +430,7 @@ def test_fm_presets_no_nyquist_spike_across_c4_to_c6(preset: str, pitch: int) ->
 
 def test_fm_op4_feedback_sweep_enriches_harmonics_without_nyquist_oscillation() -> None:
     tl = Timeline(bpm=120.0)
-    notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.5, velocity=127)]
+    notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.75, velocity=127)]
 
     def _make_op4_only(fb: float, *, oversample: int = 4) -> FMSynth:
         return FMSynth(
@@ -446,13 +446,13 @@ def test_fm_op4_feedback_sweep_enriches_harmonics_without_nyquist_oscillation() 
             oversample=oversample,
         )
 
-    buf_0 = _make_op4_only(0.0).render(notes, timeline=tl, duration_beats=1.6)
+    buf_0 = _make_op4_only(0.0).render(notes, timeline=tl, duration_beats=0.8)
     c0 = _spectral_centroid_hz(buf_0.data)
 
     prev_centroid = c0
     for fb in (0.50, 0.70):
-        buf = _make_op4_only(fb).render(notes, timeline=tl, duration_beats=1.6)
-        _assert_canonical_clean(buf, tl.beats_to_samples(1.6))
+        buf = _make_op4_only(fb).render(notes, timeline=tl, duration_beats=0.8)
+        _assert_canonical_clean(buf, tl.beats_to_samples(0.8))
         centroid = _spectral_centroid_hz(buf.data)
         assert centroid > prev_centroid * 1.15, (
             f"Expected harmonic enrichment at feedback={fb}"
@@ -465,13 +465,13 @@ def test_fm_op4_feedback_sweep_enriches_harmonics_without_nyquist_oscillation() 
 
     # Even at oversample=1, 2-sample averaged feedback suppresses period-2 Nyquist bifurcation
     buf_os1_50 = _make_op4_only(0.50, oversample=1).render(
-        notes, timeline=tl, duration_beats=1.6
+        notes, timeline=tl, duration_beats=0.8
     )
     assert _nyquist_band_peak_dbc(buf_os1_50.data) < -80.0
 
     # At the 0.92 clamp limit, output remains finite, rich, and free of period-2 oscillation
-    buf_92 = _make_op4_only(0.92).render(notes, timeline=tl, duration_beats=1.6)
-    _assert_canonical_clean(buf_92, tl.beats_to_samples(1.6))
+    buf_92 = _make_op4_only(0.92).render(notes, timeline=tl, duration_beats=0.8)
+    _assert_canonical_clean(buf_92, tl.beats_to_samples(0.8))
     assert _spectral_centroid_hz(buf_92.data) > prev_centroid
     assert _nyquist_band_peak_dbc(buf_92.data, low_hz=23800.0) < -80.0
 
@@ -508,11 +508,11 @@ def test_fm_two_operator_aliasing_below_minus_80_dbc_on_c5_and_c6(
         stereo_spread=0.0,
     )
     buf = fm.render(
-        [NoteEvent(pitch=pitch, start_beat=0.0, duration_beats=1.5, velocity=127)],
+        [NoteEvent(pitch=pitch, start_beat=0.0, duration_beats=0.75, velocity=127)],
         timeline=tl,
-        duration_beats=1.6,
+        duration_beats=0.8,
     )
-    _assert_canonical_clean(buf, tl.beats_to_samples(1.6))
+    _assert_canonical_clean(buf, tl.beats_to_samples(0.8))
     alias_dbc = _harmonic_aliasing_peak_dbc(buf.data, f0_hz)
     assert alias_dbc < -80.0, (
         f"2-op FM MIDI {pitch} aliasing peak {alias_dbc:.2f} dBc exceeded -80 dBc"
@@ -610,8 +610,8 @@ def test_five_point_instrument_contract(
 ) -> None:
     tl = Timeline(bpm=120.0)
     notes = [
-        NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100),
-        NoteEvent(pitch=64, start_beat=0.5, duration_beats=1.0, velocity=100),
+        NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100),
+        NoteEvent(pitch=64, start_beat=0.25, duration_beats=0.5, velocity=100),
     ]
     inst = factory()
     assert isinstance(inst, Synth)
@@ -626,39 +626,39 @@ def test_five_point_instrument_contract(
     buf_cc = inst.render(
         notes,
         timeline=tl,
-        duration_beats=2.0,
+        duration_beats=1.0,
         cc_events=[
             CCEvent(controller=11, value=25, beat=0.0),
-            CCEvent(controller=11, value=127, beat=1.5),
+            CCEvent(controller=11, value=127, beat=0.75),
             CCEvent(controller=64, value=127, beat=0.0),
-            CCEvent(controller=64, value=0, beat=1.75),
+            CCEvent(controller=64, value=0, beat=0.85),
         ],
     )
-    _assert_canonical_clean(buf_cc, tl.beats_to_samples(2.0))
+    _assert_canonical_clean(buf_cc, tl.beats_to_samples(1.0))
 
     # 3. pitch_bends
     buf_pb = inst.render(
         notes,
         timeline=tl,
-        duration_beats=2.0,
+        duration_beats=1.0,
         pitch_bends=[
             PitchBendEvent(beat=0.0, semitones=0.0),
-            PitchBendEvent(beat=1.0, semitones=2.0),
+            PitchBendEvent(beat=0.5, semitones=2.0),
         ],
     )
-    _assert_canonical_clean(buf_pb, tl.beats_to_samples(2.0))
+    _assert_canonical_clean(buf_pb, tl.beats_to_samples(1.0))
 
     # 4. tuning (microtonal TuningSystem)
     tuning = TuningSystem.preset("just_intonation")
-    buf_tun = inst.render(notes, timeline=tl, duration_beats=2.0, tuning=tuning)
-    _assert_canonical_clean(buf_tun, tl.beats_to_samples(2.0))
+    buf_tun = inst.render(notes, timeline=tl, duration_beats=1.0, tuning=tuning)
+    _assert_canonical_clean(buf_tun, tl.beats_to_samples(1.0))
 
     # 5. param_automation
-    lane = AutomationLane.from_pairs([(0.0, auto_vals[0]), (2.0, auto_vals[1])])
+    lane = AutomationLane.from_pairs([(0.0, auto_vals[0]), (1.0, auto_vals[1])])
     buf_auto = inst.render(
-        notes, timeline=tl, duration_beats=2.0, param_automation={auto_param: lane}
+        notes, timeline=tl, duration_beats=1.0, param_automation={auto_param: lane}
     )
-    _assert_canonical_clean(buf_auto, tl.beats_to_samples(2.0))
+    _assert_canonical_clean(buf_auto, tl.beats_to_samples(1.0))
 
 
 def test_compile_time_topology_cache_reuses_compiled_dsp_on_slider_changes() -> None:
@@ -690,16 +690,16 @@ def test_compile_time_topology_cache_reuses_compiled_dsp_on_slider_changes() -> 
 def test_determinism_across_repeated_renders() -> None:
     tl = Timeline(bpm=120.0)
     notes = [
-        NoteEvent(pitch=48, start_beat=0.0, duration_beats=1.0, velocity=100),
-        NoteEvent(pitch=55, start_beat=0.25, duration_beats=1.0, velocity=110),
+        NoteEvent(pitch=48, start_beat=0.0, duration_beats=0.4, velocity=100),
+        NoteEvent(pitch=55, start_beat=0.1, duration_beats=0.4, velocity=110),
     ]
     for inst in (
         SubtractiveSynth.from_preset("detuned_lead"),
         FMSynth.from_preset("metallic_bell"),
         DrawbarOrgan.from_preset("gospel_full"),
     ):
-        r1 = inst.render(notes, timeline=tl, duration_beats=1.5)
-        r2 = inst.render(notes, timeline=tl, duration_beats=1.5)
+        r1 = inst.render(notes, timeline=tl, duration_beats=0.5)
+        r2 = inst.render(notes, timeline=tl, duration_beats=0.5)
         assert np.array_equal(r1.data, r2.data), (
             f"Non-deterministic output for {type(inst).__name__}"
         )
@@ -757,7 +757,7 @@ def test_session_integration_and_instrument_catalog(tmp_path: Path) -> None:
 def _aliasing_dbc(audio: np.ndarray, f0_hz: float, sr: int = SAMPLE_RATE) -> float:
     """Measure strongest non-harmonic peak (in dBc relative to f0) in the steady-state middle."""
     mono = np.mean(audio, axis=0).astype(np.float64)
-    seg = mono[int(0.15 * sr) : int(0.85 * sr)]
+    seg = mono[int(mono.size * 0.15) : int(mono.size * 0.85)]
     win = np.hanning(seg.size)
     spec = np.abs(np.fft.rfft(seg * win))
     freqs = np.fft.rfftfreq(seg.size, d=1.0 / sr)
@@ -813,11 +813,11 @@ def test_subtractive_high_register_driven_aliasing_below_minus_62_dbc(
         amp_sustain=1.0,
     )
     buf = synth.render(
-        [NoteEvent(pitch=midi_pitch, start_beat=0.0, duration_beats=2.0, velocity=110)],
+        [NoteEvent(pitch=midi_pitch, start_beat=0.0, duration_beats=1.0, velocity=110)],
         timeline=tl,
-        duration_beats=2.0,
+        duration_beats=1.0,
     )
-    _assert_canonical_clean(buf, tl.beats_to_samples(2.0))
+    _assert_canonical_clean(buf, tl.beats_to_samples(1.0))
     aliasing_dbc = _aliasing_dbc(buf.data, f0_hz)
     assert aliasing_dbc <= -62.0, (
         f"{waveform} D#7 drive=4.0 aliasing {aliasing_dbc:.2f} dBc > -62 dBc"
@@ -853,12 +853,12 @@ def test_subtractive_dc_blocker_removes_pwm_and_driven_offset(
         amp_sustain=1.0,
     )
     buf = synth.render(
-        [NoteEvent(pitch=pitch, start_beat=0.0, duration_beats=2.0, velocity=110)],
+        [NoteEvent(pitch=pitch, start_beat=0.0, duration_beats=1.2, velocity=110)],
         timeline=tl,
-        duration_beats=2.0,
+        duration_beats=1.2,
     )
-    _assert_canonical_clean(buf, tl.beats_to_samples(2.0))
-    steady = buf.data[:, int(0.2 * SAMPLE_RATE) : int(0.9 * SAMPLE_RATE)]
+    _assert_canonical_clean(buf, tl.beats_to_samples(1.2))
+    steady = buf.data[:, int(0.2 * SAMPLE_RATE) : int(0.55 * SAMPLE_RATE)]
     dc_offset = float(np.max(np.abs(np.mean(steady, axis=1))))
     assert dc_offset < 0.005, f"Steady-state DC offset {dc_offset:.5f} >= 0.005"
 
@@ -905,7 +905,7 @@ def test_subtractive_cutoff_sweep_has_no_block_boundary_zippering(
 
 def test_subtractive_square_lfo_cutoff_modulation_click_free() -> None:
     tl = Timeline(bpm=120.0)
-    notes = [NoteEvent(pitch=48, start_beat=0.0, duration_beats=2.0, velocity=110)]
+    notes = [NoteEvent(pitch=48, start_beat=0.0, duration_beats=1.0, velocity=110)]
 
     ref_synth = SubtractiveSynth(
         osc1_waveform="saw",
@@ -935,12 +935,12 @@ def test_subtractive_square_lfo_cutoff_modulation_click_free() -> None:
         amp_sustain=1.0,
     )
 
-    ref_buf = ref_synth.render(notes, timeline=tl, duration_beats=2.0)
-    lfo_buf = lfo_synth.render(notes, timeline=tl, duration_beats=2.0)
-    _assert_canonical_clean(lfo_buf, tl.beats_to_samples(2.0))
+    ref_buf = ref_synth.render(notes, timeline=tl, duration_beats=1.0)
+    lfo_buf = lfo_synth.render(notes, timeline=tl, duration_beats=1.0)
+    _assert_canonical_clean(lfo_buf, tl.beats_to_samples(1.0))
 
-    start_i = int(0.1 * SAMPLE_RATE)
-    end_i = int(0.9 * SAMPLE_RATE)
+    start_i = int(0.05 * SAMPLE_RATE)
+    end_i = int(0.45 * SAMPLE_RATE)
     ref_seg = np.mean(ref_buf.data, axis=0)[start_i:end_i].astype(np.float64)
     lfo_seg = np.mean(lfo_buf.data, axis=0)[start_i:end_i].astype(np.float64)
 

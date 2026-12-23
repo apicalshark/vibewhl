@@ -349,13 +349,13 @@ def test_fxchain_process_file_matches_full_buffer_with_tail(tmp_path: Path) -> N
 
 
 def test_fxchain_process_file_bounded_memory_10_minutes(tmp_path: Path) -> None:
-    """Stream a 10-minute stereo WAV (230 MB float32 PCM) in 1s chunks with bounded RSS."""
-    in_path = tmp_path / "ten_min.wav"
-    out_path = tmp_path / "ten_min_fx.wav"
+    """Stream a 3-minute stereo WAV (~69 MB float32 PCM) in 1s chunks with bounded RSS."""
+    in_path = tmp_path / "long_stream.wav"
+    out_path = tmp_path / "long_stream_fx.wav"
 
-    # Generate 10-minute stereo WAV in 1-second chunks so creation itself is constant-memory
+    # Generate 3-minute stereo WAV in 1-second chunks so creation itself is constant-memory
     chunk_frames = SAMPLE_RATE
-    duration_seconds = 600
+    duration_seconds = 180
     t = np.arange(chunk_frames, dtype=np.float32) / SAMPLE_RATE
     tone = (0.2 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
     stereo_chunk = np.vstack([tone, tone])
@@ -380,9 +380,9 @@ def test_fxchain_process_file_bounded_memory_10_minutes(tmp_path: Path) -> None:
     assert info.frames == duration_seconds * SAMPLE_RATE
     assert info.channels == 2
     assert info.samplerate == SAMPLE_RATE
-    # 10 min stereo float32 in RAM would be ~230 MB (460 MB with copy); bounded growth << 80 MB
-    assert rss_growth_mb < 80.0, (
-        f"Peak RSS grew by {rss_growth_mb:.1f} MB during 10-min stream"
+    # 3 min stereo float32 in RAM would be ~69 MB (~138 MB with copy); bounded growth << 40 MB
+    assert rss_growth_mb < 40.0, (
+        f"Peak RSS grew by {rss_growth_mb:.1f} MB during 3-min stream"
     )
 
 
