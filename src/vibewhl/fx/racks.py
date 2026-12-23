@@ -48,6 +48,15 @@ def _validate_crossovers(crossovers: Sequence[float]) -> list[float]:
     return freqs
 
 
+def _validate_branch(branch: Any, label: str = "FX branch") -> None:
+    """Validate that a rack branch is `None`, callable, or exposes a callable `.process` method."""
+    if branch is None:
+        return
+    if (hasattr(branch, "process") and callable(branch.process)) or callable(branch):
+        return
+    raise TypeError(f"{label} of type {type(branch).__name__} is not processible")
+
+
 def _run_branch(branch: Any, buf: AudioBuffer, n: int) -> np.ndarray:
     """Execute a branch processor (`None`, `FXChain`, or callable) and return (2, n) float64."""
     if branch is None:
@@ -161,6 +170,8 @@ class FrequencySplitFX:
                     f"FrequencySplitFX: expected {num_bands} band chains for "
                     f"{len(self.crossovers)} crossovers, got {len(chain_list)}"
                 )
+            for idx, branch in enumerate(chain_list):
+                _validate_branch(branch, f"FrequencySplitFX band {idx} branch")
             self.chains = chain_list
 
         if weights is None:
@@ -252,6 +263,8 @@ class MidSideFX:
         enabled: bool = True,
         mix: float = 1.0,
     ) -> None:
+        _validate_branch(mid_chain, "MidSideFX mid_chain")
+        _validate_branch(side_chain, "MidSideFX side_chain")
         self.mid_chain: Any = mid_chain
         self.side_chain: Any = side_chain
         self.mid_gain_db: float = float(mid_gain_db)

@@ -753,6 +753,116 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
         self.zones.append(zone)
         return self
 
+    def parameter_specs(self) -> dict[str, ParameterSpec]:
+        """Return automatable parameter metadata for `MultiZoneSampler`."""
+        return {
+            "gain": ParameterSpec("gain", 1.0, min_value=0.0, max_value=None),
+            "cutoff_hz": ParameterSpec(
+                "cutoff_hz",
+                self.cutoff_hz if self.cutoff_hz is not None else SAMPLE_RATE * 0.45,
+                min_value=25.0,
+                max_value=SAMPLE_RATE * 0.45,
+                unit="Hz",
+            ),
+        }
+
+    def to_preset(self, name: str | None = None, *, tags: list[str] | None = None) -> Preset:
+        """Serialize this `MultiZoneSampler` configuration and zones to a lossless ``Preset``."""
+        from vibewhl.core.presets import Preset
+
+        serialized_zones: list[dict[str, Any]] = []
+        for idx, zone in enumerate(self.zones):
+            source_id: str | None = (
+                str(zone.source) if isinstance(zone.source, (str, Path)) else None
+            )
+            if source_id is None:
+                raise ValueError(
+                    f"Cannot serialize MultiZoneSampler zone {idx} constructed from an in-memory "
+                    "AudioBuffer without a source path/ID."
+                )
+            z_data: dict[str, Any] = {
+                "source": source_id,
+                "lokey": zone.lokey,
+                "hikey": zone.hikey,
+                "root_note": zone.root_note,
+                "lovel": zone.lovel,
+                "hivel": zone.hivel,
+                "loop": zone.loop,
+                "loop_crossfade_ms": zone.loop_crossfade_ms,
+                "one_shot": zone.one_shot,
+                "start_frac": zone.start_frac,
+                "end_frac": zone.end_frac,
+                "reverse": zone.reverse,
+                "gain_db": zone.gain_db,
+                "pan": zone.pan,
+                "tune_cents": zone.tune_cents,
+            }
+            for opt_key in (
+                "rr_group",
+                "loop_start",
+                "loop_end",
+                "attack_s",
+                "decay_s",
+                "sustain",
+                "release_s",
+            ):
+                opt_val = getattr(zone, opt_key)
+                if opt_val is not None:
+                    z_data[opt_key] = opt_val
+            serialized_zones.append(z_data)
+
+        params: dict[str, Any] = {
+            "zones": serialized_zones,
+            "attack_s": self.attack_s,
+            "decay_s": self.decay_s,
+            "sustain": self.sustain,
+            "release_s": self.release_s,
+            "filter_type": self.filter_type,
+            "resonance_db": self.resonance_db,
+            "flt_env_amount": self.flt_env_amount,
+            "flt_attack_s": self.flt_attack_s,
+            "flt_decay_s": self.flt_decay_s,
+            "flt_sustain": self.flt_sustain,
+            "flt_release_s": self.flt_release_s,
+        }
+        if self.cutoff_hz is not None:
+            params["cutoff_hz"] = self.cutoff_hz
+
+        return Preset(
+            name=name or "multi_zone_sampler",
+            kind="multi_zone_sampler",
+            tags=list(tags or []),
+            params=params,
+        )
+
+    @classmethod
+    def from_preset(cls, preset: Preset) -> MultiZoneSampler:
+        """Reconstruct a ``MultiZoneSampler`` from a ``Preset`` preserving all zones and settings."""
+        if preset.kind != "multi_zone_sampler":
+            raise ValueError(
+                f"Expected kind='multi_zone_sampler' preset for MultiZoneSampler.from_preset(), "
+                f"got kind='{preset.kind}'."
+            )
+        params = dict(preset.params)
+        raw_zones = params.pop("zones", [])
+        if not isinstance(raw_zones, list):
+            raise TypeError(
+                f"MultiZoneSampler preset '{preset.name}' field 'zones' must be a list, "
+                f"got {type(raw_zones).__name__}."
+            )
+        zones: list[SampleZone] = []
+        for idx, z in enumerate(raw_zones):
+            if isinstance(z, SampleZone):
+                zones.append(z)
+            elif isinstance(z, Mapping):
+                zones.append(SampleZone(**dict(z)))
+            else:
+                raise TypeError(
+                    f"MultiZoneSampler preset '{preset.name}' zone {idx} must be a mapping or SampleZone, "
+                    f"got {type(z).__name__}."
+                )
+        return cls(zones=zones, **params)
+
     def _select_zones(
         self,
         pitch: int,
