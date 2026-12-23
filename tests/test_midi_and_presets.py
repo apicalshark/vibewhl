@@ -332,7 +332,10 @@ def test_midi_review_edge_cases(tmp_path: Path) -> None:
 
 
 def test_build_fx_chain_from_preset_enforces_stage_allowlist(tmp_path: Path) -> None:
+    import json
+
     import pytest
+    from pydantic import ValidationError
 
     from vibewhl.fx.chain import ALLOWED_PRESET_STAGES
 
@@ -378,14 +381,77 @@ def test_build_fx_chain_from_preset_enforces_stage_allowlist(tmp_path: Path) -> 
         loaded_bad = load_preset(bad_json)
         build_fx_chain_from_preset(loaded_bad)
 
-    # Disallow arbitrary local filesystem paths via convolution_reverb(ir_path=...).
-    ir_path_preset = Preset(
+    # Disallow arbitrary local filesystem paths via convolution_reverb(ir_path=...)
+    # at parse time for both existing and missing files without probing the filesystem.
+    existing_canary = tmp_path / "existing_canary.wav"
+    existing_canary.write_bytes(b"canary")
+    missing_canary = tmp_path / "missing_canary.wav"
+    for canary in (existing_canary, missing_canary):
+        with pytest.raises(ValidationError) as exc_info:
+            FXStageSpec(type="convolution_reverb", params={"ir_path": str(canary)})
+        assert "ir_path" in str(exc_info.value)
+        assert "Impulse response file not found" not in str(exc_info.value)
+
+        ir_json = tmp_path / "ir_probe.json"
+        ir_json.write_text(
+            json.dumps(
+                {
+                    "name": "probe",
+                    "kind": "fx_chain",
+                    "effects": [
+                        {"type": "convolution_reverb", "params": {"ir_path": str(canary)}}
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValidationError) as exc_info:
+            load_preset(ir_json)
+        assert "ir_path" in str(exc_info.value)
+        assert "Impulse response file not found" not in str(exc_info.value)
+
+        parallel_ir_json = tmp_path / "parallel_ir_probe.json"
+        parallel_ir_json.write_text(
+            json.dumps(
+                {
+                    "name": "probe-parallel",
+                    "kind": "fx_chain",
+                    "effects": [
+                        {
+                            "type": "parallel",
+                            "params": {
+                                "chains": [
+                                    [
+                                        {
+                                            "type": "convolution_reverb",
+                                            "params": {"ir_path": str(canary)},
+                                        }
+                                    ]
+                                ]
+                            },
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValidationError) as exc_info:
+            load_preset(parallel_ir_json)
+        assert "ir_path" in str(exc_info.value)
+        assert "Impulse response file not found" not in str(exc_info.value)
+
+    # Also verify defense-in-depth if FXStageSpec validation is bypassed via model_construct.
+    bypassed_ir_preset = Preset.model_construct(
         name="bad-ir-path",
         kind="fx_chain",
-        effects=[FXStageSpec(type="convolution_reverb", params={"ir_path": "/etc/passwd"})],
+        effects=[
+            FXStageSpec.model_construct(
+                type="convolution_reverb", params={"ir_path": str(existing_canary)}
+            )
+        ],
     )
     with pytest.raises(ValueError, match="ir_path"):
-        build_fx_chain_from_preset(ir_path_preset)
+        build_fx_chain_from_preset(bypassed_ir_preset)
 
     # Disallow non-JSON-safe arguments and unexpected keyword arguments.
     with pytest.raises(ValueError, match="gain_db|Non-JSON-safe"):

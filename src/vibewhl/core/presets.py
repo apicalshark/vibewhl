@@ -14,7 +14,6 @@ from vibewhl.core.timeline import CCEvent, NoteEvent, NoteExpression, PitchBendE
 from vibewhl.fx.chain import (
     ALLOWED_PRESET_STAGES,
     FX_STAGE_REGISTRY,
-    SUPPORTED_FX_STAGES,
     FXChain,
 )
 from vibewhl.fx.master import MasterLook
@@ -50,7 +49,12 @@ class FXStageSpec(BaseModel):
 
     @model_validator(mode="after")
     def _validate_stage_and_params(self) -> FXStageSpec:
-        if self.type not in SUPPORTED_FX_STAGES and self.type not in FX_STAGE_REGISTRY:
+        if (
+            not isinstance(self.type, str)
+            or self.type.startswith("_")
+            or self.type not in FX_STAGE_REGISTRY
+            or (self.type not in ALLOWED_PRESET_STAGES and self.type not in FX_STAGE_REGISTRY)
+        ):
             valid = ", ".join(sorted(FX_STAGE_REGISTRY))
             raise ValueError(
                 f"Unknown FXChain stage '{self.type}'. Supported stages: {valid}"
@@ -80,7 +84,10 @@ class FXStageSpec(BaseModel):
         chain = FXChain()
         method = getattr(chain, self.type)
         try:
-            method(**self.params)
+            validated_params = _validate_stage_params(
+                self.type, method, self.params, preset_name="<stage>"
+            )
+            method(**validated_params)
         except (TypeError, ValueError, FileNotFoundError) as exc:
             raise ValueError(
                 f"Invalid parameters for FXChain stage '{self.type}': {exc}"

@@ -383,7 +383,7 @@ def test_shimmer_reverb_rejects_unknown_preset_directly() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_preset_json_validation_rejects_unknown_stages_and_invalid_params() -> None:
+def test_preset_json_validation_rejects_unknown_stages_and_invalid_params(tmp_path: Path) -> None:
     assert "resonant_filter" in SUPPORTED_FX_STAGES
     assert "process" not in SUPPORTED_FX_STAGES
 
@@ -433,21 +433,55 @@ def test_preset_json_validation_rejects_unknown_stages_and_invalid_params() -> N
     with pytest.raises(ValidationError, match="Invalid parameters"):
         Preset.model_validate_json(bad_kwarg_json)
 
-    # Missing IR file in convolution_reverb preset
-    bad_ir_json = json.dumps(
+    # Disallowed ir_path in convolution_reverb preset must be rejected at parse time
+    # for both existing and missing paths without probing the filesystem.
+    existing_ir = tmp_path / "canary_ir.wav"
+    existing_ir.write_bytes(b"not-an-ir")
+    missing_ir = tmp_path / "definitely_missing_ir.wav"
+    for canary in (existing_ir, missing_ir):
+        bad_ir_json = json.dumps(
+            {
+                "name": "bad_ir",
+                "kind": "fx_chain",
+                "effects": [
+                    {
+                        "type": "convolution_reverb",
+                        "params": {"ir_path": str(canary)},
+                    }
+                ],
+            }
+        )
+        with pytest.raises(ValidationError) as exc_info:
+            Preset.model_validate_json(bad_ir_json)
+        assert "ir_path" in str(exc_info.value)
+        assert "Impulse response file not found" not in str(exc_info.value)
+
+    # Nested parallel branches must also reject convolution_reverb ir_path at parse time.
+    nested_ir_json = json.dumps(
         {
-            "name": "bad_ir",
+            "name": "bad_parallel_ir",
             "kind": "fx_chain",
             "effects": [
                 {
-                    "type": "convolution_reverb",
-                    "params": {"ir_path": "/definitely/missing/ir.wav"},
+                    "type": "parallel",
+                    "params": {
+                        "chains": [
+                            [
+                                {
+                                    "type": "convolution_reverb",
+                                    "params": {"ir_path": str(missing_ir)},
+                                }
+                            ]
+                        ]
+                    },
                 }
             ],
         }
     )
-    with pytest.raises(ValidationError, match="Impulse response file not found"):
-        Preset.model_validate_json(bad_ir_json)
+    with pytest.raises(ValidationError) as exc_info:
+        Preset.model_validate_json(nested_ir_json)
+    assert "ir_path" in str(exc_info.value)
+    assert "Impulse response file not found" not in str(exc_info.value)
 
     # Valid preset still validates and builds cleanly
     valid_json = json.dumps(
