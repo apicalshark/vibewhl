@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.timeline import CCEvent, NoteEvent, NoteExpression, PitchBendEvent
 from vibewhl.fx.chain import (
@@ -19,6 +20,7 @@ from vibewhl.fx.chain import (
 from vibewhl.fx.master import MasterLook
 from vibewhl.instruments.drum_kit import DrumKit
 from vibewhl.instruments.faust_synths import Synth
+from vibewhl.instruments.rack import MACRO_NAMES, InstrumentRack
 from vibewhl.instruments.sampler import BeatSlicer, SampleInstrument
 from vibewhl.instruments.sfz import SFZInstrument
 from vibewhl.instruments.soundfont import SoundFont
@@ -36,7 +38,22 @@ PresetKind = Literal[
     "soundfont",
     "pattern",
     "beat_slicer",
+    "instrument_rack",
 ]
+
+ALLOWED_MIDI_FX_STAGES: frozenset[str] = frozenset(
+    {
+        "arpeggiator",
+        "chord_generator",
+        "scale_quantizer",
+        "velocity_processor",
+        "note_length",
+        "random_probability",
+        "humanizer",
+        "note_chop",
+        "note_flam",
+    }
+)
 
 
 class FXStageSpec(BaseModel):
@@ -132,8 +149,104 @@ class PitchBendSpec(BaseModel):
     bend_range: float = Field(default=2.0, gt=0.0)
 
 
+class MidiFXStageSpec(BaseModel):
+    """Single serializable built-in ``MidiFXChain`` stage invocation."""
+
+    type: str
+    params: dict[str, Any] = Field(default_factory=dict)
+    enabled: bool = True
+    name: str | None = None
+    seed: int | None = None
+
+    @model_validator(mode="after")
+    def _validate_stage_and_params(self) -> MidiFXStageSpec:
+        if self.type not in ALLOWED_MIDI_FX_STAGES:
+            valid = ", ".join(sorted(ALLOWED_MIDI_FX_STAGES))
+            raise ValueError(
+                f"Unknown or disallowed MidiFXChain stage '{self.type}'. Supported stages: {valid}"
+            )
+        if not _is_json_safe(self.params):
+            raise ValueError(
+                f"Non-JSON-safe parameters for MidiFXChain stage '{self.type}'."
+            )
+        chain = MidiFXChain()
+        method = getattr(chain, self.type)
+        kwargs: dict[str, Any] = dict(self.params)
+        kwargs["enabled"] = bool(self.enabled)
+        if self.name is not None:
+            kwargs["name"] = self.name
+        sig = inspect.signature(method)
+        if self.seed is not None and "seed" in sig.parameters:
+            kwargs["seed"] = int(self.seed)
+        try:
+            method(**kwargs)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Invalid parameters for MidiFXChain stage '{self.type}': {exc}"
+            ) from exc
+        return self
+
+
+class MacroBindingSpec(BaseModel):
+    """Serializable ``MacroBinding`` mapping a rack macro slot to a layer or rack target."""
+
+    macro: str
+    target: str
+    layer: str | int | None = None
+    min_value: float = 0.0
+    max_value: float = 1.0
+    curve: float = Field(default=1.0, gt=0.0)
+    enabled: bool = True
+
+    @model_validator(mode="after")
+    def _validate_macro(self) -> MacroBindingSpec:
+        if self.macro not in MACRO_NAMES:
+            raise ValueError(
+                f"Unknown macro slot '{self.macro}'. Expected one of: {', '.join(MACRO_NAMES)}"
+            )
+        if not self.target.strip():
+            raise ValueError("MacroBindingSpec.target must be non-empty")
+        return self
+
+
+class RackLayerSpec(BaseModel):
+    """Serializable ``RackLayer`` entry inside an ``instrument_rack`` Preset."""
+
+    name: str
+    instrument: Preset
+    key_range: tuple[int, int] = (0, 127)
+    velocity_range: tuple[int, int] = (0, 127)
+    selector_range: tuple[int, int] = (0, 127)
+    key_fade: tuple[float, float] = (0.0, 0.0)
+    velocity_fade: tuple[float, float] = (0.0, 0.0)
+    selector_fade: tuple[float, float] = (0.0, 0.0)
+    midi_fx: list[MidiFXStageSpec] = Field(default_factory=list)
+    midi_fx_seed: int = 0
+    effects: list[FXStageSpec] = Field(default_factory=list)
+    gain_db: float = 0.0
+    pan: float = Field(default=0.0, ge=-1.0, le=1.0)
+    mute: bool = False
+    solo: bool = False
+
+    @model_validator(mode="after")
+    def _validate_zones(self) -> RackLayerSpec:
+        for field_name in ("key_range", "velocity_range", "selector_range"):
+            lo, hi = getattr(self, field_name)
+            if not (0 <= lo <= hi <= 127):
+                raise ValueError(
+                    f"RackLayerSpec.{field_name} must satisfy 0 <= low <= high <= 127, got ({lo}, {hi})"
+                )
+        for field_name in ("key_fade", "velocity_fade", "selector_fade"):
+            lo_f, hi_f = getattr(self, field_name)
+            if lo_f < 0.0 or hi_f < 0.0:
+                raise ValueError(
+                    f"RackLayerSpec.{field_name} values must be >= 0.0, got ({lo_f}, {hi_f})"
+                )
+        return self
+
+
 class Preset(BaseModel):
-    """Portable JSON preset capturing a sound, FX chain, or MIDI clip."""
+    """Portable JSON preset capturing a sound, FX chain, instrument rack, or MIDI clip."""
 
     name: str
     kind: PresetKind
@@ -142,10 +255,18 @@ class Preset(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
     pads: dict[int, str] = Field(default_factory=dict)
     effects: list[FXStageSpec] = Field(default_factory=list)
+    layers: list[RackLayerSpec] = Field(default_factory=list)
+    macros: dict[str, float] = Field(default_factory=dict)
+    macro_bindings: list[MacroBindingSpec] = Field(default_factory=list)
+    chain_selector: float = Field(default=0.0, ge=0.0, le=127.0)
     notes: list[NoteSpec] = Field(default_factory=list)
     cc_events: list[CCSpec] = Field(default_factory=list)
     pitch_bends: list[PitchBendSpec] = Field(default_factory=list)
     length_beats: float | None = Field(default=None, ge=0.0)
+
+
+RackLayerSpec.model_rebuild()
+Preset.model_rebuild()
 
 
 def save_preset(preset: Preset, path: str | Path) -> Path:
@@ -332,6 +453,91 @@ def _build_chain_from_specs(specs: list[FXStageSpec], preset_name: str) -> FXCha
                 slot.enabled = bool(stage.enabled)
             if "stage_mix" not in params:
                 slot.mix = float(stage.mix)
+    return chain
+
+
+def _serialize_midi_fx_value(value: Any, stage_name: str, key: str) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_serialize_midi_fx_value(v, stage_name, key) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _serialize_midi_fx_value(v, stage_name, key) for k, v in value.items()}
+    if hasattr(value, "item") and callable(value.item):
+        return value.item()
+    # Handle vibewhl.theory.Key instances in scale_quantizer cleanly.
+    if hasattr(value, "tonic") and hasattr(value, "mode"):
+        return f"{value.tonic} {value.mode}"
+    if hasattr(value, "root") and hasattr(value, "mode"):
+        return f"{value.root} {value.mode}"
+    raise ValueError(
+        f"Cannot serialize parameter '{key}' of MidiFXChain stage '{stage_name}' "
+        f"(unsupported type {type(value).__name__}) to JSON preset."
+    )
+
+
+def _midi_fx_chain_to_specs(chain: MidiFXChain) -> list[MidiFXStageSpec]:
+    specs: list[MidiFXStageSpec] = []
+    for stage in chain.stages:
+        stage_type = stage.method_name
+        if not stage._is_builtin or not stage_type or stage_type not in ALLOWED_MIDI_FX_STAGES:
+            raise ValueError(
+                f"Cannot serialize custom or unregistered MidiFXChain stage '{stage.name}' to Preset. "
+                "Use built-in declarative MidiFXChain stage methods."
+            )
+        serialized_params = {
+            k: _serialize_midi_fx_value(v, stage_type, k) for k, v in stage.params.items()
+        }
+        specs.append(
+            MidiFXStageSpec(
+                type=stage_type,
+                params=serialized_params,
+                enabled=bool(stage.enabled),
+                name=stage.name,
+                seed=stage.seed,
+            )
+        )
+    return specs
+
+
+def _build_midi_fx_chain_from_specs(
+    specs: list[MidiFXStageSpec],
+    preset_name: str,
+    *,
+    seed: int = 0,
+) -> MidiFXChain:
+    chain = MidiFXChain(seed=seed)
+    for stage in specs:
+        stage_type = stage.type
+        if (
+            not isinstance(stage_type, str)
+            or stage_type.startswith("_")
+            or stage_type not in ALLOWED_MIDI_FX_STAGES
+        ):
+            valid = ", ".join(sorted(ALLOWED_MIDI_FX_STAGES))
+            raise ValueError(
+                f"Unknown or disallowed MidiFXChain stage '{stage_type}' in preset '{preset_name}'. "
+                f"Supported stages: {valid}"
+            )
+        if not _is_json_safe(stage.params):
+            raise ValueError(
+                f"Non-JSON-safe parameters for MidiFXChain stage '{stage_type}' in preset '{preset_name}'."
+            )
+        method = getattr(chain, stage_type)
+        sig = inspect.signature(method)
+        kwargs: dict[str, Any] = dict(stage.params)
+        kwargs["enabled"] = bool(stage.enabled)
+        if stage.name is not None:
+            kwargs["name"] = stage.name
+        if stage.seed is not None and "seed" in sig.parameters:
+            kwargs["seed"] = int(stage.seed)
+        try:
+            method(**kwargs)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Invalid parameters for MidiFXChain stage '{stage_type}' "
+                f"in preset '{preset_name}': {exc}"
+            ) from exc
     return chain
 
 
@@ -529,8 +735,17 @@ def build_instrument_from_preset(
     allow_custom_dsp: bool = False,
     allow_external_paths: bool = False,
     allowed_root: str | Path | None = None,
-) -> Synth | DrumKit | SampleInstrument | BeatSlicer | WavetableSynth | SFZInstrument | SoundFont:
-    """Instantiate a vibewhl instrument from a `Preset` (lossless for all 7 playable engines)."""
+) -> (
+    Synth
+    | DrumKit
+    | SampleInstrument
+    | BeatSlicer
+    | WavetableSynth
+    | SFZInstrument
+    | SoundFont
+    | InstrumentRack
+):
+    """Instantiate a vibewhl instrument from a `Preset` (lossless for all playable engines)."""
     if preset.kind == "synth":
         return Synth.from_preset(preset, allow_custom_dsp=allow_custom_dsp)
     if preset.kind == "drum_kit":
@@ -569,6 +784,13 @@ def build_instrument_from_preset(
             allow_external_paths=allow_external_paths,
             allowed_root=allowed_root,
         )
+    if preset.kind == "instrument_rack":
+        return InstrumentRack.from_preset(
+            preset,
+            allow_custom_dsp=allow_custom_dsp,
+            allow_external_paths=allow_external_paths,
+            allowed_root=allowed_root,
+        )
     raise ValueError(
         f"Preset kind '{preset.kind}' does not define an instrument; "
         "use pattern_from_preset() for kind='pattern'."
@@ -576,7 +798,16 @@ def build_instrument_from_preset(
 
 
 def preset_from_instrument(
-    instrument: Synth | DrumKit | SampleInstrument | BeatSlicer | WavetableSynth | SFZInstrument | SoundFont,
+    instrument: (
+        Synth
+        | DrumKit
+        | SampleInstrument
+        | BeatSlicer
+        | WavetableSynth
+        | SFZInstrument
+        | SoundFont
+        | InstrumentRack
+    ),
     name: str | None = None,
     *,
     tags: list[str] | None = None,

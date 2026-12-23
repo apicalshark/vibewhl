@@ -65,6 +65,11 @@ if TYPE_CHECKING:
         InstrumentProtocol,
         ParameterSpec,
     )
+    from vibewhl.instruments.rack import (
+        InstrumentRack,
+        MacroBinding,
+        RackLayer,
+    )
     from vibewhl.instruments.sample_library import (
         SoundEntry,
         list_sample_categories,
@@ -138,6 +143,9 @@ _LAZY_IMPORTS: dict[str, str] = {
     "ExpressiveInstrumentMixin": "vibewhl.instruments.protocol",
     "InstrumentProtocol": "vibewhl.instruments.protocol",
     "ParameterSpec": "vibewhl.instruments.protocol",
+    "InstrumentRack": "vibewhl.instruments.rack",
+    "MacroBinding": "vibewhl.instruments.rack",
+    "RackLayer": "vibewhl.instruments.rack",
     "SoundEntry": "vibewhl.instruments.sample_library",
     "list_sample_categories": "vibewhl.instruments.sample_library",
     "list_samples": "vibewhl.instruments.sample_library",
@@ -183,8 +191,11 @@ __all__ = [
     "FMSynth",
     "GranularSynth",
     "InstrumentProtocol",
+    "InstrumentRack",
+    "MacroBinding",
     "MultiZoneSampler",
     "ParameterSpec",
+    "RackLayer",
     "SFZInstrument",
     "SFZRegion",
     "SampleInstrument",
