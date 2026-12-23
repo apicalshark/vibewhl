@@ -515,6 +515,102 @@ def build_session() -> Session:
     assert "piano" in data["tracks"]
 
 
+def test_cli_export_and_import_dawproject_json_success_and_errors(tmp_path: Path) -> None:
+    """Both DAWproject CLI commands honor global/local --json and emit semantic CLIError envelopes."""
+    script = tmp_path / "my_session.py"
+    script.write_text(
+        """from vibewhl import NoteEvent, Pattern, PatternClip, Session
+
+def build_session() -> Session:
+    s = Session(bpm=120.0, bars=4.0, title="JSON Demo")
+    pat = Pattern(notes=[NoteEvent(pitch=64, start_beat=0.0, duration_beats=1.0, velocity=100)])
+    s.add_track("synth", clips=[PatternClip(pattern=pat, start_beat=0.0)])
+    return s
+""",
+        encoding="utf-8",
+    )
+
+    out_archive = tmp_path / "json_demo.dawproject"
+    inspect_json = tmp_path / "inspect.json"
+    runner = CliRunner()
+
+    # Successful export with local --json
+    exp_res = runner.invoke(
+        cli_app, ["export-dawproject", str(script), str(out_archive), "--json"]
+    )
+    assert exp_res.exit_code == 0, exp_res.output
+    assert exp_res.stderr == ""
+    exp_payload = json.loads(exp_res.stdout)
+    assert exp_payload["source"] == str(script)
+    assert exp_payload["output"] == str(out_archive)
+    exp_report = exp_payload["report"]
+    assert exp_report["format"] == "dawproject"
+    assert exp_report["direction"] == "export"
+    assert isinstance(exp_report["converted"], list)
+    assert isinstance(exp_report["approximated"], list)
+    assert isinstance(exp_report["dropped"], list)
+    assert isinstance(exp_report["info"], list)
+    assert exp_report["is_lossless"] is True
+
+    # Successful import with local --json and -o inspection output
+    imp_res = runner.invoke(
+        cli_app,
+        ["import-dawproject", str(out_archive), "-o", str(inspect_json), "--json"],
+    )
+    assert imp_res.exit_code == 0, imp_res.output
+    assert imp_res.stderr == ""
+    imp_payload = json.loads(imp_res.stdout)
+    assert imp_payload["archive"] == str(out_archive)
+    assert imp_payload["output"] == str(inspect_json)
+    assert imp_payload["title"] == "JSON Demo"
+    assert imp_payload["track_count"] == 1
+    imp_report = imp_payload["report"]
+    assert imp_report["format"] == "dawproject"
+    assert imp_report["direction"] == "import"
+    assert isinstance(imp_report["converted"], list)
+    assert isinstance(imp_report["approximated"], list)
+    assert isinstance(imp_report["dropped"], list)
+    assert isinstance(imp_report["info"], list)
+    assert imp_report["is_lossless"] is True
+    assert inspect_json.exists()
+
+    # Missing source file: both local --json and global --json -> exit 3 + FILE_NOT_FOUND
+    missing_py = tmp_path / "missing.py"
+    for argv in (
+        ["export-dawproject", "--json", str(missing_py), str(tmp_path / "out.dawproject")],
+        ["--json", "export-dawproject", str(missing_py), str(tmp_path / "out.dawproject")],
+    ):
+        res_missing = runner.invoke(cli_app, argv)
+        assert res_missing.exit_code == 3
+        assert res_missing.stderr == ""
+        err_payload = json.loads(res_missing.stdout)
+        assert err_payload["error_code"] == "FILE_NOT_FOUND"
+        assert err_payload["category"] == "file_not_found"
+
+    # Missing archive: both local --json and global --json -> exit 3 + FILE_NOT_FOUND
+    missing_dp = tmp_path / "missing.dawproject"
+    for argv in (
+        ["import-dawproject", "--json", str(missing_dp)],
+        ["--json", "import-dawproject", str(missing_dp)],
+    ):
+        res_missing = runner.invoke(cli_app, argv)
+        assert res_missing.exit_code == 3
+        assert res_missing.stderr == ""
+        err_payload = json.loads(res_missing.stdout)
+        assert err_payload["error_code"] == "FILE_NOT_FOUND"
+        assert err_payload["category"] == "file_not_found"
+
+    # Corrupt archive -> exit 2 + INVALID_ARGUMENT JSON
+    bad_dp = tmp_path / "corrupt.dawproject"
+    bad_dp.write_text("not a zip archive", encoding="utf-8")
+    res_bad = runner.invoke(cli_app, ["import-dawproject", str(bad_dp), "--json"])
+    assert res_bad.exit_code == 2
+    assert res_bad.stderr == ""
+    bad_payload = json.loads(res_bad.stdout)
+    assert bad_payload["error_code"] == "INVALID_ARGUMENT"
+    assert bad_payload["category"] == "invalid_argument"
+
+
 # ---------------------------------------------------------------------------
 # Security regression tests (ZIP-bomb, symlink, duplicate path, XML DTD/ENTITY)
 # ---------------------------------------------------------------------------
