@@ -9,26 +9,24 @@ import pytest
 
 from vibewhl import (
     AutomationLane,
-    AutomationPoint,
-    BeatSlicer,
     CCEvent,
     DrumKit,
     FXChain,
-    GranularSynth,
-    MultiZoneSampler,
     NoteEvent,
     PitchBendEvent,
     SampleInstrument,
-    SampleZone,
     Session,
     SFZInstrument,
-    SFZRegion,
     Timeline,
-    WavetableSynth,
-    instrument_catalog,
-    render_kicker,
 )
+from vibewhl.core.automation import AutomationPoint
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import instrument_catalog
+from vibewhl.instruments.drum_kit import render_kicker
+from vibewhl.instruments.granular import GranularSynth
+from vibewhl.instruments.sampler import BeatSlicer, MultiZoneSampler, SampleZone
+from vibewhl.instruments.sfz import SFZRegion
+from vibewhl.instruments.wavetable import WavetableSynth
 
 
 def _sine_buf(freq_hz: float, duration_s: float = 0.5, amp: float = 0.6) -> AudioBuffer:
@@ -84,8 +82,24 @@ def test_granular_synth_determinism_and_parameters() -> None:
         NoteEvent(pitch=67, start_beat=0.0, duration_beats=1.5, velocity=90),
     ]
 
-    g1 = GranularSynth(source, grain_ms=65, density=18, position=0.1, spray=0.05, stereo_spread=0.7, seed=123)
-    g2 = GranularSynth(source, grain_ms=65, density=18, position=0.1, spray=0.05, stereo_spread=0.7, seed=123)
+    g1 = GranularSynth(
+        source,
+        grain_ms=65,
+        density=18,
+        position=0.1,
+        spray=0.05,
+        stereo_spread=0.7,
+        seed=123,
+    )
+    g2 = GranularSynth(
+        source,
+        grain_ms=65,
+        density=18,
+        position=0.1,
+        spray=0.05,
+        stereo_spread=0.7,
+        seed=123,
+    )
     out1 = g1.render(chord, timeline=tl, duration_beats=2.0)
     out2 = g2.render(chord, timeline=tl, duration_beats=2.0)
 
@@ -100,7 +114,9 @@ def test_granular_synth_determinism_and_parameters() -> None:
     assert lr_diff > 1e-3
 
     # Different scan position (first half 220 Hz vs second half 1320 Hz) yields much higher centroid
-    single_note = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=110)]
+    single_note = [
+        NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=110)
+    ]
     g_lo = GranularSynth(source, grain_ms=60, density=20, position=0.05, seed=7)
     g_hi = GranularSynth(source, grain_ms=60, density=20, position=0.85, seed=7)
     buf_lo = g_lo.render(single_note, timeline=tl, duration_beats=1.0)
@@ -108,12 +124,12 @@ def test_granular_synth_determinism_and_parameters() -> None:
     assert _spectral_centroid(buf_hi) > _spectral_centroid(buf_lo) * 2.5
 
     # Changing grain_ms, density, and pitch transposition produces measurable changes
-    buf_small_grain = GranularSynth(source, grain_ms=20, density=20, position=0.05, seed=7).render(
-        single_note, timeline=tl, duration_beats=1.0
-    )
-    buf_dense = GranularSynth(source, grain_ms=60, density=45, position=0.05, seed=7).render(
-        single_note, timeline=tl, duration_beats=1.0
-    )
+    buf_small_grain = GranularSynth(
+        source, grain_ms=20, density=20, position=0.05, seed=7
+    ).render(single_note, timeline=tl, duration_beats=1.0)
+    buf_dense = GranularSynth(
+        source, grain_ms=60, density=45, position=0.05, seed=7
+    ).render(single_note, timeline=tl, duration_beats=1.0)
     buf_oct_up = g_lo.render(
         [NoteEvent(pitch=72, start_beat=0.0, duration_beats=1.0, velocity=110)],
         timeline=tl,
@@ -142,26 +158,36 @@ def test_granular_synth_windows_filter_automation_cc_pb_tuning() -> None:
     unfiltered = GranularSynth(source, grain_ms=50, density=20, seed=11).render(
         notes, timeline=tl, duration_beats=1.5
     )
-    filtered = GranularSynth(source, grain_ms=50, density=20, cutoff_hz=500.0, resonance_db=4.0, seed=11).render(
-        notes, timeline=tl, duration_beats=1.5
-    )
+    filtered = GranularSynth(
+        source, grain_ms=50, density=20, cutoff_hz=500.0, resonance_db=4.0, seed=11
+    ).render(notes, timeline=tl, duration_beats=1.5)
     assert _spectral_centroid(filtered) < _spectral_centroid(unfiltered) * 0.6
 
     # CC1 scan position modulation and param_automation
     n_half = SAMPLE_RATE // 2
     t = np.arange(n_half, dtype=np.float32) / float(SAMPLE_RATE)
-    two_tone = np.concatenate([0.5 * np.sin(2 * np.pi * 220 * t), 0.5 * np.sin(2 * np.pi * 1100 * t)])
+    two_tone = np.concatenate(
+        [0.5 * np.sin(2 * np.pi * 220 * t), 0.5 * np.sin(2 * np.pi * 1100 * t)]
+    )
     two_buf = AudioBuffer(np.vstack([two_tone, two_tone]).astype(np.float32))
     gs_scan = GranularSynth(two_buf, grain_ms=50, density=22, seed=5)
     cc1_low = gs_scan.render(
-        notes, timeline=tl, duration_beats=1.5, cc_events=[CCEvent(controller=1, value=5, beat=0.0)]
+        notes,
+        timeline=tl,
+        duration_beats=1.5,
+        cc_events=[CCEvent(controller=1, value=5, beat=0.0)],
     )
     cc1_high = gs_scan.render(
-        notes, timeline=tl, duration_beats=1.5, cc_events=[CCEvent(controller=1, value=120, beat=0.0)]
+        notes,
+        timeline=tl,
+        duration_beats=1.5,
+        cc_events=[CCEvent(controller=1, value=120, beat=0.0)],
     )
     assert _spectral_centroid(cc1_high) > _spectral_centroid(cc1_low) * 2.0
 
-    pos_lane = AutomationLane(points=[AutomationPoint(0.0, 0.05), AutomationPoint(1.5, 0.9)])
+    pos_lane = AutomationLane(
+        points=[AutomationPoint(0.0, 0.05), AutomationPoint(1.5, 0.9)]
+    )
     auto_out = gs_scan.render(
         notes, timeline=tl, duration_beats=1.5, param_automation={"position": pos_lane}
     )
@@ -203,7 +229,11 @@ def test_granular_synth_pitch_shift_sfdr_and_harmonic_antialiasing() -> None:
 
     for semis in (5, 7, 19):
         f_target = 3000.0 * (2.0 ** (semis / 12.0))
-        note = [NoteEvent(pitch=60 + semis, start_beat=0.0, duration_beats=2.0, velocity=127)]
+        note = [
+            NoteEvent(
+                pitch=60 + semis, start_beat=0.0, duration_beats=2.0, velocity=127
+            )
+        ]
         gs = GranularSynth(
             sine_buf,
             grain_ms=500.0,
@@ -215,7 +245,10 @@ def test_granular_synth_pitch_shift_sfdr_and_harmonic_antialiasing() -> None:
         )
         for pbs in (
             None,
-            [PitchBendEvent(beat=0.0, semitones=0.0), PitchBendEvent(beat=1.8, semitones=0.001)],
+            [
+                PitchBendEvent(beat=0.0, semitones=0.0),
+                PitchBendEvent(beat=1.8, semitones=0.001),
+            ],
         ):
             out = gs.render(note, timeline=tl, duration_seconds=0.45, pitch_bends=pbs)
             seg = out.data[0, 2000:20000]
@@ -225,7 +258,9 @@ def test_granular_synth_pitch_shift_sfdr_and_harmonic_antialiasing() -> None:
             fund_peak = float(np.max(spec[fund_mask]))
             spur_peak = float(np.max(spec[~fund_mask & (freqs > 20.0)]))
             sfdr_db = 20.0 * np.log10(fund_peak / max(spur_peak, 1e-15))
-            assert sfdr_db >= 90.0, f"Expected >= 90 dB SFDR at +{semis} st, got {sfdr_db:.2f} dB"
+            assert sfdr_db >= 90.0, (
+                f"Expected >= 90 dB SFDR at +{semis} st, got {sfdr_db:.2f} dB"
+            )
 
     # 1.1 kHz bandlimited harmonic tone shifted by +7 and +12 semitones keeps folded aliasing < -80 dBc
     harm = np.zeros(n_src, dtype=np.float64)
@@ -237,7 +272,11 @@ def test_granular_synth_pitch_shift_sfdr_and_harmonic_antialiasing() -> None:
     for semis in (7, 12):
         ratio = 2.0 ** (semis / 12.0)
         f0 = 1100.0 * ratio
-        note = [NoteEvent(pitch=60 + semis, start_beat=0.0, duration_beats=2.0, velocity=127)]
+        note = [
+            NoteEvent(
+                pitch=60 + semis, start_beat=0.0, duration_beats=2.0, velocity=127
+            )
+        ]
         gs_h = GranularSynth(
             harm_buf,
             grain_ms=500.0,
@@ -249,9 +288,14 @@ def test_granular_synth_pitch_shift_sfdr_and_harmonic_antialiasing() -> None:
         )
         for pbs in (
             None,
-            [PitchBendEvent(beat=0.0, semitones=0.0), PitchBendEvent(beat=1.8, semitones=0.001)],
+            [
+                PitchBendEvent(beat=0.0, semitones=0.0),
+                PitchBendEvent(beat=1.8, semitones=0.001),
+            ],
         ):
-            out_h = gs_h.render(note, timeline=tl, duration_seconds=0.45, pitch_bends=pbs)
+            out_h = gs_h.render(
+                note, timeline=tl, duration_seconds=0.45, pitch_bends=pbs
+            )
             seg = out_h.data[0, 2000:20000]
             spec = np.abs(np.fft.rfft(seg * np.hanning(seg.size)))
             freqs = np.fft.rfftfreq(seg.size, d=1.0 / SAMPLE_RATE)
@@ -262,7 +306,9 @@ def test_granular_synth_pitch_shift_sfdr_and_harmonic_antialiasing() -> None:
                     non_harm &= np.abs(freqs - k * f0) > 100.0
             alias_peak = float(np.max(spec[non_harm]))
             alias_dbc = 20.0 * np.log10(max(alias_peak, 1e-15) / fund_peak)
-            assert alias_dbc < -80.0, f"Expected < -80 dBc aliasing at +{semis} st, got {alias_dbc:.2f} dBc"
+            assert alias_dbc < -80.0, (
+                f"Expected < -80 dBc aliasing at +{semis} st, got {alias_dbc:.2f} dBc"
+            )
 
 
 def test_granular_synth_ola_normalization_short_sample_and_oversampled_ceiling(
@@ -338,7 +384,10 @@ def test_granular_synth_ola_normalization_short_sample_and_oversampled_ceiling(
         sustain=1.0,
         release_s=0.005,
     )
-    six_notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=2.0, velocity=127) for _ in range(6)]
+    six_notes = [
+        NoteEvent(pitch=60, start_beat=0.0, duration_beats=2.0, velocity=127)
+        for _ in range(6)
+    ]
     out_poly = gs_poly.render(six_notes, timeline=tl, duration_seconds=0.45)
     assert float(np.max(np.abs(out_poly.data))) <= 1.0 + 1e-6
     seg_p = out_poly.data[0, 2000:20000]
@@ -359,17 +408,23 @@ def test_granular_synth_ola_normalization_short_sample_and_oversampled_ceiling(
     import vibewhl.instruments.granular as granular_mod
 
     def _fail_if_called(*args: object, **kwargs: object) -> np.ndarray:
-        raise AssertionError("oversampled_process should not be called when peak <= 0.8")
+        raise AssertionError(
+            "oversampled_process should not be called when peak <= 0.8"
+        )
 
     monkeypatch.setattr(granular_mod, "oversampled_process", _fail_if_called)
-    quiet_out = GranularSynth(const_buf, attack_s=0.001, decay_s=0.0, sustain=1.0, release_s=0.005).render(
-        note, timeline=tl, duration_seconds=0.25
-    )
+    quiet_out = GranularSynth(
+        const_buf, attack_s=0.001, decay_s=0.0, sustain=1.0, release_s=0.005
+    ).render(note, timeline=tl, duration_seconds=0.25)
     assert float(np.max(np.abs(quiet_out.data))) <= 0.8
 
     # Varying-pitch path determinism (pitch_jitter > 0)
-    gs_jit1 = GranularSynth(short_buf, grain_ms=65.0, pitch_jitter=0.5, spray=0.1, seed=99)
-    gs_jit2 = GranularSynth(short_buf, grain_ms=65.0, pitch_jitter=0.5, spray=0.1, seed=99)
+    gs_jit1 = GranularSynth(
+        short_buf, grain_ms=65.0, pitch_jitter=0.5, spray=0.1, seed=99
+    )
+    gs_jit2 = GranularSynth(
+        short_buf, grain_ms=65.0, pitch_jitter=0.5, spray=0.1, seed=99
+    )
     j1 = gs_jit1.render(note, timeline=tl, duration_seconds=0.5)
     j2 = gs_jit2.render(note, timeline=tl, duration_seconds=0.5)
     assert np.array_equal(j1.data, j2.data)
@@ -387,9 +442,15 @@ def test_multizone_sampler_key_velocity_rr_and_click_free_loop() -> None:
 
     sampler = MultiZoneSampler(
         zones=[
-            SampleZone(low_zone_buf, lokey=36, hikey=59, root_note=48, lovel=0, hivel=127),
-            SampleZone(high_zone_buf, lokey=60, hikey=84, root_note=60, lovel=0, hivel=80),
-            SampleZone(loud_zone_buf, lokey=60, hikey=84, root_note=60, lovel=81, hivel=127),
+            SampleZone(
+                low_zone_buf, lokey=36, hikey=59, root_note=48, lovel=0, hivel=127
+            ),
+            SampleZone(
+                high_zone_buf, lokey=60, hikey=84, root_note=60, lovel=0, hivel=80
+            ),
+            SampleZone(
+                loud_zone_buf, lokey=60, hikey=84, root_note=60, lovel=81, hivel=127
+            ),
             SampleZone(rr_a_buf, lokey=90, hikey=90, root_note=90, rr_group=1),
             SampleZone(rr_b_buf, lokey=90, hikey=90, root_note=90, rr_group=1),
         ],
@@ -398,9 +459,18 @@ def test_multizone_sampler_key_velocity_rr_and_click_free_loop() -> None:
     tl = Timeline(bpm=120.0)
 
     # Key range routing
-    out_lo = sampler.render([NoteEvent(pitch=48, start_beat=0.0, duration_beats=0.5, velocity=100)], timeline=tl)
-    out_hi_soft = sampler.render([NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=60)], timeline=tl)
-    out_hi_loud = sampler.render([NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=115)], timeline=tl)
+    out_lo = sampler.render(
+        [NoteEvent(pitch=48, start_beat=0.0, duration_beats=0.5, velocity=100)],
+        timeline=tl,
+    )
+    out_hi_soft = sampler.render(
+        [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=60)],
+        timeline=tl,
+    )
+    out_hi_loud = sampler.render(
+        [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=115)],
+        timeline=tl,
+    )
 
     assert abs(_dominant_freq(out_lo) - 200.0) < 15.0
     assert abs(_dominant_freq(out_hi_soft) - 800.0) < 20.0
@@ -424,7 +494,16 @@ def test_multizone_sampler_key_velocity_rr_and_click_free_loop() -> None:
     ramp = np.linspace(-0.8, 0.8, n_loop, dtype=np.float32)
     step_buf = AudioBuffer(np.vstack([ramp, ramp]))
     loop_sampler = MultiZoneSampler(
-        zones=[SampleZone(step_buf, lokey=60, hikey=60, root_note=60, loop=True, loop_crossfade_ms=15.0)],
+        zones=[
+            SampleZone(
+                step_buf,
+                lokey=60,
+                hikey=60,
+                root_note=60,
+                loop=True,
+                loop_crossfade_ms=15.0,
+            )
+        ],
         attack_s=0.001,
         release_s=0.01,
     )
@@ -445,7 +524,9 @@ def test_sample_instrument_upgrades_crossfade_filter_cc_pb_tuning() -> None:
     ramp = np.linspace(-0.7, 0.7, 4800, dtype=np.float32)
     step_buf = AudioBuffer(np.vstack([ramp, ramp]))
     tl = Timeline(bpm=120.0)
-    si_loop = SampleInstrument(step_buf, root_note=60, loop=True, loop_crossfade_ms=12.0, attack_s=0.001)
+    si_loop = SampleInstrument(
+        step_buf, root_note=60, loop=True, loop_crossfade_ms=12.0, attack_s=0.001
+    )
     looped = si_loop.render(
         [NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=127)],
         timeline=tl,
@@ -457,20 +538,28 @@ def test_sample_instrument_upgrades_crossfade_filter_cc_pb_tuning() -> None:
     # Filter + pitch bend + CC11 + tuning
     saw = _saw_buf(220.0, duration_s=1.0)
     notes = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=110)]
-    dry = SampleInstrument(saw, root_note=60).render(notes, timeline=tl, duration_beats=1.0)
+    dry = SampleInstrument(saw, root_note=60).render(
+        notes, timeline=tl, duration_beats=1.0
+    )
     lpf = SampleInstrument(saw, root_note=60, cutoff_hz=500.0, resonance_db=3.0).render(
         notes, timeline=tl, duration_beats=1.0
     )
     assert _spectral_centroid(lpf) < _spectral_centroid(dry) * 0.6
 
     quiet_cc11 = SampleInstrument(saw, root_note=60).render(
-        notes, timeline=tl, duration_beats=1.0, cc_events=[CCEvent(controller=11, value=32, beat=0.0)]
+        notes,
+        timeline=tl,
+        duration_beats=1.0,
+        cc_events=[CCEvent(controller=11, value=32, beat=0.0)],
     )
     assert quiet_cc11.rms_dbfs() < dry.rms_dbfs() - 6.0
 
     sine_220 = _sine_buf(220.0, duration_s=1.0)
     bent = SampleInstrument(sine_220, root_note=60).render(
-        notes, timeline=tl, duration_beats=1.0, pitch_bends=[PitchBendEvent(beat=0.0, semitones=5.0)]
+        notes,
+        timeline=tl,
+        duration_beats=1.0,
+        pitch_bends=[PitchBendEvent(beat=0.0, semitones=5.0)],
     )
     assert abs(_dominant_freq(bent) - 220.0 * (2.0 ** (5.0 / 12.0))) < 15.0
 
@@ -508,7 +597,9 @@ def test_beat_slicer_one_shot_choke_and_slice_fx() -> None:
     slicer_oneshot.set_choke_group(49, [48])
     choke_notes = [
         NoteEvent(pitch=48, start_beat=0.0, duration_beats=0.1, velocity=110),
-        NoteEvent(pitch=49, start_beat=0.25, duration_beats=0.02, velocity=1),  # tiny trigger
+        NoteEvent(
+            pitch=49, start_beat=0.25, duration_beats=0.02, velocity=1
+        ),  # tiny trigger
     ]
     # Use silent slice 1 so we measure only choked slice 0 tail
     slicer_oneshot.slices[1] = AudioBuffer.silence(100)
@@ -535,7 +626,13 @@ def test_sfz_from_regions_and_lfo_opcodes() -> None:
     # Programmatic in-memory SFZInstrument without any disk files
     base_inst = SFZInstrument.from_regions(
         [
-            {"sample": "saw_c4", "lokey": 48, "hikey": 72, "pitch_keycenter": 60, "cutoff": 2000.0},
+            {
+                "sample": "saw_c4",
+                "lokey": 48,
+                "hikey": 72,
+                "pitch_keycenter": 60,
+                "cutoff": 2000.0,
+            },
         ],
         sample_buffers={"saw_c4": saw},
     )
@@ -556,7 +653,9 @@ def test_sfz_from_regions_and_lfo_opcodes() -> None:
         ],
         sample_buffers={"sine_c4": sine},
     )
-    amp_out = amp_lfo_inst.render(note, timeline=tl, duration_beats=2.0, tail_seconds=0.0)
+    amp_out = amp_lfo_inst.render(
+        note, timeline=tl, duration_beats=2.0, tail_seconds=0.0
+    )
     # Quarter-cycle peaks (t=1/16s -> +12 dB) vs troughs (t=3/16s -> -12 dB) at 4 Hz
     q_peak = amp_out.data[0, round(0.04 * SAMPLE_RATE) : round(0.08 * SAMPLE_RATE)]
     q_trough = amp_out.data[0, round(0.17 * SAMPLE_RATE) : round(0.21 * SAMPLE_RATE)]
@@ -582,7 +681,9 @@ def test_sfz_from_regions_and_lfo_opcodes() -> None:
         [{"sample": "sine_c4", "lokey": 0, "hikey": 127, "pitch_keycenter": 60}],
         sample_buffers={"sine_c4": sine},
     ).render(note, timeline=tl, duration_beats=2.0, tail_seconds=0.0)
-    pitch_out = pitch_lfo_inst.render(note, timeline=tl, duration_beats=2.0, tail_seconds=0.0)
+    pitch_out = pitch_lfo_inst.render(
+        note, timeline=tl, duration_beats=2.0, tail_seconds=0.0
+    )
     assert float(np.mean(np.abs(pitch_out.data - sine_dry.data))) > 0.05
 
     # Filter LFO (wobble)
@@ -600,20 +701,35 @@ def test_sfz_from_regions_and_lfo_opcodes() -> None:
         ],
         sample_buffers={"saw_c4": saw},
     )
-    fil_out = fil_lfo_inst.render(note, timeline=tl, duration_beats=2.0, tail_seconds=0.0)
+    fil_out = fil_lfo_inst.render(
+        note, timeline=tl, duration_beats=2.0, tail_seconds=0.0
+    )
     # At 2 Hz: 0.05..0.20 s is positive half-cycle (bright), 0.30..0.45 s is negative half-cycle (dark)
-    bright_seg = AudioBuffer(fil_out.data[:, round(0.05 * SAMPLE_RATE) : round(0.20 * SAMPLE_RATE)])
-    dark_seg = AudioBuffer(fil_out.data[:, round(0.30 * SAMPLE_RATE) : round(0.45 * SAMPLE_RATE)])
+    bright_seg = AudioBuffer(
+        fil_out.data[:, round(0.05 * SAMPLE_RATE) : round(0.20 * SAMPLE_RATE)]
+    )
+    dark_seg = AudioBuffer(
+        fil_out.data[:, round(0.30 * SAMPLE_RATE) : round(0.45 * SAMPLE_RATE)]
+    )
     assert _spectral_centroid(bright_seg) > _spectral_centroid(dark_seg) * 1.5
 
 
 # ------------------------------------------------------------------ Live Multi-Out DrumKit & Session
 
 
-def test_drum_kit_live_pads_render_stems_and_session_integration(tmp_path: Path) -> None:
+def test_drum_kit_live_pads_render_stems_and_session_integration(
+    tmp_path: Path,
+) -> None:
     kit = DrumKit(pads={})
     # Live WavetableSynth kick pad (instrument with .render)
-    live_kick_synth = WavetableSynth("moog", cutoff_hz=600.0, attack_s=0.002, decay_s=0.12, sustain=0.0, release_s=0.05)
+    live_kick_synth = WavetableSynth(
+        "moog",
+        cutoff_hz=600.0,
+        attack_s=0.002,
+        decay_s=0.12,
+        sustain=0.0,
+        release_s=0.05,
+    )
     kit.set_pad(36, live_kick_synth, output_bus="kick")
     # Live callable snare/perc pad using render_kicker with velocity-responsive pitch/drive
     kit.set_pad(
@@ -669,6 +785,7 @@ def test_drum_kit_live_pads_render_stems_and_session_integration(tmp_path: Path)
         target_lufs=-14.0,
         ceiling_dbtp=-1.0,
         save_bus_stems=True,
+        stem_subtype="FLOAT",
     )
     assert bundle.mix_path.exists()
     assert "kick" in bundle.bus_stems

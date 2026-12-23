@@ -12,33 +12,49 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import numpy as np
 import soxr
-from scipy.signal.windows import gaussian, tukey
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.catalog import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.fx.oversample import oversampled_process
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
+from vibewhl.instruments.protocol import (
+    ChannelMidiCache,
+    ExpressiveInstrumentMixin,
+    ParameterSpec,
+    extend_for_sustain,
+    resolve_render_timeline,
+)
 from vibewhl.instruments.sampler import (
     _adsr_envelope,
     _resolve_audio_source,
-    _sustain_pedal_lookup,
-    _sustained_end,
 )
 from vibewhl.instruments.sfz import (
     _SINC_HALF_WIDTH,
-    _SINC_LUT,
     _SINC_LUT_MAX,
     _SINC_OVERSAMPLE,
     _apply_sfz_filter,
-    _build_cc_curve,
-    _build_pitch_bend_curve,
+    _get_kaiser_sinc_lut,
 )
 
+if TYPE_CHECKING:
+    from vibewhl.core.presets import Preset
+
 WindowType = Literal["hann", "tukey", "gaussian"]
+_VALID_FILTER_TYPES: tuple[str, ...] = (
+    "lpf_1p",
+    "hpf_1p",
+    "lpf_2p",
+    "lpf_4p",
+    "hpf_2p",
+    "hpf_4p",
+    "bpf_2p",
+    "brf_2p",
+)
 _OLA_WEIGHT_FLOOR: float = 0.01
 _SINC_FC_SCALE: float = 0.85
 _SINC_BLOCK_SIZE: int = 2048
@@ -104,25 +120,36 @@ def _sinc_resample_grain(
     seg = src_f64[:, slice_start:slice_end]
     if pad_left > 0 or pad_right > 0:
         if seg.shape[1] > max(pad_left, pad_right):
-            seg = np.pad(seg, ((0, 0), (pad_left, pad_right)), mode="reflect", reflect_type="odd")
+            seg = np.pad(
+                seg, ((0, 0), (pad_left, pad_right)), mode="reflect", reflect_type="odd"
+            )
         else:
             seg = np.pad(seg, ((0, 0), (pad_left, pad_right)), mode="edge")
 
     base_offset = slice_start - pad_left
     out = np.zeros((2, n_out), dtype=np.float32)
+    sinc_lut = _get_kaiser_sinc_lut()
 
     for start in range(0, n_out, _SINC_BLOCK_SIZE):
         end = min(n_out, start + _SINC_BLOCK_SIZE)
         p_blk = read_pos[start:end]
         idx0 = np.floor(p_blk).astype(np.int64)
         tap_idx = idx0[:, np.newaxis] + offsets[np.newaxis, :] - base_offset
-        dt = np.abs(p_blk[:, np.newaxis] - (idx0[:, np.newaxis] + offsets[np.newaxis, :])) * fc
+        dt = (
+            np.abs(
+                p_blk[:, np.newaxis] - (idx0[:, np.newaxis] + offsets[np.newaxis, :])
+            )
+            * fc
+        )
         scaled = dt * float(_SINC_OVERSAMPLE)
         li = np.minimum(scaled.astype(np.int64), _SINC_LUT_MAX)
         lf = scaled - li
         in_range = scaled < _SINC_LUT_MAX
         weights = (
-            np.where(in_range, _SINC_LUT[li] + lf * (_SINC_LUT[li + 1] - _SINC_LUT[li]), 0.0) * fc
+            np.where(
+                in_range, sinc_lut[li] + lf * (sinc_lut[li + 1] - sinc_lut[li]), 0.0
+            )
+            * fc
         )
         w_sum = np.sum(weights, axis=1, keepdims=True)
         weights = np.where(np.abs(w_sum) > 1e-12, weights / w_sum, weights)
@@ -149,10 +176,16 @@ def _make_grain_window(length: int, window_type: WindowType) -> np.ndarray:
     n = max(2, int(length))
     wt = window_type.lower()
     if wt == "hann":
-        win = 0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(n, dtype=np.float64) / float(n))
+        win = 0.5 - 0.5 * np.cos(
+            2.0 * np.pi * np.arange(n, dtype=np.float64) / float(n)
+        )
     elif wt == "tukey":
+        from scipy.signal.windows import tukey
+
         win = tukey(n, alpha=0.5, sym=False)
     elif wt == "gaussian":
+        from scipy.signal.windows import gaussian
+
         std = max(1.0, 0.2 * n)
         win = gaussian(n, std=std, sym=False)
         # Ensure endpoints taper cleanly to zero
@@ -194,36 +227,152 @@ def _eval_automation_curve(
     return arr[:total_samples]
 
 
-class GranularSynth:
+class GranularSynth(ExpressiveInstrumentMixin):
     """Playable polyphonic granular synthesizer driven by any AudioBuffer or sample source."""
 
     def __init__(
         self,
         source: str | Path | AudioBuffer,
         *,
-        root_note: int = 60,
-        grain_ms: float = 65.0,
-        density: float = 18.0,
-        position: float = 0.0,
-        scan_rate: float = 0.0,
-        spray: float = 0.0,
-        pitch_jitter: float = 0.0,
-        window: WindowType = "hann",
-        stereo_spread: float = 0.0,
-        filter_type: str = "lpf_2p",
-        cutoff_hz: float | None = None,
-        resonance_db: float = 0.0,
-        attack_s: float = 0.02,
-        decay_s: float = 0.15,
-        sustain: float = 0.85,
-        release_s: float = 0.25,
-        seed: int = 42,
+        root_note: Annotated[
+            int,
+            Param(
+                min=0,
+                max=127,
+                step=1,
+                unit="MIDI note",
+                description="Unity-pitch MIDI root note",
+            ),
+        ] = 60,
+        grain_ms: Annotated[
+            float,
+            Param(
+                min=2.0,
+                max=1000.0,
+                unit="ms",
+                description="Grain duration in milliseconds",
+            ),
+        ] = 65.0,
+        density: Annotated[
+            float,
+            Param(
+                min=0.5,
+                max=200.0,
+                unit="grains/s",
+                description="Grain trigger density per second",
+            ),
+        ] = 18.0,
+        position: Annotated[
+            float,
+            Param(
+                min=0.0,
+                max=1.0,
+                unit="ratio",
+                description="Normalized playback position in source buffer",
+            ),
+        ] = 0.0,
+        scan_rate: Annotated[
+            float,
+            Param(
+                min=-4.0,
+                max=4.0,
+                unit="ratio/s",
+                description="Normalized scan velocity through source buffer",
+            ),
+        ] = 0.0,
+        spray: Annotated[
+            float,
+            Param(
+                min=0.0,
+                max=1.0,
+                unit="ratio",
+                description="Random grain position jitter amount",
+            ),
+        ] = 0.0,
+        pitch_jitter: Annotated[
+            float,
+            Param(
+                min=0.0,
+                max=24.0,
+                unit="semitones",
+                description="Random per-grain pitch deviation",
+            ),
+        ] = 0.0,
+        window: Annotated[
+            WindowType, Param(description="Grain envelope window shape")
+        ] = "hann",
+        stereo_spread: Annotated[
+            float,
+            Param(
+                min=0.0,
+                max=1.0,
+                unit="ratio",
+                description="Random per-grain stereo pan spread",
+            ),
+        ] = 0.0,
+        filter_type: Annotated[
+            str,
+            Param(
+                choices=_VALID_FILTER_TYPES, description="Voice biquad filter topology"
+            ),
+        ] = "lpf_2p",
+        cutoff_hz: Annotated[
+            float | None,
+            Param(
+                min=25.0,
+                max=21600.0,
+                unit="Hz",
+                description="Optional voice filter cutoff frequency",
+            ),
+        ] = None,
+        resonance_db: Annotated[
+            float,
+            Param(
+                min=0.0, max=24.0, unit="dB", description="Voice filter resonance gain"
+            ),
+        ] = 0.0,
+        attack_s: Annotated[
+            float,
+            Param(
+                min=0.001, max=10.0, unit="s", description="Voice envelope attack time"
+            ),
+        ] = 0.02,
+        decay_s: Annotated[
+            float,
+            Param(min=0.0, max=10.0, unit="s", description="Voice envelope decay time"),
+        ] = 0.15,
+        sustain: Annotated[
+            float,
+            Param(
+                min=0.0,
+                max=1.0,
+                unit="ratio",
+                description="Voice envelope sustain level",
+            ),
+        ] = 0.85,
+        release_s: Annotated[
+            float,
+            Param(
+                min=0.005, max=10.0, unit="s", description="Voice envelope release time"
+            ),
+        ] = 0.25,
+        seed: Annotated[
+            int,
+            Param(
+                min=0,
+                unit="seed",
+                description="Deterministic PRNG seed for grain scatter",
+            ),
+        ] = 42,
     ) -> None:
         wt = str(window).lower()
         if wt not in ("hann", "tukey", "gaussian"):
             raise ValueError(
                 f"Unsupported granular window '{window}'. Expected 'hann', 'tukey', or 'gaussian'."
             )
+        self.source: str | None = (
+            str(source) if isinstance(source, (str, Path)) else None
+        )
         self.buffer: AudioBuffer = _resolve_audio_source(source)
         self.root_note: int = int(root_note)
         self.grain_ms: float = max(2.0, float(grain_ms))
@@ -235,13 +384,175 @@ class GranularSynth:
         self.window: WindowType = wt  # type: ignore[assignment]
         self.stereo_spread: float = float(np.clip(stereo_spread, 0.0, 1.0))
         self.filter_type: str = str(filter_type).lower()
-        self.cutoff_hz: float | None = float(cutoff_hz) if cutoff_hz is not None else None
+        self.cutoff_hz: float | None = (
+            float(cutoff_hz) if cutoff_hz is not None else None
+        )
         self.resonance_db: float = max(0.0, float(resonance_db))
         self.attack_s: float = max(0.001, float(attack_s))
         self.decay_s: float = max(0.0, float(decay_s))
         self.sustain: float = float(np.clip(sustain, 0.0, 1.0))
         self.release_s: float = max(0.005, float(release_s))
         self.seed: int = int(seed)
+
+    @classmethod
+    def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
+        return {
+            "gain": ParameterSpec("gain", 1.0, min_value=0.0, max_value=None),
+            "position": ParameterSpec(
+                "position", 0.0, min_value=0.0, max_value=1.0, unit="ratio"
+            ),
+            "grain_ms": ParameterSpec(
+                "grain_ms", 65.0, min_value=2.0, max_value=1000.0, unit="ms"
+            ),
+            "density": ParameterSpec(
+                "density", 18.0, min_value=0.5, max_value=200.0, unit="grains/s"
+            ),
+            "spray": ParameterSpec(
+                "spray", 0.0, min_value=0.0, max_value=1.0, unit="ratio"
+            ),
+            "stereo_spread": ParameterSpec(
+                "stereo_spread", 0.0, min_value=0.0, max_value=1.0, unit="ratio"
+            ),
+            "cutoff_hz": ParameterSpec(
+                "cutoff_hz",
+                SAMPLE_RATE * 0.45,
+                min_value=25.0,
+                max_value=SAMPLE_RATE * 0.45,
+                unit="Hz",
+            ),
+        }
+
+    def parameter_specs(self) -> dict[str, ParameterSpec]:
+        """Return automatable parameter specifications matching render() param_automation hooks."""
+        return {
+            "gain": ParameterSpec("gain", 1.0, min_value=0.0, max_value=None),
+            "position": ParameterSpec(
+                "position",
+                float(self.position),
+                min_value=0.0,
+                max_value=1.0,
+                description="Normalized source scan position",
+            ),
+            "grain_ms": ParameterSpec(
+                "grain_ms",
+                float(self.grain_ms),
+                min_value=2.0,
+                max_value=None,
+                unit="ms",
+                description="Grain duration in milliseconds",
+            ),
+            "density": ParameterSpec(
+                "density",
+                float(self.density),
+                min_value=0.5,
+                max_value=None,
+                unit="grains/s",
+                description="Grain trigger rate per second",
+            ),
+            "spray": ParameterSpec(
+                "spray",
+                float(self.spray),
+                min_value=0.0,
+                max_value=1.0,
+                description="Random grain position scatter",
+            ),
+            "stereo_spread": ParameterSpec(
+                "stereo_spread",
+                float(self.stereo_spread),
+                min_value=0.0,
+                max_value=1.0,
+                description="Per-grain stereo pan spread",
+            ),
+            "cutoff_hz": ParameterSpec(
+                "cutoff_hz",
+                float(self.cutoff_hz)
+                if self.cutoff_hz is not None
+                else float(SAMPLE_RATE * 0.45),
+                min_value=25.0,
+                max_value=float(SAMPLE_RATE * 0.45),
+                unit="Hz",
+                description="Multi-mode filter cutoff frequency",
+            ),
+        }
+
+    def parameter_defaults(self) -> dict[str, float]:
+        """Return effective numeric defaults for automatable GranularSynth parameters."""
+        return {
+            name: float(spec.default) for name, spec in self.parameter_specs().items()
+        }
+
+    def inspect(self) -> dict[str, Any]:
+        """Return read-only structural metadata for GranularSynth."""
+        return {
+            "root_note": int(self.root_note),
+            "grain_ms": float(self.grain_ms),
+            "density": float(self.density),
+            "position": float(self.position),
+            "scan_rate": float(self.scan_rate),
+            "spray": float(self.spray),
+            "pitch_jitter": float(self.pitch_jitter),
+            "window": str(self.window),
+            "stereo_spread": float(self.stereo_spread),
+            "filter_type": str(self.filter_type),
+            "cutoff_hz": float(self.cutoff_hz) if self.cutoff_hz is not None else None,
+            "resonance_db": float(self.resonance_db),
+            "attack_s": float(self.attack_s),
+            "decay_s": float(self.decay_s),
+            "sustain": float(self.sustain),
+            "release_s": float(self.release_s),
+            "seed": int(self.seed),
+        }
+
+    def to_preset(
+        self, name: str | None = None, *, tags: list[str] | None = None
+    ) -> Preset:
+        """Serialize this GranularSynth configuration to a lossless ``Preset``."""
+        from vibewhl.core.presets import Preset
+
+        if self.source is None:
+            raise ValueError(
+                "Cannot serialize GranularSynth constructed from an in-memory AudioBuffer without a source path/ID."
+            )
+        params: dict[str, Any] = {
+            "root_note": self.root_note,
+            "grain_ms": self.grain_ms,
+            "density": self.density,
+            "position": self.position,
+            "scan_rate": self.scan_rate,
+            "spray": self.spray,
+            "pitch_jitter": self.pitch_jitter,
+            "window": self.window,
+            "stereo_spread": self.stereo_spread,
+            "filter_type": self.filter_type,
+            "resonance_db": self.resonance_db,
+            "attack_s": self.attack_s,
+            "decay_s": self.decay_s,
+            "sustain": self.sustain,
+            "release_s": self.release_s,
+            "seed": self.seed,
+        }
+        if self.cutoff_hz is not None:
+            params["cutoff_hz"] = self.cutoff_hz
+        return Preset(
+            name=name or Path(self.source).stem,
+            kind="granular",
+            tags=list(tags or []),
+            instrument=self.source,
+            params=params,
+        )
+
+    @classmethod
+    def from_preset(cls, preset: Preset) -> GranularSynth:
+        """Reconstruct a ``GranularSynth`` from a ``Preset`` preserving all settings."""
+        if preset.kind != "granular":
+            raise ValueError(
+                f"GranularSynth.from_preset() requires kind='granular', got '{preset.kind}'."
+            )
+        if not preset.instrument:
+            raise ValueError(
+                f"Granular preset '{preset.name}' requires `instrument` sample ID/path."
+            )
+        return cls(preset.instrument, **preset.params)
 
     def _render_voice(
         self,
@@ -287,7 +598,9 @@ class GranularSynth:
             if use_constant_pitch
             else None
         )
-        src_f64: np.ndarray | None = None if use_constant_pitch else src.astype(np.float64)
+        src_f64: np.ndarray | None = (
+            None if use_constant_pitch else src.astype(np.float64)
+        )
 
         t_pos = 0.0
         while t_pos < voice_n:
@@ -345,7 +658,9 @@ class GranularSynth:
                 if pb_curve is not None:
                     grain_semis += float(pb_curve[idx_local])
                 if self.pitch_jitter > 1e-6:
-                    grain_semis += float(rng.uniform(-self.pitch_jitter, self.pitch_jitter))
+                    grain_semis += float(
+                        rng.uniform(-self.pitch_jitter, self.pitch_jitter)
+                    )
                 pitch_ratio = float(2.0 ** (grain_semis / 12.0))
 
                 avail_out_len = max(2, math.floor((src_len - 1) / pitch_ratio) + 1)
@@ -358,7 +673,9 @@ class GranularSynth:
                 src_span = max(0.0, (eff_len - 1) * pitch_ratio)
                 max_src_start = max(0.0, float(src_len - 1) - src_span)
                 src_start = norm_pos * max_src_start
-                read_pos = src_start + np.arange(eff_len, dtype=np.float64) * pitch_ratio
+                read_pos = (
+                    src_start + np.arange(eff_len, dtype=np.float64) * pitch_ratio
+                )
 
                 assert src_f64 is not None
                 grain = _sinc_resample_grain(src_f64, read_pos, pitch_ratio)
@@ -388,7 +705,9 @@ class GranularSynth:
             # Advance to next grain onset (with slight deterministic jitter when spray > 0)
             hop = float(SAMPLE_RATE) / cur_density
             if cur_spray > 1e-6:
-                hop *= float(rng.uniform(1.0 - 0.15 * cur_spray, 1.0 + 0.15 * cur_spray))
+                hop *= float(
+                    rng.uniform(1.0 - 0.15 * cur_spray, 1.0 + 0.15 * cur_spray)
+                )
             t_pos += max(4.0, hop)
             _ = idx_global  # keep reference clear
 
@@ -418,7 +737,9 @@ class GranularSynth:
                 fc_curve = np.full(voice_n, base_fc, dtype=np.float64)
             if has_cc74 and cc74_curve is not None:
                 # Map CC74 (0..1, centered at 0.5) to ±2 octaves
-                fc_curve = fc_curve * np.power(2.0, (cc74_curve.astype(np.float64) - 0.5) * 4.0)
+                fc_curve = fc_curve * np.power(
+                    2.0, (cc74_curve.astype(np.float64) - 0.5) * 4.0
+                )
             fc_curve = np.clip(fc_curve, 25.0, SAMPLE_RATE * 0.45)
             voice_f32 = _apply_sfz_filter(
                 voice_f32,
@@ -445,95 +766,31 @@ class GranularSynth:
         seed: int | None = None,
     ) -> AudioBuffer:
         """Render polyphonic granular synthesis for `notes` to a canonical stereo AudioBuffer."""
-        tl = timeline or Timeline()
-        if duration_seconds is not None:
-            total_sec = float(duration_seconds) + float(tail_seconds)
-        elif duration_beats is not None:
-            total_sec = tl.beats_to_seconds(duration_beats) + float(tail_seconds)
-        elif notes:
-            end_beat = max(n.start_beat + n.duration_beats for n in notes)
-            total_sec = tl.beats_to_seconds(end_beat) + max(self.release_s, float(tail_seconds))
-        else:
-            return AudioBuffer.silence(0)
-
-        total_samples = tl.seconds_to_samples(total_sec)
+        tl, total_samples = resolve_render_timeline(
+            notes,
+            timeline=timeline,
+            duration_beats=duration_beats,
+            duration_seconds=duration_seconds,
+            tail_seconds=tail_seconds,
+            release_seconds=self.release_s,
+        )
         if total_samples <= 0 or self.buffer.num_samples < 2:
             return AudioBuffer.silence(max(0, total_samples))
 
-        auto = param_automation or {}
-        pos_src = auto.get("position", auto.get("scan_position"))
-        grain_ms_src = auto.get("grain_ms")
-        density_src = auto.get("density")
-        spray_src = auto.get("spray")
-        spread_src = auto.get("stereo_spread")
-        cutoff_src = auto.get("cutoff_hz", auto.get("cutoff"))
+        auto = self._evaluate_param_automation(
+            param_automation,
+            tl,
+            total_samples,
+            aliases={"scan_position": "position", "cutoff": "cutoff_hz"},
+        )
+        pos_full = auto.get("position")
+        grain_ms_full = auto.get("grain_ms")
+        density_full = auto.get("density")
+        spray_full = auto.get("spray")
+        spread_full = auto.get("stereo_spread")
+        cutoff_full = auto.get("cutoff_hz")
 
-        pos_full = _eval_automation_curve(pos_src, tl, total_samples, "position")
-        grain_ms_full = _eval_automation_curve(grain_ms_src, tl, total_samples, "grain_ms")
-        density_full = _eval_automation_curve(density_src, tl, total_samples, "density")
-        spray_full = _eval_automation_curve(spray_src, tl, total_samples, "spray")
-        spread_full = _eval_automation_curve(spread_src, tl, total_samples, "stereo_spread")
-        cutoff_full = _eval_automation_curve(cutoff_src, tl, total_samples, "cutoff_hz")
-
-        # Per-channel CC1, CC11, CC74, CC64, and pitch-bend caches
-        cc1_by_channel: dict[int, np.ndarray | None] = {}
-        cc11_by_channel: dict[int, np.ndarray | None] = {}
-        cc74_by_channel: dict[int, np.ndarray | None] = {}
-        sustain_by_channel: dict[int, tuple[list[int], list[int]]] = {}
-        pb_by_channel: dict[int, np.ndarray | None] = {}
-
-        def _get_cc1(channel: int) -> np.ndarray | None:
-            if not cc_events:
-                return None
-            if channel not in cc1_by_channel:
-                ch_ev = [c for c in cc_events if c.controller == 1 and int(c.channel) == channel]
-                cc1_by_channel[channel] = (
-                    _build_cc_curve(ch_ev, 1, 0, tl, total_samples) if ch_ev else None
-                )
-            return cc1_by_channel[channel]
-
-        def _get_cc11(channel: int) -> np.ndarray | None:
-            if not cc_events:
-                return None
-            if channel not in cc11_by_channel:
-                ch_ev = [c for c in cc_events if c.controller == 11 and int(c.channel) == channel]
-                cc11_by_channel[channel] = (
-                    _build_cc_curve(ch_ev, 11, 127, tl, total_samples) if ch_ev else None
-                )
-            return cc11_by_channel[channel]
-
-        def _get_cc74(channel: int) -> np.ndarray | None:
-            if not cc_events:
-                return None
-            if channel not in cc74_by_channel:
-                ch_ev = [c for c in cc_events if c.controller == 74 and int(c.channel) == channel]
-                cc74_by_channel[channel] = (
-                    _build_cc_curve(ch_ev, 74, 64, tl, total_samples, hold_default_before_first=True)
-                    if ch_ev
-                    else None
-                )
-            return cc74_by_channel[channel]
-
-        def _get_sustain(channel: int) -> tuple[list[int], list[int]]:
-            if not cc_events:
-                return [], []
-            if channel not in sustain_by_channel:
-                sustain_by_channel[channel] = _sustain_pedal_lookup(
-                    cc_events, tl, total_samples, channel=channel
-                )
-            return sustain_by_channel[channel]
-
-        def _get_pb(channel: int) -> np.ndarray | None:
-            if not pitch_bends:
-                return None
-            if channel not in pb_by_channel:
-                ch_pbs = [pb for pb in pitch_bends if int(pb.channel) == channel]
-                if ch_pbs:
-                    curve = _build_pitch_bend_curve(ch_pbs, tl, total_samples)
-                    pb_by_channel[channel] = curve if float(np.max(np.abs(curve))) > 1e-4 else None
-                else:
-                    pb_by_channel[channel] = None
-            return pb_by_channel[channel]
+        midi_cache = ChannelMidiCache(cc_events, pitch_bends, tl, total_samples)
 
         render_seed = self.seed if seed is None else int(seed)
         rng = np.random.default_rng(render_seed)
@@ -546,8 +803,10 @@ class GranularSynth:
                 continue
             ch = int(note.channel)
             end_idx = tl.beats_to_samples(note.start_beat + note.duration_beats)
-            sustain_downs, sustain_ups = _get_sustain(ch)
-            end_idx = _sustained_end(end_idx, sustain_downs, sustain_ups, total_samples)
+            sustain_downs, sustain_ups = midi_cache.sustain(ch)
+            end_idx = extend_for_sustain(
+                end_idx, sustain_downs, sustain_ups, total_samples
+            )
             note_n = max(1, end_idx - start_idx)
             voice_n = min(note_n + rel_n, total_samples - start_idx)
             if voice_n <= 0:
@@ -560,10 +819,10 @@ class GranularSynth:
                 base_semis = float(note.pitch - self.root_note)
 
             # CC1 modulates scan position per channel when no explicit position automation is given
-            eff_pos_full = pos_full if pos_full is not None else _get_cc1(ch)
-            cc74_full = _get_cc74(ch)
-            cc11_full = _get_cc11(ch)
-            pb_ch = _get_pb(ch)
+            eff_pos_full = pos_full if pos_full is not None else midi_cache.cc1(ch)
+            cc74_full = midi_cache.cc74(ch)
+            cc11_full = midi_cache.cc11(ch)
+            pb_ch, _ = midi_cache.pitch_bend(ch)
 
             voice = self._render_voice(
                 base_semis=base_semis,
@@ -571,25 +830,41 @@ class GranularSynth:
                 voice_n=voice_n,
                 start_idx=start_idx,
                 rng=rng,
-                pos_curve=eff_pos_full[start_idx : start_idx + voice_n] if eff_pos_full is not None else None,
+                pos_curve=eff_pos_full[start_idx : start_idx + voice_n]
+                if eff_pos_full is not None
+                else None,
                 grain_ms_curve=(
-                    grain_ms_full[start_idx : start_idx + voice_n] if grain_ms_full is not None else None
+                    grain_ms_full[start_idx : start_idx + voice_n]
+                    if grain_ms_full is not None
+                    else None
                 ),
                 density_curve=(
-                    density_full[start_idx : start_idx + voice_n] if density_full is not None else None
+                    density_full[start_idx : start_idx + voice_n]
+                    if density_full is not None
+                    else None
                 ),
                 spray_curve=(
-                    spray_full[start_idx : start_idx + voice_n] if spray_full is not None else None
+                    spray_full[start_idx : start_idx + voice_n]
+                    if spray_full is not None
+                    else None
                 ),
                 spread_curve=(
-                    spread_full[start_idx : start_idx + voice_n] if spread_full is not None else None
+                    spread_full[start_idx : start_idx + voice_n]
+                    if spread_full is not None
+                    else None
                 ),
-                pb_curve=pb_ch[start_idx : start_idx + voice_n] if pb_ch is not None else None,
+                pb_curve=pb_ch[start_idx : start_idx + voice_n]
+                if pb_ch is not None
+                else None,
                 cutoff_curve=(
-                    cutoff_full[start_idx : start_idx + voice_n] if cutoff_full is not None else None
+                    cutoff_full[start_idx : start_idx + voice_n]
+                    if cutoff_full is not None
+                    else None
                 ),
                 cc74_curve=(
-                    cc74_full[start_idx : start_idx + voice_n] if cc74_full is not None else None
+                    cc74_full[start_idx : start_idx + voice_n]
+                    if cc74_full is not None
+                    else None
                 ),
             )
 
@@ -605,10 +880,15 @@ class GranularSynth:
 
             out[:, start_idx : start_idx + voice_n] += voice
 
+        if "gain" in auto:
+            out = (out * auto["gain"][np.newaxis, :]).astype(np.float32)
+
         # 4x oversampled soft-knee ceiling for dense polyphonic grain clouds
         peak = float(np.max(np.abs(out))) if out.size else 0.0
         if peak > 0.8:
-            out = oversampled_process(out, _soft_knee_ceiling, oversample=4).astype(np.float32)
+            out = oversampled_process(out, _soft_knee_ceiling, oversample=4).astype(
+                np.float32
+            )
             post_peak = float(np.max(np.abs(out)))
             if post_peak > 1.0:
                 out *= np.float32(1.0 / post_peak)

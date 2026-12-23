@@ -57,7 +57,6 @@ class FaustEngineKey:
     block_size: int
     num_voices: int
     group_voices: bool
-    release_length: float
     playback_names: tuple[str, ...] = ()
 
 
@@ -72,8 +71,33 @@ class PooledFaustEngine:
     params_desc: tuple[dict[str, Any], ...] = ()
     default_params: tuple[tuple[str, float], ...] = ()
 
+    def _reset_static_voices(self) -> None:
+        """Reset static polyphonic voice-table frequencies to a canonical state.
+
+        When ``dynamic_voices`` is disabled (required at >96 kHz to prevent
+        DawDreamer's premature dynamic-voice release cutoff), ``mydsp_poly``
+        retains each voice's last MIDI frequency across ``render()`` calls.
+        Priming every voice with a deterministic 1-block sequence guarantees
+        bit-for-bit identical output across repeated renders.
+        """
+        if not (self.key.num_voices > 0 and self.key.sample_rate > 96000):
+            return
+        if not (
+            hasattr(self.processor, "add_midi_note")
+            and hasattr(self.engine, "load_graph")
+            and hasattr(self.engine, "render")
+        ):
+            return
+        self.processor.clear_midi()
+        for i in range(self.key.num_voices):
+            self.processor.add_midi_note(60 + (i % 48), 1, 0.0, 1e-5)
+        self.engine.load_graph([(self.processor, [])])
+        self.engine.render(self.key.block_size / self.key.sample_rate)
+        self.processor.clear_midi()
+
     def reset(self) -> None:
         """Reset MIDI events, automation arrays, and parameter values to compiled defaults."""
+        self._reset_static_voices()
         self.processor.clear_midi()
         for name, default_val in self.default_params:
             self.processor.set_parameter(name, default_val)
@@ -136,12 +160,10 @@ class FaustEnginePool:
         block_size: int,
         num_voices: int,
         group_voices: bool,
-        release_length: float,
         playback_names: tuple[str, ...],
     ) -> FaustEngineKey:
         voices = int(num_voices)
         norm_group = bool(group_voices) if voices > 0 else False
-        norm_release = round(float(release_length), 6) if voices > 0 else 0.0
         dsp_hash = hashlib.sha256(dsp_code.encode("utf-8")).hexdigest()
         return FaustEngineKey(
             dsp_hash=dsp_hash,
@@ -149,7 +171,6 @@ class FaustEnginePool:
             block_size=int(block_size),
             num_voices=voices,
             group_voices=norm_group,
-            release_length=norm_release,
             playback_names=tuple(playback_names),
         )
 
@@ -169,12 +190,13 @@ class FaustEnginePool:
         proc.num_voices = key.num_voices
         if key.num_voices > 0:
             proc.group_voices = key.group_voices
-            proc.release_length = key.release_length
+            if key.sample_rate > 96000:
+                proc.dynamic_voices = False
         proc.compile()
         raw_descs = proc.get_parameters_description()
         params_desc = tuple(dict(d) for d in raw_descs)
         default_params = tuple((str(d["name"]), float(d["value"])) for d in params_desc)
-        return PooledFaustEngine(
+        entry = PooledFaustEngine(
             key=key,
             engine=engine,
             processor=proc,
@@ -182,6 +204,8 @@ class FaustEnginePool:
             params_desc=params_desc,
             default_params=default_params,
         )
+        entry._reset_static_voices()
+        return entry
 
     def _checkout(self, key: FaustEngineKey) -> PooledFaustEngine | None:
         with self._pool_lock:
@@ -235,7 +259,6 @@ class FaustEnginePool:
             block_size=block_size,
             num_voices=num_voices,
             group_voices=group_voices,
-            release_length=release_length,
             playback_names=playback_names,
         )
         # DawDreamer/JUCE RenderEngine is not safe for concurrent multi-thread rendering;
@@ -247,6 +270,8 @@ class FaustEnginePool:
                 entry = self._compile_entry(key, dsp_code, processor_name)
             else:
                 entry.reset()
+            if key.num_voices > 0:
+                entry.processor.release_length = float(release_length)
             try:
                 yield entry
             finally:

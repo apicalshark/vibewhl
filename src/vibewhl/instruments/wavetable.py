@@ -18,14 +18,21 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 import numpy as np
 import soundfile as sf
-from scipy import signal
 
+from vibewhl.core._biquad import coeffs_to_sos, rbj_biquad_coeffs
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.catalog import Param
+from vibewhl.core.dsp import rbj_section_coeffs as _rbj_section_coeffs
+from vibewhl.core.dsp import timevarying_biquad_run as _timevarying_biquad_run
+from vibewhl.core.params import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
-from vibewhl.fx.effects import _rbj_section_coeffs, _timevarying_biquad_run
 from vibewhl.instruments._tuning import resolve_note_hz
-from vibewhl.instruments.protocol import ExpressiveInstrumentMixin, ParameterSpec
+from vibewhl.instruments.protocol import (
+    ExpressiveInstrumentMixin,
+    ParameterSpec,
+    build_cc_curve,
+    build_pitch_bend_curve,
+    extend_for_sustain_seconds,
+)
 from vibewhl.instruments.sample_library import (
     list_wavetables,
     load_wavetable,
@@ -58,7 +65,9 @@ def build_bandlimited_mipmaps(waveform: np.ndarray) -> tuple[np.ndarray, ...]:
 
     # Ascending table sizes matching `_select_mipmap` expectations (finest last).
     # Prepend a fundamental-only fallback table for frequencies above 12 kHz (period * 2 < 8).
-    table_specs = [(8, 1)] + [(sz, max(1, sz // 4)) for sz in (8, 16, 32, 64, 128, 256, 512, 1024, 2048)]
+    table_specs = [(8, 1)] + [
+        (sz, max(1, sz // 4)) for sz in (8, 16, 32, 64, 128, 256, 512, 1024, 2048)
+    ]
     mipmaps: list[np.ndarray] = []
     for sz, max_harm in table_specs:
         trunc = np.zeros(sz // 2 + 1, dtype=np.complex128)
@@ -72,7 +81,11 @@ def build_bandlimited_mipmaps(waveform: np.ndarray) -> tuple[np.ndarray, ...]:
     return tuple(mipmaps)
 
 
-def _load_wavetable_source(source: WavetableSource) -> tuple[np.ndarray, ...]:
+def _load_wavetable_source(
+    source: WavetableSource,
+    *,
+    allow_filesystem: bool = True,
+) -> tuple[np.ndarray, ...]:
     """Load built-in mipmaps, 1D numpy array, or single-cycle `.wav`/`.flac`/`.ogg` file."""
     if isinstance(source, np.ndarray):
         return build_bandlimited_mipmaps(source)
@@ -80,20 +93,28 @@ def _load_wavetable_source(source: WavetableSource) -> tuple[np.ndarray, ...]:
     if isinstance(source, str) and source.lower() in list_wavetables():
         return load_wavetable(source)
 
-    cand = Path(source).expanduser()
-    if not cand.exists() and isinstance(source, str):
-        # Try resolving against bundled sample library (e.g. "shapes/additive.wav")
+    cand: Path | None = None
+    if allow_filesystem:
+        cand = Path(source).expanduser()
+        if not cand.exists() and isinstance(source, str):
+            # Try resolving against bundled sample library (e.g. "shapes/additive.wav")
+            try:
+                cand = resolve_sample(source).path
+            except (FileNotFoundError, KeyError, ValueError):
+                pass
+    elif isinstance(source, str):
+        # Registry/bundled lookup only without probing arbitrary filesystem paths
         try:
             cand = resolve_sample(source).path
         except (FileNotFoundError, KeyError, ValueError):
-            pass
+            cand = None
 
-    if cand.exists() and cand.is_file():
+    if cand is not None and cand.exists() and cand.is_file():
         data, _ = sf.read(str(cand), dtype="float32", always_2d=True)
         mono = data[:, 0] if data.shape[1] == 1 else np.mean(data[:, :2], axis=1)
         return build_bandlimited_mipmaps(mono)
 
-    if isinstance(source, str) and source.strip():
+    if allow_filesystem and isinstance(source, str) and source.strip():
         try:
             return load_wavetable(source)
         except (FileNotFoundError, ValueError):
@@ -116,33 +137,46 @@ def _select_mipmap(mipmaps: tuple[np.ndarray, ...], freq_hz: float) -> np.ndarra
     return chosen
 
 
-def _sample_table(table: np.ndarray, phase: np.ndarray) -> np.ndarray:
+def _pad_cyclic_table(table: np.ndarray) -> np.ndarray:
+    """Return an `n + 1` sample float32 cyclic copy with `table[0]` appended."""
+    arr = np.asarray(table, dtype=np.float32).reshape(-1)
+    if arr.size == 0:
+        return arr
+    padded = np.empty(arr.size + 1, dtype=np.float32)
+    padded[:-1] = arr
+    padded[-1] = arr[0]
+    return padded
+
+
+def _sample_table(
+    table: np.ndarray,
+    phase: np.ndarray,
+    *,
+    padded: bool = False,
+) -> np.ndarray:
     """Linearly interpolate a periodic 1D wavetable at normalized phase in [0, 1)."""
-    n = table.size
-    pos = (phase % 1.0) * n
-    idx0 = np.floor(pos).astype(np.int64) % n
-    idx1 = (idx0 + 1) % n
-    frac = (pos - np.floor(pos)).astype(np.float32)
-    return table[idx0] * (1.0 - frac) + table[idx1] * frac
+    if padded:
+        tbl = table
+        n = tbl.size - 1
+    else:
+        tbl = _pad_cyclic_table(table)
+        n = table.size
 
+    pos = np.remainder(phase, 1.0)
+    pos *= n
+    floored = np.floor(pos)
+    pos -= floored
+    frac = pos.astype(np.float32)
+    idx0 = floored.astype(np.int32)
+    idx0[idx0 >= n] = 0
 
-def _apply_sustain_pedal_seconds(
-    note_start_s: float,
-    note_end_s: float,
-    sustain_downs_s: list[float],
-    sustain_ups_s: list[float],
-    total_sec: float,
-) -> float:
-    """Extend `note_end_s` when CC64 sustain pedal is held down at note-off."""
-    downs_before = [d for d in sustain_downs_s if d <= note_end_s]
-    if not downs_before:
-        return note_end_s
-    last_down = downs_before[-1]
-    ups_after = [u for u in sustain_ups_s if u > last_down]
-    if not ups_after:
-        return max(note_end_s, total_sec)
-    next_up = ups_after[0]
-    return max(note_end_s, next_up) if next_up > note_end_s else note_end_s
+    s0 = tbl[idx0]
+    idx0 += 1
+    s1 = tbl[idx0]
+    s1 -= s0
+    s1 *= frac
+    s1 += s0
+    return s1
 
 
 def _adsr_curve(
@@ -169,24 +203,16 @@ def _adsr_curve(
     r_end = min(voice_n, gate_end + rel_n)
     if r_end > gate_end:
         start_v = float(env[gate_end - 1])
-        env[gate_end:r_end] = np.linspace(start_v, 0.0, r_end - gate_end, dtype=np.float32)
+        env[gate_end:r_end] = np.linspace(
+            start_v, 0.0, r_end - gate_end, dtype=np.float32
+        )
     return env
 
 
 def _rbj_lowpass_sos(cutoff_hz: float, q: float) -> np.ndarray:
-    fc = float(np.clip(cutoff_hz, 30.0, SAMPLE_RATE * 0.45))
-    q_val = float(np.clip(q, 0.5, 14.0))
-    w0 = 2.0 * np.pi * fc / SAMPLE_RATE
-    cos_w0 = np.cos(w0)
-    sin_w0 = np.sin(w0)
-    alpha = sin_w0 / (2.0 * q_val)
-    b0 = (1.0 - cos_w0) * 0.5
-    b1 = 1.0 - cos_w0
-    b2 = (1.0 - cos_w0) * 0.5
-    a0 = 1.0 + alpha
-    a1 = -2.0 * cos_w0
-    a2 = 1.0 - alpha
-    return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
+    return coeffs_to_sos(
+        rbj_biquad_coeffs("lowpass", cutoff_hz, q=q, fc_min=30.0, q_min=0.5, q_max=14.0)
+    )
 
 
 def _apply_resonant_lowpass(
@@ -201,6 +227,8 @@ def _apply_resonant_lowpass(
         fc = float(cutoff_curve_hz[0])
         if fc >= SAMPLE_RATE * 0.44 and resonance_q <= 0.75:
             return stereo
+        from scipy import signal
+
         sos = _rbj_lowpass_sos(fc, resonance_q)
         return signal.sosfilt(sos, stereo, axis=1).astype(np.float32)
 
@@ -212,8 +240,14 @@ def _apply_resonant_lowpass(
         fc_curve = fc_curve[:n]
     fc_curve = np.clip(fc_curve, 30.0, SAMPLE_RATE * 0.45)
     q_val = float(np.clip(resonance_q, 0.5, 14.0))
-    coeffs = _rbj_section_coeffs(fc_curve, 0, q_val)
-    stacked = tuple(c[np.newaxis, :] for c in coeffs)
+    b0, b1, b2, a1, a2 = _rbj_section_coeffs(fc_curve, 0, q_val)
+    stacked = (
+        b0[np.newaxis, :],
+        b1[np.newaxis, :],
+        b2[np.newaxis, :],
+        a1[np.newaxis, :],
+        a2[np.newaxis, :],
+    )
     return _timevarying_biquad_run(stereo, stacked).astype(np.float32)
 
 
@@ -225,27 +259,79 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         wavetable: WavetableSource = "moog",
         *,
         wavetable_b: WavetableSource | None = None,
-        morph: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dual-wavetable morph position")] = 0.0,
-        unison_detune_cents: Annotated[float, Param(unit="cents", description="Stereo unison detune spread")] = 10.0,
+        morph: Annotated[
+            float,
+            Param(
+                min=0.0,
+                max=1.0,
+                unit="ratio",
+                description="Dual-wavetable morph position",
+            ),
+        ] = 0.0,
+        unison_detune_cents: Annotated[
+            float, Param(unit="cents", description="Stereo unison detune spread")
+        ] = 10.0,
         cutoff_hz: Annotated[
-            float, Param(min=30.0, max=21600.0, unit="Hz", description="Resonant low-pass filter cutoff")
+            float,
+            Param(
+                min=30.0,
+                max=21600.0,
+                unit="Hz",
+                description="Resonant low-pass filter cutoff",
+            ),
         ] = 4200.0,
-        resonance: Annotated[float, Param(min=0.5, max=14.0, unit="Q", description="Low-pass filter resonance Q")] = 0.707,
-        env_amount: Annotated[float, Param(unit="Hz", description="Filter envelope cutoff modulation depth")] = 0.0,
-        attack_s: Annotated[float, Param(min=0.0, unit="s", description="Amp envelope attack time")] = 0.01,
-        decay_s: Annotated[float, Param(min=0.0, unit="s", description="Amp envelope decay time")] = 0.22,
-        sustain: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Amp envelope sustain level")] = 0.72,
-        release_s: Annotated[float, Param(min=0.0, unit="s", description="Amp envelope release time")] = 0.25,
-        flt_attack_s: Annotated[float | None, Param(min=0.0, unit="s", description="Filter envelope attack time")] = None,
-        flt_decay_s: Annotated[float | None, Param(min=0.0, unit="s", description="Filter envelope decay time")] = None,
-        flt_sustain: Annotated[
-            float | None, Param(min=0.0, max=1.0, unit="ratio", description="Filter envelope sustain level")
+        resonance: Annotated[
+            float,
+            Param(
+                min=0.5, max=14.0, unit="Q", description="Low-pass filter resonance Q"
+            ),
+        ] = 0.707,
+        env_amount: Annotated[
+            float,
+            Param(unit="Hz", description="Filter envelope cutoff modulation depth"),
+        ] = 0.0,
+        attack_s: Annotated[
+            float, Param(min=0.0, unit="s", description="Amp envelope attack time")
+        ] = 0.01,
+        decay_s: Annotated[
+            float, Param(min=0.0, unit="s", description="Amp envelope decay time")
+        ] = 0.22,
+        sustain: Annotated[
+            float,
+            Param(
+                min=0.0, max=1.0, unit="ratio", description="Amp envelope sustain level"
+            ),
+        ] = 0.72,
+        release_s: Annotated[
+            float, Param(min=0.0, unit="s", description="Amp envelope release time")
+        ] = 0.25,
+        flt_attack_s: Annotated[
+            float | None,
+            Param(min=0.0, unit="s", description="Filter envelope attack time"),
         ] = None,
-        flt_release_s: Annotated[float | None, Param(min=0.0, unit="s", description="Filter envelope release time")] = None,
+        flt_decay_s: Annotated[
+            float | None,
+            Param(min=0.0, unit="s", description="Filter envelope decay time"),
+        ] = None,
+        flt_sustain: Annotated[
+            float | None,
+            Param(
+                min=0.0,
+                max=1.0,
+                unit="ratio",
+                description="Filter envelope sustain level",
+            ),
+        ] = None,
+        flt_release_s: Annotated[
+            float | None,
+            Param(min=0.0, unit="s", description="Filter envelope release time"),
+        ] = None,
         morph_mod: Any | None = None,
         cutoff_mod: Any | None = None,
     ) -> None:
-        has_b = wavetable_b is not None and not (isinstance(wavetable_b, str) and not wavetable_b.strip())
+        has_b = wavetable_b is not None and not (
+            isinstance(wavetable_b, str) and not wavetable_b.strip()
+        )
         self.wavetable = wavetable if isinstance(wavetable, str) else "custom"
         self.wavetable_b = (
             wavetable_b
@@ -256,7 +342,9 @@ class WavetableSynth(ExpressiveInstrumentMixin):
             str(wavetable) if isinstance(wavetable, (str, Path)) else None
         )
         self._wavetable_b_source: str | None = (
-            str(wavetable_b) if (has_b and isinstance(wavetable_b, (str, Path))) else None
+            str(wavetable_b)
+            if (has_b and isinstance(wavetable_b, (str, Path)))
+            else None
         )
         self.morph = float(np.clip(morph, 0.0, 1.0))
         self.unison_detune_cents = float(unison_detune_cents)
@@ -267,32 +355,62 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         self.decay_s = float(decay_s)
         self.sustain = float(sustain)
         self.release_s = float(release_s)
-        self.flt_attack_s = self.attack_s if flt_attack_s is None else float(flt_attack_s)
+        self.flt_attack_s = (
+            self.attack_s if flt_attack_s is None else float(flt_attack_s)
+        )
         self.flt_decay_s = self.decay_s if flt_decay_s is None else float(flt_decay_s)
         self.flt_sustain = self.sustain if flt_sustain is None else float(flt_sustain)
-        self.flt_release_s = self.release_s if flt_release_s is None else float(flt_release_s)
+        self.flt_release_s = (
+            self.release_s if flt_release_s is None else float(flt_release_s)
+        )
         self.morph_mod = morph_mod
         self.cutoff_mod = cutoff_mod
 
         self._mipmaps_a = _load_wavetable_source(wavetable)
-        self._mipmaps_b = _load_wavetable_source(wavetable_b) if has_b and wavetable_b is not None else None
+        self._mipmaps_b = (
+            _load_wavetable_source(wavetable_b)
+            if has_b and wavetable_b is not None
+            else None
+        )
+        self._padded_mipmaps_a: dict[int, np.ndarray] = {
+            id(tbl): _pad_cyclic_table(tbl) for tbl in self._mipmaps_a
+        }
+        self._padded_mipmaps_b: dict[int, np.ndarray] | None = (
+            {id(tbl): _pad_cyclic_table(tbl) for tbl in self._mipmaps_b}
+            if self._mipmaps_b is not None
+            else None
+        )
 
     @classmethod
     def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
         return {
             "morph": ParameterSpec("morph", 0.0, min_value=0.0, max_value=1.0),
             "cutoff_hz": ParameterSpec(
-                "cutoff_hz", 4200.0, min_value=30.0, max_value=SAMPLE_RATE * 0.45, unit="Hz"
+                "cutoff_hz",
+                4200.0,
+                min_value=30.0,
+                max_value=SAMPLE_RATE * 0.45,
+                unit="Hz",
             ),
-            "resonance": ParameterSpec("resonance", 0.707, min_value=0.5, max_value=14.0),
+            "resonance": ParameterSpec(
+                "resonance", 0.707, min_value=0.5, max_value=14.0
+            ),
             "unison_detune_cents": ParameterSpec(
                 "unison_detune_cents", 10.0, min_value=0.0, max_value=None, unit="cents"
             ),
-            "env_amount": ParameterSpec("env_amount", 0.0, min_value=None, max_value=None),
-            "attack_s": ParameterSpec("attack_s", 0.01, min_value=0.0, max_value=None, unit="s"),
-            "decay_s": ParameterSpec("decay_s", 0.22, min_value=0.0, max_value=None, unit="s"),
+            "env_amount": ParameterSpec(
+                "env_amount", 0.0, min_value=None, max_value=None
+            ),
+            "attack_s": ParameterSpec(
+                "attack_s", 0.01, min_value=0.0, max_value=None, unit="s"
+            ),
+            "decay_s": ParameterSpec(
+                "decay_s", 0.22, min_value=0.0, max_value=None, unit="s"
+            ),
             "sustain": ParameterSpec("sustain", 0.72, min_value=0.0, max_value=1.0),
-            "release_s": ParameterSpec("release_s", 0.25, min_value=0.0, max_value=None, unit="s"),
+            "release_s": ParameterSpec(
+                "release_s", 0.25, min_value=0.0, max_value=None, unit="s"
+            ),
             "gain": ParameterSpec("gain", 1.0, min_value=0.0, max_value=None),
         }
 
@@ -300,21 +418,43 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         return {
             "morph": ParameterSpec("morph", self.morph, min_value=0.0, max_value=1.0),
             "cutoff_hz": ParameterSpec(
-                "cutoff_hz", self.cutoff_hz, min_value=30.0, max_value=SAMPLE_RATE * 0.45, unit="Hz"
+                "cutoff_hz",
+                self.cutoff_hz,
+                min_value=30.0,
+                max_value=SAMPLE_RATE * 0.45,
+                unit="Hz",
             ),
-            "resonance": ParameterSpec("resonance", self.resonance, min_value=0.5, max_value=14.0),
+            "resonance": ParameterSpec(
+                "resonance", self.resonance, min_value=0.5, max_value=14.0
+            ),
             "unison_detune_cents": ParameterSpec(
-                "unison_detune_cents", self.unison_detune_cents, min_value=0.0, max_value=None, unit="cents"
+                "unison_detune_cents",
+                self.unison_detune_cents,
+                min_value=0.0,
+                max_value=None,
+                unit="cents",
             ),
-            "env_amount": ParameterSpec("env_amount", self.env_amount, min_value=None, max_value=None),
-            "attack_s": ParameterSpec("attack_s", self.attack_s, min_value=0.0, max_value=None, unit="s"),
-            "decay_s": ParameterSpec("decay_s", self.decay_s, min_value=0.0, max_value=None, unit="s"),
-            "sustain": ParameterSpec("sustain", self.sustain, min_value=0.0, max_value=1.0),
-            "release_s": ParameterSpec("release_s", self.release_s, min_value=0.0, max_value=None, unit="s"),
+            "env_amount": ParameterSpec(
+                "env_amount", self.env_amount, min_value=None, max_value=None
+            ),
+            "attack_s": ParameterSpec(
+                "attack_s", self.attack_s, min_value=0.0, max_value=None, unit="s"
+            ),
+            "decay_s": ParameterSpec(
+                "decay_s", self.decay_s, min_value=0.0, max_value=None, unit="s"
+            ),
+            "sustain": ParameterSpec(
+                "sustain", self.sustain, min_value=0.0, max_value=1.0
+            ),
+            "release_s": ParameterSpec(
+                "release_s", self.release_s, min_value=0.0, max_value=None, unit="s"
+            ),
             "gain": ParameterSpec("gain", 1.0, min_value=0.0, max_value=None),
         }
 
-    def to_preset(self, name: str | None = None, *, tags: list[str] | None = None) -> Preset:
+    def to_preset(
+        self, name: str | None = None, *, tags: list[str] | None = None
+    ) -> Preset:
         """Serialize this WavetableSynth configuration to a lossless ``Preset``."""
         from vibewhl.core.presets import Preset
 
@@ -344,9 +484,62 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         )
 
     @classmethod
-    def from_preset(cls, preset: Preset) -> WavetableSynth:
+    def from_preset(
+        cls,
+        preset: Preset,
+        *,
+        allow_external_paths: bool = False,
+        allowed_root: str | Path | None = None,
+    ) -> WavetableSynth:
         """Reconstruct a ``WavetableSynth`` from a ``Preset`` preserving all engine settings."""
-        return cls(preset.instrument or "moog", **preset.params)
+        from vibewhl.core.presets import _validate_preset_paths, _validate_preset_source
+
+        _validate_preset_paths(
+            preset,
+            allow_external_paths=allow_external_paths,
+            allowed_root=allowed_root,
+        )
+        raw_a = preset.instrument or "moog"
+        validated_a, is_bundled_a = _validate_preset_source(
+            raw_a,
+            kind=preset.kind,
+            preset_name=preset.name,
+            field_name="instrument",
+            allow_external_paths=allow_external_paths,
+            allowed_root=allowed_root,
+        )
+        params = dict(preset.params)
+        raw_b = params.pop("wavetable_b", None)
+        has_b = raw_b is not None and not (isinstance(raw_b, str) and not raw_b.strip())
+        validated_b: str | None = None
+        is_bundled_b = False
+        if has_b:
+            validated_b, is_bundled_b = _validate_preset_source(
+                str(raw_b),
+                kind=preset.kind,
+                preset_name=preset.name,
+                field_name="params.wavetable_b",
+                allow_external_paths=allow_external_paths,
+                allowed_root=allowed_root,
+            )
+
+        mipmaps_a = _load_wavetable_source(
+            validated_a, allow_filesystem=not is_bundled_a
+        )
+        mipmaps_b = (
+            _load_wavetable_source(validated_b, allow_filesystem=not is_bundled_b)
+            if validated_b is not None
+            else None
+        )
+        inst = cls("moog", **params)
+        inst.wavetable = validated_a
+        inst._wavetable_source = validated_a
+        inst._mipmaps_a = mipmaps_a
+        if validated_b is not None:
+            inst.wavetable_b = validated_b
+            inst._wavetable_b_source = validated_b
+            inst._mipmaps_b = mipmaps_b
+        return inst
 
     def _render_voice(
         self,
@@ -361,7 +554,11 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         det = float(2.0 ** (self.unison_detune_cents / 1200.0))
         unison_max = max(det, 1.0 / det)
 
-        if pb_semis_curve is not None and pb_semis_curve.size > 0 and float(np.max(np.abs(pb_semis_curve))) > 1e-4:
+        if (
+            pb_semis_curve is not None
+            and pb_semis_curve.size > 0
+            and float(np.max(np.abs(pb_semis_curve))) > 1e-4
+        ):
             f_inst = freq_hz * np.power(2.0, pb_semis_curve.astype(np.float64) / 12.0)
             max_freq_hz = float(np.max(f_inst)) * unison_max
             base_phase = np.cumsum(f_inst / SAMPLE_RATE)
@@ -375,7 +572,20 @@ class WavetableSynth(ExpressiveInstrumentMixin):
             r_det_phase = (freq_hz * det) * t
 
         tbl_a = _select_mipmap(self._mipmaps_a, max_freq_hz)
-        tbl_b = _select_mipmap(self._mipmaps_b, max_freq_hz) if self._mipmaps_b is not None else None
+        padded_a = self._padded_mipmaps_a.get(id(tbl_a))
+        if padded_a is None:
+            padded_a = _pad_cyclic_table(tbl_a)
+
+        padded_b: np.ndarray | None = None
+        if self._mipmaps_b is not None:
+            tbl_b = _select_mipmap(self._mipmaps_b, max_freq_hz)
+            padded_b = (
+                self._padded_mipmaps_b.get(id(tbl_b))
+                if self._padded_mipmaps_b is not None
+                else None
+            )
+            if padded_b is None:
+                padded_b = _pad_cyclic_table(tbl_b)
 
         m_arr: np.ndarray | float = (
             np.clip(morph_curve, 0.0, 1.0).astype(np.float32)
@@ -384,13 +594,17 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         )
 
         def _osc(ph: np.ndarray) -> np.ndarray:
-            sig = _sample_table(tbl_a, ph)
-            if tbl_b is not None and (isinstance(m_arr, np.ndarray) or m_arr > 1e-4):
-                    sig = sig * (1.0 - m_arr) + _sample_table(tbl_b, ph) * m_arr
+            sig = _sample_table(padded_a, ph, padded=True)
+            if padded_b is not None and (isinstance(m_arr, np.ndarray) or m_arr > 1e-4):
+                sig = (
+                    sig * (1.0 - m_arr)
+                    + _sample_table(padded_b, ph, padded=True) * m_arr
+                )
             return sig
 
-        left = 0.6 * _osc(base_phase) + 0.4 * _osc(l_det_phase)
-        right = 0.6 * _osc(base_phase) + 0.4 * _osc(r_det_phase)
+        center = 0.6 * _osc(base_phase)
+        left = center + 0.4 * _osc(l_det_phase)
+        right = center + 0.4 * _osc(r_det_phase)
 
         amp_env = _adsr_curve(
             note_n,
@@ -432,13 +646,20 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         *,
         timeline: Timeline | None = None,
         duration_beats: Annotated[
-            float | None, Param(min=0.0, unit="beats", description="Optional render length in beats")
+            float | None,
+            Param(min=0.0, unit="beats", description="Optional render length in beats"),
         ] = None,
         duration_seconds: Annotated[
-            float | None, Param(min=0.0, unit="s", description="Optional render length in seconds")
+            float | None,
+            Param(min=0.0, unit="s", description="Optional render length in seconds"),
         ] = None,
         tail_seconds: Annotated[
-            float, Param(min=0.0, unit="s", description="Extra decay tail appended after the last note")
+            float,
+            Param(
+                min=0.0,
+                unit="s",
+                description="Extra decay tail appended after the last note",
+            ),
         ] = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
@@ -503,7 +724,11 @@ class WavetableSynth(ExpressiveInstrumentMixin):
             morph_full = self._evaluate_control_source(
                 self.morph_mod, tl, total_samples, target="morph"
             )
-        if morph_full is None and cc_events and any(int(c.controller) == 1 for c in cc_events):
+        if (
+            morph_full is None
+            and cc_events
+            and any(int(c.controller) == 1 for c in cc_events)
+        ):
             morph_full = self._build_cc_curve(cc_events, 1, 0, tl, total_samples)
 
         cutoff_full: np.ndarray | None = auto.get("cutoff_hz")
@@ -511,12 +736,16 @@ class WavetableSynth(ExpressiveInstrumentMixin):
             cutoff_full = self._evaluate_control_source(
                 self.cutoff_mod, tl, total_samples, target="cutoff_hz"
             )
-        if cutoff_full is None and cc_events and any(int(c.controller) == 74 for c in cc_events):
+        if (
+            cutoff_full is None
+            and cc_events
+            and any(int(c.controller) == 74 for c in cc_events)
+        ):
             cc74 = self._build_cc_curve(cc_events, 74, 64, tl, total_samples)
             lo_fc, hi_fc = 30.0, SAMPLE_RATE * 0.45
-            cutoff_full = (lo_fc * np.power(hi_fc / lo_fc, cc74.astype(np.float64))).astype(
-                np.float32
-            )
+            cutoff_full = (
+                lo_fc * np.power(hi_fc / lo_fc, cc74.astype(np.float64))
+            ).astype(np.float32)
 
         res_full = auto.get("resonance")
         detune_full = auto.get("unison_detune_cents")
@@ -528,22 +757,23 @@ class WavetableSynth(ExpressiveInstrumentMixin):
 
         pb_by_channel: dict[int, np.ndarray | None] = {}
         if pitch_bends:
-            from vibewhl.instruments.sfz import _build_pitch_bend_curve
 
             def _get_pb_curve(channel: int) -> np.ndarray | None:
                 if channel not in pb_by_channel:
                     ch_pbs = [pb for pb in pitch_bends if int(pb.channel) == channel]
                     pb_by_channel[channel] = (
-                        _build_pitch_bend_curve(ch_pbs, tl, total_samples) if ch_pbs else None
+                        build_pitch_bend_curve(ch_pbs, tl, total_samples)
+                        if ch_pbs
+                        else None
                     )
                 return pb_by_channel[channel]
         else:
+
             def _get_pb_curve(channel: int) -> np.ndarray | None:
                 return None
 
         cc_gain_by_channel: dict[int, np.ndarray | None] = {}
         if ch_cc_map:
-            from vibewhl.instruments.sfz import _build_cc_curve
 
             def _get_cc_gain_curve(channel: int) -> np.ndarray | None:
                 if channel not in cc_gain_by_channel:
@@ -551,17 +781,28 @@ class WavetableSynth(ExpressiveInstrumentMixin):
                     curve: np.ndarray | None = None
                     if ch_cc:
                         if any(c.controller == 11 for c in ch_cc):
-                            curve = _build_cc_curve(
-                                ch_cc, 11, 127, tl, total_samples, hold_default_before_first=True
+                            curve = build_cc_curve(
+                                ch_cc,
+                                11,
+                                127,
+                                tl,
+                                total_samples,
+                                hold_default_before_first=True,
                             )
                         if any(c.controller == 7 for c in ch_cc):
-                            cc7 = _build_cc_curve(
-                                ch_cc, 7, 100, tl, total_samples, hold_default_before_first=True
+                            cc7 = build_cc_curve(
+                                ch_cc,
+                                7,
+                                100,
+                                tl,
+                                total_samples,
+                                hold_default_before_first=True,
                             )
                             curve = cc7 if curve is None else (curve * cc7)
                     cc_gain_by_channel[channel] = curve
                 return cc_gain_by_channel[channel]
         else:
+
             def _get_cc_gain_curve(channel: int) -> np.ndarray | None:
                 return None
 
@@ -601,8 +842,7 @@ class WavetableSynth(ExpressiveInstrumentMixin):
                 if sustain_downs_s:
                     start_s = tl.note_start_seconds(note)
                     base_end_s = start_s + tl.note_duration_seconds(note)
-                    ext_end_s = _apply_sustain_pedal_seconds(
-                        start_s,
+                    ext_end_s = extend_for_sustain_seconds(
                         base_end_s,
                         sustain_downs_s,
                         ch_sustain_ups.get(ch, []),
@@ -616,19 +856,34 @@ class WavetableSynth(ExpressiveInstrumentMixin):
                 freq = resolve_note_hz(note.pitch, note.fine_pitch_cents, tuning)
                 vel = float(np.clip(note.velocity, 1, 127)) / 127.0
 
-                m_seg = morph_full[start_idx : start_idx + voice_n] if morph_full is not None else None
-                c_seg = cutoff_full[start_idx : start_idx + voice_n] if cutoff_full is not None else None
+                m_seg = (
+                    morph_full[start_idx : start_idx + voice_n]
+                    if morph_full is not None
+                    else None
+                )
+                c_seg = (
+                    cutoff_full[start_idx : start_idx + voice_n]
+                    if cutoff_full is not None
+                    else None
+                )
                 pb_ch = _get_pb_curve(ch)
-                pb_seg = pb_ch[start_idx : start_idx + voice_n] if pb_ch is not None else None
+                pb_seg = (
+                    pb_ch[start_idx : start_idx + voice_n]
+                    if pb_ch is not None
+                    else None
+                )
 
-                voice = self._render_voice(
-                    freq,
-                    note_n,
-                    voice_n,
-                    morph_curve=m_seg,
-                    cutoff_curve=c_seg,
-                    pb_semis_curve=pb_seg,
-                ) * vel
+                voice = (
+                    self._render_voice(
+                        freq,
+                        note_n,
+                        voice_n,
+                        morph_curve=m_seg,
+                        cutoff_curve=c_seg,
+                        pb_semis_curve=pb_seg,
+                    )
+                    * vel
+                )
 
                 cc_gain_ch = _get_cc_gain_curve(ch)
                 if cc_gain_ch is not None:
@@ -660,5 +915,7 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         over = mag > 0.8
         if np.any(over):
             out = out.copy()
-            out[over] = np.sign(out[over]) * (0.8 + 0.2 * np.tanh((mag[over] - 0.8) / 0.2))
+            out[over] = np.sign(out[over]) * (
+                0.8 + 0.2 * np.tanh((mag[over] - 0.8) / 0.2)
+            )
         return AudioBuffer(out.astype(np.float32))

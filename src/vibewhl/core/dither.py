@@ -10,7 +10,9 @@ import numpy as np
 DitherMode = Literal["none", "auto", "tpdf", "noise_shaped"]
 ResolvedDitherMode = Literal["none", "tpdf", "noise_shaped"]
 
-_VALID_DITHER_MODES: frozenset[str] = frozenset({"none", "auto", "tpdf", "noise_shaped"})
+_VALID_DITHER_MODES: frozenset[str] = frozenset(
+    {"none", "auto", "tpdf", "noise_shaped"}
+)
 
 _SUBTYPE_BIT_DEPTHS: dict[str, int] = {
     "PCM_S8": 8,
@@ -22,14 +24,22 @@ _SUBTYPE_BIT_DEPTHS: dict[str, int] = {
 
 _FLOAT_SUBTYPES: frozenset[str] = frozenset({"FLOAT", "DOUBLE"})
 
-_NOISE_SHAPE_IMPL: Callable[[np.ndarray, np.ndarray, float, float], np.ndarray] | None = None
+_NOISE_SHAPE_IMPL: (
+    Callable[[np.ndarray, np.ndarray, float, float], np.ndarray] | None
+) = None
 
 
-def normalize_dither_mode(mode: str | None) -> DitherMode:
-    """Validate and normalize a dither mode string."""
+def normalize_dither_mode(mode: DitherMode | bool | str | None) -> DitherMode:
+    """Validate and normalize a dither mode string or legacy boolean flag."""
     if mode is None:
         return "none"
-    key = str(mode).strip().lower()
+    if isinstance(mode, bool):
+        return "auto" if mode else "none"
+    if not isinstance(mode, str):
+        raise TypeError(
+            f"dither must be a str, bool, or None; got {type(mode).__name__}"
+        )
+    key = mode.strip().lower()
     if key not in _VALID_DITHER_MODES:
         valid = ", ".join(sorted(_VALID_DITHER_MODES))
         raise ValueError(f"Unknown dither mode '{mode}'. Valid modes: {valid}")
@@ -85,7 +95,9 @@ def _noise_shape_channel_py(
     return out
 
 
-def _get_noise_shape_impl() -> Callable[[np.ndarray, np.ndarray, float, float], np.ndarray]:
+def _get_noise_shape_impl() -> Callable[
+    [np.ndarray, np.ndarray, float, float], np.ndarray
+]:
     """Lazily compile the Numba-accelerated noise shaper (ADR 0005 safe)."""
     global _NOISE_SHAPE_IMPL
     if _NOISE_SHAPE_IMPL is not None:
@@ -200,7 +212,9 @@ def apply_dither(
     else:
         quantized = np.empty_like(scaled)
         for ch in range(scaled.shape[0]):
-            quantized[ch] = _noise_shape_channel(scaled[ch], tpdf_lsb[ch], lo_int, hi_int)
+            quantized[ch] = _noise_shape_channel(
+                scaled[ch], tpdf_lsb[ch], lo_int, hi_int
+            )
 
     result = (quantized / scale).reshape(orig_shape)
     return np.ascontiguousarray(np.moveaxis(result, -1, sample_axis), dtype=np.float64)

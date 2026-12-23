@@ -20,6 +20,31 @@ class TuningProtocol(Protocol):
     def note_to_hz(self, midi_note: int, *args: Any, **kwargs: Any) -> float: ...
 
 
+def validate_tuning(tuning: Any | None) -> None:
+    """Validate that ``tuning`` is ``None``, satisfies ``TuningProtocol``, or is callable(midi_note)."""
+    if tuning is None:
+        return
+    if isinstance(tuning, TuningProtocol) and callable(
+        getattr(tuning, "note_to_hz", None)
+    ):
+        return
+    if callable(tuning):
+        try:
+            inspect.signature(tuning).bind(60)
+            return
+        except ValueError:
+            # Builtins/C-extensions without inspectable signatures are allowed if callable.
+            return
+        except TypeError as exc:
+            raise TypeError(
+                f"Tuning callable {tuning!r} must accept a MIDI note argument: {exc}"
+            ) from exc
+    raise TypeError(
+        "Expected tuning satisfying TuningProtocol (.note_to_hz) or callable(midi_note)->hz, "
+        f"got {type(tuning).__name__}"
+    )
+
+
 def _accepts_two_positional(fn: Callable[..., Any]) -> bool:
     try:
         inspect.signature(fn).bind(0, 0.0)
