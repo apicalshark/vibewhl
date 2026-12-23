@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -687,6 +688,7 @@ def render_instrument_notes(
     cc_events: list[CCEvent] | None = None,
     pitch_bends: list[PitchBendEvent] | None = None,
     param_automation: dict[str, Any] | None = None,
+    strict_events: bool = False,
 ) -> AudioBuffer:
     """Call `instrument.render(...)` passing only the kwargs its signature accepts."""
     render = getattr(instrument, "render", None)
@@ -703,12 +705,35 @@ def render_instrument_notes(
         kwargs["duration_beats"] = float(total_beats)
     elif "duration_seconds" in params or accepts_any:
         kwargs["duration_seconds"] = timeline.beats_to_seconds(float(total_beats))
-    if ("cc_events" in params or accepts_any) and cc_events:
-        kwargs["cc_events"] = list(cc_events)
-    if ("pitch_bends" in params or accepts_any) and pitch_bends:
-        kwargs["pitch_bends"] = list(pitch_bends)
-    if ("param_automation" in params or accepts_any) and param_automation:
-        kwargs["param_automation"] = dict(param_automation)
+
+    omitted: list[str] = []
+    if cc_events:
+        if "cc_events" in params or accepts_any:
+            kwargs["cc_events"] = list(cc_events)
+        else:
+            omitted.append("cc_events")
+    if pitch_bends:
+        if "pitch_bends" in params or accepts_any:
+            kwargs["pitch_bends"] = list(pitch_bends)
+        else:
+            omitted.append("pitch_bends")
+    if param_automation:
+        if "param_automation" in params or accepts_any:
+            kwargs["param_automation"] = dict(param_automation)
+        else:
+            omitted.append("param_automation")
+
+    if omitted:
+        inst_name = type(instrument).__name__
+        joined = ", ".join(omitted)
+        msg = (
+            f"{inst_name}.render() does not accept {joined}; "
+            f"dropping unsupported expressive event(s)."
+        )
+        if strict_events:
+            raise ValueError(msg)
+        warnings.warn(msg, UserWarning, stacklevel=2)
+
     buf = render(notes, **kwargs)
     if not isinstance(buf, AudioBuffer):
         raise TypeError(

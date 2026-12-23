@@ -372,3 +372,7 @@ class Timeline(BaseModel):
         return self.beats_to_seconds(
             note.start_beat + note.duration_beats
         ) - self.beats_to_seconds(note.start_beat)
+
+    def note_duration_samples(self, note: NoteEvent) -> int:
+        return self.seconds_to_samples(self.note_duration_seconds(note))
+
