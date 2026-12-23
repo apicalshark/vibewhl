@@ -3,14 +3,56 @@
 from __future__ import annotations
 
 import math
+import sys
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING, Self
 
 import mido
 
+from vibewhl.core.interchange import InterchangeReport
 from vibewhl.core.meter import VALID_DENOMINATORS, MeterChange, MeterMap
+from vibewhl.core.pattern import Pattern
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
+
+if TYPE_CHECKING:
+    from vibewhl.core.playlist import Playlist
+    from vibewhl.core.session import Session
+
+_BasePath = type(Path())
+
+
+class MidiExportResult(_BasePath):  # type: ignore[misc,valid-type]
+    """A ``Path`` pointing to an exported MIDI file, carrying its ``InterchangeReport``."""
+
+    report: InterchangeReport
+
+    def __new__(
+        cls,
+        path: str | Path,
+        *,
+        report: InterchangeReport,
+    ) -> Self:
+        obj = super().__new__(cls, path)
+        obj.report = report
+        return obj
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        report: InterchangeReport,
+    ) -> None:
+        if sys.version_info >= (3, 12):
+            super().__init__(path)
+        self.report = report
+
+    @property
+    def path(self) -> Path:
+        """Plain ``pathlib.Path`` view of the exported MIDI file."""
+        return Path(self)
 
 _MIDI_TEMPO_MIN_US = 1
 _MIDI_TEMPO_MAX_US = 0xFFFFFF  # 24-bit Standard MIDI set_tempo max (~3.576 BPM)
@@ -98,8 +140,10 @@ def _midi_pitchwheel_to_semitones(pitch: int, bend_range: float) -> float:
     return norm * bend_range
 
 
-def _semitones_to_midi_pitchwheel(semitones: float, bend_range: float) -> int:
-    """Convert semitones to signed 14-bit MIDI pitchwheel value clamped to [-8192, 8191]."""
+def _semitones_to_midi_pitchwheel_checked(
+    semitones: float, bend_range: float
+) -> tuple[int, bool]:
+    """Convert semitones to signed 14-bit MIDI pitchwheel value and return ``(value, was_clamped)``."""
     if not math.isfinite(semitones):
         raise ValueError(f"PitchBendEvent semitones must be finite, got {semitones!r}")
     if not math.isfinite(bend_range) or bend_range <= 0.0:
@@ -108,7 +152,15 @@ def _semitones_to_midi_pitchwheel(semitones: float, bend_range: float) -> int:
         )
     norm = semitones / bend_range
     raw = round(norm * 8191.0) if norm >= 0.0 else round(norm * 8192.0)
-    return max(_PITCHWHEEL_MIN, min(_PITCHWHEEL_MAX, int(raw)))
+    clamped = max(_PITCHWHEEL_MIN, min(_PITCHWHEEL_MAX, int(raw)))
+    was_clamped = raw < _PITCHWHEEL_MIN or raw > _PITCHWHEEL_MAX or abs(semitones) > bend_range + 1e-9
+    return clamped, was_clamped
+
+
+def _semitones_to_midi_pitchwheel(semitones: float, bend_range: float) -> int:
+    """Convert semitones to signed 14-bit MIDI pitchwheel value clamped to [-8192, 8191]."""
+    clamped, _ = _semitones_to_midi_pitchwheel_checked(semitones, bend_range)
+    return clamped
 
 
 def _normalize_meter_pair(
@@ -117,6 +169,7 @@ def _normalize_meter_pair(
     *,
     beat: float,
     strict_meter: bool,
+    report: InterchangeReport | None = None,
 ) -> tuple[int, int]:
     """Validate (or safely fall back) a MIDI time signature numerator/denominator pair."""
     num = int(numerator)
@@ -127,11 +180,18 @@ def _normalize_meter_pair(
                 f"Unsupported MIDI time signature {num}/{den} at beat {beat:.3f}; "
                 f"numerator must be >= 1 and denominator must be in {list(_SORTED_VALID_DENOMINATORS)}"
             )
+        orig_num, orig_den = num, den
         num = max(1, num)
         if den <= 0:
             den = 4
         else:
             den = min(_SORTED_VALID_DENOMINATORS, key=lambda d: abs(d - den))
+        if report is not None:
+            report.add_approximated(
+                "meter",
+                f"time_signature@{beat:.3f}",
+                f"Unsupported MIDI time signature {orig_num}/{orig_den} approximated as {num}/{den}.",
+            )
     return num, den
 
 
@@ -139,6 +199,7 @@ def _midi_time_signatures_to_meter_map(
     raw_meters: list[tuple[int, int, float, int, int]],
     *,
     strict_meter: bool = True,
+    report: InterchangeReport | None = None,
 ) -> tuple[int, MeterMap | None]:
     """Reconstruct `(initial_beats_per_bar, MeterMap)` from MIDI `time_signature` messages.
 
@@ -153,7 +214,7 @@ def _midi_time_signatures_to_meter_map(
     deduped: list[tuple[int, float, int, int]] = []
     for tick, _, beat, num, den in raw_meters:
         v_num, v_den = _normalize_meter_pair(
-            num, den, beat=beat, strict_meter=strict_meter
+            num, den, beat=beat, strict_meter=strict_meter, report=report
         )
         if deduped and deduped[-1][0] == tick:
             deduped[-1] = (tick, beat, v_num, v_den)
@@ -179,8 +240,15 @@ def _midi_time_signatures_to_meter_map(
 
     for _, beat, num, den in remaining:
         delta_beats = max(0.0, beat - current_beat)
-        bars_elapsed = max(0, round(delta_beats / current_bpb))
+        exact_bars = delta_beats / current_bpb
+        bars_elapsed = max(0, round(exact_bars))
         target_bar = current_bar + bars_elapsed
+        if report is not None and abs(exact_bars - bars_elapsed) > 1e-6:
+            report.add_approximated(
+                "meter",
+                f"time_signature@{beat:.3f}",
+                f"Mid-bar time signature {num}/{den} at beat {beat:.3f} snapped to bar {target_bar}.",
+            )
         changes_by_bar[target_bar] = MeterChange(
             bar=target_bar, numerator=num, denominator=den
         )
@@ -239,6 +307,9 @@ class MidiData:
     program_changes: dict[str, list[ProgramChangeEvent]] = field(default_factory=dict)
     key_signatures: list[KeySignatureEvent] = field(default_factory=list)
     meter_map: MeterMap | None = None
+    report: InterchangeReport = field(
+        default_factory=lambda: InterchangeReport(format="midi", direction="import")
+    )
 
     def to_timeline(self) -> Timeline:
         """Build a `Timeline` preserving imported stepwise tempo and meter changes."""
@@ -248,6 +319,27 @@ class MidiData:
             tempo_points=list(self.tempo_points),
             meter_map=self.meter_map,
         )
+
+    def to_patterns(self) -> dict[str, Pattern]:
+        """Build per-track `Pattern` instances containing imported notes, CC, and pitch bends."""
+        track_names: list[str] = list(self.tracks.keys())
+        for extra in (self.cc_events, self.pitch_bends):
+            for name in extra:
+                if name not in self.tracks and name not in track_names:
+                    track_names.append(name)
+        return {
+            name: Pattern(
+                notes=[n.model_copy(deep=True) for n in self.tracks.get(name, ())],
+                name=name,
+                cc_events=[
+                    e.model_copy(deep=True) for e in self.cc_events.get(name, ())
+                ],
+                pitch_bends=[
+                    e.model_copy(deep=True) for e in self.pitch_bends.get(name, ())
+                ],
+            )
+            for name in track_names
+        }
 
 
 def _midi_tempo_steps_to_timeline_points(
@@ -292,6 +384,7 @@ def _timeline_points_to_midi_tempos(
     tempo_points: Sequence[tuple[float, float]] | None,
     *,
     tempo_step_beats: float = 0.25,
+    report: InterchangeReport | None = None,
 ) -> list[tuple[float, float]]:
     """Convert `Timeline.tempo_points` (steps and linear ramps) to discrete MIDI tempo events.
 
@@ -337,6 +430,12 @@ def _timeline_points_to_midi_tempos(
                     f"MIDI tempo ramp from beat {b0} to {b1} at step {step} beats "
                     f"exceeds maximum {_MAX_MIDI_TEMPO_EVENTS} tempo events"
                 )
+            if report is not None:
+                report.add_approximated(
+                    "tempo",
+                    f"tempo_ramp:{b0:.3f}->{b1:.3f}",
+                    f"Linear tempo ramp ({bpm0:.2f} -> {bpm1:.2f} BPM) discretized at {step:.3f}-beat steps.",
+                )
             for k in range(1, interior_steps + 1):
                 b = b0 + k * step
                 if b >= b1 - 1e-9:
@@ -372,6 +471,7 @@ def import_midi(
     if not math.isfinite(bend_range_f) or bend_range_f <= 0.0:
         raise ValueError(f"bend_range must be finite and positive, got {bend_range!r}")
 
+    report = InterchangeReport(format="midi", direction="import")
     mid = mido.MidiFile(str(path))
     tpb = max(1, int(mid.ticks_per_beat))
     raw_tempos: list[tuple[int, int, float, float]] = []
@@ -389,11 +489,13 @@ def import_midi(
     for idx, track in enumerate(mid.tracks):
         abs_ticks = 0
         track_name = f"track_{idx}"
-        active: dict[tuple[int, int], tuple[float, int]] = {}
+        active: dict[tuple[int, int], deque[tuple[float, int]]] = {}
         notes: list[NoteEvent] = []
         track_cc: list[CCEvent] = []
         track_bends: list[PitchBendEvent] = []
         track_programs: list[ProgramChangeEvent] = []
+        pending_dropped: list[tuple[str, str, str]] = []
+        pending_approx: list[tuple[str, str, str]] = []
 
         for msg in track:
             abs_ticks += int(msg.time)
@@ -418,16 +520,29 @@ def import_midi(
                 elif msg.type == "key_signature":
                     raw_keys.append((abs_ticks, key_seq, beat, str(msg.key)))
                     key_seq += 1
-                elif msg.type == "track_name" and msg.name.strip():
-                    track_name = msg.name.strip()
+                elif msg.type == "track_name":
+                    if msg.name.strip():
+                        track_name = msg.name.strip()
+                elif msg.type != "end_of_track":
+                    pending_dropped.append(
+                        (
+                            "meta",
+                            f"{msg.type}@{beat:.3f}",
+                            f"Unsupported MIDI meta message '{msg.type}' was ignored during import.",
+                        )
+                    )
                 continue
 
             if msg.type == "note_on" and msg.velocity > 0:
-                active[(int(msg.channel), int(msg.note))] = (beat, int(msg.velocity))
+                key = (int(msg.channel), int(msg.note))
+                active.setdefault(key, deque()).append((beat, int(msg.velocity)))
             elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
                 key = (int(msg.channel), int(msg.note))
-                if key in active:
-                    start_b, vel = active.pop(key)
+                queue = active.get(key)
+                if queue:
+                    start_b, vel = queue.popleft()
+                    if not queue:
+                        del active[key]
                     dur_b = max(1.0 / 32.0, beat - start_b)
                     notes.append(
                         NoteEvent(
@@ -466,29 +581,88 @@ def import_midi(
                         channel=int(msg.channel),
                     )
                 )
+            elif msg.type == "sysex":
+                pending_dropped.append(
+                    (
+                        "sysex",
+                        f"sysex@{beat:.3f}",
+                        f"MIDI SysEx message ({len(msg.data)} bytes) is not supported and was dropped.",
+                    )
+                )
+            else:
+                pending_dropped.append(
+                    (
+                        "midi_message",
+                        f"{msg.type}@{beat:.3f}",
+                        f"Unsupported MIDI message '{msg.type}' was dropped during import.",
+                    )
+                )
 
+        # Flush any unclosed note_on events at end_of_track, clamped to >= 1/32 beat.
+        track_end_beat = abs_ticks / float(tpb)
+        for (ch, pitch), queue in active.items():
+            while queue:
+                start_b, vel = queue.popleft()
+                dur_b = max(1.0 / 32.0, track_end_beat - start_b)
+                notes.append(
+                    NoteEvent(
+                        pitch=pitch,
+                        start_beat=start_b,
+                        duration_beats=dur_b,
+                        velocity=vel,
+                        channel=ch,
+                    )
+                )
+                pending_approx.append(
+                    (
+                        "notes",
+                        f"ch{ch}:note{pitch}@{start_b:.3f}",
+                        (
+                            f"Unclosed note_on at beat {start_b:.3f} flushed at track end beat "
+                            f"{track_end_beat:.3f} (duration {dur_b:.4f} beats)."
+                        ),
+                    )
+                )
+
+        final_name = track_name
         if notes or track_cc or track_bends or track_programs:
             notes.sort(key=lambda n: (n.start_beat, n.pitch, n.channel))
-            final_name = track_name
             suffix = 1
             while final_name in tracks:
                 suffix += 1
                 final_name = f"{track_name}_{suffix}"
             tracks[final_name] = notes
+            report.add_converted(f"track:{final_name} ({len(notes)} notes)")
             if track_cc:
                 track_cc.sort(key=lambda e: (e.beat, e.channel, e.controller))
                 cc_events[final_name] = track_cc
+                report.add_converted(f"cc:{final_name} ({len(track_cc)} events)")
             if track_bends:
                 track_bends.sort(key=lambda e: (e.beat, e.channel))
                 pitch_bends[final_name] = track_bends
+                report.add_converted(
+                    f"pitch_bends:{final_name} ({len(track_bends)} events)"
+                )
             if track_programs:
                 track_programs.sort(key=lambda e: (e.beat, e.channel, e.program))
                 program_changes[final_name] = track_programs
+                report.add_converted(
+                    f"program_changes:{final_name} ({len(track_programs)} events)"
+                )
+
+        for cat, item_suffix, detail in pending_approx:
+            report.add_approximated(cat, f"{final_name}:{item_suffix}", detail)
+        for cat, item_suffix, detail in pending_dropped:
+            report.add_dropped(cat, f"{final_name}:{item_suffix}", detail)
 
     bpm, tempo_points = _midi_tempo_steps_to_timeline_points(raw_tempos)
+    if tempo_points:
+        report.add_converted(f"tempo_map:{len(tempo_points)}_points")
     beats_per_bar, meter_map = _midi_time_signatures_to_meter_map(
-        raw_meters, strict_meter=strict_meter
+        raw_meters, strict_meter=strict_meter, report=report
     )
+    if meter_map is not None:
+        report.add_converted(f"meter_map:{len(meter_map.changes)}_changes")
 
     raw_keys.sort(key=lambda item: (item[0], item[1]))
     deduped_keys: list[tuple[int, float, str]] = []
@@ -498,6 +672,8 @@ def import_midi(
         else:
             deduped_keys.append((tick, beat, key_str))
     key_signatures = [KeySignatureEvent(key=k, beat=b) for _, b, k in deduped_keys]
+    if key_signatures:
+        report.add_converted(f"key_signatures:{len(key_signatures)}")
 
     return MidiData(
         bpm=bpm,
@@ -509,6 +685,7 @@ def import_midi(
         program_changes=program_changes,
         key_signatures=key_signatures,
         meter_map=meter_map,
+        report=report,
     )
 
 
@@ -523,8 +700,156 @@ def _normalize_per_track_events(
     return {default_track: list(events)}
 
 
+def _merge_event_maps(
+    base: dict[str, list],
+    extra: dict[str, list],
+) -> dict[str, list]:
+    merged: dict[str, list] = {k: list(v) for k, v in base.items()}
+    for name, items in extra.items():
+        merged.setdefault(name, []).extend(items)
+    return merged
+
+
+def _record_dropped_note_features(
+    track_name: str,
+    notes: Sequence[NoteEvent],
+    report: InterchangeReport,
+) -> None:
+    """Record per-note expressive fields that Standard MIDI cannot represent."""
+    counts: dict[str, int] = {
+        "fine_pitch_cents": 0,
+        "pan": 0,
+        "slide": 0,
+        "porta": 0,
+        "mod_x": 0,
+        "mod_y": 0,
+        "NoteExpression": 0,
+    }
+    for note in notes:
+        if abs(float(note.fine_pitch_cents)) > 1e-9:
+            counts["fine_pitch_cents"] += 1
+        if abs(float(note.pan)) > 1e-9:
+            counts["pan"] += 1
+        if bool(note.slide):
+            counts["slide"] += 1
+        if bool(note.porta):
+            counts["porta"] += 1
+        if abs(float(note.mod_x) - 0.5) > 1e-9:
+            counts["mod_x"] += 1
+        if abs(float(note.mod_y) - 0.5) > 1e-9:
+            counts["mod_y"] += 1
+        if note.expression is not None:
+            counts["NoteExpression"] += 1
+
+    for feature, count in counts.items():
+        if count > 0:
+            report.add_dropped(
+                "note_expression",
+                f"{track_name}:{feature}",
+                f"Per-note '{feature}' on {count} note(s) is not representable in Standard MIDI and was dropped.",
+            )
+
+
+def _extract_playlist_midi_data(
+    playlist: Playlist,
+    *,
+    meter_map: MeterMap | None,
+    report: InterchangeReport,
+) -> tuple[
+    dict[str, list[NoteEvent]],
+    dict[str, list[CCEvent]],
+    dict[str, list[PitchBendEvent]],
+    list[KeySignatureEvent] | None,
+]:
+    from vibewhl.core.playlist import (
+        AudioClip,
+        AutomationClip,
+        PatternClip,
+        expand_pattern_clip,
+    )
+
+    tracks_notes: dict[str, list[NoteEvent]] = {}
+    tracks_cc: dict[str, list[CCEvent]] = {}
+    tracks_bends: dict[str, list[PitchBendEvent]] = {}
+
+    for track_name, clips in playlist.clips_by_track.items():
+        notes: list[NoteEvent] = []
+        cc_list: list[CCEvent] = []
+        bend_list: list[PitchBendEvent] = []
+        for clip in clips:
+            if getattr(clip, "mute", False):
+                continue
+            if playlist.sections.is_muted_at(float(clip.start_beat)):
+                continue
+            if isinstance(clip, PatternClip):
+                n, cc, bends = expand_pattern_clip(
+                    clip,
+                    chord_lane=playlist.chord_lane if clip.follow_chords else None,
+                    follow_chords=bool(clip.follow_chords),
+                    track_name=track_name,
+                    meter_map=meter_map,
+                )
+                notes.extend(n)
+                cc_list.extend(cc)
+                bend_list.extend(bends)
+            elif isinstance(clip, AudioClip):
+                report.add_dropped(
+                    "audio",
+                    f"{track_name}:AudioClip@{float(clip.start_beat):.3f}",
+                    "Standard MIDI cannot represent AudioClip audio lanes.",
+                )
+            elif isinstance(clip, AutomationClip):
+                report.add_dropped(
+                    "automation",
+                    f"{track_name}:AutomationClip@{float(clip.start_beat):.3f}",
+                    "Standard MIDI export does not convert AutomationClip parameter curves.",
+                )
+        if notes or cc_list or bend_list:
+            notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+            tracks_notes[track_name] = notes
+            if cc_list:
+                cc_list.sort(key=lambda e: (e.beat, e.channel, e.controller))
+                tracks_cc[track_name] = cc_list
+            if bend_list:
+                bend_list.sort(key=lambda e: (e.beat, e.channel))
+                tracks_bends[track_name] = bend_list
+
+    derived_keys: list[KeySignatureEvent] = []
+    for marker in playlist.key_map.markers:
+        mode_l = marker.mode.strip().lower()
+        if mode_l in ("major", "ionian"):
+            key_str = marker.tonic
+        elif mode_l in ("minor", "aeolian", "natural_minor"):
+            key_str = f"{marker.tonic}m"
+        else:
+            report.add_dropped(
+                "key_signature",
+                f"key_marker:{marker.tonic} {marker.mode}@{float(marker.start_beat):.3f}",
+                f"MIDI key_signature meta message only supports major/minor, not mode '{marker.mode}'.",
+            )
+            continue
+        try:
+            mido.MetaMessage("key_signature", key=key_str, time=0)
+        except ValueError:
+            report.add_dropped(
+                "key_signature",
+                f"key_marker:{key_str}@{float(marker.start_beat):.3f}",
+                f"Key signature '{key_str}' is not valid in Standard MIDI.",
+            )
+            continue
+        derived_keys.append(
+            KeySignatureEvent(key=key_str, beat=float(marker.start_beat))
+        )
+
+    return tracks_notes, tracks_cc, tracks_bends, (derived_keys or None)
+
+
 def export_midi(
-    tracks: Mapping[str, Sequence[NoteEvent]] | Sequence[NoteEvent],
+    tracks: Mapping[str, Sequence[NoteEvent] | Pattern]
+    | Sequence[NoteEvent]
+    | Pattern
+    | Playlist
+    | Session,
     path: str | Path,
     *,
     bpm: float = 120.0,
@@ -544,23 +869,96 @@ def export_midi(
     | None = None,
     key_signatures: Sequence[KeySignatureEvent | tuple[float, str]] | None = None,
     meter_map: MeterMap | None = None,
+    report: InterchangeReport | None = None,
 ) -> Path:
-    """Export one or more tracks with notes, expression, and meter metadata to a Type-1 MIDI file."""
+    """Export notes, Patterns, a Playlist, or a Session to a Type-1 MIDI file."""
+    from vibewhl.core.playlist import Playlist
+    from vibewhl.core.session import Session
+
+    active_report = (
+        report
+        if report is not None
+        else InterchangeReport(format="midi", direction="export")
+    )
+
+    if isinstance(tracks, Session):
+        pc_map = (
+            _normalize_per_track_events(program_changes, "track_0")
+            if program_changes is not None
+            else None
+        )
+        return tracks.export_midi(
+            path,
+            ticks_per_beat=ticks_per_beat,
+            tempo_step_beats=tempo_step_beats,
+            key_signatures=key_signatures,
+            program_changes=pc_map,
+            report=active_report,
+        )
+
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     tpb = max(24, int(ticks_per_beat))
 
-    if isinstance(tracks, Mapping):
-        track_notes: dict[str, list[NoteEvent]] = {
-            str(k): list(v) for k, v in tracks.items()
-        }
+    embedded_cc: dict[str, list[CCEvent]] = {}
+    embedded_bends: dict[str, list[PitchBendEvent]] = {}
+    resolved_keys = key_signatures
+
+    if isinstance(tracks, Playlist):
+        track_notes, embedded_cc, embedded_bends, pl_keys = (
+            _extract_playlist_midi_data(
+                tracks, meter_map=meter_map, report=active_report
+            )
+        )
+        if resolved_keys is None and pl_keys is not None:
+            resolved_keys = pl_keys
+        default_track = next(iter(track_notes), "track_0")
+    elif isinstance(tracks, Pattern):
+        if tracks.is_multitrack:
+            track_notes = {str(k): list(v) for k, v in tracks.tracks.items()}
+            if tracks.notes:
+                base_name = tracks.name or "track_0"
+                track_notes.setdefault(base_name, []).extend(tracks.notes)
+            default_track = next(iter(track_notes), tracks.name or "track_0")
+        else:
+            default_track = tracks.name or "track_0"
+            track_notes = {default_track: list(tracks.notes)}
+        if tracks.cc_events:
+            embedded_cc[default_track] = list(tracks.cc_events)
+        if tracks.pitch_bends:
+            embedded_bends[default_track] = list(tracks.pitch_bends)
+    elif isinstance(tracks, Mapping):
+        track_notes = {}
+        for k, v in tracks.items():
+            name = str(k)
+            if isinstance(v, Pattern):
+                if v.notes or not v.tracks:
+                    track_notes[name] = list(v.notes)
+                elif name in v.tracks:
+                    track_notes[name] = list(v.tracks[name])
+                else:
+                    merged_lane: list[NoteEvent] = []
+                    for lane in v.tracks.values():
+                        merged_lane.extend(lane)
+                    merged_lane.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+                    track_notes[name] = merged_lane
+                if v.cc_events:
+                    embedded_cc.setdefault(name, []).extend(v.cc_events)
+                if v.pitch_bends:
+                    embedded_bends.setdefault(name, []).extend(v.pitch_bends)
+            else:
+                track_notes[name] = list(v)
         default_track = next(iter(track_notes), "track_0")
     else:
         default_track = "track_0"
         track_notes = {default_track: list(tracks)}
 
-    cc_by_track = _normalize_per_track_events(cc_events, default_track)
-    bends_by_track = _normalize_per_track_events(pitch_bends, default_track)
+    cc_by_track = _merge_event_maps(
+        embedded_cc, _normalize_per_track_events(cc_events, default_track)
+    )
+    bends_by_track = _merge_event_maps(
+        embedded_bends, _normalize_per_track_events(pitch_bends, default_track)
+    )
     programs_by_track = _normalize_per_track_events(program_changes, default_track)
 
     ordered_track_names: list[str] = list(track_notes.keys())
@@ -594,6 +992,7 @@ def export_midi(
                 )
             )
             meta_seq += 1
+        active_report.add_converted(f"meter_map:{len(meter_map.changes)}_changes")
     else:
         meta_events.append(
             (
@@ -610,8 +1009,8 @@ def export_midi(
         )
         meta_seq += 1
 
-    if key_signatures:
-        for item in key_signatures:
+    if resolved_keys:
+        for item in resolved_keys:
             ks = _coerce_key_signature(item)
             tick = max(0, round(ks.beat * tpb))
             meta_events.append(
@@ -623,9 +1022,13 @@ def export_midi(
                 )
             )
             meta_seq += 1
+        active_report.add_converted(f"key_signatures:{len(resolved_keys)}")
 
     discrete_tempos = _timeline_points_to_midi_tempos(
-        bpm, tempo_points, tempo_step_beats=tempo_step_beats
+        bpm,
+        tempo_points,
+        tempo_step_beats=tempo_step_beats,
+        report=active_report,
     )
     tick_tempos: list[tuple[int, int]] = []
     for beat_pos, beat_bpm in discrete_tempos:
@@ -646,6 +1049,8 @@ def export_midi(
             )
         )
         meta_seq += 1
+    if tick_tempos:
+        active_report.add_converted(f"tempo_map:{len(tick_tempos)}_events")
 
     meta_events.sort(key=lambda item: (item[0], item[1], item[2]))
     prev_meta_tick = 0
@@ -700,9 +1105,16 @@ def export_midi(
 
         for pb in bends_by_track.get(name, ()):
             tick = max(0, round(float(pb.beat) * tpb))
-            pitch_val = _semitones_to_midi_pitchwheel(
+            pitch_val, was_clamped = _semitones_to_midi_pitchwheel_checked(
                 float(pb.semitones), float(pb.bend_range)
             )
+            if was_clamped:
+                active_report.add_approximated(
+                    "pitch_bend",
+                    f"{name}:ch{int(pb.channel) & 0x0F}@{float(pb.beat):.3f}",
+                    f"Pitch bend {float(pb.semitones):+.3f} semitones exceeds bend_range "
+                    f"±{float(pb.bend_range):.3f} and was clamped.",
+                )
             events.append(
                 (
                     tick,
@@ -717,7 +1129,9 @@ def export_midi(
             )
             ev_seq += 1
 
-        for note in track_notes.get(name, ()):
+        notes_for_track = track_notes.get(name, ())
+        _record_dropped_note_features(name, notes_for_track, active_report)
+        for note in notes_for_track:
             s_tick = max(0, round(note.start_beat * tpb))
             e_tick = max(
                 s_tick + 1, round((note.start_beat + note.duration_beats) * tpb)
@@ -752,6 +1166,7 @@ def export_midi(
             prev_tick = tick
         tr.append(mido.MetaMessage("end_of_track", time=0))
         mid.tracks.append(tr)
+        active_report.add_converted(f"track:{name} ({len(notes_for_track)} notes)")
 
     mid.save(str(out))
     return out
