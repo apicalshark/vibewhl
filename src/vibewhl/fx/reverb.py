@@ -823,19 +823,19 @@ def analog_saturate(
     if buf.num_samples == 0 or mix <= 0.0:
         return AudioBuffer(buf.data.copy())
     drive = float(10.0 ** (drive_db / 20.0))
+    drive32 = np.float32(drive)
     # Subtle asymmetric even+odd harmonic warmth. Divide by `drive` for unity
     # small-signal slope (the old max(1, tanh(drive)) denominator left +2.6 dB at
     # small levels); block the asymmetric term's DC post-blend so dry/wet mixing
     # remains phase-aligned at sub-bass frequencies.
-    dry = buf.data.astype(np.float64)
 
     def _sat(sig: np.ndarray) -> np.ndarray:
-        driven = sig * drive
-        return np.tanh(driven + 0.08 * (driven**2)) / drive
+        driven = sig * drive32
+        return np.tanh(driven + np.float32(0.08) * (driven * driven)) / drive32
 
-    wet = oversampled_process(dry, _sat, oversample=factor)
+    wet = oversampled_process(buf.data, _sat, oversample=factor, frames_first=True)
     m = float(np.clip(mix, 0.0, 1.0))
-    blended = (1.0 - m) * dry + m * wet
+    blended = (1.0 - m) * buf.data.astype(np.float64) + m * wet.astype(np.float64)
     a_dc = float(np.exp(-2.0 * np.pi * 10.0 / SAMPLE_RATE))
     zi_dc = lfilter_zi([1.0 - a_dc], [1.0, -a_dc])
     lp_out, _ = safe_lfilter(

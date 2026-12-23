@@ -211,14 +211,20 @@ def console_strip(
     has_warmth = abs(float(warmth)) > 1e-9
     if has_warmth:
         amount = float(np.clip(float(warmth), -1.0, 1.0))
-        drive = 1.0 + 2.0 * abs(amount)
+        drive = np.float32(1.0 + 2.0 * abs(amount))
+        even_coeff = np.float32(0.08 * abs(amount))
 
         def _warmth_curve(sig: np.ndarray) -> np.ndarray:
             driven = sig * drive
             # Keep small-signal slope unchanged while introducing 2nd/3rd harmonics.
-            return np.tanh(driven + 0.08 * abs(amount) * np.tanh(driven * driven)) / drive
+            return np.tanh(driven + even_coeff * np.tanh(driven * driven)) / drive
 
-        wet = oversampled_process(x, _warmth_curve, oversample=factor)
+        wet = oversampled_process(
+            x.astype(np.float32, copy=False),
+            _warmth_curve,
+            oversample=factor,
+            frames_first=True,
+        )
         x = (1.0 - amount) * x + amount * wet
 
     if not np.all(np.isfinite(x)):

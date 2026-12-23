@@ -149,20 +149,28 @@ def optical_leveler(
         gr_padded = np.pad(gr_norm, (pad, pad), mode="reflect") if pad else gr_norm
         gr_x = np.arange(len(gr_padded), dtype=np.float64)
 
+        h32 = np.float32(h)
+
         def _harmonics(sig: np.ndarray) -> np.ndarray:
-            m_len = sig.shape[1]
+            m_len = sig.shape[0]
             if factor == 1 or m_len == len(gr_padded):
-                gr_up = gr_padded
+                gr_up = gr_padded.astype(np.float32, copy=False)
             else:
                 gr_up = np.interp(
                     np.arange(m_len, dtype=np.float64) / float(factor),
                     gr_x,
                     gr_padded,
-                )
-            even = 0.15 * (np.tanh(sig) ** 2)
-            return h * gr_up[np.newaxis, :] * (np.tanh(sig * 1.2) - sig + even)
+                ).astype(np.float32)
+            t_sig = np.tanh(sig)
+            even = np.float32(0.15) * (t_sig * t_sig)
+            return h32 * gr_up[:, np.newaxis] * (np.tanh(sig * np.float32(1.2)) - sig + even)
 
-        color = oversampled_process(x, _harmonics, oversample=factor)
+        color = oversampled_process(
+            x.astype(np.float32, copy=False),
+            _harmonics,
+            oversample=factor,
+            frames_first=True,
+        ).astype(np.float64, copy=False)
         # Remove DC locally with a 10 Hz one-pole blocker (steady-state initialized);
         # a whole-buffer mean subtraction leaves constant DC on silent tails.
         a_dc = float(np.exp(-2.0 * np.pi * 10.0 / float(SAMPLE_RATE)))
