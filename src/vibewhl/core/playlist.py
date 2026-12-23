@@ -175,10 +175,11 @@ def _apply_warp(
     buf: AudioBuffer,
     markers: list[tuple[float, float]],
     *,
-    warp_mode: WarpMode = "complex",
+    mode: str = "complex",
+    warp_mode: WarpMode | None = None,
 ) -> AudioBuffer:
     """Single-pass stereo-linked time warp for raw `(source_sec, dest_sec)` markers."""
-    src_times, dst_times = _validate_warp_markers(markers, label="AudioClip warp_markers")
+    _src_times, dst_times = _validate_warp_markers(markers, label="AudioClip warp_markers")
     out_len = round(float(dst_times[-1]) * SAMPLE_RATE)
     if out_len <= 0:
         return AudioBuffer.silence(0)
@@ -190,7 +191,8 @@ def _apply_warp(
         )
     if buf.num_samples == 0:
         return AudioBuffer.silence(out_len)
-    return apply_warp_markers(buf, markers, mode=mode)
+    eff_mode = warp_mode if warp_mode is not None else mode
+    return apply_warp_markers(buf, markers, mode=eff_mode)
 
 
 def _apply_beat_warp(
