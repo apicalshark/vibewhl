@@ -54,7 +54,6 @@ if TYPE_CHECKING:
         Session,
         SidechainRoute,
         Track,
-        VCAGroup,
     )
     from vibewhl.assembly.workflow import create_studio_session
     from vibewhl.core.automation import AutomationLane
@@ -130,7 +129,6 @@ _LAZY_IMPORTS: dict[str, str] = {
     'Synth': 'vibewhl.instruments.faust_synths',
     'Timeline': 'vibewhl.core.timeline',
     'Track': 'vibewhl.assembly.session',
-    'VCAGroup': 'vibewhl.assembly.session',
     'apply_groove': 'vibewhl.theory',
     'audio_to_midi': 'vibewhl.core.transcription',
     'create_studio_session': 'vibewhl.assembly.workflow',
@@ -173,7 +171,6 @@ __all__ = [
     'Synth',
     'Timeline',
     'Track',
-    'VCAGroup',
     '__version__',
     'apply_groove',
     'audio_to_midi',
@@ -464,6 +461,7 @@ _DEPRECATED_EXPORTS: dict[str, str] = {
     'white_noise_downlifter': 'vibewhl.foley',
     'white_noise_riser': 'vibewhl.foley',
     'windowed_fx': 'vibewhl.fx.effects',
+    'VCAGroup': 'vibewhl.assembly.session',
 }
 
 
