@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import librosa  # noqa: F401  # ADR 0005: loaded after vibewhl.__init__ imports dawdreamer
 import numpy as np
@@ -39,17 +39,169 @@ from vibewhl.instruments.sfz import (
 if TYPE_CHECKING:
     from vibewhl.core.presets import Preset
 
+WarpMode = Literal["beats", "tones", "texture", "complex", "repitch"]
+VALID_WARP_MODES: tuple[str, ...] = ("beats", "tones", "texture", "complex", "repitch")
+
+_RUBBERBAND_WARP_PRESETS: dict[str, dict[str, Any]] = {
+    "beats": {
+        "transient_mode": "crisp",
+        "transient_detector": "percussive",
+        "use_long_fft_window": False,
+        "retain_phase_continuity": True,
+        "preserve_formants": False,
+    },
+    "tones": {
+        "transient_mode": "smooth",
+        "transient_detector": "soft",
+        "use_long_fft_window": True,
+        "retain_phase_continuity": True,
+        "preserve_formants": True,
+    },
+    "texture": {
+        "transient_mode": "smooth",
+        "transient_detector": "soft",
+        "use_long_fft_window": True,
+        "retain_phase_continuity": False,
+        "preserve_formants": False,
+    },
+    "complex": {
+        "transient_mode": "mixed",
+        "transient_detector": "compound",
+        "use_long_fft_window": None,
+        "retain_phase_continuity": True,
+        "preserve_formants": True,
+    },
+}
+
 
 def reverse_buffer(buf: AudioBuffer) -> AudioBuffer:
     """Return a time-reversed copy of `buf` (built-in `reverseBuffer`)."""
     return buf.reverse()
 
 
+def _varispeed_stretch(buf: AudioBuffer, rate: float | np.ndarray) -> AudioBuffer:
+    """Stereo-linked varispeed (repitch) stretching using soxr or continuous interpolation."""
+    n = buf.num_samples
+    if n == 0:
+        return AudioBuffer(buf.data.copy())
+    if isinstance(rate, np.ndarray):
+        if rate.size == 0:
+            return AudioBuffer.silence(0)
+        if float(np.max(rate) - np.min(rate)) < 1e-6:
+            rate = float(rate[0])
+        else:
+            inv_rate = 1.0 / rate.astype(np.float64)
+            cum_out = np.empty(n + 1, dtype=np.float64)
+            cum_out[0] = 0.0
+            np.cumsum(inv_rate, out=cum_out[1:])
+            out_len = max(1, round(float(cum_out[-1])))
+            out_grid = np.arange(out_len, dtype=np.float64)
+            src_edges = np.arange(n + 1, dtype=np.float64)
+            src_pos = np.clip(np.interp(out_grid, cum_out, src_edges), 0.0, float(n - 1))
+            base_idx = np.arange(n, dtype=np.float64)
+            out = np.vstack(
+                [
+                    np.interp(src_pos, base_idx, buf.data[ch].astype(np.float64))
+                    for ch in range(2)
+                ]
+            )
+            return AudioBuffer(np.ascontiguousarray(out, dtype=np.float32))
+
+    scalar_rate = float(rate)
+    target_len = max(1, round(n / scalar_rate))
+    if n < 4 or target_len < 2:
+        src_pos = np.linspace(0.0, float(n - 1), num=target_len, dtype=np.float64)
+        base_idx = np.arange(n, dtype=np.float64)
+        out = np.vstack(
+            [
+                np.interp(src_pos, base_idx, buf.data[ch].astype(np.float64))
+                for ch in range(2)
+            ]
+        )
+        return AudioBuffer(np.ascontiguousarray(out, dtype=np.float32))
+
+    frames = buf.to_frames_channels()
+    resampled = soxr.resample(
+        frames,
+        float(SAMPLE_RATE) * scalar_rate,
+        float(SAMPLE_RATE),
+        quality="HQ",
+    )
+    if resampled.ndim == 1:
+        resampled = np.column_stack([resampled, resampled])
+    return AudioBuffer.from_frames_channels(np.ascontiguousarray(resampled, dtype=np.float32))
+
+
 def time_stretch(
-    buf: AudioBuffer, rate: float, *, mode: str = "complex"
+    buf: AudioBuffer,
+    rate: float | np.ndarray,
+    mode: str = "complex",
 ) -> AudioBuffer:
-    """Pitch-preserving time stretch (`rate > 1.0` speeds up, `rate < 1.0` slows down)."""
-    return time_stretch_buffer(buf, rate, mode=mode)
+    """Time-stretch `buf` (`rate > 1.0` speeds up, `rate < 1.0` slows down).
+
+    Backed by the stereo-linked Rubber Band engine in ``pedalboard.time_stretch``
+    for pitch-preserving modes (``"beats"``, ``"tones"``, ``"texture"``,
+    ``"complex"``), ``core.warp.time_stretch_buffer`` for ``"complex_pro"``,
+    and ``soxr`` varispeed resampling for ``"repitch"``.
+    ``rate`` may be a positive scalar or a 1-D ``np.ndarray`` matching
+    ``buf.num_samples`` for continuous time-varying stretch curves.
+    """
+    if mode == "complex_pro":
+        if not isinstance(rate, np.ndarray):
+            return time_stretch_buffer(buf, float(rate), mode="complex_pro")
+        mode = "complex"
+
+    if mode not in VALID_WARP_MODES:
+        raise ValueError(f"mode must be one of {VALID_WARP_MODES}, got {mode!r}")
+
+    if isinstance(rate, np.ndarray):
+        rate_arr = np.asarray(rate, dtype=np.float64)
+        if rate_arr.ndim != 1 or rate_arr.shape[0] != buf.num_samples:
+            raise ValueError(
+                f"rate array must be 1-D with length {buf.num_samples}, got shape {rate_arr.shape}"
+            )
+        if buf.num_samples == 0:
+            return AudioBuffer(buf.data.copy())
+        if not np.all(np.isfinite(rate_arr)) or np.any(rate_arr <= 0.0):
+            raise ValueError("rate array values must be finite and > 0")
+        if bool(np.all(np.abs(rate_arr - 1.0) < 1e-4)):
+            return AudioBuffer(buf.data.copy())
+        stretch_arg: float | np.ndarray = (
+            float(rate_arr[0])
+            if float(np.max(rate_arr) - np.min(rate_arr)) < 1e-6
+            else rate_arr
+        )
+    else:
+        scalar_rate = float(rate)
+        if not math.isfinite(scalar_rate) or scalar_rate <= 0.0:
+            raise ValueError(f"rate must be > 0, got {rate}")
+        if buf.num_samples == 0 or abs(scalar_rate - 1.0) < 1e-4:
+            return AudioBuffer(buf.data.copy())
+        stretch_arg = scalar_rate
+
+    if mode == "repitch":
+        return _varispeed_stretch(buf, stretch_arg)
+
+    if buf.num_samples < 256:
+        return _varispeed_stretch(buf, stretch_arg)
+
+    import pedalboard
+
+    preset = _RUBBERBAND_WARP_PRESETS[mode]
+    stereo_in = np.ascontiguousarray(buf.data, dtype=np.float32)
+    out = pedalboard.time_stretch(
+        stereo_in,
+        samplerate=float(SAMPLE_RATE),
+        stretch_factor=stretch_arg,
+        high_quality=True,
+        **preset,
+    )
+    out = np.asarray(out, dtype=np.float32)
+    if out.ndim != 2 or out.shape[0] != 2 or out.shape[1] == 0:
+        return _varispeed_stretch(buf, stretch_arg)
+    if not np.all(np.isfinite(out)):
+        out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+    return AudioBuffer(np.ascontiguousarray(out, dtype=np.float32))
 
 
 def _resolve_audio_source(

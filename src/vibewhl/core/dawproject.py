@@ -928,6 +928,7 @@ def _export_audio_clip(
     fade_out_ms: float,
     mute: bool,
     warp_markers: list[tuple[float, float]] | None,
+    warp_time_unit: str = "seconds",
     audio_arc_path: str,
     audio_entries: list[tuple[str, AudioBuffer]],
     ids: _IdGenerator,
@@ -969,14 +970,18 @@ def _export_audio_clip(
         warps_el = ET.SubElement(
             clip_el,
             "Warps",
-            {"id": ids.next("warps"), "timeUnit": "seconds", "contentTimeUnit": "seconds"},
+            {
+                "id": ids.next("warps"),
+                "timeUnit": warp_time_unit,
+                "contentTimeUnit": "seconds",
+            },
         )
         _add_audio_el(warps_el)
-        for src_sec, dst_sec in warp_markers:
+        for src_sec, dst_val in warp_markers:
             ET.SubElement(
                 warps_el,
                 "Warp",
-                {"time": _fmt_float(dst_sec), "contentTime": _fmt_float(src_sec)},
+                {"time": _fmt_float(dst_val), "contentTime": _fmt_float(src_sec)},
             )
     else:
         _add_audio_el(clip_el)
@@ -1450,6 +1455,35 @@ def export_dawproject(
                         track_name, audio_counter, used_audio_paths
                     )
                     dur_beats = clip.end_beat_for(tl) - float(clip.start_beat)
+                    export_warps: list[tuple[float, float]] | None = None
+                    warp_unit = "seconds"
+                    if clip.beat_warp_markers and len(clip.beat_warp_markers) >= 2:
+                        export_warps = list(clip.beat_warp_markers)
+                        warp_unit = "beats"
+                    elif clip.follow_tempo and clip.source_bpm is not None:
+                        trimmed_sec = clip._trimmed_seconds
+                        natural_beats = (
+                            trimmed_sec
+                            * (float(clip.source_bpm) / 60.0)
+                            / float(clip.stretch_rate)
+                        )
+                        if trimmed_sec > 0.0 and natural_beats > 0.0:
+                            export_warps = [(0.0, 0.0), (trimmed_sec, natural_beats)]
+                            warp_unit = "beats"
+                    elif clip.warp_markers and len(clip.warp_markers) >= 2:
+                        export_warps = list(clip.warp_markers)
+                        warp_unit = "seconds"
+                    elif abs(float(clip.stretch_rate) - 1.0) > 1e-6:
+                        trimmed_sec = clip._trimmed_seconds
+                        stretched_sec = trimmed_sec / float(clip.stretch_rate)
+                        start_sec = tl.beats_to_seconds(float(clip.start_beat))
+                        stretched_beats = (
+                            tl.seconds_to_beats(start_sec + stretched_sec)
+                            - float(clip.start_beat)
+                        )
+                        if trimmed_sec > 0.0 and stretched_beats > 0.0:
+                            export_warps = [(0.0, 0.0), (trimmed_sec, stretched_beats)]
+                            warp_unit = "beats"
                     _export_audio_clip(
                         clips_el,
                         buf=clip.source,
@@ -1461,7 +1495,8 @@ def export_dawproject(
                         fade_in_ms=float(clip.fade_in_ms),
                         fade_out_ms=float(clip.fade_out_ms),
                         mute=clip.mute,
-                        warp_markers=clip.warp_markers,
+                        warp_markers=export_warps,
+                        warp_time_unit=warp_unit,
                         audio_arc_path=arc_path,
                         audio_entries=audio_entries,
                         ids=ids,
@@ -1472,12 +1507,6 @@ def export_dawproject(
                             "clips",
                             f"{track_name}:AudioClip@{clip.start_beat}.reverse",
                             "AudioClip reverse flag is not supported in .dawproject v1.0.",
-                        )
-                    if abs(float(clip.stretch_rate) - 1.0) > 1e-6:
-                        report.add_dropped(
-                            "clips",
-                            f"{track_name}:AudioClip@{clip.start_beat}.stretch_rate",
-                            f"AudioClip stretch_rate ({clip.stretch_rate}) is not mapped without warp_markers.",
                         )
                     if abs(float(clip.gain_db)) > 1e-6 or abs(float(clip.pan)) > 1e-6:
                         report.add_dropped(
@@ -2427,27 +2456,42 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
                     report.add_converted(f"midi_clip:{track_name}@{start_beat}")
                 elif child.tag in ("Audio", "Warps"):
                     warp_markers: list[tuple[float, float]] | None = None
+                    beat_warp_markers: list[tuple[float, float]] | None = None
+                    follow_tempo = False
                     if child.tag == "Warps":
                         audio_el = child.find("Audio")
                         warps = child.findall("Warp")
+                        warp_time_unit = child.attrib.get("timeUnit", "seconds")
+                        warp_content_unit = child.attrib.get("contentTimeUnit", "seconds")
                         parsed_warps: list[tuple[float, float]] = []
                         for w in warps:
                             c_time = _parse_float(w.attrib.get("contentTime"), 0.0)
                             d_time = _parse_float(w.attrib.get("time"), 0.0)
+                            if warp_content_unit == "beats":
+                                c_time = tl.beats_to_seconds(c_time)
+                            d_sec = (
+                                tl.beats_to_seconds(d_time)
+                                if warp_time_unit == "beats"
+                                else d_time
+                            )
                             if (
                                 c_time < 0.0
                                 or d_time < 0.0
                                 or c_time > _MAX_WARP_SECONDS
-                                or d_time > _MAX_WARP_SECONDS
+                                or d_sec > _MAX_WARP_SECONDS
                             ):
                                 raise ValueError(
-                                    f"Warp marker ({c_time}s -> {d_time}s) in clip "
+                                    f"Warp marker ({c_time}s -> {d_time}) in clip "
                                     f"'{clip_name}' exceeds maximum allowed warp duration "
                                     f"({_MAX_WARP_SECONDS}s)."
                                 )
                             parsed_warps.append((c_time, d_time))
                         if len(parsed_warps) >= 2:
-                            warp_markers = parsed_warps
+                            if warp_time_unit == "beats":
+                                beat_warp_markers = parsed_warps
+                                follow_tempo = True
+                            else:
+                                warp_markers = parsed_warps
                     else:
                         audio_el = child
                     if audio_el is None:
@@ -2501,6 +2545,8 @@ def import_dawproject(path: str | Path) -> tuple[Session, InterchangeReport]:
                         mute=mute,
                         length_beats=dur_beats,
                         warp_markers=warp_markers,
+                        beat_warp_markers=beat_warp_markers,
+                        follow_tempo=follow_tempo,
                     )
                     clip_end_beat = _validate_beat_bound(
                         aclip.end_beat_for(tl), f"AudioClip({clip_name}).end"
