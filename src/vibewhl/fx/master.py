@@ -596,6 +596,7 @@ def _master_bus_with_true_peak(
     max_iters: Annotated[int, Param(min=1, unit="iters", description="Maximum loudness solver iterations")] = 16,
     look: str | MasterLook | FXChain | None = None,
     master_chain: FXChain | None = None,
+    warning_stacklevel: int = 2,
 ) -> tuple[AudioBuffer, float | None]:
     """Master `buf` and also return the final verified true peak in dBTP (or None for silence)."""
     from vibewhl.fx.chain import FXChain
@@ -906,7 +907,7 @@ def _master_bus_with_true_peak(
             f"(best err {best_err:.2f} LU) under ceiling {ceiling_dbtp} dBTP; "
             "returning closest achievable result",
             UserWarning,
-            stacklevel=2,
+            stacklevel=warning_stacklevel,
         )
     return best_buf, float(final_tp)
 
@@ -936,5 +937,6 @@ def master_bus(
         max_iters=max_iters,
         look=look,
         master_chain=master_chain,
+        warning_stacklevel=3,
     )
     return mastered

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +18,7 @@ from vibewhl.fx.master import (
     _apply_master_look,
     _measure_integrated_lufs,
     _oversampled_soft_clip,
+    master_bus,
     measure_true_peak_dbtp,
 )
 
@@ -298,3 +300,39 @@ def test_session_render_post_master_fx_preserves_lufs_ceiling_and_single_look(
     assert abs(lufs - (-10.5)) <= 0.15, f"Post-master LUFS drifted: {lufs:.2f} LUFS"
     assert tp_8x <= -1.0, f"Post-master 8x true peak exceeded ceiling: {tp_8x:.2f} dBTP"
     assert look_calls == 1, f"MasterLook was applied {look_calls} times instead of once"
+
+
+def test_master_lufs_warning_points_to_caller_frame(tmp_path: Path) -> None:
+    """LUFS tolerance UserWarning attributes to caller code in both master_bus() and Session.render()."""
+    expected_file = Path(__file__).resolve()
+    n = SAMPLE_RATE
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    wave = (0.25 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    buf = AudioBuffer(np.vstack([wave, wave]))
+
+    with warnings.catch_warnings(record=True) as rec_direct:
+        warnings.simplefilter("always")
+        master_bus(buf, target_lufs=0.0, ceiling_dbtp=-6.0, max_iters=2)
+
+    direct_lufs = [
+        w
+        for w in rec_direct
+        if issubclass(w.category, UserWarning) and "master_bus could not reach target" in str(w.message)
+    ]
+    assert len(direct_lufs) == 1
+    assert Path(direct_lufs[0].filename).resolve() == expected_file
+
+    session = Session(bpm=120.0, bars=0.5)
+    session.add_track("tone", buf)
+    with warnings.catch_warnings(record=True) as rec_render:
+        warnings.simplefilter("always")
+        session.render(tmp_path / "lufs_warn", target_lufs=0.0, ceiling_dbtp=-6.0)
+
+    render_lufs = [
+        w
+        for w in rec_render
+        if issubclass(w.category, UserWarning) and "master_bus could not reach target" in str(w.message)
+    ]
+    assert len(render_lufs) == 1
+    assert Path(render_lufs[0].filename).resolve() == expected_file
+

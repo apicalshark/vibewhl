@@ -12,7 +12,7 @@ from vibewhl.core.automation import AutomationLane
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.modulation import LFO
 from vibewhl.core.playlist import AudioClip, AutomationClip, ChordLane, Playlist
-from vibewhl.core.session import SendRoute, Session
+from vibewhl.core.session import Bus, SendRoute, Session, Track
 from vibewhl.fx.chain import FXChain
 
 
@@ -344,3 +344,40 @@ def test_deprecated_aliases_emit_warning_and_delegate() -> None:
     with pytest.warns(DeprecationWarning, match="chord_lane"):
         pl.chordlane = new_lane
     assert pl.chord_lane is new_lane
+
+
+def test_track_and_bus_deprecated_gain_db_warning_points_to_caller() -> None:
+    """Track/Bus __post_init__ deprecation warnings point to caller code, not generated dataclass frames."""
+    expected_file = Path(__file__).resolve()
+
+    with warnings.catch_warnings(record=True) as rec_track:
+        warnings.simplefilter("always")
+        t = Track(name="lead", gain_db=-3.0)
+    assert t.trim_db == pytest.approx(-3.0)
+    dep_track = [w for w in rec_track if issubclass(w.category, DeprecationWarning)]
+    assert len(dep_track) == 1
+    assert Path(dep_track[0].filename).resolve() == expected_file
+
+    with warnings.catch_warnings(record=True) as rec_bus:
+        warnings.simplefilter("always")
+        b = Bus(name="sub", gain_db=-4.0)
+    assert b.fader_db == pytest.approx(-4.0)
+    dep_bus = [w for w in rec_bus if issubclass(w.category, DeprecationWarning)]
+    assert len(dep_bus) == 1
+    assert Path(dep_bus[0].filename).resolve() == expected_file
+
+    # Conflicting values still warn at caller frame and raise ValueError.
+    with warnings.catch_warnings(record=True) as rec_conflict_t:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="trim_db.*gain_db"):
+            Track(name="lead", trim_db=-1.0, gain_db=-3.0)
+    assert len(rec_conflict_t) == 1
+    assert Path(rec_conflict_t[0].filename).resolve() == expected_file
+
+    with warnings.catch_warnings(record=True) as rec_conflict_b:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="fader_db.*gain_db"):
+            Bus(name="sub", fader_db=-1.0, gain_db=-4.0)
+    assert len(rec_conflict_b) == 1
+    assert Path(rec_conflict_b[0].filename).resolve() == expected_file
+
