@@ -27,7 +27,9 @@ def _short_burst(duration_sec: float = 0.50) -> AudioBuffer:
     return AudioBuffer(np.vstack([sig, sig]))
 
 
-def test_4ch_ir_pooled_normalization_preserves_20db_stereo_separation(tmp_path: Path) -> None:
+def test_4ch_ir_pooled_normalization_preserves_20db_stereo_separation(
+    tmp_path: Path,
+) -> None:
     """Loading a 4-channel IR with -20 dB cross-feed preserves +20.00 dB wet L/R separation."""
     ir_len = 2048
     t = np.arange(ir_len, dtype=np.float32) / SAMPLE_RATE
@@ -64,12 +66,18 @@ def test_4ch_ir_pooled_normalization_preserves_20db_stereo_separation(tmp_path: 
     rms_r = float(np.sqrt(np.mean(out.data[1].astype(np.float64) ** 2)))
     sep_db = 20.0 * np.log10(rms_l / rms_r)
 
-    assert abs(sep_db - 20.0) <= 0.05, f"Expected +20.00 dB (+/- 0.05 dB) wet L/R separation, got {sep_db:.3f} dB"
+    assert abs(sep_db - 20.0) <= 0.05, (
+        f"Expected +20.00 dB (+/- 0.05 dB) wet L/R separation, got {sep_db:.3f} dB"
+    )
 
 
-def test_4ch_ir_wet_rms_matches_generated_true_stereo_calibration(tmp_path: Path) -> None:
+def test_4ch_ir_wet_rms_matches_generated_true_stereo_calibration(
+    tmp_path: Path,
+) -> None:
     """Wet RMS level of a loaded 4-channel IR matches _generate_ir_cached(true_stereo=True) within +/- 0.5 dB."""
-    gen_ir = generate_ir("concert_hall", rt60_sec=1.2, pre_delay_ms=10.0, true_stereo=True)
+    gen_ir = generate_ir(
+        "concert_hall", rt60_sec=1.2, pre_delay_ms=10.0, true_stereo=True
+    )
     assert gen_ir.shape[0] == 4
 
     # Scale by an arbitrary factor before writing to WAV to verify normalization recovers identical level
@@ -101,7 +109,9 @@ def test_4ch_ir_wet_rms_matches_generated_true_stereo_calibration(tmp_path: Path
     rms_loaded = float(np.sqrt(np.mean(out_loaded.data.astype(np.float64) ** 2)))
     diff_db = 20.0 * np.log10(rms_loaded / rms_gen)
 
-    assert abs(diff_db) <= 0.5, f"Loaded 4ch IR RMS differed from generated true_stereo IR by {diff_db:.3f} dB"
+    assert abs(diff_db) <= 0.5, (
+        f"Loaded 4ch IR RMS differed from generated true_stereo IR by {diff_db:.3f} dB"
+    )
 
 
 def test_4ch_zero_and_near_zero_ir_do_not_produce_nan_or_inf(tmp_path: Path) -> None:
@@ -146,7 +156,9 @@ def test_2ch_and_mono_ir_normalization_unchanged(tmp_path: Path) -> None:
     loaded_mono = _load_ir_channels(path_mono)
     assert loaded_mono.shape == (2, 512)
     assert np.allclose(loaded_mono[0], loaded_mono[1])
-    assert abs(float(np.sqrt(np.sum(loaded_mono[0].astype(np.float64) ** 2))) - 1.0) < 1e-5
+    assert (
+        abs(float(np.sqrt(np.sum(loaded_mono[0].astype(np.float64) ** 2))) - 1.0) < 1e-5
+    )
 
 
 def test_preserve_tail_returns_full_convolution_length_and_zero_lost_energy() -> None:
@@ -223,7 +235,9 @@ def test_bounded_tail_sec_extends_length_and_applies_smooth_cosine_fadeout() -> 
     # Final sample must reach exact 0.0
     assert float(np.max(np.abs(out_bounded.data[:, -1]))) == 0.0
     # Smooth decay into 0.0: last 2 ms RMS is much lower than the 20 ms window before fade-out
-    pre_fade_rms = float(np.sqrt(np.mean(out_bounded.data[:, -2000:-800].astype(np.float64) ** 2)))
+    pre_fade_rms = float(
+        np.sqrt(np.mean(out_bounded.data[:, -2000:-800].astype(np.float64) ** 2))
+    )
     end_rms = float(np.sqrt(np.mean(out_bounded.data[:, -96:].astype(np.float64) ** 2)))
     assert pre_fade_rms > 1e-4
     assert end_rms < pre_fade_rms * 0.25
@@ -231,8 +245,12 @@ def test_bounded_tail_sec_extends_length_and_applies_smooth_cosine_fadeout() -> 
     # tail_sec larger than IR length caps at n + m - 1 without truncating
     ir = generate_ir("tight_room", true_stereo=True)
     m = ir.shape[1]
-    out_capped = convolve_reverb(buf, preset="tight_room", tail_sec=10.0, wet=1.0, dry=0.0)
-    out_full = convolve_reverb(buf, preset="tight_room", preserve_tail=True, wet=1.0, dry=0.0)
+    out_capped = convolve_reverb(
+        buf, preset="tight_room", tail_sec=10.0, wet=1.0, dry=0.0
+    )
+    out_full = convolve_reverb(
+        buf, preset="tight_room", preserve_tail=True, wet=1.0, dry=0.0
+    )
     assert out_capped.num_samples == n + m - 1
     assert np.allclose(out_capped.data, out_full.data, atol=1e-6)
 
@@ -262,7 +280,9 @@ def test_fxchain_convolution_reverb_forwards_preserve_tail_and_tail_sec() -> Non
     ir = generate_ir("tight_room", true_stereo=True)
     m = ir.shape[1]
 
-    out_default = FXChain().convolution_reverb(preset="tight_room", wet=0.5, dry=1.0).process(buf)
+    out_default = (
+        FXChain().convolution_reverb(preset="tight_room", wet=0.5, dry=1.0).process(buf)
+    )
     assert out_default.num_samples == n
 
     out_full = (

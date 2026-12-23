@@ -1979,7 +1979,10 @@ def _download_atomic(
                             return dest, digest
                 except httpx.HTTPStatusError as exc:
                     last_error = exc
-                    if _is_retryable_status(exc.response.status_code) and attempt < max_retries:
+                    if (
+                        _is_retryable_status(exc.response.status_code)
+                        and attempt < max_retries
+                    ):
                         delay = _retry_delay(
                             attempt,
                             backoff_base=backoff_base,
@@ -2208,7 +2211,11 @@ def ensure_soundfont(
     spec = SOUNDFONT_REGISTRY[name]
     expected_sha256 = _validate_sha256(spec.sha256)
     offline_mode = _is_offline(offline)
-    dest = get_assets_dir(cache_dir, create=not offline_mode) / "soundfonts" / spec.filename
+    dest = (
+        get_assets_dir(cache_dir, create=not offline_mode)
+        / "soundfonts"
+        / spec.filename
+    )
     with _get_path_lock(dest):
         if (
             not force
@@ -2224,7 +2231,9 @@ def ensure_soundfont(
                 f"Disable VIBEWHL_OFFLINE / --offline to download it."
             )
 
-        download_kwargs = {"max_bytes": spec.max_bytes} if spec.max_bytes is not None else {}
+        download_kwargs = (
+            {"max_bytes": spec.max_bytes} if spec.max_bytes is not None else {}
+        )
         path, _ = _download_atomic(
             spec.url,
             dest,
@@ -2294,9 +2303,7 @@ def ensure_sfz_bank(
 ) -> Path:
     """Ensure a curated, version-locked multi-sample SFZ bank is downloaded and extracted locally."""
     if name not in SFZ_BANK_REGISTRY:
-        raise ValueError(
-            format_unknown_name_error("SFZ bank", name, SFZ_BANK_REGISTRY)
-        )
+        raise ValueError(format_unknown_name_error("SFZ bank", name, SFZ_BANK_REGISTRY))
 
     spec = SFZ_BANK_REGISTRY[name]
     expected_sha256 = _validate_sha256(spec.sha256)
@@ -2307,7 +2314,9 @@ def ensure_sfz_bank(
         if not force and _is_sfz_bank_ready(bank_dir, spec):
             return bank_dir
 
-        download_kwargs = {"max_bytes": spec.max_bytes} if spec.max_bytes is not None else {}
+        download_kwargs = (
+            {"max_bytes": spec.max_bytes} if spec.max_bytes is not None else {}
+        )
         zip_path = root / "sfz" / spec.filename
         if (
             not force
@@ -2364,9 +2373,7 @@ def ensure_ir(
 ) -> Path:
     """Ensure a curated on-demand OpenAIR convolution impulse response WAV is cached locally."""
     if name not in IR_REGISTRY:
-        raise ValueError(
-            format_unknown_name_error("OpenAIR IR", name, IR_REGISTRY)
-        )
+        raise ValueError(format_unknown_name_error("OpenAIR IR", name, IR_REGISTRY))
 
     spec = IR_REGISTRY[name]
     expected_sha256 = _validate_sha256(spec.sha256)
@@ -2378,7 +2385,9 @@ def ensure_ir(
             import soundfile as sf
 
             info = sf.info(str(path))
-            return info.frames > 0 and info.channels in (1, 2, 4) and info.samplerate > 0
+            return (
+                info.frames > 0 and info.channels in (1, 2, 4) and info.samplerate > 0
+            )
         except (OSError, RuntimeError, ValueError):
             return False
 
@@ -2397,8 +2406,12 @@ def ensure_ir(
                 f"Disable VIBEWHL_OFFLINE / --offline to download it."
             )
         dest.parent.mkdir(parents=True, exist_ok=True)
-        candidate = dest.parent / f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex}.candidate"
-        download_kwargs = {"max_bytes": spec.max_bytes} if spec.max_bytes is not None else {}
+        candidate = (
+            dest.parent / f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex}.candidate"
+        )
+        download_kwargs = (
+            {"max_bytes": spec.max_bytes} if spec.max_bytes is not None else {}
+        )
         try:
             _download_atomic(
                 spec.url,
@@ -2611,8 +2624,12 @@ def summarize_asset_plan(
 ) -> dict[str, object]:
     """Summarize planned or fetched asset items into a structured JSON payload."""
     download_items = [item for item in items if item.will_download]
-    all_expected_dl = all(item.expected_download_bytes is not None for item in download_items)
-    all_expected_unpacked = all(item.expected_unpacked_bytes is not None for item in download_items)
+    all_expected_dl = all(
+        item.expected_download_bytes is not None for item in download_items
+    )
+    all_expected_unpacked = all(
+        item.expected_unpacked_bytes is not None for item in download_items
+    )
     payload: dict[str, object] = {
         "dry_run": dry_run,
         "assets_dir": str(assets_dir),
@@ -2631,10 +2648,13 @@ def summarize_asset_plan(
             if all_expected_unpacked
             else None
         ),
-        "total_estimated_download_bytes": sum(item.estimated_download_bytes for item in items),
+        "total_estimated_download_bytes": sum(
+            item.estimated_download_bytes for item in items
+        ),
         "total_estimated_disk_bytes": sum(item.estimated_disk_bytes for item in items),
         "has_lower_bound_estimates": any(
-            item.size_estimate_kind == "min_bytes_lower_bound" for item in download_items
+            item.size_estimate_kind == "min_bytes_lower_bound"
+            for item in download_items
         ),
         "items": [item.to_dict() for item in items],
     }

@@ -1,24 +1,42 @@
 """Executable documentation drift checks for onboarding guides.
 
 Verifies offline that:
-1. The ``README.md`` Quickstart executes end-to-end and writes ``mix.wav`` + ``stems/*.wav``.
-2. All Typer CLI commands in ``vibewhl.cli`` are documented in ``README.md`` and ``SPEC.md``.
-3. Key exported symbols and agent workflows (``Playlist``, ``Pattern``, ``Section``,
-   ``Session.inspect_text()``, ``vibewhl catalog``, ``vibewhl analyze``) are valid and documented.
-4. Documented registry counts in ``README.md``, ``SPEC.md``, and
+1. The ``README.md`` Quickstart executes end-to-end with zero deprecation or
+   clipping warnings and writes ``mix.wav`` + unclipped ``stems/*.wav``.
+2. All three ``vibewhl init`` starter templates execute end-to-end offline with
+   zero deprecation or clipping warnings and zero clipped stem samples.
+3. All Typer CLI commands in ``vibewhl.cli`` are documented explicitly as
+   ``vibewhl <command>`` in both ``README.md`` and ``SPEC.md``.
+4. Offline CLI commands in ``README.md``'s CLI Reference execute with exit
+   code 0 and produce their documented output paths.
+5. Key exported symbols, post-PR #96 agent workflows, and canonical submodule
+   imports are valid and documented across all four onboarding guides.
+6. Documented registry and FX stage counts in ``README.md``, ``SPEC.md``, and
    ``.agents/skills/vibe-producer/SKILL.md`` match live runtime registries.
-5. Soundbank storage precedence in ``README.md``, ``AGENTS.md``, and ``SPEC.md``
+7. Soundbank storage precedence in ``README.md``, ``AGENTS.md``, and ``SPEC.md``
    matches ``get_assets_dir()`` (4-step order ending in ``platformdirs``, never ``~/.cache/``).
+8. ``examples/``, ``src/vibewhl/cli_templates.py``, and ``tests/test_docs_drift.py``
+   contain zero deprecated top-level ``vibewhl`` imports and zero deprecated
+   ``gain_db=`` Session/Track/Bus calls.
 """
 
 from __future__ import annotations
 
+import ast
+import json
 import re
+import runpy
+import shlex
+import warnings
 from pathlib import Path
 
+import numpy as np
 import pytest
+import soundfile as sf
+from typer.testing import CliRunner
 
 import vibewhl
+from vibewhl.assembly.catalog import effect_catalog, instrument_catalog
 from vibewhl.assets import (
     SFZ_BANK_REGISTRY,
     SOUNDFONT_REGISTRY,
@@ -26,24 +44,32 @@ from vibewhl.assets import (
     list_starter_sfz,
 )
 from vibewhl.cli import app as cli_app
-from vibewhl.core.catalog import effect_catalog, instrument_catalog
+from vibewhl.cli_templates import STARTER_TEMPLATES, scaffold_session
 from vibewhl.fx.master import MASTER_LOOKS
-from vibewhl.genres import GENRE_PALETTES
 from vibewhl.instruments.drum_kit import DRUM_PRESETS
 from vibewhl.instruments.faust_synths import SYNTH_PRESETS
+from vibewhl.instruments.genres import GENRE_PALETTES
 from vibewhl.instruments.sample_library import list_sample_categories
-
-pytestmark = pytest.mark.filterwarnings(
-    "error::DeprecationWarning:vibewhl",
-    "error::DeprecationWarning:.*README\\.md",
-    r"error:AudioBuffer\.save_wav.*exceeds 0 dBFS:UserWarning",
-)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 README_PATH = REPO_ROOT / "README.md"
 AGENTS_PATH = REPO_ROOT / "AGENTS.md"
 SPEC_PATH = REPO_ROOT / "SPEC.md"
 SKILL_PATH = REPO_ROOT / ".agents" / "skills" / "vibe-producer" / "SKILL.md"
+CLI_TEMPLATES_PATH = REPO_ROOT / "src" / "vibewhl" / "cli_templates.py"
+EXAMPLES_DIR = REPO_ROOT / "examples"
+
+_DEPRECATED_GAIN_DB_CALLS = frozenset(
+    {
+        "add_track",
+        "add_bus",
+        "add_aux",
+        "replace_track",
+        "replace_bus",
+        "Track",
+        "Bus",
+    }
+)
 
 
 def _extract_quickstart_python(readme_text: str) -> str:
@@ -63,35 +89,166 @@ def _extract_quickstart_python(readme_text: str) -> str:
     return code_match.group(1)
 
 
+def _extract_cli_reference_commands(readme_text: str) -> list[str]:
+    """Extract ``vibewhl ...`` command lines from ``## CLI Reference``."""
+    section_match = re.search(
+        r"^## CLI Reference\b(.*?)(?:^## |\Z)",
+        readme_text,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    assert section_match is not None, (
+        "README.md is missing a '## CLI Reference' section"
+    )
+    code_match = re.search(
+        r"```bash\n(.*?)```",
+        section_match.group(1),
+        flags=re.DOTALL,
+    )
+    assert code_match is not None, (
+        "README.md CLI Reference section has no ```bash block"
+    )
+
+    commands: list[str] = []
+    for raw_line in code_match.group(1).splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("vibewhl "):
+            commands.append(line)
+    return commands
+
+
 def _parse_int(pattern: str, text: str, label: str) -> int:
     match = re.search(pattern, text)
     assert match is not None, f"Could not find documented count for {label}"
     return int(match.group(1).replace(",", ""))
 
 
+def _assert_no_deprecation_or_clipping_warnings(
+    caught: list[warnings.WarningMessage],
+    label: str,
+) -> None:
+    dep_warnings = [
+        str(w.message) for w in caught if issubclass(w.category, DeprecationWarning)
+    ]
+    assert not dep_warnings, f"{label} emitted DeprecationWarning(s): {dep_warnings}"
+
+    clip_warnings = [
+        str(w.message)
+        for w in caught
+        if issubclass(w.category, UserWarning)
+        and (
+            "clipped" in str(w.message).lower()
+            or "exceeds 0 dbfs" in str(w.message).lower()
+        )
+    ]
+    assert not clip_warnings, (
+        f"{label} emitted clipping UserWarning(s): {clip_warnings}"
+    )
+
+
+def _assert_stems_unclipped(stems_dir: Path, label: str) -> list[str]:
+    stem_paths = sorted(stems_dir.glob("*.wav"))
+    assert stem_paths, f"{label} produced no stems in {stems_dir}"
+    for stem_path in stem_paths:
+        assert stem_path.stat().st_size > 0, f"{label} stem {stem_path.name} is empty"
+        data, _ = sf.read(stem_path, dtype="float32")
+        peak = float(np.max(np.abs(data))) if data.size else 0.0
+        assert peak <= 1.0, (
+            f"{label} stem {stem_path.name} clips above 0 dBFS (peak={peak:.4f})"
+        )
+    return [p.name for p in stem_paths]
+
+
+def _scan_source_for_deprecated_apis(source: str, label: str) -> list[str]:
+    """AST-scan Python source for deprecated top-level imports and Session gain_db= calls."""
+    deprecated_exports = vibewhl._DEPRECATED_EXPORTS
+    tree = ast.parse(source, filename=label)
+    findings: list[str] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "vibewhl":
+            for alias in node.names:
+                if alias.name in deprecated_exports:
+                    findings.append(
+                        f"{label}:L{node.lineno}: deprecated top-level import "
+                        f"'from vibewhl import {alias.name}' "
+                        f"(use '{deprecated_exports[alias.name]}')"
+                    )
+        elif (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "vibewhl"
+            and node.attr in deprecated_exports
+        ):
+            findings.append(
+                f"{label}:L{node.lineno}: deprecated attribute access "
+                f"'vibewhl.{node.attr}' (use '{deprecated_exports[node.attr]}')"
+            )
+        elif isinstance(node, ast.Call):
+            callee: str | None = None
+            if isinstance(node.func, ast.Attribute):
+                callee = node.func.attr
+            elif isinstance(node.func, ast.Name):
+                callee = node.func.id
+            if callee in _DEPRECATED_GAIN_DB_CALLS:
+                for kw in node.keywords:
+                    if kw.arg == "gain_db":
+                        findings.append(
+                            f"{label}:L{node.lineno}: deprecated 'gain_db=' in "
+                            f"{callee}() (use 'trim_db=' or 'fader_db=')"
+                        )
+    return findings
+
+
 def test_readme_quickstart_executes_offline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """README.md Quickstart runs end-to-end offline and produces mix.wav + stems/*.wav."""
+    """README.md Quickstart runs end-to-end offline with zero warnings and zero clipping."""
     code = _extract_quickstart_python(README_PATH.read_text(encoding="utf-8"))
+    script_path = tmp_path / "quickstart.py"
+    script_path.write_text(code, encoding="utf-8")
     monkeypatch.chdir(tmp_path)
 
-    namespace: dict[str, object] = {}
-    exec(compile(code, str(README_PATH), "exec"), namespace)  # noqa: S102
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        runpy.run_path(str(script_path), run_name="__main__")
+
+    _assert_no_deprecation_or_clipping_warnings(caught, "README.md Quickstart")
 
     out_dir = tmp_path / "outputs" / "quickstart"
     mix_path = out_dir / "mix.wav"
     assert mix_path.is_file() and mix_path.stat().st_size > 0
 
-    stems_dir = out_dir / "stems"
-    stem_files = sorted(p.name for p in stems_dir.glob("*.wav"))
+    stem_files = _assert_stems_unclipped(out_dir / "stems", "README.md Quickstart")
     assert stem_files == ["bass.wav", "drums.wav", "pad.wav", "riser.wav"]
-    for stem_name in stem_files:
-        assert (stems_dir / stem_name).stat().st_size > 0
+
+
+@pytest.mark.parametrize("template_name", sorted(STARTER_TEMPLATES))
+def test_init_templates_execute_offline_without_warnings_or_clipping(
+    template_name: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every ``vibewhl init`` template renders offline with zero warnings and unclipped stems."""
+    project_dir = tmp_path / template_name
+    script_path = scaffold_session(project_dir, template=template_name)
+    monkeypatch.chdir(project_dir)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        runpy.run_path(str(script_path), run_name="__main__")
+
+    _assert_no_deprecation_or_clipping_warnings(caught, f"template '{template_name}'")
+
+    out_dir = project_dir / "outputs"
+    mix_path = out_dir / "mix.wav"
+    assert mix_path.is_file() and mix_path.stat().st_size > 0
+    _assert_stems_unclipped(out_dir / "stems", f"template '{template_name}'")
 
 
 def test_cli_commands_documented() -> None:
-    """Every Typer command registered in vibewhl.cli appears in README.md and SPEC.md."""
+    """Every Typer command registered in vibewhl.cli appears as ``vibewhl <cmd>`` in README & SPEC."""
     readme = README_PATH.read_text(encoding="utf-8")
     spec = SPEC_PATH.read_text(encoding="utf-8")
 
@@ -103,16 +260,67 @@ def test_cli_commands_documented() -> None:
     assert commands, "Expected registered Typer commands on vibewhl.cli.app"
 
     for cmd_name in commands:
-        assert re.search(rf"\b{re.escape(cmd_name)}\b", readme), (
-            f"CLI command '{cmd_name}' is missing from README.md"
+        pattern = rf"\bvibewhl\s+{re.escape(cmd_name)}\b"
+        assert re.search(pattern, readme), (
+            f"CLI command 'vibewhl {cmd_name}' is missing from README.md"
         )
-        assert re.search(rf"\b{re.escape(cmd_name)}\b", spec), (
-            f"CLI command '{cmd_name}' is missing from SPEC.md"
+        assert re.search(pattern, spec), (
+            f"CLI command 'vibewhl {cmd_name}' is missing from SPEC.md"
         )
+
+
+def test_readme_cli_reference_executes_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """All offline CLI commands in README.md exit 0 and produce their documented files."""
+    commands = _extract_cli_reference_commands(README_PATH.read_text(encoding="utf-8"))
+    assert commands, "Expected at least one vibewhl command in README.md CLI Reference"
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("VIBEWHL_ASSETS_DIR", str(tmp_path / "soundbanks"))
+    runner = CliRunner()
+
+    executed = 0
+    for cmd_line in commands:
+        argv = shlex.split(cmd_line)
+        assert argv[0] == "vibewhl"
+        args = argv[1:]
+        subcmd = args[0] if args else ""
+
+        # Keep drift tests strictly offline: skip network-bound fetches unless --dry-run is set.
+        if subcmd in {"fetch-assets", "fetch-genre"} and "--dry-run" not in args:
+            continue
+
+        result = runner.invoke(cli_app, args)
+        assert result.exit_code == 0, (
+            f"CLI command failed (exit={result.exit_code}): {cmd_line}\n"
+            f"Output:\n{result.output}"
+        )
+        executed += 1
+
+    assert executed >= 10, (
+        f"Expected to execute >= 10 offline CLI commands, ran {executed}"
+    )
+
+    # Verify documented output files from the README CLI workflow
+    assert (tmp_path / "my_track" / "song.py").is_file()
+    assert (tmp_path / "my_track" / "outputs" / "mix.wav").is_file()
+    assert (tmp_path / "preview.wav").is_file()
+    assert (tmp_path / "my_track.dawproject").is_file()
+
+    imported_json = tmp_path / "imported_session.json"
+    assert imported_json.is_file()
+    imported_data = json.loads(imported_json.read_text(encoding="utf-8"))
+    assert "tracks" in imported_data
+
+    report_json = tmp_path / "my_track" / "outputs" / "report.json"
+    assert report_json.is_file()
+    report_data = json.loads(report_json.read_text(encoding="utf-8"))
+    assert isinstance(report_data, dict)
 
 
 def test_documented_symbols_and_workflows() -> None:
-    """Core public symbols and agent workflows exist in code and are documented across guides."""
+    """Core public symbols and post-PR #96 agent workflows exist and are documented across guides."""
     required_exports = [
         "Chord",
         "DrumKit",
@@ -131,24 +339,80 @@ def test_documented_symbols_and_workflows() -> None:
         assert symbol in vibewhl.__all__, f"{symbol} missing from vibewhl.__all__"
         assert hasattr(vibewhl, symbol), f"{symbol} missing from vibewhl module"
 
-    assert callable(getattr(vibewhl.Session, "inspect_text", None))
+    for method_name in (
+        "validate",
+        "inspect",
+        "inspect_text",
+        "list_targets",
+        "replace_track",
+        "remove_track",
+    ):
+        assert callable(getattr(vibewhl.Session, method_name, None)), (
+            f"Session.{method_name} missing"
+        )
 
     guides = {
         "README.md": README_PATH.read_text(encoding="utf-8"),
         "SPEC.md": SPEC_PATH.read_text(encoding="utf-8"),
+        "AGENTS.md": AGENTS_PATH.read_text(encoding="utf-8"),
         "SKILL.md": SKILL_PATH.read_text(encoding="utf-8"),
     }
-    required_terms = [
-        "vibewhl catalog",
-        "vibewhl analyze",
-        "Playlist",
-        "Pattern",
-        "Section",
-        "inspect_text()",
-    ]
-    for guide_name, text in guides.items():
-        for term in required_terms:
+
+    for guide_name in ("README.md", "SPEC.md", "SKILL.md"):
+        text = guides[guide_name]
+        for term in (
+            "vibewhl catalog",
+            "vibewhl analyze",
+            "Playlist",
+            "Pattern",
+            "Section",
+            "inspect_text()",
+        ):
             assert term in text, f"'{term}' is missing from {guide_name}"
+
+    post_pr96_patterns = {
+        "Session.validate": r"(?i)session\.validate",
+        "Session.inspect": r"(?i)session\.inspect\(",
+        "list_targets": r"\blist_targets\b",
+        "trim_db": r"\btrim_db\b",
+        "fader_db": r"\bfader_db\b",
+        "replace_track": r"\breplace_track\b",
+        "remove_track": r"\bremove_track\b",
+        "vibewhl render": r"\bvibewhl\s+render\b",
+        "--compare": r"--compare\b",
+        "--curve-mode": r"--curve-mode\b",
+        "--dry-run": r"--dry-run\b",
+        "MidiFXChain": r"\bMidiFXChain\b",
+        "SubtractiveSynth": r"\bSubtractiveSynth\b",
+        "FMSynth": r"\bFMSynth\b",
+        "DrawbarOrgan": r"\bDrawbarOrgan\b",
+        "GranularSynth": r"\bGranularSynth\b",
+        "compare_reports": r"\bcompare_reports\b",
+        "vibewhl.analysis": r"\bvibewhl\.(?:analysis|core)\b",
+        "vibewhl.genres": r"\bvibewhl\.(?:genres|instruments|theory)\b",
+        "vibewhl.foley": r"\bvibewhl\.(?:foley|instruments)\b",
+    }
+    for guide_name, text in guides.items():
+        for label, pattern in post_pr96_patterns.items():
+            assert re.search(pattern, text), (
+                f"Post-PR #96 API/flag '{label}' is missing from {guide_name}"
+            )
+
+    # SKILL.md must use vibewhl.genres (not vibewhl.instruments.genres) and document
+    # canonical submodule paths for its cited helper symbols.
+    skill = guides["SKILL.md"]
+    assert "vibewhl.instruments.genres" not in skill, (
+        "SKILL.md still references 'vibewhl.instruments.genres' instead of 'vibewhl.genres'"
+    )
+    for submodule in (
+        "vibewhl.genres",
+        "vibewhl.core.timeline",
+        "vibewhl.fx.studio_chains",
+        "vibewhl.core.workflow",
+    ):
+        assert submodule in skill, (
+            f"Canonical submodule '{submodule}' missing from SKILL.md"
+        )
 
 
 def test_registry_counts_match_docs() -> None:
@@ -169,47 +433,175 @@ def test_registry_counts_match_docs() -> None:
     live_samples = sum(list_sample_categories().values())
 
     # README.md counts
-    assert _parse_int(r"\*\*(\d+)\s+Faust DSP Synths", readme, "README synths") == live_synths
-    assert _parse_int(r"\*\*([\d,]+)\*\*\s+ready-to-use bundled samples", readme, "README samples") == live_samples
-    assert _parse_int(r"\*\*(\d+)\*\*\s+procedural drum presets", readme, "README drums") == live_drums
-    assert _parse_int(r"\*\*(\d+)\*\*\s+offline starter `\.sfz` patches", readme, "README starter SFZ") == live_starter_sfz
-    assert _parse_int(r"\*\*(\d+)\*\*\s+GM SoundFonts", readme, "README SoundFonts") == live_soundfonts
-    assert _parse_int(r"\*\*(\d+)\*\*\s+curated CC0/CC-BY SFZ banks", readme, "README SFZ banks") == live_sfz_banks
-    assert _parse_int(r"\*\*(\d+)\*\*\s+genre palettes", readme, "README genre palettes") == live_genres
-    assert _parse_int(r"\*\*(\d+)\*\*\s+mastering looks", readme, "README mastering looks") == live_master_looks
-    assert _parse_int(r"instrument engines \((\d+)\)", readme, "README catalog instruments") == live_instruments
-    assert _parse_int(r"FXChain stages \((\d+)\)", readme, "README catalog effects") == live_effects
+    assert (
+        _parse_int(r"\*\*(\d+)\s+Faust DSP Synths", readme, "README synths")
+        == live_synths
+    )
+    assert (
+        _parse_int(
+            r"\*\*([\d,]+)\*\*\s+ready-to-use bundled samples", readme, "README samples"
+        )
+        == live_samples
+    )
+    assert (
+        _parse_int(r"\*\*(\d+)\*\*\s+procedural drum presets", readme, "README drums")
+        == live_drums
+    )
+    assert (
+        _parse_int(
+            r"\*\*(\d+)\*\*\s+offline starter `\.sfz` patches",
+            readme,
+            "README starter SFZ",
+        )
+        == live_starter_sfz
+    )
+    assert (
+        _parse_int(r"\*\*(\d+)\*\*\s+GM SoundFonts", readme, "README SoundFonts")
+        == live_soundfonts
+    )
+    assert (
+        _parse_int(
+            r"\*\*(\d+)\*\*\s+curated CC0/CC-BY SFZ banks", readme, "README SFZ banks"
+        )
+        == live_sfz_banks
+    )
+    assert (
+        _parse_int(r"\*\*(\d+)\*\*\s+genre palettes", readme, "README genre palettes")
+        == live_genres
+    )
+    assert (
+        _parse_int(r"\*\*(\d+)\*\*\s+mastering looks", readme, "README mastering looks")
+        == live_master_looks
+    )
+    assert (
+        _parse_int(
+            r"instrument engines \((\d+)\)", readme, "README catalog instruments"
+        )
+        == live_instruments
+    )
+    assert (
+        _parse_int(r"FXChain stages \((\d+)\)", readme, "README catalog effects")
+        == live_effects
+    )
+    assert (
+        _parse_int(r"\((\d+)\s+studio FX stages", readme, "README features effects")
+        == live_effects
+    )
 
     # SPEC.md counts
-    assert _parse_int(r"(\d+)\s+Faust synths", spec, "SPEC layout synths") == live_synths
-    assert _parse_int(r"(\d+)\s+polyphonic Faust synths", spec, "SPEC milestone synths") == live_synths
-    assert _parse_int(r"(\d+)\s+procedural `DRUM_PRESETS`", spec, "SPEC layout drums") == live_drums
-    assert _parse_int(r"(\d+)\s+procedural drum presets", spec, "SPEC milestone drums") == live_drums
-    assert _parse_int(r"(\d+)\s+starter SFZ", spec, "SPEC layout starter SFZ") == live_starter_sfz
-    assert _parse_int(r"(\d+)\s+bundled offline starter `\.sfz` patches", spec, "SPEC milestone starter SFZ") == live_starter_sfz
-    assert _parse_int(r"(\d+)\s+SFZ banks", spec, "SPEC layout SFZ banks") == live_sfz_banks
-    assert _parse_int(r"(\d+)\s+downloadable SFZ banks", spec, "SPEC milestone SFZ banks") == live_sfz_banks
-    assert _parse_int(r"(\d+)\s+`MASTER_LOOKS`", spec, "SPEC layout master looks") == live_master_looks
-    assert _parse_int(r"(\d+)\s+mastering looks", spec, "SPEC milestone master looks") == live_master_looks
-    assert _parse_int(r"(\d+)\s+curated `GENRE_PALETTES`", spec, "SPEC layout genre palettes") == live_genres
-    assert _parse_int(r"(\d+)\s+genre palettes", spec, "SPEC milestone genre palettes") == live_genres
-    assert _parse_int(r"`instrument_catalog\(\)` \((\d+)\s+instruments\)", spec, "SPEC catalog instruments") == live_instruments
-    assert _parse_int(r"`effect_catalog\(\)` \((\d+)\s+FX stages\)", spec, "SPEC catalog effects") == live_effects
+    assert (
+        _parse_int(r"(\d+)\s+Faust synths", spec, "SPEC layout synths") == live_synths
+    )
+    assert (
+        _parse_int(r"(\d+)\s+polyphonic Faust synths", spec, "SPEC milestone synths")
+        == live_synths
+    )
+    assert (
+        _parse_int(r"(\d+)\s+procedural `DRUM_PRESETS`", spec, "SPEC layout drums")
+        == live_drums
+    )
+    assert (
+        _parse_int(r"(\d+)\s+procedural drum presets", spec, "SPEC milestone drums")
+        == live_drums
+    )
+    assert (
+        _parse_int(r"(\d+)\s+starter SFZ", spec, "SPEC layout starter SFZ")
+        == live_starter_sfz
+    )
+    assert (
+        _parse_int(
+            r"(\d+)\s+bundled offline starter `\.sfz` patches",
+            spec,
+            "SPEC milestone starter SFZ",
+        )
+        == live_starter_sfz
+    )
+    assert (
+        _parse_int(r"(\d+)\s+SFZ banks", spec, "SPEC layout SFZ banks")
+        == live_sfz_banks
+    )
+    assert (
+        _parse_int(r"(\d+)\s+downloadable SFZ banks", spec, "SPEC milestone SFZ banks")
+        == live_sfz_banks
+    )
+    assert (
+        _parse_int(r"(\d+)\s+`MASTER_LOOKS`", spec, "SPEC layout master looks")
+        == live_master_looks
+    )
+    assert (
+        _parse_int(r"(\d+)\s+mastering looks", spec, "SPEC milestone master looks")
+        == live_master_looks
+    )
+    assert (
+        _parse_int(
+            r"(\d+)\s+curated `GENRE_PALETTES`", spec, "SPEC layout genre palettes"
+        )
+        == live_genres
+    )
+    assert (
+        _parse_int(r"(\d+)\s+genre palettes", spec, "SPEC milestone genre palettes")
+        == live_genres
+    )
+    assert (
+        _parse_int(
+            r"`instrument_catalog\(\)` \((\d+)\s+instruments\)",
+            spec,
+            "SPEC catalog instruments",
+        )
+        == live_instruments
+    )
+    assert (
+        _parse_int(
+            r"`effect_catalog\(\)` \((\d+)\s+FX stages\)", spec, "SPEC catalog effects"
+        )
+        == live_effects
+    )
+    assert (
+        _parse_int(r"\((\d+)\s+cataloged FX stages\)", spec, "SPEC chain.py effects")
+        == live_effects
+    )
 
     # SKILL.md counts & listed names
-    assert _parse_int(r"(\d+)\s+instrument engines", skill, "SKILL catalog instruments") == live_instruments
-    assert _parse_int(r"(\d+)\s+FX stages", skill, "SKILL catalog effects") == live_effects
-    assert _parse_int(r"(\d+)\s+Faust `Synth` presets", skill, "SKILL synths") == live_synths
-    assert _parse_int(r"(\d+)\s+procedural drum presets", skill, "SKILL drums") == live_drums
-    assert _parse_int(r"(\d+)\s+offline starter SFZ patches", skill, "SKILL starter SFZ") == live_starter_sfz
-    assert _parse_int(r"(\d+)\s+downloadable SFZ banks", skill, "SKILL SFZ banks") == live_sfz_banks
-    assert _parse_int(r"(\d+)\s+`GENRE_PALETTES`", skill, "SKILL genre palettes") == live_genres
-    assert _parse_int(r"\*\*(\d+)\s+Studio Mastering Looks", skill, "SKILL master looks") == live_master_looks
+    assert (
+        _parse_int(r"(\d+)\s+instrument engines", skill, "SKILL catalog instruments")
+        == live_instruments
+    )
+    assert (
+        _parse_int(r"(\d+)\s+FX stages", skill, "SKILL catalog effects") == live_effects
+    )
+    assert (
+        _parse_int(r"(\d+)\s+Faust `Synth` presets", skill, "SKILL synths")
+        == live_synths
+    )
+    assert (
+        _parse_int(r"(\d+)\s+procedural drum presets", skill, "SKILL drums")
+        == live_drums
+    )
+    assert (
+        _parse_int(r"(\d+)\s+offline starter SFZ patches", skill, "SKILL starter SFZ")
+        == live_starter_sfz
+    )
+    assert (
+        _parse_int(r"(\d+)\s+downloadable SFZ banks", skill, "SKILL SFZ banks")
+        == live_sfz_banks
+    )
+    assert (
+        _parse_int(r"(\d+)\s+`GENRE_PALETTES`", skill, "SKILL genre palettes")
+        == live_genres
+    )
+    assert (
+        _parse_int(r"\*\*(\d+)\s+Studio Mastering Looks", skill, "SKILL master looks")
+        == live_master_looks
+    )
 
     for genre_name in GENRE_PALETTES:
-        assert f"`{genre_name}`" in skill, f"Genre palette '{genre_name}' missing from SKILL.md"
+        assert f"`{genre_name}`" in skill, (
+            f"Genre palette '{genre_name}' missing from SKILL.md"
+        )
     for look_name in MASTER_LOOKS:
-        assert f"`{look_name}`" in skill, f"Master look '{look_name}' missing from SKILL.md"
+        assert f"`{look_name}`" in skill, (
+            f"Master look '{look_name}' missing from SKILL.md"
+        )
 
 
 def test_soundbank_precedence_documented_consistently(
@@ -251,3 +643,40 @@ def test_soundbank_precedence_documented_consistently(
     # Step 1: explicit assets_dir overrides VIBEWHL_ASSETS_DIR
     explicit_dir = tmp_path / "explicit_banks"
     assert get_assets_dir(explicit_dir, create=False) == explicit_dir
+
+
+def test_no_deprecated_apis_in_templates_examples_and_drift_tests() -> None:
+    """AST-scan examples/, cli_templates.py, and test_docs_drift.py for deprecated APIs."""
+    findings: list[str] = []
+
+    for py_file in sorted(EXAMPLES_DIR.glob("*.py")):
+        findings.extend(
+            _scan_source_for_deprecated_apis(
+                py_file.read_text(encoding="utf-8"),
+                str(py_file.relative_to(REPO_ROOT)),
+            )
+        )
+
+    findings.extend(
+        _scan_source_for_deprecated_apis(
+            CLI_TEMPLATES_PATH.read_text(encoding="utf-8"),
+            str(CLI_TEMPLATES_PATH.relative_to(REPO_ROOT)),
+        )
+    )
+    for template_name, template_src in sorted(STARTER_TEMPLATES.items()):
+        findings.extend(
+            _scan_source_for_deprecated_apis(
+                template_src,
+                f"src/vibewhl/cli_templates.py[{template_name}]",
+            )
+        )
+
+    drift_test_path = Path(__file__).resolve()
+    findings.extend(
+        _scan_source_for_deprecated_apis(
+            drift_test_path.read_text(encoding="utf-8"),
+            str(drift_test_path.relative_to(REPO_ROOT)),
+        )
+    )
+
+    assert not findings, "Deprecated API usage found:\n" + "\n".join(findings)

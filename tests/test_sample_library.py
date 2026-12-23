@@ -77,9 +77,13 @@ def test_load_wavetable_rejects_traversal_and_absolute_paths(tmp_path: Path) -> 
         load_wavetable(abs_target)
 
     with pytest.raises((KeyError, ValueError, FileNotFoundError)):
-        build_instrument_from_preset(Preset(name="t", kind="wavetable", instrument=rel_traversal))
+        build_instrument_from_preset(
+            Preset(name="t", kind="wavetable", instrument=rel_traversal)
+        )
     with pytest.raises((KeyError, ValueError, FileNotFoundError)):
-        build_instrument_from_preset(Preset(name="t", kind="wavetable", instrument=abs_target))
+        build_instrument_from_preset(
+            Preset(name="t", kind="wavetable", instrument=abs_target)
+        )
 
     # Path-qualified in-root names like "./moog" and "./saw" still work
     assert len(load_wavetable("./moog")) == 24
@@ -113,9 +117,14 @@ def test_resolve_sample_ambiguity_and_fuzzy_suggestions() -> None:
     ):
         resolve_sample("drums/kick")
 
-    with pytest.raises(KeyError, match=r"Bundled sample 'drums/kik01' not found\..*Did you mean:.*'drums/kick01'"):
+    with pytest.raises(
+        KeyError,
+        match=r"Bundled sample 'drums/kik01' not found\..*Did you mean:.*'drums/kick01'",
+    ):
         resolve_sample("drums/kik01")
 
-    with pytest.raises(KeyError, match=r"Bundled sample 'kik01' not found\..*Did you mean:.*'drums/kick01'"):
+    with pytest.raises(
+        KeyError,
+        match=r"Bundled sample 'kik01' not found\..*Did you mean:.*'drums/kick01'",
+    ):
         resolve_sample("kik01")
-

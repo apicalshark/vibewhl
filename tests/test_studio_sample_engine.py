@@ -112,7 +112,9 @@ def test_sfz_time_varying_pitch_bend_beats_linear_interpolation() -> None:
     interior = sinc_out[0, 512:-512]
     rms_sinc = float(np.sqrt(np.mean(interior.astype(np.float64) ** 2)))
     # Naive linear interpolation aliases this to ~12..16 kHz at RMS ~0.25+; windowed sinc must suppress >35 dB
-    assert rms_sinc < 0.015, f"Time-varying pitch bend aliased above-Nyquist tone: RMS={rms_sinc:.4f}"
+    assert rms_sinc < 0.015, (
+        f"Time-varying pitch bend aliased above-Nyquist tone: RMS={rms_sinc:.4f}"
+    )
 
     # Case B: 6 kHz tone bent subtly (+0.0 -> +0.02 semitones) so instantaneous freq is ~6000..6007 Hz
     sig_6k = (0.7 * np.sin(2.0 * np.pi * 6000.0 * t)).astype(np.float32)
@@ -145,7 +147,15 @@ def test_sample_instrument_vhq_pitch_and_fine_cents() -> None:
 
     # +50 cents detune -> 440 * 2^(0.5/12) ≈ 452.89 Hz
     rendered = inst.render(
-        [NoteEvent(pitch=69, start_beat=0.0, duration_beats=0.5, velocity=127, fine_pitch_cents=50.0)],
+        [
+            NoteEvent(
+                pitch=69,
+                start_beat=0.0,
+                duration_beats=0.5,
+                velocity=127,
+                fine_pitch_cents=50.0,
+            )
+        ],
         timeline=tl,
         duration_seconds=0.3,
     )
@@ -155,11 +165,17 @@ def test_sample_instrument_vhq_pitch_and_fine_cents() -> None:
     assert _sine_thd_db(seg, expected_hz) < -55.0
 
     # Extreme upward shift (+48 semitones = 4 octaves -> 16x speed, previously clamped at 4 kHz / 12x)
-    hi_src = AudioBuffer(np.vstack([
-        (0.6 * np.sin(2.0 * np.pi * 200.0 * t)).astype(np.float32),
-        (0.6 * np.sin(2.0 * np.pi * 200.0 * t)).astype(np.float32),
-    ]))
-    hi_inst = SampleInstrument(hi_src, root_note=36, attack_s=0.001, release_s=0.005, one_shot=True)
+    hi_src = AudioBuffer(
+        np.vstack(
+            [
+                (0.6 * np.sin(2.0 * np.pi * 200.0 * t)).astype(np.float32),
+                (0.6 * np.sin(2.0 * np.pi * 200.0 * t)).astype(np.float32),
+            ]
+        )
+    )
+    hi_inst = SampleInstrument(
+        hi_src, root_note=36, attack_s=0.001, release_s=0.005, one_shot=True
+    )
     hi_out = hi_inst.render(
         [NoteEvent(pitch=84, start_beat=0.0, duration_beats=0.25, velocity=127)],
         timeline=tl,
@@ -172,7 +188,9 @@ def test_sample_instrument_vhq_pitch_and_fine_cents() -> None:
 # ------------------------------------------------------------------ 2. SFZ Velocity, Crossfading, Round-Robin, Loops & Stereo
 
 
-def test_sfz_velocity_crossfade_power_vs_gain_and_explicit_veltrack(tmp_path: Path) -> None:
+def test_sfz_velocity_crossfade_power_vs_gain_and_explicit_veltrack(
+    tmp_path: Path,
+) -> None:
     """Verify equal-power vs linear velocity crossfading and explicit amp_veltrack=0 on narrow layers."""
     tone = np.full((SAMPLE_RATE // 8, 2), 0.5, dtype=np.float32)
     _write_wav(tmp_path / "layer_a.wav", tone)
@@ -186,9 +204,21 @@ def test_sfz_velocity_crossfade_power_vs_gain_and_explicit_veltrack(tmp_path: Pa
     )
     inst_vt0 = SFZInstrument(sfz_vt0)
     tl = Timeline(bpm=120.0)
-    b_lo = inst_vt0.render([NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.2, velocity=10)], timeline=tl, duration_seconds=0.1, gain=1.0)
-    b_hi = inst_vt0.render([NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.2, velocity=60)], timeline=tl, duration_seconds=0.1, gain=1.0)
-    assert float(np.mean(b_lo.data[0, 500:3000])) == pytest.approx(float(np.mean(b_hi.data[0, 500:3000])), rel=1e-4)
+    b_lo = inst_vt0.render(
+        [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.2, velocity=10)],
+        timeline=tl,
+        duration_seconds=0.1,
+        gain=1.0,
+    )
+    b_hi = inst_vt0.render(
+        [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.2, velocity=60)],
+        timeline=tl,
+        duration_seconds=0.1,
+        gain=1.0,
+    )
+    assert float(np.mean(b_lo.data[0, 500:3000])) == pytest.approx(
+        float(np.mean(b_hi.data[0, 500:3000])), rel=1e-4
+    )
 
     # Equal-power (default) vs linear (gain) velocity crossfade at midpoint vel=64 (t=0.5)
     sfz_power = tmp_path / "xf_power.sfz"
@@ -204,8 +234,20 @@ def test_sfz_velocity_crossfade_power_vs_gain_and_explicit_veltrack(tmp_path: Pa
         encoding="utf-8",
     )
     note_mid = [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.2, velocity=64)]
-    val_power = float(np.mean(SFZInstrument(sfz_power).render(note_mid, timeline=tl, duration_seconds=0.1, gain=1.0).data[0, 500:3000]))
-    val_gain = float(np.mean(SFZInstrument(sfz_gain).render(note_mid, timeline=tl, duration_seconds=0.1, gain=1.0).data[0, 500:3000]))
+    val_power = float(
+        np.mean(
+            SFZInstrument(sfz_power)
+            .render(note_mid, timeline=tl, duration_seconds=0.1, gain=1.0)
+            .data[0, 500:3000]
+        )
+    )
+    val_gain = float(
+        np.mean(
+            SFZInstrument(sfz_gain)
+            .render(note_mid, timeline=tl, duration_seconds=0.1, gain=1.0)
+            .data[0, 500:3000]
+        )
+    )
     t_mid = 64.0 / 127.0
     assert val_power == pytest.approx(0.5 * math.sqrt(t_mid), abs=1e-3)
     assert val_gain == pytest.approx(0.5 * t_mid, abs=1e-3)
@@ -230,13 +272,25 @@ def test_sfz_round_robin_independent_per_velocity_layer(tmp_path: Path) -> None:
     inst = SFZInstrument(sfz)
     tl = Timeline(bpm=120.0)  # 1 beat = 0.5s = 24000 samples
     notes = [
-        NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.08, velocity=40),  # soft1 (0.10)
-        NoteEvent(pitch=60, start_beat=0.5, duration_beats=0.08, velocity=110),  # loud1 (0.50)
-        NoteEvent(pitch=60, start_beat=1.0, duration_beats=0.08, velocity=40),  # soft2 (0.25)
-        NoteEvent(pitch=60, start_beat=1.5, duration_beats=0.08, velocity=110),  # loud2 (0.85)
+        NoteEvent(
+            pitch=60, start_beat=0.0, duration_beats=0.08, velocity=40
+        ),  # soft1 (0.10)
+        NoteEvent(
+            pitch=60, start_beat=0.5, duration_beats=0.08, velocity=110
+        ),  # loud1 (0.50)
+        NoteEvent(
+            pitch=60, start_beat=1.0, duration_beats=0.08, velocity=40
+        ),  # soft2 (0.25)
+        NoteEvent(
+            pitch=60, start_beat=1.5, duration_beats=0.08, velocity=110
+        ),  # loud2 (0.85)
     ]
-    buf = inst.render(notes, timeline=tl, duration_beats=2.0, tail_seconds=0.0, gain=1.0)
-    vals = [float(buf.data[0, tl.beats_to_samples(b) + 500]) for b in (0.0, 0.5, 1.0, 1.5)]
+    buf = inst.render(
+        notes, timeline=tl, duration_beats=2.0, tail_seconds=0.0, gain=1.0
+    )
+    vals = [
+        float(buf.data[0, tl.beats_to_samples(b) + 500]) for b in (0.0, 0.5, 1.0, 1.5)
+    ]
     assert vals[0] == pytest.approx(0.10, abs=1e-3)
     assert vals[1] == pytest.approx(0.50, abs=1e-3)
     assert vals[2] == pytest.approx(0.25, abs=1e-3)
@@ -272,18 +326,25 @@ def test_sfz_44100hz_loop_scaling_and_click_free_crossfade(tmp_path: Path) -> No
     interior = buf.data[0, 2000:30000]
     max_step = float(np.max(np.abs(np.diff(interior))))
     expected_sine_step = 0.6 * 2.0 * math.pi * 441.0 / SAMPLE_RATE  # ~0.0346
-    assert max_step < expected_sine_step * 1.5, f"Loop seam click detected: max_step={max_step:.4f}"
+    assert max_step < expected_sine_step * 1.5, (
+        f"Loop seam click detected: max_step={max_step:.4f}"
+    )
 
 
 def test_sfz_width_pan_declick_and_per_channel_cc64(tmp_path: Path) -> None:
     """Verify SFZ width opcode, stereo panning, truncation de-click, and per-channel CC64 + inferred duration."""
     n = SAMPLE_RATE // 4
     # Distinct L (+0.5) and R (-0.5) signals so stereo width and pan are directly measurable
-    lr = np.column_stack([np.full(n, 0.5, dtype=np.float32), np.full(n, -0.5, dtype=np.float32)])
+    lr = np.column_stack(
+        [np.full(n, 0.5, dtype=np.float32), np.full(n, -0.5, dtype=np.float32)]
+    )
     _write_wav(tmp_path / "stereo.wav", lr)
 
     sfz_mono = tmp_path / "mono_w.sfz"
-    sfz_mono.write_text("<region> sample=stereo.wav key=60 width=0 ampeg_attack=0.001\n", encoding="utf-8")
+    sfz_mono.write_text(
+        "<region> sample=stereo.wav key=60 width=0 ampeg_attack=0.001\n",
+        encoding="utf-8",
+    )
     tl = Timeline(bpm=120.0)
     b_mono = SFZInstrument(sfz_mono).render(
         [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.2, velocity=127)],
@@ -296,7 +357,9 @@ def test_sfz_width_pan_declick_and_per_channel_cc64(tmp_path: Path) -> None:
 
     # Truncated one-shot must fade smoothly to ~0 at the very last sample (no click)
     sfz_shot = tmp_path / "shot.sfz"
-    sfz_shot.write_text("<region> sample=stereo.wav key=60 loop_mode=one_shot\n", encoding="utf-8")
+    sfz_shot.write_text(
+        "<region> sample=stereo.wav key=60 loop_mode=one_shot\n", encoding="utf-8"
+    )
     b_shot = SFZInstrument(sfz_shot).render(
         [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.1, velocity=127)],
         timeline=tl,
@@ -307,7 +370,9 @@ def test_sfz_width_pan_declick_and_per_channel_cc64(tmp_path: Path) -> None:
     assert float(np.max(np.abs(b_shot.data[:, -1]))) < 1e-4
 
     # Per-channel CC64 sustain pedal isolation & inferred duration extension
-    _write_wav(tmp_path / "const.wav", np.full((SAMPLE_RATE * 2, 2), 0.5, dtype=np.float32))
+    _write_wav(
+        tmp_path / "const.wav", np.full((SAMPLE_RATE * 2, 2), 0.5, dtype=np.float32)
+    )
     sfz_sus = tmp_path / "sus.sfz"
     sfz_sus.write_text(
         "<region> sample=const.wav key=60 ampeg_attack=0.002 ampeg_release=0.02\n",
@@ -316,7 +381,11 @@ def test_sfz_width_pan_declick_and_per_channel_cc64(tmp_path: Path) -> None:
     inst_sus = SFZInstrument(sfz_sus)
     # Note on ch 0 ends at beat 0.5; CC64 held on ch 1 until beat 2.0 -> ch 0 must NOT be held!
     b_iso = inst_sus.render(
-        [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=127, channel=0)],
+        [
+            NoteEvent(
+                pitch=60, start_beat=0.0, duration_beats=0.5, velocity=127, channel=0
+            )
+        ],
         timeline=tl,
         cc_events=[
             CCEvent(controller=64, value=127, beat=0.0, channel=1),
@@ -340,7 +409,9 @@ def test_sampler_and_slicer_tempo_ramp_duration_pan_and_declick() -> None:
     tl = Timeline(bpm=120.0, tempo_points=[(0.0, 120.0), (4.0, 60.0)])
 
     # A 1-beat note starting at beat 4.0 lasts 1.0s (48000 samples) at 60 BPM, NOT 0.5s (24000 samples)!
-    note = NoteEvent(pitch=60, start_beat=4.0, duration_beats=1.0, velocity=127, pan=1.0)
+    note = NoteEvent(
+        pitch=60, start_beat=4.0, duration_beats=1.0, velocity=127, pan=1.0
+    )
     inst = SampleInstrument(src, root_note=60, attack_s=0.002, release_s=0.01)
     buf = inst.render([note], timeline=tl, tail_seconds=0.1)
 
@@ -353,11 +424,15 @@ def test_sampler_and_slicer_tempo_ramp_duration_pan_and_declick() -> None:
     # BeatSlicer tempo-ramp duration + truncation de-click + pan
     slicer = BeatSlicer(src, num_slices=2, base_note=48, fade_ms=4.0)
     # Slice 0 is 1.0s long; trigger at beat 4.0 for 0.8 beats (0.8s at 60 BPM -> truncated slice)
-    s_note = NoteEvent(pitch=48, start_beat=4.0, duration_beats=0.8, velocity=127, pan=-1.0)
+    s_note = NoteEvent(
+        pitch=48, start_beat=4.0, duration_beats=0.8, velocity=127, pan=-1.0
+    )
     s_buf = slicer.render([s_note], timeline=tl, tail_seconds=0.1)
     s_end = tl.beats_to_samples(4.8)
     assert float(s_buf.data[0, s_start + round(0.65 * SAMPLE_RATE)]) > 0.5
-    assert float(abs(s_buf.data[1, s_start + round(0.65 * SAMPLE_RATE)])) < 1e-4  # hard-panned left
+    assert (
+        float(abs(s_buf.data[1, s_start + round(0.65 * SAMPLE_RATE)])) < 1e-4
+    )  # hard-panned left
     # Truncated slice fades smoothly to 0 at s_end - 1 (no hard step click)
     assert float(abs(s_buf.data[0, s_end - 1])) < 1e-3
 
@@ -365,7 +440,13 @@ def test_sampler_and_slicer_tempo_ramp_duration_pan_and_declick() -> None:
     t_short = np.arange(1000, dtype=np.float64) / SAMPLE_RATE
     # Non-integer cycles in 1000 samples so naive np.tile creates a ~0.8 jump at sample 1000!
     discont = (0.6 * np.sin(2.0 * np.pi * 220.0 * t_short)).astype(np.float32)
-    loop_inst = SampleInstrument(AudioBuffer(np.vstack([discont, discont])), root_note=60, loop=True, attack_s=0.001, release_s=0.01)
+    loop_inst = SampleInstrument(
+        AudioBuffer(np.vstack([discont, discont])),
+        root_note=60,
+        loop=True,
+        attack_s=0.001,
+        release_s=0.01,
+    )
     loop_buf = loop_inst.render(
         [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.2, velocity=127)],
         timeline=Timeline(bpm=120.0),
@@ -373,13 +454,17 @@ def test_sampler_and_slicer_tempo_ramp_duration_pan_and_declick() -> None:
     )
     # Check max sample-to-sample diff across loop seam (samples 800..1500)
     seam_step = float(np.max(np.abs(np.diff(loop_buf.data[0, 800:1500]))))
-    assert seam_step < 0.05, f"Loop seam discontinuity in SampleInstrument: max_step={seam_step:.4f}"
+    assert seam_step < 0.05, (
+        f"Loop seam discontinuity in SampleInstrument: max_step={seam_step:.4f}"
+    )
 
 
 # ------------------------------------------------------------------ 4. SoundFont Engine Upgrades
 
 
-def test_soundfont_inferred_cc64_duration_and_meltysynth_bank_bend_range(tmp_path: Path) -> None:
+def test_soundfont_inferred_cc64_duration_and_meltysynth_bank_bend_range(
+    tmp_path: Path,
+) -> None:
     """SoundFont extends inferred duration for CC64 and forwards banks & bend_range to both backends."""
     fake_sf2 = tmp_path / "dummy.sf2"
     fake_sf2.write_bytes(b"RIFF0000sfbk")
@@ -387,7 +472,9 @@ def test_soundfont_inferred_cc64_duration_and_meltysynth_bank_bend_range(tmp_pat
 
     captured: dict[str, object] = {}
 
-    def _fake_melty(events, total_samples, programs, banks=None, gain=0.65, bend_ranges=None):
+    def _fake_melty(
+        events, total_samples, programs, banks=None, gain=0.65, bend_ranges=None
+    ):
         captured["total_samples"] = total_samples
         captured["banks"] = banks
         captured["bend_ranges"] = bend_ranges
@@ -403,7 +490,9 @@ def test_soundfont_inferred_cc64_duration_and_meltysynth_bank_bend_range(tmp_pat
                 CCEvent(controller=64, value=127, beat=0.0, channel=0),
                 CCEvent(controller=64, value=0, beat=3.0, channel=0),
             ],
-            pitch_bends=[PitchBendEvent(semitones=7.0, beat=0.25, channel=0, bend_range=12.0)],
+            pitch_bends=[
+                PitchBendEvent(semitones=7.0, beat=0.25, channel=0, bend_range=12.0)
+            ],
             tail_seconds=0.1,
         )
 

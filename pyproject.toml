@@ -48,7 +48,10 @@ dependencies = [
     "httpx>=0.27.0",
     "platformdirs>=4.2.0",
     "mido>=1.3.3",
-    "setuptools<85",
+]
+
+[project.optional-dependencies]
+fluidsynth = [
     "pyfluidsynth>=1.4.0",
 ]
 
@@ -60,6 +63,7 @@ Issues = "https://github.com/apicalshark/vibewhl/issues"
 [dependency-groups]
 dev = [
     "import-linter>=2.0",
+    "mypy>=1.15.0",
     "pytest>=8.0.0",
     "pytest-xdist>=3.6.0",
     "ruff>=0.8.0",
@@ -86,6 +90,16 @@ addopts = "-q"
 markers = [
     "runtime: tests that import runtime DSP stacks or spawn Python subprocesses",
 ]
+filterwarnings = [
+    "error::DeprecationWarning:vibewhl",
+    "error:Importing .* from top-level 'vibewhl' is deprecated:DeprecationWarning",
+    "error:.*'gain_db' is deprecated:DeprecationWarning",
+    "error:.*\\.gain_db is deprecated:DeprecationWarning",
+    "error:configure_genre_console\\(\\) is deprecated:DeprecationWarning",
+    "error:humanize_notes\\(\\) is deprecated:DeprecationWarning",
+    "error:FXChain\\.set_stage_enabled\\(\\) is deprecated:DeprecationWarning",
+    "error:Session\\.modulate\\(\\) is deprecated:DeprecationWarning",
+]
 
 [tool.ruff]
 exclude = ["src/vibewhl/instruments/_vendor"]
@@ -100,7 +114,7 @@ extend-select = ["TID251"]
 "vibewhl.SYNTH_PRESETS".msg = "Deprecated top-level re-export; import SYNTH_PRESETS from vibewhl.instruments.faust_synths."
 "vibewhl.DRUM_PRESETS".msg = "Deprecated top-level re-export; import DRUM_PRESETS from vibewhl.instruments.drum_kit."
 "vibewhl.MASTER_LOOKS".msg = "Deprecated top-level re-export; import MASTER_LOOKS from vibewhl.fx.master."
-"vibewhl.GENRE_PALETTES".msg = "Deprecated top-level re-export; import GENRE_PALETTES from vibewhl.genres."
+"vibewhl.GENRE_PALETTES".msg = "Deprecated top-level re-export; import GENRE_PALETTES from vibewhl.instruments.genres."
 
 [tool.ruff.lint.per-file-ignores]
 "tests/test_dsp_gates.py" = ["TID251"]
@@ -110,158 +124,26 @@ extend-select = ["TID251"]
 
 [tool.importlinter]
 root_package = "vibewhl"
+exclude_type_checking_imports = true
 
 [[tool.importlinter.contracts]]
-name = "Layered architecture: core must not add upward imports to cli, instruments, or fx"
+name = "Layered architecture (ADR 0010): strict 5-layer DAG"
 type = "layers"
 layers = [
     "vibewhl.cli",
+    "vibewhl.assembly",
     "vibewhl.instruments",
     "vibewhl.fx",
     "vibewhl.core",
-]
-# Ratchet baseline of existing upward imports from vibewhl.core (do not add new entries).
-ignored_imports = [
-    "vibewhl.core.analysis -> vibewhl.fx.master",
-    "vibewhl.core.catalog -> vibewhl.fx.amp_cab",
-    "vibewhl.core.catalog -> vibewhl.fx.chain",
-    "vibewhl.core.catalog -> vibewhl.fx.console",
-    "vibewhl.core.catalog -> vibewhl.fx.dynamics",
-    "vibewhl.core.catalog -> vibewhl.fx.effects",
-    "vibewhl.core.catalog -> vibewhl.fx.master",
-    "vibewhl.core.catalog -> vibewhl.fx.reverb",
-    "vibewhl.core.catalog -> vibewhl.fx.routing",
-    "vibewhl.core.catalog -> vibewhl.fx.saturation",
-    "vibewhl.core.catalog -> vibewhl.fx.studio_chains",
-    "vibewhl.core.catalog -> vibewhl.fx.vocal_dsp",
-    "vibewhl.core.catalog -> vibewhl.instruments.drum_kit",
-    "vibewhl.core.catalog -> vibewhl.instruments.drumsynth",
-    "vibewhl.core.catalog -> vibewhl.instruments.faust_sfx",
-    "vibewhl.core.catalog -> vibewhl.instruments.faust_synths",
-    "vibewhl.core.catalog -> vibewhl.instruments.faust_world",
-    "vibewhl.core.catalog -> vibewhl.instruments.foley",
-    "vibewhl.core.catalog -> vibewhl.instruments.granular",
-    "vibewhl.core.catalog -> vibewhl.instruments.parameterized_synths",
-    "vibewhl.core.catalog -> vibewhl.instruments.sample_library",
-    "vibewhl.core.catalog -> vibewhl.instruments.sampler",
-    "vibewhl.core.catalog -> vibewhl.instruments.sfz",
-    "vibewhl.core.catalog -> vibewhl.instruments.soundfont",
-    "vibewhl.core.catalog -> vibewhl.instruments.studio",
-    "vibewhl.core.catalog -> vibewhl.instruments.wavetable",
-    "vibewhl.core.dawproject -> vibewhl",
-    "vibewhl.core.dawproject -> vibewhl.fx.chain",
-    "vibewhl.core.playlist -> vibewhl.instruments._tuning",
-    "vibewhl.core.playlist -> vibewhl.instruments.sampler",
-    "vibewhl.core.presets -> vibewhl.fx.chain",
-    "vibewhl.core.presets -> vibewhl.fx.master",
-    "vibewhl.core.presets -> vibewhl.instruments.drum_kit",
-    "vibewhl.core.presets -> vibewhl.instruments.faust_synths",
-    "vibewhl.core.presets -> vibewhl.instruments.sampler",
-    "vibewhl.core.presets -> vibewhl.instruments.sfz",
-    "vibewhl.core.presets -> vibewhl.instruments.soundfont",
-    "vibewhl.core.presets -> vibewhl.instruments.wavetable",
-    "vibewhl.core.registry -> vibewhl.instruments.drum_kit",
-    "vibewhl.core.registry -> vibewhl.instruments.drumsynth",
-    "vibewhl.core.registry -> vibewhl.instruments.faust_sfx",
-    "vibewhl.core.registry -> vibewhl.instruments.faust_synths",
-    "vibewhl.core.registry -> vibewhl.instruments.faust_world",
-    "vibewhl.core.registry -> vibewhl.instruments.foley",
-    "vibewhl.core.registry -> vibewhl.instruments.protocol",
-    "vibewhl.core.registry -> vibewhl.instruments.sample_library",
-    "vibewhl.core.registry -> vibewhl.instruments.sampler",
-    "vibewhl.core.registry -> vibewhl.instruments.sfz",
-    "vibewhl.core.registry -> vibewhl.instruments.soundfont",
-    "vibewhl.core.registry -> vibewhl.instruments.studio",
-    "vibewhl.core.registry -> vibewhl.instruments.wavetable",
-    "vibewhl.core.session -> vibewhl.fx.chain",
-    "vibewhl.core.session -> vibewhl.fx.effects",
-    "vibewhl.core.session -> vibewhl.fx.master",
-    "vibewhl.core.session -> vibewhl.fx.routing",
-    "vibewhl.core.session -> vibewhl.instruments._tuning",
-    "vibewhl.core.workflow -> vibewhl.fx.chain",
-    "vibewhl.core.workflow -> vibewhl.fx.studio_chains",
-    "vibewhl.core.workflow -> vibewhl.instruments._tuning",
-    "vibewhl.core.workflow -> vibewhl.instruments.genres",
+    "vibewhl.theory",
 ]
 
 [[tool.importlinter.contracts]]
-name = "Acyclic package graph: no new import cycles across non-vendor modules"
+name = "Acyclic package graph: zero import cycles across non-vendor modules"
 type = "acyclic_siblings"
 ancestors = ["vibewhl"]
 depth = 10
 skip_descendants = ["vibewhl.instruments._vendor"]
-# Ratchet baseline of existing cycle-participating imports (do not add new entries).
-ignored_imports = [
-    "vibewhl.assets -> vibewhl.core._suggestions",
-    "vibewhl.core.analysis -> vibewhl.fx.master",
-    "vibewhl.core.catalog -> vibewhl.fx.amp_cab",
-    "vibewhl.core.catalog -> vibewhl.fx.chain",
-    "vibewhl.core.catalog -> vibewhl.fx.console",
-    "vibewhl.core.catalog -> vibewhl.fx.dynamics",
-    "vibewhl.core.catalog -> vibewhl.fx.effects",
-    "vibewhl.core.catalog -> vibewhl.fx.master",
-    "vibewhl.core.catalog -> vibewhl.fx.reverb",
-    "vibewhl.core.catalog -> vibewhl.fx.routing",
-    "vibewhl.core.catalog -> vibewhl.fx.saturation",
-    "vibewhl.core.catalog -> vibewhl.fx.studio_chains",
-    "vibewhl.core.catalog -> vibewhl.fx.vocal_dsp",
-    "vibewhl.core.catalog -> vibewhl.instruments.drum_kit",
-    "vibewhl.core.catalog -> vibewhl.instruments.drumsynth",
-    "vibewhl.core.catalog -> vibewhl.instruments.faust_sfx",
-    "vibewhl.core.catalog -> vibewhl.instruments.faust_synths",
-    "vibewhl.core.catalog -> vibewhl.instruments.faust_world",
-    "vibewhl.core.catalog -> vibewhl.instruments.foley",
-    "vibewhl.core.catalog -> vibewhl.instruments.granular",
-    "vibewhl.core.catalog -> vibewhl.instruments.parameterized_synths",
-    "vibewhl.core.catalog -> vibewhl.instruments.sample_library",
-    "vibewhl.core.catalog -> vibewhl.instruments.sampler",
-    "vibewhl.core.catalog -> vibewhl.instruments.sfz",
-    "vibewhl.core.catalog -> vibewhl.instruments.soundfont",
-    "vibewhl.core.catalog -> vibewhl.instruments.studio",
-    "vibewhl.core.catalog -> vibewhl.instruments.wavetable",
-    "vibewhl.core.dawproject -> vibewhl.core.session",
-    "vibewhl.core.dawproject -> vibewhl.fx.chain",
-    "vibewhl.core.export -> vibewhl.core.buffer",
-    "vibewhl.core.playlist -> vibewhl.instruments._tuning",
-    "vibewhl.core.playlist -> vibewhl.instruments.sampler",
-    "vibewhl.core.presets -> vibewhl.fx.chain",
-    "vibewhl.core.presets -> vibewhl.fx.master",
-    "vibewhl.core.presets -> vibewhl.instruments.drum_kit",
-    "vibewhl.core.presets -> vibewhl.instruments.faust_synths",
-    "vibewhl.core.presets -> vibewhl.instruments.sampler",
-    "vibewhl.core.presets -> vibewhl.instruments.sfz",
-    "vibewhl.core.presets -> vibewhl.instruments.soundfont",
-    "vibewhl.core.presets -> vibewhl.instruments.wavetable",
-    "vibewhl.core.registry -> vibewhl.instruments.drum_kit",
-    "vibewhl.core.registry -> vibewhl.instruments.drumsynth",
-    "vibewhl.core.registry -> vibewhl.instruments.faust_sfx",
-    "vibewhl.core.registry -> vibewhl.instruments.faust_synths",
-    "vibewhl.core.registry -> vibewhl.instruments.faust_world",
-    "vibewhl.core.registry -> vibewhl.instruments.foley",
-    "vibewhl.core.registry -> vibewhl.instruments.protocol",
-    "vibewhl.core.registry -> vibewhl.instruments.sample_library",
-    "vibewhl.core.registry -> vibewhl.instruments.sampler",
-    "vibewhl.core.registry -> vibewhl.instruments.sfz",
-    "vibewhl.core.registry -> vibewhl.instruments.soundfont",
-    "vibewhl.core.registry -> vibewhl.instruments.studio",
-    "vibewhl.core.registry -> vibewhl.instruments.wavetable",
-    "vibewhl.core.session -> vibewhl.fx.chain",
-    "vibewhl.core.session -> vibewhl.fx.effects",
-    "vibewhl.core.session -> vibewhl.fx.master",
-    "vibewhl.core.session -> vibewhl.fx.routing",
-    "vibewhl.core.session -> vibewhl.instruments._tuning",
-    "vibewhl.core.workflow -> vibewhl.fx.chain",
-    "vibewhl.core.workflow -> vibewhl.fx.studio_chains",
-    "vibewhl.core.workflow -> vibewhl.instruments._tuning",
-    "vibewhl.core.workflow -> vibewhl.instruments.genres",
-    "vibewhl.fx.master -> vibewhl.fx.chain",
-    "vibewhl.fx.racks -> vibewhl.fx.chain",
-    "vibewhl.fx.studio_chains -> vibewhl.fx.chain",
-    "vibewhl.instruments.sample_library -> vibewhl.instruments.drumsynth",
-    "vibewhl.theory.groove -> vibewhl.core.timeline",
-    "vibewhl.theory.harmony -> vibewhl.core._suggestions",
-    "vibewhl.theory.meter -> vibewhl.core.meter",
-]
 
 [[tool.importlinter.contracts]]
 name = "Vendored meltysynth is encapsulated behind soundfont and cli doctor"
@@ -272,3 +154,38 @@ ignored_imports = [
     "vibewhl.cli -> vibewhl.instruments._vendor.meltysynth",
     "vibewhl.instruments.soundfont -> vibewhl.instruments._vendor.meltysynth",
 ]
+
+[tool.mypy]
+python_version = "3.11"
+exclude = ["^src/vibewhl/instruments/_vendor/"]
+
+[[tool.mypy.overrides]]
+module = [
+    "dawdreamer",
+    "dawdreamer.*",
+    "fluidsynth",
+    "fluidsynth.*",
+    "librosa",
+    "librosa.*",
+    "mido",
+    "mido.*",
+    "numba",
+    "numba.*",
+    "pedalboard",
+    "pedalboard.*",
+    "pyfluidsynth",
+    "pyfluidsynth.*",
+    "pyloudnorm",
+    "pyloudnorm.*",
+    "scipy",
+    "scipy.*",
+    "sounddevice",
+    "sounddevice.*",
+    "soundfile",
+    "soundfile.*",
+    "soxr",
+    "soxr.*",
+    "yaml",
+    "yaml.*",
+]
+ignore_missing_imports = true
