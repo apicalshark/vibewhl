@@ -50,7 +50,9 @@ def test_banks_text_and_json(tmp_path: Path) -> None:
 
     required_fields = {"kind", "version", "cached", "license", "path"}
     for key, entry in data.items():
-        assert required_fields.issubset(entry.keys()), f"Missing fields for {key}: {entry}"
+        assert required_fields.issubset(entry.keys()), (
+            f"Missing fields for {key}: {entry}"
+        )
         assert isinstance(entry["kind"], str)
         assert isinstance(entry["version"], str)
         assert isinstance(entry["cached"], bool)
@@ -91,21 +93,27 @@ def test_fetch_assets_ir_and_sfz_do_not_download_default_sf2(
 ) -> None:
     calls: list[tuple[str, str]] = []
 
-    def fake_ensure_ir(name: str, *, cache_dir: Path | None = None, force: bool = False) -> Path:
+    def fake_ensure_ir(
+        name: str, *, cache_dir: Path | None = None, force: bool = False
+    ) -> Path:
         calls.append(("ir", name))
         p = tmp_path / "irs" / f"{name}.wav"
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"RIFF" + b"\x00" * 100)
         return p
 
-    def fake_ensure_sfz(name: str, *, cache_dir: Path | None = None, force: bool = False) -> Path:
+    def fake_ensure_sfz(
+        name: str, *, cache_dir: Path | None = None, force: bool = False
+    ) -> Path:
         calls.append(("sfz", name))
         d = tmp_path / "sfz" / name
         d.mkdir(parents=True, exist_ok=True)
         (d / "patch1.sfz").write_text("<region> sample=a.wav\n", encoding="utf-8")
         return d
 
-    def fake_ensure_sf2(name: str, *, cache_dir: Path | None = None, force: bool = False) -> Path:
+    def fake_ensure_sf2(
+        name: str, *, cache_dir: Path | None = None, force: bool = False
+    ) -> Path:
         calls.append(("sf2", name))
         p = tmp_path / "soundfonts" / f"{name}.sf2"
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -117,7 +125,9 @@ def test_fetch_assets_ir_and_sfz_do_not_download_default_sf2(
     monkeypatch.setattr(cli, "ensure_soundfont", fake_ensure_sf2)
 
     # --ir alone invokes ensure_ir without ensure_soundfont
-    res_ir = runner.invoke(cli.app, ["fetch-assets", "--ir", "openair-york-minster", "--json"])
+    res_ir = runner.invoke(
+        cli.app, ["fetch-assets", "--ir", "openair-york-minster", "--json"]
+    )
     assert res_ir.exit_code == 0, res_ir.output
     data_ir = json.loads(res_ir.output)
     assert calls == [("ir", "openair-york-minster")]
@@ -145,19 +155,25 @@ def test_fetch_assets_ir_and_sfz_do_not_download_default_sf2(
 
     # Text mode with --ir
     calls.clear()
-    res_ir_text = runner.invoke(cli.app, ["fetch-assets", "--ir", "openair-york-minster"])
+    res_ir_text = runner.invoke(
+        cli.app, ["fetch-assets", "--ir", "openair-york-minster"]
+    )
     assert res_ir_text.exit_code == 0, res_ir_text.output
     assert calls == [("ir", "openair-york-minster")]
     assert "Ready IR 'openair-york-minster'" in res_ir_text.output
 
 
 def test_fetch_assets_invalid_ir_exits_nonzero() -> None:
-    res = runner.invoke(cli.app, ["fetch-assets", "--ir", "nonexistent-ir-xyz", "--json"])
+    res = runner.invoke(
+        cli.app, ["fetch-assets", "--ir", "nonexistent-ir-xyz", "--json"]
+    )
     assert res.exit_code != 0
     assert "Unknown OpenAIR IR" in res.output
 
 
-def test_fetch_genre_text_and_json(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_fetch_genre_text_and_json(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     def fake_ensure_genre_banks(
         genre: str,
         *,
@@ -194,14 +210,25 @@ def test_sounds_text_and_json_pagination() -> None:
     assert "Bundled Sounds (" in res_summary.output
 
     # Text filtered mode preserved
-    res_text_cat = runner.invoke(cli.app, ["sounds", "--category", "drumsynth", "--limit", "5"])
+    res_text_cat = runner.invoke(
+        cli.app, ["sounds", "--category", "drumsynth", "--limit", "5"]
+    )
     assert res_text_cat.exit_code == 0, res_text_cat.output
     assert "Sample matches (764 total, showing up to 5):" in res_text_cat.output
 
     # JSON drumsynth pagination: final page (offset 600, limit 200 -> 164 items)
     res_last = runner.invoke(
         cli.app,
-        ["sounds", "--category", "drumsynth", "--limit", "200", "--offset", "600", "--json"],
+        [
+            "sounds",
+            "--category",
+            "drumsynth",
+            "--limit",
+            "200",
+            "--offset",
+            "600",
+            "--json",
+        ],
     )
     assert res_last.exit_code == 0, res_last.output
     data_last = json.loads(res_last.output)
@@ -218,7 +245,16 @@ def test_sounds_text_and_json_pagination() -> None:
     # JSON drumsynth middle page: has_more is True
     res_mid = runner.invoke(
         cli.app,
-        ["sounds", "--category", "drumsynth", "--limit", "200", "--offset", "200", "--json"],
+        [
+            "sounds",
+            "--category",
+            "drumsynth",
+            "--limit",
+            "200",
+            "--offset",
+            "200",
+            "--json",
+        ],
     )
     assert res_mid.exit_code == 0, res_mid.output
     data_mid = json.loads(res_mid.output)
@@ -291,7 +327,9 @@ def test_catalog_text_full_kind_and_json() -> None:
 
     assert len(data["instruments"]) == len(instrument_catalog())
     assert len(data["instruments"]) >= 10
-    total_presets = sum(len(entry.get("presets", [])) for entry in data["instruments"].values())
+    total_presets = sum(
+        len(entry.get("presets", [])) for entry in data["instruments"].values()
+    )
     assert total_presets >= 190
 
     assert len(data["effects"]) == len(effect_catalog())
@@ -307,7 +345,9 @@ def test_catalog_text_full_kind_and_json() -> None:
         all_params.extend(entry.get("parameters", []))
     assert len(all_params) >= 440
     for p in all_params:
-        assert {"name", "annotation", "default", "required", "choices"}.issubset(p.keys())
+        assert {"name", "annotation", "default", "required", "choices"}.issubset(
+            p.keys()
+        )
 
 
 def test_analyze_text_and_json_backward_compat(tmp_path: Path) -> None:
@@ -327,6 +367,155 @@ def test_analyze_text_and_json_backward_compat(tmp_path: Path) -> None:
     assert "integrated_lufs" in data
     assert "true_peak_dbtp" in data
 
-    res_missing = runner.invoke(cli.app, ["analyze", str(tmp_path / "missing.wav"), "--json"])
+    res_missing = runner.invoke(
+        cli.app, ["analyze", str(tmp_path / "missing.wav"), "--json"]
+    )
     assert res_missing.exit_code == 3
     assert "file not found" in res_missing.output.lower()
+
+
+def test_all_registered_cli_commands_expose_ctx_and_json_option() -> None:
+    import inspect
+
+    import typer
+
+    commands = cli.app.registered_commands
+    assert len(commands) == 13
+    for cmd_info in commands:
+        fn = cmd_info.callback
+        assert fn is not None
+        sig = inspect.signature(fn)
+        assert "ctx" in sig.parameters, f"Command {fn.__name__} missing ctx parameter"
+        assert "json_out" in sig.parameters, (
+            f"Command {fn.__name__} missing json_out parameter"
+        )
+        json_param = sig.parameters["json_out"]
+        # Verify --json is declared in the Annotated OptionInfo metadata
+        annotation_str = str(json_param.annotation)
+        assert "--json" in annotation_str or isinstance(
+            json_param.default, typer.models.OptionInfo
+        ), f"Command {fn.__name__} json_out parameter does not expose --json"
+
+
+@pytest.mark.parametrize("template", ["house", "ambient", "sfx"])
+def test_init_templates_render_json_isolates_stdout(
+    tmp_path: Path, template: str
+) -> None:
+    proj_dir = tmp_path / f"proj_{template}"
+    init_res = runner.invoke(
+        cli.app, ["init", str(proj_dir), "--template", template, "--json"]
+    )
+    assert init_res.exit_code == 0, init_res.output
+    init_data = json.loads(init_res.stdout)
+    script = Path(init_data["script_path"])
+    assert script.is_file()
+
+    render_res = runner.invoke(cli.app, ["render", str(script), "--json"])
+    assert render_res.exit_code == 0, render_res.output
+    data = json.loads(render_res.stdout)
+    assert data["script"] == str(script)
+    assert data["format"] == "wav"
+    assert len(data["bundles"]) == 1
+    bundle = data["bundles"][0]
+    assert bundle["format"] == "wav"
+    assert Path(bundle["mix_path"]).is_file()
+    assert bundle["exports"]["wav"] == bundle["mix_path"]
+    assert "Mastered mix:" in render_res.stderr
+    assert render_res.stdout.lstrip().startswith("{")
+    assert "Mastered mix:" in data.get("script_stdout", "")
+
+
+def test_render_interactive_mode_preserves_script_stdout(tmp_path: Path) -> None:
+    proj_dir = tmp_path / "proj_sfx_text"
+    init_res = runner.invoke(cli.app, ["init", str(proj_dir), "--template", "sfx"])
+    assert init_res.exit_code == 0, init_res.output
+    script = proj_dir / "song.py"
+
+    render_res = runner.invoke(cli.app, ["render", str(script)])
+    assert render_res.exit_code == 0, render_res.output
+    assert "Mastered mix:" in render_res.stdout
+    assert "Render complete (1 bundle(s)):" in render_res.stdout
+
+
+def test_render_multi_format_without_ffmpeg_and_invalid_format(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from vibewhl.core.export import ExportFormat
+
+    proj_dir = tmp_path / "proj_fmt"
+    init_res = runner.invoke(cli.app, ["init", str(proj_dir), "--template", "sfx"])
+    assert init_res.exit_code == 0, init_res.output
+    script = proj_dir / "song.py"
+
+    # Prove native formats do not require ffmpeg
+    monkeypatch.setattr(cli.shutil, "which", lambda _cmd: None)
+
+    for fmt in ("wav", "flac", "mp3", "ogg", "aiff"):
+        out_dir = tmp_path / f"out_{fmt}"
+        res = runner.invoke(
+            cli.app,
+            ["render", str(script), "-o", str(out_dir), "--format", fmt, "--json"],
+        )
+        assert res.exit_code == 0, res.output
+        data = json.loads(res.stdout)
+        assert data["format"] == fmt
+        assert len(data["bundles"]) == 1
+        bundle = data["bundles"][0]
+        assert bundle["format"] == fmt
+        assert fmt in bundle["exports"]
+        exported_path = Path(bundle["exports"][fmt])
+        assert exported_path.is_file()
+        assert exported_path.suffix == f".{fmt}"
+        assert Path(bundle["mix_path"]).is_file()
+
+    # Single-file output infers format from extension without leaving stray mix.wav
+    single_out_dir = tmp_path / "single_flac"
+    single_flac = single_out_dir / "custom.flac"
+    res_single = runner.invoke(
+        cli.app, ["render", str(script), "-o", str(single_flac), "--json"]
+    )
+    assert res_single.exit_code == 0, res_single.output
+    single_data = json.loads(res_single.stdout)
+    assert single_data["format"] == "flac"
+    assert single_flac.is_file()
+    assert list(single_out_dir.iterdir()) == [single_flac]
+
+    # Invalid format exits with INVALID_ARGUMENT (2) and lists all 6 ExportFormat values
+    res_invalid = runner.invoke(
+        cli.app, ["render", str(script), "--format", "invalid", "--json"]
+    )
+    assert res_invalid.exit_code == int(cli.CLIExitCode.INVALID_ARGUMENT)
+    err_payload = json.loads(res_invalid.stdout)
+    assert err_payload["error_code"] == "INVALID_ARGUMENT"
+    assert err_payload["valid_values"] == [f.value for f in ExportFormat]
+
+    # Standalone AudioBuffer script supports multi-format export
+    buf_script = tmp_path / "buf_only.py"
+    buf_script.write_text(
+        "import numpy as np\n"
+        "from vibewhl.core.buffer import AudioBuffer\n"
+        "print('building buffer')\n"
+        "buf = AudioBuffer(np.zeros((2, 4800), dtype=np.float32))\n",
+        encoding="utf-8",
+    )
+    buf_out_dir = tmp_path / "buf_flac"
+    res_buf = runner.invoke(
+        cli.app,
+        [
+            "render",
+            str(buf_script),
+            "-o",
+            str(buf_out_dir),
+            "--format",
+            "flac",
+            "--json",
+        ],
+    )
+    assert res_buf.exit_code == 0, res_buf.output
+    buf_data = json.loads(res_buf.stdout)
+    assert buf_data["format"] == "flac"
+    assert Path(buf_data["path"]).is_file()
+    assert Path(buf_data["path"]).suffix == ".flac"
+    assert buf_data["exports"] == {"flac": buf_data["path"]}
+    assert "building buffer" in res_buf.stderr

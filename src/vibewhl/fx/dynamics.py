@@ -5,10 +5,10 @@ from __future__ import annotations
 from typing import Annotated, Literal
 
 import numpy as np
-from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.catalog import Param
+from vibewhl.core.dsp import safe_lfilter
+from vibewhl.core.params import Param
 from vibewhl.fx.oversample import (
     oversample_pad_length,
     oversampled_process,
@@ -31,16 +31,41 @@ def validate_optical_leveler_params(*, mode: str = "compress") -> str:
 def optical_leveler(
     buf: AudioBuffer,
     *,
-    threshold_db: Annotated[float, Param(unit="dB", description="Optical leveler threshold")] = -18.0,
-    ratio: Annotated[float, Param(min=1.0, unit="ratio", description="Compression ratio")] = 3.0,
-    attack_ms: Annotated[float, Param(min=0.0, unit="ms", description="Opto cell attack time")] = 10.0,
-    release_ms: Annotated[float, Param(min=0.0, unit="ms", description="Fast initial release time")] = 120.0,
-    slow_release_ms: Annotated[float, Param(min=0.0, unit="ms", description="Program-dependent slow tail release")] = 1500.0,
-    makeup_db: Annotated[float, Param(unit="dB", description="Output makeup gain")] = 0.0,
+    threshold_db: Annotated[
+        float, Param(unit="dB", description="Optical leveler threshold")
+    ] = -18.0,
+    ratio: Annotated[
+        float, Param(min=1.0, unit="ratio", description="Compression ratio")
+    ] = 3.0,
+    attack_ms: Annotated[
+        float, Param(min=0.0, unit="ms", description="Opto cell attack time")
+    ] = 10.0,
+    release_ms: Annotated[
+        float, Param(min=0.0, unit="ms", description="Fast initial release time")
+    ] = 120.0,
+    slow_release_ms: Annotated[
+        float,
+        Param(min=0.0, unit="ms", description="Program-dependent slow tail release"),
+    ] = 1500.0,
+    makeup_db: Annotated[
+        float, Param(unit="dB", description="Output makeup gain")
+    ] = 0.0,
     mode: Literal["compress", "limit"] = "compress",
-    mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet parallel mix")] = 1.0,
-    harmonics: Annotated[float, Param(min=0.0, max=0.5, unit="ratio", description="Tube/transformer harmonic sheen")] = 0.15,
-    oversample: Annotated[int, Param(min=1, max=8, unit="x", description="Nonlinear oversampling factor")] = 4,
+    mix: Annotated[
+        float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet parallel mix")
+    ] = 1.0,
+    harmonics: Annotated[
+        float,
+        Param(
+            min=0.0,
+            max=0.5,
+            unit="ratio",
+            description="Tube/transformer harmonic sheen",
+        ),
+    ] = 0.15,
+    oversample: Annotated[
+        int, Param(min=1, max=8, unit="x", description="Nonlinear oversampling factor")
+    ] = 4,
 ) -> AudioBuffer:
     """Feedback optical leveler with two-stage program-dependent release.
 
@@ -53,6 +78,8 @@ def optical_leveler(
     - Small feedback-waveform asymmetry adds gentle even/odd harmonics before
       the make-up stage, and ``mix`` blends dry/wet parallel compression.
     """
+    from scipy import signal
+
     factor = validate_oversample(oversample)
     mode_key = validate_optical_leveler_params(mode=mode)
     if buf.num_samples == 0:
@@ -148,26 +175,42 @@ def optical_leveler(
         gr_padded = np.pad(gr_norm, (pad, pad), mode="reflect") if pad else gr_norm
         gr_x = np.arange(len(gr_padded), dtype=np.float64)
 
+        h32 = np.float32(h)
+
         def _harmonics(sig: np.ndarray) -> np.ndarray:
-            m_len = sig.shape[1]
+            m_len = sig.shape[0]
             if factor == 1 or m_len == len(gr_padded):
-                gr_up = gr_padded
+                gr_up = gr_padded.astype(np.float32, copy=False)
             else:
                 gr_up = np.interp(
                     np.arange(m_len, dtype=np.float64) / float(factor),
                     gr_x,
                     gr_padded,
-                )
-            even = 0.15 * (np.tanh(sig) ** 2)
-            return h * gr_up[np.newaxis, :] * (np.tanh(sig * 1.2) - sig + even)
+                ).astype(np.float32)
+            t_sig = np.tanh(sig)
+            even = np.float32(0.15) * (t_sig * t_sig)
+            return (
+                h32
+                * gr_up[:, np.newaxis]
+                * (np.tanh(sig * np.float32(1.2)) - sig + even)
+            )
 
-        color = oversampled_process(x, _harmonics, oversample=factor)
+        color = oversampled_process(
+            x.astype(np.float32, copy=False),
+            _harmonics,
+            oversample=factor,
+            frames_first=True,
+        ).astype(np.float64, copy=False)
         # Remove DC locally with a 10 Hz one-pole blocker (steady-state initialized);
         # a whole-buffer mean subtraction leaves constant DC on silent tails.
         a_dc = float(np.exp(-2.0 * np.pi * 10.0 / float(SAMPLE_RATE)))
         zi = signal.lfilter_zi([1.0 - a_dc], [1.0, -a_dc])
-        lp_color, _ = signal.lfilter(
-            [1.0 - a_dc], [1.0, -a_dc], color, axis=1, zi=zi[:, np.newaxis] * color[:, :1]
+        lp_color, _ = safe_lfilter(
+            [1.0 - a_dc],
+            [1.0, -a_dc],
+            color,
+            axis=1,
+            zi=zi[:, np.newaxis] * color[:, :1],
         )
         color = color - lp_color
         x = x + color

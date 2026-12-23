@@ -12,7 +12,8 @@ from vibewhl import AudioBuffer, Session, Timeline
 
 
 def test_configure_genre_console_and_catalogs_importable() -> None:
-    from vibewhl import configure_genre_console, effect_catalog, instrument_catalog
+    from vibewhl.core.catalog import effect_catalog, instrument_catalog
+    from vibewhl.instruments import configure_genre_console
 
     assert callable(configure_genre_console)
     instruments = instrument_catalog()
@@ -22,7 +23,13 @@ def test_configure_genre_console_and_catalogs_importable() -> None:
     studio_presets = set(instruments["StudioBundle"]["presets"])
     assert {"grand_piano", "strings"}.issubset(studio_presets)
     assert studio_presets.isdisjoint(
-        {"load_sfz", "list_sfz_patches", "resolve_sfz_patch", "find_sfz_patch", "get_sfz_patch"}
+        {
+            "load_sfz",
+            "list_sfz_patches",
+            "resolve_sfz_patch",
+            "find_sfz_patch",
+            "get_sfz_patch",
+        }
     )
     effects = effect_catalog()
     assert "hard_cut" in effects
@@ -63,10 +70,14 @@ def test_audiobuffer_layer_weighted_blend_class_and_instance() -> None:
         AudioBuffer.layer([a, b], gains_db=[0.0, -6.0], weight=0.5)
 
 
-def test_studiobundle_list_and_resolve_sfz_patches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_studiobundle_list_and_resolve_sfz_patches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     bank = tmp_path / "soundbanks" / "sfz" / "sso"
     (bank / "Strings - Performance").mkdir(parents=True)
-    (bank / "Strings - Performance" / "1st Violins Sustain.sfz").write_text("<region>\n", encoding="utf-8")
+    (bank / "Strings - Performance" / "1st Violins Sustain.sfz").write_text(
+        "<region>\n", encoding="utf-8"
+    )
     (bank / "Cello Legato.sfz").write_text("<region>\n", encoding="utf-8")
     from vibewhl import StudioBundle, assets
 
@@ -125,9 +136,10 @@ def test_registered_sfz_name_ignores_cwd_shadow_and_repairs_incomplete_cache(
     shadow.mkdir()
     shadow_patch = shadow / "Managed Violin.sfz"
     shadow_patch.write_text("<region>\n", encoding="utf-8")
-    assert StudioBundle.resolve_sfz_patch(
-        "sso", "Managed Violin", cache_dir=cache
-    ) == managed_patch
+    assert (
+        StudioBundle.resolve_sfz_patch("sso", "Managed Violin", cache_dir=cache)
+        == managed_patch
+    )
 
     incomplete = cache / "sfz" / "vsco2-ce"
     incomplete.mkdir(parents=True)
@@ -141,7 +153,9 @@ def test_registered_sfz_name_ignores_cwd_shadow_and_repairs_incomplete_cache(
         assets.ensure_sfz_bank("vsco2-ce", cache_dir=cache)
 
 
-def test_session_render_post_master_hard_cut_is_exact_silence_and_atomic(tmp_path: Path) -> None:
+def test_session_render_post_master_hard_cut_is_exact_silence_and_atomic(
+    tmp_path: Path,
+) -> None:
     from vibewhl import FXChain
 
     tl = Timeline(bpm=120.0)
