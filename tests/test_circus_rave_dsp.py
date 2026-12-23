@@ -114,6 +114,107 @@ def test_foley_variants() -> None:
         assert q.rms_dbfs() > -25.0
 
 
+def _spectral_centroid_hz(mono: np.ndarray) -> float:
+    spec = np.abs(np.fft.rfft(mono.astype(np.float64)))
+    freqs = np.fft.rfftfreq(len(mono), d=1.0 / SAMPLE_RATE)
+    total = float(np.sum(spec))
+    return float(np.sum(freqs * spec) / total) if total > 1e-12 else 0.0
+
+
+def test_foley_rbj_sweeps_direction_determinism_and_edge_cases() -> None:
+    from scipy import signal
+
+    from vibewhl.instruments.foley import (
+        _sweep_bandpass_noise,
+        metal_friction_riser,
+        white_noise_downlifter,
+        white_noise_riser,
+    )
+
+    # 1. Finite, deterministic stereo output and short-duration safety
+    for fn in (metal_friction_riser, white_noise_riser, white_noise_downlifter):
+        buf_a = fn(duration_seconds=1.2)
+        buf_b = fn(duration_seconds=1.2)
+        assert buf_a.shape[0] == 2
+        assert buf_a.data.dtype == np.float32
+        assert np.all(np.isfinite(buf_a.data))
+        assert np.array_equal(buf_a.data, buf_b.data)
+        assert buf_a.rms_dbfs() > -45.0
+        assert buf_a.peak_dbfs() <= 0.1
+
+        for short_dur in (0.01, 0.05):
+            short_buf = fn(duration_seconds=short_dur)
+            assert short_buf.shape[0] == 2
+            assert short_buf.num_samples > 0
+            assert np.all(np.isfinite(short_buf.data))
+
+    # 2. Spectral centroid sweep direction (early vs late window)
+    for fn, expect_rising in (
+        (white_noise_riser, True),
+        (metal_friction_riser, True),
+        (white_noise_downlifter, False),
+    ):
+        buf = fn(duration_seconds=2.0)
+        mono = 0.5 * (buf.data[0] + buf.data[1])
+        n = len(mono)
+        early = mono[int(0.15 * n) : int(0.35 * n)]
+        late = mono[int(0.65 * n) : int(0.85 * n)]
+        c_early = _spectral_centroid_hz(early)
+        c_late = _spectral_centroid_hz(late)
+        if expect_rising:
+            assert c_late > c_early, f"{fn.__name__}: expected rising centroid ({c_early:.1f} -> {c_late:.1f} Hz)"
+        else:
+            assert c_late < c_early, f"{fn.__name__}: expected falling centroid ({c_early:.1f} -> {c_late:.1f} Hz)"
+
+    # 3. Non-shrill 3-10 kHz energy ceiling on metal_friction_riser
+    mfr = metal_friction_riser(duration_seconds=1.0)
+    mono_mfr = 0.5 * (mfr.data[0] + mfr.data[1])
+    f, pxx = signal.welch(mono_mfr, fs=SAMPLE_RATE, nperseg=min(4096, len(mono_mfr)))
+    tot = float(np.trapezoid(pxx, f)) + 1e-18
+    shrill = float(np.trapezoid(pxx[(f >= 3000) & (f <= 10000)], f[(f >= 3000) & (f <= 10000)]))
+    assert (shrill / tot) < 0.20, f"metal_friction_riser 3-10kHz energy too high: {shrill / tot:.2%}"
+
+    # 4. Direct edge cases on _sweep_bandpass_noise
+    empty = _sweep_bandpass_noise(np.empty((2, 0), dtype=np.float64), 200.0, 2000.0)
+    assert empty.shape == (2, 0)
+    assert empty.dtype == np.float64
+
+    rng = np.random.default_rng(7)
+    nz = rng.uniform(-1.0, 1.0, size=(2, 2048))
+    for f0, f1 in ((0.0, 1200.0), (-50.0, 800.0), (500.0, 0.0), (-20.0, -10.0)):
+        out = _sweep_bandpass_noise(nz, f0, f1, q=1.5)
+        assert out.shape == (2, 2048)
+        assert np.all(np.isfinite(out))
+
+    # Backward-compatible hop parameter is accepted and ignored
+    out_h1 = _sweep_bandpass_noise(nz, 240.0, 4800.0, q=1.2, hop=128)
+    out_h2 = _sweep_bandpass_noise(nz, 240.0, 4800.0, q=1.2, hop=1024)
+    assert np.array_equal(out_h1, out_h2)
+
+
+def test_foley_rbj_sweep_warm_performance() -> None:
+    import time
+
+    from vibewhl.instruments.foley import metal_friction_riser, white_noise_riser
+
+    # Warm up lazy Numba kernel compilation
+    white_noise_riser(duration_seconds=0.05)
+
+    t0 = time.perf_counter()
+    riser = white_noise_riser(duration_seconds=4.0)
+    t_riser = time.perf_counter() - t0
+
+    t1 = time.perf_counter()
+    metal = metal_friction_riser(duration_seconds=4.0)
+    t_metal = time.perf_counter() - t1
+
+    assert riser.num_samples == round(4.0 * SAMPLE_RATE)
+    assert metal.num_samples == round(4.0 * SAMPLE_RATE)
+    # Previous SciPy per-hop loop took ~460 ms (white_noise_riser) and ~2650 ms (metal_friction_riser).
+    assert t_riser < 0.5, f"white_noise_riser(4.0s) warm took {t_riser * 1000:.1f} ms"
+    assert t_metal < 1.2, f"metal_friction_riser(4.0s) warm took {t_metal * 1000:.1f} ms"
+
+
 def test_time_varying_fx_auto_pan_tape_stop_glitch_gate_and_filter() -> None:
     tl = Timeline(bpm=185.0)
     n = tl.bars_to_samples(2.0)
