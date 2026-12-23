@@ -19,7 +19,6 @@ from collections.abc import Sequence
 from typing import Any, overload
 
 import numpy as np
-from scipy import signal
 
 # -480 dBFS: far above float64 subnormal boundary (~2.225e-308), yet far below
 # float32 precision (~1e-7), 24-bit PCM (-144 dBFS), and BS.1770 (-70 LUFS).
@@ -88,6 +87,8 @@ def safe_sosfilt(
     Does not mutate ``x``. Returns ``y`` when ``zi is None`` or ``(y, zf)``
     when ``zi`` is provided, matching ``scipy.signal.sosfilt``.
     """
+    from scipy import signal
+
     x64 = np.asarray(x, dtype=np.float64) + offset
     if zi is None:
         y = signal.sosfilt(sos, x64, axis=axis)
@@ -142,6 +143,8 @@ def safe_lfilter(
     Does not mutate ``x``. Returns ``y`` when ``zi is None`` or ``(y, zf)``
     when ``zi`` is provided, matching ``scipy.signal.lfilter``.
     """
+    from scipy import signal
+
     x64 = np.asarray(x, dtype=np.float64) + offset
     if zi is None:
         y = signal.lfilter(b, a, x64, axis=axis)
@@ -169,6 +172,8 @@ def safe_sosfiltfilt(
 
     Does not mutate ``x``.
     """
+    from scipy import signal
+
     x64 = np.asarray(x, dtype=np.float64) + offset
     y = signal.sosfiltfilt(sos, x64, axis=axis, padtype=padtype, padlen=padlen)
     if flush_threshold > 0.0 and y.size > 0:
