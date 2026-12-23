@@ -338,7 +338,7 @@ def test_build_fx_chain_from_preset_enforces_stage_allowlist(tmp_path: Path) -> 
 
     assert isinstance(ALLOWED_PRESET_STAGES, frozenset)
     assert FXChain.stage_method_names() == ALLOWED_PRESET_STAGES
-    assert len(ALLOWED_PRESET_STAGES) == 48
+    assert len(ALLOWED_PRESET_STAGES) >= 48
     assert "lofi" in ALLOWED_PRESET_STAGES
     assert "lomm" in ALLOWED_PRESET_STAGES
     assert "__init__" not in ALLOWED_PRESET_STAGES

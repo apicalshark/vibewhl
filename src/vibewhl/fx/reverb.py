@@ -404,7 +404,7 @@ def convolve_reverb(
     _validate_tail_sec(tail_sec)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
-    if wet_eff == 0.0 and dry_eff == 1.0:
+    if wet_eff == 0.0 and dry_eff == 1.0 and not preserve_tail and tail_sec is None:
         return AudioBuffer(buf.data.copy())
 
     resolved_ir_path = ir_path

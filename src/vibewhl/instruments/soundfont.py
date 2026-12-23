@@ -170,7 +170,8 @@ class SoundFont:
         with self._fs_lock:
             try:
                 synth, sfid = self._get_or_create_fluidsynth_locked(gain)
-                synth.system_reset()
+                if hasattr(synth, "system_reset"):
+                    synth.system_reset()
                 if self._fs_dirty:
                     if hasattr(synth, "all_sounds_off"):
                         synth.all_sounds_off(-1)

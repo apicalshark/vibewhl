@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
@@ -717,12 +718,11 @@ def master_bus(
                     best_err = r_err
 
     if best_err > tolerance_lufs:
-        logger.debug(
-            "master_bus could not reach target %s LUFS within %s LU "
-            "(best err %.2f LU) under ceiling %s dBTP; returning closest achievable result",
-            target_lufs,
-            tolerance_lufs,
-            best_err,
-            ceiling_dbtp,
+        warnings.warn(
+            f"master_bus could not reach target {target_lufs} LUFS within {tolerance_lufs} LU "
+            f"(best err {best_err:.2f} LU) under ceiling {ceiling_dbtp} dBTP; "
+            "returning closest achievable result",
+            UserWarning,
+            stacklevel=2,
         )
     return best_buf
