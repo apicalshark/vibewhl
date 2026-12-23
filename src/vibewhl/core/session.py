@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import re
 import shutil
@@ -18,6 +19,7 @@ import stat
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, overload
 
@@ -71,7 +73,7 @@ from vibewhl.core.playlist import (
     render_instrument_notes,
 )
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
-from vibewhl.fx.chain import FXChain
+from vibewhl.fx.chain import _PARAM_ALIASES, FXChain, FXStage, ParallelFX
 from vibewhl.fx.master import (
     _measure_integrated_lufs,
     master_bus,
@@ -455,6 +457,8 @@ class Session:
     modulations: list[ModulationRoute] = field(default_factory=list)
     post_master_fx: FXChain | None = None
     playlist: Playlist = field(default_factory=Playlist)
+    meter_map: MeterMap | None = None
+    tuning_system: Any | None = None
 
     @property
     def timeline(self) -> Timeline:
@@ -2040,6 +2044,36 @@ class Session:
         return sends
 
     @staticmethod
+    def _json_safe(value: Any) -> Any:
+        """Convert arbitrary Python/NumPy values into strict JSON-safe primitives."""
+        if value is None or isinstance(value, bool):
+            return value
+        if isinstance(value, (int, np.integer)):
+            return int(value)
+        if isinstance(value, (float, np.floating)):
+            fval = float(value)
+            return fval if math.isfinite(fval) else None
+        if isinstance(value, np.bool_):
+            return bool(value)
+        if isinstance(value, str):
+            return value
+        if isinstance(value, Path):
+            return str(value)
+        if isinstance(value, Enum):
+            return Session._json_safe(value.value)
+        if isinstance(value, np.ndarray):
+            return {
+                "type": "ndarray",
+                "shape": [int(dim) for dim in value.shape],
+                "dtype": str(value.dtype),
+            }
+        if isinstance(value, Mapping):
+            return {str(k): Session._json_safe(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple, set)):
+            return [Session._json_safe(v) for v in value]
+        return type(value).__name__
+
+    @staticmethod
     def _fx_stage_names(chain: FXChain | MidiFXChain | None) -> list[str]:
         if chain is None:
             return []
@@ -2082,24 +2116,515 @@ class Session:
             payload["scale_size"] = int(scale_size)
         return payload
 
-    def inspect(self) -> dict[str, Any]:
+    @classmethod
+    def _serialize_parallel_branch(
+        cls,
+        branch_index: int,
+        branch: Any,
+        weight: float,
+    ) -> dict[str, Any]:
+        safe_weight = cls._json_safe(float(weight))
+        if branch is None:
+            return {
+                "index": branch_index,
+                "weight": safe_weight,
+                "type": "dry",
+                "stages": [],
+            }
+        if isinstance(branch, FXChain):
+            return {
+                "index": branch_index,
+                "weight": safe_weight,
+                "type": "FXChain",
+                "stages": cls._fx_stage_details(branch),
+            }
+        if isinstance(branch, ParallelFX):
+            return {
+                "index": branch_index,
+                "weight": safe_weight,
+                "type": "ParallelFX",
+                "enabled": bool(branch.enabled),
+                "mix": cls._json_safe(float(branch.mix)),
+                "weights": [cls._json_safe(float(w)) for w in branch.weights],
+                "branches": [
+                    cls._serialize_parallel_branch(idx, sub, w)
+                    for idx, (sub, w) in enumerate(
+                        zip(branch.chains, branch.weights, strict=True)
+                    )
+                ],
+            }
+        if isinstance(branch, FXStage):
+            return {
+                "index": branch_index,
+                "weight": safe_weight,
+                "type": "FXStage",
+                "stages": [cls._serialize_fx_stage(0, branch)],
+            }
+        raw_nm = getattr(branch, "__name__", None)
+        nm = raw_nm if raw_nm and raw_nm != "<lambda>" else type(branch).__name__
+        return {
+            "index": branch_index,
+            "weight": safe_weight,
+            "type": "callable",
+            "name": str(nm),
+        }
+
+    @classmethod
+    def _serialize_fx_stage(cls, idx: int, stage: Any) -> dict[str, Any]:
+        nm = getattr(stage, "name", None)
+        if not nm:
+            raw_nm = getattr(stage, "__name__", None)
+            nm = raw_nm if raw_nm and raw_nm != "<lambda>" else type(stage).__name__
+        processor = getattr(stage, "processor", None)
+        is_parallel = isinstance(processor, ParallelFX)
+        raw_params = getattr(stage, "params", None)
+        params_dict: dict[str, Any] = {}
+        if isinstance(raw_params, Mapping):
+            for k, v in raw_params.items():
+                if is_parallel and str(k) == "chains":
+                    continue
+                params_dict[str(k)] = cls._json_safe(v)
+        enabled = bool(getattr(stage, "enabled", True))
+        mix = float(getattr(stage, "mix", 1.0))
+        if is_parallel:
+            enabled = bool(enabled and getattr(processor, "enabled", True))
+            mix = mix * float(getattr(processor, "mix", 1.0))
+        entry: dict[str, Any] = {
+            "index": int(idx),
+            "name": str(nm),
+            "method_name": getattr(stage, "method_name", None),
+            "enabled": enabled,
+            "mix": cls._json_safe(mix),
+            "params": params_dict,
+        }
+        if is_parallel:
+            assert isinstance(processor, ParallelFX)
+            entry["weights"] = [cls._json_safe(float(w)) for w in processor.weights]
+            entry["branches"] = [
+                cls._serialize_parallel_branch(b_idx, branch, weight)
+                for b_idx, (branch, weight) in enumerate(
+                    zip(processor.chains, processor.weights, strict=True)
+                )
+            ]
+        return entry
+
+    @classmethod
+    def _fx_stage_details(cls, chain: FXChain | None) -> list[dict[str, Any]]:
+        if chain is None:
+            return []
+        return [
+            cls._serialize_fx_stage(idx, stage)
+            for idx, stage in enumerate(getattr(chain, "_stages", []))
+        ]
+
+    @classmethod
+    def _instrument_details(cls, track: Track) -> dict[str, Any] | None:
+        inst = track.instrument
+        if inst is None:
+            return None
+        details: dict[str, Any] = {"class": type(inst).__name__}
+
+        preset = getattr(inst, "preset", None)
+        if isinstance(preset, str) and preset:
+            details["preset"] = preset
+
+        num_voices = getattr(inst, "num_voices", None)
+        if num_voices is None:
+            num_voices = getattr(inst, "voices", None)
+        if isinstance(num_voices, (int, np.integer)) and not isinstance(
+            num_voices, bool
+        ):
+            details["num_voices"] = int(num_voices)
+
+        oversample = getattr(inst, "oversample", None)
+        if isinstance(oversample, (int, np.integer)) and not isinstance(
+            oversample, bool
+        ):
+            details["oversample"] = int(oversample)
+
+        wavetable = getattr(inst, "wavetable", None)
+        if wavetable is not None:
+            details["wavetable"] = cls._json_safe(wavetable)
+        if hasattr(inst, "wavetable_b"):
+            details["wavetable_b"] = cls._json_safe(getattr(inst, "wavetable_b", None))
+        if hasattr(inst, "morph"):
+            details["morph"] = cls._json_safe(getattr(inst, "morph", None))
+
+        sf2_path = getattr(inst, "sf2_path", None)
+        if sf2_path is not None:
+            details["sf2_path"] = cls._json_safe(sf2_path)
+        backend = getattr(inst, "backend", None)
+        if isinstance(backend, str) and backend:
+            details["backend"] = backend
+
+        live_params: dict[str, Any] = {}
+        defaults = cls._synth_parameter_defaults(track)
+        for k, v in defaults.items():
+            live_params[str(k)] = cls._json_safe(v)
+        inst_params = getattr(inst, "params", None)
+        if isinstance(inst_params, Mapping):
+            for k, v in inst_params.items():
+                live_params[str(k)] = cls._json_safe(v)
+
+        for attr in (
+            "morph",
+            "unison_detune_cents",
+            "cutoff_hz",
+            "resonance",
+            "env_amount",
+            "attack_s",
+            "decay_s",
+            "sustain",
+            "release_s",
+            "flt_attack_s",
+            "flt_decay_s",
+            "flt_sustain",
+            "flt_release_s",
+            "root_note",
+            "start_frac",
+            "end_frac",
+        ):
+            if hasattr(inst, attr) and attr not in live_params:
+                val = getattr(inst, attr)
+                if isinstance(val, (int, float, np.integer, np.floating)) and not isinstance(
+                    val, bool
+                ):
+                    live_params[attr] = cls._json_safe(val)
+
+        if live_params:
+            details["params"] = live_params
+
+        return details
+
+    @classmethod
+    def _tuning_for_inspect(cls, tuning_system: Any | None) -> dict[str, Any]:
+        if tuning_system is None:
+            return {"name": "12-TET", "status": "default"}
+        if isinstance(tuning_system, str):
+            return {"name": tuning_system, "status": "configured"}
+        name = getattr(tuning_system, "name", None)
+        out: dict[str, Any] = {
+            "name": str(name) if name else type(tuning_system).__name__,
+            "status": "configured",
+        }
+        description = getattr(tuning_system, "description", None)
+        if isinstance(description, str) and description:
+            out["description"] = description
+        cents = getattr(tuning_system, "cents", None)
+        if isinstance(cents, Sequence) and not isinstance(cents, (str, bytes)):
+            cents_list = [cls._json_safe(float(c)) for c in cents]
+            out["cents"] = cents_list
+            steps = getattr(tuning_system, "steps_per_period", len(cents_list))
+            out["steps_per_period"] = int(steps)
+            if cents_list:
+                period = getattr(tuning_system, "period_cents", cents_list[-1])
+                out["period_cents"] = cls._json_safe(float(period))
+        for attr in ("root_midi", "reference_midi"):
+            val = getattr(tuning_system, attr, None)
+            if isinstance(val, (int, np.integer)) and not isinstance(val, bool):
+                out[attr] = int(val)
+        ref_hz = getattr(tuning_system, "reference_hz", None)
+        if isinstance(ref_hz, (int, float, np.integer, np.floating)) and not isinstance(
+            ref_hz, bool
+        ):
+            out["reference_hz"] = cls._json_safe(float(ref_hz))
+        unmapped_policy = getattr(tuning_system, "unmapped_policy", None)
+        if isinstance(unmapped_policy, str) and unmapped_policy:
+            out["unmapped_policy"] = unmapped_policy
+        kbm = getattr(tuning_system, "kbm", None)
+        if kbm is not None:
+            out["kbm"] = {
+                "map_size": int(getattr(kbm, "map_size", 0)),
+                "first_midi": int(getattr(kbm, "first_midi", 0)),
+                "last_midi": int(getattr(kbm, "last_midi", 127)),
+                "middle_midi": int(getattr(kbm, "middle_midi", 60)),
+                "reference_midi": int(getattr(kbm, "reference_midi", 69)),
+                "reference_hz": cls._json_safe(float(getattr(kbm, "reference_hz", 440.0))),
+                "formal_octave": int(getattr(kbm, "formal_octave", 0)),
+                "mapping": [
+                    int(deg) if deg is not None else None
+                    for deg in getattr(kbm, "mapping", ())
+                ],
+            }
+        return out
+
+    def _canonical_owner_prefix(self, owner_kind: str, owner: str) -> str:
+        if owner_kind == "bus":
+            return f"bus:{owner}"
+        if owner_kind == "master":
+            if "master" in self.tracks or "master" in self.buses:
+                return "master:"
+            return "master"
+        low = owner.lower()
+        if low == "master" or low.startswith(("track:", "bus:", "aux:", "master:")):
+            return f"track:{owner}"
+        return owner
+
+    @staticmethod
+    def _stage_param_aliases(stage: Any, canon: str) -> list[str]:
+        alias_map = _PARAM_ALIASES.get(
+            getattr(stage, "method_name", None) or getattr(stage, "name", ""), {}
+        )
+        if not alias_map:
+            return []
+        candidates = set(alias_map.keys()) | set(alias_map.values())
+        aliases: list[str] = []
+        param_name_fn = getattr(stage, "param_name", None)
+        for cand in sorted(candidates):
+            if cand == canon:
+                continue
+            resolved = (
+                param_name_fn(cand)
+                if callable(param_name_fn)
+                else alias_map.get(cand, cand)
+            )
+            if resolved == canon:
+                aliases.append(str(cand))
+        return aliases
+
+    def _collect_fx_targets(
+        self,
+        owner_kind: str,
+        owner: str,
+        chain: FXChain | None,
+        *,
+        include_aliases: bool,
+    ) -> list[dict[str, Any]]:
+        if chain is None:
+            return []
+        prefix = self._canonical_owner_prefix(owner_kind, owner)
+        sep = "" if prefix.endswith(":") else "."
+        entries: list[dict[str, Any]] = []
+        for stage_idx, stage in enumerate(getattr(chain, "_stages", [])):
+            stage_params = getattr(stage, "params", None)
+            if not isinstance(stage_params, Mapping):
+                continue
+            seen_params: set[str] = set()
+            for raw_param, raw_val in stage_params.items():
+                if isinstance(raw_val, bool):
+                    continue
+                canon = (
+                    stage.param_name(str(raw_param))
+                    if callable(getattr(stage, "param_name", None))
+                    else str(raw_param)
+                )
+                if canon in seen_params:
+                    continue
+                try:
+                    base_val = float(stage.get_param(canon))
+                except (KeyError, ValueError, TypeError):
+                    continue
+                if not math.isfinite(base_val):
+                    continue
+                seen_params.add(canon)
+                target_str = f"{prefix}{sep}fx:{stage_idx}.{canon}"
+                entry: dict[str, Any] = {
+                    "target": target_str,
+                    "owner_kind": owner_kind,
+                    "owner": owner,
+                    "category": "fx",
+                    "param": canon,
+                    "stage_index": int(stage_idx),
+                    "stage_name": str(getattr(stage, "name", f"stage_{stage_idx}")),
+                    "base": base_val,
+                }
+                if include_aliases:
+                    aliases = self._stage_param_aliases(stage, canon)
+                    entry["aliases"] = aliases
+                    entry["target_aliases"] = [
+                        f"{prefix}{sep}fx:{stage_idx}.{alias}" for alias in aliases
+                    ]
+                entries.append(entry)
+        return entries
+
+    def list_targets(
+        self,
+        owner: str | None = None,
+        include_aliases: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Enumerate valid canonical modulation targets for tracks, buses, and master.
+
+        Every returned ``target`` string resolves cleanly in ``Session._resolve_target()``.
+        Pass ``owner`` (e.g. ``"lead"``, ``"track:lead"``, ``"bus:drums"``, ``"master"``)
+        to filter results to a specific owner, and ``include_aliases=True`` to include
+        accepted parameter aliases.
+        """
+        filter_kind: str | None = None
+        filter_name: str | None = None
+        if owner is not None:
+            raw_owner = str(owner).strip()
+            m = re.match(r"^(track|bus|aux|master):(.*)$", raw_owner, flags=re.IGNORECASE)
+            if m:
+                tag = m.group(1).lower()
+                tail = m.group(2).strip()
+                if tag == "master":
+                    filter_kind, filter_name = "master", "master"
+                else:
+                    filter_kind = "bus" if tag == "aux" else tag
+                    filter_name = tail
+            elif raw_owner.lower() == "master":
+                filter_kind, filter_name = "master", "master"
+            else:
+                filter_name = raw_owner
+
+        def _matches(kind: str, name: str) -> bool:
+            if filter_kind is None and filter_name is None:
+                return True
+            if filter_kind is not None and kind != filter_kind:
+                return False
+            return not (filter_name is not None and name != filter_name)
+
+        targets: list[dict[str, Any]] = []
+
+        # 1. Track targets
+        for name, track in self.tracks.items():
+            if not _matches("track", name):
+                continue
+            prefix = self._canonical_owner_prefix("track", name)
+            channel_specs = (
+                ("gain_db", float(track.gain_db), sorted(self._PARAM_GAIN - {"gain_db"})),
+                ("fader_db", float(track.fader_db), sorted(self._PARAM_FADER - {"fader_db"})),
+                ("pan", float(track.pan), sorted(self._PARAM_PAN - {"pan"})),
+                ("width", float(track.width), sorted(self._PARAM_WIDTH - {"width"})),
+            )
+            for cat, base_val, aliases in channel_specs:
+                entry: dict[str, Any] = {
+                    "target": f"{prefix}.{cat}",
+                    "owner_kind": "track",
+                    "owner": name,
+                    "category": cat,
+                    "param": cat,
+                    "base": self._json_safe(base_val),
+                }
+                if include_aliases:
+                    entry["aliases"] = aliases
+                    entry["target_aliases"] = [f"{prefix}.{a}" for a in aliases]
+                targets.append(entry)
+
+            for send_target, route in _normalize_sends(track.sends).items():
+                entry = {
+                    "target": f"{prefix}.send:{send_target}",
+                    "owner_kind": "track",
+                    "owner": name,
+                    "category": "send",
+                    "param": send_target,
+                    "send_target": send_target,
+                    "base": self._json_safe(float(route.gain_db)),
+                }
+                if include_aliases:
+                    entry["aliases"] = []
+                    entry["target_aliases"] = [
+                        f"{prefix}.send.{send_target}",
+                        f"{prefix}.sends:{send_target}",
+                    ]
+                targets.append(entry)
+
+            targets.extend(
+                self._collect_fx_targets(
+                    "track", name, track.fx, include_aliases=include_aliases
+                )
+            )
+
+            synth_defaults = self._synth_parameter_defaults(track)
+            if synth_defaults:
+                for param_name in synth_defaults:
+                    base_val = self._target_base("track", name, "synth", param_name)
+                    if not math.isfinite(base_val):
+                        continue
+                    entry = {
+                        "target": f"{prefix}.synth:{param_name}",
+                        "owner_kind": "track",
+                        "owner": name,
+                        "category": "synth",
+                        "param": param_name,
+                        "base": float(base_val),
+                    }
+                    if include_aliases:
+                        entry["aliases"] = []
+                        entry["target_aliases"] = [
+                            f"{prefix}.synth.{param_name}",
+                            f"{prefix}.inst:{param_name}",
+                            f"{prefix}.instrument:{param_name}",
+                        ]
+                    targets.append(entry)
+
+        # 2. Bus targets
+        for name, bus in self.buses.items():
+            if not _matches("bus", name):
+                continue
+            prefix = self._canonical_owner_prefix("bus", name)
+            channel_specs = (
+                ("gain_db", float(bus.gain_db), sorted(self._PARAM_GAIN - {"gain_db"})),
+                ("pan", float(bus.pan), sorted(self._PARAM_PAN - {"pan"})),
+                ("width", float(bus.width), sorted(self._PARAM_WIDTH - {"width"})),
+            )
+            for cat, base_val, aliases in channel_specs:
+                entry = {
+                    "target": f"{prefix}.{cat}",
+                    "owner_kind": "bus",
+                    "owner": name,
+                    "category": cat,
+                    "param": cat,
+                    "base": self._json_safe(base_val),
+                }
+                if include_aliases:
+                    entry["aliases"] = aliases
+                    entry["target_aliases"] = [f"{prefix}.{a}" for a in aliases]
+                targets.append(entry)
+
+            for send_target, route in _normalize_sends(bus.sends).items():
+                entry = {
+                    "target": f"{prefix}.send:{send_target}",
+                    "owner_kind": "bus",
+                    "owner": name,
+                    "category": "send",
+                    "param": send_target,
+                    "send_target": send_target,
+                    "base": self._json_safe(float(route.gain_db)),
+                }
+                if include_aliases:
+                    entry["aliases"] = []
+                    entry["target_aliases"] = [
+                        f"{prefix}.send.{send_target}",
+                        f"{prefix}.sends:{send_target}",
+                    ]
+                targets.append(entry)
+
+            targets.extend(
+                self._collect_fx_targets(
+                    "bus", name, bus.fx, include_aliases=include_aliases
+                )
+            )
+
+        # 3. Master FX targets
+        if _matches("master", "master"):
+            targets.extend(
+                self._collect_fx_targets(
+                    "master", "master", self.master_fx, include_aliases=include_aliases
+                )
+            )
+
+        return targets
+
+    def inspect(self, include_targets: bool = False) -> dict[str, Any]:
         """Return a structured, read-only session summary (ADR 0008 introspection).
 
-        Covers Timeline/tempo, Meter Map (uniform beats_per_bar or active
-        MeterMap changes), Tuning System (active tuning or 12-TET default),
-        Tracks with instruments/clips/FX stages, Playlist clips/Sections/Chord
-        Lane, and Bus/Aux routing with sidechains. Existing keys are preserved.
+        Covers Timeline/tempo, Meter Map, Tuning System, Tracks with
+        instruments/clips/FX stages and structured details, Playlist
+        clips/Sections/Chord Lane, and Bus/Aux routing with sidechains.
+        Existing keys and types are preserved; pass ``include_targets=True``
+        to embed ``self.list_targets()``.
         """
         tl = self.timeline
         tracks: dict[str, Any] = {}
         for name, t in self.tracks.items():
             tracks[name] = {
-                "gain_db": t.gain_db,
-                "fader_db": t.fader_db,
-                "pan": t.pan,
-                "width": t.width,
+                "gain_db": self._json_safe(t.gain_db),
+                "fader_db": self._json_safe(t.fader_db),
+                "pan": self._json_safe(t.pan),
+                "width": self._json_safe(t.width),
                 "bus": t.bus,
-                "sends": self._sends_for_inspect(t.sends),
+                "sends": self._json_safe(self._sends_for_inspect(t.sends)),
                 "mute": t.mute,
                 "solo": t.solo,
                 "has_volume_automation": t.volume_automation is not None,
@@ -2109,10 +2634,12 @@ class Session:
                 "offset_samples": t.offset_samples,
                 "phase_invert": t.phase_invert,
                 "fx_stages": self._fx_stage_names(t.fx),
+                "fx_stage_details": self._fx_stage_details(t.fx),
                 "midi_fx_stages": self._fx_stage_names(t.midi_fx),
                 "instrument": type(t.instrument).__name__
                 if t.instrument is not None
                 else None,
+                "instrument_details": self._instrument_details(t),
                 "has_audio": t.audio is not None,
                 "follow_chords": t.follow_chords,
                 "clips": [clip_summary(c, tl) for c in self._merged_clips(t)],
@@ -2126,19 +2653,25 @@ class Session:
             merged = [clip_summary(c, tl) for c in self._merged_clips(t)]
             if merged:
                 playlist_clips[name] = merged
-        return {
+        summary: dict[str, Any] = {
             "title": self.title,
-            "bpm": self.bpm,
-            "bars": self.bars,
+            "bpm": self._json_safe(self.bpm),
+            "bars": self._json_safe(self.bars),
             "beats_per_bar": self.beats_per_bar,
-            "duration_seconds": tl.bars_to_seconds(self.bars),
-            "tempo_points": [list(p) for p in self.tempo_points],
+            "duration_seconds": self._json_safe(tl.bars_to_seconds(self.bars)),
+            "tempo_points": [
+                [self._json_safe(p[0]), self._json_safe(p[1])]
+                for p in self.tempo_points
+            ],
             "total_samples": self.total_samples,
             "timeline": {
-                "bpm": self.bpm,
+                "bpm": self._json_safe(self.bpm),
                 "beats_per_bar": self.beats_per_bar,
-                "tempo_points": [list(p) for p in self.tempo_points],
-                "duration_seconds": tl.bars_to_seconds(self.bars),
+                "tempo_points": [
+                    [self._json_safe(p[0]), self._json_safe(p[1])]
+                    for p in self.tempo_points
+                ],
+                "duration_seconds": self._json_safe(tl.bars_to_seconds(self.bars)),
                 "total_samples": self.total_samples,
             },
             "meter_map": (
@@ -2146,9 +2679,14 @@ class Session:
                     "beats_per_bar": self.beats_per_bar,
                     "changes": [
                         {
-                            "bar": mc.bar,
-                            "numerator": mc.numerator,
-                            "denominator": mc.denominator,
+                            "bar": int(mc.bar),
+                            "numerator": int(mc.numerator),
+                            "denominator": int(mc.denominator),
+                            "label": mc.label,
+                            "beats_per_bar": self._json_safe(float(mc.beats_per_bar)),
+                            "accent_grouping": list(mc.accent_grouping)
+                            if mc.accent_grouping is not None
+                            else None,
                         }
                         for mc in tl.meter_map.changes
                     ],
@@ -2161,10 +2699,10 @@ class Session:
             "buses": {
                 name: {
                     "is_aux": b.is_aux,
-                    "gain_db": b.gain_db,
-                    "pan": b.pan,
-                    "width": b.width,
-                    "sends": self._sends_for_inspect(b.sends),
+                    "gain_db": self._json_safe(b.gain_db),
+                    "pan": self._json_safe(b.pan),
+                    "width": self._json_safe(b.width),
+                    "sends": self._json_safe(self._sends_for_inspect(b.sends)),
                     "output_bus": b.output_bus,
                     "mute": b.mute,
                     "has_volume_automation": b.volume_automation is not None,
@@ -2172,11 +2710,16 @@ class Session:
                     "has_width_automation": b.width_automation is not None,
                     "has_modulations": bool(b.modulations),
                     "fx_stages": self._fx_stage_names(b.fx),
+                    "fx_stage_details": self._fx_stage_details(b.fx),
                 }
                 for name, b in self.buses.items()
             },
             "sidechains": [
-                {"target": s.target, "trigger": s.trigger, "ratio": s.ratio}
+                {
+                    "target": s.target,
+                    "trigger": s.trigger,
+                    "ratio": self._json_safe(s.ratio),
+                }
                 for s in self.sidechains
             ],
             "modulations": [
@@ -2187,7 +2730,7 @@ class Session:
                         "source": type(r.source).__name__
                         if r.source is not None
                         else None,
-                        "depth": r.depth,
+                        "depth": self._json_safe(r.depth),
                         "mode": r.mode or "auto",
                         "enabled": r.enabled,
                     }
@@ -2200,7 +2743,7 @@ class Session:
                         "source": type(r.source).__name__
                         if r.source is not None
                         else None,
-                        "depth": r.depth,
+                        "depth": self._json_safe(r.depth),
                         "mode": r.mode or "auto",
                         "enabled": r.enabled,
                     }
@@ -2214,7 +2757,7 @@ class Session:
                         "source": type(r.source).__name__
                         if r.source is not None
                         else None,
-                        "depth": r.depth,
+                        "depth": self._json_safe(r.depth),
                         "mode": r.mode or "auto",
                         "enabled": r.enabled,
                     }
@@ -2223,24 +2766,26 @@ class Session:
                 ],
             ],
             "master_fx_stages": self._fx_stage_names(self.master_fx),
+            "master_fx_stage_details": self._fx_stage_details(self.master_fx),
             "post_master_fx_stages": self._fx_stage_names(self.post_master_fx),
+            "post_master_fx_stage_details": self._fx_stage_details(self.post_master_fx),
             "playlist": {
                 "clips": playlist_clips,
                 "sections": [
                     {
                         "name": s.name,
-                        "start_beat": float(s.start_beat),
-                        "length_beats": float(s.length_beats),
-                        "end_beat": float(s.end_beat),
+                        "start_beat": self._json_safe(float(s.start_beat)),
+                        "length_beats": self._json_safe(float(s.length_beats)),
+                        "end_beat": self._json_safe(float(s.end_beat)),
                         "mute": bool(s.mute),
                     }
                     for s in self.playlist.sections.sections
                 ],
                 "chord_lane": [
                     {
-                        "start_beat": float(b.start_beat),
-                        "duration_beats": float(b.duration_beats),
-                        "end_beat": float(b.end_beat),
+                        "start_beat": self._json_safe(float(b.start_beat)),
+                        "duration_beats": self._json_safe(float(b.duration_beats)),
+                        "end_beat": self._json_safe(float(b.end_beat)),
                         "chord": b.chord.symbol
                         if hasattr(b.chord, "symbol")
                         else str(b.chord),
@@ -2249,6 +2794,21 @@ class Session:
                 ],
             },
         }
+        if include_targets:
+            summary["targets"] = self.list_targets()
+        return summary
+
+    @staticmethod
+    def _format_fx_stages_text(
+        stage_names: list[str],
+        stage_details: list[dict[str, Any]],
+    ) -> list[str]:
+        if not stage_details:
+            return stage_names
+        return [
+            f"{st['name']}(bypassed)" if not st.get("enabled", True) else str(st["name"])
+            for st in stage_details
+        ]
 
     def inspect_text(self) -> str:
         """Return a compact, human-readable text summary of ``self.inspect()``."""
@@ -2288,7 +2848,10 @@ class Session:
                 if t["solo"]:
                     flags.append("S")
                 flag_s = f" [{','.join(flags)}]" if flags else ""
-                fx_s = f" fx={t['fx_stages']}" if t["fx_stages"] else ""
+                fx_labels = self._format_fx_stages_text(
+                    t["fx_stages"], t.get("fx_stage_details", [])
+                )
+                fx_s = f" fx={fx_labels}" if fx_labels else ""
                 lines.append(
                     f"  - {name}: bus={t['bus']} gain={t['gain_db']:+.1f}dB "
                     f"fader={t['fader_db']:+.1f}dB pan={t['pan']:+.2f}{flag_s}{fx_s}"
@@ -2298,7 +2861,10 @@ class Session:
             for name, b in info["buses"].items():
                 kind = "aux" if b["is_aux"] else "bus"
                 out_b = b["output_bus"] or "master"
-                fx_s = f" fx={b['fx_stages']}" if b["fx_stages"] else ""
+                fx_labels = self._format_fx_stages_text(
+                    b["fx_stages"], b.get("fx_stage_details", [])
+                )
+                fx_s = f" fx={fx_labels}" if fx_labels else ""
                 lines.append(
                     f"  - {name} ({kind} -> {out_b}): gain={b['gain_db']:+.1f}dB "
                     f"pan={b['pan']:+.2f}{fx_s}"
@@ -2327,9 +2893,16 @@ class Session:
                 )
             )
         if info["master_fx_stages"]:
-            lines.append(f"Master FX: {info['master_fx_stages']}")
+            master_labels = self._format_fx_stages_text(
+                info["master_fx_stages"], info.get("master_fx_stage_details", [])
+            )
+            lines.append(f"Master FX: {master_labels}")
         if info["post_master_fx_stages"]:
-            lines.append(f"Post-Master FX: {info['post_master_fx_stages']}")
+            post_labels = self._format_fx_stages_text(
+                info["post_master_fx_stages"],
+                info.get("post_master_fx_stage_details", []),
+            )
+            lines.append(f"Post-Master FX: {post_labels}")
         return "\n".join(lines)
 
     def validate(
