@@ -12,6 +12,7 @@ Implements:
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -23,6 +24,31 @@ from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 
 _DEFAULT_FFT_SIZES: tuple[int, ...] = (512, 1024, 4096)
 _NOTE_NAMES: tuple[str, ...] = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+_FLOOR_DB: float = -120.0
+
+
+def _sanitize_json_value(obj: Any) -> Any:
+    """Recursively sanitize floats/numpy scalars into finite JSON-safe values."""
+    if isinstance(obj, bool):
+        return obj
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, (float, np.floating)):
+        val = float(obj)
+        if np.isnan(val):
+            return None
+        if np.isposinf(val):
+            return 1e9
+        if np.isneginf(val):
+            return _FLOOR_DB
+        return val
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_json_value(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_value(v) for v in obj]
+    return obj
 
 
 def analyze_reference_timbre(buf: AudioBuffer | np.ndarray, *, sample_rate: int = SAMPLE_RATE) -> dict[str, Any]:
@@ -336,6 +362,29 @@ class ReverseEngineerResult:
     pruning_ratio: float
     target_metrics: dict[str, float]
     mix_metrics: dict[str, float]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable summary dictionary without raw PCM sample arrays."""
+        active_count = sum(1 for n in self.nodes if n.active)
+        payload: dict[str, Any] = {
+            "nodes": [n.to_dict() for n in self.nodes],
+            "active_node_count": active_count,
+            "total_node_count": len(self.nodes),
+            "base_loss": dict(self.base_loss),
+            "full_loss": dict(self.full_loss),
+            "pruned_loss": dict(self.pruned_loss),
+            "pruning_ratio": float(self.pruning_ratio),
+            "target_metrics": dict(self.target_metrics),
+            "mix_metrics": dict(self.mix_metrics),
+            "mix_num_samples": int(self.mix.num_samples),
+            "mix_sample_rate": int(self.mix.sample_rate),
+            "mix_duration_seconds": round(float(self.mix.duration_seconds), 6),
+        }
+        return _sanitize_json_value(payload)
+
+    def to_json(self, *, indent: int = 2) -> str:
+        """Serialize this result to a finite, pretty-printed JSON string."""
+        return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
 
     def summary_text(self) -> str:
         active = [n for n in self.nodes if n.active]

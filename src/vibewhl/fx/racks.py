@@ -107,7 +107,7 @@ def _is_valid_branch(branch: Any) -> bool:
     return callable(branch)
 
 
-def _validate_branch(branch: Any, location: str) -> list[ValidationIssue]:
+def _validate_branch_issues(branch: Any, location: str) -> list[ValidationIssue]:
     if branch is None:
         return []
     if hasattr(branch, "validate") and callable(branch.validate):
@@ -123,6 +123,58 @@ def _validate_branch(branch: Any, location: str) -> list[ValidationIssue]:
             )
         ]
     return []
+
+
+def _validate_branch(branch: Any) -> Any:
+    """Validate that a rack branch is `None`, has a callable `process`, or is callable."""
+    if branch is None:
+        return None
+    if (hasattr(branch, "process") and callable(branch.process)) or callable(branch):
+        return branch
+    raise TypeError(f"FX branch of type {type(branch).__name__} is not processible")
+
+
+def _validate_band_index(band: int, num_bands: int) -> int:
+    """Validate and normalize a band index against ``num_bands``."""
+    if isinstance(band, bool) or not isinstance(band, (int, np.integer)):
+        raise TypeError(f"Band index must be an int, got {type(band).__name__}")
+    idx = int(band)
+    if idx < 0:
+        idx += num_bands
+    if not (0 <= idx < num_bands):
+        raise IndexError(f"Band index {band} out of range (num_bands={num_bands})")
+    return idx
+
+
+def _validate_finite_float(name: str, value: float) -> float:
+    val = float(value)
+    if not np.isfinite(val):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return val
+
+
+def _validate_width_oct(value: float) -> float:
+    val = _validate_finite_float("width_oct", value)
+    if val <= 0.0:
+        raise ValueError(f"width_oct must be > 0.0, got {value!r}")
+    return val
+
+
+def _validate_mix(value: float) -> float:
+    val = _validate_finite_float("mix", value)
+    return float(np.clip(val, 0.0, 1.0))
+
+
+def _inspect_branch(branch: Any) -> Any:
+    """Return JSON-friendly inspection metadata for a rack branch processor."""
+    if branch is None:
+        return None
+    inspect_fn = getattr(branch, "inspect", None)
+    if callable(inspect_fn):
+        return inspect_fn()
+    raw_name = getattr(branch, "__name__", None)
+    name = str(raw_name) if raw_name and raw_name != "<lambda>" else type(branch).__name__
+    return {"type": type(branch).__name__, "name": name}
 
 
 def _run_branch(branch: Any, buf: AudioBuffer, n: int) -> np.ndarray:
@@ -230,51 +282,264 @@ class FrequencySplitFX:
         enabled: bool = True,
         mix: float = 1.0,
     ) -> None:
-        self.crossovers: list[float] = _validate_crossovers(crossovers)
-        num_bands = len(self.crossovers) + 1
+        self._crossovers: list[float] = _validate_crossovers(crossovers)
+        num_bands = len(self._crossovers) + 1
+        self._chains: list[Any] = [None] * num_bands
+        self._weights: list[float] = [1.0] * num_bands
+        self._mutes: list[bool] = [False] * num_bands
+        self._solos: list[bool] = [False] * num_bands
 
-        if chains is None:
-            self.chains: list[Any] = [None] * num_bands
-        else:
+        if chains is not None:
+            self.chains = chains
+        if weights is not None:
+            self.weights = weights
+        if mutes is not None:
+            self.mutes = mutes
+        if solos is not None:
+            self.solos = solos
+
+        self._linear_phase: bool = bool(linear_phase)
+        self._width_oct: float = _validate_width_oct(width_oct)
+        self._enabled: bool = bool(enabled)
+        self._mix: float = _validate_mix(mix)
+
+    @property
+    def num_bands(self) -> int:
+        return len(self._crossovers) + 1
+
+    @property
+    def crossovers(self) -> list[float]:
+        return list(self._crossovers)
+
+    @crossovers.setter
+    def crossovers(self, value: Sequence[float]) -> None:
+        freqs = _validate_crossovers(value)
+        if len(freqs) + 1 != len(self._chains):
+            raise ValueError(
+                f"FrequencySplitFX: expected {len(self._chains) - 1} crossovers for "
+                f"{len(self._chains)} bands, got {len(freqs)}; use set_crossovers() to resize bands"
+            )
+        self._crossovers = freqs
+
+    @property
+    def chains(self) -> list[Any]:
+        return list(self._chains)
+
+    @chains.setter
+    def chains(
+        self,
+        value: Sequence[FXChain | Callable[[AudioBuffer], AudioBuffer] | None],
+    ) -> None:
+        chain_list = list(value)
+        num_bands = self.num_bands
+        if len(chain_list) != num_bands:
+            raise ValueError(
+                f"FrequencySplitFX: expected {num_bands} band chains for "
+                f"{len(self._crossovers)} crossovers, got {len(chain_list)}"
+            )
+        self._chains = [_validate_branch(branch) for branch in chain_list]
+
+    @property
+    def weights(self) -> list[float]:
+        return list(self._weights)
+
+    @weights.setter
+    def weights(self, value: Sequence[float]) -> None:
+        weight_list = list(value)
+        num_bands = self.num_bands
+        if len(weight_list) != num_bands:
+            raise ValueError(
+                f"FrequencySplitFX: expected {num_bands} weights, got {len(weight_list)}"
+            )
+        self._weights = [_validate_finite_float("weight", w) for w in weight_list]
+
+    @property
+    def mutes(self) -> list[bool]:
+        return list(self._mutes)
+
+    @mutes.setter
+    def mutes(self, value: Sequence[bool]) -> None:
+        mute_list = list(value)
+        num_bands = self.num_bands
+        if len(mute_list) != num_bands:
+            raise ValueError(
+                f"FrequencySplitFX: expected {num_bands} mute flags, got {len(mute_list)}"
+            )
+        self._mutes = [bool(m) for m in mute_list]
+
+    @property
+    def solos(self) -> list[bool]:
+        return list(self._solos)
+
+    @solos.setter
+    def solos(self, value: Sequence[bool]) -> None:
+        solo_list = list(value)
+        num_bands = self.num_bands
+        if len(solo_list) != num_bands:
+            raise ValueError(
+                f"FrequencySplitFX: expected {num_bands} solo flags, got {len(solo_list)}"
+            )
+        self._solos = [bool(s) for s in solo_list]
+
+    @property
+    def linear_phase(self) -> bool:
+        return self._linear_phase
+
+    @linear_phase.setter
+    def linear_phase(self, value: bool) -> None:
+        self._linear_phase = bool(value)
+
+    @property
+    def width_oct(self) -> float:
+        return self._width_oct
+
+    @width_oct.setter
+    def width_oct(self, value: float) -> None:
+        self._width_oct = _validate_width_oct(value)
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    @enabled.setter
+    def enabled(self, value: bool) -> None:
+        self._enabled = bool(value)
+
+    @property
+    def mix(self) -> float:
+        return self._mix
+
+    @mix.setter
+    def mix(self, value: float) -> None:
+        self._mix = _validate_mix(value)
+
+    def set_crossovers(
+        self,
+        crossovers: Sequence[float],
+        *,
+        chains: Sequence[FXChain | Callable[[AudioBuffer], AudioBuffer] | None] | None = None,
+        weights: Sequence[float] | None = None,
+        mutes: Sequence[bool] | None = None,
+        solos: Sequence[bool] | None = None,
+    ) -> FrequencySplitFX:
+        """Update crossover frequencies (and optionally resize band chains/controls)."""
+        freqs = _validate_crossovers(crossovers)
+        new_num_bands = len(freqs) + 1
+        same_count = new_num_bands == len(self._chains)
+
+        if not same_count and chains is None:
+            raise ValueError(
+                f"FrequencySplitFX: changing band count from {len(self._chains)} to "
+                f"{new_num_bands} requires passing matching chains"
+            )
+
+        if chains is not None:
             chain_list = list(chains)
-            if len(chain_list) != num_bands:
+            if len(chain_list) != new_num_bands:
                 raise ValueError(
-                    f"FrequencySplitFX: expected {num_bands} band chains for "
-                    f"{len(self.crossovers)} crossovers, got {len(chain_list)}"
+                    f"FrequencySplitFX: expected {new_num_bands} band chains for "
+                    f"{len(freqs)} crossovers, got {len(chain_list)}"
                 )
-            self.chains = chain_list
-
-        if weights is None:
-            self.weights: list[float] = [1.0] * num_bands
+            next_chains = [_validate_branch(branch) for branch in chain_list]
         else:
-            if len(weights) != num_bands:
-                raise ValueError(
-                    f"FrequencySplitFX: expected {num_bands} weights, got {len(weights)}"
-                )
-            self.weights = [float(w) for w in weights]
+            next_chains = list(self._chains)
 
-        if mutes is None:
-            self.mutes: list[bool] = [False] * num_bands
+        if weights is not None:
+            weight_list = list(weights)
+            if len(weight_list) != new_num_bands:
+                raise ValueError(
+                    f"FrequencySplitFX: expected {new_num_bands} weights, got {len(weight_list)}"
+                )
+            next_weights = [_validate_finite_float("weight", w) for w in weight_list]
         else:
-            if len(mutes) != num_bands:
-                raise ValueError(
-                    f"FrequencySplitFX: expected {num_bands} mute flags, got {len(mutes)}"
-                )
-            self.mutes = [bool(m) for m in mutes]
+            next_weights = list(self._weights) if same_count else [1.0] * new_num_bands
 
-        if solos is None:
-            self.solos: list[bool] = [False] * num_bands
+        if mutes is not None:
+            mute_list = list(mutes)
+            if len(mute_list) != new_num_bands:
+                raise ValueError(
+                    f"FrequencySplitFX: expected {new_num_bands} mute flags, got {len(mute_list)}"
+                )
+            next_mutes = [bool(m) for m in mute_list]
         else:
-            if len(solos) != num_bands:
-                raise ValueError(
-                    f"FrequencySplitFX: expected {num_bands} solo flags, got {len(solos)}"
-                )
-            self.solos = [bool(s) for s in solos]
+            next_mutes = list(self._mutes) if same_count else [False] * new_num_bands
 
-        self.linear_phase: bool = bool(linear_phase)
-        self.width_oct: float = float(width_oct)
-        self.enabled: bool = bool(enabled)
-        self.mix: float = float(np.clip(float(mix), 0.0, 1.0))
+        if solos is not None:
+            solo_list = list(solos)
+            if len(solo_list) != new_num_bands:
+                raise ValueError(
+                    f"FrequencySplitFX: expected {new_num_bands} solo flags, got {len(solo_list)}"
+                )
+            next_solos = [bool(s) for s in solo_list]
+        else:
+            next_solos = list(self._solos) if same_count else [False] * new_num_bands
+
+        self._crossovers = freqs
+        self._chains = next_chains
+        self._weights = next_weights
+        self._mutes = next_mutes
+        self._solos = next_solos
+        return self
+
+    def set_band_chain(
+        self,
+        band: int,
+        chain: FXChain | Callable[[AudioBuffer], AudioBuffer] | None,
+    ) -> FrequencySplitFX:
+        """Replace the processor chain on a single band."""
+        idx = _validate_band_index(band, self.num_bands)
+        self._chains[idx] = _validate_branch(chain)
+        return self
+
+    def set_band_weight(self, band: int, weight: float) -> FrequencySplitFX:
+        """Set the linear gain weight on a single band."""
+        idx = _validate_band_index(band, self.num_bands)
+        self._weights[idx] = _validate_finite_float("weight", weight)
+        return self
+
+    def mute_band(self, band: int, muted: bool = True) -> FrequencySplitFX:
+        """Mute or unmute a single band."""
+        idx = _validate_band_index(band, self.num_bands)
+        self._mutes[idx] = bool(muted)
+        return self
+
+    def solo_band(self, band: int, soloed: bool = True) -> FrequencySplitFX:
+        """Solo or unsolo a single band."""
+        idx = _validate_band_index(band, self.num_bands)
+        self._solos[idx] = bool(soloed)
+        return self
+
+    def bypass(self, bypassed: bool = True) -> FrequencySplitFX:
+        """Bypass (``bypassed=True``) or re-enable (``bypassed=False``) the rack."""
+        self._enabled = not bool(bypassed)
+        return self
+
+    def inspect(self) -> dict[str, Any]:
+        """Return a structured dictionary snapshot of the frequency-split rack."""
+        bands: list[dict[str, Any]] = []
+        num_crossovers = len(self._crossovers)
+        for i in range(self.num_bands):
+            bands.append(
+                {
+                    "index": i,
+                    "low_hz": None if i == 0 else self._crossovers[i - 1],
+                    "high_hz": None if i == num_crossovers else self._crossovers[i],
+                    "weight": self._weights[i],
+                    "muted": self._mutes[i],
+                    "soloed": self._solos[i],
+                    "chain": _inspect_branch(self._chains[i]),
+                }
+            )
+        return {
+            "type": "FrequencySplitFX",
+            "enabled": self._enabled,
+            "mix": self._mix,
+            "linear_phase": self._linear_phase,
+            "width_oct": self._width_oct,
+            "crossovers": list(self._crossovers),
+            "num_bands": self.num_bands,
+            "bands": bands,
+        }
 
     def validate(self, *, location: str = "frequency_split") -> list[ValidationIssue]:
         """Preflight-validate crossover frequencies, band lists, and nested chains."""
@@ -400,27 +665,27 @@ class FrequencySplitFX:
             )
 
         for idx, branch in enumerate(self.chains):
-            issues.extend(_validate_branch(branch, f"{location}.chains[{idx}]"))
+            issues.extend(_validate_branch_issues(branch, f"{location}.chains[{idx}]"))
 
         return issues
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
-        if not self.enabled or self.mix <= 0.0:
+        if not self._enabled or self._mix <= 0.0:
             return AudioBuffer(buf.data.copy())
 
         n = buf.num_samples
         dry = buf.data.astype(np.float64)
-        if self.linear_phase:
-            bands = _split_linear_phase_bands(dry, self.crossovers, width_oct=self.width_oct)
+        if self._linear_phase:
+            bands = _split_linear_phase_bands(dry, self._crossovers, width_oct=self._width_oct)
         else:
-            bands = _split_lr4_bands(dry, self.crossovers)
+            bands = _split_lr4_bands(dry, self._crossovers)
 
-        any_solo = any(self.solos)
+        any_solo = any(self._solos)
         out = np.zeros((2, n), dtype=np.float64)
         for band_data, branch, weight, muted, soloed in zip(
-            bands, self.chains, self.weights, self.mutes, self.solos, strict=True
+            bands, self._chains, self._weights, self._mutes, self._solos, strict=True
         ):
             if any_solo:
                 if not soloed or muted:
@@ -436,8 +701,8 @@ class FrequencySplitFX:
                 processed = _run_branch(branch, band_buf, n)
             out += weight * processed
 
-        if self.mix < 1.0:
-            out = (1.0 - self.mix) * dry + self.mix * out
+        if self._mix < 1.0:
+            out = (1.0 - self._mix) * dry + self._mix * out
         return AudioBuffer(out.astype(np.float32))
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
@@ -461,12 +726,103 @@ class MidSideFX:
         enabled: bool = True,
         mix: float = 1.0,
     ) -> None:
-        self.mid_chain: Any = mid_chain
-        self.side_chain: Any = side_chain
-        self.mid_gain_db: float = float(mid_gain_db)
-        self.side_gain_db: float = float(side_gain_db)
-        self.enabled: bool = bool(enabled)
-        self.mix: float = float(np.clip(float(mix), 0.0, 1.0))
+        self._mid_chain: Any = _validate_branch(mid_chain)
+        self._side_chain: Any = _validate_branch(side_chain)
+        self._mid_gain_db: float = _validate_finite_float("mid_gain_db", mid_gain_db)
+        self._side_gain_db: float = _validate_finite_float("side_gain_db", side_gain_db)
+        self._enabled: bool = bool(enabled)
+        self._mix: float = _validate_mix(mix)
+
+    @property
+    def mid_chain(self) -> Any:
+        return self._mid_chain
+
+    @mid_chain.setter
+    def mid_chain(self, value: FXChain | Callable[[AudioBuffer], AudioBuffer] | None) -> None:
+        self._mid_chain = _validate_branch(value)
+
+    @property
+    def side_chain(self) -> Any:
+        return self._side_chain
+
+    @side_chain.setter
+    def side_chain(self, value: FXChain | Callable[[AudioBuffer], AudioBuffer] | None) -> None:
+        self._side_chain = _validate_branch(value)
+
+    @property
+    def mid_gain_db(self) -> float:
+        return self._mid_gain_db
+
+    @mid_gain_db.setter
+    def mid_gain_db(self, value: float) -> None:
+        self._mid_gain_db = _validate_finite_float("mid_gain_db", value)
+
+    @property
+    def side_gain_db(self) -> float:
+        return self._side_gain_db
+
+    @side_gain_db.setter
+    def side_gain_db(self, value: float) -> None:
+        self._side_gain_db = _validate_finite_float("side_gain_db", value)
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    @enabled.setter
+    def enabled(self, value: bool) -> None:
+        self._enabled = bool(value)
+
+    @property
+    def mix(self) -> float:
+        return self._mix
+
+    @mix.setter
+    def mix(self, value: float) -> None:
+        self._mix = _validate_mix(value)
+
+    def set_mid_chain(
+        self,
+        chain: FXChain | Callable[[AudioBuffer], AudioBuffer] | None,
+    ) -> MidSideFX:
+        """Replace the Mid channel processor chain."""
+        self.mid_chain = chain
+        return self
+
+    def set_side_chain(
+        self,
+        chain: FXChain | Callable[[AudioBuffer], AudioBuffer] | None,
+    ) -> MidSideFX:
+        """Replace the Side channel processor chain."""
+        self.side_chain = chain
+        return self
+
+    def set_mid_gain_db(self, gain_db: float) -> MidSideFX:
+        """Set Mid channel trim gain in dB."""
+        self.mid_gain_db = gain_db
+        return self
+
+    def set_side_gain_db(self, gain_db: float) -> MidSideFX:
+        """Set Side channel trim gain in dB."""
+        self.side_gain_db = gain_db
+        return self
+
+    def bypass(self, bypassed: bool = True) -> MidSideFX:
+        """Bypass (``bypassed=True``) or re-enable (``bypassed=False``) the rack."""
+        self._enabled = not bool(bypassed)
+        return self
+
+    def inspect(self) -> dict[str, Any]:
+        """Return a structured dictionary snapshot of the mid/side rack."""
+        return {
+            "type": "MidSideFX",
+            "enabled": self._enabled,
+            "mix": self._mix,
+            "mid_gain_db": self._mid_gain_db,
+            "side_gain_db": self._side_gain_db,
+            "mid_chain": _inspect_branch(self._mid_chain),
+            "side_chain": _inspect_branch(self._side_chain),
+        }
 
     def validate(self, *, location: str = "mid_side") -> list[ValidationIssue]:
         """Preflight-validate Mid/Side gains, mix, and nested mid/side chains."""
@@ -502,14 +858,14 @@ class MidSideFX:
                     hint="Set mix to a float between 0.0 and 1.0.",
                 )
             )
-        issues.extend(_validate_branch(self.mid_chain, f"{location}.mid_chain"))
-        issues.extend(_validate_branch(self.side_chain, f"{location}.side_chain"))
+        issues.extend(_validate_branch_issues(self.mid_chain, f"{location}.mid_chain"))
+        issues.extend(_validate_branch_issues(self.side_chain, f"{location}.side_chain"))
         return issues
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
-        if not self.enabled or self.mix <= 0.0:
+        if not self._enabled or self._mix <= 0.0:
             return AudioBuffer(buf.data.copy())
 
         n = buf.num_samples
@@ -517,27 +873,27 @@ class MidSideFX:
         mid = (dry[0] + dry[1]) * _INV_SQRT2
         side = (dry[0] - dry[1]) * _INV_SQRT2
 
-        if self.mid_chain is not None:
+        if self._mid_chain is not None:
             mid_in = AudioBuffer(np.vstack([mid, mid]).astype(np.float32))
-            mid_proc = _run_branch(self.mid_chain, mid_in, n)
+            mid_proc = _run_branch(self._mid_chain, mid_in, n)
             mid = 0.5 * (mid_proc[0] + mid_proc[1])
 
-        if self.side_chain is not None:
+        if self._side_chain is not None:
             side_in = AudioBuffer(np.vstack([side, side]).astype(np.float32))
-            side_proc = _run_branch(self.side_chain, side_in, n)
+            side_proc = _run_branch(self._side_chain, side_in, n)
             side = 0.5 * (side_proc[0] + side_proc[1])
 
-        if abs(self.mid_gain_db) > 1e-9:
-            mid = mid * float(10.0 ** (self.mid_gain_db / 20.0))
-        if abs(self.side_gain_db) > 1e-9:
-            side = side * float(10.0 ** (self.side_gain_db / 20.0))
+        if abs(self._mid_gain_db) > 1e-9:
+            mid = mid * float(10.0 ** (self._mid_gain_db / 20.0))
+        if abs(self._side_gain_db) > 1e-9:
+            side = side * float(10.0 ** (self._side_gain_db / 20.0))
 
         out_l = (mid + side) * _INV_SQRT2
         out_r = (mid - side) * _INV_SQRT2
         out = np.vstack([out_l, out_r])
 
-        if self.mix < 1.0:
-            out = (1.0 - self.mix) * dry + self.mix * out
+        if self._mix < 1.0:
+            out = (1.0 - self._mix) * dry + self._mix * out
         return AudioBuffer(out.astype(np.float32))
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:

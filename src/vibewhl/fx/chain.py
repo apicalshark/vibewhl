@@ -36,6 +36,7 @@ from pedalboard import (
     Reverb,
 )
 
+from vibewhl.core._chain_protocol import StageChainMixin
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
 from vibewhl.core.validation import ValidationIssue
@@ -306,6 +307,17 @@ class FXStage:
     def set_mix(self, mix: float) -> FXStage:
         self.mix = float(np.clip(float(mix), 0.0, 1.0))
         return self
+
+    def inspect(self) -> dict[str, Any]:
+        """Return a read-only dictionary snapshot of this stage's configuration."""
+        return {
+            "name": self.name,
+            "enabled": self.enabled,
+            "mix": self.mix,
+            "method_name": self.method_name,
+            "is_plugin": self.is_plugin,
+            "params": dict(self.params),
+        }
 
     def _resolve_value(self, raw: str, key: str, value: float) -> float:
         # The bitcrusher "sample_rate" alias denotes Hz, but the real parameter is a
@@ -1165,7 +1177,7 @@ def register_fx_stage(descriptor: FXStageDescriptor) -> FXStageDescriptor:
     return descriptor
 
 
-class FXChain:
+class FXChain(StageChainMixin[FXStage]):
     """Fluent, ordered studio FX chain operating on canonical AudioBuffers."""
 
     def __init__(self) -> None:
@@ -1173,21 +1185,10 @@ class FXChain:
         self._stages: list[FXStage] = []
         self._param_modulations: list[dict[str, Any]] = []
 
-    @property
-    def stages(self) -> list[FXStage]:
-        """Public list of stage slots (mutable ``enabled``/``mix``/params)."""
-        return self._stages
-
     @classmethod
     def stage_method_names(cls) -> frozenset[str]:
         """Return the read-only allowlist of public FX stage method names."""
         return ALLOWED_PRESET_STAGES
-
-    def __len__(self) -> int:
-        return len(self._stages)
-
-    def __getitem__(self, index: int | slice) -> Any:
-        return self._stages[index]
 
     def validate(self, *, location: str = "fx") -> list[ValidationIssue]:
         """Preflight-validate all stages and nested racks without running DSP."""
@@ -1209,7 +1210,6 @@ class FXChain:
                 continue
             issues.extend(stage.validate(location=f"{location}.stages[{idx}]({stage.name})"))
         return issues
-
     def _infer_name(self, processor: Any) -> str:
         mapping = {
             HighpassFilter: "highpass",
@@ -1548,26 +1548,13 @@ class FXChain:
                 slot.set_param(key, value)
         return self
 
-    def set_enabled(self, stage: int | str | FXStage, enabled: bool) -> FXChain:
-        self.get_stage(stage).enabled = bool(enabled)
-        return self
-
     def set_mix(self, stage: int | str | FXStage, mix: float) -> FXChain:
         self.get_stage(stage).mix = float(np.clip(float(mix), 0.0, 1.0))
-        return self
-
-    def set_stage_param(self, stage: int | str | FXStage, param: str, value: float) -> FXChain:
-        self.get_stage(stage).set_param(param, value)
         return self
 
     def reorder_stage(self, stage: int | str | FXStage, new_index: int) -> FXChain:
         """Move a stage to ``new_index``, preserving parameter modulations."""
         return self.move_stage(stage, new_index)
-
-    def bypass_stage(self, stage: int | str | FXStage, bypassed: bool = True) -> FXChain:
-        """Bypass (``bypassed=True``) or re-enable (``bypassed=False``) a stage."""
-        self.get_stage(stage).enabled = not bool(bypassed)
-        return self
 
     def set_stage_enabled(self, stage: int | str | FXStage, enabled: bool) -> FXChain:
         warnings.warn(
@@ -4657,7 +4644,10 @@ _NON_STAGE_METHODS = {
     "clear_stages",
     "remove_modulation",
     "reorder_stage",
+    "reorder",
     "bypass_stage",
+    "bypass",
+    "inspect",
     "set_stage_enabled",
     "set_stage_mix",
     "configure_stage",

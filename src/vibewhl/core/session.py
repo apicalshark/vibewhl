@@ -6863,6 +6863,22 @@ class Session:
 
         return win_session
 
+    @staticmethod
+    def _resolve_master_options(
+        master_look: str | MasterLook | FXChain | None,
+        master_chain: FXChain | None,
+    ) -> tuple[MasterLook | None, FXChain | None]:
+        """Resolve and validate ``master_look`` / ``master_chain`` consistently."""
+        if master_chain is not None and master_look is not None:
+            raise ValueError("Pass either 'master_look' or 'master_chain', not both.")
+        if master_chain is not None and not isinstance(master_chain, FXChain):
+            raise TypeError(
+                f"master_chain must be an FXChain or None, got {type(master_chain).__name__}"
+            )
+        if isinstance(master_look, FXChain):
+            return None, master_look
+        return resolve_master_look(master_look), master_chain
+
     def render_preview(
         self,
         *,
@@ -6875,7 +6891,8 @@ class Session:
         out_path: str | Path | None = None,
         target_lufs: float = -10.5,
         ceiling_dbtp: float = -1.0,
-        master_look: str | None = None,
+        master_look: str | MasterLook | FXChain | None = None,
+        master_chain: FXChain | None = None,
         post_master_fx: FXChain | None = None,
     ) -> PreviewResult:
         """Render a fast windowed preview with optional pre-roll and track subsetting.
@@ -6900,7 +6917,11 @@ class Session:
             raise ValueError(
                 f"render_preview() preroll_beats must be >= 0, got {preroll}"
             )
-        resolved_look = resolve_master_look(master_look) if master else None
+        resolved_look, effective_master_chain = (
+            self._resolve_master_options(master_look, master_chain)
+            if master
+            else (None, None)
+        )
         tl_orig = self.timeline
         self._bus_order(tl_orig)
 
@@ -6952,12 +6973,21 @@ class Session:
             ).pad_or_trim(target_samples)
 
             if master:
-                preview_audio = master_bus(
-                    trimmed,
-                    target_lufs=target_lufs,
-                    ceiling_dbtp=ceiling_dbtp,
-                    look=resolved_look,
-                )
+                if effective_master_chain is not None:
+                    preview_audio = master_bus(
+                        trimmed,
+                        target_lufs=target_lufs,
+                        ceiling_dbtp=ceiling_dbtp,
+                        look=resolved_look,
+                        master_chain=effective_master_chain,
+                    )
+                else:
+                    preview_audio = master_bus(
+                        trimmed,
+                        target_lufs=target_lufs,
+                        ceiling_dbtp=ceiling_dbtp,
+                        look=resolved_look,
+                    )
                 effective_post = (
                     post_master_fx
                     if post_master_fx is not None
@@ -7187,12 +7217,9 @@ class Session:
                     )
 
         # Validate master_look/master_chain and bus DAG before mutating out_dir
-        if isinstance(master_look, FXChain):
-            resolved_look: MasterLook | None = None
-            effective_master_chain: FXChain | None = master_look
-        else:
-            resolved_look = resolve_master_look(master_look)
-            effective_master_chain = master_chain
+        resolved_look, effective_master_chain = self._resolve_master_options(
+            master_look, master_chain
+        )
         tl = self.timeline
         mod_entries = self._collect_modulation_entries(
             tl, post_master_fx=effective_post

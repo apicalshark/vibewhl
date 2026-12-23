@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import inspect
 import math
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import numpy as np
 
+from vibewhl.core._chain_protocol import StageChainMixin
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent
 from vibewhl.core.validation import ValidationIssue
 from vibewhl.theory.harmony import CHORD_INTERVALS, Key
@@ -1048,26 +1049,32 @@ class MidiFXStage:
         return self.process(notes, cc_events, pitch_bends, seed=seed)
 
 
-class MidiFXChain:
+_MIDI_FX_STAGE_METHODS: frozenset[str] = frozenset(
+    {
+        "arpeggiator",
+        "chord_generator",
+        "scale_quantizer",
+        "velocity_processor",
+        "note_length",
+        "random_probability",
+        "humanizer",
+        "note_chop",
+        "note_flam",
+    }
+)
+
+
+class MidiFXChain(StageChainMixin[MidiFXStage]):
     """Fluent, ordered MIDI FX chain operating non-destructively on MIDI event streams."""
 
     def __init__(self, *, seed: int = 0) -> None:
         self._stages: list[MidiFXStage] = []
         self.seed: int = int(seed)
 
-    @property
-    def stages(self) -> list[MidiFXStage]:
-        """Public list of ``MidiFXStage`` slots (mutable ``enabled``/``seed``/``params``)."""
-        return self._stages
-
-    def __len__(self) -> int:
-        return len(self._stages)
-
-    def __getitem__(self, index: int | slice) -> Any:
-        return self._stages[index]
-
-    def __iter__(self) -> Iterator[MidiFXStage]:
-        return iter(self._stages)
+    @classmethod
+    def stage_method_names(cls) -> frozenset[str]:
+        """Return the read-only allowlist of built-in MIDI FX stage method names."""
+        return _MIDI_FX_STAGE_METHODS
 
     def _resolve_stage_index(self, stage: int | str | MidiFXStage) -> int:
         if isinstance(stage, MidiFXStage):
@@ -1093,26 +1100,51 @@ class MidiFXChain:
         avail = ", ".join(f"{i}:{st.name}" for i, st in enumerate(self._stages))
         raise KeyError(f"MidiFXChain has no stage named '{stage}'. Available: {avail}")
 
-    def get_stage(self, stage: int | str | MidiFXStage) -> MidiFXStage:
-        return self._stages[self._resolve_stage_index(stage)]
-
-    def set_enabled(self, stage: int | str | MidiFXStage, enabled: bool) -> MidiFXChain:
-        self.get_stage(stage).enabled = bool(enabled)
-        return self
-
-    def bypass(self, stage: int | str | MidiFXStage, bypassed: bool = True) -> MidiFXChain:
-        """Bypass (disable) or re-enable a stage by index, name, or reference."""
-        self.get_stage(stage).enabled = not bool(bypassed)
-        return self
-
-    def set_stage_param(
+    def _coerce_stage(
         self,
-        stage: int | str | MidiFXStage,
-        param: str,
-        value: Any,
-    ) -> MidiFXChain:
-        self.get_stage(stage).set_param(param, value)
-        return self
+        stage: Any,
+        *,
+        enabled: bool | None = None,
+        seed: int | None = _UNSET,
+        name: str | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> MidiFXStage:
+        """Coerce a MidiFXStage, single-stage MidiFXChain, or callable into a MidiFXStage."""
+
+        def _apply_overrides(slot: MidiFXStage) -> MidiFXStage:
+            if enabled is not None:
+                slot.enabled = bool(enabled)
+            if seed is not _UNSET:
+                slot.set_seed(seed)
+            if name is not None:
+                slot.name = str(name)
+            if params:
+                for key, value in params.items():
+                    slot.set_param(key, value)
+            return slot
+
+        if isinstance(stage, MidiFXStage):
+            return _apply_overrides(stage)
+        if isinstance(stage, MidiFXChain):
+            if len(stage._stages) != 1:
+                raise ValueError(
+                    f"Expected a single-stage MidiFXChain, got {len(stage._stages)} stages"
+                )
+            return _apply_overrides(stage._stages[0])
+        if callable(stage):
+            tmp = MidiFXChain()
+            tmp.add_stage(
+                stage,
+                enabled=True if enabled is None else bool(enabled),
+                name=name,
+                seed=None if seed is _UNSET else seed,
+                params=params,
+            )
+            return tmp._stages[0]
+        raise TypeError(
+            f"Expected MidiFXStage, single-stage MidiFXChain, or callable; "
+            f"got {type(stage).__name__}"
+        )
 
     def set_stage(
         self,
@@ -1132,39 +1164,41 @@ class MidiFXChain:
                 slot.set_param(key, value)
         return self
 
-    set_stage_enabled = set_enabled
+    set_stage_enabled = StageChainMixin.set_enabled
     configure_stage = set_stage
-
-    def reorder(self, stage: int | str | MidiFXStage, to_index: int) -> MidiFXChain:
-        """Move an existing stage to ``to_index``."""
-        src_idx = self._resolve_stage_index(stage)
-        dst_idx = int(to_index)
-        if dst_idx < 0:
-            dst_idx += len(self._stages)
-        if not (0 <= dst_idx < len(self._stages)):
-            raise IndexError(
-                f"MidiFXChain target index {to_index} out of range (len={len(self._stages)})"
-            )
-        slot = self._stages.pop(src_idx)
-        self._stages.insert(dst_idx, slot)
-        return self
-
-    move_stage = reorder
 
     def remove_stage(self, stage: int | str | MidiFXStage) -> MidiFXChain:
         idx = self._resolve_stage_index(stage)
         self._stages.pop(idx)
         return self
 
+    def replace_stage(
+        self,
+        stage: int | str | MidiFXStage,
+        new_stage: Any,
+        *,
+        enabled: bool | None = None,
+        seed: int | None = _UNSET,
+        name: str | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> MidiFXStage:
+        """Replace an existing stage in place and return the replacement MidiFXStage."""
+        idx = self._resolve_stage_index(stage)
+        replacement = self._coerce_stage(
+            new_stage,
+            enabled=enabled,
+            seed=seed,
+            name=name,
+            params=params,
+        )
+        self._stages[idx] = replacement
+        return replacement
+
     def insert_stage(self, index: int, stage: MidiFXStage) -> MidiFXChain:
         if not isinstance(stage, MidiFXStage):
             raise TypeError(f"insert_stage() requires a MidiFXStage, got {type(stage).__name__}")
         self._stages.insert(int(index), stage)
         return self
-
-    def inspect(self) -> list[dict[str, Any]]:
-        """Return a structured list of stage metadata dictionaries."""
-        return [{"index": i, **st.inspect()} for i, st in enumerate(self._stages)]
 
     def validate(self, *, location: str = "midi_fx") -> list[ValidationIssue]:
         """Preflight-validate all stages in this MIDI FX chain without running DSP."""
@@ -1186,7 +1220,6 @@ class MidiFXChain:
                 continue
             issues.extend(stage.validate(location=f"{location}.stages[{idx}]({stage.name})"))
         return issues
-
     def add_stage(
         self,
         fn: Callable[..., Any],

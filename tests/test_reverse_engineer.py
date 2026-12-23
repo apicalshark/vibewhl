@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pytest
 from scipy import optimize, signal, sparse
@@ -224,3 +226,58 @@ def test_reverse_engineer_mix_improves_loss_and_prunes() -> None:
     sm_mix = res.mix_metrics["sm_db"]
     assert abs(sm_mix - sm_tgt) < 4.0
     assert np.all(np.isfinite(res.mix.data))
+
+
+def test_reverse_engineer_result_to_dict_and_to_json() -> None:
+    stem_a = _tone(110.0, dur_s=0.3, width=0.0)
+    stem_b = _tone(660.0, dur_s=0.3, width=0.4)
+    target = AudioBuffer(np.clip(stem_a.data * 0.5 + stem_b.data * 1.2, -1.0, 1.0).astype(np.float32))
+
+    res = reverse_engineer_mix({"bass": stem_a, "lead": stem_b}, target, fft_sizes=(512, 1024))
+    data = res.to_dict()
+
+    assert isinstance(data["nodes"], list)
+    assert len(data["nodes"]) == len(res.nodes)
+    assert data["total_node_count"] == len(res.nodes)
+    assert data["active_node_count"] == sum(1 for n in res.nodes if n.active)
+    assert set(data["base_loss"]) == {"total", "l_lr", "l_m", "l_s"}
+    assert set(data["full_loss"]) == {"total", "l_lr", "l_m", "l_s"}
+    assert set(data["pruned_loss"]) == {"total", "l_lr", "l_m", "l_s"}
+    assert isinstance(data["pruning_ratio"], float)
+    assert "sm_db" in data["target_metrics"]
+    assert "sm_db" in data["mix_metrics"]
+    assert data["mix_num_samples"] == res.mix.num_samples
+    assert data["mix_sample_rate"] == res.mix.sample_rate
+    assert data["mix_duration_seconds"] == pytest.approx(res.mix.duration_seconds, abs=1e-5)
+    assert "mix" not in data
+
+    raw_json = res.to_json(indent=2)
+    parsed = json.loads(raw_json)
+    assert parsed == data
+
+    # Non-finite float sanitization produces valid JSON with allow_nan=False
+    dirty = re_mod.ReverseEngineerResult(
+        nodes=[
+            re_mod.ProcessorNode(
+                track="bass",
+                proc_type="gain",
+                params={"gain_db": float("nan"), "inf_hi": float("inf"), "inf_lo": float("-inf")},
+                wet=1.0,
+                active=True,
+            )
+        ],
+        mix=AudioBuffer.silence(480),
+        base_loss={"total": float("nan"), "l_lr": 0.1, "l_m": 0.1, "l_s": 0.1},
+        full_loss={"total": float("inf"), "l_lr": 0.1, "l_m": 0.1, "l_s": 0.1},
+        pruned_loss={"total": float("-inf"), "l_lr": 0.1, "l_m": 0.1, "l_s": 0.1},
+        pruning_ratio=0.5,
+        target_metrics={"sm_db": -6.0},
+        mix_metrics={"sm_db": -5.5},
+    )
+    dirty_parsed = json.loads(dirty.to_json())
+    assert dirty_parsed["nodes"][0]["params"]["gain_db"] is None
+    assert dirty_parsed["nodes"][0]["params"]["inf_hi"] == 1e9
+    assert dirty_parsed["nodes"][0]["params"]["inf_lo"] == -120.0
+    assert dirty_parsed["base_loss"]["total"] is None
+    assert dirty_parsed["full_loss"]["total"] == 1e9
+    assert dirty_parsed["pruned_loss"]["total"] == -120.0
