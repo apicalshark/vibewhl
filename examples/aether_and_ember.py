@@ -34,9 +34,7 @@ from vibewhl import (
     sustain_pedal_events,
     voice_lead,
 )
-from vibewhl.assets import ensure_soundfont
 from vibewhl.core.buffer import AudioBuffer
-from vibewhl.instruments.soundfont import SoundFont
 
 BPM = 152.0 * 1.052  # eighth-note BPM (~159.9)
 BEATS_PER_BAR = 6
@@ -728,7 +726,7 @@ def main() -> None:
         v_mid = voicings_mid[bar]
 
         # Concert Harp: delicate arpeggios in Acts I, II, IIIa (soft), V
-        if bar in range(0, 38) or bar in range(64, 74):
+        if bar in range(38) or bar in range(64, 74):
             h_vel = 52 if bar < 16 else (68 if bar < 32 else (46 if bar < 38 else max(36, 52 - (bar - 64) * 2)))
             harp_tones = [bass_m + 12, v_low[0], v_low[1], v_mid[0], v_mid[1], v_mid[2]]
             if bar % 2 == 0:
