@@ -7884,6 +7884,8 @@ class Session:
         needed_tracks: set[str],
         needed_buses: set[str],
         post_master_fx: FXChain | None = None,
+        pre_eval_mod_curves: Mapping[str, np.ndarray] | None = None,
+        dynamic_mod_names: set[str] | None = None,
     ) -> ModulationRoute | None:
         """Return a windowed copy of ``route`` if its target is active, else ``None``."""
         if not route.enabled:
@@ -7925,11 +7927,40 @@ class Session:
                 )
             return replace(route, trigger=trig, sample_range=new_sample_range)
 
-        if isinstance(src, MacroKnob):
+        if isinstance(src, (MacroKnob, ADSRModulator)):
             return replace(route, sample_range=new_sample_range)
 
         if isinstance(src, (int, float, np.integer, np.floating)):
             return replace(route, sample_range=new_sample_range)
+
+        # Check if source references a registered Session modulator (by object or name).
+        reg_mod_name: str | None = None
+        if isinstance(src, str) and src in self.modulators:
+            reg_mod_name = src
+        else:
+            for mname, mobj in self.modulators.items():
+                if src is mobj:
+                    reg_mod_name = mname
+                    break
+
+        if reg_mod_name is not None:
+            if dynamic_mod_names is not None and reg_mod_name in dynamic_mod_names:
+                return replace(route, sample_range=new_sample_range)
+            if pre_eval_mod_curves is not None and reg_mod_name in pre_eval_mod_curves:
+                src_obj = self.modulators[reg_mod_name]
+                effective_mode = route.mode
+                if effective_mode is None:
+                    effective_mode = (
+                        "replace"
+                        if isinstance(src_obj, (AutomationLane, MacroKnob))
+                        else "add"
+                    )
+                return replace(
+                    route,
+                    source=pre_eval_mod_curves[reg_mod_name].copy(),
+                    mode=effective_mode,
+                    sample_range=new_sample_range,
+                )
 
         # Preserve exact phase/values across the active window by evaluating on tl_orig
         # and slicing [render_start_sample : req_end_sample]. Resolve mode before replacing
@@ -7972,6 +8003,113 @@ class Session:
             sample_range=new_sample_range,
         )
 
+    def _pre_evaluate_static_modulators(
+        self,
+        *,
+        tl_orig: Timeline,
+        render_start_sample: int,
+        req_end_sample: int,
+        needed_tracks: set[str],
+        needed_buses: set[str],
+        post_master_fx: FXChain | None = None,
+    ) -> tuple[dict[str, np.ndarray], set[str]]:
+        """Pre-evaluate timeline-only registered modulators on ``tl_orig`` and slice to the window.
+
+        Returns ``(pre_eval_mod_curves, dynamic_mod_names)`` where dynamic modulators
+        (``EnvelopeFollower``, ``ADSRModulator``, ``MacroKnob``, and any downstream
+        modulators driven by them) are deferred to live evaluation in ``win_session``.
+        """
+        if not self.modulators:
+            return {}, set()
+
+        mod_id_to_name = {id(m): nm for nm, m in self.modulators.items()}
+
+        def _mod_name(ref: Any) -> str | None:
+            if isinstance(ref, str) and ref in self.modulators:
+                return ref
+            return mod_id_to_name.get(id(ref))
+
+        dynamic_mods: set[str] = {
+            nm
+            for nm, m in self.modulators.items()
+            if isinstance(m, (EnvelopeFollower, ADSRModulator, MacroKnob))
+        }
+
+        all_mod_routes: list[ModulatorRoute] = []
+        raw_sources: list[tuple[str | None, str | None, ModulationRoute]] = [
+            (None, None, r) for r in self.modulations
+        ]
+        for tname in needed_tracks:
+            for r in self.tracks[tname].modulations:
+                raw_sources.append(("track", tname, r))
+        for bname in needed_buses:
+            for r in self.buses[bname].modulations:
+                raw_sources.append(("bus", bname, r))
+
+        for ctx_kind, ctx_owner, route in raw_sources:
+            if not route.enabled or route.source is None:
+                continue
+            try:
+                okind, owner, _, extra = self._resolve_target(
+                    route.target,
+                    default_owner_kind=ctx_kind,
+                    default_owner=ctx_owner,
+                    post_master_fx=post_master_fx,
+                )
+            except ValueError:
+                continue
+            if okind != "mod":
+                continue
+            all_mod_routes.append(
+                ModulatorRoute(
+                    source=route.source,
+                    target=owner,
+                    param=str(extra),
+                    depth=float(route.depth),
+                    base=route.base,
+                    mode=route.mode,
+                    enabled=route.enabled,
+                    min_value=route.min_value,
+                    max_value=route.max_value,
+                    target_key=route.target,
+                )
+            )
+            if isinstance(route.source, (EnvelopeFollower, ADSRModulator, MacroKnob)):
+                dynamic_mods.add(owner)
+
+        # Propagate dynamic status downstream through mod-to-mod routes.
+        changed = True
+        while changed:
+            changed = False
+            for mr in all_mod_routes:
+                src_name = _mod_name(mr.source)
+                if src_name in dynamic_mods and mr.target not in dynamic_mods:
+                    dynamic_mods.add(mr.target)
+                    changed = True
+
+        static_registry = {
+            nm: m for nm, m in self.modulators.items() if nm not in dynamic_mods
+        }
+        if not static_registry:
+            return {}, dynamic_mods
+
+        static_routes = [
+            mr for mr in all_mod_routes if mr.target in static_registry
+        ]
+        full_curves = evaluate_modulation_graph(
+            static_registry,
+            static_routes,
+            tl_orig,
+            req_end_sample,
+        )
+        sliced_curves: dict[str, np.ndarray] = {}
+        for nm, arr in full_curves.items():
+            ctrl_arr = np.asarray(arr, dtype=np.float32).reshape(-1)
+            if ctrl_arr.size < req_end_sample:
+                ctrl_arr = np.pad(ctrl_arr, (0, req_end_sample - ctrl_arr.size))
+            sliced_curves[nm] = ctrl_arr[render_start_sample:req_end_sample].copy()
+        return sliced_curves, dynamic_mods
+
     def _build_preview_session(
         self,
         *,
@@ -7992,6 +8130,15 @@ class Session:
         )
         win_beats = render_end_beat - render_start_beat
         win_bars = win_beats / float(self.beats_per_bar)
+
+        pre_eval_mod_curves, dynamic_mod_names = self._pre_evaluate_static_modulators(
+            tl_orig=tl_orig,
+            render_start_sample=render_start_sample,
+            req_end_sample=req_end_sample,
+            needed_tracks=needed_tracks,
+            needed_buses=needed_buses,
+            post_master_fx=post_master_fx,
+        )
 
         # Build a temporary Playlist with merged clips for needed_tracks (plus universal
         # AutomationClips from all tracks), propagating Track.follow_chords and keeping
@@ -8023,7 +8170,7 @@ class Session:
                         selected_clips.append(clip)
                     elif self._legacy_clip_category(tname, clip.target) is None:
                         # Universal AutomationClip hosted on another track may target
-                        # an active track/bus.
+                        # an active track/bus/master/post_master/modulator.
                         try:
                             okind, owner, _, _ = self._resolve_target(
                                 clip.target,
@@ -8036,7 +8183,7 @@ class Session:
                         if (
                             (okind == "track" and owner in needed_tracks)
                             or (okind == "bus" and owner in needed_buses)
-                            or okind in ("master", "post_master")
+                            or okind in ("master", "post_master", "mod")
                         ):
                             selected_clips.append(clip)
                 elif tname in needed_tracks and not track.is_frozen:
@@ -8122,6 +8269,8 @@ class Session:
                     needed_tracks=needed_tracks,
                     needed_buses=needed_buses,
                     post_master_fx=post_master_fx,
+                    pre_eval_mod_curves=pre_eval_mod_curves,
+                    dynamic_mod_names=dynamic_mod_names,
                 )
                 if wr is not None:
                     t_mods.append(wr)
@@ -8138,12 +8287,16 @@ class Session:
                 win_clips = [c for c in win_clips if isinstance(c, AutomationClip)]
                 sliced_pl.clips_by_track[tname] = win_clips
 
-            win_track = Track(
-                name=t.name,
+            # Clone via dataclasses.replace() so non-windowed fields (e.g. trim_db,
+            # fader_db, midi_fx, phase_invert, tuning) are preserved. Pass gain_db=None so
+            # replace() does not read the deprecated Track.gain_db property into the
+            # gain_db InitVar. Because Track._playlist has init=False, the clone starts
+            # detached (_playlist=None) and assigning clips never mutates self.playlist.
+            win_track = replace(
+                t,
+                gain_db=None,
                 audio=sliced_audio,
                 trim_db=0.0 if frozen_with_fx else float(t.trim_db),
-                pan=t.pan,
-                width=t.width,
                 phase_invert=False if frozen_with_fx else t.phase_invert,
                 offset_samples=new_offset,
                 fx=None if frozen_with_fx else t.fx,
@@ -8164,8 +8317,6 @@ class Session:
                 instrument=None if (frozen_hit or sliced_freeze_state is not None) else t.instrument,
                 clips=win_clips,
                 follow_chords=False,
-                fader_db=t.fader_db,
-                tuning=t.tuning,
             )
             win_track.freeze_state = sliced_freeze_state
             win_tracks[tname] = win_track
@@ -8186,6 +8337,8 @@ class Session:
                     needed_tracks=needed_tracks,
                     needed_buses=needed_buses,
                     post_master_fx=post_master_fx,
+                    pre_eval_mod_curves=pre_eval_mod_curves,
+                    dynamic_mod_names=dynamic_mod_names,
                 )
                 if wr is not None:
                     b_mods.append(wr)
@@ -8200,13 +8353,9 @@ class Session:
                 if b.output_bus in needed_buses or b.output_bus in (None, "master")
                 else None
             )
-            win_buses[bname] = Bus(
-                name=b.name,
-                fx=b.fx,
-                trim_db=b.trim_db,
-                fader_db=b.fader_db,
-                pan=b.pan,
-                width=b.width,
+            win_buses[bname] = replace(
+                b,
+                gain_db=None,
                 sends=filtered_b_sends,
                 volume_automation=self._slice_automation_lane(
                     b.volume_automation, render_start_beat, render_end_beat, tl_orig
@@ -8217,8 +8366,8 @@ class Session:
                 width_automation=self._slice_automation_lane(
                     b.width_automation, render_start_beat, render_end_beat, tl_orig
                 ),
-                is_aux=b.is_aux,
                 mute=False,
+                solo=False if clear_solo else b.solo,
                 output_bus=out_bus,
                 modulations=b_mods,
             )
@@ -8236,6 +8385,8 @@ class Session:
                 needed_tracks=needed_tracks,
                 needed_buses=needed_buses,
                 post_master_fx=post_master_fx,
+                pre_eval_mod_curves=pre_eval_mod_curves,
+                dynamic_mod_names=dynamic_mod_names,
             )
             if wr is not None:
                 win_session_mods.append(wr)
@@ -8298,22 +8449,19 @@ class Session:
         effective_post = (
             post_master_fx if post_master_fx is not None else self.post_master_fx
         )
-        win_session = Session(
+        win_session = replace(
+            self,
+            tuning_system=None,
             bpm=win_bpm,
             bars=win_bars,
-            beats_per_bar=self.beats_per_bar,
-            meter_map=win_meter_map,
-            tuning=self.tuning,
-            title=self.title,
             tempo_points=win_tempo_points,
+            meter_map=win_meter_map,
             tracks=win_tracks,
             buses=win_buses,
             vca_groups=win_vcas,
             sidechains=win_sidechains,
-            master_fx=self.master_fx,
-            master_gain_db=self.master_gain_db,
-            master_width=self.master_width,
             modulations=win_session_mods,
+            modulators=dict(self.modulators),
             post_master_fx=effective_post,
             playlist=sliced_pl,
         )
@@ -8430,8 +8578,9 @@ class Session:
         effective_post = (
             post_master_fx if post_master_fx is not None else self.post_master_fx
         )
-        if master:
-            self._resolve_master_options(master_look, master_chain)
+        resolved_look, effective_master_chain = self._resolve_master_options(
+            master_look, master_chain
+        )
         tl_orig = self.timeline
         self._bus_order(tl_orig)
 
@@ -8478,12 +8627,12 @@ class Session:
                 window_total_samples,
                 bus_order=win_bus_order,
                 mod_entries=win_mod_entries,
-                post_master_fx=effective_post,
-                out_curves=captured_curves,
                 audible_tracks=audible_tracks,
                 needed_tracks=needed_tracks,
                 audible_buses=audible_buses,
                 needed_buses=needed_buses,
+                post_master_fx=effective_post,
+                out_curves=captured_curves,
             )
             trimmed = AudioBuffer(
                 mix_raw.data[
@@ -8491,73 +8640,71 @@ class Session:
                 ].copy()
             ).pad_or_trim(target_samples)
 
-            if master:
-                param_curves: dict[tuple[Any, ...], np.ndarray] = captured_curves.get(
-                    "param", {}
-                )
-                fx_curves: dict[tuple[str, str, int], dict[str, np.ndarray]] = (
-                    captured_curves.get("fx", {})
-                )
-                width_curve = self._slice_preview_curve(
-                    param_curves.get(("master", "master", "width", None)),
-                    preroll_samples,
-                    target_samples,
-                )
-                gain_db_curve = self._slice_preview_curve(
-                    param_curves.get(("master", "master", "gain_db", None)),
-                    preroll_samples,
-                    target_samples,
-                )
-                raw_post_curves = self._fx_curves_for(
-                    fx_curves, "post_master", "post_master"
-                )
-                post_fx_curves: dict[int, dict[str, np.ndarray]] | None = None
-                if raw_post_curves:
-                    post_fx_curves = {
-                        stage_idx: {
-                            pname: sliced
-                            for pname, pcurve in stage_map.items()
-                            if (
-                                sliced := self._slice_preview_curve(
-                                    pcurve, preroll_samples, target_samples
-                                )
+            param_curves: dict[tuple[Any, ...], np.ndarray] = captured_curves.get(
+                "param", {}
+            )
+            fx_curves: dict[tuple[str, str, int], dict[str, np.ndarray]] = (
+                captured_curves.get("fx", {})
+            )
+            width_curve = self._slice_preview_curve(
+                param_curves.get(("master", "master", "width", None)),
+                preroll_samples,
+                target_samples,
+            )
+            gain_db_curve = self._slice_preview_curve(
+                param_curves.get(("master", "master", "gain_db", None)),
+                preroll_samples,
+                target_samples,
+            )
+            raw_post_curves = self._fx_curves_for(
+                fx_curves, "post_master", "post_master"
+            )
+            post_fx_curves: dict[int, dict[str, np.ndarray]] | None = None
+            if raw_post_curves:
+                post_fx_curves = {
+                    stage_idx: {
+                        pname: sliced
+                        for pname, pcurve in stage_map.items()
+                        if (
+                            sliced := self._slice_preview_curve(
+                                pcurve, preroll_samples, target_samples
                             )
-                            is not None
-                        }
-                        for stage_idx, stage_map in raw_post_curves.items()
+                        )
+                        is not None
                     }
-                tl_post: Timeline | None = None
-                if effective_post is not None:
-                    post_bpm, post_tp = self._rebase_tempo_points(
-                        req_start_beat, req_end_beat
-                    )
-                    tl_post = Timeline(
-                        bpm=post_bpm,
-                        beats_per_bar=self.beats_per_bar,
-                        tempo_points=post_tp,
-                    )
-                pipeline = MasterPipeline(
-                    target_lufs=target_lufs,
-                    ceiling_dbtp=ceiling_dbtp,
-                    master_look=master_look,
-                    master_chain=master_chain,
-                    master_width=self.master_width,
-                    master_gain_db=self.master_gain_db,
-                    post_master_fx=effective_post,
+                    for stage_idx, stage_map in raw_post_curves.items()
+                }
+            tl_post: Timeline | None = None
+            if effective_post is not None:
+                post_bpm, post_tp = self._rebase_tempo_points(
+                    req_start_beat, req_end_beat
                 )
-                custom_master_bus = (
-                    master_bus if master_bus is not _DEFAULT_MASTER_BUS else None
+                tl_post = Timeline(
+                    bpm=post_bpm,
+                    beats_per_bar=self.beats_per_bar,
+                    tempo_points=post_tp,
                 )
-                preview_audio = pipeline.process(
-                    trimmed,
-                    width_curve=width_curve,
-                    gain_db_curve=gain_db_curve,
-                    post_fx_curves=post_fx_curves,
-                    timeline=tl_post,
-                    master_bus_fn=custom_master_bus,
-                )
-            else:
-                preview_audio = trimmed
+            pipeline = MasterPipeline(
+                target_lufs=target_lufs,
+                ceiling_dbtp=ceiling_dbtp,
+                master_look=resolved_look,
+                master_chain=effective_master_chain,
+                master_width=self.master_width,
+                master_gain_db=self.master_gain_db,
+                post_master_fx=effective_post,
+                bypass_mastering=not master,
+            )
+            custom_master_bus = (
+                master_bus if master_bus is not _DEFAULT_MASTER_BUS else None
+            )
+            preview_audio = pipeline.process(
+                trimmed,
+                width_curve=width_curve,
+                gain_db_curve=gain_db_curve,
+                post_fx_curves=post_fx_curves,
+                timeline=tl_post,
+                master_bus_fn=custom_master_bus,
+            )
 
         final_out_path: Path | None = None
         if out_path is not None:
