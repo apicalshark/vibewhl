@@ -115,32 +115,16 @@ def _polyblamp(t: np.ndarray, dt: np.ndarray) -> np.ndarray:
     return out
 
 
-def _osc_wave(
-    phase: np.ndarray,
+def _osc_wave_raw(
+    phase_f: np.ndarray,
     wave_type: int,
-    dt: np.ndarray | float | None = None,
+    dt_clamped: np.ndarray,
 ) -> np.ndarray:
-    """Evaluate DrumSynth overtone waveform (0=sine, 1=|sin|*sin, 2=tri, 3=saw, 4=square)."""
-    if wave_type == 0:
-        return np.sin(phase)
+    """Evaluate 1x DrumSynth overtone waveform (1=|sin|*sin, 2=tri, 3=saw, 4=square)."""
     if wave_type == 1:
-        s = np.sin(phase)
+        s = np.sin(phase_f)
         return np.abs(s) * s
-    phase_f = np.asarray(phase, dtype=np.float64)
-    if phase_f.size == 0:
-        return np.empty_like(phase_f, dtype=np.float64)
     frac = (phase_f / (2.0 * np.pi)) % 1.0
-    if dt is None:
-        if phase_f.size >= 2:
-            dphi = np.empty_like(phase_f, dtype=np.float64)
-            dphi[1:] = np.diff(phase_f)
-            dphi[0] = dphi[1]
-            dt_arr = np.abs(dphi) / (2.0 * np.pi)
-        else:
-            dt_arr = np.full_like(phase_f, 1e-9, dtype=np.float64)
-    else:
-        dt_arr = np.broadcast_to(np.asarray(dt, dtype=np.float64), phase_f.shape)
-    dt_clamped = np.clip(np.abs(dt_arr), 1e-9, 0.49)
     if wave_type == 2:
         tri = 1.0 - 4.0 * np.abs(frac - 0.5)
         frac_half = (frac + 0.5) % 1.0
@@ -155,6 +139,67 @@ def _osc_wave(
         + _polyblep(frac, dt_clamped)
         - _polyblep(frac_half, dt_clamped)
     )
+
+
+def _osc_wave(
+    phase: np.ndarray,
+    wave_type: int,
+    dt: np.ndarray | float | None = None,
+) -> np.ndarray:
+    """Evaluate DrumSynth overtone waveform (0=sine, 1=|sin|*sin, 2=tri, 3=saw, 4=square).
+
+    Non-sine waveforms run at 4x oversampling with `soxr` HQ decimation so
+    aliasing stays well below -50 dBc across high overtone frequencies.
+    """
+    if wave_type == 0:
+        return np.sin(phase)
+    phase_f = np.asarray(phase, dtype=np.float64)
+    if phase_f.size == 0:
+        return np.empty_like(phase_f, dtype=np.float64)
+    if dt is None:
+        if phase_f.size >= 2:
+            dphi = np.empty_like(phase_f, dtype=np.float64)
+            dphi[1:] = np.diff(phase_f)
+            dphi[0] = dphi[1]
+            dt_arr = np.abs(dphi) / (2.0 * np.pi)
+        else:
+            dt_arr = np.full_like(phase_f, 1e-9, dtype=np.float64)
+    else:
+        dt_arr = np.broadcast_to(np.asarray(dt, dtype=np.float64), phase_f.shape)
+    if phase_f.size == 1:
+        dt_clamped = np.clip(np.abs(dt_arr), 1e-9, 0.49)
+        return _osc_wave_raw(phase_f, wave_type, dt_clamped)
+
+    os_factor = 4
+    pad = 64
+    n = phase_f.size
+    n_pad = n + 2 * pad
+
+    # Linearly extrapolate phase by `pad` samples at start and `pad + 1` at end so
+    # all `n_pad * os_factor` sub-samples interpolate cleanly without end clamping.
+    d0 = phase_f[1] - phase_f[0]
+    d1 = phase_f[-1] - phase_f[-2]
+    pre = phase_f[0] + d0 * np.arange(-pad, 0, dtype=np.float64)
+    post = phase_f[-1] + d1 * np.arange(1, pad + 2, dtype=np.float64)
+    phase_ext = np.concatenate((pre, phase_f, post))
+    dt_ext = np.pad(dt_arr, (pad, pad + 1), mode="edge")
+
+    x_1x = np.arange(n_pad + 1, dtype=np.float64)
+    x_os = np.arange(n_pad * os_factor, dtype=np.float64) / os_factor
+    phase_os = np.interp(x_os, x_1x, phase_ext)
+    dt_os = np.interp(x_os, x_1x, dt_ext) / os_factor
+    dt_os_clamped = np.clip(np.abs(dt_os), 1e-9, 0.49)
+
+    y_os = _osc_wave_raw(phase_os, wave_type, dt_os_clamped)
+    down = soxr.resample(
+        np.ascontiguousarray(y_os),
+        SAMPLE_RATE * os_factor,
+        SAMPLE_RATE,
+        quality="HQ",
+    ).astype(np.float64, copy=False)
+    if down.size < pad + n:
+        down = np.pad(down, (0, pad + n - down.size))
+    return down[pad : pad + n]
 
 
 def _pan_gains(pan: float) -> tuple[float, float]:
