@@ -40,6 +40,10 @@ if TYPE_CHECKING:
         ExportMetadata,
         read_audio_metadata,
     )
+    from vibewhl.core.freeze import (
+        FreezeMode,
+        TrackFreezeState,
+    )
     from vibewhl.core.interchange import (
         InterchangeIssue,
         InterchangeReport,
@@ -146,6 +150,8 @@ _LAZY_IMPORTS: dict[str, str] = {
     'ExportFormat': 'vibewhl.core.export',
     'ExportMetadata': 'vibewhl.core.export',
     'read_audio_metadata': 'vibewhl.core.export',
+    'FreezeMode': 'vibewhl.core.freeze',
+    'TrackFreezeState': 'vibewhl.core.freeze',
     'InterchangeIssue': 'vibewhl.core.interchange',
     'InterchangeReport': 'vibewhl.core.interchange',
     'VALID_DENOMINATORS': 'vibewhl.core.meter',
@@ -231,6 +237,7 @@ __all__ = [
     'ExportConfig',
     'ExportFormat',
     'ExportMetadata',
+    'FreezeMode',
     'InstrumentRegistry',
     'InterchangeIssue',
     'InterchangeReport',
@@ -268,6 +275,7 @@ __all__ = [
     'StepModulator',
     'Timeline',
     'Track',
+    'TrackFreezeState',
     'analyze_joint_stereo_sms',
     'analyze_multires_sms',
     'analyze_sms',
