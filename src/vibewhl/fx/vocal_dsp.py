@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Literal
 
 import numpy as np
@@ -775,4 +776,462 @@ def formant_shift(
         wet_channels.append(recon[:n])
 
     wet = np.vstack(wet_channels)
+    return _soft_ceiling(dry * (1.0 - m) + wet * m)
+
+
+def _diatonic_step_shift(
+    midi_val: float,
+    scale_steps: int,
+    root_pc: int,
+    scale_intervals: tuple[int, ...],
+) -> float:
+    """Compute semitone shift for ``scale_steps`` diatonic degrees from ``midi_val``."""
+    n_deg = len(scale_intervals)
+    # Find nearest scale degree
+    best_idx = 0
+    best_oct = round(midi_val / 12.0)
+    best_dist = 1e9
+    center_oct = math.floor(midi_val / 12.0)
+    for oct_i in range(center_oct - 1, center_oct + 2):
+        for deg_i, iv in enumerate(scale_intervals):
+            cand = oct_i * 12 + root_pc + iv
+            d = abs(cand - midi_val)
+            if d < best_dist:
+                best_dist = d
+                best_idx = deg_i
+                best_oct = oct_i
+    total_deg = best_idx + int(scale_steps)
+    target_oct = best_oct + (total_deg // n_deg)
+    target_deg = total_deg % n_deg
+    target_midi = float(target_oct * 12 + root_pc + scale_intervals[target_deg])
+    return float(np.clip(target_midi - midi_val, -24.0, 24.0))
+
+
+def _synthesize_harmonizer_voice(
+    stft_mat: np.ndarray,
+    mags: np.ndarray,
+    env_smooth: np.ndarray,
+    inst_omega_all: np.ndarray,
+    zp_sign: np.ndarray,
+    bin_indices: np.ndarray,
+    shift_ratios: np.ndarray,
+    voiced: np.ndarray,
+    *,
+    formant_shift_st: float,
+    n_fft: int,
+    hop_length: int,
+    n_samples: int,
+) -> np.ndarray:
+    """Synthesize one pitch-shifted + formant-shifted voice from a shared STFT/cepstral analysis."""
+    from scipy import signal
+
+    n_bins, n_frames = stft_mat.shape
+    formant_ratio = 2.0 ** (float(np.clip(formant_shift_st, -12.0, 12.0)) / 12.0)
+
+    out_stft = np.zeros_like(stft_mat)
+    prev_out_zp_phase = np.angle(stft_mat[:, 0] * zp_sign)
+    prev_was_shifted = False
+
+    for t in range(n_frames):
+        frame = stft_mat[:, t]
+        in_mag = mags[:, t]
+        in_zp_phase = np.angle(frame * zp_sign)
+        r = float(shift_ratios[t])
+        if (not bool(voiced[t])) or abs(r - 1.0) < 1e-4:
+            out_stft[:, t] = frame
+            prev_out_zp_phase = in_zp_phase.copy()
+            prev_was_shifted = False
+            continue
+        max_mag = float(np.max(in_mag))
+        if max_mag <= 1e-12:
+            prev_was_shifted = False
+            continue
+        env_log = env_smooth[:, t]
+        peak_thresh = max_mag * 1e-4
+        is_peak = np.zeros(n_bins, dtype=bool)
+        is_peak[2:-2] = (
+            (in_mag[2:-2] >= in_mag[1:-3])
+            & (in_mag[2:-2] > in_mag[3:-1])
+            & (in_mag[2:-2] >= in_mag[:-4])
+            & (in_mag[2:-2] > in_mag[4:])
+            & (in_mag[2:-2] > peak_thresh)
+        )
+        peaks = np.flatnonzero(is_peak)
+        if peaks.size == 0:
+            out_stft[:, t] = frame
+            prev_out_zp_phase = in_zp_phase.copy()
+            prev_was_shifted = False
+            continue
+
+        out_zp = np.zeros(n_bins, dtype=np.complex128)
+        next_out_zp_phase = prev_out_zp_phase.copy()
+        inst_omega = inst_omega_all[:, t]
+
+        for p_raw in peaks:
+            p = int(p_raw)
+            k_src_f = float(inst_omega[p]) * float(n_fft) / (2.0 * np.pi)
+            k_src_f = float(np.clip(k_src_f, float(p) - 0.55, float(p) + 0.55))
+            k_dst_f = k_src_f * r
+            p_dst = round(k_dst_f)
+            if p_dst < 1 or p_dst >= n_bins - 1:
+                continue
+            dst_w_p = k_dst_f * (2.0 * np.pi / float(n_fft))
+            if (not prev_was_shifted) or t == 0:
+                phi_dst = float(in_zp_phase[p])
+            else:
+                phi_dst = float(prev_out_zp_phase[p_dst]) + dst_w_p * float(hop_length)
+            phi_dst = float(np.angle(np.exp(1j * phi_dst)))
+            w_p = float(_hann_lobe(float(p) - k_src_f))
+            amp_p = float(in_mag[p]) / max(w_p, 0.25)
+
+            env_src = float(np.interp(k_src_f, bin_indices, env_log))
+            env_lookup = float(np.clip(k_dst_f / formant_ratio, 0.0, float(n_bins - 1)))
+            env_dst = float(np.interp(env_lookup, bin_indices, env_log))
+            env_gain = float(np.exp(np.clip(env_dst - env_src, -3.5, 3.5)))
+
+            lo_dst = max(1, p_dst - 6)
+            hi_dst = min(n_bins - 2, p_dst + 6)
+            dst_k = np.arange(lo_dst, hi_dst + 1, dtype=np.float64)
+            lobe = amp_p * env_gain * _hann_lobe(dst_k - k_dst_f)
+            out_zp[lo_dst : hi_dst + 1] += lobe * np.exp(1j * phi_dst)
+            next_out_zp_phase[max(1, p_dst - 2) : min(n_bins - 1, p_dst + 3)] = phi_dst
+
+        out_stft[:, t] = out_zp * zp_sign
+        prev_out_zp_phase = next_out_zp_phase
+        prev_was_shifted = True
+
+    _, recon = signal.istft(
+        out_stft,
+        fs=SAMPLE_RATE,
+        window="hann",
+        nperseg=n_fft,
+        noverlap=n_fft - hop_length,
+        input_onesided=True,
+        boundary=True,
+    )
+    if recon.size < n_samples:
+        recon = np.pad(recon, (0, n_samples - recon.size))
+    return recon[:n_samples]
+
+
+def vocal_harmonizer(
+    buf: AudioBuffer,
+    *,
+    voices: tuple[int | float, ...] | list[int | float] = (3, -3),
+    mode: Literal["diatonic", "chromatic"] = "diatonic",
+    key: str = "C",
+    scale: str = "major",
+    pans: tuple[float, ...] | list[float] | None = None,
+    gains_db: tuple[float, ...] | list[float] | None = None,
+    formant_shifts: tuple[float, ...] | list[float] | None = None,
+    humanize_ms: float = 8.0,
+    humanize_cents: float = 6.0,
+    fmin: float = 65.0,
+    fmax: float = 1000.0,
+    mix: float = 0.5,
+    seed: int = 42,
+) -> AudioBuffer:
+    """Multi-voice (1..4) diatonic/chromatic vocal harmonizer sharing a single-pass STFT/cepstral analysis.
+
+    Supports +/-24 semitone harmony shifts with per-voice pan, gain_db, formant shift,
+    and micro-timing/detune humanization, while keeping ``pitch_correct``'s +/-6 st clamp untouched.
+    """
+    from scipy import signal
+
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+
+    voice_list = [float(v) for v in voices]
+    if not (1 <= len(voice_list) <= 4):
+        raise ValueError(
+            f"vocal_harmonizer requires 1..4 voices, got {len(voice_list)}"
+        )
+    mode_norm = str(mode).strip().lower()
+    if mode_norm not in ("diatonic", "chromatic"):
+        raise ValueError(
+            f"vocal_harmonizer mode must be 'diatonic' or 'chromatic', got {mode!r}"
+        )
+
+    root_pc = pitch_class(key)
+    scale_key = scale.strip().lower()
+    if scale_key == "chromatic":
+        scale_intervals: tuple[int, ...] = tuple(range(12))
+    elif scale_key in SCALES:
+        scale_intervals = SCALES[scale_key]
+    else:
+        valid = ", ".join(sorted([*SCALES.keys(), "chromatic"]))
+        raise ValueError(f"Unknown scale '{scale}'. Valid: {valid}")
+
+    m = float(np.clip(mix, 0.0, 1.0))
+    if m <= 0.0:
+        return AudioBuffer(buf.data.copy())
+
+    n_voices = len(voice_list)
+    default_pans = (
+        [0.0]
+        if n_voices == 1
+        else list(np.linspace(-0.7, 0.7, n_voices, dtype=np.float64))
+    )
+    voice_pans = (
+        [float(np.clip(p, -1.0, 1.0)) for p in pans]
+        if pans is not None
+        else default_pans
+    )
+    voice_gains = (
+        [float(g) for g in gains_db] if gains_db is not None else [-3.0] * n_voices
+    )
+    voice_formants = (
+        [float(f) for f in formant_shifts]
+        if formant_shifts is not None
+        else [0.0] * n_voices
+    )
+    if (
+        len(voice_pans) != n_voices
+        or len(voice_gains) != n_voices
+        or len(voice_formants) != n_voices
+    ):
+        raise ValueError(
+            "pans, gains_db, and formant_shifts must match the number of voices"
+        )
+
+    n = buf.num_samples
+    n_fft = 2048
+    hop_length = 512
+    dry = buf.data.astype(np.float64)
+    mono = 0.5 * (dry[0] + dry[1])
+    if n < n_fft or float(np.sqrt(np.mean(mono**2))) <= 1e-6:
+        return AudioBuffer(buf.data.copy())
+
+    # Single-pass shared STFT + cepstral envelope + instantaneous frequency analysis
+    _, _, stft_mat = signal.stft(
+        mono,
+        fs=SAMPLE_RATE,
+        window="hann",
+        nperseg=n_fft,
+        noverlap=n_fft - hop_length,
+        boundary="zeros",
+        padded=True,
+    )
+    n_bins, n_frames = stft_mat.shape
+    bin_indices = np.arange(n_bins, dtype=np.float64)
+    omega_nom = 2.0 * np.pi * bin_indices / float(n_fft)
+    expected_adv = omega_nom * float(hop_length)
+    zp_sign = np.where((np.arange(n_bins) & 1) == 0, 1.0, -1.0)
+    mags = np.abs(stft_mat)
+    frame_peaks = np.maximum(np.max(mags, axis=0, keepdims=True), 1e-12)
+    log_mags = np.log(np.maximum(mags, frame_peaks * 1e-4))
+    lifter = _cepstral_lifter(n_fft, _DEFAULT_CEPSTRAL_ORDER)
+    env_smooth = _cepstral_envelope(log_mags, lifter, n_fft)
+
+    phases = np.angle(stft_mat)
+    inst_omega_all = np.empty_like(phases)
+    inst_omega_all[:, 0] = omega_nom
+    if n_frames > 1:
+        dphi = phases[:, 1:] - phases[:, :-1] - expected_adv[:, np.newaxis]
+        dphi = dphi - 2.0 * np.pi * np.round(dphi / (2.0 * np.pi))
+        inst_omega_all[:, 1:] = omega_nom[:, np.newaxis] + dphi / float(hop_length)
+
+    if mode_norm == "diatonic":
+        import librosa
+
+        f0, voiced_flag, _ = librosa.pyin(
+            mono.astype(np.float32),
+            fmin=float(max(30.0, fmin)),
+            fmax=float(min(SAMPLE_RATE * 0.4, fmax)),
+            sr=SAMPLE_RATE,
+            frame_length=n_fft,
+            hop_length=hop_length,
+        )
+        voiced_raw = np.asarray(voiced_flag, dtype=bool) & np.isfinite(f0) & (f0 > 0.0)
+        if f0.size != n_frames:
+            idx_src = np.linspace(0.0, max(0, f0.size - 1), n_frames)
+            f0_aligned = np.interp(
+                idx_src, np.arange(f0.size), np.nan_to_num(f0, nan=0.0)
+            )
+            voiced = (
+                np.interp(
+                    idx_src, np.arange(voiced_raw.size), voiced_raw.astype(np.float64)
+                )
+                >= 0.5
+            )
+        else:
+            f0_aligned = np.nan_to_num(f0, nan=0.0)
+            voiced = voiced_raw
+        midi_frames = np.where(
+            voiced & (f0_aligned > 0.0),
+            69.0 + 12.0 * np.log2(np.maximum(f0_aligned, 1e-6) / 440.0),
+            60.0,
+        )
+    else:
+        voiced = np.ones(n_frames, dtype=bool)
+        midi_frames = np.full(n_frames, 60.0, dtype=np.float64)
+
+    rng = np.random.default_rng(int(seed))
+    hum_ms = max(0.0, float(humanize_ms))
+    hum_cents = max(0.0, float(humanize_cents))
+    wet = np.zeros((2, n), dtype=np.float64)
+
+    for v_val, pan_v, gain_db_v, fmt_v in zip(
+        voice_list, voice_pans, voice_gains, voice_formants, strict=True
+    ):
+        detune_st = (
+            float(rng.uniform(-hum_cents, hum_cents)) / 100.0
+            if hum_cents > 0.0
+            else 0.0
+        )
+        if mode_norm == "diatonic":
+            step_int = round(v_val)
+            shifts = np.array(
+                [
+                    _diatonic_step_shift(
+                        float(midi_frames[t]), step_int, root_pc, scale_intervals
+                    )
+                    + detune_st
+                    if voiced[t]
+                    else 0.0
+                    for t in range(n_frames)
+                ],
+                dtype=np.float64,
+            )
+        else:
+            clamped_st = float(np.clip(v_val + detune_st, -24.0, 24.0))
+            shifts = np.full(n_frames, clamped_st, dtype=np.float64)
+        shifts = np.clip(shifts, -24.0, 24.0)
+        ratios = np.where(voiced, 2.0 ** (shifts / 12.0), 1.0)
+        sig = _synthesize_harmonizer_voice(
+            stft_mat,
+            mags,
+            env_smooth,
+            inst_omega_all,
+            zp_sign,
+            bin_indices,
+            ratios,
+            voiced,
+            formant_shift_st=fmt_v,
+            n_fft=n_fft,
+            hop_length=hop_length,
+            n_samples=n,
+        )
+        # Optional humanize micro-delay
+        if hum_ms > 0.0:
+            delay_samps = round(float(rng.uniform(0.0, hum_ms)) * 1e-3 * SAMPLE_RATE)
+            if 0 < delay_samps < n:
+                sig = np.concatenate(
+                    [np.zeros(delay_samps, dtype=np.float64), sig[:-delay_samps]]
+                )
+        gain_lin = 10.0 ** (gain_db_v / 20.0)
+        angle = (pan_v + 1.0) * (math.pi * 0.25)
+        wet[0] += sig * (gain_lin * math.cos(angle))
+        wet[1] += sig * (gain_lin * math.sin(angle))
+
+    return _soft_ceiling(dry * (1.0 - m) + wet * m)
+
+
+def vocal_doubler(
+    buf: AudioBuffer,
+    *,
+    voices: Literal[2, 4] = 2,
+    delay_ms: float = 20.0,
+    detune_cents: float = 12.0,
+    mod_rate_hz: float = 0.65,
+    formant_offset: float = 0.0,
+    spread: float = 0.85,
+    wet_hp_hz: float = 180.0,
+    wet_lp_hz: float = 12000.0,
+    mix: float = 0.45,
+) -> AudioBuffer:
+    """Automatic Double Tracking (ADT) vocal doubler without ``librosa`` dependency.
+
+    Generates 2 or 4 decorrelated stereo double voices using modulated 5..45 ms
+    fractional delays, 0..35 cents pitch detune, optional cepstral formant offset,
+    stereo spread, and wet HP/LP filtering.
+    """
+    from scipy import signal
+
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(0)
+
+    n_voices = int(voices)
+    if n_voices not in (2, 4):
+        raise ValueError(f"vocal_doubler voices must be 2 or 4, got {voices!r}")
+    d_ms = float(np.clip(delay_ms, 5.0, 45.0))
+    det_c = float(np.clip(detune_cents, 0.0, 35.0))
+    rate = float(np.clip(mod_rate_hz, 0.05, 8.0))
+    sp = float(np.clip(spread, 0.0, 1.0))
+    m = float(np.clip(mix, 0.0, 1.0))
+    if m <= 0.0:
+        return AudioBuffer(buf.data.copy())
+
+    n = buf.num_samples
+    dry = buf.data.astype(np.float64)
+    mono = 0.5 * (dry[0] + dry[1])
+
+    # Optional formant offset applied once to wet source
+    if abs(float(formant_offset)) > 1e-3 and n >= 256:
+        fmt_buf = formant_shift(
+            AudioBuffer(np.vstack([mono, mono]).astype(np.float32)),
+            semitones=float(np.clip(formant_offset, -12.0, 12.0)),
+            mix=1.0,
+        )
+        wet_src = 0.5 * (
+            fmt_buf.data[0].astype(np.float64) + fmt_buf.data[1].astype(np.float64)
+        )
+    else:
+        wet_src = mono
+
+    t = np.arange(n, dtype=np.float64) / float(SAMPLE_RATE)
+    idx = np.arange(n, dtype=np.float64)
+
+    delay_mults: tuple[float, ...]
+    pans: tuple[float, ...]
+    phases: tuple[float, ...]
+    rate_mults: tuple[float, ...]
+    if n_voices == 2:
+        delay_mults = (0.85, 1.15)
+        pans = (-sp, sp)
+        phases = (0.0, math.pi * 0.67)
+        rate_mults = (0.93, 1.09)
+    else:
+        delay_mults = (0.65, 0.92, 1.12, 1.38)
+        pans = (-sp, -0.45 * sp, 0.45 * sp, sp)
+        phases = (0.0, math.pi * 0.5, math.pi * 1.1, math.pi * 1.65)
+        rate_mults = (0.81, 0.97, 1.13, 1.29)
+
+    # Convert detune_cents into sinusoidal delay modulation amplitude:
+    # df/f = -d(delay)/dt = 2*pi*f_mod*A_sec => A_sec = (2^(cents/1200) - 1) / (2*pi*f_mod)
+    det_ratio = (2.0 ** (det_c / 1200.0)) - 1.0
+    wet = np.zeros((2, n), dtype=np.float64)
+    norm_gain = 1.0 / math.sqrt(float(n_voices))
+
+    for dm, pan_v, ph, rm in zip(delay_mults, pans, phases, rate_mults, strict=True):
+        f_v = rate * rm
+        base_delay_samps = np.clip(d_ms * dm, 5.0, 45.0) * 1e-3 * SAMPLE_RATE
+        mod_amp_samps = min(
+            base_delay_samps * 0.45,
+            (det_ratio / max(1e-4, 2.0 * math.pi * f_v)) * SAMPLE_RATE,
+        )
+        d_samps = base_delay_samps + mod_amp_samps * np.sin(
+            2.0 * math.pi * f_v * t + ph
+        )
+        pos = idx - d_samps
+        i0 = np.floor(pos).astype(np.int64)
+        frac = pos - i0
+        v0 = np.where((i0 >= 0) & (i0 < n), wet_src[np.clip(i0, 0, n - 1)], 0.0)
+        v1 = np.where(
+            (i0 + 1 >= 0) & (i0 + 1 < n), wet_src[np.clip(i0 + 1, 0, n - 1)], 0.0
+        )
+        voice_sig = (1.0 - frac) * v0 + frac * v1
+
+        angle = (pan_v + 1.0) * (math.pi * 0.25)
+        wet[0] += voice_sig * (norm_gain * math.cos(angle))
+        wet[1] += voice_sig * (norm_gain * math.sin(angle))
+
+    # Wet HP/LP filtering
+    hp = float(np.clip(wet_hp_hz, 20.0, 4000.0))
+    lp = float(np.clip(wet_lp_hz, max(hp * 1.5, 500.0), SAMPLE_RATE * 0.45))
+    sos_hp = signal.butter(2, hp, btype="highpass", fs=SAMPLE_RATE, output="sos")
+    sos_lp = signal.butter(2, lp, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+    wet = signal.sosfilt(sos_hp, wet, axis=1)
+    wet = signal.sosfilt(sos_lp, wet, axis=1)
+
     return _soft_ceiling(dry * (1.0 - m) + wet * m)

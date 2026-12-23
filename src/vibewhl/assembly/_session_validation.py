@@ -201,6 +201,11 @@ class _SessionValidationMixin(_SessionMixinHost):
         all_tracks = sorted(self.tracks.keys())
 
         # 2. Track routing, sends, and pattern instruments
+        from vibewhl.assembly._session_multiout import validate_multiout_tracks
+
+        validate_multiout_tracks(
+            cast("Session", self), report, non_aux_buses, all_buses
+        )
         for name, track in self.tracks.items():
             if track.bus != "master":
                 if track.bus not in self.buses:
@@ -688,6 +693,9 @@ class _SessionValidationMixin(_SessionMixinHost):
                 )
 
         # 6b. Unified Track/Bus/Sidechain/Modulator DAG cycle check
+        from vibewhl.assembly._session_mix_helpers import validate_take_lanes
+
+        validate_take_lanes(self.playlist, report)
         if not report.errors and timeline_valid:
             try:
                 self._render_order(tl)

@@ -105,6 +105,12 @@ if TYPE_CHECKING:
         Param,
         parse_faust_hsliders,
     )
+    from vibewhl.core.comping import (
+        CompRegion,
+        TakeLane,
+        split_on_transients,
+        strip_silence,
+    )
     from vibewhl.core.dither import (
         DitherMode,
         apply_dither,
@@ -197,6 +203,7 @@ if TYPE_CHECKING:
         ChordBlock,
         ChordLane,
         Clip,
+        ClipFXProtocol,
         KeyMap,
         KeyMarker,
         PatternClip,
@@ -294,6 +301,11 @@ if TYPE_CHECKING:
 
 _LAZY_IMPORTS: dict[str, str] = {
     "ADSRModulator": "vibewhl.core.modulation",
+    "ClipFXProtocol": "vibewhl.core.playlist",
+    "CompRegion": "vibewhl.core.comping",
+    "TakeLane": "vibewhl.core.comping",
+    "split_on_transients": "vibewhl.core.comping",
+    "strip_silence": "vibewhl.core.comping",
     "ExpressionModulator": "vibewhl.core.modulation",
     "KeytrackModulator": "vibewhl.core.modulation",
     "NoteRandomModulator": "vibewhl.core.modulation",
@@ -488,6 +500,8 @@ __all__ = [
     "ChordBlock",
     "ChordLane",
     "Clip",
+    "ClipFXProtocol",
+    "CompRegion",
     "DitherMode",
     "EnvelopeFollower",
     "ExportConfig",
@@ -548,6 +562,7 @@ __all__ = [
     "StemDiagnostics",
     "StemMaskingEntry",
     "StepModulator",
+    "TakeLane",
     "TempoResult",
     "Timeline",
     "TrackFreezeState",
@@ -623,7 +638,9 @@ __all__ = [
     "safe_sosfilt",
     "safe_sosfiltfilt",
     "save_preset",
+    "split_on_transients",
     "stereo_metrics",
+    "strip_silence",
     "sustain_pedal_events",
     "synthesize_joint_stereo_sms",
     "synthesize_multires_sms",

@@ -2,7 +2,7 @@
 
 import warnings
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
@@ -23,7 +23,6 @@ from vibewhl.core.buffer import (
 from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.playlist import (
-    AudioClip,
     AutomationClip,
     Clip,
     KeyMode,
@@ -43,6 +42,7 @@ from vibewhl.instruments._tuning import TuningProtocol
 
 if TYPE_CHECKING:
     from vibewhl.assembly._session_typing import _SessionMixinHost
+    from vibewhl.assembly.session import Session
 else:
     _SessionMixinHost = object
 
@@ -467,54 +467,28 @@ class _SessionTracksMixin(_SessionMixinHost):
         pan: float = 0.0,
         tail_seconds: float = 0.0,
     ) -> dict[str, Track]:
-        """Render a multi-out `DrumKit` via `render_stems()` and route each stem into its `Session` Bus."""
-        render_stems = getattr(kit, "render_stems", None)
-        if not callable(render_stems):
-            raise TypeError(
-                f"add_drum_kit() expects a DrumKit with render_stems(), got {type(kit).__name__}"
-            )
-        if isinstance(notes, Pattern):
-            note_list: list[NoteEvent] = list(notes.notes)
-        elif notes is not None:
-            note_list = list(notes)
-        else:
-            note_list = []
+        """Attach a multi-out ``DrumKit`` in live ``PatternClip`` mode (``notes=None``) or static stem mode."""
+        from vibewhl.assembly._session_multiout import add_drum_kit_impl
 
-        tl = self.timeline
-        total_beats = float(self.bars) * float(tl.beats_per_bar)
-        stems: dict[str, AudioBuffer] = render_stems(
-            note_list,
-            timeline=tl,
-            duration_beats=total_beats,
-            tail_seconds=tail_seconds,
-            default_bus=default_bus or name,
+        return add_drum_kit_impl(
+            cast("Session", self),
+            name,
+            kit,
+            notes,
+            default_bus=default_bus,
+            parent_bus=parent_bus,
             per_pad=per_pad,
+            create_buses=create_buses,
+            gain_db=gain_db,
+            pan=pan,
+            tail_seconds=tail_seconds,
         )
 
-        if (
-            create_buses
-            and parent_bus
-            and parent_bus != "master"
-            and parent_bus not in self.buses
-        ):
-            self.add_bus(parent_bus)
-
-        created_tracks: dict[str, Track] = {}
-        for bus_name, stem_buf in stems.items():
-            if create_buses and bus_name != "master" and bus_name not in self.buses:
-                out_bus = (
-                    parent_bus if (parent_bus and parent_bus != bus_name) else None
-                )
-                self.add_bus(bus_name, output_bus=out_bus)
-            track_name = bus_name if bus_name == name else f"{name}_{bus_name}"
-            created_tracks[bus_name] = self.add_track(
-                track_name,
-                stem_buf,
-                trim_db=gain_db,
-                pan=pan,
-                bus=bus_name,
-            )
-        return created_tracks
+    def add_take_lane(self, track_name: str, lane: Any) -> Any:
+        """Attach a ``TakeLane`` to ``track_name`` on this session's playlist."""
+        if track_name not in self.tracks:
+            raise KeyError(f"Track '{track_name}' not found.")
+        return self.playlist.add_take_lane(track_name, lane)
 
     def add_clip(
         self,
@@ -699,16 +673,17 @@ class _SessionTracksMixin(_SessionMixinHost):
         if total <= 0:
             return AudioBuffer.silence(0)
 
+        import vibewhl.assembly._session_mix_helpers as _mix_h
+
         clips = self._merged_clips(track)
         pattern_clips = [c for c in clips if isinstance(c, PatternClip)]
-        audio_clips = [c for c in clips if isinstance(c, AudioClip)]
-
+        audio_clips = _mix_h.collect_track_audio_clips(
+            clips, self.playlist, track.name, tl
+        )
         acc = np.zeros((2, total), dtype=np.float32)
 
-        from vibewhl.assembly._session_mix_helpers import accumulate_buffer_into
-
         def _accumulate(src_buf: AudioBuffer, offset_samples: int = 0) -> None:
-            accumulate_buffer_into(acc, total, src_buf, offset_samples)
+            _mix_h.accumulate_buffer_into(acc, total, src_buf, offset_samples)
 
         if track.audio is not None:
             _accumulate(track.audio, track.offset_samples)

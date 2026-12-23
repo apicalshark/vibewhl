@@ -4,9 +4,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
-from vibewhl.assembly._session_freeze import (
-    track_freeze_fingerprint,
-)
+from vibewhl.assembly._session_freeze import track_freeze_fingerprint
 from vibewhl.assembly._session_models import (
     ModulationRoute,
     SendRoute,
@@ -26,9 +24,7 @@ from vibewhl.core.buffer import (
     PanMode,
     apply_stereo_pan_array,
 )
-from vibewhl.core.playlist import (
-    AutomationClip,
-)
+from vibewhl.core.playlist import AutomationClip
 from vibewhl.core.timeline import Timeline
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import FXChain
@@ -373,6 +369,28 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                     k == "track" and o == node_name and cat == "synth"
                     for (k, o, cat, _) in param_curves
                 )
+                from vibewhl.assembly._session_multiout import (
+                    try_render_and_route_multiout,
+                )
+
+                if try_render_and_route_multiout(
+                    cast("Session", self),
+                    track,
+                    node_name,
+                    tl,
+                    total,
+                    param_curves,
+                    audible_tracks=audible_tracks,
+                    active_buses=active_buses,
+                    audible_buses=audible_buses,
+                    tracks_to_master=tracks_to_master,
+                    bus_accum=bus_accum,
+                    mix_raw_arr=mix_raw_arr,
+                    rendered_post_fx=rendered_post_fx,
+                    rendered_stems=rendered_stems,
+                    accum_inplace=_accum_inplace,
+                ):
+                    continue
                 used_frozen_source = False
                 used_frozen_fx = False
                 if track.is_frozen and track.frozen_audio is not None:

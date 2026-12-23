@@ -24,6 +24,7 @@ from vibewhl.fx._pedalboard import run_pedalboard
 from vibewhl.fx.routing import _smooth_band_mask
 
 if TYPE_CHECKING:
+    from vibewhl.core.presets import Preset
     from vibewhl.fx.chain import FXChain
 
 _MIN_CROSSOVER_HZ = 20.0
@@ -888,6 +889,62 @@ class FrequencySplitFX:
             "bands": bands,
         }
 
+    def to_preset(
+        self,
+        name: str = "frequency_split",
+        *,
+        description: str = "",
+        tags: list[str] | None = None,
+    ) -> Preset:
+        """Serialize this FrequencySplitFX rack into a portable ``Preset``."""
+        from vibewhl.core.presets import Preset
+        from vibewhl.fx._preset_hooks import _serialize_fx_branch_to_preset_dict
+
+        return Preset(
+            name=name,
+            kind="audio_effect_rack",
+            tags=list(tags) if tags is not None else ["frequency_split"],
+            params={
+                "rack_type": "frequency_split",
+                "crossovers": [float(f) for f in self.crossovers],
+                "chains": [
+                    _serialize_fx_branch_to_preset_dict(ch, label=f"band_{i}")
+                    for i, ch in enumerate(self.chains)
+                ],
+                "weights": [float(w) for w in self.weights],
+                "mutes": [bool(m) for m in self.mutes],
+                "solos": [bool(s) for s in self.solos],
+                "linear_phase": bool(self.linear_phase),
+                "width_oct": float(self.width_oct),
+                "enabled": bool(self.enabled),
+                "mix": float(self.mix),
+            },
+        )
+
+    @classmethod
+    def from_preset(cls, preset: Preset | Mapping[str, Any]) -> FrequencySplitFX:
+        """Reconstruct a ``FrequencySplitFX`` from a ``Preset`` or dict payload."""
+        from vibewhl.fx._preset_hooks import _deserialize_fx_branch_from_preset_dict
+
+        params = (
+            dict(preset.params)
+            if hasattr(preset, "params") and isinstance(preset.params, Mapping)
+            else dict(preset)
+        )
+        raw_chains = params.get("chains", [])
+        chains = [_deserialize_fx_branch_from_preset_dict(ch) for ch in raw_chains]
+        return cls(
+            crossovers=params.get("crossovers", (200.0, 2000.0)),
+            chains=chains,
+            weights=params.get("weights"),
+            mutes=params.get("mutes"),
+            solos=params.get("solos"),
+            linear_phase=bool(params.get("linear_phase", False)),
+            width_oct=float(params.get("width_oct", 0.22)),
+            enabled=bool(params.get("enabled", True)),
+            mix=float(params.get("mix", 1.0)),
+        )
+
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
         return self.process(buf)
 
@@ -1096,6 +1153,57 @@ class MidSideFX:
             "mid_chain": _serialize_fx_branch(self.mid_chain),
             "side_chain": _serialize_fx_branch(self.side_chain),
         }
+
+    def to_preset(
+        self,
+        name: str = "mid_side",
+        *,
+        description: str = "",
+        tags: list[str] | None = None,
+    ) -> Preset:
+        """Serialize this MidSideFX rack into a portable ``Preset``."""
+        from vibewhl.core.presets import Preset
+        from vibewhl.fx._preset_hooks import _serialize_fx_branch_to_preset_dict
+
+        return Preset(
+            name=name,
+            kind="audio_effect_rack",
+            tags=list(tags) if tags is not None else ["mid_side"],
+            params={
+                "rack_type": "mid_side",
+                "mid_chain": _serialize_fx_branch_to_preset_dict(
+                    self.mid_chain, label="mid_chain"
+                ),
+                "side_chain": _serialize_fx_branch_to_preset_dict(
+                    self.side_chain, label="side_chain"
+                ),
+                "mid_gain_db": float(self.mid_gain_db),
+                "side_gain_db": float(self.side_gain_db),
+                "enabled": bool(self.enabled),
+                "mix": float(self.mix),
+            },
+        )
+
+    @classmethod
+    def from_preset(cls, preset: Preset | Mapping[str, Any]) -> MidSideFX:
+        """Reconstruct a ``MidSideFX`` from a ``Preset`` or dict payload."""
+        from vibewhl.fx._preset_hooks import _deserialize_fx_branch_from_preset_dict
+
+        params = (
+            dict(preset.params)
+            if hasattr(preset, "params") and isinstance(preset.params, Mapping)
+            else dict(preset)
+        )
+        return cls(
+            mid_chain=_deserialize_fx_branch_from_preset_dict(params.get("mid_chain")),
+            side_chain=_deserialize_fx_branch_from_preset_dict(
+                params.get("side_chain")
+            ),
+            mid_gain_db=float(params.get("mid_gain_db", 0.0)),
+            side_gain_db=float(params.get("side_gain_db", 0.0)),
+            enabled=bool(params.get("enabled", True)),
+            mix=float(params.get("mix", 1.0)),
+        )
 
     def __call__(self, buf: AudioBuffer) -> AudioBuffer:
         return self.process(buf)

@@ -47,6 +47,30 @@ class InstrumentProtocol(Protocol):
     def parameter_specs(self) -> dict[str, ParameterSpec]: ...
 
 
+@runtime_checkable
+class MultiOutInstrumentProtocol(InstrumentProtocol, Protocol):
+    """Contract for multi-output instruments (``DrumKit``, ``InstrumentRack``) routing stems to Session buses."""
+
+    def render_stems(
+        self,
+        notes: Sequence[NoteEvent],
+        *,
+        timeline: Timeline | None = None,
+        duration_beats: float | None = None,
+        duration_seconds: float | None = None,
+        tail_seconds: float = 0.0,
+        default_bus: str = "master",
+        cc_events: Sequence[CCEvent] | None = None,
+        pitch_bends: Sequence[PitchBendEvent] | None = None,
+        tuning: Any | None = None,
+        param_automation: Mapping[str, Any] | None = None,
+    ) -> dict[str, AudioBuffer]: ...
+
+    def multiout_targets(self) -> tuple[str, ...]: ...
+
+    def multiout_sends(self) -> dict[str, dict[str, float]]: ...
+
+
 def build_cc_curve(
     cc_events: Sequence[CCEvent] | None,
     controller: int,

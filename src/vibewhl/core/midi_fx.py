@@ -39,11 +39,17 @@ ALLOWED_MIDI_FX_STAGES: frozenset[str] = frozenset(
         "humanizer",
         "note_chop",
         "note_flam",
+        "note_echo",
+        "pitch_transpose",
+        "note_filter",
+        "cc_mapper",
+        "euclidean_generator",
     }
 )
 
 ArpMode = Literal["up", "down", "up_down", "down_up", "random", "as_played"]
 QuantizeDirection = Literal["nearest", "down", "up"]
+OutOfRangeMode = Literal["clamp", "drop", "wrap"]
 _VALID_ARP_MODES: tuple[str, ...] = (
     "up",
     "down",
@@ -53,6 +59,7 @@ _VALID_ARP_MODES: tuple[str, ...] = (
     "as_played",
 )
 _VALID_QUANTIZE_DIRECTIONS: tuple[str, ...] = ("nearest", "down", "up")
+_VALID_OUT_OF_RANGE_MODES: tuple[str, ...] = ("clamp", "drop", "wrap")
 
 
 # ------------------------------------------------------------------ Sanitization helpers
@@ -99,6 +106,56 @@ def _copy_bends(pitch_bends: Sequence[PitchBendEvent] | None) -> list[PitchBendE
     if not pitch_bends:
         return []
     return [e.model_copy(deep=True) for e in pitch_bends]
+
+
+def _sanitize_cc(cc_events: Sequence[CCEvent] | None) -> list[CCEvent]:
+    """Deep-copy, clamp (controller/value 0..127, channel 0..15, beat >= 0), and sort CC events."""
+    if not cc_events:
+        return []
+    out: list[CCEvent] = []
+    for e in cc_events:
+        beat = float(e.beat)
+        if not math.isfinite(beat):
+            continue
+        out.append(
+            e.model_copy(
+                deep=True,
+                update={
+                    "controller": max(0, min(127, int(e.controller))),
+                    "value": max(0, min(127, round(float(e.value)))),
+                    "beat": max(0.0, beat),
+                    "channel": max(0, min(15, int(e.channel))),
+                },
+            )
+        )
+    out.sort(key=lambda e: (e.beat, e.channel, e.controller, e.value))
+    return out
+
+
+def _sanitize_bends(
+    pitch_bends: Sequence[PitchBendEvent] | None,
+) -> list[PitchBendEvent]:
+    """Deep-copy, clamp (channel 0..15, beat >= 0), and sort pitch bend events."""
+    if not pitch_bends:
+        return []
+    out: list[PitchBendEvent] = []
+    for e in pitch_bends:
+        beat = float(e.beat)
+        semitones = float(e.semitones)
+        if not (math.isfinite(beat) and math.isfinite(semitones)):
+            continue
+        out.append(
+            e.model_copy(
+                deep=True,
+                update={
+                    "semitones": semitones,
+                    "beat": max(0.0, beat),
+                    "channel": max(0, min(15, int(e.channel))),
+                },
+            )
+        )
+    out.sort(key=lambda e: (e.beat, e.channel, e.semitones))
+    return out
 
 
 def _derive_stage_seed(base_seed: int, stage_index: int) -> int:
@@ -624,6 +681,346 @@ def _validate_note_flam_params(
     return errors
 
 
+def _validate_note_echo_params(
+    *,
+    delay_beats: Any = 0.5,
+    repeats: Any = 3,
+    velocity_decay: Any = 0.7,
+    pitch_step: Any = 0,
+    include_original: Any = True,
+    min_velocity: Any = 1,
+) -> list[tuple[str, str, str]]:
+    errors: list[tuple[str, str, str]] = []
+    try:
+        _validate_finite_float("delay_beats", delay_beats, strictly_positive=True)
+    except (ValueError, TypeError) as exc:
+        errors.append(
+            ("delay_beats", str(exc), "Set delay_beats to a positive finite float.")
+        )
+    try:
+        _validate_int_param("repeats", repeats, min_value=1, max_value=64)
+    except (ValueError, TypeError) as exc:
+        errors.append(("repeats", str(exc), "Set repeats to an integer in 1..64."))
+    try:
+        _validate_finite_float(
+            "velocity_decay", velocity_decay, min_value=0.0, max_value=1.0
+        )
+    except (ValueError, TypeError) as exc:
+        errors.append(
+            (
+                "velocity_decay",
+                str(exc),
+                "Set velocity_decay to a finite float in [0.0, 1.0].",
+            )
+        )
+    try:
+        _validate_int_param("pitch_step", pitch_step, min_value=-48, max_value=48)
+    except (ValueError, TypeError) as exc:
+        errors.append(
+            ("pitch_step", str(exc), "Set pitch_step to an integer in -48..48.")
+        )
+    if not isinstance(include_original, bool):
+        errors.append(
+            (
+                "include_original",
+                f"include_original must be bool, got {type(include_original).__name__}",
+                "Pass include_original=True or False.",
+            )
+        )
+    try:
+        _validate_int_param("min_velocity", min_velocity, min_value=1, max_value=127)
+    except (ValueError, TypeError) as exc:
+        errors.append(
+            ("min_velocity", str(exc), "Set min_velocity to an integer in 1..127.")
+        )
+    return errors
+
+
+def _validate_pitch_transpose_params(
+    *,
+    semitones: Any = 0,
+    octaves: Any = 0,
+    min_pitch: Any = 0,
+    max_pitch: Any = 127,
+    out_of_range: Any = "clamp",
+) -> list[tuple[str, str, str]]:
+    errors: list[tuple[str, str, str]] = []
+    try:
+        _validate_int_param("semitones", semitones, min_value=-127, max_value=127)
+    except (ValueError, TypeError) as exc:
+        errors.append(
+            ("semitones", str(exc), "Set semitones to an integer in -127..127.")
+        )
+    try:
+        _validate_int_param("octaves", octaves, min_value=-10, max_value=10)
+    except (ValueError, TypeError) as exc:
+        errors.append(("octaves", str(exc), "Set octaves to an integer in -10..10."))
+    lo_ok = True
+    hi_ok = True
+    try:
+        lo = _validate_int_param("min_pitch", min_pitch, min_value=0, max_value=127)
+    except (ValueError, TypeError) as exc:
+        lo_ok = False
+        lo = 0
+        errors.append(("min_pitch", str(exc), "Set min_pitch to an integer in 0..127."))
+    try:
+        hi = _validate_int_param("max_pitch", max_pitch, min_value=0, max_value=127)
+    except (ValueError, TypeError) as exc:
+        hi_ok = False
+        hi = 127
+        errors.append(("max_pitch", str(exc), "Set max_pitch to an integer in 0..127."))
+    if lo_ok and hi_ok and lo > hi:
+        errors.append(
+            (
+                "min_pitch",
+                f"min_pitch ({lo}) must be <= max_pitch ({hi}).",
+                "Ensure min_pitch <= max_pitch.",
+            )
+        )
+    if out_of_range not in _VALID_OUT_OF_RANGE_MODES:
+        valid = ", ".join(_VALID_OUT_OF_RANGE_MODES)
+        errors.append(
+            (
+                "out_of_range",
+                f"Unknown out_of_range mode {out_of_range!r}. Valid: {valid}",
+                f"Use one of: {valid}.",
+            )
+        )
+    return errors
+
+
+def _validate_note_filter_params(
+    *,
+    min_pitch: Any = 0,
+    max_pitch: Any = 127,
+    min_velocity: Any = 1,
+    max_velocity: Any = 127,
+    channels: Any = None,
+    invert: Any = False,
+) -> list[tuple[str, str, str]]:
+    errors: list[tuple[str, str, str]] = []
+    for pname, val, lo_b, hi_b in (
+        ("min_pitch", min_pitch, 0, 127),
+        ("max_pitch", max_pitch, 0, 127),
+        ("min_velocity", min_velocity, 1, 127),
+        ("max_velocity", max_velocity, 1, 127),
+    ):
+        try:
+            _validate_int_param(pname, val, min_value=lo_b, max_value=hi_b)
+        except (ValueError, TypeError) as exc:
+            errors.append(
+                (pname, str(exc), f"Set {pname} to an integer in {lo_b}..{hi_b}.")
+            )
+    if (
+        isinstance(min_pitch, (int, np.integer))
+        and not isinstance(min_pitch, bool)
+        and isinstance(max_pitch, (int, np.integer))
+        and not isinstance(max_pitch, bool)
+        and int(min_pitch) > int(max_pitch)
+    ):
+        errors.append(
+            (
+                "min_pitch",
+                f"min_pitch ({min_pitch}) must be <= max_pitch ({max_pitch}).",
+                "Ensure min_pitch <= max_pitch.",
+            )
+        )
+    if (
+        isinstance(min_velocity, (int, np.integer))
+        and not isinstance(min_velocity, bool)
+        and isinstance(max_velocity, (int, np.integer))
+        and not isinstance(max_velocity, bool)
+        and int(min_velocity) > int(max_velocity)
+    ):
+        errors.append(
+            (
+                "min_velocity",
+                f"min_velocity ({min_velocity}) must be <= max_velocity ({max_velocity}).",
+                "Ensure min_velocity <= max_velocity.",
+            )
+        )
+    if channels is not None:
+        if isinstance(channels, (str, bytes)) or not isinstance(channels, Sequence):
+            errors.append(
+                (
+                    "channels",
+                    f"channels must be a sequence of MIDI channels (0..15) or None, got {type(channels).__name__}.",
+                    "Pass a tuple/list of ints in 0..15 or None.",
+                )
+            )
+        else:
+            for ch in channels:
+                try:
+                    _validate_int_param("channels", ch, min_value=0, max_value=15)
+                except (ValueError, TypeError) as exc:
+                    errors.append(
+                        (
+                            "channels",
+                            str(exc),
+                            "Ensure all channel entries are integers in 0..15.",
+                        )
+                    )
+                    break
+    if not isinstance(invert, bool):
+        errors.append(
+            (
+                "invert",
+                f"invert must be bool, got {type(invert).__name__}",
+                "Pass invert=True or False.",
+            )
+        )
+    return errors
+
+
+def _validate_cc_mapper_params(
+    *,
+    source_cc: Any = 1,
+    target_cc: Any = 1,
+    scale: Any = 1.0,
+    offset: Any = 0,
+    min_value: Any = 0,
+    max_value: Any = 127,
+    invert: Any = False,
+    curve: Any = 1.0,
+    keep_source: Any = False,
+    channel: Any = None,
+) -> list[tuple[str, str, str]]:
+    errors: list[tuple[str, str, str]] = []
+    for pname, val in (
+        ("source_cc", source_cc),
+        ("target_cc", target_cc),
+        ("min_value", min_value),
+        ("max_value", max_value),
+    ):
+        try:
+            _validate_int_param(pname, val, min_value=0, max_value=127)
+        except (ValueError, TypeError) as exc:
+            errors.append((pname, str(exc), f"Set {pname} to an integer in 0..127."))
+    if (
+        isinstance(min_value, (int, np.integer))
+        and not isinstance(min_value, bool)
+        and isinstance(max_value, (int, np.integer))
+        and not isinstance(max_value, bool)
+        and int(min_value) > int(max_value)
+    ):
+        errors.append(
+            (
+                "min_value",
+                f"min_value ({min_value}) must be <= max_value ({max_value}).",
+                "Ensure min_value <= max_value.",
+            )
+        )
+    try:
+        _validate_finite_float("scale", scale)
+    except (ValueError, TypeError) as exc:
+        errors.append(("scale", str(exc), "Set scale to a finite float."))
+    try:
+        _validate_int_param("offset", offset, min_value=-127, max_value=127)
+    except (ValueError, TypeError) as exc:
+        errors.append(("offset", str(exc), "Set offset to an integer in -127..127."))
+    try:
+        _validate_finite_float("curve", curve, strictly_positive=True)
+    except (ValueError, TypeError) as exc:
+        errors.append(("curve", str(exc), "Set curve to a positive finite float."))
+    for bname, bval in (("invert", invert), ("keep_source", keep_source)):
+        if not isinstance(bval, bool):
+            errors.append(
+                (
+                    bname,
+                    f"{bname} must be bool, got {type(bval).__name__}",
+                    f"Pass {bname}=True or False.",
+                )
+            )
+    if channel is not None:
+        try:
+            _validate_int_param("channel", channel, min_value=0, max_value=15)
+        except (ValueError, TypeError) as exc:
+            errors.append(
+                ("channel", str(exc), "Set channel to an integer in 0..15 or None.")
+            )
+    return errors
+
+
+def _validate_euclidean_generator_params(
+    *,
+    pulses: Any = 4,
+    steps: Any = 16,
+    rotation: Any = 0,
+    step_beats: Any = 0.25,
+    pitch: Any = 36,
+    velocity: Any = 100,
+    gate: Any = 0.8,
+    bars: Any = 1.0,
+    beats_per_bar: Any = 4.0,
+    channel: Any = 0,
+    merge: Any = False,
+) -> list[tuple[str, str, str]]:
+    errors: list[tuple[str, str, str]] = []
+    try:
+        s_val = _validate_int_param("steps", steps, min_value=1, max_value=256)
+    except (ValueError, TypeError) as exc:
+        s_val = None
+        errors.append(("steps", str(exc), "Set steps to an integer in 1..256."))
+    try:
+        p_val = _validate_int_param("pulses", pulses, min_value=0, max_value=256)
+    except (ValueError, TypeError) as exc:
+        p_val = None
+        errors.append(("pulses", str(exc), "Set pulses to an integer >= 0."))
+    if p_val is not None and s_val is not None and p_val > s_val:
+        errors.append(
+            (
+                "pulses",
+                f"pulses ({p_val}) must be <= steps ({s_val}).",
+                "Ensure 0 <= pulses <= steps.",
+            )
+        )
+    try:
+        _validate_int_param("rotation", rotation)
+    except (ValueError, TypeError) as exc:
+        errors.append(("rotation", str(exc), "Set rotation to an integer."))
+    try:
+        _validate_finite_float("step_beats", step_beats, strictly_positive=True)
+    except (ValueError, TypeError) as exc:
+        errors.append(
+            ("step_beats", str(exc), "Set step_beats to a positive finite float.")
+        )
+    try:
+        _validate_int_param("pitch", pitch, min_value=0, max_value=127)
+    except (ValueError, TypeError) as exc:
+        errors.append(("pitch", str(exc), "Set pitch to an integer in 0..127."))
+    try:
+        _validate_int_param("velocity", velocity, min_value=1, max_value=127)
+    except (ValueError, TypeError) as exc:
+        errors.append(("velocity", str(exc), "Set velocity to an integer in 1..127."))
+    try:
+        _validate_finite_float("gate", gate, strictly_positive=True, max_value=1.0)
+    except (ValueError, TypeError) as exc:
+        errors.append(("gate", str(exc), "Set gate to a finite float in (0.0, 1.0]."))
+    try:
+        _validate_finite_float("bars", bars, strictly_positive=True)
+    except (ValueError, TypeError) as exc:
+        errors.append(("bars", str(exc), "Set bars to a positive finite float."))
+    try:
+        _validate_finite_float("beats_per_bar", beats_per_bar, strictly_positive=True)
+    except (ValueError, TypeError) as exc:
+        errors.append(
+            ("beats_per_bar", str(exc), "Set beats_per_bar to a positive finite float.")
+        )
+    try:
+        _validate_int_param("channel", channel, min_value=0, max_value=15)
+    except (ValueError, TypeError) as exc:
+        errors.append(("channel", str(exc), "Set channel to an integer in 0..15."))
+    if not isinstance(merge, bool):
+        errors.append(
+            (
+                "merge",
+                f"merge must be bool, got {type(merge).__name__}",
+                "Pass merge=True or False.",
+            )
+        )
+    return errors
+
+
 _BUILTIN_MIDI_FX_VALIDATORS: dict[str, Callable[..., list[tuple[str, str, str]]]] = {
     "arpeggiator": _validate_arpeggiator_params,
     "chord_generator": _validate_chord_generator_params,
@@ -634,6 +1031,11 @@ _BUILTIN_MIDI_FX_VALIDATORS: dict[str, Callable[..., list[tuple[str, str, str]]]
     "humanizer": _validate_humanizer_params,
     "note_chop": _validate_note_chop_params,
     "note_flam": _validate_note_flam_params,
+    "note_echo": _validate_note_echo_params,
+    "pitch_transpose": _validate_pitch_transpose_params,
+    "note_filter": _validate_note_filter_params,
+    "cc_mapper": _validate_cc_mapper_params,
+    "euclidean_generator": _validate_euclidean_generator_params,
 }
 
 
@@ -964,6 +1366,280 @@ def _apply_note_flam(
     )
 
 
+def _apply_note_echo(
+    notes: list[NoteEvent],
+    *,
+    delay_beats: float = 0.5,
+    repeats: int = 3,
+    velocity_decay: float = 0.7,
+    pitch_step: int = 0,
+    include_original: bool = True,
+    min_velocity: int = 1,
+    seed: int = 0,
+) -> list[NoteEvent]:
+    del seed
+    errs = _validate_note_echo_params(
+        delay_beats=delay_beats,
+        repeats=repeats,
+        velocity_decay=velocity_decay,
+        pitch_step=pitch_step,
+        include_original=include_original,
+        min_velocity=min_velocity,
+    )
+    if errs:
+        raise ValueError(errs[0][1])
+    delay = float(delay_beats)
+    n_rep = int(repeats)
+    decay = float(velocity_decay)
+    p_step = int(pitch_step)
+    min_vel = int(min_velocity)
+    out: list[NoteEvent] = []
+    for n in notes:
+        if include_original:
+            out.append(n.model_copy(deep=True))
+        for k in range(1, n_rep + 1):
+            vel = round(float(n.velocity) * (decay**k))
+            if vel < min_vel:
+                break
+            out.append(
+                n.model_copy(
+                    deep=True,
+                    update={
+                        "start_beat": max(0.0, float(n.start_beat) + k * delay),
+                        "pitch": _clamp_pitch(n.pitch + k * p_step),
+                        "velocity": _clamp_velocity(vel),
+                    },
+                )
+            )
+    return out
+
+
+def _apply_pitch_transpose(
+    notes: list[NoteEvent],
+    *,
+    semitones: int = 0,
+    octaves: int = 0,
+    min_pitch: int = 0,
+    max_pitch: int = 127,
+    out_of_range: OutOfRangeMode = "clamp",
+    seed: int = 0,
+) -> list[NoteEvent]:
+    del seed
+    errs = _validate_pitch_transpose_params(
+        semitones=semitones,
+        octaves=octaves,
+        min_pitch=min_pitch,
+        max_pitch=max_pitch,
+        out_of_range=out_of_range,
+    )
+    if errs:
+        raise ValueError(errs[0][1])
+    shift = int(semitones) + 12 * int(octaves)
+    lo = int(min_pitch)
+    hi = int(max_pitch)
+    out: list[NoteEvent] = []
+    for n in notes:
+        p = int(n.pitch) + shift
+        if out_of_range == "drop":
+            if not (lo <= p <= hi):
+                continue
+        elif out_of_range == "wrap":
+            if hi - lo >= 12:
+                while p < lo:
+                    p += 12
+                while p > hi:
+                    p -= 12
+            p = max(lo, min(hi, p))
+        else:
+            p = max(lo, min(hi, p))
+        out.append(n.model_copy(deep=True, update={"pitch": _clamp_pitch(p)}))
+    return out
+
+
+def _apply_note_filter(
+    notes: list[NoteEvent],
+    *,
+    min_pitch: int = 0,
+    max_pitch: int = 127,
+    min_velocity: int = 1,
+    max_velocity: int = 127,
+    channels: Sequence[int] | None = None,
+    invert: bool = False,
+    seed: int = 0,
+) -> list[NoteEvent]:
+    del seed
+    errs = _validate_note_filter_params(
+        min_pitch=min_pitch,
+        max_pitch=max_pitch,
+        min_velocity=min_velocity,
+        max_velocity=max_velocity,
+        channels=channels,
+        invert=invert,
+    )
+    if errs:
+        raise ValueError(errs[0][1])
+    lo_p, hi_p = int(min_pitch), int(max_pitch)
+    lo_v, hi_v = int(min_velocity), int(max_velocity)
+    ch_set = None if channels is None else {int(c) for c in channels}
+    out: list[NoteEvent] = []
+    for n in notes:
+        matches = (
+            lo_p <= n.pitch <= hi_p
+            and lo_v <= n.velocity <= hi_v
+            and (ch_set is None or n.channel in ch_set)
+        )
+        if invert:
+            matches = not matches
+        if matches:
+            out.append(n.model_copy(deep=True))
+    return out
+
+
+def _apply_cc_mapper(
+    notes: list[NoteEvent],
+    cc_events: list[CCEvent],
+    pitch_bends: list[PitchBendEvent],
+    *,
+    source_cc: int = 1,
+    target_cc: int = 1,
+    scale: float = 1.0,
+    offset: int = 0,
+    min_value: int = 0,
+    max_value: int = 127,
+    invert: bool = False,
+    curve: float = 1.0,
+    keep_source: bool = False,
+    channel: int | None = None,
+    seed: int = 0,
+) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
+    del seed
+    errs = _validate_cc_mapper_params(
+        source_cc=source_cc,
+        target_cc=target_cc,
+        scale=scale,
+        offset=offset,
+        min_value=min_value,
+        max_value=max_value,
+        invert=invert,
+        curve=curve,
+        keep_source=keep_source,
+        channel=channel,
+    )
+    if errs:
+        raise ValueError(errs[0][1])
+    src_cc = int(source_cc)
+    dst_cc = int(target_cc)
+    sc = float(scale)
+    off = int(offset)
+    lo = int(min_value)
+    hi = int(max_value)
+    cv = float(curve)
+    ch_filter = None if channel is None else int(channel)
+
+    out_cc: list[CCEvent] = []
+    for e in cc_events:
+        if e.controller == src_cc and (ch_filter is None or e.channel == ch_filter):
+            if keep_source and dst_cc != src_cc:
+                out_cc.append(e.model_copy(deep=True))
+            norm = max(0.0, min(1.0, float(e.value) / 127.0))
+            if invert:
+                norm = 1.0 - norm
+            shaped = (norm**cv) * 127.0
+            mapped_val = max(lo, min(hi, round(shaped * sc + off)))
+            out_cc.append(
+                e.model_copy(
+                    deep=True,
+                    update={
+                        "controller": dst_cc,
+                        "value": max(0, min(127, int(mapped_val))),
+                    },
+                )
+            )
+        else:
+            out_cc.append(e.model_copy(deep=True))
+    return notes, out_cc, pitch_bends
+
+
+def _bjorklund_pattern(pulses: int, steps: int, rotation: int = 0) -> list[bool]:
+    """Compute a deterministic Euclidean rhythm bitmask of length ``steps``."""
+    if steps <= 0:
+        return []
+    if pulses <= 0:
+        return [False] * steps
+    if pulses >= steps:
+        return [True] * steps
+    # Bresenham / Bjorklund evenly-spaced pulse distribution
+    pattern = [((i * pulses) % steps) < pulses for i in range(steps)]
+    rot = int(rotation) % steps
+    if rot:
+        pattern = pattern[-rot:] + pattern[:-rot]
+    return pattern
+
+
+def _apply_euclidean_generator(
+    notes: list[NoteEvent],
+    *,
+    pulses: int = 4,
+    steps: int = 16,
+    rotation: int = 0,
+    step_beats: float = 0.25,
+    pitch: int = 36,
+    velocity: int = 100,
+    gate: float = 0.8,
+    bars: float = 1.0,
+    beats_per_bar: float = 4.0,
+    channel: int = 0,
+    merge: bool = False,
+    seed: int = 0,
+) -> list[NoteEvent]:
+    del seed
+    errs = _validate_euclidean_generator_params(
+        pulses=pulses,
+        steps=steps,
+        rotation=rotation,
+        step_beats=step_beats,
+        pitch=pitch,
+        velocity=velocity,
+        gate=gate,
+        bars=bars,
+        beats_per_bar=beats_per_bar,
+        channel=channel,
+        merge=merge,
+    )
+    if errs:
+        raise ValueError(errs[0][1])
+    mask = _bjorklund_pattern(int(pulses), int(steps), int(rotation))
+    step_len = float(step_beats)
+    dur = step_len * float(gate)
+    total_beats = float(bars) * float(beats_per_bar)
+    p = _clamp_pitch(pitch)
+    v = _clamp_velocity(velocity)
+    ch = max(0, min(15, int(channel)))
+
+    generated: list[NoteEvent] = []
+    idx = 0
+    t = 0.0
+    while t < total_beats - 1e-9:
+        if mask[idx % len(mask)]:
+            note_dur = min(dur, total_beats - t)
+            if note_dur > 1e-9:
+                generated.append(
+                    NoteEvent(
+                        pitch=p,
+                        start_beat=t,
+                        duration_beats=note_dur,
+                        velocity=v,
+                        channel=ch,
+                    )
+                )
+        idx += 1
+        t = idx * step_len
+
+    if merge:
+        return [n.model_copy(deep=True) for n in notes] + generated
+    return generated
+
+
 # ------------------------------------------------------------------ MidiFXStage & MidiFXChain
 
 
@@ -1011,6 +1687,7 @@ class MidiFXStage:
     method_name: str | None = None
     params: dict[str, Any] = field(default_factory=dict)
     _is_builtin: bool = field(default=False, repr=False)
+    _stream_aware: bool = field(default=False, repr=False)
 
     def __post_init__(self) -> None:
         self.enabled = bool(self.enabled)
@@ -1134,6 +1811,20 @@ class MidiFXStage:
             extra_kwargs: dict[str, Any] = {}
             if self.method_name == "scale_quantizer" and key_resolver is not None:
                 extra_kwargs["key_resolver"] = key_resolver
+            if self._stream_aware:
+                out_notes, out_cc, out_bends = self.processor(
+                    copied_notes,
+                    copied_cc,
+                    copied_bends,
+                    seed=effective_seed,
+                    **self.params,
+                    **extra_kwargs,
+                )
+                return (
+                    _sanitize_notes(out_notes),
+                    _sanitize_cc(out_cc),
+                    _sanitize_bends(out_bends),
+                )
             out_notes = self.processor(
                 copied_notes, seed=effective_seed, **self.params, **extra_kwargs
             )
@@ -1169,6 +1860,11 @@ _MIDI_FX_STAGE_METHODS: frozenset[str] = frozenset(
         "humanizer",
         "note_chop",
         "note_flam",
+        "note_echo",
+        "pitch_transpose",
+        "note_filter",
+        "cc_mapper",
+        "euclidean_generator",
     }
 )
 
@@ -1365,13 +2061,14 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
 
     def _add_builtin(
         self,
-        fn: Callable[..., list[NoteEvent]],
+        fn: Callable[..., Any],
         method_name: str,
         params: dict[str, Any],
         *,
         enabled: bool = True,
         name: str | None = None,
         seed: int | None = None,
+        stream_aware: bool = False,
     ) -> MidiFXChain:
         self._stages.append(
             MidiFXStage(
@@ -1382,6 +2079,7 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
                 method_name=method_name,
                 params=params,
                 _is_builtin=True,
+                _stream_aware=bool(stream_aware),
             )
         )
         return self
@@ -1827,6 +2525,463 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         )
 
     flam = note_flam
+
+    def note_echo(
+        self,
+        *,
+        delay_beats: Annotated[
+            float,
+            Param(
+                min=1e-4,
+                unit="beats",
+                description="Time interval between successive MIDI echo repeats",
+            ),
+        ] = 0.5,
+        repeats: Annotated[
+            int,
+            Param(
+                min=1,
+                max=64,
+                unit="count",
+                description="Number of delayed note repeats",
+            ),
+        ] = 3,
+        velocity_decay: Annotated[
+            float,
+            Param(
+                min=0.0,
+                max=1.0,
+                unit="ratio",
+                description="Per-repeat velocity decay multiplier",
+            ),
+        ] = 0.7,
+        pitch_step: Annotated[
+            int,
+            Param(
+                min=-48,
+                max=48,
+                unit="semitones",
+                description="Cumulative semitone transposition per repeat",
+            ),
+        ] = 0,
+        include_original: Annotated[
+            bool,
+            Param(description="Keep the original dry note alongside echoed repeats"),
+        ] = True,
+        min_velocity: Annotated[
+            int,
+            Param(
+                min=1,
+                max=127,
+                unit="velocity",
+                description="Minimum velocity threshold below which repeats stop",
+            ),
+        ] = 1,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Repeat notes at ``delay_beats`` intervals with velocity decay and optional pitch stepping."""
+        errs = _validate_note_echo_params(
+            delay_beats=delay_beats,
+            repeats=repeats,
+            velocity_decay=velocity_decay,
+            pitch_step=pitch_step,
+            include_original=include_original,
+            min_velocity=min_velocity,
+        )
+        if errs:
+            raise ValueError(errs[0][1])
+        return self._add_builtin(
+            _apply_note_echo,
+            "note_echo",
+            {
+                "delay_beats": float(delay_beats),
+                "repeats": int(repeats),
+                "velocity_decay": float(velocity_decay),
+                "pitch_step": int(pitch_step),
+                "include_original": bool(include_original),
+                "min_velocity": int(min_velocity),
+            },
+            enabled=enabled,
+            name=name,
+        )
+
+    echo = note_echo
+
+    def pitch_transpose(
+        self,
+        *,
+        semitones: Annotated[
+            int,
+            Param(
+                min=-127,
+                max=127,
+                unit="semitones",
+                description="Signed semitone transposition offset",
+            ),
+        ] = 0,
+        octaves: Annotated[
+            int,
+            Param(
+                min=-10,
+                max=10,
+                unit="octaves",
+                description="Signed octave transposition offset",
+            ),
+        ] = 0,
+        min_pitch: Annotated[
+            int,
+            Param(
+                min=0,
+                max=127,
+                unit="midi",
+                description="Lower MIDI pitch bound",
+            ),
+        ] = 0,
+        max_pitch: Annotated[
+            int,
+            Param(
+                min=0,
+                max=127,
+                unit="midi",
+                description="Upper MIDI pitch bound",
+            ),
+        ] = 127,
+        out_of_range: Annotated[
+            OutOfRangeMode,
+            Param(
+                description="Handling for transposed notes outside [min_pitch, max_pitch]"
+            ),
+        ] = "clamp",
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Transpose notes by ``semitones`` and ``octaves`` with clamp, drop, or wrap bounds."""
+        errs = _validate_pitch_transpose_params(
+            semitones=semitones,
+            octaves=octaves,
+            min_pitch=min_pitch,
+            max_pitch=max_pitch,
+            out_of_range=out_of_range,
+        )
+        if errs:
+            raise ValueError(errs[0][1])
+        return self._add_builtin(
+            _apply_pitch_transpose,
+            "pitch_transpose",
+            {
+                "semitones": int(semitones),
+                "octaves": int(octaves),
+                "min_pitch": int(min_pitch),
+                "max_pitch": int(max_pitch),
+                "out_of_range": out_of_range,
+            },
+            enabled=enabled,
+            name=name,
+        )
+
+    transpose = pitch_transpose
+
+    def note_filter(
+        self,
+        *,
+        min_pitch: Annotated[
+            int,
+            Param(
+                min=0, max=127, unit="midi", description="Minimum MIDI pitch to pass"
+            ),
+        ] = 0,
+        max_pitch: Annotated[
+            int,
+            Param(
+                min=0, max=127, unit="midi", description="Maximum MIDI pitch to pass"
+            ),
+        ] = 127,
+        min_velocity: Annotated[
+            int,
+            Param(
+                min=1,
+                max=127,
+                unit="velocity",
+                description="Minimum MIDI velocity to pass",
+            ),
+        ] = 1,
+        max_velocity: Annotated[
+            int,
+            Param(
+                min=1,
+                max=127,
+                unit="velocity",
+                description="Maximum MIDI velocity to pass",
+            ),
+        ] = 127,
+        channels: Annotated[
+            Sequence[int] | None,
+            Param(description="Optional allowlist of MIDI channels (0..15) to pass"),
+        ] = None,
+        invert: Annotated[
+            bool,
+            Param(
+                description="Invert filter to reject matching notes instead of passing them"
+            ),
+        ] = False,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Filter notes by pitch range, velocity range, and MIDI channel allowlist."""
+        errs = _validate_note_filter_params(
+            min_pitch=min_pitch,
+            max_pitch=max_pitch,
+            min_velocity=min_velocity,
+            max_velocity=max_velocity,
+            channels=channels,
+            invert=invert,
+        )
+        if errs:
+            raise ValueError(errs[0][1])
+        return self._add_builtin(
+            _apply_note_filter,
+            "note_filter",
+            {
+                "min_pitch": int(min_pitch),
+                "max_pitch": int(max_pitch),
+                "min_velocity": int(min_velocity),
+                "max_velocity": int(max_velocity),
+                "channels": None
+                if channels is None
+                else tuple(int(c) for c in channels),
+                "invert": bool(invert),
+            },
+            enabled=enabled,
+            name=name,
+        )
+
+    filter_notes = note_filter
+
+    def cc_mapper(
+        self,
+        *,
+        source_cc: Annotated[
+            int,
+            Param(
+                min=0, max=127, unit="cc", description="Source MIDI CC number (0..127)"
+            ),
+        ] = 1,
+        target_cc: Annotated[
+            int,
+            Param(
+                min=0,
+                max=127,
+                unit="cc",
+                description="Destination MIDI CC number (0..127)",
+            ),
+        ] = 1,
+        scale: Annotated[
+            float,
+            Param(
+                unit="ratio",
+                description="Linear scale factor applied after curve shaping",
+            ),
+        ] = 1.0,
+        offset: Annotated[
+            int,
+            Param(min=-127, max=127, unit="cc", description="Signed CC value offset"),
+        ] = 0,
+        min_value: Annotated[
+            int,
+            Param(
+                min=0, max=127, unit="cc", description="Minimum clamped output CC value"
+            ),
+        ] = 0,
+        max_value: Annotated[
+            int,
+            Param(
+                min=0, max=127, unit="cc", description="Maximum clamped output CC value"
+            ),
+        ] = 127,
+        invert: Annotated[
+            bool,
+            Param(description="Invert normalized CC polarity before curve and scaling"),
+        ] = False,
+        curve: Annotated[
+            float,
+            Param(
+                min=0.05,
+                description="Power-curve exponent applied to normalized CC value",
+            ),
+        ] = 1.0,
+        keep_source: Annotated[
+            bool,
+            Param(
+                description="Retain original source CC events when remapping to a new target_cc"
+            ),
+        ] = False,
+        channel: Annotated[
+            int | None,
+            Param(
+                min=0,
+                max=15,
+                unit="channel",
+                description="Optional MIDI channel filter (0..15); None matches all channels",
+            ),
+        ] = None,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Remap, scale, curve-shape, invert, and clamp MIDI CC event streams."""
+        errs = _validate_cc_mapper_params(
+            source_cc=source_cc,
+            target_cc=target_cc,
+            scale=scale,
+            offset=offset,
+            min_value=min_value,
+            max_value=max_value,
+            invert=invert,
+            curve=curve,
+            keep_source=keep_source,
+            channel=channel,
+        )
+        if errs:
+            raise ValueError(errs[0][1])
+        return self._add_builtin(
+            _apply_cc_mapper,
+            "cc_mapper",
+            {
+                "source_cc": int(source_cc),
+                "target_cc": int(target_cc),
+                "scale": float(scale),
+                "offset": int(offset),
+                "min_value": int(min_value),
+                "max_value": int(max_value),
+                "invert": bool(invert),
+                "curve": float(curve),
+                "keep_source": bool(keep_source),
+                "channel": None if channel is None else int(channel),
+            },
+            enabled=enabled,
+            name=name,
+            stream_aware=True,
+        )
+
+    cc_map = cc_mapper
+
+    def euclidean_generator(
+        self,
+        *,
+        pulses: Annotated[
+            int,
+            Param(
+                min=0,
+                max=256,
+                unit="pulses",
+                description="Number of active hits distributed across steps",
+            ),
+        ] = 4,
+        steps: Annotated[
+            int,
+            Param(
+                min=1,
+                max=256,
+                unit="steps",
+                description="Total step length of one Euclidean cycle",
+            ),
+        ] = 16,
+        rotation: Annotated[
+            int,
+            Param(unit="steps", description="Cyclic step rotation offset"),
+        ] = 0,
+        step_beats: Annotated[
+            float,
+            Param(
+                min=1e-4,
+                unit="beats",
+                description="Duration of each grid step in beats",
+            ),
+        ] = 0.25,
+        pitch: Annotated[
+            int,
+            Param(
+                min=0, max=127, unit="midi", description="MIDI pitch of generated notes"
+            ),
+        ] = 36,
+        velocity: Annotated[
+            int,
+            Param(
+                min=1,
+                max=127,
+                unit="velocity",
+                description="MIDI velocity of generated notes",
+            ),
+        ] = 100,
+        gate: Annotated[
+            float,
+            Param(
+                min=0.05,
+                max=1.0,
+                unit="ratio",
+                description="Note duration fraction of each step",
+            ),
+        ] = 0.8,
+        bars: Annotated[
+            float,
+            Param(min=0.0625, unit="bars", description="Total pattern span in bars"),
+        ] = 1.0,
+        beats_per_bar: Annotated[
+            float,
+            Param(
+                min=1.0, unit="beats", description="Beats per bar for span calculation"
+            ),
+        ] = 4.0,
+        channel: Annotated[
+            int,
+            Param(min=0, max=15, unit="channel", description="MIDI channel (0..15)"),
+        ] = 0,
+        merge: Annotated[
+            bool,
+            Param(
+                description="Merge generated notes with incoming notes instead of replacing"
+            ),
+        ] = False,
+        enabled: bool = True,
+        name: str | None = None,
+    ) -> MidiFXChain:
+        """Generate a deterministic Bjorklund Euclidean rhythm note pattern."""
+        errs = _validate_euclidean_generator_params(
+            pulses=pulses,
+            steps=steps,
+            rotation=rotation,
+            step_beats=step_beats,
+            pitch=pitch,
+            velocity=velocity,
+            gate=gate,
+            bars=bars,
+            beats_per_bar=beats_per_bar,
+            channel=channel,
+            merge=merge,
+        )
+        if errs:
+            raise ValueError(errs[0][1])
+        return self._add_builtin(
+            _apply_euclidean_generator,
+            "euclidean_generator",
+            {
+                "pulses": int(pulses),
+                "steps": int(steps),
+                "rotation": int(rotation),
+                "step_beats": float(step_beats),
+                "pitch": int(pitch),
+                "velocity": int(velocity),
+                "gate": float(gate),
+                "bars": float(bars),
+                "beats_per_bar": float(beats_per_bar),
+                "channel": int(channel),
+                "merge": bool(merge),
+            },
+            enabled=enabled,
+            name=name,
+        )
+
+    euclidean = euclidean_generator
 
     # -------------------------------------------------------------- Execution
 

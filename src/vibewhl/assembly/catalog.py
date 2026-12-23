@@ -507,11 +507,17 @@ def effect_catalog(
 
 def midi_fx_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     """Return structured metadata for every built-in fluent ``MidiFXChain`` stage builder."""
-    from vibewhl.core.midi_fx import ArpMode, MidiFXChain, QuantizeDirection
+    from vibewhl.core.midi_fx import (
+        ArpMode,
+        MidiFXChain,
+        OutOfRangeMode,
+        QuantizeDirection,
+    )
     from vibewhl.theory.harmony import CHORD_INTERVALS
 
     arp_modes = list(get_args(ArpMode))
     quantize_directions = list(get_args(QuantizeDirection))
+    out_of_range_modes = list(get_args(OutOfRangeMode))
     chord_qualities = sorted(CHORD_INTERVALS)
 
     specs: tuple[tuple[str, str, list[str], list[str], list[str]], ...] = (
@@ -576,6 +582,41 @@ def midi_fx_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             "articulation",
             ["midi", "midi_fx", "flam", "grace", "articulation"],
             ["flam"],
+            [],
+        ),
+        (
+            "note_echo",
+            "rhythm",
+            ["midi", "midi_fx", "echo", "delay", "rhythm"],
+            ["echo"],
+            [],
+        ),
+        (
+            "pitch_transpose",
+            "pitch",
+            ["midi", "midi_fx", "transpose", "pitch", "octave"],
+            ["transpose"],
+            out_of_range_modes,
+        ),
+        (
+            "note_filter",
+            "utility",
+            ["midi", "midi_fx", "filter", "range", "channel"],
+            ["filter_notes"],
+            [],
+        ),
+        (
+            "cc_mapper",
+            "modulation",
+            ["midi", "midi_fx", "cc", "controller", "modulation"],
+            ["cc_map"],
+            [],
+        ),
+        (
+            "euclidean_generator",
+            "generative",
+            ["midi", "midi_fx", "euclidean", "rhythm", "generative"],
+            ["euclidean"],
             [],
         ),
     )

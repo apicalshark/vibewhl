@@ -438,6 +438,10 @@ def serialize_clip(clip: Any) -> dict[str, Any]:
                 ),
                 "detune_cents": _serialize_value(getattr(clip, "detune_cents", 0.0)),
                 "formant_shift": _serialize_value(getattr(clip, "formant_shift", None)),
+                "fx": _serialize_value(getattr(clip, "fx", None)),
+                "fx_tail_sec": _serialize_value(getattr(clip, "fx_tail_sec", 0.0)),
+                "gain_envelope": _serialize_value(getattr(clip, "gain_envelope", None)),
+                "pan_envelope": _serialize_value(getattr(clip, "pan_envelope", None)),
                 "source": source_serialized,
             }
         )

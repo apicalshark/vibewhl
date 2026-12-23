@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
@@ -945,7 +945,7 @@ class DrumPadLayer:
 
 @dataclass
 class DrumPad:
-    """Configured drum pad supporting static or live layers, round-robin, tuning, pan, gain, FX, and output_bus."""
+    """Configured drum pad supporting static or live layers, envelopes, filter, mute/solo, sends, FX, and output_bus."""
 
     layers: list[DrumPadLayer]
     gain_db: float = 0.0
@@ -953,6 +953,16 @@ class DrumPad:
     tune_semitones: float = 0.0
     fx: Any | None = None
     output_bus: str | None = None
+    sends: dict[str, float] = field(default_factory=dict)
+    mute: bool = False
+    solo: bool = False
+    attack_ms: float = 0.0
+    decay_ms: float | None = None
+    pitch_env_semitones: float = 0.0
+    pitch_env_ms: float = 25.0
+    filter_cutoff_hz: float | None = None
+    filter_q: float = 0.707
+    filter_mode: Literal["lowpass", "highpass", "bandpass"] = "lowpass"
 
     @property
     def primary_buffer(self) -> AudioBuffer:
@@ -1237,8 +1247,9 @@ class DrumKit(ExpressiveInstrumentMixin):
         self, name: str | None = None, *, tags: list[str] | None = None
     ) -> Preset:
         """Serialize this DrumKit to a lossless ``Preset`` preserving pads, velocity layers, and choke groups."""
-        from vibewhl.core.presets import Preset
+        from vibewhl.core.presets import Preset, preset_from_instrument
         from vibewhl.fx.presets import fx_chain_to_specs
+        from vibewhl.instruments.protocol import InstrumentProtocol
 
         self._materialize_all_pads()
         simple_pads: dict[int, str] = {}
@@ -1246,18 +1257,33 @@ class DrumKit(ExpressiveInstrumentMixin):
         for note_id, cfg in sorted(self._pad_configs.items()):
             layers_data: list[dict[str, Any]] = []
             for layer in cfg.layers:
-                if layer.source is None:
-                    raise ValueError(
-                        f"Cannot serialize DrumKit pad {note_id} with an in-memory AudioBuffer or live generator layer without a source ID/path."
+                if layer.source is not None:
+                    layers_data.append(
+                        {
+                            "source": layer.source,
+                            "lovel": int(layer.lovel),
+                            "hivel": int(layer.hivel),
+                        }
                     )
-                layers_data.append(
-                    {
-                        "source": layer.source,
-                        "lovel": int(layer.lovel),
-                        "hivel": int(layer.hivel),
-                    }
-                )
-            if layers_data:
+                elif layer.generator is not None and isinstance(
+                    layer.generator, InstrumentProtocol
+                ):
+                    inst_preset = preset_from_instrument(
+                        layer.generator, name=f"pad_{note_id}"
+                    )
+                    layers_data.append(
+                        {
+                            "instrument": inst_preset.model_dump(mode="json"),
+                            "lovel": int(layer.lovel),
+                            "hivel": int(layer.hivel),
+                        }
+                    )
+                else:
+                    raise ValueError(
+                        f"Cannot serialize DrumKit pad {note_id}: arbitrary Python callables "
+                        "or raw in-memory AudioBuffers without a source ID/path are not serializable."
+                    )
+            if layers_data and "source" in layers_data[0]:
                 simple_pads[int(note_id)] = layers_data[0]["source"]
             fx_stages: list[dict[str, Any]] = []
             if cfg.fx is not None and hasattr(cfg.fx, "_stages"):
@@ -1267,10 +1293,25 @@ class DrumKit(ExpressiveInstrumentMixin):
                 "gain_db": float(cfg.gain_db),
                 "pan": float(cfg.pan),
                 "tune_semitones": float(cfg.tune_semitones),
+                "mute": bool(cfg.mute),
+                "solo": bool(cfg.solo),
+                "attack_ms": float(cfg.attack_ms),
+                "decay_ms": float(cfg.decay_ms) if cfg.decay_ms is not None else None,
+                "pitch_env_semitones": float(cfg.pitch_env_semitones),
+                "pitch_env_ms": float(cfg.pitch_env_ms),
+                "filter_cutoff_hz": (
+                    float(cfg.filter_cutoff_hz)
+                    if cfg.filter_cutoff_hz is not None
+                    else None
+                ),
+                "filter_q": float(cfg.filter_q),
+                "filter_mode": str(cfg.filter_mode),
                 "layers": layers_data,
             }
             if cfg.output_bus is not None:
                 pad_entry["output_bus"] = str(cfg.output_bus)
+            if cfg.sends:
+                pad_entry["sends"] = {str(k): float(v) for k, v in cfg.sends.items()}
             if fx_stages:
                 pad_entry["fx"] = fx_stages
             pad_configs_data[str(note_id)] = pad_entry
@@ -1304,6 +1345,7 @@ class DrumKit(ExpressiveInstrumentMixin):
             Preset,
             _validate_preset_paths,
             _validate_preset_source,
+            build_instrument_from_preset,
         )
         from vibewhl.fx.presets import build_fx_chain_from_preset
 
@@ -1340,8 +1382,52 @@ class DrumKit(ExpressiveInstrumentMixin):
                 pan = float(cfg.get("pan", 0.0))
                 tune_semitones = float(cfg.get("tune_semitones", 0.0))
                 output_bus = cfg.get("output_bus")
+                raw_sends = cfg.get("sends")
+                sends = (
+                    {str(k): float(v) for k, v in raw_sends.items()}
+                    if isinstance(raw_sends, Mapping)
+                    else {}
+                )
+                mute = bool(cfg.get("mute", False))
+                solo = bool(cfg.get("solo", False))
+                attack_ms = float(cfg.get("attack_ms", 0.0))
+                decay_ms = (
+                    float(cfg["decay_ms"]) if cfg.get("decay_ms") is not None else None
+                )
+                pitch_env_semitones = float(cfg.get("pitch_env_semitones", 0.0))
+                pitch_env_ms = float(cfg.get("pitch_env_ms", 25.0))
+                filter_cutoff_hz = (
+                    float(cfg["filter_cutoff_hz"])
+                    if cfg.get("filter_cutoff_hz") is not None
+                    else None
+                )
+                filter_q = float(cfg.get("filter_q", 0.707))
+                raw_fmode = str(cfg.get("filter_mode", "lowpass")).strip().lower()
+                filter_mode: Literal["lowpass", "highpass", "bandpass"]
+                if raw_fmode == "highpass":
+                    filter_mode = "highpass"
+                elif raw_fmode == "bandpass":
+                    filter_mode = "bandpass"
+                else:
+                    filter_mode = "lowpass"
                 pad_layers: list[DrumPadLayer] = []
                 for idx, ly in enumerate(layers_raw):
+                    if "instrument" in ly and ly["instrument"] is not None:
+                        child_preset = Preset.model_validate(ly["instrument"])
+                        child_inst = build_instrument_from_preset(
+                            child_preset,
+                            allow_external_paths=allow_external_paths,
+                            allowed_root=allowed_root,
+                        )
+                        pad_layers.append(
+                            DrumPadLayer(
+                                buffer=None,
+                                lovel=int(ly.get("lovel", 0)),
+                                hivel=int(ly.get("hivel", 127)),
+                                generator=child_inst,
+                            )
+                        )
+                        continue
                     validated_src, is_bundled = _validate_preset_source(
                         str(ly["source"]),
                         kind=preset.kind,
@@ -1378,6 +1464,16 @@ class DrumKit(ExpressiveInstrumentMixin):
                         tune_semitones=tune_semitones,
                         fx=fx_chain,
                         output_bus=str(output_bus) if output_bus is not None else None,
+                        sends=sends,
+                        mute=mute,
+                        solo=solo,
+                        attack_ms=attack_ms,
+                        decay_ms=decay_ms,
+                        pitch_env_semitones=pitch_env_semitones,
+                        pitch_env_ms=pitch_env_ms,
+                        filter_cutoff_hz=filter_cutoff_hz,
+                        filter_q=filter_q,
+                        filter_mode=filter_mode,
                     ),
                 )
             return kit
@@ -1443,6 +1539,16 @@ class DrumKit(ExpressiveInstrumentMixin):
         tune_semitones: float = 0.0,
         fx: Any | None = None,
         output_bus: str | None = None,
+        sends: Mapping[str, float] | None = None,
+        mute: bool = False,
+        solo: bool = False,
+        attack_ms: float = 0.0,
+        decay_ms: float | None = None,
+        pitch_env_semitones: float = 0.0,
+        pitch_env_ms: float = 25.0,
+        filter_cutoff_hz: float | None = None,
+        filter_q: float = 0.707,
+        filter_mode: Literal["lowpass", "highpass", "bandpass"] = "lowpass",
     ) -> DrumKit:
         """Assign a static source, live instrument/callable, round-robin list, or velocity layers to a MIDI note.
 
@@ -1452,6 +1558,9 @@ class DrumKit(ExpressiveInstrumentMixin):
         """
         note_id = int(midi_note)
         bus_tag = str(output_bus) if output_bus is not None else None
+        sends_dict = (
+            {str(k): float(v) for k, v in sends.items()} if sends is not None else None
+        )
 
         if isinstance(source, DrumPad):
             if not source.layers:
@@ -1483,6 +1592,36 @@ class DrumKit(ExpressiveInstrumentMixin):
                 tune_semitones=source.tune_semitones,
                 fx=source.fx,
                 output_bus=bus_tag if bus_tag is not None else source.output_bus,
+                sends=sends_dict if sends_dict is not None else dict(source.sends),
+                mute=bool(mute) or bool(source.mute),
+                solo=bool(solo) or bool(source.solo),
+                attack_ms=float(attack_ms)
+                if attack_ms > 0.0
+                else float(source.attack_ms),
+                decay_ms=decay_ms if decay_ms is not None else source.decay_ms,
+                pitch_env_semitones=(
+                    float(pitch_env_semitones)
+                    if abs(float(pitch_env_semitones)) > 1e-9
+                    else float(source.pitch_env_semitones)
+                ),
+                pitch_env_ms=(
+                    float(pitch_env_ms)
+                    if abs(float(pitch_env_ms) - 25.0) > 1e-9
+                    else float(source.pitch_env_ms)
+                ),
+                filter_cutoff_hz=(
+                    filter_cutoff_hz
+                    if filter_cutoff_hz is not None
+                    else source.filter_cutoff_hz
+                ),
+                filter_q=(
+                    float(filter_q)
+                    if abs(float(filter_q) - 0.707) > 1e-9
+                    else float(source.filter_q)
+                ),
+                filter_mode=(
+                    filter_mode if filter_mode != "lowpass" else source.filter_mode
+                ),
             )
         elif isinstance(source, (list, tuple)) and not isinstance(source, (str, bytes)):
             if not source:
@@ -1549,6 +1688,18 @@ class DrumKit(ExpressiveInstrumentMixin):
                 tune_semitones=float(tune_semitones),
                 fx=fx,
                 output_bus=bus_tag,
+                sends=sends_dict or {},
+                mute=bool(mute),
+                solo=bool(solo),
+                attack_ms=float(attack_ms),
+                decay_ms=float(decay_ms) if decay_ms is not None else None,
+                pitch_env_semitones=float(pitch_env_semitones),
+                pitch_env_ms=float(pitch_env_ms),
+                filter_cutoff_hz=(
+                    float(filter_cutoff_hz) if filter_cutoff_hz is not None else None
+                ),
+                filter_q=float(filter_q),
+                filter_mode=filter_mode,
             )
         elif _is_live_pad_source(source):
             pad_cfg = DrumPad(
@@ -1560,6 +1711,18 @@ class DrumKit(ExpressiveInstrumentMixin):
                 tune_semitones=float(tune_semitones),
                 fx=fx,
                 output_bus=bus_tag,
+                sends=sends_dict or {},
+                mute=bool(mute),
+                solo=bool(solo),
+                attack_ms=float(attack_ms),
+                decay_ms=float(decay_ms) if decay_ms is not None else None,
+                pitch_env_semitones=float(pitch_env_semitones),
+                pitch_env_ms=float(pitch_env_ms),
+                filter_cutoff_hz=(
+                    float(filter_cutoff_hz) if filter_cutoff_hz is not None else None
+                ),
+                filter_q=float(filter_q),
+                filter_mode=filter_mode,
             )
         else:
             assert isinstance(source, (str, Path, AudioBuffer))
@@ -1575,6 +1738,18 @@ class DrumKit(ExpressiveInstrumentMixin):
                 tune_semitones=float(tune_semitones),
                 fx=fx,
                 output_bus=bus_tag,
+                sends=sends_dict or {},
+                mute=bool(mute),
+                solo=bool(solo),
+                attack_ms=float(attack_ms),
+                decay_ms=float(decay_ms) if decay_ms is not None else None,
+                pitch_env_semitones=float(pitch_env_semitones),
+                pitch_env_ms=float(pitch_env_ms),
+                filter_cutoff_hz=(
+                    float(filter_cutoff_hz) if filter_cutoff_hz is not None else None
+                ),
+                filter_q=float(filter_q),
+                filter_mode=filter_mode,
             )
 
         if not pad_cfg.layers:
@@ -1612,6 +1787,16 @@ class DrumKit(ExpressiveInstrumentMixin):
                 tune_semitones=cfg.tune_semitones,
                 fx=cfg.fx,
                 output_bus=cfg.output_bus,
+                sends=dict(cfg.sends),
+                mute=cfg.mute,
+                solo=cfg.solo,
+                attack_ms=cfg.attack_ms,
+                decay_ms=cfg.decay_ms,
+                pitch_env_semitones=cfg.pitch_env_semitones,
+                pitch_env_ms=cfg.pitch_env_ms,
+                filter_cutoff_hz=cfg.filter_cutoff_hz,
+                filter_q=cfg.filter_q,
+                filter_mode=cfg.filter_mode,
             )
             for note_id, cfg in self._pad_configs.items()
         }
@@ -1744,6 +1929,9 @@ class DrumKit(ExpressiveInstrumentMixin):
             pad_cfg = self._get_pad_config(pitch)
             if pad_cfg is None:
                 continue
+            any_solo = any(p.solo for p in self._pad_configs.values())
+            if pad_cfg.mute or (any_solo and not pad_cfg.solo):
+                continue
 
             vel = int(np.clip(note.velocity, 1, 127))
             matching_indices = tuple(
@@ -1818,6 +2006,57 @@ class DrumKit(ExpressiveInstrumentMixin):
 
             if seg_len <= 0:
                 continue
+            # Per-pad pitch envelope (exponential decay from pitch_env_semitones -> 0)
+            if abs(float(pad_cfg.pitch_env_semitones)) > 1e-4 and seg_len > 1:
+                tau_samps = max(1.0, float(pad_cfg.pitch_env_ms) * 1e-3 * SAMPLE_RATE)
+                t_idx = np.arange(seg_len, dtype=np.float32)
+                p_env = np.float32(pad_cfg.pitch_env_semitones) * np.exp(
+                    -t_idx / np.float32(tau_samps)
+                )
+                seg = self._apply_pitch_bend_resample(seg, p_env, seg_len)
+                seg_len = seg.shape[1]
+            # Per-pad amp envelope (linear attack + optional exponential decay)
+            if float(pad_cfg.attack_ms) > 0.0 and seg_len > 1:
+                att_n = min(
+                    seg_len,
+                    max(1, round(float(pad_cfg.attack_ms) * 1e-3 * SAMPLE_RATE)),
+                )
+                seg[:, :att_n] *= np.linspace(0.0, 1.0, att_n, dtype=np.float32)[
+                    np.newaxis, :
+                ]
+            if (
+                pad_cfg.decay_ms is not None
+                and float(pad_cfg.decay_ms) > 0.0
+                and seg_len > 1
+            ):
+                dec_tau = max(1.0, float(pad_cfg.decay_ms) * 1e-3 * SAMPLE_RATE)
+                env_dec = np.exp(
+                    -np.arange(seg_len, dtype=np.float32) / np.float32(dec_tau)
+                )
+                seg *= env_dec[np.newaxis, :]
+            # Per-pad resonant biquad filter
+            if pad_cfg.filter_cutoff_hz is not None and seg_len > 1:
+                from scipy import signal as _sp_sig
+
+                fc = float(np.clip(pad_cfg.filter_cutoff_hz, 20.0, SAMPLE_RATE * 0.45))
+                w0 = 2.0 * np.pi * fc / float(SAMPLE_RATE)
+                cw, sw = float(np.cos(w0)), float(np.sin(w0))
+                alpha = sw / (2.0 * max(0.1, float(pad_cfg.filter_q)))
+                mode_f = str(pad_cfg.filter_mode).strip().lower()
+                if mode_f == "highpass":
+                    b0, b1, b2 = (1.0 + cw) * 0.5, -(1.0 + cw), (1.0 + cw) * 0.5
+                elif mode_f == "bandpass":
+                    b0, b1, b2 = alpha, 0.0, -alpha
+                else:
+                    b0, b1, b2 = (1.0 - cw) * 0.5, 1.0 - cw, (1.0 - cw) * 0.5
+                a0, a1, a2 = 1.0 + alpha, -2.0 * cw, 1.0 - alpha
+                sos = np.array(
+                    [[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]],
+                    dtype=np.float64,
+                )
+                seg = _sp_sig.sosfilt(sos, seg.astype(np.float64), axis=1).astype(
+                    np.float32
+                )
             seg = apply_note_expression_post(
                 seg,
                 timbre_curve=expr_timbre,
@@ -1946,3 +2185,29 @@ class DrumKit(ExpressiveInstrumentMixin):
             tuning=tuning,
             param_automation=param_automation,
         )
+
+    def multiout_targets(self) -> tuple[str, ...]:
+        """Return sorted unique explicit ``output_bus`` names configured on pads."""
+        self._materialize_all_pads()
+        return tuple(
+            sorted(
+                {
+                    str(cfg.output_bus)
+                    for cfg in self._pad_configs.values()
+                    if cfg.output_bus is not None
+                }
+            )
+        )
+
+    def multiout_sends(self) -> dict[str, dict[str, float]]:
+        """Return per-output-bus aux send declarations aggregated from pads."""
+        self._materialize_all_pads()
+        out: dict[str, dict[str, float]] = {}
+        for cfg in self._pad_configs.values():
+            if not cfg.sends:
+                continue
+            bus_key = str(cfg.output_bus) if cfg.output_bus is not None else "drums"
+            slot = out.setdefault(bus_key, {})
+            for target_bus, gain_db in cfg.sends.items():
+                slot[str(target_bus)] = float(gain_db)
+        return out

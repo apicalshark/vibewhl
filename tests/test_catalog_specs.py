@@ -315,6 +315,11 @@ def test_midi_fx_catalog_builders_aliases_presets_and_param_bounds() -> None:
         "humanizer": ["humanize"],
         "note_chop": ["chop"],
         "note_flam": ["flam"],
+        "note_echo": ["echo"],
+        "pitch_transpose": ["transpose"],
+        "note_filter": ["filter_notes"],
+        "cc_mapper": ["cc_map"],
+        "euclidean_generator": ["euclidean"],
     }
     assert set(mc) == set(expected_aliases)
     for name, aliases in expected_aliases.items():
@@ -540,7 +545,7 @@ def test_cli_catalog_midi_fx_and_export_kinds() -> None:
 
     res_mfx_text = runner.invoke(cli_app, ["catalog", "--kind", "midi_fx"])
     assert res_mfx_text.exit_code == 0, res_mfx_text.output
-    assert "MIDI FX (9):" in res_mfx_text.output
+    assert "MIDI FX (14):" in res_mfx_text.output
     assert "arpeggiator" in res_mfx_text.output
     assert "Instruments (" not in res_mfx_text.output
     assert "Effects (" not in res_mfx_text.output

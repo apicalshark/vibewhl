@@ -256,3 +256,32 @@ def validate_session_tuning(report: Any, tuning: Any) -> None:
                 "an object implementing TuningProtocol, a callable(midi_note)->hz, or None."
             ),
         )
+
+
+def collect_track_audio_clips(
+    clips: list[Any], playlist: Any, track_name: str, tl: Any
+) -> list[Any]:
+    """Collect track AudioClips plus live-resolved TakeLane comp clips."""
+    from vibewhl.core.playlist import AudioClip
+
+    audio_clips = [c for c in clips if isinstance(c, AudioClip)]
+    take_lane = (
+        playlist.take_lane_for(track_name)
+        if hasattr(playlist, "take_lane_for")
+        else None
+    )
+    if take_lane is not None:
+        audio_clips.extend(take_lane.flatten(timeline=tl))
+        audio_clips.sort(key=lambda c: float(c.start_beat))
+    return audio_clips
+
+
+def validate_take_lanes(playlist: Any, report: Any) -> None:
+    """Validate any TakeLanes registered on the Session playlist."""
+    take_lanes = getattr(playlist, "take_lanes", None)
+    if not isinstance(take_lanes, dict):
+        return
+    for track_name, lane in take_lanes.items():
+        val_fn = getattr(lane, "validate", None)
+        if callable(val_fn):
+            report.extend(val_fn(location=f"playlist.take_lanes[{track_name!r}]"))

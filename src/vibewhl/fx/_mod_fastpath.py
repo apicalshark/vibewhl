@@ -31,6 +31,71 @@ def try_modulate_stage_fastpath(
         out_gain = current.data.astype(np.float32, copy=False) * lin[np.newaxis, :]
         return AudioBuffer(out_gain)
 
+    if getattr(stage.processor, "_is_audio_effect_rack", False):
+        rack_curves: dict[str, np.ndarray] = {}
+        for k, v in varying.items():
+            rack_curves[k] = np.asarray(v, dtype=np.float64)
+        for k, val in const_overrides.items():
+            if k not in rack_curves:
+                rack_curves[k] = np.full(n, float(val), dtype=np.float64)
+        return stage.processor.process(current, param_curves=rack_curves)
+
+    if stage_kind == "binaural_pan" and set(varying) <= {
+        "azimuth_deg",
+        "elevation_deg",
+        "distance_m",
+    }:
+        from vibewhl.fx.spatial import _binaural_pan_modulated
+
+        az_arr = (
+            np.asarray(varying["azimuth_deg"], dtype=np.float64)
+            if "azimuth_deg" in varying
+            else np.full(
+                n,
+                float(
+                    const_overrides.get(
+                        "azimuth_deg", stage.params.get("azimuth_deg", 0.0)
+                    )
+                ),
+                dtype=np.float64,
+            )
+        )
+        el_arr = (
+            np.asarray(varying["elevation_deg"], dtype=np.float64)
+            if "elevation_deg" in varying
+            else np.full(
+                n,
+                float(
+                    const_overrides.get(
+                        "elevation_deg", stage.params.get("elevation_deg", 0.0)
+                    )
+                ),
+                dtype=np.float64,
+            )
+        )
+        dist_arr = (
+            np.asarray(varying["distance_m"], dtype=np.float64)
+            if "distance_m" in varying
+            else np.full(
+                n,
+                float(
+                    const_overrides.get(
+                        "distance_m", stage.params.get("distance_m", 1.0)
+                    )
+                ),
+                dtype=np.float64,
+            )
+        )
+        return _binaural_pan_modulated(
+            current,
+            azimuth_curve=az_arr,
+            elevation_curve=el_arr,
+            distance_curve=dist_arr,
+            head_radius_m=float(stage.params.get("head_radius_m", 0.0875)),
+            mono_below_hz=float(stage.params.get("mono_below_hz", 120.0)),
+            mix=float(const_overrides.get("mix", stage.params.get("mix", 1.0))),
+        )
+
     if stage_kind not in (
         "lowpass",
         "highpass",

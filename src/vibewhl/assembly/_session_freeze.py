@@ -173,6 +173,7 @@ def track_freeze_fingerprint(
         "muted_sections": muted_sections,
         "midi_fx": serialize_midi_fx(track.midi_fx),
         "clips": source_clips,
+        "take_lane": _serialize_value(session.playlist.take_lane_for(track.name)),
         "modulations": relevant_mods,
     }
     if mode == "pre_fader":
