@@ -430,23 +430,20 @@ class AudioClip(Clip):
     def __post_init__(self) -> None:
         self.start_beat = _validate_start("AudioClip.start_beat", self.start_beat)
         if isinstance(self.source, (str, Path)):
-            from vibewhl.core._hooks import load_attr
+            from vibewhl.core._hooks import get_sample_library_handlers
 
             p = Path(self.source)
             if p.is_file():
-                parse_bpm_from_name = load_attr(
-                    "vibewhl.instruments.sample_library", "parse_bpm_from_name"
-                )
                 self.source = AudioBuffer.load_wav(p)
                 if self.source_bpm is None:
-                    self.source_bpm = parse_bpm_from_name(p.stem)
+                    try:
+                        _, _, parse_bpm_from_name = get_sample_library_handlers()
+                    except RuntimeError:
+                        parse_bpm_from_name = None
+                    if parse_bpm_from_name is not None:
+                        self.source_bpm = parse_bpm_from_name(p.stem)
             else:
-                load_sample = load_attr(
-                    "vibewhl.instruments.sample_library", "load_sample"
-                )
-                resolve_sample = load_attr(
-                    "vibewhl.instruments.sample_library", "resolve_sample"
-                )
+                load_sample, resolve_sample, _ = get_sample_library_handlers()
                 entry = resolve_sample(str(self.source))
                 self.source = load_sample(entry.id)
                 if self.source_bpm is None and entry.bpm is not None:
@@ -804,7 +801,7 @@ class AudioClip(Clip):
         beats_per_bar: int = 4,
     ) -> GrooveTemplate:
         """Extract a ``GrooveTemplate`` from this clip's rendered audio segment."""
-        from vibewhl.theory.groove import extract_groove_from_audio
+        from vibewhl.core.transcription import extract_groove_from_audio
 
         seg = self.render_segment(timeline=timeline)
         return extract_groove_from_audio(

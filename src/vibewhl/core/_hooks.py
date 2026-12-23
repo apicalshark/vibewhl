@@ -1,16 +1,256 @@
-"""Lazy dependency-inversion hooks for Layer 1 (`vibewhl.core`) modules.
+"""Typed dependency-inversion hook registries for Layer 1 (`vibewhl.core`) modules.
 
-Allows leaf modules in ``vibewhl.core`` to delegate to sibling or higher-layer
-implementations (export, streaming, transcription, sample library, genre
-palettes) without forming runtime circular or upward static import edges.
+Allows leaf modules in ``vibewhl.core`` to invoke sibling or higher-layer
+implementations (streaming I/O, export, audio-to-MIDI transcription, MIDI FX,
+sample library, DrumSynth, genre palettes) via statically typed ``Protocol``
+callbacks registered by the owning package—with zero ``importlib.import_module``
+or upward runtime imports inside ``vibewhl.core``.
 """
 
 from __future__ import annotations
 
-import importlib
-from typing import Any
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, Protocol
+
+if TYPE_CHECKING:
+    from vibewhl.core.buffer import AudioBuffer
+    from vibewhl.core.dither import DitherMode
+    from vibewhl.core.export import (
+        ClipGuard,
+        ExportConfig,
+        ExportFormat,
+        ExportMetadata,
+        ExportResult,
+    )
+    from vibewhl.core.midi_fx import MidiFXChain
+    from vibewhl.core.pattern import Pattern
+    from vibewhl.core.timeline import Timeline
 
 
-def load_attr(module_path: str, attr: str) -> Any:
-    """Lazily resolve ``attr`` from ``module_path`` via ``importlib``."""
-    return getattr(importlib.import_module(module_path), attr)
+class StreamReadAllFn(Protocol):
+    """Typed callback for reading an audio file through ``AudioStreamReader``."""
+
+    def __call__(
+        self,
+        path: Path,
+        *,
+        target_sample_rate: int = ...,
+        allow_ffmpeg: bool = False,
+    ) -> AudioBuffer: ...
+
+
+IsM4AOrAACFn = Callable[[Path], bool]
+
+
+class ExportBufferFn(Protocol):
+    """Typed callback for ``vibewhl.core.export.export_buffer``."""
+
+    def __call__(
+        self,
+        buf: AudioBuffer,
+        path: str | Path,
+        *,
+        format: ExportFormat | str | None = None,
+        sample_rate: int = ...,
+        bit_depth: int | str | None = None,
+        quality: str | float | None = None,
+        bitrate: str | int | None = None,
+        dither: DitherMode | bool | None = None,
+        dither_seed: Any = ...,
+        clip_guard: ClipGuard | None = None,
+        m4a_codec: str | None = None,
+        m4a_max_peak_dbfs: float | None = None,
+        metadata: ExportMetadata | Mapping[str, Any] | None = None,
+        config: ExportConfig | None = None,
+    ) -> ExportResult: ...
+
+
+class AudioToMidiFn(Protocol):
+    """Typed callback for ``vibewhl.core.transcription.audio_to_midi``."""
+
+    def __call__(
+        self,
+        source: AudioBuffer | str | Path,
+        *,
+        mode: Literal["melody", "drums", "harmony"] = "melody",
+        timeline: Timeline | None = None,
+        bpm: float | None = None,
+        name: str | None = None,
+        **kwargs: Any,
+    ) -> Pattern: ...
+
+
+class MidiFXChainFactoryFn(Protocol):
+    """Typed factory returning a new ``MidiFXChain`` instance."""
+
+    def __call__(self, *, seed: int = 0) -> MidiFXChain: ...
+
+
+class SampleEntryProtocol(Protocol):
+    """Structural protocol for resolved sample-library metadata entries."""
+
+    @property
+    def id(self) -> str: ...
+
+    @property
+    def bpm(self) -> float | None: ...
+
+
+LoadSampleFn = Callable[[str], "AudioBuffer"]
+ResolveSampleFn = Callable[[str], SampleEntryProtocol]
+ParseBpmFromNameFn = Callable[[str], float | None]
+RenderDrumsynthFn = Callable[[Path], "AudioBuffer"]
+
+
+class GenrePaletteProtocol(Protocol):
+    """Structural protocol for genre reference palette objects."""
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def target_lufs(self) -> float: ...
+
+    @property
+    def target_lra_range(self) -> tuple[float, float]: ...
+
+    @property
+    def target_third_octave_db(self) -> Sequence[float]: ...
+
+    @property
+    def target_spectral_tilt_db_per_oct(self) -> float: ...
+
+    @property
+    def target_stereo_width_range(self) -> tuple[float, float]: ...
+
+
+GetGenrePaletteFn = Callable[[str], GenrePaletteProtocol]
+
+_STREAM_READ_ALL: StreamReadAllFn | None = None
+_IS_M4A_OR_AAC: IsM4AOrAACFn | None = None
+_EXPORT_BUFFER: ExportBufferFn | None = None
+_AUDIO_TO_MIDI: AudioToMidiFn | None = None
+_MIDI_FX_FACTORY: MidiFXChainFactoryFn | None = None
+_LOAD_SAMPLE: LoadSampleFn | None = None
+_RESOLVE_SAMPLE: ResolveSampleFn | None = None
+_PARSE_BPM_FROM_NAME: ParseBpmFromNameFn | None = None
+_RENDER_DRUMSYNTH: RenderDrumsynthFn | None = None
+_GET_GENRE_PALETTE: GetGenrePaletteFn | None = None
+
+
+def register_stream_reader_handlers(
+    read_all: StreamReadAllFn,
+    is_m4a_or_aac: IsM4AOrAACFn,
+) -> None:
+    """Register streaming audio reader callbacks (populated by ``vibewhl.core``)."""
+    global _STREAM_READ_ALL, _IS_M4A_OR_AAC
+    _STREAM_READ_ALL = read_all
+    _IS_M4A_OR_AAC = is_m4a_or_aac
+
+
+def get_stream_reader_handlers() -> tuple[StreamReadAllFn, IsM4AOrAACFn]:
+    """Return ``(read_all, is_m4a_or_aac)`` streaming callbacks."""
+    if _STREAM_READ_ALL is None or _IS_M4A_OR_AAC is None:
+        raise RuntimeError(
+            "Streaming audio reader handlers are not registered; import vibewhl.core first."
+        )
+    return _STREAM_READ_ALL, _IS_M4A_OR_AAC
+
+
+def register_export_handler(export_buffer: ExportBufferFn) -> None:
+    """Register the ``export_buffer`` callback (populated by ``vibewhl.core``)."""
+    global _EXPORT_BUFFER
+    _EXPORT_BUFFER = export_buffer
+
+
+def get_export_handler() -> ExportBufferFn:
+    """Return the registered ``export_buffer`` callback."""
+    if _EXPORT_BUFFER is None:
+        raise RuntimeError(
+            "Export handler is not registered; import vibewhl.core first."
+        )
+    return _EXPORT_BUFFER
+
+
+def register_audio_to_midi_handler(audio_to_midi: AudioToMidiFn) -> None:
+    """Register the ``audio_to_midi`` callback (populated by ``vibewhl.core``)."""
+    global _AUDIO_TO_MIDI
+    _AUDIO_TO_MIDI = audio_to_midi
+
+
+def get_audio_to_midi_handler() -> AudioToMidiFn:
+    """Return the registered ``audio_to_midi`` callback."""
+    if _AUDIO_TO_MIDI is None:
+        raise RuntimeError(
+            "audio_to_midi handler is not registered; import vibewhl.core first."
+        )
+    return _AUDIO_TO_MIDI
+
+
+def register_midi_fx_factory(factory: MidiFXChainFactoryFn) -> None:
+    """Register the ``MidiFXChain`` factory (populated by ``vibewhl.core``)."""
+    global _MIDI_FX_FACTORY
+    _MIDI_FX_FACTORY = factory
+
+
+def get_midi_fx_factory() -> MidiFXChainFactoryFn:
+    """Return the registered ``MidiFXChain`` factory."""
+    if _MIDI_FX_FACTORY is None:
+        raise RuntimeError(
+            "MidiFXChain factory is not registered; import vibewhl.core first."
+        )
+    return _MIDI_FX_FACTORY
+
+
+def register_sample_library_handlers(
+    load_sample: LoadSampleFn,
+    resolve_sample: ResolveSampleFn,
+    parse_bpm_from_name: ParseBpmFromNameFn,
+) -> None:
+    """Register sample-library callbacks (populated by ``vibewhl.instruments``)."""
+    global _LOAD_SAMPLE, _RESOLVE_SAMPLE, _PARSE_BPM_FROM_NAME
+    _LOAD_SAMPLE = load_sample
+    _RESOLVE_SAMPLE = resolve_sample
+    _PARSE_BPM_FROM_NAME = parse_bpm_from_name
+
+
+def get_sample_library_handlers() -> tuple[
+    LoadSampleFn, ResolveSampleFn, ParseBpmFromNameFn
+]:
+    """Return ``(load_sample, resolve_sample, parse_bpm_from_name)`` callbacks."""
+    if _LOAD_SAMPLE is None or _RESOLVE_SAMPLE is None or _PARSE_BPM_FROM_NAME is None:
+        raise RuntimeError(
+            "Sample library handlers are not registered; import vibewhl.instruments first."
+        )
+    return _LOAD_SAMPLE, _RESOLVE_SAMPLE, _PARSE_BPM_FROM_NAME
+
+
+def register_drumsynth_renderer(render_drumsynth: RenderDrumsynthFn) -> None:
+    """Register the ``render_drumsynth`` callback (populated by ``vibewhl.instruments``)."""
+    global _RENDER_DRUMSYNTH
+    _RENDER_DRUMSYNTH = render_drumsynth
+
+
+def get_drumsynth_renderer() -> RenderDrumsynthFn:
+    """Return the registered ``render_drumsynth`` callback."""
+    if _RENDER_DRUMSYNTH is None:
+        raise RuntimeError(
+            "DrumSynth renderer is not registered; import vibewhl.instruments first."
+        )
+    return _RENDER_DRUMSYNTH
+
+
+def register_genre_palette_resolver(get_genre_palette: GetGenrePaletteFn) -> None:
+    """Register the ``get_genre_palette`` callback (populated by ``vibewhl.instruments``)."""
+    global _GET_GENRE_PALETTE
+    _GET_GENRE_PALETTE = get_genre_palette
+
+
+def get_genre_palette_resolver() -> GetGenrePaletteFn:
+    """Return the registered ``get_genre_palette`` callback."""
+    if _GET_GENRE_PALETTE is None:
+        raise RuntimeError(
+            "Genre palette resolver is not registered; import vibewhl.instruments first."
+        )
+    return _GET_GENRE_PALETTE

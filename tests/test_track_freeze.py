@@ -588,3 +588,83 @@ def test_faust_synth_freeze_matches_unfrozen_within_tolerance(tmp_path: Path) ->
         frozen_bundle = sess.render(tmp_path / "faust_frozen", bypass_mastering=True)
 
     assert float(np.max(np.abs(frozen_bundle.mix.data - ref_bundle.mix.data))) < 1e-5
+
+
+def test_freeze_fingerprint_invalidates_on_callable_modulators_and_custom_objects(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    from vibewhl.assembly._session_freeze import track_freeze_fingerprint
+    from vibewhl.core.freeze import FREEZE_CACHE_VERSION, _serialize_value
+    from vibewhl.core.modulation import LFO, MacroKnob, MacroRoute
+
+    assert FREEZE_CACHE_VERSION == 2
+
+    # 1. Callable dataclass (LFO) and callable public-__dict__ object (MacroKnob)
+    lfo_a = LFO(waveform="sine", rate_hz=2.0, depth=0.5)
+    lfo_b = LFO(waveform="sine", rate_hz=4.0, depth=0.5)
+    assert callable(lfo_a)
+    assert _serialize_value(lfo_a) != _serialize_value(lfo_b)
+
+    macro_a = MacroKnob(
+        name="cutoff",
+        value=0.25,
+        routes=[
+            MacroRoute(target="fx.filter.cutoff", min_value=200.0, max_value=8000.0)
+        ],
+    )
+    macro_b = MacroKnob(
+        name="cutoff",
+        value=0.75,
+        routes=[
+            MacroRoute(target="fx.filter.cutoff", min_value=200.0, max_value=8000.0)
+        ],
+    )
+    assert _serialize_value(macro_a) != _serialize_value(macro_b)
+
+    # 2. Custom non-dataclass object: deterministic, no heap address (0x...), sensitive to mutation
+    class _CustomState:
+        def __init__(self, gain: float) -> None:
+            self.gain = gain
+
+    obj1 = _CustomState(0.5)
+    obj2 = _CustomState(0.5)
+    obj3 = _CustomState(0.9)
+    ser1 = _serialize_value(obj1)
+    ser2 = _serialize_value(obj2)
+    ser3 = _serialize_value(obj3)
+    assert ser1 == ser2
+    assert ser1 != ser3
+    assert "0x" not in str(ser1)
+
+    # 3. File-backed asset path: os.utime() preserves fingerprint; 1-byte content change invalidates it
+    wav_path = tmp_path / "asset.wav"
+    AudioBuffer(np.zeros((2, 4800), dtype=np.float32)).save_wav(wav_path)
+
+    class _PathBackedInstrument:
+        def __init__(self, asset_path: Path) -> None:
+            self.asset_path = asset_path
+
+        def render(self, *_args: Any, **_kwargs: Any) -> AudioBuffer:
+            return AudioBuffer.silence(4800)
+
+    sess = Session(bpm=120.0, bars=1.0)
+    sess.add_track(
+        "asset_track",
+        instrument=_PathBackedInstrument(wav_path),
+        pattern=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=96)],
+    )
+    track = sess.tracks["asset_track"]
+
+    fp_initial = track_freeze_fingerprint(sess, track, "source_only")
+    stat_before = wav_path.stat()
+    os.utime(wav_path, (stat_before.st_atime + 10.0, stat_before.st_mtime + 10.0))
+    fp_after_utime = track_freeze_fingerprint(sess, track, "source_only")
+    assert fp_after_utime == fp_initial
+
+    raw_bytes = bytearray(wav_path.read_bytes())
+    raw_bytes[-1] ^= 0x01
+    wav_path.write_bytes(bytes(raw_bytes))
+    fp_after_byte_flip = track_freeze_fingerprint(sess, track, "source_only")
+    assert fp_after_byte_flip != fp_initial

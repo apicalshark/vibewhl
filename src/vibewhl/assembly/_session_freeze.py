@@ -1,16 +1,11 @@
 """Session mixin: _SessionFreezeMixin."""
 
 import copy
-import hashlib
-import json
 import math
 import warnings
-from collections.abc import Iterable, Mapping, Sequence
-from enum import Enum
+from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
-
-import numpy as np
+from typing import TYPE_CHECKING, Any
 
 from vibewhl.assembly._session_models import (
     Track,
@@ -20,17 +15,21 @@ from vibewhl.core.automation import (
     apply_gain_db_curve,
 )
 from vibewhl.core.buffer import (
+    SAMPLE_RATE,
     AudioBuffer,
 )
 from vibewhl.core.freeze import (
+    FREEZE_CACHE_VERSION,
     FreezeMode,
     TrackFreezeState,
-    find_unfrozen_pre_fader_trigger_deps,
+    _hash_audio_buffer,
+    _hash_json,
+    _serialize_value,
     load_cached_freeze,
-    prune_track_modulations,
     save_cached_freeze,
-    timeline_signature,
-    track_freeze_fingerprint,
+    serialize_clip,
+    serialize_instrument_state,
+    serialize_midi_fx,
     validate_freeze_mode,
 )
 from vibewhl.core.playlist import (
@@ -44,6 +43,240 @@ if TYPE_CHECKING:
     from vibewhl.assembly._session_typing import _SessionMixinHost
 else:
     _SessionMixinHost = object
+
+
+def timeline_signature(session: Any) -> str:
+    """Compute a deterministic SHA-256 signature of session timeline & tuning state."""
+    tl = session.timeline
+    meter_changes = (
+        [
+            {
+                "bar": int(mc.bar),
+                "numerator": int(mc.numerator),
+                "denominator": int(mc.denominator),
+                "beats_per_bar": _serialize_value(float(mc.beats_per_bar)),
+                "accent_grouping": list(mc.accent_grouping)
+                if mc.accent_grouping is not None
+                else None,
+            }
+            for mc in tl.meter_map.changes
+        ]
+        if tl.meter_map is not None
+        else []
+    )
+    payload = {
+        "version": FREEZE_CACHE_VERSION,
+        "sample_rate": SAMPLE_RATE,
+        "bpm": _serialize_value(session.bpm),
+        "bars": _serialize_value(session.bars),
+        "beats_per_bar": int(session.beats_per_bar),
+        "total_samples": int(session.total_samples),
+        "tempo_points": [
+            [_serialize_value(p[0]), _serialize_value(p[1])]
+            for p in session.tempo_points
+        ],
+        "meter_map": meter_changes,
+        "tuning": _serialize_value(
+            session._tuning_for_inspect(
+                session.tuning if session.tuning is not None else session.tuning_system
+            )
+        ),
+    }
+    return _hash_json(payload)
+
+
+def track_freeze_fingerprint(
+    session: Any,
+    track: Track,
+    mode: FreezeMode,
+) -> str:
+    """Compute a deterministic SHA-256 fingerprint for a track's frozen audio."""
+    clips = session._merged_clips(track)
+    source_clips = [
+        serialize_clip(c) for c in clips if isinstance(c, (PatternClip, AudioClip))
+    ]
+    uses_chords = bool(track.follow_chords) or any(
+        isinstance(c, PatternClip) and bool(c.follow_chords) for c in clips
+    )
+    chord_lane = (
+        [
+            {
+                "start_beat": _serialize_value(b.start_beat),
+                "duration_beats": _serialize_value(b.duration_beats),
+                "chord": b.chord.symbol if hasattr(b.chord, "symbol") else str(b.chord),
+            }
+            for b in session.playlist.chord_lane.blocks
+        ]
+        if uses_chords
+        else []
+    )
+    muted_sections = [
+        {
+            "start_beat": _serialize_value(s.start_beat),
+            "length_beats": _serialize_value(s.length_beats),
+            "mute": bool(s.mute),
+        }
+        for s in session.playlist.sections.sections
+        if s.mute
+    ]
+
+    relevant_categories = (
+        {"synth"} if mode == "source_only" else {"synth", "trim_db", "gain_db", "fx"}
+    )
+    relevant_mods: list[dict[str, Any]] = []
+    for ctx_kind, ctx_owner, route in session._collect_modulation_entries(
+        session.timeline
+    ):
+        if not route.enabled:
+            continue
+        try:
+            okind, owner, cat, extra = session._resolve_target(
+                route.target,
+                default_owner_kind=ctx_kind,
+                default_owner=ctx_owner,
+            )
+        except ValueError:
+            continue
+        if okind == "track" and owner == track.name and cat in relevant_categories:
+            relevant_mods.append(
+                {
+                    "target": route.target,
+                    "category": cat,
+                    "extra": _serialize_value(extra),
+                    "source": _serialize_value(route.source),
+                    "depth": _serialize_value(route.depth),
+                    "base": _serialize_value(route.base),
+                    "mode": route.mode,
+                    "min_value": _serialize_value(route.min_value),
+                    "max_value": _serialize_value(route.max_value),
+                    "trigger": _serialize_value(route.trigger),
+                    "trigger_tap": route.trigger_tap,
+                }
+            )
+
+    relevant_auto_clips = [
+        serialize_clip(c) for c in clips if isinstance(c, AutomationClip)
+    ]
+
+    inst_details = (
+        session._instrument_details(track) if track.instrument is not None else None
+    )
+    payload: dict[str, Any] = {
+        "version": FREEZE_CACHE_VERSION,
+        "mode": mode,
+        "timeline_signature": timeline_signature(session),
+        "audio": _hash_audio_buffer(track.audio),
+        "offset_samples": int(track.offset_samples),
+        "instrument": serialize_instrument_state(
+            track.instrument, details=inst_details
+        ),
+        "follow_chords": bool(track.follow_chords),
+        "chord_lane": chord_lane,
+        "muted_sections": muted_sections,
+        "midi_fx": serialize_midi_fx(track.midi_fx),
+        "clips": source_clips,
+        "modulations": relevant_mods,
+    }
+    if mode == "pre_fader":
+        fx_payload = (
+            {
+                "stages": session._fx_stage_names(track.fx),
+                "details": _serialize_value(session._fx_stage_details(track.fx)),
+            }
+            if track.fx is not None
+            else None
+        )
+        payload.update(
+            {
+                "trim_db": _serialize_value(track.trim_db),
+                "phase_invert": bool(track.phase_invert),
+                "fx": fx_payload,
+                "automation_clips": relevant_auto_clips,
+            }
+        )
+    return _hash_json(payload)
+
+
+def find_unfrozen_pre_fader_trigger_deps(
+    session: Any,
+    track_name: str,
+) -> list[str]:
+    """Return unfrozen upstream track names referenced by ``track_name``'s pre-fader FX/trim modulations."""
+    unfrozen: list[str] = []
+    seen: set[str] = set()
+    tl = session.timeline
+    for ctx_kind, ctx_owner, route in session._collect_modulation_entries(tl):
+        if not route.enabled or route.trigger is None:
+            continue
+        try:
+            okind, owner, cat, _ = session._resolve_target(
+                route.target,
+                default_owner_kind=ctx_kind,
+                default_owner=ctx_owner,
+            )
+        except ValueError:
+            continue
+        if (
+            okind != "track"
+            or owner != track_name
+            or cat not in ("fx", "trim_db", "gain_db")
+        ):
+            continue
+        kind, val = session._parse_trigger_spec(
+            route.trigger, trigger_tap=route.trigger_tap
+        )
+        if kind in ("pre_fx", "post_fx"):
+            trig_track_name = str(val)
+            if (
+                trig_track_name != track_name
+                and trig_track_name in session.tracks
+                and not session.tracks[trig_track_name].is_frozen
+                and trig_track_name not in seen
+            ):
+                seen.add(trig_track_name)
+                unfrozen.append(trig_track_name)
+    return unfrozen
+
+
+def prune_track_modulations(
+    session: Any,
+    track_name: str,
+    categories: Sequence[str],
+) -> None:
+    """Remove modulation routes targeting ``track_name`` in the given categories."""
+    cat_set = set(categories)
+
+    def _keep(
+        routes: list[Any],
+        *,
+        default_owner_kind: str | None = None,
+        default_owner: str | None = None,
+    ) -> list[Any]:
+        kept: list[Any] = []
+        for r in routes:
+            try:
+                okind, owner, cat, _ = session._resolve_target(
+                    r.target,
+                    default_owner_kind=default_owner_kind,
+                    default_owner=default_owner,
+                )
+            except ValueError:
+                kept.append(r)
+                continue
+            if okind == "track" and owner == track_name and cat in cat_set:
+                continue
+            kept.append(r)
+        return kept
+
+    session.modulations = _keep(session.modulations)
+    for tname, t in session.tracks.items():
+        t.modulations = _keep(
+            t.modulations, default_owner_kind="track", default_owner=tname
+        )
+    for bname, b in session.buses.items():
+        b.modulations = _keep(
+            b.modulations, default_owner_kind="bus", default_owner=bname
+        )
 
 
 class _SessionFreezeMixin(_SessionMixinHost):
@@ -105,7 +338,7 @@ class _SessionFreezeMixin(_SessionMixinHost):
         """Warn and refresh any frozen tracks whose timeline length or tempo/meter changed."""
         names = list(self.tracks.keys()) if track_names is None else list(track_names)
         cur_total = self.total_samples
-        cur_tl_sig = timeline_signature(cast(Any, self))
+        cur_tl_sig = timeline_signature(self)
         for name in names:
             track = self.tracks.get(name)
             if track is None or track.freeze_state is None:
@@ -178,7 +411,7 @@ class _SessionFreezeMixin(_SessionMixinHost):
         track = self.tracks[name]
 
         if norm_mode == "pre_fader":
-            unfrozen_deps = find_unfrozen_pre_fader_trigger_deps(cast(Any, self), name)
+            unfrozen_deps = find_unfrozen_pre_fader_trigger_deps(self, name)
             if unfrozen_deps:
                 deps_s = ", ".join(repr(d) for d in unfrozen_deps)
                 raise ValueError(
@@ -188,8 +421,8 @@ class _SessionFreezeMixin(_SessionMixinHost):
                 )
 
         total = self.total_samples
-        tl_sig = timeline_signature(cast(Any, self))
-        fingerprint = track_freeze_fingerprint(cast(Any, self), track, norm_mode)
+        tl_sig = timeline_signature(self)
+        fingerprint = track_freeze_fingerprint(self, track, norm_mode)
         resolved_cache_dir = (
             Path(cache_dir)
             if cache_dir is not None
@@ -285,7 +518,7 @@ class _SessionFreezeMixin(_SessionMixinHost):
         track = self.tracks[name]
 
         if norm_mode == "pre_fader":
-            unfrozen_deps = find_unfrozen_pre_fader_trigger_deps(cast(Any, self), name)
+            unfrozen_deps = find_unfrozen_pre_fader_trigger_deps(self, name)
             if unfrozen_deps:
                 deps_s = ", ".join(repr(d) for d in unfrozen_deps)
                 raise ValueError(
@@ -295,7 +528,7 @@ class _SessionFreezeMixin(_SessionMixinHost):
                 )
 
         total = self.total_samples
-        tl_sig = timeline_signature(cast(Any, self))
+        tl_sig = timeline_signature(self)
         fs = track.freeze_state
         if (
             fs is not None
@@ -304,8 +537,7 @@ class _SessionFreezeMixin(_SessionMixinHost):
             and (fs.timeline_signature is None or fs.timeline_signature == tl_sig)
             and (
                 fs.fingerprint is None
-                or fs.fingerprint
-                == track_freeze_fingerprint(cast(Any, self), track, norm_mode)
+                or fs.fingerprint == track_freeze_fingerprint(self, track, norm_mode)
             )
         ):
             rendered = AudioBuffer(fs.audio.data.copy())
@@ -330,10 +562,10 @@ class _SessionFreezeMixin(_SessionMixinHost):
                 track.trim_db = 0.0
                 track.phase_invert = False
                 prune_track_modulations(
-                    cast(Any, self), name, ("synth", "fx", "trim_db", "gain_db")
+                    self, name, ("synth", "fx", "trim_db", "gain_db")
                 )
             else:
-                prune_track_modulations(cast(Any, self), name, ("synth",))
+                prune_track_modulations(self, name, ("synth",))
             return track
 
         target_name = (
@@ -365,229 +597,13 @@ class _SessionFreezeMixin(_SessionMixinHost):
 
     @classmethod
     def _fingerprint_value(cls, value: Any, *, _depth: int = 0) -> Any:
-        """Convert an arbitrary Python/DSP object into a deterministic JSON-serializable fingerprint."""
-        if _depth > 6:
-            return type(value).__qualname__
-        if value is None or isinstance(value, (bool, int, str)):
-            return value
-        if isinstance(value, (float, np.floating)):
-            fval = float(value)
-            return repr(fval) if not math.isfinite(fval) else fval
-        if isinstance(value, np.integer):
-            return int(value)
-        if isinstance(value, np.bool_):
-            return bool(value)
-        if isinstance(value, Path):
-            return str(value)
-        if isinstance(value, AudioBuffer):
-            digest = hashlib.sha256(value.data.tobytes()).hexdigest()
-            return {"__audio_buffer__": [list(value.data.shape), digest]}
-        if isinstance(value, np.ndarray):
-            digest = hashlib.sha256(np.ascontiguousarray(value).tobytes()).hexdigest()
-            return {"__ndarray__": [list(value.shape), str(value.dtype), digest]}
-        if isinstance(value, Mapping):
-            return {
-                str(k): cls._fingerprint_value(v, _depth=_depth + 1)
-                for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
-            }
-        if isinstance(value, (list, tuple)):
-            return [cls._fingerprint_value(v, _depth=_depth + 1) for v in value]
-        if isinstance(value, (set, frozenset)):
-            items = [cls._fingerprint_value(v, _depth=_depth + 1) for v in value]
-            return sorted(items, key=lambda x: json.dumps(x, sort_keys=True))
-        if isinstance(value, Enum):
-            return f"{type(value).__qualname__}.{value.name}"
-        if callable(value) and not hasattr(value, "__dict__"):
-            return f"{type(value).__qualname__}:{getattr(value, '__qualname__', repr(value))}"
-        obj_dict = getattr(value, "__dict__", None)
-        if isinstance(obj_dict, Mapping):
-            _ignored_counter_names = {
-                "calls",
-                "count",
-                "render_count",
-                "call_count",
-                "render_calls",
-                "invocations",
-            }
-            fields: dict[str, Any] = {}
-            for k in sorted(obj_dict):
-                ks = str(k)
-                if ks.startswith("_"):
-                    continue
-                if ks in _ignored_counter_names or ks.endswith(
-                    ("_count", "_calls", "_invocations")
-                ):
-                    continue
-                v = obj_dict[k]
-                if callable(v) and not hasattr(v, "__dict__"):
-                    continue
-                fields[ks] = cls._fingerprint_value(v, _depth=_depth + 1)
-            return {
-                "__type__": f"{type(value).__module__}.{type(value).__qualname__}",
-                "fields": fields,
-            }
-        return f"{type(value).__qualname__}:{value!r}"
+        """Delegate to the single canonical deterministic serializer in ``vibewhl.core.freeze``."""
+        return _serialize_value(value, _depth=_depth)
 
     def _compute_track_freeze_hash(self, track: Track, *, include_fx: bool) -> str:
-        """Compute a deterministic SHA-256 content hash for ``track``."""
-        tl = self.timeline
-        clips_payload: list[dict[str, Any]] = []
-        uses_chords = bool(track.follow_chords)
-        for clip in self._merged_clips(track):
-            sec_muted = self.playlist.sections.is_muted_at(float(clip.start_beat))
-            if isinstance(clip, PatternClip):
-                if clip.follow_chords:
-                    uses_chords = True
-                pat = clip.pattern
-                clips_payload.append(
-                    {
-                        "type": "PatternClip",
-                        "start_beat": float(clip.start_beat),
-                        "length_beats": (
-                            None
-                            if clip.length_beats is None
-                            else float(clip.length_beats)
-                        ),
-                        "offset_beats": float(clip.offset_beats),
-                        "transpose": int(clip.transpose),
-                        "gain_db": float(clip.gain_db),
-                        "mute": bool(clip.mute),
-                        "section_muted": bool(sec_muted),
-                        "follow_chords": bool(clip.follow_chords),
-                        "seed": clip.seed,
-                        "groove": self._fingerprint_value(clip.groove),
-                        "groove_amount": float(clip.groove_amount),
-                        "groove_quantize": float(clip.groove_quantize),
-                        "midi_fx": self._fingerprint_value(clip.midi_fx),
-                        "pattern": {
-                            "name": pat.name,
-                            "length_beats": (
-                                None
-                                if pat.length_beats is None
-                                else float(pat.length_beats)
-                            ),
-                            "notes": [self._fingerprint_value(n) for n in pat.notes],
-                            "cc_events": [
-                                self._fingerprint_value(c) for c in pat.cc_events
-                            ],
-                            "pitch_bends": [
-                                self._fingerprint_value(b) for b in pat.pitch_bends
-                            ],
-                        },
-                    }
-                )
-            elif isinstance(clip, AudioClip):
-                clips_payload.append(
-                    {
-                        "type": "AudioClip",
-                        "start_beat": float(clip.start_beat),
-                        "trim_start_sec": float(clip.trim_start_sec),
-                        "trim_end_sec": (
-                            None
-                            if clip.trim_end_sec is None
-                            else float(clip.trim_end_sec)
-                        ),
-                        "gain_db": float(clip.gain_db),
-                        "pan": float(clip.pan),
-                        "fade_in_ms": float(clip.fade_in_ms),
-                        "fade_out_ms": float(clip.fade_out_ms),
-                        "declick": bool(clip.declick),
-                        "stretch_rate": float(clip.stretch_rate),
-                        "reverse": bool(clip.reverse),
-                        "warp_markers": (
-                            None
-                            if clip.warp_markers is None
-                            else [[float(a), float(b)] for a, b in clip.warp_markers]
-                        ),
-                        "mute": bool(clip.mute),
-                        "section_muted": bool(sec_muted),
-                        "length_beats": (
-                            None
-                            if clip.length_beats is None
-                            else float(clip.length_beats)
-                        ),
-                        "source": self._fingerprint_value(clip.source),
-                    }
-                )
-
-        chord_lane_payload: list[dict[str, Any]] = []
-        if uses_chords:
-            for blk in self.playlist.chord_lane.blocks:
-                chord_lane_payload.append(
-                    {
-                        "start_beat": float(blk.start_beat),
-                        "duration_beats": float(blk.duration_beats),
-                        "chord": (
-                            blk.chord.symbol
-                            if hasattr(blk.chord, "symbol")
-                            else str(blk.chord)
-                        ),
-                    }
-                )
-
-        midi_fx_payload: list[dict[str, Any]] = []
-        if track.midi_fx is not None:
-            for st in getattr(track.midi_fx, "_stages", ()):
-                midi_fx_payload.append(
-                    {
-                        "name": getattr(st, "name", type(st).__name__),
-                        "enabled": bool(getattr(st, "enabled", True)),
-                        "params": self._fingerprint_value(getattr(st, "params", {})),
-                    }
-                )
-
-        tuning_obj = self.tuning if self.tuning is not None else self.tuning_system
-        payload: dict[str, Any] = {
-            "version": 1,
-            "include_fx": bool(include_fx),
-            "timeline": {
-                "bpm": float(self.bpm),
-                "bars": float(self.bars),
-                "beats_per_bar": int(self.beats_per_bar),
-                "tempo_points": [[float(b), float(v)] for b, v in self.tempo_points],
-                "meter_map": (
-                    [
-                        [
-                            int(mc.bar),
-                            int(mc.numerator),
-                            int(mc.denominator),
-                            list(mc.accent_grouping)
-                            if mc.accent_grouping is not None
-                            else None,
-                        ]
-                        for mc in tl.meter_map.changes
-                    ]
-                    if tl.meter_map is not None
-                    else None
-                ),
-            },
-            "offset_samples": int(track.offset_samples),
-            "audio": (
-                None if track.audio is None else self._fingerprint_value(track.audio)
-            ),
-            "clips": clips_payload,
-            "follow_chords": bool(track.follow_chords),
-            "chord_lane": chord_lane_payload,
-            "tuning": {
-                "inspect": self._tuning_for_inspect(tuning_obj),
-                "fingerprint": (
-                    None if tuning_obj is None else self._fingerprint_value(tuning_obj)
-                ),
-            },
-            "instrument": (
-                None
-                if track.instrument is None
-                else self._fingerprint_value(track.instrument)
-            ),
-            "midi_fx": midi_fx_payload,
-        }
-        if include_fx:
-            payload["trim_db"] = float(track.trim_db)
-            payload["phase_invert"] = bool(track.phase_invert)
-            payload["fx"] = self._fx_stage_details(track.fx)
-
-        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-        return hashlib.sha256(canonical.encode()).hexdigest()
+        """Compute a deterministic SHA-256 content hash for ``track`` via ``track_freeze_fingerprint``."""
+        mode: FreezeMode = "pre_fader" if include_fx else "source_only"
+        return track_freeze_fingerprint(self, track, mode)
 
     @staticmethod
     def _invalidate_track_freeze(track: Track) -> None:

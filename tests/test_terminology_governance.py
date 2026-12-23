@@ -147,6 +147,12 @@ def test_glossary_defines_all_audited_subsystems() -> None:
         "Export Config & Dither Mode",
         "Playback Engine",
         "SMS Synthesis & Mix Reverse-Engineering",
+        "Audio Stream I/O",
+        "Track Freeze",
+        "Elastic Warp",
+        "Score Interchange",
+        "Audio-to-MIDI Transcription",
+        "Audio Restoration FX",
     }
     missing = sorted(required_terms - terms)
     assert not missing, f"GLOSSARY.md is missing canonical terms: {missing}"
@@ -347,6 +353,6 @@ def test_adr_index_documents_all_adrs_and_0004_gap() -> None:
     )
 
     adr_files = sorted(p.name for p in ADR_DIR.glob("[0-9][0-9][0-9][0-9]-*.md"))
-    assert len(adr_files) >= 12
+    assert len(adr_files) >= 18
     for fname in adr_files:
         assert fname in content, f"docs/adr/README.md does not list {fname}"

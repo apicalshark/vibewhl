@@ -4,17 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
-from typing import TYPE_CHECKING
 
 import numpy as np
 
 from vibewhl.theory.events import NoteEvent
 from vibewhl.theory.meter import MeterMap
-
-if TYPE_CHECKING:
-    from vibewhl.core.buffer import AudioBuffer
-    from vibewhl.core.timeline import Timeline
 
 
 @dataclass(frozen=True)
@@ -329,92 +323,6 @@ def extract_groove(
         downbeat_accent=round(downbeat_acc, 4),
         backbeat_accent=round(backbeat_acc, 4),
         offbeat_soften=round(offbeat_soft, 4),
-    )
-
-
-def extract_groove_from_audio(
-    source: AudioBuffer | str | Path,
-    *,
-    name: str = "extracted",
-    timeline: Timeline | None = None,
-    bpm: float | None = None,
-    grid_beats: float = 0.25,
-    beats_per_bar: int = 4,
-) -> GrooveTemplate:
-    """Extract a ``GrooveTemplate`` directly from audio onsets and transient strengths.
-
-    Lazily imports ``librosa`` per ADR 0005, detects percussive/transient onset
-    positions and strengths, converts timestamps to musical beats using ``timeline``,
-    ``bpm``, or ``librosa.beat.beat_track``, and delegates statistical swing/accent
-    estimation to :func:`extract_groove`.
-    """
-    if grid_beats <= 0.0:
-        raise ValueError(f"grid_beats must be > 0, got {grid_beats}")
-    if beats_per_bar <= 0:
-        raise ValueError(f"beats_per_bar must be > 0, got {beats_per_bar}")
-
-    import importlib
-
-    _tx = importlib.import_module("vibewhl.core.transcription")
-    resolve_analysis_timeline = _tx.resolve_analysis_timeline
-    resolve_audio_source = _tx.resolve_audio_source
-    to_mono_float32 = _tx.to_mono_float32
-
-    buf, _ = resolve_audio_source(source)
-    mono = to_mono_float32(buf)
-    if (
-        mono.size < 1024
-        or float(np.sqrt(np.mean(mono.astype(np.float64) ** 2))) <= 1e-6
-    ):
-        return GrooveTemplate(name=name, timing_jitter_beats=0.0, velocity_jitter=0)
-
-    import librosa
-
-    tl = resolve_analysis_timeline(
-        mono, sample_rate=buf.sample_rate, timeline=timeline, bpm=bpm
-    )
-    hop_length = 256
-    onset_env = librosa.onset.onset_strength(
-        y=mono, sr=buf.sample_rate, hop_length=hop_length
-    )
-    if onset_env.size == 0 or float(np.max(onset_env)) <= 1e-9:
-        return GrooveTemplate(name=name, timing_jitter_beats=0.0, velocity_jitter=0)
-
-    onset_frames = librosa.onset.onset_detect(
-        onset_envelope=onset_env,
-        sr=buf.sample_rate,
-        hop_length=hop_length,
-        units="frames",
-    )
-    if onset_frames.size == 0:
-        return GrooveTemplate(name=name, timing_jitter_beats=0.0, velocity_jitter=0)
-
-    onset_samples = librosa.frames_to_samples(onset_frames, hop_length=hop_length)
-    strengths = onset_env[np.clip(onset_frames, 0, onset_env.size - 1)]
-    max_strength = float(np.max(strengths))
-    if max_strength <= 1e-12:
-        return GrooveTemplate(name=name, timing_jitter_beats=0.0, velocity_jitter=0)
-
-    proxy_notes: list[NoteEvent] = []
-    for sample_idx, strength in zip(onset_samples, strengths, strict=False):
-        beat = tl.samples_to_beats(int(sample_idx))
-        ratio = float(np.clip(float(strength) / max_strength, 0.0, 1.0))
-        vel = int(np.clip(round(32.0 + 95.0 * ratio), 1, 127))
-        proxy_notes.append(
-            NoteEvent(
-                pitch=42,
-                start_beat=max(0.0, float(beat)),
-                duration_beats=float(grid_beats),
-                velocity=vel,
-                channel=9,
-            )
-        )
-
-    return extract_groove(
-        proxy_notes,
-        name=name,
-        grid_beats=grid_beats,
-        beats_per_bar=beats_per_bar,
     )
 
 

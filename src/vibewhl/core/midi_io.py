@@ -8,7 +8,7 @@ from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Any, Protocol, Self, runtime_checkable
 
 import mido
 
@@ -857,6 +857,22 @@ def _extract_playlist_midi_data(
     return tracks_notes, tracks_cc, tracks_bends, (derived_keys or None)
 
 
+@runtime_checkable
+class _ExportableSession(Protocol):
+    """Structural protocol for Session-like objects supporting MIDI export."""
+
+    def export_midi(
+        self,
+        path: str | Path,
+        *,
+        ticks_per_beat: int = ...,
+        tempo_step_beats: float = ...,
+        key_signatures: Any = ...,
+        program_changes: Any = ...,
+        report: Any = ...,
+    ) -> Path: ...
+
+
 def export_midi(
     tracks: Mapping[str, Sequence[NoteEvent] | Pattern]
     | Sequence[NoteEvent]
@@ -886,7 +902,6 @@ def export_midi(
 ) -> Path:
     """Export notes, Patterns, a Playlist, or a Session to a Type-1 MIDI file."""
     from vibewhl.core.playlist import Playlist
-    from vibewhl.core.session import Session  # type: ignore[attr-defined]
 
     active_report = (
         report
@@ -894,7 +909,7 @@ def export_midi(
         else InterchangeReport(format="midi", direction="export")
     )
 
-    if isinstance(tracks, Session):
+    if isinstance(tracks, _ExportableSession):
         pc_map = (
             _normalize_per_track_events(program_changes, "track_0")
             if program_changes is not None

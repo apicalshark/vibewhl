@@ -201,3 +201,29 @@ _Avoid_: Audio daemon, real-time sound server
 **SMS Synthesis & Mix Reverse-Engineering**:
 Spectral Modeling Synthesis decomposing **Audio Buffers** into sinusoidal partials plus stochastic residuals (`SMSModel`, `analyze_sms`, `synthesize_sms` in `vibewhl.core.sms_synth`), paired with reference-timbre and processor-graph estimation (`reverse_engineer_mix` in `vibewhl.core.reverse_engineer`).
 _Avoid_: Audio-to-MIDI hack, black-box stem clone
+
+### Streaming, Caching, Warp, Interchange & Restoration
+
+**Audio Stream I/O**:
+Constant-memory chunked file reading and writing (`AudioStreamReader`, `AudioStreamWriter`, `read_audio_file` in `vibewhl.core.stream`) backed by `pedalboard` native codecs, stateful `soxr.ResampleStream` boundary resampling, and explicit opt-in `allow_ffmpeg=False` fallback (ADR 0012).
+_Avoid_: Whole-file slurp, raw pipe hack
+
+**Track Freeze**:
+Content-addressed deterministic caching of a **Track**'s rendered source or post-FX **Audio Buffer** (`FreezeMode`, `TrackFreezeState` in `vibewhl.core.freeze` and `vibewhl.assembly._session_freeze`) using SHA-256 input fingerprinting without heap addresses or filesystem timestamp drift.
+_Avoid_: Temp stem cache, mtime snapshot
+
+**Elastic Warp**:
+Marker-driven time-stretching and pitch-shifting on **Audio Buffers** (`WarpMarker`, `apply_warp_markers`, `time_stretch_buffer`, `pitch_shift_buffer` in `vibewhl.core.warp`) supporting transient, tonal, and complex warp modes.
+_Avoid_: Speed hack, naive resampling stretch
+
+**Score Interchange**:
+Pure-Python symbolic notation import/export for MusicXML and ABC (`ScoreData`, `import_score`, `export_score` in `vibewhl.core.score_io`) paired with structured fidelity reporting (`InterchangeReport`, `InterchangeIssue` in `vibewhl.core.interchange`).
+_Avoid_: Sheet scraper, lossless notation dump
+
+**Audio-to-MIDI Transcription**:
+Canonical offline extraction of melodic, percussive, or harmonic **Patterns** and **Groove Templates** from **Audio Buffers** (`audio_to_midi`, `extract_groove_from_audio` in `vibewhl.core.transcription`) alongside tempo, key, and onset detection (`analyze_musical` in `vibewhl.core.musical_analysis`).
+_Avoid_: Pitch scraper, duplicate transcriber
+
+**Audio Restoration FX**:
+Deterministic spectral and time-domain signal cleanup processors (`de_hum`, `de_click`, `de_plosive`, `spectral_denoise`, `de_reverb` in `vibewhl.fx.restoration`) exposed as composable **FX Chain** stages.
+_Avoid_: Repair hack, black-box denoiser

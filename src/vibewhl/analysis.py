@@ -27,7 +27,6 @@ from vibewhl.core.musical_analysis import (
     OnsetResult,
     TempoResult,
     analyze_musical,
-    audio_to_midi,
     detect_key,
     detect_onsets,
     detect_tempo,
@@ -55,6 +54,7 @@ from vibewhl.core.sms_synth import (
     synthesize_multires_sms,
     synthesize_sms,
 )
+from vibewhl.core.transcription import audio_to_midi
 
 warnings.warn(
     "Importing from 'vibewhl.analysis' is deprecated and will be removed in v0.4.0; "

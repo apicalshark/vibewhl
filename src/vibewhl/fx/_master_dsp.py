@@ -8,7 +8,6 @@ Extracted out of ``vibewhl.fx.master`` so ``vibewhl.fx.chain`` can wrap
 
 from __future__ import annotations
 
-import sys
 from collections.abc import Callable
 
 import numpy as np
@@ -19,6 +18,7 @@ from vibewhl.core.dsp import safe_lfilter, safe_sosfilt
 from vibewhl.fx.oversample import oversampled_process, validate_oversample
 
 _MASTER_BUS_FN: Callable[..., AudioBuffer] | None = None
+_SOFT_CLIP_RESOLVER: Callable[[], Callable[..., np.ndarray]] | None = None
 
 __all__ = [
     "_apply_3band_mbc",
@@ -34,6 +34,7 @@ __all__ = [
     "apply_ultrasonic_lowpass",
     "get_master_bus",
     "register_master_bus",
+    "register_soft_clip_resolver",
 ]
 
 
@@ -41,6 +42,14 @@ def register_master_bus(fn: Callable[..., AudioBuffer]) -> None:
     """Register the ``master_bus`` callable (populated by ``vibewhl.fx``)."""
     global _MASTER_BUS_FN
     _MASTER_BUS_FN = fn
+
+
+def register_soft_clip_resolver(
+    resolver: Callable[[], Callable[..., np.ndarray]],
+) -> None:
+    """Register a resolver for ``_oversampled_soft_clip`` (populated by ``vibewhl.fx.master``)."""
+    global _SOFT_CLIP_RESOLVER
+    _SOFT_CLIP_RESOLVER = resolver
 
 
 def get_master_bus() -> Callable[..., AudioBuffer]:
@@ -394,8 +403,11 @@ def apply_soft_clipper(
     if abs(float(drive_db)) > 1e-6:
         data = (data * np.float32(10.0 ** (float(drive_db) / 20.0))).astype(np.float32)
     os_factor = max(1, round(float(oversample)))
-    master_mod = sys.modules.get("vibewhl.fx.master")
-    clip_fn = getattr(master_mod, "_oversampled_soft_clip", _oversampled_soft_clip)
+    clip_fn = (
+        _SOFT_CLIP_RESOLVER()
+        if _SOFT_CLIP_RESOLVER is not None
+        else _oversampled_soft_clip
+    )
     cleaned = clip_fn(
         data, float(ceiling_db) - 0.25, oversample=os_factor, quality="VHQ"
     )

@@ -59,6 +59,23 @@ SKILL_PATH = REPO_ROOT / ".agents" / "skills" / "vibe-producer" / "SKILL.md"
 CLI_TEMPLATES_PATH = REPO_ROOT / "src" / "vibewhl" / "cli_templates.py"
 EXAMPLES_DIR = REPO_ROOT / "examples"
 
+_DEPRECATED_FACADE_MODULES = frozenset(
+    {
+        "vibewhl.analysis",
+        "vibewhl.foley",
+        "vibewhl.genres",
+    }
+)
+
+_DEPRECATED_HELPER_CALLS = frozenset(
+    {
+        "configure_genre_console",
+        "humanize_notes",
+        "get_channel_chain",
+        "channel_utility",
+    }
+)
+
 _DEPRECATED_GAIN_DB_CALLS = frozenset(
     {
         "add_track",
@@ -167,7 +184,14 @@ def _scan_source_for_deprecated_apis(source: str, label: str) -> list[str]:
     findings: list[str] = []
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module == "vibewhl":
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in _DEPRECATED_FACADE_MODULES:
+                    findings.append(
+                        f"{label}:L{node.lineno}: deprecated facade import "
+                        f"'import {alias.name}' (use canonical subpackage)"
+                    )
+        elif isinstance(node, ast.ImportFrom) and node.module == "vibewhl":
             for alias in node.names:
                 if alias.name in deprecated_exports:
                     findings.append(
@@ -175,6 +199,14 @@ def _scan_source_for_deprecated_apis(source: str, label: str) -> list[str]:
                         f"'from vibewhl import {alias.name}' "
                         f"(use '{deprecated_exports[alias.name]}')"
                     )
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.module in _DEPRECATED_FACADE_MODULES
+        ):
+            findings.append(
+                f"{label}:L{node.lineno}: deprecated facade import "
+                f"'from {node.module} import ...' (use canonical subpackage)"
+            )
         elif (
             isinstance(node, ast.Attribute)
             and isinstance(node.value, ast.Name)
@@ -191,6 +223,10 @@ def _scan_source_for_deprecated_apis(source: str, label: str) -> list[str]:
                 callee = node.func.attr
             elif isinstance(node.func, ast.Name):
                 callee = node.func.id
+            if callee in _DEPRECATED_HELPER_CALLS:
+                findings.append(
+                    f"{label}:L{node.lineno}: deprecated helper call '{callee}()'"
+                )
             if callee in _DEPRECATED_GAIN_DB_CALLS:
                 for kw in node.keywords:
                     if kw.arg == "gain_db":
@@ -388,9 +424,8 @@ def test_documented_symbols_and_workflows() -> None:
         "DrawbarOrgan": r"\bDrawbarOrgan\b",
         "GranularSynth": r"\bGranularSynth\b",
         "compare_reports": r"\bcompare_reports\b",
-        "vibewhl.analysis": r"\bvibewhl\.(?:analysis|core)\b",
-        "vibewhl.genres": r"\bvibewhl\.(?:genres|instruments|theory)\b",
-        "vibewhl.foley": r"\bvibewhl\.(?:foley|instruments)\b",
+        "vibewhl.core": r"\bvibewhl\.core\b",
+        "vibewhl.instruments": r"\bvibewhl\.instruments\b",
     }
     for guide_name, text in guides.items():
         for label, pattern in post_pr96_patterns.items():
@@ -398,14 +433,23 @@ def test_documented_symbols_and_workflows() -> None:
                 f"Post-PR #96 API/flag '{label}' is missing from {guide_name}"
             )
 
-    # SKILL.md must use vibewhl.genres (not vibewhl.instruments.genres) and document
-    # canonical submodule paths for its cited helper symbols.
+    # SKILL.md must use canonical subpackages (not deprecated facades or helpers).
     skill = guides["SKILL.md"]
-    assert "vibewhl.instruments.genres" not in skill, (
-        "SKILL.md still references 'vibewhl.instruments.genres' instead of 'vibewhl.genres'"
-    )
-    for submodule in (
+    for forbidden in (
         "vibewhl.genres",
+        "vibewhl.foley",
+        "vibewhl.analysis",
+        "configure_genre_console(",
+        "humanize_notes(",
+        "get_channel_chain(",
+    ):
+        assert forbidden not in skill, (
+            f"SKILL.md still references deprecated API '{forbidden}'"
+        )
+    for submodule in (
+        "vibewhl.instruments",
+        "vibewhl.core",
+        "vibewhl.assembly",
         "vibewhl.core.timeline",
         "vibewhl.fx.studio_chains",
         "vibewhl.core.workflow",
@@ -680,3 +724,89 @@ def test_no_deprecated_apis_in_templates_examples_and_drift_tests() -> None:
     )
 
     assert not findings, "Deprecated API usage found:\n" + "\n".join(findings)
+
+
+def test_guides_forbid_deprecated_facade_imports_and_helpers() -> None:
+    """Onboarding guides and non-0011 ADRs must not recommend deprecated facades or helpers."""
+    forbidden_patterns = (
+        (
+            r"\b(?:from|import)\s+vibewhl\.(?:analysis|foley|genres)\b",
+            "deprecated facade import",
+        ),
+        (r"\bconfigure_genre_console\s*\(", "deprecated configure_genre_console()"),
+        (r"\bhumanize_notes\s*\(", "deprecated humanize_notes()"),
+        (r"\bget_channel_chain\s*\(", "deprecated get_channel_chain()"),
+    )
+    guide_paths = [
+        README_PATH,
+        AGENTS_PATH,
+        SPEC_PATH,
+        REPO_ROOT / "TODO.md",
+        SKILL_PATH,
+        *[
+            p
+            for p in sorted(
+                (REPO_ROOT / "docs" / "adr").glob("[0-9][0-9][0-9][0-9]-*.md")
+            )
+            if not p.name.startswith("0011-")
+        ],
+    ]
+    violations: list[str] = []
+    for path in guide_paths:
+        text = path.read_text(encoding="utf-8")
+        rel = path.relative_to(REPO_ROOT)
+        for pattern, desc in forbidden_patterns:
+            for match in re.finditer(pattern, text):
+                line_no = text.count("\n", 0, match.start()) + 1
+                violations.append(f"{rel}:L{line_no}: {desc} ({match.group(0)!r})")
+    assert not violations, (
+        "Deprecated facade/helper usage found in docs:\n" + "\n".join(violations)
+    )
+
+
+def _extract_spec_documented_filenames(spec_text: str) -> set[str]:
+    """Extract all documented Python module filenames from SPEC.md, expanding brace groups."""
+    documented: set[str] = set()
+    for match in re.finditer(r"\b([A-Za-z0-9_]+\.py)\b", spec_text):
+        documented.add(match.group(1))
+    for match in re.finditer(
+        r"([A-Za-z0-9_]*)\{([A-Za-z0-9_,]+)\}([A-Za-z0-9_]*\.py)",
+        spec_text,
+    ):
+        prefix, body, suffix = match.groups()
+        for item in body.split(","):
+            item = item.strip()
+            if item:
+                documented.add(f"{prefix}{item}{suffix}")
+    return documented
+
+
+def _find_undocumented_spec_modules(
+    module_paths: list[Path],
+    spec_text: str,
+) -> list[str]:
+    """Return relative module paths whose filenames are missing from SPEC.md."""
+    documented = _extract_spec_documented_filenames(spec_text)
+    missing: list[str] = []
+    for path in module_paths:
+        if path.name == "__init__.py" or "_vendor" in path.parts:
+            continue
+        if path.name not in documented:
+            missing.append(path.as_posix())
+    return missing
+
+
+def test_spec_documents_all_non_vendor_modules() -> None:
+    """Every non-vendor Python module under src/vibewhl/ is documented in SPEC.md."""
+    src_root = REPO_ROOT / "src" / "vibewhl"
+    spec_text = SPEC_PATH.read_text(encoding="utf-8")
+    all_modules = sorted(p.relative_to(REPO_ROOT) for p in src_root.rglob("*.py"))
+    missing = _find_undocumented_spec_modules(all_modules, spec_text)
+    assert not missing, (
+        "Non-vendor module(s) under src/vibewhl/ missing from SPEC.md:\n"
+        + "\n".join(missing)
+    )
+
+    # Verify the gate catches a synthetic untracked module
+    dummy = Path("src/vibewhl/core/_untracked_dummy_module_xyz.py")
+    assert _find_undocumented_spec_modules([dummy], spec_text) == [dummy.as_posix()]

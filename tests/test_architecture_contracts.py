@@ -130,8 +130,59 @@ def _iter_runtime_nodes(node: ast.AST):
         yield from _iter_runtime_nodes(child)
 
 
+_DEPRECATED_DYNAMIC_CORE_SHIMS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("vibewhl.core.catalog", "vibewhl.assembly.catalog"),
+        ("vibewhl.core.dawproject", "vibewhl.assembly.dawproject"),
+        ("vibewhl.core.presets", "vibewhl.assembly.presets"),
+        ("vibewhl.core.registry", "vibewhl.assembly.registry"),
+        ("vibewhl.core.session", "vibewhl.assembly.session"),
+        ("vibewhl.core.workflow", "vibewhl.assembly.workflow"),
+    }
+)
+
+
+def _extract_dynamic_target(node: ast.AST) -> str | None:
+    """Return literal module name from importlib.import_module / __import__ / sys.modules."""
+    if isinstance(node, ast.Call):
+        func = node.func
+        is_dyn = (
+            (isinstance(func, ast.Name) and func.id in ("__import__", "import_module"))
+            or (
+                isinstance(func, ast.Attribute)
+                and func.attr == "import_module"
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "importlib"
+            )
+            or (
+                isinstance(func, ast.Attribute)
+                and func.attr == "get"
+                and isinstance(func.value, ast.Attribute)
+                and func.value.attr == "modules"
+                and isinstance(func.value.value, ast.Name)
+                and func.value.value.id == "sys"
+            )
+        )
+        if is_dyn and node.args:
+            arg0 = node.args[0]
+            if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                return arg0.value
+    elif (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.ctx, ast.Load)
+        and isinstance(node.value, ast.Attribute)
+        and node.value.attr == "modules"
+        and isinstance(node.value.value, ast.Name)
+        and node.value.value.id == "sys"
+        and isinstance(node.slice, ast.Constant)
+        and isinstance(node.slice.value, str)
+    ):
+        return node.slice.value
+    return None
+
+
 def _build_ast_import_graph() -> dict[str, set[str]]:
-    """Build direct intra-package runtime import adjacency map for non-vendor modules."""
+    """Build direct intra-package runtime import adjacency map (static + dynamic)."""
     py_files = _non_vendor_python_files()
     mod_to_path = {_path_to_module(p): p for p in py_files}
     known_mods = set(mod_to_path)
@@ -168,6 +219,15 @@ def _build_ast_import_graph() -> dict[str, set[str]]:
                     and not (node.level > 0 and not node.module)
                 ):
                     edges[mod].add(target)
+            else:
+                dyn_target = _extract_dynamic_target(node)
+                if (
+                    dyn_target is not None
+                    and dyn_target in known_mods
+                    and dyn_target != mod
+                    and (mod, dyn_target) not in _DEPRECATED_DYNAMIC_CORE_SHIMS
+                ):
+                    edges[mod].add(dyn_target)
     return edges
 
 

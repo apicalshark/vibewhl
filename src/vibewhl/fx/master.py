@@ -38,9 +38,12 @@ from vibewhl.fx._master_dsp import (  # noqa: F401
     apply_soft_clipper,
     apply_tape_warmth,
     apply_ultrasonic_lowpass,
+    register_soft_clip_resolver,
 )
 from vibewhl.fx._pedalboard import run_pedalboard
 from vibewhl.fx.oversample import validate_oversample
+
+register_soft_clip_resolver(lambda: _oversampled_soft_clip)
 
 if TYPE_CHECKING:
     from collections.abc import Callable

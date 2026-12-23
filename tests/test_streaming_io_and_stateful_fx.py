@@ -226,10 +226,10 @@ def test_m4a_decode_missing_ffmpeg_raises_clear_error(
     fake_m4a.write_bytes(b"\x00\x00\x00\x08ftypM4A ")
 
     with pytest.raises(RuntimeError, match="ffmpeg"):
-        AudioBuffer.load_wav(fake_m4a)
+        AudioBuffer.load_wav(fake_m4a, allow_ffmpeg=True)
 
     with pytest.raises(RuntimeError, match="ffmpeg"):
-        AudioStreamReader(fake_m4a)
+        AudioStreamReader(fake_m4a, allow_ffmpeg=True)
 
 
 def test_m4a_decode_missing_file_raises_file_not_found(tmp_path: Path) -> None:
@@ -258,7 +258,7 @@ def test_m4a_decode_and_write_via_ffmpeg_pipe_mock(
 
     assert m4a_path.is_file() and m4a_path.stat().st_size > 0
 
-    with AudioStreamReader(m4a_path) as reader:
+    with AudioStreamReader(m4a_path, allow_ffmpeg=True) as reader:
         assert reader.backend == "ffmpeg"
         chunks = list(reader.iter_chunks(chunk_frames=4096))
         assert len(chunks) == 3
@@ -267,7 +267,7 @@ def test_m4a_decode_and_write_via_ffmpeg_pipe_mock(
     assert decoded.num_samples == buf.num_samples
     assert np.allclose(decoded.data, buf.data, atol=1e-6)
 
-    loaded = AudioBuffer.load_wav(m4a_path)
+    loaded = AudioBuffer.load_wav(m4a_path, allow_ffmpeg=True)
     assert loaded.num_samples == buf.num_samples
     assert np.allclose(loaded.data, buf.data, atol=1e-6)
 
@@ -282,7 +282,7 @@ def test_m4a_decode_ffmpeg_failure_raises_runtime_error(
     bad_m4a.write_bytes(b"\x00\x00\x00\x08ftypM4A ")
 
     with pytest.raises(RuntimeError, match="simulated ffmpeg decode error"):
-        read_audio_file(bad_m4a)
+        read_audio_file(bad_m4a, allow_ffmpeg=True)
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
@@ -291,12 +291,12 @@ def test_m4a_real_ffmpeg_round_trip(tmp_path: Path) -> None:
     m4a_path = tmp_path / "real.m4a"
     buf.export(m4a_path, format=ExportFormat.M4A)
 
-    loaded = AudioBuffer.load_wav(m4a_path)
+    loaded = AudioBuffer.load_wav(m4a_path, allow_ffmpeg=True)
     assert loaded.sample_rate == SAMPLE_RATE
     assert loaded.data.shape[0] == 2
     assert float(np.max(np.abs(loaded.data))) > 0.1
 
-    streamed = read_audio_file(m4a_path, chunk_frames=8192)
+    streamed = read_audio_file(m4a_path, chunk_frames=8192, allow_ffmpeg=True)
     assert streamed.sample_rate == SAMPLE_RATE
     assert streamed.data.shape[0] == 2
     assert float(np.max(np.abs(streamed.data))) > 0.1
@@ -490,3 +490,69 @@ def test_stream_writer_supports_native_formats(tmp_path: Path) -> None:
         assert decoded.data.shape[0] == 2
         assert float(np.max(np.abs(decoded.data))) > 0.1
         os.unlink(out)
+
+
+def test_m4a_decode_disallows_ffmpeg_by_default_without_probing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess as _subprocess
+
+    def _forbid(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("ffmpeg probe/spawn must not run when allow_ffmpeg=False")
+
+    monkeypatch.setattr(shutil, "which", _forbid)
+    monkeypatch.setattr(_subprocess, "Popen", _forbid)
+
+    fake_m4a = tmp_path / "guarded.m4a"
+    fake_m4a.write_bytes(b"\x00\x00\x00\x08ftypM4A ")
+
+    for call in (
+        lambda: AudioStreamReader(fake_m4a),
+        lambda: read_audio_file(fake_m4a),
+        lambda: AudioBuffer.load_wav(fake_m4a),
+    ):
+        with pytest.raises(RuntimeError, match="allow_ffmpeg=True") as exc_info:
+            call()
+        msg = str(exc_info.value)
+        assert "apt " not in msg
+        assert "brew " not in msg
+
+
+def test_stream_writer_resamples_48khz_audio_buffers_to_44100_without_pitch_drift(
+    tmp_path: Path,
+) -> None:
+    buf = _sine_burst(burst_seconds=1.0, total_seconds=1.0, freq_hz=440.0)
+    assert buf.sample_rate == 48000
+    out_path = tmp_path / "resampled_44k.wav"
+
+    chunk_size = 4096
+    with AudioStreamWriter(out_path, sample_rate=44100) as writer:
+        for start in range(0, buf.num_samples, chunk_size):
+            chunk = AudioBuffer(buf.data[:, start : start + chunk_size].copy())
+            writer.write(chunk)
+
+    info = sf.info(str(out_path))
+    assert info.samplerate == 44100
+    assert abs(info.frames - 44100) <= 44  # within 1 ms
+
+    data, sr = sf.read(str(out_path), dtype="float32")
+    assert sr == 44100
+    mono_l = data[:, 0]
+    freqs = np.fft.rfftfreq(len(mono_l), d=1.0 / sr)
+    mag = np.abs(np.fft.rfft(mono_l))
+    peak_hz = float(freqs[int(np.argmax(mag))])
+    assert abs(peak_hz - 440.0) < 2.0
+
+
+def test_stream_writer_rejects_mixed_audio_buffer_and_raw_ndarray_when_resampling(
+    tmp_path: Path,
+) -> None:
+    out_path = tmp_path / "mixed_reject.wav"
+    chunk = AudioBuffer(np.zeros((2, 1024), dtype=np.float32))
+    raw = np.zeros((2, 1024), dtype=np.float32)
+
+    with AudioStreamWriter(out_path, sample_rate=44100) as writer:
+        writer.write(chunk)
+        with pytest.raises(ValueError, match="Cannot mix"):
+            writer.write(raw)

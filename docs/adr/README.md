@@ -1,6 +1,6 @@
 # Architecture Decision Records (ADRs)
 
-> Note: ADR `0004` was intentionally skipped during early numbering; records run from `0001`–`0003` and `0005`–`0016`.
+> Note: ADR `0004` was intentionally skipped during early numbering; records run from `0001`–`0003` and `0005`–`0019`.
 
 | ADR | Status | Title |
 | --- | --- | --- |
@@ -20,3 +20,6 @@
 | [0014-midi-fx-modulation-graph-and-modular-fx.md](0014-midi-fx-modulation-graph-and-modular-fx.md) | Accepted (Retroactive) | MIDI FX Chain, `ModulationGraph`, Modular Split FX, and Amp/Cab & Vocal DSP |
 | [0015-export-dithering-and-sms-analysis.md](0015-export-dithering-and-sms-analysis.md) | Accepted (Retroactive) | Unified `ExportConfig`, `DitherMode`, SMS Synthesis, and Mix Reverse-Engineering |
 | [0016-local-playback-cli-fallback.md](0016-local-playback-cli-fallback.md) | Accepted (Retroactive) | Optional Local Playback Engine with Headless-Safe CLI Fallback |
+| [0017-streaming-audio-io-and-track-freeze-caching.md](0017-streaming-audio-io-and-track-freeze-caching.md) | Accepted (Retroactive) | Streaming Audio I/O & Track Freeze Content-Addressed Caching |
+| [0018-elastic-warp-and-audio-restoration-dsp.md](0018-elastic-warp-and-audio-restoration-dsp.md) | Accepted (Retroactive) | Elastic Audio Time-Warping & Audio Restoration DSP |
+| [0019-score-interchange-and-audio-transcription.md](0019-score-interchange-and-audio-transcription.md) | Accepted (Retroactive) | Score Interchange (MusicXML/ABC) & Audio-to-MIDI Transcription |

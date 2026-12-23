@@ -978,35 +978,63 @@ def audio_to_midi(
     quantize_beats: float | None = None,
     **kwargs: Any,
 ) -> Pattern:
-    """Convert an audio clip into a ``Pattern`` using ``'melody'``, ``'drums'``, or ``'harmony'`` mode."""
-    normalized = mode.strip().lower()
-    if normalized == "melody":
-        return transcribe_melody(
-            audio,
-            bpm=bpm,
-            sample_rate=sample_rate,
-            max_duration_sec=max_duration_sec,
-            quantize_beats=quantize_beats,
-            **kwargs,
-        )
-    if normalized == "drums":
-        return transcribe_drums(
-            audio,
-            bpm=bpm,
-            sample_rate=sample_rate,
-            max_duration_sec=max_duration_sec,
-            quantize_beats=quantize_beats,
-            **kwargs,
-        )
-    if normalized == "harmony":
-        return transcribe_harmony(
-            audio,
-            bpm=bpm,
-            sample_rate=sample_rate,
-            max_duration_sec=max_duration_sec,
-            quantize_beats=quantize_beats,
-            **kwargs,
-        )
-    raise ValueError(
-        f"Unknown audio_to_midi mode {mode!r}; expected 'melody', 'drums', or 'harmony'."
+    """Deprecated wrapper around :func:`vibewhl.core.transcription.audio_to_midi`.
+
+    .. deprecated:: 0.3.2
+        Use :func:`vibewhl.core.transcription.audio_to_midi` (or ``vibewhl.audio_to_midi``)
+        instead. Scheduled for removal in ``v0.4.0``.
+    """
+    import warnings
+
+    from vibewhl.core.transcription import audio_to_midi as _canonical_audio_to_midi
+
+    warnings.warn(
+        "vibewhl.core.musical_analysis.audio_to_midi() is deprecated; "
+        "import audio_to_midi from vibewhl.core.transcription (or vibewhl.core) instead. "
+        "Scheduled for removal in v0.4.0.",
+        DeprecationWarning,
+        stacklevel=2,
     )
+    normalized = str(mode).strip().lower()
+    if normalized not in ("melody", "drums", "harmony"):
+        raise ValueError(
+            f"Unknown audio_to_midi mode {mode!r}; expected 'melody', 'drums', or 'harmony'."
+        )
+
+    source: AudioBuffer | Path | str
+    if isinstance(audio, np.ndarray):
+        arr = np.asarray(audio, dtype=np.float32)
+        if arr.ndim == 1:
+            arr = np.vstack([arr, arr])
+        elif arr.ndim == 2 and arr.shape[0] != 2 and arr.shape[1] in (1, 2):
+            source = AudioBuffer.from_frames_channels(arr, sample_rate=int(sample_rate))
+        else:
+            source = AudioBuffer(arr)
+            if int(sample_rate) != SAMPLE_RATE:
+                source = AudioBuffer.from_frames_channels(
+                    arr.T, sample_rate=int(sample_rate)
+                )
+        if not isinstance(audio, AudioBuffer) and arr.ndim == 1:
+            source = AudioBuffer.from_frames_channels(
+                arr.T, sample_rate=int(sample_rate)
+            )
+    else:
+        source = audio
+
+    if max_duration_sec is not None:
+        if max_duration_sec <= 0.0:
+            raise ValueError(f"max_duration_sec must be > 0, got {max_duration_sec}")
+        if isinstance(source, AudioBuffer):
+            max_samples = round(max_duration_sec * source.sample_rate)
+            if source.num_samples > max_samples:
+                source = AudioBuffer(source.data[:, :max_samples].copy())
+
+    pattern = _canonical_audio_to_midi(
+        source,
+        mode=normalized,  # type: ignore[arg-type]
+        bpm=bpm,
+        **kwargs,
+    )
+    if quantize_beats is not None and quantize_beats > 0.0:
+        pattern = pattern.quantize(float(quantize_beats))
+    return pattern

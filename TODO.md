@@ -20,7 +20,7 @@
 
 Small, zero-risk fixes addressing concrete friction points found in `src/vibewhl/` and `examples/`.
 
-- [x] **Export `configure_genre_console` in `vibewhl/__init__.py`:** Add `configure_genre_console` to top-level exports and `__all__` (already referenced in `.agents/skills/vibe-producer/SKILL.md`).
+- [x] **Studio Console & Catalog Exports (ADR 0011):** Expose canonical studio console setup (`create_studio_session` via `vibewhl.assembly`) and catalog helpers (`instrument_catalog`, `effect_catalog` via `vibewhl.assembly`) alongside top-level curated exports.
 - [x] **Add `post_master_fx` / tail-gate hook on `Session`:** Allow an optional post-master `FXChain` stage (e.g., `hard_cut`) and atomic `mix.wav` staging in `Session.render()`, removing the `tempfile.TemporaryDirectory` + `os.replace()` workaround in `examples/circus_rave_benchmark.py`.
 - [x] **Add `AudioBuffer.layer()` / multi-buffer blend helper:** Replace raw NumPy mixing (`AudioBuffer((a.data * 0.72 + b.data * 0.38).astype(np.float32))`) with a clean canonical helper.
 - [x] **Add `StudioBundle.list_sfz_patches(bank_name)` & friendly lookup:** Allow listing and fuzzy-resolving `.sfz` patches inside a downloaded `SFZ Bank` instead of memorizing exact glob strings like `"*Strings - Performance/1st Violins Sustain.sfz"`.
@@ -28,7 +28,7 @@ Small, zero-risk fixes addressing concrete friction points found in `src/vibewhl
 
 **Acceptance Criteria:**
 
-- `from vibewhl import configure_genre_console, instrument_catalog, effect_catalog` succeeds.
+- `from vibewhl.assembly import create_studio_session, instrument_catalog, effect_catalog` succeeds.
 - `Session.render(..., post_master_fx=FXChain().hard_cut(...))` produces exact `0.0` digital silence past the end of the hard-cut fade (accounting for its default `15.0` ms `fade_ms` duration) with zero IIR crossover tail and valid true peak `<= ceiling_dbtp`.
 - `uv run pytest && uv run ruff check src tests` passes.
 

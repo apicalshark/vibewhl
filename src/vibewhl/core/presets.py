@@ -155,9 +155,9 @@ class MidiFXStageSpec(BaseModel):
             raise ValueError(
                 f"Non-JSON-safe parameters for MidiFXChain stage '{self.type}'."
             )
-        from vibewhl.core._hooks import load_attr
+        from vibewhl.core._hooks import get_midi_fx_factory
 
-        chain = load_attr("vibewhl.core.midi_fx", "MidiFXChain")()
+        chain = get_midi_fx_factory()()
         method = getattr(chain, self.type)
         kwargs: dict[str, Any] = dict(self.params)
         kwargs["enabled"] = bool(self.enabled)
@@ -329,10 +329,9 @@ def _build_midi_fx_chain_from_specs(
     *,
     seed: int = 0,
 ) -> MidiFXChain:
-    from vibewhl.core._hooks import load_attr
+    from vibewhl.core._hooks import get_midi_fx_factory
 
-    midi_fx_cls = load_attr("vibewhl.core.midi_fx", "MidiFXChain")
-    chain = midi_fx_cls(seed=seed)
+    chain = get_midi_fx_factory()(seed=seed)
     for stage in specs:
         stage_type = stage.type
         if (

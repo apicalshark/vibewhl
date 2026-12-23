@@ -5,6 +5,69 @@ from __future__ import annotations
 import importlib
 from typing import TYPE_CHECKING, Any
 
+from vibewhl.core._hooks import (
+    register_audio_to_midi_handler as _register_audio_to_midi_handler,
+)
+from vibewhl.core._hooks import (
+    register_export_handler as _register_export_handler,
+)
+from vibewhl.core._hooks import (
+    register_midi_fx_factory as _register_midi_fx_factory,
+)
+from vibewhl.core._hooks import (
+    register_stream_reader_handlers as _register_stream_reader_handlers,
+)
+
+
+def _lazy_stream_read_all(
+    path: Any,
+    *,
+    target_sample_rate: int = 44100,
+    allow_ffmpeg: bool = False,
+) -> Any:
+    from vibewhl.core.stream import AudioStreamReader
+
+    with AudioStreamReader(
+        path,
+        target_sample_rate=target_sample_rate,
+        allow_ffmpeg=allow_ffmpeg,
+    ) as reader:
+        return reader.read_all()
+
+
+def _lazy_is_m4a_or_aac(path: Any) -> bool:
+    from vibewhl.core.stream import _is_m4a_or_aac_file
+
+    return _is_m4a_or_aac_file(path)
+
+
+def _lazy_export_buffer(buf: Any, path: Any, **kwargs: Any) -> Any:
+    from vibewhl.core.buffer import _UNSET as _BUFFER_UNSET
+    from vibewhl.core.export import _UNSET as _EXPORT_UNSET
+    from vibewhl.core.export import export_buffer
+
+    if kwargs.get("dither_seed") is _BUFFER_UNSET:
+        kwargs["dither_seed"] = _EXPORT_UNSET
+    return export_buffer(buf, path, **kwargs)
+
+
+def _lazy_audio_to_midi(*args: Any, **kwargs: Any) -> Any:
+    from vibewhl.core.transcription import audio_to_midi
+
+    return audio_to_midi(*args, **kwargs)
+
+
+def _lazy_midi_fx_factory(*, seed: int = 0) -> Any:
+    from vibewhl.core.midi_fx import MidiFXChain
+
+    return MidiFXChain(seed=seed)
+
+
+_register_stream_reader_handlers(_lazy_stream_read_all, _lazy_is_m4a_or_aac)
+_register_export_handler(_lazy_export_buffer)
+_register_audio_to_midi_handler(_lazy_audio_to_midi)
+_register_midi_fx_factory(_lazy_midi_fx_factory)
+
 if TYPE_CHECKING:
     from vibewhl.assembly.dawproject import (
         export_dawproject,
@@ -128,7 +191,6 @@ if TYPE_CHECKING:
         OnsetResult,
         TempoResult,
         analyze_musical,
-        audio_to_midi,
         detect_key,
         detect_onsets,
         detect_tempo,
@@ -217,6 +279,10 @@ if TYPE_CHECKING:
         Timeline,
         expression_swell,
         sustain_pedal_events,
+    )
+    from vibewhl.core.transcription import (
+        audio_to_midi,
+        extract_groove_from_audio,
     )
     from vibewhl.core.validation import (
         ValidationIssue,
@@ -350,7 +416,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "apply_warp_markers": "vibewhl.core.warp",
     "apply_width_automation": "vibewhl.core.automation",
     "apply_width_curve": "vibewhl.core.automation",
-    "audio_to_midi": "vibewhl.core.musical_analysis",
+    "audio_to_midi": "vibewhl.core.transcription",
     "build_anime_structure": "vibewhl.core.playlist",
     "build_tempo_sync_markers": "vibewhl.core.warp",
     "chop_notes": "vibewhl.core.workflow",
@@ -371,6 +437,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "export_musicxml": "vibewhl.core.score_io",
     "export_score": "vibewhl.core.score_io",
     "expression_swell": "vibewhl.core.timeline",
+    "extract_groove_from_audio": "vibewhl.core.transcription",
     "flam_notes": "vibewhl.core.workflow",
     "flush_subnormals": "vibewhl.core.dsp",
     "format_abc": "vibewhl.core.score_io",
@@ -552,6 +619,7 @@ __all__ = [
     "export_musicxml",
     "export_score",
     "expression_swell",
+    "extract_groove_from_audio",
     "flam_notes",
     "flush_subnormals",
     "format_abc",

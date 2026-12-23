@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 
+from vibewhl.assembly._session_freeze import track_freeze_fingerprint
 from vibewhl.assembly._session_models import (
     _DEFAULT_MASTER_BUS,
     Bus,
@@ -25,7 +26,6 @@ from vibewhl.core.buffer import (
 from vibewhl.core.freeze import (
     TrackFreezeState,
     slice_frozen_buffer,
-    track_freeze_fingerprint,
 )
 from vibewhl.core.meter import MeterChange, MeterMap
 from vibewhl.core.playlist import (

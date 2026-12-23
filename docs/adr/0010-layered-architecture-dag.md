@@ -51,18 +51,21 @@ Layer 0: theory (meter, events, harmony, groove, tuning, _suggestions)
    - `core/params.py` owns shared `Param` and `ParameterSpec` metadata.
    - `core/presets.py` owns pure Pydantic preset schemas (`Preset`, `FXStageSpec`, `NoteSpec`, `CCSpec`, `PitchBendSpec`) without eagerly loading `fx` or `instruments` backends.
    - `core/_m4a.py` owns ffmpeg M4A encoding helpers so `core/buffer.py` and `core/export.py` form a one-way dependency.
+   - `core/_hooks.py` provides typed dependency-inversion `Protocol` hook registries (populated by `core`, `fx`, and `instruments` package `__init__.py` modules) so leaf `core` modules never perform dynamic `importlib.import_module` upward imports.
    - `core/routing_types.py` owns `SendRoute` and `_normalize_sends`, while `assembly/_hooks.py` decouples `assembly/session.py` from `assembly/dawproject.py` so `dawproject -> session` is strictly one-way.
 5. **Exclusions & Guardrails:**
    - `if TYPE_CHECKING:` blocks are excluded from runtime boundary checks.
-   - Vendored code under `src/vibewhl/instruments/_vendor/` is excluded from boundary checks (matching `pyproject.toml` Ruff exclusions).
-   - ADR 0005 (`dawdreamer` imported before `numba`/`librosa` in `src/vibewhl/__init__.py`) remains strictly enforced.
+   - Vendored code under `src/vibewhl/instruments/_vendor/` is excluded from boundary checks (matching `pyproject.toml` Ruff and `import-linter` exclusions).
+   - ADR 0005 (`_DawdreamerLLVMImportGuard` installed by `src/vibewhl/__init__.py` so `dawdreamer` loads before `numba`/`llvmlite`/`librosa`) remains strictly enforced.
 
 ### 3. Automated CI Enforcement
-`tests/test_import_boundaries.py` parses every non-vendored module under `src/vibewhl/` with Python's `ast` module, resolves relative imports and `from pkg import sub` imports (e.g., `from vibewhl.fx import racks as _racks`), and fails CI on any runtime circular SCC, upward runtime import, private `instruments -> fx` import, or `fx -> instruments` import. It also verifies in isolated subprocesses that `vibewhl.theory` does not import `vibewhl.core` and `vibewhl.core.presets` does not eagerly load `vibewhl.fx` or `vibewhl.instruments`.
+Two complementary gates enforce the DAG on every pull request:
+1. **`import-linter` (`PYTHONPATH=src uv run --no-sync lint-imports`, configured in `pyproject.toml`)**: Enforces the ordered layer contract (`vibewhl.cli` > `vibewhl.assembly` > `vibewhl.instruments` > `vibewhl.fx` > `vibewhl.core` > `vibewhl.theory`), acyclic sibling modules across `vibewhl`, and encapsulation of `vibewhl.instruments._vendor` behind `soundfont` and `cli`.
+2. **AST Boundary & Dynamic-Import Gates (`tests/test_import_boundaries.py`, `tests/test_architecture_contracts.py`)**: Parses every non-vendored module under `src/vibewhl/` with Python's `ast` module, resolves relative imports, `from pkg import sub` imports, and dynamic `importlib.import_module` / `__import__` / `sys.modules` lookups, and fails CI on any runtime circular SCC, upward runtime import, unallowlisted dynamic import (only the 6 deprecated `v0.3.x` `core -> assembly` compatibility shims are allowlisted), private `instruments -> fx` import, or `fx -> instruments` import. It also verifies in isolated subprocesses that `vibewhl.theory` loads zero `vibewhl.core` modules and `vibewhl.core.presets` does not eagerly load `vibewhl.fx` or `vibewhl.instruments`.
 
 ## Alternatives Considered
-- **Keep orchestration in `core/` and rely on lazy function-body imports:** Masks cycles at import time, makes refactoring hazardous, and still produces strongly connected components across 26+ modules.
-- **External linter dependency (`import-linter`):** Adds another third-party dev dependency for a check that a self-contained ~150-line AST `pytest` test enforces directly in every `uv run pytest` run with zero extra dependencies.
+- **Keep orchestration in `core/` and rely on lazy function-body or `importlib` dynamic imports:** Masks cycles at import time, bypasses static import checkers, makes refactoring hazardous, and still produces strongly connected components across 26+ modules.
+- **Rely solely on `import-linter` without AST dynamic-import checks:** Static import-graph linters cannot detect `importlib.import_module` / `__import__` / `sys.modules` bypasses or verify subprocess lazy-loading invariants. Pairing `import-linter` with AST tests closes both static and dynamic loopholes.
 
 ## Consequences
 - **Positive:** 0 circular SCCs, 0 upward runtime imports, and 0 private `instruments -> fx` imports across the entire codebase, enforced automatically on every PR.

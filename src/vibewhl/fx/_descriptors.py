@@ -52,6 +52,23 @@ def register_fx_stage(descriptor: FXStageDescriptor) -> FXStageDescriptor:
     return descriptor
 
 
+_FX_CHAIN_FACTORY: Callable[[], type[FXChain]] | None = None
+
+
+def register_fx_chain_factory(factory: Callable[[], type[FXChain]]) -> None:
+    """Register the ``FXChain`` class provider (populated by ``vibewhl.fx``)."""
+    global _FX_CHAIN_FACTORY
+    _FX_CHAIN_FACTORY = factory
+
+
+def _get_fx_chain_cls() -> type[FXChain]:
+    if _FX_CHAIN_FACTORY is None:
+        raise RuntimeError(
+            "FXChain factory is not registered; import vibewhl.fx first."
+        )
+    return _FX_CHAIN_FACTORY()
+
+
 class _DualStageDescriptor:
     """Allow calling a routing stage both on an instance and on ``FXChain``."""
 
@@ -70,12 +87,7 @@ class _DualStageDescriptor:
     def __get__(
         self, obj: Any, owner: type[FXChain] | None = None
     ) -> Callable[..., Any]:
-        if owner is None:
-            from vibewhl.core._hooks import load_attr
-
-            cls = load_attr("vibewhl.fx.chain", "FXChain")
-        else:
-            cls = owner
+        cls = _get_fx_chain_cls() if owner is None else owner
         impl = getattr(cls, self._method_name)
         sig = inspect.signature(impl)
         params = list(sig.parameters.values())
@@ -199,9 +211,7 @@ def _wrap_stage_methods(fx_chain_cls: type[Any]) -> None:
 def _build_method_processor_and_flag(
     method_name: str, params: dict[str, Any]
 ) -> tuple[Any, bool]:
-    from vibewhl.core._hooks import load_attr
-
-    fresh = load_attr("vibewhl.fx.chain", "FXChain")()
+    fresh = _get_fx_chain_cls()()
     if method_name == "parallel":
         fresh._add_parallel_stage(
             params.get("chains"),
@@ -318,10 +328,8 @@ def _register_builtin_stages() -> None:
 
 
 def _validate_fx_stage_spec(spec: Any) -> None:
-    from vibewhl.core._hooks import load_attr
-
-    FXChain = load_attr("vibewhl.fx.chain", "FXChain")
     """Validate an FXStageSpec against FX_STAGE_REGISTRY and FXChain stage signatures."""
+    FXChain = _get_fx_chain_cls()
     from vibewhl.core.presets import FXStageSpec
 
     if spec.type not in FX_STAGE_REGISTRY and spec.type not in FX_STAGE_REGISTRY:
