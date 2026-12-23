@@ -7,6 +7,6 @@ ampeg_release=0.25
 
 <region>
 sample=flute01.ogg
-pitch_keycenter=72
+pitch_keycenter=81
 lokey=60
 hikey=96

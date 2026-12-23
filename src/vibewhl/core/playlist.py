@@ -11,19 +11,36 @@ from __future__ import annotations
 import dataclasses
 import inspect
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
 from vibewhl.core.automation import AutomationLane
-from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.buffer import (
+    SAMPLE_RATE,
+    AudioBuffer,
+    FadeCurve,
+    _crossfade_ramps,
+    _fade_ramp,
+    _validate_fade_curve,
+    _validate_finite_float,
+)
 from vibewhl.core.meter import MeterMap
 from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.pattern import Pattern, slice_notes_to_window
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
+from vibewhl.core.warp import (
+    WarpMarker,
+    apply_warp_markers,
+    build_tempo_sync_markers,
+    pitch_shift_buffer,
+    rebase_warp_markers,
+    time_stretch_buffer,
+    validate_warp_mode,
+)
 from vibewhl.theory.groove import GrooveTemplate, apply_groove
 from vibewhl.theory.harmony import Chord, Key
 
@@ -53,7 +70,7 @@ def _validate_start(name: str, value: float) -> float:
 class PatternClip(Clip):
     """A placed instance of a reusable Pattern (shared unless cloned by the caller)."""
 
-    pattern: Pattern | list[NoteEvent]
+    pattern: Pattern
     start_beat: float
     length_beats: float | None = None
     offset_beats: float = 0.0
@@ -67,6 +84,26 @@ class PatternClip(Clip):
     groove_amount: float = 1.0
     groove_quantize: float = 0.0
     midi_fx: MidiFXChain | None = None
+
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            pattern: Pattern | list[NoteEvent],
+            start_beat: float,
+            length_beats: float | None = None,
+            offset_beats: float = 0.0,
+            transpose: int = 0,
+            gain_db: float = 0.0,
+            mute: bool = False,
+            follow_chords: bool = False,
+            seed: int = 0,
+            track_lane: str | None = None,
+            groove: str | GrooveTemplate | None = None,
+            groove_amount: float = 1.0,
+            groove_quantize: float = 0.0,
+            midi_fx: MidiFXChain | None = None,
+        ) -> None: ...
 
     def __post_init__(self) -> None:
         self.start_beat = _validate_start("PatternClip.start_beat", self.start_beat)
@@ -110,73 +147,219 @@ def _seconds_to_beats(timeline: Timeline, seconds: float) -> float:
     return 0.5 * (lo + hi)
 
 
-def _apply_warp(buf: AudioBuffer, markers: list[tuple[float, float]]) -> AudioBuffer:
-    """Pitch-preserving piecewise time warp. Markers are (source_sec, dest_sec) on the trimmed segment."""
+_MAX_WARP_SAMPLES: int = (
+    SAMPLE_RATE * 1800
+)  # 30 minutes at 48 kHz (~659 MiB stereo float32)
+_VALID_WARP_MODES: tuple[str, ...] = (
+    "beats",
+    "tones",
+    "texture",
+    "complex",
+    "complex_pro",
+    "repitch",
+)
+WarpMode = Literal["beats", "tones", "texture", "complex", "complex_pro", "repitch"]
+
+
+def _validate_warp_markers(
+    markers: list[tuple[float, float]],
+    *,
+    label: str = "AudioClip warp_markers",
+) -> tuple[np.ndarray, np.ndarray]:
     if len(markers) < 2:
-        raise ValueError(
-            "AudioClip warp_markers requires at least 2 (source_sec, dest_sec) points"
-        )
+        raise ValueError(f"{label} requires at least 2 points")
     src_times = np.array([m[0] for m in markers], dtype=np.float64)
-    dst_times = np.array([m[1] for m in markers], dtype=np.float64)
+    dst_vals = np.array([m[1] for m in markers], dtype=np.float64)
+    if not (np.all(np.isfinite(src_times)) and np.all(np.isfinite(dst_vals))):
+        raise ValueError(f"{label} must contain only finite timestamps")
     if (
         src_times[0] < 0
-        or dst_times[0] < 0
-        or np.any(np.diff(dst_times) <= 0)
+        or dst_vals[0] < 0
+        or np.any(np.diff(dst_vals) <= 0)
         or np.any(np.diff(src_times) < 0)
     ):
         raise ValueError(
-            "AudioClip warp_markers must be non-negative and increasing in source and dest time"
+            f"{label} must be non-negative and increasing in source and destination time"
         )
+    return src_times, dst_vals
+
+
+def _build_piecewise_rate_curve(
+    src_times: np.ndarray,
+    dst_vals: np.ndarray,
+    num_samples: int,
+    start_sample: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(t_src, dst_slope)`` per sample for piecewise-linear ``src_times -> dst_vals``."""
+    t_src = (start_sample + np.arange(num_samples, dtype=np.float64)) / SAMPLE_RATE
+    seg_idx = np.searchsorted(src_times, t_src, side="right") - 1
+    seg_idx = np.clip(seg_idx, 0, len(src_times) - 2)
+    d_src = np.maximum(np.diff(src_times), 1e-12)
+    d_dst = np.maximum(np.diff(dst_vals), 1e-12)
+    slopes = d_dst / d_src
+    return t_src, slopes[seg_idx]
+
+
+def _apply_warp(
+    buf: AudioBuffer,
+    markers: list[tuple[float, float]],
+    *,
+    mode: str = "complex",
+    warp_mode: WarpMode | None = None,
+) -> AudioBuffer:
+    """Single-pass stereo-linked time warp for raw `(source_sec, dest_sec)` markers."""
+    _src_times, dst_times = _validate_warp_markers(
+        markers, label="AudioClip warp_markers"
+    )
     out_len = round(float(dst_times[-1]) * SAMPLE_RATE)
     if out_len <= 0:
         return AudioBuffer.silence(0)
+    if out_len > _MAX_WARP_SAMPLES:
+        raise ValueError(
+            f"AudioClip warp output length ({out_len} samples / "
+            f"{out_len / SAMPLE_RATE:.1f}s) exceeds maximum allowed limit "
+            f"({_MAX_WARP_SAMPLES} samples / {_MAX_WARP_SAMPLES / SAMPLE_RATE:.1f}s)"
+        )
+    if buf.num_samples == 0:
+        return AudioBuffer.silence(out_len)
+    eff_mode = warp_mode if warp_mode is not None else mode
+    return apply_warp_markers(buf, markers, mode=eff_mode)
+
+
+def _apply_beat_warp(
+    buf: AudioBuffer,
+    markers: list[tuple[float, float]],
+    *,
+    start_beat: float,
+    timeline: Timeline,
+    warp_mode: str = "complex",
+) -> AudioBuffer:
+    """Single-pass stereo-linked beat-anchored warp resolved against ``timeline``."""
+    src_times, dst_beats = _validate_warp_markers(
+        markers, label="AudioClip beat_warp_markers"
+    )
+    clip_start_sample = timeline.beats_to_samples(float(start_beat))
+    out_len = (
+        timeline.beats_to_samples(float(start_beat) + float(dst_beats[-1]))
+        - clip_start_sample
+    )
+    if out_len <= 0:
+        return AudioBuffer.silence(0)
+    if out_len > _MAX_WARP_SAMPLES:
+        raise ValueError(
+            f"AudioClip warp output length ({out_len} samples / "
+            f"{out_len / SAMPLE_RATE:.1f}s) exceeds maximum allowed limit "
+            f"({_MAX_WARP_SAMPLES} samples / {_MAX_WARP_SAMPLES / SAMPLE_RATE:.1f}s)"
+        )
     if buf.num_samples == 0:
         return AudioBuffer.silence(out_len)
 
-    from vibewhl.instruments.sampler import time_stretch
+    s0 = max(0, min(buf.num_samples, round(float(src_times[0]) * SAMPLE_RATE)))
+    s1 = max(s0, min(buf.num_samples, round(float(src_times[-1]) * SAMPLE_RATE)))
+    d0 = max(
+        0,
+        min(
+            out_len,
+            timeline.beats_to_samples(float(start_beat) + float(dst_beats[0]))
+            - clip_start_sample,
+        ),
+    )
+    active_len = out_len - d0
+    if s1 <= s0 or active_len <= 0:
+        return AudioBuffer.silence(out_len)
 
+    piece = AudioBuffer(buf.data[:, s0:s1].copy())
+    t_src, db_dt_src = _build_piecewise_rate_curve(
+        src_times, dst_beats, piece.num_samples, s0
+    )
+    rel_beats = np.interp(t_src, src_times, dst_beats)
+    abs_beats = float(start_beat) + rel_beats
+    bpm_curve = timeline.bpm_at_beats_array(abs_beats)
+    stretch_curve = (bpm_curve / 60.0) / np.maximum(db_dt_src, 1e-9)
+
+    from vibewhl.core.dsp import time_stretch
+
+    warped = time_stretch(piece, rate=stretch_curve, mode=warp_mode).pad_or_trim(
+        active_len
+    )
+    if d0 == 0:
+        return warped
     out = np.zeros((2, out_len), dtype=np.float32)
-    for i in range(len(markers) - 1):
-        s0 = max(0, min(buf.num_samples, round(float(src_times[i]) * SAMPLE_RATE)))
-        s1 = max(s0, min(buf.num_samples, round(float(src_times[i + 1]) * SAMPLE_RATE)))
-        d0 = max(0, min(out_len, round(float(dst_times[i]) * SAMPLE_RATE)))
-        d1 = max(d0, min(out_len, round(float(dst_times[i + 1]) * SAMPLE_RATE)))
-        src_len = s1 - s0
-        dst_len = d1 - d0
-        if src_len <= 0 or dst_len <= 0:
-            continue
-        piece = AudioBuffer(buf.data[:, s0:s1].copy())
-        rate = src_len / dst_len
-        if abs(rate - 1.0) <= 1e-6:
-            seg = piece.pad_or_trim(dst_len)
-        elif src_len >= 256 and dst_len >= 256:
-            seg = time_stretch(piece, rate=rate).pad_or_trim(dst_len)
-        else:
-            src_idx = np.linspace(
-                0.0, float(src_len - 1), num=dst_len, dtype=np.float64
-            )
-            base_idx = np.arange(src_len, dtype=np.float64)
-            interp = np.vstack(
-                [
-                    np.interp(src_idx, base_idx, piece.data[ch].astype(np.float64))
-                    for ch in range(2)
-                ]
-            )
-            seg = AudioBuffer(interp.astype(np.float32))
-        out[:, d0:d1] = seg.data
+    out[:, d0 : d0 + active_len] = warped.data
+    return AudioBuffer(out)
+
+
+OverlapMode = Literal["crossfade", "sum"]
+_VALID_OVERLAP_MODES: frozenset[str] = frozenset({"crossfade", "sum"})
+
+
+def _validate_overlap_mode(mode: str) -> OverlapMode:
+    if mode not in _VALID_OVERLAP_MODES:
+        valid = ", ".join(sorted(_VALID_OVERLAP_MODES))
+        raise ValueError(f"Invalid overlap_mode {mode!r}; expected one of: {valid}")
+    return mode  # type: ignore[return-value]
+
+
+def _tile_loop_region(
+    seg: AudioBuffer, target_samples: int, loop_crossfade_ms: float
+) -> AudioBuffer:
+    """Tile `seg` to fill `target_samples` with optional seam micro-crossfades."""
+    if target_samples <= 0:
+        return AudioBuffer.silence(0)
+    src_len = seg.num_samples
+    if src_len <= 0:
+        return AudioBuffer.silence(target_samples)
+    if target_samples <= src_len:
+        return seg.pad_or_trim(target_samples)
+
+    xfade = min(
+        round(float(loop_crossfade_ms) * SAMPLE_RATE / 1000.0),
+        src_len // 2,
+    )
+    if xfade <= 0:
+        reps = (target_samples + src_len - 1) // src_len
+        tiled = np.tile(seg.data, (1, reps))[:, :target_samples]
+        return AudioBuffer._from_trusted(tiled.copy())
+
+    out = np.zeros((2, target_samples), dtype=np.float32)
+    first_end = min(src_len, target_samples)
+    out[:, :first_end] = seg.data[:, :first_end]
+
+    fade_out_ramp, fade_in_ramp = _crossfade_ramps(xfade, "equal_power")
+    stride = src_len - xfade
+    pos = stride
+    while pos < target_samples:
+        ov = min(xfade, target_samples - pos)
+        out[:, pos : pos + ov] = (
+            out[:, pos : pos + ov] * fade_out_ramp[np.newaxis, :ov]
+            + seg.data[:, :ov] * fade_in_ramp[np.newaxis, :ov]
+        )
+        body_start = pos + ov
+        body_end = min(pos + src_len, target_samples)
+        if body_end > body_start:
+            out[:, body_start:body_end] = seg.data[:, ov : body_end - pos]
+        pos += stride
     return AudioBuffer(out)
 
 
 @dataclass
 class AudioClip(Clip):
-    """A placed audio segment with trim, fades/declick, gain, pan, stretch/reverse/warp.
+    """A placed audio segment with trim, fades/declick, gain, pan, loop, elastic warp, and pitch/formant controls.
 
     ``stretch_rate`` follows ``instruments.sampler.time_stretch`` semantics:
     ``> 1.0`` plays faster (shorter, pitch-preserving). ``warp_markers``
-    (when given) replace stretch with a piecewise-linear time remap.
+    (when given) replace stretch with a piecewise-linear time remap; markers
+    may be ``(source_sec, dest_sec)`` tuples (default) or beat-anchored
+    :class:`~vibewhl.core.warp.WarpMarker` instances (or ``warp_units="beats"``).
+    For tempo-locked warping, set ``source_bpm`` + ``tempo_sync=True`` /
+    ``follow_tempo=True`` and/or ``beat_warp_markers=[(source_sec, dest_beat), ...]``.
     ``length_beats`` (optional) pads/trims the rendered segment to that
-    musical length. Fade/declick: a zero fade becomes a 1 ms micro-fade
-    when ``declick=True``; with ``declick=False`` a zero fade is truly zero.
+    musical length, or tiles the loop region when ``loop=True``.
+    ``pitch_semitones`` applies non-destructive pitch shifting via
+    ``pedalboard.PitchShift`` while preserving segment duration.
+    Fade/declick: a zero fade becomes a 1 ms micro-fade when ``declick=True``;
+    with ``declick=False`` a zero fade is truly zero. ``fade_curve`` selects
+    the fade ramp shape (``"cosine"``, ``"linear"``, ``"equal_power"``, ``"exp"``).
     """
 
     source: AudioBuffer | str | Path
@@ -193,11 +376,81 @@ class AudioClip(Clip):
     warp_markers: list[tuple[float, float]] | None = None
     mute: bool = False
     length_beats: float | None = None
+    loop: bool = False
+    loop_start_beats: float | None = None
+    loop_end_beats: float | None = None
+    loop_crossfade_ms: float = 2.0
+    pitch_semitones: float = 0.0
+    fade_curve: FadeCurve = "cosine"
+    source_bpm: float | None = None
+    tempo_sync: bool = False
+    beat_warp_markers: list[tuple[float, float]] | None = None
+    follow_tempo: bool = False
+    warp_mode: str = "complex"
+    transpose_semitones: float = 0.0
+    detune_cents: float = 0.0
+    formant_shift: float | None = None
+    warp_units: Literal["seconds", "beats"] = "seconds"
+
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            source: AudioBuffer | str | Path,
+            start_beat: float,
+            trim_start_sec: float = 0.0,
+            trim_end_sec: float | None = None,
+            gain_db: float = 0.0,
+            pan: float = 0.0,
+            fade_in_ms: float = 2.0,
+            fade_out_ms: float = 4.0,
+            declick: bool = True,
+            stretch_rate: float = 1.0,
+            reverse: bool = False,
+            warp_markers: Sequence[tuple[float, float] | WarpMarker] | None = None,
+            mute: bool = False,
+            length_beats: float | None = None,
+            loop: bool = False,
+            loop_start_beats: float | None = None,
+            loop_end_beats: float | None = None,
+            loop_crossfade_ms: float = 2.0,
+            pitch_semitones: float = 0.0,
+            fade_curve: FadeCurve = "cosine",
+            source_bpm: float | None = None,
+            tempo_sync: bool = False,
+            beat_warp_markers: list[tuple[float, float]] | None = None,
+            follow_tempo: bool = False,
+            warp_mode: str = "complex",
+            transpose_semitones: float = 0.0,
+            detune_cents: float = 0.0,
+            formant_shift: float | None = None,
+            warp_units: Literal["seconds", "beats"] = "seconds",
+        ) -> None: ...
 
     def __post_init__(self) -> None:
         self.start_beat = _validate_start("AudioClip.start_beat", self.start_beat)
         if isinstance(self.source, (str, Path)):
-            self.source = AudioBuffer.load_wav(self.source)
+            from vibewhl.core._hooks import load_attr
+
+            p = Path(self.source)
+            if p.is_file():
+                parse_bpm_from_name = load_attr(
+                    "vibewhl.instruments.sample_library", "parse_bpm_from_name"
+                )
+                self.source = AudioBuffer.load_wav(p)
+                if self.source_bpm is None:
+                    self.source_bpm = parse_bpm_from_name(p.stem)
+            else:
+                load_sample = load_attr(
+                    "vibewhl.instruments.sample_library", "load_sample"
+                )
+                resolve_sample = load_attr(
+                    "vibewhl.instruments.sample_library", "resolve_sample"
+                )
+                entry = resolve_sample(str(self.source))
+                self.source = load_sample(entry.id)
+                if self.source_bpm is None and entry.bpm is not None:
+                    self.source_bpm = entry.bpm
         if float(self.trim_start_sec) < 0:
             raise ValueError(
                 f"AudioClip.trim_start_sec must be >= 0, got {self.trim_start_sec}"
@@ -210,10 +463,108 @@ class AudioClip(Clip):
             raise ValueError(
                 f"AudioClip.stretch_rate must be > 0, got {self.stretch_rate}"
             )
+        if self.source_bpm is not None and float(self.source_bpm) <= 0:
+            raise ValueError(f"AudioClip.source_bpm must be > 0, got {self.source_bpm}")
+        self.warp_mode = validate_warp_mode(self.warp_mode)
+        if self.warp_units not in ("seconds", "beats"):
+            raise ValueError(
+                f"AudioClip.warp_units must be 'seconds' or 'beats', got {self.warp_units!r}"
+            )
         if self.warp_markers is not None:
-            self.warp_markers = [(float(a), float(b)) for a, b in self.warp_markers]
+            has_beat_obj = any(isinstance(m, WarpMarker) for m in self.warp_markers)
+            if has_beat_obj:
+                self.warp_units = "beats"
+            normalized: list[tuple[float, float]] = []
+            for m in self.warp_markers:
+                if isinstance(m, WarpMarker):
+                    normalized.append((float(m.source_sec), float(m.dest_beat)))
+                else:
+                    a, b = m
+                    normalized.append((float(a), float(b)))
+            self.warp_markers = normalized  # type: ignore[assignment]
+        if self.beat_warp_markers is not None:
+            self.beat_warp_markers = [
+                (float(a), float(b)) for a, b in self.beat_warp_markers
+            ]
+        if self.warp_markers is not None and self.beat_warp_markers is not None:
+            raise ValueError(
+                "AudioClip cannot specify both warp_markers and beat_warp_markers"
+            )
+        if self.follow_tempo and self.source_bpm is None and not self.beat_warp_markers:
+            raise ValueError(
+                "AudioClip with follow_tempo=True requires source_bpm or beat_warp_markers"
+            )
         if float(self.fade_in_ms) < 0 or float(self.fade_out_ms) < 0:
             raise ValueError("AudioClip fades must be >= 0 ms")
+        self.pitch_semitones = _validate_finite_float(
+            "AudioClip.pitch_semitones", self.pitch_semitones
+        )
+        self.fade_curve = _validate_fade_curve(self.fade_curve)
+        if self.loop_start_beats is not None:
+            self.loop_start_beats = _validate_finite_float(
+                "AudioClip.loop_start_beats", self.loop_start_beats, min_value=0.0
+            )
+        if self.loop_end_beats is not None:
+            self.loop_end_beats = _validate_finite_float(
+                "AudioClip.loop_end_beats", self.loop_end_beats, min_value=0.0
+            )
+            lo_beats = (
+                self.loop_start_beats if self.loop_start_beats is not None else 0.0
+            )
+            if self.loop_end_beats <= lo_beats:
+                raise ValueError(
+                    f"AudioClip.loop_end_beats ({self.loop_end_beats}) must be > "
+                    f"loop_start_beats ({lo_beats})"
+                )
+        self.loop_crossfade_ms = _validate_finite_float(
+            "AudioClip.loop_crossfade_ms", self.loop_crossfade_ms, min_value=0.0
+        )
+
+    def _effective_source_bpm(self) -> float | None:
+        """Return effective source BPM for tempo_sync, inferring from length_beats if needed."""
+        if self.source_bpm is not None:
+            return float(self.source_bpm)
+        if (
+            self.tempo_sync
+            and self.length_beats is not None
+            and self._trimmed_seconds > 0.0
+        ):
+            return float(self.length_beats) * 60.0 / self._trimmed_seconds
+        return None
+
+    def _resolve_warp_markers_seconds(
+        self, timeline: Timeline
+    ) -> list[tuple[float, float]] | None:
+        """Convert explicit ``warp_markers`` into clip-relative ``(source_sec, dest_sec)``."""
+        if not self.warp_markers:
+            return None
+        if self.warp_units == "beats":
+            start_b = float(self.start_beat)
+            start_s = timeline.beats_to_seconds(start_b)
+            return [
+                (
+                    float(m[0]),
+                    float(timeline.beats_to_seconds(start_b + float(m[1])) - start_s),
+                )
+                for m in self.warp_markers
+            ]
+        return [(float(m[0]), float(m[1])) for m in self.warp_markers]
+
+    @property
+    def _is_beat_warped(self) -> bool:
+        return bool(self.beat_warp_markers) or (
+            bool(self.follow_tempo) and self.source_bpm is not None
+        )
+
+    def _resolved_beat_warp_markers(self) -> list[tuple[float, float]]:
+        if self.beat_warp_markers:
+            return list(self.beat_warp_markers)
+        assert self.source_bpm is not None
+        trimmed_sec = self._trimmed_seconds
+        natural_beats = (
+            trimmed_sec * (float(self.source_bpm) / 60.0) / float(self.stretch_rate)
+        )
+        return [(0.0, 0.0), (trimmed_sec, natural_beats)]
 
     @property
     def _trimmed_seconds(self) -> float:
@@ -233,13 +584,29 @@ class AudioClip(Clip):
         )
 
     def segment_duration_seconds(self, timeline: Timeline | None = None) -> float:
+        tl = timeline or Timeline()
         if self.length_beats is not None:
-            tl = timeline or Timeline()
             return tl.beats_to_seconds(
                 float(self.start_beat) + float(self.length_beats)
             ) - tl.beats_to_seconds(float(self.start_beat))
+        if self._is_beat_warped:
+            tl = timeline or Timeline()
+            markers = self._resolved_beat_warp_markers()
+            end_beat_rel = float(markers[-1][1])
+            return tl.beats_to_seconds(
+                float(self.start_beat) + end_beat_rel
+            ) - tl.beats_to_seconds(float(self.start_beat))
         if self.warp_markers:
-            return float(self.warp_markers[-1][1])
+            sec_markers = self._resolve_warp_markers_seconds(tl)
+            assert sec_markers is not None
+            return float(sec_markers[-1][1])
+        if self.tempo_sync:
+            src_bpm = self._effective_source_bpm()
+            if src_bpm is not None:
+                natural_beats = self._trimmed_seconds * (src_bpm / 60.0)
+                return tl.beats_to_seconds(
+                    float(self.start_beat) + natural_beats
+                ) - tl.beats_to_seconds(float(self.start_beat))
         return self._trimmed_seconds / float(self.stretch_rate)
 
     @property
@@ -249,13 +616,22 @@ class AudioClip(Clip):
     def end_beat_for(self, timeline: Timeline) -> float:
         if self.length_beats is not None:
             return float(self.start_beat) + float(self.length_beats)
+        if self._is_beat_warped:
+            markers = self._resolved_beat_warp_markers()
+            return float(self.start_beat) + float(markers[-1][1])
+        if self.warp_markers and self.warp_units == "beats":
+            return float(self.start_beat) + float(self.warp_markers[-1][1])
+        if self.tempo_sync:
+            src_bpm = self._effective_source_bpm()
+            if src_bpm is not None:
+                return float(self.start_beat) + self._trimmed_seconds * (src_bpm / 60.0)
         start_sec = timeline.beats_to_seconds(float(self.start_beat))
         return _seconds_to_beats(
             timeline, start_sec + self.segment_duration_seconds(timeline)
         )
 
     def render_segment(self, timeline: Timeline | None = None) -> AudioBuffer:
-        """Render this clip's audio (trim/reverse/stretch-or-warp/gain/pan/fades), pre-placement."""
+        """Render this clip's audio (trim/reverse/elastic-warp/loop/pitch/gain/pan/fades), pre-placement."""
         assert isinstance(self.source, AudioBuffer)
         tl = timeline or Timeline()
         start = round(float(self.trim_start_sec) * SAMPLE_RATE)
@@ -268,23 +644,177 @@ class AudioClip(Clip):
         end = max(start, min(end, self.source.num_samples))
         seg = AudioBuffer(self.source.data[:, start:end].copy())
         if self.reverse:
-            seg = AudioBuffer(seg.data[:, ::-1].copy())
-        if self.warp_markers:
-            seg = _apply_warp(seg, self.warp_markers)
-        elif abs(float(self.stretch_rate) - 1.0) > 1e-9:
-            from vibewhl.instruments.sampler import time_stretch
+            seg = seg.reverse()
 
-            seg = time_stretch(seg, rate=float(self.stretch_rate))
+        if self._is_beat_warped:
+            markers = self._resolved_beat_warp_markers()
+            if markers[-1][1] > 0.0 and seg.num_samples > 0:
+                seg = _apply_beat_warp(
+                    seg,
+                    markers,
+                    start_beat=float(self.start_beat),
+                    timeline=tl,
+                    warp_mode=self.warp_mode,
+                )
+        elif self.warp_markers:
+            sec_markers = self._resolve_warp_markers_seconds(tl)
+            assert sec_markers is not None
+            seg = _apply_warp(seg, sec_markers, mode=self.warp_mode)
+        elif self.tempo_sync:
+            src_bpm = self._effective_source_bpm()
+            if src_bpm is None:
+                raise ValueError(
+                    "AudioClip with tempo_sync=True requires source_bpm "
+                    "(or a BPM-tagged bundled sample or length_beats)"
+                )
+            trimmed_sec = seg.num_samples / float(SAMPLE_RATE)
+            if trimmed_sec > 0.0:
+                markers = build_tempo_sync_markers(
+                    trimmed_sec, src_bpm, float(self.start_beat), tl
+                )
+                if len(markers) == 2:
+                    natural_beats = trimmed_sec * (src_bpm / 60.0)
+                    target_samples = tl.beats_to_samples(
+                        float(self.start_beat) + natural_beats
+                    ) - tl.beats_to_samples(float(self.start_beat))
+                    rate = (
+                        seg.num_samples / float(target_samples)
+                        if target_samples > 0
+                        else 1.0
+                    )
+                    seg = time_stretch_buffer(
+                        seg,
+                        rate=rate,
+                        mode=self.warp_mode,
+                        target_samples=max(0, target_samples),
+                    )
+                else:
+                    seg = _apply_warp(seg, markers, mode=self.warp_mode)
+        elif abs(float(self.stretch_rate) - 1.0) > 1e-9:
+            seg = time_stretch_buffer(
+                seg, rate=float(self.stretch_rate), mode=self.warp_mode
+            )
+
+        if (
+            abs(float(self.transpose_semitones)) > 1e-4
+            or abs(float(self.detune_cents)) > 1e-4
+            or self.formant_shift is not None
+        ):
+            seg = pitch_shift_buffer(
+                seg,
+                float(self.transpose_semitones),
+                detune_cents=float(self.detune_cents),
+                formant_shift=self.formant_shift,
+                warp_mode=self.warp_mode,
+            )
+
         if self.length_beats is not None:
-            target_samples = tl.beats_to_samples(
-                float(self.start_beat) + float(self.length_beats)
-            ) - tl.beats_to_samples(float(self.start_beat))
-            seg = seg.pad_or_trim(target_samples)
+            clip_start_samp = tl.beats_to_samples(float(self.start_beat))
+            target_samples = (
+                tl.beats_to_samples(float(self.start_beat) + float(self.length_beats))
+                - clip_start_samp
+            )
+            if self.loop:
+                if self.loop_start_beats is not None or self.loop_end_beats is not None:
+                    loop_s0 = (
+                        0
+                        if self.loop_start_beats is None
+                        else tl.beats_to_samples(
+                            float(self.start_beat) + float(self.loop_start_beats)
+                        )
+                        - clip_start_samp
+                    )
+                    loop_s1 = (
+                        seg.num_samples
+                        if self.loop_end_beats is None
+                        else tl.beats_to_samples(
+                            float(self.start_beat) + float(self.loop_end_beats)
+                        )
+                        - clip_start_samp
+                    )
+                    if loop_s1 == seg.num_samples + 1:
+                        loop_s1 = seg.num_samples
+                    if (
+                        loop_s0 < 0
+                        or loop_s0 >= seg.num_samples
+                        or loop_s1 <= loop_s0
+                        or loop_s1 > seg.num_samples
+                    ):
+                        raise ValueError(
+                            f"AudioClip loop bounds [{self.loop_start_beats}, "
+                            f"{self.loop_end_beats}] beats (samples [{loop_s0}, {loop_s1})) "
+                            f"are out of range for segment of {seg.num_samples} samples"
+                        )
+                    loop_region = AudioBuffer._from_trusted(
+                        seg.data[:, loop_s0:loop_s1].copy()
+                    )
+                    seg = _tile_loop_region(
+                        loop_region, target_samples, float(self.loop_crossfade_ms)
+                    )
+                elif target_samples > seg.num_samples:
+                    seg = _tile_loop_region(
+                        seg, target_samples, float(self.loop_crossfade_ms)
+                    )
+                else:
+                    seg = seg.pad_or_trim(target_samples)
+            else:
+                seg = seg.pad_or_trim(target_samples)
+        if abs(float(self.pitch_semitones)) > 1e-9 and seg.num_samples > 0:
+            from pedalboard import PitchShift
+
+            shifted = PitchShift(semitones=float(self.pitch_semitones))(
+                seg.data, SAMPLE_RATE
+            )
+            seg = AudioBuffer(shifted).pad_or_trim(seg.num_samples)
         if abs(float(self.gain_db)) > 1e-12:
             seg = seg.apply_gain_db(float(self.gain_db))
         if abs(float(self.pan)) > 1e-12:
             seg = seg.apply_pan(float(self.pan))
         return _apply_declick_fades(seg, self)
+
+    def to_pattern(
+        self,
+        *,
+        mode: str = "melody",
+        timeline: Timeline | None = None,
+        bpm: float | None = None,
+        name: str | None = None,
+        **kwargs: Any,
+    ) -> Pattern:
+        """Transcribe this clip's rendered audio segment into a ``Pattern``."""
+        from vibewhl.core.transcription import audio_to_midi
+
+        seg = self.render_segment(timeline=timeline)
+        return audio_to_midi(
+            seg,
+            mode=mode,  # type: ignore[arg-type]
+            timeline=timeline,
+            bpm=bpm,
+            name=name,
+            **kwargs,
+        )
+
+    def extract_groove(
+        self,
+        *,
+        name: str = "extracted",
+        timeline: Timeline | None = None,
+        bpm: float | None = None,
+        grid_beats: float = 0.25,
+        beats_per_bar: int = 4,
+    ) -> GrooveTemplate:
+        """Extract a ``GrooveTemplate`` from this clip's rendered audio segment."""
+        from vibewhl.theory.groove import extract_groove_from_audio
+
+        seg = self.render_segment(timeline=timeline)
+        return extract_groove_from_audio(
+            seg,
+            name=name,
+            timeline=timeline,
+            bpm=bpm,
+            grid_beats=grid_beats,
+            beats_per_bar=beats_per_bar,
+        )
 
 
 @dataclass
@@ -327,17 +857,75 @@ def _apply_declick_fades(seg: AudioBuffer, clip: AudioClip) -> AudioBuffer:
 
     fin = _fade_len(clip.fade_in_ms)
     if fin > 0:
-        ramp = 0.5 - 0.5 * np.cos(np.pi * np.arange(fin, dtype=np.float64) / float(fin))
+        ramp = _fade_ramp(fin, clip.fade_curve)
         data[:, :fin] *= ramp[np.newaxis, :].astype(np.float32)
     fout = _fade_len(clip.fade_out_ms)
     if fout > 0:
-        ramp = 0.5 - 0.5 * np.cos(
-            np.pi * np.arange(fout, dtype=np.float64) / float(fout)
-        )
+        ramp = _fade_ramp(fout, clip.fade_curve)
         data[:, seg.num_samples - fout :] *= ramp[::-1][np.newaxis, :].astype(
             np.float32
         )
     return AudioBuffer(data)
+
+
+def assemble_audio_clips(
+    clips: Sequence[AudioClip],
+    timeline: Timeline,
+    total_samples: int,
+    *,
+    overlap_mode: OverlapMode = "crossfade",
+    section_muted: Callable[[AudioClip], bool] | None = None,
+) -> AudioBuffer:
+    """Assemble active AudioClips onto a fixed-size stereo buffer.
+
+    Active clips are sorted by ``start_beat``. When ``overlap_mode="crossfade"``
+    (default), overlapping spans between consecutive clips receive equal-power
+    fade-out and fade-in curves. Pass ``overlap_mode="sum"`` to sum raw samples.
+    """
+    _validate_overlap_mode(overlap_mode)
+    if total_samples <= 0:
+        return AudioBuffer.silence(0)
+
+    active = [
+        clip
+        for clip in clips
+        if not clip.mute and not (section_muted is not None and section_muted(clip))
+    ]
+    active.sort(key=lambda c: float(c.start_beat))
+
+    acc = np.zeros((2, total_samples), dtype=np.float32)
+    prev_end = 0
+    for clip in active:
+        start_sample = timeline.beats_to_samples(float(clip.start_beat))
+        if start_sample >= total_samples:
+            continue
+        seg = clip.render_segment(timeline)
+        if seg.num_samples <= 0:
+            continue
+        src_start = max(0, -start_sample)
+        dst_start = max(0, start_sample)
+        count = min(seg.num_samples - src_start, total_samples - dst_start)
+        if count <= 0:
+            continue
+        seg_data = seg.data[:, src_start : src_start + count]
+        dst_end = dst_start + count
+
+        if overlap_mode == "crossfade" and dst_start < prev_end:
+            ov_end = min(prev_end, dst_end)
+            ov_len = ov_end - dst_start
+            if ov_len > 0:
+                fade_out_ramp, fade_in_ramp = _crossfade_ramps(ov_len, "equal_power")
+                acc[:, dst_start:ov_end] = (
+                    acc[:, dst_start:ov_end] * fade_out_ramp[np.newaxis, :]
+                    + seg_data[:, :ov_len] * fade_in_ramp[np.newaxis, :]
+                )
+            if dst_end > ov_end:
+                acc[:, ov_end:dst_end] += seg_data[:, ov_len:]
+        else:
+            acc[:, dst_start:dst_end] += seg_data
+        prev_end = max(prev_end, dst_end)
+
+    return AudioBuffer(acc)
 
 
 # --------------------------------------------------------------------- Sections
@@ -487,9 +1075,63 @@ class SectionsLane:
                 return s
         return None
 
+    def muted_intervals(
+        self,
+        start_beat: float | None = None,
+        end_beat: float | None = None,
+    ) -> list[tuple[float, float]]:
+        """Sorted, merged ``[lo, hi)`` beat intervals covered by muted sections."""
+        lo_bound = float("-inf") if start_beat is None else float(start_beat)
+        hi_bound = float("inf") if end_beat is None else float(end_beat)
+        if hi_bound <= lo_bound:
+            return []
+        raw: list[tuple[float, float]] = []
+        for s in self.sections:
+            if not s.mute:
+                continue
+            lo = max(float(s.start_beat), lo_bound)
+            hi = min(float(s.end_beat), hi_bound)
+            if hi > lo:
+                raw.append((lo, hi))
+        if not raw:
+            return []
+        raw.sort(key=lambda iv: (iv[0], iv[1]))
+        merged: list[tuple[float, float]] = [raw[0]]
+        for lo, hi in raw[1:]:
+            prev_lo, prev_hi = merged[-1]
+            if lo <= prev_hi + 1e-12:
+                merged[-1] = (prev_lo, max(prev_hi, hi))
+            else:
+                merged.append((lo, hi))
+        return merged
+
+    def active_spans(
+        self, start_beat: float, end_beat: float
+    ) -> list[tuple[float, float]]:
+        """Unmuted ``[lo, hi)`` sub-intervals of ``[start_beat, end_beat)``."""
+        lo, hi = float(start_beat), float(end_beat)
+        if hi <= lo:
+            return []
+        muted = self.muted_intervals(lo, hi)
+        if not muted:
+            return [(lo, hi)]
+        spans: list[tuple[float, float]] = []
+        cursor = lo
+        for m_lo, m_hi in muted:
+            if m_lo > cursor:
+                spans.append((cursor, m_lo))
+            cursor = max(cursor, m_hi)
+        if cursor < hi:
+            spans.append((cursor, hi))
+        return spans
+
+    def has_unmuted_overlap(self, start_beat: float, end_beat: float) -> bool:
+        """Return True if ``[start_beat, end_beat)`` has any non-empty unmuted span."""
+        return bool(self.active_spans(start_beat, end_beat))
+
     def is_muted_at(self, beat: float) -> bool:
-        sec = self.section_at(beat)
-        return bool(sec is not None and sec.mute)
+        b = float(beat)
+        return any(lo <= b < hi for lo, hi in self.muted_intervals())
 
 
 SectionLane = SectionsLane
@@ -729,6 +1371,130 @@ def expand_pattern_clip(
     return out, cc, bends
 
 
+def filter_events_for_muted_sections(
+    notes: list[NoteEvent],
+    cc_events: list[CCEvent],
+    pitch_bends: list[PitchBendEvent],
+    sections: SectionsLane,
+) -> tuple[list[NoteEvent], list[CCEvent], list[PitchBendEvent]]:
+    """Filter/truncate expanded MIDI events against muted intervals in ``sections``.
+
+    - Notes starting inside any muted interval ``[m_lo, m_hi)`` are dropped.
+    - Notes starting before a muted interval and extending past ``m_lo`` are
+      truncated cleanly at ``m_lo`` (non-mutating; expression curves cropped).
+    - CC and pitch-bend events inside any muted interval are dropped.
+    """
+    muted = sections.muted_intervals()
+    if not muted:
+        return notes, cc_events, pitch_bends
+
+    def _in_muted(beat: float) -> bool:
+        return any(m_lo <= beat < m_hi for m_lo, m_hi in muted)
+
+    out_notes: list[NoteEvent] = []
+    for n in notes:
+        ns = float(n.start_beat)
+        if _in_muted(ns):
+            continue
+        ne = ns + float(n.duration_beats)
+        trunc_end = ne
+        for m_lo, _m_hi in muted:
+            if ns < m_lo < trunc_end:
+                trunc_end = m_lo
+                break
+        if trunc_end < ne:
+            new_dur = trunc_end - ns
+            if new_dur <= 1e-12:
+                continue
+            update: dict[str, Any] = {"duration_beats": new_dur}
+            if n.expression is not None:
+                from vibewhl.core.timeline import NoteExpression
+
+                def _crop_curve(
+                    points: list[tuple[float, float]], curve_end: float
+                ) -> list[tuple[float, float]]:
+                    if not points:
+                        return []
+                    ordered = sorted((float(x), float(y)) for x, y in points)
+                    xs = np.asarray([x for x, _ in ordered])
+                    ys = np.asarray([y for _, y in ordered])
+                    inside = [(x, y) for x, y in ordered if 0.0 < x < curve_end]
+                    start_pt = (0.0, float(np.interp(0.0, xs, ys)))
+                    end_pt = (curve_end, float(np.interp(curve_end, xs, ys)))
+                    return [start_pt, *inside, end_pt]
+
+                update["expression"] = NoteExpression(
+                    pitch=_crop_curve(n.expression.pitch, new_dur),
+                    timbre=_crop_curve(n.expression.timbre, new_dur),
+                    pressure=_crop_curve(n.expression.pressure, new_dur),
+                )
+            out_notes.append(n.model_copy(deep=True, update=update))
+        else:
+            out_notes.append(n)
+
+    out_cc = [e for e in cc_events if not _in_muted(float(e.beat))]
+    out_bends = [e for e in pitch_bends if not _in_muted(float(e.beat))]
+    return out_notes, out_cc, out_bends
+
+
+def mask_audio_for_muted_sections(
+    seg: AudioBuffer,
+    *,
+    clip_start_beat: float,
+    sections: SectionsLane,
+    timeline: Timeline,
+    ramp_ms: float = 2.0,
+) -> AudioBuffer:
+    """Zero samples of ``seg`` falling in muted section intervals with anti-click ramps.
+
+    Samples inside muted intervals ``[s0, s1)`` are set strictly to ``0.0``.
+    Short raised-cosine ramps are applied on the unmuted side immediately before
+    ``s0`` (fade-out to 0) and immediately after ``s1`` (fade-in from 0).
+    """
+    n_samples = seg.num_samples
+    if n_samples <= 0:
+        return seg
+    muted = sections.muted_intervals()
+    if not muted:
+        return seg
+
+    clip_start_sample = timeline.beats_to_samples(float(clip_start_beat))
+    raw_intervals: list[tuple[int, int]] = []
+    for m_lo, m_hi in muted:
+        s0 = max(0, timeline.beats_to_samples(m_lo) - clip_start_sample)
+        s1 = min(n_samples, timeline.beats_to_samples(m_hi) - clip_start_sample)
+        if s1 > s0:
+            raw_intervals.append((s0, s1))
+    if not raw_intervals:
+        return seg
+
+    raw_intervals.sort()
+    merged: list[tuple[int, int]] = [raw_intervals[0]]
+    for s0, s1 in raw_intervals[1:]:
+        prev_s0, prev_s1 = merged[-1]
+        if s0 <= prev_s1:
+            merged[-1] = (prev_s0, max(prev_s1, s1))
+        else:
+            merged.append((s0, s1))
+
+    ramp_samples = max(1, round(float(ramp_ms) * SAMPLE_RATE / 1000.0))
+    mask = np.ones(n_samples, dtype=np.float32)
+    for s0, s1 in merged:
+        mask[s0:s1] = 0.0
+        if s0 > 0:
+            r_out = min(ramp_samples, s0)
+            t_out = np.arange(1, r_out + 1, dtype=np.float64) / float(r_out)
+            ramp_out = (0.5 + 0.5 * np.cos(np.pi * t_out)).astype(np.float32)
+            mask[s0 - r_out : s0] = np.minimum(mask[s0 - r_out : s0], ramp_out)
+        if s1 < n_samples:
+            r_in = min(ramp_samples, n_samples - s1)
+            t_in = np.arange(r_in, dtype=np.float64) / float(r_in)
+            ramp_in = (0.5 - 0.5 * np.cos(np.pi * t_in)).astype(np.float32)
+            mask[s1 : s1 + r_in] = np.minimum(mask[s1 : s1 + r_in], ramp_in)
+
+    return AudioBuffer((seg.data * mask[np.newaxis, :]).astype(np.float32, copy=False))
+
+
 def render_instrument_notes(
     instrument: Any,
     notes: list[NoteEvent],
@@ -772,8 +1538,17 @@ def render_instrument_notes(
             kwargs["param_automation"] = dict(param_automation)
         else:
             omitted.append("param_automation")
-    if ("tuning" in params or accepts_any) and tuning is not None:
-        kwargs["tuning"] = tuning
+    if tuning is not None:
+        if "tuning" in params or accepts_any:
+            kwargs["tuning"] = tuning
+        else:
+            inst_name = type(instrument).__name__
+            warnings.warn(
+                f"{inst_name}.render() does not accept 'tuning'; "
+                f"rendering in default 12-TET instead.",
+                UserWarning,
+                stacklevel=2,
+            )
 
     if omitted:
         inst_name = type(instrument).__name__
@@ -818,8 +1593,12 @@ def clip_summary(clip: Clip, timeline: Timeline | None = None) -> dict[str, Any]
                 "groove_amount": float(clip.groove_amount),
                 "groove_quantize": float(clip.groove_quantize),
                 "midi_fx_stages": [
-                    st.name for st in (clip.midi_fx.stages if clip.midi_fx is not None else [])
+                    st.name
+                    for st in (clip.midi_fx.stages if clip.midi_fx is not None else [])
                 ],
+                "midi_fx_stage_details": (
+                    clip.midi_fx.inspect() if clip.midi_fx is not None else []
+                ),
             }
         )
     elif isinstance(clip, AudioClip):
@@ -832,9 +1611,33 @@ def clip_summary(clip: Clip, timeline: Timeline | None = None) -> dict[str, Any]
                 "pan": float(clip.pan),
                 "fade_in_ms": float(clip.fade_in_ms),
                 "fade_out_ms": float(clip.fade_out_ms),
+                "fade_curve": clip.fade_curve,
                 "declick": bool(clip.declick),
                 "stretch_rate": float(clip.stretch_rate),
                 "reverse": bool(clip.reverse),
+                "loop": bool(clip.loop),
+                "loop_start_beats": clip.loop_start_beats,
+                "loop_end_beats": clip.loop_end_beats,
+                "loop_crossfade_ms": float(clip.loop_crossfade_ms),
+                "pitch_semitones": float(clip.pitch_semitones),
+                "source_bpm": float(clip.source_bpm)
+                if clip.source_bpm is not None
+                else None,
+                "tempo_sync": bool(clip.tempo_sync),
+                "follow_tempo": bool(clip.follow_tempo),
+                "warp_mode": str(clip.warp_mode),
+                "warp_units": str(clip.warp_units),
+                "num_warp_markers": len(clip.warp_markers) if clip.warp_markers else 0,
+                "beat_warp_markers": (
+                    [[float(a), float(b)] for a, b in clip.beat_warp_markers]
+                    if clip.beat_warp_markers is not None
+                    else None
+                ),
+                "transpose_semitones": float(clip.transpose_semitones),
+                "detune_cents": float(clip.detune_cents),
+                "formant_shift": float(clip.formant_shift)
+                if clip.formant_shift is not None
+                else None,
             }
         )
     elif isinstance(clip, AutomationClip):
@@ -849,7 +1652,9 @@ def clip_summary(clip: Clip, timeline: Timeline | None = None) -> dict[str, Any]
 
 
 def _copy_clip_shifted(clip: Clip, new_start: float) -> Clip:
-    return dataclasses.replace(clip, start_beat=float(new_start))
+    if isinstance(clip, (PatternClip, AudioClip, AutomationClip)):
+        return dataclasses.replace(clip, start_beat=float(new_start))
+    raise TypeError(f"Unsupported Clip subclass: {type(clip).__name__}")
 
 
 @dataclass(frozen=True)
@@ -1047,9 +1852,19 @@ class Playlist:
     """Arrangement container: clips per Track, a Sections lane, and a Chord Lane."""
 
     clips_by_track: dict[str, list[Clip]] = field(default_factory=dict)
-    sections: SectionsLane | list[Section] = field(default_factory=SectionsLane)
-    chord_lane: ChordLane | list[ChordBlock] = field(default_factory=ChordLane)
-    key_map: KeyMap | list[KeyMarker] = field(default_factory=KeyMap)
+    sections: SectionsLane = field(default_factory=SectionsLane)
+    chord_lane: ChordLane = field(default_factory=ChordLane)
+    key_map: KeyMap = field(default_factory=KeyMap)
+
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            clips_by_track: dict[str, list[Clip]] = ...,
+            sections: SectionsLane | list[Section] = ...,
+            chord_lane: ChordLane | list[ChordBlock] = ...,
+            key_map: KeyMap | list[KeyMarker] = ...,
+        ) -> None: ...
 
     def __post_init__(self) -> None:
         if isinstance(self.sections, list):
@@ -1139,11 +1954,11 @@ class Playlist:
             for lst in self.clips_by_track.values():
                 lst.clear()
             return removed
-        lst = self.clips_by_track.get(track_name)
-        if lst is None:
+        track_clips = self.clips_by_track.get(track_name)
+        if track_clips is None:
             return 0
-        removed = len(lst)
-        lst.clear()
+        removed = len(track_clips)
+        track_clips.clear()
         return removed
 
     def all_clips(self) -> list[tuple[str, Clip]]:
@@ -1168,9 +1983,15 @@ class Playlist:
         return self.chord_lane.chord_at(beat)  # type: ignore[attr-defined]
 
     def add_key_marker(
-        self, start_beat: float, tonic: str, mode: str = "major", *, label: str = ""
+        self,
+        start_beat: float,
+        tonic: str,
+        mode: str = "major",
+        *,
+        label: str = "",
+        tuning: Any = None,
     ) -> KeyMarker:
-        return self.key_map.add(start_beat, tonic, mode, label=label)  # type: ignore[attr-defined]
+        return self.key_map.add(start_beat, tonic, mode, label=label, tuning=tuning)  # type: ignore[attr-defined]
 
     def key_at(self, beat: float) -> Key | None:
         return self.key_map.key_at(beat)  # type: ignore[attr-defined]
@@ -1179,7 +2000,7 @@ class Playlist:
         return self.sections.mute_section(name, mute=mute)  # type: ignore[attr-defined]
 
     def remove_section(self, name: str, *, remove_clips: bool = False) -> Section:
-        """Remove and return the named Section; optionally drop clips/chords in its beat range."""
+        """Remove and return the named Section; optionally drop clips/chords/key markers in its beat range."""
         sec = self.sections.remove_section(name)  # type: ignore[attr-defined]
         if remove_clips:
             lo, hi = float(sec.start_beat), float(sec.end_beat)
@@ -1188,6 +2009,10 @@ class Playlist:
             chord_lane: ChordLane = self.chord_lane  # type: ignore[assignment]
             chord_lane.blocks = [
                 b for b in chord_lane.blocks if not (lo <= b.start_beat < hi)
+            ]
+            key_map: KeyMap = self.key_map  # type: ignore[assignment]
+            key_map.markers = [
+                m for m in key_map.markers if not (lo <= float(m.start_beat) < hi)
             ]
         return sec
 
@@ -1291,7 +2116,12 @@ class Playlist:
         return lane
 
     def slice_range(
-        self, start_beat: float, end_beat: float, timeline: Timeline | None = None
+        self,
+        start_beat: float,
+        end_beat: float,
+        timeline: Timeline | None = None,
+        *,
+        preserve_warp: bool = False,
     ) -> Playlist:
         """New Playlist containing only ``[start_beat, end_beat)``, rebased to beat 0.
 
@@ -1353,7 +2183,163 @@ class Playlist:
                         ),
                     )
                 elif isinstance(clip, AudioClip):
+                    if clip.loop:
+                        raise ValueError(
+                            "Playlist.slice_range() does not yet support looped "
+                            f"AudioClip at start_beat={clip.start_beat} on track '{track}'"
+                        )
+                    assert isinstance(clip.source, AudioBuffer)
+                    if clip.beat_warp_markers:
+                        src_t, dst_b = _validate_warp_markers(
+                            clip.beat_warp_markers,
+                            label="AudioClip beat_warp_markers",
+                        )
+                        audible_lo = max(lo, cs + float(dst_b[0]))
+                        audible_hi = min(hi, cs + float(dst_b[-1]))
+                        if audible_hi <= audible_lo:
+                            continue
+                        rel_lo = audible_lo - cs
+                        rel_hi = audible_hi - cs
+                        src_lo = float(np.interp(rel_lo, dst_b, src_t))
+                        src_hi = float(np.interp(rel_hi, dst_b, src_t))
+                        src_dur = clip.source.duration_seconds
+                        trim_end0 = min(
+                            src_dur, float(clip.trim_start_sec) + clip._trimmed_seconds
+                        )
+                        if clip.reverse:
+                            trim_start = max(0.0, trim_end0 - src_hi)
+                            trim_end = min(src_dur, trim_end0 - src_lo)
+                        else:
+                            trim_start = max(0.0, float(clip.trim_start_sec) + src_lo)
+                            trim_end = min(src_dur, float(clip.trim_start_sec) + src_hi)
+                        if trim_end <= trim_start:
+                            continue
+                        sliced_markers: list[tuple[float, float]] = [(0.0, 0.0)]
+                        for s_m, b_m in clip.beat_warp_markers:
+                            if rel_lo < b_m < rel_hi:
+                                sliced_markers.append((s_m - src_lo, b_m - rel_lo))
+                        sliced_markers.append((src_hi - src_lo, rel_hi - rel_lo))
+                        new_clip = dataclasses.replace(
+                            clip,
+                            start_beat=audible_lo - ws,
+                            trim_start_sec=trim_start,
+                            trim_end_sec=trim_end,
+                            beat_warp_markers=sliced_markers,
+                            length_beats=hi - audible_lo
+                            if clip.length_beats is not None or hi > audible_hi
+                            else None,
+                        )
+                        out.add_clip(track, new_clip)
+                        continue
+                    if clip.follow_tempo and clip.source_bpm is not None:
+                        natural_beats = (
+                            clip._trimmed_seconds
+                            * (float(clip.source_bpm) / 60.0)
+                            / float(clip.stretch_rate)
+                        )
+                        audible_end_beat = cs + natural_beats
+                        audible_hi = min(hi, audible_end_beat)
+                        if audible_hi <= lo:
+                            continue
+                        sec_per_beat_src = (60.0 / float(clip.source_bpm)) * float(
+                            clip.stretch_rate
+                        )
+                        pre_src = (lo - cs) * sec_per_beat_src
+                        post_src = (audible_end_beat - audible_hi) * sec_per_beat_src
+                        src_dur = clip.source.duration_seconds
+                        trim_end0 = min(
+                            src_dur, float(clip.trim_start_sec) + clip._trimmed_seconds
+                        )
+                        if clip.reverse:
+                            trim_start = max(0.0, float(clip.trim_start_sec) + post_src)
+                            trim_end = min(src_dur, trim_end0 - pre_src)
+                        else:
+                            trim_start = max(0.0, float(clip.trim_start_sec) + pre_src)
+                            trim_end = min(src_dur, trim_end0 - post_src)
+                        if trim_end <= trim_start:
+                            continue
+                        new_clip = dataclasses.replace(
+                            clip,
+                            start_beat=lo - ws,
+                            trim_start_sec=trim_start,
+                            trim_end_sec=trim_end,
+                            warp_markers=None,
+                            length_beats=hi - lo
+                            if clip.length_beats is not None or hi > audible_hi
+                            else None,
+                        )
+                        out.add_clip(track, new_clip)
+                        continue
                     if clip.warp_markers:
+                        if clip.warp_units == "beats":
+                            rel_lo_b = max(0.0, lo - cs)
+                            rel_hi_b = max(rel_lo_b, hi - cs)
+                            src_lo, src_hi, rebased = rebase_warp_markers(
+                                clip.warp_markers, rel_lo_b, rel_hi_b
+                            )
+                            if len(rebased) < 2 or src_hi <= src_lo:
+                                continue
+                            src_dur = clip.source.duration_seconds
+                            base_trim = float(clip.trim_start_sec)
+                            trim_end0 = min(src_dur, base_trim + clip._trimmed_seconds)
+                            if clip.reverse:
+                                new_trim_start = max(0.0, trim_end0 - src_hi)
+                                new_trim_end = min(src_dur, trim_end0 - src_lo)
+                            else:
+                                new_trim_start = max(0.0, base_trim + src_lo)
+                                new_trim_end = min(src_dur, base_trim + src_hi)
+                            if new_trim_end <= new_trim_start:
+                                continue
+                            out.add_clip(
+                                track,
+                                dataclasses.replace(
+                                    clip,
+                                    start_beat=lo - ws,
+                                    trim_start_sec=new_trim_start,
+                                    trim_end_sec=new_trim_end,
+                                    warp_markers=rebased,
+                                    warp_units="beats",
+                                    length_beats=hi - lo,
+                                ),
+                            )
+                            continue
+                        if preserve_warp:
+                            clip_start_sec = tl.beats_to_seconds(cs)
+                            rel_start_sec = max(
+                                0.0, tl.beats_to_seconds(lo) - clip_start_sec
+                            )
+                            rel_end_sec = max(
+                                rel_start_sec, tl.beats_to_seconds(hi) - clip_start_sec
+                            )
+                            src_lo, src_hi, rebased = rebase_warp_markers(
+                                clip.warp_markers, rel_start_sec, rel_end_sec
+                            )
+                            if len(rebased) < 2 or src_hi <= src_lo:
+                                continue
+                            src_dur = clip.source.duration_seconds
+                            base_trim = float(clip.trim_start_sec)
+                            trim_end0 = min(src_dur, base_trim + clip._trimmed_seconds)
+                            if clip.reverse:
+                                new_trim_start = max(0.0, trim_end0 - src_hi)
+                                new_trim_end = min(src_dur, trim_end0 - src_lo)
+                            else:
+                                new_trim_start = max(0.0, base_trim + src_lo)
+                                new_trim_end = min(src_dur, base_trim + src_hi)
+                            if new_trim_end <= new_trim_start:
+                                continue
+                            out.add_clip(
+                                track,
+                                dataclasses.replace(
+                                    clip,
+                                    start_beat=lo - ws,
+                                    trim_start_sec=new_trim_start,
+                                    trim_end_sec=new_trim_end,
+                                    warp_markers=rebased,
+                                    warp_units="seconds",
+                                    length_beats=hi - lo,
+                                ),
+                            )
+                            continue
                         rendered = clip.render_segment(tl)
                         clip_start_sec = tl.beats_to_seconds(cs)
                         rel_start_sec = max(
@@ -1399,7 +2385,44 @@ class Playlist:
                             ),
                         )
                         continue
-                    assert isinstance(clip.source, AudioBuffer)
+                    if clip.tempo_sync:
+                        src_bpm = clip._effective_source_bpm()
+                        if src_bpm is None:
+                            raise ValueError(
+                                "AudioClip with tempo_sync=True requires source_bpm to slice"
+                            )
+                        natural_beats = clip._trimmed_seconds * (src_bpm / 60.0)
+                        audible_end_beat = cs + natural_beats
+                        audible_hi = min(hi, audible_end_beat)
+                        if audible_hi <= lo:
+                            continue
+                        sec_per_src_beat = 60.0 / src_bpm
+                        pre_src = (lo - cs) * sec_per_src_beat
+                        post_src = (audible_end_beat - audible_hi) * sec_per_src_beat
+                        src_dur = clip.source.duration_seconds
+                        source_end_sec = (
+                            float(clip.trim_start_sec) + clip._trimmed_seconds
+                        )
+                        trim_end0 = min(src_dur, source_end_sec)
+                        if clip.reverse:
+                            trim_start = max(0.0, float(clip.trim_start_sec) + post_src)
+                            trim_end = min(src_dur, trim_end0 - pre_src)
+                        else:
+                            trim_start = max(0.0, float(clip.trim_start_sec) + pre_src)
+                            trim_end = min(src_dur, trim_end0 - post_src)
+                        if trim_end <= trim_start:
+                            continue
+                        new_clip = dataclasses.replace(
+                            clip,
+                            start_beat=lo - ws,
+                            trim_start_sec=trim_start,
+                            trim_end_sec=trim_end,
+                            warp_markers=None,
+                            source_bpm=src_bpm,
+                            length_beats=hi - lo,
+                        )
+                        out.add_clip(track, new_clip)
+                        continue
                     source_end_sec = float(clip.trim_start_sec) + clip._trimmed_seconds
                     audible_end_sec = tl.beats_to_seconds(
                         cs
@@ -1481,22 +2504,31 @@ class Playlist:
         total_samples: int,
         *,
         clips: list[Clip] | None = None,
+        overlap_mode: OverlapMode = "crossfade",
     ) -> AudioBuffer:
-        """Sum a track's AudioClips into a placed buffer (standalone Playlist use)."""
+        """Assemble a track's AudioClips into a placed buffer (standalone Playlist use)."""
         use = [
             c
             for c in (self.clips_for(track_name) if clips is None else clips)
             if isinstance(c, AudioClip)
         ]
-        buf = AudioBuffer.silence(total_samples)
-        for clip in use:
-            if clip.mute or self.sections.is_muted_at(float(clip.start_beat)):  # type: ignore[attr-defined]
-                continue
-            seg = clip.render_segment(timeline)
-            buf = buf.mix(
-                seg, offset_samples=timeline.beats_to_samples(float(clip.start_beat))
-            )
-        return buf.pad_or_trim(total_samples)
+        buf = assemble_audio_clips(
+            use,
+            timeline,
+            total_samples,
+            overlap_mode=overlap_mode,
+            section_muted=lambda c: (
+                not self.sections.has_unmuted_overlap(  # type: ignore[attr-defined]
+                    float(c.start_beat), float(c.end_beat_for(timeline))
+                )
+            ),
+        )
+        return mask_audio_for_muted_sections(
+            buf,
+            clip_start_beat=0.0,
+            sections=self.sections,  # type: ignore[arg-type]
+            timeline=timeline,
+        )
 
 
 def build_anime_structure(

@@ -7,7 +7,8 @@ ampeg_release=0.22
 
 <region>
 sample=bassslap01.ogg
-pitch_keycenter=48
+pitch_keycenter=38
+tune=18
 lokey=24
 hikey=64
 lovel=0
@@ -15,7 +16,7 @@ hivel=90
 
 <region>
 sample=bassslap02.ogg
-pitch_keycenter=48
+pitch_keycenter=36
 lokey=24
 hikey=64
 lovel=91

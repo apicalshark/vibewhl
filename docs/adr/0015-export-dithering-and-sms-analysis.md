@@ -1,4 +1,4 @@
-# ADR 0012: Unified ExportConfig, DitherMode, SMS Synthesis, and Mix Reverse-Engineering
+# ADR 0015: Unified ExportConfig, DitherMode, SMS Synthesis, and Mix Reverse-Engineering
 
 ## Status
 Accepted (Retroactive)

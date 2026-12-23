@@ -117,7 +117,7 @@ A procedural sound source parameterized by duration and musical gesture (such as
 _Avoid_: One-shot, sound effect clip
 
 **Foley Engine**:
-A pure-Python procedural sound-design suite (`vibewhl.foley`, `render_foley`, `FOLEY_PRESETS`) synthesizing transitions, impacts, cartoon/slapstick foley, and glitch ear-candy deterministically into **Audio Buffers**.
+A pure-Python procedural sound-design suite (`vibewhl.instruments.foley`, `render_foley`, `FOLEY_PRESETS`) synthesizing transitions, impacts, cartoon/slapstick foley, and glitch ear-candy deterministically into **Audio Buffers**.
 _Avoid_: Sound effects pack, foley one-shots
 
 **DrumSynth**:

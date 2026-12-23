@@ -40,7 +40,15 @@ _ENTRY_RE = re.compile(
 _SCOPED_AVOID_EXEMPTIONS: dict[str, tuple[str, ...]] = {
     "channel": ("Audio Buffer", "SoundFont"),
     "layer": ("SFZ Bank",),
-    "bus": ("Track", "Aux Bus", "Automation Lane", "Session", "FX Chain", "Sidechain Route", "Mix"),
+    "bus": (
+        "Track",
+        "Aux Bus",
+        "Automation Lane",
+        "Session",
+        "FX Chain",
+        "Sidechain Route",
+        "Mix",
+    ),
     "grid": ("Meter Map", "Pattern", "Beat Slicer"),
     "project": ("DAWproject",),
     "generator": ("SFX Generator",),
@@ -81,7 +89,11 @@ def _split_avoid_items(avoid_line: str) -> list[str]:
 def _parse_glossary() -> list[tuple[str, str, list[str]]]:
     text = GLOSSARY_PATH.read_text(encoding="utf-8")
     return [
-        (m.group("term").strip(), m.group("definition").strip(), _split_avoid_items(m.group("avoid")))
+        (
+            m.group("term").strip(),
+            m.group("definition").strip(),
+            _split_avoid_items(m.group("avoid")),
+        )
         for m in _ENTRY_RE.finditer(text)
     ]
 
@@ -158,13 +170,15 @@ def test_glossary_has_no_self_contradictory_avoid_terms() -> None:
         # (including simple plurals such as **Tracks**, **Buses**, **Audio Buffers**) before checking prose.
         prose = re.sub(r"`[^`]+`", "", definition)
         prose = bold_term_re.sub(
-            lambda m: ""
-            if (
-                m.group(1) in terms_set
-                or m.group(1).rstrip("s") in terms_set
-                or m.group(1).removesuffix("es") in terms_set
-            )
-            else m.group(0),
+            lambda m: (
+                ""
+                if (
+                    m.group(1) in terms_set
+                    or m.group(1).rstrip("s") in terms_set
+                    or m.group(1).removesuffix("es") in terms_set
+                )
+                else m.group(0)
+            ),
             prose,
         )
         for source_term, avoid in avoid_terms:
@@ -178,7 +192,9 @@ def test_glossary_has_no_self_contradictory_avoid_terms() -> None:
                     f"(avoided by {source_term!r}): {definition}"
                 )
 
-    assert not violations, "GLOSSARY.md self-contradictions found:\n" + "\n".join(violations)
+    assert not violations, "GLOSSARY.md self-contradictions found:\n" + "\n".join(
+        violations
+    )
 
 
 def test_cli_init_and_render_help_use_session_terminology() -> None:
@@ -187,7 +203,9 @@ def test_cli_init_and_render_help_use_session_terminology() -> None:
         res = runner.invoke(app, [cmd, "--help"])
         assert res.exit_code == 0, res.output
         clean = _strip_ansi(res.output)
-        assert "Session" in clean, f"`vibewhl {cmd} --help` should reference Session:\n{clean}"
+        assert "Session" in clean, (
+            f"`vibewhl {cmd} --help` should reference Session:\n{clean}"
+        )
         assert not re.search(r"\bsong\b", clean, re.IGNORECASE), (
             f"`vibewhl {cmd} --help` must not use forbidden term 'song':\n{clean}"
         )
@@ -204,22 +222,41 @@ def _identifier_words(name: str) -> set[str]:
 
 
 def test_public_exports_avoid_unaliased_forbidden_synonyms() -> None:
-    forbidden_tokens = {"rack", "racks", "channel", "channels", "plugin", "plugins", "song", "songs", "project", "projects"}
+    forbidden_tokens = {
+        "rack",
+        "racks",
+        "channel",
+        "channels",
+        "plugin",
+        "plugins",
+        "song",
+        "songs",
+        "project",
+        "projects",
+    }
 
     for name in vibewhl.__all__:
         overlap = _identifier_words(name) & forbidden_tokens
-        assert not overlap, f"Top-level export {name!r} uses forbidden term(s): {sorted(overlap)}"
+        assert not overlap, (
+            f"Top-level export {name!r} uses forbidden term(s): {sorted(overlap)}"
+        )
 
     deprecated_fx = getattr(fx_pkg, "_DEPRECATED_ALIASES", frozenset())
     for name in fx_pkg.__all__:
         if name in deprecated_fx:
             continue
         overlap = _identifier_words(name) & forbidden_tokens
-        assert not overlap, f"Canonical vibewhl.fx export {name!r} uses forbidden term(s): {sorted(overlap)}"
+        assert not overlap, (
+            f"Canonical vibewhl.fx export {name!r} uses forbidden term(s): {sorted(overlap)}"
+        )
 
 
 def test_racks_and_channel_utility_deprecation_aliases() -> None:
-    buf = AudioBuffer(np.vstack([np.linspace(-0.2, 0.2, 256), np.linspace(0.3, -0.3, 256)]).astype(np.float32))
+    buf = AudioBuffer(
+        np.vstack([np.linspace(-0.2, 0.2, 256), np.linspace(0.3, -0.3, 256)]).astype(
+            np.float32
+        )
+    )
 
     # Canonical track_utility emits no DeprecationWarning.
     with warnings.catch_warnings(record=True) as caught:
@@ -235,7 +272,9 @@ def test_racks_and_channel_utility_deprecation_aliases() -> None:
     assert np.array_equal(legacy_out.data, canonical_out.data)
 
     with pytest.warns(DeprecationWarning, match="track_utility"):
-        legacy_chain_out = FXChain().channel_utility(swap_lr=True, gain_db=-3.0).process(buf)
+        legacy_chain_out = (
+            FXChain().channel_utility(swap_lr=True, gain_db=-3.0).process(buf)
+        )
     assert np.array_equal(legacy_chain_out.data, chain_out.data)
 
     # Deprecated vibewhl.fx.racks module shim warns on import.
@@ -250,7 +289,7 @@ def test_track_chain_presets_and_get_track_chain_deprecation_aliases() -> None:
         warnings.simplefilter("always", DeprecationWarning)
         canonical_chain = get_track_chain("tight_kit", bpm=124.0)
     assert not caught
-    assert len(TRACK_CHAIN_PRESETS) == 12
+    assert len(TRACK_CHAIN_PRESETS) == 14
     assert len(canonical_chain) > 0
 
     with pytest.warns(DeprecationWarning, match="get_track_chain"):
@@ -267,15 +306,23 @@ def test_fxchain_add_processor_and_add_plugin_deprecation_alias() -> None:
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", DeprecationWarning)
-        canonical = FXChain().add_processor(HighpassFilter(cutoff_frequency_hz=120.0)).process(buf)
+        canonical = (
+            FXChain()
+            .add_processor(HighpassFilter(cutoff_frequency_hz=120.0))
+            .process(buf)
+        )
     assert not caught
 
     with pytest.warns(DeprecationWarning, match="add_processor"):
-        legacy = FXChain().add_plugin(HighpassFilter(cutoff_frequency_hz=120.0)).process(buf)
+        legacy = (
+            FXChain().add_plugin(HighpassFilter(cutoff_frequency_hz=120.0)).process(buf)
+        )
     assert np.array_equal(legacy.data, canonical.data)
 
 
-def test_scaffold_session_and_scaffold_project_deprecation_alias(tmp_path: Path) -> None:
+def test_scaffold_session_and_scaffold_project_deprecation_alias(
+    tmp_path: Path,
+) -> None:
     canonical_dir = tmp_path / "canonical"
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", DeprecationWarning)
@@ -295,7 +342,9 @@ def test_adr_index_documents_all_adrs_and_0004_gap() -> None:
     readme = ADR_DIR / "README.md"
     assert readme.is_file(), "docs/adr/README.md is missing"
     content = readme.read_text(encoding="utf-8")
-    assert "0004" in content, "docs/adr/README.md must document the skipped 0004 ADR number"
+    assert "0004" in content, (
+        "docs/adr/README.md must document the skipped 0004 ADR number"
+    )
 
     adr_files = sorted(p.name for p in ADR_DIR.glob("[0-9][0-9][0-9][0-9]-*.md"))
     assert len(adr_files) >= 12

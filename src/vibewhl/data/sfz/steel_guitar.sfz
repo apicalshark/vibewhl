@@ -7,7 +7,8 @@ ampeg_release=0.35
 
 <region>
 sample=steel_guitar01.ogg
-pitch_keycenter=60
+pitch_keycenter=55
+tune=10
 lokey=36
 hikey=88
 lovel=0
@@ -15,7 +16,8 @@ hivel=85
 
 <region>
 sample=steel_guitar_slight_distorted01.ogg
-pitch_keycenter=60
+pitch_keycenter=55
+tune=10
 lokey=36
 hikey=88
 lovel=86
@@ -23,7 +25,8 @@ hivel=112
 
 <region>
 sample=steel_guitar_heavy_distorted01.ogg
-pitch_keycenter=60
+pitch_keycenter=55
+tune=10
 lokey=36
 hikey=88
 lovel=113

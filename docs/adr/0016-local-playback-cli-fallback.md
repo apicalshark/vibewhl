@@ -1,4 +1,4 @@
-# ADR 0013: Optional Local Playback Engine with Headless-Safe CLI Fallback
+# ADR 0016: Optional Local Playback Engine with Headless-Safe CLI Fallback
 
 ## Status
 Accepted (Retroactive)

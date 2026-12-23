@@ -77,7 +77,9 @@ def test_non_one_env_values_do_not_redirect(
     monkeypatch.setenv("VIBEWHL_SILENCE_FAUST_STDERR", env_value)
 
     def _forbid(*_args: object, **_kwargs: object) -> None:
-        raise AssertionError("fd mutation syscall should not be called unless env var is '1'")
+        raise AssertionError(
+            "fd mutation syscall should not be called unless env var is '1'"
+        )
 
     engine = _DummyEngine()
     with monkeypatch.context() as scoped:
@@ -99,7 +101,9 @@ def test_default_mode_propagates_exceptions(monkeypatch: pytest.MonkeyPatch) -> 
         make_faust_processor_quiet(engine, "broken")
 
 
-def test_default_mode_concurrent_stderr_zero_loss(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_default_mode_concurrent_stderr_zero_loss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Background stderr writer loses 0 lines across 100 parallel calls in default mode."""
     monkeypatch.delenv("VIBEWHL_SILENCE_FAUST_STDERR", raising=False)
 
@@ -219,7 +223,9 @@ def test_opt_in_mode_multithreaded_stress_never_mutes_stderr(
     assert b"".join(chunks) == b"sentinel-after-stress\n"
 
 
-def test_opt_in_mode_falls_back_when_os_dup_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_opt_in_mode_falls_back_when_os_dup_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setenv("VIBEWHL_SILENCE_FAUST_STDERR", "1")
 
     def _fail_dup(_fd: int) -> int:
@@ -232,7 +238,9 @@ def test_opt_in_mode_falls_back_when_os_dup_fails(monkeypatch: pytest.MonkeyPatc
     assert engine.calls == ["fallback"]
 
 
-def test_real_dawdreamer_engine_default_and_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_real_dawdreamer_engine_default_and_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import dawdreamer as daw
 
     engine = daw.RenderEngine(48000, 512)

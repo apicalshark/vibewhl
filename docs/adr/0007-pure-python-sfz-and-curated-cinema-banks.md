@@ -12,7 +12,7 @@ Monolithic General MIDI `.sf2` banks (`GeneralUser-GS`, `SGM-V2.01`) lack multi-
    - `musescore-general` (MIT, ~200 MB orchestral/studio SF2)
    - Curated SFZ banks (`sso` Sonatina Symphonic Orchestra, `vsco2-ce` Versilian Studios Chamber Orchestra CC0, `salamander-piano` Yamaha C5 16-velocity-layer Grand Piano).
 3. Upgrade `SoundFont` (FluidSynth & MeltySynth) to honor `CCEvent` (CC1/CC7/CC10/CC11/CC64) and `PitchBendEvent`.
-4. Expand `Synth` (`faust_synths.py`) to 12 cinema/studio presets (`cinema_braaam`, `lush_pad`, `sub_808`, `rhodes_ep`, `warm_lead`, `choir_pad`, `arp_pluck`, plus the original 5).
+4. Expand `Synth` (`faust_synths.py`) from the original 5 presets through the initial 12 cinema/studio presets (`cinema_braaam`, `lush_pad`, `sub_808`, `rhodes_ep`, `warm_lead`, `choir_pad`, `arp_pluck`, etc.) to `86` `SYNTH_PRESETS`.
 
 ## Consequences
 - Zero external binary installs; 100% `uv run` reproducibility.

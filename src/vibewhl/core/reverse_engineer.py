@@ -12,6 +12,7 @@ Implements:
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -22,18 +23,62 @@ from scipy import optimize, signal, sparse
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 
 _DEFAULT_FFT_SIZES: tuple[int, ...] = (512, 1024, 4096)
-_NOTE_NAMES: tuple[str, ...] = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+_NOTE_NAMES: tuple[str, ...] = (
+    "C",
+    "C#",
+    "D",
+    "D#",
+    "E",
+    "F",
+    "F#",
+    "G",
+    "G#",
+    "A",
+    "A#",
+    "B",
+)
+_FLOOR_DB: float = -120.0
 
 
-def analyze_reference_timbre(buf: AudioBuffer | np.ndarray, *, sample_rate: int = SAMPLE_RATE) -> dict[str, Any]:
-    """Profile a reference clip using librosa (HPSS ratio, centroid, chroma, estimated BPM).
+def _sanitize_json_value(obj: Any) -> Any:
+    """Recursively sanitize floats/numpy scalars into finite JSON-safe values."""
+    if isinstance(obj, bool):
+        return obj
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, (float, np.floating)):
+        val = float(obj)
+        if np.isnan(val):
+            return None
+        if np.isposinf(val):
+            return 1e9
+        if np.isneginf(val):
+            return _FLOOR_DB
+        return val
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_json_value(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_value(v) for v in obj]
+    return obj
+
+
+def analyze_reference_timbre(
+    buf: AudioBuffer | np.ndarray, *, sample_rate: int = SAMPLE_RATE
+) -> dict[str, Any]:
+    """Profile a reference clip using shared pitch/key/tempo estimation and librosa HPSS.
 
     `librosa` is imported lazily inside this function to respect vibewhl's import-order
     guardrail (`dawdreamer` must be imported before `numba`/`librosa`).
     """
     import librosa
 
-    data = (buf.data if isinstance(buf, AudioBuffer) else np.asarray(buf, dtype=np.float32)).astype(np.float32, copy=False)
+    from vibewhl.core.analysis import estimate_pitch_key_tempo
+
+    data = (
+        buf.data if isinstance(buf, AudioBuffer) else np.asarray(buf, dtype=np.float32)
+    ).astype(np.float32, copy=False)
     if data.ndim == 1:
         mono = data
         mid, side = mono, np.zeros_like(mono)
@@ -42,7 +87,10 @@ def analyze_reference_timbre(buf: AudioBuffer | np.ndarray, *, sample_rate: int 
         side = 0.5 * (data[0] - data[1])
         mono = mid
 
-    # Cap HPSS/beat analysis to 12 s for snappy execution
+    # Shared full-clip pitch, key (with major/minor mode), and tempo estimation (no 12 s cap)
+    pkt = estimate_pitch_key_tempo(mono, sample_rate=sample_rate)
+
+    # Cap HPSS to 12 s for snappy harmonic/percussive separation
     max_n = min(mono.size, int(12 * sample_rate))
     seg = mono[:max_n]
     y_h, y_p = librosa.effects.hpss(seg)
@@ -51,16 +99,28 @@ def analyze_reference_timbre(buf: AudioBuffer | np.ndarray, *, sample_rate: int 
     hp_ratio_db = float(20.0 * np.log10(h_rms / p_rms))
 
     cent = float(np.mean(librosa.feature.spectral_centroid(y=seg, sr=sample_rate)))
-    rolloff = float(np.mean(librosa.feature.spectral_rolloff(y=seg, sr=sample_rate, roll_percent=0.85)))
-    chroma = np.mean(librosa.feature.chroma_stft(y=y_h, sr=sample_rate), axis=1)
-    top_idx = int(np.argmax(chroma))
-    tempo, _ = librosa.beat.beat_track(y=seg, sr=sample_rate)
-    bpm_est = float(np.asarray(tempo).reshape(-1)[0])
+    rolloff = float(
+        np.mean(
+            librosa.feature.spectral_rolloff(y=seg, sr=sample_rate, roll_percent=0.85)
+        )
+    )
+    sm_db = float(
+        20.0
+        * np.log10(
+            (np.sqrt(np.mean(side**2)) + 1e-12) / (np.sqrt(np.mean(mid**2)) + 1e-12)
+        )
+    )
 
-    sm_db = float(20.0 * np.log10((np.sqrt(np.mean(side[:max_n] ** 2)) + 1e-12) / (np.sqrt(np.mean(mid[:max_n] ** 2)) + 1e-12)))
     return {
-        "estimated_bpm": round(bpm_est, 2),
-        "key_center_pc": _NOTE_NAMES[top_idx],
+        "estimated_bpm": pkt["estimated_bpm"]
+        if pkt["estimated_bpm"] is not None
+        else 0.0,
+        "key_center_pc": pkt["key_center_pc"] or _NOTE_NAMES[0],
+        "musical_key": pkt["musical_key"],
+        "f0_hz": pkt["f0_hz"],
+        "nearest_midi_note": pkt["nearest_midi_note"],
+        "cents_deviation": pkt["cents_deviation"],
+        "pitch_confidence": pkt["pitch_confidence"],
         "hp_ratio_db": round(hp_ratio_db, 2),
         "spectral_centroid_hz": round(cent, 1),
         "rolloff_85_hz": round(rolloff, 1),
@@ -76,7 +136,9 @@ def _mel_to_hz(mel: np.ndarray) -> np.ndarray:
     return 700.0 * (np.power(10.0, mel / 2595.0) - 1.0)
 
 
-def _mel_filterbank(n_fft: int, n_mels: int = 96, f_min: float = 20.0, f_max: float | None = None) -> np.ndarray:
+def _mel_filterbank(
+    n_fft: int, n_mels: int = 96, f_min: float = 20.0, f_max: float | None = None
+) -> np.ndarray:
     if f_max is None:
         f_max = SAMPLE_RATE * 0.48
     m_min = _hz_to_mel(np.array(f_min))
@@ -98,11 +160,15 @@ def _a_weight_curve(freqs: np.ndarray) -> np.ndarray:
     """IEC 61672 A-weighting linear amplitude factor."""
     f2 = np.maximum(freqs, 1.0) ** 2
     num = (12194.0**2) * (f2**2)
-    den = (f2 + 20.6**2) * np.sqrt((f2 + 107.7**2) * (f2 + 737.9**2)) * (f2 + 12194.0**2)
+    den = (
+        (f2 + 20.6**2) * np.sqrt((f2 + 107.7**2) * (f2 + 737.9**2)) * (f2 + 12194.0**2)
+    )
     a = num / np.maximum(den, 1e-18)
     f1k = 1000.0**2
     ref = ((12194.0**2) * (f1k**2)) / (
-        (f1k + 20.6**2) * np.sqrt((f1k + 107.7**2) * (f1k + 737.9**2)) * (f1k + 12194.0**2)
+        (f1k + 20.6**2)
+        * np.sqrt((f1k + 107.7**2) * (f1k + 737.9**2))
+        * (f1k + 12194.0**2)
     )
     return a / ref
 
@@ -125,7 +191,9 @@ def _get_mel_fb(n_fft: int, n_mels: int, a_weight: bool) -> sparse.csr_matrix:
 def _get_lowpass_sos(crossover_hz: float, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
     key = (float(crossover_hz), int(sample_rate))
     if key not in _SOS_LP_CACHE:
-        _SOS_LP_CACHE[key] = signal.butter(4, key[0], btype="lowpass", fs=key[1], output="sos")
+        _SOS_LP_CACHE[key] = signal.butter(
+            4, key[0], btype="lowpass", fs=key[1], output="sos"
+        )
     return _SOS_LP_CACHE[key]
 
 
@@ -138,11 +206,6 @@ def _stft_complex(mono: np.ndarray, n_fft: int) -> np.ndarray:
         noverlap=n_fft - hop,
     )
     return zxx
-
-
-def _stft_mel_mag(mono: np.ndarray, n_fft: int, n_mels: int, a_weight: bool) -> np.ndarray:
-    zxx = _stft_complex(mono, n_fft)
-    return _get_mel_fb(n_fft, n_mels, a_weight) @ np.abs(zxx)
 
 
 def _precompute_target_specs(
@@ -166,7 +229,11 @@ def _precompute_target_specs(
         z_s = 0.5 * (z_l - z_r)
         for ch_name, zxx in (("l", z_l), ("r", z_r), ("m", z_m), ("s", z_s)):
             yt = fb @ np.abs(zxx)
-            cache[ch_name][n_fft] = (yt, np.log(yt + eps), float(np.linalg.norm(yt) + eps))
+            cache[ch_name][n_fft] = (
+                yt,
+                np.log(yt + eps),
+                float(np.linalg.norm(yt) + eps),
+            )
     return cache
 
 
@@ -192,7 +259,12 @@ def _mrstft_from_lr_stfts(
         z_l, z_r = lr_stfts[n_fft]
         z_m2 = z_l + z_r
         z_s2 = z_l - z_r
-        for ch_name, zxx, scale in (("l", z_l, 1.0), ("r", z_r, 1.0), ("m", z_m2, 0.5), ("s", z_s2, 0.5)):
+        for ch_name, zxx, scale in (
+            ("l", z_l, 1.0),
+            ("r", z_r, 1.0),
+            ("m", z_m2, 0.5),
+            ("s", z_s2, 0.5),
+        ):
             yp = fb @ np.abs(zxx)
             if scale != 1.0:
                 yp *= scale
@@ -221,7 +293,12 @@ def _mrstft_from_lr_stfts(
     l_m = tot_m / n_res
     l_s = tot_s / n_res
     total = alpha_lr * l_lr + alpha_m * l_m + alpha_s * l_s
-    return {"total": float(total), "l_lr": float(l_lr), "l_m": float(l_m), "l_s": float(l_s)}
+    return {
+        "total": float(total),
+        "l_lr": float(l_lr),
+        "l_m": float(l_m),
+        "l_s": float(l_s),
+    }
 
 
 def _mrstft_from_cache(
@@ -235,7 +312,10 @@ def _mrstft_from_cache(
     alpha_m: float = 0.25,
     alpha_s: float = 0.25,
 ) -> dict[str, float]:
-    lr_stfts = {n_fft: (_stft_complex(pred[0], n_fft), _stft_complex(pred[1], n_fft)) for n_fft in fft_sizes}
+    lr_stfts = {
+        n_fft: (_stft_complex(pred[0], n_fft), _stft_complex(pred[1], n_fft))
+        for n_fft in fft_sizes
+    }
     return _mrstft_from_lr_stfts(
         lr_stfts,
         tgt_cache,
@@ -260,8 +340,16 @@ def mrstft_mel_loss(
     alpha_s: float = 0.25,
 ) -> dict[str, float]:
     """Compute paper Eq. (20-21) A-weighted MRSTFT Mel loss across L/R, Mid, and Side."""
-    p = pred.data if isinstance(pred, AudioBuffer) else np.asarray(pred, dtype=np.float32)
-    t = target.data if isinstance(target, AudioBuffer) else np.asarray(target, dtype=np.float32)
+    p = (
+        pred.data
+        if isinstance(pred, AudioBuffer)
+        else np.asarray(pred, dtype=np.float32)
+    )
+    t = (
+        target.data
+        if isinstance(target, AudioBuffer)
+        else np.asarray(target, dtype=np.float32)
+    )
     if p.ndim == 1:
         p = np.vstack([p, p])
     if t.ndim == 1:
@@ -273,13 +361,22 @@ def mrstft_mel_loss(
     t = t[:, :n].astype(np.float64, copy=False)
     cache = _precompute_target_specs(t, fft_sizes, n_mels, a_weight)
     return _mrstft_from_cache(
-        p, cache, fft_sizes=fft_sizes, n_mels=n_mels, a_weight=a_weight, alpha_lr=alpha_lr, alpha_m=alpha_m, alpha_s=alpha_s
+        p,
+        cache,
+        fft_sizes=fft_sizes,
+        n_mels=n_mels,
+        a_weight=a_weight,
+        alpha_lr=alpha_lr,
+        alpha_m=alpha_m,
+        alpha_s=alpha_s,
     )
 
 
 def stereo_metrics(buf: AudioBuffer | np.ndarray) -> dict[str, float]:
     """Compute Side/Mid ratio (dB), phase correlation, sub (<120Hz) correlation, and centroid (Hz)."""
-    data = (buf.data if isinstance(buf, AudioBuffer) else np.asarray(buf, dtype=np.float32)).astype(np.float64, copy=False)
+    data = (
+        buf.data if isinstance(buf, AudioBuffer) else np.asarray(buf, dtype=np.float32)
+    ).astype(np.float64, copy=False)
     if data.ndim == 1:
         data = np.vstack([data, data])
     left, right = data[0], data[1]
@@ -295,12 +392,19 @@ def stereo_metrics(buf: AudioBuffer | np.ndarray) -> dict[str, float]:
     sos_sub = _get_lowpass_sos(120.0, SAMPLE_RATE)
     sl = signal.sosfilt(sos_sub, left)
     sr_ = signal.sosfilt(sos_sub, right)
-    sub_corr = float(np.dot(sl, sr_) / (float(np.linalg.norm(sl) * np.linalg.norm(sr_)) + 1e-18))
+    sub_corr = float(
+        np.dot(sl, sr_) / (float(np.linalg.norm(sl) * np.linalg.norm(sr_)) + 1e-18)
+    )
 
     mag = np.abs(np.fft.rfft(mid * np.hanning(mid.size)))
     freqs = np.fft.rfftfreq(mid.size, 1.0 / SAMPLE_RATE)
     centroid_hz = float(np.sum(freqs * mag) / (np.sum(mag) + 1e-18))
-    return {"sm_db": sm_db, "phase_corr": corr, "sub_corr": sub_corr, "centroid_hz": centroid_hz}
+    return {
+        "sm_db": sm_db,
+        "phase_corr": corr,
+        "sub_corr": sub_corr,
+        "centroid_hz": centroid_hz,
+    }
 
 
 @dataclass
@@ -336,6 +440,29 @@ class ReverseEngineerResult:
     target_metrics: dict[str, float]
     mix_metrics: dict[str, float]
 
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable summary dictionary without raw PCM sample arrays."""
+        active_count = sum(1 for n in self.nodes if n.active)
+        payload: dict[str, Any] = {
+            "nodes": [n.to_dict() for n in self.nodes],
+            "active_node_count": active_count,
+            "total_node_count": len(self.nodes),
+            "base_loss": dict(self.base_loss),
+            "full_loss": dict(self.full_loss),
+            "pruned_loss": dict(self.pruned_loss),
+            "pruning_ratio": float(self.pruning_ratio),
+            "target_metrics": dict(self.target_metrics),
+            "mix_metrics": dict(self.mix_metrics),
+            "mix_num_samples": int(self.mix.num_samples),
+            "mix_sample_rate": int(self.mix.sample_rate),
+            "mix_duration_seconds": round(float(self.mix.duration_seconds), 6),
+        }
+        return _sanitize_json_value(payload)
+
+    def to_json(self, *, indent: int = 2) -> str:
+        """Serialize this result to a finite, pretty-printed JSON string."""
+        return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
+
     def summary_text(self) -> str:
         active = [n for n in self.nodes if n.active]
         lines = [
@@ -362,13 +489,17 @@ def _apply_stereo_imager(data: np.ndarray, width: float) -> np.ndarray:
     return np.vstack([mid + side, mid - side])
 
 
-def _apply_zero_phase_eq(data: np.ndarray, band_gains_db: Sequence[float], edges_hz: Sequence[float]) -> np.ndarray:
+def _apply_zero_phase_eq(
+    data: np.ndarray, band_gains_db: Sequence[float], edges_hz: Sequence[float]
+) -> np.ndarray:
     """Apply smooth zero-phase FIR EQ inspired by paper Eq. (7)."""
     n = data.shape[1]
     n_fft = 1 << int(np.ceil(np.log2(max(2048, n))))
     freqs = np.fft.rfftfreq(n_fft, 1.0 / SAMPLE_RATE)
     log_f = np.log2(np.maximum(freqs, 10.0))
-    centers = [float(np.sqrt(edges_hz[i] * edges_hz[i + 1])) for i in range(len(edges_hz) - 1)]
+    centers = [
+        float(np.sqrt(edges_hz[i] * edges_hz[i + 1])) for i in range(len(edges_hz) - 1)
+    ]
     log_c = np.log2(np.asarray(centers, dtype=np.float64))
     db = np.interp(
         log_f,
@@ -392,7 +523,9 @@ def _apply_node(data: np.ndarray, node: ProcessorNode) -> np.ndarray:
     elif node.proc_type == "stereo_imager":
         proc = _apply_stereo_imager(data, float(node.params.get("width", 1.0)))
     elif node.proc_type == "eq":
-        proc = _apply_zero_phase_eq(data, node.params["gains_db"], node.params["edges_hz"])
+        proc = _apply_zero_phase_eq(
+            data, node.params["gains_db"], node.params["edges_hz"]
+        )
     elif node.proc_type == "reverb":
         d_ms = float(node.params.get("delay_ms", 23.0))
         decay = float(np.clip(node.params.get("decay", 0.35), 0.0, 0.85))
@@ -403,7 +536,7 @@ def _apply_node(data: np.ndarray, node: ProcessorNode) -> np.ndarray:
             if d < data.shape[1]:
                 proc[ch, d:] = data[ch, :-d] * decay
             if 2 * d < data.shape[1]:
-                proc[ch, 2 * d :] += data[1 - ch, :-2 * d] * (decay * 0.55)
+                proc[ch, 2 * d :] += data[1 - ch, : -2 * d] * (decay * 0.55)
     else:
         return data
     w = float(np.clip(node.wet, 0.0, 1.0))
@@ -463,16 +596,28 @@ class _IncrementalGraphState:
         return cur
 
     def eval_current(self, *, exclude: ProcessorNode | None = None) -> np.ndarray:
-        m_nodes = self.master_nodes if exclude is None else [n for n in self.master_nodes if n is not exclude]
-        return _apply_master_nodes(self.pre_master_sum, m_nodes, self.master_width_sub_safe)
+        m_nodes = (
+            self.master_nodes
+            if exclude is None
+            else [n for n in self.master_nodes if n is not exclude]
+        )
+        return _apply_master_nodes(
+            self.pre_master_sum, m_nodes, self.master_width_sub_safe
+        )
 
     def preview_stem(self, track: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         new_stem_out = self._render_stem(track)
-        cand_pre_master = self.pre_master_sum + (new_stem_out - self.stem_outputs[track])
-        cand_mix = _apply_master_nodes(cand_pre_master, self.master_nodes, self.master_width_sub_safe)
+        cand_pre_master = self.pre_master_sum + (
+            new_stem_out - self.stem_outputs[track]
+        )
+        cand_mix = _apply_master_nodes(
+            cand_pre_master, self.master_nodes, self.master_width_sub_safe
+        )
         return new_stem_out, cand_pre_master, cand_mix
 
-    def commit_stem(self, track: str, new_stem_out: np.ndarray, new_pre_master: np.ndarray) -> None:
+    def commit_stem(
+        self, track: str, new_stem_out: np.ndarray, new_pre_master: np.ndarray
+    ) -> None:
         self.stem_outputs[track] = new_stem_out
         self.pre_master_sum = new_pre_master
 
@@ -492,7 +637,9 @@ def _eval_graph(
                 cur = _apply_node(cur, node)
         mix += cur
     master_nodes = [node for node in nodes if node.track == "master"]
-    return _apply_master_nodes(mix, master_nodes, master_width_sub_safe=master_width_sub_safe)
+    return _apply_master_nodes(
+        mix, master_nodes, master_width_sub_safe=master_width_sub_safe
+    )
 
 
 def reverse_engineer_mix(
@@ -500,7 +647,23 @@ def reverse_engineer_mix(
     target: AudioBuffer,
     *,
     tolerance: float = 0.01,
-    eq_edges_hz: Sequence[float] = (25, 40, 63, 100, 160, 250, 400, 630, 1000, 1600, 2500, 4000, 6300, 10000, 16000),
+    eq_edges_hz: Sequence[float] = (
+        25,
+        40,
+        63,
+        100,
+        160,
+        250,
+        400,
+        630,
+        1000,
+        1600,
+        2500,
+        4000,
+        6300,
+        10000,
+        16000,
+    ),
     optimize_eq: bool = True,
     fft_sizes: Sequence[int] = (512, 1024, 2048),
     sm_penalty_weight: float = 0.05,
@@ -512,13 +675,18 @@ def reverse_engineer_mix(
 
     n_samples = min(target.num_samples, *(s.num_samples for s in stems.values()))
     tgt = target.data[:, :n_samples].astype(np.float64, copy=False)
-    stem_arrs = {k: v.data[:, :n_samples].astype(np.float64, copy=False) for k, v in stems.items()}
+    stem_arrs = {
+        k: v.data[:, :n_samples].astype(np.float64, copy=False)
+        for k, v in stems.items()
+    }
     names = list(stem_arrs)
 
     # Precompute target STFT spectra once for fast evaluation.
     full_tgt_cache = _precompute_target_specs(tgt, fft_sizes, 96, True)
     base_mix = np.sum(np.stack(list(stem_arrs.values()), axis=0), axis=0)
-    base_loss = _mrstft_from_cache(base_mix, full_tgt_cache, fft_sizes=fft_sizes, n_mels=96, a_weight=True)
+    base_loss = _mrstft_from_cache(
+        base_mix, full_tgt_cache, fft_sizes=fft_sizes, n_mels=96, a_weight=True
+    )
     tgt_metrics = stereo_metrics(tgt)
     target_sm = tgt_metrics["sm_db"]
 
@@ -531,9 +699,24 @@ def reverse_engineer_mix(
     # 1. Initialize full console nodes.
     nodes: list[ProcessorNode] = []
     for name in names:
-        nodes.append(ProcessorNode(track=name, proc_type="gain", params={"gain_db": 0.0}, wet=1.0))
-        nodes.append(ProcessorNode(track=name, proc_type="stereo_imager", params={"width": 1.0}, wet=0.0))
-        nodes.append(ProcessorNode(track=name, proc_type="reverb", params={"delay_ms": 24.0, "decay": 0.35}, wet=0.0))
+        nodes.append(
+            ProcessorNode(
+                track=name, proc_type="gain", params={"gain_db": 0.0}, wet=1.0
+            )
+        )
+        nodes.append(
+            ProcessorNode(
+                track=name, proc_type="stereo_imager", params={"width": 1.0}, wet=0.0
+            )
+        )
+        nodes.append(
+            ProcessorNode(
+                track=name,
+                proc_type="reverb",
+                params={"delay_ms": 24.0, "decay": 0.35},
+                wet=0.0,
+            )
+        )
     master_imager = ProcessorNode(
         track="master",
         proc_type="stereo_imager",
@@ -544,14 +727,19 @@ def reverse_engineer_mix(
     master_eq = ProcessorNode(
         track="master",
         proc_type="eq",
-        params={"edges_hz": list(eq_edges_hz), "gains_db": [0.0] * (len(eq_edges_hz) - 1)},
+        params={
+            "edges_hz": list(eq_edges_hz),
+            "gains_db": [0.0] * (len(eq_edges_hz) - 1),
+        },
         wet=1.0,
         active=optimize_eq,
     )
     nodes.append(master_eq)
 
     def _loss_full(mix_arr: np.ndarray) -> float:
-        return _mrstft_from_cache(mix_arr, full_tgt_cache, fft_sizes=fft_sizes, n_mels=96, a_weight=True)["total"]
+        return _mrstft_from_cache(
+            mix_arr, full_tgt_cache, fft_sizes=fft_sizes, n_mels=96, a_weight=True
+        )["total"]
 
     def _prune_loss_fn(mix_arr: np.ndarray) -> float:
         mr = _loss_full(mix_arr)
@@ -573,7 +761,10 @@ def reverse_engineer_mix(
     tgt_mid_opt = 0.5 * (tgt[0, :opt_n] + tgt[1, :opt_n])
     env_step = max(64, round(0.02 * SAMPLE_RATE))
     n_env = opt_n // env_step
-    tgt_env = np.sqrt(np.mean(tgt_mid_opt[: n_env * env_step].reshape(n_env, env_step) ** 2, axis=1) + 1e-12)
+    tgt_env = np.sqrt(
+        np.mean(tgt_mid_opt[: n_env * env_step].reshape(n_env, env_step) ** 2, axis=1)
+        + 1e-12
+    )
     tgt_env_z = (tgt_env - float(np.mean(tgt_env))) / (float(np.std(tgt_env)) + 1e-9)
 
     # Precompute per-stem proxy STFTs (L/R) as contiguous float64-viewed 2D matrices so _gain_obj
@@ -584,18 +775,28 @@ def reverse_engineer_mix(
     k_stems = len(gain_nodes)
     for n_fft in opt_fft:
         stack_l = np.ascontiguousarray(
-            np.stack([_stft_complex(opt_stems[gn.track][0], n_fft) for gn in gain_nodes], axis=0),
+            np.stack(
+                [_stft_complex(opt_stems[gn.track][0], n_fft) for gn in gain_nodes],
+                axis=0,
+            ),
             dtype=np.complex128,
         )
         stack_r = np.ascontiguousarray(
-            np.stack([_stft_complex(opt_stems[gn.track][1], n_fft) for gn in gain_nodes], axis=0),
+            np.stack(
+                [_stft_complex(opt_stems[gn.track][1], n_fft) for gn in gain_nodes],
+                axis=0,
+            ),
             dtype=np.complex128,
         )
         opt_stft_shapes[n_fft] = (stack_l.shape[1], stack_l.shape[2])
         opt_stem_stfts_l[n_fft] = stack_l.reshape(k_stems, -1).view(np.float64)
         opt_stem_stfts_r[n_fft] = stack_r.reshape(k_stems, -1).view(np.float64)
     raw_opt_mid_env = np.ascontiguousarray(
-        0.5 * (raw_opt_stack[:, 0, : n_env * env_step] + raw_opt_stack[:, 1, : n_env * env_step]),
+        0.5
+        * (
+            raw_opt_stack[:, 0, : n_env * env_step]
+            + raw_opt_stack[:, 1, : n_env * env_step]
+        ),
         dtype=np.float64,
     )
 
@@ -603,12 +804,18 @@ def reverse_engineer_mix(
         g_lin = np.power(10.0, np.clip(gains_db, -14.0, 3.0) / 20.0)
         lr_stfts = {
             n_fft: (
-                (g_lin @ opt_stem_stfts_l[n_fft]).view(np.complex128).reshape(opt_stft_shapes[n_fft]),
-                (g_lin @ opt_stem_stfts_r[n_fft]).view(np.complex128).reshape(opt_stft_shapes[n_fft]),
+                (g_lin @ opt_stem_stfts_l[n_fft])
+                .view(np.complex128)
+                .reshape(opt_stft_shapes[n_fft]),
+                (g_lin @ opt_stem_stfts_r[n_fft])
+                .view(np.complex128)
+                .reshape(opt_stft_shapes[n_fft]),
             )
             for n_fft in opt_fft
         }
-        mr = _mrstft_from_lr_stfts(lr_stfts, opt_tgt_cache, fft_sizes=opt_fft, n_mels=64, a_weight=True)["total"]
+        mr = _mrstft_from_lr_stfts(
+            lr_stfts, opt_tgt_cache, fft_sizes=opt_fft, n_mels=64, a_weight=True
+        )["total"]
         m_mid = g_lin @ raw_opt_mid_env
         m_env = np.sqrt(np.mean(m_mid.reshape(n_env, env_step) ** 2, axis=1) + 1e-12)
         m_env_z = (m_env - float(np.mean(m_env))) / (float(np.std(m_env)) + 1e-9)
@@ -648,7 +855,11 @@ def reverse_engineer_mix(
     # Quick greedy check on per-stem stereo imager & reverb (updating only the candidate stem's buffer).
     cur_best = _loss_full(graph_state.eval_current())
     for node in nodes:
-        if node.track == "master" or node.proc_type not in ("stereo_imager", "reverb") or (node.track == "sub" and node.proc_type in ("reverb", "stereo_imager")):
+        if (
+            node.track == "master"
+            or node.proc_type not in ("stereo_imager", "reverb")
+            or (node.track == "sub" and node.proc_type in ("reverb", "stereo_imager"))
+        ):
             continue
         if node.proc_type == "stereo_imager":
             node.params["width"] = 1.65
@@ -675,7 +886,9 @@ def reverse_engineer_mix(
             master_imager.params["width"] = round(0.5 * (1.0 + w_est), 3)
 
     full_mix = graph_state.eval_current()
-    full_loss = _mrstft_from_cache(full_mix, full_tgt_cache, fft_sizes=fft_sizes, n_mels=96, a_weight=True)
+    full_loss = _mrstft_from_cache(
+        full_mix, full_tgt_cache, fft_sizes=fft_sizes, n_mels=96, a_weight=True
+    )
 
     # 3. Hybrid Iterative Pruning (never prune `gain` staging; protect `master` EQ/imager via combined loss).
     l_min = _prune_loss_fn(full_mix)
@@ -695,7 +908,9 @@ def reverse_engineer_mix(
             else:
                 node.active = True
         else:
-            new_stem_out, cand_pre_master, cand_mix = graph_state.preview_stem(node.track)
+            new_stem_out, cand_pre_master, cand_mix = graph_state.preview_stem(
+                node.track
+            )
             cand_loss = _prune_loss_fn(cand_mix)
             if cand_loss <= l_min + tolerance:
                 l_min = min(l_min, cand_loss)
@@ -704,7 +919,9 @@ def reverse_engineer_mix(
                 node.active = True
 
     pruned_mix = graph_state.eval_current()
-    pruned_loss = _mrstft_from_cache(pruned_mix, full_tgt_cache, fft_sizes=fft_sizes, n_mels=96, a_weight=True)
+    pruned_loss = _mrstft_from_cache(
+        pruned_mix, full_tgt_cache, fft_sizes=fft_sizes, n_mels=96, a_weight=True
+    )
     pruned_count = sum(1 for nd in nodes if not nd.active)
     pruning_ratio = float(pruned_count) / float(len(nodes))
 

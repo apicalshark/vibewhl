@@ -1,19 +1,22 @@
-# Architecture Decision Records
+# Architecture Decision Records (ADRs)
 
-This directory records the architectural decisions that shape `vibewhl`. Each ADR documents the context, chosen design, constraints, and canonical `GLOSSARY.md` terms for its subsystem.
+> Note: ADR `0004` was intentionally skipped during early numbering; records run from `0001`–`0003` and `0005`–`0016`.
 
-| Number | Title | Status |
-| :--- | :--- | :--- |
-| [0001](0001-canonical-48khz-stereo-float32-buffer.md) | Canonical 48 kHz Stereo float32 AudioBuffer | Accepted |
-| [0002](0002-vendored-meltysynth-over-pypi-sf2.md) | Vendor MIT py-meltysynth Instead of Requiring a PyPI SF2 Package | Accepted |
-| [0003](0003-brickwall-limiter-and-two-pass-lufs-mastering.md) | BrickwallLimiter and Two-Pass LUFS Mastering with 8x True-Peak Verification | Accepted |
-| `0004` | *(Skipped / unassigned — intentionally left blank to preserve numbering stability for 0005+)* | N/A |
-| [0005](0005-dawdreamer-llvm-import-order.md) | Import dawdreamer Before numba and librosa to Prevent Linux LLVM SIGSEGV | Accepted |
-| [0006](0006-mixing-console-and-convolution-reverb.md) | Mixing Console & Stereo Convolution Reverb | Accepted |
-| [0007](0007-pure-python-sfz-and-curated-cinema-banks.md) | Pure-Python SFZ Multi-Sample Engine & Curated Cinema Sound Banks | Accepted |
-| [0008](0008-python-first-session-and-hybrid-playlist.md) | Python-First Session Model & Hybrid FL-Inspired Playlist | Accepted |
-| [0009](0009-world-music-primitives-and-dawproject-interchange.md) | Three-Pillar World Music Primitives & Open `.dawproject` Interchange | Accepted |
-| [0010](0010-synthesis-architecture-and-instrument-registry.md) | Synthesis Architecture, InstrumentProtocol, InstrumentRegistry, and Foley Engine | Accepted (Retroactive) |
-| [0011](0011-midi-fx-modulation-graph-and-modular-fx.md) | MIDI FX Chain, ModulationGraph, Modular Split FX, and Amp/Cab & Vocal DSP | Accepted (Retroactive) |
-| [0012](0012-export-dithering-and-sms-analysis.md) | Unified ExportConfig, DitherMode, SMS Synthesis, and Mix Reverse-Engineering | Accepted (Retroactive) |
-| [0013](0013-local-playback-cli-fallback.md) | Optional Local Playback Engine with Headless-Safe CLI Fallback | Accepted (Retroactive) |
+| ADR | Status | Title |
+| --- | --- | --- |
+| [0001-canonical-48khz-stereo-float32-buffer.md](0001-canonical-48khz-stereo-float32-buffer.md) | Accepted | Canonical 48 kHz Stereo `float32` `AudioBuffer` |
+| [0002-vendored-meltysynth-over-pypi-sf2.md](0002-vendored-meltysynth-over-pypi-sf2.md) | Accepted | Vendored Pure-Python MeltySynth Over PyPI SF2 Packages |
+| [0003-brickwall-limiter-and-two-pass-lufs-mastering.md](0003-brickwall-limiter-and-two-pass-lufs-mastering.md) | Accepted | Brickwall True-Peak Limiter & Two-Pass LUFS Mastering |
+| `0004` | Skipped | *(Number intentionally unused)* |
+| [0005-dawdreamer-llvm-import-order.md](0005-dawdreamer-llvm-import-order.md) | Accepted | Import `dawdreamer` Before `numba`/`librosa` on Linux |
+| [0006-mixing-console-and-convolution-reverb.md](0006-mixing-console-and-convolution-reverb.md) | Accepted | Studio-Console-Inspired Mixing Console & Stereo Convolution Reverb |
+| [0007-pure-python-sfz-and-curated-cinema-banks.md](0007-pure-python-sfz-and-curated-cinema-banks.md) | Accepted | Pure-Python SFZ Sampler & Curated Cinema Banks |
+| [0008-python-first-session-and-hybrid-playlist.md](0008-python-first-session-and-hybrid-playlist.md) | Accepted | Python-First `Session` & Hybrid `Playlist` |
+| [0009-world-music-primitives-and-dawproject-interchange.md](0009-world-music-primitives-and-dawproject-interchange.md) | Accepted | World Music Primitives & Native `.dawproject` Interchange |
+| [0010-layered-architecture-dag.md](0010-layered-architecture-dag.md) | Accepted | Layered Architecture DAG (`theory` -> `core` -> `fx`/`instruments` -> `assembly` -> `cli`) |
+| [0011-public-api-module-boundaries.md](0011-public-api-module-boundaries.md) | Accepted | Public API Facades and Module Boundaries |
+| [0012-optional-host-binaries-and-local-preview.md](0012-optional-host-binaries-and-local-preview.md) | Accepted | Isolate Optional External Host Binaries (`ffmpeg`, FluidSynth) Behind Explicit Opt-In |
+| [0013-synthesis-architecture-and-instrument-registry.md](0013-synthesis-architecture-and-instrument-registry.md) | Accepted (Retroactive) | Synthesis Architecture, `InstrumentProtocol`, `InstrumentRegistry`, and Foley Engine |
+| [0014-midi-fx-modulation-graph-and-modular-fx.md](0014-midi-fx-modulation-graph-and-modular-fx.md) | Accepted (Retroactive) | MIDI FX Chain, `ModulationGraph`, Modular Split FX, and Amp/Cab & Vocal DSP |
+| [0015-export-dithering-and-sms-analysis.md](0015-export-dithering-and-sms-analysis.md) | Accepted (Retroactive) | Unified `ExportConfig`, `DitherMode`, SMS Synthesis, and Mix Reverse-Engineering |
+| [0016-local-playback-cli-fallback.md](0016-local-playback-cli-fallback.md) | Accepted (Retroactive) | Optional Local Playback Engine with Headless-Safe CLI Fallback |
