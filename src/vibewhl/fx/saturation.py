@@ -26,7 +26,7 @@ def validate_multiband_saturator_params(
     *,
     crossover_hz: Sequence[float] = (120.0, 800.0, 4000.0),
     style: str = "tube",
-    oversample: int = 2,
+    oversample: int = 4,
 ) -> tuple[list[float], str]:
     """Validate ``multiband_saturator`` crossover frequencies, style, and oversample factor."""
     style_key = str(style).strip().lower()
@@ -124,26 +124,18 @@ def _saturate_curve_block(x: np.ndarray, style: str, out: np.ndarray) -> None:
         out *= np.float32(1.0 / 0.95)
         return
     if style == "transistor":
-        # Harder asymmetric clipping diode-like knee, normalized to unit slope at 0
-        # (raw slope was 1.25*1.4 = 1.75, boosting near-zero-crossing hiss relative to peaks).
+        # Harder asymmetric clipping diode-like knee with C-infinity zero-crossing blend,
+        # normalized to avoid boosting near-zero-crossing hiss relative to peaks.
         y = np.float32(1.25) * x
+        w = np.float32(0.5) * (np.float32(1.0) + np.tanh(y * np.float32(1.5)))
         pos = np.tanh(y * np.float32(1.4))
-        neg = np.tanh(y * np.float32(0.9))
-        neg *= np.float32(0.92)
-        out[...] = np.where(y >= np.float32(0.0), pos, neg)
-        out *= np.float32(1.0 / 1.75)
+        neg = np.tanh(y * np.float32(0.9)) * np.float32(0.92)
+        out[...] = (w * pos + (np.float32(1.0) - w) * neg) * np.float32(1.0 / 1.75)
         return
     if style == "fuzz":
-        heavy = x * np.float32(4.0)
-        np.tanh(heavy, out=heavy)
-        # |h|^0.65 has infinite slope at h=0 (27x gain at x=0.001); blend to a finite
-        # linear knee below |h|=eps with value+derivative matched at eps.
-        p_exp = np.float32(0.65)
-        eps = np.float32(0.05)
-        knee_slope = np.float32(0.05 ** (0.65 - 1.0))
-        abs_h = np.abs(heavy)
-        shaped = np.sign(heavy) * (abs_h**p_exp)
-        out[...] = np.where(abs_h < eps, knee_slope * heavy, shaped)
+        # C-infinity heavy odd-harmonic fuzz without piecewise knee discontinuities.
+        t = np.tanh(x * np.float32(2.0))
+        out[...] = t + np.float32(0.25) * (t * t * t)
         return
     raise ValueError(
         f"Unknown multiband_saturator style '{style}'. Valid: tube, tape, transistor, fuzz"
@@ -261,8 +253,15 @@ def multiband_saturator(
     drive_db: Annotated[float, Param(unit="dB", description="Per-band saturation drive")] = 6.0,
     mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix")] = 1.0,
     oversample: Annotated[
-        int, Param(min=1, max=4, choices=(1, 2, 4), unit="x", description="Oversampling factor (1, 2, or 4)")
-    ] = 2,
+        int,
+        Param(
+            min=1,
+            max=8,
+            choices=(1, 2, 4, 8),
+            unit="x",
+            description="Oversampling factor (1, 2, 4, or 8)",
+        ),
+    ] = 4,
     auto_gain: bool = True,
 ) -> AudioBuffer:
     """Four-band Linkwitz-Riley crossover saturator with soxr oversampling.
