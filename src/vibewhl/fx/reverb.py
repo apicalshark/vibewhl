@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from functools import lru_cache
 from pathlib import Path
 
@@ -295,12 +296,38 @@ def _apply_ir(
     return wet_arr
 
 
+def _resolve_wet_dry_mix(
+    mix: float | None,
+    wet: float | None,
+    dry: float | None,
+    *,
+    default_wet: float,
+    default_dry: float,
+    wet_name: str = "wet",
+    dry_name: str = "dry",
+    fn_name: str,
+) -> tuple[float, float]:
+    """Resolve canonical ``mix`` vs legacy ``wet``/``dry`` blend parameters."""
+    if mix is not None:
+        if wet is not None or dry is not None:
+            raise ValueError(
+                f"{fn_name}: cannot specify both 'mix' and legacy '{wet_name}'/'{dry_name}' parameters"
+            )
+        m = float(np.clip(mix, 0.0, 1.0))
+        return m, 1.0 - m
+    return (
+        default_wet if wet is None else float(wet),
+        default_dry if dry is None else float(dry),
+    )
+
+
 def convolve_reverb(
     buf: AudioBuffer,
     *,
     preset: str = "concert_hall",
-    wet: float = 0.28,
-    dry: float = 1.0,
+    wet: float | None = None,
+    dry: float | None = None,
+    mix: float | None = None,
     rt60_sec: float | None = None,
     pre_delay_ms: float | None = None,
     hp_hz: float = 250.0,
@@ -317,8 +344,13 @@ def convolve_reverb(
     mixed with full cross-feed. Pass ``ir_name`` (e.g. ``'openair-york-minster'``)
     to fetch and convolve a curated on-demand OpenAIR measured space.
     """
+    wet_eff, dry_eff = _resolve_wet_dry_mix(
+        mix, wet, dry, default_wet=0.28, default_dry=1.0, fn_name="convolve_reverb"
+    )
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
+    if wet_eff == 0.0 and dry_eff == 1.0:
+        return AudioBuffer(buf.data.copy())
 
     resolved_ir_path = ir_path
     if resolved_ir_path is None and ir_name is not None:
@@ -343,37 +375,8 @@ def convolve_reverb(
         ir_cache_key = ("generated", preset, rt60_sec, pre_delay_ms, None, use_true_stereo)
 
     wet_arr = _apply_ir(buf, ir, hp_hz=hp_hz, lp_hz=lp_hz, ir_cache_key=ir_cache_key)
-    out = float(dry) * buf.data + float(wet) * wet_arr
+    out = dry_eff * buf.data + wet_eff * wet_arr
     return AudioBuffer(out.astype(np.float32))
-
-
-def _grain_pitch_shift(buf: AudioBuffer, semitones: float) -> AudioBuffer:
-    """Lightweight Hann-windowed granular pitch shifter (used for shimmer feedback)."""
-    if buf.num_samples == 0 or abs(semitones) < 1e-6:
-        return AudioBuffer(buf.data.copy())
-    n = buf.num_samples
-    ratio = float(2.0 ** (semitones / 12.0))
-    grain = 2048 if n >= 4096 else max(64, n // 4)
-    hop = max(1, grain // 4)
-    win = 0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(grain, dtype=np.float64) / float(grain))
-    seg_len = max(2, int(np.ceil(grain * ratio)))
-    # Pad tail with zeros so every grain stays time-aligned and constant-pitch through sample n-1.
-    src = np.pad(buf.data.astype(np.float64), ((0, 0), (0, seg_len)))
-    out = np.zeros((2, n), dtype=np.float64)
-    norm = np.zeros(n, dtype=np.float64)
-    x_old = np.linspace(0.0, 1.0, seg_len)
-    x_new = np.linspace(0.0, 1.0, grain)
-    for pos in range(0, n, hop):
-        chunk = src[:, pos : pos + seg_len]
-        resampled = np.vstack([np.interp(x_new, x_old, chunk[ch]) for ch in range(2)])
-        hi = min(n, pos + grain)
-        ln = hi - pos
-        if ln <= 0:
-            break
-        out[:, pos:hi] += resampled[:, :ln] * win[:ln][np.newaxis, :]
-        norm[pos:hi] += win[:ln]
-    norm = np.maximum(norm, 1e-3)
-    return AudioBuffer((out / norm[np.newaxis, :]).astype(np.float32))
 
 
 _FAUST_SHIMMER_DSP = """
@@ -488,8 +491,9 @@ def shimmer_reverb(
     buf: AudioBuffer,
     *,
     preset: str = "shimmer",
-    wet: float = 0.35,
-    dry: float = 1.0,
+    wet: float | None = None,
+    dry: float | None = None,
+    mix: float | None = None,
     rt60_sec: float = 4.0,
     shift_semitones: float = 12.0,
     feedback: float = 0.55,
@@ -502,13 +506,25 @@ def shimmer_reverb(
     (``preset='supermassive'``) coupled with ``ef.transpose`` inside a band-limited,
     soft-saturated feedback loop.
     """
+    wet_eff, dry_eff = _resolve_wet_dry_mix(
+        mix, wet, dry, default_wet=0.35, default_dry=1.0, fn_name="shimmer_reverb"
+    )
+    rt60_eff = float(rt60_sec)
+    if rt60_eff < 0.5:
+        warnings.warn(
+            f"shimmer_reverb rt60_sec={rt60_eff} is below the 0.5s Faust floor; clamping to 0.5s.",
+            UserWarning,
+            stacklevel=2,
+        )
+        rt60_eff = 0.5
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
+    if wet_eff == 0.0 and dry_eff == 1.0:
+        return AudioBuffer(buf.data.copy())
     if float(np.max(np.abs(buf.data))) == 0.0:
         return AudioBuffer.silence(buf.num_samples)
     key = str(preset).strip().lower()
     is_super = key in ("super", "supermassive", "super_massive", "massive")
-    rt60_eff = max(float(rt60_sec), 7.0 if is_super else 2.5)
     shift_eff = float(shift_semitones)
 
     wet_arr = _run_faust_shimmer_reverb(
@@ -525,7 +541,7 @@ def shimmer_reverb(
     peak = float(np.max(np.abs(wet_arr)))
     if peak > 1.0:
         wet_arr = wet_arr * (1.0 / peak)
-    out = float(dry) * buf.data.astype(np.float64) + float(wet) * wet_arr.astype(np.float64)
+    out = dry_eff * buf.data.astype(np.float64) + wet_eff * wet_arr.astype(np.float64)
     return AudioBuffer(out.astype(np.float32))
 
 
@@ -533,8 +549,9 @@ def supermassive_reverb(
     buf: AudioBuffer,
     *,
     preset: str = "supermassive",
-    wet: float = 0.35,
-    dry: float = 1.0,
+    wet: float | None = None,
+    dry: float | None = None,
+    mix: float | None = None,
     rt60_sec: float = 8.0,
     shift_semitones: float = 12.0,
     feedback: float = 0.55,
@@ -547,6 +564,7 @@ def supermassive_reverb(
         preset=preset,
         wet=wet,
         dry=dry,
+        mix=mix,
         rt60_sec=rt60_sec,
         shift_semitones=shift_semitones,
         feedback=feedback,

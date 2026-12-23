@@ -1032,25 +1032,14 @@ def test_modulation_routes_inspect_and_render_bundle_defaults(tmp_path: Path) ->
 
 
 def test_phase2_red_team_regressions(tmp_path: Path) -> None:
-    from vibewhl.fx.reverb import _grain_pitch_shift
-
     # 1. True-stereo IR cross-feed sits ~-6 dB below diagonal (not ~+27 dB above).
     ir4 = generate_ir("concert_hall", true_stereo=True)
     diag_e = float(np.sqrt(np.sum(ir4[[0, 3]].astype(np.float64) ** 2)))
     cross_e = float(np.sqrt(np.sum(ir4[[1, 2]].astype(np.float64) ** 2)))
     assert 0.35 < cross_e / diag_e < 0.65
 
-    # 2. Granular pitch shifter stays time-aligned across the entire buffer (no 2nd-half dropout).
+    # 2. ADSRModulator releasing during attack does not overshoot above the attack level.
     tone = _sine_buffer(440.0, 1.0, 0.3)
-    shifted = _grain_pitch_shift(tone, 12.0)
-    half = tone.num_samples // 2
-    rms_first = float(np.sqrt(np.mean(shifted.data[:, :half] ** 2)))
-    rms_second = float(np.sqrt(np.mean(shifted.data[:, half:] ** 2)))
-    assert rms_first > 0.05 and rms_second > 0.05
-    assert abs(rms_first - rms_second) / rms_first < 0.15
-    assert _band_power(shifted, 880.0) > _band_power(shifted, 440.0) * 5.0
-
-    # 3. ADSRModulator releasing during attack does not overshoot above the attack level.
     tl = Timeline(bpm=120.0)
     adsr = ADSRModulator(attack=0.5, decay=0.5, sustain=0.5, release=0.25, trigger_beat=0.0, gate_beats=0.25)
     env = adsr.evaluate(tl, SAMPLE_RATE)

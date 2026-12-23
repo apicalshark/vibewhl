@@ -22,8 +22,11 @@ from vibewhl.fx.master import (
     measure_true_peak_dbtp,
 )
 from vibewhl.fx.reverb import (
+    analog_saturate,
     convolve_reverb,
     generate_ir,
+    mono_below_hz,
+    ping_pong_delay,
     shimmer_reverb,
     supermassive_reverb,
 )
@@ -53,6 +56,7 @@ __all__ = [
     "MidiFXChain",
     "MidiFXStage",
     "ParallelFX",
+    "analog_saturate",
     "auto_pan",
     "automated_filter",
     "console_strip",
@@ -68,10 +72,12 @@ __all__ = [
     "hard_cut",
     "master_bus",
     "measure_true_peak_dbtp",
+    "mono_below_hz",
     "multiband_saturator",
     "multiband_sidechain_duck",
     "optical_leveler",
     "parallel_saturate",
+    "ping_pong_delay",
     "shimmer_reverb",
     "sidechain_duck",
     "stutter_glitch",
