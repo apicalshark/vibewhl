@@ -37,6 +37,7 @@ from vibewhl import (
     DrumKit,
     FXChain,
     NoteEvent,
+    Pattern,
     Session,
     SFZInstrument,
     SoundFont,
@@ -44,7 +45,6 @@ from vibewhl import (
     Synth,
     Timeline,
     ensure_soundfont,
-    humanize_notes,
     load_sample,
     note_to_midi,
     pitch_up_sweep,
@@ -94,17 +94,6 @@ PAD_TOM_LOW = 41
 def b(bar: float, beat: float = 0.0) -> float:
     """Convert 0-indexed (bar, beat) to absolute beat."""
     return float(bar) * BEATS_PER_BAR + float(beat)
-
-
-def n(pitch: str | int, start: float, dur: float, vel: int = 104) -> NoteEvent:
-    """Concise NoteEvent helper with safe MIDI clamping."""
-    midi = note_to_midi(pitch) if isinstance(pitch, str) else int(pitch)
-    return NoteEvent(
-        pitch=int(np.clip(midi, 21, 108)),
-        start_beat=float(start),
-        duration_beats=max(0.03, float(dur)),
-        velocity=int(np.clip(vel, 1, 127)),
-    )
 
 
 def place(
@@ -336,25 +325,25 @@ def build_all_parts(chords: list[Chord], tl: Timeline) -> dict[str, object]:
         ch = chords[bar]
         v_mid = voicings_mid[bar]
         # Dark F tonic pedal in Cello & Contrabass
-        cello_bass.append(n("F2", t0, 3.9, 72 + bar * 3))
-        cello_bass.append(n("F3", t0, 3.9, 64 + bar * 3))
+        cello_bass.append(NoteEvent(pitch="F2", start_beat=t0, duration_beats=3.9, velocity=72 + bar * 3))
+        cello_bass.append(NoteEvent(pitch="F3", start_beat=t0, duration_beats=3.9, velocity=64 + bar * 3))
         # Gothic Choir Pad
         for vp in v_mid:
-            choir_notes.append(n(vp, t0, 3.9, 58 + bar * 4))
+            choir_notes.append(NoteEvent(pitch=vp, start_beat=t0, duration_beats=3.9, velocity=58 + bar * 4))
         # Sparse, solemn cathedral piano arpeggios & high-mid motif
         arp_pitches = [note_to_midi("F3")] + [p for p in v_mid] + [v_mid[0] + 12, v_mid[2] + 12]
         if bar < 7:
             # Half-time 8th/quarter sparse broken chord
-            piano_strict.append(n("F2", t0, 3.5, 76 + bar * 3))
+            piano_strict.append(NoteEvent(pitch="F2", start_beat=t0, duration_beats=3.5, velocity=76 + bar * 3))
             for idx, step in enumerate([0.0, 0.5, 1.0, 2.0, 2.5, 3.0]):
                 p = arp_pitches[idx % len(arp_pitches)]
-                piano_strict.append(n(p, t0 + step, 1.6, 68 + bar * 3 + (8 if idx in (0, 3) else 0)))
+                piano_strict.append(NoteEvent(pitch=p, start_beat=t0 + step, duration_beats=1.6, velocity=68 + bar * 3 + (8 if idx in (0, 3) else 0)))
         else:
             # Bar 7: dramatic C7 climb -> Tubular Bell on beat 3.0 -> 1/8 bar silence (beats 3.5-4.0)
             for idx, p_name in enumerate(["C4", "E4", "G4", "Bb4", "C5", "E5"]):
-                piano_strict.append(n(p_name, t0 + idx * 0.5, 0.8, 86 + idx * 5))
-            tubular_bells.append(n("F5", t0 + 3.0, 0.45, 120))
-            tubular_bells.append(n("C6", t0 + 3.0, 0.45, 114))
+                piano_strict.append(NoteEvent(pitch=p_name, start_beat=t0 + idx * 0.5, duration_beats=0.8, velocity=86 + idx * 5))
+            tubular_bells.append(NoteEvent(pitch="F5", start_beat=t0 + 3.0, duration_beats=0.45, velocity=120))
+            tubular_bells.append(NoteEvent(pitch="C6", start_beat=t0 + 3.0, duration_beats=0.45, velocity=114))
 
     # Intro high-mid solo motif (Bar 2-6)
     intro_motif = [
@@ -365,7 +354,7 @@ def build_all_parts(chords: list[Chord], tl: Timeline) -> dict[str, object]:
         (6, 0.0, "G5", 2.0, 102), (6, 2.0, "C6", 1.5, 108),
     ]
     for bar, beat_off, p_str, dur, vel in intro_motif:
-        piano_strict.append(n(p_str, b(bar, beat_off), dur, vel))
+        piano_strict.append(NoteEvent(pitch=p_str, start_beat=b(bar, beat_off), duration_beats=dur, velocity=vel))
 
     # =========================================================================
     # 2. VERSE / BUILD-UP 1 (Bars 8-23, F Minor, 183.5 BPM)
@@ -397,14 +386,14 @@ def build_all_parts(chords: list[Chord], tl: Timeline) -> dict[str, object]:
             # Wide octave leap accent on beats 0.0, 1.5, 2.0, 3.0 (hemiola flavor)
             is_peak = step in (0, 3, 6, 10, 12)
             vel = metric_vel(beat_in_bar, is_melody_peak=is_peak, base=94 if not is_part2 else 100)
-            piano_strict.append(n(p, t0 + beat_in_bar, 0.23, vel))
+            piano_strict.append(NoteEvent(pitch=p, start_beat=t0 + beat_in_bar, duration_beats=0.23, velocity=vel))
 
         # Left hand staccato bass & offbeat octave punctuation
         lh_steps = [(0.0, root, 114), (0.75, root + 12, 92), (1.5, root + 7, 102), (2.0, root, 110), (2.5, root + 12, 96), (3.25, root + 7, 94)]
         for beat_off, p, vel in lh_steps:
             if bar == CHORUS1_BAR - 1 and beat_off >= 3.5:
                 continue
-            piano_strict.append(n(p, t0 + beat_off, 0.22, vel))
+            piano_strict.append(NoteEvent(pitch=p, start_beat=t0 + beat_off, duration_beats=0.22, velocity=vel))
 
         # Bars 16-23: Urgent 8th-note Spiccato Strings + Rolling Reese & Sub Bass
         if is_part2:
@@ -414,54 +403,54 @@ def build_all_parts(chords: list[Chord], tl: Timeline) -> dict[str, object]:
                     break
                 spic_vel = 108 if s8 % 2 == 0 else 88
                 for vp in v_mid:
-                    strings_spiccato.append(n(vp, t0 + bt, 0.22, spic_vel))
+                    strings_spiccato.append(NoteEvent(pitch=vp, start_beat=t0 + bt, duration_beats=0.22, velocity=spic_vel))
             # Rolling Reese Bass & Sub Bass
             if not is_fill:
                 for s8 in range(8):
                     bt = s8 * 0.5
-                    reese_bass_notes.append(n(root + 12, t0 + bt, 0.44, 106 if s8 % 2 == 0 else 90))
-                sub_bass_notes.append(n(root, t0, 3.85, 112))
+                    reese_bass_notes.append(NoteEvent(pitch=root + 12, start_beat=t0 + bt, duration_beats=0.44, velocity=106 if s8 % 2 == 0 else 90))
+                sub_bass_notes.append(NoteEvent(pitch=root, start_beat=t0, duration_beats=3.85, velocity=112))
             else:
                 # Bars 22-23: driving 16th bass build
                 for s4 in range(4):
                     if bar == CHORUS1_BAR - 1 and s4 >= 3:
                         break
-                    reese_bass_notes.append(n(root + 12, t0 + s4, 0.85, 114))
+                    reese_bass_notes.append(NoteEvent(pitch=root + 12, start_beat=t0 + s4, duration_beats=0.85, velocity=114))
 
         # Amen / DnB Hybrid Breakbeat Kit (Bars 8-21)
         if not is_fill:
             # Kick pattern: classic fast DnB / Amen syncopation (0.0, 2.5, occasional 0.5 / 3.5)
             kick_beats = [0.0, 2.5] if bar % 2 == 0 else [0.0, 0.5, 2.5]
             for kb in kick_beats:
-                kick_notes.append(n(PAD_KICK_DNB, t0 + kb, 0.3, 118))
+                kick_notes.append(NoteEvent(pitch=PAD_KICK_DNB, start_beat=t0 + kb, duration_beats=0.3, velocity=118))
             # High-pitched crisp Snare on 1.0, 3.0 + ghost snares on 1.75, 2.25, 3.75
             for sb, sv in [(1.0, 122), (1.75, 76), (2.25, 74), (3.0, 124), (3.75, 82 if bar % 2 == 1 else 70)]:
-                kit_notes.append(n(PAD_SNARE_HI, t0 + sb, 0.22, sv))
+                kit_notes.append(NoteEvent(pitch=PAD_SNARE_HI, start_beat=t0 + sb, duration_beats=0.22, velocity=sv))
             # Rapid 16th-note Hi-hats + Ride in part 2
             for s16 in range(16):
                 bt = s16 * 0.25
                 if s16 % 4 == 2 and is_part2:
-                    kit_notes.append(n(PAD_OHH, t0 + bt, 0.22, 92))
+                    kit_notes.append(NoteEvent(pitch=PAD_OHH, start_beat=t0 + bt, duration_beats=0.22, velocity=92))
                 else:
-                    kit_notes.append(n(PAD_CHH, t0 + bt, 0.14, 96 if s16 % 2 == 0 else 72))
+                    kit_notes.append(NoteEvent(pitch=PAD_CHH, start_beat=t0 + bt, duration_beats=0.14, velocity=96 if s16 % 2 == 0 else 72))
             if is_part2:
                 for s8 in range(8):
-                    kit_notes.append(n(PAD_RIDE, t0 + s8 * 0.5, 0.45, 86))
+                    kit_notes.append(NoteEvent(pitch=PAD_RIDE, start_beat=t0 + s8 * 0.5, duration_beats=0.45, velocity=86))
             if bar in (VERSE1_BAR, VERSE1_BAR + 8):
-                kit_notes.append(n(PAD_CRASH, t0, 2.0, 122))
+                kit_notes.append(NoteEvent(pitch=PAD_CRASH, start_beat=t0, duration_beats=2.0, velocity=122))
         else:
             # Bars 22-23: Accelerating Snare Roll (16th -> 32nd notes)
             if bar == CHORUS1_BAR - 2:
                 for s16 in range(16):
-                    kit_notes.append(n(PAD_SNARE_HI, t0 + s16 * 0.25, 0.16, 86 + s16 * 2))
+                    kit_notes.append(NoteEvent(pitch=PAD_SNARE_HI, start_beat=t0 + s16 * 0.25, duration_beats=0.16, velocity=86 + s16 * 2))
                     if s16 % 4 == 0:
-                        kick_notes.append(n(PAD_KICK_HC, t0 + s16 * 0.25, 0.25, 110))
+                        kick_notes.append(NoteEvent(pitch=PAD_KICK_HC, start_beat=t0 + s16 * 0.25, duration_beats=0.25, velocity=110))
             else:
                 # Bar 23: 32nd-note snare machine-gun until beat 3.5 -> Hard Gate Mute!
                 for s32 in range(28):
-                    kit_notes.append(n(PAD_SNARE_HI, t0 + s32 * 0.125, 0.10, min(127, 96 + s32)))
+                    kit_notes.append(NoteEvent(pitch=PAD_SNARE_HI, start_beat=t0 + s32 * 0.125, duration_beats=0.10, velocity=min(127, 96 + s32)))
                     if s32 % 4 == 0:
-                        kit_notes.append(n(PAD_CLAP, t0 + s32 * 0.125, 0.15, 108))
+                        kit_notes.append(NoteEvent(pitch=PAD_CLAP, start_beat=t0 + s32 * 0.125, duration_beats=0.15, velocity=108))
 
     # =========================================================================
     # 3. CHORUS 1 / DROP 1 (Bars 24-39, F Minor, 183.5 BPM — Hardcore 4/4 Tutti!)
@@ -472,18 +461,18 @@ def build_all_parts(chords: list[Chord], tl: Timeline) -> dict[str, object]:
         if st >= b(CHORUS1_BAR + 15, 2.0):
             continue
         # Piano Octave Unison!
-        piano_strict.append(n(pitch, st, dur, vel))
-        piano_strict.append(n(pitch - 12, st, dur, max(96, vel - 10)))
+        piano_strict.append(NoteEvent(pitch=pitch, start_beat=st, duration_beats=dur, velocity=vel))
+        piano_strict.append(NoteEvent(pitch=pitch - 12, start_beat=st, duration_beats=dur, velocity=max(96, vel - 10)))
         # Supersaw Lead doubling
-        supersaw_notes.append(n(pitch, st, dur, min(124, vel)))
+        supersaw_notes.append(NoteEvent(pitch=pitch, start_beat=st, duration_beats=dur, velocity=min(124, vel)))
         # 1st Violins Legato doubling
-        strings_legato.append(n(pitch, st, dur + 0.05, min(120, vel - 4)))
+        strings_legato.append(NoteEvent(pitch=pitch, start_beat=st, duration_beats=dur + 0.05, velocity=min(120, vel - 4)))
 
     # Bar 39 beats 2.0..4.0: Blistering descending chromatic run (16th-note triplets!)
     chrom_start = note_to_midi("G6")
     for idx in range(12):
-        piano_strict.append(n(chrom_start - idx, b(CHORUS1_BAR + 15, 2.0 + idx / 6.0), 0.16, 118 + (idx % 3) * 3))
-        piano_strict.append(n(chrom_start - 12 - idx, b(CHORUS1_BAR + 15, 2.0 + idx / 6.0), 0.16, 110))
+        piano_strict.append(NoteEvent(pitch=chrom_start - idx, start_beat=b(CHORUS1_BAR + 15, 2.0 + idx / 6.0), duration_beats=0.16, velocity=118 + (idx % 3) * 3))
+        piano_strict.append(NoteEvent(pitch=chrom_start - 12 - idx, start_beat=b(CHORUS1_BAR + 15, 2.0 + idx / 6.0), duration_beats=0.16, velocity=110))
 
     for bar in range(CHORUS1_BAR, BRIDGE_BAR):
         t0 = b(bar, 0.0)
@@ -492,45 +481,45 @@ def build_all_parts(chords: list[Chord], tl: Timeline) -> dict[str, object]:
         v_mid = voicings_mid[bar]
         # Piano inner chord fills + driving left-hand octaves
         for beat_off in (0.0, 1.0, 2.0, 3.0):
-            piano_strict.append(n(root, t0 + beat_off, 0.45, 116 if beat_off in (0.0, 2.0) else 104))
-            piano_strict.append(n(root + 12, t0 + beat_off + 0.5, 0.35, 92))
+            piano_strict.append(NoteEvent(pitch=root, start_beat=t0 + beat_off, duration_beats=0.45, velocity=116 if beat_off in (0.0, 2.0) else 104))
+            piano_strict.append(NoteEvent(pitch=root + 12, start_beat=t0 + beat_off + 0.5, duration_beats=0.35, velocity=92))
             for vp in v_mid[:2]:
-                piano_strict.append(n(vp, t0 + beat_off + 0.5, 0.35, 88))
+                piano_strict.append(NoteEvent(pitch=vp, start_beat=t0 + beat_off + 0.5, duration_beats=0.35, velocity=88))
 
         # Four-on-the-floor Hardcore Kick + Offbeat Open Hi-hat + Layered Clap/Snare on 2 & 4
         for beat_i in range(4):
-            kick_notes.append(n(PAD_KICK_HC, t0 + beat_i, 0.35, 127))
-            kit_notes.append(n(PAD_OHH, t0 + beat_i + 0.5, 0.38, 108))
-            kit_notes.append(n(PAD_CHH, t0 + beat_i + 0.25, 0.14, 78))
-            kit_notes.append(n(PAD_CHH, t0 + beat_i + 0.75, 0.14, 82))
-            kit_notes.append(n(PAD_RIDE, t0 + beat_i, 0.48, 86))
-            kit_notes.append(n(PAD_RIDE, t0 + beat_i + 0.5, 0.48, 80))
+            kick_notes.append(NoteEvent(pitch=PAD_KICK_HC, start_beat=t0 + beat_i, duration_beats=0.35, velocity=127))
+            kit_notes.append(NoteEvent(pitch=PAD_OHH, start_beat=t0 + beat_i + 0.5, duration_beats=0.38, velocity=108))
+            kit_notes.append(NoteEvent(pitch=PAD_CHH, start_beat=t0 + beat_i + 0.25, duration_beats=0.14, velocity=78))
+            kit_notes.append(NoteEvent(pitch=PAD_CHH, start_beat=t0 + beat_i + 0.75, duration_beats=0.14, velocity=82))
+            kit_notes.append(NoteEvent(pitch=PAD_RIDE, start_beat=t0 + beat_i, duration_beats=0.48, velocity=86))
+            kit_notes.append(NoteEvent(pitch=PAD_RIDE, start_beat=t0 + beat_i + 0.5, duration_beats=0.48, velocity=80))
         for beat_sn in (1.0, 3.0):
-            kit_notes.append(n(PAD_SNARE_HI, t0 + beat_sn, 0.28, 124))
-            kit_notes.append(n(PAD_CLAP, t0 + beat_sn, 0.28, 120))
+            kit_notes.append(NoteEvent(pitch=PAD_SNARE_HI, start_beat=t0 + beat_sn, duration_beats=0.28, velocity=124))
+            kit_notes.append(NoteEvent(pitch=PAD_CLAP, start_beat=t0 + beat_sn, duration_beats=0.28, velocity=120))
         if (bar - CHORUS1_BAR) % 4 == 0:
-            kit_notes.append(n(PAD_CRASH, t0, 2.5, 125))
-            orch_hits.append(n(root + 12, t0, 1.2, 118))
+            kit_notes.append(NoteEvent(pitch=PAD_CRASH, start_beat=t0, duration_beats=2.5, velocity=125))
+            orch_hits.append(NoteEvent(pitch=root + 12, start_beat=t0, duration_beats=1.2, velocity=118))
 
         # Layered Bass: Pure Sub (40-90Hz) + Detuned Rolling Reese (100-500Hz)
-        sub_bass_notes.append(n(root, t0, 3.9, 122))
+        sub_bass_notes.append(NoteEvent(pitch=root, start_beat=t0, duration_beats=3.9, velocity=122))
         for s8 in range(8):
-            reese_bass_notes.append(n(root + 12, t0 + s8 * 0.5, 0.46, 114 if s8 % 2 == 0 else 98))
+            reese_bass_notes.append(NoteEvent(pitch=root + 12, start_beat=t0 + s8 * 0.5, duration_beats=0.46, velocity=114 if s8 % 2 == 0 else 98))
 
         # French Horns & Trombones sfz heavy accents on chord changes
-        brass_sfz.append(n(root + 12, t0, 1.4, 118))
-        brass_sfz.append(n(v_mid[0], t0, 1.4, 114))
-        brass_sfz.append(n(v_mid[2], t0, 1.4, 112))
+        brass_sfz.append(NoteEvent(pitch=root + 12, start_beat=t0, duration_beats=1.4, velocity=118))
+        brass_sfz.append(NoteEvent(pitch=v_mid[0], start_beat=t0, duration_beats=1.4, velocity=114))
+        brass_sfz.append(NoteEvent(pitch=v_mid[2], start_beat=t0, duration_beats=1.4, velocity=112))
 
         # Strings spiccato rhythmic propulsion + Choir Pad
         for s8 in range(8):
-            strings_spiccato.append(n(v_mid[s8 % len(v_mid)], t0 + s8 * 0.5, 0.22, 98 if s8 % 2 == 0 else 82))
+            strings_spiccato.append(NoteEvent(pitch=v_mid[s8 % len(v_mid)], start_beat=t0 + s8 * 0.5, duration_beats=0.22, velocity=98 if s8 % 2 == 0 else 82))
         for vp in v_mid:
-            choir_notes.append(n(vp + 12, t0, 3.9, 86))
+            choir_notes.append(NoteEvent(pitch=vp + 12, start_beat=t0, duration_beats=3.9, velocity=86))
 
         # 32nd-note background Trance Gate Arp notes (gated via DSP later)
         for s4 in range(4):
-            trance_arp_notes.append(n(v_hi[s4 % len(v_hi)], t0 + s4, 0.98, 92))
+            trance_arp_notes.append(NoteEvent(pitch=v_hi[s4 % len(v_hi)], start_beat=t0 + s4, duration_beats=0.98, velocity=92))
 
     # =========================================================================
     # 4. BRIDGE / BREAKDOWN (Bars 40-55, D Minor, Neapolitan 6th Eb/G!)
@@ -554,16 +543,16 @@ def build_all_parts(chords: list[Chord], tl: Timeline) -> dict[str, object]:
         lh_arp = [bass, fifth, oct_root, v_mid[0], v_mid[1], v_mid[2], v_mid[1], v_mid[0]]
         for idx, p in enumerate(lh_arp):
             vel = 62 if idx == 0 else (50 + (idx % 3) * 4)
-            piano_bridge.append(n(p, t0 + idx * 0.5, 0.65, vel))
+            piano_bridge.append(NoteEvent(pitch=p, start_beat=t0 + idx * 0.5, duration_beats=0.65, velocity=vel))
 
         # Bars 48-55: Chamber strings warmth + very quiet Filtered Trance Pulse
         if bar >= BRIDGE_BAR + 8:
-            cello_bass.append(n(root + 12, t0, 3.9, 66))
+            cello_bass.append(NoteEvent(pitch=root + 12, start_beat=t0, duration_beats=3.9, velocity=66))
             for vp in v_mid[:2]:
-                strings_legato.append(n(vp, t0, 3.9, 62))
+                strings_legato.append(NoteEvent(pitch=vp, start_beat=t0, duration_beats=3.9, velocity=62))
             # Quiet Trance Pulse (sustained chord that gets trance-gated + LPF'd)
-            trance_arp_notes.append(n(v_mid[0] + 12, t0, 3.9, 54))
-            trance_arp_notes.append(n(v_mid[2] + 12, t0, 3.9, 50))
+            trance_arp_notes.append(NoteEvent(pitch=v_mid[0] + 12, start_beat=t0, duration_beats=3.9, velocity=54))
+            trance_arp_notes.append(NoteEvent(pitch=v_mid[2] + 12, start_beat=t0, duration_beats=3.9, velocity=50))
 
     # Bridge Piano Right-Hand Lyrical Variation in D Minor (with Neapolitan Eb color!)
     bridge_rh = [
@@ -588,7 +577,7 @@ def build_all_parts(chords: list[Chord], tl: Timeline) -> dict[str, object]:
         (15, 0.0, "A5", 2.0, 96), (15, 2.0, "C#6", 1.8, 102),
     ]
     for bar_off, bt, p_str, dur, vel in bridge_rh:
-        piano_bridge.append(n(p_str, b(BRIDGE_BAR + bar_off, bt), dur, vel))
+        piano_bridge.append(NoteEvent(pitch=p_str, start_beat=b(BRIDGE_BAR + bar_off, bt), duration_beats=dur, velocity=vel))
 
     # Solo Violin Counterpoint (Bars 48-55) — contrary motion answering the piano!
     solo_vln_line = [
@@ -602,10 +591,10 @@ def build_all_parts(chords: list[Chord], tl: Timeline) -> dict[str, object]:
         (15, 0.0, "A5", 2.0, 98), (15, 2.0, "E6", 1.9, 104),
     ]
     for bar_off, bt, p_str, dur, vel in solo_vln_line:
-        solo_violin.append(n(p_str, b(BRIDGE_BAR + bar_off, bt), dur, vel))
+        solo_violin.append(NoteEvent(pitch=p_str, start_beat=b(BRIDGE_BAR + bar_off, bt), duration_beats=dur, velocity=vel))
 
     # Humanize Bridge Piano with ±12ms micro-timing rubato feel!
-    piano_bridge = humanize_notes(piano_bridge, timing_beats=0.036, velocity_range=6, seed=42)  # ±12ms @ 183.5 BPM
+    piano_bridge = Pattern(notes=piano_bridge).humanize(timing_beats=0.036, velocity_range=6, seed=42).notes  # ±12ms @ 183.5 BPM
 
     # =========================================================================
     # 5. BUILD-UP 2 (Bars 56-67, 12 bars: Chromatic Ascending Sequence -> C#7)
@@ -627,50 +616,50 @@ def build_all_parts(chords: list[Chord], tl: Timeline) -> dict[str, object]:
             bt = k / 6.0
             p = trip_pool[k % 6] + (12 if (k // 6) % 2 == 1 and prog > 0.45 else 0)
             vel = int(84 + prog * 38) + (12 if k % 6 == 0 else (6 if k % 3 == 0 else 0))
-            piano_strict.append(n(p, t0 + bt, 0.16, min(127, vel)))
+            piano_strict.append(NoteEvent(pitch=p, start_beat=t0 + bt, duration_beats=0.16, velocity=min(127, vel)))
             # Alternating left-hand interlocking octave hits on every beat
             if k % 6 == 0:
-                piano_strict.append(n(root + 12, t0 + bt, 0.25, min(127, int(94 + prog * 32))))
+                piano_strict.append(NoteEvent(pitch=root + 12, start_beat=t0 + bt, duration_beats=0.25, velocity=min(127, int(94 + prog * 32))))
 
         # Bar 67 beat 2.75: Massive C#7 slam right before 1-beat silence!
         if bar == CLIMAX_BAR - 1:
             for p_name in ["C#3", "C#4", "F4", "G#4", "B4", "F5", "C#6"]:
-                piano_strict.append(n(p_name, t0 + 2.5, 0.48, 127))
-            orch_hits.append(n("C#4", t0 + 2.5, 0.48, 127))
-            brass_sfz.append(n("C#4", t0 + 2.5, 0.48, 127))
-            brass_sfz.append(n("G#4", t0 + 2.5, 0.48, 125))
-            tubular_bells.append(n("C#6", t0 + 2.5, 0.48, 124))
+                piano_strict.append(NoteEvent(pitch=p_name, start_beat=t0 + 2.5, duration_beats=0.48, velocity=127))
+            orch_hits.append(NoteEvent(pitch="C#4", start_beat=t0 + 2.5, duration_beats=0.48, velocity=127))
+            brass_sfz.append(NoteEvent(pitch="C#4", start_beat=t0 + 2.5, duration_beats=0.48, velocity=127))
+            brass_sfz.append(NoteEvent(pitch="G#4", start_beat=t0 + 2.5, duration_beats=0.48, velocity=125))
+            tubular_bells.append(NoteEvent(pitch="C#6", start_beat=t0 + 2.5, duration_beats=0.48, velocity=124))
 
         # Tremolo Strings rising with crescendo
         trem_dur = 3.9 if bar < CLIMAX_BAR - 1 else 2.95
         for vp in v_hi:
-            strings_tremolo.append(n(vp, t0, trem_dur, int(72 + prog * 52)))
+            strings_tremolo.append(NoteEvent(pitch=vp, start_beat=t0, duration_beats=trem_dur, velocity=int(72 + prog * 52)))
 
         # Timpani Roll (16th-note rolls intensifying)
         n_timp = 16 if bar < CLIMAX_BAR - 1 else 12
         for s16 in range(n_timp):
-            timpani_notes.append(n(root, t0 + s16 * 0.25, 0.24, int(68 + prog * 56)))
+            timpani_notes.append(NoteEvent(pitch=root, start_beat=t0 + s16 * 0.25, duration_beats=0.24, velocity=int(68 + prog * 56)))
 
         # Accelerating Snare Roll (8ths -> 16ths -> 32nds)
         if bar < BUILD2_BAR + 4:
             for s8 in range(8):
-                kit_notes.append(n(PAD_SNARE_HI, t0 + s8 * 0.5, 0.2, int(72 + prog * 30)))
+                kit_notes.append(NoteEvent(pitch=PAD_SNARE_HI, start_beat=t0 + s8 * 0.5, duration_beats=0.2, velocity=int(72 + prog * 30)))
         elif bar < BUILD2_BAR + 8:
             for s16 in range(16):
-                kit_notes.append(n(PAD_SNARE_HI, t0 + s16 * 0.25, 0.14, int(86 + prog * 30)))
+                kit_notes.append(NoteEvent(pitch=PAD_SNARE_HI, start_beat=t0 + s16 * 0.25, duration_beats=0.14, velocity=int(86 + prog * 30)))
                 if s16 % 4 == 0:
-                    kick_notes.append(n(PAD_KICK_HC, t0 + s16 * 0.25, 0.25, 112))
+                    kick_notes.append(NoteEvent(pitch=PAD_KICK_HC, start_beat=t0 + s16 * 0.25, duration_beats=0.25, velocity=112))
         else:
             n_s32 = 32 if bar < CLIMAX_BAR - 1 else 24
             for s32 in range(n_s32):
-                kit_notes.append(n(PAD_SNARE_HI, t0 + s32 * 0.125, 0.10, min(127, int(102 + prog * 25))))
+                kit_notes.append(NoteEvent(pitch=PAD_SNARE_HI, start_beat=t0 + s32 * 0.125, duration_beats=0.10, velocity=min(127, int(102 + prog * 25))))
                 if s32 % 8 == 0:
-                    kick_notes.append(n(PAD_KICK_HC, t0 + s32 * 0.125, 0.22, 120))
+                    kick_notes.append(NoteEvent(pitch=PAD_KICK_HC, start_beat=t0 + s32 * 0.125, duration_beats=0.22, velocity=120))
 
         # Rolling Reese & Choir building tension
-        reese_bass_notes.append(n(root + 12, t0, trem_dur, int(84 + prog * 36)))
+        reese_bass_notes.append(NoteEvent(pitch=root + 12, start_beat=t0, duration_beats=trem_dur, velocity=int(84 + prog * 36)))
         for vp in v_mid:
-            choir_notes.append(n(vp + 12, t0, trem_dur, int(68 + prog * 50)))
+            choir_notes.append(NoteEvent(pitch=vp + 12, start_beat=t0, duration_beats=trem_dur, velocity=int(68 + prog * 50)))
 
     # =========================================================================
     # 6A. FINAL CHORUS / CLIMAX (Bars 68-83, 16 bars, F# Minor +1 semitone!)
@@ -680,11 +669,11 @@ def build_all_parts(chords: list[Chord], tl: Timeline) -> dict[str, object]:
     climax_melody = build_chorus_theme(CLIMAX_BAR, transpose=1, octave_boost=0)
     for pitch, st, dur, vel in climax_melody:
         # Roaring Piano Octave Unison (extra bright high register!)
-        piano_strict.append(n(pitch, st, dur, 127 if vel >= 122 else vel))
-        piano_strict.append(n(pitch - 12, st, dur, max(104, vel - 6)))
+        piano_strict.append(NoteEvent(pitch=pitch, start_beat=st, duration_beats=dur, velocity=127 if vel >= 122 else vel))
+        piano_strict.append(NoteEvent(pitch=pitch - 12, start_beat=st, duration_beats=dur, velocity=max(104, vel - 6)))
         # Supersaw Lead + 1st Violins Legato full wall
-        supersaw_notes.append(n(pitch, st, dur, 126))
-        strings_legato.append(n(pitch, st, dur + 0.05, 124))
+        supersaw_notes.append(NoteEvent(pitch=pitch, start_beat=st, duration_beats=dur, velocity=126))
+        strings_legato.append(NoteEvent(pitch=pitch, start_beat=st, duration_beats=dur + 0.05, velocity=124))
 
     for bar in range(CLIMAX_BAR, CADENZA_BAR):
         t0 = b(bar, 0.0)
@@ -698,52 +687,52 @@ def build_all_parts(chords: list[Chord], tl: Timeline) -> dict[str, object]:
 
         # Piano inner harmonic fire + driving octaves
         for beat_off in (0.0, 1.0, 2.0, 3.0):
-            piano_strict.append(n(root, t0 + beat_off, 0.45, 120))
-            piano_strict.append(n(root + 12, t0 + beat_off + 0.5, 0.35, 98))
+            piano_strict.append(NoteEvent(pitch=root, start_beat=t0 + beat_off, duration_beats=0.45, velocity=120))
+            piano_strict.append(NoteEvent(pitch=root + 12, start_beat=t0 + beat_off + 0.5, duration_beats=0.35, velocity=98))
             for vp in v_mid[:2]:
-                piano_strict.append(n(vp, t0 + beat_off + 0.5, 0.35, 94))
+                piano_strict.append(NoteEvent(pitch=vp, start_beat=t0 + beat_off + 0.5, duration_beats=0.35, velocity=94))
 
         # Hardcore 4/4 Kick + Double-kick Rolls in second half
         for beat_i in range(4):
-            kick_notes.append(n(PAD_KICK_HC, t0 + beat_i, 0.32, 127))
+            kick_notes.append(NoteEvent(pitch=PAD_KICK_HC, start_beat=t0 + beat_i, duration_beats=0.32, velocity=127))
             if is_double_kick and beat_i in (1, 3):
-                kick_notes.append(n(PAD_KICK_HC, t0 + beat_i + 0.5, 0.25, 118))
+                kick_notes.append(NoteEvent(pitch=PAD_KICK_HC, start_beat=t0 + beat_i + 0.5, duration_beats=0.25, velocity=118))
                 if rel >= 12 and beat_i == 3:
-                    kick_notes.append(n(PAD_KICK_HC, t0 + beat_i + 0.75, 0.20, 122))
-            kit_notes.append(n(PAD_OHH, t0 + beat_i + 0.5, 0.36, 112))
-            kit_notes.append(n(PAD_CHH, t0 + beat_i + 0.25, 0.14, 84))
-            kit_notes.append(n(PAD_CHH, t0 + beat_i + 0.75, 0.14, 88))
-            kit_notes.append(n(PAD_RIDE, t0 + beat_i, 0.48, 92))
-            kit_notes.append(n(PAD_RIDE, t0 + beat_i + 0.5, 0.48, 86))
+                    kick_notes.append(NoteEvent(pitch=PAD_KICK_HC, start_beat=t0 + beat_i + 0.75, duration_beats=0.20, velocity=122))
+            kit_notes.append(NoteEvent(pitch=PAD_OHH, start_beat=t0 + beat_i + 0.5, duration_beats=0.36, velocity=112))
+            kit_notes.append(NoteEvent(pitch=PAD_CHH, start_beat=t0 + beat_i + 0.25, duration_beats=0.14, velocity=84))
+            kit_notes.append(NoteEvent(pitch=PAD_CHH, start_beat=t0 + beat_i + 0.75, duration_beats=0.14, velocity=88))
+            kit_notes.append(NoteEvent(pitch=PAD_RIDE, start_beat=t0 + beat_i, duration_beats=0.48, velocity=92))
+            kit_notes.append(NoteEvent(pitch=PAD_RIDE, start_beat=t0 + beat_i + 0.5, duration_beats=0.48, velocity=86))
 
         for beat_sn in (1.0, 3.0):
-            kit_notes.append(n(PAD_SNARE_HI, t0 + beat_sn, 0.28, 127))
-            kit_notes.append(n(PAD_CLAP, t0 + beat_sn, 0.28, 124))
+            kit_notes.append(NoteEvent(pitch=PAD_SNARE_HI, start_beat=t0 + beat_sn, duration_beats=0.28, velocity=127))
+            kit_notes.append(NoteEvent(pitch=PAD_CLAP, start_beat=t0 + beat_sn, duration_beats=0.28, velocity=124))
 
         # Every 4th bar: crazy 32nd-note Breakbeat / Tom Fill!
         if is_fill_bar:
             toms = [PAD_TOM_HI, PAD_TOM_HI, PAD_TOM_MID, PAD_TOM_MID, PAD_SNARE_HI, PAD_SNARE_HI, PAD_TOM_LOW, PAD_TOM_LOW]
             for idx, pad in enumerate(toms):
-                kit_notes.append(n(pad, t0 + 3.0 + idx * 0.125, 0.12, 114 + idx * 2))
+                kit_notes.append(NoteEvent(pitch=pad, start_beat=t0 + 3.0 + idx * 0.125, duration_beats=0.12, velocity=114 + idx * 2))
 
         if rel % 4 == 0:
-            kit_notes.append(n(PAD_CRASH, t0, 2.5, 127))
-            orch_hits.append(n(root + 12, t0, 1.2, 124))
-            tubular_bells.append(n("F#5" if rel % 8 == 0 else "C#6", t0, 2.5, 118))
+            kit_notes.append(NoteEvent(pitch=PAD_CRASH, start_beat=t0, duration_beats=2.5, velocity=127))
+            orch_hits.append(NoteEvent(pitch=root + 12, start_beat=t0, duration_beats=1.2, velocity=124))
+            tubular_bells.append(NoteEvent(pitch="F#5" if rel % 8 == 0 else "C#6", start_beat=t0, duration_beats=2.5, velocity=118))
 
         # Full-load Bass, Brass, Strings, Choir, 32nd Trance Arp
-        sub_bass_notes.append(n(root, t0, 3.9, 126))
+        sub_bass_notes.append(NoteEvent(pitch=root, start_beat=t0, duration_beats=3.9, velocity=126))
         for s8 in range(8):
-            reese_bass_notes.append(n(root + 12, t0 + s8 * 0.5, 0.46, 120 if s8 % 2 == 0 else 104))
-        brass_sfz.append(n(root + 12, t0, 1.5, 124))
-        brass_sfz.append(n(v_mid[0], t0, 1.5, 120))
-        brass_sfz.append(n(v_mid[2], t0, 1.5, 118))
+            reese_bass_notes.append(NoteEvent(pitch=root + 12, start_beat=t0 + s8 * 0.5, duration_beats=0.46, velocity=120 if s8 % 2 == 0 else 104))
+        brass_sfz.append(NoteEvent(pitch=root + 12, start_beat=t0, duration_beats=1.5, velocity=124))
+        brass_sfz.append(NoteEvent(pitch=v_mid[0], start_beat=t0, duration_beats=1.5, velocity=120))
+        brass_sfz.append(NoteEvent(pitch=v_mid[2], start_beat=t0, duration_beats=1.5, velocity=118))
         for s8 in range(8):
-            strings_spiccato.append(n(v_mid[s8 % len(v_mid)], t0 + s8 * 0.5, 0.22, 106 if s8 % 2 == 0 else 90))
+            strings_spiccato.append(NoteEvent(pitch=v_mid[s8 % len(v_mid)], start_beat=t0 + s8 * 0.5, duration_beats=0.22, velocity=106 if s8 % 2 == 0 else 90))
         for vp in v_hi:
-            choir_notes.append(n(vp + 12, t0, 3.9, 104))  # Highest register Choir!
+            choir_notes.append(NoteEvent(pitch=vp + 12, start_beat=t0, duration_beats=3.9, velocity=104))  # Highest register Choir!
         for s4 in range(4):
-            trance_arp_notes.append(n(v_hi[s4 % len(v_hi)], t0 + s4, 0.98, 100))
+            trance_arp_notes.append(NoteEvent(pitch=v_hi[s4 % len(v_hi)], start_beat=t0 + s4, duration_beats=0.98, velocity=100))
 
     # =========================================================================
     # 6B. VIRTUOSO BOSS CADENZA / 尾殺段 (Bars 84-90, F# Minor)
@@ -788,9 +777,9 @@ def build_all_parts(chords: list[Chord], tl: Timeline) -> dict[str, object]:
             for k in range(24):
                 p = sweep[k % len(sweep)]
                 vel = 124 if k % 6 == 0 else (106 if k % 3 == 0 else 94)
-                piano_strict.append(n(p, t0 + k / 6.0, 0.16, vel))
+                piano_strict.append(NoteEvent(pitch=p, start_beat=t0 + k / 6.0, duration_beats=0.16, velocity=vel))
             for beat_i in range(4):
-                piano_strict.append(n(root, t0 + beat_i, 0.45, 122))
+                piano_strict.append(NoteEvent(pitch=root, start_beat=t0 + beat_i, duration_beats=0.45, velocity=122))
 
         elif rel in (2, 3):
             # Contrary-Motion Chromatic Scales (RH climbs, LH descends, then converge!)
@@ -800,8 +789,8 @@ def build_all_parts(chords: list[Chord], tl: Timeline) -> dict[str, object]:
             for s16 in range(16):
                 bt = s16 * 0.25
                 vel = metric_vel(bt, is_melody_peak=(s16 % 4 == 0), base=104)
-                piano_strict.append(n(rh_start + direction * s16, t0 + bt, 0.22, vel))
-                piano_strict.append(n(lh_start - direction * s16, t0 + bt, 0.22, max(92, vel - 8)))
+                piano_strict.append(NoteEvent(pitch=rh_start + direction * s16, start_beat=t0 + bt, duration_beats=0.22, velocity=vel))
+                piano_strict.append(NoteEvent(pitch=lh_start - direction * s16, start_beat=t0 + bt, duration_beats=0.22, velocity=max(92, vel - 8)))
 
         elif rel in (4, 5):
             # 16th-Note Triplet Pinwheel Patterns (風車型音型 — classic J boss chart!)
@@ -812,44 +801,44 @@ def build_all_parts(chords: list[Chord], tl: Timeline) -> dict[str, object]:
                 shift = (k // 6) * (2 if rel == 4 else 1)
                 p = pin_base + pinwheel[k % 6] + shift
                 vel = 126 if k % 6 == 0 else (112 if k % 3 == 0 else 96)
-                piano_strict.append(n(p, t0 + bt, 0.15, vel))
+                piano_strict.append(NoteEvent(pitch=p, start_beat=t0 + bt, duration_beats=0.15, velocity=vel))
                 if k % 3 == 0:
-                    piano_strict.append(n(root + 12, t0 + bt, 0.22, 114))
+                    piano_strict.append(NoteEvent(pitch=root + 12, start_beat=t0 + bt, duration_beats=0.22, velocity=114))
 
         else:
             # Bar 90: Hammering High-Register Octave Hits on C#7 -> F#m!
             oct_seq = ["C#6", "D6", "F6", "G#6", "F6", "G#6", "B6", "C#7"]
             for s8, p_str in enumerate(oct_seq):
                 p = note_to_midi(p_str)
-                piano_strict.append(n(p, t0 + s8 * 0.5, 0.45, 127))
-                piano_strict.append(n(p - 12, t0 + s8 * 0.5, 0.45, 124))
-                piano_strict.append(n(root, t0 + s8 * 0.5, 0.45, 122))
+                piano_strict.append(NoteEvent(pitch=p, start_beat=t0 + s8 * 0.5, duration_beats=0.45, velocity=127))
+                piano_strict.append(NoteEvent(pitch=p - 12, start_beat=t0 + s8 * 0.5, duration_beats=0.45, velocity=124))
+                piano_strict.append(NoteEvent(pitch=root, start_beat=t0 + s8 * 0.5, duration_beats=0.45, velocity=122))
 
         # Full-throttle Tutti Backing during Boss Cadenza
         for beat_i in range(4):
-            kick_notes.append(n(PAD_KICK_HC, t0 + beat_i, 0.30, 127))
-            kick_notes.append(n(PAD_KICK_HC, t0 + beat_i + 0.5, 0.22, 120))  # Relentless double-kick!
-            kit_notes.append(n(PAD_OHH, t0 + beat_i + 0.5, 0.35, 114))
-            kit_notes.append(n(PAD_RIDE, t0 + beat_i, 0.45, 96))
+            kick_notes.append(NoteEvent(pitch=PAD_KICK_HC, start_beat=t0 + beat_i, duration_beats=0.30, velocity=127))
+            kick_notes.append(NoteEvent(pitch=PAD_KICK_HC, start_beat=t0 + beat_i + 0.5, duration_beats=0.22, velocity=120))  # Relentless double-kick!
+            kit_notes.append(NoteEvent(pitch=PAD_OHH, start_beat=t0 + beat_i + 0.5, duration_beats=0.35, velocity=114))
+            kit_notes.append(NoteEvent(pitch=PAD_RIDE, start_beat=t0 + beat_i, duration_beats=0.45, velocity=96))
         for beat_sn in (1.0, 3.0):
-            kit_notes.append(n(PAD_SNARE_HI, t0 + beat_sn, 0.25, 127))
-            kit_notes.append(n(PAD_CLAP, t0 + beat_sn, 0.25, 124))
+            kit_notes.append(NoteEvent(pitch=PAD_SNARE_HI, start_beat=t0 + beat_sn, duration_beats=0.25, velocity=127))
+            kit_notes.append(NoteEvent(pitch=PAD_CLAP, start_beat=t0 + beat_sn, duration_beats=0.25, velocity=124))
         if rel == 6:
             # Final 32nd-note snare/tom barrage on Bar 90 beat 3.0..4.0
             for s32 in range(8):
-                kit_notes.append(n(PAD_SNARE_HI, t0 + 3.0 + s32 * 0.125, 0.10, 127))
+                kit_notes.append(NoteEvent(pitch=PAD_SNARE_HI, start_beat=t0 + 3.0 + s32 * 0.125, duration_beats=0.10, velocity=127))
 
-        sub_bass_notes.append(n(root, t0, 3.9, 126))
+        sub_bass_notes.append(NoteEvent(pitch=root, start_beat=t0, duration_beats=3.9, velocity=126))
         for s8 in range(8):
-            reese_bass_notes.append(n(root + 12, t0 + s8 * 0.5, 0.45, 122))
+            reese_bass_notes.append(NoteEvent(pitch=root + 12, start_beat=t0 + s8 * 0.5, duration_beats=0.45, velocity=122))
         for vp in v_hi:
-            strings_legato.append(n(vp + 12, t0, 3.9, 124))
-            choir_notes.append(n(vp + 12, t0, 3.9, 110))
-            supersaw_notes.append(n(vp + 12, t0, 3.9, 116))
-        brass_sfz.append(n(root + 12, t0, 2.0, 126))
-        brass_sfz.append(n(v_mid[2], t0, 2.0, 124))
+            strings_legato.append(NoteEvent(pitch=vp + 12, start_beat=t0, duration_beats=3.9, velocity=124))
+            choir_notes.append(NoteEvent(pitch=vp + 12, start_beat=t0, duration_beats=3.9, velocity=110))
+            supersaw_notes.append(NoteEvent(pitch=vp + 12, start_beat=t0, duration_beats=3.9, velocity=116))
+        brass_sfz.append(NoteEvent(pitch=root + 12, start_beat=t0, duration_beats=2.0, velocity=126))
+        brass_sfz.append(NoteEvent(pitch=v_mid[2], start_beat=t0, duration_beats=2.0, velocity=124))
         if rel in (0, 4):
-            kit_notes.append(n(PAD_CRASH, t0, 2.5, 127))
+            kit_notes.append(NoteEvent(pitch=PAD_CRASH, start_beat=t0, duration_beats=2.5, velocity=127))
 
     # =========================================================================
     # 6C. FINAL OUTRO SLAM (Bar 91 Beat 1: F#m Low-Octave + Tutti + Sub Boom!)
@@ -857,18 +846,18 @@ def build_all_parts(chords: list[Chord], tl: Timeline) -> dict[str, object]:
     t_end = b(OUTRO_HIT_BAR, 0.0)
     # Massive F#m piano chord spanning 5 octaves with natural 2.5s string decay
     for p_str in ["F#1", "F#2", "C#3", "F#3", "A3", "C#4", "F#4", "A4", "C#5", "F#5", "F#6"]:
-        piano_strict.append(n(p_str, t_end, 4.5, 127))
-    orch_hits.append(n("F#3", t_end, 2.0, 127))
-    orch_hits.append(n("F#4", t_end, 2.0, 127))
-    brass_sfz.append(n("F#2", t_end, 2.2, 127))
-    brass_sfz.append(n("C#3", t_end, 2.2, 124))
-    brass_sfz.append(n("F#3", t_end, 2.2, 124))
-    strings_legato.append(n("F#5", t_end, 2.8, 125))
-    strings_legato.append(n("F#6", t_end, 2.8, 127))
-    tubular_bells.append(n("F#5", t_end, 3.5, 127))
-    timpani_notes.append(n("F#2", t_end, 2.5, 127))
-    kick_notes.append(n(PAD_KICK_HC, t_end, 0.35, 127))
-    kit_notes.append(n(PAD_CRASH, t_end, 4.0, 127))
+        piano_strict.append(NoteEvent(pitch=p_str, start_beat=t_end, duration_beats=4.5, velocity=127))
+    orch_hits.append(NoteEvent(pitch="F#3", start_beat=t_end, duration_beats=2.0, velocity=127))
+    orch_hits.append(NoteEvent(pitch="F#4", start_beat=t_end, duration_beats=2.0, velocity=127))
+    brass_sfz.append(NoteEvent(pitch="F#2", start_beat=t_end, duration_beats=2.2, velocity=127))
+    brass_sfz.append(NoteEvent(pitch="C#3", start_beat=t_end, duration_beats=2.2, velocity=124))
+    brass_sfz.append(NoteEvent(pitch="F#3", start_beat=t_end, duration_beats=2.2, velocity=124))
+    strings_legato.append(NoteEvent(pitch="F#5", start_beat=t_end, duration_beats=2.8, velocity=125))
+    strings_legato.append(NoteEvent(pitch="F#6", start_beat=t_end, duration_beats=2.8, velocity=127))
+    tubular_bells.append(NoteEvent(pitch="F#5", start_beat=t_end, duration_beats=3.5, velocity=127))
+    timpani_notes.append(NoteEvent(pitch="F#2", start_beat=t_end, duration_beats=2.5, velocity=127))
+    kick_notes.append(NoteEvent(pitch=PAD_KICK_HC, start_beat=t_end, duration_beats=0.35, velocity=127))
+    kit_notes.append(NoteEvent(pitch=PAD_CRASH, start_beat=t_end, duration_beats=4.0, velocity=127))
 
     return {
         "piano_strict": piano_strict,

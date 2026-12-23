@@ -69,7 +69,7 @@ def test_fetch_assets_sfz_dry_run_json_is_offline_and_decoupled(
     assert item["min_bytes"] == SFZ_BANK_REGISTRY["sso"].min_bytes
     assert item["estimated_download_bytes"] == SFZ_BANK_REGISTRY["sso"].min_bytes
     assert item["size_estimate_kind"] == "min_bytes_lower_bound"
-    assert item["sha256_pinned"] is False
+    assert item["sha256_pinned"] is True
 
 
 def test_fetch_assets_dry_run_text_labels_min_bytes_lower_bound_and_expected_sizes(
@@ -95,6 +95,7 @@ def test_fetch_assets_dry_run_text_labels_min_bytes_lower_bound_and_expected_siz
         url=SFZ_BANK_REGISTRY["sso"].url,
         license=SFZ_BANK_REGISTRY["sso"].license,
         version=SFZ_BANK_REGISTRY["sso"].version,
+        sha256=SFZ_BANK_REGISTRY["sso"].sha256,
         min_bytes=5_000_000,
         expected_download_bytes=120_000_000,
         expected_unpacked_bytes=240_000_000,
@@ -303,7 +304,7 @@ def test_list_soundbanks_includes_size_and_sha256_pin_fields_and_preserves_exist
     assert banks["sf2:generaluser-gs"]["min_bytes"] == SOUNDFONT_REGISTRY["generaluser-gs"].min_bytes
     assert banks["sf2:generaluser-gs"]["cached"] is False
     assert banks["sf2:generaluser-gs"]["cached_bytes"] == 0
-    assert banks["sfz:sso"]["sha256_pinned"] is False
+    assert banks["sfz:sso"]["sha256_pinned"] is True
     assert banks["ir:openair-york-minster"]["min_bytes"] == IR_REGISTRY["openair-york-minster"].min_bytes
 
     # Populate a cached SFZ bank and verify cached_bytes & plan_assets reflect it
@@ -313,7 +314,7 @@ def test_list_soundbanks_includes_size_and_sha256_pin_fields_and_preserves_exist
     sfz_file.write_text("<region> sample=v.wav\n", encoding="utf-8")
     manifest_file = sso_dir / BANK_MANIFEST_FILENAME
     manifest_file.write_text(
-        json.dumps({"name": "sso", "version": SFZ_BANK_REGISTRY["sso"].version, "sha256": "abc"}),
+        json.dumps({"name": "sso", "version": SFZ_BANK_REGISTRY["sso"].version, "sha256": SFZ_BANK_REGISTRY["sso"].sha256}),
         encoding="utf-8",
     )
     expected_bytes = sfz_file.stat().st_size + manifest_file.stat().st_size

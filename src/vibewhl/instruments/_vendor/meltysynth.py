@@ -13,38 +13,96 @@ def create_buffer(length: int) -> MutableSequence[float]:
     return array("d", itertools.repeat(0, length))
 
 
+def _get_stream_length(reader: BufferedIOBase) -> Optional[int]:
+    if not reader.seekable():
+        return None
+    try:
+        pos = reader.tell()
+        reader.seek(0, io.SEEK_END)
+        length = reader.tell()
+        reader.seek(pos, io.SEEK_SET)
+        return length
+    except (OSError, io.UnsupportedOperation):
+        return None
+
+
 class _BinaryReaderEx:
     @staticmethod
+    def _read_exact(reader: BufferedIOBase, n: int) -> bytes:
+        if n < 0:
+            raise ValueError(f"Negative read length: {n}.")
+        if n == 0:
+            return b""
+        data = reader.read(n)
+        if data is None or len(data) != n:
+            got = 0 if data is None else len(data)
+            raise EOFError(
+                f"Unexpected EOF: expected {n} bytes, got {got} bytes."
+            )
+        return data
+
+    @staticmethod
+    def skip(reader: BufferedIOBase, n: int) -> None:
+        if n < 0:
+            raise ValueError(f"Negative skip length: {n}.")
+        if n == 0:
+            return
+        if reader.seekable():
+            reader.seek(n, io.SEEK_CUR)
+            return
+        remaining = n
+        while remaining > 0:
+            chunk = min(remaining, 65536)
+            _BinaryReaderEx._read_exact(reader, chunk)
+            remaining -= chunk
+
+    @staticmethod
     def read_int32(reader: BufferedIOBase) -> int:
-        return int.from_bytes(reader.read(4), byteorder="little", signed=True)
+        return int.from_bytes(
+            _BinaryReaderEx._read_exact(reader, 4), byteorder="little", signed=True
+        )
 
     @staticmethod
     def read_uint32(reader: BufferedIOBase) -> int:
-        return int.from_bytes(reader.read(4), byteorder="little", signed=False)
+        return int.from_bytes(
+            _BinaryReaderEx._read_exact(reader, 4), byteorder="little", signed=False
+        )
 
     @staticmethod
     def read_int16(reader: BufferedIOBase) -> int:
-        return int.from_bytes(reader.read(2), byteorder="little", signed=True)
+        return int.from_bytes(
+            _BinaryReaderEx._read_exact(reader, 2), byteorder="little", signed=True
+        )
 
     @staticmethod
     def read_uint16(reader: BufferedIOBase) -> int:
-        return int.from_bytes(reader.read(2), byteorder="little", signed=False)
+        return int.from_bytes(
+            _BinaryReaderEx._read_exact(reader, 2), byteorder="little", signed=False
+        )
 
     @staticmethod
     def read_int8(reader: BufferedIOBase) -> int:
-        return int.from_bytes(reader.read(1), byteorder="little", signed=True)
+        return int.from_bytes(
+            _BinaryReaderEx._read_exact(reader, 1), byteorder="little", signed=True
+        )
 
     @staticmethod
     def read_uint8(reader: BufferedIOBase) -> int:
-        return int.from_bytes(reader.read(1), byteorder="little", signed=False)
+        return int.from_bytes(
+            _BinaryReaderEx._read_exact(reader, 1), byteorder="little", signed=False
+        )
 
     @staticmethod
     def read_int32_big_endian(reader: BufferedIOBase) -> int:
-        return int.from_bytes(reader.read(4), byteorder="big", signed=True)
+        return int.from_bytes(
+            _BinaryReaderEx._read_exact(reader, 4), byteorder="big", signed=True
+        )
 
     @staticmethod
     def read_int16_big_endian(reader: BufferedIOBase) -> int:
-        return int.from_bytes(reader.read(2), byteorder="big", signed=True)
+        return int.from_bytes(
+            _BinaryReaderEx._read_exact(reader, 2), byteorder="big", signed=True
+        )
 
     @staticmethod
     def read_int_variable_length(reader: BufferedIOBase) -> int:
@@ -66,7 +124,7 @@ class _BinaryReaderEx:
 
     @staticmethod
     def read_four_cc(reader: BufferedIOBase) -> str:
-        data = bytearray(reader.read(4))
+        data = bytearray(_BinaryReaderEx._read_exact(reader, 4))
 
         for i, value in enumerate(data):
             if not (32 <= value and value <= 126):
@@ -76,7 +134,7 @@ class _BinaryReaderEx:
 
     @staticmethod
     def read_fixed_length_string(reader: BufferedIOBase, length: int) -> str:
-        data = reader.read(length)
+        data = _BinaryReaderEx._read_exact(reader, length)
 
         actualLength = 0
         for value in data:
@@ -90,11 +148,71 @@ class _BinaryReaderEx:
     def read_int16_array_as_float_array(
         reader: BufferedIOBase, size: int
     ) -> Sequence[float]:
-        count = int(size / 2)
+        if size < 0 or (size % 2) != 0:
+            raise ValueError(f"Invalid sample data chunk size: {size}.")
+        count = size // 2
         data = array("h")
         data.fromfile(reader, count)
 
         return array("f", map(lambda x: x / 32768.0, data))
+
+
+def _read_list_header(
+    reader: BufferedIOBase,
+    expected_type: str,
+    max_end: Optional[int],
+) -> tuple[int, Optional[int], int]:
+    chunk_id = _BinaryReaderEx.read_four_cc(reader)
+    if chunk_id != "LIST":
+        raise Exception("The LIST chunk was not found.")
+
+    list_size = _BinaryReaderEx.read_uint32(reader)
+    if list_size < 4:
+        raise ValueError(f"The LIST chunk size ({list_size}) is too small.")
+
+    list_end: Optional[int] = None
+    if max_end is not None:
+        list_end = reader.tell() + list_size
+        if list_end > max_end:
+            raise ValueError(
+                f"The LIST chunk size ({list_size}) exceeds stream bounds."
+            )
+
+    list_type = _BinaryReaderEx.read_four_cc(reader)
+    if list_type != expected_type:
+        raise Exception(
+            "The type of the LIST chunk must be '"
+            + expected_type
+            + "', but was '"
+            + list_type
+            + "'."
+        )
+
+    return list_size - 4, list_end, list_size
+
+
+def _read_subchunk_header(
+    reader: BufferedIOBase,
+    remaining: int,
+    list_end: Optional[int],
+    list_name: str,
+) -> tuple[str, int, int]:
+    if remaining < 8:
+        raise ValueError(
+            f"Truncated sub-chunk header in '{list_name}' LIST ({remaining} bytes remaining)."
+        )
+    sub_id = _BinaryReaderEx.read_four_cc(reader)
+    size = _BinaryReaderEx.read_uint32(reader)
+    remaining -= 8
+    if size < 0 or size > remaining:
+        raise ValueError(
+            f"Sub-chunk '{sub_id}' size ({size}) exceeds remaining '{list_name}' LIST bounds ({remaining})."
+        )
+    if list_end is not None and reader.tell() + size > list_end:
+        raise ValueError(
+            f"Sub-chunk '{sub_id}' size ({size}) exceeds '{list_name}' LIST end ({list_end})."
+        )
+    return sub_id, size, remaining
 
 
 class _SoundFontMath:
@@ -198,28 +316,25 @@ class SoundFontInfo:
     _comments: str = ""
     _tools: str = ""
 
-    def __init__(self, reader: BufferedIOBase) -> None:
-        chunk_id = _BinaryReaderEx.read_four_cc(reader)
-        if chunk_id != "LIST":
-            raise Exception("The LIST chunk was not found.")
+    def __init__(
+        self, reader: BufferedIOBase, max_end: Optional[int] = None
+    ) -> None:
+        if max_end is None:
+            max_end = _get_stream_length(reader)
 
-        end = _BinaryReaderEx.read_uint32(reader)
-        end += reader.tell()
+        remaining, list_end, list_size = _read_list_header(reader, "INFO", max_end)
 
-        list_type = _BinaryReaderEx.read_four_cc(reader)
-        if list_type != "INFO":
-            raise Exception(
-                "The type of the LIST chunk must be 'INFO', but was '"
-                + list_type
-                + "'."
+        while remaining > 0:
+            id, size, remaining = _read_subchunk_header(
+                reader, remaining, list_end, "INFO"
             )
-
-        while reader.tell() < end:
-            id = _BinaryReaderEx.read_four_cc(reader)
-            size = _BinaryReaderEx.read_uint32(reader)
 
             match id:
                 case "ifil":
+                    if size != 4:
+                        raise ValueError(
+                            f"The 'ifil' sub-chunk size must be 4, but was {size}."
+                        )
                     self._version = SoundFontVersion(
                         _BinaryReaderEx.read_uint16(reader),
                         _BinaryReaderEx.read_uint16(reader),
@@ -241,6 +356,10 @@ class SoundFontInfo:
                     )
 
                 case "iver":
+                    if size != 4:
+                        raise ValueError(
+                            f"The 'iver' sub-chunk size must be 4, but was {size}."
+                        )
                     self._rom_version = SoundFontVersion(
                         _BinaryReaderEx.read_uint16(reader),
                         _BinaryReaderEx.read_uint16(reader),
@@ -278,6 +397,14 @@ class SoundFontInfo:
                     raise Exception(
                         "The INFO list contains an unknown ID '" + id + "'."
                     )
+
+            remaining -= size
+            if (size % 2) == 1 and remaining > 0:
+                _BinaryReaderEx._read_exact(reader, 1)
+                remaining -= 1
+
+        if (list_size % 2) == 1 and max_end is not None and reader.tell() < max_end:
+            _BinaryReaderEx._read_exact(reader, 1)
 
     @property
     def version(self) -> SoundFontVersion:
@@ -328,28 +455,21 @@ class _SoundFontSampleData:
     _bits_per_sample: int
     _samples: Sequence[float]
 
-    def __init__(self, reader: BufferedIOBase) -> None:
-        chunk_id = _BinaryReaderEx.read_four_cc(reader)
-        if chunk_id != "LIST":
-            raise Exception("The LIST chunk was not found.")
+    def __init__(
+        self, reader: BufferedIOBase, max_end: Optional[int] = None
+    ) -> None:
+        if max_end is None:
+            max_end = _get_stream_length(reader)
 
-        end = _BinaryReaderEx.read_uint32(reader)
-        end += reader.tell()
-
-        list_type = _BinaryReaderEx.read_four_cc(reader)
-        if list_type != "sdta":
-            raise Exception(
-                "The type of the LIST chunk must be 'sdta', but was '"
-                + list_type
-                + "'."
-            )
+        remaining, list_end, list_size = _read_list_header(reader, "sdta", max_end)
 
         bits_per_sample: int = 0
         samples: Optional[Sequence[float]] = None
 
-        while reader.tell() < end:
-            id = _BinaryReaderEx.read_four_cc(reader)
-            size = _BinaryReaderEx.read_uint32(reader)
+        while remaining > 0:
+            id, size, remaining = _read_subchunk_header(
+                reader, remaining, list_end, "sdta"
+            )
 
             match id:
                 case "smpl":
@@ -359,12 +479,20 @@ class _SoundFontSampleData:
                     )
 
                 case "sm24":
-                    reader.seek(size, io.SEEK_CUR)
+                    _BinaryReaderEx.skip(reader, size)
 
                 case _:
                     raise Exception(
                         "The INFO list contains an unknown ID '" + id + "'."
                     )
+
+            remaining -= size
+            if (size % 2) == 1 and remaining > 0:
+                _BinaryReaderEx._read_exact(reader, 1)
+                remaining -= 1
+
+        if (list_size % 2) == 1 and max_end is not None and reader.tell() < max_end:
+            _BinaryReaderEx._read_exact(reader, 1)
 
         if samples is None:
             raise Exception("No valid sample data was found.")
@@ -455,10 +583,10 @@ class _Generator:
 
     @staticmethod
     def read_from_chunk(reader: BufferedIOBase, size: int) -> Sequence["_Generator"]:
-        if int(size % 4) != 0:
-            raise Exception("The generator list is invalid.")
+        if size < 4 or (size % 4) != 0:
+            raise ValueError("The generator list is invalid.")
 
-        count = int(size / 4) - 1
+        count = (size // 4) - 1
         generators = list[_Generator]()
 
         for _ in range(count):
@@ -481,10 +609,10 @@ class _Generator:
 class _Modulator:
     @staticmethod
     def discard_data(reader: BufferedIOBase, size: int) -> None:
-        if int(size % 10) != 0:
-            raise Exception("The modulator list is invalid.")
+        if size < 0 or (size % 10) != 0:
+            raise ValueError("The modulator list is invalid.")
 
-        reader.seek(size, io.SEEK_CUR)
+        _BinaryReaderEx.skip(reader, size)
 
 
 class _SampleType(IntEnum):
@@ -525,10 +653,10 @@ class SampleHeader:
 
     @staticmethod
     def _read_from_chunk(reader: BufferedIOBase, size: int) -> Sequence["SampleHeader"]:
-        if int(size % 46) != 0:
-            raise Exception("The sample header list is invalid.")
+        if size < 46 or (size % 46) != 0:
+            raise ValueError("The sample header list is invalid.")
 
-        count = int(size / 46) - 1
+        count = (size // 46) - 1
         headers = list[SampleHeader]()
 
         for _ in range(count):
@@ -584,10 +712,10 @@ class _ZoneInfo:
 
     @staticmethod
     def read_from_chunk(reader: BufferedIOBase, size: int) -> Sequence["_ZoneInfo"]:
-        if int(size % 4) != 0:
-            raise Exception("The zone list is invalid.")
+        if size < 4 or (size % 4) != 0:
+            raise ValueError("The zone list is invalid.")
 
-        count = int(size / 4)
+        count = size // 4
         zones = list[_ZoneInfo]()
 
         for i in range(count):
@@ -678,10 +806,10 @@ class _PresetInfo:
 
     @staticmethod
     def read_from_chunk(reader: BufferedIOBase, size: int) -> Sequence["_PresetInfo"]:
-        if int(size % 38) != 0:
-            raise Exception("The preset list is invalid.")
+        if size < 38 or (size % 38) != 0:
+            raise ValueError("The preset list is invalid.")
 
-        count = int(size / 38)
+        count = size // 38
         presets = list[_PresetInfo]()
 
         for i in range(count):
@@ -738,10 +866,10 @@ class _InstrumentInfo:
     def read_from_chunk(
         reader: BufferedIOBase, size: int
     ) -> Sequence["_InstrumentInfo"]:
-        if int(size % 22) != 0:
-            raise Exception("The instrument list is invalid.")
+        if size < 22 or (size % 22) != 0:
+            raise ValueError("The instrument list is invalid.")
 
-        count = int(size / 22)
+        count = size // 22
         instruments = list[_InstrumentInfo]()
 
         for i in range(count):
@@ -1519,21 +1647,13 @@ class _SoundFontParameters:
     _presets: Sequence[Preset]
     _instruments: Sequence[Instrument]
 
-    def __init__(self, reader: BufferedIOBase) -> None:
-        chunk_id = _BinaryReaderEx.read_four_cc(reader)
-        if chunk_id != "LIST":
-            raise Exception("The LIST chunk was not found.")
+    def __init__(
+        self, reader: BufferedIOBase, max_end: Optional[int] = None
+    ) -> None:
+        if max_end is None:
+            max_end = _get_stream_length(reader)
 
-        end = _BinaryReaderEx.read_int32(reader)
-        end += reader.tell()
-
-        list_type = _BinaryReaderEx.read_four_cc(reader)
-        if list_type != "pdta":
-            raise Exception(
-                "The type of the LIST chunk must be 'pdta', but was '"
-                + list_type
-                + "'."
-            )
+        remaining, list_end, list_size = _read_list_header(reader, "pdta", max_end)
 
         preset_infos: Optional[Sequence[_PresetInfo]] = None
         preset_bag: Optional[Sequence[_ZoneInfo]] = None
@@ -1543,9 +1663,10 @@ class _SoundFontParameters:
         instrument_generators: Optional[Sequence[_Generator]] = None
         sample_headers: Optional[Sequence[SampleHeader]] = None
 
-        while reader.tell() < end:
-            id = _BinaryReaderEx.read_four_cc(reader)
-            size = _BinaryReaderEx.read_uint32(reader)
+        while remaining > 0:
+            id, size, remaining = _read_subchunk_header(
+                reader, remaining, list_end, "pdta"
+            )
 
             match id:
                 case "phdr":
@@ -1579,6 +1700,14 @@ class _SoundFontParameters:
                     raise Exception(
                         "The INFO list contains an unknown ID '" + id + "'."
                     )
+
+            remaining -= size
+            if (size % 2) == 1 and remaining > 0:
+                _BinaryReaderEx._read_exact(reader, 1)
+                remaining -= 1
+
+        if (list_size % 2) == 1 and max_end is not None and reader.tell() < max_end:
+            _BinaryReaderEx._read_exact(reader, 1)
 
         if preset_infos is None:
             raise Exception("The PHDR sub-chunk was not found.")
@@ -1633,11 +1762,24 @@ class SoundFont:
     _instruments: Sequence[Instrument]
 
     def __init__(self, reader: BufferedIOBase) -> None:
+        stream_length = _get_stream_length(reader)
+
         chunk_id = _BinaryReaderEx.read_four_cc(reader)
         if chunk_id != "RIFF":
             raise Exception("The RIFF chunk was not found.")
 
-        _BinaryReaderEx.read_uint32(reader)
+        riff_size = _BinaryReaderEx.read_uint32(reader)
+        if riff_size < 4:
+            raise ValueError(f"The RIFF chunk size ({riff_size}) is too small.")
+
+        max_end: Optional[int] = None
+        if stream_length is not None:
+            riff_end = reader.tell() + riff_size
+            if riff_end > stream_length:
+                raise ValueError(
+                    f"The RIFF chunk size ({riff_size}) exceeds stream length ({stream_length})."
+                )
+            max_end = riff_end
 
         form_type = _BinaryReaderEx.read_four_cc(reader)
         if form_type != "sfbk":
@@ -1647,13 +1789,13 @@ class SoundFont:
                 + "'."
             )
 
-        self._info = SoundFontInfo(reader)
+        self._info = SoundFontInfo(reader, max_end=max_end)
 
-        sample_data = _SoundFontSampleData(reader)
+        sample_data = _SoundFontSampleData(reader, max_end=max_end)
         self._bits_per_sample = sample_data.bits_per_sample
         self._wave_data = sample_data.samples
 
-        parameters = _SoundFontParameters(reader)
+        parameters = _SoundFontParameters(reader, max_end=max_end)
         self._sample_headers = parameters.sample_headers
         self._presets = parameters.presets
         self._instruments = parameters.instruments

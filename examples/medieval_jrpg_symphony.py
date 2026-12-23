@@ -41,11 +41,6 @@ BARS = 29.0  # 28 bars of music + 1 bar natural concert-hall decay tail (~60s to
 OUT_DIR = Path("outputs/medieval_jrpg_symphony")
 
 
-def _n(pitch: str | int, beat: float, dur: float, vel: int = 80) -> NoteEvent:
-    midi = note_to_midi(pitch) if isinstance(pitch, str) else int(pitch)
-    return NoteEvent(pitch=midi, start_beat=beat, duration_beats=dur, velocity=vel)
-
-
 def main() -> None:
     # Real orchestral rubato tempo map (~60s total across 112 beats):
     # Pastoral opening -> brisk heroic march -> noble bridge breath -> triumphant D Major tutti -> majestic ritardando
@@ -143,7 +138,7 @@ def main() -> None:
         ("A3", 12.0, 0.45, 46), ("F4", 12.5, 0.45, 42), ("A4", 13.0, 1.5, 48),
     ]
     for p, b, d, v in harpsi_intro:
-        harpsichord_notes.append(_n(p, b, d, v))
+        harpsichord_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     # Solo Oboe: plaintive medieval Dorian call (Bars 1-4)
     oboe_intro = [
@@ -153,7 +148,7 @@ def main() -> None:
         ("A4", 12.0, 2.5, 58),
     ]
     for p, b, d, v in oboe_intro:
-        oboe_notes.append(_n(p, b, d, v))
+        oboe_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     # Flute Solo echoes Oboe softly on bars 3-4
     flute_intro = [
@@ -161,16 +156,16 @@ def main() -> None:
         ("E5", 12.0, 1.5, 56), ("D5", 13.5, 1.0, 52),
     ]
     for p, b, d, v in flute_intro:
-        flute_notes.append(_n(p, b, d, v))
+        flute_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     # Warm Celli D3 drone in Intro (soft pp foundation)
     for bar in range(4):
-        celli_sus_notes.append(_n("D3", bar * 4.0, 3.9, 44 + bar * 4))
-        basses_notes.append(_n("D2", bar * 4.0, 3.9, 40 + bar * 4))
+        celli_sus_notes.append(NoteEvent(pitch="D3", start_beat=bar * 4.0, duration_beats=3.9, velocity=44 + bar * 4))
+        basses_notes.append(NoteEvent(pitch="D2", start_beat=bar * 4.0, duration_beats=3.9, velocity=40 + bar * 4))
 
     # Noble Horn pickup into the March (Bar 4 beat 3-4)
     horns_notes.extend([
-        _n("A3", 14.5, 0.5, 76), _n("D4", 15.0, 0.5, 82), _n("E4", 15.5, 0.5, 86),
+        NoteEvent(pitch="A3", start_beat=14.5, duration_beats=0.5, velocity=76), NoteEvent(pitch="D4", start_beat=15.0, duration_beats=0.5, velocity=82), NoteEvent(pitch="E4", start_beat=15.5, duration_beats=0.5, velocity=86),
     ])
 
     # --- B. THEME A (Bars 5-12, beats 16..48): The Hero's March (D Dorian) ---
@@ -194,8 +189,8 @@ def main() -> None:
         ("G5", 44.0, 1.5, 94), ("A5", 45.5, 1.5, 98),
     ]
     for p, b, d, v in theme_a_melody:
-        vln1_notes.append(_n(p, b, d, v))
-        flute_notes.append(_n(p, b, d, max(60, v - 8)))
+        vln1_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
+        flute_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=max(60, v - 8)))
 
     # 2nd Violins: lush 3rds/6ths counter-harmony under Theme A
     theme_a_vln2 = [
@@ -209,7 +204,7 @@ def main() -> None:
         ("E5", 44.0, 3.0, 84),
     ]
     for p, b, d, v in theme_a_vln2:
-        vln2_notes.append(_n(p, b, d, v))
+        vln2_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     # Bassoon Solo: cheeky/noble medieval contrapuntal bassoon answers in Theme A
     bassoon_a = [
@@ -219,7 +214,7 @@ def main() -> None:
         ("G3", 46.0, 0.5, 82), ("F3", 46.5, 0.5, 84), ("E3", 47.0, 1.0, 86),
     ]
     for p, b, d, v in bassoon_a:
-        bassoon_notes.append(_n(p, b, d, v))
+        bassoon_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     # Driving Medieval March Staccato Strings (Violas & Celli) in Theme A (Bars 5-12)
     # Rhythmic pattern: Quarter, Eighth-Eighth, Quarter, Quarter (heroic march, NOT 16th spam!)
@@ -230,12 +225,12 @@ def main() -> None:
         voicing = string_mid_voicings[bar]
         march_hits = [(0.0, 0.45, 84), (1.0, 0.3, 72), (1.5, 0.3, 76), (2.0, 0.45, 82), (3.0, 0.4, 74)]
         for offset, dur, vel in march_hits:
-            celli_stacc_notes.append(_n(bass_p + 12 if bass_p < 38 else bass_p, b0 + offset, dur, vel))
-            viola_stacc_notes.append(_n(voicing[0], b0 + offset, dur, vel - 6))
-            viola_stacc_notes.append(_n(voicing[1], b0 + offset, dur, vel - 10))
+            celli_stacc_notes.append(NoteEvent(pitch=bass_p + 12 if bass_p < 38 else bass_p, start_beat=b0 + offset, duration_beats=dur, velocity=vel))
+            viola_stacc_notes.append(NoteEvent(pitch=voicing[0], start_beat=b0 + offset, duration_beats=dur, velocity=vel - 6))
+            viola_stacc_notes.append(NoteEvent(pitch=voicing[1], start_beat=b0 + offset, duration_beats=dur, velocity=vel - 10))
         # Warm sustained bass foundation underneath
-        basses_notes.append(_n(max(28, bass_p), b0, 3.8, 76))
-        celli_sus_notes.append(_n(bass_p + 12 if bass_p < 40 else bass_p, b0, 3.8, 70))
+        basses_notes.append(NoteEvent(pitch=max(28, bass_p), start_beat=b0, duration_beats=3.8, velocity=76))
+        celli_sus_notes.append(NoteEvent(pitch=bass_p + 12 if bass_p < 40 else bass_p, start_beat=b0, duration_beats=3.8, velocity=70))
 
     # Noble Horns counter-fanfare in Theme A
     horns_a = [
@@ -244,21 +239,21 @@ def main() -> None:
         ("E4", 44.0, 1.5, 90), ("D4", 45.5, 0.5, 86), ("E4", 46.0, 1.5, 92),
     ]
     for p, b, d, v in horns_a:
-        horns_notes.append(_n(p, b, d, v))
+        horns_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     # Medieval Snare March & Timpani in Theme A (Bars 5-12)
     for bar in range(4, 12):
         b0 = bar * 4.0
         # Snare on C#3: crisp military march cadence
         for off, vel in ((0.0, 74), (1.5, 62), (2.0, 76), (3.0, 68), (3.5, 64)):
-            perc_notes.append(_n("C#3", b0 + off, 0.25, vel))
+            perc_notes.append(NoteEvent(pitch="C#3", start_beat=b0 + off, duration_beats=0.25, velocity=vel))
         # Timpani on beat 1 (and beat 3 on cadence bars)
         root_midi = chords[bar].bass_note(octave=2)
         timp_midi = root_midi if 36 <= root_midi <= 48 else (root_midi + 12 if root_midi < 36 else root_midi - 12)
-        timpani_notes.append(_n(timp_midi, b0, 1.2, 82))
+        timpani_notes.append(NoteEvent(pitch=timp_midi, start_beat=b0, duration_beats=1.2, velocity=82))
         if bar in (7, 11):
-            timpani_notes.append(_n(timp_midi, b0 + 2.0, 0.8, 78))
-            timpani_notes.append(_n(timp_midi, b0 + 3.0, 0.8, 86))
+            timpani_notes.append(NoteEvent(pitch=timp_midi, start_beat=b0 + 2.0, duration_beats=0.8, velocity=78))
+            timpani_notes.append(NoteEvent(pitch=timp_midi, start_beat=b0 + 3.0, duration_beats=0.8, velocity=86))
 
     # --- C. THEME B (Bars 13-18, beats 48..72): Castle Courtyard & Royal Preparation ---
     # Oboe leads bars 13-14; 1st Violins soar bars 15-18
@@ -267,7 +262,7 @@ def main() -> None:
         ("G5", 52.0, 1.5, 86), ("F5", 53.5, 0.5, 82), ("E5", 54.0, 1.5, 82), ("C5", 55.5, 0.5, 78),
     ]
     for p, b, d, v in oboe_b:
-        oboe_notes.append(_n(p, b, d, v))
+        oboe_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     vln1_b = [
         # Soft sustain echo on bars 13-14, then soaring lead on bars 15-18
@@ -278,11 +273,11 @@ def main() -> None:
         ("A5", 68.0, 2.0, 104), ("G5", 70.0, 1.0, 100), ("A5", 71.0, 1.0, 106),
     ]
     for p, b, d, v in vln1_b:
-        vln1_notes.append(_n(p, b, d, v))
+        vln1_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     # Flute doubles Violins on bars 15-18 for bright lift
     for p, b, d, v in vln1_b[2:]:
-        flute_notes.append(_n(p, b, d, max(65, v - 8)))
+        flute_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=max(65, v - 8)))
 
     # Strings & Harpsichord & Harp accompaniment in Theme B (Bars 13-18)
     for bar in range(12, 18):
@@ -291,11 +286,11 @@ def main() -> None:
         bass_p = ch.bass_note(octave=2)
         voicing = string_mid_voicings[bar]
         vel = 76 + (bar - 12) * 4
-        basses_notes.append(_n(max(28, bass_p), b0, 3.9, vel))
-        celli_sus_notes.append(_n(bass_p + 12 if bass_p < 40 else bass_p, b0, 3.9, vel))
+        basses_notes.append(NoteEvent(pitch=max(28, bass_p), start_beat=b0, duration_beats=3.9, velocity=vel))
+        celli_sus_notes.append(NoteEvent(pitch=bass_p + 12 if bass_p < 40 else bass_p, start_beat=b0, duration_beats=3.9, velocity=vel))
         for vp in voicing[:2]:
-            viola_sus_notes.append(_n(vp, b0, 3.9, vel - 6))
-        vln2_notes.append(_n(voicing[2] + 12 if voicing[2] < 60 else voicing[2], b0, 3.9, vel - 4))
+            viola_sus_notes.append(NoteEvent(pitch=vp, start_beat=b0, duration_beats=3.9, velocity=vel - 6))
+        vln2_notes.append(NoteEvent(pitch=voicing[2] + 12 if voicing[2] < 60 else voicing[2], start_beat=b0, duration_beats=3.9, velocity=vel - 4))
         # Harp sweeping arpeggio on bars 13, 15, 17, 18
         if bar in (12, 14, 16, 17):
             arp_p = [ch.bass_note(octave=3), *ch.voicing(octave=4, spread=True)]
@@ -304,9 +299,9 @@ def main() -> None:
         if bar < 16:
             hc_p = ch.voicing(octave=4)
             harpsichord_notes.extend([
-                _n(hc_p[0], b0, 0.5, 64), _n(hc_p[1], b0 + 0.5, 0.5, 60),
-                _n(hc_p[2], b0 + 1.0, 0.9, 66), _n(hc_p[1], b0 + 2.0, 0.9, 62),
-                _n(hc_p[0], b0 + 3.0, 0.9, 60),
+                NoteEvent(pitch=hc_p[0], start_beat=b0, duration_beats=0.5, velocity=64), NoteEvent(pitch=hc_p[1], start_beat=b0 + 0.5, duration_beats=0.5, velocity=60),
+                NoteEvent(pitch=hc_p[2], start_beat=b0 + 1.0, duration_beats=0.9, velocity=66), NoteEvent(pitch=hc_p[1], start_beat=b0 + 2.0, duration_beats=0.9, velocity=62),
+                NoteEvent(pitch=hc_p[0], start_beat=b0 + 3.0, duration_beats=0.9, velocity=60),
             ])
 
     # Brass swell & dramatic preparation into the D Major key change (Bars 15-18)
@@ -314,17 +309,17 @@ def main() -> None:
         b0 = bar * 4.0
         bv = brass_voicings[bar]
         vel = 80 + (bar - 14) * 7
-        horns_notes.append(_n(bv[1], b0, 3.8, vel))
-        horns_notes.append(_n(bv[2], b0, 3.8, vel - 4))
+        horns_notes.append(NoteEvent(pitch=bv[1], start_beat=b0, duration_beats=3.8, velocity=vel))
+        horns_notes.append(NoteEvent(pitch=bv[2], start_beat=b0, duration_beats=3.8, velocity=vel - 4))
         if bar >= 16:
-            trombones_notes.append(_n(bv[0], b0, 3.8, vel))
-            trombones_notes.append(_n(bv[1], b0, 3.8, vel - 4))
+            trombones_notes.append(NoteEvent(pitch=bv[0], start_beat=b0, duration_beats=3.8, velocity=vel))
+            trombones_notes.append(NoteEvent(pitch=bv[1], start_beat=b0, duration_beats=3.8, velocity=vel - 4))
 
     # Bar 18 (beats 68-72): Snare roll + Cymbal swell + Timpani crescendo into Grand Climax!
-    perc_notes.append(_n("D3", 68.0, 3.8, 92))       # Snare roll
-    cymbals_notes.append(_n("D3", 68.0, 3.8, 88))    # Cymbal roll mf
+    perc_notes.append(NoteEvent(pitch="D3", start_beat=68.0, duration_beats=3.8, velocity=92))       # Snare roll
+    cymbals_notes.append(NoteEvent(pitch="D3", start_beat=68.0, duration_beats=3.8, velocity=88))    # Cymbal roll mf
     for off, vel in ((68.0, 78), (69.0, 84), (70.0, 92), (71.0, 100), (71.5, 106)):
-        timpani_notes.append(_n("A2", off, 0.6, vel))
+        timpani_notes.append(NoteEvent(pitch="A2", start_beat=off, duration_beats=0.6, velocity=vel))
 
     # --- D. GRAND CLIMAX (Bars 19-26, beats 72..104): Theme A Reborn in Radiant D Major! ---
     # Triumphant major-mode soaring melody (1st Violins + Flute + Glockenspiel sparkle)
@@ -347,15 +342,15 @@ def main() -> None:
         ("D6", 100.0, 1.5, 118), ("C#6", 101.5, 1.0, 112), ("B5", 102.5, 1.5, 114),
     ]
     for p, b, d, v in climax_melody:
-        vln1_notes.append(_n(p, b, d, v))
-        flute_notes.append(_n(p, b, d, max(78, v - 6)))
+        vln1_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
+        flute_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=max(78, v - 6)))
     # Glockenspiel sparkling accents on key melodic peaks
     for p, b, d, v in (
         ("F#5", 72.0, 1.5, 86), ("A5", 79.5, 1.0, 86), ("B5", 80.0, 1.5, 90),
         ("G5", 88.0, 1.5, 90), ("B5", 90.0, 1.5, 94), ("D6", 92.0, 1.5, 96),
         ("D6", 100.0, 1.5, 98),
     ):
-        glock_notes.append(_n(p, b, d, v))
+        glock_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     # Full String Choir + Staccato Drive + Brass Fanfare + Mixed Chorus in Grand Climax (Bars 19-26)
     for bar in range(18, 26):
@@ -367,24 +362,24 @@ def main() -> None:
         cv = choir_voicings[bar]
 
         # Lush sustained strings
-        basses_notes.append(_n(max(28, bass_p), b0, 3.9, 98))
-        celli_sus_notes.append(_n(bass_p + 12 if bass_p < 40 else bass_p, b0, 3.9, 96))
+        basses_notes.append(NoteEvent(pitch=max(28, bass_p), start_beat=b0, duration_beats=3.9, velocity=98))
+        celli_sus_notes.append(NoteEvent(pitch=bass_p + 12 if bass_p < 40 else bass_p, start_beat=b0, duration_beats=3.9, velocity=96))
         for vp in sv[:2]:
-            viola_sus_notes.append(_n(vp, b0, 3.9, 92))
-        vln2_notes.append(_n(sv[2] + 12 if sv[2] < 60 else sv[2], b0, 3.9, 94))
+            viola_sus_notes.append(NoteEvent(pitch=vp, start_beat=b0, duration_beats=3.9, velocity=92))
+        vln2_notes.append(NoteEvent(pitch=sv[2] + 12 if sv[2] < 60 else sv[2], start_beat=b0, duration_beats=3.9, velocity=94))
 
         # Energetic staccato inner pulse in Violas & Celli
         for off, dur, vel in ((0.0, 0.4, 92), (1.0, 0.3, 82), (1.5, 0.3, 86), (2.0, 0.4, 90), (3.0, 0.35, 84)):
-            celli_stacc_notes.append(_n(bass_p + 12 if bass_p < 38 else bass_p, b0 + off, dur, vel))
-            viola_stacc_notes.append(_n(sv[0], b0 + off, dur, vel - 6))
+            celli_stacc_notes.append(NoteEvent(pitch=bass_p + 12 if bass_p < 38 else bass_p, start_beat=b0 + off, duration_beats=dur, velocity=vel))
+            viola_stacc_notes.append(NoteEvent(pitch=sv[0], start_beat=b0 + off, duration_beats=dur, velocity=vel - 6))
 
         # Majestic Trombones foundation
-        trombones_notes.append(_n(bv[0], b0, 3.8, 94))
-        trombones_notes.append(_n(bv[1], b0, 3.8, 90))
+        trombones_notes.append(NoteEvent(pitch=bv[0], start_beat=b0, duration_beats=3.8, velocity=94))
+        trombones_notes.append(NoteEvent(pitch=bv[1], start_beat=b0, duration_beats=3.8, velocity=90))
 
         # Ethereal Mixed Chorus halo
         for cp in cv:
-            chorus_notes.append(_n(cp, b0, 3.9, 96))
+            chorus_notes.append(NoteEvent(pitch=cp, start_beat=b0, duration_beats=3.9, velocity=96))
 
         # Concert Harp shimmering sweeps every 2 bars
         if bar in (18, 20, 22, 24):
@@ -393,16 +388,16 @@ def main() -> None:
 
         # Full Orchestral Percussion: Snare march + Concert Bass Drum + Timpani
         for off, vel in ((0.0, 86), (1.5, 74), (2.0, 88), (3.0, 78), (3.5, 76)):
-            perc_notes.append(_n("C#3", b0 + off, 0.25, vel))
+            perc_notes.append(NoteEvent(pitch="C#3", start_beat=b0 + off, duration_beats=0.25, velocity=vel))
         if bar in (18, 20, 22, 24):
-            perc_notes.append(_n("C3", b0, 1.5, 96))  # Concert Bass Drum
+            perc_notes.append(NoteEvent(pitch="C3", start_beat=b0, duration_beats=1.5, velocity=96))  # Concert Bass Drum
         timp_midi = bass_p if 36 <= bass_p <= 48 else (bass_p + 12 if bass_p < 36 else bass_p - 12)
-        timpani_notes.append(_n(timp_midi, b0, 1.2, 98))
-        timpani_notes.append(_n(timp_midi, b0 + 2.0, 1.0, 90))
+        timpani_notes.append(NoteEvent(pitch=timp_midi, start_beat=b0, duration_beats=1.2, velocity=98))
+        timpani_notes.append(NoteEvent(pitch=timp_midi, start_beat=b0 + 2.0, duration_beats=1.0, velocity=90))
 
     # Piatti Cymbal Crashes on Climax arrival (Bar 19) and Octave Lift (Bar 23)
-    cymbals_notes.append(_n("G3", 72.0, 3.5, 98))
-    cymbals_notes.append(_n("G3", 88.0, 3.5, 102))
+    cymbals_notes.append(NoteEvent(pitch="G3", start_beat=72.0, duration_beats=3.5, velocity=98))
+    cymbals_notes.append(NoteEvent(pitch="G3", start_beat=88.0, duration_beats=3.5, velocity=102))
 
     # Heroic Horns & Trumpets Royal Fanfare Counter-Melody (Bars 19-26)
     horns_climax = [
@@ -416,7 +411,7 @@ def main() -> None:
         ("A4", 100.0, 3.5, 108),
     ]
     for p, b, d, v in horns_climax:
-        horns_notes.append(_n(p, b, d, v))
+        horns_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     trumpets_climax = [
         # Regal fanfare punctuation (spacious, never cluttered!)
@@ -427,50 +422,50 @@ def main() -> None:
         ("B5", 98.0, 1.5, 108), ("A5", 100.0, 3.5, 112),
     ]
     for p, b, d, v in trumpets_climax:
-        trumpets_notes.append(_n(p, b, d, v))
+        trumpets_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     # --- E. ROYAL FANFARE CODA (Bars 27-28, beats 104..112): Grand Cadence ---
     # Bar 27 (A7): heroic triplet/fanfare cadence -> Bar 28 (Dadd9): triumphant sustained chord!
-    vln1_notes.extend([_n("C#6", 104.0, 2.0, 114), _n("E6", 106.0, 2.0, 116), _n("D6", 108.0, 3.9, 118)])
-    vln2_notes.extend([_n("A5", 104.0, 2.0, 104), _n("G5", 106.0, 2.0, 106), _n("F#5", 108.0, 3.9, 110)])
-    flute_notes.extend([_n("C#6", 104.0, 2.0, 104), _n("E6", 106.0, 2.0, 108), _n("D6", 108.0, 3.9, 110)])
-    glock_notes.extend([_n("A5", 104.0, 1.5, 92), _n("D6", 108.0, 3.5, 102)])
+    vln1_notes.extend([NoteEvent(pitch="C#6", start_beat=104.0, duration_beats=2.0, velocity=114), NoteEvent(pitch="E6", start_beat=106.0, duration_beats=2.0, velocity=116), NoteEvent(pitch="D6", start_beat=108.0, duration_beats=3.9, velocity=118)])
+    vln2_notes.extend([NoteEvent(pitch="A5", start_beat=104.0, duration_beats=2.0, velocity=104), NoteEvent(pitch="G5", start_beat=106.0, duration_beats=2.0, velocity=106), NoteEvent(pitch="F#5", start_beat=108.0, duration_beats=3.9, velocity=110)])
+    flute_notes.extend([NoteEvent(pitch="C#6", start_beat=104.0, duration_beats=2.0, velocity=104), NoteEvent(pitch="E6", start_beat=106.0, duration_beats=2.0, velocity=108), NoteEvent(pitch="D6", start_beat=108.0, duration_beats=3.9, velocity=110)])
+    glock_notes.extend([NoteEvent(pitch="A5", start_beat=104.0, duration_beats=1.5, velocity=92), NoteEvent(pitch="D6", start_beat=108.0, duration_beats=3.5, velocity=102)])
 
     # Coda Brass Royal Fanfare
     trumpets_notes.extend([
-        _n("A5", 104.0, 1.0, 108), _n("G5", 105.0, 0.5, 104), _n("A5", 105.5, 0.5, 108),
-        _n("B5", 106.0, 1.0, 110), _n("C#6", 107.0, 1.0, 114),
-        _n("D6", 108.0, 3.8, 116),
+        NoteEvent(pitch="A5", start_beat=104.0, duration_beats=1.0, velocity=108), NoteEvent(pitch="G5", start_beat=105.0, duration_beats=0.5, velocity=104), NoteEvent(pitch="A5", start_beat=105.5, duration_beats=0.5, velocity=108),
+        NoteEvent(pitch="B5", start_beat=106.0, duration_beats=1.0, velocity=110), NoteEvent(pitch="C#6", start_beat=107.0, duration_beats=1.0, velocity=114),
+        NoteEvent(pitch="D6", start_beat=108.0, duration_beats=3.8, velocity=116),
     ])
     horns_notes.extend([
-        _n("E4", 104.0, 2.0, 106), _n("A4", 106.0, 2.0, 110),
-        _n("A4", 108.0, 3.8, 112), _n("D4", 108.0, 3.8, 110),
+        NoteEvent(pitch="E4", start_beat=104.0, duration_beats=2.0, velocity=106), NoteEvent(pitch="A4", start_beat=106.0, duration_beats=2.0, velocity=110),
+        NoteEvent(pitch="A4", start_beat=108.0, duration_beats=3.8, velocity=112), NoteEvent(pitch="D4", start_beat=108.0, duration_beats=3.8, velocity=110),
     ])
     trombones_notes.extend([
-        _n("A3", 104.0, 3.8, 104), _n("E3", 104.0, 3.8, 100),
-        _n("D3", 108.0, 3.8, 110), _n("A3", 108.0, 3.8, 108),
+        NoteEvent(pitch="A3", start_beat=104.0, duration_beats=3.8, velocity=104), NoteEvent(pitch="E3", start_beat=104.0, duration_beats=3.8, velocity=100),
+        NoteEvent(pitch="D3", start_beat=108.0, duration_beats=3.8, velocity=110), NoteEvent(pitch="A3", start_beat=108.0, duration_beats=3.8, velocity=108),
     ])
 
     # Coda Low Strings & Choir
     for bar, b_root, mid_notes in ((26, "A2", ("E4", "G4", "C#5")), (27, "D2", ("F#4", "A4", "D5"))):
         b0 = bar * 4.0
-        basses_notes.append(_n(b_root, b0, 3.9, 104))
-        celli_sus_notes.append(_n(note_to_midi(b_root) + 12, b0, 3.9, 102))
-        viola_sus_notes.append(_n(mid_notes[0], b0, 3.9, 98))
-        viola_sus_notes.append(_n(mid_notes[1], b0, 3.9, 96))
+        basses_notes.append(NoteEvent(pitch=b_root, start_beat=b0, duration_beats=3.9, velocity=104))
+        celli_sus_notes.append(NoteEvent(pitch=note_to_midi(b_root) + 12, start_beat=b0, duration_beats=3.9, velocity=102))
+        viola_sus_notes.append(NoteEvent(pitch=mid_notes[0], start_beat=b0, duration_beats=3.9, velocity=98))
+        viola_sus_notes.append(NoteEvent(pitch=mid_notes[1], start_beat=b0, duration_beats=3.9, velocity=96))
         for cn in mid_notes:
-            chorus_notes.append(_n(cn, b0, 3.9, 104))
+            chorus_notes.append(NoteEvent(pitch=cn, start_beat=b0, duration_beats=3.9, velocity=104))
 
     # Coda Percussion & Harp Grand Finale
     perc_notes.extend([
-        _n("C#3", 104.0, 0.25, 92), _n("C#3", 105.0, 0.25, 86), _n("C#3", 106.0, 0.25, 94), _n("C#3", 107.0, 0.25, 98),
-        _n("C3", 108.0, 2.5, 112),  # Final Concert Bass Drum boom
+        NoteEvent(pitch="C#3", start_beat=104.0, duration_beats=0.25, velocity=92), NoteEvent(pitch="C#3", start_beat=105.0, duration_beats=0.25, velocity=86), NoteEvent(pitch="C#3", start_beat=106.0, duration_beats=0.25, velocity=94), NoteEvent(pitch="C#3", start_beat=107.0, duration_beats=0.25, velocity=98),
+        NoteEvent(pitch="C3", start_beat=108.0, duration_beats=2.5, velocity=112),  # Final Concert Bass Drum boom
     ])
     timpani_notes.extend([
-        _n("A2", 104.0, 0.8, 96), _n("A2", 106.0, 0.8, 102), _n("A2", 107.0, 0.8, 108),
-        _n("D2", 108.0, 3.5, 116),
+        NoteEvent(pitch="A2", start_beat=104.0, duration_beats=0.8, velocity=96), NoteEvent(pitch="A2", start_beat=106.0, duration_beats=0.8, velocity=102), NoteEvent(pitch="A2", start_beat=107.0, duration_beats=0.8, velocity=108),
+        NoteEvent(pitch="D2", start_beat=108.0, duration_beats=3.5, velocity=116),
     ])
-    cymbals_notes.append(_n("G3", 108.0, 3.8, 112))  # Final Piatti crash
+    cymbals_notes.append(NoteEvent(pitch="G3", start_beat=108.0, duration_beats=3.8, velocity=112))  # Final Piatti crash
     harp_notes.extend(
         strum_chord(
             [note_to_midi(p) for p in ("D3", "A3", "D4", "E4", "F#4", "A4", "D5", "F#5", "A5", "D6")],

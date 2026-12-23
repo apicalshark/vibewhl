@@ -16,16 +16,20 @@ Use this workflow whenever composing, arranging, mixing, or mastering a track wi
   - Use genuine harmonic storytelling: stepwise/descending basslines, secondary dominants (`V/vi`, `V/ii`), suspensions (`sus4 -> 3`), modal colors, and modulations (`vibewhl.theory.Key`, `Chord`, `voice_lead`).
   - Write **antecedent + consequent** melodies with pickups (anacrusis), rests/breaths, and contrary-motion counterpoint (e.g., Solo Cello answering Piano/Flute).
   - Use **real tempo rubato** (`Session(..., tempo_points=[(beat, bpm), ...])`) at cadences and phrase turns.
+  - Structure multi-section arrangements with `Playlist`, reusable `Pattern`s, and named `Section` lanes (`session.playlist.add_section(...)`, `PatternClip`) so parts can be duplicated, transposed, or muted cleanly.
   - Attach real MIDI expression: `sustain_pedal_events(...)` (CC64) on piano, `expression_swell(...)` (CC11) on strings/winds/brass!
 
 ## 2. Genre-Matched Sound Banks & Dry Stem Rendering
-- Match the soundbank palette to the genre using `vibewhl.instruments.genres` (`uv run vibewhl genres` / `uv run vibewhl fetch-genre <genre>`):
+- Discover available engines, presets, and FX stages before composing via `uv run vibewhl catalog` (20 instrument engines, 110 FX stages), `uv run vibewhl sounds` (86 Faust `Synth` presets, 35 procedural drum presets), and `uv run vibewhl banks` (21 offline starter SFZ patches, 69 downloadable SFZ banks).
+- Match the soundbank palette to the genre using the 8 `GENRE_PALETTES` in `vibewhl.instruments.genres` (`uv run vibewhl genres` / `uv run vibewhl fetch-genre <genre>`):
   - **`orchestral`**: `salamander-piano`, `sso`, `vsco2-ce` (pure acoustic film score / classical / anime OST).
   - **`rock`**: `virtuosity-drums`, `karoryfer-black-green-guitars`, `karoryfer-growlybass`, `salamander-piano` (+ optional `warm_lead`/`lush_pad`).
   - **`jazz_lofi`**: `jrhodes3c` (1977 Rhodes Mk I), `karoryfer-meatbass` (upright bass), `karoryfer-shinyguitar` (archtop), `virtuosity-drums`, `salamander-piano`.
   - **`acoustic_folk`**: `freepats-spanish-guitar` (nylon), `karoryfer-meatbass`, `salamander-piano`, `sso` (solo cello/flute/harp).
-  - **`electronic`**: `freepats-synth-perc` + 12 Faust `Synth` presets (`supersaw`, `reese_bass`, `sub_808`, `acid_303`, `lush_pad`, `warm_lead`, `arp_pluck`, `fm_bell`) layered with `jrhodes3c`/`salamander-piano`.
+  - **`electronic`**: `freepats-synth-perc`, `jrhodes3c`, `salamander-piano` + 86 Faust `Synth` presets (`supersaw`, `reese_bass`, `sub_808`, `acid_303`, `lush_pad`, `warm_lead`, `arp_pluck`, `fm_bell`, etc.; browse via `uv run vibewhl sounds`).
   - **`hiphop_rnb`**: `virtuosity-drums`, `freepats-synth-perc`, `jrhodes3c`, `karoryfer-meatbass`, `sub_808`.
+  - **`anime_pop`**: `salamander-piano`, `virtuosity-drums`, `karoryfer-black-green-guitars`, `karoryfer-growlybass`, `sso` + `supersaw`, `arp_pluck`, `lush_pad`, `fm_bell`.
+  - **`jcore`**: `freepats-synth-perc`, `salamander-piano`, `sso` + `hyper_supersaw`, `supersaw`, `reese_bass`, `sub_bass`, `rave_piano`, `arp_pluck`, `chiptune_arp`, `fm_bell`.
 - Synthesizers are welcome whenever the genre calls for them — what is banned is **AI-slop writing** (mindless 4-chord loops, robotic grids, unshaped static patches).
 - Call `configure_genre_console(session, genre)` for instant genre-tuned Submix Buses & Abbey Road Aux Returns.
 
@@ -46,14 +50,18 @@ Use this workflow whenever composing, arranging, mixing, or mastering a track wi
   - `session.add_sidechain(target="bass", trigger="drums", ratio=4.5)`
 
 ## 4. Direct Audio Listening & Refine
-1. Run `session.render(out_dir=..., target_lufs=-12.0, ceiling_dbtp=-1.0)`.
-2. **LISTEN DIRECTLY TO THE AUDIO VIA `read_file`:**
-   - Slice short 16–24s MP3/WAV excerpts of your rendered `mix.wav` (Intro, Verse, Chorus, Solo/Climax) and key isolated stems into `outputs/_scratch/` using `ffmpeg`.
-   - Call `read_file` directly on those audio files and perform an honest **ears-on A/B critique**:
+1. Verify session routing, buses, sidechains, and FX stages before rendering with `print(session.inspect_text())`, and during mixing iteration render fast pure-Python excerpts directly with `session.render_preview(...)` (zero `ffmpeg`, zero full-song render, zero stem churn):
+   - Audition a named section with pre-roll so reverb tails and sidechains sound natural:
+     `session.render_preview(section="Chorus", preroll_beats=4.0, out_path="outputs/_scratch/chorus.wav")`
+   - Audition a bar range or isolated stem (sidechain triggers are resolved automatically without leaking into the preview):
+     `session.render_preview(bars=(16, 24), tracks=["bass"], out_path="outputs/_scratch/bass_bar16_24.wav")`
+2. Run deterministic metering with `uv run vibewhl analyze <out_dir>/mix.wav` (or `--json -o report.json`) to check LUFS, true peak, stereo correlation, and spectral balance.
+3. **LISTEN DIRECTLY TO THE AUDIO VIA `read_file`:**
+   - Call `read_file` directly on the rendered WAV excerpts in `outputs/_scratch/` (Intro, Verse, Chorus, Solo/Climax, and key isolated stems) and perform an honest **ears-on A/B critique**:
      - Do the soundbanks sound genuinely rich and genre-authentic (zero cheesy GM/N64 timbre)?
      - Does the arrangement have real layering, ear-candy, dynamic contrast (Verse space vs Chorus explosion), and stereo depth?
      - Is the low-end tight and clean, without mud (`low_mid`) or harshness (`upper_mid`/`presence`)?
-3. Iterate on soundbanks, arrangement details, EQ, and sends until your ears (`read_file`) confirm cinema/studio grade.
+4. Iterate on soundbanks, arrangement details, EQ, and sends using `session.render_preview(...)` until your ears (`read_file`) and `vibewhl analyze` confirm cinema/studio grade, then run the full mastered `session.render(out_dir=..., target_lufs=-12.0, ceiling_dbtp=-1.0)` for final delivery.
 
 ## 5. Anti-Harshness Studio Toolkit (LYNX-Inspired Smooth Presets, Chains & Mastering Looks)
 - **Zero Ear Fatigue Rules**:
@@ -66,5 +74,5 @@ Use this workflow whenever composing, arranging, mixing, or mastering a track wi
   - Macros: `warm`, `brighter`, `bass`, `punch`, `level`, `dirty`, `room`, `echo`, `de_harsh`.
   - Channel chains: `tight_kit`, `smash_room`, `round_low`, `growl`, `sub_glue`, `soft_felt`, `glass_keys`, `wide_stage`, `old_tape`, `clear_voice`, `canyon`, `night_hall`.
   - Instant 4-bus + 2-aux console: `create_studio_session(bpm=..., bars=...)`, plus `preset_for_role(name)` and Piano Roll tools (`chop_notes`, `flam_notes`, `humanize_notes`).
-- **8 Studio Mastering Looks (`session.render(..., master_look=...)` / `master_bus(..., look=...)`)**:
-  - `warm_tape` (warm low-end + gentle 4 kHz/10 kHz silk roll-off + subtle tape warmth — ideal for dense loud electronic/rave mixes!), `punchy`, `balanced`, `gentle`, `loud`, `clarity`, `wide`, `cinematic`.
+- **10 Studio Mastering Looks (`session.render(..., master_look=...)` / `master_bus(..., look=...)`)**:
+  - `warm_tape` (warm low-end + gentle 4 kHz/10 kHz silk roll-off + subtle tape warmth — ideal for dense loud electronic/rave mixes!), `punchy`, `balanced`, `gentle`, `loud`, `clarity`, `wide`, `cinematic`, `jpop_commercial`, `jpop_streaming`.

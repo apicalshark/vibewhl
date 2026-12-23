@@ -1,0 +1,703 @@
+"""Comprehensive tests for InstrumentProtocol, InstrumentRegistry, and Preset round-trips."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from vibewhl import (
+    SAMPLE_RATE,
+    AudioBuffer,
+    AutomationLane,
+    AutomationPoint,
+    BeatSlicer,
+    CCEvent,
+    DrumKit,
+    FXChain,
+    InstrumentProtocol,
+    InstrumentRegistry,
+    NoteEvent,
+    ParameterSpec,
+    PitchBendEvent,
+    Preset,
+    SampleInstrument,
+    Session,
+    SFZInstrument,
+    SoundFont,
+    Synth,
+    Timeline,
+    TuningSystem,
+    WavetableSynth,
+    build_instrument_from_preset,
+    get_instrument_registry,
+    instrument_catalog,
+    load_preset,
+    preset_from_instrument,
+    save_preset,
+)
+from vibewhl.assets import DEFAULT_SOUNDFONT, ensure_soundfont
+from vibewhl.instruments.faust_sfx import SFX_PRESETS
+from vibewhl.instruments.foley import FOLEY_PRESETS
+
+
+def _write_test_wav(path: Path, freq: float = 261.625565, duration_s: float = 0.6) -> Path:
+    """Write a deterministic harmonic stereo WAV file for sampler / SFZ tests."""
+    n = round(duration_s * SAMPLE_RATE)
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    env = np.minimum(1.0, t / 0.005) * np.exp(-2.5 * t)
+    sig = (
+        0.55 * np.sin(2.0 * np.pi * freq * t)
+        + 0.25 * np.sin(2.0 * np.pi * 2.0 * freq * t)
+        + 0.12 * np.sin(2.0 * np.pi * 3.0 * freq * t)
+    ) * env
+    stereo = np.stack([sig, sig * 0.95], axis=0).astype(np.float32)
+    AudioBuffer(stereo).save_wav(path)
+    return path
+
+
+def _write_test_sfz(tmp_path: Path) -> Path:
+    """Create a minimal deterministic SFZ instrument in tmp_path."""
+    wav_path = _write_test_wav(tmp_path / "c4.wav", freq=261.625565, duration_s=0.8)
+    sfz_path = tmp_path / "test_inst.sfz"
+    sfz_path.write_text(
+        "<group>\n"
+        "ampeg_attack=0.005\n"
+        "ampeg_release=0.15\n"
+        "<region>\n"
+        f"sample={wav_path.name}\n"
+        "lokey=0\n"
+        "hikey=127\n"
+        "pitch_keycenter=60\n",
+        encoding="utf-8",
+    )
+    return sfz_path
+
+
+def _write_drum_wav(path: Path, freq: float = 110.0) -> Path:
+    n = round(0.25 * SAMPLE_RATE)
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    sig = 0.7 * np.sin(2.0 * np.pi * freq * np.exp(-6.0 * t) * t) * np.exp(-12.0 * t)
+    stereo = np.stack([sig, sig], axis=0).astype(np.float32)
+    AudioBuffer(stereo).save_wav(path)
+    return path
+
+
+def _make_all_instruments(tmp_path: Path) -> list[tuple[str, Any, list[NoteEvent]]]:
+    """Instantiate all 7 playable instruments with appropriate test note lists."""
+    tone_wav = _write_test_wav(tmp_path / "tone_c4.wav")
+    sfz_path = _write_test_sfz(tmp_path)
+
+    melodic_notes = [
+        NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.8, velocity=100, channel=0),
+        NoteEvent(pitch=64, start_beat=0.8, duration_beats=0.8, velocity=95, channel=0),
+    ]
+    drum_notes = [
+        NoteEvent(pitch=36, start_beat=0.0, duration_beats=0.4, velocity=110, channel=9),
+        NoteEvent(pitch=38, start_beat=0.5, duration_beats=0.4, velocity=105, channel=9),
+    ]
+    slice_notes = [
+        NoteEvent(pitch=48, start_beat=0.0, duration_beats=0.5, velocity=110, channel=0),
+        NoteEvent(pitch=49, start_beat=0.5, duration_beats=0.5, velocity=105, channel=0),
+    ]
+
+    return [
+        ("Synth", Synth("supersaw"), melodic_notes),
+        ("WavetableSynth", WavetableSynth(), melodic_notes),
+        ("SFZInstrument", SFZInstrument(sfz_path), melodic_notes),
+        ("SoundFont", SoundFont.default(), melodic_notes),
+        ("DrumKit", DrumKit(), drum_notes),
+        ("SampleInstrument", SampleInstrument(tone_wav, root_note=60), melodic_notes),
+        ("BeatSlicer", BeatSlicer(tone_wav, num_slices=4), slice_notes),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# 1. InstrumentProtocol 35/35 compliance matrix across all 7 playable engines
+# ---------------------------------------------------------------------------
+
+
+def test_instrument_protocol_matrix_all_seven_instruments(tmp_path: Path) -> None:
+    tl = Timeline(bpm=120.0, beats_per_bar=4)
+    duration_beats = 2.0
+    expected_samples = tl.beats_to_samples(duration_beats)
+
+    cc_events = [
+        CCEvent(controller=64, value=127, beat=0.1, channel=0),
+        CCEvent(controller=64, value=0, beat=1.6, channel=0),
+        CCEvent(controller=11, value=100, beat=0.0, channel=0),
+        CCEvent(controller=74, value=70, beat=0.5, channel=0),
+    ]
+    pitch_bends = [
+        PitchBendEvent(semitones=0.0, beat=0.0, channel=0),
+        PitchBendEvent(semitones=2.0, beat=0.4, channel=0),
+        PitchBendEvent(semitones=-1.5, beat=1.2, channel=0),
+    ]
+    # Non-12-TET tuning (detuned by +50 cents across the scale)
+    detuned = TuningSystem.from_cents([i * 100.0 + 50.0 for i in range(1, 13)], name="detuned_50c")
+
+    instruments = _make_all_instruments(tmp_path)
+    assert len(instruments) == 7
+
+    for name, inst, notes in instruments:
+        # 1. Runtime protocol check
+        assert isinstance(inst, InstrumentProtocol), f"{name} does not satisfy InstrumentProtocol"
+
+        # 2. Parameter metadata checks
+        defaults = inst.parameter_defaults()
+        specs = inst.parameter_specs()
+        assert isinstance(defaults, dict) and len(defaults) > 0, f"{name}: empty parameter_defaults()"
+        assert isinstance(specs, dict) and len(specs) > 0, f"{name}: empty parameter_specs()"
+        assert set(defaults.keys()) == set(specs.keys()), f"{name}: defaults/specs keys mismatch"
+        for pname, spec in specs.items():
+            assert isinstance(spec, ParameterSpec), f"{name}.{pname} not ParameterSpec"
+            assert np.isfinite(spec.default)
+            if spec.min_value is not None and spec.max_value is not None:
+                assert spec.min_value <= spec.max_value
+
+        # Baseline render (SFZInstrument appends tail_seconds by default, so allow >= expected_samples)
+        base = inst.render(notes, timeline=tl, duration_beats=duration_beats)
+        assert base.shape[0] == 2 and base.shape[1] >= expected_samples, (
+            f"{name}: bad base shape {base.shape}"
+        )
+        assert base.data.dtype == np.float32
+        assert base.sample_rate == SAMPLE_RATE
+        assert float(np.max(np.abs(base.data))) > 1e-4, f"{name}: silent base render"
+
+        ch = notes[0].channel
+        inst_cc = [
+            CCEvent(controller=ev.controller, value=ev.value, beat=ev.beat, channel=ch)
+            for ev in cc_events
+        ]
+        inst_pb = [
+            PitchBendEvent(semitones=ev.semitones, beat=ev.beat, channel=ch)
+            for ev in pitch_bends
+        ]
+
+        # 3. cc_events support
+        cc_buf = inst.render(notes, timeline=tl, duration_beats=duration_beats, cc_events=inst_cc)
+        assert cc_buf.shape[0] == 2 and cc_buf.shape[1] >= expected_samples
+        assert cc_buf.data.dtype == np.float32
+        assert float(np.max(np.abs(cc_buf.data))) > 1e-4, f"{name}: silent cc_events render"
+
+        # 4. pitch_bends support
+        pb_buf = inst.render(notes, timeline=tl, duration_beats=duration_beats, pitch_bends=inst_pb)
+        assert pb_buf.shape == base.shape
+        assert pb_buf.data.dtype == np.float32
+        assert float(np.max(np.abs(pb_buf.data))) > 1e-4, f"{name}: silent pitch_bends render"
+        assert not np.allclose(pb_buf.data, base.data, atol=1e-4), f"{name}: pitch_bends had no effect"
+
+        # 5. tuning support
+        tun_buf = inst.render(notes, timeline=tl, duration_beats=duration_beats, tuning=detuned)
+        assert tun_buf.shape == base.shape
+        assert tun_buf.data.dtype == np.float32
+        assert float(np.max(np.abs(tun_buf.data))) > 1e-4, f"{name}: silent tuning render"
+        assert not np.allclose(tun_buf.data, base.data, atol=1e-4), f"{name}: tuning had no effect"
+
+        # 6. param_automation support
+        if "gain" in defaults:
+            auto_param = "gain"
+            auto_curve = np.linspace(0.15, 0.45, expected_samples, dtype=np.float32)
+        elif "cutoff_hz" in defaults:
+            auto_param = "cutoff_hz"
+            auto_curve = np.linspace(400.0, 2000.0, expected_samples, dtype=np.float32)
+        else:
+            auto_param = "cutoff"
+            auto_curve = np.linspace(400.0, 2000.0, expected_samples, dtype=np.float32)
+
+        auto_buf = inst.render(
+            notes,
+            timeline=tl,
+            duration_beats=duration_beats,
+            param_automation={auto_param: auto_curve},
+        )
+        assert auto_buf.shape == base.shape
+        assert auto_buf.data.dtype == np.float32
+        assert float(np.max(np.abs(auto_buf.data))) > 1e-4, f"{name}: silent param_automation render"
+        assert not np.allclose(auto_buf.data, base.data, atol=1e-4), f"{name}: param_automation had no effect"
+
+
+# ---------------------------------------------------------------------------
+# 2. SoundFont._render_meltysynth bank selection (CC0 & CC32 before 0xC0)
+# ---------------------------------------------------------------------------
+
+
+def test_soundfont_meltysynth_bank_selection_dispatches_cc0_and_cc32(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vibewhl.instruments._vendor import meltysynth as ms
+
+    sf = SoundFont(ensure_soundfont(DEFAULT_SOUNDFONT), backend="meltysynth")
+    tl = Timeline(bpm=120.0, beats_per_bar=4)
+    notes = [
+        NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=100, channel=0),
+        NoteEvent(pitch=36, start_beat=0.0, duration_beats=0.5, velocity=110, channel=9),
+    ]
+
+    recorded: list[tuple[int, int, int, int]] = []
+    seen_synths: list[Any] = []
+    orig_process = ms.Synthesizer.process_midi_message
+
+    def spy_process(self: Any, channel: int, command: int, data1: int, data2: int) -> None:
+        if self not in seen_synths:
+            seen_synths.append(self)
+        recorded.append((channel, command, data1, data2))
+        orig_process(self, channel, command, data1, data2)
+
+    monkeypatch.setattr(ms.Synthesizer, "process_midi_message", spy_process)
+
+    buf = sf.render(
+        notes,
+        timeline=tl,
+        duration_beats=1.0,
+        programs={0: 5, 9: 0},
+        banks={0: 2, 9: 128},
+    )
+    assert buf.shape == (2, tl.beats_to_samples(1.0))
+    assert buf.data.dtype == np.float32
+
+    # Check channel 0: CC0 (bank_msb=2), CC32 (bank_lsb=0), then Program Change (5)
+    ch0_msgs = [m for m in recorded if m[0] == 0 and m[1] in (0xB0, 0xC0)]
+    idx_cc0 = ch0_msgs.index((0, 0xB0, 0, 2))
+    idx_cc32 = ch0_msgs.index((0, 0xB0, 32, 0))
+    idx_pc = ch0_msgs.index((0, 0xC0, 5, 0))
+    assert idx_cc0 < idx_cc32 < idx_pc
+
+    # Check channel 9: bank 128 -> CC0 value 0 (since meltysynth adds +128 on percussion ch 9)
+    ch9_msgs = [m for m in recorded if m[0] == 9 and m[1] in (0xB0, 0xC0)]
+    idx9_cc0 = ch9_msgs.index((9, 0xB0, 0, 0))
+    idx9_cc32 = ch9_msgs.index((9, 0xB0, 32, 0))
+    idx9_pc = ch9_msgs.index((9, 0xC0, 0, 0))
+    assert idx9_cc0 < idx9_cc32 < idx9_pc
+
+    # Verify synthesizer internal bank_number state matches requested banks
+    assert len(seen_synths) == 1
+    assert seen_synths[0]._channels[0].bank_number == 2
+    assert seen_synths[0]._channels[9].bank_number == 128
+
+
+def test_soundfont_meltysynth_and_fluidsynth_bank_parity() -> None:
+    tl = Timeline(bpm=120.0, beats_per_bar=4)
+    notes = [
+        NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.8, velocity=100, channel=0),
+        NoteEvent(pitch=36, start_beat=0.0, duration_beats=0.5, velocity=110, channel=9),
+    ]
+    sf_melty = SoundFont(ensure_soundfont(DEFAULT_SOUNDFONT), backend="meltysynth")
+    buf_melty = sf_melty.render(
+        notes,
+        timeline=tl,
+        duration_beats=1.0,
+        programs={0: 0, 9: 0},
+        banks={0: 0, 9: 128},
+    )
+    assert buf_melty.shape == (2, tl.beats_to_samples(1.0))
+    assert float(np.max(np.abs(buf_melty.data))) > 0.01
+
+    try:
+        sf_fluid = SoundFont(ensure_soundfont(DEFAULT_SOUNDFONT), backend="fluidsynth")
+        buf_fluid = sf_fluid.render(
+            notes,
+            timeline=tl,
+            duration_beats=1.0,
+            programs={0: 0, 9: 0},
+            banks={0: 0, 9: 128},
+        )
+    except RuntimeError:
+        # FluidSynth shared library not installed in environment
+        return
+    assert buf_fluid.shape == buf_melty.shape
+    assert float(np.max(np.abs(buf_fluid.data))) > 0.01
+
+
+# ---------------------------------------------------------------------------
+# 3. Session automation across WavetableSynth, SFZInstrument, SampleInstrument, Synth
+# ---------------------------------------------------------------------------
+
+
+def test_session_automates_all_protocol_instruments(tmp_path: Path) -> None:
+    tone_wav = _write_test_wav(tmp_path / "sess_tone.wav")
+    sfz_path = _write_test_sfz(tmp_path)
+
+    notes = [
+        NoteEvent(pitch=60, start_beat=0.0, duration_beats=3.5, velocity=100),
+        NoteEvent(pitch=64, start_beat=4.0, duration_beats=3.5, velocity=100),
+    ]
+
+    def _run_session(with_automation: bool, out_name: str) -> dict[str, AudioBuffer]:
+        session = Session(bpm=120.0, bars=2, title=out_name)
+        session.add_instrument_track("wt", WavetableSynth(), pattern=notes)
+        session.add_instrument_track("sfz", SFZInstrument(sfz_path), pattern=notes)
+        session.add_instrument_track("smp", SampleInstrument(tone_wav, root_note=60), pattern=notes)
+        session.add_instrument_track("faust", Synth("supersaw"), pattern=notes)
+
+        if with_automation:
+            cutoff_lane = AutomationLane(
+                [AutomationPoint(0.0, 300.0), AutomationPoint(8.0, 6000.0)]
+            )
+            gain_lane = AutomationLane(
+                [AutomationPoint(0.0, 0.2), AutomationPoint(8.0, 1.0)]
+            )
+            session.add_automation("wt", "cutoff_hz", cutoff_lane)
+            session.add_automation("sfz", "cutoff_hz", cutoff_lane)
+            session.add_automation("smp", "gain", gain_lane)
+            session.add_automation("faust", "cutoff", cutoff_lane)
+
+        bundle = session.render(out_dir=tmp_path / out_name)
+        return {
+            name: AudioBuffer.load_wav(bundle.stems_dir / f"{name}.wav")
+            for name in ("wt", "sfz", "smp", "faust")
+        }
+
+    dry_stems = _run_session(False, "sess_dry")
+    auto_stems = _run_session(True, "sess_auto")
+
+    for name in ("wt", "sfz", "smp", "faust"):
+        assert float(np.max(np.abs(auto_stems[name].data))) > 1e-4, f"{name}: silent automated stem"
+        assert not np.allclose(auto_stems[name].data, dry_stems[name].data, atol=1e-3), (
+            f"{name}: Session automation produced no audible change"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 4. Central InstrumentRegistry, omitted generators, SFX namespaces, param ranges
+# ---------------------------------------------------------------------------
+
+
+def test_instrument_registry_and_catalog_completeness() -> None:
+    registry = get_instrument_registry()
+    assert isinstance(registry, InstrumentRegistry)
+
+    # All 9 underlying registries aggregated
+    registries = registry.list_registries()
+    expected_registries = {
+        "faust_synths",
+        "world_synths",
+        "faust_sfx",
+        "foley",
+        "drum_presets",
+        "soundfonts",
+        "sfz_banks",
+        "starter_sfz",
+        "sample_library",
+    }
+    assert expected_registries.issubset(set(registries.keys()))
+
+    # Catalog includes all 5 previously omitted generators
+    catalog = instrument_catalog()
+    for omitted_gen in (
+        "render_drumsynth",
+        "design_sound",
+        "render_kicker",
+        "render_sfxr",
+        "sms_synth",
+    ):
+        assert omitted_gen in catalog, f"{omitted_gen} missing from instrument_catalog()"
+        assert "description" in catalog[omitted_gen]
+        assert "parameters" in catalog[omitted_gen]
+
+    # Disambiguated SFX namespaces exist across catalog entries and registry.list_sfx_names()
+    sfx_entry = catalog["SFX"]
+    foley_entry = catalog["Foley"]
+    drum_entry = catalog["DrumKit"]
+    sfxr_entry = catalog["render_sfxr"]
+    assert sfx_entry["namespace"] == "faust_sfx"
+    assert foley_entry["namespace"] == "foley"
+    assert all(p.startswith("faust_sfx:") for p in sfx_entry["presets"])
+    assert all(p.startswith("foley:") for p in foley_entry["presets"])
+    assert any(p.startswith("drum_kit:") for p in drum_entry["presets"])
+    assert all(p.startswith("sfxr:") for p in sfxr_entry["presets"])
+
+    sfx_entries = registry.list_entries(category="sfx")
+    assert "SFX" in sfx_entries and "render_sfxr" in sfx_entries
+
+    # Every Faust SFX and Foley preset is uniquely addressed under its namespace
+    for k in SFX_PRESETS:
+        assert f"faust_sfx:{k}" in sfx_entry["presets"]
+    for k in FOLEY_PRESETS:
+        assert f"foley:{k}" in foley_entry["presets"]
+
+    # Resolving namespaced SFX produces valid canonical AudioBuffers
+    for ns_name, kwargs in [
+        ("faust_sfx:laser", {"duration_seconds": 0.25}),
+        ("drum_kit:b-fx-riser", {}),
+        ("sfxr:laser", {"seed": 7}),
+        ("foley:boing", {}),
+    ]:
+        buf = registry.resolve_sfx(ns_name, **kwargs)
+        assert isinstance(buf, AudioBuffer)
+        assert buf.shape[0] == 2
+        assert buf.data.dtype == np.float32
+        assert buf.sample_rate == SAMPLE_RATE
+        assert float(np.max(np.abs(buf.data))) > 1e-4
+
+    # Parameter ranges are populated from parameter_specs() for playable instruments
+    for inst_name in (
+        "Synth",
+        "WavetableSynth",
+        "SFZInstrument",
+        "SoundFont",
+        "DrumKit",
+        "SampleInstrument",
+        "BeatSlicer",
+    ):
+        assert inst_name in catalog
+        params = catalog[inst_name]["parameters"]
+        assert isinstance(params, list) and len(params) > 0
+        bounded_count = sum(
+            1
+            for meta in params
+            if meta.get("range") is not None
+        )
+        assert bounded_count > 0, f"{inst_name}: no parameter ranges populated in catalog"
+        assert "parameter_specs" in catalog[inst_name]
+        assert len(catalog[inst_name]["parameter_specs"]) > 0
+
+
+# ---------------------------------------------------------------------------
+# 5. Lossless Preset round-tripping for all 7 instruments + legacy compatibility
+# ---------------------------------------------------------------------------
+
+
+def test_lossless_preset_round_trip_all_seven_instruments(tmp_path: Path) -> None:
+    tl = Timeline(bpm=120.0, beats_per_bar=4)
+    tone_wav = _write_test_wav(tmp_path / "rt_tone.wav")
+    kick_wav = _write_drum_wav(tmp_path / "rt_kick.wav", freq=90.0)
+    kick_hard_wav = _write_drum_wav(tmp_path / "rt_kick_hard.wav", freq=130.0)
+    hat_wav = _write_drum_wav(tmp_path / "rt_hat.wav", freq=800.0)
+    sfz_path = _write_test_sfz(tmp_path)
+
+    # 1. Synth (preserving oversample, num_voices, params)
+    synth = Synth("supersaw", params={"cutoff": 1450.0, "detune": 0.28}, num_voices=12, oversample=2)
+    synth_p = synth.to_preset(name="synth_rt")
+    save_preset(synth_p, tmp_path / "synth_rt.json")
+    synth_rebuilt = build_instrument_from_preset(load_preset(tmp_path / "synth_rt.json"))
+    assert isinstance(synth_rebuilt, Synth)
+    assert synth_rebuilt.preset == "supersaw"
+    assert synth_rebuilt.num_voices == 12
+    assert synth_rebuilt.oversample == 2
+    assert synth_rebuilt.params["cutoff"] == pytest.approx(1450.0)
+    assert synth_rebuilt.params["detune"] == pytest.approx(0.28)
+
+    # 2. WavetableSynth
+    wt = WavetableSynth(
+        wavetable="moog",
+        wavetable_b="sqr",
+        morph=0.42,
+        unison_detune_cents=18.5,
+        cutoff_hz=2400.0,
+        resonance=0.85,
+        env_amount=1200.0,
+        attack_s=0.02,
+        decay_s=0.3,
+        sustain=0.65,
+        release_s=0.25,
+    )
+    wt_p = preset_from_instrument(wt, name="wt_rt")
+    save_preset(wt_p, tmp_path / "wt_rt.json")
+    wt_rebuilt = build_instrument_from_preset(load_preset(tmp_path / "wt_rt.json"))
+    assert isinstance(wt_rebuilt, WavetableSynth)
+    assert wt_rebuilt.morph == pytest.approx(0.42)
+    assert wt_rebuilt.unison_detune_cents == pytest.approx(18.5)
+    assert wt_rebuilt.cutoff_hz == pytest.approx(2400.0)
+    assert wt_rebuilt.resonance == pytest.approx(0.85)
+    assert wt_rebuilt.env_amount == pytest.approx(1200.0)
+
+    # 3. SFZInstrument
+    sfz = SFZInstrument(
+        sfz_path,
+        gain=0.85,
+        tail_seconds=0.75,
+        active_keyswitch=24,
+        release_override=0.22,
+        enable_release_triggers=False,
+        seed=42,
+        cutoff_hz=3200.0,
+        resonance_db=3.5,
+    )
+    sfz_p = sfz.to_preset(name="sfz_rt")
+    save_preset(sfz_p, tmp_path / "sfz_rt.json")
+    sfz_rebuilt = build_instrument_from_preset(load_preset(tmp_path / "sfz_rt.json"))
+    assert isinstance(sfz_rebuilt, SFZInstrument)
+    assert sfz_rebuilt.sfz_path.resolve() == sfz_path.resolve()
+    assert sfz_rebuilt.gain == pytest.approx(0.85)
+    assert sfz_rebuilt.tail_seconds == pytest.approx(0.75)
+    assert sfz_rebuilt.active_keyswitch == 24
+    assert sfz_rebuilt.release_override == pytest.approx(0.22)
+    assert sfz_rebuilt.enable_release_triggers is False
+    assert sfz_rebuilt.seed == 42
+    assert sfz_rebuilt.cutoff_hz == pytest.approx(3200.0)
+    assert sfz_rebuilt.resonance_db == pytest.approx(3.5)
+
+    # 4. SoundFont (programs, banks, gain, backend)
+    sf = SoundFont(
+        ensure_soundfont(DEFAULT_SOUNDFONT),
+        backend="meltysynth",
+        programs={0: 24, 1: 48},
+        banks={0: 1, 9: 128},
+        gain=0.75,
+    )
+    sf_p = sf.to_preset(name="sf_rt")
+    save_preset(sf_p, tmp_path / "sf_rt.json")
+    sf_rebuilt = build_instrument_from_preset(load_preset(tmp_path / "sf_rt.json"))
+    assert isinstance(sf_rebuilt, SoundFont)
+    assert sf_rebuilt.backend == "meltysynth"
+    assert sf_rebuilt.programs == {0: 24, 1: 48}
+    assert sf_rebuilt.banks == {0: 1, 9: 128}
+    assert sf_rebuilt.gain == pytest.approx(0.75)
+
+    # 5. DrumKit (pad gain/pan/tune, velocity layers, round-robin, choke groups, FX)
+    kit = DrumKit(choke_groups={1: {42, 46}}, choke_fade_ms=12.0)
+    kit.set_pad(
+        36,
+        [
+            (1, 80, str(kick_wav)),
+            (81, 127, str(kick_hard_wav)),
+        ],
+        gain_db=-1.5,
+        pan=-0.2,
+        tune_semitones=1.5,
+        fx=FXChain().highpass(35.0),
+    )
+    kit.set_pad(42, str(hat_wav), gain_db=-3.0, pan=0.25)
+    kit.set_pad(46, "drums/hihat_opened01", gain_db=-2.0, pan=0.25)
+
+    kit_p = kit.to_preset(name="kit_rt")
+    save_preset(kit_p, tmp_path / "kit_rt.json")
+    kit_rebuilt = build_instrument_from_preset(load_preset(tmp_path / "kit_rt.json"))
+    assert isinstance(kit_rebuilt, DrumKit)
+    assert kit_rebuilt.choke_groups == {1: [42, 46]}
+    assert kit_rebuilt.choke_fade_ms == pytest.approx(12.0)
+    assert 36 in kit_rebuilt.pad_configs
+    cfg36 = kit_rebuilt.pad_configs[36]
+    assert len(cfg36.layers) == 2
+    assert cfg36.layers[0].lovel == 1 and cfg36.layers[0].hivel == 80
+    assert cfg36.layers[1].lovel == 81 and cfg36.layers[1].hivel == 127
+    assert cfg36.gain_db == pytest.approx(-1.5)
+    assert cfg36.pan == pytest.approx(-0.2)
+    assert cfg36.tune_semitones == pytest.approx(1.5)
+    assert cfg36.fx is not None and len(cfg36.fx.stages) == 1
+
+    # Verify rebuilt DrumKit renders identically to original
+    drum_notes = [
+        NoteEvent(pitch=36, start_beat=0.0, duration_beats=0.3, velocity=60, channel=9),
+        NoteEvent(pitch=36, start_beat=0.5, duration_beats=0.3, velocity=115, channel=9),
+        NoteEvent(pitch=46, start_beat=0.75, duration_beats=0.5, velocity=95, channel=9),
+        NoteEvent(pitch=42, start_beat=1.0, duration_beats=0.2, velocity=95, channel=9),
+    ]
+    orig_kit_buf = kit.render(drum_notes, timeline=tl, duration_beats=2.0)
+    rebuilt_kit_buf = kit_rebuilt.render(drum_notes, timeline=tl, duration_beats=2.0)
+    assert np.allclose(orig_kit_buf.data, rebuilt_kit_buf.data, atol=1e-5)
+
+    # 6. SampleInstrument
+    smp = SampleInstrument(tone_wav, root_note=62, start_frac=0.05, end_frac=0.9, reverse=True)
+    smp_p = smp.to_preset(name="smp_rt")
+    save_preset(smp_p, tmp_path / "smp_rt.json")
+    smp_rebuilt = build_instrument_from_preset(load_preset(tmp_path / "smp_rt.json"))
+    assert isinstance(smp_rebuilt, SampleInstrument)
+    assert smp_rebuilt.root_note == 62
+    assert smp_rebuilt.start_frac == pytest.approx(0.05)
+    assert smp_rebuilt.end_frac == pytest.approx(0.9)
+    assert smp_rebuilt.reverse is True
+
+    # 7. BeatSlicer
+    slicer = BeatSlicer(tone_wav, num_slices=4, base_note=50, fade_ms=4.5)
+    slicer_p = slicer.to_preset(name="slicer_rt")
+    save_preset(slicer_p, tmp_path / "slicer_rt.json")
+    slicer_rebuilt = build_instrument_from_preset(load_preset(tmp_path / "slicer_rt.json"))
+    assert isinstance(slicer_rebuilt, BeatSlicer)
+    assert slicer_rebuilt.num_slices == 4
+    assert slicer_rebuilt.base_note == 50
+    assert slicer_rebuilt.fade_ms == pytest.approx(4.5)
+    assert len(slicer_rebuilt.slices) == len(slicer.slices)
+
+
+def test_legacy_preset_json_backward_compatibility(tmp_path: Path) -> None:
+    """Older Preset JSON files without new fields must still load and instantiate cleanly."""
+    legacy_drum_json = {
+        "schema_version": 1,
+        "kind": "drum_kit",
+        "name": "legacy_kit",
+        "instrument": "drum_kit",
+        "params": {"pads": {"36": "kick_808", "38": "snare_808"}},
+    }
+    p_path = tmp_path / "legacy_kit.json"
+    p_path.write_text(json.dumps(legacy_drum_json), encoding="utf-8")
+    kit = build_instrument_from_preset(load_preset(p_path))
+    assert isinstance(kit, DrumKit)
+    assert 36 in kit.pads and 38 in kit.pads
+
+    legacy_synth = Preset(
+        kind="synth",
+        name="legacy_synth",
+        instrument="pluck",
+        params={"cutoff": 1800.0},
+    )
+    synth = build_instrument_from_preset(legacy_synth)
+    assert isinstance(synth, Synth)
+    assert synth.preset == "pluck"
+    assert synth.params["cutoff"] == pytest.approx(1800.0)
+
+
+def test_synth_from_preset_blocks_custom_dsp_by_default() -> None:
+    """Security: arbitrary Faust dsp_code in presets must be rejected unless allow_custom_dsp=True."""
+    custom_dsp = (
+        'import("stdfaust.lib");\n'
+        'freq = hslider("freq", 440, 20, 20000, 1);\n'
+        'gain = hslider("gain", 0.5, 0, 1, 0.01);\n'
+        'gate = button("gate");\n'
+        "process = os.osc(freq) * gain * gate <: _, _;\n"
+    )
+    preset = Preset(
+        kind="synth",
+        name="untrusted_dsp",
+        instrument="custom",
+        params={"dsp_code": custom_dsp},
+    )
+    with pytest.raises(ValueError, match="allow_custom_dsp"):
+        Synth.from_preset(preset)
+    with pytest.raises(ValueError, match="allow_custom_dsp"):
+        build_instrument_from_preset(preset)
+
+    allowed = Synth.from_preset(preset, allow_custom_dsp=True)
+    assert isinstance(allowed, Synth)
+    assert allowed.dsp_code == custom_dsp
+
+    allowed_via_builder = build_instrument_from_preset(preset, allow_custom_dsp=True)
+    assert isinstance(allowed_via_builder, Synth)
+    assert allowed_via_builder.dsp_code == custom_dsp
+
+
+def test_drumkit_from_preset_rejects_disallowed_fx_stage() -> None:
+    """Security: DrumKit.from_preset must enforce FX_STAGE_REGISTRY allowlist (no arbitrary getattr)."""
+    bad_preset = Preset(
+        kind="drum_kit",
+        name="bad_fx_kit",
+        params={
+            "pad_configs": {
+                "36": {
+                    "gain_db": 0.0,
+                    "pan": 0.0,
+                    "tune_semitones": 0.0,
+                    "layers": [{"source": "b-kick-punchy", "lovel": 0, "hivel": 127}],
+                    "fx": [{"type": "process", "params": {}}],
+                }
+            }
+        },
+    )
+    with pytest.raises(ValueError):
+        DrumKit.from_preset(bad_preset)
+
+
+def test_instrument_catalog_triggers_zero_faust_jit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Security/perf: instrument_catalog() and Synth.default_parameter_specs() must never JIT-compile Faust."""
+    import dawdreamer as daw
+
+    def _forbid_render_engine(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("instrument_catalog() must not instantiate DawDreamer RenderEngine")
+
+    monkeypatch.setattr(daw, "RenderEngine", _forbid_render_engine)
+    specs = Synth.default_parameter_specs("supersaw")
+    assert "cutoff" in specs
+    cat = instrument_catalog()
+    assert "Synth" in cat
