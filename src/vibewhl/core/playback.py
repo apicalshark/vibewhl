@@ -115,7 +115,13 @@ def _play_sounddevice(buf: AudioBuffer) -> PlaybackResult:
 
 
 def _play_winsound(wav_path: Path) -> PlaybackResult:
-    import winsound  # type: ignore[import-not-found]
+    if sys.platform != "win32":
+        return PlaybackResult(
+            played=False,
+            backend="winsound",
+            error="winsound is only available on Windows",
+        )
+    import winsound
 
     try:
         winsound.PlaySound(str(wav_path), winsound.SND_FILENAME)

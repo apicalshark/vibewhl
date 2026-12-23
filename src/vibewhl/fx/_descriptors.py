@@ -1,0 +1,405 @@
+"""FXStageDescriptor registry, dual-mode stage descriptors, and preset spec validation."""
+
+from __future__ import annotations
+
+import functools
+import inspect
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+
+from vibewhl.fx._stage_meta import _PARAM_ALIASES
+
+if TYPE_CHECKING:
+    from vibewhl.fx.chain import FXChain
+
+
+@dataclass(frozen=True)
+class FXStageDescriptor:
+    """Declarative metadata and processor factory for one registered FXChain stage."""
+
+    name: str
+    factory: Callable[[dict[str, Any]], tuple[Any, bool]]
+    defaults: dict[str, Any] = field(default_factory=dict)
+    param_ranges: dict[str, tuple[float | None, float | None]] = field(
+        default_factory=dict
+    )
+    param_aliases: dict[str, str] = field(default_factory=dict)
+    category: str = "utility"
+    tags: tuple[str, ...] = ()
+    description: str = ""
+    presets: tuple[str, ...] = ()
+    has_internal_mix: bool = False
+    supports_sidechain_context: bool = False
+    sidechain_param: str | None = None
+    stream_safe: bool = False
+
+    def build_processor(self, params: dict[str, Any]) -> tuple[Any, bool]:
+        """Build ``(processor, is_plugin)`` from ``defaults`` overlaid with ``params``."""
+        merged = dict(self.defaults)
+        merged.update(params)
+        return self.factory(merged)
+
+
+FX_STAGE_REGISTRY: dict[str, FXStageDescriptor] = {}
+
+
+def register_fx_stage(descriptor: FXStageDescriptor) -> FXStageDescriptor:
+    """Register a declarative :class:`FXStageDescriptor` in ``FX_STAGE_REGISTRY``."""
+    FX_STAGE_REGISTRY[descriptor.name] = descriptor
+    return descriptor
+
+
+class _DualStageDescriptor:
+    """Allow calling a routing stage both on an instance and on ``FXChain``."""
+
+    def __init__(
+        self,
+        method_name: str,
+        public_name: str,
+        class_doc: str,
+        instance_doc: str,
+    ) -> None:
+        self._method_name = method_name
+        self._public_name = public_name
+        self._class_doc = class_doc
+        self._instance_doc = instance_doc
+
+    def __get__(
+        self, obj: Any, owner: type[FXChain] | None = None
+    ) -> Callable[..., Any]:
+        if owner is None:
+            from vibewhl.core._hooks import load_attr
+
+            cls = load_attr("vibewhl.fx.chain", "FXChain")
+        else:
+            cls = owner
+        impl = getattr(cls, self._method_name)
+        sig = inspect.signature(impl)
+        params = list(sig.parameters.values())
+        if params and params[0].name == "self":
+            sig = sig.replace(parameters=params[1:])
+
+        @functools.wraps(impl)
+        def wrapper(*args: Any, **kwargs: Any) -> FXChain:
+            target = cls() if obj is None else obj
+            return getattr(target, self._method_name)(*args, **kwargs)
+
+        wrapper.__name__ = self._public_name
+        wrapper.__doc__ = self._class_doc if obj is None else self._instance_doc
+        wrapper.__signature__ = sig  # type: ignore[attr-defined]
+        return wrapper
+
+    def __set__(self, obj: Any, value: Any) -> None:  # pragma: no cover
+        raise AttributeError(f"FXChain.{self._public_name} is read-only")
+
+
+_ORIGINAL_METHODS: dict[str, Callable[..., Any]] = {}
+
+
+_NON_STAGE_METHODS = {
+    "add_plugin",
+    "add_processor",
+    "add_stage",
+    "process",
+    "validate",
+    "process_file",
+    "reset",
+    "validate_streaming",
+    "_is_stage_stream_safe",
+    "get_stage",
+    "set_stage",
+    "set_enabled",
+    "set_mix",
+    "set_stage_param",
+    "remove_stage",
+    "replace_stage",
+    "insert_stage",
+    "move_stage",
+    "clear_stages",
+    "remove_modulation",
+    "reorder_stage",
+    "reorder",
+    "bypass_stage",
+    "bypass",
+    "inspect",
+    "set_stage_enabled",
+    "set_stage_mix",
+    "configure_stage",
+    "modulate_param",
+    "modulate",
+    "add_param_modulation",
+    "automate_param",
+    "parallel",
+    "add_parallel",
+    "split_parallel",
+    "stage_method_names",
+    "frequency_split",
+    "mid_side",
+    "stages",
+}
+
+
+def _wrap_stage_methods(fx_chain_cls: type[Any]) -> None:
+    seen: set[str] = set()
+    for base in fx_chain_cls.__mro__:
+        if base is object:
+            continue
+        for name, attr in list(base.__dict__.items()):
+            if name in seen:
+                continue
+            seen.add(name)
+            if name.startswith("_") or name in _NON_STAGE_METHODS:
+                continue
+            if not inspect.isfunction(attr):
+                continue
+            _ORIGINAL_METHODS[name] = attr
+            sig = inspect.signature(attr)
+            has_internal_mix = "mix" in sig.parameters
+
+            def make_wrapper(
+                method_name: str,
+                original: Callable[..., Any],
+                signature: inspect.Signature,
+                has_mix: bool,
+            ) -> Callable[..., Any]:
+                @functools.wraps(original)
+                def wrapped(self: FXChain, *args: Any, **kwargs: Any) -> Any:
+                    enabled = bool(kwargs.pop("enabled", True))
+                    stage_mix = kwargs.pop("stage_mix", None)
+                    if "mix" in kwargs and not has_mix and stage_mix is None:
+                        stage_mix = kwargs.pop("mix")
+                    try:
+                        bound = signature.bind(self, *args, **kwargs)
+                        bound.apply_defaults()
+                        params = dict(bound.arguments)
+                        params.pop("self", None)
+                    except TypeError:
+                        params = {}
+                    before = len(self._stages)
+                    result = original(self, *args, **kwargs)
+                    for slot in self._stages[before:]:
+                        if slot.method_name is None:
+                            slot.method_name = method_name
+                            slot.name = method_name
+                            slot.params = dict(params)
+                        if not enabled:
+                            slot.enabled = False
+                        if stage_mix is not None:
+                            slot.mix = float(np.clip(float(stage_mix), 0.0, 1.0))
+                    return result
+
+                return wrapped
+
+            setattr(fx_chain_cls, name, make_wrapper(name, attr, sig, has_internal_mix))
+
+
+def _build_method_processor_and_flag(
+    method_name: str, params: dict[str, Any]
+) -> tuple[Any, bool]:
+    from vibewhl.core._hooks import load_attr
+
+    fresh = load_attr("vibewhl.fx.chain", "FXChain")()
+    if method_name == "parallel":
+        fresh._add_parallel_stage(
+            params.get("chains"),
+            params.get("weights"),
+        )
+        slot = fresh._stages[0]
+        return slot.processor, slot.is_plugin
+    if method_name == "frequency_split":
+        fresh._add_frequency_split_stage(
+            params["crossovers"],
+            params.get("chains"),
+            weights=params.get("weights"),
+            mutes=params.get("mutes"),
+            solos=params.get("solos"),
+            linear_phase=bool(params.get("linear_phase", False)),
+            width_oct=float(params.get("width_oct", 0.22)),
+        )
+        slot = fresh._stages[0]
+        return slot.processor, slot.is_plugin
+    if method_name == "mid_side":
+        fresh._add_mid_side_stage(
+            params.get("mid_chain"),
+            params.get("side_chain"),
+            mid_gain_db=float(params.get("mid_gain_db", 0.0)),
+            side_gain_db=float(params.get("side_gain_db", 0.0)),
+        )
+        slot = fresh._stages[0]
+        return slot.processor, slot.is_plugin
+    orig = _ORIGINAL_METHODS[method_name]
+    orig(fresh, **params)
+    if not fresh._stages:
+        raise RuntimeError(f"FXChain.{method_name} did not create a stage")
+    slot = fresh._stages[0]
+    return slot.processor, slot.is_plugin
+
+
+def _make_stage_factory(
+    stage_name: str,
+) -> Callable[[dict[str, Any]], tuple[Any, bool]]:
+    def _factory(params: dict[str, Any]) -> tuple[Any, bool]:
+        return _build_method_processor_and_flag(stage_name, params)
+
+    return _factory
+
+
+from vibewhl.fx._descriptor_specs_a import _BUILTIN_STAGE_SPECS_A
+from vibewhl.fx._descriptor_specs_b import _BUILTIN_STAGE_SPECS_B
+from vibewhl.fx._descriptor_specs_c import _BUILTIN_STAGE_SPECS_C
+
+_BUILTIN_STAGE_SPECS: tuple[dict[str, Any], ...] = (
+    _BUILTIN_STAGE_SPECS_A + _BUILTIN_STAGE_SPECS_B + _BUILTIN_STAGE_SPECS_C
+)
+
+
+_AUTO_STREAM_SAFE_STAGES: frozenset[str] = frozenset({"limiter", "noise_gate"})
+
+
+def _register_builtin_stages() -> None:
+    for spec in _BUILTIN_STAGE_SPECS:
+        name = str(spec["name"])
+        register_fx_stage(
+            FXStageDescriptor(
+                name=name,
+                factory=_make_stage_factory(name),
+                defaults=dict(spec.get("defaults", {})),
+                param_ranges=dict(spec.get("param_ranges", {})),
+                param_aliases=dict(spec.get("param_aliases", {})),
+                category=str(spec.get("category", "utility")),
+                tags=tuple(spec.get("tags", ())),
+                description=str(spec.get("description", "")),
+                presets=tuple(spec.get("presets", ())),
+                has_internal_mix=bool(spec.get("has_internal_mix", False)),
+                supports_sidechain_context=bool(
+                    spec.get("supports_sidechain_context", False)
+                ),
+                sidechain_param=spec.get("sidechain_param"),
+                stream_safe=bool(
+                    spec.get("stream_safe", name in _AUTO_STREAM_SAFE_STAGES)
+                ),
+            )
+        )
+    # Auto-register any additional FXChain stage methods (e.g. amp/cab, vocal DSP,
+    # tape_warmth, multiband_imager, etc.) so FX_STAGE_REGISTRY is 100% complete.
+    for name in sorted(_ORIGINAL_METHODS):
+        if name in FX_STAGE_REGISTRY:
+            continue
+        orig = _ORIGINAL_METHODS[name]
+        sig = inspect.signature(orig)
+        defaults: dict[str, Any] = {}
+        has_mix = False
+        for pname, param in sig.parameters.items():
+            if pname == "self":
+                continue
+            if pname == "mix":
+                has_mix = True
+            if param.default is not inspect.Parameter.empty:
+                defaults[pname] = param.default
+        doc_lines = (inspect.getdoc(orig) or "").splitlines()
+        desc_text = doc_lines[0].strip() if doc_lines else f"FXChain.{name} stage."
+        aliases = dict(_PARAM_ALIASES.get(name, {}))
+        register_fx_stage(
+            FXStageDescriptor(
+                name=name,
+                factory=_make_stage_factory(name),
+                defaults=defaults,
+                param_aliases=aliases,
+                category="utility",
+                tags=(name,),
+                description=desc_text,
+                has_internal_mix=has_mix,
+                stream_safe=name in _AUTO_STREAM_SAFE_STAGES,
+            )
+        )
+
+
+def _validate_fx_stage_spec(spec: Any) -> None:
+    from vibewhl.core._hooks import load_attr
+
+    FXChain = load_attr("vibewhl.fx.chain", "FXChain")
+    """Validate an FXStageSpec against FX_STAGE_REGISTRY and FXChain stage signatures."""
+    from vibewhl.core.presets import FXStageSpec
+
+    if spec.type not in FX_STAGE_REGISTRY and spec.type not in FX_STAGE_REGISTRY:
+        valid = ", ".join(sorted(FX_STAGE_REGISTRY))
+        raise ValueError(
+            f"Unknown FXChain stage '{spec.type}'. Supported stages: {valid}"
+        )
+    if spec.type in ("parallel", "frequency_split"):
+        raw_chains = spec.params.get("chains", [])
+        if not isinstance(raw_chains, list) or not raw_chains:
+            raise ValueError(
+                f"Invalid parameters for FXChain stage '{spec.type}': 'chains' must be a non-empty list"
+            )
+        for branch in raw_chains:
+            if branch is None or isinstance(branch, FXChain):
+                continue
+            if isinstance(branch, list):
+                for item in branch:
+                    if isinstance(item, dict):
+                        FXStageSpec.model_validate(item)
+                    elif not isinstance(item, FXStageSpec):
+                        raise TypeError(
+                            f"Invalid parameters for FXChain stage '{spec.type}': unsupported branch item {type(item).__name__}"
+                        )
+            else:
+                raise TypeError(
+                    f"Invalid parameters for FXChain stage '{spec.type}': unsupported branch {type(branch).__name__}"
+                )
+        if spec.type == "frequency_split":
+            check_params = dict(spec.params)
+            check_params["chains"] = [None] * len(raw_chains)
+            chain = FXChain()
+            method = getattr(chain, spec.type)
+            try:
+                method(**check_params)
+            except (TypeError, ValueError, FileNotFoundError) as exc:
+                raise ValueError(
+                    f"Invalid parameters for FXChain stage '{spec.type}': {exc}"
+                ) from exc
+        return
+    if spec.type == "mid_side":
+        check_params = dict(spec.params)
+        for key in ("mid_chain", "side_chain"):
+            branch = check_params.get(key)
+            if branch is None or isinstance(branch, FXChain):
+                continue
+            if isinstance(branch, list):
+                for item in branch:
+                    if isinstance(item, dict):
+                        FXStageSpec.model_validate(item)
+                    elif not isinstance(item, FXStageSpec):
+                        raise TypeError(
+                            f"Invalid parameters for FXChain stage 'mid_side': unsupported branch item {type(item).__name__}"
+                        )
+                check_params[key] = None
+            else:
+                raise TypeError(
+                    f"Invalid parameters for FXChain stage 'mid_side': unsupported branch {type(branch).__name__}"
+                )
+        chain = FXChain()
+        method = getattr(chain, spec.type)
+        try:
+            method(**check_params)
+        except (TypeError, ValueError, FileNotFoundError) as exc:
+            raise ValueError(
+                f"Invalid parameters for FXChain stage '{spec.type}': {exc}"
+            ) from exc
+        return
+    if spec.type == "convolution_reverb" and spec.params.get("ir_path") is not None:
+        raise ValueError(
+            "Invalid parameters for FXChain stage 'convolution_reverb': "
+            "Disallowed parameter 'ir_path'; use 'preset' or 'ir_name' instead."
+        )
+    chain = FXChain()
+    method = getattr(chain, spec.type)
+    try:
+        method(**spec.params)
+    except (TypeError, ValueError, FileNotFoundError) as exc:
+        raise ValueError(
+            f"Invalid parameters for FXChain stage '{spec.type}': {exc}"
+        ) from exc

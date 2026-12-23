@@ -157,15 +157,22 @@ def test_groove_strum_arp_and_dynamics() -> None:
     assert strummed[0].start_beat == pytest.approx(0.0)
     assert strummed[-1].start_beat == pytest.approx(0.08)
 
-    arp = arpeggiate(ch, start_beat=0.0, total_beats=2.0, step_beats=0.25, pattern="updown")
+    arp = arpeggiate(
+        ch, start_beat=0.0, total_beats=2.0, step_beats=0.25, pattern="updown"
+    )
     assert len(arp) == 8
 
     grooved = apply_groove(arp, "mpc_swing", seed=7)
     assert len(grooved) == 8
     assert grooved[1].start_beat > arp[1].start_beat
 
-    flat = [NoteEvent(pitch=60, start_beat=float(i), duration_beats=0.5, velocity=80) for i in range(4)]
-    cresc = shape_dynamics(flat, start_beat=0.0, end_beat=3.0, start_scale=0.6, end_scale=1.25)
+    flat = [
+        NoteEvent(pitch=60, start_beat=float(i), duration_beats=0.5, velocity=80)
+        for i in range(4)
+    ]
+    cresc = shape_dynamics(
+        flat, start_beat=0.0, end_beat=3.0, start_scale=0.6, end_scale=1.25
+    )
     assert cresc[-1].velocity > cresc[0].velocity
 
 
@@ -177,7 +184,14 @@ def test_reharmonization_japanese_scales_and_modal_interchange() -> None:
         tritone_substitute,
     )
 
-    for scale_name in ("insen", "iwato", "ryukyu", "lydian_dominant", "altered", "half_whole_dim"):
+    for scale_name in (
+        "insen",
+        "iwato",
+        "ryukyu",
+        "lydian_dominant",
+        "altered",
+        "half_whole_dim",
+    ):
         assert scale_name in SCALES
 
     # Tritone substitution: G7 -> C#7 (Db7)
@@ -214,9 +228,13 @@ def test_otaku_grooves_and_accompaniment_generators() -> None:
     assert bass[0].pitch == 36 and bass[1].pitch == 48
 
     voicing = Chord.parse("Fmaj7").voicing(octave=4)
-    sync_comp = anime_piano_comp(voicing, start_beat=0.0, duration_beats=4.0, pattern="syncopated")
+    sync_comp = anime_piano_comp(
+        voicing, start_beat=0.0, duration_beats=4.0, pattern="syncopated"
+    )
     assert len(sync_comp) == 3 * len(voicing)
-    drive_comp = anime_piano_comp(voicing, start_beat=0.0, duration_beats=4.0, pattern="driving_8ths")
+    drive_comp = anime_piano_comp(
+        voicing, start_beat=0.0, duration_beats=4.0, pattern="driving_8ths"
+    )
     assert len(drive_comp) == 8 * len(voicing)
 
     guitar = jrock_strum_16th(voicing, start_beat=0.0, duration_beats=4.0)
@@ -236,13 +254,28 @@ def test_harte_lab_import_and_anime_song_structure() -> None:
     lane = ChordLane.from_harte_lab(lab_text, bpm=120.0)
     assert len(lane) == 4
     assert lane.chord_at(2.5) is not None and lane.chord_at(2.5).root_pc == 5  # Fmaj7
-    assert lane.chord_at(4.5) is not None and lane.chord_at(4.5).intervals == (0, 5, 7, 10)  # G7sus4
+    assert lane.chord_at(4.5) is not None and lane.chord_at(4.5).intervals == (
+        0,
+        5,
+        7,
+        10,
+    )  # G7sus4
 
-    sections_tv, chords_tv = build_anime_structure(Key("C", "major"), form="tv_size", modulation="pr")
-    assert [s.name for s in sections_tv] == ["intro", "a_melo", "b_melo", "sabi", "outro"]
+    sections_tv, chords_tv = build_anime_structure(
+        Key("C", "major"), form="tv_size", modulation="pr"
+    )
+    assert [s.name for s in sections_tv] == [
+        "intro",
+        "a_melo",
+        "b_melo",
+        "sabi",
+        "outro",
+    ]
     assert len(chords_tv) == 48  # 4 + 16 + 8 + 16 + 4 bars @ 1 chord/bar
 
-    sections_full, chords_full = build_anime_structure(Key("C", "major"), form="full", modulation="pr")
+    sections_full, chords_full = build_anime_structure(
+        Key("C", "major"), form="full", modulation="pr"
+    )
     assert "ochisabi" in sections_full and "last_sabi" in sections_full
     assert len(chords_full) == 116
 
@@ -259,14 +292,19 @@ def test_harmony_lookup_and_parse_error_hints() -> None:
     with pytest.raises(ValueError, match=r"Cannot parse chord symbol: '123'.*'Cmaj7'"):
         Chord.parse("123")
 
-    with pytest.raises(ValueError, match=r"Unsupported chord quality 'maj77'.*Did you mean:.*'maj7'"):
+    with pytest.raises(
+        ValueError, match=r"Unsupported chord quality 'maj77'.*Did you mean:.*'maj7'"
+    ):
         Chord.parse("Cmaj77")
 
-    with pytest.raises(ValueError, match=r"Cannot parse Harte chord symbol: 'C:'.*'C:maj'"):
+    with pytest.raises(
+        ValueError, match=r"Cannot parse Harte chord symbol: 'C:'.*'C:maj'"
+    ):
         Chord.parse("C:")
 
     with pytest.raises(
-        ValueError, match=r"Unsupported Harte chord quality 'min77'.*Did you mean:.*'min7'"
+        ValueError,
+        match=r"Unsupported Harte chord quality 'min77'.*Did you mean:.*'min7'",
     ):
         Chord.parse("C:min77")
 
@@ -274,4 +312,3 @@ def test_harmony_lookup_and_parse_error_hints() -> None:
         ValueError, match=r"Unsupported Harte bass degree 'b77'.*Did you mean:.*'b7'"
     ):
         Chord.parse("C:maj/b77")
-

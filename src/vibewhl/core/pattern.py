@@ -18,9 +18,20 @@ import numpy as np
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent
 
 _NOTE_FIELDS = {
-    "pitch", "start_beat", "duration_beats", "velocity", "channel",
-    "fine_pitch_cents", "pan", "slide", "porta", "chance",
-    "velocity_range", "mod_x", "mod_y", "expression",
+    "pitch",
+    "start_beat",
+    "duration_beats",
+    "velocity",
+    "channel",
+    "fine_pitch_cents",
+    "pan",
+    "slide",
+    "porta",
+    "chance",
+    "velocity_range",
+    "mod_x",
+    "mod_y",
+    "expression",
 }
 
 
@@ -81,7 +92,11 @@ def slice_notes_to_window(
                 ordered = sorted((float(x), float(y)) for x, y in points)
                 xs = np.asarray([x for x, _ in ordered])
                 ys = np.asarray([y for _, y in ordered])
-                inside = [(x - curve_start, y) for x, y in ordered if curve_start < x < curve_end]
+                inside = [
+                    (x - curve_start, y)
+                    for x, y in ordered
+                    if curve_start < x < curve_end
+                ]
                 boundaries = [
                     (0.0, float(np.interp(curve_start, xs, ys))),
                     (curve_end - curve_start, float(np.interp(curve_end, xs, ys))),
@@ -156,7 +171,11 @@ class Pattern:
         if end <= 0 or beats_per_bar <= 0:
             return end
         bars = -(-end // beats_per_bar)  # ceil without floats surprises at exact bars
-        return float(bars * beats_per_bar) if abs(bars * beats_per_bar - end) > 1e-9 else end
+        return (
+            float(bars * beats_per_bar)
+            if abs(bars * beats_per_bar - end) > 1e-9
+            else end
+        )
 
     def sorted_notes(self) -> list[NoteEvent]:
         return sorted(self.notes, key=lambda e: (e.start_beat, e.pitch, e.channel))
@@ -187,22 +206,32 @@ class Pattern:
         """
         if isinstance(note_or_pitch, NoteEvent):
             if start_beat is not None or duration_beats is not None or kwargs:
-                raise TypeError("add_note(NoteEvent) takes no extra timing/field arguments")
+                raise TypeError(
+                    "add_note(NoteEvent) takes no extra timing/field arguments"
+                )
             note = note_or_pitch.model_copy(deep=True)
         else:
             if "start" in kwargs:
                 if start_beat is not None:
-                    raise TypeError("add_note(): pass either start_beat or start, not both")
+                    raise TypeError(
+                        "add_note(): pass either start_beat or start, not both"
+                    )
                 start_beat = kwargs.pop("start")
             if "beat" in kwargs:
                 if start_beat is not None:
-                    raise TypeError("add_note(): pass either start_beat or beat, not both")
+                    raise TypeError(
+                        "add_note(): pass either start_beat or beat, not both"
+                    )
                 start_beat = kwargs.pop("beat")
             if start_beat is None or duration_beats is None:
-                raise TypeError("add_note(pitch, ...) requires start_beat and duration_beats")
+                raise TypeError(
+                    "add_note(pitch, ...) requires start_beat and duration_beats"
+                )
             unknown = set(kwargs) - _NOTE_FIELDS
             if unknown:
-                raise TypeError(f"add_note(): unknown NoteEvent fields {sorted(unknown)}")
+                raise TypeError(
+                    f"add_note(): unknown NoteEvent fields {sorted(unknown)}"
+                )
             note = NoteEvent(
                 pitch=_coerce_pitch(note_or_pitch),
                 start_beat=float(start_beat),
@@ -211,21 +240,31 @@ class Pattern:
                 channel=channel,
                 **kwargs,
             )
-        target_list = self.tracks.setdefault(str(track), []) if track is not None else self.notes
+        target_list = (
+            self.tracks.setdefault(str(track), []) if track is not None else self.notes
+        )
         target_list.append(note)
         target_list.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
         return self
 
     def add_notes(self, notes: list[NoteEvent], *, track: str | None = None) -> Pattern:
-        target_list = self.tracks.setdefault(str(track), []) if track is not None else self.notes
+        target_list = (
+            self.tracks.setdefault(str(track), []) if track is not None else self.notes
+        )
         for n in notes:
             target_list.append(n.model_copy(deep=True))
         target_list.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
         return self
 
-    def set_track(self, track_name: str, notes_or_pattern: list[NoteEvent] | Pattern) -> Pattern:
+    def set_track(
+        self, track_name: str, notes_or_pattern: list[NoteEvent] | Pattern
+    ) -> Pattern:
         """Attach a named multi-track lane from a list of NoteEvents or a Pattern."""
-        src = notes_or_pattern.sorted_notes() if isinstance(notes_or_pattern, Pattern) else notes_or_pattern
+        src = (
+            notes_or_pattern.sorted_notes()
+            if isinstance(notes_or_pattern, Pattern)
+            else notes_or_pattern
+        )
         lane = [n.model_copy(deep=True) for n in src]
         lane.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
         self.tracks[str(track_name)] = lane
@@ -234,7 +273,9 @@ class Pattern:
     def for_track(self, track_name: str) -> Pattern:
         """Extract a single-track Pattern for ``track_name``."""
         if self.tracks:
-            lane = [n.model_copy(deep=True) for n in self.tracks.get(str(track_name), [])]
+            lane = [
+                n.model_copy(deep=True) for n in self.tracks.get(str(track_name), [])
+            ]
         else:
             lane = [n.model_copy(deep=True) for n in self.notes]
         return Pattern(
@@ -258,7 +299,12 @@ class Pattern:
         else:
             if value is None or beat is None:
                 raise TypeError("add_cc(controller, ...) requires value and beat")
-            ev = CCEvent(controller=int(event_or_controller), value=int(value), beat=float(beat), channel=channel)
+            ev = CCEvent(
+                controller=int(event_or_controller),
+                value=int(value),
+                beat=float(beat),
+                channel=channel,
+            )
         self.cc_events.append(ev)
         self.cc_events.sort(key=lambda e: e.beat)
         return self
@@ -279,7 +325,10 @@ class Pattern:
             if beat is None:
                 raise TypeError("add_pitch_bend(semitones, ...) requires beat")
             ev = PitchBendEvent(
-                semitones=float(event_or_semitones), beat=float(beat), channel=channel, bend_range=bend_range
+                semitones=float(event_or_semitones),
+                beat=float(beat),
+                channel=channel,
+                bend_range=bend_range,
             )
         self.pitch_bends.append(ev)
         self.pitch_bends.sort(key=lambda e: e.beat)
@@ -302,7 +351,9 @@ class Pattern:
             cc_events=list(self.cc_events) if cc_events is None else cc_events,
             pitch_bends=list(self.pitch_bends) if pitch_bends is None else pitch_bends,
             length_beats=self.length_beats if length_beats == "keep" else length_beats,
-            tracks={k: list(v) for k, v in self.tracks.items()} if tracks is None else tracks,
+            tracks={k: list(v) for k, v in self.tracks.items()}
+            if tracks is None
+            else tracks,
         )
 
     def transpose(self, semitones: int = 0, **kwargs: Any) -> Pattern:
@@ -319,7 +370,9 @@ class Pattern:
             for n in src:
                 new_pitch = n.pitch + semis
                 if not 0 <= new_pitch <= 127:
-                    raise ValueError(f"transpose({semis:+d}) pushes pitch {n.pitch} out of 0..127")
+                    raise ValueError(
+                        f"transpose({semis:+d}) pushes pitch {n.pitch} out of 0..127"
+                    )
                 out.append(n.model_copy(deep=True, update={"pitch": new_pitch}))
             return out
 
@@ -342,7 +395,9 @@ class Pattern:
             for n in src:
                 new_start = n.start_beat + delta
                 if new_start < 0.0:
-                    raise ValueError(f"shift({delta:+g}) moves note at beat {n.start_beat} below 0")
+                    raise ValueError(
+                        f"shift({delta:+g}) moves note at beat {n.start_beat} below 0"
+                    )
                 out.append(n.model_copy(deep=True, update={"start_beat": new_start}))
             return out
 
@@ -352,18 +407,30 @@ class Pattern:
         for e in self.cc_events:
             new_beat = e.beat + delta
             if new_beat < 0.0:
-                raise ValueError(f"shift({delta:+g}) moves CC event at beat {e.beat} below 0")
+                raise ValueError(
+                    f"shift({delta:+g}) moves CC event at beat {e.beat} below 0"
+                )
             cc.append(e.model_copy(deep=True, update={"beat": new_beat}))
         bends: list[PitchBendEvent] = []
-        for e in self.pitch_bends:
-            new_beat = e.beat + delta
+        for pb in self.pitch_bends:
+            new_beat = pb.beat + delta
             if new_beat < 0.0:
-                raise ValueError(f"shift({delta:+g}) moves pitch bend at beat {e.beat} below 0")
-            bends.append(e.model_copy(deep=True, update={"beat": new_beat}))
+                raise ValueError(
+                    f"shift({delta:+g}) moves pitch bend at beat {pb.beat} below 0"
+                )
+            bends.append(pb.model_copy(deep=True, update={"beat": new_beat}))
         length = None if self.length_beats is None else self.length_beats + delta
         if length is not None and length < 0.0:
-            raise ValueError(f"shift({delta:+g}) makes length_beats negative ({length})")
-        return self._spawn(notes=notes, cc_events=cc, pitch_bends=bends, length_beats=length, tracks=tracks)
+            raise ValueError(
+                f"shift({delta:+g}) makes length_beats negative ({length})"
+            )
+        return self._spawn(
+            notes=notes,
+            cc_events=cc,
+            pitch_bends=bends,
+            length_beats=length,
+            tracks=tracks,
+        )
 
     def repeat(self, times: int, *, gap_beats: float = 0.0) -> Pattern:
         """Tile this pattern `times` times in total (original first), `gap_beats` between copies."""
@@ -377,18 +444,36 @@ class Pattern:
         for i in range(int(times)):
             off = i * span
             notes.extend(
-                n.model_copy(deep=True, update={"start_beat": n.start_beat + off}) for n in self.notes
+                n.model_copy(deep=True, update={"start_beat": n.start_beat + off})
+                for n in self.notes
             )
             for k, lane in self.tracks.items():
                 tracks[k].extend(
-                    n.model_copy(deep=True, update={"start_beat": n.start_beat + off}) for n in lane
+                    n.model_copy(deep=True, update={"start_beat": n.start_beat + off})
+                    for n in lane
                 )
-            cc.extend(e.model_copy(deep=True, update={"beat": e.beat + off}) for e in self.cc_events)
-            bends.extend(e.model_copy(deep=True, update={"beat": e.beat + off}) for e in self.pitch_bends)
-        length = None if self.length_beats is None else times * self.length_beats + (times - 1) * float(gap_beats)
+            cc.extend(
+                e.model_copy(deep=True, update={"beat": e.beat + off})
+                for e in self.cc_events
+            )
+            bends.extend(
+                e.model_copy(deep=True, update={"beat": e.beat + off})
+                for e in self.pitch_bends
+            )
+        length = (
+            None
+            if self.length_beats is None
+            else times * self.length_beats + (times - 1) * float(gap_beats)
+        )
         for lane in tracks.values():
             lane.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
-        out = self._spawn(notes=notes, cc_events=cc, pitch_bends=bends, length_beats=length, tracks=tracks)
+        out = self._spawn(
+            notes=notes,
+            cc_events=cc,
+            pitch_bends=bends,
+            length_beats=length,
+            tracks=tracks,
+        )
         out.notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
         return out
 
@@ -442,11 +527,18 @@ class Pattern:
         pats = (self, other, *more)
         if any(p.length_beats is not None for p in pats):
             length: float | None = max(
-                p.length_beats if p.length_beats is not None else p.end_beat for p in pats
+                p.length_beats if p.length_beats is not None else p.end_beat
+                for p in pats
             )
         else:
             length = None
-        return self._spawn(notes=notes, cc_events=cc, pitch_bends=bends, length_beats=length, tracks=tracks)
+        return self._spawn(
+            notes=notes,
+            cc_events=cc,
+            pitch_bends=bends,
+            length_beats=length,
+            tracks=tracks,
+        )
 
     def humanize(
         self,
@@ -496,8 +588,16 @@ class Pattern:
         def _hum(src: list[NoteEvent]) -> list[NoteEvent]:
             out: list[NoteEvent] = []
             for n in src:
-                dt = float(rng.uniform(-timing_beats, timing_beats)) if timing_beats > 0 else 0.0
-                dv = int(rng.integers(-velocity_range, velocity_range + 1)) if velocity_range > 0 else 0
+                dt = (
+                    float(rng.uniform(-timing_beats, timing_beats))
+                    if timing_beats > 0
+                    else 0.0
+                )
+                dv = (
+                    int(rng.integers(-velocity_range, velocity_range + 1))
+                    if velocity_range > 0
+                    else 0
+                )
                 out.append(
                     n.model_copy(
                         deep=True,
@@ -523,7 +623,13 @@ class Pattern:
         strength: float = 1.0,
     ) -> Pattern:
         """Snap note onsets to the nearest `step_beats` grid (aliases: grid_beats/grid)."""
-        step = float(grid_beats if grid_beats is not None else grid if grid is not None else step_beats)
+        step = float(
+            grid_beats
+            if grid_beats is not None
+            else grid
+            if grid is not None
+            else step_beats
+        )
         if step <= 0:
             raise ValueError(f"quantize step must be > 0, got {step}")
         s = float(np.clip(strength, 0.0, 1.0))
@@ -533,7 +639,9 @@ class Pattern:
             for n in src:
                 snapped = round(n.start_beat / step) * step
                 new_start = max(0.0, n.start_beat + (snapped - n.start_beat) * s)
-                out.append(n.model_copy(deep=True, update={"start_beat": float(new_start)}))
+                out.append(
+                    n.model_copy(deep=True, update={"start_beat": float(new_start)})
+                )
             out.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
             return out
 
@@ -557,7 +665,16 @@ class Pattern:
                     continue
                 vel = n.velocity
                 if n.velocity_range > 0:
-                    vel = int(np.clip(vel + int(rng.integers(-n.velocity_range, n.velocity_range + 1)), 1, 127))
+                    vel = int(
+                        np.clip(
+                            vel
+                            + int(
+                                rng.integers(-n.velocity_range, n.velocity_range + 1)
+                            ),
+                            1,
+                            127,
+                        )
+                    )
                 if vel != n.velocity:
                     out.append(n.model_copy(deep=True, update={"velocity": vel}))
                 else:
@@ -589,6 +706,7 @@ class Pattern:
         for i, cell in enumerate(cells):
             if cell is None or cell is False or cell in ("", ".", "-", "0"):
                 continue
+            extra: dict[str, Any]
             if cell is True:
                 pitch, vel, extra = lane_pitch, default_velocity, {}
             elif isinstance(cell, str):
@@ -600,10 +718,16 @@ class Pattern:
                 data = dict(cell)
                 pitch = _coerce_pitch(data.pop("pitch", lane_pitch))
                 vel = int(data.pop("velocity", default_velocity))
-                extra = {k: v for k, v in data.items() if k in _NOTE_FIELDS and k not in ("pitch", "velocity")}
+                extra = {
+                    k: v
+                    for k, v in data.items()
+                    if k in _NOTE_FIELDS and k not in ("pitch", "velocity")
+                }
                 unknown = set(data) - set(extra) - {"pitch", "velocity"}
                 if unknown:
-                    raise TypeError(f"from_steps(): unknown note fields in cell {sorted(unknown)}")
+                    raise TypeError(
+                        f"from_steps(): unknown note fields in cell {sorted(unknown)}"
+                    )
             elif isinstance(cell, (tuple, list)):
                 if len(cell) == 2:
                     pitch, vel = _coerce_pitch(cell[0]), int(cell[1])
@@ -612,7 +736,9 @@ class Pattern:
                     pitch, vel = _coerce_pitch(cell[0]), int(cell[1])
                     extra = {"pan": float(cell[2])}
                 else:
-                    raise ValueError(f"from_steps(): tuple cell must be (pitch, velocity[, pan]), got {cell!r}")
+                    raise ValueError(
+                        f"from_steps(): tuple cell must be (pitch, velocity[, pan]), got {cell!r}"
+                    )
             elif isinstance(cell, (int, float)) and not isinstance(cell, bool):
                 if int(cell) == 0:
                     continue
@@ -670,7 +796,9 @@ class Pattern:
         elif isinstance(grid, (list, tuple)):
             lanes = list(grid)
         else:
-            raise TypeError(f"from_steps(): grid must be str or sequence, got {type(grid).__name__}")
+            raise TypeError(
+                f"from_steps(): grid must be str or sequence, got {type(grid).__name__}"
+            )
         if (
             lanes
             and all(isinstance(row, (list, str)) for row in lanes)
@@ -684,7 +812,11 @@ class Pattern:
             if rotation:
                 k = int(rotation) % len(row) if row else 0
                 row = row[k:] + row[:k]
-            lane_pitch = _coerce_pitch(pitches[r]) if pitches is not None else _coerce_pitch(pitch)
+            lane_pitch = (
+                _coerce_pitch(pitches[r])
+                if pitches is not None
+                else _coerce_pitch(pitch)
+            )
             single = len(rows) == 1
             notes.extend(
                 cls._from_lane_cells(
@@ -700,8 +832,17 @@ class Pattern:
                 )
             )
         notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
-        grid_length = float(start_beat) + max((len(row) for row in rows), default=0) * float(step_beats)
-        return cls(notes=notes, name=name, length_beats=max(grid_length, max((e.start_beat + e.duration_beats for e in notes), default=0.0)))
+        grid_length = float(start_beat) + max(
+            (len(row) for row in rows), default=0
+        ) * float(step_beats)
+        return cls(
+            notes=notes,
+            name=name,
+            length_beats=max(
+                grid_length,
+                max((e.start_beat + e.duration_beats for e in notes), default=0.0),
+            ),
+        )
 
     @classmethod
     def euclidean(
@@ -724,14 +865,18 @@ class Pattern:
         if steps < 1:
             raise ValueError(f"euclidean steps must be >= 1, got {steps}")
         if not 0 <= pulses <= steps:
-            raise ValueError(f"euclidean pulses must be within 0..steps, got {pulses}/{steps}")
+            raise ValueError(
+                f"euclidean pulses must be within 0..steps, got {pulses}/{steps}"
+            )
         bits = _euclidean_bits(int(pulses), int(steps))
         if rotation:
             k = int(rotation) % len(bits)
             bits = bits[k:] + bits[:k]
         # A note at MIDI pitch 0 is still a hit. Dict cells distinguish it
         # from numeric zero, which remains the step-grid rest marker.
-        cells: list[Any] = [None if b == 0 else {"pitch": _coerce_pitch(pitch)} for b in bits]
+        cells: list[Any] = [
+            None if b == 0 else {"pitch": _coerce_pitch(pitch)} for b in bits
+        ]
         return cls.from_steps(
             cells,
             step_beats=step_beats,
@@ -743,4 +888,28 @@ class Pattern:
             pans=pans,
             chances=chances,
             name=name,
+        )
+
+    @classmethod
+    def from_audio(
+        cls,
+        source: Any,
+        *,
+        mode: str = "melody",
+        timeline: Any | None = None,
+        bpm: float | None = None,
+        name: str | None = None,
+        **kwargs: Any,
+    ) -> Pattern:
+        """Transcribe an ``AudioBuffer`` or audio file path into a ``Pattern``."""
+        from vibewhl.core._hooks import load_attr
+
+        audio_to_midi = load_attr("vibewhl.core.transcription", "audio_to_midi")
+        return audio_to_midi(
+            source,
+            mode=mode,  # type: ignore[arg-type]
+            timeline=timeline,
+            bpm=bpm,
+            name=name,
+            **kwargs,
         )

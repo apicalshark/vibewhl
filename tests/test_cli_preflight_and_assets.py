@@ -44,7 +44,15 @@ def test_fetch_assets_sfz_dry_run_json_is_offline_and_decoupled(
 
     result = runner.invoke(
         app,
-        ["fetch-assets", "--sfz", "sso", "--dry-run", "--json", "--dir", str(target_dir)],
+        [
+            "fetch-assets",
+            "--sfz",
+            "sso",
+            "--dry-run",
+            "--json",
+            "--dir",
+            str(target_dir),
+        ],
     )
     assert result.exit_code == 0, result.output
     assert not target_dir.exists()
@@ -104,7 +112,15 @@ def test_fetch_assets_dry_run_text_labels_min_bytes_lower_bound_and_expected_siz
 
     res_expected = runner.invoke(
         app,
-        ["fetch-assets", "--sfz", "sso", "--dry-run", "--json", "--dir", str(target_dir)],
+        [
+            "fetch-assets",
+            "--sfz",
+            "sso",
+            "--dry-run",
+            "--json",
+            "--dir",
+            str(target_dir),
+        ],
     )
     assert res_expected.exit_code == 0, res_expected.output
     data = json.loads(res_expected.stdout)
@@ -129,7 +145,9 @@ def test_fetch_assets_sfz_skips_default_soundfont_and_supports_repeatable_sfz(
 ) -> None:
     calls: list[tuple[str, str]] = []
 
-    def fake_ensure_sfz(name: str, *, cache_dir: Path | None = None, force: bool = False) -> Path:
+    def fake_ensure_sfz(
+        name: str, *, cache_dir: Path | None = None, force: bool = False
+    ) -> Path:
         calls.append(("sfz", name))
         bank_dir = (cache_dir or tmp_path) / "sfz" / name
         bank_dir.mkdir(parents=True, exist_ok=True)
@@ -137,12 +155,16 @@ def test_fetch_assets_sfz_skips_default_soundfont_and_supports_repeatable_sfz(
         return bank_dir
 
     def forbid_sf2(*args: object, **kwargs: object) -> Path:
-        raise AssertionError("ensure_soundfont must not be called when --sfz is passed without --soundfont")
+        raise AssertionError(
+            "ensure_soundfont must not be called when --sfz is passed without --soundfont"
+        )
 
     monkeypatch.setattr(cli, "ensure_sfz_bank", fake_ensure_sfz)
     monkeypatch.setattr(cli, "ensure_soundfont", forbid_sf2)
 
-    res_single = runner.invoke(app, ["fetch-assets", "--sfz", "sso", "--dir", str(tmp_path)])
+    res_single = runner.invoke(
+        app, ["fetch-assets", "--sfz", "sso", "--dir", str(tmp_path)]
+    )
     assert res_single.exit_code == 0, res_single.output
     assert calls == [("sfz", "sso")]
 
@@ -161,10 +183,15 @@ def test_fetch_assets_default_fetches_generaluser_gs_and_no_soundfont_opts_out(
     sf2_calls: list[str] = []
 
     def fake_ensure_sf2(
-        name: str = DEFAULT_SOUNDFONT, *, cache_dir: Path | None = None, force: bool = False
+        name: str = DEFAULT_SOUNDFONT,
+        *,
+        cache_dir: Path | None = None,
+        force: bool = False,
     ) -> Path:
         sf2_calls.append(name)
-        sf_path = (cache_dir or tmp_path) / "soundfonts" / SOUNDFONT_REGISTRY[name].filename
+        sf_path = (
+            (cache_dir or tmp_path) / "soundfonts" / SOUNDFONT_REGISTRY[name].filename
+        )
         sf_path.parent.mkdir(parents=True, exist_ok=True)
         sf_path.write_bytes(b"\x00" * 1024)
         return sf_path
@@ -178,14 +205,23 @@ def test_fetch_assets_default_fetches_generaluser_gs_and_no_soundfont_opts_out(
 
     # --no-soundfont opts out cleanly
     sf2_calls.clear()
-    res_opt_out = runner.invoke(app, ["fetch-assets", "--no-soundfont", "--dir", str(tmp_path)])
+    res_opt_out = runner.invoke(
+        app, ["fetch-assets", "--no-soundfont", "--dir", str(tmp_path)]
+    )
     assert res_opt_out.exit_code == 0, res_opt_out.output
     assert sf2_calls == []
 
     # Combining --soundfont with --no-soundfont is rejected
     res_conflict = runner.invoke(
         app,
-        ["fetch-assets", "--soundfont", "generaluser-gs", "--no-soundfont", "--dir", str(tmp_path)],
+        [
+            "fetch-assets",
+            "--soundfont",
+            "generaluser-gs",
+            "--no-soundfont",
+            "--dir",
+            str(tmp_path),
+        ],
     )
     assert res_conflict.exit_code != 0
 
@@ -195,7 +231,9 @@ def test_fetch_assets_ir_prefetches_without_soundfont_and_is_repeatable(
 ) -> None:
     ir_calls: list[str] = []
 
-    def fake_ensure_ir(name: str, *, cache_dir: Path | None = None, force: bool = False) -> Path:
+    def fake_ensure_ir(
+        name: str, *, cache_dir: Path | None = None, force: bool = False
+    ) -> Path:
         ir_calls.append(name)
         ir_path = (cache_dir or tmp_path) / "irs" / IR_REGISTRY[name].filename
         ir_path.parent.mkdir(parents=True, exist_ok=True)
@@ -203,7 +241,9 @@ def test_fetch_assets_ir_prefetches_without_soundfont_and_is_repeatable(
         return ir_path
 
     def forbid_sf2(*args: object, **kwargs: object) -> Path:
-        raise AssertionError("ensure_soundfont must not be called when --ir is passed without --soundfont")
+        raise AssertionError(
+            "ensure_soundfont must not be called when --ir is passed without --soundfont"
+        )
 
     monkeypatch.setattr(cli, "ensure_ir", fake_ensure_ir)
     monkeypatch.setattr(cli, "ensure_soundfont", forbid_sf2)
@@ -240,10 +280,14 @@ def test_fetch_genre_dry_run_json_lists_all_orchestral_banks_without_downloading
     target_dir = tmp_path / "genre_dry_run"
 
     def forbid_sfz(*args: object, **kwargs: object) -> Path:
-        raise AssertionError("ensure_sfz_bank must not be called in fetch-genre --dry-run")
+        raise AssertionError(
+            "ensure_sfz_bank must not be called in fetch-genre --dry-run"
+        )
 
     def forbid_genre(*args: object, **kwargs: object) -> dict[str, Path]:
-        raise AssertionError("ensure_genre_banks must not be called in fetch-genre --dry-run")
+        raise AssertionError(
+            "ensure_genre_banks must not be called in fetch-genre --dry-run"
+        )
 
     monkeypatch.setattr(assets, "ensure_sfz_bank", forbid_sfz)
     monkeypatch.setattr(cli, "ensure_genre_banks", forbid_genre)
@@ -262,7 +306,10 @@ def test_fetch_genre_dry_run_json_lists_all_orchestral_banks_without_downloading
     assert payload["item_count"] == len(expected_banks)
     assert [item["name"] for item in payload["items"]] == expected_banks
     assert all(item["kind"] == "sfz" for item in payload["items"])
-    assert all(item["destination"] == str(target_dir / "sfz" / item["name"]) for item in payload["items"])
+    assert all(
+        item["destination"] == str(target_dir / "sfz" / item["name"])
+        for item in payload["items"]
+    )
 
     # Direct Python helper also works offline
     direct_plan = plan_genre_banks("orchestral", cache_dir=target_dir)
@@ -301,11 +348,17 @@ def test_list_soundbanks_includes_size_and_sha256_pin_fields_and_preserves_exist
         assert isinstance(info["sha256_pinned"], bool)
 
     assert banks["sf2:generaluser-gs"]["sha256_pinned"] is True
-    assert banks["sf2:generaluser-gs"]["min_bytes"] == SOUNDFONT_REGISTRY["generaluser-gs"].min_bytes
+    assert (
+        banks["sf2:generaluser-gs"]["min_bytes"]
+        == SOUNDFONT_REGISTRY["generaluser-gs"].min_bytes
+    )
     assert banks["sf2:generaluser-gs"]["cached"] is False
     assert banks["sf2:generaluser-gs"]["cached_bytes"] == 0
     assert banks["sfz:sso"]["sha256_pinned"] is True
-    assert banks["ir:openair-york-minster"]["min_bytes"] == IR_REGISTRY["openair-york-minster"].min_bytes
+    assert (
+        banks["ir:openair-york-minster"]["min_bytes"]
+        == IR_REGISTRY["openair-york-minster"].min_bytes
+    )
 
     # Populate a cached SFZ bank and verify cached_bytes & plan_assets reflect it
     sso_dir = cache_dir / "sfz" / "sso"
@@ -314,7 +367,13 @@ def test_list_soundbanks_includes_size_and_sha256_pin_fields_and_preserves_exist
     sfz_file.write_text("<region> sample=v.wav\n", encoding="utf-8")
     manifest_file = sso_dir / BANK_MANIFEST_FILENAME
     manifest_file.write_text(
-        json.dumps({"name": "sso", "version": SFZ_BANK_REGISTRY["sso"].version, "sha256": SFZ_BANK_REGISTRY["sso"].sha256}),
+        json.dumps(
+            {
+                "name": "sso",
+                "version": SFZ_BANK_REGISTRY["sso"].version,
+                "sha256": SFZ_BANK_REGISTRY["sso"].sha256,
+            }
+        ),
         encoding="utf-8",
     )
     expected_bytes = sfz_file.stat().st_size + manifest_file.stat().st_size
@@ -335,7 +394,9 @@ def test_doctor_reports_ffmpeg_found_and_missing_in_text_and_json(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Case 1: ffmpeg found on PATH
-    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None)
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None
+    )
 
     res_found_text = runner.invoke(app, ["doctor"])
     assert res_found_text.exit_code == 0, res_found_text.output

@@ -8,7 +8,6 @@ import numpy as np
 import pytest
 
 from vibewhl import (
-    LFO,
     SAMPLE_RATE,
     AudioBuffer,
     AudioClip,
@@ -18,8 +17,9 @@ from vibewhl import (
     Pattern,
     SendRoute,
     Session,
-    instrument_catalog,
 )
+from vibewhl.core.catalog import instrument_catalog
+from vibewhl.core.modulation import LFO
 
 
 def _sine_buf(freq_hz: float, duration_sec: float, amp: float = 0.25) -> AudioBuffer:
@@ -68,14 +68,20 @@ def test_session_inspect_completeness_and_pretty_text() -> None:
         volume_automation=lane,
         pan_automation=AutomationLane.from_pairs([(0.0, -0.2), (4.0, 0.2)]),
         width_automation=AutomationLane.from_pairs([(0.0, 0.8), (4.0, 1.2)]),
-        modulations=[ModulationRoute(target="gain_db", source=LFO("sine", rate_hz=1.0), depth=1.0)],
+        modulations=[
+            ModulationRoute(
+                target="gain_db", source=LFO("sine", rate_hz=1.0), depth=1.0
+            )
+        ],
     )
     sess.add_track(
         "kick",
         audio=_sine_buf(60.0, 0.5),
         bus="drums",
         fader_db=-2.5,
-        modulations=[ModulationRoute(target="pan", source=LFO("sine", rate_hz=0.5), depth=0.3)],
+        modulations=[
+            ModulationRoute(target="pan", source=LFO("sine", rate_hz=0.5), depth=0.3)
+        ],
     )
     info = sess.inspect()
     assert info["tracks"]["kick"]["fader_db"] == pytest.approx(-2.5)
@@ -112,7 +118,9 @@ def test_audioclip_warp_markers_preserve_pitch() -> None:
     spec = np.abs(np.fft.rfft(mid * np.hanning(len(mid))))
     freqs = np.fft.rfftfreq(len(mid), d=1.0 / SAMPLE_RATE)
     peak_hz = float(freqs[int(np.argmax(spec))])
-    assert abs(peak_hz - 440.0) < 15.0, f"Expected ~440 Hz (pitch-preserved), got {peak_hz:.1f} Hz"
+    assert abs(peak_hz - 440.0) < 15.0, (
+        f"Expected ~440 Hz (pitch-preserved), got {peak_hz:.1f} Hz"
+    )
 
 
 def test_sidechain_only_send_feeds_bus_dynamic_eq(tmp_path: Path) -> None:
@@ -145,7 +153,9 @@ def test_sidechain_only_send_feeds_bus_dynamic_eq(tmp_path: Path) -> None:
     sess.add_track(
         "vocal_key",
         audio=trig_buf,
-        sends={"pad_bus": SendRoute(target="pad_bus", gain_db=0.0, sidechain_only=True)},
+        sends={
+            "pad_bus": SendRoute(target="pad_bus", gain_db=0.0, sidechain_only=True)
+        },
     )
 
     sess.render(tmp_path / "sc_dyneq", target_lufs=-14.0, save_bus_stems=True)
@@ -192,7 +202,9 @@ def test_multitrack_pattern_transforms_and_session_placement(tmp_path: Path) -> 
             out = np.zeros((2, n), dtype=np.float32)
             for ev in notes:
                 s0 = timeline.beats_to_samples(ev.start_beat)
-                s1 = min(n, timeline.beats_to_samples(ev.start_beat + ev.duration_beats))
+                s1 = min(
+                    n, timeline.beats_to_samples(ev.start_beat + ev.duration_beats)
+                )
                 if s1 > s0:
                     freq = 440.0 * (2.0 ** ((ev.pitch - 69) / 12.0))
                     t = np.arange(s1 - s0, dtype=np.float32) / SAMPLE_RATE
@@ -212,7 +224,9 @@ def test_multitrack_pattern_transforms_and_session_placement(tmp_path: Path) -> 
     assert float(np.max(np.abs(bundle.stems["lead"].data))) > 0.05
 
 
-def test_openair_ir_name_uses_true_stereo_crossfeed_when_enabled(tmp_path: Path, monkeypatch) -> None:
+def test_openair_ir_name_uses_true_stereo_crossfeed_when_enabled(
+    tmp_path: Path, monkeypatch
+) -> None:
     import soundfile as sf
 
     from vibewhl import assets
@@ -236,7 +250,9 @@ def test_openair_ir_name_uses_true_stereo_crossfeed_when_enabled(tmp_path: Path,
 
     n = SAMPLE_RATE // 2
     left_only = AudioBuffer(
-        np.vstack([_sine_buf(440.0, 0.5, amp=0.4).data[0], np.zeros(n, dtype=np.float32)])
+        np.vstack(
+            [_sine_buf(440.0, 0.5, amp=0.4).data[0], np.zeros(n, dtype=np.float32)]
+        )
     )
     out_ts = convolve_reverb(
         left_only,
@@ -248,7 +264,9 @@ def test_openair_ir_name_uses_true_stereo_crossfeed_when_enabled(tmp_path: Path,
         true_stereo=True,
     )
     rms_r_ts = float(np.sqrt(np.mean(out_ts.data[1] ** 2)))
-    assert rms_r_ts > 0.01, f"Expected true-stereo cross-feed into R channel, got rms={rms_r_ts}"
+    assert rms_r_ts > 0.01, (
+        f"Expected true-stereo cross-feed into R channel, got rms={rms_r_ts}"
+    )
 
     out_dm = convolve_reverb(
         left_only,
@@ -264,7 +282,9 @@ def test_openair_ir_name_uses_true_stereo_crossfeed_when_enabled(tmp_path: Path,
 
 
 def test_circus_rave_benchmark_uses_native_audioclip_and_atomic_render() -> None:
-    bench = Path(__file__).resolve().parent.parent / "examples" / "circus_rave_benchmark.py"
+    bench = (
+        Path(__file__).resolve().parent.parent / "examples" / "circus_rave_benchmark.py"
+    )
     src = bench.read_text()
     assert "_publish_verified_bundle" not in src
     assert "TemporaryDirectory" not in src
