@@ -11,7 +11,6 @@ from typing import Annotated, Any
 
 import numpy as np
 import soxr
-from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
@@ -180,6 +179,8 @@ def _decorrelate_stereo(
 
 def _shape_noise(raw_n: np.ndarray, slope: float) -> np.ndarray:
     """Apply DrumSynth Noise slope filter (low-pass tilt for <0, high-pass FIR for >0)."""
+    from scipy import signal
+
     if slope < 0.0:
         alpha = float(np.clip(-slope / 105.0, 0.0, 0.96))
         filt_n = signal.lfilter([1.0 - alpha], [1.0, -alpha], raw_n)
@@ -199,6 +200,8 @@ def _bandpass_noise(
     env: np.ndarray,
 ) -> np.ndarray:
     """Synthesize a DrumSynth NoiseBand (filtered white noise shaped by envelope)."""
+    from scipy import signal
+
     noise = rng.uniform(-1.0, 1.0, size=length)
     fc = float(np.clip(freq_hz, 40.0, SAMPLE_RATE * 0.45))
     # Map DrumSynth dF (0..100, higher = narrower) to Q (0.7..18)
@@ -436,6 +439,8 @@ def render_drumsynth(
 
     # 5. Main filter: per-sample time-varying RBJ LP/HP following FilterEnv & Resonance.
     if _get_int(gen, "filter", 0) == 1:
+        from scipy import signal
+
         f_env = _eval_envelope(*envelopes["filter"], length)
         fc_t = np.clip(120.0 + f_env * 14000.0, 80.0, SAMPLE_RATE * 0.45)
         a_sm = float(np.exp(-1.0 / (0.002 * SAMPLE_RATE)))
@@ -487,6 +492,8 @@ def render_drumsynth(
             out = np.repeat(held, rate_div, axis=1)[:, :length]
         # Asymmetric clipping creates sustained DC after loud hits (measured to
         # -0.17 mean); block it locally at 20 Hz.
+        from scipy import signal
+
         sos_hp = signal.butter(1, 20.0, btype="highpass", fs=SAMPLE_RATE, output="sos")
         out = signal.sosfilt(sos_hp, out, axis=-1)
 

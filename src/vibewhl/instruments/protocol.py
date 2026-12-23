@@ -16,7 +16,6 @@ from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
-from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
@@ -257,6 +256,8 @@ def apply_block_lowpass(
     block_size: int = 128,
 ) -> np.ndarray:
     """Apply a static or block-varying 2-pole RBJ low-pass filter to ``(2, N)`` stereo audio."""
+    from scipy import signal
+
     n = stereo.shape[1]
     if n == 0 or cutoff_curve_hz.size == 0:
         return stereo

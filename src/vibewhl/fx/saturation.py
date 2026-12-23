@@ -6,7 +6,6 @@ from collections.abc import Sequence
 from typing import Annotated, Literal
 
 import numpy as np
-from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
@@ -52,6 +51,8 @@ def validate_multiband_saturator_params(
 
 def _lr_sos(freq_hz: float, *, high: bool) -> np.ndarray:
     """Fourth-order Linkwitz-Riley (two cascaded 2nd-order Butterworth sections)."""
+    from scipy import signal
+
     fc = float(np.clip(freq_hz, 20.0, SAMPLE_RATE * 0.45))
     btype = "highpass" if high else "lowpass"
     sec = signal.butter(2, fc, btype=btype, fs=SAMPLE_RATE, output="sos")
@@ -60,6 +61,8 @@ def _lr_sos(freq_hz: float, *, high: bool) -> np.ndarray:
 
 def _lr_allpass_sos(freq_hz: float) -> np.ndarray:
     """Second-order Butterworth allpass SOS matching LR4(lp) + LR4(hp) phase."""
+    from scipy import signal
+
     fc = float(np.clip(freq_hz, 20.0, SAMPLE_RATE * 0.45))
     sec = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")[0]
     a0, a1, a2 = sec[3], sec[4], sec[5]
@@ -67,6 +70,8 @@ def _lr_allpass_sos(freq_hz: float) -> np.ndarray:
 
 
 def _split_lr4(data: np.ndarray, crossover_hz: Sequence[float]) -> list[np.ndarray]:
+    from scipy import signal
+
     freqs = [float(f) for f in crossover_hz]
     if len(freqs) != 3:
         raise ValueError(f"multiband_saturator requires exactly 3 crossover frequencies, got {len(freqs)}")
@@ -175,6 +180,8 @@ def multiband_saturator(
     transistor/fuzz waveshaper at 2x-4x oversampling to suppress aliasing,
     then recombined and blended with ``mix``.
     """
+    from scipy import signal
+
     drive_db = validate_drive_db("drive_db", drive_db)
     factor = validate_oversample(oversample)
     mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)

@@ -6,7 +6,6 @@ from typing import Annotated
 
 import numpy as np
 from pedalboard import Distortion
-from scipy.fft import irfft, next_fast_len, rfft, rfftfreq
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
@@ -176,6 +175,8 @@ def _fft_band_filter(
     width_oct: float,
 ) -> np.ndarray:
     """Zero-padded linear-convolution FFT band filter preventing circular wrap-around."""
+    from scipy.fft import irfft, next_fast_len, rfft, rfftfreq
+
     n = data.shape[-1]
     cutoffs = [float(fc) for fc in (low_hz, high_hz) if fc is not None and fc > 0.0]
     min_fc = min(cutoffs) if cutoffs else 200.0

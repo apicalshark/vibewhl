@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import numpy as np
 import soxr
-from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
@@ -291,6 +290,8 @@ def lofi(
     seed: int = 0x5EED,
 ) -> AudioBuffer:
     """Vintage tape wow/flutter + band-limit + warmth + envelope-followed pink noise (vibewhl `lofi`)."""
+    from scipy import signal
+
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     n = buf.num_samples
@@ -339,6 +340,8 @@ def resonant_filter(
     q: float = 1.5,
 ) -> AudioBuffer:
     """Resonant biquad LP/HP/BP filter (vibewhl `filter` / dual filter)."""
+    from scipy import signal
+
     validate_resonant_filter_params(mode=mode, cutoff_hz=cutoff_hz, q=q)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
@@ -369,6 +372,8 @@ def bass_booster(
     ratio: float = 2.0,
 ) -> AudioBuffer:
     """bass booster: low-band saturated harmonic bass enhancement."""
+    from scipy import signal
+
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     x = buf.data.astype(np.float64)
@@ -397,6 +402,8 @@ def waveshaper(
     oversample: int = 4,
 ) -> AudioBuffer:
     """waveshaper non-linear transfer function distortion."""
+    from scipy import signal
+
     factor = validate_oversample(oversample)
     validate_waveshaper_params(mode=mode)
     if buf.num_samples == 0:
@@ -486,6 +493,8 @@ def lomm(
     down_ratio: float = 4.0,
 ) -> AudioBuffer:
     """multiband dynamics (upward/downward 3-band upward/downward multiband dynamics processor)."""
+    from scipy import signal
+
     if mix is not None and depth is not None:
         raise ValueError("lomm: cannot specify both 'mix' and legacy 'depth' parameters")
     eff_depth = float(np.clip(mix, 0.0, 1.0)) if mix is not None else (0.5 if depth is None else float(depth))
@@ -541,6 +550,8 @@ def dispersion(
     mix: float | None = None,
 ) -> AudioBuffer:
     """allpass dispersion: cascaded allpass phase disperser for punchy sci-fi/bass transients."""
+    from scipy import signal
+
     if mix is not None and amount is not None:
         raise ValueError("dispersion: cannot specify both 'mix' and legacy 'amount' parameters")
     eff_amount = float(np.clip(mix, 0.0, 1.0)) if mix is not None else (0.7 if amount is None else float(amount))
@@ -570,6 +581,8 @@ def frequency_shifter(
     mix: float = 0.5,
 ) -> AudioBuffer:
     """SSB frequency shifter: single-sideband (Hilbert) linear frequency shifter."""
+    from scipy import signal
+
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
     x = buf.data.astype(np.float64)
@@ -676,6 +689,8 @@ def tape_stop(
     silence_after_sec: float = 0.0,
 ) -> AudioBuffer:
     """Realistic vinyl brake / tape power-off pitch-down halt on a window of `buf`."""
+    from scipy import signal
+
     validate_tape_stop_params(
         start_sec=start_sec,
         duration_sec=duration_sec,
@@ -1002,6 +1017,8 @@ def automated_filter(
       `high_cutoff_lane` to sweep a resonant center frequency with bandwidth `fc / q`.
     - `hop` is accepted for backward compatibility and ignored.
     """
+    from scipy import signal
+
     validate_automated_filter_params(mode=mode)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
@@ -1165,6 +1182,8 @@ def dynamic_eq(
     RBJ bandpass detector + subtractive dynamic bell so quiet/untriggered audio
     passes transparently.
     """
+    from scipy import signal
+
     if buf.num_samples == 0 or max_cut_db <= 0.0 or ratio <= 1.0:
         return AudioBuffer(buf.data.copy())
 
@@ -1322,6 +1341,8 @@ def future_bass_wobble(
     attack/release, click-free at the wrap), ``"open"`` (unmodulated).
     ``hop`` is accepted for backward compatibility and ignored.
     """
+    from scipy import signal
+
     n = buf.num_samples
     if n == 0 or not segments:
         return AudioBuffer(buf.data.copy())
@@ -1627,6 +1648,8 @@ def _lr4_split_bands(x: np.ndarray, crossover_hz: Sequence[float]) -> list[np.nd
     the returned bands sum identically to ``x`` with flat magnitude at every crossover.
     """
 
+    from scipy import signal
+
     def _lr4_lowpass(sig: np.ndarray, fc: float) -> np.ndarray:
         sos = signal.butter(2, fc, btype="lowpass", fs=SAMPLE_RATE, output="sos")
         if sig.shape[1] > 64:
@@ -1926,6 +1949,8 @@ def rotary_speaker(
         stereo_width: Stereo microphone phase separation in `0.0..1.0`.
         mix: Dry/wet blend in `0.0..1.0`.
     """
+    from scipy import signal
+
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
 

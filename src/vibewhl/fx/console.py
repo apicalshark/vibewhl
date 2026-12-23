@@ -10,7 +10,6 @@ from __future__ import annotations
 from typing import Annotated
 
 import numpy as np
-from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.catalog import Param
@@ -74,6 +73,8 @@ def _biquad_shelf(freq_hz: float, gain_db: float, *, high: bool) -> np.ndarray:
 
 
 def _apply_biquad(data: np.ndarray, coeffs: np.ndarray) -> np.ndarray:
+    from scipy import signal
+
     if abs(coeffs[0] - 1.0) < 1e-12 and abs(coeffs[1]) < 1e-12 and abs(coeffs[2]) < 1e-12:
         return data
     if abs(coeffs[0] - coeffs[3]) < 1e-12 and abs(coeffs[1] - coeffs[4]) < 1e-12 and abs(coeffs[2] - coeffs[5]) < 1e-12:
@@ -165,6 +166,8 @@ def console_strip(
     ``makeup_db=0`` for a unity-gain configuration. Use ``mix=0`` for a
     guaranteed dry bypass.
     """
+    from scipy import signal
+
     factor = validate_oversample(oversample)
     hpf_hz = validate_hz("hpf_hz", hpf_hz, allow_zero=True)
     lpf_hz = validate_hz("lpf_hz", lpf_hz, allow_zero=False)

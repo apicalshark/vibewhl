@@ -31,7 +31,6 @@ from typing import TYPE_CHECKING, Annotated, Any
 import numpy as np
 import soundfile as sf
 import soxr
-from scipy import signal, special
 
 from vibewhl.assets import BUNDLED_SFZ_DIR
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
@@ -596,6 +595,8 @@ _SINC_LUT_MAX = _SINC_HALF_WIDTH * _SINC_OVERSAMPLE
 
 def _build_kaiser_sinc_lut() -> np.ndarray:
     """Precompute an oversampled 1D Kaiser-windowed sinc lookup table for `x in [0, 16]`."""
+    from scipy import special
+
     n = _SINC_LUT_MAX + 2
     x = np.arange(n, dtype=np.float64) / float(_SINC_OVERSAMPLE)
     u = np.clip(x / float(_SINC_HALF_WIDTH), 0.0, 1.0)
@@ -605,7 +606,14 @@ def _build_kaiser_sinc_lut() -> np.ndarray:
     return lut
 
 
-_SINC_LUT = _build_kaiser_sinc_lut()
+_SINC_LUT: np.ndarray | None = None
+
+
+def _get_kaiser_sinc_lut() -> np.ndarray:
+    global _SINC_LUT
+    if _SINC_LUT is None:
+        _SINC_LUT = _build_kaiser_sinc_lut()
+    return _SINC_LUT
 
 
 def _apply_pitch_bend_resample(stereo: np.ndarray, pb_semitones: np.ndarray, out_len: int) -> np.ndarray:
@@ -654,6 +662,7 @@ def _apply_pitch_bend_resample(stereo: np.ndarray, pb_semitones: np.ndarray, out
     padded = np.pad(stereo.astype(np.float64), ((0, 0), (eff_half, eff_half)), mode="edge")
     out = np.zeros((2, n_valid), dtype=np.float32)
 
+    sinc_lut = _get_kaiser_sinc_lut()
     block = 2048
     for start in range(0, n_valid, block):
         end = min(n_valid, start + block)
@@ -668,7 +677,7 @@ def _apply_pitch_bend_resample(stereo: np.ndarray, pb_semitones: np.ndarray, out
         li = np.minimum(scaled.astype(np.int64), _SINC_LUT_MAX)
         lf = scaled - li
         in_range = scaled < _SINC_LUT_MAX
-        weights = np.where(in_range, _SINC_LUT[li] + lf * (_SINC_LUT[li + 1] - _SINC_LUT[li]), 0.0) * fc
+        weights = np.where(in_range, sinc_lut[li] + lf * (sinc_lut[li + 1] - sinc_lut[li]), 0.0) * fc
         w_sum = np.sum(weights, axis=1, keepdims=True)
         weights = np.where(np.abs(w_sum) > 1e-12, weights / w_sum, weights)
 
@@ -689,6 +698,8 @@ def _design_sfz_biquad(fil_type: str, cutoff_hz: float, resonance_db: float) -> 
 
     ft = fil_type.lower()
     if ft in ("lpf_1p", "hpf_1p"):
+        from scipy import signal
+
         btype = "highpass" if ft == "hpf_1p" else "lowpass"
         return signal.butter(1, fc, btype=btype, fs=SAMPLE_RATE, output="sos")
     if ft in ("hpf_2p", "hpf_4p"):
@@ -755,6 +766,8 @@ def _apply_sfz_filter(
         or cutoff_curve_hz.size == 0
         or (float(np.max(cutoff_curve_hz) - np.min(cutoff_curve_hz)) < 1.0)
     ):
+        from scipy import signal
+
         fc = float(cutoff_curve_hz[0]) if cutoff_curve_hz is not None and cutoff_curve_hz.size > 0 else cutoff_hz
         sos = _design_sfz_biquad(fil_type, fc, resonance_db)
         return signal.sosfilt(sos, seg, axis=1).astype(np.float32)
