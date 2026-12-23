@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 SAMPLE_RATE: int = 48000
 CHANNELS: int = 2
+_UNSET: Any = object()
 
 _MIN_SAMPLE_RATE: int = 8000
 _MAX_SAMPLE_RATE: int = 192000
@@ -384,7 +385,7 @@ class ExportConfig:
     bit_depth: int | str | None = None
     quality: str | int | float | None = None
     dither: bool = True
-    dither_seed: int | None = None
+    dither_seed: int | None = 0
     metadata: ExportMetadata | Mapping[str, Any] | None = None
     filename: str | None = None
     include_stems: bool = False
@@ -421,7 +422,7 @@ def apply_tpdf_dither(
     frames: np.ndarray,
     *,
     bit_depth: int = 16,
-    seed: int | None = None,
+    seed: int | None = 0,
 ) -> np.ndarray:
     """Apply Triangular PDF (TPDF) dither before integer PCM quantization."""
     from vibewhl.core.dither import apply_dither
@@ -984,7 +985,7 @@ def export_buffer(
     quality: str | float | None = None,
     bitrate: str | int | None = None,
     dither: bool = True,
-    dither_seed: int | None = None,
+    dither_seed: int | None = _UNSET,
     metadata: ExportMetadata | Mapping[str, Any] | None = None,
     config: ExportConfig | None = None,
 ) -> Path:
@@ -1002,7 +1003,7 @@ def export_buffer(
             or quality is not None
             or bitrate is not None
             or not dither
-            or dither_seed is not None
+            or dither_seed is not _UNSET
         ):
             raise ValueError(
                 "Pass either config=ExportConfig(...) or explicit format/sample_rate/"
@@ -1023,7 +1024,7 @@ def export_buffer(
         eff_bit_depth = bit_depth
         eff_quality = bitrate if bitrate is not None else quality
         eff_dither = dither
-        eff_seed = dither_seed
+        eff_seed = 0 if dither_seed is _UNSET else dither_seed
         eff_meta = ExportMetadata.coerce(metadata)
 
     if not isinstance(eff_dither, bool):

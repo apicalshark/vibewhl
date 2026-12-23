@@ -41,27 +41,27 @@ def _pulse(duration_sec: float, freq_hz: float = 60.0) -> AudioBuffer:
     return AudioBuffer(np.vstack([wave, wave]))
 
 
-def test_audio_buffer_pad_or_trim_preserves_mutability_and_readonly_zero_copy() -> None:
+def test_audio_buffer_pad_or_trim_preserves_caller_array_and_readonly_zero_copy() -> None:
     arr = np.full((2, 1024), 0.25, dtype=np.float32)
     buf = AudioBuffer(arr)
 
-    # pad_or_trim on a mutable buffer must NOT mutate the caller's buffer to read-only
-    same_copy = buf.pad_or_trim(1024)
-    assert same_copy is not buf
-    assert buf.data.flags.writeable is True
+    # AudioBuffer is read-only by default while keeping the caller's array writable & isolated
+    assert buf.data.flags.writeable is False
     assert arr.flags.writeable is True
-    buf.data[0, 0] = 0.5
-    assert same_copy.data[0, 0] == pytest.approx(0.25)
+    arr[0, 0] = 0.5
+    assert buf.data[0, 0] == pytest.approx(0.25)
 
-    # Explicit as_readonly() enables zero-copy pad_or_trim
+    # pad_or_trim on same-length immutable buffer is zero-copy
+    same_ro = buf.pad_or_trim(1024)
+    assert same_ro is buf
+    assert np.shares_memory(same_ro.data, buf.data)
+    assert same_ro.data.flags.c_contiguous is True
+    assert same_ro.data.dtype == np.float32
+
+    # as_readonly() remains an idempotent no-op returning self
     ro = buf.as_readonly()
     assert ro is buf
     assert ro.data.flags.writeable is False
-    same_ro = ro.pad_or_trim(1024)
-    assert same_ro is ro
-    assert np.shares_memory(same_ro.data, ro.data)
-    assert same_ro.data.flags.c_contiguous is True
-    assert same_ro.data.dtype == np.float32
 
     with pytest.raises(ValueError, match="read-only"):
         same_ro.data[0, 0] = 1.0
@@ -83,47 +83,42 @@ def test_audio_buffer_to_frames_channels_view_and_lazy_cache() -> None:
     assert view.dtype == np.float32
     assert np.shares_memory(view, buf.data)
 
-    # Mutable buffer should not return stale cached data after in-place mutation
-    fc_before = buf.to_frames_channels()
-    assert fc_before.flags.c_contiguous is True
-    buf.data[0, 0] = 0.99
-    fc_after = buf.to_frames_channels()
-    assert fc_after[0, 0] == pytest.approx(0.99)
-
-    # Frozen (read-only) buffer caches contiguous (N, 2) transpose
-    frozen = buf.as_readonly()
-    fc1 = frozen.to_frames_channels()
-    fc2 = frozen.to_frames_channels()
+    # Immutable buffer caches contiguous (N, 2) transpose on first call
+    fc1 = buf.to_frames_channels()
+    fc2 = buf.to_frames_channels()
     assert fc1 is fc2
     assert fc1.flags.c_contiguous is True
     assert fc1.flags.writeable is False
 
+    # Idempotent as_readonly() preserves cached contiguous transpose
+    frozen = buf.as_readonly()
+    assert frozen is buf
+    assert frozen.to_frames_channels() is fc1
 
-def test_audio_buffer_from_trusted_skips_isfinite_and_validates_shape(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    isfinite_calls = 0
-    orig_isfinite = np.isfinite
 
-    def counting_isfinite(x: Any, *args: Any, **kwargs: Any) -> Any:
-        nonlocal isfinite_calls
-        isfinite_calls += 1
-        return orig_isfinite(x, *args, **kwargs)
-
-    monkeypatch.setattr(np, "isfinite", counting_isfinite)
-
+def test_audio_buffer_from_trusted_validates_shape_finiteness_and_readonly() -> None:
     raw = np.zeros((2, 256), dtype=np.float32)
     trusted = AudioBuffer._from_trusted(raw)
     assert trusted.shape == (2, 256)
     assert trusted.data.flags.c_contiguous is True
-    assert isfinite_calls == 0
+    assert trusted.data.flags.writeable is False
 
     sil = AudioBuffer.silence(256)
     assert sil.shape == (2, 256)
-    assert isfinite_calls == 0
+    assert sil.data.flags.writeable is False
 
     with pytest.raises(ValueError, match="shape"):
         AudioBuffer._from_trusted(np.zeros((1, 256), dtype=np.float32))
+
+    bad_nan = np.zeros((2, 16), dtype=np.float32)
+    bad_nan[0, 3] = np.nan
+    with pytest.raises(ValueError, match="NaN or Inf"):
+        AudioBuffer._from_trusted(bad_nan)
+
+    bad_inf = np.zeros((2, 16), dtype=np.float32)
+    bad_inf[1, 7] = np.inf
+    with pytest.raises(ValueError, match="NaN or Inf"):
+        AudioBuffer._from_trusted(bad_inf)
 
 
 def test_session_render_caches_trigger_track_assemblies(tmp_path: Path) -> None:
@@ -259,7 +254,9 @@ def test_analyze_audio_skips_true_peak_when_supplied(monkeypatch: pytest.MonkeyP
 
     # Non-finite buffers must still recompute true peak on sanitized audio
     nan_buf = _sine(440.0, 0.5, amp=0.25)
-    nan_buf.data[0, 10] = np.nan
+    nan_arr = nan_buf.data.copy()
+    nan_arr[0, 10] = np.nan
+    object.__setattr__(nan_buf, "_data", nan_arr)
     rep_nan = analyze_audio(nan_buf, true_peak_dbtp=-1.0)
     assert rep_nan.has_nan_or_inf is True
     assert tp_calls == 1

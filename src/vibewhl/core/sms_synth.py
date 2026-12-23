@@ -477,7 +477,7 @@ def synthesize_sms(
         peak = float(np.max(np.abs(out)))
         if peak > 0.99:
             out *= 0.99 / peak
-    return AudioBuffer(out.astype(np.float32))
+    return AudioBuffer.from_array(out.astype(np.float32), sample_rate=model.sample_rate)
 
 
 def analyze_multires_sms(
@@ -537,7 +537,7 @@ def synthesize_multires_sms(
     low_buf = synthesize_sms(model.low, seed=seed, gl_iters=low_gl_iters, normalize_peak=False)
     high_buf = synthesize_sms(model.high, seed=seed + 503, gl_iters=high_gl_iters, normalize_peak=False)
     n = min(low_buf.num_samples, high_buf.num_samples)
-    sos_lp = signal.butter(4, float(model.crossover_hz), btype="lowpass", fs=model.sample_rate, output="sos")
+    sos_lp = signal.butter(4, float(model.crossover_hz), btype="lowpass", fs=SAMPLE_RATE, output="sos")
     low_clean = signal.sosfiltfilt(sos_lp, low_buf.data[:, :n].astype(np.float64), axis=1)
     high_raw = high_buf.data[:, :n].astype(np.float64)
     high_clean = high_raw - signal.sosfiltfilt(sos_lp, high_raw, axis=1)
@@ -728,4 +728,4 @@ def synthesize_joint_stereo_sms(
     peak = float(np.max(np.abs(out)))
     if peak > 0.99:
         out *= 0.99 / peak
-    return AudioBuffer(out.astype(np.float32))
+    return AudioBuffer.from_array(out.astype(np.float32), sample_rate=model.sample_rate)

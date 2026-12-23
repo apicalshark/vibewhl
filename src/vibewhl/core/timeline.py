@@ -203,6 +203,15 @@ class Timeline(BaseModel):
     bpm: float = Field(default=120.0, gt=0.0, le=60_000_000.0)
     beats_per_bar: int = Field(default=4, ge=1, le=255)
     sample_rate: int = Field(default=SAMPLE_RATE)
+
+    @field_validator("sample_rate")
+    @classmethod
+    def _validate_sample_rate(cls, v: int) -> int:
+        if v != SAMPLE_RATE:
+            raise ValueError(
+                f"Timeline requires canonical sample_rate={SAMPLE_RATE}, got {v}."
+            )
+        return v
     tempo_points: list[tuple[float, float]] = Field(
         default_factory=list,
         description="Optional sorted (beat, bpm) breakpoints for tempo ramps",

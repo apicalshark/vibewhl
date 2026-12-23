@@ -48,6 +48,7 @@ from vibewhl.core.automation import (
     apply_width_curve,
 )
 from vibewhl.core.buffer import (
+    CHANNELS,
     AudioBuffer,
     ClipGuard,
     _validate_wav_export_options,
@@ -5385,11 +5386,13 @@ class Session:
         rendered_post_fx: dict[str, AudioBuffer] = {}
         rendered_buses: dict[str, AudioBuffer] = {}
         source_cache: dict[str, AudioBuffer] = {}
-        bus_accum: dict[str, AudioBuffer] = {
-            b_name: AudioBuffer.silence(total) for b_name in self.buses
+        bus_accum: dict[str, np.ndarray] = {
+            b_name: np.zeros((CHANNELS, total), dtype=np.float32)
+            for b_name in self.buses
         }
+        sidechain_trigger_accum_arr: dict[str, np.ndarray] = {}
         sidechain_trigger_accum: dict[str, AudioBuffer] = {}
-        mix_raw = AudioBuffer.silence(total)
+        mix_raw_arr = np.zeros((CHANNELS, total), dtype=np.float32)
 
         param_curves: dict[tuple[Any, ...], np.ndarray] = {}
         fx_curves: dict[tuple[str, str, int], dict[str, np.ndarray]] = {}
@@ -5523,10 +5526,10 @@ class Session:
                 return buf.apply_gain_db(float(static_fader_db))
             return buf
 
-        def _accum_inplace(dst: AudioBuffer, src: AudioBuffer) -> None:
-            n = min(dst.num_samples, src.num_samples)
+        def _accum_inplace(dst: np.ndarray, src: AudioBuffer) -> None:
+            n = min(dst.shape[1], src.num_samples)
             if n > 0:
-                dst.data[:, :n] += src.data[:, :n]
+                dst[:, :n] += src.data[:, :n]
 
         def _resolve_sidechain_trigger(route: SidechainRoute) -> AudioBuffer | None:
             if route.trigger in sidechain_trigger_accum and route.trigger_tap is None:
@@ -5653,11 +5656,12 @@ class Session:
                     src = pre_fader_aligned if send.pre_fader else aligned
                     scaled = _apply_send_gain(src, "track", node_name, send)
                     if send.sidechain_only:
-                        cur = sidechain_trigger_accum.get(send.target)
+                        cur = sidechain_trigger_accum_arr.get(send.target)
                         if cur is None:
-                            cur = AudioBuffer.silence(total)
-                            sidechain_trigger_accum[send.target] = cur
+                            cur = np.zeros((CHANNELS, total), dtype=np.float32)
+                            sidechain_trigger_accum_arr[send.target] = cur
                         _accum_inplace(cur, scaled)
+                        sidechain_trigger_accum[send.target] = AudioBuffer(cur)
                     elif send.target in active_buses and (
                         is_audible
                         or (audible_buses is not None and send.target not in audible_buses)
@@ -5676,7 +5680,7 @@ class Session:
                         _accum_inplace(bus_accum[track.bus], aligned)
                 elif track.bus == "master":
                     if node_name in tracks_to_master:
-                        _accum_inplace(mix_raw, aligned)
+                        _accum_inplace(mix_raw_arr, aligned)
                 else:
                     target_bus = self.buses.get(track.bus)
                     if target_bus is None:
@@ -5692,7 +5696,7 @@ class Session:
             else:
                 b_name = node_name
                 bus = self.buses[b_name]
-                b_buf = bus_accum.pop(b_name)
+                b_buf = AudioBuffer._from_trusted(bus_accum.pop(b_name))
                 if b_name not in active_buses or bus.mute:
                     continue
                 b_is_audible = audible_buses is None or b_name in audible_buses
@@ -5748,11 +5752,12 @@ class Session:
                     src = bus_pre_fader if send.pre_fader else b_buf
                     scaled = _apply_send_gain(src, "bus", b_name, send)
                     if send.sidechain_only:
-                        cur = sidechain_trigger_accum.get(send.target)
+                        cur = sidechain_trigger_accum_arr.get(send.target)
                         if cur is None:
-                            cur = AudioBuffer.silence(total)
-                            sidechain_trigger_accum[send.target] = cur
+                            cur = np.zeros((CHANNELS, total), dtype=np.float32)
+                            sidechain_trigger_accum_arr[send.target] = cur
                         _accum_inplace(cur, scaled)
+                        sidechain_trigger_accum[send.target] = AudioBuffer(cur)
                     elif send.target in active_buses and (
                         b_is_audible
                         or (audible_buses is not None and send.target not in audible_buses)
@@ -5762,7 +5767,7 @@ class Session:
                 out_target = bus.output_bus
                 if out_target is None or out_target == "master":
                     if b_name in buses_to_master:
-                        _accum_inplace(mix_raw, b_buf)
+                        _accum_inplace(mix_raw_arr, b_buf)
                 elif out_target in active_buses and (
                     b_is_audible
                     or (audible_buses is not None and out_target not in audible_buses)
@@ -5770,6 +5775,7 @@ class Session:
                     _accum_inplace(bus_accum[out_target], b_buf)
 
         # 5a. Refresh master/post_master curves and apply optional Pre-Master Bus FX
+        mix_raw = AudioBuffer._from_trusted(mix_raw_arr)
         _refresh_curves_for({("master", "master"), ("post_master", "post_master")})
         if out_curves is not None:
             out_curves["param"] = param_curves
@@ -6936,7 +6942,9 @@ class Session:
                                 look=None,
                             ).pad_or_trim(total)
                             if tail_start < total:
-                                mix_mastered.data[:, tail_start:] = 0.0
+                                trimmed_tail = mix_mastered.data.copy()
+                                trimmed_tail[:, tail_start:] = 0.0
+                                mix_mastered = AudioBuffer._from_trusted(trimmed_tail)
                 else:
                     post_peak = measure_true_peak_dbtp(
                         mix_mastered, oversample=4, quality="VHQ"

@@ -237,10 +237,11 @@ def test_save_m4a_true_peak_trim_and_bitrate_adaptive_cutoff(
     # 12 kHz tone at 48 kHz with pi/4 phase has true peak +3.01 dB above sample peak.
     # Taper edges so reflection padding sees zero discontinuity, yielding exact +0.79 dBTP.
     amp_hot_tp = float(10.0 ** (0.79 / 20.0))
-    tone = _sine_buffer(seconds=0.25, freq_hz=12000.0, amplitude=amp_hot_tp, phase_rad=np.pi / 4.0)
+    tone_arr = _sine_buffer(seconds=0.25, freq_hz=12000.0, amplitude=amp_hot_tp, phase_rad=np.pi / 4.0).data.copy()
     fade = np.hanning(512).astype(np.float32)
-    tone.data[:, :256] *= fade[:256]
-    tone.data[:, -256:] *= fade[256:]
+    tone_arr[:, :256] *= fade[:256]
+    tone_arr[:, -256:] *= fade[256:]
+    tone = AudioBuffer(tone_arr)
     assert measure_true_peak_dbtp(tone) == pytest.approx(0.79, abs=0.05)
 
     out_320 = tmp_path / "tone_320k.m4a"
