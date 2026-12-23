@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, overload
 import numpy as np
 from pydantic import BaseModel, Field, computed_field
 
+from vibewhl.core._dag import topological_sort_with_cycle
 from vibewhl.core._suggestions import format_unknown_name_error
 from vibewhl.core.analysis import (
     AudioAnalysisReport,
@@ -3646,15 +3647,12 @@ class Session:
         entries: list[tuple[str | None, str | None, ModulationRoute]] | None = None,
     ) -> list[tuple[str, str]]:
         """Unified cycle-checked topological sort across Tracks, Buses, Sidechains, and Modulators."""
-        import heapq
-
         tl_eff = tl or self.timeline
         bus_names = list(self.buses)
         nodes: list[tuple[str, str]] = [
             *(("track", n) for n in self.tracks),
             *(("bus", n) for n in self.buses),
         ]
-        index = {node: i for i, node in enumerate(nodes)}
         adj: dict[tuple[str, str], set[tuple[str, str]]] = {node: set() for node in nodes}
         deps: dict[tuple[str, str], set[tuple[str, str]]] = {node: set() for node in nodes}
 
@@ -3800,53 +3798,9 @@ class Session:
                 return 0
             return 2 if self.buses[name].is_aux else 1
 
-        heap: list[tuple[int, int, tuple[str, str]]] = []
-        for node in nodes:
-            if not deps[node]:
-                heapq.heappush(heap, (_priority(node), index[node], node))
-
-        order: list[tuple[str, str]] = []
-        while heap:
-            _, _, node = heapq.heappop(heap)
-            order.append(node)
-            for nxt in adj[node]:
-                deps[nxt].discard(node)
-                if not deps[nxt]:
-                    heapq.heappush(heap, (_priority(nxt), index[nxt], nxt))
-
-        if len(order) != len(nodes):
-            remaining = [node for node in nodes if node not in set(order)]
-            rem_set = set(remaining)
-            color: dict[tuple[str, str], int] = {}
-            stack: list[tuple[str, str]] = []
-            cycle_path: list[tuple[str, str]] | None = None
-
-            def _dfs(node: tuple[str, str]) -> list[tuple[str, str]] | None:
-                color[node] = 1
-                stack.append(node)
-                for nxt in sorted(adj[node], key=lambda x: index[x]):
-                    if nxt not in rem_set:
-                        continue
-                    state = color.get(nxt, 0)
-                    if state == 0:
-                        found = _dfs(nxt)
-                        if found is not None:
-                            return found
-                    elif state == 1:
-                        start = stack.index(nxt)
-                        return [*stack[start:], nxt]
-                stack.pop()
-                color[node] = 2
-                return None
-
-            for node in remaining:
-                if color.get(node, 0) == 0:
-                    cycle_path = _dfs(node)
-                    if cycle_path is not None:
-                        break
-            cycle_nodes = (
-                cycle_path if cycle_path is not None else [*remaining, remaining[0]]
-            )
+        result = topological_sort_with_cycle(nodes, adj, deps, priority=_priority)
+        if result.cycle is not None:
+            cycle_nodes = result.cycle
             if all(k == "bus" for k, _ in cycle_nodes):
                 cycle_desc = " -> ".join(nm for _, nm in cycle_nodes)
                 raise ValueError(
@@ -3858,7 +3812,7 @@ class Session:
                 f"Routing cycle detected: {cycle_desc} "
                 "(check Track/Bus routing, SidechainRoute, and EnvelopeFollower triggers)"
             )
-        return order
+        return result.order
 
     def _bus_order(
         self,
@@ -5152,58 +5106,14 @@ class Session:
                     hint="Remove the self-referencing output_bus, send, or sidechain edge.",
                 )
 
-            import heapq
-
-            heap: list[tuple[int, int, str]] = []
-            for n in names:
-                if not deps[n]:
-                    priority = 1 if self.buses[n].is_aux else 0
-                    heapq.heappush(heap, (priority, index[n], n))
-            order: list[str] = []
-            while heap:
-                _, _, n = heapq.heappop(heap)
-                order.append(n)
-                for nxt in adj[n]:
-                    deps[nxt].discard(n)
-                    if not deps[nxt]:
-                        priority = 1 if self.buses[nxt].is_aux else 0
-                        heapq.heappush(heap, (priority, index[nxt], nxt))
-            if len(order) != len(names):
-                remaining = [n for n in names if n not in set(order)]
-                rem_set = set(remaining)
-                color: dict[str, int] = {}
-                stack: list[str] = []
-                cycle_path: list[str] | None = None
-
-                def _dfs(node: str) -> list[str] | None:
-                    color[node] = 1
-                    stack.append(node)
-                    for nxt in sorted(adj[node], key=lambda x: index[x]):
-                        if nxt not in rem_set:
-                            continue
-                        state = color.get(nxt, 0)
-                        if state == 0:
-                            found = _dfs(nxt)
-                            if found is not None:
-                                return found
-                        elif state == 1:
-                            start = stack.index(nxt)
-                            return stack[start:] + [nxt]
-                    stack.pop()
-                    color[node] = 2
-                    return None
-
-                for n in remaining:
-                    if color.get(n, 0) == 0:
-                        cycle_path = _dfs(n)
-                        if cycle_path is not None:
-                            break
-                cycle_nodes = (
-                    cycle_path
-                    if cycle_path is not None
-                    else remaining + [remaining[0]]
-                )
-                cycle_desc = " -> ".join(cycle_nodes)
+            result = topological_sort_with_cycle(
+                names,
+                adj,
+                deps,
+                priority=lambda n: 1 if self.buses[n].is_aux else 0,
+            )
+            if result.cycle is not None:
+                cycle_desc = " -> ".join(result.cycle)
                 report.add_error(
                     code="bus_routing_cycle",
                     location="buses",
