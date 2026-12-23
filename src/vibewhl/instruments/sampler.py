@@ -85,6 +85,34 @@ def _adsr_envelope(
     return env
 
 
+def _tile_with_crossfade(src: np.ndarray, target_len: int) -> np.ndarray:
+    """Loop `src` `(2, M)` to `target_len` with smooth raised-cosine seam crossfades."""
+    src_len = src.shape[1]
+    if src_len >= target_len:
+        return src[:, :target_len].copy()
+    xf = min(256, src_len // 8)
+    if xf < 2:
+        reps = (target_len + src_len - 1) // src_len
+        return np.tile(src, (1, reps))[:, :target_len]
+
+    out = np.zeros((2, target_len), dtype=np.float32)
+    head = min(src_len, target_len)
+    out[:, :head] = src[:, :head]
+    pos = head
+    fade_in = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, xf, dtype=np.float32)))
+    fade_out = 1.0 - fade_in
+    while pos < target_len:
+        c = min(xf, src_len, pos)
+        out[:, pos - c : pos] = out[:, pos - c : pos] * fade_out[:c] + src[:, :c] * fade_in[:c]
+        rem = min(src_len - c, target_len - pos)
+        if rem > 0:
+            out[:, pos : pos + rem] = src[:, c : c + rem]
+            pos += rem
+        else:
+            break
+    return out
+
+
 class SampleInstrument:
     """Pitched / one-shot / looped audio sampler (pitched/looped audio port)."""
 
@@ -117,15 +145,15 @@ class SampleInstrument:
         self.release_s = float(release_s)
         self.one_shot = bool(one_shot)
 
-    def _pitch_sample(self, pitch: int) -> np.ndarray:
-        semis = float(pitch - self.root_note)
+    def _pitch_sample(self, pitch: int, fine_pitch_cents: float = 0.0) -> np.ndarray:
+        semis = float(pitch - self.root_note) + (float(fine_pitch_cents) / 100.0)
         if abs(semis) < 1e-4:
             return self.buffer.data
         ratio = float(2.0 ** (semis / 12.0))
-        # Resample to effective rate `SAMPLE_RATE / ratio` -> plays faster (higher pitch)
+        # Resample from effective rate `SAMPLE_RATE * ratio` to `SAMPLE_RATE` -> plays faster (higher pitch)
         frames_ch = self.buffer.to_frames_channels()
-        out_sr = max(4000, round(SAMPLE_RATE / ratio))
-        pitched_fc = soxr.resample(frames_ch, SAMPLE_RATE, out_sr, quality="HQ")
+        src_rate = max(1.0, float(SAMPLE_RATE) * ratio)
+        pitched_fc = soxr.resample(frames_ch, src_rate, float(SAMPLE_RATE), quality="VHQ")
         return np.ascontiguousarray(pitched_fc.T, dtype=np.float32)
 
     def render(
@@ -154,16 +182,16 @@ class SampleInstrument:
             return AudioBuffer.silence(max(0, total_samples))
 
         out = np.zeros((2, total_samples), dtype=np.float32)
-        pitch_cache: dict[int, np.ndarray] = {}
+        pitch_cache: dict[tuple[int, float], np.ndarray] = {}
 
         for note in notes:
             start_idx = tl.beats_to_samples(note.start_beat)
             if start_idx >= total_samples:
                 continue
-            p = int(note.pitch)
-            if p not in pitch_cache:
-                pitch_cache[p] = self._pitch_sample(p)
-            src = pitch_cache[p]
+            pkey = (int(note.pitch), round(float(note.fine_pitch_cents), 3))
+            if pkey not in pitch_cache:
+                pitch_cache[pkey] = self._pitch_sample(pkey[0], pkey[1])
+            src = pitch_cache[pkey]
             src_len = src.shape[1]
             if src_len == 0:
                 continue
@@ -176,8 +204,7 @@ class SampleInstrument:
                 continue
 
             if self.loop and voice_len > src_len:
-                reps = (voice_len + src_len - 1) // src_len
-                voice = np.tile(src, (1, reps))[:, :voice_len]
+                voice = _tile_with_crossfade(src, voice_len)
             else:
                 take = min(voice_len, src_len)
                 voice = src[:, :take].copy()

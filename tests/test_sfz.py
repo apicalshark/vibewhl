@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +21,8 @@ from vibewhl.core.timeline import (
 from vibewhl.instruments.sfz import (
     _MAX_SFZ_INCLUDE_DEPTH,
     SFZInstrument,
+    _apply_pitch_bend_resample,
+    _apply_sfz_filter,
     parse_sfz,
 )
 from vibewhl.instruments.studio import StudioBundle
@@ -424,3 +427,257 @@ def test_sfz_preprocessor_allows_direct_cycle_and_valid_multifile_bank(tmp_path:
     assert regions[0].pitch_keycenter == 48
     assert regions[1].pitch_keycenter == 72
     assert all(r.ampeg_release == pytest.approx(0.25) for r in regions)
+
+
+def test_sfz_pitch_bend_sfdr_and_alias_rejection() -> None:
+    """Kaiser-windowed sinc pitch bend achieves >90 dB SFDR (+7 st 4 kHz) and >100 dB alias rejection (14 kHz +12 st)."""
+    n_in = SAMPLE_RATE
+    t = np.arange(n_in, dtype=np.float64) / SAMPLE_RATE
+
+    # 1. 4 kHz sine bent +7 semitones (both constant and time-varying around +7 st)
+    sig_4k = np.sin(2.0 * np.pi * 4000.0 * t).astype(np.float32)
+    stereo_4k = np.vstack([sig_4k, sig_4k])
+    expected_hz = 4000.0 * (2.0 ** (7.0 / 12.0))
+
+    def _measure_sfdr_db(x: np.ndarray, target_hz: float) -> float:
+        seg = x[2048:-2048].astype(np.float64)
+        win = np.blackman(len(seg))
+        spec = np.abs(np.fft.rfft(seg * win))
+        spec_db = 20.0 * np.log10(spec / (np.max(spec) + 1e-15) + 1e-15)
+        freqs = np.fft.rfftfreq(len(seg), 1.0 / SAMPLE_RATE)
+        spurs = spec_db[np.abs(freqs - target_hz) > 100.0]
+        return float(-np.max(spurs))
+
+    pb_const = np.full(24000, 7.0, dtype=np.float32)
+    y_const = _apply_pitch_bend_resample(stereo_4k, pb_const, 24000)
+    assert _measure_sfdr_db(y_const[0], expected_hz) > 90.0
+
+    # Micro-ramped (+6.9995 -> +7.0005 st) forces the time-varying Kaiser-sinc LUT path
+    pb_lut = np.linspace(6.9995, 7.0005, 24000, dtype=np.float32)
+    y_lut = _apply_pitch_bend_resample(stereo_4k, pb_lut, 24000)
+    assert _measure_sfdr_db(y_lut[0], expected_hz) > 90.0
+
+    # 2. 14 kHz sine bent +12 semitones (28 kHz > 24 kHz Nyquist): foldback must be < -100 dBFS
+    sig_14k = np.sin(2.0 * np.pi * 14000.0 * t).astype(np.float32)
+    stereo_14k = np.vstack([sig_14k, sig_14k])
+
+    pb_12_const = np.full(16000, 12.0, dtype=np.float32)
+    y14_const = _apply_pitch_bend_resample(stereo_14k, pb_12_const, 16000)
+    peak_const_db = 20.0 * math.log10(float(np.max(np.abs(y14_const[0, 2048:-2048]))) + 1e-15)
+    assert peak_const_db < -100.0
+
+    # Time-varying bend around +12 st (11.5 -> 12.5 st) through the Kaiser-sinc LUT
+    pb_12_var = np.linspace(11.5, 12.5, 16000, dtype=np.float32)
+    y14_var = _apply_pitch_bend_resample(stereo_14k, pb_12_var, 16000)
+    peak_var_db = 20.0 * math.log10(float(np.max(np.abs(y14_var[0, 2048:-2048]))) + 1e-15)
+    assert peak_var_db < -100.0
+
+
+def test_sfz_modulated_filter_sweep_smoothness() -> None:
+    """Modulated SFZ filter sweeps with 32-sample blocks stay finite and free of large stepping clicks."""
+    n = SAMPLE_RATE // 2
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    sig = (0.5 * np.sin(2.0 * np.pi * 300.0 * t) + 0.3 * np.sin(2.0 * np.pi * 2400.0 * t)).astype(np.float32)
+    seg = np.vstack([sig, sig])
+    fc_curve = np.geomspace(300.0, 10000.0, n, dtype=np.float64)
+    out = _apply_sfz_filter(seg, fil_type="lpf_2p", cutoff_hz=300.0, resonance_db=6.0, cutoff_curve_hz=fc_curve)
+    assert out.shape == seg.shape
+    assert np.all(np.isfinite(out))
+    # Verify no zipper click discontinuities at old 256-sample block boundaries
+    diffs = np.abs(np.diff(out[0, 256:-256]))
+    assert float(np.max(diffs)) < 0.25
+
+
+def test_sfz_44k1_loop_and_offset_scaling(tmp_path: Path) -> None:
+    """44.1 kHz sample loop_start=4410, loop_end=8820 loops at [4800, 9600] in 48 kHz with 0% timing shift."""
+    sr_44k = 44100
+    n_44k = 13230  # 0.3 s at 44.1 kHz
+    sig = np.zeros(n_44k, dtype=np.float32)
+    # Place a smooth Gaussian pulse centered at sample 6615 (midpoint of [4410, 8820], i.e. +2205 into loop)
+    idx = np.arange(n_44k, dtype=np.float64)
+    sig += (0.8 * np.exp(-0.5 * ((idx - 6615.0) / 30.0) ** 2)).astype(np.float32)
+    wav_path = tmp_path / "loop44k.wav"
+    sf.write(str(wav_path), np.column_stack([sig, sig]), sr_44k, subtype="FLOAT")
+
+    sfz_path = tmp_path / "loop44k.sfz"
+    sfz_path.write_text(
+        "<region> sample=loop44k.wav lokey=0 hikey=127 pitch_keycenter=60 "
+        "loop_mode=loop_continuous loop_start=4410 loop_end=8820 "
+        "ampeg_attack=0.001 ampeg_release=0.005\n",
+        encoding="utf-8",
+    )
+    inst = SFZInstrument(sfz_path)
+    tl = Timeline(bpm=120.0)
+    buf = inst.render(
+        [NoteEvent(pitch=60, start_beat=0.0, duration_beats=2.0, velocity=127)],
+        timeline=tl,
+        duration_seconds=0.8,
+        tail_seconds=0.0,
+        gain=1.0,
+    )
+    assert inst._sample_sr_cache[wav_path.resolve()] == sr_44k
+
+    # Expected pulse centers in 48 kHz: first at 7200 (= 6615 * 48000 / 44100), then every 4800 samples (9600 - 4800)
+    mono = buf.data[0]
+    p0 = 6000 + int(np.argmax(mono[6000:8400]))
+    p1 = 10800 + int(np.argmax(mono[10800:13200]))
+    p2 = 15600 + int(np.argmax(mono[15600:18000]))
+    assert abs(p0 - 7200) <= 1
+    assert abs((p1 - p0) - 4800) <= 1
+    assert abs((p2 - p1) - 4800) <= 1
+
+    # Also verify `offset` scales from 44.1 kHz to 48 kHz
+    sfz_off = tmp_path / "off44k.sfz"
+    sfz_off.write_text(
+        "<region> sample=loop44k.wav lokey=0 hikey=127 pitch_keycenter=60 "
+        "offset=4410 ampeg_attack=0.001 ampeg_release=0.005\n",
+        encoding="utf-8",
+    )
+    inst_off = SFZInstrument(sfz_off)
+    buf_off = inst_off.render(
+        [NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=127)],
+        timeline=tl,
+        duration_seconds=0.2,
+        tail_seconds=0.0,
+        gain=1.0,
+    )
+    # Pulse at 6615 - 4410 = 2205 @ 44.1 kHz => 2400 @ 48 kHz
+    p_off = int(np.argmax(buf_off.data[0, :4800]))
+    assert abs(p_off - 2400) <= 1
+
+
+def test_sfz_equal_power_velocity_and_cc_crossfades(tmp_path: Path) -> None:
+    """Default xf_velcurve=power yields 0.7071 midpoint gain and 0.0 dB uncorrelated stereo power dip."""
+    n = SAMPLE_RATE // 4
+    rng = np.random.default_rng(123)
+    # Two uncorrelated stereo noise layers with identical RMS = 0.25
+    noise_a = rng.standard_normal((n, 2)).astype(np.float32)
+    noise_a *= 0.25 / float(np.sqrt(np.mean(noise_a**2)))
+    noise_b = rng.standard_normal((n, 2)).astype(np.float32)
+    noise_b *= 0.25 / float(np.sqrt(np.mean(noise_b**2)))
+    sf.write(str(tmp_path / "a.wav"), noise_a, SAMPLE_RATE, subtype="FLOAT")
+    sf.write(str(tmp_path / "b.wav"), noise_b, SAMPLE_RATE, subtype="FLOAT")
+
+    # Single layer at midpoint velocity 64 (range 32..96) with default xf_velcurve=power
+    sfz_single = tmp_path / "single_power.sfz"
+    sfz_single.write_text(
+        "<region> sample=a.wav lokey=0 hikey=127 pitch_keycenter=60 "
+        "amp_veltrack=0 xfin_lovel=32 xfin_hivel=96 ampeg_attack=0.001 ampeg_release=0.005\n",
+        encoding="utf-8",
+    )
+    inst_single = SFZInstrument(sfz_single)
+    assert inst_single.regions[0].xf_velcurve == "power"
+    assert inst_single.regions[0].xf_cccurve == "power"
+
+    tl = Timeline(bpm=120.0)
+    buf_full = inst_single.render(
+        [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=96)],
+        timeline=tl,
+        duration_seconds=0.2,
+        tail_seconds=0.0,
+        gain=1.0,
+    )
+    buf_mid = inst_single.render(
+        [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=64)],
+        timeline=tl,
+        duration_seconds=0.2,
+        tail_seconds=0.0,
+        gain=1.0,
+    )
+    rms_full = float(np.sqrt(np.mean(buf_full.data[:, 1000:7000] ** 2)))
+    rms_mid = float(np.sqrt(np.mean(buf_mid.data[:, 1000:7000] ** 2)))
+    assert math.isclose(rms_mid / rms_full, math.sqrt(0.5), abs_tol=1e-3)
+
+    # Two complementary crossfading layers: uncorrelated power dip at midpoint must be ~0.0 dB
+    sfz_pair = tmp_path / "pair_power.sfz"
+    sfz_pair.write_text(
+        "<global> lokey=0 hikey=127 pitch_keycenter=60 amp_veltrack=0 ampeg_attack=0.001 ampeg_release=0.005\n"
+        "<region> sample=a.wav xfout_lovel=32 xfout_hivel=96\n"
+        "<region> sample=b.wav xfin_lovel=32 xfin_hivel=96\n",
+        encoding="utf-8",
+    )
+    inst_pair = SFZInstrument(sfz_pair)
+    buf_p_edge = inst_pair.render(
+        [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=32)],
+        timeline=tl,
+        duration_seconds=0.2,
+        tail_seconds=0.0,
+        gain=1.0,
+    )
+    buf_p_mid = inst_pair.render(
+        [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=64)],
+        timeline=tl,
+        duration_seconds=0.2,
+        tail_seconds=0.0,
+        gain=1.0,
+    )
+    pwr_edge = float(np.mean(buf_p_edge.data[:, 1000:7000] ** 2))
+    pwr_mid = float(np.mean(buf_p_mid.data[:, 1000:7000] ** 2))
+    dip_db = 10.0 * math.log10(pwr_mid / pwr_edge)
+    assert abs(dip_db) < 0.25
+
+    # Explicit linear xf_velcurve=gain and xf_cccurve=gain yield 0.5 midpoint gain
+    sfz_lin = tmp_path / "linear.sfz"
+    sfz_lin.write_text(
+        "<region> sample=a.wav lokey=0 hikey=127 pitch_keycenter=60 amp_veltrack=0 "
+        "xf_velcurve=gain xfin_lovel=32 xfin_hivel=96 xf_cccurve=gain xfin_locc1=0 xfin_hicc1=127 "
+        "ampeg_attack=0.001 ampeg_release=0.005\n",
+        encoding="utf-8",
+    )
+    inst_lin = SFZInstrument(sfz_lin)
+    assert inst_lin.regions[0].xf_velcurve == "gain"
+    assert inst_lin.regions[0].xf_cccurve == "gain"
+    buf_lin = inst_lin.render(
+        [NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.5, velocity=64)],
+        timeline=tl,
+        duration_seconds=0.2,
+        tail_seconds=0.0,
+        cc_events=[CCEvent(controller=1, value=127, beat=0.0)],
+        gain=1.0,
+    )
+    rms_lin = float(np.sqrt(np.mean(buf_lin.data[:, 1000:7000] ** 2)))
+    assert math.isclose(rms_lin / rms_full, 0.5, abs_tol=1e-3)
+
+
+def test_sfz_round_robin_independent_per_velocity_layer(tmp_path: Path) -> None:
+    """Alternating velocity 40 and velocity 100 notes on the same pitch hit all RR slots in both layers."""
+    freqs = {
+        "soft1.wav": 300.0,
+        "soft2.wav": 500.0,
+        "loud1.wav": 900.0,
+        "loud2.wav": 1500.0,
+    }
+    for name, f_hz in freqs.items():
+        _write_sine_wav(tmp_path / name, f_hz, dur_sec=0.2, amp=0.6)
+
+    sfz_path = tmp_path / "rr_vel.sfz"
+    sfz_path.write_text(
+        "<global> lokey=0 hikey=127 pitch_keycenter=60 ampeg_attack=0.001 ampeg_release=0.005\n"
+        "<region> sample=soft1.wav lovel=1 hivel=64 seq_length=2 seq_position=1\n"
+        "<region> sample=soft2.wav lovel=1 hivel=64 seq_length=2 seq_position=2\n"
+        "<region> sample=loud1.wav lovel=65 hivel=127 seq_length=2 seq_position=1\n"
+        "<region> sample=loud2.wav lovel=65 hivel=127 seq_length=2 seq_position=2\n",
+        encoding="utf-8",
+    )
+    inst = SFZInstrument(sfz_path)
+    tl = Timeline(bpm=120.0)
+    # Alternating vel 40, 100, 40, 100 on pitch 60
+    notes = [
+        NoteEvent(pitch=60, start_beat=0.0, duration_beats=0.3, velocity=40),
+        NoteEvent(pitch=60, start_beat=0.5, duration_beats=0.3, velocity=100),
+        NoteEvent(pitch=60, start_beat=1.0, duration_beats=0.3, velocity=40),
+        NoteEvent(pitch=60, start_beat=1.5, duration_beats=0.3, velocity=100),
+    ]
+    buf = inst.render(notes, timeline=tl, duration_beats=2.0, tail_seconds=0.0, gain=1.0)
+
+    def _dom_freq(start_b: float) -> float:
+        s0 = tl.beats_to_samples(start_b) + 200
+        s1 = s0 + 4096
+        seg = buf.data[0, s0:s1].astype(np.float64) * np.hanning(4096)
+        spec = np.abs(np.fft.rfft(seg))
+        return float(np.fft.rfftfreq(len(seg), 1.0 / SAMPLE_RATE)[int(np.argmax(spec))])
+
+    assert abs(_dom_freq(0.0) - 300.0) < 25.0
+    assert abs(_dom_freq(0.5) - 900.0) < 25.0
+    assert abs(_dom_freq(1.0) - 500.0) < 25.0
+    assert abs(_dom_freq(1.5) - 1500.0) < 25.0
