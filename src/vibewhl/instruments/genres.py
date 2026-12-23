@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -276,6 +277,13 @@ def configure_genre_console(
     """
     from vibewhl.fx.chain import FXChain
 
+    warnings.warn(
+        "configure_genre_console() is deprecated; use create_studio_session(..., genre=...) "
+        "with canonical buses ('drums', 'bass', 'keys', 'leads', 'aux_room', 'aux_echo') instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+
     pal = get_genre_palette(genre)
     ir_path: Path | None = None
     ir_name: str | None = None
@@ -309,7 +317,7 @@ def configure_genre_console(
             ir_path=ir_path,
             ir_name=ir_name,
         ),
-        gain_db=-5.5,
+        fader_db=-5.5,
     )
     dotted_8th = 0.75 * session.timeline.seconds_per_beat
     session.add_aux(
@@ -321,7 +329,7 @@ def configure_genre_console(
             hp_hz=350.0,
             lp_hz=5200.0,
         ),
-        gain_db=-8.5,
+        fader_db=-8.5,
     )
     session.add_bus(
         "drums",

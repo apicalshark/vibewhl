@@ -9,13 +9,16 @@ Provides reusable production helpers for every future `vibewhl` session:
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import warnings
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from vibewhl.core.meter import MeterMap
-from vibewhl.core.midi_fx import chop_notes, flam_notes, humanize_notes
+from vibewhl.core.midi_fx import chop_notes, flam_notes
+from vibewhl.core.pattern import Pattern
 from vibewhl.core.session import Session
+from vibewhl.core.timeline import NoteEvent
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.studio_chains import ducked_dark_echo, get_channel_chain
 
@@ -98,10 +101,11 @@ def create_studio_session(
     bars: float = 16.0,
     beats_per_bar: int = 4,
     title: str = "vibewhl studio session",
+    genre: str | None = None,
     meter_map: MeterMap | None = None,
     tuning: TuningProtocol | Callable[[int], float] | None = None,
 ) -> Session:
-    """Create a Session pre-wired with the LYNX-inspired 4-bus + 2-aux anti-harshness console.
+    """Create a Session pre-wired with the canonical 4-bus + 2-aux studio console.
 
     Buses created:
     - `drums`: `tight_kit` chain (center, punchy transient shaper + 2.8 kHz de-harsh)
@@ -112,7 +116,16 @@ def create_studio_session(
     Shared Aux Returns created:
     - `aux_room`: Dark HPF/LPF studio room reverb (200 Hz–5.0 kHz, zero mud/fizz)
     - `aux_echo`: Tempo-synced dark ducked ping-pong echo (280 Hz–5.5 kHz)
+
+    If ``genre`` is provided (e.g. ``"jazz_lofi"``, ``"orchestral"``), ``aux_room``
+    uses that genre palette's reverb preset.
     """
+    reverb_preset = "tight_room"
+    if genre is not None:
+        from vibewhl.instruments.genres import get_genre_palette
+
+        reverb_preset = get_genre_palette(genre).reverb_preset
+
     session = Session(
         bpm=bpm,
         bars=bars,
@@ -129,7 +142,7 @@ def create_studio_session(
     session.add_aux(
         "aux_room",
         fx=FXChain().convolution_reverb(
-            preset="tight_room",
+            preset=reverb_preset,
             rt60_sec=1.3,
             pre_delay_ms=18.0,
             wet=1.0,
@@ -137,7 +150,7 @@ def create_studio_session(
             hp_hz=200.0,
             lp_hz=5000.0,
         ),
-        gain_db=-6.0,
+        fader_db=-6.0,
     )
     session.add_aux(
         "aux_echo",
@@ -154,7 +167,32 @@ def create_studio_session(
                 wet_only=True,
             )
         ),
-        gain_db=-8.0,
+        fader_db=-8.0,
     )
     return session
+
+
+def humanize_notes(
+    notes: Sequence[NoteEvent],
+    *,
+    timing_beats: float = 0.015,
+    velocity_range: int = 8,
+    seed: int = 42,
+) -> list[NoteEvent]:
+    """Deprecated: use ``Pattern.humanize(...)`` or ``apply_groove(...)`` instead."""
+    warnings.warn(
+        "humanize_notes() is deprecated; use Pattern.humanize("
+        "timing_beats=..., velocity_range=..., seed=...) or apply_groove() instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return (
+        Pattern(notes=list(notes))
+        .humanize(
+            timing_beats=timing_beats,
+            velocity_range=velocity_range,
+            seed=seed,
+        )
+        .notes
+    )
 

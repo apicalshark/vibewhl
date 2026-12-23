@@ -42,16 +42,6 @@ BARS = 76
 OUT_DIR = Path("outputs/aether_and_ember")
 
 
-def _n(pitch: str | int, beat: float, dur: float, vel: int = 78) -> NoteEvent:
-    midi = note_to_midi(pitch) if isinstance(pitch, str) else int(pitch)
-    return NoteEvent(
-        pitch=midi,
-        start_beat=float(beat),
-        duration_beats=max(0.08, float(dur)),
-        velocity=max(1, min(127, int(vel))),
-    )
-
-
 def _gain_stage(buf: AudioBuffer, target_peak_db: float) -> AudioBuffer:
     pk = float(np.max(np.abs(buf.data)))
     if pk < 1e-7:
@@ -242,11 +232,11 @@ def _tie_pad_voice(bar_entries: list[tuple[int, int, int, float]], stagger_beats
             cur_vel = max(cur_vel, vel)
             cur_bar = bar
         else:
-            notes.append(_n(cur_pitch, cur_start, max(0.2, cur_end - cur_start), cur_vel))
+            notes.append(NoteEvent(pitch=cur_pitch, start_beat=cur_start, duration_beats=max(0.2, cur_end - cur_start), velocity=cur_vel))
             cur_bar, cur_pitch, cur_vel = bar, pitch, vel
             cur_start = b0 + (0.0 if bar in (46, 54) else stagger_beats)
             cur_end = b0 + (2.5 if (stop_bar45 and bar == 45) else dur)
-    notes.append(_n(cur_pitch, cur_start, max(0.2, cur_end - cur_start), cur_vel))
+    notes.append(NoteEvent(pitch=cur_pitch, start_beat=cur_start, duration_beats=max(0.2, cur_end - cur_start), velocity=cur_vel))
     return notes
 
 
@@ -404,83 +394,83 @@ def main() -> None:
             # Act I: Intimate nocturne with warm Bar 0-1 presence (no 2.5s dead pocket before cello pickup)
             vel_base = (52 if bar < 2 else 46) + (bar % 4) * 3 + (5 if bar >= 8 else 0)
             b_oct = bass_m + 12 if bass_m < 40 else bass_m
-            piano_notes.append(_n(b_oct, b0, 3.2, vel_base - 2))
+            piano_notes.append(NoteEvent(pitch=b_oct, start_beat=b0, duration_beats=3.2, velocity=vel_base - 2))
             arp = [tones3[0], tones3[1], tones3[2], tones3[1], tones3[0]]
             for idx, p in enumerate(arp):
-                piano_notes.append(_n(p, b0 + 1.0 + idx * 1.0, 1.8, vel_base - 5 + (5 if idx == 2 else 0)))
+                piano_notes.append(NoteEvent(pitch=p, start_beat=b0 + 1.0 + idx * 1.0, duration_beats=1.8, velocity=vel_base - 5 + (5 if idx == 2 else 0)))
             if bar in (0, 1):
                 # Tender upper-register answering sigh bridging Bar 0 chord into Bar 2 cello entry
-                piano_notes.append(_n(tones4[-1] + (12 if bar == 0 else 0), b0 + 3.0, 2.8, vel_base - 4))
+                piano_notes.append(NoteEvent(pitch=tones4[-1] + (12 if bar == 0 else 0), start_beat=b0 + 3.0, duration_beats=2.8, velocity=vel_base - 4))
             elif bar % 2 == 0 and bar >= 4:
-                piano_notes.append(_n(tones4[-1] + 12, b0 + 3.0, 2.6, vel_base - 10))
+                piano_notes.append(NoteEvent(pitch=tones4[-1] + 12, start_beat=b0 + 3.0, duration_beats=2.6, velocity=vel_base - 10))
 
         elif bar < 32:
             # Act II: Flowing 6/8 Piano Arpeggio Engine
             vel_base = 62 + (bar - 16) // 2
-            piano_notes.append(_n(bass_m, b0, 5.7, vel_base + 4))
-            piano_notes.append(_n(bass_m + 12, b0, 2.8, vel_base - 2))
+            piano_notes.append(NoteEvent(pitch=bass_m, start_beat=b0, duration_beats=5.7, velocity=vel_base + 4))
+            piano_notes.append(NoteEvent(pitch=bass_m + 12, start_beat=b0, duration_beats=2.8, velocity=vel_base - 2))
             if bar in half_bar_turns:
                 tb = note_to_midi(half_bar_turns[bar][1])
-                piano_notes.append(_n(tb, b0 + 3.0, 2.7, vel_base + 2))
+                piano_notes.append(NoteEvent(pitch=tb, start_beat=b0 + 3.0, duration_beats=2.7, velocity=vel_base + 2))
                 piano_pedal_beats.append(b0 + 3.0)
             else:
-                piano_notes.append(_n(bass_m + 12, b0 + 3.0, 2.7, vel_base - 4))
+                piano_notes.append(NoteEvent(pitch=bass_m + 12, start_beat=b0 + 3.0, duration_beats=2.7, velocity=vel_base - 4))
             pattern = [tones4[0], tones4[1], tones4[2], tones4[1], tones4[2], tones4[0] + 12]
             for step in range(6):
                 p = pattern[step]
                 v = vel_base + (6 if step in (0, 3) else -6)
-                piano_notes.append(_n(p, b0 + step * 1.0, 0.95, v))
+                piano_notes.append(NoteEvent(pitch=p, start_beat=b0 + step * 1.0, duration_beats=0.95, velocity=v))
                 if bar >= 24 and step in (2, 5):
-                    piano_notes.append(_n(tones4[1] + 12, b0 + step * 1.0 + 0.5, 0.48, v - 10))
+                    piano_notes.append(NoteEvent(pitch=tones4[1] + 12, start_beat=b0 + step * 1.0 + 0.5, duration_beats=0.48, velocity=v - 10))
 
         elif bar < 40:
             # Act IIIa (Bars 32-39): TRUE Eye of the Storm — hushed, sparse piano (vel 38..46)
             vel_base = 38 + (bar - 32)
-            piano_notes.append(_n(bass_m + 12, b0, 5.2, vel_base - 4))
+            piano_notes.append(NoteEvent(pitch=bass_m + 12, start_beat=b0, duration_beats=5.2, velocity=vel_base - 4))
             for k, p in enumerate(tones4):
-                piano_notes.append(_n(p, b0 + k * 0.14, 4.4, vel_base - 4))
+                piano_notes.append(NoteEvent(pitch=p, start_beat=b0 + k * 0.14, duration_beats=4.4, velocity=vel_base - 4))
 
         elif bar < 46:
             # Act IIIb (Bars 40-45): Smooth gradual 6/8 crescendo driving straight into Act IV!
             vel_base = 52 + (bar - 40) * 9
-            piano_notes.append(_n(bass_m, b0, 2.8, vel_base + 4))
-            piano_notes.append(_n(bass_m + 12, b0 + 3.0, 2.7, vel_base + 4))
+            piano_notes.append(NoteEvent(pitch=bass_m, start_beat=b0, duration_beats=2.8, velocity=vel_base + 4))
+            piano_notes.append(NoteEvent(pitch=bass_m + 12, start_beat=b0 + 3.0, duration_beats=2.7, velocity=vel_base + 4))
             for s in range(6):
                 p = tones4[s % len(tones4)]
-                piano_notes.append(_n(p, b0 + s * 1.0, 0.75, vel_base - 2 + (8 if s in (0, 3) else 0)))
+                piano_notes.append(NoteEvent(pitch=p, start_beat=b0 + s * 1.0, duration_beats=0.75, velocity=vel_base - 2 + (8 if s in (0, 3) else 0)))
 
         elif bar < 64:
             # Act IV (Bars 46-63): Heroic 6/8 Symphonic Piano (mid-low octaves to keep 20-60 Hz sub clean!)
             vel_base = 92 + (4 if bar >= 54 else 0) - (6 if bar in (56, 57, 58) else 0)
-            piano_notes.append(_n(bass_m, b0, 2.8, vel_base))
-            piano_notes.append(_n(bass_m + 12, b0, 2.8, vel_base - 4))
+            piano_notes.append(NoteEvent(pitch=bass_m, start_beat=b0, duration_beats=2.8, velocity=vel_base))
+            piano_notes.append(NoteEvent(pitch=bass_m + 12, start_beat=b0, duration_beats=2.8, velocity=vel_base - 4))
             if bar in half_bar_turns:
                 tb = note_to_midi(half_bar_turns[bar][1])
-                piano_notes.append(_n(tb + 12, b0 + 3.0, 2.7, vel_base - 2))
+                piano_notes.append(NoteEvent(pitch=tb + 12, start_beat=b0 + 3.0, duration_beats=2.7, velocity=vel_base - 2))
                 piano_pedal_beats.append(b0 + 3.0)
             else:
-                piano_notes.append(_n(bass_m + 12, b0 + 3.0, 2.7, vel_base - 4))
+                piano_notes.append(NoteEvent(pitch=bass_m + 12, start_beat=b0 + 3.0, duration_beats=2.7, velocity=vel_base - 4))
             for s in (0.0, 2.0, 3.0, 5.0):
                 for p in tones4:
-                    piano_notes.append(_n(p, b0 + s, 0.85 if s in (0.0, 3.0) else 0.55, vel_base - 6))
+                    piano_notes.append(NoteEvent(pitch=p, start_beat=b0 + s, duration_beats=0.85 if s in (0.0, 3.0) else 0.55, velocity=vel_base - 6))
 
         else:
             # Act V (Bars 64-75): Warm E Major Afterglow with long natural final decay
             fade = max(0, (bar - 64) * 3)
             vel_base = max(36, 62 - fade)
-            piano_notes.append(_n(bass_m + (12 if bar >= 70 else 0), b0, 5.8, vel_base - 4))
+            piano_notes.append(NoteEvent(pitch=bass_m + (12 if bar >= 70 else 0), start_beat=b0, duration_beats=5.8, velocity=vel_base - 4))
             if bar < 74:
                 arp = [tones3[0], tones3[1], tones4[0], tones4[1], tones4[2], tones4[1]]
                 for idx, p in enumerate(arp):
-                    piano_notes.append(_n(p, b0 + idx * 1.0, 1.9, vel_base - 6))
+                    piano_notes.append(NoteEvent(pitch=p, start_beat=b0 + idx * 1.0, duration_beats=1.9, velocity=vel_base - 6))
             elif bar == 74:
                 # Bar 74: Warm unified E/B cadential chord (tight 18ms micro-roll, not separate notes)
                 for idx, p in enumerate([note_to_midi("B1"), note_to_midi("B2"), note_to_midi("E3"), note_to_midi("G#3"), note_to_midi("B3"), note_to_midi("E4")]):
-                    piano_notes.append(_n(p, b0 + idx * 0.03, 5.8, 46 - idx * 2))
+                    piano_notes.append(NoteEvent(pitch=p, start_beat=b0 + idx * 0.03, duration_beats=5.8, velocity=46 - idx * 2))
             else:
                 # Bar 75: Lush unified final Eadd9 rolled chord (~15ms/note = 75ms total roll, 16-beat natural decay)
                 for idx, p in enumerate([note_to_midi("E2"), note_to_midi("B2"), note_to_midi("G#3"), note_to_midi("B3"), note_to_midi("F#4"), note_to_midi("E5")]):
-                    piano_notes.append(_n(p, b0 + idx * 0.025, 19.0, 48 - idx * 2))
+                    piano_notes.append(NoteEvent(pitch=p, start_beat=b0 + idx * 0.025, duration_beats=19.0, velocity=48 - idx * 2))
 
     # -----------------------------------------------------------------------
     # 4. Original Melodic Themes (with Legato Overlap & Expressive Phrasing)
@@ -495,7 +485,7 @@ def main() -> None:
         ("D#4", 42.0, 4.5, 66),
     ]
     for p, b, d, v in cello_theme_act1:
-        solo_cello_notes.append(_n(p, b, d, v))
+        solo_cello_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     vln_theme_act1 = [
         ("B4", 47.0, 1.0, 66),
@@ -507,7 +497,7 @@ def main() -> None:
         ("D#5", 78.0, 3.0, 74), ("E5", 81.0, 2.0, 72), ("F#5", 84.0, 4.5, 78), ("B4", 90.0, 4.5, 66),
     ]
     for p, b, d, v in vln_theme_act1:
-        solo_vln_notes.append(_n(p, b, d, v))
+        solo_vln_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     flute_act2 = [
         ("D5", 95.0, 1.0, 70),
@@ -529,7 +519,7 @@ def main() -> None:
         ("B5", 180.0, 3.0, 84), ("A5", 183.0, 2.5, 76), ("G5", 186.0, 4.5, 68),
     ]
     for p, b, d, v in flute_act2:
-        flute_notes.append(_n(p, b, d, v))
+        flute_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     # Act IV Wave 2 (Bars 54-62): Warm Western orchestral Flute section doubling upper harmony (pure classical range!)
     flute_wave2 = [
@@ -543,7 +533,7 @@ def main() -> None:
         ("C#6", 366.0, 5.2, 96), ("B5", 372.0, 5.2, 94), ("A5", 378.0, 4.5, 84),
     ]
     for p, b, d, v in flute_wave2:
-        flute_notes.append(_n(p, b, d, v))
+        flute_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     oboe_act2 = [
         ("B4", 105.0, 1.5, 68), ("A4", 106.5, 1.5, 66),
@@ -557,7 +547,7 @@ def main() -> None:
         ("G5", 180.0, 3.0, 76), ("F#5", 183.0, 3.0, 70), ("E5", 186.0, 4.0, 64),
     ]
     for p, b, d, v in oboe_act2:
-        oboe_notes.append(_n(p, b, d, v))
+        oboe_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     # Act IIIa (Bars 32-39): Hushed, intimate Solo Horn + Cor Anglais (true Eye of the Storm!)
     horn_solo_act3 = [
@@ -578,7 +568,7 @@ def main() -> None:
         ("G#4", 270.0, 5.6, 112),  # Full driving surge straight into Act IV downbeat!
     ]
     for p, b, d, v in horn_solo_act3:
-        horn_solo_notes.append(_n(p, b, d, v))
+        horn_solo_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     cor_act3 = [
         ("C5", 198.0, 2.0, 58), ("B4", 200.0, 1.0, 56), ("G4", 201.0, 2.5, 54),
@@ -588,7 +578,7 @@ def main() -> None:
         ("E5", 234.0, 4.5, 68),
     ]
     for p, b, d, v in cor_act3:
-        cor_anglais_notes.append(_n(p, b, d, v))
+        cor_anglais_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     # Act IV (Bars 46-63, beats 276-384): 1st Violins Heroic Melody (capped cleanly at F#6, zero brittle A6!)
     # Plus rich lower-octave divisi reinforcement in 2nd Violins for symphonic lushness!
@@ -618,9 +608,9 @@ def main() -> None:
     ]
     for p, b, d, v in hero_melody_act4:
         m = note_to_midi(p)
-        vln1_mel_notes.append(_n(m, b, d, v))
+        vln1_mel_notes.append(NoteEvent(pitch=m, start_beat=b, duration_beats=d, velocity=v))
         # Warm lower-octave divisi in 2nd Violins for massive string section body!
-        vln2_divisi_notes.append(_n(m - 12, b, d, max(82, v - 14)))
+        vln2_divisi_notes.append(NoteEvent(pitch=m - 12, start_beat=b, duration_beats=d, velocity=max(82, v - 14)))
 
     # IDIOMATIC BRASS SECTION WRITING (NO violin copy-paste! Golden heroic horn range C4-G4 & noble trumpet fanfare)
     horns_idiomatic_act4 = [
@@ -648,7 +638,7 @@ def main() -> None:
         ("G#4", 384.0, 5.6, 72), ("E4", 390.0, 5.6, 52),
     ])
     for p, b, d, v in horns_idiomatic_act4:
-        horns_sec_notes.append(_n(p, b, d, v))
+        horns_sec_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     # Trumpets: Triumphant structural fanfare pillars & radiant apexes (never busy 8th-note clutter)
     trumpets_idiomatic_act4 = [
@@ -671,7 +661,7 @@ def main() -> None:
         ("E5", 378.0, 4.8, 110),
     ]
     for p, b, d, v in trumpets_idiomatic_act4:
-        trumpets_notes.append(_n(p, b, d, v))
+        trumpets_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     # Act V (Bars 64-75): E Major Afterglow — Solo Violin + Solo Cello farewell
     vln_act5 = [
@@ -688,7 +678,7 @@ def main() -> None:
         ("G#5", 444.0, 5.2, 46), ("B5", 450.0, 12.0, 42),  # Warm, natural final morendo!
     ]
     for p, b, d, v in vln_act5:
-        solo_vln_notes.append(_n(p, b, d, v))
+        solo_vln_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     cello_act5 = [
         ("E4", 396.0, 3.0, 64), ("D#4", 399.0, 2.5, 60),
@@ -699,7 +689,7 @@ def main() -> None:
         ("B2", 444.0, 5.5, 44), ("E3", 450.0, 14.0, 42),
     ]
     for p, b, d, v in cello_act5:
-        solo_cello_notes.append(_n(p, b, d, v))
+        solo_cello_notes.append(NoteEvent(pitch=p, start_beat=b, duration_beats=d, velocity=v))
 
     # Apply natural legato overlap to all solo/lead melodies!
     # Slight -0.02 beat release breath on Sustain patches (SSO Legato.sfz uses unsupported trigger=legato;
@@ -731,27 +721,27 @@ def main() -> None:
             harp_tones = [bass_m + 12, v_low[0], v_low[1], v_mid[0], v_mid[1], v_mid[2]]
             if bar % 2 == 0:
                 for idx, p in enumerate(harp_tones):
-                    harp_notes.append(_n(p, b0 + idx * 0.5, 2.8, h_vel - idx * 2))
+                    harp_notes.append(NoteEvent(pitch=p, start_beat=b0 + idx * 0.5, duration_beats=2.8, velocity=h_vel - idx * 2))
             elif bar == 1:
                 # Delicate Bar 1 answering harmonic shimmer bridging opening chord to cello entry
                 for idx, p in enumerate([v_mid[0], v_mid[2], v_mid[2] + 12]):
-                    harp_notes.append(_n(p, b0 + 0.5 + idx * 1.5, 2.8, 46 - idx * 3))
+                    harp_notes.append(NoteEvent(pitch=p, start_beat=b0 + 0.5 + idx * 1.5, duration_beats=2.8, velocity=46 - idx * 3))
             elif 16 <= bar < 32:
                 # Upper-register harp sparkle in Act II to lift spectral air
                 for idx, p in enumerate(reversed(harp_tones[:4])):
-                    harp_notes.append(_n(p + 12, b0 + 3.0 + idx * 0.5, 2.4, h_vel - 8))
+                    harp_notes.append(NoteEvent(pitch=p + 12, start_beat=b0 + 3.0 + idx * 0.5, duration_beats=2.4, velocity=h_vel - 8))
         # Luminous Harp Glissando bridging Act IV Climax (Bar 63) smoothly into Act V E-Major Coda (Bar 64)!
         if bar == 63:
             gliss = ["E3", "F#3", "G#3", "B3", "E4", "F#4", "G#4", "B4", "E5", "F#5", "G#5", "B5"]
             for idx, gn in enumerate(gliss):
-                harp_notes.append(_n(gn, b0 + 3.6 + idx * 0.20, 3.2, 62 + idx * 2))
+                harp_notes.append(NoteEvent(pitch=gn, start_beat=b0 + 3.6 + idx * 0.20, duration_beats=3.2, velocity=62 + idx * 2))
 
         # Celeste: crystalline top-register bell shimmer (adds Act II air + seamless final chord bloom)
         if bar in (12, 14, 16, 20, 24, 28, 32, 34, 36, 66, 68, 70, 72, 75):
             c_vel = 48 if (16 <= bar < 32) else (52 if bar < 64 else (38 if bar >= 70 else 44))
-            celeste_notes.append(_n(v_mid[-1] + 12, b0 + (0.08 if bar == 75 else 0.0), 4.5 if bar < 75 else 14.0, c_vel))
+            celeste_notes.append(NoteEvent(pitch=v_mid[-1] + 12, start_beat=b0 + (0.08 if bar == 75 else 0.0), duration_beats=4.5 if bar < 75 else 14.0, velocity=c_vel))
             if bar < 75:
-                celeste_notes.append(_n(v_mid[0] + 24, b0 + 3.0, 2.8, c_vel - 6))
+                celeste_notes.append(NoteEvent(pitch=v_mid[0] + 24, start_beat=b0 + 3.0, duration_beats=2.8, velocity=c_vel - 6))
 
         # Tied String Pads (collected per bar, then tied across common tones!)
         if 8 <= bar < 75:
@@ -789,7 +779,7 @@ def main() -> None:
 
         # Clarinet warm inner counter-voice in Acts II & IIIa
         if 16 <= bar < 38 and bar % 2 == 0:
-            clarinet_notes.append(_n(v_low[1] + 12, b0 + 0.08, 5.4, 62 if bar < 32 else 48))
+            clarinet_notes.append(NoteEvent(pitch=v_low[1] + 12, start_beat=b0 + 0.08, duration_beats=5.4, velocity=62 if bar < 32 else 48))
 
         # Staccato Celli 6/8 Galloping Ostinato (Act IIIb build & Act IV Climax)
         if (40 <= bar <= 45) or (46 <= bar <= 61):
@@ -805,18 +795,18 @@ def main() -> None:
                 (5.0, root_c, st_vel - 4),
             ]
             for off, p, v in gallop:
-                celli_stacc_notes.append(_n(p, b0 + off, 0.42, v))
+                celli_stacc_notes.append(NoteEvent(pitch=p, start_beat=b0 + off, duration_beats=0.42, velocity=v))
 
         # Brass Choir (Trombones + Tuba) + 2-bar warm decrescendo overhang into Act V (Bars 64-65)!
         if (42 <= bar <= 45) or (46 <= bar <= 65):
             b_vel = (76 + (bar - 42) * 8) if bar < 46 else (106 if bar < 54 else (114 if bar < 64 else (68 if bar == 64 else 48)))
             dur_b = 5.6
-            trombones_notes.append(_n(v_low[0], b0, dur_b, b_vel - 4))
-            trombones_notes.append(_n(v_low[2], b0, dur_b, b_vel - 6))
+            trombones_notes.append(NoteEvent(pitch=v_low[0], start_beat=b0, duration_beats=dur_b, velocity=b_vel - 4))
+            trombones_notes.append(NoteEvent(pitch=v_low[2], start_beat=b0, duration_beats=dur_b, velocity=b_vel - 6))
             tb_m = bass_m
             while tb_m < 29:
                 tb_m += 12
-            tuba_notes.append(_n(tb_m, b0, dur_b, b_vel))
+            tuba_notes.append(NoteEvent(pitch=tb_m, start_beat=b0, duration_beats=dur_b, velocity=b_vel))
 
         # Pipe Organ 16ft Bourdon Pedal across ALL of Act IV (warm Wave 1 -> towering Wave 2!)
         if 46 <= bar <= 65:
@@ -824,16 +814,16 @@ def main() -> None:
             while op_m < 28:
                 op_m += 12
             op_v = 76 if bar < 54 else (96 if bar < 60 else (106 if bar < 64 else (66 if bar == 64 else 44)))
-            organ_pedal_notes.append(_n(op_m, b0, 5.8, op_v))
+            organ_pedal_notes.append(NoteEvent(pitch=op_m, start_beat=b0, duration_beats=5.8, velocity=op_v))
 
         # Mixed Chorus ("Ah" soaring choir — enters gently after downbeat for natural vowel bloom)
         if (43 <= bar <= 45) or (46 <= bar <= 65):
             ch_vel = (72 + (bar - 43) * 12) if bar < 46 else (106 if bar < 54 else (114 if bar < 64 else 68))
             dur_c = 5.7
             for p in v_mid:
-                choir_notes.append(_n(p, b0 + 0.06, dur_c, ch_vel))
+                choir_notes.append(NoteEvent(pitch=p, start_beat=b0 + 0.06, duration_beats=dur_c, velocity=ch_vel))
             if 54 <= bar < 64:
-                choir_notes.append(_n(v_mid[-1] + 12, b0 + 0.08, dur_c, ch_vel - 6))
+                choir_notes.append(NoteEvent(pitch=v_mid[-1] + 12, start_beat=b0 + 0.08, duration_beats=dur_c, velocity=ch_vel - 6))
 
     # Build tied, staggered string pad voices (zero accordion beat-0 reset!)
     vln1_notes = vln1_mel_notes + _tie_pad_voice(vln1_pad_raw, stagger_beats=0.04)
@@ -855,24 +845,24 @@ def main() -> None:
 
     # Soft low Timpani decrescendo roll cushioning the Act IV -> Act V landing (Bar 64, beats 384-390)
     for s in range(10):
-        timpani_notes.append(_n(note_to_midi("E2"), 384.0 + s * 0.55, 0.7, max(32, 68 - s * 4)))
+        timpani_notes.append(NoteEvent(pitch=note_to_midi("E2"), start_beat=384.0 + s * 0.55, duration_beats=0.7, velocity=max(32, 68 - s * 4)))
     for bar in range(40, 64):
         b0 = bar * 6.0
         tp = _timp_pitch(chords[bar][1])
         if bar == 45:
             # Driving 6-beat crescendo timpani roll straight into Act IV downbeat!
             for s in range(12):
-                timpani_notes.append(_n(note_to_midi("C#2"), b0 + s * 0.48, 0.45, 64 + s * 4))
+                timpani_notes.append(NoteEvent(pitch=note_to_midi("C#2"), start_beat=b0 + s * 0.48, duration_beats=0.45, velocity=64 + s * 4))
             continue
         v = 56 + (bar - 40) * 8 if bar < 46 else (102 if bar < 54 else 112)
-        timpani_notes.append(_n(tp, b0, 2.0, v))
+        timpani_notes.append(NoteEvent(pitch=tp, start_beat=b0, duration_beats=2.0, velocity=v))
         if bar >= 46:
-            timpani_notes.append(_n(tp, b0 + 3.0, 1.6, v - 10 + (bar % 3) * 3))
+            timpani_notes.append(NoteEvent(pitch=tp, start_beat=b0 + 3.0, duration_beats=1.6, velocity=v - 10 + (bar % 3) * 3))
             if bar in (49, 53, 57, 61):
                 # Dynamic 3-hit cadence pickup fill into next phrase!
-                timpani_notes.append(_n(tp, b0 + 4.0, 0.6, v - 18))
-                timpani_notes.append(_n(tp, b0 + 4.75, 0.5, v - 10))
-                timpani_notes.append(_n(tp, b0 + 5.4, 0.6, v - 2))
+                timpani_notes.append(NoteEvent(pitch=tp, start_beat=b0 + 4.0, duration_beats=0.6, velocity=v - 18))
+                timpani_notes.append(NoteEvent(pitch=tp, start_beat=b0 + 4.75, duration_beats=0.5, velocity=v - 10))
+                timpani_notes.append(NoteEvent(pitch=tp, start_beat=b0 + 5.4, duration_beats=0.6, velocity=v - 2))
 
     # Concert Bass Drum (C3) on structural downbeats + dramatic syncopations
     for bar, off, vel in (
@@ -881,27 +871,27 @@ def main() -> None:
         (46, 0.0, 118), (48, 0.0, 96), (50, 0.0, 106), (52, 0.0, 100), (53, 5.0, 94),
         (54, 0.0, 122), (56, 0.0, 104), (58, 0.0, 112), (60, 0.0, 106), (62, 0.0, 116), (64, 0.0, 88),
     ):
-        bds_notes.append(_n("C3", bar * 6.0 + off, 2.4, vel))
+        bds_notes.append(NoteEvent(pitch="C3", start_beat=bar * 6.0 + off, duration_beats=2.4, velocity=vel))
 
     # Humanized Orchestral Snare (C#3) in Act IV Wave 2 — varied velocities, ghost notes & phrase fills
     for idx, bar in enumerate(range(54, 62)):
         b0 = bar * 6.0
         base_v = 68 + (idx % 4) * 6
-        bds_notes.append(_n("C#3", b0 + 3.0, 0.5, base_v + 6))
-        bds_notes.append(_n("C#3", b0 + 4.5, 0.35, base_v - 16))  # Ghost note
-        bds_notes.append(_n("C#3", b0 + 5.0, 0.45, base_v - 4))
+        bds_notes.append(NoteEvent(pitch="C#3", start_beat=b0 + 3.0, duration_beats=0.5, velocity=base_v + 6))
+        bds_notes.append(NoteEvent(pitch="C#3", start_beat=b0 + 4.5, duration_beats=0.35, velocity=base_v - 16))  # Ghost note
+        bds_notes.append(NoteEvent(pitch="C#3", start_beat=b0 + 5.0, duration_beats=0.45, velocity=base_v - 4))
         if bar in (57, 61):
             # Heroic snare crescendo roll into phrase apex!
             for s in range(6):
-                bds_notes.append(_n("C#3", b0 + 3.5 + s * 0.4, 0.35, 58 + s * 8))
+                bds_notes.append(NoteEvent(pitch="C#3", start_beat=b0 + 3.5 + s * 0.4, duration_beats=0.35, velocity=58 + s * 8))
 
     # Cymbals & Piatti (stops cleanly at Bar 45 beat 2.3 so caesura is truly silent!)
-    cym_notes.append(_n("D3", 44 * 6.0, 5.5, 84))
-    cym_notes.append(_n("C3", 45 * 6.0, 2.2, 96))   # Cuts cleanly before caesura!
-    cym_notes.append(_n("G3", 46 * 6.0, 4.5, 92))  # Bar 46 Climax Piatti crash!
-    cym_notes.append(_n("D3", 53 * 6.0, 5.5, 92))
-    cym_notes.append(_n("G3", 54 * 6.0, 4.5, 98))  # Bar 54 Apotheosis Piatti crash!
-    cym_notes.append(_n("D3", 63 * 6.0, 5.2, 82))
+    cym_notes.append(NoteEvent(pitch="D3", start_beat=44 * 6.0, duration_beats=5.5, velocity=84))
+    cym_notes.append(NoteEvent(pitch="C3", start_beat=45 * 6.0, duration_beats=2.2, velocity=96))   # Cuts cleanly before caesura!
+    cym_notes.append(NoteEvent(pitch="G3", start_beat=46 * 6.0, duration_beats=4.5, velocity=92))  # Bar 46 Climax Piatti crash!
+    cym_notes.append(NoteEvent(pitch="D3", start_beat=53 * 6.0, duration_beats=5.5, velocity=92))
+    cym_notes.append(NoteEvent(pitch="G3", start_beat=54 * 6.0, duration_beats=4.5, velocity=98))  # Bar 54 Apotheosis Piatti crash!
+    cym_notes.append(NoteEvent(pitch="D3", start_beat=63 * 6.0, duration_beats=5.2, velocity=82))
 
     # Subtle percussion timing & velocity micro-variation so Act IV hits breathe naturally
     timpani_notes = apply_groove(timpani_notes, timing_amount=0.25, velocity_amount=0.45, seed=1321)

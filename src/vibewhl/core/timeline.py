@@ -5,9 +5,10 @@ from __future__ import annotations
 import math
 from bisect import bisect_right
 from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
-from pydantic import BaseModel, Field, PrivateAttr
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 from vibewhl.core.buffer import SAMPLE_RATE
 from vibewhl.core.meter import MeterMap
@@ -35,7 +36,21 @@ class NoteEvent(BaseModel):
     as a glide/portamento target from the previous note.
     """
 
-    pitch: int = Field(ge=0, le=127, description="MIDI note number (0..127)")
+    pitch: int = Field(
+        ge=0, le=127, description="MIDI note number (0..127) or note name (e.g. 'C4')"
+    )
+
+    @field_validator("pitch", mode="before")
+    @classmethod
+    def _coerce_pitch(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            s = v.strip()
+            if s.lstrip("+-").isdigit():
+                return int(s)
+            from vibewhl.theory.harmony import note_to_midi
+
+            return note_to_midi(s)
+        return v
     start_beat: float = Field(ge=0.0, description="Onset time in beats (0-indexed)")
     duration_beats: float = Field(gt=0.0, description="Duration in beats")
     velocity: int = Field(

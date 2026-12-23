@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -776,6 +777,216 @@ class FXChain:
     def get_stage(self, stage: int | str | FXStage) -> FXStage:
         return self._stages[self._resolve_stage_index(stage)]
 
+    def _coerce_stage(
+        self,
+        stage: Any,
+        *,
+        enabled: bool | None = None,
+        mix: float | None = None,
+        name: str | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> tuple[FXStage, list[dict[str, Any]]]:
+        """Coerce an FXStage, single-stage FXChain, Pedalboard plugin, or callable into an FXStage."""
+
+        def _apply_params(slot: FXStage, updates: dict[str, Any]) -> None:
+            if slot.method_name is not None or slot.is_plugin:
+                for k, v in updates.items():
+                    slot.set_param(k, v)
+            else:
+                slot.params.update(updates)
+
+        extra_mods: list[dict[str, Any]] = []
+        if isinstance(stage, FXStage):
+            slot = stage
+            if enabled is not None:
+                slot.enabled = bool(enabled)
+            if mix is not None:
+                slot.mix = float(np.clip(float(mix), 0.0, 1.0))
+            if name is not None:
+                slot.name = str(name)
+            if params:
+                _apply_params(slot, params)
+            return slot, extra_mods
+        if isinstance(stage, FXChain):
+            if len(stage._stages) != 1:
+                raise ValueError(
+                    f"Expected a single-stage FXChain, got {len(stage._stages)} stages"
+                )
+            slot = stage._stages[0]
+            if enabled is not None:
+                slot.enabled = bool(enabled)
+            if mix is not None:
+                slot.mix = float(np.clip(float(mix), 0.0, 1.0))
+            if name is not None:
+                slot.name = str(name)
+            if params:
+                _apply_params(slot, params)
+            for m in stage._param_modulations:
+                m_stage = m.get("stage")
+                if m_stage is slot or (isinstance(m_stage, int) and m_stage == 0):
+                    copied = dict(m)
+                    copied["stage"] = slot
+                    extra_mods.append(copied)
+            return slot, extra_mods
+        if hasattr(stage, "is_effect") or hasattr(stage, "is_instrument"):
+            tmp = FXChain()
+            tmp.add_plugin(
+                stage,
+                enabled=True if enabled is None else bool(enabled),
+                mix=1.0 if mix is None else float(np.clip(float(mix), 0.0, 1.0)),
+                name=name,
+            )
+            slot = tmp._stages[0]
+            if params:
+                _apply_params(slot, params)
+            return slot, extra_mods
+        if callable(stage):
+            tmp = FXChain()
+            tmp.add_stage(
+                stage,
+                enabled=True if enabled is None else bool(enabled),
+                mix=1.0 if mix is None else float(np.clip(float(mix), 0.0, 1.0)),
+                name=name,
+                params=params,
+            )
+            return tmp._stages[0], extra_mods
+        raise TypeError(
+            f"Expected FXStage, single-stage FXChain, Pedalboard plugin, or callable; got {type(stage).__name__}"
+        )
+
+    def remove_stage(self, stage: int | str | FXStage) -> FXStage:
+        """Remove and return a stage, pruning any parameter modulations bound to it."""
+        idx = self._resolve_stage_index(stage)
+        removed = self._stages.pop(idx)
+        updated_mods: list[dict[str, Any]] = []
+        for m in self._param_modulations:
+            m_stage = m.get("stage")
+            if isinstance(m_stage, FXStage):
+                if m_stage is removed:
+                    continue
+                updated_mods.append(m)
+            else:
+                mod_idx = int(m_stage)  # type: ignore[arg-type]
+                if mod_idx == idx:
+                    continue
+                if mod_idx > idx:
+                    m["stage"] = mod_idx - 1
+                updated_mods.append(m)
+        self._param_modulations = updated_mods
+        return removed
+
+    def replace_stage(
+        self,
+        stage: int | str | FXStage,
+        new_stage: Any,
+        *,
+        enabled: bool | None = None,
+        mix: float | None = None,
+        name: str | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> FXStage:
+        """Replace an existing stage in place, pruning modulations bound to the old stage."""
+        idx = self._resolve_stage_index(stage)
+        old_stage = self._stages[idx]
+        replacement, extra_mods = self._coerce_stage(
+            new_stage, enabled=enabled, mix=mix, name=name, params=params
+        )
+        self._stages[idx] = replacement
+        self._param_modulations = [
+            m
+            for m in self._param_modulations
+            if m.get("stage") is not old_stage
+            and not (isinstance(m.get("stage"), int) and int(m["stage"]) == idx)
+        ]
+        if extra_mods:
+            self._param_modulations.extend(extra_mods)
+        return replacement
+
+    def insert_stage(
+        self,
+        index: int,
+        stage: Any,
+        *,
+        enabled: bool | None = None,
+        mix: float | None = None,
+        name: str | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> FXChain:
+        """Insert a stage at `index`, preserving modulations on all existing stages."""
+        slot, extra_mods = self._coerce_stage(
+            stage, enabled=enabled, mix=mix, name=name, params=params
+        )
+        self._stages.insert(int(index), slot)
+        if extra_mods:
+            self._param_modulations.extend(extra_mods)
+        return self
+
+    def move_stage(self, stage: int | str | FXStage, to_index: int) -> FXChain:
+        """Move `stage` to `to_index`, keeping all parameter modulations bound to their stages."""
+        from_idx = self._resolve_stage_index(stage)
+        if isinstance(to_index, bool) or not isinstance(to_index, (int, np.integer)):
+            raise TypeError(
+                f"FXChain.move_stage to_index must be an int, got {type(to_index).__name__}"
+            )
+        dest = int(to_index)
+        if dest < 0:
+            dest += len(self._stages)
+        if not (0 <= dest < len(self._stages)):
+            raise IndexError(
+                f"FXChain target index {to_index} out of range (len={len(self._stages)})"
+            )
+        if dest == from_idx:
+            return self
+        slot = self._stages.pop(from_idx)
+        self._stages.insert(dest, slot)
+        for entry in self._param_modulations:
+            m_stage = entry.get("stage")
+            if isinstance(m_stage, FXStage):
+                continue
+            mod_idx = int(m_stage)  # type: ignore[arg-type]
+            if mod_idx == from_idx:
+                entry["stage"] = dest
+            elif from_idx < dest and from_idx < mod_idx <= dest:
+                entry["stage"] = mod_idx - 1
+            elif dest < from_idx and dest <= mod_idx < from_idx:
+                entry["stage"] = mod_idx + 1
+        return self
+
+    def clear_stages(self) -> FXChain:
+        """Remove all stages and all attached parameter modulations."""
+        self._stages.clear()
+        self._param_modulations.clear()
+        return self
+
+    def remove_modulation(
+        self,
+        stage: int | str | FXStage | None = None,
+        param: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Remove parameter modulations matching `stage` (and optional `param`); returns removed entries."""
+        target_stage = self.get_stage(stage) if stage is not None else None
+        removed: list[dict[str, Any]] = []
+        kept: list[dict[str, Any]] = []
+        for entry in self._param_modulations:
+            entry_stage = entry.get("stage")
+            if isinstance(entry_stage, int) and 0 <= entry_stage < len(self._stages):
+                entry_stage = self._stages[entry_stage]
+            if target_stage is not None and entry_stage is not target_stage:
+                kept.append(entry)
+                continue
+            if param is not None:
+                canon = (
+                    entry_stage.param_name(str(param))
+                    if isinstance(entry_stage, FXStage)
+                    else str(param)
+                )
+                if entry.get("param") != canon and entry.get("param") != str(param):
+                    kept.append(entry)
+                    continue
+            removed.append(entry)
+        self._param_modulations = kept
+        return removed
+
     # Fluent/imperative per-slot controls (multiple intuitive spellings).
     def set_stage(
         self,
@@ -807,54 +1018,45 @@ class FXChain:
         self.get_stage(stage).set_param(param, value)
         return self
 
-    def remove_stage(self, stage: int | str | FXStage) -> FXChain:
-        """Remove a stage from the chain and synchronize parameter modulations."""
-        idx = self._resolve_stage_index(stage)
-        self._stages.pop(idx)
-        updated_mods: list[dict[str, Any]] = []
-        for entry in self._param_modulations:
-            mod_idx = int(entry["stage"])
-            if mod_idx == idx:
-                continue
-            if mod_idx > idx:
-                entry["stage"] = mod_idx - 1
-            updated_mods.append(entry)
-        self._param_modulations = updated_mods
-        return self
-
     def reorder_stage(self, stage: int | str | FXStage, new_index: int) -> FXChain:
-        """Move a stage to ``new_index`` and remap parameter modulation stage indices."""
-        old_idx = self._resolve_stage_index(stage)
-        if isinstance(new_index, bool) or not isinstance(new_index, (int, np.integer)):
-            raise TypeError(f"FXChain.reorder_stage new_index must be an int, got {type(new_index).__name__}")
-        n = len(self._stages)
-        target = int(new_index)
-        if target < 0:
-            target += n
-        if not (0 <= target < n):
-            raise IndexError(f"FXChain target stage index {new_index} out of range (len={n})")
-        if target == old_idx:
-            return self
-        slot = self._stages.pop(old_idx)
-        self._stages.insert(target, slot)
-        for entry in self._param_modulations:
-            mod_idx = int(entry["stage"])
-            if mod_idx == old_idx:
-                entry["stage"] = target
-            elif old_idx < target and old_idx < mod_idx <= target:
-                entry["stage"] = mod_idx - 1
-            elif target < old_idx and target <= mod_idx < old_idx:
-                entry["stage"] = mod_idx + 1
-        return self
+        """Move a stage to ``new_index``, preserving parameter modulations."""
+        return self.move_stage(stage, new_index)
 
     def bypass_stage(self, stage: int | str | FXStage, bypassed: bool = True) -> FXChain:
         """Bypass (``bypassed=True``) or re-enable (``bypassed=False``) a stage."""
         self.get_stage(stage).enabled = not bool(bypassed)
         return self
 
-    set_stage_enabled = set_enabled
-    set_stage_mix = set_mix
-    configure_stage = set_stage
+    def set_stage_enabled(self, stage: int | str | FXStage, enabled: bool) -> FXChain:
+        warnings.warn(
+            "FXChain.set_stage_enabled() is deprecated; use FXChain.set_enabled() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.set_enabled(stage, enabled)
+
+    def set_stage_mix(self, stage: int | str | FXStage, mix: float) -> FXChain:
+        warnings.warn(
+            "FXChain.set_stage_mix() is deprecated; use FXChain.set_mix() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.set_mix(stage, mix)
+
+    def configure_stage(
+        self,
+        stage: int | str | FXStage,
+        *,
+        enabled: bool | None = None,
+        mix: float | None = None,
+        params: dict[str, float] | None = None,
+    ) -> FXChain:
+        warnings.warn(
+            "FXChain.configure_stage() is deprecated; use FXChain.set_stage() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.set_stage(stage, enabled=enabled, mix=mix, params=params)
 
     def modulate_param(
         self,
@@ -885,7 +1087,7 @@ class FXChain:
             ) from exc
         self._param_modulations.append(
             {
-                "stage": idx,
+                "stage": slot,
                 "param": canon,
                 "source": source,
                 "depth": float(depth),
@@ -899,9 +1101,101 @@ class FXChain:
         )
         return self
 
-    modulate = modulate_param
-    add_param_modulation = modulate_param
-    automate_param = modulate_param
+    def modulate(
+        self,
+        stage: int | str | FXStage,
+        param: str,
+        source: Any,
+        *,
+        depth: float = 1.0,
+        base: float | None = None,
+        mode: Literal["add", "replace", "multiply"] = "add",
+        timeline: Timeline | None = None,
+        trigger: AudioBuffer | None = None,
+        min_value: float | None = None,
+        max_value: float | None = None,
+    ) -> FXChain:
+        warnings.warn(
+            "FXChain.modulate() is deprecated; use FXChain.modulate_param() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.modulate_param(
+            stage,
+            param,
+            source,
+            depth=depth,
+            base=base,
+            mode=mode,
+            timeline=timeline,
+            trigger=trigger,
+            min_value=min_value,
+            max_value=max_value,
+        )
+
+    def add_param_modulation(
+        self,
+        stage: int | str | FXStage,
+        param: str,
+        source: Any,
+        *,
+        depth: float = 1.0,
+        base: float | None = None,
+        mode: Literal["add", "replace", "multiply"] = "add",
+        timeline: Timeline | None = None,
+        trigger: AudioBuffer | None = None,
+        min_value: float | None = None,
+        max_value: float | None = None,
+    ) -> FXChain:
+        warnings.warn(
+            "FXChain.add_param_modulation() is deprecated; use FXChain.modulate_param() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.modulate_param(
+            stage,
+            param,
+            source,
+            depth=depth,
+            base=base,
+            mode=mode,
+            timeline=timeline,
+            trigger=trigger,
+            min_value=min_value,
+            max_value=max_value,
+        )
+
+    def automate_param(
+        self,
+        stage: int | str | FXStage,
+        param: str,
+        source: Any,
+        *,
+        depth: float = 1.0,
+        base: float | None = None,
+        mode: Literal["add", "replace", "multiply"] = "add",
+        timeline: Timeline | None = None,
+        trigger: AudioBuffer | None = None,
+        min_value: float | None = None,
+        max_value: float | None = None,
+    ) -> FXChain:
+        warnings.warn(
+            "FXChain.automate_param() is deprecated; use FXChain.modulate_param() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.modulate_param(
+            stage,
+            param,
+            source,
+            depth=depth,
+            base=base,
+            mode=mode,
+            timeline=timeline,
+            trigger=trigger,
+            min_value=min_value,
+            max_value=max_value,
+        )
 
     def _add_parallel_stage(
         self,
@@ -2969,8 +3263,18 @@ class FXChain:
 
             for entry in self._param_modulations:
                 tl = timeline or entry.get("timeline") or _TL(bpm=120.0)
-                idx = int(entry["stage"])
-                stage = self._stages[idx]
+                stage_ref = entry["stage"]
+                if isinstance(stage_ref, FXStage):
+                    try:
+                        idx = self._resolve_stage_index(stage_ref)
+                    except IndexError:
+                        continue
+                    stage = stage_ref
+                else:
+                    idx = int(stage_ref)
+                    if not (0 <= idx < len(self._stages)):
+                        continue
+                    stage = self._stages[idx]
                 if not stage.enabled:
                     continue
                 source = entry["source"]
@@ -3299,6 +3603,12 @@ _NON_STAGE_METHODS = {
     "set_mix",
     "set_stage_param",
     "remove_stage",
+    "replace_stage",
+    "insert_stage",
+    "move_stage",
+    "clear_stages",
+    "remove_modulation",
+    "_coerce_stage",
     "reorder_stage",
     "bypass_stage",
     "set_stage_enabled",

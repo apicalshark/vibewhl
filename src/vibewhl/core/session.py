@@ -17,9 +17,10 @@ import re
 import shutil
 import stat
 import tempfile
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field, replace
+from dataclasses import InitVar, dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, overload
@@ -73,6 +74,7 @@ from vibewhl.core.playlist import (
     Clip,
     PatternClip,
     Playlist,
+    _resolve_add_clip_args,
     clip_summary,
     expand_pattern_clip,
     render_instrument_notes,
@@ -252,6 +254,72 @@ def _snapshot_sends(sends: SendsSpec) -> Any:
     return copy.deepcopy(list(sends))
 
 
+def _remove_send_target(sends: Any, bus_name: str) -> Any:
+    """Return `sends` with any route targeting `bus_name` removed."""
+    if sends is None:
+        return {}
+    if isinstance(sends, Mapping):
+        out: dict[str, Any] = {}
+        for key, val in sends.items():
+            target = (
+                (val.target or str(key))
+                if isinstance(val, SendRoute)
+                else (
+                    str(val.get("target", key) or key)
+                    if isinstance(val, Mapping)
+                    else str(key)
+                )
+            )
+            if target == bus_name or str(key) == bus_name:
+                continue
+            out[str(key)] = val
+        return out
+    if isinstance(sends, Sequence) and not isinstance(sends, (str, bytes)):
+        return [
+            item
+            for item in sends
+            if not (isinstance(item, SendRoute) and item.target == bus_name)
+        ]
+    return sends
+
+
+def _rename_send_target(sends: Any, old_name: str, new_name: str) -> Any:
+    """Return `sends` with any route targeting `old_name` rewritten to `new_name`."""
+    if sends is None:
+        return {}
+    if isinstance(sends, Mapping):
+        out: dict[str, Any] = {}
+        for key, val in sends.items():
+            key_s = str(key)
+            if isinstance(val, SendRoute):
+                target = val.target or key_s
+                if target == old_name or key_s == old_name:
+                    val.target = new_name
+                    out[new_name] = val
+                else:
+                    out[key_s] = val
+            elif isinstance(val, Mapping):
+                target = str(val.get("target", key_s) or key_s)
+                if target == old_name or key_s == old_name:
+                    updated = dict(val)
+                    if "target" in updated:
+                        updated["target"] = new_name
+                    out[new_name] = updated
+                else:
+                    out[key_s] = val
+            else:
+                out[new_name if key_s == old_name else key_s] = val
+        return out
+    if isinstance(sends, Sequence) and not isinstance(sends, (str, bytes)):
+        out_list: list[Any] = []
+        for item in sends:
+            if isinstance(item, SendRoute) and item.target == old_name:
+                item.target = new_name
+            out_list.append(item)
+        return out_list
+    return sends
+
+
 @dataclass
 class Track:
     """An isolated musical lane within a Session with a full studio channel strip.
@@ -263,7 +331,7 @@ class Track:
 
     name: str
     audio: AudioBuffer | None = None
-    gain_db: float = 0.0
+    trim_db: float = 0.0
     pan: float = 0.0
     width: float = 1.0
     phase_invert: bool = False
@@ -282,6 +350,62 @@ class Track:
     follow_chords: bool = False
     fader_db: float = 0.0
     midi_fx: MidiFXChain | None = None
+    gain_db: InitVar[float | None] = None
+    _playlist: Playlist | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self, gain_db: float | None) -> None:
+        if gain_db is not None:
+            warnings.warn(
+                "Track 'gain_db' is deprecated and applies pre-FX (input trim). "
+                "Use 'trim_db' for pre-FX input trim or 'fader_db' for post-FX level.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            if (
+                abs(float(self.trim_db)) > 1e-12
+                and abs(float(self.trim_db) - float(gain_db)) > 1e-12
+            ):
+                raise ValueError(
+                    "Track() received both 'trim_db' and deprecated 'gain_db' with different values."
+                )
+            self.trim_db = float(gain_db)
+
+    def __getattribute__(self, name: str) -> Any:
+        if name == "clips":
+            d = object.__getattribute__(self, "__dict__")
+            pl = d.get("_playlist")
+            if pl is not None:
+                return pl.clips_by_track.setdefault(d["name"], [])
+        return object.__getattribute__(self, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "clips":
+            pl = self.__dict__.get("_playlist")
+            if pl is not None:
+                pl.clips_by_track[self.__dict__["name"]] = sorted(
+                    value, key=lambda c: float(c.start_beat)
+                )
+                return
+        object.__setattr__(self, name, value)
+
+
+def _track_get_gain_db(self: Track) -> float:
+    return self.trim_db
+
+
+def _track_set_gain_db(self: Track, value: float) -> None:
+    warnings.warn(
+        "Track.gain_db is deprecated and applies pre-FX (input trim). "
+        "Use 'trim_db' for pre-FX input trim or 'fader_db' for post-FX level.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    self.trim_db = float(value)
+
+
+Track.gain_db = property(_track_get_gain_db, _track_set_gain_db)  # type: ignore[assignment]
 
 
 @dataclass
@@ -290,7 +414,8 @@ class Bus:
 
     name: str
     fx: FXChain | None = None
-    gain_db: float = 0.0
+    trim_db: float = 0.0
+    fader_db: float = 0.0
     pan: float = 0.0
     width: float = 1.0
     sends: dict[str, float | SendRoute] | list[SendRoute] = field(default_factory=dict)
@@ -301,6 +426,41 @@ class Bus:
     width_automation: AutomationLane | None = None
     output_bus: str | None = None
     modulations: list[ModulationRoute] = field(default_factory=list)
+    gain_db: InitVar[float | None] = None
+
+    def __post_init__(self, gain_db: float | None) -> None:
+        if gain_db is not None:
+            warnings.warn(
+                "Bus 'gain_db' is deprecated and applies post-FX (output fader). "
+                "Use 'fader_db' for post-FX level or 'trim_db' for pre-FX input trim.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            if (
+                abs(float(self.fader_db)) > 1e-12
+                and abs(float(self.fader_db) - float(gain_db)) > 1e-12
+            ):
+                raise ValueError(
+                    "Bus() received both 'fader_db' and deprecated 'gain_db' with different values."
+                )
+            self.fader_db = float(gain_db)
+
+
+def _bus_get_gain_db(self: Bus) -> float:
+    return self.fader_db
+
+
+def _bus_set_gain_db(self: Bus, value: float) -> None:
+    warnings.warn(
+        "Bus.gain_db is deprecated and applies post-FX (output fader). "
+        "Use 'fader_db' for post-FX level or 'trim_db' for pre-FX input trim.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    self.fader_db = float(value)
+
+
+Bus.gain_db = property(_bus_get_gain_db, _bus_set_gain_db)  # type: ignore[assignment]
 
 
 @dataclass
@@ -494,8 +654,9 @@ class Session:
         clips: list[Clip] | None = None,
         pattern: Pattern | list[NoteEvent] | None = None,
         follow_chords: bool = False,
-        gain_db: float = 0.0,
+        trim_db: float = 0.0,
         fader_db: float = 0.0,
+        gain_db: float | None = None,
         pan: float = 0.0,
         width: float = 1.0,
         phase_invert: bool = False,
@@ -510,6 +671,7 @@ class Session:
         modulations: Sequence[ModulationRoute] | None = None,
         mute: bool = False,
         solo: bool = False,
+        overwrite: bool = False,
     ) -> Track:
         """Add a Track from a pre-rendered buffer (v1/v2), an instrument, and/or clips.
 
@@ -517,7 +679,13 @@ class Session:
         An instrument passed positionally (any object with ``render(notes, ...)``)
         is treated as ``instrument=``. ``pattern=`` wraps a Pattern/notes in a
         PatternClip at beat 0. At least one source is required.
+        Raises ``ValueError`` if ``name`` already exists unless ``overwrite=True``.
         """
+        existed = name in self.tracks
+        if existed and not overwrite:
+            raise ValueError(
+                f"Track '{name}' already exists; pass overwrite=True or use replace_track()"
+            )
         if audio is not None and not isinstance(audio, AudioBuffer):
             if callable(getattr(audio, "render", None)):
                 if instrument is not None:
@@ -551,16 +719,32 @@ class Session:
             raise ValueError(
                 "add_track() requires an audio buffer, instrument, pattern, or clips"
             )
-        if name not in self.tracks and name in self.playlist.clips_by_track:
+        if not existed and name in self.playlist.clips_by_track:
             existing = self.playlist.clips_by_track[name]
             clip_list = list(existing) + [
                 clip for clip in clip_list if all(clip is not old for old in existing)
             ]
+        clip_list.sort(key=lambda c: float(c.start_beat))
+        if gain_db is not None:
+            warnings.warn(
+                "Session.add_track() argument 'gain_db' is deprecated and applies pre-FX "
+                "(input trim). Use 'trim_db' for pre-FX input trim or 'fader_db' for post-FX level.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            if (
+                abs(float(trim_db)) > 1e-12
+                and abs(float(trim_db) - float(gain_db)) > 1e-12
+            ):
+                raise ValueError(
+                    "add_track() received both 'trim_db' and deprecated 'gain_db' with different values."
+                )
+            trim_db = float(gain_db)
         offset_samples = self.timeline.beats_to_samples(offset_beats)
         track = Track(
             name=name,
             audio=audio,
-            gain_db=gain_db,
+            trim_db=trim_db,
             pan=pan,
             width=width,
             phase_invert=phase_invert,
@@ -575,15 +759,244 @@ class Session:
             mute=mute,
             solo=solo,
             instrument=instrument,
-            clips=clip_list,
+            clips=[],
             follow_chords=follow_chords,
             fader_db=fader_db,
             midi_fx=midi_fx,
         )
+        if existed:
+            old_track = self.tracks[name]
+            old_track._playlist = None
+            old_track.__dict__["clips"] = list(
+                self.playlist.clips_by_track.get(name, [])
+            )
         self.tracks[name] = track
-        # Register clips on the Session playlist too (render/inspect merge both
-        # views deduped by identity). Re-adding a name replaces its old clips.
+        # Playlist.clips_by_track is the single canonical clip store for session-managed tracks.
         self.playlist.clips_by_track[name] = list(clip_list)
+        track._playlist = self.playlist
+        if existed:
+            self._prune_invalid_modulations()
+        return track
+
+    def replace_track(
+        self,
+        name: str,
+        audio: AudioBuffer | Any | None = None,
+        *,
+        instrument: Any | None = None,
+        clips: list[Clip] | None = None,
+        pattern: Pattern | list[NoteEvent] | None = None,
+        follow_chords: bool = False,
+        trim_db: float = 0.0,
+        fader_db: float = 0.0,
+        gain_db: float | None = None,
+        pan: float = 0.0,
+        width: float = 1.0,
+        phase_invert: bool = False,
+        offset_beats: float = 0.0,
+        fx: FXChain | None = None,
+        midi_fx: MidiFXChain | None = None,
+        bus: str = "master",
+        sends: SendsSpec = None,
+        volume_automation: AutomationLane | None = None,
+        pan_automation: AutomationLane | None = None,
+        width_automation: AutomationLane | None = None,
+        modulations: Sequence[ModulationRoute] | None = None,
+        mute: bool = False,
+        solo: bool = False,
+    ) -> Track:
+        """Replace an existing Track in place and prune stale modulation targets."""
+        if name not in self.tracks:
+            raise KeyError(f"Unknown track '{name}'")
+        return self.add_track(
+            name,
+            audio,
+            instrument=instrument,
+            clips=clips,
+            pattern=pattern,
+            follow_chords=follow_chords,
+            trim_db=trim_db,
+            fader_db=fader_db,
+            gain_db=gain_db,
+            pan=pan,
+            width=width,
+            phase_invert=phase_invert,
+            offset_beats=offset_beats,
+            fx=fx,
+            midi_fx=midi_fx,
+            bus=bus,
+            sends=sends,
+            volume_automation=volume_automation,
+            pan_automation=pan_automation,
+            width_automation=width_automation,
+            modulations=modulations,
+            mute=mute,
+            solo=solo,
+            overwrite=True,
+        )
+
+    def remove_track(self, name: str) -> Track:
+        """Remove a Track, its playlist clips, and dependent modulations/sidechains/automation clips."""
+        if name not in self.tracks:
+            raise KeyError(f"Unknown track '{name}'")
+        # Classify routes and AutomationClips before mutating self.tracks so target ownership is exact.
+        drop_session = self._routes_matching(
+            self.modulations,
+            owner_kind="track",
+            owner=name,
+            trigger_name=name,
+        )
+        drop_per_track = {
+            tname: self._routes_matching(
+                t.modulations,
+                owner_kind="track",
+                owner=name,
+                trigger_name=name,
+                default_owner_kind="track",
+                default_owner=tname,
+            )
+            for tname, t in self.tracks.items()
+            if tname != name
+        }
+        drop_per_bus = {
+            bname: self._routes_matching(
+                b.modulations,
+                owner_kind="track",
+                owner=name,
+                trigger_name=name,
+                default_owner_kind="bus",
+                default_owner=bname,
+            )
+            for bname, b in self.buses.items()
+        }
+        drop_auto_clips = self._automation_clips_matching(
+            owner_kind="track", owner=name
+        )
+
+        removed = self.tracks.pop(name)
+        removed_clips = self.playlist.clips_by_track.pop(name, [])
+        removed._playlist = None
+        removed.__dict__["clips"] = list(removed_clips)
+
+        if drop_auto_clips:
+            for tname, clip_ids in drop_auto_clips.items():
+                if tname in self.playlist.clips_by_track:
+                    self.playlist.clips_by_track[tname] = [
+                        c
+                        for c in self.playlist.clips_by_track[tname]
+                        if id(c) not in clip_ids
+                    ]
+
+        if drop_session:
+            self.modulations = [
+                r for r in self.modulations if id(r) not in drop_session
+            ]
+        for tname, drop_ids in drop_per_track.items():
+            if drop_ids:
+                self.tracks[tname].modulations = [
+                    r for r in self.tracks[tname].modulations if id(r) not in drop_ids
+                ]
+        for bname, drop_ids in drop_per_bus.items():
+            if drop_ids:
+                self.buses[bname].modulations = [
+                    r for r in self.buses[bname].modulations if id(r) not in drop_ids
+                ]
+        if name not in self.buses:
+            self.sidechains = [
+                sc
+                for sc in self.sidechains
+                if sc.target != name and sc.trigger != name
+            ]
+        return removed
+
+    def rename_track(self, old_name: str, new_name: str) -> Track:
+        """Rename a Track and cascade the rename across clips, modulations, and sidechains."""
+        if old_name not in self.tracks:
+            raise KeyError(f"Unknown track '{old_name}'")
+        new_name = str(new_name).strip()
+        if not new_name:
+            raise ValueError("Track name cannot be empty")
+        if new_name == old_name:
+            return self.tracks[old_name]
+        if new_name in self.tracks:
+            raise ValueError(f"Track '{new_name}' already exists")
+
+        # Resolve modulation and AutomationClip ownership before renaming.
+        session_hits = self._routes_matching(
+            self.modulations, owner_kind="track", owner=old_name
+        )
+        track_hits = {
+            tname: self._routes_matching(
+                t.modulations,
+                owner_kind="track",
+                owner=old_name,
+                default_owner_kind="track",
+                default_owner=tname,
+            )
+            for tname, t in self.tracks.items()
+        }
+        bus_hits = {
+            bname: self._routes_matching(
+                b.modulations,
+                owner_kind="track",
+                owner=old_name,
+                default_owner_kind="bus",
+                default_owner=bname,
+            )
+            for bname, b in self.buses.items()
+        }
+        clip_owner_hits = self._automation_clips_matching(
+            owner_kind="track", owner=old_name
+        )
+
+        track = self.tracks[old_name]
+        rebuilt: dict[str, Track] = {}
+        for k, v in self.tracks.items():
+            rebuilt[new_name if k == old_name else k] = v
+        self.tracks = rebuilt
+        track.name = new_name
+
+        if old_name in self.playlist.clips_by_track:
+            clips = self.playlist.clips_by_track.pop(old_name)
+            self.playlist.clips_by_track[new_name] = clips
+
+        for r in self.modulations:
+            if id(r) in session_hits:
+                r.target = self._rewrite_owner_target(
+                    r.target, old_name, new_name, owner_kind="track"
+                )
+            if isinstance(r.trigger, str) and r.trigger == old_name:
+                r.trigger = new_name
+        for tname, hits in track_hits.items():
+            eff_name = new_name if tname == old_name else tname
+            for r in self.tracks[eff_name].modulations:
+                if id(r) in hits:
+                    r.target = self._rewrite_owner_target(
+                        r.target, old_name, new_name, owner_kind="track"
+                    )
+                if isinstance(r.trigger, str) and r.trigger == old_name:
+                    r.trigger = new_name
+        for bname, hits in bus_hits.items():
+            for r in self.buses[bname].modulations:
+                if id(r) in hits:
+                    r.target = self._rewrite_owner_target(
+                        r.target, old_name, new_name, owner_kind="track"
+                    )
+                if isinstance(r.trigger, str) and r.trigger == old_name:
+                    r.trigger = new_name
+        for orig_tname, clip_ids in clip_owner_hits.items():
+            eff_tname = new_name if orig_tname == old_name else orig_tname
+            for c in self.playlist.clips_by_track.get(eff_tname, []):
+                if isinstance(c, AutomationClip) and id(c) in clip_ids:
+                    c.target = self._rewrite_owner_target(
+                        c.target, old_name, new_name, owner_kind="track"
+                    )
+        if old_name not in self.buses:
+            for sc in self.sidechains:
+                if sc.target == old_name:
+                    sc.target = new_name
+                if sc.trigger == old_name:
+                    sc.trigger = new_name
         return track
 
     def add_instrument_track(
@@ -656,19 +1069,40 @@ class Session:
             created_tracks[bus_name] = self.add_track(
                 track_name,
                 stem_buf,
-                gain_db=gain_db,
+                trim_db=gain_db,
                 pan=pan,
                 bus=bus_name,
             )
         return created_tracks
 
-    def add_clip(self, track_name: str, clip: Clip) -> Clip:
-        """Place a clip on a track's Playlist lane (track must exist)."""
-        if track_name not in self.tracks:
+    def add_clip(
+        self,
+        track_name: str | Clip | None = None,
+        clip: Clip | str | None = None,
+        *,
+        track: str | None = None,
+    ) -> Clip:
+        """Place a clip on a track's Playlist lane (track must exist).
+
+        Canonical forms::
+
+            session.add_clip("lead", clip)
+            session.add_clip(clip, track="lead")
+        """
+        resolved_track, resolved_clip = _resolve_add_clip_args(
+            track_name, clip, track, method_name="Session.add_clip"
+        )
+        if resolved_track not in self.tracks:
             raise KeyError(
-                f"Unknown track '{track_name}'. Add it with add_track() first."
+                f"Unknown track '{resolved_track}'. Add it with add_track() first."
             )
-        return self.playlist.add_clip(track_name, clip)
+        return self.playlist.add_clip(resolved_track, resolved_clip)
+
+    def remove_clip(self, track_name: str, clip: Clip | int) -> Clip:
+        """Remove a clip (object or index) from a track's canonical Playlist lane."""
+        if track_name not in self.tracks:
+            raise KeyError(f"Unknown track '{track_name}'")
+        return self.playlist.remove_clip(track_name, clip)
 
     def place_pattern(
         self,
@@ -722,10 +1156,16 @@ class Session:
         return placed
 
     def _merged_clips(self, track: Track) -> list[Clip]:
-        """Track.clips + playlist clips for the track, deduped by identity, sorted."""
+        """Return sorted clips for `track` from the single canonical Playlist store."""
+        if track._playlist is self.playlist:
+            out = list(self.playlist.clips_by_track.get(track.name, []))
+            out.sort(key=lambda c: float(c.start_beat))
+            return out
+        # Fallback for standalone Track objects inserted directly into session.tracks.
         seen: set[int] = set()
-        out: list[Clip] = []
-        for c in [*track.clips, *self.playlist.clips_by_track.get(track.name, [])]:
+        out = []
+        standalone_clips = track.__dict__.get("clips", [])
+        for c in [*standalone_clips, *self.playlist.clips_by_track.get(track.name, [])]:
             if id(c) not in seen:
                 seen.add(id(c))
                 out.append(c)
@@ -964,7 +1404,9 @@ class Session:
         name: str,
         *,
         fx: FXChain | None = None,
-        gain_db: float = 0.0,
+        trim_db: float = 0.0,
+        fader_db: float = 0.0,
+        gain_db: float | None = None,
         pan: float = 0.0,
         width: float = 1.0,
         sends: SendsSpec = None,
@@ -974,16 +1416,39 @@ class Session:
         output_bus: str | None = None,
         modulations: Sequence[ModulationRoute] | None = None,
         mute: bool = False,
+        overwrite: bool = False,
     ) -> Bus:
         """Create a submix Bus that sums any Track with `bus=name`.
 
         ``output_bus`` routes this bus into another Bus (forming a DAG) or to
         ``"master"``/``None`` for the master mix.
+        Raises ``ValueError`` if ``name`` already exists unless ``overwrite=True``.
         """
+        existed = name in self.buses
+        if existed and not overwrite:
+            raise ValueError(
+                f"Bus '{name}' already exists; pass overwrite=True or use replace_bus()"
+            )
+        if gain_db is not None:
+            warnings.warn(
+                "Session.add_bus() argument 'gain_db' is deprecated and applies post-FX "
+                "(output fader). Use 'fader_db' for post-FX level or 'trim_db' for pre-FX input trim.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            if (
+                abs(float(fader_db)) > 1e-12
+                and abs(float(fader_db) - float(gain_db)) > 1e-12
+            ):
+                raise ValueError(
+                    "add_bus() received both 'fader_db' and deprecated 'gain_db' with different values."
+                )
+            fader_db = float(gain_db)
         bus = Bus(
             name=name,
             fx=fx,
-            gain_db=gain_db,
+            trim_db=trim_db,
+            fader_db=fader_db,
             pan=pan,
             width=width,
             sends=_snapshot_sends(sends),
@@ -996,6 +1461,8 @@ class Session:
             mute=mute,
         )
         self.buses[name] = bus
+        if existed:
+            self._prune_invalid_modulations()
         return bus
 
     def add_aux(
@@ -1003,7 +1470,9 @@ class Session:
         name: str,
         *,
         fx: FXChain | None = None,
-        gain_db: float = 0.0,
+        trim_db: float = 0.0,
+        fader_db: float = 0.0,
+        gain_db: float | None = None,
         pan: float = 0.0,
         width: float = 1.0,
         sends: SendsSpec = None,
@@ -1013,12 +1482,37 @@ class Session:
         output_bus: str | None = None,
         modulations: Sequence[ModulationRoute] | None = None,
         mute: bool = False,
+        overwrite: bool = False,
     ) -> Bus:
-        """Create a shared Send/Return Aux Bus (e.g., Concert Hall Reverb, Ping-Pong Delay)."""
+        """Create a shared Send/Return Aux Bus (e.g., Concert Hall Reverb, Ping-Pong Delay).
+
+        Raises ``ValueError`` if ``name`` already exists unless ``overwrite=True``.
+        """
+        existed = name in self.buses
+        if existed and not overwrite:
+            raise ValueError(
+                f"Bus '{name}' already exists; pass overwrite=True or use replace_bus()"
+            )
+        if gain_db is not None:
+            warnings.warn(
+                "Session.add_aux() argument 'gain_db' is deprecated and applies post-FX "
+                "(output fader). Use 'fader_db' for post-FX level or 'trim_db' for pre-FX input trim.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            if (
+                abs(float(fader_db)) > 1e-12
+                and abs(float(fader_db) - float(gain_db)) > 1e-12
+            ):
+                raise ValueError(
+                    "add_aux() received both 'fader_db' and deprecated 'gain_db' with different values."
+                )
+            fader_db = float(gain_db)
         aux = Bus(
             name=name,
             fx=fx,
-            gain_db=gain_db,
+            trim_db=trim_db,
+            fader_db=fader_db,
             pan=pan,
             width=width,
             sends=_snapshot_sends(sends),
@@ -1031,12 +1525,261 @@ class Session:
             mute=mute,
         )
         self.buses[name] = aux
+        if existed:
+            for track in self.tracks.values():
+                if track.bus == name:
+                    track.bus = "master"
+            self._prune_invalid_modulations()
         return aux
+
+    def replace_bus(
+        self,
+        name: str,
+        *,
+        fx: FXChain | None = None,
+        trim_db: float = 0.0,
+        fader_db: float = 0.0,
+        gain_db: float | None = None,
+        pan: float = 0.0,
+        width: float = 1.0,
+        sends: SendsSpec = None,
+        volume_automation: AutomationLane | None = None,
+        pan_automation: AutomationLane | None = None,
+        width_automation: AutomationLane | None = None,
+        output_bus: str | None = None,
+        modulations: Sequence[ModulationRoute] | None = None,
+        mute: bool = False,
+        is_aux: bool | None = None,
+    ) -> Bus:
+        """Replace an existing Bus/Aux in place and prune stale modulation targets."""
+        if name not in self.buses:
+            raise KeyError(f"Unknown bus '{name}'")
+        resolved_aux = self.buses[name].is_aux if is_aux is None else bool(is_aux)
+        fn = self.add_aux if resolved_aux else self.add_bus
+        return fn(
+            name,
+            fx=fx,
+            trim_db=trim_db,
+            fader_db=fader_db,
+            gain_db=gain_db,
+            pan=pan,
+            width=width,
+            sends=sends,
+            volume_automation=volume_automation,
+            pan_automation=pan_automation,
+            width_automation=width_automation,
+            output_bus=output_bus,
+            modulations=modulations,
+            mute=mute,
+            overwrite=True,
+        )
+
+    def remove_bus(self, name: str) -> Bus:
+        """Remove a Bus/Aux and cascade cleanup across tracks, buses, sends, modulations, automation clips, and sidechains."""
+        if name not in self.buses:
+            raise KeyError(f"Unknown bus '{name}'")
+        drop_session = self._routes_matching(
+            self.modulations, owner_kind="bus", owner=name, send_target=name
+        )
+        drop_per_track = {
+            tname: self._routes_matching(
+                t.modulations,
+                owner_kind="bus",
+                owner=name,
+                send_target=name,
+                default_owner_kind="track",
+                default_owner=tname,
+            )
+            for tname, t in self.tracks.items()
+        }
+        drop_per_bus = {
+            bname: self._routes_matching(
+                b.modulations,
+                owner_kind="bus",
+                owner=name,
+                send_target=name,
+                default_owner_kind="bus",
+                default_owner=bname,
+            )
+            for bname, b in self.buses.items()
+            if bname != name
+        }
+        drop_auto_clips = self._automation_clips_matching(
+            owner_kind="bus", owner=name, send_target=name
+        )
+
+        removed = self.buses.pop(name)
+        for track in self.tracks.values():
+            if track.bus == name:
+                track.bus = "master"
+            track.sends = _remove_send_target(track.sends, name)
+        for other in self.buses.values():
+            if other.output_bus == name:
+                other.output_bus = None
+            other.sends = _remove_send_target(other.sends, name)
+
+        if drop_auto_clips:
+            for tname, clip_ids in drop_auto_clips.items():
+                if tname in self.playlist.clips_by_track:
+                    self.playlist.clips_by_track[tname] = [
+                        c
+                        for c in self.playlist.clips_by_track[tname]
+                        if id(c) not in clip_ids
+                    ]
+
+        if drop_session:
+            self.modulations = [
+                r for r in self.modulations if id(r) not in drop_session
+            ]
+        for tname, drop_ids in drop_per_track.items():
+            if drop_ids:
+                self.tracks[tname].modulations = [
+                    r for r in self.tracks[tname].modulations if id(r) not in drop_ids
+                ]
+        for bname, drop_ids in drop_per_bus.items():
+            if drop_ids:
+                self.buses[bname].modulations = [
+                    r for r in self.buses[bname].modulations if id(r) not in drop_ids
+                ]
+        if name not in self.tracks:
+            self.sidechains = [
+                sc
+                for sc in self.sidechains
+                if sc.target != name and sc.trigger != name
+            ]
+        return removed
+
+    def rename_bus(self, old_name: str, new_name: str) -> Bus:
+        """Rename a Bus/Aux and cascade across track.bus, sends, output_bus, modulations, automation clips, and sidechains."""
+        if old_name not in self.buses:
+            raise KeyError(f"Unknown bus '{old_name}'")
+        new_name = str(new_name).strip()
+        if not new_name:
+            raise ValueError("Bus name cannot be empty")
+        if new_name == old_name:
+            return self.buses[old_name]
+        if new_name in self.buses:
+            raise ValueError(f"Bus '{new_name}' already exists")
+
+        session_owner_hits = self._routes_matching(
+            self.modulations, owner_kind="bus", owner=old_name
+        )
+        session_send_hits = self._routes_matching(
+            self.modulations, send_target=old_name
+        )
+        track_owner_hits = {
+            tname: self._routes_matching(
+                t.modulations,
+                owner_kind="bus",
+                owner=old_name,
+                default_owner_kind="track",
+                default_owner=tname,
+            )
+            for tname, t in self.tracks.items()
+        }
+        track_send_hits = {
+            tname: self._routes_matching(
+                t.modulations,
+                send_target=old_name,
+                default_owner_kind="track",
+                default_owner=tname,
+            )
+            for tname, t in self.tracks.items()
+        }
+        bus_owner_hits = {
+            bname: self._routes_matching(
+                b.modulations,
+                owner_kind="bus",
+                owner=old_name,
+                default_owner_kind="bus",
+                default_owner=bname,
+            )
+            for bname, b in self.buses.items()
+        }
+        bus_send_hits = {
+            bname: self._routes_matching(
+                b.modulations,
+                send_target=old_name,
+                default_owner_kind="bus",
+                default_owner=bname,
+            )
+            for bname, b in self.buses.items()
+        }
+        clip_owner_hits = self._automation_clips_matching(
+            owner_kind="bus", owner=old_name
+        )
+        clip_send_hits = self._automation_clips_matching(send_target=old_name)
+
+        bus = self.buses[old_name]
+        rebuilt: dict[str, Bus] = {}
+        for k, v in self.buses.items():
+            rebuilt[new_name if k == old_name else k] = v
+        self.buses = rebuilt
+        bus.name = new_name
+
+        for track in self.tracks.values():
+            if track.bus == old_name:
+                track.bus = new_name
+            track.sends = _rename_send_target(track.sends, old_name, new_name)
+        for other in self.buses.values():
+            if other.output_bus == old_name:
+                other.output_bus = new_name
+            other.sends = _rename_send_target(other.sends, old_name, new_name)
+
+        def _rewrite_bus_routes(
+            routes: list[ModulationRoute], owner_hits: set[int], send_hits: set[int]
+        ) -> None:
+            for r in routes:
+                if id(r) in owner_hits:
+                    r.target = self._rewrite_owner_target(
+                        r.target, old_name, new_name, owner_kind="bus"
+                    )
+                if id(r) in send_hits:
+                    r.target = self._rewrite_send_target(r.target, old_name, new_name)
+
+        _rewrite_bus_routes(self.modulations, session_owner_hits, session_send_hits)
+        for tname in self.tracks:
+            _rewrite_bus_routes(
+                self.tracks[tname].modulations,
+                track_owner_hits[tname],
+                track_send_hits[tname],
+            )
+        for bname in list(bus_owner_hits):
+            eff_name = new_name if bname == old_name else bname
+            _rewrite_bus_routes(
+                self.buses[eff_name].modulations,
+                bus_owner_hits[bname],
+                bus_send_hits[bname],
+            )
+        for tname, clips in self.playlist.clips_by_track.items():
+            owner_ids = clip_owner_hits.get(tname, set())
+            send_ids = clip_send_hits.get(tname, set())
+            if not owner_ids and not send_ids:
+                continue
+            for c in clips:
+                if isinstance(c, AutomationClip):
+                    if id(c) in owner_ids:
+                        c.target = self._rewrite_owner_target(
+                            c.target, old_name, new_name, owner_kind="bus"
+                        )
+                    if id(c) in send_ids:
+                        c.target = self._rewrite_send_target(
+                            c.target, old_name, new_name
+                        )
+        if old_name not in self.tracks:
+            for sc in self.sidechains:
+                if sc.target == old_name:
+                    sc.target = new_name
+                if sc.trigger == old_name:
+                    sc.trigger = new_name
+        return bus
 
     def add_modulation(
         self,
-        *args: Any,
         target: str | None = None,
+        param_or_source: Any = None,
+        source_arg: Any = None,
+        *,
         param: str | None = None,
         source: Any = None,
         track: str | None = None,
@@ -1051,66 +1794,72 @@ class Session:
     ) -> ModulationRoute:
         """Attach an AutomationLane/Modulator to any Track, Bus, Send, or FX stage parameter.
 
-        Flexible forms::
+        Supported forms::
 
             session.add_modulation("bass.pan", LFO("sine", rate_hz=0.5), depth=0.4)
             session.add_modulation("bass", "fx:0.feedback", lfo, depth=0.3)
+            session.add_modulation("bass", "send:hall", source=lane)
             session.add_modulation(track="bass", param="send:hall", source=lane)
         """
         owner_kind: str | None = None
         owner_name: str | None = None
+        if track is not None and bus is not None:
+            raise TypeError(
+                "add_modulation() accepts at most one of 'track=' or 'bus=', not both"
+            )
         if track is not None:
             owner_kind, owner_name = "track", str(track)
         elif bus is not None:
             owner_kind, owner_name = "bus", str(bus)
 
-        pos = list(args)
-        # Positional forms (with or without an explicit ``source=``):
-        #   (owner, param, source), (target, source), (source, target), (source,)
-        if (
-            len(pos) == 3
-            and isinstance(pos[0], str)
-            and isinstance(pos[1], str)
-            and source is None
-        ):
-            target = str(pos[0]) if target is None else target
-            param = str(pos[1]) if param is None else param
-            source = pos[2]
-            pos = []
-        elif (
-            len(pos) == 3
-            and isinstance(pos[0], str)
-            and isinstance(pos[1], str)
-            and source is not None
-        ):
-            target = str(pos[0]) if target is None else target
-            param = str(pos[1]) if param is None else param
-            pos = []
-        elif len(pos) == 2:
-            if source is None:
-                if isinstance(pos[0], str) and not isinstance(pos[1], str):
-                    target = str(pos[0]) if target is None else target
-                    source = pos[1]
-                elif not isinstance(pos[0], str) and isinstance(pos[1], str):
-                    source = pos[0]
-                    target = str(pos[1]) if target is None else target
-                elif isinstance(pos[0], str) and isinstance(pos[1], str):
-                    target = str(pos[0]) if target is None else target
-                    param = str(pos[1]) if param is None else param
-                    pos = []
-            elif isinstance(pos[0], str) and isinstance(pos[1], str):
-                target = str(pos[0]) if target is None else target
-                param = str(pos[1]) if param is None else param
-                pos = []
-        elif len(pos) == 1:
-            if source is None:
-                source = pos[0]
-            elif target is None and isinstance(pos[0], str):
-                target = str(pos[0])
-            pos = []
+        if target is not None and not isinstance(target, str):
+            raise TypeError(
+                f"add_modulation() expected 'target' to be a str, got {type(target).__name__}. "
+                "Use add_modulation(target, source) or add_modulation(target, param, source)."
+            )
+
+        if param_or_source is not None:
+            if isinstance(param_or_source, str):
+                if param is not None:
+                    raise TypeError(
+                        "add_modulation() received multiple values for 'param' "
+                        "(both positional and keyword 'param=')"
+                    )
+                param = param_or_source
+                if source_arg is not None:
+                    if source is not None:
+                        raise TypeError(
+                            "add_modulation() received multiple values for 'source' "
+                            "(both positional and keyword 'source=')"
+                        )
+                    source = source_arg
+            else:
+                if source_arg is not None:
+                    raise TypeError(
+                        "add_modulation() expected a parameter name (str) as the second argument "
+                        "when three positional arguments are given; use add_modulation(target, param, source)"
+                    )
+                if source is not None:
+                    raise TypeError(
+                        "add_modulation() received multiple values for 'source' "
+                        "(both positional and keyword 'source=')"
+                    )
+                source = param_or_source
+        elif source_arg is not None:
+            if source is not None:
+                raise TypeError(
+                    "add_modulation() received multiple values for 'source' "
+                    "(both positional and keyword 'source=')"
+                )
+            source = source_arg
+
         if source is None:
             raise ValueError(
                 "add_modulation() requires a source (Modulator or AutomationLane)"
+            )
+        if isinstance(source, str):
+            raise TypeError(
+                "add_modulation() expected a Modulator or AutomationLane for 'source', got str"
             )
         if mode is not None and mode not in ("add", "replace", "multiply"):
             raise ValueError(
@@ -1165,7 +1914,46 @@ class Session:
         self.modulations.append(route)
         return route
 
-    modulate = add_modulation
+    def modulate(
+        self,
+        target: str | None = None,
+        param_or_source: Any = None,
+        source_arg: Any = None,
+        *,
+        param: str | None = None,
+        source: Any = None,
+        track: str | None = None,
+        bus: str | None = None,
+        depth: float = 1.0,
+        base: float | None = None,
+        mode: Literal["add", "replace", "multiply"] | None = None,
+        enabled: bool = True,
+        min_value: float | None = None,
+        max_value: float | None = None,
+        trigger: Any = None,
+    ) -> ModulationRoute:
+        """Deprecated alias for :meth:`add_modulation`."""
+        warnings.warn(
+            "Session.modulate() is deprecated; use Session.add_modulation() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.add_modulation(
+            target,
+            param_or_source,
+            source_arg,
+            param=param,
+            source=source,
+            track=track,
+            bus=bus,
+            depth=depth,
+            base=base,
+            mode=mode,
+            enabled=enabled,
+            min_value=min_value,
+            max_value=max_value,
+            trigger=trigger,
+        )
 
     def add_macro(
         self,
@@ -1210,35 +1998,96 @@ class Session:
 
     def add_automation(
         self,
-        *args: Any,
         target: str | None = None,
+        param_or_lane: str | AutomationLane | None = None,
+        lane_arg: AutomationLane | None = None,
+        *,
         param: str | None = None,
         lane: AutomationLane | None = None,
         source: AutomationLane | None = None,
+        track: str | None = None,
+        bus: str | None = None,
         depth: float = 1.0,
+        base: float | None = None,
         mode: Literal["add", "replace", "multiply"] | None = None,
-        **kwargs: Any,
+        enabled: bool = True,
+        min_value: float | None = None,
+        max_value: float | None = None,
+        trigger: Any = None,
     ) -> ModulationRoute:
-        """Attach an AutomationLane to any universal target (alias of add_modulation)."""
-        if lane is not None:
-            source = lane
-        if source is None and args:
-            if len(args) >= 3 and isinstance(args[2], AutomationLane):
-                source = args[2]
-            elif len(args) >= 2 and isinstance(args[1], AutomationLane):
-                source = args[1]
-                args = args[:1]
-            elif isinstance(args[0], AutomationLane) and len(args) >= 2:
-                source = args[0]
-                args = args[1:]
+        """Attach an :class:`AutomationLane` to any universal target."""
+        if target is not None and not isinstance(target, str):
+            raise TypeError(
+                f"add_automation() expected 'target' to be a str, got {type(target).__name__}. "
+                "Use add_automation(target, lane) or add_automation(target, param, lane)."
+            )
+        if lane is not None and source is not None:
+            raise TypeError(
+                "add_automation() received both 'lane=' and 'source='; pass only 'lane='"
+            )
+        kw_lane: Any = lane if lane is not None else source
+
+        resolved_lane: Any = None
+        if param_or_lane is not None:
+            if isinstance(param_or_lane, str):
+                if param is not None:
+                    raise TypeError(
+                        "add_automation() received multiple values for 'param' "
+                        "(both positional and keyword 'param=')"
+                    )
+                param = param_or_lane
+                if lane_arg is not None:
+                    if kw_lane is not None:
+                        raise TypeError(
+                            "add_automation() received multiple values for 'lane' "
+                            "(both positional and keyword)"
+                        )
+                    resolved_lane = lane_arg
+                else:
+                    resolved_lane = kw_lane
+            else:
+                if lane_arg is not None:
+                    raise TypeError(
+                        "add_automation() expected a parameter name (str) as the second argument "
+                        "when three positional arguments are given; use add_automation(target, param, lane)"
+                    )
+                if kw_lane is not None:
+                    raise TypeError(
+                        "add_automation() received multiple values for 'lane' "
+                        "(both positional and keyword)"
+                    )
+                resolved_lane = param_or_lane
+        elif lane_arg is not None:
+            if kw_lane is not None:
+                raise TypeError(
+                    "add_automation() received multiple values for 'lane' "
+                    "(both positional and keyword)"
+                )
+            resolved_lane = lane_arg
+        else:
+            resolved_lane = kw_lane
+
+        if resolved_lane is None:
+            raise ValueError("add_automation() requires an AutomationLane")
+        if not isinstance(resolved_lane, AutomationLane):
+            raise TypeError(
+                f"add_automation() expects an AutomationLane, got {type(resolved_lane).__name__}. "
+                "Use add_modulation() for modulators such as LFO or EnvelopeFollower."
+            )
+
         return self.add_modulation(
-            *args,
             target=target,
             param=param,
-            source=source,
+            source=resolved_lane,
+            track=track,
+            bus=bus,
             depth=depth,
+            base=base,
             mode=mode,
-            **kwargs,
+            enabled=enabled,
+            min_value=min_value,
+            max_value=max_value,
+            trigger=trigger,
         )
 
     def add_sidechain(
@@ -1262,11 +2111,272 @@ class Session:
         self.sidechains.append(route)
         return route
 
+    def remove_modulation(
+        self, modulation: ModulationRoute | int | str
+    ) -> ModulationRoute | list[ModulationRoute]:
+        """Remove a modulation by ModulationRoute object, integer index, or target string."""
+        if isinstance(modulation, ModulationRoute):
+            for i, r in enumerate(self.modulations):
+                if r is modulation:
+                    return self.modulations.pop(i)
+            for track in self.tracks.values():
+                for i, r in enumerate(track.modulations):
+                    if r is modulation:
+                        return track.modulations.pop(i)
+            for bus in self.buses.values():
+                for i, r in enumerate(bus.modulations):
+                    if r is modulation:
+                        return bus.modulations.pop(i)
+            raise ValueError("ModulationRoute not found in Session")
+        if isinstance(modulation, int) and not isinstance(modulation, bool):
+            return self.modulations.pop(modulation)
+        if isinstance(modulation, str):
+            target_str = modulation.strip()
+            try:
+                resolved_target = self._resolve_target(target_str)
+            except ValueError:
+                resolved_target = None
+
+            def _filter_routes(
+                routes: list[ModulationRoute],
+                ctx_kind: str | None = None,
+                ctx_owner: str | None = None,
+            ) -> tuple[list[ModulationRoute], list[ModulationRoute]]:
+                rem: list[ModulationRoute] = []
+                keep: list[ModulationRoute] = []
+                for r in routes:
+                    matched = r.target.strip() == target_str
+                    if not matched and resolved_target is not None:
+                        try:
+                            matched = (
+                                self._resolve_target(
+                                    r.target,
+                                    default_owner_kind=ctx_kind,
+                                    default_owner=ctx_owner,
+                                )
+                                == resolved_target
+                            )
+                        except ValueError:
+                            matched = False
+                    if matched:
+                        rem.append(r)
+                    else:
+                        keep.append(r)
+                return rem, keep
+
+            removed: list[ModulationRoute] = []
+            rem_s, keep_s = _filter_routes(self.modulations)
+            removed.extend(rem_s)
+            self.modulations = keep_s
+            for tname, track in self.tracks.items():
+                rem_t, keep_t = _filter_routes(
+                    track.modulations, ctx_kind="track", ctx_owner=tname
+                )
+                if rem_t:
+                    removed.extend(rem_t)
+                    track.modulations = keep_t
+            for bname, bus in self.buses.items():
+                rem_b, keep_b = _filter_routes(
+                    bus.modulations, ctx_kind="bus", ctx_owner=bname
+                )
+                if rem_b:
+                    removed.extend(rem_b)
+                    bus.modulations = keep_b
+            if not removed:
+                raise KeyError(f"No modulation found for target '{modulation}'")
+            return removed
+        raise TypeError(
+            f"remove_modulation() expected ModulationRoute, int, or str; got {type(modulation).__name__}"
+        )
+
+    def remove_sidechain(
+        self,
+        sidechain: SidechainRoute | int | None = None,
+        *,
+        target: str | None = None,
+        trigger: str | None = None,
+    ) -> SidechainRoute | list[SidechainRoute]:
+        """Remove a sidechain by SidechainRoute object, index, or target/trigger filter."""
+        if sidechain is not None:
+            if isinstance(sidechain, SidechainRoute):
+                for i, sc in enumerate(self.sidechains):
+                    if sc is sidechain:
+                        return self.sidechains.pop(i)
+                for i, sc in enumerate(self.sidechains):
+                    if sc == sidechain:
+                        return self.sidechains.pop(i)
+                raise ValueError("SidechainRoute not found in Session")
+            if isinstance(sidechain, int) and not isinstance(sidechain, bool):
+                return self.sidechains.pop(sidechain)
+            raise TypeError(
+                f"remove_sidechain() expected SidechainRoute or int; got {type(sidechain).__name__}"
+            )
+        if target is None and trigger is None:
+            raise ValueError(
+                "remove_sidechain() requires a SidechainRoute, index, or target=/trigger= filter"
+            )
+        removed: list[SidechainRoute] = []
+        kept: list[SidechainRoute] = []
+        for sc in self.sidechains:
+            if (target is None or sc.target == target) and (
+                trigger is None or sc.trigger == trigger
+            ):
+                removed.append(sc)
+            else:
+                kept.append(sc)
+        if not removed:
+            raise KeyError(
+                f"No sidechain found matching target={target!r}, trigger={trigger!r}"
+            )
+        self.sidechains = kept
+        return removed
+
+    def _routes_matching(
+        self,
+        routes: Sequence[ModulationRoute],
+        *,
+        owner_kind: str | None = None,
+        owner: str | None = None,
+        send_target: str | None = None,
+        trigger_name: str | None = None,
+        default_owner_kind: str | None = None,
+        default_owner: str | None = None,
+    ) -> set[int]:
+        """Return object ids of routes matching the given owner, send destination, or trigger."""
+        matched: set[int] = set()
+        for r in routes:
+            if (
+                trigger_name is not None
+                and isinstance(r.trigger, str)
+                and r.trigger == trigger_name
+            ):
+                matched.add(id(r))
+                continue
+            try:
+                okind, own, cat, extra = self._resolve_target(
+                    r.target,
+                    default_owner_kind=default_owner_kind,
+                    default_owner=default_owner,
+                )
+            except ValueError:
+                continue
+            if (
+                owner_kind is not None
+                and owner is not None
+                and okind == owner_kind
+                and own == owner
+            ):
+                matched.add(id(r))
+                continue
+            if send_target is not None and cat == "send" and str(extra) == send_target:
+                matched.add(id(r))
+        return matched
+
+    def _automation_clips_matching(
+        self,
+        *,
+        owner_kind: str | None = None,
+        owner: str | None = None,
+        send_target: str | None = None,
+    ) -> dict[str, set[int]]:
+        """Return `{track_name: {id(clip), ...}}` for AutomationClips resolving to owner/send."""
+        matched: dict[str, set[int]] = {}
+        for tname, clips in self.playlist.clips_by_track.items():
+            for c in clips:
+                if not isinstance(c, AutomationClip):
+                    continue
+                target_raw = c.target.strip()
+                if not target_raw:
+                    continue
+                try:
+                    okind, own, cat, extra = self._resolve_target(
+                        target_raw,
+                        default_owner_kind="track",
+                        default_owner=tname,
+                    )
+                except ValueError:
+                    continue
+                hit = False
+                if (
+                    owner_kind is not None
+                    and owner is not None
+                    and okind == owner_kind
+                    and own == owner
+                ):
+                    hit = True
+                if (
+                    send_target is not None
+                    and cat == "send"
+                    and str(extra) == send_target
+                ):
+                    hit = True
+                if hit:
+                    matched.setdefault(tname, set()).add(id(c))
+        return matched
+
+    def _prune_invalid_modulations(self) -> None:
+        """Drop any modulation routes whose targets no longer resolve."""
+
+        def _is_valid(
+            route: ModulationRoute,
+            ctx_kind: str | None = None,
+            ctx_owner: str | None = None,
+        ) -> bool:
+            try:
+                self._resolve_target(
+                    route.target,
+                    default_owner_kind=ctx_kind,
+                    default_owner=ctx_owner,
+                )
+                return True
+            except ValueError:
+                return False
+
+        self.modulations = [r for r in self.modulations if _is_valid(r)]
+        for track in self.tracks.values():
+            track.modulations = [
+                r for r in track.modulations if _is_valid(r, "track", track.name)
+            ]
+        for bus in self.buses.values():
+            bus.modulations = [
+                r for r in bus.modulations if _is_valid(r, "bus", bus.name)
+            ]
+
+    @staticmethod
+    def _rewrite_owner_target(
+        raw_target: str, old_name: str, new_name: str, *, owner_kind: str
+    ) -> str:
+        raw = str(raw_target).strip()
+        prefix = ""
+        body = raw
+        m = re.match(r"^(track|bus|aux):", raw, flags=re.IGNORECASE)
+        if m:
+            tag = m.group(1).lower()
+            tag_kind = "bus" if tag in ("bus", "aux") else "track"
+            if tag_kind != owner_kind:
+                return raw_target
+            prefix = raw[: m.end()]
+            body = raw[m.end() :]
+        if body == old_name:
+            return f"{prefix}{new_name}"
+        if body.startswith((old_name + ".", old_name + ":")):
+            return f"{prefix}{new_name}{body[len(old_name) :]}"
+        return raw_target
+
+    @staticmethod
+    def _rewrite_send_target(raw_target: str, old_name: str, new_name: str) -> str:
+        pattern = re.compile(
+            r"((?:^|[.:])(?:send|sends)[.:])" + re.escape(old_name) + r"$",
+            flags=re.IGNORECASE,
+        )
+        return pattern.sub(lambda m: f"{m.group(1)}{new_name}", str(raw_target).strip())
+
     # ------------------------------------------------------------------ Universal routing helpers
-    _PARAM_GAIN: ClassVar[frozenset[str]] = frozenset(
-        {"gain_db", "gain", "volume", "volume_db", "level"}
+    _PARAM_GAIN: ClassVar[frozenset[str]] = frozenset({"gain_db", "gain"})
+    _PARAM_TRIM: ClassVar[frozenset[str]] = frozenset({"trim_db", "trim"})
+    _PARAM_FADER: ClassVar[frozenset[str]] = frozenset(
+        {"fader_db", "fader", "volume", "volume_db", "level"}
     )
-    _PARAM_FADER: ClassVar[frozenset[str]] = frozenset({"fader_db", "fader"})
     _PARAM_PAN: ClassVar[frozenset[str]] = frozenset({"pan"})
     _PARAM_WIDTH: ClassVar[frozenset[str]] = frozenset({"width", "stereo_width"})
 
@@ -1484,6 +2594,8 @@ class Session:
                 "sends",
                 "gain_db",
                 "gain",
+                "trim_db",
+                "trim",
                 "fader_db",
                 "fader",
                 "volume",
@@ -1570,6 +2682,7 @@ class Session:
             if (
                 low == ""
                 or low in self._PARAM_GAIN
+                or low in self._PARAM_TRIM
                 or low in self._PARAM_FADER
                 or low in self._PARAM_PAN
                 or low in self._PARAM_WIDTH
@@ -1593,11 +2706,9 @@ class Session:
                 )
         elif low == "" or low in self._PARAM_GAIN:
             return owner_kind, owner, "gain_db", None
+        if low in self._PARAM_TRIM:
+            return owner_kind, owner, "trim_db", None
         if low in self._PARAM_FADER:
-            if owner_kind != "track":
-                raise ValueError(
-                    f"Fader target '{raw_target}' is only supported on Tracks"
-                )
             return owner_kind, owner, "fader_db", None
         if low in self._PARAM_PAN:
             return owner_kind, owner, "pan", None
@@ -1730,7 +2841,7 @@ class Session:
         obj = self.tracks.get(owner) if owner_kind == "track" else self.buses.get(owner)
         if obj is None:
             raise ValueError(f"Unknown {owner_kind} '{owner}'")
-        if category in ("gain_db", "fader_db", "pan", "width"):
+        if category in ("gain_db", "trim_db", "fader_db", "pan", "width"):
             return float(getattr(obj, category))
         if category == "send":
             sends = _normalize_sends(obj.sends)
@@ -1867,7 +2978,7 @@ class Session:
                 ]
                 if not lane.points:
                     continue
-                # Validate target early and choose additive dB semantics for gain_db/fader_db.
+                # Validate target early and choose additive dB semantics for trim/gain/fader.
                 _, _, cat, _ = self._resolve_target(
                     target_raw,
                     default_owner_kind="track",
@@ -1875,7 +2986,7 @@ class Session:
                     post_master_fx=post_master_fx,
                 )
                 clip_mode: Literal["add", "replace"] = (
-                    "add" if cat in ("gain_db", "fader_db") else "replace"
+                    "add" if cat in ("gain_db", "trim_db", "fader_db") else "replace"
                 )
                 entries.append(
                     (
@@ -2674,6 +3785,7 @@ class Session:
                 continue
             prefix = self._canonical_owner_prefix("track", name)
             channel_specs = (
+                ("trim_db", float(track.trim_db), sorted(self._PARAM_TRIM - {"trim_db"})),
                 ("gain_db", float(track.gain_db), sorted(self._PARAM_GAIN - {"gain_db"})),
                 ("fader_db", float(track.fader_db), sorted(self._PARAM_FADER - {"fader_db"})),
                 ("pan", float(track.pan), sorted(self._PARAM_PAN - {"pan"})),
@@ -2746,7 +3858,9 @@ class Session:
                 continue
             prefix = self._canonical_owner_prefix("bus", name)
             channel_specs = (
+                ("trim_db", float(bus.trim_db), sorted(self._PARAM_TRIM - {"trim_db"})),
                 ("gain_db", float(bus.gain_db), sorted(self._PARAM_GAIN - {"gain_db"})),
+                ("fader_db", float(bus.fader_db), sorted(self._PARAM_FADER - {"fader_db"})),
                 ("pan", float(bus.pan), sorted(self._PARAM_PAN - {"pan"})),
                 ("width", float(bus.width), sorted(self._PARAM_WIDTH - {"width"})),
             )
@@ -2811,6 +3925,7 @@ class Session:
         tracks: dict[str, Any] = {}
         for name, t in self.tracks.items():
             tracks[name] = {
+                "trim_db": self._json_safe(t.trim_db),
                 "gain_db": self._json_safe(t.gain_db),
                 "fader_db": self._json_safe(t.fader_db),
                 "pan": self._json_safe(t.pan),
@@ -2891,7 +4006,9 @@ class Session:
             "buses": {
                 name: {
                     "is_aux": b.is_aux,
+                    "trim_db": self._json_safe(b.trim_db),
                     "gain_db": self._json_safe(b.gain_db),
+                    "fader_db": self._json_safe(b.fader_db),
                     "pan": self._json_safe(b.pan),
                     "width": self._json_safe(b.width),
                     "sends": self._json_safe(self._sends_for_inspect(b.sends)),
@@ -3045,7 +4162,7 @@ class Session:
                 )
                 fx_s = f" fx={fx_labels}" if fx_labels else ""
                 lines.append(
-                    f"  - {name}: bus={t['bus']} gain={t['gain_db']:+.1f}dB "
+                    f"  - {name}: bus={t['bus']} trim={t['trim_db']:+.1f}dB "
                     f"fader={t['fader_db']:+.1f}dB pan={t['pan']:+.2f}{flag_s}{fx_s}"
                 )
         if info["buses"]:
@@ -3058,8 +4175,8 @@ class Session:
                 )
                 fx_s = f" fx={fx_labels}" if fx_labels else ""
                 lines.append(
-                    f"  - {name} ({kind} -> {out_b}): gain={b['gain_db']:+.1f}dB "
-                    f"pan={b['pan']:+.2f}{fx_s}"
+                    f"  - {name} ({kind} -> {out_b}): trim={b['trim_db']:+.1f}dB "
+                    f"fader={b['fader_db']:+.1f}dB pan={b['pan']:+.2f}{fx_s}"
                 )
         if info["sidechains"]:
             lines.append(
@@ -3595,19 +4712,6 @@ class Session:
         ) -> np.ndarray | None:
             return param_curves.get((owner_kind, owner, category, extra))
 
-        def _apply_gain_param(
-            buf: AudioBuffer,
-            owner_kind: str,
-            owner: str,
-            static_gain_db: float,
-        ) -> AudioBuffer:
-            curve = _param_curve(owner_kind, owner, "gain_db")
-            if curve is not None:
-                return apply_gain_db_curve(buf, curve)
-            if abs(float(static_gain_db)) > 1e-12:
-                return buf.apply_gain_db(float(static_gain_db))
-            return buf
-
         def _apply_width_pan(
             buf: AudioBuffer,
             owner_kind: str,
@@ -3686,12 +4790,30 @@ class Session:
                         existing_lower[target.lower()] = target
             return out
 
+        def _apply_trim_param(
+            buf: AudioBuffer,
+            owner_kind: str,
+            owner: str,
+            static_trim_db: float,
+        ) -> AudioBuffer:
+            curve = _param_curve(owner_kind, owner, "trim_db")
+            if curve is None and owner_kind == "track":
+                curve = _param_curve("track", owner, "gain_db")
+            if curve is not None:
+                return apply_gain_db_curve(buf, curve)
+            if abs(float(static_trim_db)) > 1e-12:
+                return buf.apply_gain_db(float(static_trim_db))
+            return buf
+
         def _apply_fader_param(
             buf: AudioBuffer,
+            owner_kind: str,
             owner: str,
             static_fader_db: float,
         ) -> AudioBuffer:
-            curve = _param_curve("track", owner, "fader_db")
+            curve = _param_curve(owner_kind, owner, "fader_db")
+            if curve is None and owner_kind == "bus":
+                curve = _param_curve("bus", owner, "gain_db")
             if curve is not None:
                 return apply_gain_db_curve(buf, curve)
             if abs(float(static_fader_db)) > 1e-12:
@@ -3714,8 +4836,8 @@ class Session:
                 aligned = source_cache[name]
             else:
                 aligned = self._assemble_track_source(track, tl, total, param_curves)
-            # Legacy pre-insert input trim (gain_db) runs before nonlinear insert FX.
-            aligned = _apply_gain_param(aligned, "track", name, track.gain_db)
+            # Pre-insert input trim (trim_db; legacy track gain_db aliases here).
+            aligned = _apply_trim_param(aligned, "track", name, track.trim_db)
             if track.fx is not None:
                 aligned = track.fx.process(
                     aligned,
@@ -3726,7 +4848,7 @@ class Session:
                 aligned = AudioBuffer(-aligned.data)
             # Pre-fader tap: post-inserts/FX/phase, before post-insert fader/width/pan/volume.
             pre_fader = aligned
-            aligned = _apply_fader_param(aligned, name, track.fader_db)
+            aligned = _apply_fader_param(aligned, "track", name, track.fader_db)
             aligned = _apply_width_pan(
                 aligned,
                 "track",
@@ -3896,6 +5018,8 @@ class Session:
             if bus.mute:
                 continue
             b_is_audible = audible_buses is None or b_name in audible_buses
+            # Pre-insert input trim (trim_db) runs before nonlinear bus FX.
+            b_buf = _apply_trim_param(b_buf, "bus", b_name, bus.trim_db)
             if bus.fx is not None:
                 b_buf = bus.fx.process(
                     b_buf,
@@ -3903,8 +5027,9 @@ class Session:
                     timeline=tl,
                     sidechain_trigger=sidechain_trigger_accum.get(b_name),
                 ).pad_or_trim(total)
-            # Bus pre-fader tap (post-FX, before width/pan/gain/volume automation).
+            # Bus pre-fader tap (post-FX, before fader/width/pan/volume automation).
             bus_pre_fader = b_buf
+            b_buf = _apply_fader_param(b_buf, "bus", b_name, bus.fader_db)
             b_buf = _apply_width_pan(
                 b_buf,
                 "bus",
@@ -3914,7 +5039,6 @@ class Session:
                 pan_automation=bus.pan_automation,
                 width_automation=bus.width_automation,
             )
-            b_buf = _apply_gain_param(b_buf, "bus", b_name, bus.gain_db)
             if bus.volume_automation is not None:
                 b_buf = apply_volume_automation(b_buf, bus.volume_automation, tl)
 
