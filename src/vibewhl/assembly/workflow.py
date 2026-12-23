@@ -14,10 +14,10 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from vibewhl.assembly.session import Session
 from vibewhl.core.meter import MeterMap
 from vibewhl.core.midi_fx import chop_notes, flam_notes
 from vibewhl.core.pattern import Pattern
-from vibewhl.assembly.session import Session
 from vibewhl.core.timeline import NoteEvent
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.studio_chains import ducked_dark_echo, get_channel_chain

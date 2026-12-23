@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated
 
 import numpy as np
-import soxr
 from pedalboard import (
     BrickwallLimiter,
     Compressor,
@@ -25,9 +24,6 @@ from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.dsp import (
     _measure_integrated_lufs,
     measure_true_peak_dbtp,
-    prepare_loudness_frames,
-    safe_lfilter,
-    safe_sosfilt,
 )
 from vibewhl.core.params import Param
 from vibewhl.fx._master_dsp import (  # noqa: F401
@@ -48,8 +44,6 @@ from vibewhl.fx.oversample import validate_oversample
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-    import pyloudnorm as pyln
 
     from vibewhl.core.timeline import Timeline
     from vibewhl.fx.chain import FXChain, FXStage

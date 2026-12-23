@@ -7,7 +7,6 @@ from typing import Literal
 import numpy as np
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.dsp import safe_sosfilt
 from vibewhl.theory.harmony import SCALES, pitch_class
 
 
@@ -205,7 +204,6 @@ def vocoder(
         carrier_freq_hz: Fundamental frequency for internal `"saw"` / `"saw_noise"` carriers.
         mix: Dry/wet blend in `0.0..1.0`.
     """
-    from scipy import signal
 
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)

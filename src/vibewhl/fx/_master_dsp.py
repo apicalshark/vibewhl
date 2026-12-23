@@ -8,9 +8,8 @@ Extracted out of ``vibewhl.fx.master`` so ``vibewhl.fx.chain`` can wrap
 
 from __future__ import annotations
 
-from collections.abc import Callable
 import sys
-from typing import Any
+from collections.abc import Callable
 
 import numpy as np
 import soxr
@@ -307,7 +306,6 @@ def apply_tape_warmth(
 
     sat = oversampled_process(buf.data, _tape_sat, oversample=factor, frames_first=True)
     blended = (1.0 - 0.45 * w) * buf.data.astype(np.float64) + (0.45 * w) * sat.astype(np.float64)
-    from scipy import signal
 
     sos_lp = signal.butter(
         2, 15500.0 - 2000.0 * w, btype="lowpass", fs=SAMPLE_RATE, output="sos"

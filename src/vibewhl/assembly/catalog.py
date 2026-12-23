@@ -8,23 +8,17 @@ upstream code does not declare them -- never invented.
 
 from __future__ import annotations
 
-import contextlib
 import inspect
 import re
-import types
-from collections.abc import Collection, Mapping
-from dataclasses import dataclass, is_dataclass
-from enum import Enum
-from typing import Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
+from collections.abc import Collection
+from typing import Any, get_args
 
 from vibewhl.core.catalog import (
     _POLY_VOICE_PARAMS,
-    _derive_capabilities,
     _param_meta,
     param_meta,
     parse_faust_hsliders,
 )
-from vibewhl.core.params import Param
 
 CATALOG_EFFECT_KINDS: tuple[str, ...] = (
     "fx_chain_stage",

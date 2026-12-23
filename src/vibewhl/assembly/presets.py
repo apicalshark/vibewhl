@@ -38,7 +38,7 @@ from vibewhl.instruments.parameterized_synths import (
     FMSynth,
     SubtractiveSynth,
 )
-from vibewhl.instruments.rack import MACRO_NAMES, InstrumentRack
+from vibewhl.instruments.rack import InstrumentRack
 from vibewhl.instruments.sampler import BeatSlicer, MultiZoneSampler, SampleInstrument
 from vibewhl.instruments.sfz import SFZInstrument
 from vibewhl.instruments.soundfont import SoundFont
