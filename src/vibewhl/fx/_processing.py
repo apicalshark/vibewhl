@@ -13,7 +13,6 @@ from vibewhl.fx._descriptors import FX_STAGE_REGISTRY
 from vibewhl.fx._pedalboard import run_pedalboard
 from vibewhl.fx._stage import FXStage
 from vibewhl.fx._stage_meta import _PLUGIN_ATTR_MAP, ParallelFX
-from vibewhl.fx.validation import validate_non_negative
 
 if TYPE_CHECKING:
     from vibewhl.core.timeline import Timeline
@@ -652,13 +651,34 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
         compiled = self._compile_param_curves(param_curves, timeline, buf.num_samples)
         current = AudioBuffer(buf.data.copy())
         pb_batch: list[Any] = []
+        pb_tail_samples = 0
+        pb_tail_fade = False
+
+        from vibewhl.fx._mod_fastpath import _pb_stage_tail
 
         def _flush_pb() -> None:
-            nonlocal current, pb_batch
+            nonlocal current, pb_batch, pb_tail_samples, pb_tail_fade
             if pb_batch:
-                out = run_pedalboard(pb_batch, current.data, SAMPLE_RATE, reset=reset)
-                current = AudioBuffer(out).pad_or_trim(current.num_samples)
+                orig_len = current.num_samples
+                if pb_tail_samples > 0:
+                    from vibewhl.fx.reverb import _apply_tail_fade_out
+
+                    padded = np.zeros((2, orig_len + pb_tail_samples), dtype=np.float32)
+                    padded[:, :orig_len] = current.data
+                    out = run_pedalboard(pb_batch, padded, SAMPLE_RATE, reset=reset)
+                    if pb_tail_fade:
+                        out = _apply_tail_fade_out(
+                            out.astype(np.float64, copy=True)
+                        ).astype(np.float32)
+                    current = AudioBuffer(out).pad_or_trim(orig_len + pb_tail_samples)
+                else:
+                    out = run_pedalboard(
+                        pb_batch, current.data, SAMPLE_RATE, reset=reset
+                    )
+                    current = AudioBuffer(out).pad_or_trim(orig_len)
                 pb_batch = []
+                pb_tail_samples = 0
+                pb_tail_fade = False
 
         for idx, stage in enumerate(self._stages):
             stage_curves = compiled.get(idx)
@@ -695,12 +715,38 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
             ):
                 continue
             if stage.is_plugin and stage.mix >= 1.0:
+                t_samps, t_fade = _pb_stage_tail(stage, reset=reset)
+                if t_samps > pb_tail_samples:
+                    pb_tail_samples = t_samps
+                    pb_tail_fade = t_fade
                 pb_batch.append(stage.processor)
             else:
                 _flush_pb()
-                current = self._process_stage(
-                    stage, current, sidechain_trigger=sidechain_trigger, reset=reset
+                t_samps, t_fade = (
+                    _pb_stage_tail(stage, reset=reset)
+                    if stage.is_plugin
+                    else (0, False)
                 )
+                if t_samps > 0:
+                    from vibewhl.fx.reverb import _apply_tail_fade_out
+
+                    padded_buf = current.pad_or_trim(current.num_samples + t_samps)
+                    res = self._process_stage(
+                        stage,
+                        padded_buf,
+                        sidechain_trigger=sidechain_trigger,
+                        reset=reset,
+                    )
+                    if t_fade:
+                        arr = _apply_tail_fade_out(
+                            res.data.astype(np.float64, copy=True)
+                        )
+                        res = AudioBuffer(arr.astype(np.float32))
+                    current = res
+                else:
+                    current = self._process_stage(
+                        stage, current, sidechain_trigger=sidechain_trigger, reset=reset
+                    )
 
         _flush_pb()
         return current
@@ -720,68 +766,25 @@ class _FXChainProcessingMixin(_FXChainMixinHost):
         clip_guard: Literal["warn", "raise", "none"] = "warn",
         allow_stateful_callables: bool = False,
     ) -> Path:
-        """Stream an audio file through this chain in bounded memory.
+        """Stream an audio file through this chain in bounded memory."""
+        from vibewhl.fx._mod_fastpath import _stream_process_file
 
-        Reads ``input_path`` in chunks of ``chunk_frames`` samples (resampling to
-        48 kHz on the fly), preserves Pedalboard DSP state across chunks with
-        ``reset=False`` after the first chunk, optionally flushes trailing
-        reverb/delay tails with ``tail_seconds`` of silence, and writes the
-        result to ``output_path``.
-        """
-        if (
-            isinstance(chunk_frames, bool)
-            or not isinstance(chunk_frames, int)
-            or chunk_frames <= 0
-        ):
-            raise ValueError(
-                f"chunk_frames must be a positive integer, got {chunk_frames!r}"
-            )
-        tail_sec = validate_non_negative("tail_seconds", tail_seconds)
-
-        self.validate_streaming(allow_stateful_callables=allow_stateful_callables)
-        self.reset()
-
-        from vibewhl.core.stream import AudioStreamReader, AudioStreamWriter
-
-        out = Path(output_path)
-        first_chunk = True
-        with (
-            AudioStreamReader(input_path, target_sample_rate=SAMPLE_RATE) as reader,
-            AudioStreamWriter(
-                out,
-                sample_rate=SAMPLE_RATE,
-                format=output_format,
+        return Path(
+            _stream_process_file(
+                self,
+                input_path,
+                output_path,
+                chunk_frames=chunk_frames,
+                tail_seconds=tail_seconds,
+                output_format=output_format,
                 quality=quality,
                 bit_depth=bit_depth,
                 dither=dither,
                 dither_seed=dither_seed,
                 clip_guard=clip_guard,
-            ) as writer,
-        ):
-            for chunk in reader.iter_chunks(chunk_frames):
-                writer.write(
-                    self.process(
-                        chunk,
-                        reset=first_chunk,
-                        allow_stateful_callables=allow_stateful_callables,
-                    )
-                )
-                first_chunk = False
-
-            remaining_tail = round(tail_sec * SAMPLE_RATE)
-            while remaining_tail > 0:
-                n = min(chunk_frames, remaining_tail)
-                writer.write(
-                    self.process(
-                        AudioBuffer.silence(n),
-                        reset=first_chunk,
-                        allow_stateful_callables=allow_stateful_callables,
-                    )
-                )
-                first_chunk = False
-                remaining_tail -= n
-
-        return out
+                allow_stateful_callables=allow_stateful_callables,
+            )
+        )
 
     def __call__(self, buf: AudioBuffer, **kwargs: Any) -> AudioBuffer:
         return self.process(buf, **kwargs)

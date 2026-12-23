@@ -371,9 +371,10 @@ def test_effect_catalog_has_all_56_processors_builders_and_zero_duplicates() -> 
         assert cat[name]["kind"] == "fx_chain_stage"
         assert cat[name]["description"]
 
-    # #62 standalone:* entries remain preserved alongside fx_chain_stage entries
-    assert "standalone:master_bus" in cat
-    assert cat["standalone:master_bus"]["kind"] == "standalone"
+    # #62 standalone:* entries remain preserved when include_standalone=True
+    cat_with_standalone = effect_catalog(include_standalone=True)
+    assert "standalone:master_bus" in cat_with_standalone
+    assert cat_with_standalone["standalone:master_bus"]["kind"] == "standalone"
 
     # Studio chain builders included with full preset lists
     assert "goal_knob" in cat

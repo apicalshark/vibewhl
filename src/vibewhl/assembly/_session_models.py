@@ -589,6 +589,35 @@ class SidechainRoute:
             )
 
 
+@dataclass(frozen=True)
+class MixVariant:
+    """Declarative mix variant rendered alongside the main Session mix."""
+
+    name: str
+    include_tracks: tuple[str, ...] | Sequence[str] | None = None
+    exclude_tracks: tuple[str, ...] | Sequence[str] | None = None
+    mute_buses: tuple[str, ...] | Sequence[str] | None = None
+    delivery_preset: str | Any | None = None
+    target_lufs: float | None = None
+    ceiling_dbtp: float | None = None
+    master_look: str | Any | None = None
+    master_chain: Any | None = None
+    post_master_fx: Any | None = None
+    bypass_mastering: bool | None = None
+
+
+@dataclass(frozen=True)
+class RenderProgressEvent:
+    """Ordered stage progress event emitted by ``Session.render`` / ``render_preview``."""
+
+    stage: str
+    message: str = ""
+    completed: int = 0
+    total: int = 0
+    fraction: float | None = None
+    item: str | None = None
+
+
 @dataclass
 class RenderBundle:
     """Audio output emitted by Session.render()."""
@@ -609,6 +638,7 @@ class RenderBundle:
     stem_reports: dict[str, StemDiagnostics] = field(default_factory=dict)
     masking_matrix: list[StemMaskingEntry] = field(default_factory=list)
     stem_diagnostics_path: Path | None = None
+    variants: dict[str, "RenderBundle"] = field(default_factory=dict)
 
 
 @dataclass

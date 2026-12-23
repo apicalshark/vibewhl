@@ -1,13 +1,18 @@
 """Session mixin: _SessionValidationMixin."""
 
+import math
 from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
+from pydantic import ValidationError as PydanticValidationError
+
+from vibewhl.assembly._render_plan import validate_session_preflight_fields
 from vibewhl.assembly._session_freeze import (
     timeline_signature,
     track_freeze_fingerprint,
 )
 from vibewhl.assembly._session_models import (
+    MixVariant,
     ModulationRoute,
     _normalize_sends,
 )
@@ -21,17 +26,18 @@ from vibewhl.core.buffer import (
     AudioBuffer,
     ClipGuard,
     _validate_wav_export_options,
-    validate_m4a_export,
 )
 from vibewhl.core.dither import DitherMode, normalize_dither_mode
-from vibewhl.core.export import ExportConfig, ExportFormat, ExportMetadata
+from vibewhl.core.export import ExportConfig, ExportMetadata
 from vibewhl.core.playlist import (
     AutomationClip,
     PatternClip,
 )
+from vibewhl.core.timeline import Timeline
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.master import (
+    DeliveryPreset,
     MasterLook,
     resolve_master_look,
 )
@@ -50,27 +56,72 @@ class _SessionValidationMixin(_SessionMixinHost):
     def validate(
         self,
         *,
+        target_lufs: float | None = None,
+        ceiling_dbtp: float | None = None,
+        delivery_preset: str | DeliveryPreset | None = None,
         master_look: str | MasterLook | FXChain | None = None,
         master_chain: FXChain | None = None,
         post_master_fx: FXChain | None = None,
+        save_bus_stems: bool | Sequence[str] = False,
         report_curve_mode: CurveMode = "full",
         export_m4a: bool = False,
         m4a_bitrate: str = "320k",
         m4a_codec: str = "aac",
         m4a_max_peak_dbfs: float | None = None,
+        mix_subtype: str = "PCM_24",
+        stem_subtype: str = "PCM_24",
+        wav_subtype: str | None = None,
         dither: DitherMode = "auto",
         clip_guard: ClipGuard = "warn",
         exports: ExportConfig | Sequence[ExportConfig] | None = None,
         metadata: ExportMetadata | Mapping[str, Any] | None = None,
         include_metadata: bool = True,
+        tail_sec: float | None = None,
+        variants: Sequence[MixVariant] | None = None,
     ) -> ValidationReport:
         """Preflight-validate Session routing, chains, racks, instruments, and exports.
 
         Performs zero Faust compilation, zero audio synthesis, and zero disk writes.
         """
         report = ValidationReport()
-        tl = self.timeline
-        total_beats = float(self.bars) * float(tl.beats_per_bar)
+        timeline_valid = True
+        try:
+            tl = self.timeline
+        except (PydanticValidationError, ValueError) as exc:
+            timeline_valid = False
+            report.add_error(
+                code="invalid_timeline",
+                location="session.timeline",
+                message=f"Invalid Session timeline configuration: {exc}",
+                hint="Ensure Session bpm, beats_per_bar, tempo_points, and meter_map are valid.",
+            )
+            tl = Timeline(bpm=120.0, beats_per_bar=4)
+
+        validate_session_preflight_fields(
+            self,
+            report,
+            target_lufs=target_lufs,
+            ceiling_dbtp=ceiling_dbtp,
+            delivery_preset=delivery_preset,
+            mix_subtype=mix_subtype,
+            stem_subtype=stem_subtype,
+            wav_subtype=wav_subtype,
+            dither=dither,
+            clip_guard=clip_guard,
+            save_bus_stems=save_bus_stems,
+            tail_sec=tail_sec,
+            variants=variants,
+        )
+
+        try:
+            bars_f = float(self.bars)
+        except (TypeError, ValueError):
+            bars_f = 0.0
+        total_beats = (
+            bars_f * float(tl.beats_per_bar)
+            if (math.isfinite(bars_f) and bars_f > 0.0)
+            else 0.0
+        )
         effective_post = (
             post_master_fx if post_master_fx is not None else self.post_master_fx
         )
@@ -299,7 +350,7 @@ class _SessionValidationMixin(_SessionMixinHost):
                         hint="Pass an FXChain instance or None for track fx.",
                     )
 
-            if track.freeze_state is not None:
+            if track.freeze_state is not None and timeline_valid:
                 fs = track.freeze_state
                 cur_total = self.total_samples
                 cur_tl_sig = timeline_signature(cast("Session", self))
@@ -637,9 +688,9 @@ class _SessionValidationMixin(_SessionMixinHost):
                 )
 
         # 6b. Unified Track/Bus/Sidechain/Modulator DAG cycle check
-        if not report.errors:
+        if not report.errors and timeline_valid:
             try:
-                self._render_order(self.timeline)
+                self._render_order(tl)
             except ValueError as exc:
                 if "cycle" in str(exc).lower():
                     report.add_error(
@@ -678,116 +729,18 @@ class _SessionValidationMixin(_SessionMixinHost):
                 hint="Use one of: full, downsampled, none.",
             )
 
-        checked_m4a: set[tuple[str, str, float | None]] = set()
+        from vibewhl.assembly._render_plan import validate_session_exports
 
-        def _check_m4a(
-            *,
-            bitrate: str,
-            codec: str,
-            max_peak_dbfs: float | None,
-            location: str,
-        ) -> None:
-            key = (str(bitrate), str(codec), max_peak_dbfs)
-            if key in checked_m4a:
-                return
-            checked_m4a.add(key)
-            try:
-                validate_m4a_export(
-                    bitrate=bitrate,
-                    codec=codec,
-                    max_peak_dbfs=max_peak_dbfs,
-                )
-            except (ValueError, TypeError) as exc:
-                report.add_error(
-                    code="invalid_m4a_export_option",
-                    location=location,
-                    message=str(exc),
-                    hint=(
-                        "Pass a valid bitrate (e.g. '320k'), codec (e.g. 'aac'), "
-                        "and finite max_peak_dbfs or None."
-                    ),
-                )
-            except RuntimeError as exc:
-                report.add_error(
-                    code="missing_ffmpeg",
-                    location=location,
-                    message=str(exc),
-                    hint=(
-                        "Provide an optional host 'ffmpeg' binary on PATH for opt-in M4A export, "
-                        "or set export_m4a=False to use zero-dependency WAV/FLAC/AIFF/OGG/MP3 export."
-                    ),
-                )
-
-        if export_m4a:
-            _check_m4a(
-                bitrate=m4a_bitrate,
-                codec=m4a_codec,
-                max_peak_dbfs=m4a_max_peak_dbfs,
-                location="export.m4a",
-            )
-
-        if exports is not None or metadata is not None:
-            metadata_ok = True
-            if metadata is not None:
-                try:
-                    ExportMetadata.coerce(metadata)
-                except (ValueError, TypeError) as exc:
-                    metadata_ok = False
-                    report.add_error(
-                        code="invalid_export_metadata",
-                        location="export.metadata",
-                        message=str(exc),
-                        hint=(
-                            "Pass an ExportMetadata, a mapping with supported keys "
-                            "(album, artist, bpm, comment, title), or None."
-                        ),
-                    )
-
-            try:
-                mix_plan, stem_plan, bus_plan = self._resolve_export_plan(
-                    exports=exports,
-                    export_m4a=export_m4a,
-                    m4a_bitrate=m4a_bitrate,
-                    metadata=metadata if metadata_ok else None,
-                    include_metadata=include_metadata,
-                )
-            except (ValueError, TypeError) as exc:
-                report.add_error(
-                    code="invalid_export_plan",
-                    location="export.exports",
-                    message=str(exc),
-                    hint=(
-                        "Pass an ExportConfig or non-empty sequence of ExportConfig "
-                        "with unique non-reserved filenames."
-                    ),
-                )
-                # Still inspect any ExportFormat.M4A entries so codec/ffmpeg issues report together.
-                raw_cfgs = (
-                    [exports]
-                    if isinstance(exports, ExportConfig)
-                    else (
-                        [c for c in exports if isinstance(c, ExportConfig)]
-                        if isinstance(exports, Sequence)
-                        and not isinstance(exports, (str, bytes))
-                        else []
-                    )
-                )
-                for idx, cfg in enumerate(raw_cfgs):
-                    if cfg.format == ExportFormat.M4A:
-                        _check_m4a(
-                            bitrate=str(cfg.resolved_quality or m4a_bitrate),
-                            codec=m4a_codec,
-                            max_peak_dbfs=m4a_max_peak_dbfs,
-                            location=f"export.exports[{idx}]",
-                        )
-            else:
-                for _, filename, cfg, _ in (*mix_plan, *stem_plan, *bus_plan):
-                    if cfg.format == ExportFormat.M4A:
-                        _check_m4a(
-                            bitrate=str(cfg.resolved_quality or m4a_bitrate),
-                            codec=m4a_codec,
-                            max_peak_dbfs=m4a_max_peak_dbfs,
-                            location=f"export.m4a({filename})",
-                        )
+        validate_session_exports(
+            self,
+            report,
+            export_m4a=export_m4a,
+            m4a_bitrate=m4a_bitrate,
+            m4a_codec=m4a_codec,
+            m4a_max_peak_dbfs=m4a_max_peak_dbfs,
+            exports=exports,
+            metadata=metadata,
+            include_metadata=include_metadata,
+        )
 
         return report

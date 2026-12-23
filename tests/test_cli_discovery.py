@@ -67,7 +67,13 @@ def test_cli_catalog_json() -> None:
     res = runner.invoke(app, ["catalog", "--json"])
     assert res.exit_code == 0, res.output
     data = json.loads(res.output)
-    assert set(data.keys()) == {"instruments", "effects", "midi_fx", "export"}
+    assert set(data.keys()) == {
+        "instruments",
+        "effects",
+        "midi_fx",
+        "export",
+        "subsystems",
+    }
     assert data["instruments"] == json.loads(json.dumps(instrument_catalog()))
     assert data["effects"] == json.loads(json.dumps(effect_catalog()))
     assert data["midi_fx"] == json.loads(json.dumps(midi_fx_catalog()))
@@ -149,8 +155,8 @@ def test_cli_sounds_default_and_json() -> None:
     assert "supersaw" in data["synths"]
     assert "b-808-clean" in data["kits"]
     assert "moog" in data["wavetables"]
-    assert data["samples_total"] > 0
-    assert "sample_categories" in data
+    assert data["total"] > 0
+    assert "categories" in data
 
     res_q_json = runner.invoke(app, ["sounds", "--query", "supersaw", "--json"])
     assert res_q_json.exit_code == 0, res_q_json.output
@@ -161,7 +167,7 @@ def test_cli_sounds_default_and_json() -> None:
         "kawaii_supersaw",
         "lynx_supersaw",
     }
-    assert any(s["id"] == "instruments/supersaw_lead" for s in q_data["samples"])
+    assert any(s["id"] == "instruments/supersaw_lead" for s in q_data["items"])
 
 
 def test_cli_banks_filters_json_and_errors(tmp_path: Path) -> None:

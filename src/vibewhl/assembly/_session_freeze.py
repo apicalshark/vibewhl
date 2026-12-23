@@ -1,7 +1,6 @@
 """Session mixin: _SessionFreezeMixin."""
 
-import copy
-import math
+import heapq
 import warnings
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -9,7 +8,6 @@ from typing import TYPE_CHECKING, Any
 
 from vibewhl.assembly._session_models import (
     Track,
-    _snapshot_sends,
 )
 from vibewhl.core.automation import (
     apply_gain_db_curve,
@@ -197,12 +195,12 @@ def track_freeze_fingerprint(
     return _hash_json(payload)
 
 
-def find_unfrozen_pre_fader_trigger_deps(
+def find_pre_fader_trigger_deps(
     session: Any,
     track_name: str,
 ) -> list[str]:
-    """Return unfrozen upstream track names referenced by ``track_name``'s pre-fader FX/trim modulations."""
-    unfrozen: list[str] = []
+    """Return upstream track names referenced by ``track_name``'s pre-fader FX/trim modulations."""
+    deps: list[str] = []
     seen: set[str] = set()
     tl = session.timeline
     for ctx_kind, ctx_owner, route in session._collect_modulation_entries(tl):
@@ -230,12 +228,131 @@ def find_unfrozen_pre_fader_trigger_deps(
             if (
                 trig_track_name != track_name
                 and trig_track_name in session.tracks
-                and not session.tracks[trig_track_name].is_frozen
                 and trig_track_name not in seen
             ):
                 seen.add(trig_track_name)
-                unfrozen.append(trig_track_name)
-    return unfrozen
+                deps.append(trig_track_name)
+    return deps
+
+
+def find_unfrozen_pre_fader_trigger_deps(
+    session: Any,
+    track_name: str,
+) -> list[str]:
+    """Return unfrozen upstream track names referenced by ``track_name``'s pre-fader FX/trim modulations."""
+    return [
+        tname
+        for tname in find_pre_fader_trigger_deps(session, track_name)
+        if not session.tracks[tname].is_frozen
+    ]
+
+
+def _order_tracks_for_freeze(
+    session: Any,
+    track_modes: Sequence[tuple[str, FreezeMode]],
+    *,
+    operation: str = "freeze_tracks",
+) -> list[tuple[str, FreezeMode]]:
+    """Topologically order tracks by pre-fader trigger dependencies.
+
+    Preserves caller order as tie-breaker and raises a descriptive ``ValueError``
+    on dependency cycles or unfrozen external trigger dependencies.
+    """
+    # Deduplicate while preserving first-seen caller order
+    ordered: list[tuple[str, FreezeMode]] = []
+    seen: set[str] = set()
+    for name, mode in track_modes:
+        if name not in seen:
+            seen.add(name)
+            ordered.append((name, mode))
+
+    if len(ordered) <= 1:
+        for name, mode in ordered:
+            if mode == "pre_fader":
+                unfrozen_ext = find_unfrozen_pre_fader_trigger_deps(session, name)
+                if unfrozen_ext:
+                    deps_s = ", ".join(repr(d) for d in unfrozen_ext)
+                    raise ValueError(
+                        f"Cannot {operation}() track '{name}' in 'pre_fader' mode because its FX/trim "
+                        f"chain depends on trigger audio from unfrozen external track(s): {deps_s}. "
+                        "Include or freeze the trigger track(s) first or use mode='source_only'."
+                    )
+        return ordered
+
+    index_map = {name: idx for idx, (name, _) in enumerate(ordered)}
+    mode_map = dict(ordered)
+    batch_set = set(index_map)
+    indegree: dict[str, int] = {name: 0 for name, _ in ordered}
+    dependents: dict[str, list[str]] = {name: [] for name, _ in ordered}
+
+    for name, mode in ordered:
+        if mode != "pre_fader":
+            continue
+        deps = find_pre_fader_trigger_deps(session, name)
+        external_unfrozen = [
+            d for d in deps if d not in batch_set and not session.tracks[d].is_frozen
+        ]
+        if external_unfrozen:
+            deps_s = ", ".join(repr(d) for d in external_unfrozen)
+            raise ValueError(
+                f"Cannot {operation}() track '{name}' in 'pre_fader' mode because its FX/trim "
+                f"chain depends on trigger audio from unfrozen external track(s): {deps_s}. "
+                "Include or freeze the trigger track(s) first or use mode='source_only'."
+            )
+        for dep in deps:
+            if dep in batch_set:
+                dependents[dep].append(name)
+                indegree[name] += 1
+
+    heap: list[tuple[int, str]] = [
+        (index_map[name], name) for name, deg in indegree.items() if deg == 0
+    ]
+    heapq.heapify(heap)
+    result: list[tuple[str, FreezeMode]] = []
+
+    while heap:
+        _, cur = heapq.heappop(heap)
+        result.append((cur, mode_map[cur]))
+        for nxt in dependents[cur]:
+            indegree[nxt] -= 1
+            if indegree[nxt] == 0:
+                heapq.heappush(heap, (index_map[nxt], nxt))
+
+    if len(result) != len(ordered):
+        cyclic = [name for name, deg in indegree.items() if deg > 0]
+        cycle_s = ", ".join(repr(n) for n in cyclic)
+        raise ValueError(
+            f"Cannot {operation}() in 'pre_fader' mode due to a cyclic pre-fader "
+            f"trigger dependency involving track(s): {cycle_s}."
+        )
+    return result
+
+
+def _filter_unbaked_automation_clips(
+    session: Any,
+    track_name: str,
+    clips: Sequence[Any],
+    baked_categories: Sequence[str],
+) -> list[AutomationClip]:
+    """Return AutomationClips from ``clips`` whose target was not baked by bounce."""
+    cat_set = set(baked_categories)
+    kept: list[AutomationClip] = []
+    for c in clips:
+        if not isinstance(c, AutomationClip):
+            continue
+        try:
+            okind, owner, cat, _ = session._resolve_target(
+                c.target,
+                default_owner_kind="track",
+                default_owner=track_name,
+            )
+        except ValueError:
+            kept.append(c)
+            continue
+        if okind == "track" and owner == track_name and cat in cat_set:
+            continue
+        kept.append(c)
+    return kept
 
 
 def prune_track_modulations(
@@ -286,27 +403,40 @@ class _SessionFreezeMixin(_SessionMixinHost):
         self,
         track: Track,
         mode: FreezeMode,
+        *,
+        tail_beats: float = 0.0,
     ) -> AudioBuffer:
         """Render a single track up to the requested freeze boundary ('source_only' or 'pre_fader')."""
         tl = self.timeline
-        total = self.total_samples
-        if total <= 0:
+        tail = float(tail_beats)
+        if tail > 0.0:
+            r_beats = tl.bars_to_beats(self.bars) + tail
+            render_beats: float | None = r_beats
+            render_samples = tl.beats_to_samples(r_beats)
+        else:
+            render_beats = None
+            render_samples = self.total_samples
+        if render_samples <= 0:
             return AudioBuffer.silence(0)
 
         source_cache: dict[str, AudioBuffer] = {}
         for tname, other in self.tracks.items():
             if other.is_frozen and other.frozen_audio is not None:
-                source_cache[tname] = other.frozen_audio.pad_or_trim(total)
+                source_cache[tname] = other.frozen_audio.pad_or_trim(render_samples)
 
         param_curves, fx_curves = self._build_curves(
             tl,
-            total,
+            render_samples,
             source_cache=source_cache,
             target_nodes={("track", track.name)},
         )
         aligned = self._assemble_track_source(
-            track, tl, total, param_curves
-        ).pad_or_trim(total)
+            track,
+            tl,
+            render_samples,
+            param_curves,
+            total_beats=render_beats,
+        ).pad_or_trim(render_samples)
 
         if mode == "source_only":
             return aligned
@@ -324,12 +454,50 @@ class _SessionFreezeMixin(_SessionMixinHost):
                 aligned,
                 param_curves=self._fx_curves_for(fx_curves, "track", track.name),
                 timeline=tl,
-            ).pad_or_trim(total)
+            ).pad_or_trim(render_samples)
 
         if track.phase_invert:
             aligned = AudioBuffer(-aligned.data)
 
-        return aligned.pad_or_trim(total)
+        return aligned.pad_or_trim(render_samples)
+
+    def _commit_bounced_track_in_place(
+        self,
+        track_name: str,
+        *,
+        include_fx: bool,
+        audio: AudioBuffer | None = None,
+        replacement_clip: AudioClip | None = None,
+    ) -> Track:
+        """Commit a bounced buffer or AudioClip onto ``track_name`` in place."""
+        track = self.tracks[track_name]
+        baked_categories: tuple[str, ...] = (
+            ("synth", "fx", "trim_db", "gain_db") if include_fx else ("synth",)
+        )
+        unbaked_auto_clips = _filter_unbaked_automation_clips(
+            self, track_name, self._merged_clips(track), baked_categories
+        )
+        prune_track_modulations(self, track_name, baked_categories)
+        self._invalidate_track_freeze(track)
+        track.audio = audio
+        track.offset_samples = 0
+        track.instrument = None
+        track.midi_fx = None
+        track.follow_chords = False
+        track.follow_key = False
+        new_clips: list[Any] = (
+            [replacement_clip, *unbaked_auto_clips]
+            if replacement_clip is not None
+            else list(unbaked_auto_clips)
+        )
+        track.clips = list(new_clips)
+        if track._playlist is None and track_name in self.playlist.clips_by_track:
+            self.playlist.clips_by_track[track_name] = list(unbaked_auto_clips)
+        if include_fx:
+            track.fx = None
+            track.trim_db = 0.0
+            track.phase_invert = False
+        return track
 
     def _ensure_frozen_tracks_fresh(
         self,
@@ -339,6 +507,7 @@ class _SessionFreezeMixin(_SessionMixinHost):
         names = list(self.tracks.keys()) if track_names is None else list(track_names)
         cur_total = self.total_samples
         cur_tl_sig = timeline_signature(self)
+        stale: list[tuple[str, FreezeMode]] = []
         for name in names:
             track = self.tracks.get(name)
             if track is None or track.freeze_state is None:
@@ -349,19 +518,32 @@ class _SessionFreezeMixin(_SessionMixinHost):
                 and fs.timeline_signature != cur_tl_sig
             )
             if tl_changed:
-                warnings.warn(
-                    f"Frozen track '{name}' (mode={fs.mode!r}, {fs.num_samples} samples) "
-                    f"is out of sync with the current Session timeline ({cur_total} samples); "
-                    "refreshing frozen buffer automatically.",
-                    UserWarning,
-                    stacklevel=3,
-                )
-                self.freeze_track(
-                    name,
-                    mode=fs.mode,
-                    cache_dir=fs.cache_dir,
-                    force=False,
-                )
+                stale.append((name, fs.mode))
+
+        if not stale:
+            return
+
+        ordered = _order_tracks_for_freeze(
+            self, stale, operation="_ensure_frozen_tracks_fresh"
+        )
+        for name, _mode in ordered:
+            track = self.tracks[name]
+            cur_fs = track.freeze_state
+            if cur_fs is None:
+                continue
+            warnings.warn(
+                f"Frozen track '{name}' (mode={cur_fs.mode!r}, {cur_fs.num_samples} samples) "
+                f"is out of sync with the current Session timeline ({cur_total} samples); "
+                "refreshing frozen buffer automatically.",
+                UserWarning,
+                stacklevel=3,
+            )
+            self.freeze_track(
+                name,
+                mode=cur_fs.mode,
+                cache_dir=cur_fs.cache_dir,
+                force=False,
+            )
 
     def freeze_track(
         self,
@@ -475,14 +657,21 @@ class _SessionFreezeMixin(_SessionMixinHost):
         force: bool = False,
     ) -> list[Track]:
         """Freeze multiple tracks (or all tracks when ``names=None``)."""
+        norm_mode = validate_freeze_mode(mode)
         target_names = list(self.tracks.keys()) if names is None else list(names)
         for n in target_names:
             if n not in self.tracks:
                 raise KeyError(f"Unknown track '{n}'")
-        return [
-            self.freeze_track(n, mode=mode, cache_dir=cache_dir, force=force)
-            for n in target_names
-        ]
+        ordered = _order_tracks_for_freeze(
+            self,
+            [(n, norm_mode) for n in target_names],
+            operation="freeze_tracks",
+        )
+        frozen_by_name = {
+            n: self.freeze_track(n, mode=m, cache_dir=cache_dir, force=force)
+            for n, m in ordered
+        }
+        return [frozen_by_name[n] for n in target_names]
 
     def unfreeze_track(self, name: str) -> Track:
         """Clear frozen audio state on ``name`` and restore live synthesis/FX processing."""
@@ -503,98 +692,6 @@ class _SessionFreezeMixin(_SessionMixinHost):
                 raise KeyError(f"Unknown track '{n}'")
         return [self.unfreeze_track(n) for n in target_names]
 
-    def bounce_track(
-        self,
-        name: str,
-        *,
-        mode: FreezeMode = "source_only",
-        in_place: bool = True,
-        new_name: str | None = None,
-    ) -> Track:
-        """Permanently commit a track's rendered audio in place or to a new audio track."""
-        if name not in self.tracks:
-            raise KeyError(f"Unknown track '{name}'")
-        norm_mode = validate_freeze_mode(mode)
-        track = self.tracks[name]
-
-        if norm_mode == "pre_fader":
-            unfrozen_deps = find_unfrozen_pre_fader_trigger_deps(self, name)
-            if unfrozen_deps:
-                deps_s = ", ".join(repr(d) for d in unfrozen_deps)
-                raise ValueError(
-                    f"Cannot bounce track '{name}' in 'pre_fader' mode because its FX/trim "
-                    f"chain depends on trigger audio from unfrozen track(s): {deps_s}. "
-                    "Freeze the trigger track(s) first or use mode='source_only'."
-                )
-
-        total = self.total_samples
-        tl_sig = timeline_signature(self)
-        fs = track.freeze_state
-        if (
-            fs is not None
-            and fs.mode == norm_mode
-            and fs.num_samples == total
-            and (fs.timeline_signature is None or fs.timeline_signature == tl_sig)
-            and (
-                fs.fingerprint is None
-                or fs.fingerprint == track_freeze_fingerprint(self, track, norm_mode)
-            )
-        ):
-            rendered = AudioBuffer(fs.audio.data.copy())
-        else:
-            rendered = self._render_track_for_freeze(track, norm_mode)
-
-        if in_place:
-            remaining_clips = [
-                c for c in self._merged_clips(track) if isinstance(c, AutomationClip)
-            ]
-            track.audio = rendered
-            track.offset_samples = 0
-            track.instrument = None
-            track.midi_fx = None
-            track.follow_chords = False
-            track.clips = list(remaining_clips)
-            if track._playlist is None and name in self.playlist.clips_by_track:
-                self.playlist.clips_by_track[name] = list(remaining_clips)
-            track.freeze_state = None
-            if norm_mode == "pre_fader":
-                track.fx = None
-                track.trim_db = 0.0
-                track.phase_invert = False
-                prune_track_modulations(
-                    self, name, ("synth", "fx", "trim_db", "gain_db")
-                )
-            else:
-                prune_track_modulations(self, name, ("synth",))
-            return track
-
-        target_name = (
-            str(new_name).strip() if new_name is not None else f"{name}_bounced"
-        )
-        if not target_name:
-            raise ValueError("new_name cannot be empty")
-        if target_name in self.tracks:
-            raise ValueError(
-                f"Track '{target_name}' already exists; pass a distinct new_name="
-            )
-        return self.add_track(
-            target_name,
-            rendered,
-            trim_db=0.0 if norm_mode == "pre_fader" else track.trim_db,
-            fader_db=track.fader_db,
-            pan=track.pan,
-            width=track.width,
-            phase_invert=False if norm_mode == "pre_fader" else track.phase_invert,
-            fx=None if norm_mode == "pre_fader" else track.fx,
-            bus=track.bus,
-            sends=copy.deepcopy(track.sends),
-            volume_automation=copy.deepcopy(track.volume_automation),
-            pan_automation=copy.deepcopy(track.pan_automation),
-            width_automation=copy.deepcopy(track.width_automation),
-            mute=track.mute,
-            solo=track.solo,
-        )
-
     @classmethod
     def _fingerprint_value(cls, value: Any, *, _depth: int = 0) -> Any:
         """Delegate to the single canonical deterministic serializer in ``vibewhl.core.freeze``."""
@@ -609,138 +706,3 @@ class _SessionFreezeMixin(_SessionMixinHost):
     def _invalidate_track_freeze(track: Track) -> None:
         """Clear cached freeze state on ``track`` without mutating its live source/FX."""
         track.freeze_state = None
-
-    def bounce_in_place(
-        self,
-        track_name: str,
-        *,
-        include_fx: bool = False,
-        tail_beats: float = 0.0,
-        target_track: str | None = None,
-        keep_source: bool = True,
-    ) -> AudioClip:
-        """Render ``track_name`` (and optional insert FX + tail) into an editable ``AudioClip``.
-
-        - When ``target_track`` is omitted and ``keep_source=True``, creates a new
-          audio track (``<track_name>_bounced``) inheriting console routing.
-        - When ``target_track`` is omitted and ``keep_source=False``, replaces
-          ``track_name`` in-place with the bounced ``AudioClip``.
-        - When ``target_track`` names a distinct track, places the clip there (creating
-          the track if needed) and mutes ``track_name`` when ``keep_source=False``.
-        """
-        if track_name not in self.tracks:
-            raise KeyError(f"Unknown track '{track_name}'")
-        tail = float(tail_beats)
-        if not math.isfinite(tail) or tail < 0.0:
-            raise ValueError(
-                f"bounce_in_place() tail_beats must be finite and >= 0, got {tail_beats!r}"
-            )
-        if target_track == track_name and keep_source:
-            raise ValueError(
-                "bounce_in_place() cannot target the source track when keep_source=True; "
-                "pass keep_source=False or a different target_track."
-            )
-
-        src = self.tracks[track_name]
-        tl = self.timeline
-        base_beats = tl.bars_to_beats(self.bars)
-        render_beats = base_beats + tail
-        render_samples = tl.beats_to_samples(render_beats)
-
-        param_curves, fx_curves = self._build_curves(
-            tl,
-            render_samples,
-            target_nodes={("track", track_name)},
-        )
-        bounced = self._assemble_track_source(
-            src,
-            tl,
-            render_samples,
-            param_curves,
-            total_beats=render_beats,
-        )
-        if include_fx:
-            trim_curve = param_curves.get(("track", track_name, "trim_db", None))
-            if trim_curve is None:
-                trim_curve = param_curves.get(("track", track_name, "gain_db", None))
-            if trim_curve is not None:
-                bounced = apply_gain_db_curve(bounced, trim_curve)
-            elif abs(float(src.trim_db)) > 1e-12:
-                bounced = bounced.apply_gain_db(float(src.trim_db))
-            if src.fx is not None:
-                bounced = src.fx.process(
-                    bounced,
-                    param_curves=self._fx_curves_for(fx_curves, "track", track_name),
-                    timeline=tl,
-                ).pad_or_trim(render_samples)
-            if src.phase_invert:
-                bounced = AudioBuffer(-bounced.data)
-        bounced = bounced.pad_or_trim(render_samples)
-
-        clip = AudioClip(
-            source=bounced,
-            start_beat=0.0,
-            fade_in_ms=0.0,
-            fade_out_ms=0.0,
-            declick=False,
-        )
-
-        if target_track is None and not keep_source:
-            self._invalidate_track_freeze(src)
-            src.audio = None
-            src.offset_samples = 0
-            src.instrument = None
-            src.midi_fx = None
-            src.clips = [clip]
-            if include_fx:
-                src.fx = None
-                src.trim_db = 0.0
-                src.phase_invert = False
-            return clip
-
-        if target_track is None:
-            candidate = f"{track_name}_bounced"
-            suffix = 2
-            while candidate in self.tracks:
-                candidate = f"{track_name}_bounced_{suffix}"
-                suffix += 1
-            dest_name = candidate
-        else:
-            dest_name = str(target_track)
-
-        if dest_name == track_name:
-            self._invalidate_track_freeze(src)
-            src.audio = None
-            src.offset_samples = 0
-            src.instrument = None
-            src.midi_fx = None
-            src.clips = [clip]
-            if include_fx:
-                src.fx = None
-                src.trim_db = 0.0
-                src.phase_invert = False
-            return clip
-
-        if dest_name in self.tracks:
-            self.tracks[dest_name].clips.append(clip)
-        else:
-            self.add_track(
-                dest_name,
-                clips=[clip],
-                trim_db=0.0 if include_fx else float(src.trim_db),
-                fader_db=float(src.fader_db),
-                pan=float(src.pan),
-                width=float(src.width),
-                phase_invert=False if include_fx else bool(src.phase_invert),
-                fx=None if include_fx else copy.deepcopy(src.fx),
-                bus=src.bus,
-                sends=_snapshot_sends(src.sends),
-                volume_automation=copy.deepcopy(src.volume_automation),
-                pan_automation=copy.deepcopy(src.pan_automation),
-                width_automation=copy.deepcopy(src.width_automation),
-            )
-
-        if not keep_source:
-            src.mute = True
-
-        return clip

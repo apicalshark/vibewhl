@@ -103,6 +103,16 @@ class SoundFont(ExpressiveInstrumentMixin):
         self._fs_block_offset: int = 0
         self._fs_dirty: bool = False
 
+    def inspect(self) -> dict[str, Any]:
+        """Return read-only structural metadata for SoundFont without loading audio."""
+        return {
+            "sf2_path": str(self.sf2_path),
+            "backend": str(self.backend),
+            "gain": float(self.gain),
+            "programs": {str(k): int(v) for k, v in sorted(self.programs.items())},
+            "banks": {str(k): int(v) for k, v in sorted(self.banks.items())},
+        }
+
     def __enter__(self) -> Self:
         return self
 

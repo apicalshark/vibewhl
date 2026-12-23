@@ -771,6 +771,31 @@ class SampleInstrument(ExpressiveInstrumentMixin):
         )
         self.warp_mode: str = validate_warp_mode(warp_mode)
 
+    def inspect(self) -> dict[str, Any]:
+        """Return read-only structural metadata for SampleInstrument."""
+        return {
+            "source": self.source,
+            "root_note": int(self.root_note),
+            "start_frac": float(self.start_frac),
+            "end_frac": float(self.end_frac),
+            "reverse": bool(self.reverse),
+            "loop": bool(self.loop),
+            "loop_start": self.loop_start,
+            "loop_end": self.loop_end,
+            "loop_crossfade_ms": float(self.loop_crossfade_ms),
+            "attack_s": float(self.attack_s),
+            "decay_s": float(self.decay_s),
+            "sustain": float(self.sustain),
+            "release_s": float(self.release_s),
+            "filter_type": str(self.filter_type),
+            "cutoff_hz": float(self.cutoff_hz) if self.cutoff_hz is not None else None,
+            "resonance_db": float(self.resonance_db),
+            "preserve_duration": bool(self.preserve_duration),
+            "formant_shift": self.formant_shift,
+            "warp_mode": str(self.warp_mode),
+            "num_samples": int(self.buffer.num_samples),
+        }
+
     @classmethod
     def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
         return {
@@ -1821,6 +1846,27 @@ class BeatSlicer(ExpressiveInstrumentMixin):
 
     def parameter_specs(self) -> dict[str, ParameterSpec]:
         return self.default_parameter_specs()
+
+    def inspect(self) -> dict[str, Any]:
+        """Return read-only structural metadata for BeatSlicer."""
+        return {
+            "source": self.source,
+            "num_slices": self.num_slices,
+            "slice_count": len(getattr(self, "slices", ())),
+            "base_note": int(self.base_note),
+            "fade_ms": float(self.fade_ms),
+            "one_shot": bool(self.one_shot),
+            "exclusive": bool(self.exclusive),
+            "choke_fade_ms": float(self.choke_fade_ms),
+            "choke_groups": {
+                str(k): [int(t) for t in v]
+                for k, v in sorted(self.choke_groups.items())
+            },
+            "source_bpm": getattr(self, "source_bpm", None),
+            "tempo_sync": bool(getattr(self, "tempo_sync", False)),
+            "warp_mode": str(getattr(self, "warp_mode", "beats")),
+            "num_samples": int(self.buffer.num_samples),
+        }
 
     def to_preset(
         self, name: str | None = None, *, tags: list[str] | None = None

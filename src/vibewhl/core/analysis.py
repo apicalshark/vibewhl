@@ -247,6 +247,27 @@ def _sanitize_json_value(obj: Any) -> Any:
     return obj
 
 
+def _cap_phase_hotspots(data: dict[str, Any], max_phase_hotspots: int) -> None:
+    if (
+        isinstance(max_phase_hotspots, bool)
+        or not isinstance(max_phase_hotspots, int)
+        or max_phase_hotspots < 1
+    ):
+        raise ValueError(
+            f"max_phase_hotspots must be a positive integer, got {max_phase_hotspots!r}."
+        )
+    hotspots = data.get("phase_hotspots")
+    if not hotspots:
+        data.pop("phase_hotspots", None)
+        return
+    ordered = sorted(hotspots, key=lambda h: float(h.get("min_correlation", 0.0)))
+    total = len(ordered)
+    truncated = total > max_phase_hotspots
+    data["phase_hotspots"] = ordered[:max_phase_hotspots]
+    data["phase_hotspots_total"] = total
+    data["phase_hotspots_truncated"] = truncated
+
+
 @dataclass(frozen=True)
 class AudioAnalysisReport:
     """Deterministic metering & diagnostic report for a stereo AudioBuffer."""
@@ -317,6 +338,7 @@ class AudioAnalysisReport:
         *,
         curve_mode: CurveMode = "full",
         curve_max_points: int = 60,
+        max_phase_hotspots: int = 10,
     ) -> dict[str, Any]:
         _validate_curve_options(curve_mode, curve_max_points)
         data: dict[str, Any] = _sanitize_json_value(asdict(self))
@@ -326,8 +348,7 @@ class AudioAnalysisReport:
             data.pop("third_octave_mean_db", None)
             data.pop("third_octave_peak_db", None)
             data.pop("band_phase_correlation", None)
-            if not data.get("phase_hotspots"):
-                data.pop("phase_hotspots", None)
+            _cap_phase_hotspots(data, max_phase_hotspots)
             for k in (
                 "f0_hz",
                 "nearest_midi_note",
@@ -346,8 +367,7 @@ class AudioAnalysisReport:
             data["short_term_lufs_curve_hop_sec"] = hop_sec
             data.pop("third_octave_mean_db", None)
             data.pop("third_octave_peak_db", None)
-            if not data.get("phase_hotspots"):
-                data.pop("phase_hotspots", None)
+            _cap_phase_hotspots(data, max_phase_hotspots)
             for k in (
                 "f0_hz",
                 "nearest_midi_note",
@@ -363,15 +383,20 @@ class AudioAnalysisReport:
     def to_json(
         self,
         *,
-        indent: int = 2,
+        indent: int | None = 2,
         curve_mode: CurveMode = "full",
         curve_max_points: int = 60,
+        max_phase_hotspots: int = 10,
+        compact: bool = False,
     ) -> str:
-        return json.dumps(
-            self.to_dict(curve_mode=curve_mode, curve_max_points=curve_max_points),
-            indent=indent,
-            allow_nan=False,
+        payload = self.to_dict(
+            curve_mode=curve_mode,
+            curve_max_points=curve_max_points,
+            max_phase_hotspots=max_phase_hotspots,
         )
+        if compact or indent is None:
+            return json.dumps(payload, separators=(",", ":"), allow_nan=False)
+        return json.dumps(payload, indent=indent, allow_nan=False)
 
     def summary_text(self) -> str:
         """Compact, human-readable text summary of the analysis report."""
@@ -1796,11 +1821,33 @@ class ReferenceComparison:
     warnings: list[str]
     phase_hotspots: list[PhaseHotspot] = field(default_factory=list)
 
-    def to_dict(self) -> dict[str, Any]:
-        return _sanitize_json_value(asdict(self))
+    def to_dict(
+        self,
+        *,
+        curve_mode: CurveMode = "full",
+        max_phase_hotspots: int = 10,
+    ) -> dict[str, Any]:
+        _validate_curve_options(curve_mode)
+        data: dict[str, Any] = _sanitize_json_value(asdict(self))
+        if curve_mode in ("none", "downsampled"):
+            _cap_phase_hotspots(data, max_phase_hotspots)
+        return data
 
-    def to_json(self, *, indent: int = 2) -> str:
-        return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
+    def to_json(
+        self,
+        *,
+        indent: int | None = 2,
+        curve_mode: CurveMode = "full",
+        max_phase_hotspots: int = 10,
+        compact: bool = False,
+    ) -> str:
+        payload = self.to_dict(
+            curve_mode=curve_mode,
+            max_phase_hotspots=max_phase_hotspots,
+        )
+        if compact or indent is None:
+            return json.dumps(payload, separators=(",", ":"), allow_nan=False)
+        return json.dumps(payload, indent=indent, allow_nan=False)
 
     def summary_text(self) -> str:
         bands = " | ".join(f"{k}:{v:+.1f}dB" for k, v in self.band_deltas_db.items())

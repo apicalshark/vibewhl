@@ -54,27 +54,127 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
+class DeliveryPreset:
+    """Loudness and true-peak delivery target preset for streaming/broadcast/mastering."""
+
+    name: str
+    target_lufs: float
+    ceiling_dbtp: float
+    tolerance_lufs: float = 0.5
+    description: str = ""
+
+
+DELIVERY_PRESETS: dict[str, DeliveryPreset] = {
+    "spotify": DeliveryPreset(
+        name="spotify",
+        target_lufs=-14.0,
+        ceiling_dbtp=-1.0,
+        tolerance_lufs=0.5,
+        description="Spotify / streaming standard (-14 LUFS, -1.0 dBTP)",
+    ),
+    "apple_music": DeliveryPreset(
+        name="apple_music",
+        target_lufs=-16.0,
+        ceiling_dbtp=-1.0,
+        tolerance_lufs=0.5,
+        description="Apple Music Sound Check target (-16 LUFS, -1.0 dBTP)",
+    ),
+    "youtube": DeliveryPreset(
+        name="youtube",
+        target_lufs=-14.0,
+        ceiling_dbtp=-1.0,
+        tolerance_lufs=0.5,
+        description="YouTube loudness normalization target (-14 LUFS, -1.0 dBTP)",
+    ),
+    "club": DeliveryPreset(
+        name="club",
+        target_lufs=-9.0,
+        ceiling_dbtp=-0.5,
+        tolerance_lufs=0.5,
+        description="Club / DJ dancefloor master (-9 LUFS, -0.5 dBTP)",
+    ),
+    "ebu_r128": DeliveryPreset(
+        name="ebu_r128",
+        target_lufs=-23.0,
+        ceiling_dbtp=-1.0,
+        tolerance_lufs=0.5,
+        description="EBU R128 European broadcast standard (-23 LUFS, -1.0 dBTP)",
+    ),
+    "atsc_a85": DeliveryPreset(
+        name="atsc_a85",
+        target_lufs=-24.0,
+        ceiling_dbtp=-2.0,
+        tolerance_lufs=0.5,
+        description="ATSC A/85 North American broadcast standard (-24 LKFS, -2.0 dBTP)",
+    ),
+    "podcast_stereo": DeliveryPreset(
+        name="podcast_stereo",
+        target_lufs=-16.0,
+        ceiling_dbtp=-1.5,
+        tolerance_lufs=0.5,
+        description="Stereo podcast delivery (-16 LUFS, -1.5 dBTP)",
+    ),
+    "cd_master": DeliveryPreset(
+        name="cd_master",
+        target_lufs=-9.5,
+        ceiling_dbtp=-0.3,
+        tolerance_lufs=0.5,
+        description="Commercial CD master (-9.5 LUFS, -0.3 dBTP)",
+    ),
+}
+
+
+def resolve_delivery_preset(preset: str | DeliveryPreset) -> DeliveryPreset:
+    """Resolve a delivery preset name or :class:`DeliveryPreset` instance."""
+    if isinstance(preset, DeliveryPreset):
+        return preset
+    if not isinstance(preset, str):
+        raise TypeError(
+            f"delivery_preset must be a preset name or DeliveryPreset; got {type(preset).__name__}"
+        )
+    key = preset.strip().lower()
+    if key in DELIVERY_PRESETS:
+        return DELIVERY_PRESETS[key]
+    valid = ", ".join(sorted(DELIVERY_PRESETS))
+    raise ValueError(f"Unknown delivery_preset {preset!r}; expected one of: {valid}")
+
+
+@dataclass(frozen=True)
 class MasterLook:
     """LYNX-inspired 5-stage studio mastering preset (7-band EQ + 3-band MBC + tone/width)."""
 
     name: str
     low_110_db: Annotated[
-        float, Param(unit="dB", description="110 Hz low-shelf gain")
+        float,
+        Param(min=-12.0, max=12.0, unit="dB", description="110 Hz low-shelf gain"),
     ] = 0.0
     mud_300_db: Annotated[
-        float, Param(unit="dB", description="300 Hz mud-carve peaking gain")
+        float,
+        Param(
+            min=-12.0, max=12.0, unit="dB", description="300 Hz mud-carve peaking gain"
+        ),
     ] = 0.0
     mid_1200_db: Annotated[
-        float, Param(unit="dB", description="1.2 kHz midrange peaking gain")
+        float,
+        Param(
+            min=-12.0, max=12.0, unit="dB", description="1.2 kHz midrange peaking gain"
+        ),
     ] = 0.0
     deharsh_2800_db: Annotated[
-        float, Param(unit="dB", description="2.8 kHz ear-fatigue cut gain")
+        float,
+        Param(
+            min=-12.0, max=12.0, unit="dB", description="2.8 kHz ear-fatigue cut gain"
+        ),
     ] = -1.5
     pres_4000_db: Annotated[
-        float, Param(unit="dB", description="4 kHz presence peaking gain")
+        float,
+        Param(
+            min=-12.0, max=12.0, unit="dB", description="4 kHz presence peaking gain"
+        ),
     ] = 0.0
     air_10000_db: Annotated[
-        float, Param(unit="dB", description="10 kHz high-shelf air gain")
+        float,
+        Param(min=-12.0, max=12.0, unit="dB", description="10 kHz high-shelf air gain"),
     ] = 0.0
     mb_ratio_lo: Annotated[
         float,
@@ -232,7 +332,16 @@ MASTER_LOOKS: dict[str, MasterLook] = {
 def build_master_look_chain(
     look: str | MasterLook,
     *,
-    oversample: int = 4,
+    oversample: Annotated[
+        int,
+        Param(
+            min=1,
+            max=8,
+            choices=(1, 2, 4, 8),
+            unit="x",
+            description="Oversampling factor",
+        ),
+    ] = 4,
     linear_phase: bool = False,
 ) -> FXChain:
     """Convert any ``MasterLook`` preset into a standard, editable ``FXChain``."""
@@ -327,8 +436,16 @@ def build_master_look_chain(
 def build_master_chain(
     look: str | MasterLook | None = None,
     *,
-    target_lufs: float = -10.5,
-    ceiling_dbtp: float = -1.0,
+    target_lufs: Annotated[
+        float,
+        Param(
+            min=-40.0, max=0.0, unit="LUFS", description="Target integrated loudness"
+        ),
+    ] = -10.5,
+    ceiling_dbtp: Annotated[
+        float,
+        Param(min=-12.0, max=0.0, unit="dBTP", description="True-peak limiter ceiling"),
+    ] = -1.0,
     include_glue: bool = True,
     include_hyper_loud: bool | None = None,
     linear_phase: bool = False,
@@ -425,6 +542,7 @@ def _master_bus_with_true_peak(
     master_chain: FXChain | None = None,
     warn_on_tolerance_miss: bool = False,
     warning_stacklevel: int = 2,
+    lufs_measure_samples: int | None = None,
 ) -> tuple[AudioBuffer, float | None]:
     """Master `buf` and also return the final verified true peak in dBTP (or None for silence)."""
     from vibewhl.fx.chain import FXChain
@@ -483,6 +601,12 @@ def _master_bus_with_true_peak(
     meter = pyln.Meter(SAMPLE_RATE, filter_class="DeMan")
 
     def _lufs_of(candidate: AudioBuffer) -> float:
+        if (
+            lufs_measure_samples is not None
+            and 0 < lufs_measure_samples < candidate.num_samples
+        ):
+            body = AudioBuffer._from_trusted(candidate.data[:, :lufs_measure_samples])
+            return _measure_integrated_lufs(body, meter=meter)
         return _measure_integrated_lufs(candidate, meter=meter)
 
     initial_lufs = _lufs_of(work_buf)
@@ -913,6 +1037,7 @@ class MasterPipeline:
         timeline: Timeline | None = None,
         master_bus_fn: Callable[..., AudioBuffer] | None = None,
         warning_stacklevel: int = 3,
+        lufs_measure_samples: int | None = None,
     ) -> tuple[AudioBuffer, float | None]:
         """Run the full mastering pipeline and return ``(audio, verified_8x_true_peak)``."""
         from vibewhl.fx.chain import FXChain
@@ -948,6 +1073,7 @@ class MasterPipeline:
                 look=resolved_look,
                 master_chain=effective_master_chain,
                 warning_stacklevel=warning_stacklevel,
+                lufs_measure_samples=lufs_measure_samples,
             )
         elif effective_master_chain is not None:
             assert master_bus_fn is not None
@@ -1003,7 +1129,15 @@ class MasterPipeline:
                     post_peak = measure_true_peak_dbtp(
                         work, oversample=8, quality="VHQ"
                     )
-                    post_lufs = _measure_integrated_lufs(work)
+                    post_lufs_buf = (
+                        AudioBuffer._from_trusted(work.data[:, :lufs_measure_samples])
+                        if (
+                            lufs_measure_samples is not None
+                            and 0 < lufs_measure_samples < work.num_samples
+                        )
+                        else work
+                    )
+                    post_lufs = _measure_integrated_lufs(post_lufs_buf)
                     needs_relimit = post_peak > self.ceiling_dbtp or (
                         np.isfinite(post_lufs)
                         and abs(post_lufs - self.target_lufs) > self.tolerance_lufs
@@ -1019,6 +1153,7 @@ class MasterPipeline:
                                 look=None,
                                 master_chain=None,
                                 warning_stacklevel=warning_stacklevel,
+                                lufs_measure_samples=lufs_measure_samples,
                             )
                             work = work.pad_or_trim(total)
                             if tail_start < total:
@@ -1049,6 +1184,7 @@ class MasterPipeline:
         post_fx_curves: dict[int, dict[str, np.ndarray]] | None = None,
         timeline: Timeline | None = None,
         master_bus_fn: Callable[..., AudioBuffer] | None = None,
+        lufs_measure_samples: int | None = None,
     ) -> AudioBuffer:
         """Run the full mastering pipeline and return the mastered :class:`AudioBuffer`."""
         mastered, _ = self.process_with_true_peak(
@@ -1058,5 +1194,6 @@ class MasterPipeline:
             post_fx_curves=post_fx_curves,
             timeline=timeline,
             master_bus_fn=master_bus_fn,
+            lufs_measure_samples=lufs_measure_samples,
         )
         return mastered

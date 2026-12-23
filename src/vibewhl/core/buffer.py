@@ -1060,17 +1060,84 @@ class AudioBuffer:
         """Return a time-reversed copy of this AudioBuffer."""
         return AudioBuffer._from_trusted(self._data[:, ::-1].copy())
 
-    def normalize(self, target_dbfs: float = -1.0) -> AudioBuffer:
-        """Return a peak-normalized copy scaled to ``target_dbfs`` (silent buffers stay silent)."""
-        target = _validate_finite_float("target_dbfs", target_dbfs)
+    def normalize(
+        self,
+        target_dbfs: float = -1.0,
+        *,
+        mode: Literal["peak", "lufs", "rms", "true_peak"] = "peak",
+        target: float | None = None,
+        max_true_peak_dbtp: float | None = None,
+    ) -> AudioBuffer:
+        """Return a normalized copy scaled by ``mode`` (silent buffers stay silent).
+
+        Parameters
+        ----------
+        target_dbfs:
+            Backward-compatible target level (dBFS / LUFS / dBTP) used when
+            ``target`` is ``None``.
+        mode:
+            Normalization metric: ``"peak"`` (sample peak), ``"lufs"`` (ITU-R BS.1770
+            integrated LUFS), ``"rms"`` (stereo RMS dBFS), or ``"true_peak"`` (8x soxr
+            VHQ oversampled dBTP).
+        target:
+            Optional explicit target value overriding ``target_dbfs``.
+        max_true_peak_dbtp:
+            Optional 8x VHQ true-peak ceiling (dBTP); if the normalized result would
+            exceed this ceiling, gain is reduced proportionally.
+        """
+        eff_target = _validate_finite_float(
+            "target" if target is not None else "target_dbfs",
+            target if target is not None else target_dbfs,
+        )
+        valid_modes = ("peak", "lufs", "rms", "true_peak")
+        if mode not in valid_modes:
+            raise ValueError(
+                f"Invalid normalize mode {mode!r}; expected one of: {', '.join(valid_modes)}"
+            )
+        tp_cap = (
+            _validate_finite_float("max_true_peak_dbtp", max_true_peak_dbtp)
+            if max_true_peak_dbtp is not None
+            else None
+        )
         if self.num_samples == 0:
             return AudioBuffer._from_trusted(self._data.copy())
         peak = float(np.max(np.abs(self._data)))
         if peak <= 1e-12:
             return AudioBuffer._from_trusted(self._data.copy())
-        target_linear = float(10.0 ** (target / 20.0))
-        scale = target_linear / peak
+
+        from vibewhl.core._loudness import (
+            measure_integrated_lufs_array,
+            measure_true_peak_dbtp_array,
+        )
+
+        if mode == "peak":
+            scale = float(10.0 ** (eff_target / 20.0)) / peak
+        elif mode == "rms":
+            rms = float(np.sqrt(np.mean(self._data.astype(np.float64) ** 2)))
+            if rms <= 1e-12:
+                return AudioBuffer._from_trusted(self._data.copy())
+            scale = float(10.0 ** (eff_target / 20.0)) / rms
+        elif mode == "lufs":
+            cur_lufs = measure_integrated_lufs_array(self._data, self.sample_rate)
+            if not np.isfinite(cur_lufs):
+                return AudioBuffer._from_trusted(self._data.copy())
+            scale = float(10.0 ** ((eff_target - cur_lufs) / 20.0))
+        else:  # "true_peak"
+            cur_tp = measure_true_peak_dbtp_array(
+                self._data, self.sample_rate, oversample=8, quality="VHQ"
+            )
+            if not np.isfinite(cur_tp):
+                return AudioBuffer._from_trusted(self._data.copy())
+            scale = float(10.0 ** ((eff_target - cur_tp) / 20.0))
+
         out = (self._data.astype(np.float64) * scale).astype(np.float32)
+        if tp_cap is not None:
+            scaled_tp = measure_true_peak_dbtp_array(
+                out, self.sample_rate, oversample=8, quality="VHQ"
+            )
+            if np.isfinite(scaled_tp) and scaled_tp > tp_cap:
+                cap_scale = float(10.0 ** ((tp_cap - scaled_tp) / 20.0))
+                out = (out.astype(np.float64) * cap_scale).astype(np.float32)
         return AudioBuffer(out)
 
     def trim_silence(self, threshold_db: float = -60.0) -> AudioBuffer:

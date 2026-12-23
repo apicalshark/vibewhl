@@ -1,0 +1,134 @@
+"""Shared ITU-R BS.1770 integrated LUFS and 8x soxr VHQ true-peak helpers.
+
+Leaf module in Layer 1 (`vibewhl.core`) so both ``buffer.py`` and ``dsp.py`` can
+share the exact same loudness and true-peak measurement code without circular imports.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+import soxr
+
+from vibewhl.core._denormal import prepare_loudness_frames
+
+_DEFAULT_SAMPLE_RATE = 48000
+
+
+def _extract_stereo_array(buf_or_arr: Any) -> tuple[np.ndarray, int]:
+    """Return ``(data_2xN, sample_rate)`` from an ``AudioBuffer`` or raw ndarray."""
+    if hasattr(buf_or_arr, "data") and hasattr(buf_or_arr, "sample_rate"):
+        return np.asarray(buf_or_arr.data, dtype=np.float32), int(
+            buf_or_arr.sample_rate
+        )
+    arr = np.asarray(buf_or_arr, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = np.stack([arr, arr], axis=0)
+    return arr, _DEFAULT_SAMPLE_RATE
+
+
+def _to_frames_channels(data: np.ndarray) -> np.ndarray:
+    """Convert canonical ``(2, N)`` float32 array to ``(N, 2)`` C-contiguous float32."""
+    return np.ascontiguousarray(data.T, dtype=np.float32)
+
+
+def measure_integrated_lufs_array(
+    data: np.ndarray,
+    sample_rate: int = _DEFAULT_SAMPLE_RATE,
+    meter: Any | None = None,
+) -> float:
+    """Integrated LUFS (ITU-R BS.1770, DeMan) tolerant of short and sub-gate audio."""
+    if data.size == 0 or data.shape[-1] == 0:
+        return float("-inf")
+    peak = float(np.max(np.abs(data)))
+    if peak <= 1e-12:
+        return float("-inf")
+    if meter is None:
+        import pyloudnorm as pyln
+
+        meter = pyln.Meter(sample_rate, filter_class="DeMan")
+    frames = prepare_loudness_frames(_to_frames_channels(data))
+    val = float(meter.integrated_loudness(frames))
+    if np.isfinite(val):
+        return val
+    # Sub-gate but non-silent: measure a gained-up copy and subtract the gain.
+    scale = 0.5 / peak
+    scaled = (data.astype(np.float64) * scale).astype(np.float32)
+    s_frames = prepare_loudness_frames(_to_frames_channels(scaled))
+    val2 = float(meter.integrated_loudness(s_frames))
+    if not np.isfinite(val2):
+        return val2
+    return val2 - 20.0 * float(np.log10(scale))
+
+
+def measure_true_peak_dbtp_array(
+    data: np.ndarray,
+    sample_rate: int = _DEFAULT_SAMPLE_RATE,
+    *,
+    oversample: int = 8,
+    quality: str = "VHQ",
+) -> float:
+    """Compute reflection-padded oversampled true peak in dBTP using soxr."""
+    if data.size == 0 or data.shape[-1] == 0:
+        return -np.inf
+    raw = np.asarray(data, dtype=np.float32)
+    n = raw.shape[1]
+    pad = int(min(512, max(0, n - 1))) if oversample > 1 and n > 1 else 0
+    if oversample > 1:
+        if pad:
+            frames_ch = np.empty((n + 2 * pad, 2), dtype=np.float32)
+            frames_ch[pad : pad + n, 0] = raw[0]
+            frames_ch[pad : pad + n, 1] = raw[1]
+            frames_ch[:pad, 0] = raw[0, pad:0:-1]
+            frames_ch[:pad, 1] = raw[1, pad:0:-1]
+            frames_ch[pad + n :, 0] = (
+                raw[0, n - 2 : n - 2 - pad : -1]
+                if n - 2 - pad >= 0
+                else raw[0, n - 2 :: -1]
+            )
+            frames_ch[pad + n :, 1] = (
+                raw[1, n - 2 : n - 2 - pad : -1]
+                if n - 2 - pad >= 0
+                else raw[1, n - 2 :: -1]
+            )
+        else:
+            frames_ch = _to_frames_channels(raw)
+        os_audio = soxr.resample(
+            frames_ch,
+            sample_rate,
+            sample_rate * oversample,
+            quality=quality,
+        )
+        if pad:
+            os_audio = os_audio[pad * oversample : len(os_audio) - pad * oversample]
+    else:
+        os_audio = raw
+    peak = max(float(os_audio.max()), float(-os_audio.min()))
+    if peak <= 1e-12:
+        return -120.0
+    return float(20.0 * np.log10(peak))
+
+
+def _measure_integrated_lufs(candidate: Any, meter: Any | None = None) -> float:
+    """Integrated LUFS tolerant of short (<400 ms) and sub-gate (<-70 LUFS) audio."""
+    data, sr = _extract_stereo_array(candidate)
+    return measure_integrated_lufs_array(data, sample_rate=sr, meter=meter)
+
+
+def measure_true_peak_dbtp(
+    buf: Any, oversample: int = 8, quality: str = "VHQ"
+) -> float:
+    """Compute oversampled true peak in dBTP using high-quality soxr interpolation."""
+    data, sr = _extract_stereo_array(buf)
+    return measure_true_peak_dbtp_array(
+        data, sample_rate=sr, oversample=oversample, quality=quality
+    )
+
+
+__all__ = [
+    "_measure_integrated_lufs",
+    "measure_integrated_lufs_array",
+    "measure_true_peak_dbtp",
+    "measure_true_peak_dbtp_array",
+]

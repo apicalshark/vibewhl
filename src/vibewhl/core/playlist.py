@@ -453,12 +453,8 @@ class AudioClip(Clip):
             if p.is_file():
                 self.source = AudioBuffer.load_wav(p)
                 if self.source_bpm is None:
-                    try:
-                        _, _, parse_bpm_from_name = get_sample_library_handlers()
-                    except RuntimeError:
-                        parse_bpm_from_name = None
-                    if parse_bpm_from_name is not None:
-                        self.source_bpm = parse_bpm_from_name(p.stem)
+                    _, _, parse_bpm_from_name = get_sample_library_handlers()
+                    self.source_bpm = parse_bpm_from_name(p.stem)
             else:
                 load_sample, resolve_sample, _ = get_sample_library_handlers()
                 entry = resolve_sample(str(self.source))

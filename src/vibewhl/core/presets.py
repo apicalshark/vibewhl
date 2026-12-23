@@ -93,6 +93,10 @@ class FXStageSpec(BaseModel):
 
     @model_validator(mode="after")
     def _validate_stage_and_params(self) -> FXStageSpec:
+        if _FX_STAGE_VALIDATOR is None:
+            from vibewhl.core._hooks import _ensure_hooks_bootstrapped
+
+            _ensure_hooks_bootstrapped("fx")
         if _FX_STAGE_VALIDATOR is not None:
             _FX_STAGE_VALIDATOR(self)
         return self

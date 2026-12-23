@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from vibewhl.core.buffer import AudioBuffer
+from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 
 if TYPE_CHECKING:
     from vibewhl.fx._stage import FXStage
@@ -226,3 +226,114 @@ def modulate_stage_ola(
     denom = np.maximum(win_acc[ola_hop : ola_hop + n], 1e-6)
     result = out_pad[:, ola_hop : ola_hop + n] / denom[np.newaxis, :]
     return AudioBuffer(result.astype(np.float32))
+
+
+def _stream_process_file(
+    chain: Any,
+    input_path: Any,
+    output_path: Any,
+    *,
+    chunk_frames: int = SAMPLE_RATE,
+    tail_seconds: float = 0.0,
+    output_format: str | None = None,
+    quality: str | float | None = None,
+    bit_depth: int | str | None = None,
+    dither: Any = "auto",
+    dither_seed: int | None = 0,
+    clip_guard: Any = "warn",
+    allow_stateful_callables: bool = False,
+) -> Any:
+    """Stream an audio file through ``chain`` in bounded memory."""
+    from pathlib import Path
+
+    from vibewhl.core.stream import AudioStreamReader, AudioStreamWriter
+    from vibewhl.fx.validation import validate_non_negative
+
+    if (
+        isinstance(chunk_frames, bool)
+        or not isinstance(chunk_frames, int)
+        or chunk_frames <= 0
+    ):
+        raise ValueError(
+            f"chunk_frames must be a positive integer, got {chunk_frames!r}"
+        )
+    tail_sec = validate_non_negative("tail_seconds", tail_seconds)
+
+    chain.validate_streaming(allow_stateful_callables=allow_stateful_callables)
+    chain.reset()
+
+    out = Path(output_path)
+    first_chunk = True
+    with (
+        AudioStreamReader(input_path, target_sample_rate=SAMPLE_RATE) as reader,
+        AudioStreamWriter(
+            out,
+            sample_rate=SAMPLE_RATE,
+            format=output_format,
+            quality=quality,
+            bit_depth=bit_depth,
+            dither=dither,
+            dither_seed=dither_seed,
+            clip_guard=clip_guard,
+        ) as writer,
+    ):
+        for chunk in reader.iter_chunks(chunk_frames):
+            writer.write(
+                chain.process(
+                    chunk,
+                    reset=first_chunk,
+                    allow_stateful_callables=allow_stateful_callables,
+                )
+            )
+            first_chunk = False
+
+        remaining_tail = round(tail_sec * SAMPLE_RATE)
+        while remaining_tail > 0:
+            n = min(chunk_frames, remaining_tail)
+            writer.write(
+                chain.process(
+                    AudioBuffer.silence(n),
+                    reset=first_chunk,
+                    allow_stateful_callables=allow_stateful_callables,
+                )
+            )
+            first_chunk = False
+            remaining_tail -= n
+
+    return out
+
+
+def _pb_stage_tail(stage: FXStage, *, reset: bool) -> tuple[int, bool]:
+    """Return ``(tail_samples, apply_fade)`` for a Pedalboard Delay/Reverb stage."""
+    if not reset:
+        return 0, False
+    p_tail = bool(stage.params.get("preserve_tail", False))
+    t_sec = stage.params.get("tail_sec", None)
+    if not p_tail and t_sec is None:
+        return 0, False
+    from pedalboard import Delay as _PBDelay
+    from pedalboard import Reverb as _PBReverb
+
+    from vibewhl.fx.reverb import (
+        _MAX_AUTO_TAIL_SEC,
+        _estimate_delay_tail_sec,
+        _validate_tail_sec,
+    )
+
+    proc = stage.processor
+    if isinstance(proc, _PBDelay):
+        nat_sec = _estimate_delay_tail_sec(
+            float(getattr(proc, "delay_seconds", 0.25)),
+            float(getattr(proc, "feedback", 0.25)),
+        )
+    elif isinstance(proc, _PBReverb):
+        room = float(getattr(proc, "room_size", 0.5))
+        nat_sec = min(_MAX_AUTO_TAIL_SEC, 0.5 + 8.0 * max(0.0, room))
+    else:
+        return 0, False
+    val_sec = _validate_tail_sec(t_sec)
+    if val_sec is not None:
+        samps = round(val_sec * SAMPLE_RATE)
+        return samps, samps > 0
+    samps = round(nat_sec * SAMPLE_RATE)
+    return samps, samps > 0

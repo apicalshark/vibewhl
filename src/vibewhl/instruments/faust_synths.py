@@ -1769,6 +1769,27 @@ class Synth(ExpressiveInstrumentMixin):
         self.num_voices = int(num_voices)
         self.oversample = int(oversample)
 
+    def inspect(self) -> dict[str, Any]:
+        """Return read-only zero-compile structural metadata for Synth."""
+        from vibewhl.core.catalog import parse_faust_hsliders
+
+        slider_defaults = {
+            str(k): float(meta["default"])
+            for k, meta in parse_faust_hsliders(self.dsp_code).items()
+        }
+        effective_params = {
+            **slider_defaults,
+            **{str(k): float(v) for k, v in self.params.items()},
+        }
+        return {
+            "preset": str(self.preset),
+            "custom_dsp": self.preset not in SYNTH_PRESETS
+            or self.dsp_code != SYNTH_PRESETS.get(self.preset),
+            "num_voices": int(self.num_voices),
+            "oversample": int(self.oversample),
+            "params": effective_params,
+        }
+
     @classmethod
     def default_parameter_specs(
         cls, preset: str = "supersaw"

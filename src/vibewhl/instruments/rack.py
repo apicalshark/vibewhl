@@ -31,9 +31,7 @@ import numpy as np
 
 from vibewhl.core.buffer import AudioBuffer
 from vibewhl.core.midi_fx import MidiFXChain
-from vibewhl.core.modulation import MacroRoute
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
-from vibewhl.fx.chain import FXChain
 from vibewhl.instruments.protocol import (
     ExpressiveInstrumentMixin,
     InstrumentProtocol,
@@ -41,7 +39,9 @@ from vibewhl.instruments.protocol import (
 )
 
 if TYPE_CHECKING:
+    from vibewhl.core.modulation import MacroRoute
     from vibewhl.core.presets import Preset
+    from vibewhl.fx.chain import FXChain
 
 MACRO_NAMES: tuple[str, ...] = tuple(f"macro_{i}" for i in range(1, 9))
 _MACRO_NAME_SET: frozenset[str] = frozenset(MACRO_NAMES)
@@ -246,6 +246,8 @@ class MacroBinding:
             else (max_value if max_value is not None else 1.0)
         )
         # Validate range & curve through MacroRoute so math/invariants stay unified.
+        from vibewhl.core.modulation import MacroRoute
+
         route = MacroRoute(
             target=target_str,
             min_value=float(lo),
@@ -270,6 +272,8 @@ class MacroBinding:
 
     def to_macro_route(self) -> MacroRoute:
         """Return an equivalent :class:`MacroRoute` carrying range, curve, and enabled state."""
+        from vibewhl.core.modulation import MacroRoute
+
         return MacroRoute(
             target=self.target,
             min_value=self.min_value,
@@ -352,10 +356,13 @@ class RackLayer:
             raise TypeError(
                 f"RackLayer.midi_fx must be a MidiFXChain or None, got {type(self.midi_fx).__name__}"
             )
-        if self.fx is not None and not isinstance(self.fx, FXChain):
-            raise TypeError(
-                f"RackLayer.fx must be an FXChain or None, got {type(self.fx).__name__}"
-            )
+        if self.fx is not None:
+            from vibewhl.fx.chain import FXChain
+
+            if not isinstance(self.fx, FXChain):
+                raise TypeError(
+                    f"RackLayer.fx must be an FXChain or None, got {type(self.fx).__name__}"
+                )
         self.gain_db = float(self.gain_db)
         if not math.isfinite(self.gain_db):
             raise ValueError(f"RackLayer.gain_db must be finite, got {self.gain_db}")
@@ -439,10 +446,13 @@ class InstrumentRack(ExpressiveInstrumentMixin):
         chain_selector: float = 0.0,
     ) -> None:
         self.name: str = str(name).strip() or "instrument_rack"
-        if fx is not None and not isinstance(fx, FXChain):
-            raise TypeError(
-                f"InstrumentRack.fx must be an FXChain or None, got {type(fx).__name__}"
-            )
+        if fx is not None:
+            from vibewhl.fx.chain import FXChain
+
+            if not isinstance(fx, FXChain):
+                raise TypeError(
+                    f"InstrumentRack.fx must be an FXChain or None, got {type(fx).__name__}"
+                )
         self.fx: FXChain | None = fx
         self.layers: list[RackLayer] = []
         self.macros: dict[str, float] = {m: 0.0 for m in MACRO_NAMES}
@@ -459,6 +469,54 @@ class InstrumentRack(ExpressiveInstrumentMixin):
         if macro_bindings:
             for binding in macro_bindings:
                 self.add_macro_binding(binding)
+
+    def inspect(self, _seen: set[int] | None = None) -> dict[str, Any]:
+        """Return read-only structural metadata for InstrumentRack with cycle protection."""
+        seen = set() if _seen is None else set(_seen)
+        if id(self) in seen:
+            return {"name": self.name, "cycle": True}
+        seen.add(id(self))
+        layers_info: list[dict[str, Any]] = []
+        for idx, layer in enumerate(self.layers):
+            inst = layer.instrument
+            inst_info: dict[str, Any] = {"class": type(inst).__name__}
+            if isinstance(inst, InstrumentRack):
+                inst_info.update(inst.inspect(_seen=seen))
+            elif hasattr(inst, "inspect") and callable(inst.inspect):
+                extra = inst.inspect()
+                if isinstance(extra, Mapping):
+                    inst_info.update(extra)
+            layers_info.append(
+                {
+                    "index": idx,
+                    "name": layer.name,
+                    "instrument": inst_info,
+                    "gain_db": float(layer.gain_db),
+                    "pan": float(layer.pan),
+                    "mute": bool(layer.mute),
+                    "solo": bool(layer.solo),
+                    "key_range": [int(layer.key_range[0]), int(layer.key_range[1])],
+                    "velocity_range": [
+                        int(layer.velocity_range[0]),
+                        int(layer.velocity_range[1]),
+                    ],
+                    "selector_range": [
+                        int(layer.selector_range[0]),
+                        int(layer.selector_range[1]),
+                    ],
+                    "has_fx": layer.fx is not None,
+                    "has_midi_fx": layer.midi_fx is not None,
+                }
+            )
+        return {
+            "name": self.name,
+            "layer_count": len(self.layers),
+            "layers": layers_info,
+            "macros": {k: float(v) for k, v in self.macros.items()},
+            "chain_selector": float(self.chain_selector),
+            "macro_binding_count": len(self.macro_bindings),
+            "has_fx": self.fx is not None,
+        }
 
     # ------------------------------------------------------------------ Layer management
 

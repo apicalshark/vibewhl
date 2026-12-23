@@ -72,6 +72,7 @@ class _SessionMixinHost:
     _canonical_owner_prefix: Any
     _collect_fx_targets: Any
     _collect_modulation_entries: Any
+    _commit_bounced_track_in_place: Any
     _ensure_frozen_tracks_fresh: Any
     _fx_curves_for: Any
     _fx_stage_details: Any
@@ -90,6 +91,7 @@ class _SessionMixinHost:
     _rebase_tempo_points: Any
     _render_mix_graph: Any
     _render_order: Any
+    _render_track_for_freeze: Any
     _resolve_active_mix_nodes: Any
     _resolve_export_plan: Any
     _resolve_master_options: Any

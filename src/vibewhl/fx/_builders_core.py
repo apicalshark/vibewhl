@@ -424,13 +424,27 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
             float,
             Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet delay mix"),
         ] = 0.15,
+        *,
+        preserve_tail: bool = False,
+        tail_sec: Annotated[
+            float | None,
+            Param(
+                min=0.0,
+                max=30.0,
+                unit="s",
+                description="Optional explicit tail duration",
+            ),
+        ] = None,
     ) -> FXChain:
         """Apply a Pedalboard stereo feedback delay line."""
+        from vibewhl.fx.reverb import _validate_tail_sec
+
         delay_seconds = validate_time(
             "delay_seconds", delay_seconds, allow_zero=True, unit="s"
         )
         feedback = validate_range("feedback", feedback, min_value=0.0, max_value=1.0)
         mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
+        _validate_tail_sec(tail_sec)
         return self.add_processor(
             Delay(delay_seconds=delay_seconds, feedback=feedback, mix=mix)
         )
@@ -474,8 +488,21 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
             float | None,
             Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet reverb mix"),
         ] = None,
+        preserve_tail: bool = False,
+        tail_sec: Annotated[
+            float | None,
+            Param(
+                min=0.0,
+                max=30.0,
+                unit="s",
+                description="Optional explicit tail duration",
+            ),
+        ] = None,
     ) -> FXChain:
         """Apply a Pedalboard algorithmic Freeverb stereo reverb."""
+        from vibewhl.fx.reverb import _validate_tail_sec
+
+        _validate_tail_sec(tail_sec)
         room_size = validate_range("room_size", room_size, min_value=0.0, max_value=1.0)
         damping = validate_range("damping", damping, min_value=0.0, max_value=1.0)
         width = validate_range("width", width, min_value=0.0, max_value=1.0)
@@ -742,11 +769,7 @@ class _FXBuilders0Mixin(_FXChainMixinHost):
                 "pre_delay_ms", pre_delay_ms, allow_zero=True, unit="ms"
             )
         if tail_sec is not None:
-            val = float(tail_sec)
-            if not np.isfinite(val) or val < 0.0:
-                raise ValueError(
-                    f"tail_sec must be a non-negative finite duration in seconds; got {tail_sec}"
-                )
+            tail_sec = validate_time("tail_sec", tail_sec, allow_zero=True, unit="s")
         validate_convolution_reverb_params(
             preset=preset,
             rt60_sec=rt60_sec,

@@ -1155,6 +1155,38 @@ class DrumKit(ExpressiveInstrumentMixin):
             for midi_note, source in pads.items():
                 self.set_pad(midi_note, source)
 
+    def inspect(self) -> dict[str, Any]:
+        """Return read-only structural metadata for DrumKit without materializing lazy pads."""
+        pads_info: dict[str, dict[str, Any]] = {}
+        for note_id in sorted(set(self._pad_configs) | set(self._lazy_default_pads)):
+            if note_id in self._pad_configs:
+                cfg = self._pad_configs[note_id]
+                pads_info[str(note_id)] = {
+                    "materialized": True,
+                    "gain_db": float(getattr(cfg, "gain_db", 0.0)),
+                    "pan": float(getattr(cfg, "pan", 0.0)),
+                    "tune_semitones": float(getattr(cfg, "tune_semitones", 0.0)),
+                    "has_fx": getattr(cfg, "fx", None) is not None,
+                    "velocity_layers": len(getattr(cfg, "velocity_layers", ()) or ()),
+                    "round_robin_count": len(getattr(cfg, "round_robin", ()) or ()),
+                }
+            else:
+                pads_info[str(note_id)] = {
+                    "materialized": False,
+                    "default_source": str(self._lazy_default_pads[note_id]),
+                }
+        return {
+            "pad_count": len(pads_info),
+            "materialized_pad_count": len(self._pad_configs),
+            "lazy_pad_count": len(self._lazy_default_pads),
+            "choke_fade_ms": float(self.choke_fade_ms),
+            "choke_groups": {
+                str(k): [int(t) for t in v]
+                for k, v in sorted(self.choke_groups.items())
+            },
+            "pads": pads_info,
+        }
+
     def _get_pad_config(self, note_id: int) -> DrumPad | None:
         cfg = self._pad_configs.get(note_id)
         if cfg is None and note_id in self._lazy_default_pads:

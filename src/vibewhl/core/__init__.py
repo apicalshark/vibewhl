@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import warnings
 from typing import TYPE_CHECKING, Any
 
 from vibewhl.core._hooks import (
@@ -22,7 +23,7 @@ from vibewhl.core._hooks import (
 def _lazy_stream_read_all(
     path: Any,
     *,
-    target_sample_rate: int = 44100,
+    target_sample_rate: int = 48000,
     allow_ffmpeg: bool = False,
 ) -> Any:
     from vibewhl.core.stream import AudioStreamReader
@@ -69,21 +70,6 @@ _register_audio_to_midi_handler(_lazy_audio_to_midi)
 _register_midi_fx_factory(_lazy_midi_fx_factory)
 
 if TYPE_CHECKING:
-    from vibewhl.assembly.dawproject import (
-        export_dawproject,
-        import_dawproject,
-    )
-    from vibewhl.assembly.session import (
-        Bus,
-        ModulationRoute,
-        PreviewResult,
-        RenderBundle,
-        SendRoute,
-        Session,
-        SidechainRoute,
-        Track,
-        VCAGroup,
-    )
     from vibewhl.core.analysis import (
         ISO_THIRD_OCTAVE_CENTERS_HZ,
         AudioAnalysisReport,
@@ -117,10 +103,6 @@ if TYPE_CHECKING:
     )
     from vibewhl.core.catalog import (
         Param,
-        effect_catalog,
-        export_catalog,
-        instrument_catalog,
-        midi_fx_catalog,
         parse_faust_hsliders,
     )
     from vibewhl.core.dither import (
@@ -204,6 +186,11 @@ if TYPE_CHECKING:
     )
     from vibewhl.core.params import ParameterSpec
     from vibewhl.core.pattern import Pattern
+    from vibewhl.core.playback import (
+        PlaybackResult,
+        detect_playback_backends,
+        play_audio,
+    )
     from vibewhl.core.playlist import (
         AudioClip,
         AutomationClip,
@@ -232,10 +219,6 @@ if TYPE_CHECKING:
         preset_from_midi_fx_chain,
         preset_from_pattern,
         save_preset,
-    )
-    from vibewhl.core.registry import (
-        InstrumentRegistry,
-        get_instrument_registry,
     )
     from vibewhl.core.reverse_engineer import (
         ProcessorNode,
@@ -326,7 +309,6 @@ _LAZY_IMPORTS: dict[str, str] = {
     "AutomationClip": "vibewhl.core.playlist",
     "AutomationLane": "vibewhl.core.automation",
     "AutomationPoint": "vibewhl.core.automation",
-    "Bus": "vibewhl.core.session",
     "CCEvent": "vibewhl.core.timeline",
     "CCSpec": "vibewhl.core.presets",
     "ChordBlock": "vibewhl.core.playlist",
@@ -341,7 +323,6 @@ _LAZY_IMPORTS: dict[str, str] = {
     "FXStageSpec": "vibewhl.core.presets",
     "FreezeMode": "vibewhl.core.freeze",
     "ISO_THIRD_OCTAVE_CENTERS_HZ": "vibewhl.core.analysis",
-    "InstrumentRegistry": "vibewhl.core.registry",
     "InterchangeIssue": "vibewhl.core.interchange",
     "InterchangeReport": "vibewhl.core.interchange",
     "JointStereoSMSModel": "vibewhl.core.sms_synth",
@@ -359,7 +340,6 @@ _LAZY_IMPORTS: dict[str, str] = {
     "MidiFXChain": "vibewhl.core.midi_fx",
     "MidiFXStage": "vibewhl.core.midi_fx",
     "ModulationGraph": "vibewhl.core.modulation",
-    "ModulationRoute": "vibewhl.core.session",
     "ModulatorRoute": "vibewhl.core.modulation",
     "MultiResSMSModel": "vibewhl.core.sms_synth",
     "MusicalAnalysisReport": "vibewhl.core.musical_analysis",
@@ -374,14 +354,13 @@ _LAZY_IMPORTS: dict[str, str] = {
     "PhaseHotspot": "vibewhl.core.analysis",
     "PitchBendEvent": "vibewhl.core.timeline",
     "PitchBendSpec": "vibewhl.core.presets",
+    "PlaybackResult": "vibewhl.core.playback",
     "Playlist": "vibewhl.core.playlist",
     "PolymeterOverlay": "vibewhl.core.meter",
     "Preset": "vibewhl.core.presets",
-    "PreviewResult": "vibewhl.core.session",
     "ProcessorNode": "vibewhl.core.reverse_engineer",
     "ProgramChangeEvent": "vibewhl.core.midi_io",
     "ReferenceComparison": "vibewhl.core.analysis",
-    "RenderBundle": "vibewhl.core.session",
     "ReportDiff": "vibewhl.core.analysis",
     "ReverseEngineerResult": "vibewhl.core.reverse_engineer",
     "RoleSpec": "vibewhl.core.workflow",
@@ -393,19 +372,14 @@ _LAZY_IMPORTS: dict[str, str] = {
     "Section": "vibewhl.core.playlist",
     "SectionLane": "vibewhl.core.playlist",
     "SectionsLane": "vibewhl.core.playlist",
-    "SendRoute": "vibewhl.core.session",
-    "Session": "vibewhl.core.session",
-    "SidechainRoute": "vibewhl.core.session",
     "StemDiagnostics": "vibewhl.core.analysis",
     "StemMaskingEntry": "vibewhl.core.analysis",
     "StepModulator": "vibewhl.core.modulation",
     "TempoResult": "vibewhl.core.musical_analysis",
     "Timeline": "vibewhl.core.timeline",
-    "Track": "vibewhl.core.session",
     "TrackFreezeState": "vibewhl.core.freeze",
     "VALID_DENOMINATORS": "vibewhl.core.meter",
     "VALID_WARP_MODES": "vibewhl.core.warp",
-    "VCAGroup": "vibewhl.core.session",
     "ValidationIssue": "vibewhl.core.validation",
     "ValidationReport": "vibewhl.core.validation",
     "WarpMarker": "vibewhl.core.warp",
@@ -433,14 +407,12 @@ _LAZY_IMPORTS: dict[str, str] = {
     "default_accent_grouping": "vibewhl.core.meter",
     "detect_key": "vibewhl.core.musical_analysis",
     "detect_onsets": "vibewhl.core.musical_analysis",
+    "detect_playback_backends": "vibewhl.core.playback",
     "detect_tempo": "vibewhl.core.musical_analysis",
-    "effect_catalog": "vibewhl.core.catalog",
     "estimate_pitch_key_tempo": "vibewhl.core.analysis",
     "evaluate_modulation_graph": "vibewhl.core.modulation",
     "evaluate_modulator": "vibewhl.core.modulation",
     "export_abc": "vibewhl.core.score_io",
-    "export_catalog": "vibewhl.core.catalog",
-    "export_dawproject": "vibewhl.core.dawproject",
     "export_midi": "vibewhl.core.midi_io",
     "export_musicxml": "vibewhl.core.score_io",
     "export_score": "vibewhl.core.score_io",
@@ -450,16 +422,12 @@ _LAZY_IMPORTS: dict[str, str] = {
     "flush_subnormals": "vibewhl.core.dsp",
     "format_abc": "vibewhl.core.score_io",
     "format_musicxml": "vibewhl.core.score_io",
-    "get_instrument_registry": "vibewhl.core.registry",
     "humanize_notes": "vibewhl.core.workflow",
     "import_abc": "vibewhl.core.score_io",
-    "import_dawproject": "vibewhl.core.dawproject",
     "import_midi": "vibewhl.core.midi_io",
     "import_musicxml": "vibewhl.core.score_io",
     "import_score": "vibewhl.core.score_io",
-    "instrument_catalog": "vibewhl.core.catalog",
     "load_preset": "vibewhl.core.presets",
-    "midi_fx_catalog": "vibewhl.core.catalog",
     "mrstft_mel_loss": "vibewhl.core.reverse_engineer",
     "note_value_to_beats": "vibewhl.core.modulation",
     "notes_from_preset": "vibewhl.core.presets",
@@ -469,6 +437,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "parse_musicxml": "vibewhl.core.score_io",
     "pattern_from_preset": "vibewhl.core.presets",
     "pitch_shift_buffer": "vibewhl.core.warp",
+    "play_audio": "vibewhl.core.playback",
     "prepare_loudness_frames": "vibewhl.core.dsp",
     "preset_for_role": "vibewhl.core.workflow",
     "preset_from_instrument": "vibewhl.core.presets",
@@ -514,7 +483,6 @@ __all__ = [
     "AutomationClip",
     "AutomationLane",
     "AutomationPoint",
-    "Bus",
     "CCEvent",
     "CCSpec",
     "ChordBlock",
@@ -529,7 +497,6 @@ __all__ = [
     "ExpressionModulator",
     "FXStageSpec",
     "FreezeMode",
-    "InstrumentRegistry",
     "InterchangeIssue",
     "InterchangeReport",
     "JointStereoSMSModel",
@@ -547,7 +514,6 @@ __all__ = [
     "MidiFXChain",
     "MidiFXStage",
     "ModulationGraph",
-    "ModulationRoute",
     "ModulatorRoute",
     "MultiResSMSModel",
     "MusicalAnalysisReport",
@@ -563,14 +529,13 @@ __all__ = [
     "PhaseHotspot",
     "PitchBendEvent",
     "PitchBendSpec",
+    "PlaybackResult",
     "Playlist",
     "PolymeterOverlay",
     "Preset",
-    "PreviewResult",
     "ProcessorNode",
     "ProgramChangeEvent",
     "ReferenceComparison",
-    "RenderBundle",
     "ReportDiff",
     "ReverseEngineerResult",
     "RoleSpec",
@@ -580,17 +545,12 @@ __all__ = [
     "Section",
     "SectionLane",
     "SectionsLane",
-    "SendRoute",
-    "Session",
-    "SidechainRoute",
     "StemDiagnostics",
     "StemMaskingEntry",
     "StepModulator",
     "TempoResult",
     "Timeline",
-    "Track",
     "TrackFreezeState",
-    "VCAGroup",
     "ValidationIssue",
     "ValidationReport",
     "VelocityModulator",
@@ -619,14 +579,12 @@ __all__ = [
     "default_accent_grouping",
     "detect_key",
     "detect_onsets",
+    "detect_playback_backends",
     "detect_tempo",
-    "effect_catalog",
     "estimate_pitch_key_tempo",
     "evaluate_modulation_graph",
     "evaluate_modulator",
     "export_abc",
-    "export_catalog",
-    "export_dawproject",
     "export_midi",
     "export_musicxml",
     "export_score",
@@ -636,16 +594,12 @@ __all__ = [
     "flush_subnormals",
     "format_abc",
     "format_musicxml",
-    "get_instrument_registry",
     "humanize_notes",
     "import_abc",
-    "import_dawproject",
     "import_midi",
     "import_musicxml",
     "import_score",
-    "instrument_catalog",
     "load_preset",
-    "midi_fx_catalog",
     "mrstft_mel_loss",
     "note_value_to_beats",
     "notes_from_preset",
@@ -655,6 +609,7 @@ __all__ = [
     "parse_musicxml",
     "pattern_from_preset",
     "pitch_shift_buffer",
+    "play_audio",
     "prepare_loudness_frames",
     "preset_for_role",
     "preset_from_instrument",
@@ -682,14 +637,46 @@ __all__ = [
 ]
 
 
+_DEPRECATED_EXPORTS: dict[str, str] = {
+    "Bus": "vibewhl.assembly",
+    "InstrumentRegistry": "vibewhl.assembly",
+    "ModulationRoute": "vibewhl.assembly",
+    "PreviewResult": "vibewhl.assembly",
+    "RenderBundle": "vibewhl.assembly",
+    "SendRoute": "vibewhl.assembly",
+    "Session": "vibewhl.assembly",
+    "SidechainRoute": "vibewhl.assembly",
+    "Track": "vibewhl.assembly",
+    "VCAGroup": "vibewhl.assembly",
+    "effect_catalog": "vibewhl.assembly",
+    "export_catalog": "vibewhl.assembly",
+    "export_dawproject": "vibewhl.assembly",
+    "get_instrument_registry": "vibewhl.assembly",
+    "import_dawproject": "vibewhl.assembly",
+    "instrument_catalog": "vibewhl.assembly",
+    "midi_fx_catalog": "vibewhl.assembly",
+}
+
+
 def __getattr__(name: str) -> Any:
     module_name = _LAZY_IMPORTS.get(name)
-    if module_name is None:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    module = importlib.import_module(module_name)
-    value = getattr(module, name)
-    globals()[name] = value
-    return value
+    if module_name is not None:
+        module = importlib.import_module(module_name)
+        value = getattr(module, name)
+        globals()[name] = value
+        return value
+    target_facade = _DEPRECATED_EXPORTS.get(name)
+    if target_facade is not None:
+        warnings.warn(
+            f"Importing {name!r} from 'vibewhl.core' is deprecated and will be "
+            f"removed in v0.4.0; import it from '{target_facade}' instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        module = importlib.import_module(target_facade)
+        value = getattr(module, name)
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:

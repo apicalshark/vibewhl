@@ -446,6 +446,40 @@ class WavetableSynth(ExpressiveInstrumentMixin):
             else None
         )
 
+    def inspect(self) -> dict[str, Any]:
+        """Return read-only structural metadata for WavetableSynth."""
+        return {
+            "wavetable": (
+                str(self.wavetable)
+                if isinstance(self.wavetable, (str, Path))
+                else type(self.wavetable).__name__
+            ),
+            "wavetable_b": (
+                str(self.wavetable_b)
+                if isinstance(self.wavetable_b, (str, Path))
+                else (
+                    type(self.wavetable_b).__name__
+                    if self.wavetable_b is not None
+                    else None
+                )
+            ),
+            "morph": float(self.morph),
+            "unison_detune_cents": float(self.unison_detune_cents),
+            "cutoff_hz": float(self.cutoff_hz),
+            "resonance": float(self.resonance),
+            "env_amount": float(self.env_amount),
+            "attack_s": float(self.attack_s),
+            "decay_s": float(self.decay_s),
+            "sustain": float(self.sustain),
+            "release_s": float(self.release_s),
+            "flt_attack_s": float(self.flt_attack_s),
+            "flt_decay_s": float(self.flt_decay_s),
+            "flt_sustain": float(self.flt_sustain),
+            "flt_release_s": float(self.flt_release_s),
+            "has_morph_mod": self.morph_mod is not None,
+            "has_cutoff_mod": self.cutoff_mod is not None,
+        }
+
     @classmethod
     def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
         return {

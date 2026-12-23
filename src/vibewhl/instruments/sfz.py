@@ -976,6 +976,22 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         self._sample_sr_cache = {}
         self._pitched_cache = {}
 
+    def inspect(self) -> dict[str, Any]:
+        """Return read-only structural metadata for SFZInstrument."""
+        return {
+            "sfz_path": str(self.sfz_path),
+            "root_dir": str(self.root_dir),
+            "region_count": len(self.regions),
+            "gain": float(self.gain),
+            "tail_seconds": float(self.tail_seconds),
+            "active_keyswitch": self.active_keyswitch,
+            "release_override": self.release_override,
+            "enable_release_triggers": bool(self.enable_release_triggers),
+            "cutoff_hz": self.cutoff_hz,
+            "resonance_db": float(self.resonance_db),
+            "seed": int(self.seed),
+        }
+
     @classmethod
     def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
         return {

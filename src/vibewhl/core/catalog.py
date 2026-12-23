@@ -86,6 +86,8 @@ def _extract_literal_choices(tp: Any) -> list[Any] | None:
         return _extract_literal_choices(get_args(tp)[0])
     if origin is Literal:
         return list(get_args(tp))
+    if isinstance(tp, type) and issubclass(tp, Enum):
+        return [member.value for member in tp]
     if origin in (Union, types.UnionType):
         found: list[Any] = []
         for arg in get_args(tp):

@@ -32,7 +32,8 @@ Read `GLOSSARY.md`, `SPEC.md`, and `reference/README.md` before designing or mod
      - `vibewhl.fx` (`FXChain`, `master_bus`, `MASTER_LOOKS`, `get_track_chain`, restoration processors)
      - `vibewhl.theory` (`Key`, `Chord`, `MeterMap`, `TuningSystem`, `GrooveTemplate`, `apply_groove`)
 9. **CLI Execution & Offline Dry-Runs:**
-   - Render song scripts with `vibewhl render <script>`, compare/serialize loudness reports with `vibewhl analyze --compare` and `--curve-mode`, and preview asset downloads offline with `--dry-run` on `vibewhl fetch-assets` and `vibewhl fetch-genre`.
+   - Render song scripts with `vibewhl render <script>` (supporting `--delivery-preset`, `--section`, `--bypass-mastering`, `--master-look`, `--target-lufs`, `--ceiling-dbtp`, `--bus-stems`, `--report`, `--stem-diagnostics`, `--quiet`, and global `--compact` JSON), compare/serialize loudness reports with `vibewhl analyze --compare` and `--curve-mode`, and preview asset downloads offline with `--dry-run` on `vibewhl fetch-assets` and `vibewhl fetch-genre`.
+   - Core & Studio Subsystems: **Track Freeze** & bounce-in-place (`Session.freeze_track`, `Session.freeze_tracks`, `Session.bounce_in_place`), **Streaming I/O** (`AudioStreamReader`, `AudioStreamWriter`), **Elastic Warp** (`AudioClip` beat warp markers, `time_stretch_buffer`, `pitch_shift_buffer`), **Restoration FX** (`spectral_denoise`, `de_hum`, `de_click`, `de_reverb`, `de_plosive` across 87 `FX_STAGE_REGISTRY` stages), **Score Interchange** (`export_musicxml`/`import_musicxml`, `export_abc`/`import_abc`, `export_dawproject`/`import_dawproject`), **Local Playback** (`play_audio`, `detect_playback_backends`), and **Delivery Presets** (`DELIVERY_PRESETS`, `MixVariant`).
 
 ## Disk Hygiene (No Littering)
 

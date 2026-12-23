@@ -38,7 +38,7 @@ _UsageError = _click_exceptions.UsageError
 if TYPE_CHECKING:
     from vibewhl.core.buffer import AudioBuffer
 
-from vibewhl.assembly.catalog import CATALOG_EFFECT_KINDS
+from vibewhl.assembly.catalog import CATALOG_EFFECT_KINDS, get_catalog_registry
 from vibewhl.assets import (
     DEFAULT_SOUNDFONT,
     STUDIO_STARTER_PACK,
@@ -153,6 +153,7 @@ class CLIScriptError(Exception):
 class _CLIState:
     json_out: bool = False
     debug: bool = False
+    compact: bool = False
 
 
 _CAUGHT_CLI_EXCEPTIONS: tuple[type[BaseException], ...] = (
@@ -602,6 +603,7 @@ class VibewhlGroup(TyperGroup):
         **extra: Any,
     ) -> Any:
         prev_json_requested = self._json_requested
+        prev_compact = _COMPACT_JSON
         json_requested = _args_request_json(args)
         self._json_requested = json_requested
         try:
@@ -623,6 +625,7 @@ class VibewhlGroup(TyperGroup):
             return int(exit_code)
         finally:
             self._json_requested = prev_json_requested
+            _set_compact_json(prev_compact)
 
     def make_context(
         self,
@@ -678,16 +681,20 @@ app = typer.Typer(
 )
 
 _CATALOG_EFFECT_KINDS = CATALOG_EFFECT_KINDS
-_CATALOG_VALID_KINDS = (
-    "all",
-    "instrument",
-    "instruments",
-    "effect",
-    "effects",
-    "midi_fx",
-    "export",
-    *_CATALOG_EFFECT_KINDS,
-)
+_CATALOG_VALID_KINDS = get_catalog_registry().valid_kinds()
+
+_COMPACT_JSON: bool = False
+
+
+def _set_compact_json(enabled: bool) -> None:
+    global _COMPACT_JSON
+    _COMPACT_JSON = bool(enabled)
+
+
+def _is_compact(ctx: typer.Context | None = None) -> bool:
+    if ctx is not None and isinstance(ctx.obj, _CLIState):
+        return bool(ctx.obj.compact or _COMPACT_JSON)
+    return _COMPACT_JSON
 
 
 def _json_default(obj: Any) -> Any:
@@ -698,8 +705,12 @@ def _json_default(obj: Any) -> Any:
     raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 
-def _emit_json(payload: Any) -> None:
-    typer.echo(json.dumps(payload, indent=2, default=_json_default))
+def _emit_json(payload: Any, *, compact: bool | None = None) -> None:
+    use_compact = _COMPACT_JSON if compact is None else compact
+    if use_compact:
+        typer.echo(json.dumps(payload, separators=(",", ":"), default=_json_default))
+    else:
+        typer.echo(json.dumps(payload, indent=2, default=_json_default))
 
 
 def _format_param(param: dict[str, Any]) -> str:
@@ -885,9 +896,17 @@ def main(
             help="Show full Python tracebacks on errors.",
         ),
     ] = False,
+    compact: Annotated[
+        bool,
+        typer.Option(
+            "--compact",
+            help="Emit single-line compact JSON without indentation.",
+        ),
+    ] = False,
 ) -> None:
     """Headless pure-Python agentic DAW and procedural SFX engine."""
-    ctx.obj = _CLIState(json_out=json_out, debug=debug)
+    _set_compact_json(compact)
+    ctx.obj = _CLIState(json_out=json_out, debug=debug, compact=compact)
 
 
 @dataclass(frozen=True)
@@ -1287,6 +1306,79 @@ def _discover_session_from_namespace(ns: Mapping[str, Any]) -> Any | None:
     return next((v for v in ns.values() if isinstance(v, Session)), None)
 
 
+class _CLIRenderProgressReporter:
+    """Streams RenderProgressEvent updates to stderr when neither --quiet nor --json is set."""
+
+    def __init__(self, stream: Any = None) -> None:
+        self._stream = stream if stream is not None else sys.stderr
+
+    def __call__(self, event: Any) -> None:
+        stage = getattr(event, "stage", "render")
+        completed = getattr(event, "completed", 0)
+        total = getattr(event, "total", 0)
+        message = getattr(event, "message", "")
+        detail = getattr(event, "detail", None)
+        suffix = f" ({detail})" if detail else ""
+        if total > 0:
+            self._stream.write(f"[{completed}/{total} {stage}] {message}{suffix}\n")
+        else:
+            self._stream.write(f"[{stage}] {message}{suffix}\n")
+        self._stream.flush()
+
+
+def _run_user_script(
+    script: Path,
+    *,
+    run_name: str = "__main__",
+    capture_stdout: bool = False,
+    debug: bool = False,
+) -> tuple[dict[str, Any], str]:
+    """Execute a user Python script with managed sys.path, optional stdout capture, and error wrapping."""
+    script_resolved = script.resolve()
+    script_dir = str(script_resolved.parent)
+    added_sys_path = script_dir not in sys.path
+    if added_sys_path:
+        sys.path.insert(0, script_dir)
+
+    script_stdout_buf = io.StringIO()
+    stdout_ctx: contextlib.AbstractContextManager[Any] = (
+        contextlib.redirect_stdout(script_stdout_buf)
+        if capture_stdout
+        else contextlib.nullcontext()
+    )
+    ns: dict[str, Any] = {}
+    try:
+        with stdout_ctx:
+            try:
+                ns = runpy.run_path(str(script_resolved), run_name=run_name)
+            except _DryRunComplete:
+                ns = {}
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 1
+                if code != 0:
+                    raise RuntimeError(
+                        f"Script failed: exited with status {code}"
+                    ) from None
+                ns = {}
+            except CLIInvalidArgumentError:
+                raise
+            except Exception as exc:
+                if debug:
+                    raise
+                err_file, err_line = _extract_script_location(exc, script_resolved)
+                raise CLIScriptError(
+                    exc,
+                    script_path=script_resolved,
+                    file=err_file,
+                    line=err_line,
+                ) from exc
+    finally:
+        if added_sys_path and script_dir in sys.path:
+            sys.path.remove(script_dir)
+
+    return ns, script_stdout_buf.getvalue()
+
+
 @app.command()
 def render(
     ctx: typer.Context,
@@ -1319,6 +1411,10 @@ def render(
         str | None,
         typer.Option("--bars", help="Bar range to render (e.g. '0:4' or '1-4')."),
     ] = None,
+    section: Annotated[
+        str | None,
+        typer.Option("--section", help="Named section to render."),
+    ] = None,
     tracks: Annotated[
         str | None,
         typer.Option(
@@ -1326,6 +1422,51 @@ def render(
             help="Comma-separated track names to render (e.g. 'drums,bass').",
         ),
     ] = None,
+    delivery_preset: Annotated[
+        str | None,
+        typer.Option(
+            "--delivery-preset",
+            help="Delivery loudness preset (e.g. 'spotify', 'youtube', 'club', 'ebu_r128').",
+        ),
+    ] = None,
+    bypass_mastering: Annotated[
+        bool | None,
+        typer.Option(
+            "--bypass-mastering/--no-bypass-mastering",
+            help="Bypass mastering pipeline.",
+        ),
+    ] = None,
+    master_look: Annotated[
+        str | None,
+        typer.Option("--master-look", help="Mastering look preset name."),
+    ] = None,
+    target_lufs: Annotated[
+        float | None,
+        typer.Option("--target-lufs", help="Target integrated loudness in LUFS."),
+    ] = None,
+    ceiling_dbtp: Annotated[
+        float | None,
+        typer.Option("--ceiling-dbtp", help="True-peak ceiling in dBTP."),
+    ] = None,
+    bus_stems: Annotated[
+        bool | None,
+        typer.Option("--bus-stems/--no-bus-stems", help="Export bus stems."),
+    ] = None,
+    report: Annotated[
+        bool | None,
+        typer.Option("--report/--no-report", help="Write report.json analysis report."),
+    ] = None,
+    stem_diagnostics: Annotated[
+        bool | None,
+        typer.Option(
+            "--stem-diagnostics/--no-stem-diagnostics",
+            help="Write stem_diagnostics.json.",
+        ),
+    ] = None,
+    quiet: Annotated[
+        bool,
+        typer.Option("--quiet", "-q", help="Suppress stage progress output on stderr."),
+    ] = False,
     json_out: Annotated[
         bool, typer.Option("--json", help="Print structured JSON output.")
     ] = False,
@@ -1341,6 +1482,12 @@ def render(
 
     if not script.exists() or not script.is_file():
         raise FileNotFoundError(f"Script not found: {script}")
+
+    if section is not None and bars is not None:
+        raise CLIInvalidArgumentError(
+            "Cannot combine --section and --bars.",
+            hint="Pass either --section or --bars, not both.",
+        )
 
     valid_formats = [f.value for f in ExportFormat]
     out_suffix = out.suffix.lower() if out is not None else ""
@@ -1376,12 +1523,41 @@ def render(
     parsed_tracks: list[str] | None = (
         _parse_tracks_option(tracks) if tracks is not None else None
     )
-    is_partial = parsed_bars is not None or parsed_tracks is not None
+    is_partial = (
+        parsed_bars is not None or parsed_tracks is not None or section is not None
+    )
 
     if not dry_run and norm_fmt == ExportFormat.M4A and shutil.which("ffmpeg") is None:
         raise RuntimeError(
             "ffmpeg is required for .m4a export, but 'ffmpeg' was not found on PATH."
         )
+
+    progress_cb: Any = (
+        _CLIRenderProgressReporter() if (not quiet and not use_json) else None
+    )
+
+    def _apply_cli_overrides(render_kwargs: dict[str, Any]) -> dict[str, Any]:
+        merged = dict(render_kwargs)
+        if delivery_preset is not None:
+            merged["delivery_preset"] = delivery_preset
+        if bypass_mastering is not None:
+            merged["bypass_mastering"] = bypass_mastering
+        if master_look is not None:
+            merged["master_look"] = master_look
+            merged.pop("master_chain", None)
+        if target_lufs is not None:
+            merged["target_lufs"] = target_lufs
+        if ceiling_dbtp is not None:
+            merged["ceiling_dbtp"] = ceiling_dbtp
+        if bus_stems is not None:
+            merged["save_bus_stems"] = bus_stems
+        if report is not None:
+            merged["write_report"] = report
+        if stem_diagnostics is not None:
+            merged["write_stem_diagnostics"] = stem_diagnostics
+        if progress_cb is not None and "on_progress" not in merged:
+            merged["on_progress"] = progress_cb
+        return merged
 
     captured_bundles: list[RenderBundle] = []
     captured_reports: list[ValidationReport] = []
@@ -1413,16 +1589,24 @@ def render(
         render_kwargs: dict[str, Any],
     ) -> RenderBundle:
         _validate_requested_tracks(session_obj)
+        merged = _apply_cli_overrides(render_kwargs)
         preview_kwargs: dict[str, Any] = {
+            "section": section,
             "bars": parsed_bars,
             "tracks": parsed_tracks,
-            "master": not bool(render_kwargs.get("bypass_mastering", False)),
+            "master": not bool(merged.get("bypass_mastering", False)),
         }
-        for key in ("target_lufs", "ceiling_dbtp", "post_master_fx"):
-            if key in render_kwargs:
-                preview_kwargs[key] = render_kwargs[key]
-        if isinstance(render_kwargs.get("master_look"), str):
-            preview_kwargs["master_look"] = render_kwargs["master_look"]
+        for key in (
+            "target_lufs",
+            "ceiling_dbtp",
+            "delivery_preset",
+            "post_master_fx",
+            "master_look",
+            "master_chain",
+            "on_progress",
+        ):
+            if key in merged and merged[key] is not None:
+                preview_kwargs[key] = merged[key]
 
         preview_res = session_obj.render_preview(**preview_kwargs)
         if out is not None and out_is_file:
@@ -1448,7 +1632,7 @@ def render(
         render_kwargs: dict[str, Any],
     ) -> RenderBundle:
         target_file.parent.mkdir(parents=True, exist_ok=True)
-        kwargs_copy = dict(render_kwargs)
+        kwargs_copy = _apply_cli_overrides(render_kwargs)
         kwargs_copy["export_m4a"] = False
         with tempfile.TemporaryDirectory(
             dir=target_file.parent, prefix=".vibewhl-render-"
@@ -1473,12 +1657,13 @@ def render(
     ) -> RenderBundle | ValidationReport:
         if dry_run or render_kwargs.get("dry_run"):
             _validate_requested_tracks(session_obj)
-            dry_kwargs = dict(render_kwargs)
+            dry_kwargs = _apply_cli_overrides(render_kwargs)
             dry_kwargs["dry_run"] = True
-            report = original_render(session_obj, target_dir, **dry_kwargs)
-            assert isinstance(report, ValidationReport)
-            captured_reports.append(report)
-            return report
+            dry_kwargs.pop("on_progress", None)
+            report_obj = original_render(session_obj, target_dir, **dry_kwargs)
+            assert isinstance(report_obj, ValidationReport)
+            captured_reports.append(report_obj)
+            return report_obj
 
         if is_partial:
             bundle = _render_partial(session_obj, target_dir, render_kwargs)
@@ -1491,7 +1676,7 @@ def render(
             return bundle
 
         dest_dir: str | Path = out if out is not None else target_dir
-        kwargs_copy = dict(render_kwargs)
+        kwargs_copy = _apply_cli_overrides(render_kwargs)
         if norm_fmt == ExportFormat.M4A:
             kwargs_copy["export_m4a"] = True
         bundle = original_render(session_obj, dest_dir, **kwargs_copy)
@@ -1521,34 +1706,27 @@ def render(
         return result
 
     script_resolved = script.resolve()
-    script_dir = str(script_resolved.parent)
-    added_sys_path = script_dir not in sys.path
-    if added_sys_path:
-        sys.path.insert(0, script_dir)
-
-    script_stdout_buf = io.StringIO()
-    stdout_ctx: contextlib.AbstractContextManager[Any] = (
-        contextlib.redirect_stdout(script_stdout_buf)
-        if use_json
-        else contextlib.nullcontext()
-    )
-
     Session.render = _hooked_render  # type: ignore[method-assign,assignment]
     ns: dict[str, Any] = {}
+    captured_stdout = ""
     standalone_buf: AudioBuffer | None = None
     try:
-        with stdout_ctx:
+        ns, captured_stdout = _run_user_script(
+            script_resolved,
+            run_name="__main__",
+            capture_stdout=use_json,
+            debug=debug_active,
+        )
+
+        if not captured_bundles and not captured_reports and isinstance(ns, dict):
             try:
-                ns = runpy.run_path(str(script_resolved), run_name="__main__")
-            except _DryRunComplete:
-                ns = {}
-            except SystemExit as exc:
-                code = exc.code if isinstance(exc.code, int) else 1
-                if code != 0:
-                    raise RuntimeError(
-                        f"Render failed: script exited with status {code}"
-                    ) from None
-                ns = {}
+                if use_json:
+                    _factory_buf = io.StringIO()
+                    with contextlib.redirect_stdout(_factory_buf):
+                        session_obj = _discover_session_from_namespace(ns)
+                    captured_stdout += _factory_buf.getvalue()
+                else:
+                    session_obj = _discover_session_from_namespace(ns)
             except CLIInvalidArgumentError:
                 raise
             except Exception as exc:
@@ -1562,42 +1740,22 @@ def render(
                     line=err_line,
                 ) from exc
 
-            if not captured_bundles and not captured_reports and isinstance(ns, dict):
-                try:
-                    session_obj = _discover_session_from_namespace(ns)
-                except CLIInvalidArgumentError:
-                    raise
-                except Exception as exc:
-                    if debug_active:
-                        raise
-                    err_file, err_line = _extract_script_location(exc, script_resolved)
-                    raise CLIScriptError(
-                        exc,
-                        script_path=script_resolved,
-                        file=err_file,
-                        line=err_line,
-                    ) from exc
-
-                if session_obj is not None:
-                    fallback_dir = (
-                        out if out is not None else (script_resolved.parent / "outputs")
-                    )
-                    _render_session(session_obj, fallback_dir, {})
-                else:
-                    buf_obj = next(
-                        (v for v in ns.values() if isinstance(v, AudioBuffer)), None
-                    )
-                    if buf_obj is not None:
-                        if dry_run:
-                            captured_reports.append(ValidationReport())
-                        else:
-                            standalone_buf = buf_obj
+            if session_obj is not None:
+                fallback_dir = (
+                    out if out is not None else (script_resolved.parent / "outputs")
+                )
+                _render_session(session_obj, fallback_dir, {})
+            else:
+                buf_obj = next(
+                    (v for v in ns.values() if isinstance(v, AudioBuffer)), None
+                )
+                if buf_obj is not None:
+                    if dry_run:
+                        captured_reports.append(ValidationReport())
+                    else:
+                        standalone_buf = buf_obj
     finally:
         Session.render = original_render  # type: ignore[method-assign]
-        if added_sys_path and script_dir in sys.path:
-            sys.path.remove(script_dir)
-
-    captured_stdout = script_stdout_buf.getvalue()
 
     if standalone_buf is not None:
         if out is not None and out_is_file:
@@ -1625,19 +1783,36 @@ def render(
         return
 
     if dry_run:
-        report = captured_reports[0] if captured_reports else ValidationReport()
+        if captured_reports:
+            dry_report = captured_reports[0]
+        else:
+            dry_report = ValidationReport()
+            dry_report.add_error(
+                code="no_render_target",
+                location="script",
+                message=(
+                    f"Script '{script}' did not invoke Session.render() or expose "
+                    "a Session or AudioBuffer."
+                ),
+                hint=(
+                    "Define a `session` variable, a `build_session()` function, "
+                    "or call `session.render(...)` in the script."
+                ),
+            )
         if use_json:
+            if captured_stdout:
+                sys.stderr.write(captured_stdout)
             dry_payload: dict[str, Any] = {
                 "script": str(script),
                 "dry_run": True,
-                **report.to_dict(),
+                **dry_report.to_dict(),
             }
             if captured_stdout:
                 dry_payload["script_stdout"] = captured_stdout
             _emit_json(dry_payload)
         else:
-            typer.echo(report.summary())
-        if not report.ok:
+            typer.echo(dry_report.summary())
+        if not dry_report.ok:
             raise typer.Exit(code=int(CLIExitCode.RUNTIME_ERROR))
         return
 
@@ -1659,13 +1834,34 @@ def render(
                 "sample_rate": bundle.mix.sample_rate,
                 "stems_dir": str(bundle.stems_dir) if bundle.stems_dir else None,
                 "stem_count": len(bundle.stems),
+                "bus_stems_dir": (
+                    str(bundle.bus_stems_dir) if bundle.bus_stems_dir else None
+                ),
+                "bus_stem_count": len(bundle.bus_stems),
+                "report_path": (
+                    str(bundle.report_path) if bundle.report_path else None
+                ),
+                "stem_diagnostics_path": (
+                    str(bundle.stem_diagnostics_path)
+                    if bundle.stem_diagnostics_path
+                    else None
+                ),
             }
+            if bundle.report is not None:
+                b_entry["report"] = bundle.report.to_dict(curve_mode="none")
+            if bundle.variants:
+                b_entry["variants"] = {
+                    vname: str(vbundle.mix_path)
+                    for vname, vbundle in bundle.variants.items()
+                }
             bundles_payload.append(b_entry)
         render_payload: dict[str, Any] = {
             "script": str(script),
             "format": norm_fmt.value,
             "bundles": bundles_payload,
         }
+        if section is not None:
+            render_payload["section"] = section
         if parsed_bars is not None:
             render_payload["bars"] = list(parsed_bars)
         if parsed_tracks is not None:
@@ -2172,6 +2368,21 @@ def banks(
     ready_only: Annotated[
         bool, typer.Option("--ready-only", help="Show only ready/cached soundbanks.")
     ] = False,
+    summary: Annotated[
+        bool,
+        typer.Option(
+            "--summary",
+            help="Emit compact summary fields per soundbank in JSON output.",
+        ),
+    ] = False,
+    limit: Annotated[
+        int | None,
+        typer.Option(min=1, help="Maximum number of soundbanks to return."),
+    ] = None,
+    offset: Annotated[
+        int,
+        typer.Option(min=0, help="Number of matching soundbanks to skip."),
+    ] = 0,
     json_out: Annotated[
         bool, typer.Option("--json", help="Print JSON output instead of text.")
     ] = False,
@@ -2204,6 +2415,25 @@ def banks(
             if q not in haystack:
                 continue
         filtered[key] = info
+
+    items_slice = list(filtered.items())
+    if offset:
+        items_slice = items_slice[offset:]
+    if limit is not None:
+        items_slice = items_slice[:limit]
+    filtered = dict(items_slice)
+
+    if summary:
+        filtered = {
+            key: {
+                "tier": info.get("tier"),
+                "category": info.get("category"),
+                "cached": bool(info.get("cached")),
+                "license": info.get("license"),
+                "description": info.get("description"),
+            }
+            for key, info in filtered.items()
+        }
 
     if use_json:
         _emit_json(filtered)
@@ -2464,13 +2694,9 @@ def sounds(
             "synths": synths,
             "kits": kits,
             "wavetables": wavetables,
-            "samples": sample_items,
-            "samples_total": total,
         }
         if q is None and cat_norm is None:
-            payload["drum_kits"] = sorted(DRUM_PRESETS)
             payload["categories"] = cats
-            payload["sample_categories"] = cats
         if preview_id is not None:
             preview_payload, _ = _run_preview(preview_id, out=out, play=play)
             payload["preview"] = preview_payload
@@ -2518,11 +2744,33 @@ def catalog(
         typer.Option(
             "--kind",
             help=(
-                "Filter by kind (all, instruments, effects, midi_fx, export, "
-                "fx_chain_stage, standalone, mastering_preset)."
+                "Filter by kind (all, instruments, effects, midi_fx, export, subsystems, "
+                "or any concrete catalog entry kind)."
             ),
         ),
     ] = None,
+    summary: Annotated[
+        bool,
+        typer.Option(
+            "--summary",
+            help="Emit compact summary fields per catalog entry in JSON output.",
+        ),
+    ] = False,
+    fields: Annotated[
+        str | None,
+        typer.Option(
+            "--fields",
+            help="Comma-separated list of entry fields to include in JSON output.",
+        ),
+    ] = None,
+    limit: Annotated[
+        int | None,
+        typer.Option(min=1, help="Maximum number of entries per catalog group."),
+    ] = None,
+    offset: Annotated[
+        int,
+        typer.Option(min=0, help="Number of entries to skip per catalog group."),
+    ] = 0,
     json_out: Annotated[
         bool,
         typer.Option(
@@ -2530,45 +2778,95 @@ def catalog(
         ),
     ] = False,
 ) -> None:
-    """List built-in instrument engines, FXChain stages, MIDI FX stages, and export/dither APIs."""
-    from vibewhl.assembly.catalog import (
-        effect_catalog,
-        export_catalog,
-        instrument_catalog,
-        midi_fx_catalog,
-    )
-
+    """List built-in instrument engines, FXChain stages, MIDI FX stages, export/dither APIs, and subsystems."""
     use_json = _enable_json_if_requested(ctx, json_out)
     kind_norm = kind.strip().lower() if kind is not None else "all"
-    if kind_norm not in _CATALOG_VALID_KINDS:
+    registry = get_catalog_registry()
+    valid_kinds = registry.valid_kinds()
+    if kind_norm not in valid_kinds:
         raise CLIInvalidArgumentError(
             f"Invalid --kind '{kind}'.",
             hint="Choose one of the valid catalog kinds and retry.",
-            valid_values=list(_CATALOG_VALID_KINDS),
+            valid_values=list(valid_kinds),
         )
 
-    include_instruments = kind_norm in ("all", "instrument", "instruments")
-    include_effects = kind_norm in ("all", "effect", "effects", *_CATALOG_EFFECT_KINDS)
-    include_midi_fx = kind_norm in ("all", "midi_fx")
-    include_export = kind_norm in ("all", "export")
+    groups = registry.query(query, kind=kind_norm)
 
-    instruments = instrument_catalog(query) if include_instruments else {}
-    effects = effect_catalog(query) if include_effects else {}
-    if kind_norm in _CATALOG_EFFECT_KINDS:
-        effects = {k: v for k, v in effects.items() if v.get("kind") == kind_norm}
-    midi_fx = midi_fx_catalog(query) if include_midi_fx else {}
-    exports = export_catalog(query) if include_export else {}
+    def _slice_group(entries: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        items = list(entries.items())
+        if offset:
+            items = items[offset:]
+        if limit is not None:
+            items = items[:limit]
+        return dict(items)
+
+    selected_fields: list[str] | None = None
+    if fields is not None:
+        selected_fields = [f.strip() for f in fields.split(",") if f.strip()]
+        if not selected_fields:
+            raise CLIInvalidArgumentError(
+                "Option --fields must specify at least one field name.",
+                hint="Example: --fields name,kind,category,description",
+            )
+
+    def _project_entry(entry: dict[str, Any]) -> dict[str, Any]:
+        if summary:
+            projected: dict[str, Any] = {
+                "name": entry.get("name"),
+                "kind": entry.get("kind"),
+                "category": entry.get("category"),
+                "tags": entry.get("tags", []),
+                "description": entry.get("description", ""),
+                "preset_count": len(entry.get("presets") or []),
+                "parameter_count": len(entry.get("parameters") or []),
+            }
+        else:
+            projected = entry
+        if selected_fields is not None:
+            return {k: projected[k] for k in selected_fields if k in projected}
+        return projected
+
+    instruments = _slice_group(groups["instruments"])
+    effects = _slice_group(groups["effects"])
+    midi_fx = _slice_group(groups["midi_fx"])
+    exports = _slice_group(groups["export"])
+    subsystems = _slice_group(groups["subsystems"])
 
     if use_json:
         _emit_json(
             {
-                "instruments": instruments,
-                "effects": effects,
-                "midi_fx": midi_fx,
-                "export": exports,
+                "instruments": {k: _project_entry(v) for k, v in instruments.items()},
+                "effects": {k: _project_entry(v) for k, v in effects.items()},
+                "midi_fx": {k: _project_entry(v) for k, v in midi_fx.items()},
+                "export": {k: _project_entry(v) for k, v in exports.items()},
+                "subsystems": {k: _project_entry(v) for k, v in subsystems.items()},
             }
         )
         return
+
+    include_instruments = bool(instruments) or kind_norm in (
+        "all",
+        "instrument",
+        "instruments",
+        "generator",
+    )
+    include_effects = bool(effects) or kind_norm in (
+        "all",
+        "effect",
+        "effects",
+        *_CATALOG_EFFECT_KINDS,
+    )
+    include_midi_fx = bool(midi_fx) or kind_norm in ("all", "midi_fx", "midi_fx_stage")
+    include_export = bool(exports) or kind_norm in (
+        "all",
+        "export",
+        *registry.GROUP_ENTRY_KINDS["export"],
+    )
+    include_subsystems = bool(subsystems) or kind_norm in (
+        "all",
+        "subsystem",
+        "subsystems",
+    )
 
     if include_instruments:
         typer.echo(f"Instruments ({len(instruments)}):")
@@ -2691,6 +2989,15 @@ def catalog(
                     f"  {name:24s} [{entry.get('kind', '?')}] {entry.get('description', '')}{preset_txt}"
                 )
 
+    if include_subsystems:
+        typer.echo(f"Subsystems ({len(subsystems)}):")
+        for name, entry in subsystems.items():
+            presets = entry.get("presets") or []
+            preset_txt = f" | presets: {', '.join(presets)}" if presets else ""
+            typer.echo(
+                f"  {name:24s} [{entry.get('kind', '?')}] {entry.get('description', '')}{preset_txt}"
+            )
+
 
 @app.command()
 def analyze(
@@ -2774,9 +3081,10 @@ def analyze(
 
     report = analyze_audio(wav_path, include_pitch=pitch)
 
+    compact_json = _is_compact(ctx)
     if reference is not None or genre is not None:
         comp = compare_to_reference(report, reference=reference, genre=genre)
-        comp_dict = comp.to_dict()
+        comp_dict = comp.to_dict(curve_mode=curve_mode)  # type: ignore[arg-type]
         if pitch:
             comp_dict["pitch"] = {
                 "f0_hz": report.f0_hz,
@@ -2786,7 +3094,11 @@ def analyze(
                 "musical_key": report.musical_key,
                 "estimated_bpm": report.estimated_bpm,
             }
-        comp_json = json.dumps(comp_dict, indent=2, allow_nan=False)
+        comp_json = (
+            json.dumps(comp_dict, separators=(",", ":"), allow_nan=False)
+            if compact_json
+            else json.dumps(comp_dict, indent=2, allow_nan=False)
+        )
         if output is not None:
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text(comp_json + "\n", encoding="utf-8")
@@ -2828,37 +3140,62 @@ def analyze(
             baseline_report = analyze_audio(compare)
             diff = compare_reports(baseline_report, report)
 
-        diff_json = diff.to_json()
+        diff_json = (
+            json.dumps(diff.to_dict(), separators=(",", ":"), allow_nan=False)
+            if compact_json
+            else diff.to_json()
+        )
         if output is not None:
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text(diff_json + "\n", encoding="utf-8")
         typer.echo(diff_json if use_json else diff.summary_text())
         return
 
-    report_json = report.to_json(curve_mode=curve_mode)  # type: ignore[arg-type]
+    report_json = report.to_json(curve_mode=curve_mode, compact=compact_json)  # type: ignore[arg-type]
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(report_json + "\n", encoding="utf-8")
     typer.echo(report_json if use_json else report.summary_text())
 
 
-def _load_session_from_script(script_path: Path) -> Any:
-    """Load a vibewhl.Session from a Python script defining `session` or `build_session()`."""
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("_vibewhl_user_session", script_path)
-    if spec is None or spec.loader is None:
-        raise ValueError(f"Could not load Python module from: {script_path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-
-    session = _discover_session_from_namespace(vars(module))
+def _load_session_from_script_with_stdout(
+    script_path: Path,
+    *,
+    capture_stdout: bool = False,
+    debug: bool = False,
+) -> tuple[Any, str]:
+    """Load a vibewhl.Session from a Python script and return ``(session, captured_stdout)``."""
+    ns, captured_stdout = _run_user_script(
+        script_path,
+        run_name="_vibewhl_user_session",
+        capture_stdout=capture_stdout,
+        debug=debug,
+    )
+    if capture_stdout:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            session = _discover_session_from_namespace(ns)
+        captured_stdout += buf.getvalue()
+    else:
+        session = _discover_session_from_namespace(ns)
     if session is not None:
-        return session
+        return session, captured_stdout
     raise ValueError(
         f"Script '{script_path}' must define a `session` Session instance or a "
         "`build_session()` / `create_session()` function returning a Session."
     )
+
+
+def _load_session_from_script(
+    script_path: Path,
+    *,
+    debug: bool = False,
+) -> Any:
+    """Load a vibewhl.Session from a Python script defining `session` or `build_session()`."""
+    session, _ = _load_session_from_script_with_stdout(
+        script_path, capture_stdout=False, debug=debug
+    )
+    return session
 
 
 def _serialize_interchange_report(report: Any) -> dict[str, Any]:
@@ -2890,23 +3227,31 @@ def export_dawproject_cmd(
     from vibewhl.assembly.dawproject import export_dawproject, import_dawproject
 
     use_json = _enable_json_if_requested(ctx, json_out)
+    state = _get_cli_state(ctx)
+    debug_active = state.debug or _env_debug_enabled()
     if not source.exists():
         raise FileNotFoundError(f"Source file not found: {source}")
 
+    captured_stdout = ""
     if source.suffix.lower() == ".dawproject":
         session, _ = import_dawproject(source)
     else:
-        session = _load_session_from_script(source)
+        session, captured_stdout = _load_session_from_script_with_stdout(
+            source, capture_stdout=use_json, debug=debug_active
+        )
     report = export_dawproject(session, output)
 
     if use_json:
-        _emit_json(
-            {
-                "source": str(source),
-                "output": str(output),
-                "report": _serialize_interchange_report(report),
-            }
-        )
+        if captured_stdout:
+            sys.stderr.write(captured_stdout)
+        daw_payload: dict[str, Any] = {
+            "source": str(source),
+            "output": str(output),
+            "report": _serialize_interchange_report(report),
+        }
+        if captured_stdout:
+            daw_payload["script_stdout"] = captured_stdout
+        _emit_json(daw_payload)
         return
 
     typer.echo(f"Exported: {output}")
@@ -2970,3 +3315,7 @@ def import_dawproject_cmd(
         f"{len(session.buses)} buses, {session.bpm:g} BPM, {session.bars:g} bars"
     )
     typer.echo(report.summary())
+
+
+if __name__ == "__main__":
+    app()

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Literal
+from typing import Annotated, Literal
 
 import numpy as np
+
+from vibewhl.core.params import Param
 
 DitherMode = Literal["none", "auto", "tpdf", "noise_shaped"]
 ResolvedDitherMode = Literal["none", "tpdf", "noise_shaped"]
@@ -169,10 +171,22 @@ def _noise_shape_channel(
 def apply_dither(
     data: np.ndarray,
     *,
-    bit_depth: int = 16,
-    mode: DitherMode = "tpdf",
-    seed: int | None = 0,
-    sample_axis: int = -1,
+    bit_depth: Annotated[
+        int,
+        Param(min=8, max=32, unit="bits", description="Target integer PCM bit depth"),
+    ] = 16,
+    mode: Annotated[
+        DitherMode,
+        Param(description="Dither algorithm"),
+    ] = "tpdf",
+    seed: Annotated[
+        int | None,
+        Param(min=0, description="Deterministic PRNG seed"),
+    ] = 0,
+    sample_axis: Annotated[
+        int,
+        Param(min=-2, max=1, description="Array axis representing audio samples"),
+    ] = -1,
 ) -> np.ndarray:
     """Apply deterministic TPDF dither or 2nd-order noise shaping to ``data``.
 
@@ -223,9 +237,29 @@ def apply_dither(
 def dither_for_subtype(
     frames_ch: np.ndarray,
     *,
-    subtype: str = "PCM_24",
-    mode: DitherMode = "none",
-    seed: int | None = 0,
+    subtype: Annotated[
+        str,
+        Param(
+            choices=(
+                "PCM_S8",
+                "PCM_U8",
+                "PCM_16",
+                "PCM_24",
+                "PCM_32",
+                "FLOAT",
+                "DOUBLE",
+            ),
+            description="SoundFile PCM or float subtype",
+        ),
+    ] = "PCM_24",
+    mode: Annotated[
+        DitherMode,
+        Param(description="Dither algorithm"),
+    ] = "none",
+    seed: Annotated[
+        int | None,
+        Param(min=0, description="Deterministic PRNG seed"),
+    ] = 0,
 ) -> np.ndarray:
     """Apply dither to ``(N, C)`` frames for integer PCM subtypes; skip float subtypes."""
     resolved = resolve_dither_mode(mode, subtype)

@@ -47,6 +47,7 @@ vibewhl/
 ├── pyproject.toml
 ├── src/vibewhl/
 │   ├── __init__.py                 # Installs `_DawdreamerLLVMImportGuard`; exports Session, Synth, SoundFont, SFX, FXChain, Playlist, Pattern, Section, audio_to_midi, extract_groove_from_audio
+│   ├── __main__.py                 # `python -m vibewhl` CLI entrypoint
 │   ├── cli.py                      # `vibewhl doctor`, `vibewhl init`, `vibewhl render`, `vibewhl preview`, `vibewhl fetch-assets`, `vibewhl banks`, `vibewhl genres`, `vibewhl fetch-genre`, `vibewhl sounds`, `vibewhl catalog`, `vibewhl analyze`, `vibewhl export-dawproject`, `vibewhl import-dawproject`
 │   ├── cli_preview.py              # CLI preview rendering helpers for `vibewhl preview`
 │   ├── cli_templates.py            # Offline starter `Session` templates for `vibewhl init`
@@ -94,6 +95,7 @@ vibewhl/
 │   │   ├── _chain_protocol.py      # Structural protocol for FX chain metadata
 │   │   ├── _dag.py                 # Cycle-detecting topological sort for mixer/modulation DAGs
 │   │   ├── _denormal.py            # Subnormal flush & anti-denormal safety helpers
+│   │   ├── _loudness.py            # Loudness normalization modes, delivery presets & ceiling helpers
 │   │   ├── _m4a.py                 # Optional host ffmpeg M4A encoding/validation helpers (ADR 0012)
 │   │   ├── _suggestions.py         # Core fuzzy-match suggestion formatter
 │   │   └── {session,dawproject,catalog,registry,workflow}.py  # Deprecated v0.3.x compatibility shims -> `vibewhl.assembly`
@@ -118,7 +120,7 @@ vibewhl/
 │   │   ├── faust_sfx.py            # 8 Faust SFX: riser, downlifter, sub_drop, impact, laser, wind, vinyl_crackle, shimmer
 │   │   └── {_faust_stereo,_sample_index,_tuning}.py  # Internal stereo Faust, sample index, and tuning helpers
 │   ├── fx/                         # Layer 2: studio effects, restoration, routing, mastering, and FX preset builders
-│   │   ├── chain.py                # Chainable Pedalboard wrapper + Faust split-band de-esser (134 cataloged FX stages)
+│   │   ├── chain.py                # Chainable Pedalboard wrapper + Faust split-band de-esser (105 cataloged FX stages) across 87 `FX_STAGE_REGISTRY` stages
 │   │   ├── routing.py              # DawDreamer DAG sidechain ducking, parallel saturation, dynamic vocal pocket
 │   │   ├── master.py               # Iterative pyloudnorm LUFS (`±0.15 LU`) + BrickwallLimiter(true_peak=True) + 8x soxr VHQ dBTP verify + 10 `MASTER_LOOKS`
 │   │   ├── restoration.py          # Spectral & time-domain audio restoration (`de_hum`, `de_click`, `de_plosive`, `spectral_denoise`, `de_reverb`)
@@ -139,12 +141,13 @@ vibewhl/
 │   └── assembly/                   # Layer 3: multi-backend orchestration, discovery catalogs, registry, workflow, and `.dawproject` interchange
 │       ├── session.py              # Session (`trim_db`/`fader_db`, `replace_track`, `remove_track`, `Session.validate()`, `Session.inspect()`, `Session.inspect_text()`, `list_targets()`), Track, Bus -> Render Bundle
 │       ├── dawproject.py           # Pure-Python `.dawproject` v1.0 XML/ZIP import and export
-│       ├── catalog.py              # `instrument_catalog()` (20 instruments) & `effect_catalog()` (134 FX stages)
+│       ├── catalog.py              # `instrument_catalog()` (21 instruments), `effect_catalog()` (105 FX stages), `subsystem_catalog()`, `CatalogRegistry`
 │       ├── registry.py             # `InstrumentRegistry` & `get_instrument_registry()`
 │       ├── presets.py              # Multi-instrument `build_instrument_from_preset()` and preset assembly helpers
 │       ├── workflow.py             # `create_studio_session()` 4-bus + 2-aux studio console template
 │       ├── _hooks.py               # Typed hook storage breaking `assembly.session` <-> `assembly.dawproject` cycle
-│       └── _session_{buses,export,freeze,inspect,inspect_views,mix_graph,mix_helpers,mod_routes,models,modulation,preview,preview_window,render,routing,targets,tracks,typing,validation}.py  # Modular Session mixin decomposition (18 internal modules)
+│       ├── _render_plan.py         # Pure-Python `RenderPlan` preflight planner & `MixVariant` descriptors
+│       └── _session_{bounce,buses,export,freeze,inspect,inspect_views,mix_graph,mix_helpers,mod_routes,models,modulation,preview,preview_window,render,render_export,routing,targets,tracks,typing,validation}.py  # Modular Session mixin decomposition (20 internal modules)
 └── tests/
     ├── test_core_fx.py
     ├── test_instruments.py

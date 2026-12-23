@@ -214,3 +214,79 @@ def test_no_deprecated_root_imports_remain_in_tests() -> None:
                     if alias.name in deprecated:
                         offenders.append(f"{path.name}:{node.lineno}:{alias.name}")
     assert not offenders, f"Deprecated top-level imports remain in tests/: {offenders}"
+
+
+def _extract_type_checking_imports(init_path: Path) -> set[str]:
+    """Extract all symbol names imported inside top-level `if TYPE_CHECKING:` blocks."""
+    tree = ast.parse(init_path.read_text(encoding="utf-8"), filename=str(init_path))
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.If) and (
+            (isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING")
+            or (
+                isinstance(node.test, ast.Attribute)
+                and node.test.attr == "TYPE_CHECKING"
+            )
+        ):
+            for stmt in node.body:
+                if isinstance(stmt, ast.ImportFrom):
+                    for alias in stmt.names:
+                        names.add(alias.asname or alias.name)
+    return names
+
+
+def test_subpackage_facades_type_checking_lazy_all_ast_parity() -> None:
+    """Every canonical subpackage must keep __all__, _LAZY_IMPORTS, and TYPE_CHECKING in exact parity."""
+    for pkg_name, pkg in CANONICAL_SUBPACKAGES.items():
+        pkg_file = Path(pkg.__file__ or "")
+        assert pkg_file.is_file(), f"Missing __init__.py for {pkg_name}"
+        tc_names = _extract_type_checking_imports(pkg_file)
+        all_names = set(pkg.__all__)
+        lazy_names = set(pkg._LAZY_IMPORTS)
+        assert all_names == lazy_names, (
+            f"{pkg_name}: __all__ != _LAZY_IMPORTS "
+            f"(diff: {sorted(all_names ^ lazy_names)})"
+        )
+        assert tc_names == all_names, (
+            f"{pkg_name}: TYPE_CHECKING imports != __all__ "
+            f"(missing from TYPE_CHECKING: {sorted(all_names - tc_names)}, "
+            f"extra in TYPE_CHECKING: {sorted(tc_names - all_names)})"
+        )
+
+
+def test_core_has_no_transitive_upward_assembly_reexports_and_deprecates_17_symbols() -> (
+    None
+):
+    """Layer-1 vibewhl.core must not expose Layer-3 assembly symbols in __all__/_LAZY_IMPORTS."""
+    for sym, mod_name in core_pkg._LAZY_IMPORTS.items():
+        assert not mod_name.startswith("vibewhl.assembly"), (
+            f"Upward re-export in vibewhl.core._LAZY_IMPORTS: {sym!r} -> {mod_name!r}"
+        )
+        mod = importlib.import_module(mod_name)
+        compat = getattr(mod, "_COMPAT_ASSEMBLY_EXPORTS", frozenset())
+        assert sym not in compat, (
+            f"Transitive upward re-export in vibewhl.core: {sym!r} via {mod_name!r}"
+        )
+
+    assert len(core_pkg._DEPRECATED_EXPORTS) == 17
+    for sym, target in core_pkg._DEPRECATED_EXPORTS.items():
+        assert target == "vibewhl.assembly"
+        assert sym not in core_pkg.__all__
+        assert sym not in core_pkg._LAZY_IMPORTS
+        with pytest.warns(
+            DeprecationWarning,
+            match=r"vibewhl\.assembly.*v0\.4\.0|v0\.4\.0.*vibewhl\.assembly",
+        ):
+            val = getattr(core_pkg, sym)
+        assert val is getattr(assembly_pkg, sym)
+
+
+def test_core_exports_playback_and_stream_default_48000() -> None:
+    import inspect
+
+    for sym in ("play_audio", "detect_playback_backends", "PlaybackResult"):
+        assert sym in core_pkg.__all__
+        assert hasattr(core_pkg, sym)
+
+    sig = inspect.signature(core_pkg._lazy_stream_read_all)
+    assert sig.parameters["target_sample_rate"].default == 48000

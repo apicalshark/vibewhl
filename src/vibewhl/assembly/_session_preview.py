@@ -3,7 +3,7 @@
 import os
 import stat
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -16,6 +16,7 @@ from vibewhl.assembly._session_models import (
     Bus,
     ModulationRoute,
     PreviewResult,
+    RenderProgressEvent,
     Track,
     VCAGroup,
     _normalize_sends,
@@ -39,9 +40,11 @@ from vibewhl.core.timeline import Timeline
 from vibewhl.core.validation import ValidationIssue, ValidationReport  # noqa: F401
 from vibewhl.fx.chain import FXChain
 from vibewhl.fx.master import (
+    DeliveryPreset,
     MasterLook,
     MasterPipeline,
     master_bus,
+    resolve_delivery_preset,
     resolve_master_look,
 )
 
@@ -498,11 +501,13 @@ class _SessionPreviewMixin(_SessionMixinHost):
         tracks: Sequence[str] | None = None,
         master: bool = False,
         out_path: str | Path | None = None,
-        target_lufs: float = -10.5,
-        ceiling_dbtp: float = -1.0,
+        target_lufs: float | None = None,
+        ceiling_dbtp: float | None = None,
+        delivery_preset: str | DeliveryPreset | None = None,
         master_look: str | MasterLook | FXChain | None = None,
         master_chain: FXChain | None = None,
         post_master_fx: FXChain | None = None,
+        on_progress: Callable[[RenderProgressEvent], Any] | None = None,
     ) -> PreviewResult:
         """Render a fast windowed preview with optional pre-roll and track subsetting.
 
@@ -525,11 +530,42 @@ class _SessionPreviewMixin(_SessionMixinHost):
         single WAV file atomically without touching ``stems/``, ``bus_stems/``,
         or ``mix.wav``.
         """
+
+        def _emit_preview(
+            stage: str, completed: int, total_steps: int, message: str
+        ) -> None:
+            if on_progress is not None:
+                on_progress(
+                    RenderProgressEvent(
+                        stage=stage,
+                        completed=completed,
+                        total=total_steps,
+                        message=message,
+                    )
+                )
+
+        total_stages = 4 if out_path is not None else 3
+        _emit_preview("validate", 0, total_stages, "Validating preview range")
         preroll = float(preroll_beats)
         if preroll < 0.0:
             raise ValueError(
                 f"render_preview() preroll_beats must be >= 0, got {preroll}"
             )
+        resolved_preset = (
+            resolve_delivery_preset(delivery_preset)
+            if delivery_preset is not None
+            else None
+        )
+        eff_target_lufs = (
+            float(target_lufs)
+            if target_lufs is not None
+            else (resolved_preset.target_lufs if resolved_preset is not None else -10.5)
+        )
+        eff_ceiling_dbtp = (
+            float(ceiling_dbtp)
+            if ceiling_dbtp is not None
+            else (resolved_preset.ceiling_dbtp if resolved_preset is not None else -1.0)
+        )
         effective_post = (
             post_master_fx if post_master_fx is not None else self.post_master_fx
         )
@@ -577,6 +613,7 @@ class _SessionPreviewMixin(_SessionMixinHost):
             )
             win_bus_order = win_session._bus_order(tl_win, entries=win_mod_entries)
             captured_curves: dict[str, Any] = {}
+            _emit_preview("mix_graph", 1, total_stages, "Rendering preview mix graph")
             mix_raw, _, _ = win_session._render_mix_graph(
                 tl_win,
                 window_total_samples,
@@ -639,9 +676,10 @@ class _SessionPreviewMixin(_SessionMixinHost):
                     beats_per_bar=self.beats_per_bar,
                     tempo_points=post_tp,
                 )
+            _emit_preview("mastering", 2, total_stages, "Mastering preview")
             pipeline = MasterPipeline(
-                target_lufs=target_lufs,
-                ceiling_dbtp=ceiling_dbtp,
+                target_lufs=eff_target_lufs,
+                ceiling_dbtp=eff_ceiling_dbtp,
                 master_look=resolved_look,
                 master_chain=effective_master_chain,
                 master_width=self.master_width,
@@ -663,6 +701,7 @@ class _SessionPreviewMixin(_SessionMixinHost):
 
         final_out_path: Path | None = None
         if out_path is not None:
+            _emit_preview("export", 3, total_stages, "Writing preview WAV")
             target_path = Path(out_path)
             target_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_fd, tmp_name = tempfile.mkstemp(
@@ -681,6 +720,7 @@ class _SessionPreviewMixin(_SessionMixinHost):
                 tmp_path.unlink(missing_ok=True)
             final_out_path = target_path
 
+        _emit_preview("complete", total_stages, total_stages, "Preview complete")
         ordered_tracks = [n for n in self.tracks if n in audible_tracks]
         return PreviewResult(
             audio=preview_audio,

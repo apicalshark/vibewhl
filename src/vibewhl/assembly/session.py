@@ -15,6 +15,8 @@ from dataclasses import InitVar, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from vibewhl.assembly._render_plan import RenderPlan
+from vibewhl.assembly._session_bounce import _SessionBounceMixin
 from vibewhl.assembly._session_buses import _SessionBusesMixin
 from vibewhl.assembly._session_export import _SessionExportMixin
 from vibewhl.assembly._session_freeze import _SessionFreezeMixin
@@ -25,9 +27,11 @@ from vibewhl.assembly._session_mod_routes import _SessionModRoutesMixin
 from vibewhl.assembly._session_models import (
     _DEFAULT_MASTER_BUS,
     Bus,
+    MixVariant,
     ModulationRoute,
     PreviewResult,
     RenderBundle,
+    RenderProgressEvent,
     SendRoute,
     SidechainRoute,
     Track,
@@ -75,6 +79,7 @@ class _SessionMeta(type):
 @dataclass
 class Session(
     _SessionTracksMixin,
+    _SessionBounceMixin,
     _SessionFreezeMixin,
     _SessionBusesMixin,
     _SessionModRoutesMixin,
@@ -222,9 +227,12 @@ Session.tuning_system = property(_session_get_tuning_system, _session_set_tuning
 __all__ = [
     "_DEFAULT_MASTER_BUS",
     "Bus",
+    "MixVariant",
     "ModulationRoute",
     "PreviewResult",
     "RenderBundle",
+    "RenderPlan",
+    "RenderProgressEvent",
     "SendRoute",
     "Session",
     "SidechainRoute",
