@@ -1,0 +1,258 @@
+"""Shared helper functions extracted from session mix-graph, track, and validation modules."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+
+from vibewhl.core.automation import (
+    AutomationLane,
+    apply_pan_automation,
+    apply_pan_curve,
+    apply_width_automation,
+    apply_width_curve,
+)
+from vibewhl.core.buffer import AudioBuffer, PanLaw, PanMode
+from vibewhl.core.timeline import NoteEvent, Timeline
+
+
+def apply_width_only_helper(
+    buf: AudioBuffer,
+    w_curve: np.ndarray | None,
+    static_width: float,
+    tl: Timeline,
+    *,
+    width_automation: AutomationLane | None = None,
+) -> AudioBuffer:
+    """Apply stereo width modulation, automation, or static width."""
+    if w_curve is not None:
+        return apply_width_curve(buf, w_curve)
+    if width_automation is not None:
+        return apply_width_automation(buf, width_automation, tl)
+    if abs(float(static_width) - 1.0) > 1e-6:
+        return buf.apply_width(static_width)
+    return buf
+
+
+def apply_width_pan_helper(
+    buf: AudioBuffer,
+    w_curve: np.ndarray | None,
+    p_curve: np.ndarray | None,
+    static_width: float,
+    static_pan: float,
+    tl: Timeline,
+    default_pan_law: PanLaw,
+    *,
+    pan_automation: AutomationLane | None = None,
+    width_automation: AutomationLane | None = None,
+    pan_mode: PanMode = "balance",
+    pan_law: PanLaw | None = None,
+    pan_l: float = -1.0,
+    pan_r: float = 1.0,
+) -> AudioBuffer:
+    """Apply width followed by pan modulation, automation, or static pan."""
+    buf = apply_width_only_helper(
+        buf, w_curve, static_width, tl, width_automation=width_automation
+    )
+    eff_law: PanLaw = pan_law if pan_law is not None else default_pan_law
+    if p_curve is not None:
+        return apply_pan_curve(
+            buf,
+            p_curve,
+            mode=pan_mode,
+            pan_law=eff_law,
+            pan_l=pan_l,
+            pan_r=pan_r,
+        )
+    if pan_automation is not None:
+        return apply_pan_automation(
+            buf,
+            pan_automation,
+            tl,
+            mode=pan_mode,
+            pan_law=eff_law,
+            pan_l=pan_l,
+            pan_r=pan_r,
+        )
+    if (
+        abs(float(static_pan)) > 1e-6
+        or pan_mode == "dual"
+        or (pan_mode == "balance" and eff_law not in ("-3db_compensated", "0db"))
+    ):
+        return buf.apply_pan(
+            static_pan,
+            mode=pan_mode,
+            pan_law=eff_law,
+            pan_l=pan_l,
+            pan_r=pan_r,
+        )
+    return buf
+
+
+def split_notes_by_keymap_tuning(
+    notes: list[NoteEvent],
+    track_tuning: Any,
+    session_tuning: Any,
+    key_map: Any,
+) -> list[tuple[Any, list[NoteEvent]]]:
+    """Partition notes into contiguous spans sharing an effective tuning system."""
+    if track_tuning is not None:
+        return [(track_tuning, notes)]
+    km_markers = key_map.markers if hasattr(key_map, "markers") else list(key_map)
+    if not any(m.tuning is not None for m in km_markers):
+        return [(session_tuning, notes)]
+
+    sorted_markers = sorted(km_markers, key=lambda m: float(m.start_beat))
+    tuning_spans: list[tuple[Any, list[NoteEvent]]] = []
+    for note in notes:
+        active_marker = None
+        nb = float(note.start_beat)
+        for m in sorted_markers:
+            if float(m.start_beat) <= nb + 1e-9:
+                active_marker = m
+            else:
+                break
+        eff_tuning = (
+            active_marker.tuning
+            if active_marker is not None and active_marker.tuning is not None
+            else session_tuning
+        )
+        same_as_prev = False
+        if tuning_spans:
+            prev_tuning = tuning_spans[-1][0]
+            if eff_tuning is prev_tuning:
+                same_as_prev = True
+            else:
+                try:
+                    same_as_prev = bool(eff_tuning == prev_tuning)
+                except (TypeError, ValueError):
+                    same_as_prev = False
+        if same_as_prev:
+            tuning_spans[-1][1].append(note)
+        else:
+            tuning_spans.append((eff_tuning, [note]))
+    return tuning_spans
+
+
+def warn_unsupported_note_expressions(
+    report: Any,
+    track_name: str,
+    instrument: Any,
+    live_pattern_clips: list[Any],
+) -> None:
+    """Emit a validation warning if active per-note expressions are unsupported."""
+    from vibewhl.core.playlist import PatternClip
+    from vibewhl.instruments.protocol import note_active_expressions
+
+    active_exprs: set[str] = set()
+    for clip in live_pattern_clips:
+        if isinstance(clip, PatternClip):
+            for note in clip.pattern.notes:
+                active_exprs.update(note_active_expressions(note))
+    if not active_exprs:
+        return
+    sup_fn = getattr(instrument, "supported_note_expressions", None)
+    supported = set(sup_fn()) if callable(sup_fn) else set()
+    unsupported = sorted(active_exprs - supported)
+    if unsupported:
+        report.add_warning(
+            code="unsupported_note_expression",
+            location=f"track:{track_name}.instrument",
+            message=(
+                f"Track '{track_name}' ({type(instrument).__name__}) does not "
+                f"support active per-note expression field(s): "
+                f"{', '.join(unsupported)}."
+            ),
+            hint=(
+                "Switch to an ExpressiveInstrumentMixin engine or implement "
+                "supported_note_expressions() on this custom instrument."
+            ),
+        )
+
+
+def apply_send_gain_helper(
+    src: AudioBuffer,
+    curve: np.ndarray | None,
+    pan_curve: np.ndarray | None,
+    route: Any,
+    default_pan_law: PanLaw,
+) -> AudioBuffer:
+    """Apply send gain and send pan (modulated or static) to a send tap buffer."""
+    if curve is not None:
+        c64 = curve.astype(np.float64)
+        gain = np.where(
+            np.isfinite(c64) & (c64 > -120.0), np.power(10.0, c64 / 20.0), 0.0
+        )
+        out = AudioBuffer(
+            (src.data.astype(np.float64) * gain[np.newaxis, :]).astype(np.float32)
+        )
+    elif not np.isfinite(route.gain_db) or route.gain_db <= -120.0:
+        return AudioBuffer.silence(src.num_samples)
+    elif abs(route.gain_db) > 1e-12:
+        out = src.apply_gain_db(route.gain_db)
+    else:
+        out = src
+    eff_send_law: PanLaw = (
+        route.pan_law if route.pan_law is not None else default_pan_law
+    )
+    if pan_curve is not None:
+        return apply_pan_curve(
+            out,
+            pan_curve,
+            mode=route.pan_mode,
+            pan_law=eff_send_law,
+            pan_l=route.pan_l,
+            pan_r=route.pan_r,
+        )
+    if (
+        route.pan is not None
+        or route.pan_mode == "dual"
+        and (route.pan_l is not None or route.pan_r is not None)
+    ):
+        return out.apply_pan(
+            0.0 if route.pan is None else route.pan,
+            mode=route.pan_mode,
+            pan_law=eff_send_law,
+            pan_l=route.pan_l,
+            pan_r=route.pan_r,
+        )
+    return out
+
+
+def accumulate_buffer_into(
+    acc: np.ndarray, total: int, src_buf: AudioBuffer, offset_samples: int
+) -> None:
+    """Accumulate ``src_buf`` into ``acc`` at ``offset_samples`` with bounds clamping."""
+    if src_buf.num_samples == 0:
+        return
+    off = int(offset_samples)
+    if off >= total:
+        return
+    src_start = max(0, -off)
+    dst_start = max(0, off)
+    count = min(src_buf.num_samples - src_start, total - dst_start)
+    if count > 0:
+        acc[:, dst_start : dst_start + count] += src_buf.data[
+            :, src_start : src_start + count
+        ]
+
+
+def validate_session_tuning(report: Any, tuning: Any) -> None:
+    """Validate optional session-level tuning object."""
+    if tuning is None:
+        return
+    has_note_to_hz = callable(getattr(tuning, "note_to_hz", None))
+    if not has_note_to_hz and not callable(tuning):
+        report.add_error(
+            code="invalid_tuning",
+            location="tuning",
+            message=(
+                "Session 'tuning' must expose a callable .note_to_hz(pitch) "
+                f"method or be a callable(pitch)->hz, got {type(tuning).__name__}."
+            ),
+            hint=(
+                "Pass a TuningSystem (e.g. TuningSystem.preset('24-TET')), "
+                "an object implementing TuningProtocol, a callable(midi_note)->hz, or None."
+            ),
+        )

@@ -224,12 +224,8 @@ class FXStage:
         wet = self.process_wet(buf, reset=reset)
         if self.mix < 1.0:
             m = float(np.clip(self.mix, 0.0, 1.0))
-            dry_src = (
-                self.processor.align_dry(buf)
-                if hasattr(self.processor, "align_dry")
-                and callable(self.processor.align_dry)
-                else buf
-            )
+            align_fn = getattr(self.processor, "align_dry", None)
+            dry_src = align_fn(buf) if callable(align_fn) else buf
             length = max(dry_src.num_samples, wet.num_samples)
             dry_aligned = dry_src.pad_or_trim(length)
             wet_aligned = wet.pad_or_trim(length)

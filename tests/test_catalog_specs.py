@@ -635,7 +635,7 @@ def test_pr96_instruments_and_fx_stages_bound_coverage() -> None:
             "invert_left",
             "invert_right",
         },
-        "clipper": set(),
+        "clipper": {"true_peak_guard"},
         "formant_shift": set(),
         "frequency_split": {"chains", "weights", "mutes", "solos", "linear_phase"},
         "guitar_amp": set(),

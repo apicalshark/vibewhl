@@ -1589,15 +1589,15 @@ class ExpressionModulator:
                 )
                 out[s0:s1] = (2.0 * seg - 1.0) if self.bipolar else seg
 
-        eff_slew: float | np.ndarray = float(self.slew_ms)
+        eff_slew: float = float(self.slew_ms)
         depth_arr: float | np.ndarray = float(self.depth)
         if param_curves:
-            for k, v in param_curves.items():
+            for k, curve in param_curves.items():
                 lk = str(k).lower()
                 if lk in ("depth", "amount"):
-                    depth_arr = _align_curve(v, n)
+                    depth_arr = _align_curve(curve, n)
                 elif lk in ("slew_ms", "slew", "smooth_ms"):
-                    eff_slew = max(0.0, float(np.mean(_align_curve(v, n))))
+                    eff_slew = max(0.0, float(np.mean(_align_curve(curve, n))))
         out = _apply_slew_ms(out, eff_slew, sr)
         return (out * depth_arr).astype(np.float32)
 

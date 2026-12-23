@@ -118,7 +118,7 @@ vibewhl/
 │   │   ├── faust_sfx.py            # 8 Faust SFX: riser, downlifter, sub_drop, impact, laser, wind, vinyl_crackle, shimmer
 │   │   └── {_faust_stereo,_sample_index,_tuning}.py  # Internal stereo Faust, sample index, and tuning helpers
 │   ├── fx/                         # Layer 2: studio effects, restoration, routing, mastering, and FX preset builders
-│   │   ├── chain.py                # Chainable Pedalboard wrapper + Faust split-band de-esser (132 cataloged FX stages)
+│   │   ├── chain.py                # Chainable Pedalboard wrapper + Faust split-band de-esser (134 cataloged FX stages)
 │   │   ├── routing.py              # DawDreamer DAG sidechain ducking, parallel saturation, dynamic vocal pocket
 │   │   ├── master.py               # Iterative pyloudnorm LUFS (`±0.15 LU`) + BrickwallLimiter(true_peak=True) + 8x soxr VHQ dBTP verify + 10 `MASTER_LOOKS`
 │   │   ├── restoration.py          # Spectral & time-domain audio restoration (`de_hum`, `de_click`, `de_plosive`, `spectral_denoise`, `de_reverb`)
@@ -135,7 +135,7 @@ vibewhl/
 │   │   ├── presets.py              # Lossless `FXChain` <-> `Preset` serialization and allowlisted builders
 │   │   ├── validation.py           # FX parameter & stage validation helpers
 │   │   ├── racks.py                # Deprecated v0.3.x compatibility shim -> `vibewhl.fx.modular`
-│   │   └── {_builders,_builders_core,_builders_creative,_builders_extra,_builders_studio,_builders_temporal,_chain_typing,_descriptors,_descriptor_specs_a,_descriptor_specs_b,_descriptor_specs_c,_master_dsp,_pedalboard,_processing,_stage,_stage_meta,_stage_ops,_studio_dsp}.py  # Internal FXChain stage descriptors, builders, and mastering DSP leaves
+│   │   └── {_builders,_builders_core,_builders_creative,_builders_extra,_builders_studio,_builders_temporal,_chain_typing,_descriptors,_descriptor_specs_a,_descriptor_specs_b,_descriptor_specs_c,_dynamics,_master_dsp,_mod_fastpath,_pedalboard,_processing,_stage,_stage_meta,_stage_ops,_studio_dsp}.py  # Internal FXChain stage descriptors, builders, and mastering DSP leaves
 │   └── assembly/                   # Layer 3: multi-backend orchestration, discovery catalogs, registry, workflow, and `.dawproject` interchange
 │       ├── session.py              # Session (`trim_db`/`fader_db`, `replace_track`, `remove_track`, `Session.validate()`, `Session.inspect()`, `Session.inspect_text()`, `list_targets()`), Track, Bus -> Render Bundle
 │       ├── dawproject.py           # Pure-Python `.dawproject` v1.0 XML/ZIP import and export
@@ -144,7 +144,7 @@ vibewhl/
 │       ├── presets.py              # Multi-instrument `build_instrument_from_preset()` and preset assembly helpers
 │       ├── workflow.py             # `create_studio_session()` 4-bus + 2-aux studio console template
 │       ├── _hooks.py               # Typed hook storage breaking `assembly.session` <-> `assembly.dawproject` cycle
-│       └── _session_{buses,export,freeze,inspect,inspect_views,mix_graph,mod_routes,models,modulation,preview,preview_window,render,routing,targets,tracks,typing,validation}.py  # Modular Session mixin decomposition (17 mixins)
+│       └── _session_{buses,export,freeze,inspect,inspect_views,mix_graph,mix_helpers,mod_routes,models,modulation,preview,preview_window,render,routing,targets,tracks,typing,validation}.py  # Modular Session mixin decomposition (18 internal modules)
 └── tests/
     ├── test_core_fx.py
     ├── test_instruments.py

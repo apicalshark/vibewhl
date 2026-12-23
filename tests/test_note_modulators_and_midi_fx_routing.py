@@ -52,8 +52,8 @@ def test_note_modulators_direct_evaluation() -> None:
         NoteEvent(pitch=72, start_beat=2.0, duration_beats=1.5, velocity=127),
     ]
     ccs = [
-        CCEvent(cc=1, value=0, beat=0.0),
-        CCEvent(cc=1, value=127, beat=2.0),
+        CCEvent(controller=1, value=0, beat=0.0),
+        CCEvent(controller=1, value=127, beat=2.0),
     ]
     bends = [
         PitchBendEvent(semitones=0.0, beat=0.0),
@@ -78,21 +78,23 @@ def test_note_modulators_direct_evaluation() -> None:
     assert np.allclose(nr1, nr2)
     assert not np.isclose(nr1[s0], nr1[s2])
 
-    # ExpressionModulator cc1 & pitch_bend
+    # ExpressionModulator cc:1 & pitch_bend (linear interpolation between beat 0.0 and beat 2.0)
     cc_curve = evaluate_modulator(
-        ExpressionModulator(source="cc1"), tl, total, notes=notes, cc_events=ccs
+        ExpressionModulator(source="cc:1"), tl, total, notes=notes, cc_events=ccs
     )
-    assert cc_curve[s0] < 0.1
+    assert np.isclose(cc_curve[0], 0.0, atol=0.02)
+    assert np.isclose(cc_curve[s0], 0.25, atol=0.02)
     assert cc_curve[s2] > 0.9
 
     pb_curve = evaluate_modulator(
-        ExpressionModulator(source="pitch_bend", bend_range=2.0),
+        ExpressionModulator(source="pitch_bend", bend_range_semitones=2.0),
         tl,
         total,
         notes=notes,
         pitch_bends=bends,
     )
-    assert np.isclose(pb_curve[s0], 0.0, atol=0.02)
+    assert np.isclose(pb_curve[0], 0.5, atol=0.02)
+    assert np.isclose(pb_curve[s0], 0.625, atol=0.02)
     assert np.isclose(pb_curve[s2], 1.0, atol=0.02)
 
 
@@ -122,14 +124,16 @@ def test_post_midi_fx_arpeggiator_triggers_adsr_and_lfo_16_times_and_runs_once()
 
     arp_chain.process = _counting_process  # type: ignore[method-assign]
 
-    adsr = ADSRModulator(attack_ms=2.0, decay_ms=20.0, sustain=0.0, release_ms=10.0)
+    adsr = ADSRModulator(
+        attack=0.002, decay=0.02, sustain=0.0, release=0.01, unit="seconds"
+    )
     lfo = LFO(rate_hz=2.0, shape="saw", unipolar=True, retrigger=True)
     vel_mod = VelocityModulator()
     kt_mod = KeytrackModulator(center_pitch=60, span_semitones=12.0)
 
     sess.add_instrument_track(
         "arp",
-        Synth(waveform="saw"),
+        Synth(),
         pattern=chord_pat,
         midi_fx=arp_chain,
         fx=FXChain().lowpass(cutoff_hz=2000.0),
@@ -175,7 +179,7 @@ def test_cross_track_trigger_and_modulator_graph_note_routing() -> None:
         ]
     )
     pad_pat = Pattern(
-        notes=[NoteEvent(pitch=48, start_beat=0.0, duration_beats=4.0, velocity=0.7)]
+        notes=[NoteEvent(pitch=48, start_beat=0.0, duration_beats=4.0, velocity=89)]
     )
     sess.add_instrument_track("lead", Synth(), pattern=lead_pat)
 

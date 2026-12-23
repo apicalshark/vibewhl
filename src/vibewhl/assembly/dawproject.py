@@ -445,7 +445,9 @@ def _export_fx_chain(
                 f"{owner}.{stage.name}",
                 "Mapped HighShelfFilter to generic .dawproject Equalizer highShelf band.",
             )
-        elif isinstance(proc, PbCompressor):
+        elif (
+            isinstance(proc, PbCompressor) or type(proc).__name__ == "StereoCompressor"
+        ):
             _flush_eq()
             comp_el = ET.SubElement(
                 devices_el,

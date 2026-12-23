@@ -705,19 +705,10 @@ class _SessionTracksMixin(_SessionMixinHost):
 
         acc = np.zeros((2, total), dtype=np.float32)
 
+        from vibewhl.assembly._session_mix_helpers import accumulate_buffer_into
+
         def _accumulate(src_buf: AudioBuffer, offset_samples: int = 0) -> None:
-            if src_buf.num_samples <= 0:
-                return
-            off = int(offset_samples)
-            if off >= total:
-                return
-            src_start = max(0, -off)
-            dst_start = max(0, off)
-            count = min(src_buf.num_samples - src_start, total - dst_start)
-            if count > 0:
-                acc[:, dst_start : dst_start + count] += src_buf.data[
-                    :, src_start : src_start + count
-                ]
+            accumulate_buffer_into(acc, total, src_buf, offset_samples)
 
         if track.audio is not None:
             _accumulate(track.audio, track.offset_samples)
@@ -747,70 +738,29 @@ class _SessionTracksMixin(_SessionMixinHost):
                 track, tl, total_beats=total_beats_eff
             )
             if notes:
-                synth_automation: dict[str, Any] = {}
-                if param_curves:
-                    for (kind, owner, category, extra), arr in param_curves.items():
-                        if (
-                            kind == "track"
-                            and owner == track.name
-                            and category == "synth"
-                        ):
-                            synth_automation[str(extra)] = arr
+                synth_automation: dict[str, Any] = (
+                    {
+                        str(extra): arr
+                        for (kind, owner, cat, extra), arr in param_curves.items()
+                        if kind == "track" and owner == track.name and cat == "synth"
+                    }
+                    if param_curves
+                    else {}
+                )
                 session_tuning = self.tuning
-                if (
-                    session_tuning is None
-                    and self.tuning_system is not None
-                    and (
-                        isinstance(self.tuning_system, TuningProtocol)
-                        or callable(self.tuning_system)
-                    )
+                if session_tuning is None and (
+                    isinstance(self.tuning_system, TuningProtocol)
+                    or callable(self.tuning_system)
                 ):
                     session_tuning = self.tuning_system
 
-                tuning_spans: list[tuple[Any, list[NoteEvent]]] = []
-                if track.tuning is not None:
-                    tuning_spans.append((track.tuning, notes))
-                else:
-                    km_markers = (
-                        self.playlist.key_map.markers
-                        if hasattr(self.playlist.key_map, "markers")
-                        else list(self.playlist.key_map)
-                    )
-                    has_km_tuning = any(m.tuning is not None for m in km_markers)
-                    if not has_km_tuning:
-                        tuning_spans.append((session_tuning, notes))
-                    else:
-                        sorted_markers = sorted(
-                            km_markers, key=lambda m: float(m.start_beat)
-                        )
-                        for note in notes:
-                            active_marker = None
-                            nb = float(note.start_beat)
-                            for m in sorted_markers:
-                                if float(m.start_beat) <= nb + 1e-9:
-                                    active_marker = m
-                                else:
-                                    break
-                            eff_tuning = (
-                                active_marker.tuning
-                                if active_marker is not None
-                                and active_marker.tuning is not None
-                                else session_tuning
-                            )
-                            same_as_prev = False
-                            if tuning_spans:
-                                prev_tuning = tuning_spans[-1][0]
-                                if eff_tuning is prev_tuning:
-                                    same_as_prev = True
-                                else:
-                                    try:
-                                        same_as_prev = bool(eff_tuning == prev_tuning)
-                                    except (TypeError, ValueError):
-                                        same_as_prev = False
-                            if same_as_prev:
-                                tuning_spans[-1][1].append(note)
-                            else:
-                                tuning_spans.append((eff_tuning, [note]))
+                from vibewhl.assembly._session_mix_helpers import (
+                    split_notes_by_keymap_tuning,
+                )
+
+                tuning_spans = split_notes_by_keymap_tuning(
+                    notes, track.tuning, session_tuning, self.playlist.key_map
+                )
 
                 for span_tuning, span_notes in tuning_spans:
                     rendered = render_instrument_notes(

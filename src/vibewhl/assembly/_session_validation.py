@@ -141,21 +141,9 @@ class _SessionValidationMixin(_SessionMixinHost):
                 )
 
         # 1b. Tuning validation
-        if self.tuning is not None:
-            has_note_to_hz = callable(getattr(self.tuning, "note_to_hz", None))
-            if not has_note_to_hz and not callable(self.tuning):
-                report.add_error(
-                    code="invalid_tuning",
-                    location="tuning",
-                    message=(
-                        "Session 'tuning' must expose a callable .note_to_hz(pitch) "
-                        f"method or be a callable(pitch)->hz, got {type(self.tuning).__name__}."
-                    ),
-                    hint=(
-                        "Pass a TuningSystem (e.g. TuningSystem.preset('24-TET')), "
-                        "an object implementing TuningProtocol, a callable(midi_note)->hz, or None."
-                    ),
-                )
+        from vibewhl.assembly._session_mix_helpers import validate_session_tuning
+
+        validate_session_tuning(report, self.tuning)
 
         non_aux_buses = sorted(name for name, b in self.buses.items() if not b.is_aux)
         all_buses = sorted(self.buses.keys())
@@ -246,33 +234,13 @@ class _SessionValidationMixin(_SessionMixinHost):
                     report.extend(
                         track.instrument.validate(location=f"track:{name}.instrument")
                     )
-                from vibewhl.instruments.protocol import note_active_expressions
+                from vibewhl.assembly._session_mix_helpers import (
+                    warn_unsupported_note_expressions,
+                )
 
-                active_exprs: set[str] = set()
-                for clip in live_pattern_clips:
-                    if isinstance(clip, PatternClip):
-                        for note in clip.pattern.notes:
-                            active_exprs.update(note_active_expressions(note))
-                if active_exprs:
-                    sup_fn = getattr(
-                        track.instrument, "supported_note_expressions", None
-                    )
-                    supported = set(sup_fn()) if callable(sup_fn) else set()
-                    unsupported = sorted(active_exprs - supported)
-                    if unsupported:
-                        report.add_warning(
-                            code="unsupported_note_expression",
-                            location=f"track:{name}.instrument",
-                            message=(
-                                f"Track '{name}' ({type(track.instrument).__name__}) does not "
-                                f"support active per-note expression field(s): "
-                                f"{', '.join(unsupported)}."
-                            ),
-                            hint=(
-                                "Switch to an ExpressiveInstrumentMixin engine or implement "
-                                "supported_note_expressions() on this custom instrument."
-                            ),
-                        )
+                warn_unsupported_note_expressions(
+                    report, name, track.instrument, live_pattern_clips
+                )
 
             if track.midi_fx is not None:
                 if hasattr(track.midi_fx, "validate") and callable(
@@ -794,13 +762,16 @@ class _SessionValidationMixin(_SessionMixinHost):
                     ),
                 )
                 # Still inspect any ExportFormat.M4A entries so codec/ffmpeg issues report together.
-                raw_cfgs: list[ExportConfig] = []
-                if isinstance(exports, ExportConfig):
-                    raw_cfgs = [exports]
-                elif isinstance(exports, Sequence) and not isinstance(
-                    exports, (str, bytes)
-                ):
-                    raw_cfgs = [c for c in exports if isinstance(c, ExportConfig)]
+                raw_cfgs = (
+                    [exports]
+                    if isinstance(exports, ExportConfig)
+                    else (
+                        [c for c in exports if isinstance(c, ExportConfig)]
+                        if isinstance(exports, Sequence)
+                        and not isinstance(exports, (str, bytes))
+                        else []
+                    )
+                )
                 for idx, cfg in enumerate(raw_cfgs):
                     if cfg.format == ExportFormat.M4A:
                         _check_m4a(

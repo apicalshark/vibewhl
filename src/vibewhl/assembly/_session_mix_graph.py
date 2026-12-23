@@ -17,10 +17,7 @@ from vibewhl.core.automation import (
     AutomationLane,
     apply_gain_db_curve,
     apply_pan_automation,
-    apply_pan_curve,
     apply_volume_automation,
-    apply_width_automation,
-    apply_width_curve,
 )
 from vibewhl.core.buffer import (
     CHANNELS,
@@ -169,14 +166,15 @@ class _SessionMixGraphMixin(_SessionMixinHost):
             *,
             width_automation: AutomationLane | None = None,
         ) -> AudioBuffer:
-            w_curve = _param_curve(owner_kind, owner, "width")
-            if w_curve is not None:
-                buf = apply_width_curve(buf, w_curve)
-            elif width_automation is not None:
-                buf = apply_width_automation(buf, width_automation, tl)
-            elif abs(float(static_width) - 1.0) > 1e-6:
-                buf = buf.apply_width(static_width)
-            return buf
+            from vibewhl.assembly._session_mix_helpers import apply_width_only_helper
+
+            return apply_width_only_helper(
+                buf,
+                _param_curve(owner_kind, owner, "width"),
+                static_width,
+                tl,
+                width_automation=width_automation,
+            )
 
         def _apply_width_pan(
             buf: AudioBuffer,
@@ -192,49 +190,23 @@ class _SessionMixGraphMixin(_SessionMixinHost):
             pan_l: float = -1.0,
             pan_r: float = 1.0,
         ) -> AudioBuffer:
-            buf = _apply_width_only(
+            from vibewhl.assembly._session_mix_helpers import apply_width_pan_helper
+
+            return apply_width_pan_helper(
                 buf,
-                owner_kind,
-                owner,
+                _param_curve(owner_kind, owner, "width"),
+                _param_curve(owner_kind, owner, "pan"),
                 static_width,
+                static_pan,
+                tl,
+                self.pan_law,
+                pan_automation=pan_automation,
                 width_automation=width_automation,
+                pan_mode=pan_mode,
+                pan_law=pan_law,
+                pan_l=pan_l,
+                pan_r=pan_r,
             )
-            eff_law: PanLaw = pan_law if pan_law is not None else self.pan_law
-            p_curve = _param_curve(owner_kind, owner, "pan")
-            if p_curve is not None:
-                buf = apply_pan_curve(
-                    buf,
-                    p_curve,
-                    mode=pan_mode,
-                    pan_law=eff_law,
-                    pan_l=pan_l,
-                    pan_r=pan_r,
-                )
-            elif pan_automation is not None:
-                buf = apply_pan_automation(
-                    buf,
-                    pan_automation,
-                    tl,
-                    mode=pan_mode,
-                    pan_law=eff_law,
-                    pan_l=pan_l,
-                    pan_r=pan_r,
-                )
-            elif (
-                abs(float(static_pan)) > 1e-6
-                or pan_mode == "dual"
-                or (
-                    pan_mode == "balance" and eff_law not in ("-3db_compensated", "0db")
-                )
-            ):
-                buf = buf.apply_pan(
-                    static_pan,
-                    mode=pan_mode,
-                    pan_law=eff_law,
-                    pan_l=pan_l,
-                    pan_r=pan_r,
-                )
-            return buf
 
         def _send_curve(owner_kind: str, owner: str, target: str) -> np.ndarray | None:
             curve = _param_curve(owner_kind, owner, "send", target)
@@ -274,49 +246,15 @@ class _SessionMixGraphMixin(_SessionMixinHost):
             owner: str,
             route: SendRoute,
         ) -> AudioBuffer:
-            curve = _send_curve(owner_kind, owner, route.target)
-            if curve is not None:
-                c64 = curve.astype(np.float64)
-                gain = np.where(
-                    np.isfinite(c64) & (c64 > -120.0), np.power(10.0, c64 / 20.0), 0.0
-                )
-                out = AudioBuffer(
-                    (src.data.astype(np.float64) * gain[np.newaxis, :]).astype(
-                        np.float32
-                    )
-                )
-            elif not np.isfinite(route.gain_db) or route.gain_db <= -120.0:
-                return AudioBuffer.silence(src.num_samples)
-            elif abs(route.gain_db) > 1e-12:
-                out = src.apply_gain_db(route.gain_db)
-            else:
-                out = src
-            eff_send_law: PanLaw = (
-                route.pan_law if route.pan_law is not None else self.pan_law
+            from vibewhl.assembly._session_mix_helpers import apply_send_gain_helper
+
+            return apply_send_gain_helper(
+                src,
+                _send_curve(owner_kind, owner, route.target),
+                _send_pan_curve(owner_kind, owner, route.target),
+                route,
+                self.pan_law,
             )
-            pan_curve = _send_pan_curve(owner_kind, owner, route.target)
-            if pan_curve is not None:
-                out = apply_pan_curve(
-                    out,
-                    pan_curve,
-                    mode=route.pan_mode,
-                    pan_law=eff_send_law,
-                    pan_l=route.pan_l,
-                    pan_r=route.pan_r,
-                )
-            elif (
-                route.pan is not None
-                or route.pan_mode == "dual"
-                and (route.pan_l is not None or route.pan_r is not None)
-            ):
-                out = out.apply_pan(
-                    0.0 if route.pan is None else route.pan,
-                    mode=route.pan_mode,
-                    pan_law=eff_send_law,
-                    pan_l=route.pan_l,
-                    pan_r=route.pan_r,
-                )
-            return out
 
         def _effective_sends(
             owner_kind: str, owner: str, configured: Any
