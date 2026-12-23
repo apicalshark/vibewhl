@@ -24,10 +24,10 @@ Build **`vibewhl`**, a self-contained, pure-Python headless Digital Audio Workst
 ## 2. Verified Dependency Contract (`pyproject.toml`)
 
 - Python: `>=3.11,<3.13` (pinned to `3.12` in `.python-version`).
-- Core runtime: `numpy>=1.26.0`, `scipy>=1.12.0`, `soxr>=1.0.0`, `soundfile>=0.12.1`, `pydantic>=2.7.0`, `pyyaml>=6.0.1`, `pedalboard>=0.9.20`, `dawdreamer>=0.9.0`, `librosa>=0.11.0,<1.0`, `pyloudnorm>=0.2.0`, `typer>=0.12.0`, `httpx>=0.27.0`, `mido>=1.3.3`, `pyfluidsynth>=1.4.0`.
+- Core runtime: `numpy>=1.26.0`, `scipy>=1.12.0`, `soxr>=1.0.0`, `soundfile>=0.12.1`, `pydantic>=2.7.0`, `pyyaml>=6.0.1`, `pedalboard>=0.9.20`, `dawdreamer>=0.9.0`, `librosa>=0.11.0,<1.0`, `pyloudnorm>=0.2.0`, `typer>=0.12.0`, `httpx>=0.27.0`, `platformdirs>=4.2.0`, `mido>=1.3.3`, `setuptools<85`, `pyfluidsynth>=1.4.0`.
 - Optional extras:
   - `fast-sf2`: `pyTinySoundFont>=0.0.1`
-- Dev group: `pytest>=8.0.0`, `ruff>=0.8.0`.
+- Dev group: `import-linter>=2.0`, `pytest>=8.0.0`, `pytest-xdist>=3.6.0`, `ruff>=0.8.0`, `twine>=6.0.0`.
 - Licensing note: `dawdreamer` and `pedalboard` are GPLv3; vendored `py-meltysynth` is MIT.
 
 ---
@@ -47,27 +47,79 @@ vibewhl/
 ├── pyproject.toml
 ├── src/vibewhl/
 │   ├── __init__.py                 # Imports dawdreamer first; exports Session, Synth, SoundFont, SFX, FXChain, Playlist, Pattern, Section
-│   ├── cli.py                      # `vibewhl doctor`, `init`, `preview`, `fetch-assets`, `banks`, `genres`, `fetch-genre`, `sounds`, `catalog`, `analyze`, `export-dawproject`, `import-dawproject`
+│   ├── analysis.py                 # Top-level analysis & reverse-engineering facade
 │   ├── assets.py                   # 4-step `get_assets_dir()` (`assets_dir` -> `VIBEWHL_ASSETS_DIR` -> existing `./soundbanks/` -> `platformdirs`, never `~/.cache/`) + 21 starter SFZ, 4 SF2, 69 SFZ banks
+│   ├── cli.py                      # `vibewhl doctor`, `init`, `preview`, `fetch-assets`, `banks`, `genres`, `fetch-genre`, `sounds`, `catalog`, `analyze`, `export-dawproject`, `import-dawproject`
+│   ├── cli_preview.py              # CLI preview/render helpers
+│   ├── cli_templates.py            # Project scaffolding templates for `vibewhl init`
+│   ├── foley.py                    # Top-level foley facade
+│   ├── genres.py                   # Top-level genre palettes facade
 │   ├── core/
-│   │   ├── buffer.py               # AudioBuffer validating (2, N) float32 @ 48000 Hz + resampling/channel helpers
-│   │   ├── timeline.py             # BPM, bars/beats <-> exact sample index conversion, NoteEvent structures
-│   │   ├── pattern.py              # Reusable `Pattern` note/CC/pitch-bend containers and pure value transforms
-│   │   ├── playlist.py             # Hybrid `Playlist`, `PatternClip`/`AudioClip`, `Section` lane, and `ChordLane`
-│   │   ├── catalog.py              # `instrument_catalog()` (20 instruments) & `effect_catalog()` (110 FX stages)
+│   │   ├── _suggestions.py         # Fuzzy name-suggestion helpers for errors and CLI
 │   │   ├── analysis.py             # Deterministic `AudioAnalyzer` / `analyze_audio()` metering for `vibewhl analyze`
-│   │   └── session.py              # Session, Track, Bus orchestration, `Session.inspect_text()` -> Render Bundle
+│   │   ├── automation.py           # Breakpoint `AutomationLane` & `AutomationPoint`
+│   │   ├── buffer.py               # AudioBuffer validating (2, N) float32 @ 48000 Hz + resampling/channel helpers
+│   │   ├── catalog.py              # `instrument_catalog()` (20 instruments) & `effect_catalog()` (110 FX stages)
+│   │   ├── dawproject.py           # `.dawproject` XML archive import/export
+│   │   ├── dither.py               # TPDF & noise-shaped dithering (Numba-accelerated, ADR 0005 safe)
+│   │   ├── export.py               # Audio export formats, bit depths, metadata, and dithering pipeline
+│   │   ├── faust_util.py           # Shared DawDreamer / Faust engine pool and compilation utilities
+│   │   ├── interchange.py          # Shared interchange diagnostics (`InterchangeIssue`, `InterchangeReport`)
+│   │   ├── meter.py                # Time-signature & meter math primitives
+│   │   ├── midi_fx.py              # `MidiFXChain` & MIDI transformation stages
+│   │   ├── midi_io.py              # Type-1 MIDI import/export (`MidiData`, CC, pitch bend, tempo/meter)
+│   │   ├── modulation.py           # `LFO`, `EnvelopeFollower`, `ADSRModulator`, `StepModulator`, `MacroKnob`, `ModulationGraph`
+│   │   ├── pattern.py              # Reusable `Pattern` note/CC/pitch-bend containers and pure value transforms
+│   │   ├── playback.py             # Offline/local audio preview playback helpers
+│   │   ├── playlist.py             # Hybrid `Playlist`, `PatternClip`/`AudioClip`, `Section` lane, and `ChordLane`
+│   │   ├── presets.py              # Validated JSON `Preset` snapshots for instruments, FX chains, and patterns
+│   │   ├── registry.py             # `InstrumentRegistry` & `get_instrument_registry()`
+│   │   ├── reverse_engineer.py     # Reference audio timbre profiling & SMS reverse-engineering
+│   │   ├── session.py              # Session, Track, Bus orchestration, `Session.inspect_text()` -> Render Bundle
+│   │   ├── sms_synth.py            # Sinusoidal Modeling Synthesis (SMS) analysis/resynthesis
+│   │   ├── timeline.py             # BPM, bars/beats <-> exact sample index conversion, NoteEvent structures
+│   │   └── workflow.py             # `create_studio_session()` & high-level genre workflow helpers
 │   ├── instruments/
+│   │   ├── _faust_stereo.py        # Shared stereo Faust rendering helper
+│   │   ├── _tuning.py              # Shared `TuningSystem` frequency resolution helper
 │   │   ├── _vendor/meltysynth.py   # Vendored sinshu/py-meltysynth (MIT)
-│   │   ├── soundfont.py            # SF2 engine (array("f") zero-copy bridge + optional fast-sf2 backend)
 │   │   ├── drum_kit.py             # `DrumKit` + 35 procedural `DRUM_PRESETS`
-│   │   ├── genres.py               # 8 curated `GENRE_PALETTES` (`vibewhl genres`)
+│   │   ├── drumsynth.py            # DrumSynth `.ds` patch parser & synthesizer
+│   │   ├── faust_sfx.py            # 8 Faust SFX: riser, downlifter, sub_drop, impact, laser, wind, vinyl_crackle, shimmer
 │   │   ├── faust_synths.py         # 86 Faust synths (`SYNTH_PRESETS`: `supersaw`, `reese_bass`, `fm_bell`, `pluck`, `acid_303`, etc.; browse via `vibewhl sounds` / `vibewhl catalog`)
-│   │   └── faust_sfx.py            # 8 Faust SFX: riser, downlifter, sub_drop, impact, laser, wind, vinyl_crackle, shimmer
-│   └── fx/
-│       ├── chain.py                # Chainable Pedalboard wrapper + Faust split-band de-esser (62 cataloged FX stages)
-│       ├── routing.py              # DawDreamer DAG sidechain ducking, parallel saturation, dynamic vocal pocket
-│       └── master.py               # Iterative pyloudnorm LUFS + BrickwallLimiter(true_peak=True) + 4x soxr dBTP verify + 10 `MASTER_LOOKS`
+│   │   ├── faust_world.py          # Physical-model, modal, and formant world instruments
+│   │   ├── foley.py                # Procedural foley & acoustic texture generators
+│   │   ├── genres.py               # 8 curated `GENRE_PALETTES` (`vibewhl genres`)
+│   │   ├── granular.py             # `GranularSynth` cloud/grain synthesizer
+│   │   ├── parameterized_synths.py # `FMSynth`, `DrawbarOrgan`, and parameterized synth engines
+│   │   ├── protocol.py             # `InstrumentProtocol`, `ExpressiveInstrumentMixin`, `ParameterSpec`
+│   │   ├── sample_library.py       # Bundled sample catalog & lookup helpers
+│   │   ├── sampler.py              # `SampleInstrument`, `MultiZoneSampler`, `BeatSlicer`
+│   │   ├── sfz.py                  # Pure-Python `.sfz` multi-sample instrument engine
+│   │   ├── soundfont.py            # SF2 engine (array("f") zero-copy bridge + optional fast-sf2 backend)
+│   │   ├── studio.py               # `StudioBundle` high-level bank/patch loader
+│   │   └── wavetable.py            # Bandlimited mipmap `WavetableSynth`
+│   ├── fx/
+│   │   ├── _pedalboard.py          # Pedalboard plugin factory & parameter helpers
+│   │   ├── amp_cab.py              # Guitar/bass amp models & cabinet IR convolution
+│   │   ├── chain.py                # Chainable Pedalboard wrapper + Faust split-band de-esser (110 cataloged FX stages)
+│   │   ├── console.py              # Console channel strip & summing stages
+│   │   ├── dynamics.py             # Optical leveler, transient shaper, and studio dynamics processors
+│   │   ├── effects.py              # Modulation, filter, pitch, dynamic EQ, and creative DSP effects
+│   │   ├── master.py               # Iterative pyloudnorm LUFS + BrickwallLimiter(true_peak=True) + 4x soxr dBTP verify + 10 `MASTER_LOOKS`
+│   │   ├── oversample.py           # 2x/4x `soxr` oversampling wrapper for anti-aliased nonlinear DSP
+│   │   ├── racks.py                # `MidSideFX`, `FrequencySplitFX`, and parallel/split routing racks
+│   │   ├── reverb.py               # True-stereo convolution reverb, shimmer, and supermassive reverb
+│   │   ├── routing.py              # DawDreamer DAG sidechain ducking, parallel saturation, dynamic vocal pocket
+│   │   ├── saturation.py           # Multiband & analog-modeled tube/tape/transistor saturation
+│   │   ├── studio_chains.py        # Preset studio channel chains & goal-knob macros
+│   │   ├── validation.py           # Shared FX parameter validation helpers
+│   │   └── vocal_dsp.py            # Vocal pitch correction, formant, and doubler DSP
+│   └── theory/
+│       ├── groove.py               # `GrooveTemplate`, `apply_groove()`, and world rhythm patterns
+│       ├── harmony.py              # `Key`, `Chord`, `voice_lead()`, `strum_chord()`, `arpeggiate()`, world scales
+│       ├── meter.py                # `MeterMap`, `MeterChange`, `PolymeterOverlay`
+│       └── tuning.py               # `TuningSystem`, Scala `.scl`/`.kbm` parser, microtonal mappings
 └── tests/
     ├── test_core_fx.py
     └── test_instruments.py

@@ -243,6 +243,15 @@ Enables structured interchange with open DAWs (LYNX-SHARE, Bitwig Studio, Studio
 
 ---
 
+## Architecture Ratchet Follow-Ups
+
+Tracked temporary baseline exceptions enforced by `pyproject.toml` (`[tool.importlinter]`) and `tests/test_architecture_contracts.py`:
+
+- [ ] **Reconcile ADR 0002 (`docs/adr/0002-vendored-meltysynth-over-pypi-sf2.md`) with `pyproject.toml` SF2 dependencies:** Either move `pyfluidsynth>=1.4.0` out of unconditional `[project.dependencies]` into an optional extra and align/retire the documented `fast-sf2` (`pyTinySoundFont>=0.0.1`) extra in `SPEC.md` and ADR 0002, or supersede ADR 0002 with a new ADR reflecting the current `pyfluidsynth` optional runtime accelerator design.
+- [ ] **Burn down baselined upward imports from `vibewhl.core` and the 3 existing import cycles:** Progressively remove entries from `[tool.importlinter.contracts]` `ignored_imports` in `pyproject.toml` and `tests/test_architecture_contracts.py` as `core/catalog.py`, `core/registry.py`, `core/presets.py`, `core/session.py`, `core/dawproject.py`, `core/workflow.py`, and `core/export.py` are decoupled from higher layers.
+
+---
+
 ## Explicit Non-Goals (Intentionally Excluded from `vibewhl`)
 
 Informed by our audit of `research/LYNX-SHARE/`, the following are **explicitly out of scope** for `vibewhl`:

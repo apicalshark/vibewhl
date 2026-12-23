@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   lint:
-    name: Lint (Ruff)
+    name: Lint & Architecture Gates
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -32,6 +32,14 @@ jobs:
 
       - name: Run Ruff
         run: uv run --no-sync ruff check src tests
+
+      - name: Run import-linter
+        env:
+          PYTHONPATH: src
+        run: uv run --no-sync lint-imports
+
+      - name: Run static architecture contract tests
+        run: uv run --no-sync pytest tests/test_architecture_contracts.py -m "not runtime"
 
   test:
     name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})

@@ -45,6 +45,16 @@ jobs:
       - name: Run Ruff
         run: uv run --no-sync ruff check src tests
 
+      - name: Run import-linter
+        run: uv run --no-sync lint-imports
+
+      - name: Run architecture and documentation contract tests
+        env:
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          NUMBA_NUM_THREADS: "1"
+        run: uv run --no-sync pytest tests/test_architecture_contracts.py tests/test_docs_drift.py tests/test_lazy_imports.py
+
       - name: Run pytest
         env:
           OMP_NUM_THREADS: "1"
