@@ -29,6 +29,7 @@ from vibewhl.theory.harmony import MAQAM_QUARTER_TONE_CENTS, SCALES, Key
 from vibewhl.theory.meter import MeterChange, MeterMap, PolymeterOverlay
 from vibewhl.theory.tuning import (
     TUNING_PRESETS,
+    KeyboardMapping,
     TuningSystem,
     parse_kbm,
     parse_scl,
@@ -196,6 +197,103 @@ class TestTuningSystem(unittest.TestCase):
             self.assertAlmostEqual(
                 ts_12.note_to_hz(61), 440.0 * (2.0 ** ((61 - 69) / 12.0)), places=5
             )
+
+    def test_kbm_midi_bounds_validation(self) -> None:
+        just_scl = "! ji5.scl\n5-note JI\n5\n9/8\n5/4\n3/2\n5/3\n2\n"
+
+        invalid_headers = [
+            # first_midi < 0
+            (2, -1, 127, 60, 69),
+            # first_midi > 127
+            (2, 128, 128, 60, 69),
+            # last_midi < 0
+            (2, 0, -1, 60, 69),
+            # last_midi > 127 (DoS reproducer)
+            (2, 0, 50000, 60, 69),
+            # first_midi > last_midi
+            (2, 72, 60, 60, 69),
+            # middle_midi out of 0..127
+            (2, 0, 127, -1, 69),
+            (2, 0, 127, 128, 69),
+            # reference_midi out of 0..127
+            (2, 0, 127, 60, -1),
+            (2, 0, 127, 60, 128),
+        ]
+        for map_size, first_midi, last_midi, middle_midi, reference_midi in invalid_headers:
+            with self.assertRaises(ValueError):
+                KeyboardMapping(
+                    map_size=map_size,
+                    first_midi=first_midi,
+                    last_midi=last_midi,
+                    middle_midi=middle_midi,
+                    reference_midi=reference_midi,
+                    reference_hz=440.0,
+                    formal_octave=1,
+                    mapping=(0, None),
+                )
+            kbm_text = (
+                f"{map_size}\n{first_midi}\n{last_midi}\n"
+                f"{middle_midi}\n{reference_midi}\n440.0\n1\n0\nx\n"
+            )
+            with self.assertRaises(ValueError):
+                parse_kbm(kbm_text)
+            with self.assertRaises(ValueError):
+                TuningSystem.from_kbm(just_scl, kbm_text, unmapped_policy="nearest")
+
+    def test_kbm_nearest_policy_tie_breaking_bounds_and_all_unmapped(self) -> None:
+        scl = "! oct.scl\n12-TET\n12\n" + "\n".join(f"{100.0 * i:.1f}" for i in range(1, 13))
+
+        # 4-key cycle: degree 0 at 60, 64, 68...; x at 61, 62, 63...
+        kbm_cycle = "4\n60\n72\n60\n60\n261.6255653\n12\n0\nx\nx\nx\n"
+        ts = TuningSystem.from_kbm(scl, kbm_cycle, unmapped_policy="nearest")
+
+        # 61 is 1 step above 60, 3 below 64 -> nearest is 60
+        self.assertEqual(ts._nearest_mapped_midi(61), 60)
+        self.assertAlmostEqual(ts.note_to_hz(61), ts.note_to_hz(60), places=6)
+        # 62 is equidistant (distance 2) from 60 and 64 -> lower note 60 wins
+        self.assertEqual(ts._nearest_mapped_midi(62), 60)
+        self.assertAlmostEqual(ts.note_to_hz(62), ts.note_to_hz(60), places=6)
+        # 63 is 1 step below 64, 3 above 60 -> nearest is 64
+        self.assertEqual(ts._nearest_mapped_midi(63), 64)
+        self.assertAlmostEqual(ts.note_to_hz(63), ts.note_to_hz(64), places=6)
+
+        # Out-of-range MIDI notes clamp to [first_midi, last_midi] before searching
+        kbm_offset = "3\n60\n70\n60\n60\n261.6255653\n12\nx\nx\n0\n"
+        ts_offset = TuningSystem.from_kbm(scl, kbm_offset, unmapped_policy="nearest")
+        # Mapped keys in [60, 70] are 62, 65, 68
+        self.assertEqual(ts_offset._nearest_mapped_midi(50), 62)
+        self.assertEqual(ts_offset._nearest_mapped_midi(80), 68)
+
+        # All-unmapped ('x') mapping returns None immediately and raises in note_to_hz
+        kbm_all_x = "3\n0\n127\n60\n60\n261.6255653\n12\nx\nx\nx\n"
+        ts_all_x = TuningSystem.from_kbm(scl, kbm_all_x, unmapped_policy="nearest")
+        self.assertIsNone(ts_all_x._nearest_mapped_midi(60))
+        with self.assertRaises(ValueError):
+            ts_all_x.note_to_hz(60)
+
+        # Narrow range with no mapped notes inside [lo, hi]
+        kbm_none_in_range = "5\n60\n62\n60\n60\n261.6255653\n12\nx\nx\nx\n0\nx\n"
+        ts_none = TuningSystem.from_kbm(
+            scl, kbm_none_in_range, unmapped_policy="nearest"
+        )
+        self.assertIsNone(ts_none._nearest_mapped_midi(61))
+        with self.assertRaises(ValueError):
+            ts_none.note_to_hz(61)
+
+        # Bound check: outward search checks O(map_size) keys, not full range(lo, hi + 1)
+        kbm_wide = "2\n0\n127\n60\n60\n261.6255653\n12\n0\nx\n"
+        ts_wide = TuningSystem.from_kbm(scl, kbm_wide, unmapped_policy="nearest")
+        calls = 0
+        orig = ts_wide._midi_to_degree_offset
+
+        def counting_lookup(note: int) -> int | None:
+            nonlocal calls
+            calls += 1
+            return orig(note)
+
+        object.__setattr__(ts_wide, "_midi_to_degree_offset", counting_lookup)
+        self.assertEqual(ts_wide._nearest_mapped_midi(61), 60)
+        self.assertLessEqual(calls, 2 * ts_wide.kbm.map_size)  # type: ignore[union-attr]
 
     def test_instrument_tuning_bridge_and_key_integration(self) -> None:
         # Drives Synth / SFZInstrument / WavetableSynth via resolve_note_hz & hz_to_semitone_offset
