@@ -491,6 +491,11 @@ class FXChain:
         """Public list of stage slots (mutable ``enabled``/``mix``/params)."""
         return self._stages
 
+    @classmethod
+    def stage_method_names(cls) -> frozenset[str]:
+        """Return the read-only allowlist of public FX stage method names."""
+        return ALLOWED_PRESET_STAGES
+
     def __len__(self) -> int:
         return len(self._stages)
 
@@ -1896,6 +1901,7 @@ _NON_STAGE_METHODS = {
     "parallel",
     "add_parallel",
     "split_parallel",
+    "stage_method_names",
     "_parallel",
     "_add_parallel_stage",
     "stages",
@@ -1950,3 +1956,6 @@ def _wrap_stage_methods() -> None:
 
 
 _wrap_stage_methods()
+
+# Read-only allowlist of public fluent FX stage method names safe for preset dispatch.
+ALLOWED_PRESET_STAGES: frozenset[str] = frozenset(_ORIGINAL_METHODS)

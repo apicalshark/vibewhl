@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import inspect
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -9,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from vibewhl.core.pattern import Pattern
 from vibewhl.core.timeline import CCEvent, NoteEvent, NoteExpression, PitchBendEvent
-from vibewhl.fx.chain import FXChain
+from vibewhl.fx.chain import ALLOWED_PRESET_STAGES, FXChain
 from vibewhl.instruments.drum_kit import DrumKit
 from vibewhl.instruments.faust_synths import Synth
 from vibewhl.instruments.sampler import BeatSlicer, SampleInstrument
@@ -105,14 +107,71 @@ def load_preset(path: str | Path) -> Preset:
     return Preset.model_validate_json(Path(path).read_text(encoding="utf-8"))
 
 
+_STAGE_WRAPPER_PARAMS: frozenset[str] = frozenset({"enabled", "stage_mix", "mix"})
+
+
+def _is_json_safe(value: Any) -> bool:
+    """Return True if ``value`` is composed solely of JSON-safe primitives/containers."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return True
+    if isinstance(value, (list, tuple)):
+        return all(_is_json_safe(item) for item in value)
+    if isinstance(value, Mapping):
+        return all(isinstance(k, str) and _is_json_safe(v) for k, v in value.items())
+    return False
+
+
+def _validate_stage_params(
+    stage_type: str,
+    method: Any,
+    params: Any,
+    preset_name: str,
+) -> dict[str, Any]:
+    """Validate that preset FX stage params are JSON-safe and accepted by ``method``."""
+    if not isinstance(params, Mapping):
+        raise TypeError(
+            f"Invalid params for FXChain stage '{stage_type}' in preset '{preset_name}': expected a mapping."
+        )
+    validated: dict[str, Any] = {}
+    for key, value in params.items():
+        if not isinstance(key, str):
+            raise TypeError(
+                f"Invalid parameter name {key!r} for FXChain stage '{stage_type}' in preset '{preset_name}'."
+            )
+        if not _is_json_safe(value):
+            raise ValueError(
+                f"Non-JSON-safe parameter '{key}' for FXChain stage '{stage_type}' in preset '{preset_name}'."
+            )
+        validated[key] = value
+
+    if stage_type == "convolution_reverb" and validated.get("ir_path") is not None:
+        raise ValueError(
+            f"Disallowed parameter 'ir_path' for FXChain stage 'convolution_reverb' in preset '{preset_name}'; "
+            "use 'preset' or 'ir_name' instead."
+        )
+
+    sig = inspect.signature(method)
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    if not has_var_kw:
+        accepted = set(sig.parameters) | _STAGE_WRAPPER_PARAMS
+        unknown = sorted(set(validated) - accepted)
+        if unknown:
+            raise ValueError(
+                f"Unexpected parameter(s) {unknown} for FXChain stage '{stage_type}' in preset '{preset_name}'."
+            )
+    return validated
+
+
 def build_fx_chain_from_preset(preset: Preset) -> FXChain:
     """Instantiate an `FXChain` from a preset's `effects` list."""
     chain = FXChain()
     for stage in preset.effects:
-        method = getattr(chain, stage.type, None)
-        if method is None or not callable(method):
-            raise ValueError(f"Unknown FXChain stage '{stage.type}' in preset '{preset.name}'.")
-        method(**stage.params)
+        stage_type = stage.type
+        if not isinstance(stage_type, str) or stage_type.startswith("_") or stage_type not in ALLOWED_PRESET_STAGES:
+            raise ValueError(f"Unknown or disallowed FXChain stage '{stage_type}' in preset '{preset.name}'.")
+        method = getattr(chain, stage_type)
+        params = _validate_stage_params(stage_type, method, stage.params, preset.name)
+        method(**params)
     return chain
 
 

@@ -1,6 +1,6 @@
 """Studio FX chains, sidechain routing, and mastering."""
 
-from vibewhl.fx.chain import FXChain, FXStage, ParallelFX
+from vibewhl.fx.chain import ALLOWED_PRESET_STAGES, FXChain, FXStage, ParallelFX
 from vibewhl.fx.console import console_strip
 from vibewhl.fx.dynamics import optical_leveler
 from vibewhl.fx.effects import (
@@ -43,6 +43,7 @@ from vibewhl.fx.studio_chains import (
 )
 
 __all__ = [
+    "ALLOWED_PRESET_STAGES",
     "CHANNEL_CHAIN_PRESETS",
     "MASTER_LOOKS",
     "FXChain",
