@@ -56,3 +56,5 @@ Read `GLOSSARY.md`, `SPEC.md`, and `reference/README.md` before designing or mod
 | Milestone 1 (Core & FX) | `uv run pytest tests/test_core_fx.py` | Pass (`±0.2 LUFS`, `<= -1.0 dBTP`, sidechain ducking) |
 | Milestone 2 (Instruments & SFX) | `uv run pytest tests/test_instruments.py` | Pass (SF2 + 5 Faust synths + 8 SFX + 8-bar mix) |
 | Full suite | `uv run pytest` | All tests pass |
+| Build & metadata check | `uv build --no-build-logs && uv run --locked twine check --strict dist/*` | Sdist + wheel built and pass strict twine check |
+| Isolated wheel smoke test | `uv run --quiet --isolated --no-project --python 3.12 --with dist/*.whl python -c "import vibewhl; print('vibewhl', vibewhl.__version__)" && uv run --quiet --isolated --no-project --python 3.12 --with dist/*.whl vibewhl doctor` | Wheel imports cleanly and `vibewhl doctor` exits 0 |
