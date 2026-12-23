@@ -42,7 +42,7 @@ from vibewhl.fx.reverb import (
 )
 from vibewhl.fx.saturation import multiband_saturator
 from vibewhl.fx.studio_chains import transient_shaper
-from vibewhl.genres import configure_genre_console
+from vibewhl.instruments import configure_genre_console
 
 
 def _sine_buffer(

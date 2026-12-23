@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 from vibewhl import SAMPLE_RATE, AudioBuffer, FXChain, ModulationRoute, Session
-from vibewhl.analysis import AudioAnalyzer, analyze_audio
+from vibewhl.core import AudioAnalyzer, analyze_audio
 from vibewhl.core import analysis as analysis_mod
 from vibewhl.core.automation import AutomationLane, AutomationPoint
 from vibewhl.core.modulation import EnvelopeFollower

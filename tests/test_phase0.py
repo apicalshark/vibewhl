@@ -13,7 +13,7 @@ from vibewhl import AudioBuffer, Session, Timeline
 
 def test_configure_genre_console_and_catalogs_importable() -> None:
     from vibewhl.core.catalog import effect_catalog, instrument_catalog
-    from vibewhl.genres import configure_genre_console
+    from vibewhl.instruments import configure_genre_console
 
     assert callable(configure_genre_console)
     instruments = instrument_catalog()

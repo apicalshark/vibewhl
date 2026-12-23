@@ -30,7 +30,7 @@ from vibewhl.assets import (
 )
 from vibewhl.cli import app
 from vibewhl.core.catalog import instrument_catalog, soundbank_catalog
-from vibewhl.genres import configure_genre_console
+from vibewhl.instruments import configure_genre_console
 from vibewhl.instruments import genres as genres_mod
 from vibewhl.instruments import studio as studio_mod
 from vibewhl.instruments.genres import GENRE_PALETTES, ensure_genre_banks

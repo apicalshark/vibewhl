@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from vibewhl import SAMPLE_RATE, AudioBuffer
-from vibewhl.analysis import AudioAnalysisReport, AudioAnalyzer, analyze_audio
+from vibewhl.core import AudioAnalysisReport, AudioAnalyzer, analyze_audio
 
 
 def _sine(

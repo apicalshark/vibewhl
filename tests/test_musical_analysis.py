@@ -9,8 +9,8 @@ import sys
 import numpy as np
 import pytest
 
-import vibewhl.analysis as analysis_mod
-from vibewhl.analysis import (
+import vibewhl.core as analysis_mod
+from vibewhl.core import (
     KeyEstimate,
     MusicalAnalysisReport,
     OnsetResult,

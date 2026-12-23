@@ -19,8 +19,8 @@ from vibewhl import (
     measure_true_peak_dbtp,
 )
 from vibewhl.assets import get_starter_sfz
-from vibewhl.foley import FOLEY_PRESETS, quiz_wrong, render_foley, slide_whistle
-from vibewhl.genres import synth_hardcore_kick
+from vibewhl.instruments import FOLEY_PRESETS, quiz_wrong, render_foley, slide_whistle
+from vibewhl.instruments import synth_hardcore_kick
 from vibewhl.instruments.drum_kit import render_drum_preset
 
 NEW_SYNTH_PRESETS = [

@@ -255,7 +255,7 @@ def test_studio_workflow_session_and_piano_roll_tools(tmp_path: Path) -> None:
 def test_foley_sfx_have_no_piercing_high_frequency_dominance(
     kind: str, kw: dict[str, object]
 ) -> None:
-    from vibewhl.foley import render_foley
+    from vibewhl.instruments import render_foley
 
     buf = render_foley(kind, **kw)
     mono = 0.5 * (buf.data[0] + buf.data[1])
@@ -329,7 +329,7 @@ def test_piano_roll_tools_preserve_midi_channel() -> None:
 
 
 def test_tape_stop_undersized_window_and_variable_tempo() -> None:
-    from vibewhl.genres import tape_stop
+    from vibewhl.fx import tape_stop
 
     src = AudioBuffer(np.full((2, 1000), 0.25, dtype=np.float32))
     # Only 8 samples remain (< 16) -> must return unchanged without IndexError/ValueError
@@ -451,7 +451,7 @@ def test_master_bus_raises_on_non_finite_candidate_and_preserves_silence(
 def test_foley_very_short_durations_and_sfz_huge_release_override() -> None:
     from vibewhl import SFZInstrument
     from vibewhl.assets import get_starter_sfz
-    from vibewhl.foley import slide_whistle, squeaky_toy
+    from vibewhl.instruments import slide_whistle, squeaky_toy
 
     for direction in ("up", "down", "up_down"):
         w = slide_whistle(0.0005, direction=direction)

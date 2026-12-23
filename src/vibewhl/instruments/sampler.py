@@ -9,7 +9,6 @@ from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 
-import librosa  # noqa: F401  # ADR 0005: loaded after vibewhl.__init__ imports dawdreamer
 import numpy as np
 import soxr
 

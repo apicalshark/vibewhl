@@ -14,7 +14,7 @@ from vibewhl import (
     Timeline,
     master_bus,
 )
-from vibewhl.analysis import analyze_audio
+from vibewhl.core import analyze_audio
 from vibewhl.fx.effects import automated_filter
 from vibewhl.fx.master import MASTER_LOOKS
 from vibewhl.fx.reverb import convolve_reverb

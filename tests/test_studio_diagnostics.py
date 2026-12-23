@@ -13,9 +13,9 @@ import pytest
 from typer.testing import CliRunner
 
 import vibewhl
-import vibewhl.analysis as analysis_mod
+import vibewhl.core as analysis_mod
 from vibewhl import SAMPLE_RATE, AudioBuffer, Session
-from vibewhl.analysis import (
+from vibewhl.core import (
     ISO_THIRD_OCTAVE_CENTERS_HZ,
     PhaseHotspot,
     ReferenceComparison,
@@ -28,7 +28,7 @@ from vibewhl.analysis import (
     estimate_pitch_key_tempo,
 )
 from vibewhl.cli import app
-from vibewhl.genres import GENRE_PALETTES
+from vibewhl.instruments import GENRE_PALETTES
 
 
 def _sine(
@@ -174,7 +174,7 @@ def test_audio_analyzer_never_imports_librosa() -> None:
     code = (
         "import sys, numpy as np; "
         "from vibewhl import AudioBuffer, SAMPLE_RATE; "
-        "from vibewhl.analysis import analyze_audio; "
+        "from vibewhl.core import analyze_audio; "
         "t = np.arange(SAMPLE_RATE, dtype=np.float32) / SAMPLE_RATE; "
         "w = (0.2 * np.sin(2 * np.pi * 440.0 * t)).astype(np.float32); "
         "r = analyze_audio(AudioBuffer(np.vstack([w, w])), include_pitch=True); "

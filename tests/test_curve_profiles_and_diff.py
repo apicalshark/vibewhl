@@ -13,7 +13,7 @@ from typer.testing import CliRunner
 
 import vibewhl
 from vibewhl import SAMPLE_RATE, AudioBuffer, Session
-from vibewhl.analysis import ReportDiff, analyze_audio, compare_reports
+from vibewhl.core import ReportDiff, analyze_audio, compare_reports
 from vibewhl.cli import app
 
 

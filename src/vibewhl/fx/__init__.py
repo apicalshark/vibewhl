@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import warnings
 from typing import TYPE_CHECKING, Any
 
 from vibewhl.fx._master_dsp import register_master_bus as _register_master_bus
@@ -17,10 +18,6 @@ def _lazy_master_bus(*args: Any, **kwargs: Any) -> Any:
 _register_master_bus(_lazy_master_bus)
 
 if TYPE_CHECKING:
-    from vibewhl.core.midi_fx import (
-        MidiFXChain,
-        MidiFXStage,
-    )
     from vibewhl.fx.amp_cab import (
         AMP_MODELS,
         CABINET_PRESETS,
@@ -31,6 +28,7 @@ if TYPE_CHECKING:
     from vibewhl.fx.chain import (
         ALLOWED_PRESET_STAGES,
         FX_STAGE_REGISTRY,
+        SUPPORTED_FX_STAGES,
         FXChain,
         FXStage,
         FXStageDescriptor,
@@ -113,8 +111,6 @@ if TYPE_CHECKING:
     )
 
 _LAZY_IMPORTS: dict[str, str] = {
-    "MidiFXChain": "vibewhl.core.midi_fx",
-    "MidiFXStage": "vibewhl.core.midi_fx",
     "AMP_MODELS": "vibewhl.fx.amp_cab",
     "CABINET_PRESETS": "vibewhl.fx.amp_cab",
     "cabinet_ir": "vibewhl.fx.amp_cab",
@@ -122,6 +118,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     "guitar_amp": "vibewhl.fx.amp_cab",
     "ALLOWED_PRESET_STAGES": "vibewhl.fx.chain",
     "FX_STAGE_REGISTRY": "vibewhl.fx.chain",
+    "SUPPORTED_FX_STAGES": "vibewhl.fx.chain",
     "FXStageDescriptor": "vibewhl.fx.chain",
     "GOAL_KNOB_NAMES": "vibewhl.fx.studio_chains",
     "register_fx_stage": "vibewhl.fx.chain",
@@ -195,6 +192,7 @@ __all__ = [
     "FX_STAGE_REGISTRY",
     "GOAL_KNOB_NAMES",
     "MASTER_LOOKS",
+    "SUPPORTED_FX_STAGES",
     "FXChain",
     "FXStage",
     "FXStageDescriptor",
@@ -202,8 +200,6 @@ __all__ = [
     "MasterLook",
     "MasterPipeline",
     "MidSideFX",
-    "MidiFXChain",
-    "MidiFXStage",
     "MultibandBand",
     "ParallelFX",
     "analog_saturate",
@@ -263,6 +259,12 @@ __all__ = [
 ]
 
 
+_DEPRECATED_EXPORTS: dict[str, str] = {
+    "MidiFXChain": "vibewhl.core",
+    "MidiFXStage": "vibewhl.core",
+}
+
+
 def __getattr__(name: str) -> Any:
     module_name = _LAZY_IMPORTS.get(name)
     if module_name is not None:
@@ -270,6 +272,16 @@ def __getattr__(name: str) -> Any:
         value = getattr(module, name)
         globals()[name] = value
         return value
+    target_module = _DEPRECATED_EXPORTS.get(name)
+    if target_module is not None:
+        warnings.warn(
+            f"Importing {name!r} from 'vibewhl.fx' is deprecated and will be "
+            f"removed in v0.4.0; import it from {target_module!r} instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        module = importlib.import_module(target_module)
+        return getattr(module, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

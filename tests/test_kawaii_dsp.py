@@ -1,8 +1,8 @@
 import numpy as np
 
 import vibewhl as v
-from vibewhl.foley import render_foley
-from vibewhl.genres import future_bass_wobble
+from vibewhl.instruments import render_foley
+from vibewhl.fx import future_bass_wobble
 
 
 def test_kawaii_synths_render_cleanly():

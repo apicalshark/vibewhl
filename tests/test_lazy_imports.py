@@ -11,6 +11,7 @@ import pytest
 HEAVY_MODULES = ("dawdreamer", "scipy", "librosa", "pedalboard", "httpx")
 LAZY_PACKAGES = (
     "vibewhl",
+    "vibewhl.assembly",
     "vibewhl.core",
     "vibewhl.fx",
     "vibewhl.instruments",
@@ -104,8 +105,10 @@ def test_adr0005_dawdreamer_loaded_before_sampler_librosa() -> None:
         "        return None\n"
         "sys.meta_path.insert(0, OrderTracker())\n"
         "import vibewhl.instruments.sampler\n"
-        "assert 'dawdreamer' in sys.modules, 'dawdreamer must be loaded by vibewhl.__init__'\n"
-        "assert 'librosa' in sys.modules, 'vibewhl.instruments.sampler should load librosa'\n"
+        "assert 'librosa' not in sys.modules, 'vibewhl.instruments.sampler must not eagerly import librosa'\n"
+        "import librosa\n"
+        "assert 'dawdreamer' in sys.modules, 'dawdreamer must be loaded before librosa'\n"
+        "assert 'librosa' in sys.modules\n"
         "librosa_events = [e for e in events if e[0] == 'librosa']\n"
         "assert librosa_events and librosa_events[0][1] is True, (\n"
         "    f'dawdreamer was not loaded before librosa: {events}'\n"

@@ -22,7 +22,7 @@ from vibewhl import (
     Timeline,
 )
 from vibewhl.core.modulation import LFO
-from vibewhl.genres import WORLD_SYNTH_PRESETS
+from vibewhl.instruments import WORLD_SYNTH_PRESETS
 from vibewhl.instruments.faust_synths import SYNTH_PRESETS
 from vibewhl.instruments.wavetable import WavetableSynth
 
