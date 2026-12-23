@@ -21,7 +21,12 @@ Read `GLOSSARY.md`, `SPEC.md`, and `reference/README.md` before designing or mod
 ## Disk Hygiene (No Littering)
 
 7. **Never write anything to `~/.cache` or the Antigravity brain directory (`~/.gemini/antigravity/brain/`):**
-   - Downloaded SF2/SFZ soundbanks live in the project-local git-ignored `./soundbanks/` directory (or `VIBEWHL_ASSETS_DIR` / `--dir`), NEVER in `~/.cache/vibewhl/`. Never download a new multi-GB asset library without asking first.
+   - Downloaded SF2/SFZ soundbanks follow `get_assets_dir()` 4-step resolution order (and NEVER use `~/.cache/`):
+     1. Explicit `assets_dir` / `--dir` argument
+     2. `VIBEWHL_ASSETS_DIR` environment variable
+     3. Existing project-local `./soundbanks/` directory (if already present)
+     4. OS-standard user data directory via `platformdirs` (Linux `~/.local/share/vibewhl/soundbanks`, macOS `~/Library/Application Support/vibewhl/soundbanks`, Windows `%LOCALAPPDATA%\vibewhl\soundbanks`)
+     Never download a new multi-GB asset library without asking first.
    - Never write audio renders, stems, MIDI, spectrograms, or bulk scratch data into `~/.gemini/antigravity/brain/<conversation-id>/` (artifacts there are for short markdown reports only).
    - All renders and experiment outputs go to the project's git-ignored `outputs/<example_or_experiment>/`; throwaway scratch goes to `outputs/_scratch/` and must be deleted when the task ends.
    - Before finishing a task, delete any temporary files you created outside `outputs/`.

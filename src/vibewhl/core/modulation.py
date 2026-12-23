@@ -47,6 +47,55 @@ def _coerce_timeline(tl: Timeline | None) -> Timeline:
     return tl if isinstance(tl, Timeline) else Timeline(bpm=120.0)
 
 
+def _align_curve(arr: Any, n: int) -> np.ndarray:
+    """Coerce a scalar or 1D array to a float64 array of length ``n``."""
+    if isinstance(arr, (int, float, np.integer, np.floating)):
+        return np.full(n, float(arr), dtype=np.float64)
+    vec = np.asarray(arr, dtype=np.float64).reshape(-1)
+    if vec.size == 0:
+        return np.zeros(n, dtype=np.float64)
+    if vec.size < n:
+        return np.pad(vec, (0, n - vec.size), mode="edge")
+    return vec[:n]
+
+
+def notes_to_gate_array(
+    notes: Sequence[Any],
+    timeline: Timeline,
+    num_samples: int,
+) -> np.ndarray:
+    """Convert ``NoteEvent`` objects into a ``(num_samples,)`` float32 gate array.
+
+    Inserts a 1-sample retrigger gap before contiguous or overlapping new note
+    onsets (while keeping simultaneous chord notes on the same onset merged) so
+    :class:`ADSRModulator` retriggers cleanly on every note onset.
+    """
+    n = max(0, int(num_samples))
+    if n == 0 or not notes:
+        return np.zeros(n, dtype=np.float32)
+
+    # Group simultaneous onsets by start sample and take the longest end sample.
+    onset_ends: dict[int, int] = {}
+    for note in notes:
+        start_b = float(getattr(note, "start_beat", 0.0))
+        dur_b = max(0.0, float(getattr(note, "duration_beats", 0.0)))
+        s0 = max(0, int(timeline.beats_to_samples(start_b)))
+        if s0 >= n:
+            continue
+        s1 = min(n, max(s0 + 1, int(timeline.beats_to_samples(start_b + dur_b))))
+        prev = onset_ends.get(s0)
+        if prev is None or s1 > prev:
+            onset_ends[s0] = s1
+
+    gate = np.zeros(n, dtype=np.float32)
+    for s0 in sorted(onset_ends):
+        s1 = onset_ends[s0]
+        if s0 > 0 and gate[s0 - 1] > 0.5:
+            gate[s0 - 1] = 0.0
+        gate[s0:s1] = 1.0
+    return gate
+
+
 @dataclass(init=False)
 class LFO:
     """Low-frequency oscillator: sine / triangle / saw / square / sample-&-hold.
@@ -236,10 +285,13 @@ class LFO:
         num_samples: int | None = None,
         *,
         default: float = 0.0,
+        param_curves: Mapping[str, np.ndarray] | None = None,
     ) -> np.ndarray:
         """Evaluate the LFO across ``num_samples`` at the timeline's sample rate.
 
         Accepts ``evaluate(timeline, num_samples)`` or ``evaluate(num_samples)``.
+        Optional ``param_curves`` supports time-varying ``depth``, ``rate_hz``
+        (or ``freq_hz``), and ``phase``.
         """
         del default
         if isinstance(timeline, (int, np.integer)) and not isinstance(timeline, bool):
@@ -254,13 +306,39 @@ class LFO:
         tl = _coerce_timeline(timeline if isinstance(timeline, Timeline) else None)
         sr = int(getattr(tl, "sample_rate", SAMPLE_RATE) or SAMPLE_RATE)
         t = np.arange(num_samples, dtype=np.float64) / float(sr)
-        if self.rate_hz is not None:
-            p = t * float(self.rate_hz) + self.phase
+
+        rate_curve = None
+        phase_curve = None
+        depth_curve = None
+        if param_curves:
+            for k, v in param_curves.items():
+                lk = str(k).lower()
+                if lk in ("rate_hz", "freq_hz", "rate", "freq", "frequency", "hz"):
+                    rate_curve = np.maximum(0.0, _align_curve(v, num_samples))
+                elif lk == "phase":
+                    phase_curve = _align_curve(v, num_samples)
+                elif lk in ("depth", "amount"):
+                    depth_curve = _align_curve(v, num_samples)
+
+        phase_offset: float | np.ndarray = (
+            phase_curve if phase_curve is not None else self.phase
+        )
+        if rate_curve is not None:
+            # Instantaneous phase integration for smooth frequency modulation.
+            if num_samples == 1:
+                p = np.zeros(1, dtype=np.float64) + phase_offset
+            else:
+                dt_phase = np.empty(num_samples, dtype=np.float64)
+                dt_phase[0] = 0.0
+                dt_phase[1:] = np.cumsum(0.5 * (rate_curve[:-1] + rate_curve[1:])) / float(sr)
+                p = dt_phase + phase_offset
+        elif self.rate_hz is not None:
+            p = t * float(self.rate_hz) + phase_offset
         else:
             assert self.note is not None
             period_beats = note_value_to_beats(self.note)
             beats = tl.seconds_to_beats_array(t)
-            p = beats / max(1e-9, period_beats) + self.phase
+            p = beats / max(1e-9, period_beats) + phase_offset
         frac = p - np.floor(p)
 
         if self.waveform == "sine":
@@ -279,10 +357,11 @@ class LFO:
             frac_hash = frac_hash - np.floor(frac_hash)
             wave = 2.0 * frac_hash - 1.0
 
+        eff_depth: float | np.ndarray = depth_curve if depth_curve is not None else self.depth
         if self.bipolar:
-            out = wave * self.depth
+            out = wave * eff_depth
         else:
-            out = 0.5 * (wave + 1.0) * self.depth
+            out = 0.5 * (wave + 1.0) * eff_depth
         return out.astype(np.float32)
 
 
@@ -435,6 +514,7 @@ class EnvelopeFollower:
         *,
         trigger: AudioBuffer | None = None,
         audio: AudioBuffer | None = None,
+        param_curves: Mapping[str, np.ndarray] | None = None,
     ) -> np.ndarray:
         """Evaluate the control signal from ``trigger``/``audio`` (or first argument).
 
@@ -453,7 +533,30 @@ class EnvelopeFollower:
         if src is None:
             return np.zeros(max(0, n), dtype=np.float32)
         env = self.process(src)
-        return env[:n] if len(env) >= n else np.pad(env, (0, n - len(env))).astype(np.float32)
+        env = env[:n] if len(env) >= n else np.pad(env, (0, n - len(env))).astype(np.float32)
+        if param_curves and n > 0:
+            # Undo static depth/offset/sensitivity if those params are modulated.
+            base_scale = float(10.0 ** (float(self.sensitivity_db) / 20.0)) * float(self.depth)
+            raw_env = (
+                (env.astype(np.float64) - float(self.offset)) / base_scale
+                if abs(base_scale) > 1e-12
+                else env.astype(np.float64)
+            )
+            sens_c: float | np.ndarray = float(self.sensitivity_db)
+            depth_c: float | np.ndarray = float(self.depth)
+            offset_c: float | np.ndarray = float(self.offset)
+            for k, v in param_curves.items():
+                lk = str(k).lower()
+                if lk in ("sensitivity_db", "sensitivity"):
+                    sens_c = _align_curve(v, n)
+                elif lk in ("depth", "amount"):
+                    depth_c = _align_curve(v, n)
+                elif lk == "offset":
+                    offset_c = _align_curve(v, n)
+            env = (raw_env * np.power(10.0, np.asarray(sens_c, dtype=np.float64) / 20.0) * depth_c + offset_c).astype(
+                np.float32
+            )
+        return env
 
 
 @dataclass
@@ -508,6 +611,7 @@ class ADSRModulator:
         gate: np.ndarray | Sequence[float] | None = None,
         trigger_beat: float | None = None,
         gate_beats: float | None = None,
+        param_curves: Mapping[str, np.ndarray] | None = None,
     ) -> np.ndarray:
         """Evaluate the ADSR envelope across ``num_samples`` (float32)."""
         if isinstance(timeline, (int, np.integer)) and not isinstance(timeline, bool):
@@ -635,6 +739,14 @@ class ADSRModulator:
                     if r_end < seg_end:
                         out[r_end:seg_end] = 0.0
 
+        if param_curves:
+            depth_curve = None
+            for k, v in param_curves.items():
+                if str(k).lower() in ("depth", "amount"):
+                    depth_curve = _align_curve(v, n)
+            if depth_curve is not None:
+                out *= depth_curve
+                return out.astype(np.float32)
         out *= self.depth
         return out.astype(np.float32)
 
@@ -687,6 +799,7 @@ class StepModulator:
         num_samples: int | None = None,
         *,
         default: float | None = None,
+        param_curves: Mapping[str, np.ndarray] | None = None,
     ) -> np.ndarray:
         if isinstance(timeline, (int, np.integer)) and not isinstance(timeline, bool):
             if num_samples is None:
@@ -715,7 +828,12 @@ class StepModulator:
             valid &= step_index < n_steps
             if np.any(valid):
                 out[valid] = np.asarray(self.steps, dtype=np.float64)[step_index[valid]]
-        return (out * self.depth).astype(np.float32)
+        eff_depth: float | np.ndarray = self.depth
+        if param_curves:
+            for k, v in param_curves.items():
+                if str(k).lower() in ("depth", "amount"):
+                    eff_depth = _align_curve(v, num_samples)
+        return (out * eff_depth).astype(np.float32)
 
 
 class MacroRouteDisabledError(KeyError):
@@ -772,7 +890,7 @@ class MacroKnob:
     def __init__(
         self,
         name: str = "macro",
-        value: float = 0.0,
+        value: Any = 0.0,
         routes: (
             Sequence[MacroRoute]
             | Mapping[str, tuple[float, float] | Mapping[str, Any]]
@@ -785,13 +903,24 @@ class MacroKnob:
             | Mapping[str, tuple[float, float] | Mapping[str, Any]]
             | None
         ) = None,
+        automation: Any = None,
+        lane: Any = None,
+        source: Any = None,
     ) -> None:
         self.name = str(name)
+        if automation is None:
+            automation = lane if lane is not None else source
         if initial is not None:
             value = initial
         if routes is None and targets is not None:
             routes = targets
-        self.value = float(np.clip(float(value), 0.0, 1.0))
+        if not isinstance(value, (int, float, np.integer, np.floating)):
+            if automation is None:
+                automation = value
+            self.value = 0.0
+        else:
+            self.value = float(np.clip(float(value), 0.0, 1.0))
+        self.automation: Any = automation
         self.routes: list[MacroRoute] = []
         if routes is not None:
             if isinstance(routes, Mapping):
@@ -827,6 +956,11 @@ class MacroKnob:
     def set(self, value: float) -> MacroKnob:
         """Set the normalized macro value (clamped to ``0..1``)."""
         self.value = float(np.clip(float(value), 0.0, 1.0))
+        return self
+
+    def set_automation(self, automation: Any) -> MacroKnob:
+        """Attach (or clear with ``None``) an AutomationLane or modulator curve."""
+        self.automation = automation
         return self
 
     def add_route(
@@ -920,19 +1054,83 @@ class MacroKnob:
         num_samples: int = 1,
         *,
         target: str | None = None,
+        curve: np.ndarray | Sequence[float] | None = None,
+        trigger: AudioBuffer | None = None,
+        gate: np.ndarray | Sequence[float] | None = None,
+        param_curves: Mapping[str, np.ndarray] | None = None,
     ) -> np.ndarray:
-        """Broadcast the raw (or target-mapped) macro value across ``num_samples``."""
+        """Evaluate the raw (or target-mapped) macro value across ``num_samples``.
+
+        When ``param_curves["value"]``, ``curve``, or ``self.automation`` is
+        present, evaluates a time-varying normalized ``[0, 1]`` curve and maps
+        each sample through the target route's power curve. Otherwise broadcasts
+        the static scalar ``self.value``.
+        """
         n = max(0, int(num_samples))
         if n == 0:
             return np.zeros(0, dtype=np.float32)
-        v = self.map_value(target) if target is not None else self.value
-        return np.full(n, float(v), dtype=np.float32)
+
+        raw_curve: Any = None
+        if param_curves:
+            for k, v in param_curves.items():
+                if str(k).lower() in ("value", "macro", "knob"):
+                    raw_curve = v
+                    break
+        if raw_curve is None and curve is not None:
+            raw_curve = curve
+        if raw_curve is None and self.automation is not None:
+            tl = _coerce_timeline(timeline)
+            raw_curve = evaluate_modulator(
+                self.automation, tl, n, trigger=trigger, gate=gate
+            )
+
+        if raw_curve is None:
+            v = self.map_value(target) if target is not None else self.value
+            return np.full(n, float(v), dtype=np.float32)
+
+        v_arr = np.clip(_align_curve(raw_curve, n), 0.0, 1.0)
+        if target is None:
+            return v_arr.astype(np.float32)
+        r = self._find_route(target)
+        shaped = np.where(
+            v_arr >= 0.0,
+            np.power(np.maximum(v_arr, 0.0), r.curve),
+            -np.power(np.maximum(-v_arr, 0.0), r.curve),
+        )
+        out = r.min_value + (r.max_value - r.min_value) * shaped
+        return out.astype(np.float32)
 
     def __call__(self, target: str | None = None) -> float:
         return self.map_value(target)
 
     def __repr__(self) -> str:  # pragma: no cover - debug helper
         return f"MacroKnob(name={self.name!r}, value={self.value:.3f}, routes={len(self.routes)})"
+
+
+def _modulator_base_param(mod: Any, param: str) -> float:
+    """Read the static baseline value of ``param`` on a modulator object."""
+    low = str(param).lower()
+    alias_map = {
+        "amount": "depth",
+        "freq_hz": "rate_hz",
+        "freq": "rate_hz",
+        "frequency": "rate_hz",
+        "hz": "rate_hz",
+        "rate": "rate_hz",
+        "sensitivity": "sensitivity_db",
+        "macro": "value",
+        "knob": "value",
+    }
+    attr = alias_map.get(low, low)
+    if hasattr(mod, attr):
+        val = getattr(mod, attr)
+        if val is not None and isinstance(val, (int, float, np.integer, np.floating)):
+            return float(val)
+    if hasattr(mod, param):
+        val = getattr(mod, param)
+        if val is not None and isinstance(val, (int, float, np.integer, np.floating)):
+            return float(val)
+    return 0.0
 
 
 def evaluate_modulator(
@@ -942,6 +1140,8 @@ def evaluate_modulator(
     *,
     trigger: AudioBuffer | None = None,
     target: str | None = None,
+    gate: np.ndarray | Sequence[float] | None = None,
+    param_curves: Mapping[str, np.ndarray] | None = None,
 ) -> np.ndarray:
     """Evaluate any supported modulator source to a ``(num_samples,)`` float32 control array."""
     from vibewhl.core.automation import AutomationLane
@@ -949,9 +1149,24 @@ def evaluate_modulator(
     if isinstance(source, AutomationLane):
         return source.evaluate(timeline, num_samples)
     if isinstance(source, EnvelopeFollower):
-        return source.evaluate(timeline, num_samples, trigger=trigger)
+        return source.evaluate(
+            timeline, num_samples, trigger=trigger, param_curves=param_curves
+        )
+    if isinstance(source, ADSRModulator):
+        return source.evaluate(
+            timeline, num_samples, gate=gate, param_curves=param_curves
+        )
     if isinstance(source, MacroKnob):
-        return source.evaluate(timeline, num_samples, target=target)
+        return source.evaluate(
+            timeline,
+            num_samples,
+            target=target,
+            trigger=trigger,
+            gate=gate,
+            param_curves=param_curves,
+        )
+    if isinstance(source, (LFO, StepModulator)):
+        return source.evaluate(timeline, num_samples, param_curves=param_curves)
     if hasattr(source, "evaluate"):
         try:
             out = source.evaluate(timeline, num_samples)
@@ -971,3 +1186,284 @@ def evaluate_modulator(
             return arr[:num_samples]
         return np.zeros(max(0, int(num_samples)), dtype=np.float32)
     raise TypeError(f"Unsupported modulation source type: {type(source).__name__}")
+
+
+@dataclass
+class ModulatorRoute:
+    """Directed modulator-to-modulator connection in a :class:`ModulationGraph`."""
+
+    source: Any
+    target: Any
+    param: str
+    depth: float = 1.0
+    base: float | None = None
+    mode: Literal["add", "replace", "multiply"] | None = None
+    enabled: bool = True
+    min_value: float | None = None
+    max_value: float | None = None
+    target_key: str | None = None
+    trigger: Any = None
+    gate: Any = None
+
+
+def evaluate_modulation_graph(
+    modulators: Mapping[str, Any],
+    routes: Sequence[ModulatorRoute],
+    timeline: Timeline,
+    num_samples: int,
+    *,
+    triggers: Mapping[str, AudioBuffer | None] | None = None,
+    gates: Mapping[str, np.ndarray | Sequence[float] | None] | None = None,
+) -> dict[str, np.ndarray]:
+    """Topologically evaluate nested modulators with cycle detection.
+
+    ``modulators`` maps modulator name -> modulator instance.
+    Each :class:`ModulatorRoute` connects an upstream ``source`` (name or
+    registered object, or inline AutomationLane/modulator) to a downstream
+    ``target`` modulator's ``param``. Raises ``ValueError`` if any cyclic
+    dependency is detected (including via ``MacroKnob.automation``).
+    """
+    import heapq
+
+    from vibewhl.core.automation import AutomationLane
+
+    names = list(modulators.keys())
+    obj_to_name: dict[int, str] = {id(mod): name for name, mod in modulators.items()}
+    index = {name: i for i, name in enumerate(names)}
+    adj: dict[str, set[str]] = {name: set() for name in names}
+    deps: dict[str, set[str]] = {name: set() for name in names}
+    incoming: dict[str, list[ModulatorRoute]] = {name: [] for name in names}
+
+    def _resolve_name(ref: Any) -> str | None:
+        if isinstance(ref, str) and ref in modulators:
+            return ref
+        return obj_to_name.get(id(ref))
+
+    def _add_edge(src: str, dst: str) -> None:
+        if src == dst:
+            raise ValueError(f"Modulation cycle detected: {src} -> {src}")
+        if dst not in adj[src]:
+            adj[src].add(dst)
+            deps[dst].add(src)
+
+    # Implicit dependencies from MacroKnob.automation pointing to another registered modulator.
+    for name, mod in modulators.items():
+        if isinstance(mod, MacroKnob) and mod.automation is not None:
+            auto_name = _resolve_name(mod.automation)
+            if auto_name is not None:
+                _add_edge(auto_name, name)
+
+    for route in routes:
+        if not route.enabled:
+            continue
+        dst_name = _resolve_name(route.target)
+        if dst_name is None:
+            raise ValueError(f"Unknown target modulator '{route.target}' in ModulatorRoute")
+        src_name = _resolve_name(route.source)
+        if src_name is not None:
+            _add_edge(src_name, dst_name)
+        incoming[dst_name].append(route)
+
+    heap: list[tuple[int, str]] = [
+        (index[name], name) for name in names if not deps[name]
+    ]
+    heapq.heapify(heap)
+    order: list[str] = []
+    while heap:
+        _, name = heapq.heappop(heap)
+        order.append(name)
+        for nxt in adj[name]:
+            deps[nxt].discard(name)
+            if not deps[nxt]:
+                heapq.heappush(heap, (index[nxt], nxt))
+
+    if len(order) != len(names):
+        remaining = [name for name in names if name not in set(order)]
+        rem_set = set(remaining)
+        color: dict[str, int] = {}
+        stack: list[str] = []
+        cycle_path: list[str] | None = None
+
+        def _dfs(node: str) -> list[str] | None:
+            color[node] = 1
+            stack.append(node)
+            for nxt in sorted(adj[node], key=lambda x: index[x]):
+                if nxt not in rem_set:
+                    continue
+                state = color.get(nxt, 0)
+                if state == 0:
+                    found = _dfs(nxt)
+                    if found is not None:
+                        return found
+                elif state == 1:
+                    start = stack.index(nxt)
+                    return [*stack[start:], nxt]
+            stack.pop()
+            color[node] = 2
+            return None
+
+        for name in remaining:
+            if color.get(name, 0) == 0:
+                cycle_path = _dfs(name)
+                if cycle_path is not None:
+                    break
+        cycle_nodes = cycle_path if cycle_path is not None else [*remaining, remaining[0]]
+        raise ValueError(f"Modulation cycle detected: {' -> '.join(cycle_nodes)}")
+
+    n = max(0, int(num_samples))
+    trig_map = triggers or {}
+    gate_map = gates or {}
+    evaluated: dict[str, np.ndarray] = {}
+
+    for name in order:
+        mod = modulators[name]
+        param_curves: dict[str, np.ndarray] = {}
+        for route in incoming[name]:
+            src_name = _resolve_name(route.source)
+            src_obj = modulators[src_name] if src_name is not None else route.source
+            if src_name is not None and isinstance(src_obj, MacroKnob) and route.target_key is not None:
+                # Map the upstream MacroKnob's already-evaluated normalized curve through target_key.
+                ctrl = src_obj.evaluate(
+                    timeline,
+                    n,
+                    target=route.target_key,
+                    curve=evaluated[src_name],
+                )
+            elif src_name is not None:
+                ctrl = evaluated[src_name]
+            else:
+                ctrl = evaluate_modulator(
+                    src_obj,
+                    timeline,
+                    n,
+                    trigger=route.trigger,
+                    target=route.target_key,
+                    gate=route.gate,
+                )
+            ctrl_arr = _align_curve(ctrl, n)
+            mode = route.mode
+            if mode is None:
+                mode = "replace" if isinstance(src_obj, (AutomationLane, MacroKnob)) else "add"
+            if mode not in ("add", "replace", "multiply"):
+                raise ValueError(
+                    f"Unknown modulation mode '{mode}'. Valid: add, replace, multiply"
+                )
+            param = str(route.param)
+            depth = float(route.depth)
+            base_default = _modulator_base_param(mod, param)
+            if mode == "replace":
+                vals = (
+                    float(route.base) + depth * ctrl_arr
+                    if route.base is not None
+                    else depth * ctrl_arr
+                )
+            elif mode == "multiply":
+                prev = (
+                    param_curves[param].astype(np.float64)
+                    if param in param_curves
+                    else np.full(
+                        n,
+                        base_default if route.base is None else float(route.base),
+                        dtype=np.float64,
+                    )
+                )
+                vals = prev * (1.0 + depth * ctrl_arr)
+            else:  # add
+                prev = (
+                    param_curves[param].astype(np.float64)
+                    if param in param_curves
+                    else np.full(
+                        n,
+                        base_default if route.base is None else float(route.base),
+                        dtype=np.float64,
+                    )
+                )
+                vals = prev + depth * ctrl_arr
+            if route.min_value is not None:
+                vals = np.maximum(vals, float(route.min_value))
+            if route.max_value is not None:
+                vals = np.minimum(vals, float(route.max_value))
+            param_curves[param] = vals.astype(np.float32)
+
+        # If MacroKnob.automation points to another registered modulator, feed its evaluated curve.
+        if (
+            isinstance(mod, MacroKnob)
+            and mod.automation is not None
+            and "value" not in param_curves
+        ):
+            auto_name = _resolve_name(mod.automation)
+            if auto_name is not None:
+                param_curves["value"] = evaluated[auto_name]
+
+        evaluated[name] = evaluate_modulator(
+            mod,
+            timeline,
+            n,
+            trigger=trig_map.get(name),
+            gate=gate_map.get(name),
+            param_curves=param_curves or None,
+        )
+
+    return evaluated
+
+
+class ModulationGraph:
+    """Reusable cycle-checked DAG for nested modulator-to-modulator routing."""
+
+    def __init__(self) -> None:
+        self.modulators: dict[str, Any] = {}
+        self.routes: list[ModulatorRoute] = []
+
+    def add_modulator(self, name: str, modulator: Any) -> Any:
+        self.modulators[str(name)] = modulator
+        return modulator
+
+    def add_route(
+        self,
+        source: Any,
+        target: Any,
+        param: str,
+        *,
+        depth: float = 1.0,
+        base: float | None = None,
+        mode: Literal["add", "replace", "multiply"] | None = None,
+        enabled: bool = True,
+        min_value: float | None = None,
+        max_value: float | None = None,
+        target_key: str | None = None,
+        trigger: Any = None,
+        gate: Any = None,
+    ) -> ModulatorRoute:
+        route = ModulatorRoute(
+            source=source,
+            target=target,
+            param=str(param),
+            depth=float(depth),
+            base=None if base is None else float(base),
+            mode=mode,
+            enabled=bool(enabled),
+            min_value=min_value,
+            max_value=max_value,
+            target_key=target_key,
+            trigger=trigger,
+            gate=gate,
+        )
+        self.routes.append(route)
+        return route
+
+    def evaluate(
+        self,
+        timeline: Timeline,
+        num_samples: int,
+        *,
+        triggers: Mapping[str, AudioBuffer | None] | None = None,
+        gates: Mapping[str, np.ndarray | Sequence[float] | None] | None = None,
+    ) -> dict[str, np.ndarray]:
+        return evaluate_modulation_graph(
+            self.modulators,
+            self.routes,
+            timeline,
+            num_samples,
+            triggers=triggers,
+            gates=gates,
+        )

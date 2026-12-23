@@ -10,11 +10,13 @@ All presets follow the `vibewhl` Faust DSP contract:
 
 from __future__ import annotations
 
+from vibewhl.instruments._faust_stereo import with_ms_widen
+
 # ---------------------------------------------------------------------------
 # 1. Plucked Strings (Waveguide / Karplus-Strong + Body Formants)
 # ---------------------------------------------------------------------------
 
-_OUD_DSP = """
+_OUD_DSP = with_ms_widen("""
 declare name "oud";
 import("stdfaust.lib");
 
@@ -25,8 +27,9 @@ damping = hslider("damping", 0.24, 0.02, 0.90, 0.01);
 
 // Warm risha plectrum pluck into double-course gut waveguide + pear-shaped wooden body
 exc = (no.noise : fi.lowpass(2, 3400.0)) * en.ar(0.0008, 0.009, gate);
-len1 = max(0.01, pm.f2l(freq));
-len2 = max(0.01, pm.f2l(freq * 1.0018));
+ks_len(f) = max(0.01, pm.f2l(f / (1.0 + 0.5 * f / ma.SR)));
+len1 = ks_len(freq);
+len2 = ks_len(freq * 1.0018);
 str = (pm.ks(len1, damping, exc) * 0.65 + pm.ks(len2, damping * 1.08, exc) * 0.35);
 body = str * 0.55
      + (str : fi.resonbp(135.0, 3.2, 0.55))
@@ -34,12 +37,12 @@ body = str * 0.55
      + (str : fi.resonbp(780.0, 3.5, 0.25));
 out = (body : ma.tanh : fi.dcblocker) * gain * 0.72;
 
-process = out, (out : de.delay(256, 19));
+process = _ms_widen(out, 0.24);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
-_SITAR_DSP = """
+_SITAR_DSP = with_ms_widen("""
 declare name "sitar";
 import("stdfaust.lib");
 
@@ -51,7 +54,7 @@ drone_level = hslider("drone_level", 0.14, 0.0, 0.5, 0.01);
 
 // Mizrab plectrum pluck + jawari flat-bridge nonlinear shimmer + sympathetic drone
 exc = (no.noise : fi.bandpass(2, 600.0, 6800.0)) * en.ar(0.0005, 0.008, gate);
-len = max(0.01, pm.f2l(freq));
+len = max(0.01, pm.f2l(freq / (1.0 + 0.5 * freq / ma.SR)));
 str = pm.ks(len, 0.11, exc);
 // Jawari bridge buzz via asymmetric harmonic folding + resonant brightness
 buzz = (str * (1.0 + jawari * 3.2) : ma.tanh) - str * 0.5;
@@ -63,12 +66,12 @@ drone = (os.sawtooth(freq * 0.5) * 0.45 + os.sawtooth(freq * 0.75) * 0.35)
 sig = (str * 0.65 + buzz_flt * (0.28 + 0.42 * jawari) + drone) : ma.tanh : fi.dcblocker;
 out = sig * gain * 0.68;
 
-process = out, (out : de.delay(256, 23));
+process = _ms_widen(out, 0.25);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
-_KOTO_DSP = """
+_KOTO_DSP = with_ms_widen("""
 declare name "koto";
 import("stdfaust.lib");
 
@@ -79,17 +82,17 @@ damping = hslider("damping", 0.16, 0.02, 0.85, 0.01);
 
 // Ivory tsume pick excitation + paulownia body resonances
 exc = (no.noise : fi.highpass(1, 500.0) : fi.lowpass(2, 7200.0)) * en.ar(0.0004, 0.006, gate);
-len = max(0.01, pm.f2l(freq));
+len = max(0.01, pm.f2l(freq / (1.0 + 0.5 * freq / ma.SR)));
 str = pm.ks(len, damping, exc);
 body = str * 0.62
      + (str : fi.resonbp(240.0, 3.5, 0.40))
      + (str : fi.resonbp(1450.0, 4.0, 0.32));
 out = (body : ma.tanh : fi.dcblocker) * gain * 0.72;
 
-process = out, (out : de.delay(256, 15));
+process = _ms_widen(out, 0.24);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
 _GUZHENG_DSP = """
 declare name "guzheng";
@@ -102,8 +105,9 @@ damping = hslider("damping", 0.10, 0.01, 0.80, 0.01);
 
 // Bright steel/nylon zither with shimmering long sustain and gentle stereo spread
 exc = (no.noise : fi.bandpass(2, 400.0, 8500.0)) * en.ar(0.0003, 0.007, gate);
-l_str = pm.ks(max(0.01, pm.f2l(freq)), damping, exc);
-r_str = pm.ks(max(0.01, pm.f2l(freq * 1.0012)), damping * 1.05, exc);
+ks_len(f) = max(0.01, pm.f2l(f / (1.0 + 0.5 * f / ma.SR)));
+l_str = pm.ks(ks_len(freq), damping, exc);
+r_str = pm.ks(ks_len(freq * 1.0012), damping * 1.05, exc);
 body(x) = x * 0.65 + (x : fi.resonbp(290.0, 3.8, 0.35)) + (x : fi.resonbp(2200.0, 4.5, 0.25));
 l = (body(l_str) : ma.tanh : fi.dcblocker) * gain * 0.68;
 r = (body(r_str) : ma.tanh : fi.dcblocker) * gain * 0.68;
@@ -113,7 +117,7 @@ _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
-_HARP_DSP = """
+_HARP_DSP = with_ms_widen("""
 declare name "harp";
 import("stdfaust.lib");
 
@@ -124,17 +128,17 @@ damping = hslider("damping", 0.09, 0.01, 0.70, 0.01);
 
 // Finger-plucked concert harp: soft low-passed attack + warm spruce soundboard
 exc = (no.noise : fi.lowpass(2, 2600.0)) * en.ar(0.0012, 0.011, gate);
-len = max(0.01, pm.f2l(freq));
+len = max(0.01, pm.f2l(freq / (1.0 + 0.5 * freq / ma.SR)));
 str = pm.ks(len, damping, exc);
 board = str * 0.68 + (str : fi.resonbp(185.0, 3.0, 0.42)) + (str : fi.resonbp(540.0, 3.2, 0.28));
 out = (board : ma.tanh : fi.dcblocker) * gain * 0.72;
 
-process = out, (out : de.delay(256, 29));
+process = _ms_widen(out, 0.26);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
-_ACOUSTIC_GUITAR_DSP = """
+_ACOUSTIC_GUITAR_DSP = with_ms_widen("""
 declare name "acoustic_guitar";
 import("stdfaust.lib");
 
@@ -144,7 +148,7 @@ gate    = button("gate");
 damping = hslider("damping", 0.15, 0.02, 0.85, 0.01);
 
 exc = (no.noise : fi.lowpass(2, 4800.0)) * en.ar(0.0006, 0.008, gate);
-len = max(0.01, pm.f2l(freq));
+len = max(0.01, pm.f2l(freq / (1.0 + 0.5 * freq / ma.SR)));
 str = pm.ks(len, damping, exc);
 // Classic dreadnought air/top/back body modes (~105 Hz, ~210 Hz, ~420 Hz)
 body = str * 0.58
@@ -153,16 +157,16 @@ body = str * 0.58
      + (str : fi.resonbp(420.0, 3.2, 0.25));
 out = (body : ma.tanh : fi.dcblocker) * gain * 0.72;
 
-process = out, (out : de.delay(256, 17));
+process = _ms_widen(out, 0.24);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
 # ---------------------------------------------------------------------------
 # 2. Bowed Strings (Expressive Bow Pressure & Vibrato, CC1/CC11 Ready)
 # ---------------------------------------------------------------------------
 
-_ERHU_DSP = """
+_ERHU_DSP = with_ms_widen("""
 declare name "erhu";
 import("stdfaust.lib");
 
@@ -185,12 +189,12 @@ core = (os.sawtooth(f) * 0.72 + os.triangle(f * 2.0) * 0.22 + rosin)
 body = ((core : fi.resonbp(520.0, 4.0, 0.55)) + (core : fi.resonbp(1080.0, 5.2, 0.85)) + (core : fi.resonbp(2450.0, 5.5, 0.45))) * 0.22 : ma.tanh : fi.dcblocker;
 out = body * env * gain * 0.52;
 
-process = out, (out : de.delay(256, 13));
+process = _ms_widen(out, 0.22);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
-_VIOLIN_BOWED_DSP = """
+_VIOLIN_BOWED_DSP = with_ms_widen("""
 declare name "violin_bowed";
 import("stdfaust.lib");
 
@@ -210,15 +214,14 @@ src = (os.sawtooth(f) * 0.78 + os.sawtooth(f * 1.002) * 0.22 + rosin)
       : fi.lowpass(2, 1800.0 + 4800.0 * bow_pressure);
 // Violin Helmholtz air (280 Hz), main wood (500 Hz), and bridge hill (2500 Hz)
 body = ((src : fi.resonbp(280.0, 3.8, 0.65)) + (src : fi.resonbp(510.0, 4.2, 0.72)) + (src : fi.resonbp(1350.0, 3.5, 0.40)) + (src : fi.resonbp(2550.0, 4.5, 0.55))) * 0.20;
-l = (body : ma.tanh : fi.dcblocker) * env * gain * 0.48;
-r = (body : de.delay(256, 21) : ma.tanh : fi.dcblocker) * env * gain * 0.48;
+out = (body : ma.tanh : fi.dcblocker) * env * gain * 0.48;
 
-process = l, r;
+process = _ms_widen(out, 0.24);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
-_CELLO_BOWED_DSP = """
+_CELLO_BOWED_DSP = with_ms_widen("""
 declare name "cello_bowed";
 import("stdfaust.lib");
 
@@ -238,19 +241,18 @@ src = (os.sawtooth(f) * 0.76 + os.sawtooth(f * 0.9985) * 0.24 + rosin)
       : fi.lowpass(2, 950.0 + 2800.0 * bow_pressure);
 // Cello A0 (100 Hz), B1 (195 Hz), bridge resonance (1100 Hz)
 body = ((src : fi.resonbp(115.0, 3.2, 0.72)) + (src : fi.resonbp(220.0, 3.8, 0.68)) + (src : fi.resonbp(580.0, 3.4, 0.42)) + (src : fi.resonbp(1150.0, 4.2, 0.38))) * 0.25;
-l = (body : ma.tanh : fi.dcblocker) * env * gain * 0.52;
-r = (body : de.delay(256, 27) : ma.tanh : fi.dcblocker) * env * gain * 0.52;
+out = (body : ma.tanh : fi.dcblocker) * env * gain * 0.52;
 
-process = l, r;
+process = _ms_widen(out, 0.25);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
 # ---------------------------------------------------------------------------
 # 3. Blown Winds (Physical Breath + Tube Resonance + Attack Chiff)
 # ---------------------------------------------------------------------------
 
-_SHAKUHACHI_DSP = """
+_SHAKUHACHI_DSP = with_ms_widen("""
 declare name "shakuhachi";
 import("stdfaust.lib");
 
@@ -273,12 +275,12 @@ tone = (os.osc(f) * 0.68 + os.osc(f * 2.0) * 0.22 + os.osc(f * 3.0) * 0.12)
 pipe = (tone * env + chiff) : fi.lowpass(2, min(12000.0, f * 5.5 + 800.0));
 out = (pipe : fi.dcblocker) * gain * 0.66;
 
-process = out, (out : de.delay(256, 17));
+process = _ms_widen(out, 0.24);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
-_BANSURI_DSP = """
+_BANSURI_DSP = with_ms_widen("""
 declare name "bansuri";
 import("stdfaust.lib");
 
@@ -298,12 +300,12 @@ air = (no.noise : fi.bandpass(2, max(250.0, f * 1.2), min(8500.0, f * 3.8)))
 tone = os.osc(f) * 0.76 + os.osc(f * 2.0) * 0.18 + os.triangle(f * 3.0) * 0.06;
 out = ((tone * env + air) : ma.tanh : fi.dcblocker) * gain * 0.68;
 
-process = out, (out : de.delay(256, 15));
+process = _ms_widen(out, 0.24);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
-_NEY_DSP = """
+_NEY_DSP = with_ms_widen("""
 declare name "ney";
 import("stdfaust.lib");
 
@@ -324,12 +326,12 @@ tone = (os.osc(f) * 0.60 + os.osc(f * 2.0) * 0.26 + os.osc(f * 3.0) * 0.14)
        : fi.resonbp(min(4500.0, f * 2.1), 2.2, 0.45) + os.osc(f) * 0.45;
 out = ((tone * env + air) : ma.tanh : fi.dcblocker) * gain * 0.64;
 
-process = out, (out : de.delay(256, 19));
+process = _ms_widen(out, 0.24);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
-_FLUTE_PHYSICAL_DSP = """
+_FLUTE_PHYSICAL_DSP = with_ms_widen("""
 declare name "flute_physical";
 import("stdfaust.lib");
 
@@ -349,10 +351,10 @@ chiff = (no.noise : fi.bandpass(2, max(400.0, f * 1.5), min(11000.0, f * 4.2)))
 tone = os.osc(f) * 0.72 + os.osc(f * 2.0) * 0.20 + os.osc(f * 3.0) * 0.08;
 out = ((tone * env + chiff) : ma.tanh : fi.dcblocker) * gain * 0.66;
 
-process = out, (out : de.delay(256, 11));
+process = _ms_widen(out, 0.22);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
 # ---------------------------------------------------------------------------
 # 4. Modal Percussion & Mallet Engines
@@ -383,7 +385,7 @@ _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
 """
 
-_GAMELAN_GONG_DSP = """
+_GAMELAN_GONG_DSP = with_ms_widen("""
 declare name "gamelan_gong";
 import("stdfaust.lib");
 
@@ -402,17 +404,16 @@ modes = exc <: (
   + pm.modeFilter(min(18000.0, freq * 3.74), 1.4, 0.12)
   + pm.modeFilter(min(18000.0, freq * 4.82), 0.9, 0.08)
 );
+mono = (modes : ma.tanh : fi.dcblocker) * gain * 0.68;
 shimmer_l = 0.78 + 0.22 * os.osc(ombak);
 shimmer_r = 0.78 - 0.22 * os.osc(ombak * 1.04);
-l = (modes : ma.tanh : fi.dcblocker) * shimmer_l * gain * 0.68;
-r = (modes : de.delay(512, 47) : ma.tanh : fi.dcblocker) * shimmer_r * gain * 0.68;
 
-process = l, r;
+process = _ms_widen(mono, 0.20) : (*(shimmer_l), *(shimmer_r));
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
-_TABLA_DSP = """
+_TABLA_DSP = with_ms_widen("""
 declare name "tabla";
 import("stdfaust.lib");
 
@@ -434,12 +435,12 @@ head = exc <: (
 );
 out = (head : ma.tanh : fi.dcblocker) * gain * 0.78;
 
-process = out, (out : de.delay(256, 13));
+process = _ms_widen(out, 0.22);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
-_MRIDANGAM_DSP = """
+_MRIDANGAM_DSP = with_ms_widen("""
 declare name "mridangam";
 import("stdfaust.lib");
 
@@ -461,12 +462,12 @@ head = exc <: (
 );
 out = (head : ma.tanh : fi.dcblocker) * gain * 0.78;
 
-process = out, (out : de.delay(256, 17));
+process = _ms_widen(out, 0.24);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
-_TAIKO_DSP = """
+_TAIKO_DSP = with_ms_widen("""
 declare name "taiko";
 import("stdfaust.lib");
 
@@ -483,12 +484,12 @@ body = (os.osc(f) * 0.75 + os.osc(f * 1.59) * 0.28 + os.osc(f * 2.14) * 0.14) * 
 stick = (no.noise : fi.bandpass(2, 450.0, 2800.0)) * en.ar(0.0005, 0.018, gate) * 0.45;
 out = ((body + stick) : *(1.35) : ma.tanh : fi.dcblocker) * gain * 0.76;
 
-process = out, (out : de.delay(256, 23));
+process = _ms_widen(out, 0.25);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
-_FRAME_DRUM_DSP = """
+_FRAME_DRUM_DSP = with_ms_widen("""
 declare name "frame_drum";
 import("stdfaust.lib");
 
@@ -507,12 +508,12 @@ head = exc <: (
 );
 out = (head : ma.tanh : fi.dcblocker) * gain * 0.82;
 
-process = out, (out : de.delay(256, 15));
+process = _ms_widen(out, 0.24);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
-_DJEMBE_DSP = """
+_DJEMBE_DSP = with_ms_widen("""
 declare name "djembe";
 import("stdfaust.lib");
 
@@ -534,10 +535,10 @@ head = exc <: (
 slap_burst = (no.noise : fi.bandpass(2, 900.0, 5200.0)) * en.ar(0.0003, 0.012, gate) * slap * 0.40;
 out = ((head + slap_burst) : ma.tanh : fi.dcblocker) * gain * 0.80;
 
-process = out, (out : de.delay(256, 11));
+process = _ms_widen(out, 0.22);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
 _SANTOOR_DSP = """
 declare name "santoor";
@@ -550,9 +551,10 @@ damping = hslider("damping", 0.08, 0.01, 0.65, 0.01);
 
 // Hammered dulcimer (mezrab): triple-course shimmering metallic strings
 exc = (no.noise : fi.bandpass(2, 600.0, 9500.0)) * en.ar(0.0002, 0.005, gate);
-s1 = pm.ks(max(0.01, pm.f2l(freq)), damping, exc);
-s2 = pm.ks(max(0.01, pm.f2l(freq * 1.0022)), damping * 1.04, exc);
-s3 = pm.ks(max(0.01, pm.f2l(freq * 0.9978)), damping * 1.06, exc);
+ks_len(f) = max(0.01, pm.f2l(f / (1.0 + 0.5 * f / ma.SR)));
+s1 = pm.ks(ks_len(freq), damping, exc);
+s2 = pm.ks(ks_len(freq * 1.0022), damping * 1.04, exc);
+s3 = pm.ks(ks_len(freq * 0.9978), damping * 1.06, exc);
 l = ((s1 * 0.50 + s2 * 0.50) : ma.tanh : fi.dcblocker) * gain * 0.66;
 r = ((s1 * 0.50 + s3 * 0.50) : ma.tanh : fi.dcblocker) * gain * 0.66;
 
@@ -572,8 +574,9 @@ damping = hslider("damping", 0.11, 0.01, 0.70, 0.01);
 
 // Bamboo-hammered Chinese dulcimer: crisp percussive click + dual resonant courses
 exc = (no.noise : fi.bandpass(2, 500.0, 8200.0)) * en.ar(0.0002, 0.0045, gate);
-s_l = pm.ks(max(0.01, pm.f2l(freq)), damping, exc);
-s_r = pm.ks(max(0.01, pm.f2l(freq * 1.0016)), damping * 1.05, exc);
+ks_len(f) = max(0.01, pm.f2l(f / (1.0 + 0.5 * f / ma.SR)));
+s_l = pm.ks(ks_len(freq), damping, exc);
+s_r = pm.ks(ks_len(freq * 1.0016), damping * 1.05, exc);
 wood = (no.noise : fi.resonbp(2400.0, 5.0, 0.25)) * en.ar(0.0002, 0.004, gate);
 l = ((s_l + wood) : ma.tanh : fi.dcblocker) * gain * 0.68;
 r = ((s_r + wood) : ma.tanh : fi.dcblocker) * gain * 0.68;
@@ -587,7 +590,7 @@ effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 
 # 5. Expressive Morphable Vocal Formant / Choir Engine (a / e / i / o / u)
 # ---------------------------------------------------------------------------
 
-_VOCAL_FORMANT_DSP = """
+_VOCAL_FORMANT_DSP = with_ms_widen("""
 declare name "vocal_formant";
 import("stdfaust.lib");
 
@@ -617,10 +620,10 @@ src = os.sawtooth(f) * 0.70 + os.sawtooth(f * 1.003) * 0.30 + (no.noise : fi.ban
 formants(x) = (((x : fi.resonbp(f1, 5.5, 0.95)) + (x : fi.resonbp(f2, 7.0, 0.72)) + (x : fi.resonbp(f3, 9.0, 0.42))) * 0.18);
 sig = (formants(src) : ma.tanh : fi.dcblocker) * env * gain * 0.56;
 
-process = sig, (sig : de.delay(256, 23));
+process = _ms_widen(sig, 0.25);
 _soft_lim(x) = select2(abs(x) > 0.85, x, select2(x >= 0.0, -1.0, 1.0) * (0.85 + 0.15 * ma.tanh((abs(x) - 0.85) / 0.15)));
 effect = _soft_lim, _soft_lim;  // transparent below 0.85, soft-knee ceiling at 1.0
-"""
+""")
 
 _MORPH_CHOIR_DSP = """
 declare name "morph_choir";
