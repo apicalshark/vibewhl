@@ -1556,8 +1556,9 @@ def test_chain_plugin_config_preserved_and_delay_zero_and_mix_modulation() -> No
     assert rebuilt.quality == pedalboard.Resample.Quality.ZeroOrderHold
 
     # Zero-second delay passes input through unchanged under modulation.
-    imp = AudioBuffer(np.zeros((2, 4800), dtype=np.float32))
-    imp.data[:, 10] = 0.8
+    imp_arr = np.zeros((2, 4800), dtype=np.float32)
+    imp_arr[:, 10] = 0.8
+    imp = AudioBuffer(imp_arr)
     fb_lane = AutomationLane.from_pairs([(0.0, 0.3), (1.0, 0.7)])
     zero_d = FXChain().delay(delay_seconds=0.0, feedback=0.5, mix=0.5).modulate_param(
         0, "feedback", fb_lane, mode="replace"
@@ -1590,8 +1591,9 @@ def test_delay_varying_delay_seconds_preserves_history_and_mix_feedback() -> Non
     # Delay starts at 0.0625 s (3,000 samples > 2,048-sample OLA block) and jumps
     # to 0.125 s (6,000 samples) at sample 4,000 (after the first echo at 3,010).
     n = 12_000
-    imp = AudioBuffer(np.zeros((2, n), dtype=np.float32))
-    imp.data[:, 10] = 0.8
+    imp_arr = np.zeros((2, n), dtype=np.float32)
+    imp_arr[:, 10] = 0.8
+    imp = AudioBuffer(imp_arr)
 
     delay_curve = np.full(n, 0.0625, dtype=np.float32)
     delay_curve[4000:] = 0.125

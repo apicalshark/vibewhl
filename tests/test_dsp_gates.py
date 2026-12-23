@@ -209,8 +209,9 @@ def test_gate_catches_injected_clicks_dc_and_true_peak_breaches() -> None:
     base = _sine(440.0, 1.0, amp=0.2)
 
     # Injected click
-    clicked = AudioBuffer(base.data.copy())
-    clicked.data[0, SAMPLE_RATE // 2] += 0.9
+    clicked_arr = base.data.copy()
+    clicked_arr[0, SAMPLE_RATE // 2] += 0.9
+    clicked = AudioBuffer(clicked_arr)
     assert analyze_audio(clicked).click_count >= 1
 
     # Injected DC offset

@@ -113,8 +113,9 @@ def test_curve_mode_and_max_points_validation() -> None:
 
 def test_compare_reports_and_report_diff_methods() -> None:
     base_buf = _sine(440.0, 2.0, amp=0.15)
-    cand_buf = _sine(1000.0, 2.0, amp=0.30)
-    cand_buf.data[0, SAMPLE_RATE // 2] += 0.85  # inject a click
+    cand_arr = _sine(1000.0, 2.0, amp=0.30).data.copy()
+    cand_arr[0, SAMPLE_RATE // 2] += 0.85  # inject a click
+    cand_buf = AudioBuffer(cand_arr)
 
     base_rep = analyze_audio(base_buf)
     cand_rep = analyze_audio(cand_buf)

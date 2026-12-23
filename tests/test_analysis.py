@@ -90,15 +90,18 @@ def test_analyze_audio_artifact_detectors() -> None:
     assert rep_dc.dc_offset_max == pytest.approx(0.15, abs=0.01)
 
     # 2. Injected single-sample click
-    buf_click = _sine(220.0, 1.0, amp=0.15)
-    buf_click.data[0, SAMPLE_RATE // 2] += 0.85
+    click_arr = _sine(220.0, 1.0, amp=0.15).data.copy()
+    click_arr[0, SAMPLE_RATE // 2] += 0.85
+    buf_click = AudioBuffer(click_arr)
     rep_click = analyze_audio(buf_click)
     assert rep_click.max_sample_jump > 0.7
     assert rep_click.click_count >= 1
 
-    # 3. NaN / Inf detection without crashing
+    # 3. NaN / Inf detection without crashing (defensive sanitizer on synthetic corrupted buffer)
     buf_nan = _sine(220.0, 0.5, amp=0.2)
-    buf_nan.data[1, 100] = np.nan
+    nan_arr = buf_nan.data.copy()
+    nan_arr[1, 100] = np.nan
+    object.__setattr__(buf_nan, "_data", nan_arr)
     rep_nan = analyze_audio(buf_nan)
     assert rep_nan.has_nan_or_inf is True
 

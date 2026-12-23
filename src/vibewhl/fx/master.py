@@ -1265,7 +1265,9 @@ class MasterPipeline:
                             )
                             work = work.pad_or_trim(total)
                             if tail_start < total:
-                                work.data[:, tail_start:] = 0.0
+                                trimmed_tail = work.data.copy()
+                                trimmed_tail[:, tail_start:] = 0.0
+                                work = AudioBuffer._from_trusted(trimmed_tail)
                         else:
                             work = master_bus_fn(
                                 work,
@@ -1274,7 +1276,9 @@ class MasterPipeline:
                                 look=None,
                             ).pad_or_trim(total)
                             if tail_start < total:
-                                work.data[:, tail_start:] = 0.0
+                                trimmed_tail = work.data.copy()
+                                trimmed_tail[:, tail_start:] = 0.0
+                                work = AudioBuffer._from_trusted(trimmed_tail)
 
         return work, master_true_peak
 

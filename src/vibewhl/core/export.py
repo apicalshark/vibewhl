@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
 SAMPLE_RATE: int = 48000
 CHANNELS: int = 2
+_UNSET: Any = object()
 
 _MIN_SAMPLE_RATE: int = 8000
 _MAX_SAMPLE_RATE: int = 192000
@@ -494,9 +495,9 @@ class ExportConfig:
     format: ExportFormat | str = ExportFormat.WAV
     sample_rate: int = SAMPLE_RATE
     bit_depth: int | str | None = None
-    quality: str | float | None = None
+    quality: str | int | float | None = None
     dither: DitherMode | bool = "auto"
-    dither_seed: int | None = None
+    dither_seed: int | None = 0
     clip_guard: ClipGuard = "warn"
     m4a_codec: str = "aac"
     m4a_max_peak_dbfs: float | None = None
@@ -551,7 +552,7 @@ def apply_tpdf_dither(
     frames: np.ndarray,
     *,
     bit_depth: int = 16,
-    seed: int | None = None,
+    seed: int | None = 0,
 ) -> np.ndarray:
     """Apply Triangular PDF (TPDF) dither before integer PCM quantization.
 
@@ -1188,7 +1189,7 @@ def export_buffer(
     quality: str | float | None = None,
     bitrate: str | int | None = None,
     dither: DitherMode | bool = "auto",
-    dither_seed: int | None = None,
+    dither_seed: int | None = _UNSET,
     clip_guard: ClipGuard = "warn",
     m4a_codec: str = "aac",
     m4a_max_peak_dbfs: float | None = None,
@@ -1211,7 +1212,7 @@ def export_buffer(
             or quality is not None
             or bitrate is not None
             or dither != "auto"
-            or dither_seed is not None
+            or dither_seed is not _UNSET
             or clip_guard != "warn"
             or m4a_codec != "aac"
             or m4a_max_peak_dbfs is not None
@@ -1238,7 +1239,7 @@ def export_buffer(
         eff_bit_depth = bit_depth
         eff_quality = bitrate if bitrate is not None else quality
         eff_dither = dither
-        eff_seed = dither_seed
+        eff_seed = 0 if dither_seed is _UNSET else dither_seed
         eff_clip_guard = clip_guard
         eff_m4a_codec = m4a_codec
         eff_m4a_max_peak_dbfs = m4a_max_peak_dbfs

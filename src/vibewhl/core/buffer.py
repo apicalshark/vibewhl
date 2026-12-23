@@ -34,6 +34,7 @@ SAMPLE_RATE: int = 48000
 CHANNELS: int = 2
 _MAX_AUDIO_SAMPLE_RATE: int = 768000
 _LOAD_WAV_CHUNK_FRAMES: int = 65536
+_UNSET: Any = object()
 
 ClipGuard = Literal["warn", "limit", "raise", "none"]
 FadeCurve = Literal["cosine", "linear", "equal_power", "exp"]
@@ -452,7 +453,7 @@ def compute_m4a_peak_trim_db(
 class AudioBuffer:
     """Canonical stereo audio buffer enforcing shape (2, N), float32, and 48000 Hz."""
 
-    __slots__ = ("_data", "_frames_channels", "sample_rate")
+    __slots__ = ("_data", "_frames_channels")
 
     def __init__(self, data: np.ndarray, sample_rate: int = SAMPLE_RATE) -> None:
         if sample_rate != SAMPLE_RATE:
@@ -468,8 +469,9 @@ class AudioBuffer:
             )
         if not np.all(np.isfinite(arr)):
             raise ValueError("AudioBuffer contains NaN or Inf samples.")
-        self._data: np.ndarray = np.ascontiguousarray(arr, dtype=np.float32)
-        self.sample_rate: int = SAMPLE_RATE
+        buf = np.array(arr, dtype=np.float32, copy=True, order="C")
+        buf.setflags(write=False)
+        self._data: np.ndarray = buf
         self._frames_channels: np.ndarray | None = None
 
     @classmethod
@@ -481,11 +483,21 @@ class AudioBuffer:
                 f"AudioBuffer requires shape (2, N), got {arr.shape}. "
                 "Use AudioBuffer.from_array() or from_frames_channels()."
             )
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("AudioBuffer contains NaN or Inf samples.")
+        buf = np.ascontiguousarray(arr, dtype=np.float32)
+        if not buf.flags.owndata:
+            buf = buf.copy()
+        buf.setflags(write=False)
         obj = cls.__new__(cls)
-        obj._data = np.ascontiguousarray(arr, dtype=np.float32)
-        obj.sample_rate = SAMPLE_RATE
+        obj._data = buf
         obj._frames_channels = None
         return obj
+
+    @property
+    def sample_rate(self) -> int:
+        """Canonical buffer sample rate (always 48000 Hz)."""
+        return SAMPLE_RATE
 
     def as_readonly(self) -> AudioBuffer:
         """Mark this buffer read-only in-place and return self for zero-copy sharing."""
@@ -741,7 +753,7 @@ class AudioBuffer:
         quality: str | float | None = None,
         bitrate: str | int | None = None,
         dither: DitherMode | bool = "auto",
-        dither_seed: int | None = None,
+        dither_seed: int | None = _UNSET,
         clip_guard: ClipGuard = "warn",
         m4a_codec: str = "aac",
         m4a_max_peak_dbfs: float | None = None,
@@ -754,6 +766,7 @@ class AudioBuffer:
         ``pedalboard``, and ``soxr`` without requiring external binaries.
         M4A (AAC) remains optional via ``ffmpeg``.
         """
+        from vibewhl.core.export import _UNSET as _EXPORT_UNSET
         from vibewhl.core.export import export_buffer
 
         return export_buffer(
@@ -765,7 +778,7 @@ class AudioBuffer:
             quality=quality,
             bitrate=bitrate,
             dither=dither,
-            dither_seed=dither_seed,
+            dither_seed=_EXPORT_UNSET if dither_seed is _UNSET else dither_seed,
             clip_guard=clip_guard,
             m4a_codec=m4a_codec,
             m4a_max_peak_dbfs=m4a_max_peak_dbfs,

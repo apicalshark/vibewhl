@@ -155,12 +155,14 @@ def test_consecutive_sidechain_duck_hits_cache_and_matches_cold(
     monkeypatch.setattr(faust_util, "make_faust_processor_quiet", counting_make)
 
     t1 = _make_noise(1, SAMPLE_RATE // 2)
-    k1 = AudioBuffer(np.zeros((2, SAMPLE_RATE // 2), dtype=np.float32))
-    k1.data[:, :4800] = 0.9
+    k1_arr = np.zeros((2, SAMPLE_RATE // 2), dtype=np.float32)
+    k1_arr[:, :4800] = 0.9
+    k1 = AudioBuffer(k1_arr)
 
     t2 = _make_noise(2, SAMPLE_RATE // 3)
-    k2 = AudioBuffer(np.zeros((2, SAMPLE_RATE // 3), dtype=np.float32))
-    k2.data[:, 2400:7200] = 0.7
+    k2_arr = np.zeros((2, SAMPLE_RATE // 3), dtype=np.float32)
+    k2_arr[:, 2400:7200] = 0.7
+    k2 = AudioBuffer(k2_arr)
 
     _ = sidechain_duck(t1, k1, threshold_db=-20.0, ratio=8.0)
     assert compile_calls == 1
@@ -190,8 +192,9 @@ def test_consecutive_faust_reverb_hits_cache_matches_cold_and_zero_bleed(
     monkeypatch.setattr(faust_util, "make_faust_processor_quiet", counting_make)
 
     # First render with loud impulse so internal reverb delay tanks fill completely.
-    impulse = AudioBuffer(np.zeros((2, SAMPLE_RATE // 2), dtype=np.float32))
-    impulse.data[:, :128] = 0.9
+    impulse_arr = np.zeros((2, SAMPLE_RATE // 2), dtype=np.float32)
+    impulse_arr[:, :128] = 0.9
+    impulse = AudioBuffer(impulse_arr)
     _ = shimmer_reverb(impulse, preset=preset, wet=0.6, rt60_sec=5.0, feedback=0.7)
     assert compile_calls == 1
 
