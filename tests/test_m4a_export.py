@@ -234,7 +234,7 @@ def test_session_render_m4a_default_preserves_loudness_and_explicit_trim_reports
             m4a_max_peak_dbfs=trim_ceil,
         )
     assert bundle_trimmed.report is not None
-    # 8x true-peak trim may exceed sample-peak delta by ~0.001 dB
+    # 8x true-peak trim may exceed sample-peak delta by ~0.001-0.002 dB
     assert bundle_trimmed.report.m4a_trim_db == pytest.approx(-2.0, abs=2e-3)
     report_trimmed = json.loads(bundle_trimmed.report_path.read_text(encoding="utf-8"))  # type: ignore[union-attr]
     assert report_trimmed["m4a_trim_db"] == pytest.approx(-2.0, abs=2e-3)

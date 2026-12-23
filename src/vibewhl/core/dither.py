@@ -25,11 +25,15 @@ _FLOAT_SUBTYPES: frozenset[str] = frozenset({"FLOAT", "DOUBLE"})
 _NOISE_SHAPE_IMPL: Callable[[np.ndarray, np.ndarray, float, float], np.ndarray] | None = None
 
 
-def normalize_dither_mode(mode: str | None) -> DitherMode:
-    """Validate and normalize a dither mode string."""
+def normalize_dither_mode(mode: DitherMode | bool | str | None) -> DitherMode:
+    """Validate and normalize a dither mode string or legacy boolean flag."""
     if mode is None:
         return "none"
-    key = str(mode).strip().lower()
+    if isinstance(mode, bool):
+        return "auto" if mode else "none"
+    if not isinstance(mode, str):
+        raise TypeError(f"dither must be a str, bool, or None; got {type(mode).__name__}")
+    key = mode.strip().lower()
     if key not in _VALID_DITHER_MODES:
         valid = ", ".join(sorted(_VALID_DITHER_MODES))
         raise ValueError(f"Unknown dither mode '{mode}'. Valid modes: {valid}")
