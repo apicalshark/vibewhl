@@ -367,17 +367,36 @@ class AudioBuffer:
         *,
         max_samples: int | None = None,
     ) -> AudioBuffer:
-        """Read an audio file via soundfile and normalize to canonical AudioBuffer.
+        """Read an audio file (WAV, FLAC, MP3, OGG, AIFF, or M4A) into a canonical AudioBuffer.
 
         When ``max_samples`` is provided, inspects audio metadata via ``sf.info``
         before decoding and streams frames in bounded chunks so compressed or
         malformed files cannot exceed ``max_samples`` frames at canonical
         ``SAMPLE_RATE`` (48 kHz).
         """
-        path_str = str(path)
+        p = Path(path)
+        path_str = str(p)
         if max_samples is None:
-            frames_ch, sr = sf.read(path_str, dtype="float32", always_2d=True)
-            return cls.from_frames_channels(frames_ch, sample_rate=int(sr))
+            if p.suffix.lower() in {".m4a", ".aac", ".mp4"}:
+                from vibewhl.core.stream import AudioStreamReader
+
+                with AudioStreamReader(p, target_sample_rate=SAMPLE_RATE) as reader:
+                    return reader.read_all()
+            try:
+                frames_ch, sr = sf.read(path_str, dtype="float32", always_2d=True)
+                return cls.from_frames_channels(frames_ch, sample_rate=int(sr))
+            except sf.LibsndfileError as sf_exc:
+                if not p.is_file():
+                    raise
+                from vibewhl.core.stream import AudioStreamReader, _is_m4a_or_aac_file
+
+                try:
+                    with AudioStreamReader(p, target_sample_rate=SAMPLE_RATE) as reader:
+                        return reader.read_all()
+                except ValueError:
+                    if not _is_m4a_or_aac_file(p):
+                        raise sf_exc from None
+                    raise
 
         if max_samples < 0:
             raise ValueError(f"max_samples must be >= 0, got {max_samples}")

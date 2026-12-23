@@ -244,17 +244,24 @@ class FXStage:
     method_name: str | None = None
     params: dict[str, Any] = field(default_factory=dict)
     plugin_config: dict[str, Any] = field(default_factory=dict)
+    stream_safe: bool = False
 
     def __post_init__(self) -> None:
         self.enabled = bool(self.enabled)
         self.mix = float(self.mix)
+        self.stream_safe = bool(self.stream_safe)
         if not self.name:
             self.name = "stage"
 
-    def __call__(self, buf: AudioBuffer) -> AudioBuffer:
-        return self.process(buf)
+    def reset(self) -> None:
+        """Clear internal DSP state for Pedalboard plugin stages."""
+        if self.is_plugin and hasattr(self.processor, "reset"):
+            self.processor.reset()
 
-    def process_wet(self, buf: AudioBuffer) -> AudioBuffer:
+    def __call__(self, buf: AudioBuffer, *, reset: bool = True) -> AudioBuffer:
+        return self.process(buf, reset=reset)
+
+    def process_wet(self, buf: AudioBuffer, *, reset: bool = True) -> AudioBuffer:
         """Run the underlying processor on ``buf`` without applying slot enabled/mix."""
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
@@ -265,7 +272,7 @@ class FXStage:
                 and float(self.params["mix"]) <= 0.0
             ):
                 return AudioBuffer(buf.data.copy())
-            out = run_pedalboard([self.processor], buf.data, SAMPLE_RATE)
+            out = run_pedalboard([self.processor], buf.data, SAMPLE_RATE, reset=reset)
             return AudioBuffer(out).pad_or_trim(buf.num_samples)
         out = self.processor(buf)
         if not isinstance(out, AudioBuffer):
@@ -274,12 +281,12 @@ class FXStage:
         # length preservation is the chain mixer's job (see process()).
         return out
 
-    def process(self, buf: AudioBuffer) -> AudioBuffer:
+    def process(self, buf: AudioBuffer, *, reset: bool = True) -> AudioBuffer:
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         if not self.enabled or self.mix <= 0.0:
             return AudioBuffer(buf.data.copy())
-        wet = self.process_wet(buf)
+        wet = self.process_wet(buf, reset=reset)
         if self.mix < 1.0:
             m = float(np.clip(self.mix, 0.0, 1.0))
             length = max(buf.num_samples, wet.num_samples)
@@ -1140,6 +1147,7 @@ class FXStageDescriptor:
     has_internal_mix: bool = False
     supports_sidechain_context: bool = False
     sidechain_param: str | None = None
+    stream_safe: bool = False
 
     def build_processor(self, params: dict[str, Any]) -> tuple[Any, bool]:
         """Build ``(processor, is_plugin)`` from ``defaults`` overlaid with ``params``."""
@@ -1267,6 +1275,7 @@ class FXChain:
         mix: float = 1.0,
         name: str | None = None,
         params: dict[str, Any] | None = None,
+        stream_safe: bool = False,
     ) -> FXChain:
         self._stages.append(
             FXStage(
@@ -1276,6 +1285,7 @@ class FXChain:
                 enabled=enabled,
                 mix=mix,
                 params=dict(params or {}),
+                stream_safe=stream_safe,
             )
         )
         return self
@@ -3689,6 +3699,7 @@ class FXChain:
         current: AudioBuffer,
         *,
         sidechain_trigger: AudioBuffer | None = None,
+        reset: bool = True,
     ) -> AudioBuffer:
         if not stage.enabled or stage.mix <= 0.0 or current.num_samples == 0:
             return current
@@ -3712,9 +3723,9 @@ class FXChain:
                 method_name=stage.method_name,
                 params=bound_params,
             )
-            wet = temp.process_wet(current)
+            wet = temp.process_wet(current, reset=reset)
             return self._apply_stage_mix(stage, current, wet)
-        return stage.process(current)
+        return stage.process(current, reset=reset)
 
     @staticmethod
     def _smooth_enabled_mask(on_mask: np.ndarray, ramp_samples: int = 32) -> np.ndarray:
@@ -3760,6 +3771,7 @@ class FXChain:
         current: AudioBuffer,
         *,
         sidechain_trigger: AudioBuffer | None = None,
+        reset: bool = True,
     ) -> AudioBuffer:
         if current.num_samples == 0:
             return current
@@ -3782,8 +3794,8 @@ class FXChain:
                 method_name=stage.method_name,
                 params=bound_params,
             )
-            return temp.process_wet(current)
-        return stage.process_wet(current)
+            return temp.process_wet(current, reset=reset)
+        return stage.process_wet(current, reset=reset)
 
     def _process_stage_modulated(
         self,
@@ -4175,6 +4187,44 @@ class FXChain:
                 compiled.setdefault(idx, {})[entry["param"]] = vals.astype(np.float32)
         return compiled
 
+    def reset(self) -> FXChain:
+        """Clear internal DSP state on all Pedalboard plugin stages."""
+        for stage in self._stages:
+            stage.reset()
+        return self
+
+    @staticmethod
+    def _is_stage_stream_safe(stage: FXStage) -> tuple[bool, str]:
+        """Return ``(is_safe, label)`` for streaming / ``reset=False`` execution."""
+        if stage.is_plugin or stage.stream_safe:
+            return True, ""
+        key = stage.method_name or stage.name
+        desc = FX_STAGE_REGISTRY.get(key)
+        if desc is not None and desc.stream_safe:
+            if key == "stereo_width" and stage.params.get("mono_below_hz") is not None:
+                return False, f"{stage.name} (mono_below_hz uses a stateful crossover filter)"
+            return True, ""
+        return False, stage.name
+
+    def validate_streaming(self, *, allow_stateful_callables: bool = False) -> None:
+        """Raise ``NotImplementedError`` if any active stage is unsafe for chunked streaming."""
+        if allow_stateful_callables:
+            return
+        incompatible: list[str] = []
+        for stage in self._stages:
+            if not stage.enabled or stage.mix <= 0.0:
+                continue
+            ok, label = self._is_stage_stream_safe(stage)
+            if not ok:
+                incompatible.append(label)
+        if incompatible:
+            joined = ", ".join(incompatible)
+            raise NotImplementedError(
+                f"FXChain streaming mode (reset=False / process_file) does not support "
+                f"stateful non-Pedalboard stage(s): {joined}. Use Pedalboard plugin stages, "
+                f"certified memoryless stages, or pass allow_stateful_callables=True to opt out."
+            )
+
     def process(
         self,
         buf: AudioBuffer,
@@ -4182,13 +4232,18 @@ class FXChain:
         param_curves: dict[Any, dict[str, Any]] | None = None,
         timeline: Timeline | None = None,
         sidechain_trigger: AudioBuffer | None = None,
+        reset: bool = True,
+        allow_stateful_callables: bool = False,
     ) -> AudioBuffer:
         """Process ``buf`` through all active stages in order.
 
         ``mix=0.0`` or ``enabled=False`` stages are skipped bit-identically.
         Optional ``param_curves`` maps stage index/name -> parameter -> array for
-        block overlap-add parameter modulation.
+        block overlap-add parameter modulation. Pass ``reset=False`` to preserve
+        Pedalboard plugin DSP state across consecutive chunks.
         """
+        if not reset:
+            self.validate_streaming(allow_stateful_callables=allow_stateful_callables)
         if buf.num_samples == 0:
             return AudioBuffer.silence(0)
         if not self._stages:
@@ -4201,7 +4256,7 @@ class FXChain:
         def _flush_pb() -> None:
             nonlocal current, pb_batch
             if pb_batch:
-                out = run_pedalboard(pb_batch, current.data, SAMPLE_RATE)
+                out = run_pedalboard(pb_batch, current.data, SAMPLE_RATE, reset=reset)
                 current = AudioBuffer(out).pad_or_trim(current.num_samples)
                 pb_batch = []
 
@@ -4237,10 +4292,75 @@ class FXChain:
                 pb_batch.append(stage.processor)
             else:
                 _flush_pb()
-                current = self._process_stage(stage, current, sidechain_trigger=sidechain_trigger)
+                current = self._process_stage(
+                    stage, current, sidechain_trigger=sidechain_trigger, reset=reset
+                )
 
         _flush_pb()
         return current
+
+    def process_file(
+        self,
+        input_path: str | Path,
+        output_path: str | Path,
+        *,
+        chunk_frames: int = SAMPLE_RATE,
+        tail_seconds: float = 0.0,
+        output_format: str | None = None,
+        quality: str | float | None = None,
+        allow_stateful_callables: bool = False,
+    ) -> Path:
+        """Stream an audio file through this chain in bounded memory.
+
+        Reads ``input_path`` in chunks of ``chunk_frames`` samples (resampling to
+        48 kHz on the fly), preserves Pedalboard DSP state across chunks with
+        ``reset=False`` after the first chunk, optionally flushes trailing
+        reverb/delay tails with ``tail_seconds`` of silence, and writes the
+        result to ``output_path``.
+        """
+        if isinstance(chunk_frames, bool) or not isinstance(chunk_frames, int) or chunk_frames <= 0:
+            raise ValueError(f"chunk_frames must be a positive integer, got {chunk_frames!r}")
+        tail_sec = validate_non_negative("tail_seconds", tail_seconds)
+
+        self.validate_streaming(allow_stateful_callables=allow_stateful_callables)
+        self.reset()
+
+        from vibewhl.core.stream import AudioStreamReader, AudioStreamWriter
+
+        out = Path(output_path)
+        first_chunk = True
+        with (
+            AudioStreamReader(input_path, target_sample_rate=SAMPLE_RATE) as reader,
+            AudioStreamWriter(
+                out,
+                sample_rate=SAMPLE_RATE,
+                format=output_format,
+                quality=quality,
+            ) as writer,
+        ):
+            for chunk in reader.iter_chunks(chunk_frames):
+                processed = self.process(
+                    chunk,
+                    reset=first_chunk,
+                    allow_stateful_callables=allow_stateful_callables,
+                )
+                first_chunk = False
+                writer.write(processed)
+
+            remaining_tail = round(tail_sec * SAMPLE_RATE)
+            while remaining_tail > 0:
+                n = min(chunk_frames, remaining_tail)
+                silence = AudioBuffer.silence(n)
+                processed = self.process(
+                    silence,
+                    reset=first_chunk,
+                    allow_stateful_callables=allow_stateful_callables,
+                )
+                first_chunk = False
+                writer.write(processed)
+                remaining_tail -= n
+
+        return out
 
     def __call__(
         self,
@@ -4249,12 +4369,16 @@ class FXChain:
         param_curves: dict[Any, dict[str, Any]] | None = None,
         timeline: Timeline | None = None,
         sidechain_trigger: AudioBuffer | None = None,
+        reset: bool = True,
+        allow_stateful_callables: bool = False,
     ) -> AudioBuffer:
         return self.process(
             buf,
             param_curves=param_curves,
             timeline=timeline,
             sidechain_trigger=sidechain_trigger,
+            reset=reset,
+            allow_stateful_callables=allow_stateful_callables,
         )
 
 
@@ -4472,6 +4596,10 @@ _NON_STAGE_METHODS = {
     "add_stage",
     "process",
     "validate",
+    "process_file",
+    "reset",
+    "validate_streaming",
+    "_is_stage_stream_safe",
     "get_stage",
     "set_stage",
     "set_enabled",
@@ -4595,27 +4723,27 @@ def _make_stage_factory(stage_name: str) -> Callable[[dict[str, Any]], tuple[Any
 
 
 _BUILTIN_STAGE_SPECS: tuple[dict[str, Any], ...] = (
-    {'name': 'highpass', 'defaults': {'cutoff_hz': 80.0}, 'param_ranges': {'cutoff_hz': (10.0, 20000.0)}, 'param_aliases': {'cutoff': 'cutoff_hz', 'freq': 'cutoff_hz', 'frequency': 'cutoff_hz', 'cutoff_frequency_hz': 'cutoff_hz'}, 'category': 'filter', 'tags': ('eq', 'filter'), 'description': 'High-pass filter removing sub-bass rumble below cutoff_hz.'},
-    {'name': 'lowpass', 'defaults': {'cutoff_hz': 16000.0}, 'param_ranges': {'cutoff_hz': (20.0, 22000.0)}, 'param_aliases': {'cutoff': 'cutoff_hz', 'freq': 'cutoff_hz', 'frequency': 'cutoff_hz', 'cutoff_frequency_hz': 'cutoff_hz'}, 'category': 'filter', 'tags': ('eq', 'filter'), 'description': 'Low-pass filter rolling off highs above cutoff_hz.'},
-    {'name': 'peak_eq', 'defaults': {'q': 1.0}, 'param_ranges': {'cutoff_hz': (20.0, 20000.0), 'gain_db': (-24.0, 24.0), 'q': (0.1, 20.0)}, 'param_aliases': {'cutoff': 'cutoff_hz', 'freq': 'cutoff_hz', 'frequency': 'cutoff_hz', 'cutoff_frequency_hz': 'cutoff_hz', 'gain': 'gain_db'}, 'category': 'eq', 'tags': ('eq',), 'description': 'Parametric peaking EQ bell filter.'},
-    {'name': 'low_shelf', 'defaults': {'q': 0.707}, 'param_ranges': {'cutoff_hz': (20.0, 20000.0), 'gain_db': (-24.0, 24.0), 'q': (0.1, 10.0)}, 'param_aliases': {'cutoff': 'cutoff_hz', 'freq': 'cutoff_hz', 'frequency': 'cutoff_hz', 'cutoff_frequency_hz': 'cutoff_hz', 'gain': 'gain_db'}, 'category': 'eq', 'tags': ('eq',), 'description': 'Low-shelving EQ filter.'},
-    {'name': 'high_shelf', 'defaults': {'q': 0.707}, 'param_ranges': {'cutoff_hz': (20.0, 20000.0), 'gain_db': (-24.0, 24.0), 'q': (0.1, 10.0)}, 'param_aliases': {'cutoff': 'cutoff_hz', 'freq': 'cutoff_hz', 'frequency': 'cutoff_hz', 'cutoff_frequency_hz': 'cutoff_hz', 'gain': 'gain_db'}, 'category': 'eq', 'tags': ('eq',), 'description': 'High-shelving EQ filter.'},
+    {'name': 'highpass', 'defaults': {'cutoff_hz': 80.0}, 'param_ranges': {'cutoff_hz': (10.0, 20000.0)}, 'param_aliases': {'cutoff': 'cutoff_hz', 'freq': 'cutoff_hz', 'frequency': 'cutoff_hz', 'cutoff_frequency_hz': 'cutoff_hz'}, 'category': 'filter', 'tags': ('eq', 'filter'), 'description': 'High-pass filter removing sub-bass rumble below cutoff_hz.', 'stream_safe': True},
+    {'name': 'lowpass', 'defaults': {'cutoff_hz': 16000.0}, 'param_ranges': {'cutoff_hz': (20.0, 22000.0)}, 'param_aliases': {'cutoff': 'cutoff_hz', 'freq': 'cutoff_hz', 'frequency': 'cutoff_hz', 'cutoff_frequency_hz': 'cutoff_hz'}, 'category': 'filter', 'tags': ('eq', 'filter'), 'description': 'Low-pass filter rolling off highs above cutoff_hz.', 'stream_safe': True},
+    {'name': 'peak_eq', 'defaults': {'q': 1.0}, 'param_ranges': {'cutoff_hz': (20.0, 20000.0), 'gain_db': (-24.0, 24.0), 'q': (0.1, 20.0)}, 'param_aliases': {'cutoff': 'cutoff_hz', 'freq': 'cutoff_hz', 'frequency': 'cutoff_hz', 'cutoff_frequency_hz': 'cutoff_hz', 'gain': 'gain_db'}, 'category': 'eq', 'tags': ('eq',), 'description': 'Parametric peaking EQ bell filter.', 'stream_safe': True},
+    {'name': 'low_shelf', 'defaults': {'q': 0.707}, 'param_ranges': {'cutoff_hz': (20.0, 20000.0), 'gain_db': (-24.0, 24.0), 'q': (0.1, 10.0)}, 'param_aliases': {'cutoff': 'cutoff_hz', 'freq': 'cutoff_hz', 'frequency': 'cutoff_hz', 'cutoff_frequency_hz': 'cutoff_hz', 'gain': 'gain_db'}, 'category': 'eq', 'tags': ('eq',), 'description': 'Low-shelving EQ filter.', 'stream_safe': True},
+    {'name': 'high_shelf', 'defaults': {'q': 0.707}, 'param_ranges': {'cutoff_hz': (20.0, 20000.0), 'gain_db': (-24.0, 24.0), 'q': (0.1, 10.0)}, 'param_aliases': {'cutoff': 'cutoff_hz', 'freq': 'cutoff_hz', 'frequency': 'cutoff_hz', 'cutoff_frequency_hz': 'cutoff_hz', 'gain': 'gain_db'}, 'category': 'eq', 'tags': ('eq',), 'description': 'High-shelving EQ filter.', 'stream_safe': True},
     {'name': 'eq3', 'defaults': {'low_db': 0.0, 'mid_db': 0.0, 'high_db': 0.0, 'low_hz': 250.0, 'high_hz': 3500.0}, 'param_ranges': {'low_db': (-24.0, 24.0), 'mid_db': (-24.0, 24.0), 'high_db': (-24.0, 24.0), 'low_hz': (20.0, 2000.0), 'high_hz': (1000.0, 16000.0)}, 'param_aliases': {'low': 'low_db', 'mid': 'mid_db', 'high': 'high_db'}, 'category': 'eq', 'tags': ('eq',), 'description': '3-band EQ with adjustable crossover points.'},
-    {'name': 'compressor', 'defaults': {'threshold_db': -18.0, 'ratio': 3.5, 'attack_ms': 8.0, 'release_ms': 90.0}, 'param_ranges': {'threshold_db': (-60.0, 0.0), 'ratio': (1.0, 20.0), 'attack_ms': (0.1, 200.0), 'release_ms': (5.0, 2000.0)}, 'param_aliases': {'threshold': 'threshold_db', 'ratio': 'ratio', 'attack': 'attack_ms', 'release': 'release_ms'}, 'category': 'dynamics', 'tags': ('dynamics', 'compressor'), 'description': 'Dynamic range compressor.'},
-    {'name': 'chorus', 'defaults': {'rate_hz': 1.0, 'depth': 0.2, 'mix': 0.2}, 'param_ranges': {'rate_hz': (0.05, 10.0), 'depth': (0.0, 1.0), 'mix': (0.0, 1.0)}, 'category': 'modulation', 'tags': ('modulation',), 'description': 'Stereo modulated chorus.', 'has_internal_mix': True},
-    {'name': 'delay', 'defaults': {'delay_seconds': 0.25, 'feedback': 0.25, 'mix': 0.15}, 'param_ranges': {'delay_seconds': (0.0, 10.0), 'feedback': (0.0, 0.99), 'mix': (0.0, 1.0)}, 'param_aliases': {'time': 'delay_seconds', 'delay': 'delay_seconds', 'wet': 'mix'}, 'category': 'delay', 'tags': ('delay', 'echo'), 'description': 'Stereo feedback delay.', 'has_internal_mix': True},
-    {'name': 'reverb', 'defaults': {'room_size': 0.5, 'damping': 0.5, 'wet_level': 0.25, 'dry_level': 0.85, 'width': 1.0}, 'param_ranges': {'room_size': (0.0, 1.0), 'damping': (0.0, 1.0), 'wet_level': (0.0, 1.0), 'dry_level': (0.0, 1.0), 'width': (0.0, 1.0)}, 'param_aliases': {'wet': 'wet_level', 'dry': 'dry_level', 'room': 'room_size', 'size': 'room_size', 'damp': 'damping', 'width': 'width'}, 'category': 'reverb', 'tags': ('reverb', 'space'), 'description': 'Algorithmic Freeverb-style stereo reverb.'},
-    {'name': 'distortion', 'defaults': {'drive_db': 12.0}, 'param_ranges': {'drive_db': (0.0, 60.0)}, 'param_aliases': {'drive': 'drive_db', 'gain': 'drive_db'}, 'category': 'distortion', 'tags': ('distortion',), 'description': 'Hyperbolic tangent overdrive distortion.'},
-    {'name': 'gain', 'defaults': {'gain_db': 0.0}, 'param_ranges': {'gain_db': (-60.0, 36.0)}, 'param_aliases': {'gain': 'gain_db'}, 'category': 'utility', 'tags': ('level',), 'description': 'Linear output gain trim in dB.'},
-    {'name': 'pitch_shift', 'defaults': {'semitones': 0.0}, 'param_ranges': {'semitones': (-24.0, 24.0)}, 'param_aliases': {'pitch': 'semitones'}, 'category': 'pitch', 'tags': ('pitch',), 'description': 'Pitch shifter in semitones.'},
+    {'name': 'compressor', 'defaults': {'threshold_db': -18.0, 'ratio': 3.5, 'attack_ms': 8.0, 'release_ms': 90.0}, 'param_ranges': {'threshold_db': (-60.0, 0.0), 'ratio': (1.0, 20.0), 'attack_ms': (0.1, 200.0), 'release_ms': (5.0, 2000.0)}, 'param_aliases': {'threshold': 'threshold_db', 'ratio': 'ratio', 'attack': 'attack_ms', 'release': 'release_ms'}, 'category': 'dynamics', 'tags': ('dynamics', 'compressor'), 'description': 'Dynamic range compressor.', 'stream_safe': True},
+    {'name': 'chorus', 'defaults': {'rate_hz': 1.0, 'depth': 0.2, 'mix': 0.2}, 'param_ranges': {'rate_hz': (0.05, 10.0), 'depth': (0.0, 1.0), 'mix': (0.0, 1.0)}, 'category': 'modulation', 'tags': ('modulation',), 'description': 'Stereo modulated chorus.', 'has_internal_mix': True, 'stream_safe': True},
+    {'name': 'delay', 'defaults': {'delay_seconds': 0.25, 'feedback': 0.25, 'mix': 0.15}, 'param_ranges': {'delay_seconds': (0.0, 10.0), 'feedback': (0.0, 0.99), 'mix': (0.0, 1.0)}, 'param_aliases': {'time': 'delay_seconds', 'delay': 'delay_seconds', 'wet': 'mix'}, 'category': 'delay', 'tags': ('delay', 'echo'), 'description': 'Stereo feedback delay.', 'has_internal_mix': True, 'stream_safe': True},
+    {'name': 'reverb', 'defaults': {'room_size': 0.5, 'damping': 0.5, 'wet_level': 0.25, 'dry_level': 0.85, 'width': 1.0}, 'param_ranges': {'room_size': (0.0, 1.0), 'damping': (0.0, 1.0), 'wet_level': (0.0, 1.0), 'dry_level': (0.0, 1.0), 'width': (0.0, 1.0)}, 'param_aliases': {'wet': 'wet_level', 'dry': 'dry_level', 'room': 'room_size', 'size': 'room_size', 'damp': 'damping', 'width': 'width'}, 'category': 'reverb', 'tags': ('reverb', 'space'), 'description': 'Algorithmic Freeverb-style stereo reverb.', 'stream_safe': True},
+    {'name': 'distortion', 'defaults': {'drive_db': 12.0}, 'param_ranges': {'drive_db': (0.0, 60.0)}, 'param_aliases': {'drive': 'drive_db', 'gain': 'drive_db'}, 'category': 'distortion', 'tags': ('distortion',), 'description': 'Hyperbolic tangent overdrive distortion.', 'stream_safe': True},
+    {'name': 'gain', 'defaults': {'gain_db': 0.0}, 'param_ranges': {'gain_db': (-60.0, 36.0)}, 'param_aliases': {'gain': 'gain_db'}, 'category': 'utility', 'tags': ('level',), 'description': 'Linear output gain trim in dB.', 'stream_safe': True},
+    {'name': 'pitch_shift', 'defaults': {'semitones': 0.0}, 'param_ranges': {'semitones': (-24.0, 24.0)}, 'param_aliases': {'pitch': 'semitones'}, 'category': 'pitch', 'tags': ('pitch',), 'description': 'Pitch shifter in semitones.', 'stream_safe': True},
     {'name': 'de_esser', 'defaults': {'freq_hz': 6500.0, 'threshold_db': -24.0, 'ratio': 6.0, 'attack_ms': 2.0, 'release_ms': 40.0}, 'param_ranges': {'freq_hz': (2000.0, 12000.0), 'threshold_db': (-60.0, 0.0), 'ratio': (1.0, 20.0), 'attack_ms': (0.5, 50.0), 'release_ms': (5.0, 250.0)}, 'param_aliases': {'freq': 'freq_hz', 'threshold': 'threshold_db'}, 'category': 'dynamics', 'tags': ('dynamics', 'de-esser'), 'description': 'Split-band Faust de-esser attenuating sibilance while preserving low/mid body.'},
     {'name': 'convolution_reverb', 'defaults': {'preset': 'concert_hall', 'wet': 0.28, 'dry': 1.0, 'rt60_sec': None, 'pre_delay_ms': None, 'hp_hz': 250.0, 'lp_hz': 7500.0, 'ir_path': None, 'ir_name': None, 'true_stereo': True}, 'param_ranges': {'wet': (0.0, 2.0), 'dry': (0.0, 2.0), 'rt60_sec': (0.1, 20.0), 'pre_delay_ms': (0.0, 250.0), 'hp_hz': (20.0, 20000.0), 'lp_hz': (100.0, 22000.0)}, 'param_aliases': {'rt60': 'rt60_sec', 'pre_delay': 'pre_delay_ms', 'highpass': 'hp_hz', 'lowpass': 'lp_hz', 'ir': 'ir_path'}, 'category': 'reverb', 'tags': ('reverb', 'space', 'convolution'), 'description': 'True stereo convolution reverb with Abbey Road wet-return filtering.'},
     {'name': 'mono_below', 'defaults': {'cutoff_hz': 120.0}, 'param_ranges': {'cutoff_hz': (20.0, 500.0)}, 'param_aliases': {'cutoff': 'cutoff_hz', 'freq': 'cutoff_hz', 'frequency': 'cutoff_hz', 'cutoff_frequency_hz': 'cutoff_hz'}, 'category': 'stereo', 'tags': ('mono', 'bass'), 'description': 'Collapse low frequencies below cutoff_hz to mono for tight sub phase coherence.'},
-    {'name': 'stereo_width', 'defaults': {'width': 1.2}, 'param_ranges': {'width': (0.0, 2.5)}, 'category': 'stereo', 'tags': ('width',), 'description': 'Adjust Mid/Side stereo width (0.0=mono, 1.0=original, 1.5=wide).'},
+    {'name': 'stereo_width', 'defaults': {'width': 1.2}, 'param_ranges': {'width': (0.0, 2.5)}, 'category': 'stereo', 'tags': ('width',), 'description': 'Adjust Mid/Side stereo width (0.0=mono, 1.0=original, 1.5=wide).', 'stream_safe': True},
     {'name': 'saturate', 'defaults': {'drive_db': 6.0, 'mix': 0.35}, 'param_ranges': {'drive_db': (0.0, 36.0), 'mix': (0.0, 1.0)}, 'param_aliases': {'drive': 'drive_db'}, 'category': 'distortion', 'tags': ('saturation',), 'description': 'Warm analog soft-clipping saturation with dry/wet blend.', 'has_internal_mix': True},
     {'name': 'ping_pong_delay', 'defaults': {'delay_seconds': 0.375, 'feedback': 0.32, 'mix': 0.22, 'hp_hz': 300.0, 'lp_hz': 5500.0}, 'param_ranges': {'delay_seconds': (0.01, 4.0), 'feedback': (0.0, 0.95), 'mix': (0.0, 1.0), 'hp_hz': (20.0, 10000.0), 'lp_hz': (200.0, 22000.0)}, 'param_aliases': {'fb': 'feedback', 'time': 'delay_seconds'}, 'category': 'delay', 'tags': ('delay', 'echo'), 'description': 'Filtered stereo ping-pong delay.', 'has_internal_mix': True},
     {'name': 'tempo_delay', 'defaults': {'note': '8n.', 'bpm': 120.0, 'feedback': 0.35, 'ping_pong': True, 'mix': 0.25}, 'param_ranges': {'bpm': (20.0, 300.0), 'feedback': (0.0, 0.95), 'mix': (0.0, 1.0)}, 'param_aliases': {'fb': 'feedback'}, 'category': 'delay', 'tags': ('delay', 'echo', 'tempo-synced'), 'description': 'Tempo-synced delay using vibewhl note notation.', 'has_internal_mix': True},
-    {'name': 'phaser', 'defaults': {'rate_hz': 0.5, 'depth': 0.6, 'feedback': 0.35, 'mix': 0.5}, 'param_ranges': {'rate_hz': (0.05, 10.0), 'depth': (0.0, 1.0), 'feedback': (-0.95, 0.95), 'mix': (0.0, 1.0)}, 'param_aliases': {'rate': 'rate_hz'}, 'category': 'modulation', 'tags': ('modulation',), 'description': 'Sweeping notch phaser.', 'has_internal_mix': True},
+    {'name': 'phaser', 'defaults': {'rate_hz': 0.5, 'depth': 0.6, 'feedback': 0.35, 'mix': 0.5}, 'param_ranges': {'rate_hz': (0.05, 10.0), 'depth': (0.0, 1.0), 'feedback': (-0.95, 0.95), 'mix': (0.0, 1.0)}, 'param_aliases': {'rate': 'rate_hz'}, 'category': 'modulation', 'tags': ('modulation',), 'description': 'Sweeping notch phaser.', 'has_internal_mix': True, 'stream_safe': True},
     {'name': 'bitcrusher', 'defaults': {'bits': 8.0, 'sample_rate_div': 1, 'mix': 0.5}, 'param_ranges': {'bits': (1.0, 24.0), 'sample_rate_div': (1.0, 64.0), 'mix': (0.0, 1.0)}, 'param_aliases': {'bit_depth': 'bits', 'sample_rate': 'sample_rate_div'}, 'category': 'distortion', 'tags': ('lofi', 'bitcrush'), 'description': 'Bit-depth and sample-rate crusher.', 'has_internal_mix': True},
     {'name': 'tremolo', 'defaults': {'rate_hz': 4.0, 'depth': 0.5, 'stereo_phase_deg': 0.0}, 'param_ranges': {'rate_hz': (0.1, 30.0), 'depth': (0.0, 1.0), 'stereo_phase_deg': (0.0, 360.0)}, 'param_aliases': {'rate': 'rate_hz'}, 'category': 'modulation', 'tags': ('modulation', 'tremolo'), 'description': 'Amplitude tremolo.'},
     {'name': 'flanger', 'defaults': {'rate_hz': 0.4, 'depth_ms': 3.0, 'delay_ms': 2.0, 'feedback': 0.35, 'mix': 0.5}, 'param_ranges': {'rate_hz': (0.05, 10.0), 'depth_ms': (0.1, 15.0), 'delay_ms': (0.1, 20.0), 'feedback': (-0.95, 0.95), 'mix': (0.0, 1.0)}, 'param_aliases': {'rate': 'rate_hz'}, 'category': 'modulation', 'tags': ('modulation',), 'description': 'Stereo flanger.', 'has_internal_mix': True},
@@ -4627,7 +4755,7 @@ _BUILTIN_STAGE_SPECS: tuple[dict[str, Any], ...] = (
     {'name': 'lomm', 'defaults': {'depth': 0.5, 'low_hz': 200.0, 'high_hz': 2500.0, 'up_ratio': 4.0, 'down_ratio': 4.0}, 'param_ranges': {'depth': (0.0, 1.0), 'low_hz': (40.0, 1000.0), 'high_hz': (800.0, 12000.0), 'up_ratio': (1.0, 12.0), 'down_ratio': (1.0, 12.0)}, 'category': 'dynamics', 'tags': ('loudness', 'multiband'), 'description': '3-band upward/downward multiband dynamics (OTT-style).'},
     {'name': 'dispersion', 'defaults': {'freq_hz': 800.0, 'stages': 8, 'amount': 0.7}, 'param_ranges': {'freq_hz': (40.0, 12000.0), 'stages': (1.0, 32.0), 'amount': (0.0, 1.0)}, 'category': 'filter', 'tags': ('allpass',), 'description': 'Cascaded allpass phase disperser.'},
     {'name': 'frequency_shifter', 'defaults': {'shift_hz': 5.0, 'mix': 0.5}, 'param_ranges': {'shift_hz': (-2000.0, 2000.0), 'mix': (0.0, 1.0)}, 'category': 'pitch', 'tags': ('pitch',), 'description': 'Single-sideband Hilbert frequency shifter.', 'has_internal_mix': True},
-    {'name': 'stereo_matrix', 'defaults': {'ll': 1.0, 'lr': 0.0, 'rl': 0.0, 'rr': 1.0}, 'param_ranges': {'ll': (-2.0, 2.0), 'lr': (-2.0, 2.0), 'rl': (-2.0, 2.0), 'rr': (-2.0, 2.0)}, 'category': 'stereo', 'tags': ('matrix',), 'description': '2x2 stereo channel routing matrix.'},
+    {'name': 'stereo_matrix', 'defaults': {'ll': 1.0, 'lr': 0.0, 'rl': 0.0, 'rr': 1.0}, 'param_ranges': {'ll': (-2.0, 2.0), 'lr': (-2.0, 2.0), 'rl': (-2.0, 2.0), 'rr': (-2.0, 2.0)}, 'category': 'stereo', 'tags': ('matrix',), 'description': '2x2 stereo channel routing matrix.', 'stream_safe': True},
     {'name': 'multitap_echo', 'defaults': {'taps_ms': (120.0, 240.0, 360.0), 'gains': (0.5, 0.35, 0.2), 'mix': 0.3}, 'param_ranges': {'mix': (0.0, 1.0)}, 'category': 'delay', 'tags': ('delay', 'echo'), 'description': 'Multi-tap stereo delay.', 'has_internal_mix': True},
     {'name': 'auto_pan', 'defaults': {'bpm': None, 'note': '2n', 'rate_hz': None, 'depth': 0.85, 'phase_deg': 0.0}, 'param_ranges': {'bpm': (20.0, 300.0), 'rate_hz': (0.05, 20.0), 'depth': (0.0, 1.0), 'phase_deg': (0.0, 360.0)}, 'category': 'modulation', 'tags': ('pan', 'automation'), 'description': 'Tempo-synced stereo pendulum auto-panner.'},
     {'name': 'tape_stop', 'defaults': {'start_sec': None, 'duration_sec': None, 'start_beat': None, 'duration_beats': None, 'timeline': None, 'curve': 2.0, 'mute_after': False, 'silence_after_beats': 0.0, 'silence_after_sec': 0.0}, 'param_ranges': {'curve': (0.25, 8.0)}, 'category': 'timing', 'tags': ('tape', 'pitch'), 'description': 'Vinyl brake / tape power-off pitch-down halt.'},
@@ -4657,6 +4785,9 @@ _BUILTIN_STAGE_SPECS: tuple[dict[str, Any], ...] = (
 )
 
 
+_AUTO_STREAM_SAFE_STAGES: frozenset[str] = frozenset({"limiter", "noise_gate"})
+
+
 def _register_builtin_stages() -> None:
     for spec in _BUILTIN_STAGE_SPECS:
         name = str(spec["name"])
@@ -4674,6 +4805,7 @@ def _register_builtin_stages() -> None:
                 has_internal_mix=bool(spec.get("has_internal_mix", False)),
                 supports_sidechain_context=bool(spec.get("supports_sidechain_context", False)),
                 sidechain_param=spec.get("sidechain_param"),
+                stream_safe=bool(spec.get("stream_safe", False)),
             )
         )
     # Auto-register any additional FXChain stage methods (e.g. amp/cab, vocal DSP,
@@ -4705,6 +4837,7 @@ def _register_builtin_stages() -> None:
                 tags=(name,),
                 description=desc_text,
                 has_internal_mix=has_mix,
+                stream_safe=name in _AUTO_STREAM_SAFE_STAGES,
             )
         )
 
