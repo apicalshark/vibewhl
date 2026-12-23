@@ -12,28 +12,32 @@ import pytest
 from pydantic import ValidationError
 
 from vibewhl import (
-    LFO,
     SAMPLE_RATE,
-    SUPPORTED_FX_STAGES,
     AudioBuffer,
     AutomationClip,
     AutomationLane,
-    AutomationPoint,
-    EnvelopeFollower,
     FXChain,
-    FXStageSpec,
     ModulationRoute,
     NoteEvent,
     Pattern,
-    Preset,
     Session,
     Synth,
     Timeline,
+)
+from vibewhl.core import (
+    LFO,
+    AutomationPoint,
+    EnvelopeFollower,
+    FXStageSpec,
+    Preset,
     ValidationReport,
     build_fx_chain_from_preset,
+    validate_m4a_export_options,
+)
+from vibewhl.fx import (
+    SUPPORTED_FX_STAGES,
     shimmer_reverb,
     supermassive_reverb,
-    validate_m4a_export_options,
 )
 
 

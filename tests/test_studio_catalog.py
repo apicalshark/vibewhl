@@ -15,30 +15,32 @@ import soundfile as sf
 from typer.testing import CliRunner
 
 from vibewhl import (
-    IR_REGISTRY,
     SAMPLE_RATE,
-    STUDIO_IR_DEFAULTS,
-    STUDIO_SFZ_DEFAULTS,
-    STUDIO_SOUNDFONT,
-    STUDIO_STARTER_PACK,
     AudioBuffer,
     NoteEvent,
     Session,
     StudioBundle,
     Timeline,
-    configure_genre_console,
-    instrument_catalog,
-    list_soundbanks,
-    soundbank_catalog,
 )
 from vibewhl.assets import (
     BANK_MANIFEST_FILENAME,
     DEFAULT_SOUNDFONT,
+    IR_REGISTRY,
     SFZ_BANK_REGISTRY,
     SOUNDFONT_REGISTRY,
+    STUDIO_IR_DEFAULTS,
+    STUDIO_SFZ_DEFAULTS,
+    STUDIO_SOUNDFONT,
+    STUDIO_STARTER_PACK,
     _download_atomic,
+    list_soundbanks,
 )
 from vibewhl.cli import app
+from vibewhl.core import (
+    instrument_catalog,
+    soundbank_catalog,
+)
+from vibewhl.instruments import configure_genre_console
 from vibewhl.instruments import genres as genres_mod
 from vibewhl.instruments import studio as studio_mod
 from vibewhl.instruments.genres import GENRE_PALETTES, ensure_genre_banks

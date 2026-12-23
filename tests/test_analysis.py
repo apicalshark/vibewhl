@@ -10,9 +10,11 @@ import pytest
 
 from vibewhl import (
     SAMPLE_RATE,
+    AudioBuffer,
+)
+from vibewhl.core import (
     AudioAnalysisReport,
     AudioAnalyzer,
-    AudioBuffer,
     analyze_audio,
 )
 

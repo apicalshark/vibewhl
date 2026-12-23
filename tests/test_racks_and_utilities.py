@@ -8,11 +8,13 @@ import pytest
 from vibewhl import (
     SAMPLE_RATE,
     AudioBuffer,
-    FrequencySplitFX,
     FXChain,
+)
+from vibewhl.core import effect_catalog
+from vibewhl.fx import (
+    FrequencySplitFX,
     MidSideFX,
     channel_utility,
-    effect_catalog,
     haas_delay,
     mid_side_eq,
     multiband_imager,

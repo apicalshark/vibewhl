@@ -10,15 +10,15 @@ from vibewhl import (
     AudioClip,
     AutomationClip,
     AutomationLane,
-    ChordLane,
     NoteEvent,
     Pattern,
     PatternClip,
     Playlist,
     Session,
-    WavetableSynth,
 )
+from vibewhl.core import ChordLane
 from vibewhl.core.playlist import expand_pattern_clip
+from vibewhl.instruments import WavetableSynth
 
 
 def test_note_event_expression_defaults_and_validation() -> None:
@@ -312,11 +312,11 @@ def test_session_inspect_reports_playlist_and_automation_clip(tmp_path) -> None:
 
 
 def test_preset_pattern_roundtrip_and_sfz_soundfont_kinds(tmp_path) -> None:
-    from vibewhl import (
+    from vibewhl import SFZInstrument
+    from vibewhl.assets import get_starter_sfz
+    from vibewhl.core import (
         Preset,
-        SFZInstrument,
         build_instrument_from_preset,
-        get_starter_sfz,
         load_preset,
         pattern_from_preset,
         preset_from_pattern,
@@ -393,7 +393,8 @@ def test_pattern_transpose_shift_validation_and_from_steps_tokens() -> None:
 
 
 def test_audioclip_tempo_ramp_and_slice_stretched_reversed_and_sections_reorder() -> None:
-    from vibewhl import SectionsLane, Timeline
+    from vibewhl import Timeline
+    from vibewhl.core import SectionsLane
 
     # Tempo ramp: beat 0..4 at 60 BPM (1 s/beat), beat 4..8 at 120 BPM (0.5 s/beat).
     tl = Timeline(bpm=60.0, tempo_points=[(0.0, 60.0), (4.0, 60.0), (4.0, 120.0), (8.0, 120.0)])

@@ -14,12 +14,14 @@ import pytest
 
 from vibewhl import (
     SAMPLE_RATE,
-    AudioAnalyzer,
     AudioBuffer,
-    EnvelopeFollower,
     FXChain,
     ModulationRoute,
     Session,
+)
+from vibewhl.core import (
+    AudioAnalyzer,
+    EnvelopeFollower,
     analyze_audio,
 )
 from vibewhl.core import analysis as analysis_mod

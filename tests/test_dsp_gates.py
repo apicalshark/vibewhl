@@ -6,17 +6,19 @@ import numpy as np
 import pytest
 
 from vibewhl import (
-    MASTER_LOOKS,
     SAMPLE_RATE,
     AudioBuffer,
     AudioClip,
     AutomationLane,
     Session,
     Timeline,
-    analyze_audio,
+    master_bus,
+)
+from vibewhl.core import analyze_audio
+from vibewhl.fx import (
+    MASTER_LOOKS,
     automated_filter,
     convolve_reverb,
-    master_bus,
     multiband_saturator,
 )
 

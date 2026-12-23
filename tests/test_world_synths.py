@@ -9,10 +9,7 @@ import pytest
 import soundfile as sf
 
 from vibewhl import (
-    LFO,
     SAMPLE_RATE,
-    SYNTH_PRESETS,
-    WORLD_SYNTH_PRESETS,
     AudioBuffer,
     AutomationLane,
     CCEvent,
@@ -23,6 +20,11 @@ from vibewhl import (
     SFZInstrument,
     Synth,
     Timeline,
+)
+from vibewhl.core import LFO
+from vibewhl.instruments import (
+    SYNTH_PRESETS,
+    WORLD_SYNTH_PRESETS,
     WavetableSynth,
 )
 

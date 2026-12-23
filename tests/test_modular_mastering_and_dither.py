@@ -10,17 +10,19 @@ import pytest
 import soundfile as sf
 
 from vibewhl import (
-    MASTER_LOOKS,
     SAMPLE_RATE,
     AudioBuffer,
     AutomationLane,
     FXChain,
     Session,
-    apply_dither,
-    build_master_chain,
-    build_master_look_chain,
     master_bus,
     measure_true_peak_dbtp,
+)
+from vibewhl.core import apply_dither
+from vibewhl.fx import (
+    MASTER_LOOKS,
+    build_master_chain,
+    build_master_look_chain,
 )
 
 

@@ -46,10 +46,14 @@ vibewhl/
 │   └── skills/vibe-producer/SKILL.md
 ├── pyproject.toml
 ├── src/vibewhl/
-│   ├── __init__.py                 # Imports dawdreamer first; exports Session, Synth, SoundFont, SFX, FXChain, Playlist, Pattern, Section
+│   ├── __init__.py                 # Imports dawdreamer first (ADR 0005); curated lazy root facade (38 active exports in `__all__`, e.g. `Session`, `Synth`, `SoundFont`, `SFX`, `FXChain`, `Playlist`, `Pattern`, `Section`, `Key`, `Chord`) + `_DEPRECATED_EXPORTS` -> canonical subpackages (ADR 0010)
 │   ├── cli.py                      # `vibewhl doctor`, `init`, `preview`, `fetch-assets`, `banks`, `genres`, `fetch-genre`, `sounds`, `catalog`, `analyze`, `export-dawproject`, `import-dawproject`
 │   ├── assets.py                   # 4-step `get_assets_dir()` (`assets_dir` -> `VIBEWHL_ASSETS_DIR` -> existing `./soundbanks/` -> `platformdirs`, never `~/.cache/`) + 21 starter SFZ, 4 SF2, 69 SFZ banks
-│   ├── core/
+│   ├── analysis.py                 # Deprecated compatibility shim -> `vibewhl.core` (removed in v0.4.0)
+│   ├── foley.py                    # Deprecated compatibility shim -> `vibewhl.instruments` (removed in v0.4.0)
+│   ├── genres.py                   # Deprecated compatibility shim -> `vibewhl.instruments` / `vibewhl.core` / `vibewhl.fx` / `vibewhl.theory` (removed in v0.4.0)
+│   ├── core/                       # Canonical `vibewhl.core` lazy facade (buffers, timeline, MIDI/presets/modulation, analysis, SMS, sessions)
+│   │   ├── __init__.py             # Lazy re-exports for all `vibewhl.core` public symbols
 │   │   ├── buffer.py               # AudioBuffer validating (2, N) float32 @ 48000 Hz + resampling/channel helpers
 │   │   ├── timeline.py             # BPM, bars/beats <-> exact sample index conversion, NoteEvent structures
 │   │   ├── pattern.py              # Reusable `Pattern` note/CC/pitch-bend containers and pure value transforms
@@ -57,17 +61,26 @@ vibewhl/
 │   │   ├── catalog.py              # `instrument_catalog()` (20 instruments) & `effect_catalog()` (110 FX stages)
 │   │   ├── analysis.py             # Deterministic `AudioAnalyzer` / `analyze_audio()` metering for `vibewhl analyze`
 │   │   └── session.py              # Session, Track, Bus orchestration, `Session.inspect_text()` -> Render Bundle
-│   ├── instruments/
+│   ├── instruments/                # Canonical `vibewhl.instruments` lazy facade (synths, SF2/SFZ, samplers, foley, genre palettes)
+│   │   ├── __init__.py             # Lazy re-exports for all `vibewhl.instruments` public symbols
 │   │   ├── _vendor/meltysynth.py   # Vendored sinshu/py-meltysynth (MIT)
 │   │   ├── soundfont.py            # SF2 engine (array("f") zero-copy bridge + optional fast-sf2 backend)
 │   │   ├── drum_kit.py             # `DrumKit` + 35 procedural `DRUM_PRESETS`
+│   │   ├── foley.py                # Procedural foley & cartoon SFX (`FOLEY_PRESETS`, `render_foley`, etc.)
 │   │   ├── genres.py               # 8 curated `GENRE_PALETTES` (`vibewhl genres`)
 │   │   ├── faust_synths.py         # 86 Faust synths (`SYNTH_PRESETS`: `supersaw`, `reese_bass`, `fm_bell`, `pluck`, `acid_303`, etc.; browse via `vibewhl sounds` / `vibewhl catalog`)
 │   │   └── faust_sfx.py            # 8 Faust SFX: riser, downlifter, sub_drop, impact, laser, wind, vinyl_crackle, shimmer
-│   └── fx/
-│       ├── chain.py                # Chainable Pedalboard wrapper + Faust split-band de-esser (62 cataloged FX stages)
-│       ├── routing.py              # DawDreamer DAG sidechain ducking, parallel saturation, dynamic vocal pocket
-│       └── master.py               # Iterative pyloudnorm LUFS + BrickwallLimiter(true_peak=True) + 4x soxr dBTP verify + 10 `MASTER_LOOKS`
+│   ├── fx/                         # Canonical `vibewhl.fx` lazy facade (FXChain, routing, racks, studio chains, vocal DSP, mastering)
+│   │   ├── __init__.py             # Lazy re-exports for all `vibewhl.fx` public symbols
+│   │   ├── chain.py                # Chainable Pedalboard wrapper + Faust split-band de-esser (62 cataloged FX stages)
+│   │   ├── routing.py              # DawDreamer DAG sidechain ducking, parallel saturation, dynamic vocal pocket
+│   │   └── master.py               # Iterative pyloudnorm LUFS + BrickwallLimiter(true_peak=True) + 4x soxr dBTP verify + 10 `MASTER_LOOKS`
+│   └── theory/                     # Canonical `vibewhl.theory` lazy facade (harmony, groove/rhythm, meter, microtonal tuning)
+│       ├── __init__.py             # Lazy re-exports for all `vibewhl.theory` public symbols
+│       ├── harmony.py              # `Key`, `Chord`, `voice_lead`, progressions, scales & maqam
+│       ├── groove.py               # `GrooveTemplate`, `apply_groove`, `RHYTHM_PATTERNS`, strum/comp helpers
+│       ├── meter.py                # `MeterMap`, `MeterChange`, `PolymeterOverlay`
+│       └── tuning.py               # `TuningSystem`, `TUNING_PRESETS`, Scala `.scl`/`.kbm` parsers
 └── tests/
     ├── test_core_fx.py
     └── test_instruments.py

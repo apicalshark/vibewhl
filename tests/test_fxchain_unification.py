@@ -12,24 +12,28 @@ import pytest
 from scipy import signal
 
 from vibewhl import (
-    CHANNEL_CHAIN_PRESETS,
-    FX_STAGE_REGISTRY,
-    GOAL_KNOB_NAMES,
     SAMPLE_RATE,
     AudioBuffer,
     AutomationLane,
-    AutomationPoint,
     FXChain,
-    FXStageDescriptor,
-    Preset,
     Timeline,
+)
+from vibewhl.core import (
+    AutomationPoint,
+    Preset,
     build_fx_chain_from_preset,
     effect_catalog,
-    get_channel_chain,
-    goal_knob,
     load_preset,
     preset_from_fx_chain,
     save_preset,
+)
+from vibewhl.fx import (
+    CHANNEL_CHAIN_PRESETS,
+    FX_STAGE_REGISTRY,
+    GOAL_KNOB_NAMES,
+    FXStageDescriptor,
+    get_channel_chain,
+    goal_knob,
 )
 from vibewhl.fx import chain as chain_mod
 

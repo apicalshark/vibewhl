@@ -8,7 +8,6 @@ import numpy as np
 import pytest
 
 from vibewhl import (
-    LFO,
     SAMPLE_RATE,
     AudioBuffer,
     AudioClip,
@@ -18,6 +17,9 @@ from vibewhl import (
     Pattern,
     SendRoute,
     Session,
+)
+from vibewhl.core import (
+    LFO,
     instrument_catalog,
 )
 

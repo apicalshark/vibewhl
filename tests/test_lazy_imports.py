@@ -86,10 +86,11 @@ def test_cli_readonly_commands_do_not_load_heavy_stacks() -> None:
 
 
 def test_adr0005_dawdreamer_loaded_before_sampler_librosa() -> None:
-    """ADR 0005: dawdreamer must already be in sys.modules before sampler loads librosa."""
+    """ADR 0005: sampler import loads dawdreamer first and keeps librosa lazy until invoked."""
     code = (
         "import sys\n"
         "import importlib.abc\n"
+        "import numpy as np\n"
         "events = []\n"
         "class OrderTracker(importlib.abc.MetaPathFinder):\n"
         "    def find_spec(self, fullname, path, target=None):\n"
@@ -97,9 +98,13 @@ def test_adr0005_dawdreamer_loaded_before_sampler_librosa() -> None:
         "            events.append((fullname, 'dawdreamer' in sys.modules))\n"
         "        return None\n"
         "sys.meta_path.insert(0, OrderTracker())\n"
-        "import vibewhl.instruments.sampler\n"
+        "import vibewhl.instruments.sampler as sampler_mod\n"
         "assert 'dawdreamer' in sys.modules, 'dawdreamer must be loaded by vibewhl.__init__'\n"
-        "assert 'librosa' in sys.modules, 'vibewhl.instruments.sampler should load librosa'\n"
+        "assert 'librosa' not in sys.modules, 'vibewhl.instruments.sampler must not eagerly import librosa'\n"
+        "from vibewhl.core import AudioBuffer\n"
+        "buf = AudioBuffer(np.zeros((2, 4800), dtype=np.float32))\n"
+        "sampler_mod.time_stretch(buf, 1.25)\n"
+        "assert 'librosa' in sys.modules, 'time_stretch should lazily import librosa'\n"
         "librosa_events = [e for e in events if e[0] == 'librosa']\n"
         "assert librosa_events and librosa_events[0][1] is True, (\n"
         "    f'dawdreamer was not loaded before librosa: {events}'\n"

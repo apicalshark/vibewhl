@@ -10,24 +10,28 @@ import pytest
 from scipy import signal
 
 from vibewhl import (
-    CHANNEL_CHAIN_PRESETS,
-    MASTER_LOOKS,
     SAMPLE_RATE,
     AudioBuffer,
     NoteEvent,
     Synth,
     Timeline,
-    chop_notes,
     create_studio_session,
-    de_harsh_eq,
-    ducked_dark_echo,
-    flam_notes,
-    get_channel_chain,
-    goal_knob,
-    humanize_notes,
     master_bus,
     measure_true_peak_dbtp,
+)
+from vibewhl.core import (
+    chop_notes,
+    flam_notes,
+    humanize_notes,
     preset_for_role,
+)
+from vibewhl.fx import (
+    CHANNEL_CHAIN_PRESETS,
+    MASTER_LOOKS,
+    de_harsh_eq,
+    ducked_dark_echo,
+    get_channel_chain,
+    goal_knob,
     transient_shaper,
 )
 
@@ -233,7 +237,7 @@ def test_studio_workflow_session_and_piano_roll_tools(tmp_path: Path) -> None:
     ],
 )
 def test_foley_sfx_have_no_piercing_high_frequency_dominance(kind: str, kw: dict[str, object]) -> None:
-    from vibewhl import render_foley
+    from vibewhl.instruments import render_foley
 
     buf = render_foley(kind, **kw)
     mono = 0.5 * (buf.data[0] + buf.data[1])
@@ -285,7 +289,7 @@ def test_piano_roll_tools_preserve_midi_channel() -> None:
 
 
 def test_tape_stop_undersized_window_and_variable_tempo() -> None:
-    from vibewhl import tape_stop
+    from vibewhl.fx import tape_stop
 
     src = AudioBuffer(np.full((2, 1000), 0.25, dtype=np.float32))
     # Only 8 samples remain (< 16) -> must return unchanged without IndexError/ValueError
@@ -311,7 +315,8 @@ def test_tape_stop_undersized_window_and_variable_tempo() -> None:
 
 
 def test_automated_filter_state_continuity_no_block_clicks() -> None:
-    from vibewhl import AutomationLane, automated_filter
+    from vibewhl import AutomationLane
+    from vibewhl.fx import automated_filter
 
     tl = Timeline(bpm=120.0)
     n = SAMPLE_RATE
@@ -326,7 +331,8 @@ def test_automated_filter_state_continuity_no_block_clicks() -> None:
 
 
 def test_automated_filter_orders_1_to_4_passband_and_stopband() -> None:
-    from vibewhl import AutomationLane, automated_filter
+    from vibewhl import AutomationLane
+    from vibewhl.fx import automated_filter
 
     tl = Timeline(bpm=120.0)
     n = SAMPLE_RATE
@@ -384,7 +390,12 @@ def test_master_bus_raises_on_non_finite_candidate_and_preserves_silence(
 
 
 def test_foley_very_short_durations_and_sfz_huge_release_override() -> None:
-    from vibewhl import SFZInstrument, get_starter_sfz, slide_whistle, squeaky_toy
+    from vibewhl import SFZInstrument
+    from vibewhl.assets import get_starter_sfz
+    from vibewhl.instruments import (
+        slide_whistle,
+        squeaky_toy,
+    )
 
     for direction in ("up", "down", "up_down"):
         w = slide_whistle(0.0005, direction=direction)
@@ -406,7 +417,8 @@ def test_foley_very_short_durations_and_sfz_huge_release_override() -> None:
 
 
 def test_dynamic_eq_threshold_selectivity_and_transparency() -> None:
-    from vibewhl import FXChain, dynamic_eq
+    from vibewhl import FXChain
+    from vibewhl.fx import dynamic_eq
 
     n = SAMPLE_RATE
     t = np.arange(n, dtype=np.float32) / SAMPLE_RATE

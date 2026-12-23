@@ -19,10 +19,6 @@ from vibewhl import (
     NoteEvent,
     SFZInstrument,
     Timeline,
-    get_assets_dir,
-    get_starter_sfz,
-    list_soundbanks,
-    list_starter_sfz,
 )
 from vibewhl.assets import (
     BANK_MANIFEST_FILENAME,
@@ -36,6 +32,10 @@ from vibewhl.assets import (
     ensure_ir,
     ensure_sfz_bank,
     ensure_soundfont,
+    get_assets_dir,
+    get_starter_sfz,
+    list_soundbanks,
+    list_starter_sfz,
 )
 
 

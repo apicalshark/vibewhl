@@ -8,8 +8,15 @@ import dawdreamer as daw
 import pytest
 from typer.testing import CliRunner
 
-from vibewhl import SFX, Synth, effect_catalog, instrument_catalog
+from vibewhl import (
+    SFX,
+    Synth,
+)
 from vibewhl.cli import app as cli_app
+from vibewhl.core import (
+    effect_catalog,
+    instrument_catalog,
+)
 from vibewhl.core.catalog import parse_faust_hsliders
 from vibewhl.instruments.faust_sfx import SFX_PRESETS
 from vibewhl.instruments.faust_synths import SYNTH_PRESETS

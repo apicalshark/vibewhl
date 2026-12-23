@@ -14,14 +14,16 @@ from vibewhl import (
     FXChain,
     NoteEvent,
     Synth,
-    shimmer_reverb,
-    sidechain_duck,
 )
 from vibewhl.core import faust_util
 from vibewhl.core.faust_util import (
     FaustEnginePool,
     clear_faust_engine_pool,
     get_faust_engine_pool_stats,
+)
+from vibewhl.fx import (
+    shimmer_reverb,
+    sidechain_duck,
 )
 
 

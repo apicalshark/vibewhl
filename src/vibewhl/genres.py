@@ -1,4 +1,12 @@
-"""Genre palettes, arrangement helpers, and genre-specific DSP/theory utilities."""
+"""Deprecated compatibility shim for genre palettes and genre-specific utilities.
+
+Import from ``vibewhl.instruments``, ``vibewhl.core``, ``vibewhl.fx``, or
+``vibewhl.theory`` instead. Scheduled for removal in ``v0.4.0``.
+"""
+
+from __future__ import annotations
+
+import warnings
 
 from vibewhl.core.playlist import build_anime_structure
 from vibewhl.fx.effects import (
@@ -22,6 +30,14 @@ from vibewhl.theory import (
     anime_piano_comp,
     blackadder_chord,
     jrock_strum_16th,
+)
+
+warnings.warn(
+    "Importing from 'vibewhl.genres' is deprecated and will be removed in v0.4.0; "
+    "import from 'vibewhl.instruments' (or 'vibewhl.core', 'vibewhl.fx', "
+    "'vibewhl.theory' for non-instrument helpers) instead.",
+    DeprecationWarning,
+    stacklevel=2,
 )
 
 __all__ = [

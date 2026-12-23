@@ -7,6 +7,8 @@ import numpy as np
 from vibewhl import (
     SAMPLE_RATE,
     AudioBuffer,
+)
+from vibewhl.core import (
     analyze_joint_stereo_sms,
     analyze_multires_sms,
     analyze_sms,

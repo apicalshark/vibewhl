@@ -9,7 +9,6 @@ from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 
-import librosa
 import numpy as np
 import soxr
 
@@ -40,6 +39,8 @@ def time_stretch(buf: AudioBuffer, rate: float) -> AudioBuffer:
         raise ValueError(f"rate must be > 0, got {rate}")
     if buf.num_samples == 0 or abs(rate - 1.0) < 1e-4:
         return AudioBuffer(buf.data.copy())
+    import librosa
+
     left = librosa.effects.time_stretch(buf.data[0].astype(np.float32), rate=float(rate))
     right = librosa.effects.time_stretch(buf.data[1].astype(np.float32), rate=float(rate))
     length = min(len(left), len(right))
@@ -1125,6 +1126,8 @@ class BeatSlicer(ExpressiveInstrumentMixin):
         if num_slices is not None and num_slices > 0:
             boundaries = np.linspace(0, n, int(num_slices) + 1, dtype=int).tolist()
         else:
+            import librosa
+
             mono = 0.5 * (self.buffer.data[0] + self.buffer.data[1])
             onsets = librosa.onset.onset_detect(y=mono, sr=SAMPLE_RATE, units="samples")
             pts = sorted({0, *(int(x) for x in onsets if 256 < x < n - 256), n})

@@ -1,4 +1,11 @@
-"""Audio analysis, SMS spectral modeling, and mix reverse-engineering utilities."""
+"""Deprecated compatibility shim for audio analysis utilities.
+
+Import from ``vibewhl.core`` instead. Scheduled for removal in ``v0.4.0``.
+"""
+
+from __future__ import annotations
+
+import warnings
 
 from vibewhl.core.analysis import (
     AudioAnalysisReport,
@@ -25,6 +32,13 @@ from vibewhl.core.sms_synth import (
     synthesize_joint_stereo_sms,
     synthesize_multires_sms,
     synthesize_sms,
+)
+
+warnings.warn(
+    "Importing from 'vibewhl.analysis' is deprecated and will be removed in v0.4.0; "
+    "import from 'vibewhl.core' instead.",
+    DeprecationWarning,
+    stacklevel=2,
 )
 
 __all__ = [

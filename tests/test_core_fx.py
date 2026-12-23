@@ -261,7 +261,8 @@ def test_master_bus_normal_hyper_loud_and_hf_synthetic_compliance(target_lufs: f
 
 def test_multiband_sidechain_duck_preserves_out_of_band() -> None:
     """multiband_sidechain_duck ducks only the targeted frequency band on trigger hits."""
-    from vibewhl import AudioBuffer, multiband_sidechain_duck
+    from vibewhl import AudioBuffer
+    from vibewhl.fx import multiband_sidechain_duck
 
     sr = 48000
     n = sr  # 1.0 s

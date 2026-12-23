@@ -13,29 +13,33 @@ from typer.testing import CliRunner
 
 import vibewhl
 from vibewhl import (
-    LFO,
     SAMPLE_RATE,
     AudioBuffer,
     AudioClip,
     AutomationLane,
     CCEvent,
     FXChain,
-    InterchangeReport,
-    MeterChange,
-    MeterMap,
     ModulationRoute,
     NoteEvent,
-    NoteExpression,
     Pattern,
     PatternClip,
     PitchBendEvent,
     SendRoute,
     Session,
     Synth,
+)
+from vibewhl.cli import app as cli_app
+from vibewhl.core import (
+    LFO,
+    InterchangeReport,
+    NoteExpression,
     export_dawproject,
     import_dawproject,
 )
-from vibewhl.cli import app as cli_app
+from vibewhl.theory import (
+    MeterChange,
+    MeterMap,
+)
 
 
 def _sine_buffer(freq_hz: float = 440.0, duration_sec: float = 0.5) -> AudioBuffer:

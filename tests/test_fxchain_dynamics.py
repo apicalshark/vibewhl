@@ -9,9 +9,11 @@ from vibewhl import (
     SAMPLE_RATE,
     AudioBuffer,
     FXChain,
-    MultibandBand,
-    effect_catalog,
     measure_true_peak_dbtp,
+)
+from vibewhl.core import effect_catalog
+from vibewhl.fx import (
+    MultibandBand,
     multiband_compressor,
     soft_clipper,
 )

@@ -9,6 +9,8 @@ from scipy import optimize, signal, sparse
 from vibewhl import (
     SAMPLE_RATE,
     AudioBuffer,
+)
+from vibewhl.core import (
     mrstft_mel_loss,
     reverse_engineer_mix,
     stereo_metrics,

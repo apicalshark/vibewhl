@@ -10,28 +10,31 @@ import soundfile as sf
 from scipy import signal
 
 from vibewhl import (
-    LFO,
     SAMPLE_RATE,
-    ADSRModulator,
     AudioBuffer,
     AutomationClip,
     AutomationLane,
-    EnvelopeFollower,
     FXChain,
-    MacroKnob,
-    MacroRoute,
     ModulationRoute,
-    ParallelFX,
     SendRoute,
     Session,
-    StepModulator,
     Timeline,
-    configure_genre_console,
+)
+from vibewhl.core import (
+    LFO,
+    ADSRModulator,
+    EnvelopeFollower,
+    MacroKnob,
+    MacroRoute,
+    StepModulator,
+    effect_catalog,
+    evaluate_modulator,
+)
+from vibewhl.fx import (
+    ParallelFX,
     console_strip,
     convolve_reverb,
     dynamic_eq,
-    effect_catalog,
-    evaluate_modulator,
     generate_ir,
     multiband_saturator,
     optical_leveler,
@@ -39,6 +42,7 @@ from vibewhl import (
     supermassive_reverb,
     transient_shaper,
 )
+from vibewhl.instruments import configure_genre_console
 
 
 def _sine_buffer(
@@ -1096,7 +1100,11 @@ def test_phase2_red_team_regressions(tmp_path: Path) -> None:
         cyc.render(tmp_path / "mod_send_cycle")
 
     # 8. OpenAIR curated IR registry is registered on-demand (no auto-download) and exposes ensure_ir().
-    from vibewhl import IR_REGISTRY, ensure_ir, list_soundbanks
+    from vibewhl.assets import (
+        IR_REGISTRY,
+        ensure_ir,
+        list_soundbanks,
+    )
 
     assert "openair-york-minster" in IR_REGISTRY
     assert "openair-usina-symphony" in IR_REGISTRY

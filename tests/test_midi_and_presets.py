@@ -7,14 +7,15 @@ from pathlib import Path
 from vibewhl import (
     DrumKit,
     FXChain,
-    FXStageSpec,
     NoteEvent,
-    NoteSpec,
-    Preset,
     Session,
     Synth,
     Timeline,
-    WavetableSynth,
+)
+from vibewhl.core import (
+    FXStageSpec,
+    NoteSpec,
+    Preset,
     build_fx_chain_from_preset,
     build_instrument_from_preset,
     export_midi,
@@ -23,6 +24,7 @@ from vibewhl import (
     notes_from_preset,
     save_preset,
 )
+from vibewhl.instruments import WavetableSynth
 
 
 def test_midi_export_and_import_roundtrip(tmp_path: Path) -> None:
@@ -429,11 +431,15 @@ def test_midi_expression_and_multimeter_import_and_roundtrip(tmp_path: Path) -> 
 
     from vibewhl import (
         CCEvent,
+        PitchBendEvent,
+    )
+    from vibewhl.core import (
         KeySignatureEvent,
+        ProgramChangeEvent,
+    )
+    from vibewhl.theory import (
         MeterChange,
         MeterMap,
-        PitchBendEvent,
-        ProgramChangeEvent,
     )
 
     tpb = 480
@@ -566,11 +572,15 @@ def test_midi_deterministic_ordering_and_meter_guardrails(tmp_path: Path) -> Non
 
     from vibewhl import (
         CCEvent,
+        PitchBendEvent,
+    )
+    from vibewhl.core import (
         KeySignatureEvent,
+        ProgramChangeEvent,
+    )
+    from vibewhl.theory import (
         MeterChange,
         MeterMap,
-        PitchBendEvent,
-        ProgramChangeEvent,
     )
 
     # 1. Deterministic ordering at identical tick (beat 1.0):
@@ -664,11 +674,13 @@ def test_session_meter_map_and_export_midi_roundtrip(tmp_path: Path) -> None:
         AudioBuffer,
         AudioClip,
         CCEvent,
-        MeterChange,
-        MeterMap,
         Pattern,
         PatternClip,
         PitchBendEvent,
+    )
+    from vibewhl.theory import (
+        MeterChange,
+        MeterMap,
     )
 
     mmap = MeterMap(

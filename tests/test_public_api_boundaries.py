@@ -1,0 +1,192 @@
+"""Contract tests for ADR 0010 public API module boundaries, facade parity, and ADR 0005."""
+
+from __future__ import annotations
+
+import ast
+import importlib
+import re
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+import pytest
+
+import vibewhl
+import vibewhl.assets as assets_mod
+import vibewhl.core as core_pkg
+import vibewhl.fx as fx_pkg
+import vibewhl.instruments as instruments_pkg
+import vibewhl.theory as theory_pkg
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CANONICAL_SUBPACKAGES = {
+    "vibewhl.core": core_pkg,
+    "vibewhl.fx": fx_pkg,
+    "vibewhl.instruments": instruments_pkg,
+    "vibewhl.theory": theory_pkg,
+}
+CANONICAL_REDIRECT_TARGETS = frozenset((*CANONICAL_SUBPACKAGES, "vibewhl.assets"))
+
+
+def test_adr0010_exists_and_documents_policy() -> None:
+    adr_path = REPO_ROOT / "docs" / "adr" / "0010-public-api-module-boundaries.md"
+    assert adr_path.is_file(), "ADR 0010 must exist"
+    text = adr_path.read_text(encoding="utf-8")
+    for required in (
+        "vibewhl.core",
+        "vibewhl.fx",
+        "vibewhl.instruments",
+        "vibewhl.theory",
+        "vibewhl.assets",
+        "vibewhl.cli",
+        "v0.4.0",
+        "ADR 0005",
+    ):
+        assert required in text, f"ADR 0010 missing required reference {required!r}"
+
+
+def test_deprecated_root_exports_only_target_canonical_facades() -> None:
+    targets = set(vibewhl._DEPRECATED_EXPORTS.values())
+    assert targets <= CANONICAL_REDIRECT_TARGETS, (
+        f"Non-canonical targets in _DEPRECATED_EXPORTS: {sorted(targets - CANONICAL_REDIRECT_TARGETS)}"
+    )
+    for symbol, target_mod_name in vibewhl._DEPRECATED_EXPORTS.items():
+        target_mod = importlib.import_module(target_mod_name)
+        if target_mod_name in CANONICAL_SUBPACKAGES:
+            assert symbol in target_mod.__all__, (
+                f"{symbol!r} redirected to {target_mod_name!r} but missing from its __all__"
+            )
+        assert hasattr(target_mod, symbol), (
+            f"{symbol!r} redirected to {target_mod_name!r} but not resolvable there"
+        )
+
+
+def test_subpackage_facades_are_acyclic_and_namespace_scoped() -> None:
+    """Each canonical subpackage must only lazily export symbols from its own subpackage."""
+    for pkg_name, pkg in CANONICAL_SUBPACKAGES.items():
+        prefix = f"{pkg_name}."
+        for symbol, source_mod in pkg._LAZY_IMPORTS.items():
+            assert source_mod.startswith(prefix), (
+                f"Cross-layer re-export in {pkg_name}: {symbol!r} -> {source_mod!r}"
+            )
+        assert set(pkg.__all__) == set(pkg._LAZY_IMPORTS), (
+            f"{pkg_name}.__all__ and _LAZY_IMPORTS are out of sync"
+        )
+
+    assert "MidiFXChain" not in fx_pkg.__all__
+    assert "MidiFXStage" not in fx_pkg.__all__
+    for name in ("MidiFXChain", "MidiFXStage"):
+        with pytest.warns(DeprecationWarning, match=r"vibewhl\.core"):
+            obj = getattr(fx_pkg, name)
+        assert obj is getattr(core_pkg, name)
+
+
+def test_canonical_facades_cover_required_analysis_foley_and_genre_symbols() -> None:
+    for sym in (
+        "AudioAnalysisReport",
+        "AudioAnalyzer",
+        "ReportDiff",
+        "analyze_audio",
+        "compare_reports",
+    ):
+        assert sym in core_pkg.__all__
+        assert hasattr(core_pkg, sym)
+
+    for sym in (
+        "bed_squeak",
+        "sparkle_chime",
+        "water_drop",
+        "GENRE_PALETTES",
+        "GenrePalette",
+        "configure_genre_console",
+        "ensure_genre_banks",
+        "get_genre_palette",
+        "plan_genre_banks",
+    ):
+        assert sym in instruments_pkg.__all__
+        assert hasattr(instruments_pkg, sym)
+
+    # Every active root export (except __version__) must also be reachable from a canonical subpackage
+    all_subpkg_symbols = (
+        set(core_pkg.__all__)
+        | set(fx_pkg.__all__)
+        | set(instruments_pkg.__all__)
+        | set(theory_pkg.__all__)
+        | set(dir(assets_mod))
+    )
+    for sym in vibewhl.__all__:
+        if sym == "__version__":
+            continue
+        assert sym in all_subpkg_symbols, f"Root export {sym!r} missing from canonical subpackages"
+
+
+@pytest.mark.parametrize(
+    ("shim_module", "expected_replacement"),
+    [
+        ("vibewhl.analysis", "vibewhl.core"),
+        ("vibewhl.foley", "vibewhl.instruments"),
+        ("vibewhl.genres", "vibewhl.instruments"),
+    ],
+)
+def test_deprecated_top_level_shims_emit_deprecation_warning_on_import(
+    shim_module: str,
+    expected_replacement: str,
+) -> None:
+    code = (
+        "import importlib, warnings\n"
+        "with warnings.catch_warnings(record=True) as caught:\n"
+        "    warnings.simplefilter('always', DeprecationWarning)\n"
+        f"    mod = importlib.import_module({shim_module!r})\n"
+        "    assert mod.__all__\n"
+        "msgs = [str(w.message) for w in caught if issubclass(w.category, DeprecationWarning)]\n"
+        f"assert any({expected_replacement!r} in m and 'v0.4.0' in m for m in msgs), (\n"
+        "    f'Expected DeprecationWarning naming replacement and v0.4.0, got: {msgs}'\n"
+        ")\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"{shim_module} check failed:\nstdout: {proc.stdout}\nstderr: {proc.stderr}"
+
+
+def test_fallback_version_matches_pyproject_toml() -> None:
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    declared_version = pyproject["project"]["version"]
+    init_text = (REPO_ROOT / "src" / "vibewhl" / "__init__.py").read_text(encoding="utf-8")
+    match = re.search(r'__version__\s*=\s*"([^"]+)"', init_text)
+    assert match is not None, "Could not find fallback __version__ in src/vibewhl/__init__.py"
+    assert match.group(1) == declared_version
+    assert vibewhl.__version__ == declared_version
+
+
+def test_sampler_import_preserves_adr0005_and_lazy_librosa() -> None:
+    code = (
+        "import sys\n"
+        "import vibewhl.instruments.sampler\n"
+        "assert 'dawdreamer' in sys.modules, 'dawdreamer must be loaded first'\n"
+        "assert 'librosa' not in sys.modules, 'sampler must not eagerly import librosa'\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"sampler lazy check failed:\nstdout: {proc.stdout}\nstderr: {proc.stderr}"
+
+
+def test_no_deprecated_root_imports_remain_in_tests() -> None:
+    deprecated = set(vibewhl._DEPRECATED_EXPORTS)
+    offenders: list[str] = []
+    for path in sorted((REPO_ROOT / "tests").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "vibewhl":
+                for alias in node.names:
+                    if alias.name in deprecated:
+                        offenders.append(f"{path.name}:{node.lineno}:{alias.name}")
+    assert not offenders, f"Deprecated top-level imports remain in tests/: {offenders}"

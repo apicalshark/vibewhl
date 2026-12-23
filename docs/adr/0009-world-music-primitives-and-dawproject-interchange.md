@@ -18,7 +18,7 @@ To support genuine global musical freedom (spanning Western, Electronic/EDM/Rave
      - Expand Faust physical-modeling, modal, and formant synthesis (plucked strings, bowed strings, blown winds, modal percussion such as gamelan/tabla/taiko, and vocal formant/choir).
      - Upgrade existing engines (`Synth`, `DrumKit`, `SFZInstrument`, `WavetableSynth`) with full MIDI CC, pitch bend, per-note slide, choke groups, velocity layers, filter/LFO modulation, and parameter automation.
    - **Pillar C — Curated On-Demand Regional Soundbanks:**
-     - Extend `vibewhl.assets` and `vibewhl.genres` with openly licensed, on-demand downloadable regional **SFZ Banks** and **SoundFonts** (stored locally in `./soundbanks/`, never auto-downloading multi-GB libraries without consent).
+     - Extend `vibewhl.assets` and `vibewhl.instruments` with openly licensed, on-demand downloadable regional **SFZ Banks** and **SoundFonts** (stored locally in `./soundbanks/`, never auto-downloading multi-GB libraries without consent).
 2. **Open DAW Interchange (Full MIDI + `.dawproject` XML):**
    - Upgrade `core/midi_io.py` to preserve `CCEvent`, `PitchBendEvent`, tempo maps, and `Meter Map` changes on import and export.
    - Implement open **`.dawproject`** XML import/export (the vendor-neutral specification supported by LYNX SHARE, Bitwig Studio, and Studio One) for tracks, clips, notes, audio, automation, tempo/meter maps, and mixer routing.

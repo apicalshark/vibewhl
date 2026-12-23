@@ -15,10 +15,12 @@ import soundfile as sf
 from vibewhl import (
     SAMPLE_RATE,
     AudioBuffer,
+    Session,
+)
+from vibewhl.core import (
     ExportConfig,
     ExportFormat,
     ExportMetadata,
-    Session,
     read_audio_metadata,
 )
 

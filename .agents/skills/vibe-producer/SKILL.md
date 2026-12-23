@@ -21,7 +21,7 @@ Use this workflow whenever composing, arranging, mixing, or mastering a track wi
 
 ## 2. Genre-Matched Sound Banks & Dry Stem Rendering
 - Discover available engines, presets, and FX stages before composing via `uv run vibewhl catalog` (20 instrument engines, 110 FX stages), `uv run vibewhl sounds` (86 Faust `Synth` presets, 35 procedural drum presets), and `uv run vibewhl banks` (21 offline starter SFZ patches, 69 downloadable SFZ banks).
-- Match the soundbank palette to the genre using the 8 `GENRE_PALETTES` in `vibewhl.instruments.genres` (`uv run vibewhl genres` / `uv run vibewhl fetch-genre <genre>`):
+- Match the soundbank palette to the genre using the 8 `GENRE_PALETTES` in `vibewhl.instruments` (`uv run vibewhl genres` / `uv run vibewhl fetch-genre <genre>`):
   - **`orchestral`**: `salamander-piano`, `sso`, `vsco2-ce` (pure acoustic film score / classical / anime OST).
   - **`rock`**: `virtuosity-drums`, `karoryfer-black-green-guitars`, `karoryfer-growlybass`, `salamander-piano` (+ optional `warm_lead`/`lush_pad`).
   - **`jazz_lofi`**: `jrhodes3c` (1977 Rhodes Mk I), `karoryfer-meatbass` (upright bass), `karoryfer-shinyguitar` (archtop), `virtuosity-drums`, `salamander-piano`.

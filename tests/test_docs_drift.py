@@ -26,8 +26,14 @@ from vibewhl.assets import (
     list_starter_sfz,
 )
 from vibewhl.cli import app as cli_app
-from vibewhl.core.catalog import effect_catalog, instrument_catalog
-from vibewhl.instruments.sample_library import list_sample_categories
+from vibewhl.core import effect_catalog, instrument_catalog
+from vibewhl.fx import MASTER_LOOKS
+from vibewhl.instruments import (
+    DRUM_PRESETS,
+    GENRE_PALETTES,
+    SYNTH_PRESETS,
+    list_sample_categories,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 README_PATH = REPO_ROOT / "README.md"
@@ -147,12 +153,12 @@ def test_registry_counts_match_docs() -> None:
     spec = SPEC_PATH.read_text(encoding="utf-8")
     skill = SKILL_PATH.read_text(encoding="utf-8")
 
-    live_synths = len(vibewhl.SYNTH_PRESETS)
+    live_synths = len(SYNTH_PRESETS)
     live_sfz_banks = len(SFZ_BANK_REGISTRY)
     live_starter_sfz = len(list_starter_sfz())
-    live_drums = len(vibewhl.DRUM_PRESETS)
-    live_master_looks = len(vibewhl.MASTER_LOOKS)
-    live_genres = len(vibewhl.GENRE_PALETTES)
+    live_drums = len(DRUM_PRESETS)
+    live_master_looks = len(MASTER_LOOKS)
+    live_genres = len(GENRE_PALETTES)
     live_soundfonts = len(SOUNDFONT_REGISTRY)
     live_instruments = len(instrument_catalog())
     live_effects = len(effect_catalog())
@@ -196,9 +202,9 @@ def test_registry_counts_match_docs() -> None:
     assert _parse_int(r"(\d+)\s+`GENRE_PALETTES`", skill, "SKILL genre palettes") == live_genres
     assert _parse_int(r"\*\*(\d+)\s+Studio Mastering Looks", skill, "SKILL master looks") == live_master_looks
 
-    for genre_name in vibewhl.GENRE_PALETTES:
+    for genre_name in GENRE_PALETTES:
         assert f"`{genre_name}`" in skill, f"Genre palette '{genre_name}' missing from SKILL.md"
-    for look_name in vibewhl.MASTER_LOOKS:
+    for look_name in MASTER_LOOKS:
         assert f"`{look_name}`" in skill, f"Master look '{look_name}' missing from SKILL.md"
 
 

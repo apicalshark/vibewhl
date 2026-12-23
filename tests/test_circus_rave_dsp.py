@@ -7,7 +7,6 @@ import pyloudnorm as pyln
 import pytest
 
 from vibewhl import (
-    FOLEY_PRESETS,
     SAMPLE_RATE,
     AudioBuffer,
     AutomationLane,
@@ -16,9 +15,12 @@ from vibewhl import (
     SFZInstrument,
     Synth,
     Timeline,
-    get_starter_sfz,
     master_bus,
     measure_true_peak_dbtp,
+)
+from vibewhl.assets import get_starter_sfz
+from vibewhl.instruments import (
+    FOLEY_PRESETS,
     quiz_wrong,
     render_drum_preset,
     render_foley,

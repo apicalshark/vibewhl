@@ -14,8 +14,6 @@ from vibewhl import (
     AudioBuffer,
     CCEvent,
     Key,
-    MidiFXChain,
-    MidiFXStage,
     NoteEvent,
     Pattern,
     PatternClip,
@@ -23,6 +21,10 @@ from vibewhl import (
     Session,
     Synth,
     Timeline,
+)
+from vibewhl.core import (
+    MidiFXChain,
+    MidiFXStage,
     chop_notes,
     flam_notes,
     humanize_notes,
@@ -72,10 +74,14 @@ class _RecordingInstrument:
 
 
 def test_public_exports_and_studio_deduplication() -> None:
-    assert hasattr(vibewhl, "MidiFXChain")
-    assert hasattr(vibewhl, "MidiFXStage")
     assert hasattr(vibewhl.core, "MidiFXChain")
-    assert hasattr(vibewhl.fx, "MidiFXChain")
+    assert hasattr(vibewhl.core, "MidiFXStage")
+    with pytest.warns(DeprecationWarning, match=r"vibewhl\.core"):
+        assert vibewhl.MidiFXChain is MidiFXChain
+    with pytest.warns(DeprecationWarning, match=r"vibewhl\.core"):
+        assert vibewhl.MidiFXStage is MidiFXStage
+    with pytest.warns(DeprecationWarning, match=r"vibewhl\.core"):
+        assert vibewhl.fx.MidiFXChain is MidiFXChain
     assert not hasattr(studio_mod, "_humanize_notes")
 
 

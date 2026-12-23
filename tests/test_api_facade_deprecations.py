@@ -55,22 +55,27 @@ def test_root_all_is_curated_to_at_most_40_core_symbols() -> None:
 def test_dedicated_submodules_export_moved_symbols_without_warnings() -> None:
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", DeprecationWarning)
-        import vibewhl.analysis as analysis_mod
-        import vibewhl.foley as foley_mod
-        import vibewhl.genres as genres_mod
+        import vibewhl.core as core_mod
+        import vibewhl.fx as fx_mod
+        import vibewhl.instruments as inst_mod
+        import vibewhl.theory as theory_mod
 
-        assert callable(foley_mod.boing)
-        assert callable(foley_mod.white_noise_riser)
-        assert "boing" in foley_mod.__all__
+        assert callable(inst_mod.boing)
+        assert callable(inst_mod.bed_squeak)
+        assert callable(inst_mod.sparkle_chime)
+        assert callable(inst_mod.water_drop)
+        assert callable(inst_mod.white_noise_riser)
+        assert "boing" in inst_mod.__all__
 
-        assert callable(genres_mod.get_genre_palette)
-        assert callable(genres_mod.anime_piano_comp)
-        assert "GENRE_PALETTES" in genres_mod.__all__
+        assert callable(inst_mod.get_genre_palette)
+        assert callable(theory_mod.anime_piano_comp)
+        assert callable(fx_mod.future_bass_wobble)
+        assert "GENRE_PALETTES" in inst_mod.__all__
 
-        assert callable(analysis_mod.analyze_audio)
-        assert callable(analysis_mod.analyze_sms)
-        assert callable(analysis_mod.reverse_engineer_mix)
-        assert "AudioAnalysisReport" in analysis_mod.__all__
+        assert callable(core_mod.analyze_audio)
+        assert callable(core_mod.analyze_sms)
+        assert callable(core_mod.reverse_engineer_mix)
+        assert "AudioAnalysisReport" in core_mod.__all__
 
     assert caught == []
 
@@ -178,7 +183,7 @@ def test_canonical_studio_console_and_deprecated_configure_genre_console() -> No
     assert caught == []
     assert set(session.buses) == {"drums", "bass", "keys", "leads", "aux_room", "aux_echo"}
 
-    from vibewhl.genres import configure_genre_console
+    from vibewhl.instruments import configure_genre_console
 
     legacy_session = Session(bpm=120.0, bars=4.0)
     with pytest.warns(DeprecationWarning, match="create_studio_session"):

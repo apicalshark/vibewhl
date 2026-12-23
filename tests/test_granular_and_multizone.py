@@ -9,26 +9,30 @@ import pytest
 
 from vibewhl import (
     AutomationLane,
-    AutomationPoint,
-    BeatSlicer,
     CCEvent,
     DrumKit,
     FXChain,
-    GranularSynth,
-    MultiZoneSampler,
     NoteEvent,
     PitchBendEvent,
     SampleInstrument,
-    SampleZone,
     Session,
     SFZInstrument,
-    SFZRegion,
     Timeline,
-    WavetableSynth,
+)
+from vibewhl.core import (
+    AutomationPoint,
     instrument_catalog,
-    render_kicker,
 )
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.instruments import (
+    BeatSlicer,
+    GranularSynth,
+    MultiZoneSampler,
+    SampleZone,
+    SFZRegion,
+    WavetableSynth,
+    render_kicker,
+)
 
 
 def _sine_buf(freq_hz: float, duration_s: float = 0.5, amp: float = 0.6) -> AudioBuffer:

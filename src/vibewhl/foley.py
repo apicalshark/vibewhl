@@ -1,4 +1,11 @@
-"""Procedural foley, risers, impacts, and cartoon SFX generators."""
+"""Deprecated compatibility shim for procedural foley generators.
+
+Import from ``vibewhl.instruments`` instead. Scheduled for removal in ``v0.4.0``.
+"""
+
+from __future__ import annotations
+
+import warnings
 
 from vibewhl.instruments.foley import (
     FOLEY_PRESETS,
@@ -21,6 +28,13 @@ from vibewhl.instruments.foley import (
     water_drop,
     white_noise_downlifter,
     white_noise_riser,
+)
+
+warnings.warn(
+    "Importing from 'vibewhl.foley' is deprecated and will be removed in v0.4.0; "
+    "import from 'vibewhl.instruments' instead.",
+    DeprecationWarning,
+    stacklevel=2,
 )
 
 __all__ = [
