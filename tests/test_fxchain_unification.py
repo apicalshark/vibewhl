@@ -26,8 +26,8 @@ from vibewhl.core.presets import (
 from vibewhl.fx import chain as chain_mod
 from vibewhl.fx.chain import FX_STAGE_REGISTRY, FXStage, FXStageDescriptor
 from vibewhl.fx.studio_chains import (
-    TRACK_CHAIN_PRESETS,
     GOAL_KNOB_NAMES,
+    TRACK_CHAIN_PRESETS,
     get_track_chain,
     goal_knob,
 )

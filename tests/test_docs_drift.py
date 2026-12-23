@@ -36,6 +36,7 @@ import soundfile as sf
 from typer.testing import CliRunner
 
 import vibewhl
+from vibewhl.assembly.catalog import effect_catalog, instrument_catalog
 from vibewhl.assets import (
     SFZ_BANK_REGISTRY,
     SOUNDFONT_REGISTRY,
@@ -44,7 +45,6 @@ from vibewhl.assets import (
 )
 from vibewhl.cli import app as cli_app
 from vibewhl.cli_templates import STARTER_TEMPLATES, scaffold_session
-from vibewhl.assembly.catalog import effect_catalog, instrument_catalog
 from vibewhl.fx.master import MASTER_LOOKS
 from vibewhl.instruments.drum_kit import DRUM_PRESETS
 from vibewhl.instruments.faust_synths import SYNTH_PRESETS

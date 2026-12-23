@@ -13,8 +13,8 @@ from vibewhl.core.catalog import effect_catalog
 from vibewhl.core.presets import build_fx_chain_from_preset, preset_from_fx_chain
 from vibewhl.fx import (
     ALLOWED_PRESET_STAGES,
-    TRACK_CHAIN_PRESETS,
     FX_STAGE_REGISTRY,
+    TRACK_CHAIN_PRESETS,
     FXChain,
     de_click,
     de_hum,

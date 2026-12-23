@@ -10,10 +10,10 @@ from vibewhl.core.catalog import effect_catalog
 from vibewhl.fx.modular import (
     FrequencySplitFX,
     MidSideFX,
-    track_utility,
     haas_delay,
     mid_side_eq,
     multiband_imager,
+    track_utility,
 )
 
 

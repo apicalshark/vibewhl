@@ -62,6 +62,7 @@ Issues = "https://github.com/apicalshark/vibewhl/issues"
 
 [dependency-groups]
 dev = [
+    "import-linter>=2.0",
     "pytest>=8.0.0",
     "pytest-xdist>=3.6.0",
     "ruff>=0.8.0",
@@ -85,6 +86,9 @@ source-exclude = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+    "runtime: tests that import runtime DSP stacks or spawn Python subprocesses",
+]
 filterwarnings = [
     "error::DeprecationWarning:vibewhl",
     "error:Importing .* from top-level 'vibewhl' is deprecated:DeprecationWarning",
@@ -98,3 +102,54 @@ filterwarnings = [
 
 [tool.ruff]
 exclude = ["src/vibewhl/instruments/_vendor"]
+
+[tool.ruff.lint]
+extend-select = ["TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"pedalboard.Limiter".msg = "ADR 0003 / AGENTS.md Rule 4: use pedalboard.BrickwallLimiter(true_peak=True) instead of pedalboard.Limiter."
+"tinysoundfont".msg = "ADR 0002: tinysoundfont pulls in pyaudio/portaudio; use vendored meltysynth via vibewhl.instruments.soundfont."
+"pyaudio".msg = "ADR 0002: pyaudio violates the zero-system-packages constraint."
+"vibewhl.SYNTH_PRESETS".msg = "Deprecated top-level re-export; import SYNTH_PRESETS from vibewhl.instruments.faust_synths."
+"vibewhl.DRUM_PRESETS".msg = "Deprecated top-level re-export; import DRUM_PRESETS from vibewhl.instruments.drum_kit."
+"vibewhl.MASTER_LOOKS".msg = "Deprecated top-level re-export; import MASTER_LOOKS from vibewhl.fx.master."
+"vibewhl.GENRE_PALETTES".msg = "Deprecated top-level re-export; import GENRE_PALETTES from vibewhl.instruments.genres."
+
+[tool.ruff.lint.per-file-ignores]
+"tests/test_dsp_gates.py" = ["TID251"]
+"tests/test_lynx_studio_dsp.py" = ["TID251"]
+"tests/test_modular_mastering_and_dither.py" = ["TID251"]
+"tests/test_world_synths.py" = ["TID251"]
+
+[tool.importlinter]
+root_package = "vibewhl"
+exclude_type_checking_imports = true
+
+[[tool.importlinter.contracts]]
+name = "Layered architecture (ADR 0010): strict 5-layer DAG"
+type = "layers"
+layers = [
+    "vibewhl.cli",
+    "vibewhl.assembly",
+    "vibewhl.instruments",
+    "vibewhl.fx",
+    "vibewhl.core",
+    "vibewhl.theory",
+]
+
+[[tool.importlinter.contracts]]
+name = "Acyclic package graph: zero import cycles across non-vendor modules"
+type = "acyclic_siblings"
+ancestors = ["vibewhl"]
+depth = 10
+skip_descendants = ["vibewhl.instruments._vendor"]
+
+[[tool.importlinter.contracts]]
+name = "Vendored meltysynth is encapsulated behind soundfont and cli doctor"
+type = "forbidden"
+source_modules = ["vibewhl"]
+forbidden_modules = ["vibewhl.instruments._vendor"]
+ignored_imports = [
+    "vibewhl.cli -> vibewhl.instruments._vendor.meltysynth",
+    "vibewhl.instruments.soundfont -> vibewhl.instruments._vendor.meltysynth",
+]

@@ -7,9 +7,9 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from vibewhl.core.analysis import (
+        ISO_THIRD_OCTAVE_CENTERS_HZ,
         AudioAnalysisReport,
         AudioAnalyzer,
-        ISO_THIRD_OCTAVE_CENTERS_HZ,
         PhaseHotspot,
         ReferenceComparison,
         ReportDiff,
@@ -32,8 +32,8 @@ if TYPE_CHECKING:
         apply_width_curve,
     )
     from vibewhl.core.buffer import (
-        AudioBuffer,
         SAMPLE_RATE,
+        AudioBuffer,
         validate_m4a_export,
         validate_m4a_export_options,
     )
@@ -78,12 +78,12 @@ if TYPE_CHECKING:
         InterchangeReport,
     )
     from vibewhl.core.meter import (
+        VALID_DENOMINATORS,
         AccentLevel,
         MeterChange,
         MeterChangeInput,
         MeterMap,
         PolymeterOverlay,
-        VALID_DENOMINATORS,
         default_accent_grouping,
     )
     from vibewhl.core.midi_fx import (
@@ -98,9 +98,9 @@ if TYPE_CHECKING:
         import_midi,
     )
     from vibewhl.core.modulation import (
+        LFO,
         ADSRModulator,
         EnvelopeFollower,
-        LFO,
         MacroKnob,
         MacroRoute,
         ModulationGraph,
@@ -421,8 +421,14 @@ _LAZY_IMPORTS: dict[str, str] = {
 }
 
 __all__ = [
-    "ADSRModulator",
     "ANTI_DENORMAL_OFFSET",
+    "ISO_THIRD_OCTAVE_CENTERS_HZ",
+    "LFO",
+    "SAMPLE_RATE",
+    "SILENCE_FLUSH_THRESHOLD",
+    "VALID_DENOMINATORS",
+    "VALID_WARP_MODES",
+    "ADSRModulator",
     "AccentLevel",
     "AudioAnalysisReport",
     "AudioAnalyzer",
@@ -447,7 +453,6 @@ __all__ = [
     "ExportResult",
     "FXStageSpec",
     "FreezeMode",
-    "ISO_THIRD_OCTAVE_CENTERS_HZ",
     "InstrumentRegistry",
     "InterchangeIssue",
     "InterchangeReport",
@@ -456,7 +461,6 @@ __all__ = [
     "KeyMap",
     "KeyMarker",
     "KeySignatureEvent",
-    "LFO",
     "MacroKnob",
     "MacroRoute",
     "MeterChange",
@@ -492,8 +496,6 @@ __all__ = [
     "ReportDiff",
     "ReverseEngineerResult",
     "RoleSpec",
-    "SAMPLE_RATE",
-    "SILENCE_FLUSH_THRESHOLD",
     "SMSChannelModel",
     "SMSModel",
     "ScoreData",
@@ -510,8 +512,6 @@ __all__ = [
     "Timeline",
     "Track",
     "TrackFreezeState",
-    "VALID_DENOMINATORS",
-    "VALID_WARP_MODES",
     "VCAGroup",
     "ValidationIssue",
     "ValidationReport",

@@ -13,8 +13,8 @@ from typer.testing import CliRunner
 
 import vibewhl
 from vibewhl import SAMPLE_RATE, AudioBuffer, Session
-from vibewhl.core import ReportDiff, analyze_audio, compare_reports
 from vibewhl.cli import app
+from vibewhl.core import ReportDiff, analyze_audio, compare_reports
 
 
 def _sine(

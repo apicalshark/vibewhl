@@ -15,6 +15,7 @@ from typer.testing import CliRunner
 import vibewhl
 import vibewhl.core as analysis_mod
 from vibewhl import SAMPLE_RATE, AudioBuffer, Session
+from vibewhl.cli import app
 from vibewhl.core import (
     ISO_THIRD_OCTAVE_CENTERS_HZ,
     PhaseHotspot,
@@ -27,7 +28,6 @@ from vibewhl.core import (
     compare_to_reference,
     estimate_pitch_key_tempo,
 )
-from vibewhl.cli import app
 from vibewhl.instruments import GENRE_PALETTES
 
 
