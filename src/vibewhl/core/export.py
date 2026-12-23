@@ -960,7 +960,7 @@ def _export_m4a_ffmpeg(
     max_peak_dbfs: float | None = None,
     tags: Mapping[str, str] | None = None,
 ) -> Path:
-    from vibewhl.core.buffer import _encode_m4a_frames
+    from vibewhl.core._m4a import _encode_m4a_frames
 
     return _encode_m4a_frames(
         frames,

@@ -14,8 +14,9 @@ import soxr
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.catalog import Param
-from vibewhl.fx.effects import _rbj_section_coeffs, _timevarying_biquad_run
+from vibewhl.core.dsp import rbj_section_coeffs as _rbj_section_coeffs
+from vibewhl.core.dsp import timevarying_biquad_run as _timevarying_biquad_run
+from vibewhl.core.params import Param
 
 _DS_BASE_SR = 44100.0
 
@@ -242,7 +243,7 @@ def render_drumsynth(
     """
     p = Path(path_or_id)
     if not p.exists():
-        from vibewhl.instruments.sample_library import resolve_sample
+        from vibewhl.instruments._sample_index import resolve_sample
 
         entry = resolve_sample(str(path_or_id))
         p = entry.path

@@ -11,7 +11,13 @@ import soxr
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.catalog import Param
+from vibewhl.core.dsp import (
+    _get_jit_kernel,
+    _rbj_section_coeffs,
+    _timevarying_biquad_kernel,  # noqa: F401
+    _timevarying_biquad_run,
+)
+from vibewhl.core.params import Param
 from vibewhl.fx.oversample import oversampled_process, validate_oversample
 from vibewhl.fx.validation import validate_bpm, validate_range, validate_time
 
@@ -201,22 +207,6 @@ def tremolo(
 
 
 _JIT_KERNEL_CACHE: dict[str, object] = {}
-
-
-def _get_jit_kernel(fn):
-    """Lazily compile a module-level kernel once with Numba (cached), or fall back to Python."""
-    key = fn.__qualname__
-    cached = _JIT_KERNEL_CACHE.get(key)
-    if cached is not None:
-        return cached
-    try:
-        import numba
-    except ImportError:
-        _JIT_KERNEL_CACHE[key] = fn
-        return fn
-    compiled = numba.njit(cache=True)(fn)
-    _JIT_KERNEL_CACHE[key] = compiled
-    return compiled
 
 
 def _flanger_feedback_kernel(x_in, dly, fb_val, buf_size):
@@ -893,87 +883,6 @@ def trance_gate(
         gate[s0 : s0 + on_len] = (1.0 - d) + d * env
 
     return AudioBuffer(buf.data * gate[np.newaxis, :])
-
-
-def _rbj_section_coeffs(
-    fc_per_sample: np.ndarray, kind: int, q_val: float
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Vectorized RBJ coefficient arrays. kind: 0=LP2, 1=HP2, 2=BP2, 3=LP1, 4=HP1, 5=BRF2."""
-    fc = np.clip(np.asarray(fc_per_sample, dtype=np.float64), 20.0, SAMPLE_RATE * 0.45)
-    w0 = 2.0 * np.pi * fc / SAMPLE_RATE
-    cos_w0 = np.cos(w0)
-    if kind in (3, 4):  # first-order sections via bilinear transform (prewarped)
-        k = np.tan(w0 * 0.5)
-        denom = 1.0 + k
-        a1 = (k - 1.0) / denom
-        if kind == 3:
-            b0 = k / denom
-            b1 = b0.copy()
-        else:
-            b0 = 1.0 / denom
-            b1 = -b0
-        b2 = np.zeros_like(fc)
-        a2 = np.zeros_like(fc)
-        return b0, b1, b2, a1, a2
-    alpha = np.sin(w0) / (2.0 * max(0.05, float(q_val)))
-    a0 = 1.0 + alpha
-    a1 = (-2.0 * cos_w0) / a0
-    a2 = (1.0 - alpha) / a0
-    if kind == 0:
-        b0 = ((1.0 - cos_w0) * 0.5) / a0
-        b1 = (1.0 - cos_w0) / a0
-        b2 = b0
-    elif kind == 1:
-        b0 = ((1.0 + cos_w0) * 0.5) / a0
-        b1 = (-(1.0 + cos_w0)) / a0
-        b2 = b0
-    elif kind == 5:
-        b0 = 1.0 / a0
-        b1 = (-2.0 * cos_w0) / a0
-        b2 = b0
-    else:
-        b0 = alpha / a0
-        b1 = np.zeros_like(fc)
-        b2 = -alpha / a0
-    return b0, b1, b2, a1, a2
-
-
-def _timevarying_biquad_kernel(x_in, b0s_, b1s_, b2s_, a1s_, a2s_):
-    n = x_in.shape[1]
-    nsec = b0s_.shape[0]
-    y = np.empty((2, n), dtype=np.float64)
-    x1 = np.zeros((2, nsec), dtype=np.float64)
-    x2 = np.zeros((2, nsec), dtype=np.float64)
-    y1 = np.zeros((2, nsec), dtype=np.float64)
-    y2 = np.zeros((2, nsec), dtype=np.float64)
-    for i in range(n):
-        for ch in range(2):
-            v = x_in[ch, i]
-            for s in range(nsec):
-                out = (
-                    b0s_[s, i] * v
-                    + b1s_[s, i] * x1[ch, s]
-                    + b2s_[s, i] * x2[ch, s]
-                    - a1s_[s, i] * y1[ch, s]
-                    - a2s_[s, i] * y2[ch, s]
-                )
-                x2[ch, s] = x1[ch, s]
-                x1[ch, s] = v
-                y2[ch, s] = y1[ch, s]
-                y1[ch, s] = out
-                v = out
-            y[ch, i] = v
-    return y
-
-
-def _timevarying_biquad_run(
-    x: np.ndarray,
-    coeffs: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
-) -> np.ndarray:
-    """Cascade of per-sample-coefficient DF-I biquads; state carried, never reset."""
-    b0s, b1s, b2s, a1s, a2s = [np.ascontiguousarray(c, dtype=np.float64) for c in coeffs]
-    kernel = _get_jit_kernel(_timevarying_biquad_kernel)
-    return kernel(np.ascontiguousarray(x, dtype=np.float64), b0s, b1s, b2s, a1s, a2s)
 
 
 def automated_filter(

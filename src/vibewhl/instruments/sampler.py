@@ -14,7 +14,8 @@ import numpy as np
 import soxr
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.catalog import Param
+from vibewhl.core.dsp import time_stretch  # noqa: F401
+from vibewhl.core.params import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
 from vibewhl.instruments.protocol import ExpressiveInstrumentMixin, ParameterSpec
@@ -32,18 +33,6 @@ if TYPE_CHECKING:
 def reverse_buffer(buf: AudioBuffer) -> AudioBuffer:
     """Return a time-reversed copy of `buf` (built-in `reverseBuffer`)."""
     return AudioBuffer(buf.data[:, ::-1].copy())
-
-
-def time_stretch(buf: AudioBuffer, rate: float) -> AudioBuffer:
-    """Pitch-preserving time stretch (`rate > 1.0` speeds up, `rate < 1.0` slows down)."""
-    if rate <= 0.0:
-        raise ValueError(f"rate must be > 0, got {rate}")
-    if buf.num_samples == 0 or abs(rate - 1.0) < 1e-4:
-        return AudioBuffer(buf.data.copy())
-    left = librosa.effects.time_stretch(buf.data[0].astype(np.float32), rate=float(rate))
-    right = librosa.effects.time_stretch(buf.data[1].astype(np.float32), rate=float(rate))
-    length = min(len(left), len(right))
-    return AudioBuffer(np.vstack([left[:length], right[:length]]).astype(np.float32))
 
 
 def _resolve_audio_source(source: str | Path | AudioBuffer) -> AudioBuffer:

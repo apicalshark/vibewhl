@@ -35,9 +35,10 @@ from scipy import signal, special
 
 from vibewhl.assets import BUNDLED_SFZ_DIR
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.catalog import Param
+from vibewhl.core.dsp import rbj_section_coeffs as _rbj_section_coeffs
+from vibewhl.core.dsp import timevarying_biquad_run as _timevarying_biquad_run
+from vibewhl.core.params import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
-from vibewhl.fx.effects import _rbj_section_coeffs, _timevarying_biquad_run
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
 from vibewhl.instruments.protocol import ExpressiveInstrumentMixin, ParameterSpec
 from vibewhl.theory.harmony import note_to_midi

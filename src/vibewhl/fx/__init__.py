@@ -5,6 +5,17 @@ from __future__ import annotations
 import importlib
 from typing import TYPE_CHECKING, Any
 
+from vibewhl.fx._master_dsp import register_master_bus as _register_master_bus
+
+
+def _lazy_master_bus(*args: Any, **kwargs: Any) -> Any:
+    from vibewhl.fx.master import master_bus
+
+    return master_bus(*args, **kwargs)
+
+
+_register_master_bus(_lazy_master_bus)
+
 if TYPE_CHECKING:
     from vibewhl.core.midi_fx import (
         MidiFXChain,

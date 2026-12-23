@@ -12,56 +12,15 @@ All seven playable instruments (`Synth`, `WavetableSynth`, `SFZInstrument`,
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.params import ParameterSpec
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
-
-
-@dataclass(frozen=True)
-class ParameterSpec:
-    """Metadata for a single automatable instrument parameter.
-
-    ``min_value`` and ``max_value`` are emitted as ``None`` whenever an upstream
-    DSP parameter has no physical limit (never invented).
-    """
-
-    name: str
-    default: float
-    min_value: float | None = None
-    max_value: float | None = None
-    step: float | None = None
-    unit: str | None = None
-    description: str | None = None
-
-    @property
-    def range(self) -> tuple[float | None, float | None] | None:
-        """Return ``(min_value, max_value)`` if at least one bound exists, else ``None``."""
-        if self.min_value is None and self.max_value is None:
-            return None
-        return (self.min_value, self.max_value)
-
-    def __getitem__(self, key: str) -> Any:
-        if key == "default":
-            return self.default
-        if key == "min":
-            return self.min_value
-        if key == "max":
-            return self.max_value
-        if key == "step":
-            return self.step
-        if key == "name":
-            return self.name
-        if key == "unit":
-            return self.unit
-        if key == "description":
-            return self.description
-        raise KeyError(key)
 
 
 @runtime_checkable

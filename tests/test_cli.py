@@ -140,7 +140,7 @@ def test_error_boundary_does_not_mask_programming_bugs(
     [
         (["banks"], "vibewhl.cli", "list_soundbanks"),
         (["sounds"], "vibewhl.instruments.sample_library", "list_sample_categories"),
-        (["catalog"], "vibewhl.core.catalog", "instrument_catalog"),
+        (["catalog"], "vibewhl.assembly.catalog", "instrument_catalog"),
     ],
 )
 def test_other_commands_use_shared_error_boundary(

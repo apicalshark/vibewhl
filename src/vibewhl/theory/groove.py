@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from vibewhl.core.timeline import NoteEvent
+from vibewhl.theory.events import NoteEvent
 from vibewhl.theory.meter import MeterMap
 
 

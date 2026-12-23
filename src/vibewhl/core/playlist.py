@@ -133,7 +133,7 @@ def _apply_warp(buf: AudioBuffer, markers: list[tuple[float, float]]) -> AudioBu
     if buf.num_samples == 0:
         return AudioBuffer.silence(out_len)
 
-    from vibewhl.instruments.sampler import time_stretch
+    from vibewhl.core.dsp import time_stretch
 
     out = np.zeros((2, out_len), dtype=np.float32)
     for i in range(len(markers) - 1):
@@ -272,7 +272,7 @@ class AudioClip(Clip):
         if self.warp_markers:
             seg = _apply_warp(seg, self.warp_markers)
         elif abs(float(self.stretch_rate) - 1.0) > 1e-9:
-            from vibewhl.instruments.sampler import time_stretch
+            from vibewhl.core.dsp import time_stretch
 
             seg = time_stretch(seg, rate=float(self.stretch_rate))
         if self.length_beats is not None:

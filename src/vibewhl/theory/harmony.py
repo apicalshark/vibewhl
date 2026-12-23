@@ -6,7 +6,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from vibewhl.core._suggestions import format_unknown_name_error
+from vibewhl.theory._suggestions import format_unknown_name_error
 from vibewhl.theory.tuning import TuningSystem
 
 _NOTE_TO_SEMITONE: dict[str, int] = {

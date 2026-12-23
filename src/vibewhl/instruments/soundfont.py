@@ -22,7 +22,7 @@ import numpy as np
 
 from vibewhl.assets import DEFAULT_SOUNDFONT, ensure_soundfont
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.catalog import Param
+from vibewhl.core.params import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
 from vibewhl.instruments._vendor import meltysynth as ms

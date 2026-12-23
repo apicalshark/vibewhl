@@ -9,8 +9,8 @@ from pedalboard import Distortion
 from scipy.fft import irfft, next_fast_len, rfft, rfftfreq
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.catalog import Param
 from vibewhl.core.faust_util import acquire_faust_engine
+from vibewhl.core.params import Param
 from vibewhl.fx._pedalboard import run_pedalboard
 from vibewhl.fx.oversample import oversampled_process, validate_oversample
 from vibewhl.fx.validation import (

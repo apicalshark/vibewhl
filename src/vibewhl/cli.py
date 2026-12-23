@@ -852,8 +852,8 @@ def render(
     json_out: Annotated[bool, typer.Option("--json", help="Print structured JSON output.")] = False,
 ) -> None:
     """Execute a vibewhl song script and report rendered audio outputs."""
+    from vibewhl.assembly.session import RenderBundle, Session
     from vibewhl.core.buffer import AudioBuffer
-    from vibewhl.core.session import RenderBundle, Session
 
     use_json = _enable_json_if_requested(ctx, json_out)
     if not script.exists() or not script.is_file():
@@ -1659,7 +1659,7 @@ def catalog(
     json_out: Annotated[bool, typer.Option("--json", help="Print full structured JSON catalog instead of text.")] = False,
 ) -> None:
     """List built-in instrument engines and FXChain stages with parameters and presets."""
-    from vibewhl.core.catalog import effect_catalog, instrument_catalog
+    from vibewhl.assembly.catalog import effect_catalog, instrument_catalog
 
     use_json = _enable_json_if_requested(ctx, json_out)
     kind_norm = kind.strip().lower() if kind is not None else "all"
@@ -1793,7 +1793,7 @@ def _load_session_from_script(script_path: Path) -> Any:
     """Load a vibewhl.Session from a Python script defining `session` or `build_session()`."""
     import importlib.util
 
-    from vibewhl.core.session import Session
+    from vibewhl.assembly.session import Session
 
     spec = importlib.util.spec_from_file_location("_vibewhl_user_session", script_path)
     if spec is None or spec.loader is None:
@@ -1829,7 +1829,7 @@ def export_dawproject_cmd(
     ],
 ) -> None:
     """Export a vibewhl Session to a .dawproject v1.0 archive."""
-    from vibewhl.core.dawproject import export_dawproject, import_dawproject
+    from vibewhl.assembly.dawproject import export_dawproject, import_dawproject
 
     if not source.exists():
         typer.echo(f"Source file not found: {source}", err=True)
@@ -1865,7 +1865,7 @@ def import_dawproject_cmd(
     ] = None,
 ) -> None:
     """Import a .dawproject v1.0 archive into a vibewhl Session and print compatibility summary."""
-    from vibewhl.core.dawproject import import_dawproject
+    from vibewhl.assembly.dawproject import import_dawproject
 
     if not archive.exists():
         typer.echo(f"Archive not found: {archive}", err=True)

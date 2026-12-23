@@ -13,7 +13,7 @@ from scipy import fft as sp_fft
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.fx.master import measure_true_peak_dbtp
+from vibewhl.core.dsp import measure_true_peak_dbtp
 
 # Exact ITU-R BS.1770-4 K-weighting SOS coefficients for 48 kHz.
 _K_WEIGHT_SOS_48K = np.array(
