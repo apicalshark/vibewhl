@@ -666,7 +666,25 @@ class Session:
     modulators: dict[str, Any] = field(default_factory=dict)
     post_master_fx: FXChain | None = None
     playlist: Playlist = field(default_factory=Playlist)
-    tuning_system: Any | None = None
+    tuning_system: InitVar[Any | None] = None
+
+    def __post_init__(self, tuning_system: Any | None) -> None:
+        if tuning_system is not None:
+            warnings.warn(
+                "Session 'tuning_system' is deprecated; use 'tuning' instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            if (
+                self.tuning is not None
+                and self.tuning is not tuning_system
+                and self.tuning != tuning_system
+            ):
+                raise ValueError(
+                    "Session() received both 'tuning' and deprecated 'tuning_system' "
+                    "with different values."
+                )
+            self.tuning = tuning_system
 
     @property
     def timeline(self) -> Timeline:
@@ -4548,9 +4566,7 @@ class Session:
                 if tl.meter_map is not None
                 else {"beats_per_bar": self.beats_per_bar, "changes": []}
             ),
-            "tuning_system": self._tuning_for_inspect(
-                self.tuning if self.tuning is not None else self.tuning_system
-            ),
+            "tuning_system": self._tuning_for_inspect(self.tuning),
             "tracks": tracks,
             "buses": {
                 name: {
@@ -4804,6 +4820,23 @@ class Session:
                     location="master_look",
                     message=str(exc),
                     hint="Pass a valid MASTER_LOOKS key, MasterLook, FXChain, or None.",
+                )
+
+        # 1b. Tuning validation
+        if self.tuning is not None:
+            has_note_to_hz = callable(getattr(self.tuning, "note_to_hz", None))
+            if not has_note_to_hz and not callable(self.tuning):
+                report.add_error(
+                    code="invalid_tuning",
+                    location="tuning",
+                    message=(
+                        "Session 'tuning' must expose a callable .note_to_hz(pitch) "
+                        f"method or be a callable(pitch)->hz, got {type(self.tuning).__name__}."
+                    ),
+                    hint=(
+                        "Pass a TuningSystem (e.g. TuningSystem.preset('24-TET')), "
+                        "an object implementing TuningProtocol, a callable(midi_note)->hz, or None."
+                    ),
                 )
 
         non_aux_buses = sorted(
@@ -6459,6 +6492,7 @@ class Session:
             bars=win_bars,
             beats_per_bar=self.beats_per_bar,
             meter_map=win_meter_map,
+            tuning=self.tuning,
             title=self.title,
             tempo_points=win_tempo_points,
             tracks=win_tracks,
@@ -7516,3 +7550,23 @@ class Session:
         from vibewhl.core.dawproject import import_dawproject
 
         return import_dawproject(path)
+
+
+def _session_get_tuning_system(
+    self: Session,
+) -> TuningProtocol | Callable[[int], float] | None:
+    return self.tuning
+
+
+def _session_set_tuning_system(self: Session, value: Any | None) -> None:
+    warnings.warn(
+        "Session.tuning_system is deprecated; use 'tuning' instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    self.tuning = value
+
+
+Session.tuning_system = property(
+    _session_get_tuning_system, _session_set_tuning_system
+)  # type: ignore[assignment]
