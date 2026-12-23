@@ -744,3 +744,26 @@ class Pattern:
             chances=chances,
             name=name,
         )
+
+    @classmethod
+    def from_audio(
+        cls,
+        source: Any,
+        *,
+        mode: str = "melody",
+        timeline: Any | None = None,
+        bpm: float | None = None,
+        name: str | None = None,
+        **kwargs: Any,
+    ) -> Pattern:
+        """Transcribe an ``AudioBuffer`` or audio file path into a ``Pattern``."""
+        from vibewhl.core.transcription import audio_to_midi
+
+        return audio_to_midi(
+            source,
+            mode=mode,  # type: ignore[arg-type]
+            timeline=timeline,
+            bpm=bpm,
+            name=name,
+            **kwargs,
+        )

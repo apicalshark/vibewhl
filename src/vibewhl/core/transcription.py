@@ -1,0 +1,564 @@
+"""Offline audio-to-MIDI transcription bridges powered by librosa and scipy.
+
+Supports three transcription modes on top of ``vibewhl``'s existing runtime stack:
+- ``"melody"``: Monophonic F0 tracking via ``librosa.pyin`` with onset/pitch segmentation.
+- ``"drums"``: Percussive HPSS + transient detection + 3-band spectral drum classification.
+- ``"harmony"``: Harmonic HPSS + constant-Q chroma chord extraction per beat or onset window.
+
+Per ADR 0005, ``librosa`` is imported lazily inside functions after ``vibewhl.__init__``
+has initialized ``dawdreamer`` to prevent Linux LLVM symbol collisions.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Literal
+
+import numpy as np
+from scipy.ndimage import median_filter
+
+from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.core.pattern import Pattern
+from vibewhl.core.timeline import NoteEvent, Timeline
+
+TranscriptionMode = Literal["melody", "drums", "harmony"]
+
+_VALID_MODES: frozenset[str] = frozenset({"melody", "drums", "harmony"})
+_DEFAULT_DRUM_PITCHES: dict[str, int] = {
+    "kick": 36,
+    "snare": 38,
+    "hat": 42,
+}
+_SILENCE_RMS: float = 1e-6
+_MIN_ANALYSIS_SAMPLES: int = 1024
+
+
+def resolve_audio_source(source: AudioBuffer | str | Path) -> tuple[AudioBuffer, str]:
+    """Resolve an ``AudioBuffer``, file path, or bundled sample key into ``(AudioBuffer, label)``."""
+    if isinstance(source, AudioBuffer):
+        return source, ""
+    if not isinstance(source, (str, Path)):
+        raise TypeError(
+            f"source must be an AudioBuffer, str, or Path, got {type(source).__name__}"
+        )
+    p = Path(source)
+    if p.exists() and p.is_file():
+        if p.suffix.lower() == ".ds":
+            from vibewhl.instruments.drumsynth import render_drumsynth
+
+            return render_drumsynth(p), p.stem
+        return AudioBuffer.load_wav(p), p.stem
+
+    key = str(source)
+    from vibewhl.instruments.sample_library import load_sample
+
+    buf = load_sample(key)
+    return buf, Path(key).stem
+
+
+def to_mono_float32(buf: AudioBuffer) -> np.ndarray:
+    """Mix stereo ``AudioBuffer`` down to contiguous mono ``float32``."""
+    if buf.num_samples == 0:
+        return np.empty(0, dtype=np.float32)
+    return (0.5 * (buf.data[0] + buf.data[1])).astype(np.float32, copy=False)
+
+
+def resolve_analysis_timeline(
+    mono: np.ndarray,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+    timeline: Timeline | None = None,
+    bpm: float | None = None,
+) -> Timeline:
+    """Resolve a ``Timeline`` from an explicit timeline, explicit BPM, or ``librosa.beat.beat_track``."""
+    if timeline is not None:
+        return timeline
+    if bpm is not None:
+        bpm_val = float(bpm)
+        if not np.isfinite(bpm_val) or bpm_val <= 0.0:
+            raise ValueError(f"bpm must be finite and > 0, got {bpm}")
+        return Timeline(bpm=bpm_val, sample_rate=sample_rate)
+
+    if mono.size < _MIN_ANALYSIS_SAMPLES or float(np.sqrt(np.mean(mono.astype(np.float64) ** 2))) <= _SILENCE_RMS:
+        return Timeline(bpm=120.0, sample_rate=sample_rate)
+
+    import librosa
+
+    tempo, _ = librosa.beat.beat_track(y=mono, sr=sample_rate)
+    tempo_arr = np.asarray(tempo, dtype=np.float64).reshape(-1)
+    est_bpm = float(tempo_arr[0]) if tempo_arr.size > 0 else 120.0
+    if not np.isfinite(est_bpm) or est_bpm <= 0.0:
+        est_bpm = 120.0
+    est_bpm = float(np.clip(est_bpm, 30.0, 300.0))
+    return Timeline(bpm=est_bpm, sample_rate=sample_rate)
+
+
+def _energy_to_velocity(energy: float, ref_energy: float, *, min_vel: int = 24, max_vel: int = 127) -> int:
+    if ref_energy <= 1e-12 or energy <= 0.0:
+        return max(1, min_vel)
+    ratio = float(np.clip(energy / ref_energy, 0.0, 1.0))
+    # Mild square-root compression gives musically usable dynamics across soft/loud hits.
+    scaled = min_vel + (max_vel - min_vel) * (ratio ** 0.65)
+    return int(np.clip(round(scaled), 1, 127))
+
+
+def _transcribe_melody(
+    mono: np.ndarray,
+    tl: Timeline,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+    fmin: float = 65.41,
+    fmax: float = 2093.0,
+    hop_length: int = 512,
+    frame_length: int = 2048,
+    min_note_beats: float = 0.06,
+    channel: int = 0,
+) -> list[NoteEvent]:
+    if mono.size < frame_length:
+        return []
+
+    import librosa
+
+    f0, voiced_flag, _ = librosa.pyin(
+        mono,
+        fmin=float(max(30.0, fmin)),
+        fmax=float(min(sample_rate * 0.4, fmax)),
+        sr=sample_rate,
+        frame_length=frame_length,
+        hop_length=hop_length,
+    )
+    n_frames = int(f0.size)
+    if n_frames == 0:
+        return []
+
+    voiced = np.asarray(voiced_flag, dtype=bool) & np.isfinite(f0) & (f0 > 0.0)
+    if not np.any(voiced):
+        return []
+
+    midi_float = np.full(n_frames, np.nan, dtype=np.float64)
+    midi_float[voiced] = 69.0 + 12.0 * np.log2(f0[voiced] / 440.0)
+
+    # Quantize voiced frames to integer MIDI pitches and suppress single-frame glitches.
+    pitches = np.full(n_frames, -1, dtype=np.int32)
+    pitches[voiced] = np.clip(np.rint(midi_float[voiced]).astype(np.int32), 0, 127)
+    if n_frames >= 3:
+        # Median-filter only contiguous voiced runs so unvoiced gaps stay intact.
+        idx = 0
+        while idx < n_frames:
+            if pitches[idx] < 0:
+                idx += 1
+                continue
+            end = idx + 1
+            while end < n_frames and pitches[end] >= 0:
+                end += 1
+            if end - idx >= 3:
+                pitches[idx:end] = median_filter(pitches[idx:end], size=3, mode="nearest")
+            idx = end
+
+    rms = librosa.feature.rms(y=mono, frame_length=frame_length, hop_length=hop_length)[0]
+    if rms.size < n_frames:
+        rms = np.pad(rms, (0, n_frames - rms.size), mode="edge")
+    rms = rms[:n_frames]
+    voiced_rms = rms[pitches >= 0]
+    ref_rms = float(np.percentile(voiced_rms, 95)) if voiced_rms.size > 0 else float(np.max(rms))
+    if ref_rms <= 1e-12:
+        ref_rms = float(np.max(rms))
+
+    # Detect onsets so repeated notes of the same pitch are segmented cleanly.
+    onset_frames = {
+        int(f)
+        for f in librosa.onset.onset_detect(
+            y=mono,
+            sr=sample_rate,
+            hop_length=hop_length,
+            units="frames",
+        )
+    }
+
+    frame_times = librosa.frames_to_time(np.arange(n_frames + 1), sr=sample_rate, hop_length=hop_length)
+    total_sec = mono.size / float(sample_rate)
+
+    notes: list[NoteEvent] = []
+    seg_start: int | None = None
+    seg_pitch: int = -1
+
+    def _flush(start_idx: int, end_idx: int, pitch: int) -> None:
+        if pitch < 0 or end_idx <= start_idx:
+            return
+        t0 = float(min(frame_times[start_idx], total_sec))
+        t1 = float(min(frame_times[end_idx], total_sec))
+        b0 = tl.seconds_to_beats(t0)
+        b1 = tl.seconds_to_beats(t1)
+        dur = b1 - b0
+        if dur < min_note_beats:
+            return
+        seg_energy = float(np.mean(rms[start_idx:end_idx]))
+        vel = _energy_to_velocity(seg_energy, ref_rms)
+        notes.append(
+            NoteEvent(
+                pitch=int(pitch),
+                start_beat=max(0.0, float(b0)),
+                duration_beats=float(dur),
+                velocity=vel,
+                channel=int(channel),
+            )
+        )
+
+    for i in range(n_frames):
+        p = int(pitches[i])
+        if p < 0:
+            if seg_start is not None:
+                _flush(seg_start, i, seg_pitch)
+                seg_start = None
+                seg_pitch = -1
+            continue
+
+        if seg_start is None:
+            seg_start = i
+            seg_pitch = p
+            continue
+
+        # Start a new note when pitch changes or a clear onset re-articulates the same pitch
+        # (ignoring onsets that occur during the initial 80 ms attack ramp of the current note).
+        is_rearticulation = (
+            i in onset_frames
+            and (frame_times[i] - frame_times[seg_start]) >= 0.08
+        )
+        if p != seg_pitch or is_rearticulation:
+            _flush(seg_start, i, seg_pitch)
+            seg_start = i
+            seg_pitch = p
+
+    if seg_start is not None:
+        _flush(seg_start, n_frames, seg_pitch)
+
+    notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+    return notes
+
+
+def _classify_drum_hit(
+    mono: np.ndarray,
+    onset_sample: int,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+    drum_pitches: Mapping[str, int],
+) -> tuple[int, float]:
+    """Classify a single percussive hit by low / mid / high spectral band energy."""
+    win_len = 2048
+    pre = min(128, onset_sample)
+    start = max(0, onset_sample - pre)
+    end = min(mono.size, start + win_len)
+    seg = mono[start:end].astype(np.float64, copy=False)
+    if seg.size < 64:
+        return int(drum_pitches.get("snare", 38)), float(np.sqrt(np.mean(seg**2))) if seg.size else 0.0
+
+    window = np.hanning(seg.size)
+    spec = np.abs(np.fft.rfft(seg * window, n=win_len)) ** 2
+    freqs = np.fft.rfftfreq(win_len, d=1.0 / float(sample_rate))
+
+    low_mask = (freqs >= 20.0) & (freqs < 200.0)
+    mid_mask = (freqs >= 200.0) & (freqs < 3500.0)
+    high_mask = (freqs >= 3500.0) & (freqs <= min(18000.0, sample_rate * 0.48))
+
+    low_e = float(np.sum(spec[low_mask]))
+    mid_e = float(np.sum(spec[mid_mask]))
+    high_e = float(np.sum(spec[high_mask]))
+
+    if low_e >= mid_e and low_e >= high_e:
+        voice = "kick"
+    elif high_e >= mid_e and high_e > low_e:
+        voice = "hat"
+    else:
+        voice = "snare"
+
+    rms = float(np.sqrt(np.mean(seg**2)))
+    return int(np.clip(drum_pitches.get(voice, _DEFAULT_DRUM_PITCHES[voice]), 0, 127)), rms
+
+
+def _transcribe_drums(
+    mono: np.ndarray,
+    tl: Timeline,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+    hop_length: int = 256,
+    drum_pitches: Mapping[str, int] | None = None,
+    note_duration_beats: float = 0.25,
+    channel: int = 9,
+) -> list[NoteEvent]:
+    if mono.size < _MIN_ANALYSIS_SAMPLES:
+        return []
+
+    import librosa
+
+    pitches_map: dict[str, int] = dict(_DEFAULT_DRUM_PITCHES)
+    if drum_pitches is not None:
+        for k, v in drum_pitches.items():
+            pitches_map[str(k).lower()] = int(v)
+
+    _, y_perc = librosa.effects.hpss(mono)
+    perc_rms = float(np.sqrt(np.mean(y_perc.astype(np.float64) ** 2)))
+    analysis_sig = y_perc if perc_rms > _SILENCE_RMS else mono
+
+    onset_env = librosa.onset.onset_strength(y=analysis_sig, sr=sample_rate, hop_length=hop_length)
+    if onset_env.size == 0 or float(np.max(onset_env)) <= 1e-9:
+        return []
+
+    onset_frames = librosa.onset.onset_detect(
+        onset_envelope=onset_env,
+        sr=sample_rate,
+        hop_length=hop_length,
+        units="frames",
+    )
+    if onset_frames.size == 0:
+        return []
+
+    onset_samples = librosa.frames_to_samples(onset_frames, hop_length=hop_length)
+    strengths = onset_env[np.clip(onset_frames, 0, onset_env.size - 1)]
+    ref_strength = float(np.max(strengths)) if strengths.size > 0 else 1.0
+
+    # Classify using original mono window at each detected percussive onset so kick sub-bass
+    # fundamentals remain intact while HPSS prevents sustained harmonic pads from false-triggering.
+    hits: list[tuple[int, int, float]] = []
+    for sample_idx, strength in zip(onset_samples, strengths, strict=False):
+        s_idx = int(np.clip(int(sample_idx), 0, mono.size - 1))
+        pitch, hit_rms = _classify_drum_hit(
+            mono, s_idx, sample_rate=sample_rate, drum_pitches=pitches_map
+        )
+        if hit_rms <= _SILENCE_RMS:
+            continue
+        hits.append((s_idx, pitch, float(strength)))
+
+    if not hits:
+        return []
+
+    notes: list[NoteEvent] = []
+    dur = max(0.05, float(note_duration_beats))
+    for s_idx, pitch, strength in hits:
+        beat = tl.samples_to_beats(s_idx)
+        vel = _energy_to_velocity(strength, ref_strength, min_vel=32, max_vel=127)
+        notes.append(
+            NoteEvent(
+                pitch=pitch,
+                start_beat=max(0.0, float(beat)),
+                duration_beats=dur,
+                velocity=vel,
+                channel=int(channel),
+            )
+        )
+
+    notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+    return notes
+
+
+def _transcribe_harmony(
+    mono: np.ndarray,
+    tl: Timeline,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+    hop_length: int = 512,
+    segment_by: str = "beat",
+    step_beats: float = 1.0,
+    chroma_threshold: float = 0.5,
+    max_chord_notes: int = 4,
+    chord_octave: int = 4,
+    channel: int = 0,
+) -> list[NoteEvent]:
+    if mono.size < 2048:
+        return []
+
+    import librosa
+
+    y_harm, _ = librosa.effects.hpss(mono)
+    harm_rms = float(np.sqrt(np.mean(y_harm.astype(np.float64) ** 2)))
+    if harm_rms <= _SILENCE_RMS:
+        return []
+
+    chroma = librosa.feature.chroma_cqt(y=y_harm, sr=sample_rate, hop_length=hop_length)
+    n_frames = chroma.shape[1]
+    if n_frames == 0:
+        return []
+
+    rms = librosa.feature.rms(y=y_harm, hop_length=hop_length)[0]
+    if rms.size < n_frames:
+        rms = np.pad(rms, (0, n_frames - rms.size), mode="edge")
+    rms = rms[:n_frames]
+    ref_rms = float(np.percentile(rms, 95)) if rms.size > 0 else float(np.max(rms))
+    if ref_rms <= _SILENCE_RMS:
+        return []
+
+    frame_times = librosa.frames_to_time(np.arange(n_frames), sr=sample_rate, hop_length=hop_length)
+    frame_beats = tl.seconds_to_beats_array(frame_times)
+    total_beats = tl.samples_to_beats(mono.size)
+    if total_beats <= 0.0:
+        return []
+
+    # Build segmentation boundaries in beats.
+    boundaries_beats: list[float] = []
+    if segment_by == "onset":
+        onset_times = librosa.onset.onset_detect(
+            y=y_harm, sr=sample_rate, hop_length=hop_length, units="time"
+        )
+        pts = sorted(
+            {
+                0.0,
+                *(float(tl.seconds_to_beats(float(t))) for t in onset_times if 0.0 < float(t) < mono.size / float(sample_rate)),
+                float(total_beats),
+            }
+        )
+        boundaries_beats = pts if len(pts) >= 2 else [0.0, float(total_beats)]
+    else:
+        step = max(0.25, float(step_beats))
+        cur = 0.0
+        while cur < total_beats - 1e-6:
+            boundaries_beats.append(cur)
+            cur += step
+        boundaries_beats.append(float(total_beats))
+
+    base_midi = int(np.clip((int(chord_octave) + 1) * 12, 24, 96))
+    thresh = float(np.clip(chroma_threshold, 0.1, 0.95))
+    max_notes = max(1, int(max_chord_notes))
+
+    # Collect per-window chords and merge consecutive windows with identical pitch-class sets.
+    windows: list[tuple[float, float, tuple[int, ...], float]] = []
+    for i in range(len(boundaries_beats) - 1):
+        b0 = boundaries_beats[i]
+        b1 = boundaries_beats[i + 1]
+        if b1 - b0 < 0.05:
+            continue
+        mask = (frame_beats >= b0) & (frame_beats < b1)
+        if not np.any(mask):
+            continue
+        win_rms = float(np.mean(rms[mask]))
+        if win_rms <= max(_SILENCE_RMS, ref_rms * 0.05):
+            continue
+        mean_chroma = np.mean(chroma[:, mask], axis=1)
+        peak_c = float(np.max(mean_chroma))
+        if peak_c <= 1e-9:
+            continue
+        norm_c = mean_chroma / peak_c
+        # Select pitch classes above threshold, ordered by strength then capped at max_chord_notes.
+        active = [pc for pc in range(12) if float(norm_c[pc]) >= thresh]
+        active.sort(key=lambda pc: float(norm_c[pc]), reverse=True)
+        chosen_pcs = tuple(sorted(active[:max_notes]))
+        if not chosen_pcs:
+            continue
+
+        if windows and windows[-1][2] == chosen_pcs and abs(windows[-1][1] - b0) < 1e-4:
+            prev_b0, _, prev_pcs, prev_rms = windows[-1]
+            windows[-1] = (prev_b0, b1, prev_pcs, 0.5 * (prev_rms + win_rms))
+        else:
+            windows.append((b0, b1, chosen_pcs, win_rms))
+
+    notes: list[NoteEvent] = []
+    for b0, b1, pcs, win_rms in windows:
+        vel = _energy_to_velocity(win_rms, ref_rms, min_vel=28, max_vel=127)
+        dur = max(0.05, float(b1 - b0))
+        for pc in pcs:
+            midi_pitch = int(np.clip(base_midi + pc, 0, 127))
+            notes.append(
+                NoteEvent(
+                    pitch=midi_pitch,
+                    start_beat=max(0.0, float(b0)),
+                    duration_beats=dur,
+                    velocity=vel,
+                    channel=int(channel),
+                )
+            )
+
+    notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
+    return notes
+
+
+def audio_to_midi(
+    source: AudioBuffer | str | Path,
+    *,
+    mode: TranscriptionMode = "melody",
+    timeline: Timeline | None = None,
+    bpm: float | None = None,
+    name: str | None = None,
+    fmin: float = 65.41,
+    fmax: float = 2093.0,
+    min_note_beats: float = 0.06,
+    drum_pitches: Mapping[str, int] | None = None,
+    note_duration_beats: float = 0.25,
+    segment_by: Literal["beat", "onset"] = "beat",
+    step_beats: float = 1.0,
+    chroma_threshold: float = 0.5,
+    max_chord_notes: int = 4,
+    chord_octave: int = 4,
+    channel: int | None = None,
+) -> Pattern:
+    """Transcribe an audio buffer or file into a MIDI ``Pattern``.
+
+    Parameters
+    ----------
+    source:
+        An ``AudioBuffer``, path to an audio file (``.wav``, ``.ogg``, ``.flac``),
+        or bundled sample library key.
+    mode:
+        Transcription mode: ``"melody"`` (monophonic ``librosa.pyin``),
+        ``"drums"`` (percussive HPSS + onset + 3-band GM drum classification), or
+        ``"harmony"`` (harmonic HPSS + ``chroma_cqt`` polyphonic chords).
+    timeline:
+        Optional ``Timeline`` used to convert detected timestamps to musical beats.
+    bpm:
+        Optional constant tempo in BPM when ``timeline`` is not provided. If both
+        ``timeline`` and ``bpm`` are omitted, tempo is estimated via
+        ``librosa.beat.beat_track``.
+    name:
+        Optional pattern name. Defaults to the source stem or ``f"transcribed_{mode}"``.
+    """
+    mode_norm = str(mode).strip().lower()
+    if mode_norm not in _VALID_MODES:
+        valid = ", ".join(sorted(_VALID_MODES))
+        raise ValueError(f"Invalid transcription mode {mode!r}; expected one of: {valid}")
+
+    buf, default_label = resolve_audio_source(source)
+    pat_name = name if name is not None else (default_label or f"transcribed_{mode_norm}")
+    mono = to_mono_float32(buf)
+
+    if mono.size == 0 or float(np.sqrt(np.mean(mono.astype(np.float64) ** 2))) <= _SILENCE_RMS:
+        tl_empty = resolve_analysis_timeline(mono, sample_rate=buf.sample_rate, timeline=timeline, bpm=bpm)
+        return Pattern(
+            notes=[],
+            name=pat_name,
+            length_beats=tl_empty.samples_to_beats(buf.num_samples) if buf.num_samples > 0 else 0.0,
+        )
+
+    tl = resolve_analysis_timeline(mono, sample_rate=buf.sample_rate, timeline=timeline, bpm=bpm)
+    length_beats = tl.samples_to_beats(buf.num_samples)
+
+    if mode_norm == "melody":
+        notes = _transcribe_melody(
+            mono,
+            tl,
+            sample_rate=buf.sample_rate,
+            fmin=fmin,
+            fmax=fmax,
+            min_note_beats=min_note_beats,
+            channel=0 if channel is None else int(channel),
+        )
+    elif mode_norm == "drums":
+        notes = _transcribe_drums(
+            mono,
+            tl,
+            sample_rate=buf.sample_rate,
+            drum_pitches=drum_pitches,
+            note_duration_beats=note_duration_beats,
+            channel=9 if channel is None else int(channel),
+        )
+    else:
+        notes = _transcribe_harmony(
+            mono,
+            tl,
+            sample_rate=buf.sample_rate,
+            segment_by=segment_by,
+            step_beats=step_beats,
+            chroma_threshold=chroma_threshold,
+            max_chord_notes=max_chord_notes,
+            chord_octave=chord_octave,
+            channel=0 if channel is None else int(channel),
+        )
+
+    return Pattern(notes=notes, name=pat_name, length_beats=max(length_beats, max((n.start_beat + n.duration_beats for n in notes), default=0.0)))
