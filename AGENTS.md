@@ -9,7 +9,7 @@ Read `GLOSSARY.md`, `SPEC.md`, and `reference/README.md` before designing or mod
    - `pedalboard` and `dawdreamer` use `(2, N)` natively.
    - `soundfile`, `pyloudnorm`, and `soxr` require `(N, 2)` — always transpose via `buf.to_frames_channels()` / `AudioBuffer.from_frames_channels(...)` at module boundaries.
 3. **LLVM Import Order (Linux Crash Prevention):** Always `import dawdreamer` **before** `numba` or `librosa` (which imports `numba`/`llvmlite`) to avoid LLVM symbol-clash `SIGSEGV`. `vibewhl/__init__.py` enforces this at package import time; keep it first.
-4. **Mastering Limiter Rule:** Never use `pedalboard.Limiter` as a mastering ceiling (it applies automatic makeup gain and hard-clips at 0 dBFS). Use `pedalboard.BrickwallLimiter(ceiling_db=..., true_peak=True)` plus `soxr` 4× oversampled ITU-R BS.1770 true-peak verification and a 2-pass/iterative gain loop for `±0.2 LUFS`.
+4. **Mastering Limiter Rule:** Never use `pedalboard.Limiter` as a mastering ceiling (it applies automatic makeup gain and hard-clips at 0 dBFS). Use `pedalboard.BrickwallLimiter(ceiling_db=..., true_peak=True)` plus `soxr` 8× `VHQ` oversampled ITU-R BS.1770 true-peak verification and a 2-pass/iterative gain loop for `±0.15 LU`.
 5. **SF2 Rendering:** `meltysynth` is NOT on PyPI; use the vendored MIT `sinshu/py-meltysynth` module and pass `array("f", bytes(4 * n))` (never raw `np.ndarray` to `render()`) wrapped zero-copy with `np.frombuffer`.
 6. **Faust DSP Rules:**
    - Polyphonic Faust DSPs MUST declare `effect = _, _;` plus `freq`, `gain`, `gate`.
@@ -36,6 +36,6 @@ Read `GLOSSARY.md`, `SPEC.md`, and `reference/README.md` before designing or mod
 | Scope | Command | Expected |
 | :--- | :--- | :--- |
 | Lint & format check | `uv run ruff check src tests` | Exit 0 |
-| Milestone 1 (Core & FX) | `uv run pytest tests/test_core_fx.py` | Pass (`±0.2 LUFS`, `<= -1.0 dBTP`, sidechain ducking) |
+| Milestone 1 (Core & FX) | `uv run pytest tests/test_core_fx.py` | Pass (`±0.15 LU`, `<= -1.0 dBTP` at 8× `VHQ`, sidechain ducking) |
 | Milestone 2 (Instruments & SFX) | `uv run pytest tests/test_instruments.py` | Pass (SF2 + 5 Faust synths + 8 SFX + 8-bar mix) |
 | Full suite | `uv run pytest` | All tests pass |

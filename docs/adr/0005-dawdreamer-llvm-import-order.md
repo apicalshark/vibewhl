@@ -1,5 +1,8 @@
 # Import dawdreamer Before numba and librosa to Prevent Linux LLVM SIGSEGV
 
+## Status
+Accepted
+
 `vibewhl/__init__.py` eagerly imports `dawdreamer` before any submodule that imports `librosa` or `numba`.
 
 ## Considered Options

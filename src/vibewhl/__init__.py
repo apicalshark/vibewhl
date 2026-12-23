@@ -17,7 +17,7 @@ logging.getLogger("vibewhl").addHandler(logging.NullHandler())
 try:
     __version__: str = _pkg_version("vibewhl")
 except PackageNotFoundError:  # pragma: no cover - editable/uninstalled fallback
-    __version__ = "0.1.0"
+    __version__ = "0.3.1"
 
 if TYPE_CHECKING:
     from vibewhl.core.automation import AutomationLane

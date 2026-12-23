@@ -6939,7 +6939,7 @@ class Session:
                                 mix_mastered.data[:, tail_start:] = 0.0
                 else:
                     post_peak = measure_true_peak_dbtp(
-                        mix_mastered, oversample=4, quality="VHQ"
+                        mix_mastered, oversample=8, quality="VHQ"
                     )
                     if post_peak > ceiling_dbtp:
                         attenuation = 10.0 ** (

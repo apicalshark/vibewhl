@@ -1,5 +1,8 @@
 # Vendor MIT py-meltysynth Instead of Requiring a PyPI SF2 Package
 
+## Status
+Superseded by [ADR 0010](0010-dual-backend-soundfont-fluidsynth-and-meltysynth.md)
+
 `vibewhl` vendors `sinshu/py-meltysynth` (single-file MIT pure Python) under `src/vibewhl/instruments/_vendor/meltysynth.py` behind a `SoundFontRenderer` protocol, using `array("f")` buffers wrapped zero-copy with `np.frombuffer` to avoid NumPy scalar boxing overhead.
 
 ## Considered Options
