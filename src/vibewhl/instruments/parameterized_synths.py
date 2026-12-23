@@ -334,6 +334,19 @@ class _ParameterizedFaustSynth(Synth):
                 defaults[key] = float(val)
         return defaults
 
+    @staticmethod
+    def _serialize_mod_routes(routes: Sequence[SynthModRoute]) -> list[dict[str, Any]]:
+        return [
+            {
+                "index": idx,
+                "source": str(route.source),
+                "target": str(route.target),
+                "amount": float(route.amount),
+                "via": str(route.via) if route.via is not None else None,
+            }
+            for idx, route in enumerate(routes)
+        ]
+
 
 # ===========================================================================
 # 1. SubtractiveSynth
@@ -831,6 +844,34 @@ class SubtractiveSynth(_ParameterizedFaustSynth):
             num_voices=num_voices,
             oversample=oversample,
         )
+
+    def inspect(self) -> dict[str, Any]:
+        """Return read-only structural topology and modulation routes without compiling Faust."""
+        (
+            _kind,
+            osc1_wf,
+            osc2_wf,
+            sub_wf,
+            sub_oct,
+            noise_type,
+            unison_voices,
+            filter_mode,
+            lfo1_wf,
+            lfo2_wf,
+            _route_topology,
+        ) = self.topology_key
+        return {
+            "osc1_waveform": str(osc1_wf),
+            "osc2_waveform": str(osc2_wf),
+            "sub_waveform": str(sub_wf),
+            "sub_octave": int(sub_oct),
+            "noise_type": str(noise_type),
+            "unison_voices": int(unison_voices),
+            "filter_mode": str(filter_mode),
+            "lfo1_waveform": str(lfo1_wf),
+            "lfo2_waveform": str(lfo2_wf),
+            "mod_routes": self._serialize_mod_routes(self.mod_routes),
+        }
 
     @classmethod
     def default_parameter_specs(cls, preset: str | None = None) -> dict[str, ParameterSpec]:
@@ -1389,6 +1430,32 @@ class FMSynth(_ParameterizedFaustSynth):
             oversample=oversample,
         )
 
+    def inspect(self) -> dict[str, Any]:
+        """Return read-only FM algorithm, operator topology, and modulation routes."""
+        (_kind, _algo, lfo1_wf, lfo2_wf, _route_topology) = self.topology_key
+        return {
+            "algorithm": int(self.algorithm),
+            "algorithm_name": str(self.algorithm_name),
+            "lfo1_waveform": str(lfo1_wf),
+            "lfo2_waveform": str(lfo2_wf),
+            "operators": [
+                {
+                    "index": idx,
+                    "ratio": float(op.ratio),
+                    "detune_cents": float(op.detune_cents),
+                    "level": float(op.level),
+                    "velocity_sens": float(op.velocity_sens),
+                    "attack": float(op.attack),
+                    "decay": float(op.decay),
+                    "sustain": float(op.sustain),
+                    "release": float(op.release),
+                    "feedback": float(op.feedback),
+                }
+                for idx, op in enumerate(self.operators, start=1)
+            ],
+            "mod_routes": self._serialize_mod_routes(self.mod_routes),
+        }
+
     @classmethod
     def default_parameter_specs(cls, preset: str | None = None) -> dict[str, ParameterSpec]:
         """Return static parameter specs for ``FMSynth`` without Faust JIT compilation."""
@@ -1743,6 +1810,14 @@ class DrawbarOrgan(_ParameterizedFaustSynth):
             num_voices=num_voices,
             oversample=oversample,
         )
+
+    def inspect(self) -> dict[str, Any]:
+        """Return read-only tonewheel drawbars, percussion harmonic, and vibrato mode."""
+        return {
+            "drawbars": [float(x) for x in self.drawbars],
+            "percussion_harmonic": int(self.percussion_harmonic),
+            "vibrato_mode": str(self.vibrato_mode),
+        }
 
     @classmethod
     def default_parameter_specs(cls, preset: str | None = None) -> dict[str, ParameterSpec]:

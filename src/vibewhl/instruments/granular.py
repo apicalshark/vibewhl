@@ -189,6 +189,31 @@ def _make_grain_window(length: int, window_type: WindowType) -> np.ndarray:
     return win.astype(np.float32)
 
 
+def _eval_automation_curve(
+    src: Any,
+    tl: Timeline,
+    total_samples: int,
+    target: str,
+) -> np.ndarray | None:
+    """Evaluate a modulator / AutomationLane / ndarray into a `(total_samples,)` float32 curve."""
+    if src is None:
+        return None
+    if isinstance(src, np.ndarray):
+        arr = np.asarray(src, dtype=np.float32).reshape(-1)
+    elif isinstance(src, (int, float)):
+        return np.full(total_samples, float(src), dtype=np.float32)
+    else:
+        from vibewhl.core.modulation import evaluate_modulator
+
+        arr = np.asarray(
+            evaluate_modulator(src, tl, total_samples, target=target),
+            dtype=np.float32,
+        ).reshape(-1)
+    if arr.size == 0:
+        return np.zeros(total_samples, dtype=np.float32)
+    if arr.size < total_samples:
+        arr = np.pad(arr, (0, total_samples - arr.size), mode="edge")
+    return arr[:total_samples]
 class GranularSynth(ExpressiveInstrumentMixin):
     """Playable polyphonic granular synthesizer driven by any AudioBuffer or sample source."""
 
@@ -258,20 +283,80 @@ class GranularSynth(ExpressiveInstrumentMixin):
         }
 
     def parameter_specs(self) -> dict[str, ParameterSpec]:
+        """Return automatable parameter specifications matching render() param_automation hooks."""
         return {
             "gain": ParameterSpec("gain", 1.0, min_value=0.0, max_value=None),
-            "position": ParameterSpec("position", self.position, min_value=0.0, max_value=1.0),
-            "grain_ms": ParameterSpec("grain_ms", self.grain_ms, min_value=2.0, max_value=None, unit="ms"),
-            "density": ParameterSpec("density", self.density, min_value=0.5, max_value=None, unit="Hz"),
-            "spray": ParameterSpec("spray", self.spray, min_value=0.0, max_value=1.0),
-            "stereo_spread": ParameterSpec("stereo_spread", self.stereo_spread, min_value=0.0, max_value=1.0),
+            "position": ParameterSpec(
+                "position",
+                float(self.position),
+                min_value=0.0,
+                max_value=1.0,
+                description="Normalized source scan position",
+            ),
+            "grain_ms": ParameterSpec(
+                "grain_ms",
+                float(self.grain_ms),
+                min_value=2.0,
+                max_value=None,
+                unit="ms",
+                description="Grain duration in milliseconds",
+            ),
+            "density": ParameterSpec(
+                "density",
+                float(self.density),
+                min_value=0.5,
+                max_value=None,
+                unit="grains/s",
+                description="Grain trigger rate per second",
+            ),
+            "spray": ParameterSpec(
+                "spray",
+                float(self.spray),
+                min_value=0.0,
+                max_value=1.0,
+                description="Random grain position scatter",
+            ),
+            "stereo_spread": ParameterSpec(
+                "stereo_spread",
+                float(self.stereo_spread),
+                min_value=0.0,
+                max_value=1.0,
+                description="Per-grain stereo pan spread",
+            ),
             "cutoff_hz": ParameterSpec(
                 "cutoff_hz",
-                self.cutoff_hz if self.cutoff_hz is not None else SAMPLE_RATE * 0.45,
+                float(self.cutoff_hz) if self.cutoff_hz is not None else float(SAMPLE_RATE * 0.45),
                 min_value=25.0,
-                max_value=SAMPLE_RATE * 0.45,
+                max_value=float(SAMPLE_RATE * 0.45),
                 unit="Hz",
+                description="Multi-mode filter cutoff frequency",
             ),
+        }
+
+    def parameter_defaults(self) -> dict[str, float]:
+        """Return effective numeric defaults for automatable GranularSynth parameters."""
+        return {name: float(spec.default) for name, spec in self.parameter_specs().items()}
+
+    def inspect(self) -> dict[str, Any]:
+        """Return read-only structural metadata for GranularSynth."""
+        return {
+            "root_note": int(self.root_note),
+            "grain_ms": float(self.grain_ms),
+            "density": float(self.density),
+            "position": float(self.position),
+            "scan_rate": float(self.scan_rate),
+            "spray": float(self.spray),
+            "pitch_jitter": float(self.pitch_jitter),
+            "window": str(self.window),
+            "stereo_spread": float(self.stereo_spread),
+            "filter_type": str(self.filter_type),
+            "cutoff_hz": float(self.cutoff_hz) if self.cutoff_hz is not None else None,
+            "resonance_db": float(self.resonance_db),
+            "attack_s": float(self.attack_s),
+            "decay_s": float(self.decay_s),
+            "sustain": float(self.sustain),
+            "release_s": float(self.release_s),
+            "seed": int(self.seed),
         }
 
     def to_preset(self, name: str | None = None, *, tags: list[str] | None = None) -> Preset:

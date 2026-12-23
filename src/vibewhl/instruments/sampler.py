@@ -1066,19 +1066,74 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
         }
 
     def parameter_specs(self) -> dict[str, ParameterSpec]:
+        """Return automatable parameter specifications matching render() param_automation hooks."""
         return {
             "gain": ParameterSpec("gain", 1.0, min_value=0.0, max_value=None),
             "cutoff_hz": ParameterSpec(
                 "cutoff_hz",
-                self.cutoff_hz if self.cutoff_hz is not None else SAMPLE_RATE * 0.45,
+                float(self.cutoff_hz) if self.cutoff_hz is not None else float(SAMPLE_RATE * 0.45),
                 min_value=25.0,
-                max_value=SAMPLE_RATE * 0.45,
+                max_value=float(SAMPLE_RATE * 0.45),
                 unit="Hz",
             ),
             "attack_s": ParameterSpec("attack_s", self.attack_s, min_value=0.001, max_value=None, unit="s"),
             "decay_s": ParameterSpec("decay_s", self.decay_s, min_value=0.0, max_value=None, unit="s"),
             "sustain": ParameterSpec("sustain", self.sustain, min_value=0.0, max_value=1.0),
             "release_s": ParameterSpec("release_s", self.release_s, min_value=0.005, max_value=None, unit="s"),
+        }
+
+    def parameter_defaults(self) -> dict[str, float]:
+        """Return effective numeric defaults for automatable MultiZoneSampler parameters."""
+        return {name: float(spec.default) for name, spec in self.parameter_specs().items()}
+
+    def inspect(self) -> dict[str, Any]:
+        """Return read-only zone definitions and filter/envelope metadata."""
+        zones_info: list[dict[str, Any]] = []
+        for idx, z in enumerate(self.zones):
+            zones_info.append(
+                {
+                    "index": idx,
+                    "source": str(z.source)
+                    if isinstance(z.source, (str, Path))
+                    else type(z.source).__name__,
+                    "lokey": int(z.lokey),
+                    "hikey": int(z.hikey),
+                    "root_note": int(z.root_note),
+                    "lovel": int(z.lovel),
+                    "hivel": int(z.hivel),
+                    "rr_group": int(z.rr_group) if z.rr_group is not None else None,
+                    "loop": bool(z.loop),
+                    "loop_start": int(z.loop_start) if z.loop_start is not None else None,
+                    "loop_end": int(z.loop_end) if z.loop_end is not None else None,
+                    "loop_crossfade_ms": float(z.loop_crossfade_ms),
+                    "one_shot": bool(z.one_shot),
+                    "start_frac": float(z.start_frac),
+                    "end_frac": float(z.end_frac),
+                    "reverse": bool(z.reverse),
+                    "gain_db": float(z.gain_db),
+                    "pan": float(z.pan),
+                    "tune_cents": float(z.tune_cents),
+                    "attack_s": float(z.attack_s) if z.attack_s is not None else None,
+                    "decay_s": float(z.decay_s) if z.decay_s is not None else None,
+                    "sustain": float(z.sustain) if z.sustain is not None else None,
+                    "release_s": float(z.release_s) if z.release_s is not None else None,
+                }
+            )
+        return {
+            "num_zones": len(self.zones),
+            "zones": zones_info,
+            "filter_type": str(self.filter_type),
+            "cutoff_hz": float(self.cutoff_hz) if self.cutoff_hz is not None else None,
+            "resonance_db": float(self.resonance_db),
+            "flt_env_amount": float(self.flt_env_amount),
+            "flt_attack_s": float(self.flt_attack_s),
+            "flt_decay_s": float(self.flt_decay_s),
+            "flt_sustain": float(self.flt_sustain),
+            "flt_release_s": float(self.flt_release_s),
+            "attack_s": float(self.attack_s),
+            "decay_s": float(self.decay_s),
+            "sustain": float(self.sustain),
+            "release_s": float(self.release_s),
         }
 
     def to_preset(self, name: str | None = None, *, tags: list[str] | None = None) -> Preset:
