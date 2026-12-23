@@ -20,7 +20,13 @@ from vibewhl.fx.chain import (
 from vibewhl.fx.master import MasterLook
 from vibewhl.instruments.drum_kit import DrumKit
 from vibewhl.instruments.faust_synths import Synth
-from vibewhl.instruments.sampler import BeatSlicer, SampleInstrument
+from vibewhl.instruments.granular import GranularSynth
+from vibewhl.instruments.parameterized_synths import (
+    DrawbarOrgan,
+    FMSynth,
+    SubtractiveSynth,
+)
+from vibewhl.instruments.sampler import BeatSlicer, MultiZoneSampler, SampleInstrument
 from vibewhl.instruments.sfz import SFZInstrument
 from vibewhl.instruments.soundfont import SoundFont
 from vibewhl.instruments.wavetable import WavetableSynth
@@ -37,6 +43,11 @@ PresetKind = Literal[
     "soundfont",
     "pattern",
     "beat_slicer",
+    "granular",
+    "multi_zone_sampler",
+    "subtractive_synth",
+    "fm_synth",
+    "drawbar_organ",
 ]
 
 
@@ -346,8 +357,21 @@ def build_instrument_from_preset(
     preset: Preset,
     *,
     allow_custom_dsp: bool = False,
-) -> Synth | DrumKit | SampleInstrument | BeatSlicer | WavetableSynth | SFZInstrument | SoundFont:
-    """Instantiate a vibewhl instrument from a `Preset` (lossless for all 7 playable engines)."""
+) -> (
+    Synth
+    | DrumKit
+    | SampleInstrument
+    | BeatSlicer
+    | WavetableSynth
+    | SFZInstrument
+    | SoundFont
+    | GranularSynth
+    | MultiZoneSampler
+    | SubtractiveSynth
+    | FMSynth
+    | DrawbarOrgan
+):
+    """Instantiate a vibewhl instrument from a `Preset` (lossless for all 12 playable engines)."""
     if preset.kind == "synth":
         return Synth.from_preset(preset, allow_custom_dsp=allow_custom_dsp)
     if preset.kind == "drum_kit":
@@ -362,6 +386,16 @@ def build_instrument_from_preset(
         return SFZInstrument.from_preset(preset)
     if preset.kind == "soundfont":
         return SoundFont.from_preset(preset)
+    if preset.kind == "granular":
+        return GranularSynth.from_preset(preset)
+    if preset.kind == "multi_zone_sampler":
+        return MultiZoneSampler.from_preset(preset)
+    if preset.kind == "subtractive_synth":
+        return SubtractiveSynth.from_preset(preset)
+    if preset.kind == "fm_synth":
+        return FMSynth.from_preset(preset)
+    if preset.kind == "drawbar_organ":
+        return DrawbarOrgan.from_preset(preset)
     raise ValueError(
         f"Preset kind '{preset.kind}' does not define an instrument; "
         "use pattern_from_preset() for kind='pattern'."
@@ -369,7 +403,20 @@ def build_instrument_from_preset(
 
 
 def preset_from_instrument(
-    instrument: Synth | DrumKit | SampleInstrument | BeatSlicer | WavetableSynth | SFZInstrument | SoundFont,
+    instrument: (
+        Synth
+        | DrumKit
+        | SampleInstrument
+        | BeatSlicer
+        | WavetableSynth
+        | SFZInstrument
+        | SoundFont
+        | GranularSynth
+        | MultiZoneSampler
+        | SubtractiveSynth
+        | FMSynth
+        | DrawbarOrgan
+    ),
     name: str | None = None,
     *,
     tags: list[str] | None = None,

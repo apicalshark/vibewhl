@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 from scipy.signal.windows import gaussian, tukey
@@ -20,6 +20,7 @@ from scipy.signal.windows import gaussian, tukey
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
+from vibewhl.instruments.protocol import ExpressiveInstrumentMixin, ParameterSpec
 from vibewhl.instruments.sampler import (
     _adsr_envelope,
     _resolve_audio_source,
@@ -31,6 +32,9 @@ from vibewhl.instruments.sfz import (
     _build_cc_curve,
     _build_pitch_bend_curve,
 )
+
+if TYPE_CHECKING:
+    from vibewhl.core.presets import Preset
 
 WindowType = Literal["hann", "tukey", "gaussian"]
 
@@ -85,7 +89,7 @@ def _eval_automation_curve(
     return arr[:total_samples]
 
 
-class GranularSynth:
+class GranularSynth(ExpressiveInstrumentMixin):
     """Playable polyphonic granular synthesizer driven by any AudioBuffer or sample source."""
 
     def __init__(
@@ -115,6 +119,7 @@ class GranularSynth:
             raise ValueError(
                 f"Unsupported granular window '{window}'. Expected 'hann', 'tukey', or 'gaussian'."
             )
+        self.source: str | None = str(source) if isinstance(source, (str, Path)) else None
         self.buffer: AudioBuffer = _resolve_audio_source(source)
         self.root_note: int = int(root_note)
         self.grain_ms: float = max(2.0, float(grain_ms))
@@ -133,6 +138,94 @@ class GranularSynth:
         self.sustain: float = float(np.clip(sustain, 0.0, 1.0))
         self.release_s: float = max(0.005, float(release_s))
         self.seed: int = int(seed)
+
+    @classmethod
+    def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
+        return {
+            "position": ParameterSpec("position", 0.0, min_value=0.0, max_value=1.0),
+            "grain_ms": ParameterSpec("grain_ms", 65.0, min_value=2.0, max_value=None, unit="ms"),
+            "density": ParameterSpec("density", 18.0, min_value=0.5, max_value=None, unit="grains/s"),
+            "spray": ParameterSpec("spray", 0.0, min_value=0.0, max_value=1.0),
+            "stereo_spread": ParameterSpec("stereo_spread", 0.0, min_value=0.0, max_value=1.0),
+            "cutoff_hz": ParameterSpec(
+                "cutoff_hz", SAMPLE_RATE * 0.45, min_value=25.0, max_value=SAMPLE_RATE * 0.45, unit="Hz"
+            ),
+            "resonance_db": ParameterSpec("resonance_db", 0.0, min_value=0.0, max_value=None, unit="dB"),
+            "attack_s": ParameterSpec("attack_s", 0.02, min_value=0.001, max_value=None, unit="s"),
+            "decay_s": ParameterSpec("decay_s", 0.15, min_value=0.0, max_value=None, unit="s"),
+            "sustain": ParameterSpec("sustain", 0.85, min_value=0.0, max_value=1.0),
+            "release_s": ParameterSpec("release_s", 0.25, min_value=0.005, max_value=None, unit="s"),
+        }
+
+    def parameter_specs(self) -> dict[str, ParameterSpec]:
+        return {
+            "position": ParameterSpec("position", self.position, min_value=0.0, max_value=1.0),
+            "grain_ms": ParameterSpec("grain_ms", self.grain_ms, min_value=2.0, max_value=None, unit="ms"),
+            "density": ParameterSpec("density", self.density, min_value=0.5, max_value=None, unit="grains/s"),
+            "spray": ParameterSpec("spray", self.spray, min_value=0.0, max_value=1.0),
+            "stereo_spread": ParameterSpec("stereo_spread", self.stereo_spread, min_value=0.0, max_value=1.0),
+            "cutoff_hz": ParameterSpec(
+                "cutoff_hz",
+                self.cutoff_hz if self.cutoff_hz is not None else SAMPLE_RATE * 0.45,
+                min_value=25.0,
+                max_value=SAMPLE_RATE * 0.45,
+                unit="Hz",
+            ),
+            "resonance_db": ParameterSpec("resonance_db", self.resonance_db, min_value=0.0, max_value=None, unit="dB"),
+            "attack_s": ParameterSpec("attack_s", self.attack_s, min_value=0.001, max_value=None, unit="s"),
+            "decay_s": ParameterSpec("decay_s", self.decay_s, min_value=0.0, max_value=None, unit="s"),
+            "sustain": ParameterSpec("sustain", self.sustain, min_value=0.0, max_value=1.0),
+            "release_s": ParameterSpec("release_s", self.release_s, min_value=0.005, max_value=None, unit="s"),
+        }
+
+    def to_preset(self, name: str | None = None, *, tags: list[str] | None = None) -> Preset:
+        """Serialize this GranularSynth configuration to a lossless ``Preset``."""
+        from vibewhl.core.presets import Preset
+
+        if self.source is None:
+            raise ValueError(
+                "Cannot serialize GranularSynth constructed from an in-memory AudioBuffer without a source path/ID."
+            )
+        params: dict[str, Any] = {
+            "root_note": int(self.root_note),
+            "grain_ms": float(self.grain_ms),
+            "density": float(self.density),
+            "position": float(self.position),
+            "scan_rate": float(self.scan_rate),
+            "spray": float(self.spray),
+            "pitch_jitter": float(self.pitch_jitter),
+            "window": str(self.window),
+            "stereo_spread": float(self.stereo_spread),
+            "filter_type": str(self.filter_type),
+            "cutoff_hz": float(self.cutoff_hz) if self.cutoff_hz is not None else None,
+            "resonance_db": float(self.resonance_db),
+            "attack_s": float(self.attack_s),
+            "decay_s": float(self.decay_s),
+            "sustain": float(self.sustain),
+            "release_s": float(self.release_s),
+            "seed": int(self.seed),
+        }
+        return Preset(
+            name=name or Path(self.source).stem,
+            kind="granular",
+            tags=list(tags or []),
+            instrument=self.source,
+            params=params,
+        )
+
+    @classmethod
+    def from_preset(cls, preset: Preset) -> GranularSynth:
+        """Reconstruct a ``GranularSynth`` from a ``Preset`` preserving all settings."""
+        if preset.kind != "granular":
+            raise ValueError(
+                f"GranularSynth.from_preset() expected kind='granular', got '{preset.kind}'."
+            )
+        raw = dict(preset.params)
+        source = preset.instrument or raw.pop("source", None)
+        if not source:
+            raise ValueError(f"Granular preset '{preset.name}' requires `instrument` sample ID/path.")
+        raw.pop("source", None)
+        return cls(str(source), **raw)
 
     def _render_voice(
         self,
