@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
+import io
 import json
 import os
 import platform
@@ -932,9 +934,16 @@ def render(
     if added_sys_path:
         sys.path.insert(0, script_dir)
 
+    script_stdout_buf = io.StringIO() if use_json else None
     Session.render = _hooked_render  # type: ignore[method-assign]
     try:
-        ns = runpy.run_path(str(script_resolved), run_name="__main__")
+        stdout_ctx = (
+            contextlib.redirect_stdout(script_stdout_buf)
+            if script_stdout_buf is not None
+            else contextlib.nullcontext()
+        )
+        with stdout_ctx:
+            ns = runpy.run_path(str(script_resolved), run_name="__main__")
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else 1
         if code != 0:
@@ -944,6 +953,8 @@ def render(
         Session.render = original_render  # type: ignore[method-assign]
         if added_sys_path and script_dir in sys.path:
             sys.path.remove(script_dir)
+
+    captured_stdout = script_stdout_buf.getvalue() if script_stdout_buf is not None else ""
 
     if not captured_bundles and isinstance(ns, dict):
         session_obj = next((v for v in ns.values() if isinstance(v, Session)), None)
@@ -971,35 +982,37 @@ def render(
                 else:
                     buf_obj.save_wav(out_path)
                 if use_json:
-                    _emit_json(
-                        {
-                            "script": str(script),
-                            "path": str(out_path),
-                            "duration_seconds": buf_obj.duration_seconds,
-                            "sample_rate": buf_obj.sample_rate,
-                        }
-                    )
+                    payload: dict[str, Any] = {
+                        "script": str(script),
+                        "path": str(out_path),
+                        "duration_seconds": buf_obj.duration_seconds,
+                        "sample_rate": buf_obj.sample_rate,
+                    }
+                    if captured_stdout:
+                        payload["script_stdout"] = captured_stdout
+                    _emit_json(payload)
                 else:
                     typer.echo(f"Rendered: {out_path} ({buf_obj.duration_seconds:.2f}s)")
                 return
 
     if use_json:
-        _emit_json(
-            {
-                "script": str(script),
-                "bundles": [
-                    {
-                        "mix_path": str(bundle.mix_path),
-                        "mix_m4a_path": str(bundle.mix_m4a_path) if bundle.mix_m4a_path else None,
-                        "duration_seconds": bundle.mix.duration_seconds,
-                        "sample_rate": bundle.mix.sample_rate,
-                        "stems_dir": str(bundle.stems_dir) if bundle.stems_dir else None,
-                        "stem_count": len(bundle.stems),
-                    }
-                    for bundle in captured_bundles
-                ],
-            }
-        )
+        payload = {
+            "script": str(script),
+            "bundles": [
+                {
+                    "mix_path": str(bundle.mix_path),
+                    "mix_m4a_path": str(bundle.mix_m4a_path) if bundle.mix_m4a_path else None,
+                    "duration_seconds": bundle.mix.duration_seconds,
+                    "sample_rate": bundle.mix.sample_rate,
+                    "stems_dir": str(bundle.stems_dir) if bundle.stems_dir else None,
+                    "stem_count": len(bundle.stems),
+                }
+                for bundle in captured_bundles
+            ],
+        }
+        if captured_stdout:
+            payload["script_stdout"] = captured_stdout
+        _emit_json(payload)
         return
 
     if not captured_bundles:

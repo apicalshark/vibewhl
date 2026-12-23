@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -330,3 +331,89 @@ def test_analyze_text_and_json_backward_compat(tmp_path: Path) -> None:
     res_missing = runner.invoke(cli.app, ["analyze", str(tmp_path / "missing.wav"), "--json"])
     assert res_missing.exit_code == 3
     assert "file not found" in res_missing.output.lower()
+
+
+@pytest.mark.parametrize("template", ["house", "ambient", "sfx"])
+def test_init_and_render_templates_json_and_zero_warnings(
+    tmp_path: Path, template: str
+) -> None:
+    proj_dir = tmp_path / template
+    init_res = runner.invoke(cli.app, ["init", str(proj_dir), "--template", template])
+    assert init_res.exit_code == 0, init_res.output
+    script = proj_dir / "song.py"
+    assert script.is_file()
+
+    # JSON mode: stdout is strictly valid JSON, script prints are captured in script_stdout,
+    # and no DeprecationWarning or clipping UserWarning is emitted.
+    with warnings.catch_warnings(record=True) as caught_json:
+        warnings.simplefilter("always")
+        res_json = runner.invoke(cli.app, ["render", str(script), "--json"])
+    assert res_json.exit_code == 0, res_json.output
+    data = json.loads(res_json.stdout)
+    assert data["script"] == str(script)
+    assert len(data["bundles"]) == 1
+    assert "Mastered mix:" in data.get("script_stdout", "")
+    assert "DeprecationWarning" not in res_json.stderr
+    assert "exceeds 0 dBFS" not in res_json.stderr
+    dep_warns = [w for w in caught_json if issubclass(w.category, DeprecationWarning)]
+    clip_warns = [
+        w
+        for w in caught_json
+        if issubclass(w.category, UserWarning) and "exceeds 0 dBFS" in str(w.message)
+    ]
+    assert dep_warns == [], f"Unexpected DeprecationWarnings for {template}: {dep_warns}"
+    assert clip_warns == [], f"Unexpected clipping warnings for {template}: {clip_warns}"
+
+    # Text mode: script print() output still appears on stdout, with zero warnings.
+    with warnings.catch_warnings(record=True) as caught_text:
+        warnings.simplefilter("always")
+        res_text = runner.invoke(cli.app, ["render", str(script)])
+    assert res_text.exit_code == 0, res_text.output
+    assert "Mastered mix:" in res_text.stdout
+    assert "DeprecationWarning" not in res_text.stderr
+    assert "exceeds 0 dBFS" not in res_text.stderr
+    dep_warns_text = [w for w in caught_text if issubclass(w.category, DeprecationWarning)]
+    clip_warns_text = [
+        w
+        for w in caught_text
+        if issubclass(w.category, UserWarning) and "exceeds 0 dBFS" in str(w.message)
+    ]
+    assert dep_warns_text == [], f"Unexpected DeprecationWarnings for {template}: {dep_warns_text}"
+    assert clip_warns_text == [], f"Unexpected clipping warnings for {template}: {clip_warns_text}"
+
+
+def test_render_json_isolates_arbitrary_stdout_and_preserves_nonzero_exit(tmp_path: Path) -> None:
+    noisy_script = tmp_path / "noisy.py"
+    noisy_script.write_text(
+        "from vibewhl import AudioBuffer\n"
+        "print('hello from user script')\n"
+        "print('second line of stdout')\n"
+        "buf = AudioBuffer.silence(4800)\n",
+        encoding="utf-8",
+    )
+    out_wav = tmp_path / "noisy.wav"
+    res = runner.invoke(cli.app, ["render", str(noisy_script), "-o", str(out_wav), "--json"])
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.stdout)
+    assert data["script"] == str(noisy_script)
+    assert data["path"] == str(out_wav)
+    assert out_wav.is_file()
+    assert "hello from user script\nsecond line of stdout\n" == data["script_stdout"]
+
+    failing_script = tmp_path / "failing.py"
+    failing_script.write_text(
+        "import sys\n"
+        "print('stdout before failure')\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    res_fail = runner.invoke(cli.app, ["render", str(failing_script), "--json"])
+    assert res_fail.exit_code != 0
+    err_payload = json.loads(res_fail.stdout)
+    assert err_payload["error_code"] == "RUNTIME_ERROR"
+    assert "status 2" in err_payload["message"]
+
+    # Confirm sys.stdout was restored cleanly after the failing script.
+    res_after = runner.invoke(cli.app, ["genres", "--json"])
+    assert res_after.exit_code == 0, res_after.output
+    assert "orchestral" in json.loads(res_after.stdout)

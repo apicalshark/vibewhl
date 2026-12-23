@@ -44,18 +44,14 @@ from vibewhl import (
     StudioBundle,
     Synth,
     Timeline,
-    ensure_soundfont,
-    load_sample,
     note_to_midi,
-    pitch_up_sweep,
-    stutter_glitch,
-    sustain_pedal_events,
-    synth_hardcore_kick,
-    trance_gate,
     voice_lead,
-    white_noise_downlifter,
-    white_noise_riser,
 )
+from vibewhl.assets import ensure_soundfont
+from vibewhl.core.timeline import sustain_pedal_events
+from vibewhl.foley import pitch_up_sweep, white_noise_downlifter, white_noise_riser
+from vibewhl.genres import stutter_glitch, synth_hardcore_kick, trance_gate
+from vibewhl.instruments.sample_library import load_sample
 
 # ---------------------------------------------------------------------------
 # Global Musical Constants
@@ -1141,18 +1137,18 @@ def main() -> None:
     session.add_aux(
         "plate",
         fx=FXChain().convolution_reverb("studio_plate", wet=1.0, dry=0.0, hp_hz=350.0, lp_hz=7200.0),
-        gain_db=-1.0,
+        fader_db=-1.0,
     )
     session.add_aux(
         "hall",
         fx=FXChain().convolution_reverb("concert_hall", wet=1.0, dry=0.0, hp_hz=260.0, lp_hz=5800.0),
-        gain_db=-1.5,
+        fader_db=-1.5,
     )
 
     # Submix Buses
-    session.add_bus("kick_bus", fx=FXChain().mono_below(120.0), gain_db=0.5)
-    session.add_bus("drums_bus", fx=FXChain().compressor(threshold_db=-14.0, ratio=3.0, attack_ms=6.0, release_ms=65.0), gain_db=-0.5)
-    session.add_bus("bass_bus", fx=FXChain().mono_below(120.0).compressor(threshold_db=-16.0, ratio=3.5, attack_ms=8.0, release_ms=70.0), gain_db=-0.5)
+    session.add_bus("kick_bus", fx=FXChain().mono_below(120.0), fader_db=0.5)
+    session.add_bus("drums_bus", fx=FXChain().compressor(threshold_db=-14.0, ratio=3.0, attack_ms=6.0, release_ms=65.0), fader_db=-0.5)
+    session.add_bus("bass_bus", fx=FXChain().mono_below(120.0).compressor(threshold_db=-16.0, ratio=3.5, attack_ms=8.0, release_ms=70.0), fader_db=-0.5)
 
     # Orchestral Bus: Intro LPF sweep (400Hz -> 20kHz over Bars 4-7) + >120Hz HPF
     orch_lpf_lane = AutomationLane.from_pairs([
@@ -1164,20 +1160,20 @@ def main() -> None:
     session.add_bus(
         "orch_bus",
         fx=FXChain().highpass(120.0).automated_filter(mode="lowpass", cutoff_lane=orch_lpf_lane, timeline=tl, q=0.9),
-        gain_db=-1.0,
+        fader_db=-1.0,
         sends={"hall": -9.5},
     )
-    session.add_bus("synth_bus", fx=FXChain().highpass(140.0), gain_db=-1.5, sends={"plate": -12.0})
-    session.add_bus("piano_bus", fx=FXChain(), gain_db=0.8)
+    session.add_bus("synth_bus", fx=FXChain().highpass(140.0), fader_db=-1.5, sends={"plate": -12.0})
+    session.add_bus("piano_bus", fx=FXChain(), fader_db=0.8)
 
     # Add Tracks with thoughtful stereo staging & dynamic contrast
-    session.add_track("kick", audio=kick_buf, bus="kick_bus", gain_db=0.5, pan=0.0)
-    session.add_track("breakbeat_kit", audio=kit_buf, bus="drums_bus", gain_db=-1.2, pan=0.0, sends={"plate": -16.0})
+    session.add_track("kick", audio=kick_buf, bus="kick_bus", trim_db=0.5, pan=0.0)
+    session.add_track("breakbeat_kit", audio=kit_buf, bus="drums_bus", trim_db=-1.2, pan=0.0, sends={"plate": -16.0})
 
-    session.add_track("sub_bass", audio=sub_bass_buf, bus="bass_bus", gain_db=-1.0, pan=0.0)
-    session.add_track("reese_bass", audio=reese_bass_buf, bus="bass_bus", gain_db=-3.5, pan=0.0, width=1.2)
+    session.add_track("sub_bass", audio=sub_bass_buf, bus="bass_bus", trim_db=-1.0, pan=0.0)
+    session.add_track("reese_bass", audio=reese_bass_buf, bus="bass_bus", trim_db=-3.5, pan=0.0, width=1.2)
 
-    session.add_track("piano_lead", audio=piano_strict_buf, bus="piano_bus", gain_db=1.2, pan=0.0, width=1.08, sends={"plate": -11.5, "hall": -17.0})
+    session.add_track("piano_lead", audio=piano_strict_buf, bus="piano_bus", trim_db=1.2, pan=0.0, width=1.08, sends={"plate": -11.5, "hall": -17.0})
     # Bridge Solo Piano gets +15% richer Hall reverb wetness, drying up toward Bar 55!
     bridge_vol = AutomationLane.from_pairs([
         (0.0, 0.0),
@@ -1188,30 +1184,30 @@ def main() -> None:
         "piano_bridge",
         audio=piano_bridge_buf,
         bus="piano_bus",
-        gain_db=0.5,
+        trim_db=0.5,
         pan=0.0,
         width=1.15,
         sends={"hall": -7.0, "plate": -10.5},
         volume_automation=bridge_vol,
     )
 
-    session.add_track("strings_legato", audio=str_legato_buf, bus="orch_bus", gain_db=-2.8, pan=-0.28, width=1.25)
-    session.add_track("strings_spiccato", audio=str_spic_buf, bus="orch_bus", gain_db=-3.5, pan=0.30, width=1.20)
-    session.add_track("strings_tremolo", audio=str_trem_buf, bus="orch_bus", gain_db=-2.5, pan=-0.18, width=1.30)
-    session.add_track("solo_violin", audio=solo_vln_buf, bus="orch_bus", gain_db=-1.5, pan=-0.22, sends={"hall": -8.0})
-    session.add_track("cello_bass", audio=cello_buf, bus="orch_bus", gain_db=-3.2, pan=0.22)
-    session.add_track("brass_sfz", audio=brass_buf, bus="orch_bus", gain_db=-3.2, pan=0.18, width=1.18)
-    session.add_track("choir_pad", audio=choir_sf2_buf, bus="orch_bus", gain_db=-4.2, pan=0.0, width=1.35, sends={"hall": -7.5})
-    session.add_track("tubular_bells", audio=bells_buf, bus="master", gain_db=-2.5, pan=0.35, sends={"hall": -6.0})
-    session.add_track("timpani", audio=timpani_buf, bus="orch_bus", gain_db=-2.0, pan=-0.30)
-    session.add_track("orch_hits", audio=orch_hit_buf, bus="orch_bus", gain_db=-1.5, pan=0.0)
+    session.add_track("strings_legato", audio=str_legato_buf, bus="orch_bus", trim_db=-2.8, pan=-0.28, width=1.25)
+    session.add_track("strings_spiccato", audio=str_spic_buf, bus="orch_bus", trim_db=-3.5, pan=0.30, width=1.20)
+    session.add_track("strings_tremolo", audio=str_trem_buf, bus="orch_bus", trim_db=-2.5, pan=-0.18, width=1.30)
+    session.add_track("solo_violin", audio=solo_vln_buf, bus="orch_bus", trim_db=-1.5, pan=-0.22, sends={"hall": -8.0})
+    session.add_track("cello_bass", audio=cello_buf, bus="orch_bus", trim_db=-3.2, pan=0.22)
+    session.add_track("brass_sfz", audio=brass_buf, bus="orch_bus", trim_db=-3.2, pan=0.18, width=1.18)
+    session.add_track("choir_pad", audio=choir_sf2_buf, bus="orch_bus", trim_db=-4.2, pan=0.0, width=1.35, sends={"hall": -7.5})
+    session.add_track("tubular_bells", audio=bells_buf, bus="master", trim_db=-2.5, pan=0.35, sends={"hall": -6.0})
+    session.add_track("timpani", audio=timpani_buf, bus="orch_bus", trim_db=-2.0, pan=-0.30)
+    session.add_track("orch_hits", audio=orch_hit_buf, bus="orch_bus", trim_db=-1.5, pan=0.0)
 
-    session.add_track("supersaw_lead", audio=supersaw_buf, bus="synth_bus", gain_db=-4.5, pan=0.0, width=1.30)
-    session.add_track("trance_arp", audio=trance_arp_buf, bus="synth_bus", gain_db=-6.5, pan=0.12, width=1.25)
+    session.add_track("supersaw_lead", audio=supersaw_buf, bus="synth_bus", trim_db=-4.5, pan=0.0, width=1.30)
+    session.add_track("trance_arp", audio=trance_arp_buf, bus="synth_bus", trim_db=-6.5, pan=0.12, width=1.25)
 
     # SFX & Transitions Track
     sfx_clips = build_sfx_clips(tl)
-    session.add_track("sfx_transitions", clips=sfx_clips, bus="master", gain_db=-1.0, sends={"hall": -14.0})
+    session.add_track("sfx_transitions", clips=sfx_clips, bus="master", trim_db=-1.0, sends={"hall": -14.0})
 
     # Sidechain Pumping triggered by Hardcore Kick (Ducking -4dB to -6dB, Release ~80ms!)
     session.add_sidechain(target="bass_bus", trigger="kick_bus", threshold_db=-25.0, ratio=6.5, attack_ms=3.0, release_ms=80.0)

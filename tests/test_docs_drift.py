@@ -13,7 +13,9 @@ Verifies offline that:
 
 from __future__ import annotations
 
+import ast
 import re
+import warnings
 from pathlib import Path
 
 import pytest
@@ -67,7 +69,15 @@ def test_readme_quickstart_executes_offline(
     monkeypatch.chdir(tmp_path)
 
     namespace: dict[str, object] = {}
-    exec(compile(code, str(README_PATH), "exec"), namespace)  # noqa: S102
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        exec(compile(code, str(README_PATH), "exec"), namespace)  # noqa: S102
+
+    dep_warnings = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+    assert dep_warnings == [], (
+        "README.md Quickstart emitted DeprecationWarning(s): "
+        + "; ".join(str(w.message) for w in dep_warnings)
+    )
 
     out_dir = tmp_path / "outputs" / "quickstart"
     mix_path = out_dir / "mix.wav"
@@ -241,3 +251,44 @@ def test_soundbank_precedence_documented_consistently(
     # Step 1: explicit assets_dir overrides VIBEWHL_ASSETS_DIR
     explicit_dir = tmp_path / "explicit_banks"
     assert get_assets_dir(explicit_dir, create=False) == explicit_dir
+
+
+def test_examples_have_no_deprecated_imports_or_gain_db() -> None:
+    """Scripts under examples/ must not use deprecated top-level imports or deprecated gain_db args."""
+    examples_dir = REPO_ROOT / "examples"
+    example_files = sorted(examples_dir.glob("*.py"))
+    assert example_files, "Expected example scripts under examples/"
+
+    deprecated_exports = set(vibewhl._DEPRECATED_EXPORTS.keys())
+    deprecated_gain_callables = {"add_track", "add_bus", "add_aux", "replace_track", "Track", "Bus"}
+    violations: list[str] = []
+
+    for script_path in example_files:
+        tree = ast.parse(script_path.read_text(encoding="utf-8"), filename=str(script_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "vibewhl":
+                for alias in node.names:
+                    if alias.name in deprecated_exports:
+                        violations.append(
+                            f"{script_path.name}:{node.lineno}: deprecated top-level import '{alias.name}'"
+                        )
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id in ("vibewhl", "v")
+                and node.attr in deprecated_exports
+            ):
+                violations.append(
+                    f"{script_path.name}:{node.lineno}: deprecated attribute '{node.value.id}.{node.attr}'"
+                )
+            if isinstance(node, ast.Call):
+                fn = node.func
+                fn_name = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+                if fn_name in deprecated_gain_callables:
+                    for kw in node.keywords:
+                        if kw.arg == "gain_db":
+                            violations.append(
+                                f"{script_path.name}:{node.lineno}: deprecated 'gain_db' argument on {fn_name}()"
+                            )
+
+    assert violations == [], "Deprecated API usage found in examples/:\n" + "\n".join(violations)

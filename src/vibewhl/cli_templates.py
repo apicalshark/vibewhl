@@ -76,15 +76,15 @@ def build_session() -> Session:
     # 4. Bar-4 transition riser
     riser_buf = SFX.render("riser", duration_seconds=tl.beats_to_seconds(4.0))
 
-    session.add_track("drums", drums_buf, gain_db=-1.0)
+    session.add_track("drums", drums_buf, trim_db=-3.0)
     session.add_track(
         "chords",
         pad_buf,
-        gain_db=-8.0,
+        trim_db=-8.0,
         fx=FXChain().highpass(160.0).reverb(room_size=0.55, wet_level=0.22),
     )
-    session.add_track("bass", bass_buf, gain_db=-6.0, fx=FXChain().lowpass(240.0))
-    session.add_track("riser", riser_buf, gain_db=-11.0, offset_beats=12.0)
+    session.add_track("bass", bass_buf, trim_db=-6.0, fx=FXChain().lowpass(240.0))
+    session.add_track("riser", riser_buf, trim_db=-11.0, offset_beats=12.0)
     session.add_sidechain(target="chords", trigger="drums", threshold_db=-24.0, ratio=4.0)
     session.add_sidechain(target="bass", trigger="drums", threshold_db=-22.0, ratio=5.0)
     return session
@@ -155,18 +155,18 @@ def build_session() -> Session:
     session.add_track(
         "pad",
         pad_buf,
-        gain_db=-4.0,
+        trim_db=-4.0,
         fx=FXChain().highpass(90.0).reverb(room_size=0.82, wet_level=0.4),
     )
     session.add_track(
         "bells",
         bell_buf,
-        gain_db=-9.0,
+        trim_db=-9.0,
         pan=0.2,
         fx=FXChain().delay(delay_seconds=0.38, feedback=0.35, mix=0.3).reverb(room_size=0.75, wet_level=0.35),
     )
-    session.add_track("shimmer", shimmer_buf, gain_db=-14.0)
-    session.add_track("wind", wind_buf, gain_db=-18.0)
+    session.add_track("shimmer", shimmer_buf, trim_db=-14.0)
+    session.add_track("wind", wind_buf, trim_db=-18.0)
     return session
 
 
@@ -193,8 +193,8 @@ from vibewhl import (
     FXChain,
     SFX,
     Session,
-    render_drum_preset,
 )
+from vibewhl.instruments.drum_kit import render_drum_preset
 
 
 def build_session() -> Session:
@@ -212,28 +212,28 @@ def build_session() -> Session:
     laser_buf = SFX.render("laser", duration_seconds=0.8)
     vinyl_buf = render_drum_preset("b-tex-vinyl")
 
-    session.add_track("riser", riser_buf, gain_db=-4.0)
+    session.add_track("riser", riser_buf, trim_db=-4.0)
     session.add_track(
         "impact",
         impact_buf,
-        gain_db=-2.0,
+        trim_db=-2.0,
         offset_beats=4.0,
         fx=FXChain().reverb(room_size=0.7, wet_level=0.28),
     )
     session.add_track(
         "sub_drop",
         sub_drop_buf,
-        gain_db=-5.0,
+        trim_db=-5.0,
         offset_beats=4.0,
     )
     session.add_track(
         "laser",
         laser_buf,
-        gain_db=-7.0,
+        trim_db=-7.0,
         pan=-0.25,
         offset_beats=8.0,
     )
-    session.add_track("texture", vinyl_buf, gain_db=-16.0)
+    session.add_track("texture", vinyl_buf, trim_db=-16.0)
     return session
 
 
