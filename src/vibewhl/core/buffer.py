@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import shutil
 import subprocess
@@ -33,11 +34,123 @@ _FLOAT_WAV_SUBTYPES: frozenset[str] = frozenset({"FLOAT", "DOUBLE"})
 _BITRATE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kKmM])?\s*$")
 
 
-def _validate_wav_export_options(clip_guard: str, dither: str) -> None:
+def _validate_wav_export_options(clip_guard: str, dither: DitherMode | bool | str) -> None:
     if clip_guard not in _VALID_CLIP_GUARDS:
         valid = ", ".join(sorted(_VALID_CLIP_GUARDS))
         raise ValueError(f"Invalid clip_guard {clip_guard!r}; expected one of: {valid}")
     normalize_dither_mode(dither)
+
+
+def _resample_frames_reflect(
+    frames_ch: np.ndarray,
+    in_sr: int,
+    out_sr: int,
+    *,
+    quality: str = "VHQ",
+) -> np.ndarray:
+    """Resample channel-last (N, C) frames with reflection padding to prevent edge ringing."""
+    n = frames_ch.shape[0]
+    if n == 0 or in_sr == out_sr:
+        return np.ascontiguousarray(frames_ch, dtype=np.float32)
+
+    target_len = max(1, round(n * out_sr / in_sr))
+    if n <= 1:
+        resampled = soxr.resample(
+            np.ascontiguousarray(frames_ch, dtype=np.float32),
+            in_sr,
+            out_sr,
+            quality=quality,
+        )
+        return np.ascontiguousarray(resampled[:target_len], dtype=np.float32)
+
+    g = math.gcd(in_sr, out_sr)
+    step_in = in_sr // g
+    step_out = out_sr // g
+    max_pad = min(8192, n - 1)
+    if step_in <= max_pad:
+        pad = (max_pad // step_in) * step_in
+        out_pad = (pad // step_in) * step_out
+    else:
+        pad = max_pad
+        out_pad = round(pad * out_sr / in_sr)
+
+    work = np.pad(frames_ch, ((pad, pad), (0, 0)), mode="reflect")
+    resampled = soxr.resample(
+        np.ascontiguousarray(work, dtype=np.float32),
+        in_sr,
+        out_sr,
+        quality=quality,
+    )
+    end = out_pad + target_len
+    if end > len(resampled):
+        end = len(resampled)
+        out_pad = max(0, end - target_len)
+    return np.ascontiguousarray(resampled[out_pad:end], dtype=np.float32)
+
+
+def prepare_export_frames(
+    buffer: AudioBuffer,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+    subtype: str | None = None,
+    clip_guard: ClipGuard = "warn",
+    dither: DitherMode | bool = "auto",
+    dither_seed: int | None = 0,
+    context: str = "AudioBuffer.export",
+    warn_stacklevel: int = 3,
+) -> np.ndarray:
+    """Shared fidelity pipeline: reflection-padded resample -> clip guard -> dither.
+
+    Preserves ``float64`` dithered frames for integer PCM ``soundfile`` writes.
+    Skips ``clip_guard`` and dithering for floating-point lossless subtypes
+    (``FLOAT``, ``DOUBLE``).
+    """
+    _validate_wav_export_options(clip_guard, dither)
+    norm_dither = normalize_dither_mode(dither)
+    subtype_upper = subtype.upper() if subtype is not None else None
+    is_float_subtype = subtype_upper in _FLOAT_WAV_SUBTYPES
+
+    frames = buffer.to_frames_channels()
+    if sample_rate != buffer.sample_rate and frames.shape[0] > 0:
+        frames = _resample_frames_reflect(frames, buffer.sample_rate, sample_rate)
+
+    if not is_float_subtype and frames.size > 0:
+        bits = subtype_bit_depth(subtype_upper) if subtype_upper is not None else None
+        lsb = (1.0 / float(1 << (bits - 1))) if bits is not None else 0.0
+
+        abs_frames = np.abs(frames)
+        clipped_count = int(np.count_nonzero(abs_frames > 1.0))
+        if clipped_count > 0:
+            peak = float(np.max(abs_frames))
+            peak_dbfs = float(20.0 * np.log10(peak))
+            msg = (
+                f"{context}: peak {peak_dbfs:+.2f} dBFS exceeds 0 dBFS "
+                f"({clipped_count} clipped samples)"
+            )
+            if clip_guard == "warn":
+                warnings.warn(msg, UserWarning, stacklevel=warn_stacklevel)
+            elif clip_guard == "raise":
+                raise ValueError(msg)
+            elif clip_guard == "limit":
+                if lsb > 0.0:
+                    margin_lsb = 5.0 if norm_dither == "noise_shaped" else 2.0
+                    ceil = min(1.0 - margin_lsb * lsb, 1.0 - 1e-5)
+                elif subtype_upper is None:
+                    # Leave 0.5 dB headroom for lossy codec (MP3/OGG/AAC) MDCT overshoot.
+                    ceil = float(10.0 ** (-0.5 / 20.0))
+                else:
+                    ceil = 1.0 - 1e-5
+                frames = (frames.astype(np.float64) * (ceil / peak)).astype(np.float32)
+
+        if subtype_upper is not None:
+            frames = dither_for_subtype(
+                frames,
+                subtype=subtype_upper,
+                mode=norm_dither,
+                seed=dither_seed,
+            )
+
+    return frames
 
 
 def _measure_true_peak_linear(
@@ -185,13 +298,13 @@ def _encode_m4a_frames(
     return out
 
 
-def validate_m4a_export(
+def _validate_m4a_options(
     *,
     bitrate: str = "320k",
     codec: str = "aac",
     max_peak_dbfs: float | None = None,
-) -> str:
-    """Validate M4A export arguments and ffmpeg availability, returning the ffmpeg path."""
+) -> None:
+    """Validate M4A export arguments without requiring ffmpeg on PATH."""
     if not isinstance(bitrate, str) or not bitrate.strip() or bitrate.strip().startswith("-"):
         raise ValueError(f"Invalid bitrate: {bitrate!r}")
     if not isinstance(codec, str) or not codec.strip() or codec.strip().startswith("-"):
@@ -203,6 +316,20 @@ def validate_m4a_export(
             raise ValueError(f"Invalid max_peak_dbfs: {max_peak_dbfs!r}")
         if not np.isfinite(float(max_peak_dbfs)):
             raise ValueError(f"Invalid max_peak_dbfs: {max_peak_dbfs!r}")
+
+
+def validate_m4a_export(
+    *,
+    bitrate: str = "320k",
+    codec: str = "aac",
+    max_peak_dbfs: float | None = None,
+) -> str:
+    """Validate M4A export arguments and ffmpeg availability, returning the ffmpeg path."""
+    _validate_m4a_options(
+        bitrate=bitrate,
+        codec=codec,
+        max_peak_dbfs=max_peak_dbfs,
+    )
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin is None:
         raise RuntimeError(
@@ -219,16 +346,22 @@ validate_m4a_export_options = validate_m4a_export
 def compute_m4a_peak_trim_db(
     buf: AudioBuffer, max_peak_dbfs: float | None
 ) -> float:
-    """Return attenuation in dB (<= 0.0) required to cap `buf` sample peak at `max_peak_dbfs`."""
+    """Return attenuation in dB (<= 0.0) required to cap `buf` 8x true peak at `max_peak_dbfs`."""
     if max_peak_dbfs is None or buf.num_samples == 0:
         return 0.0
-    peak = float(np.max(np.abs(buf.data)))
+    peak = _measure_true_peak_linear(
+        buf.to_frames_channels(),
+        sample_rate=buf.sample_rate,
+        oversample=8,
+        quality="VHQ",
+    )
     if peak <= 1e-9:
         return 0.0
     ceil = float(10.0 ** (float(max_peak_dbfs) / 20.0))
     if peak <= ceil:
         return 0.0
-    return float(20.0 * np.log10(ceil / peak))
+    scale = (ceil * (1.0 - 1e-6)) / peak
+    return float(20.0 * np.log10(scale))
 class AudioBuffer:
     """Canonical stereo audio buffer enforcing shape (2, N), float32, and 48000 Hz."""
 
@@ -370,47 +503,22 @@ class AudioBuffer:
         subtype: str = "PCM_24",
         *,
         clip_guard: ClipGuard = "warn",
-        dither: DitherMode = "auto",
+        dither: DitherMode | bool = "auto",
         dither_seed: int | None = 0,
     ) -> Path:
         """Write stereo WAV via soundfile with optional clip guard and TPDF/noise-shaped dither."""
-        _validate_wav_export_options(clip_guard, dither)
         out = Path(path)
+        frames = prepare_export_frames(
+            self,
+            sample_rate=self.sample_rate,
+            subtype=subtype,
+            clip_guard=clip_guard,
+            dither=dither,
+            dither_seed=dither_seed,
+            context=f"AudioBuffer.save_wav({out.name!r}, subtype={subtype!r})",
+            warn_stacklevel=3,
+        )
         out.parent.mkdir(parents=True, exist_ok=True)
-
-        subtype_upper = subtype.upper()
-        is_float_subtype = subtype_upper in _FLOAT_WAV_SUBTYPES
-        frames = self.to_frames_channels()
-
-        if not is_float_subtype and frames.size > 0:
-            bits = subtype_bit_depth(subtype_upper)
-            lsb = (1.0 / float(1 << (bits - 1))) if bits is not None else 0.0
-
-            abs_frames = np.abs(frames)
-            clipped_count = int(np.count_nonzero(abs_frames > 1.0))
-            if clipped_count > 0:
-                peak = float(np.max(abs_frames))
-                peak_dbfs = float(20.0 * np.log10(peak))
-                msg = (
-                    f"AudioBuffer.save_wav({out.name!r}, subtype={subtype!r}): "
-                    f"peak {peak_dbfs:+.2f} dBFS exceeds 0 dBFS "
-                    f"({clipped_count} clipped samples)"
-                )
-                if clip_guard == "warn":
-                    warnings.warn(msg, UserWarning, stacklevel=2)
-                elif clip_guard == "raise":
-                    raise ValueError(msg)
-                elif clip_guard == "limit":
-                    ceil = min(1.0 - 2.0 * lsb, 1.0 - 1e-5) if lsb > 0.0 else 1.0 - 1e-5
-                    frames = (frames.astype(np.float64) * (ceil / peak)).astype(np.float32)
-
-            frames = dither_for_subtype(
-                frames,
-                subtype=subtype_upper,
-                mode=dither,
-                seed=dither_seed,
-            )
-
         sf.write(str(out), frames, self.sample_rate, subtype=subtype)
         return out
 
@@ -423,8 +531,11 @@ class AudioBuffer:
         bit_depth: int | str | None = None,
         quality: str | float | None = None,
         bitrate: str | int | None = None,
-        dither: bool = True,
+        dither: DitherMode | bool = "auto",
         dither_seed: int | None = None,
+        clip_guard: ClipGuard = "warn",
+        m4a_codec: str = "aac",
+        m4a_max_peak_dbfs: float | None = None,
         metadata: ExportMetadata | Mapping[str, Any] | None = None,
         config: ExportConfig | None = None,
     ) -> Path:
@@ -446,6 +557,9 @@ class AudioBuffer:
             bitrate=bitrate,
             dither=dither,
             dither_seed=dither_seed,
+            clip_guard=clip_guard,
+            m4a_codec=m4a_codec,
+            m4a_max_peak_dbfs=m4a_max_peak_dbfs,
             metadata=metadata,
             config=config,
         )

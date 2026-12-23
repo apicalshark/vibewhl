@@ -16,7 +16,14 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pedalboard.io as pb_io
 import soundfile as sf
-import soxr
+
+from vibewhl.core.buffer import (
+    ClipGuard,
+    _validate_m4a_options,
+    _validate_wav_export_options,
+    prepare_export_frames,
+)
+from vibewhl.core.dither import DitherMode, normalize_dither_mode
 
 if TYPE_CHECKING:
     from vibewhl.core.buffer import AudioBuffer
@@ -239,6 +246,10 @@ def _resolve_bit_depth_subtype(
             "FLOAT": "FLOAT",
             "FLOAT32": "FLOAT",
             "32F": "FLOAT",
+            "64": "DOUBLE",
+            "DOUBLE": "DOUBLE",
+            "FLOAT64": "DOUBLE",
+            "64F": "DOUBLE",
         }
         subtype = mapping_str.get(norm)
     else:
@@ -247,13 +258,13 @@ def _resolve_bit_depth_subtype(
     if subtype is None:
         raise ValueError(
             f"Unsupported bit_depth={bit_depth!r} for format {fmt.value!r}. "
-            "Use 16 ('PCM_16'), 24 ('PCM_24'), or 32 ('FLOAT' / 'float32')."
+            "Use 16 ('PCM_16'), 24 ('PCM_24'), 32 ('FLOAT' / 'float32'), or 'DOUBLE'."
         )
 
-    if fmt == ExportFormat.FLAC and subtype == "FLOAT":
+    if fmt == ExportFormat.FLAC and subtype in ("FLOAT", "DOUBLE"):
         raise ValueError(
             "FLAC only supports 16-bit ('PCM_16') and 24-bit ('PCM_24') integer PCM; "
-            "32-bit float is not supported."
+            "floating-point subtypes are not supported."
         )
     return subtype
 
@@ -382,9 +393,12 @@ class ExportConfig:
     format: ExportFormat | str = ExportFormat.WAV
     sample_rate: int = SAMPLE_RATE
     bit_depth: int | str | None = None
-    quality: str | int | float | None = None
-    dither: bool = True
+    quality: str | float | None = None
+    dither: DitherMode | bool = "auto"
     dither_seed: int | None = None
+    clip_guard: ClipGuard = "warn"
+    m4a_codec: str = "aac"
+    m4a_max_peak_dbfs: float | None = None
     metadata: ExportMetadata | Mapping[str, Any] | None = None
     filename: str | None = None
     include_stems: bool = False
@@ -396,12 +410,17 @@ class ExportConfig:
         _validate_sample_rate(self.sample_rate, fmt)
         _resolve_bit_depth_subtype(self.bit_depth, fmt)
         _resolve_lossy_quality(self.quality, fmt)
-        if not isinstance(self.dither, bool):
-            raise TypeError(f"dither must be a bool, got {type(self.dither).__name__}")
+        _validate_wav_export_options(self.clip_guard, self.dither)
+        norm_dither = normalize_dither_mode(self.dither)
+        object.__setattr__(self, "dither", norm_dither)
         if self.dither_seed is not None and (
             isinstance(self.dither_seed, bool) or not isinstance(self.dither_seed, int)
         ):
             raise ValueError(f"dither_seed must be an int or None, got {self.dither_seed!r}")
+        _validate_m4a_options(
+            codec=self.m4a_codec,
+            max_peak_dbfs=self.m4a_max_peak_dbfs,
+        )
         coerced_meta = ExportMetadata.coerce(self.metadata)
         object.__setattr__(self, "metadata", coerced_meta)
         _validate_filename(self.filename)
@@ -423,11 +442,15 @@ def apply_tpdf_dither(
     bit_depth: int = 16,
     seed: int | None = None,
 ) -> np.ndarray:
-    """Apply Triangular PDF (TPDF) dither before integer PCM quantization."""
+    """Apply Triangular PDF (TPDF) dither before integer PCM quantization.
+
+    Returns ``float64`` quantized to the exact ``bit_depth`` integer PCM grid so
+    24-bit writes via ``soundfile`` incur zero LSB rounding error.
+    """
     from vibewhl.core.dither import apply_dither
 
     if frames.size == 0:
-        return frames.astype(np.float32, copy=True)
+        return frames.astype(np.float64, copy=True)
     if bit_depth <= 0:
         raise ValueError(f"bit_depth must be positive, got {bit_depth}")
     dithered = apply_dither(
@@ -437,7 +460,7 @@ def apply_tpdf_dither(
         seed=seed,
         sample_axis=0,
     )
-    return np.ascontiguousarray(dithered, dtype=np.float32)
+    return np.ascontiguousarray(dithered, dtype=np.float64)
 
 
 def _prepare_frames(
@@ -445,19 +468,23 @@ def _prepare_frames(
     *,
     sample_rate: int,
     subtype: str | None,
-    dither: bool,
+    dither: DitherMode | bool,
     dither_seed: int | None,
+    clip_guard: ClipGuard = "warn",
+    context: str = "export_buffer",
+    warn_stacklevel: int = 4,
 ) -> np.ndarray:
-    """Return (N, 2) float32 frames resampled to `sample_rate` and optionally TPDF-dithered."""
-    frames = buffer.to_frames_channels()
-    if sample_rate != buffer.sample_rate and frames.shape[0] > 0:
-        frames = np.ascontiguousarray(
-            soxr.resample(frames, buffer.sample_rate, sample_rate, quality="VHQ"),
-            dtype=np.float32,
-        )
-    if subtype == "PCM_16" and dither and frames.size > 0:
-        frames = apply_tpdf_dither(frames, bit_depth=16, seed=dither_seed)
-    return frames
+    """Return (N, 2) frames prepared via the shared resample -> clip_guard -> dither pipeline."""
+    return prepare_export_frames(
+        buffer,
+        sample_rate=sample_rate,
+        subtype=subtype,
+        clip_guard=clip_guard,
+        dither=dither,
+        dither_seed=dither_seed,
+        context=context,
+        warn_stacklevel=warn_stacklevel,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -983,8 +1010,11 @@ def export_buffer(
     bit_depth: int | str | None = None,
     quality: str | float | None = None,
     bitrate: str | int | None = None,
-    dither: bool = True,
+    dither: DitherMode | bool = "auto",
     dither_seed: int | None = None,
+    clip_guard: ClipGuard = "warn",
+    m4a_codec: str = "aac",
+    m4a_max_peak_dbfs: float | None = None,
     metadata: ExportMetadata | Mapping[str, Any] | None = None,
     config: ExportConfig | None = None,
 ) -> Path:
@@ -1001,12 +1031,15 @@ def export_buffer(
             or bit_depth is not None
             or quality is not None
             or bitrate is not None
-            or not dither
+            or dither != "auto"
             or dither_seed is not None
+            or clip_guard != "warn"
+            or m4a_codec != "aac"
+            or m4a_max_peak_dbfs is not None
         ):
             raise ValueError(
                 "Pass either config=ExportConfig(...) or explicit format/sample_rate/"
-                "bit_depth/quality/bitrate/dither kwargs, not both."
+                "bit_depth/quality/bitrate/dither/clip_guard/m4a_* kwargs, not both."
             )
         fmt = ExportFormat.parse(config.format)
         eff_sr = config.sample_rate
@@ -1014,6 +1047,9 @@ def export_buffer(
         eff_quality = config.quality
         eff_dither = config.dither
         eff_seed = config.dither_seed
+        eff_clip_guard = config.clip_guard
+        eff_m4a_codec = config.m4a_codec
+        eff_m4a_max_peak_dbfs = config.m4a_max_peak_dbfs
         eff_meta = ExportMetadata.coerce(metadata) if metadata is not None else config.metadata
     else:
         if quality is not None and bitrate is not None:
@@ -1024,12 +1060,19 @@ def export_buffer(
         eff_quality = bitrate if bitrate is not None else quality
         eff_dither = dither
         eff_seed = dither_seed
+        eff_clip_guard = clip_guard
+        eff_m4a_codec = m4a_codec
+        eff_m4a_max_peak_dbfs = m4a_max_peak_dbfs
         eff_meta = ExportMetadata.coerce(metadata)
 
-    if not isinstance(eff_dither, bool):
-        raise TypeError(f"dither must be a bool, got {type(eff_dither).__name__}")
+    _validate_wav_export_options(eff_clip_guard, eff_dither)
+    norm_dither = normalize_dither_mode(eff_dither)
     if eff_seed is not None and (isinstance(eff_seed, bool) or not isinstance(eff_seed, int)):
         raise ValueError(f"dither_seed must be an int or None, got {eff_seed!r}")
+    _validate_m4a_options(
+        codec=eff_m4a_codec,
+        max_peak_dbfs=eff_m4a_max_peak_dbfs,
+    )
 
     _validate_sample_rate(eff_sr, fmt)
     subtype = _resolve_bit_depth_subtype(eff_bit_depth, fmt)
@@ -1040,8 +1083,11 @@ def export_buffer(
         buffer,
         sample_rate=eff_sr,
         subtype=subtype,
-        dither=eff_dither,
+        dither=norm_dither,
         dither_seed=eff_seed,
+        clip_guard=eff_clip_guard,
+        context=f"export_buffer({out.name!r}, format={fmt.value!r})",
+        warn_stacklevel=4,
     )
 
     if fmt == ExportFormat.M4A:
@@ -1050,6 +1096,8 @@ def export_buffer(
             out,
             sample_rate=eff_sr,
             bitrate=str(resolved_quality),
+            codec=eff_m4a_codec,
+            max_peak_dbfs=eff_m4a_max_peak_dbfs,
             tags=tags,
         )
 

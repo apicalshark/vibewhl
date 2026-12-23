@@ -286,3 +286,312 @@ def test_save_m4a_true_peak_trim_and_bitrate_adaptive_cutoff(
         tone.save_m4a(tmp_path / "bad_cutoff.m4a", cutoff_hz=0)
     with pytest.raises(ValueError, match="cutoff_hz"):
         tone.save_m4a(tmp_path / "bad_cutoff_neg.m4a", cutoff_hz=-1000)
+
+
+def _isp_buffer(seconds: float = 0.25, sample_amp: float = 0.85) -> AudioBuffer:
+    """Build a 48 kHz buffer with ~-1.41 dBFS sample peak and ~+2.23 dBTP true peak."""
+    n = round(seconds * SAMPLE_RATE)
+    p_low = np.tile(np.array([1.0, 1.0, -1.0, -1.0], dtype=np.float32), 3)
+    p_hi = np.tile(np.array([1.0, 1.0, -1.0, 1.0, -1.0, -1.0], dtype=np.float32), 2)
+    pattern = 0.54 * p_low + 0.46 * p_hi
+    pattern = (pattern / np.max(np.abs(pattern))) * np.float32(sample_amp)
+    wave = np.tile(pattern, (n // len(pattern)) + 1)[:n].copy()
+    fade = np.hanning(512).astype(np.float32)
+    wave[:256] *= fade[:256]
+    wave[-256:] *= fade[256:]
+    return AudioBuffer(np.vstack([wave, wave]))
+
+
+@pytest.mark.parametrize("ext", [".wav", ".flac", ".aiff", ".mp3", ".ogg", ".m4a"])
+def test_export_buffer_clip_guard_across_all_formats(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ext: str,
+) -> None:
+    from vibewhl.core.export import export_buffer
+
+    captured_pcm: list[bytes] = []
+
+    def _fake_run(
+        cmd: list[str],
+        *,
+        input: bytes,
+        capture_output: bool,
+        check: bool,
+    ) -> subprocess.CompletedProcess[bytes]:
+        captured_pcm.append(input)
+        Path(cmd[-1]).write_bytes(b"fake-m4a")
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    if ext == ".m4a":
+        monkeypatch.setattr(
+            shutil, "which", lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None
+        )
+        monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    amp = float(10.0 ** (3.52 / 20.0))
+    buf = _sine_buffer(seconds=0.25, freq_hz=440.0, amplitude=amp)
+
+    # warn (default)
+    warn_path = tmp_path / f"warn{ext}"
+    with pytest.warns(UserWarning, match=r"\+3\.52 dBFS.*clipped samples"):
+        export_buffer(buf, warn_path)
+    assert warn_path.exists()
+
+    # raise -> ValueError and no output file created
+    raise_path = tmp_path / f"raise{ext}"
+    with pytest.raises(ValueError, match=r"\+3\.52 dBFS.*clipped samples"):
+        export_buffer(buf, raise_path, clip_guard="raise")
+    assert not raise_path.exists()
+
+    # limit -> zero warnings and peak < 0 dBFS with 0 clipped samples
+    limit_path = tmp_path / f"limit{ext}"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        export_buffer(buf, limit_path, clip_guard="limit", dither_seed=7)
+    assert not caught
+    assert limit_path.exists()
+    if ext == ".m4a":
+        decoded = np.frombuffer(captured_pcm[-1], dtype="<f4").reshape(-1, 2)
+    else:
+        decoded, _ = sf.read(str(limit_path), dtype="float32")
+    assert float(np.max(np.abs(decoded))) < 1.0
+    assert int(np.count_nonzero(np.abs(decoded) >= 1.0)) == 0
+
+    # none -> silent passthrough
+    none_path = tmp_path / f"none{ext}"
+    with warnings.catch_warnings(record=True) as caught_none:
+        warnings.simplefilter("always")
+        export_buffer(buf, none_path, clip_guard="none")
+    assert not caught_none
+    assert none_path.exists()
+
+
+@pytest.mark.parametrize("bit_depth", ["FLOAT", "DOUBLE"])
+def test_export_buffer_float_subtypes_bypass_clip_guard(
+    tmp_path: Path, bit_depth: str
+) -> None:
+    from vibewhl.core.export import export_buffer
+
+    amp = float(10.0 ** (3.52 / 20.0))
+    buf = _sine_buffer(seconds=0.2, freq_hz=440.0, amplitude=amp)
+    out = tmp_path / f"hot_{bit_depth}.wav"
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        export_buffer(buf, out, bit_depth=bit_depth, clip_guard="raise", dither="tpdf")
+    assert not caught
+    assert sf.info(str(out)).subtype == bit_depth
+    loaded = AudioBuffer.load_wav(out)
+    assert float(np.max(np.abs(loaded.data))) == pytest.approx(amp, rel=1e-3)
+
+
+def test_export_buffer_resampling_reflect_padding_and_post_resample_clip_guard(
+    tmp_path: Path,
+) -> None:
+    from vibewhl.core.export import export_buffer
+
+    # 1. 0.95 constant DC resampled 48 kHz -> 44.1 kHz has zero edge ringing above 0.9501
+    dc = AudioBuffer(np.full((2, SAMPLE_RATE // 2), 0.95, dtype=np.float32))
+    dc_out = tmp_path / "dc_44100.wav"
+    export_buffer(dc, dc_out, sample_rate=44100, bit_depth=24, dither="none")
+    dc_data, sr = sf.read(str(dc_out), dtype="float64")
+    assert sr == 44100
+    assert float(np.max(np.abs(dc_data))) <= 0.9501
+    assert float(np.min(dc_data)) >= 0.9499
+
+    # 2. -1.41 dBFS sample peak / +2.23 dBTP true peak triggers clip_guard after 44.1 kHz resample
+    isp = _isp_buffer(seconds=0.25, sample_amp=0.85)
+    assert isp.peak_dbfs() == pytest.approx(-1.41, abs=0.05)
+    assert measure_true_peak_dbtp(isp) == pytest.approx(2.23, abs=0.1)
+
+    with pytest.warns(UserWarning, match=r"clipped samples"):
+        export_buffer(isp, tmp_path / "isp_warn.wav", sample_rate=44100, clip_guard="warn")
+
+    with pytest.raises(ValueError, match=r"clipped samples"):
+        export_buffer(isp, tmp_path / "isp_raise.wav", sample_rate=44100, clip_guard="raise")
+    assert not (tmp_path / "isp_raise.wav").exists()
+
+    limited_path = tmp_path / "isp_limit.wav"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        export_buffer(isp, limited_path, sample_rate=44100, clip_guard="limit")
+    assert not caught
+    lim_data, _ = sf.read(str(limited_path), dtype="float32")
+    assert float(np.max(np.abs(lim_data))) < 1.0
+    assert int(np.count_nonzero(np.abs(lim_data) >= 1.0)) == 0
+
+
+def test_24bit_dither_zero_lsb_quantization_error(tmp_path: Path) -> None:
+    from vibewhl.core.dither import apply_dither
+    from vibewhl.core.export import apply_tpdf_dither, export_buffer
+
+    buf = _sine_buffer(seconds=0.2, freq_hz=440.0, amplitude=0.75)
+
+    # apply_tpdf_dither preserves float64 and round-trips through soundfile PCM_24 with 0 LSB error
+    dithered = apply_tpdf_dither(buf.to_frames_channels(), bit_depth=24, seed=42)
+    assert dithered.dtype == np.float64
+    p_direct = tmp_path / "direct_24.wav"
+    sf.write(str(p_direct), dithered, SAMPLE_RATE, subtype="PCM_24")
+    read_direct, _ = sf.read(str(p_direct), dtype="float64")
+    assert float(np.max(np.abs(dithered - read_direct)) * (1 << 23)) == 0.0
+
+    # export_buffer with 24-bit TPDF and noise_shaped dither achieves 0 LSB error vs apply_dither
+    for mode in ("tpdf", "noise_shaped"):
+        out = tmp_path / f"export_24_{mode}.wav"
+        export_buffer(buf, out, bit_depth=24, dither=mode, dither_seed=42)
+        expected = apply_dither(
+            buf.to_frames_channels(), bit_depth=24, mode=mode, seed=42, sample_axis=0
+        )
+        read_back, _ = sf.read(str(out), dtype="float64")
+        assert float(np.max(np.abs(expected - read_back)) * (1 << 23)) == 0.0
+
+
+def test_session_render_multi_export_preserves_fidelity_and_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    from vibewhl.core.export import ExportConfig, ExportFormat, read_audio_metadata
+
+    # Hot stem (+3.52 dBFS) to verify stem_subtype="FLOAT" and clip_guard enforcement
+    amp = float(10.0 ** (3.52 / 20.0))
+    hot = _sine_buffer(seconds=1.0, freq_hz=440.0, amplitude=amp)
+
+    session = Session(bpm=120.0, bars=0.5, title="Studio Master")
+    session.add_bus("lead_bus")
+    session.add_track("hot_lead", hot, bus="lead_bus")
+
+    # 1. metadata + mix_subtype="PCM_16" + stem_subtype="FLOAT" + clip_guard="limit" + dither="noise_shaped"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        bundle = session.render(
+            tmp_path / "meta_render",
+            bypass_mastering=True,
+            save_bus_stems=True,
+            metadata={"title": "Tagged Master", "artist": "Engineer"},
+            mix_subtype="PCM_16",
+            stem_subtype="FLOAT",
+            clip_guard="limit",
+            dither="noise_shaped",
+            dither_seed=42,
+        )
+    assert not caught
+    assert sf.info(str(bundle.mix_path)).subtype == "PCM_16"
+    assert sf.info(str(bundle.stems_dir / "hot_lead.wav")).subtype == "FLOAT"
+    assert bundle.bus_stems_dir is not None
+    assert sf.info(str(bundle.bus_stems_dir / "lead_bus.wav")).subtype == "FLOAT"
+
+    tags = read_audio_metadata(bundle.mix_path)
+    assert tags.get("title") == "Tagged Master"
+    assert tags.get("artist") == "Engineer"
+
+    mix_data, _ = sf.read(str(bundle.mix_path), dtype="float64")
+    assert float(np.max(np.abs(mix_data))) < 1.0
+    assert int(np.count_nonzero(np.abs(mix_data) >= 1.0)) == 0
+
+    # Verify mix matches direct save_wav with noise_shaped dither and clip_guard="limit"
+    ref_mix = tmp_path / "ref_mix.wav"
+    bundle.mix.save_wav(
+        ref_mix, subtype="PCM_16", clip_guard="limit", dither="noise_shaped", dither_seed=42
+    )
+    ref_data, _ = sf.read(str(ref_mix), dtype="float64")
+    assert np.array_equal(mix_data, ref_data)
+
+    # 2. clip_guard="raise" raises ValueError on hot buffers even when exports is provided
+    with pytest.raises(ValueError, match=r"clipped samples"):
+        session.render(
+            tmp_path / "exports_raise",
+            bypass_mastering=True,
+            exports=[ExportConfig(format=ExportFormat.WAV)],
+            clip_guard="raise",
+        )
+
+    # 3. M4A codec & max_peak_dbfs forwarded in multi-export mode + report m4a_trim_db parity
+    captured_cmds: list[tuple[list[str], bytes]] = []
+
+    def _fake_run(
+        cmd: list[str],
+        *,
+        input: bytes,
+        capture_output: bool,
+        check: bool,
+    ) -> subprocess.CompletedProcess[bytes]:
+        captured_cmds.append((list(cmd), input))
+        Path(cmd[-1]).write_bytes(b"fake-m4a")
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None
+    )
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    isp = _isp_buffer(seconds=1.0, sample_amp=0.85)
+    isp_sess = Session(bpm=120.0, bars=0.5, title="ISP M4A")
+    isp_sess.add_track("isp", isp)
+    m4a_bundle = isp_sess.render(
+        tmp_path / "m4a_meta",
+        bypass_mastering=True,
+        export_m4a=True,
+        m4a_codec="aac_at",
+        m4a_max_peak_dbfs=-1.0,
+        metadata={"title": "ISP Master"},
+        write_report=True,
+    )
+    assert m4a_bundle.mix_m4a_path is not None and m4a_bundle.mix_m4a_path.exists()
+    cmd, pcm = captured_cmds[-1]
+    assert cmd[cmd.index("-c:a") + 1] == "aac_at"
+    piped = AudioBuffer.from_frames_channels(np.frombuffer(pcm, dtype="<f4").reshape(-1, 2))
+    assert measure_true_peak_dbtp(piped) <= -1.0 + 1e-3
+
+    assert m4a_bundle.report is not None and m4a_bundle.report_path is not None
+    report_json = json.loads(m4a_bundle.report_path.read_text(encoding="utf-8"))
+    assert report_json["m4a_trim_db"] == pytest.approx(m4a_bundle.report.m4a_trim_db, abs=1e-6)
+    assert report_json["m4a_trim_db"] < -3.0
+
+
+def test_compute_m4a_peak_trim_db_matches_encode_m4a_frames_true_peak(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vibewhl.core.buffer import _encode_m4a_frames, compute_m4a_peak_trim_db
+
+    captured_pcm: list[bytes] = []
+
+    def _fake_run(
+        cmd: list[str],
+        *,
+        input: bytes,
+        capture_output: bool,
+        check: bool,
+    ) -> subprocess.CompletedProcess[bytes]:
+        captured_pcm.append(input)
+        Path(cmd[-1]).write_bytes(b"fake-m4a")
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None
+    )
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    isp = _isp_buffer(seconds=0.25, sample_amp=0.85)
+    assert isp.peak_dbfs() == pytest.approx(-1.41, abs=0.05)
+    assert measure_true_peak_dbtp(isp) == pytest.approx(2.23, abs=0.1)
+
+    reported_trim = compute_m4a_peak_trim_db(isp, -1.0)
+    assert reported_trim == pytest.approx(-3.227, abs=0.1)
+
+    _encode_m4a_frames(
+        isp.to_frames_channels(),
+        tmp_path / "isp.m4a",
+        sample_rate=isp.sample_rate,
+        max_peak_dbfs=-1.0,
+        warn_on_trim=False,
+    )
+    piped = np.frombuffer(captured_pcm[-1], dtype="<f4").reshape(-1, 2)
+    actual_trim_db = float(
+        20.0 * np.log10(float(np.max(np.abs(piped))) / float(np.max(np.abs(isp.data))))
+    )
+    assert reported_trim == pytest.approx(actual_trim_db, abs=0.01)
+
