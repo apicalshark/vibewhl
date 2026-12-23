@@ -1830,3 +1830,262 @@ def test_sliced_smooth_automation_breakpoint_scaling() -> None:
     assert t256 < max(t8 * 4.0, 100.0)
     assert t256 < 250.0
 
+
+class _CountingInstrument:
+    """Deterministic test instrument that counts render() calls and supports param_automation."""
+
+    def __init__(self, freq: float = 110.0, amp: float = 0.5) -> None:
+        self.freq = freq
+        self.amp = amp
+        self.render_calls = 0
+        self.seen_param_automations: list[dict[str, np.ndarray] | None] = []
+
+    def render(
+        self,
+        notes: list,
+        *,
+        timeline: Timeline,
+        duration_beats: float,
+        param_automation: dict[str, np.ndarray] | None = None,
+    ) -> AudioBuffer:
+        self.render_calls += 1
+        self.seen_param_automations.append(
+            None if param_automation is None else dict(param_automation)
+        )
+        n = timeline.beats_to_samples(duration_beats)
+        t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+        env = np.zeros(n, dtype=np.float64)
+        for note in notes:
+            start = timeline.beats_to_samples(float(note.start_beat))
+            end = min(n, timeline.beats_to_samples(float(note.start_beat + note.duration_beats)))
+            if start < end:
+                env[start:end] = 1.0
+        sig = self.amp * env * np.sin(2.0 * np.pi * self.freq * t)
+        if param_automation and "gain_scale" in param_automation:
+            scale = np.asarray(param_automation["gain_scale"], dtype=np.float64)[:n]
+            sig = sig * scale
+        sig32 = sig.astype(np.float32)
+        return AudioBuffer(np.vstack([sig32, sig32]))
+
+
+@pytest.mark.parametrize("k_routes", [0, 1, 3, 6])
+def test_session_render_memoizes_trigger_track_source(
+    tmp_path: Path, k_routes: int
+) -> None:
+    from vibewhl import NoteEvent, Pattern, PatternClip
+
+    notes = [
+        NoteEvent(pitch=36, start_beat=float(i), duration_beats=0.25, velocity=100)
+        for i in range(4)
+    ]
+    pat = Pattern(name="trig_pat", notes=notes, length_beats=4.0)
+
+    inst = _CountingInstrument(freq=110.0, amp=0.6)
+    s = Session(bpm=120.0, bars=1)
+    s.add_instrument_track("trig", instrument=inst, clips=[PatternClip(pat, start_beat=0.0)])
+
+    pad = _sine_buffer(330.0, duration=s.total_samples / SAMPLE_RATE, amp=0.25)
+    for i in range(max(1, k_routes)):
+        s.add_track(f"pad_{i}", pad)
+    for i in range(k_routes):
+        s.add_modulation(
+            target=f"track:pad_{i}.gain_db",
+            source=EnvelopeFollower(attack_ms=5.0, release_ms=60.0),
+            trigger="trig",
+            depth=-8.0,
+            mode="add",
+        )
+
+    res = s.render(tmp_path / f"cached_k{k_routes}", target_lufs=-14.0)
+    assert inst.render_calls == 1, f"Expected 1 render call for K={k_routes}, got {inst.render_calls}"
+
+    # Bit-identical comparison against an uncached AudioBuffer-trigger baseline.
+    ref_inst = _CountingInstrument(freq=110.0, amp=0.6)
+    trig_buf = ref_inst.render(notes, timeline=s.timeline, duration_beats=4.0)
+    s_ref = Session(bpm=120.0, bars=1)
+    s_ref.add_track("trig", trig_buf)
+    for i in range(max(1, k_routes)):
+        s_ref.add_track(f"pad_{i}", pad)
+    for i in range(k_routes):
+        s_ref.add_modulation(
+            target=f"track:pad_{i}.gain_db",
+            source=EnvelopeFollower(attack_ms=5.0, release_ms=60.0),
+            trigger=trig_buf,
+            depth=-8.0,
+            mode="add",
+        )
+    ref = s_ref.render(tmp_path / f"ref_k{k_routes}", target_lufs=-14.0)
+
+    mix_cached, _ = sf.read(res.mix_path, dtype="float32")
+    mix_ref, _ = sf.read(ref.mix_path, dtype="float32")
+    assert np.array_equal(mix_cached, mix_ref)
+    for stem_path in sorted((tmp_path / f"cached_k{k_routes}" / "stems").glob("*.wav")):
+        a, _ = sf.read(stem_path, dtype="float32")
+        b, _ = sf.read(tmp_path / f"ref_k{k_routes}" / "stems" / stem_path.name, dtype="float32")
+        assert np.array_equal(a, b)
+
+
+def test_session_source_cache_ghost_solo_synth_mod_and_isolation(
+    tmp_path: Path,
+) -> None:
+    from vibewhl import NoteEvent, Pattern, PatternClip
+
+    notes = [
+        NoteEvent(pitch=36, start_beat=float(i), duration_beats=0.25, velocity=100)
+        for i in range(4)
+    ]
+    pat = Pattern(name="trig_pat", notes=notes, length_beats=4.0)
+
+    # 1. Muted ghost trigger track: renders once, drives modulation, stays absent from mix.
+    ghost_inst = _CountingInstrument(freq=110.0, amp=0.6)
+    s_ghost = Session(bpm=120.0, bars=1)
+    pad = _sine_buffer(330.0, duration=s_ghost.total_samples / SAMPLE_RATE, amp=0.25)
+    s_ghost.add_instrument_track(
+        "ghost", instrument=ghost_inst, clips=[PatternClip(pat, start_beat=0.0)], mute=True
+    )
+    s_ghost.add_track("pad_a", pad)
+    s_ghost.add_track("pad_b", pad)
+    for tgt in ("track:pad_a.gain_db", "track:pad_b.gain_db"):
+        s_ghost.add_modulation(
+            target=tgt,
+            source=EnvelopeFollower(attack_ms=5.0, release_ms=60.0),
+            trigger="ghost",
+            depth=-10.0,
+            mode="add",
+        )
+    res_ghost = s_ghost.render(tmp_path / "ghost", target_lufs=-14.0)
+    assert ghost_inst.render_calls == 1
+    assert not (tmp_path / "ghost" / "stems" / "ghost.wav").exists()
+
+    trig_buf = _CountingInstrument(freq=110.0, amp=0.6).render(
+        notes, timeline=s_ghost.timeline, duration_beats=4.0
+    )
+    s_ghost_ref = Session(bpm=120.0, bars=1)
+    s_ghost_ref.add_track("pad_a", pad)
+    s_ghost_ref.add_track("pad_b", pad)
+    for tgt in ("track:pad_a.gain_db", "track:pad_b.gain_db"):
+        s_ghost_ref.add_modulation(
+            target=tgt,
+            source=EnvelopeFollower(attack_ms=5.0, release_ms=60.0),
+            trigger=trig_buf,
+            depth=-10.0,
+            mode="add",
+        )
+    res_ghost_ref = s_ghost_ref.render(tmp_path / "ghost_ref", target_lufs=-14.0)
+    assert np.array_equal(
+        sf.read(res_ghost.mix_path, dtype="float32")[0],
+        sf.read(res_ghost_ref.mix_path, dtype="float32")[0],
+    )
+
+    # 2. Soloed session: non-soloed trigger track still renders once and drives modulation.
+    solo_inst = _CountingInstrument(freq=110.0, amp=0.6)
+    s_solo = Session(bpm=120.0, bars=1)
+    s_solo.add_instrument_track(
+        "trig", instrument=solo_inst, clips=[PatternClip(pat, start_beat=0.0)], solo=False
+    )
+    s_solo.add_track("pad_a", pad, solo=True)
+    s_solo.add_track("pad_b", pad, solo=True)
+    for tgt in ("track:pad_a.gain_db", "track:pad_b.gain_db"):
+        s_solo.add_modulation(
+            target=tgt,
+            source=EnvelopeFollower(attack_ms=5.0, release_ms=60.0),
+            trigger="trig",
+            depth=-10.0,
+            mode="add",
+        )
+    res_solo = s_solo.render(tmp_path / "solo", target_lufs=-14.0)
+    assert solo_inst.render_calls == 1
+    assert not (tmp_path / "solo" / "stems" / "trig.wav").exists()
+    assert np.array_equal(
+        sf.read(res_solo.mix_path, dtype="float32")[0],
+        sf.read(res_ghost_ref.mix_path, dtype="float32")[0],
+    )
+
+    # 3. Trigger track with synth-parameter modulation re-assembles with param_curves in Step 1.
+    synth_inst = _CountingInstrument(freq=110.0, amp=0.6)
+    s_synth = Session(bpm=120.0, bars=1)
+    s_synth.add_instrument_track(
+        "trig", instrument=synth_inst, clips=[PatternClip(pat, start_beat=0.0)]
+    )
+    s_synth.add_track("pad_a", pad)
+    s_synth.add_track("pad_b", pad)
+    for tgt in ("track:pad_a.gain_db", "track:pad_b.gain_db"):
+        s_synth.add_modulation(
+            target=tgt,
+            source=EnvelopeFollower(attack_ms=5.0, release_ms=60.0),
+            trigger="trig",
+            depth=-8.0,
+            mode="add",
+        )
+    s_synth.add_modulation(
+        target="track:trig.synth.gain_scale",
+        source=AutomationLane.from_pairs([(0.0, 0.25), (4.0, 0.75)]),
+        mode="replace",
+    )
+    res_synth = s_synth.render(tmp_path / "synth_mod", target_lufs=-14.0)
+    # Rendered once for both trigger routes (without synth curves) and once in Step 1 (with synth curves).
+    assert synth_inst.render_calls == 2
+    assert synth_inst.seen_param_automations[0] is None
+    assert synth_inst.seen_param_automations[1] is not None
+    assert "gain_scale" in synth_inst.seen_param_automations[1]
+
+    # Compare against uncached baseline (AudioBuffer trigger for pad ducking, synth curve on trig).
+    ref_synth_inst = _CountingInstrument(freq=110.0, amp=0.6)
+    s_synth_ref = Session(bpm=120.0, bars=1)
+    s_synth_ref.add_instrument_track(
+        "trig", instrument=ref_synth_inst, clips=[PatternClip(pat, start_beat=0.0)]
+    )
+    s_synth_ref.add_track("pad_a", pad)
+    s_synth_ref.add_track("pad_b", pad)
+    for tgt in ("track:pad_a.gain_db", "track:pad_b.gain_db"):
+        s_synth_ref.add_modulation(
+            target=tgt,
+            source=EnvelopeFollower(attack_ms=5.0, release_ms=60.0),
+            trigger=trig_buf,
+            depth=-8.0,
+            mode="add",
+        )
+    s_synth_ref.add_modulation(
+        target="track:trig.synth.gain_scale",
+        source=AutomationLane.from_pairs([(0.0, 0.25), (4.0, 0.75)]),
+        mode="replace",
+    )
+    res_synth_ref = s_synth_ref.render(tmp_path / "synth_mod_ref", target_lufs=-14.0)
+    assert np.array_equal(
+        sf.read(res_synth.mix_path, dtype="float32")[0],
+        sf.read(res_synth_ref.mix_path, dtype="float32")[0],
+    )
+    assert np.array_equal(
+        sf.read(tmp_path / "synth_mod" / "stems" / "trig.wav", dtype="float32")[0],
+        sf.read(tmp_path / "synth_mod_ref" / "stems" / "trig.wav", dtype="float32")[0],
+    )
+
+    # 4. Backward compatibility of direct _trigger_buffer / _build_curves and no cross-render leakage.
+    direct_inst = _CountingInstrument(freq=110.0, amp=0.5)
+    s_iso = Session(bpm=120.0, bars=1)
+    s_iso.add_instrument_track(
+        "trig", instrument=direct_inst, clips=[PatternClip(pat, start_beat=0.0)]
+    )
+    s_iso.add_track("pad_a", pad)
+    s_iso.add_modulation(
+        target="track:pad_a.gain_db",
+        source=EnvelopeFollower(attack_ms=5.0, release_ms=60.0),
+        trigger="trig",
+        depth=-6.0,
+        mode="add",
+    )
+    buf_direct = s_iso._trigger_buffer("trig", s_iso.total_samples)
+    assert buf_direct is not None and buf_direct.num_samples == s_iso.total_samples
+    curves_direct, _ = s_iso._build_curves(s_iso.timeline, s_iso.total_samples)
+    assert ("track", "pad_a", "gain_db", None) in curves_direct
+
+    direct_inst.render_calls = 0
+    s_iso.render(tmp_path / "iso_1", target_lufs=-14.0)
+    assert direct_inst.render_calls == 1
+    direct_inst.amp = 0.2
+    s_iso.render(tmp_path / "iso_2", target_lufs=-14.0)
+    assert direct_inst.render_calls == 2
+    stem_1, _ = sf.read(tmp_path / "iso_1" / "stems" / "trig.wav", dtype="float32")
+    stem_2, _ = sf.read(tmp_path / "iso_2" / "stems" / "trig.wav", dtype="float32")
+    assert not np.array_equal(stem_1, stem_2)
+

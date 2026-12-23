@@ -1449,18 +1449,32 @@ class Session:
                 return "pan"
         return None
 
-    def _trigger_buffer(self, trigger: Any, total: int) -> AudioBuffer | None:
+    def _trigger_buffer(
+        self,
+        trigger: Any,
+        total: int,
+        source_cache: dict[str, AudioBuffer] | None = None,
+        tl: Timeline | None = None,
+    ) -> AudioBuffer | None:
         if trigger is None:
             return None
         if isinstance(trigger, AudioBuffer):
             return trigger.pad_or_trim(total)
         if isinstance(trigger, str):
             if trigger in self.tracks:
+                if source_cache is not None and trigger in source_cache:
+                    cached = source_cache[trigger]
+                    if cached.num_samples == int(total):
+                        return cached
+                    return cached.pad_or_trim(total)
                 track = self.tracks[trigger]
-                tl = self.timeline
-                return self._assemble_track_source(track, tl, int(total)).pad_or_trim(
-                    total
-                )
+                resolved_tl = tl if tl is not None else self.timeline
+                buf = self._assemble_track_source(
+                    track, resolved_tl, int(total)
+                ).pad_or_trim(total)
+                if source_cache is not None:
+                    source_cache[trigger] = buf
+                return buf
             return None
         return None
 
@@ -1522,13 +1536,19 @@ class Session:
         return entries
 
     def _build_curves(
-        self, tl: Timeline, total: int
+        self,
+        tl: Timeline,
+        total: int,
+        source_cache: dict[str, AudioBuffer] | None = None,
+        entries: list[tuple[str | None, str | None, ModulationRoute]] | None = None,
     ) -> tuple[
         dict[tuple[Any, ...], np.ndarray],
         dict[tuple[str, str, int], dict[str, np.ndarray]],
     ]:
         """Evaluate all session/Track/Bus modulation and AutomationClip routes."""
-        entries = self._collect_modulation_entries(tl)
+        if entries is None:
+            entries = self._collect_modulation_entries(tl)
+        cache = source_cache if source_cache is not None else {}
 
         curves: dict[tuple[Any, ...], np.ndarray] = {}
         for ctx_kind, ctx_owner, route in entries:
@@ -1556,7 +1576,9 @@ class Session:
                 ):
                     continue
             key = (owner_kind, owner, category, extra)
-            trigger_buf = self._trigger_buffer(route.trigger, total)
+            trigger_buf = self._trigger_buffer(
+                route.trigger, total, source_cache=cache, tl=tl
+            )
             mode = route.mode
             if mode is None:
                 from vibewhl.core.automation import AutomationLane as _AL
@@ -1665,7 +1687,11 @@ class Session:
                 param_curves[key] = arr.astype(np.float32)
         return param_curves, fx_curves
 
-    def _bus_order(self, tl: Timeline | None = None) -> list[str]:
+    def _bus_order(
+        self,
+        tl: Timeline | None = None,
+        entries: list[tuple[str | None, str | None, ModulationRoute]] | None = None,
+    ) -> list[str]:
         """Kahn topological sort with deterministic order and clear cycle ValueError."""
         names = list(self.buses)
         index = {n: i for i, n in enumerate(names)}
@@ -1698,9 +1724,12 @@ class Session:
                     )
         # Every effective bus-to-bus send (session, track, bus routes, and AutomationClips)
         # must participate in bus ordering and cycle validation.
-        for ctx_kind, ctx_owner, route in self._collect_modulation_entries(
-            tl or self.timeline
-        ):
+        mod_entries = (
+            entries
+            if entries is not None
+            else self._collect_modulation_entries(tl or self.timeline)
+        )
+        for ctx_kind, ctx_owner, route in mod_entries:
             if not route.enabled:
                 continue
             try:
@@ -2146,7 +2175,8 @@ class Session:
             )
         resolved_look = resolve_master_look(master_look)
         tl = self.timeline
-        bus_order = self._bus_order(tl)
+        mod_entries = self._collect_modulation_entries(tl)
+        bus_order = self._bus_order(tl, entries=mod_entries)
 
         out_root = Path(out_dir)
         stems_dir = out_root / "stems"
@@ -2154,7 +2184,10 @@ class Session:
         any_solo = any(t.solo for t in self.tracks.values())
         rendered_stems: dict[str, AudioBuffer] = {}
         rendered_prefader: dict[str, AudioBuffer] = {}
-        param_curves, fx_curves = self._build_curves(tl, total)
+        source_cache: dict[str, AudioBuffer] = {}
+        param_curves, fx_curves = self._build_curves(
+            tl, total, source_cache=source_cache, entries=mod_entries
+        )
 
         def _param_curve(
             owner_kind: str, owner: str, category: str, extra: Any = None
@@ -2265,10 +2298,18 @@ class Session:
             return buf
 
         # 1. Process each Track channel strip (assemble -> input trim -> FX -> phase -> fader -> width/pan -> automation)
+        synth_modulated_tracks = {
+            owner
+            for (kind, owner, category, _) in param_curves
+            if kind == "track" and category == "synth"
+        }
         for name, track in self.tracks.items():
             if track.mute or (any_solo and not track.solo):
                 continue
-            aligned = self._assemble_track_source(track, tl, total, param_curves)
+            if name in source_cache and name not in synth_modulated_tracks:
+                aligned = source_cache[name]
+            else:
+                aligned = self._assemble_track_source(track, tl, total, param_curves)
             # Legacy pre-insert input trim (gain_db) runs before nonlinear insert FX.
             aligned = _apply_gain_param(aligned, "track", name, track.gain_db)
             if track.fx is not None:
