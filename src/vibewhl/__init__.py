@@ -41,6 +41,7 @@ if TYPE_CHECKING:
         Session,
         SidechainRoute,
         Track,
+        VCAGroup,
     )
     from vibewhl.core.timeline import (
         CCEvent,
@@ -101,6 +102,7 @@ _LAZY_IMPORTS: dict[str, str] = {
     'Synth': 'vibewhl.instruments.faust_synths',
     'Timeline': 'vibewhl.core.timeline',
     'Track': 'vibewhl.core.session',
+    'VCAGroup': 'vibewhl.core.session',
     'apply_groove': 'vibewhl.theory',
     'create_studio_session': 'vibewhl.core.workflow',
     'master_bus': 'vibewhl.fx.master',
@@ -141,6 +143,7 @@ __all__ = [
     'Synth',
     'Timeline',
     'Track',
+    'VCAGroup',
     '__version__',
     'apply_groove',
     'create_studio_session',

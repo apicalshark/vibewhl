@@ -1007,6 +1007,12 @@ def _export_sends(
                 "value": _fmt_float(route.gain_db),
             },
         )
+        if route.pan is not None:
+            report.add_dropped(
+                "routing",
+                f"{owner_name}->send_pan:{route.target}",
+                f"Independent SendRoute.pan={route.pan:+.2f} has no direct .dawproject v1.0 <Send> equivalent.",
+            )
         report.add_converted(
             f"send:{owner_name}->{route.target}({'pre' if route.pre_fader else 'post'})"
         )
