@@ -1463,3 +1463,171 @@ def test_delay_varying_delay_seconds_preserves_history_and_mix_feedback() -> Non
     assert float(out_cd.data[0, 10]) == pytest.approx(0.4, abs=1e-5)
     assert float(out_cd.data[0, 3010]) == pytest.approx(0.6, abs=1e-5)
     assert float(out_cd.data[0, 6010]) == pytest.approx(0.4 * 0.25, abs=1e-5)
+
+
+def test_timeline_beats_to_seconds_array_matches_scalar() -> None:
+    timelines = [
+        Timeline(bpm=120.0),
+        Timeline(
+            bpm=120.0,
+            tempo_points=[
+                (0.0, 90.0),
+                (4.0, 150.0),
+                (8.0, 150.0 + 1e-8),  # near-flat ramp uses linear fallback
+                (12.0, 100.0),
+            ],
+        ),
+        Timeline(
+            bpm=120.0,
+            tempo_points=[(0.0, 120.0), (4.0, 120.0), (4.0, 160.0), (8.0, 160.0)],
+        ),
+        Timeline(
+            bpm=110.0,
+            tempo_points=[(4.0, 140.0), (8.0, 95.0)],
+        ),
+    ]
+    sample_beats = np.array(
+        [-3.5, -0.5, 0.0, 0.25, 2.0, 4.0, 4.0001, 6.5, 8.0, 10.0, 12.0, 16.5],
+        dtype=np.float64,
+    )
+    for tl in timelines:
+        got = tl.beats_to_seconds_array(sample_beats)
+        expected = np.array(
+            [tl.beats_to_seconds(float(b)) for b in sample_beats], dtype=np.float64
+        )
+        assert got.dtype == np.float64
+        assert got.shape == sample_beats.shape
+        assert np.allclose(got, expected, rtol=0.0, atol=1e-12)
+
+        # Round-trip on non-negative beats with seconds_to_beats_array.
+        pos_beats = sample_beats[sample_beats >= 0.0]
+        secs = tl.beats_to_seconds_array(pos_beats)
+        rt_beats = tl.seconds_to_beats_array(secs)
+        assert np.allclose(rt_beats, pos_beats, rtol=0.0, atol=1e-9)
+
+        # Empty array preserves shape and float64 dtype.
+        empty = tl.beats_to_seconds_array(np.zeros(0, dtype=np.float64))
+        assert empty.shape == (0,)
+        assert empty.dtype == np.float64
+
+
+def test_sliced_smooth_automation_vectorized_parity_and_edge_cases() -> None:
+    from vibewhl.core.automation import AutomationPoint
+
+    def _baseline_eval_smooth(
+        pts: tuple[AutomationPoint, ...] | list[AutomationPoint],
+        tl: Timeline,
+        x_pos: np.ndarray,
+    ) -> np.ndarray:
+        if len(pts) == 1:
+            return np.full(x_pos.shape, float(pts[0].value), dtype=np.float32)
+        xs = np.array(
+            [tl.beats_to_seconds(p.beat) * tl.sample_rate for p in pts], dtype=np.float64
+        )
+        ys = np.array([p.value for p in pts], dtype=np.float64)
+        out = np.empty(x_pos.shape, dtype=np.float64)
+        out[x_pos <= xs[0]] = ys[0]
+        out[x_pos >= xs[-1]] = ys[-1]
+        for i in range(len(pts) - 1):
+            x0, x1 = xs[i], xs[i + 1]
+            y0, y1 = ys[i], ys[i + 1]
+            mask = (x_pos >= x0) & (x_pos <= x1)
+            if not np.any(mask):
+                continue
+            if x1 <= x0:
+                out[mask] = y0
+            else:
+                t = (x_pos[mask] - x0) / (x1 - x0)
+                s = t * t * (3.0 - 2.0 * t)
+                out[mask] = y0 + s * (y1 - y0)
+        return out.astype(np.float32)
+
+    # 1. Sliced & shifted smooth lane on a tempo-ramped timeline matches scalar baseline.
+    tl_ramp = Timeline(
+        bpm=120.0,
+        sample_rate=SAMPLE_RATE,
+        tempo_points=[(0.0, 95.0), (4.0, 145.0), (8.0, 110.0)],
+    )
+    lane = AutomationLane.from_pairs(
+        [(0.0, -12.0), (2.0, -3.0), (5.0, 0.0), (9.0, -8.0)], curve="smooth"
+    )
+    sliced = lane.slice(1.25, 7.5, tl_ramp)
+    # Shift points as Session._collect_modulation_entries does for AutomationClip.
+    sliced.points = [AutomationPoint(beat=p.beat + 0.5, value=p.value) for p in sliced.points]
+    n = SAMPLE_RATE * 3
+    got = sliced.evaluate(tl_ramp, n)
+    assert got.dtype == np.float32 and got.shape == (n,)
+
+    idx = np.arange(n, dtype=np.float64)
+    sr = float(tl_ramp.sample_rate)
+    b_local = tl_ramp.seconds_to_beats_array(idx / sr)
+    b_orig = np.clip(b_local - 0.5 + 1.25, 1.25, 7.5)
+    x_orig = np.array([tl_ramp.beats_to_seconds(float(b)) * sr for b in b_orig], dtype=np.float64)
+    expected = _baseline_eval_smooth(tuple(lane.points), tl_ramp, x_orig)
+    assert np.allclose(got, expected, rtol=0.0, atol=1e-6)
+
+    # 2. Duplicate breakpoint positions (x1 <= x0) match overwrite semantics with no NaN/inf.
+    tl_const = Timeline(bpm=120.0, sample_rate=SAMPLE_RATE)
+    dup_cases = [
+        [(0.0, 1.0), (0.0, 2.0), (2.0, 5.0)],
+        [(0.0, 1.0), (1.0, 2.0), (1.0, 4.0), (2.0, 5.0)],
+        [(0.0, 1.0), (2.0, 3.0), (2.0, 6.0)],
+        [(1.0, 2.0), (1.0, 4.0), (1.0, 6.0)],
+    ]
+    x_probe = np.linspace(-1000.0, tl_const.beats_to_samples(3.0), 4096, dtype=np.float64)
+    # Include exact breakpoint sample positions to exercise equality boundaries.
+    exact_xs = np.array(
+        [tl_const.beats_to_seconds(b) * SAMPLE_RATE for b in (0.0, 1.0, 2.0)], dtype=np.float64
+    )
+    x_probe = np.sort(np.concatenate([x_probe, exact_xs]))
+    for pairs in dup_cases:
+        pts = [AutomationPoint(beat=b, value=v) for b, v in pairs]
+        vec = AutomationLane._eval_smooth_at_positions(pts, tl_const, x_probe)
+        ref = _baseline_eval_smooth(pts, tl_const, x_probe)
+        assert np.isfinite(vec).all()
+        assert np.allclose(vec, ref, rtol=0.0, atol=1e-6)
+
+    # 3. Empty lane, single-point lane, and zero-length buffer return unchanged results.
+    empty_lane = AutomationLane(curve="smooth")
+    out_empty = empty_lane.evaluate(tl_ramp, 128, default=-3.5)
+    assert out_empty.dtype == np.float32 and out_empty.shape == (128,)
+    assert np.all(out_empty == np.float32(-3.5))
+
+    single_lane = AutomationLane.from_pairs([(1.0, 0.75)], curve="smooth").slice(0.0, 4.0, tl_ramp)
+    out_single = single_lane.evaluate(tl_ramp, 128)
+    assert out_single.dtype == np.float32 and out_single.shape == (128,)
+    assert np.all(out_single == np.float32(0.75))
+
+    out_zero = sliced.evaluate(tl_ramp, 0)
+    assert out_zero.dtype == np.float32 and out_zero.shape == (0,)
+
+
+def test_sliced_smooth_automation_breakpoint_scaling() -> None:
+    import time
+
+    tl = Timeline(bpm=120.0, sample_rate=SAMPLE_RATE)
+    n = SAMPLE_RATE * 10
+
+    def _measure_ms(num_breakpoints: int) -> float:
+        pts = [
+            (i * (20.0 / (num_breakpoints - 1)), float(np.sin(i)))
+            for i in range(num_breakpoints)
+        ]
+        sliced = AutomationLane.from_pairs(pts, curve="smooth").slice(0.0, 20.0, tl)
+        # Warm up once, then take median of 3 runs to reduce jitter.
+        _ = sliced.evaluate(tl, n)
+        samples: list[float] = []
+        for _ in range(3):
+            t0 = time.perf_counter()
+            out = sliced.evaluate(tl, n)
+            samples.append((time.perf_counter() - t0) * 1000.0)
+            assert out.shape == (n,) and out.dtype == np.float32
+        return float(np.median(samples))
+
+    t8 = _measure_ms(8)
+    t256 = _measure_ms(256)
+    # Vectorized searchsorted scales O(N log K), not O(K * N): 32x more breakpoints
+    # must stay well under 4x runtime and under 250 ms total.
+    assert t256 < max(t8 * 4.0, 100.0)
+    assert t256 < 250.0
+
