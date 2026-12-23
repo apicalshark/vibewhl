@@ -15,9 +15,9 @@
 
 - **Canonical 48 kHz Stereo Float32 Engine (`AudioBuffer`)** — Every module operates deterministically on `(2, N)` `float32` stereo buffers at `48,000 Hz` with automatic boundary resampling (`soxr`) and channel normalization.
 - **86 Faust DSP Synths, Parameterized Engines & Procedural SFX** — Polyphonic JIT-compiled Faust synthesizers (`supersaw`, `reese_bass`, `acid_303`, `fm_bell`, `pluck`, `rhodes_ep`, `cinema_braaam`, `choir_pad`, etc.), parameterized engines (`SubtractiveSynth`, `FMSynth`, `DrawbarOrgan`, `GranularSynth`), procedural SFX (`riser`, `downlifter`, `sub_drop`, `impact`, `laser`, `wind`, `vinyl_crackle`, `shimmer`), and foley generators (`vibewhl.foley`). Browse all presets with `vibewhl sounds` or `vibewhl catalog`.
-- **SoundFont2 (`.sf2`) & Multi-Sample SFZ (`.sfz`)** — Offline `.sf2` playback via vendored MIT `py-meltysynth` (with automatic `fluidsynth` C-speed acceleration when `libfluidsynth` is present) plus a native pure-Python `.sfz` engine supporting velocity layers, round-robins, loop points, keyswitches, and CC1/CC11 expression.
-- **Bundled Offline Sound Library** — Ships with **1,014** ready-to-use bundled samples (including 764 DrumSynth `.ds` patches), **35** procedural drum presets, **4** bandlimited mipmap wavetables (`moog`, `saw`, `sqr`, `tri`), and **21** offline starter `.sfz` patches—plus CLI downloaders for **4** GM SoundFonts, **69** curated CC0/CC-BY SFZ banks, and **8** genre palettes (`vibewhl.genres`, `vibewhl banks`, `vibewhl genres`).
-- **Console-Style Mixing, Arrangement & Mastering (`Session`)** — Full channel strips (`trim_db` pre-FX input trim, `fader_db` post-FX output fader, constant-power pan, M/S width, phase invert), `replace_track` / `remove_track` mutations, submix `Bus`es, shared send/return Aux `Bus`es, breakpoint `AutomationLane`s, `Playlist` / `Pattern` / `Section` arrangement, `MidiFXChain` MIDI processing, `Session.validate()`, `Session.inspect()`, `Session.inspect_text()`, and `Session.list_targets()` diagnostics, `FXChain` (129 studio FX stages across Pedalboard + Faust split-band de-esser + true-stereo `fftconvolve` convolution reverb), DawDreamer DAG `SidechainRoute` ducking, `vibewhl.analysis` (`compare_reports`), and 2-pass ITU-R BS.1770 mastering with **10** mastering looks (`±0.2 LUFS` with `BrickwallLimiter(true_peak=True)` verified via 4× `soxr` oversampling `<= -1.0 dBTP`).
+- **SoundFont2 (`.sf2`) & Multi-Sample SFZ (`.sfz`)** — Offline `.sf2` playback via vendored MIT `py-meltysynth` by default (with explicit opt-in `--extra fluidsynth` / `backend="fluidsynth"` C-speed acceleration per ADR 0012) plus a native pure-Python `.sfz` engine supporting velocity layers, round-robins, loop points, keyswitches, and CC1/CC11 expression.
+- **Bundled Offline Sound Library** — Ships with **1,014** ready-to-use bundled samples (including 764 DrumSynth `.ds` patches), **35** procedural drum presets, **4** bandlimited mipmap wavetables (`moog`, `saw`, `sqr`, `tri`), and **21** offline starter `.sfz` patches—plus CLI downloaders for **4** GM SoundFonts, **69** curated CC0/CC-BY SFZ banks, and **8** genre palettes (`vibewhl.instruments`, `vibewhl banks`, `vibewhl genres`).
+- **Console-Style Mixing, Arrangement & Mastering (`Session`)** — Full Track strips (`trim_db` pre-FX input trim, `fader_db` post-FX output fader, constant-power pan, M/S width, phase invert), `replace_track` / `remove_track` mutations, submix `Bus`es, shared send/return Aux `Bus`es, breakpoint `AutomationLane`s, `Playlist` / `Pattern` / `Section` arrangement, `MidiFXChain` MIDI processing, `Session.validate()`, `Session.inspect()`, `Session.inspect_text()`, and `Session.list_targets()` diagnostics, `FXChain` (132 studio FX stages across Pedalboard + Faust split-band de-esser + true-stereo `fftconvolve` convolution reverb), DawDreamer DAG `SidechainRoute` ducking, `vibewhl.core` (`AudioAnalyzer`, `compare_reports`), and 2-pass ITU-R BS.1770 mastering with **10** mastering looks (`±0.15 LU` with `BrickwallLimiter(true_peak=True)` verified via 8× `soxr` `VHQ` oversampling `<= -1.0 dBTP`).
 - **Music Theory, Groove & MIDI I/O** — `Key`, `Chord`, `voice_lead`, `strum_chord`, `arpeggiate`, `GrooveTemplate` (`apply_groove`), `shape_dynamics`, `.mid` import/export, and validated JSON `Preset` snapshots.
 
 ---
@@ -136,7 +136,7 @@ vibewhl banks
 # List curated genre production palettes (orchestral, rock, jazz_lofi, electronic, etc.)
 vibewhl genres
 
-# Inspect built-in instrument engines (20) and FXChain stages (129)
+# Inspect built-in instrument engines (20) and FXChain stages (132)
 vibewhl catalog
 vibewhl catalog reverb
 
@@ -182,7 +182,7 @@ Downloaded SF2 and SFZ soundbanks are pinned to immutable commit SHAs / release 
 
 - **LLVM Import Order (Linux):** `import vibewhl` imports `dawdreamer` before `librosa`/`numba` to avoid LLVM runtime symbol clashes (`SIGSEGV`) on Linux. Always import `vibewhl` (or `dawdreamer`) first when combining with `librosa`/`numba`.
 - **Buffer Contract:** Internal DSP operates on `AudioBuffer` wrapping `(2, N)` `float32` NumPy arrays at `48,000 Hz`. Use `buf.to_frames_channels()` / `AudioBuffer.from_frames_channels()` when interfacing with `(N, 2)` libraries (`soundfile`, `pyloudnorm`, `soxr`).
-- **True-Peak Mastering:** `master_bus` uses `pedalboard.BrickwallLimiter(ceiling_db=..., true_peak=True)` with an iterative `pyloudnorm` loudness loop and 4× `soxr` oversampled true-peak verification.
+- **True-Peak Mastering:** `master_bus` uses `pedalboard.BrickwallLimiter(ceiling_db=..., true_peak=True)` with an iterative `pyloudnorm` loudness loop (`±0.15 LU`) and 8× `soxr` `VHQ` oversampled true-peak verification.
 
 See [`GLOSSARY.md`](GLOSSARY.md), [`SPEC.md`](SPEC.md), and [`docs/adr/`](docs/adr/) for detailed design records.
 

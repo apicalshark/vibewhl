@@ -593,7 +593,7 @@ def _master_bus_with_true_peak(
     def _apply_tp8_guard(
         cand: AudioBuffer, tp4: float, current_lufs: float
     ) -> tuple[AudioBuffer, float, float, bool]:
-        """Run 8x VHQ true-peak guard only when 4x peak is within 0.25 dB of ceiling."""
+        """Run 8x VHQ true-peak guard whenever 4x peak is within 0.25 dB of ceiling (ADR 0003)."""
         if tp4 < ceiling_dbtp - tp8_guard_margin_db:
             return cand, current_lufs, tp4, False
         tp8 = measure_true_peak_dbtp(cand, oversample=8, quality="VHQ")

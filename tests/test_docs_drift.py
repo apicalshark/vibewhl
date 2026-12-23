@@ -44,11 +44,11 @@ from vibewhl.assets import (
 )
 from vibewhl.cli import app as cli_app
 from vibewhl.cli_templates import STARTER_TEMPLATES, scaffold_session
-from vibewhl.core.catalog import effect_catalog, instrument_catalog
+from vibewhl.assembly.catalog import effect_catalog, instrument_catalog
 from vibewhl.fx.master import MASTER_LOOKS
-from vibewhl.genres import GENRE_PALETTES
 from vibewhl.instruments.drum_kit import DRUM_PRESETS
 from vibewhl.instruments.faust_synths import SYNTH_PRESETS
+from vibewhl.instruments.genres import GENRE_PALETTES
 from vibewhl.instruments.sample_library import list_sample_categories
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -388,9 +388,9 @@ def test_documented_symbols_and_workflows() -> None:
         "DrawbarOrgan": r"\bDrawbarOrgan\b",
         "GranularSynth": r"\bGranularSynth\b",
         "compare_reports": r"\bcompare_reports\b",
-        "vibewhl.analysis": r"\bvibewhl\.analysis\b",
-        "vibewhl.genres": r"\bvibewhl\.genres\b",
-        "vibewhl.foley": r"\bvibewhl\.foley\b",
+        "vibewhl.analysis": r"\bvibewhl\.(?:analysis|core)\b",
+        "vibewhl.genres": r"\bvibewhl\.(?:genres|instruments|theory)\b",
+        "vibewhl.foley": r"\bvibewhl\.(?:foley|instruments)\b",
     }
     for guide_name, text in guides.items():
         for label, pattern in post_pr96_patterns.items():

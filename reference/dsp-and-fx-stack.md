@@ -210,7 +210,7 @@ master = engine.get_audio()  # shape (2, 192000), float32
 3. **`Limiter` vs `BrickwallLimiter` (CRITICAL MASTERING TRAP):**
    - `pedalboard.Limiter` wraps JUCE's `dsp::Limiter`: it applies **automatic makeup gain** that cannot be disabled and **always hard-clips at `0 dBFS`**. `threshold_db` controls where compression starts, **NOT** the output ceiling. Do **not** use `Limiter` as a final mastering ceiling!
    - `pedalboard.BrickwallLimiter` is a true lookahead brick-wall limiter with configurable `ceiling_db`, **no automatic makeup gain**, instant attack + hold + exponential release, and an optional **`true_peak=True`** 4x-oversampled sidechain detector.
-   - Per Spotify's own `BrickwallLimiter.h` documentation: `true_peak=True` substantially reduces inter-sample peaks but does **not** mathematically guarantee zero overshoot after DAC reconstruction — use a small safety margin (e.g. `ceiling_db=-1.2` or `-1.5`) or verify with `soxr` 4x oversampling in the mastering loop.
+   - Per Spotify's own `BrickwallLimiter.h` documentation: `true_peak=True` substantially reduces inter-sample peaks but does **not** mathematically guarantee zero overshoot after DAC reconstruction — use a small safety margin (e.g. `ceiling_db=-1.2` or `-1.5`) and verify with `soxr` 8× `VHQ` oversampling in the mastering loop.
 
 ```python
 from pedalboard import (
@@ -244,14 +244,14 @@ processed = chain(stereo_2xN, sample_rate=48000)  # returns (2, N) float32
   - `meter.loudness_range(data_Nx2)` → Loudness Range (**LRA**, in LU, EBU Tech 3342).
   - **Gotchas:** Expects `(samples, channels)` (transpose `buf.T` from `vibewhl`'s `(2, N)`). Raises `ValueError` if audio is shorter than `block_size` (0.4 s = 19,200 samples at 48 kHz); returns `-inf` for pure silence or audio entirely below the `-70 LKFS` absolute gate.
 - **`soxr` (`1.2.0`)**:
-  - `soxr.resample(data_Nx2, in_rate=48000, out_rate=192000, quality="VHQ")`
+  - `soxr.resample(data_Nx2, in_rate=48000, out_rate=384000, quality="VHQ")`
   - **Natively supports 2D `(frames, channels)` arrays** directly in C — no Python per-channel loop needed. Preserves `dtype` (`float32` or `float64`) and dimensionality.
-  - `quality="VHQ"` uses a linear-phase polyphase FIR filter with >150 dB stopband attenuation and 95% passband bandwidth — well above ITU-R BS.1770-4 Annex 2's 4x oversampling requirements for 48 kHz → 192 kHz True Peak estimation.
+  - `quality="VHQ"` uses a linear-phase polyphase FIR filter with >150 dB stopband attenuation and 95% passband bandwidth — exceeding ITU-R BS.1770-4 Annex 2's oversampling requirements; `vibewhl` standardizes final true-peak verification on 8× (`48 kHz → 384 kHz`) `VHQ` oversampling (ADR 0003).
 - **`soundfile` (`0.14.0`)**:
   - `sf.write(path, stereo_2xN.T, 48000, subtype="PCM_24")` (or `"FLOAT"` for lossless float32 stems).
   - `data, sr = sf.read(path, dtype="float32", always_2d=True)` → transpose `data.T` to get `(C, N)`.
 
-### Accurate 4x-Oversampled True Peak (`dBTP`) Helper
+### Accurate 8x-Oversampled True Peak (`dBTP`) Helper
 
 ```python
 import numpy as np
@@ -259,11 +259,11 @@ import soxr
 import pyloudnorm as pyln
 from pedalboard import BrickwallLimiter
 
-def measure_true_peak_dbtp(buf_2xN: np.ndarray, sr: int = 48000, oversample: int = 4) -> float:
-    """Compute ITU-R BS.1770 4x-oversampled True Peak in dBTP from a (C, N) buffer."""
+def measure_true_peak_dbtp(buf_2xN: np.ndarray, sr: int = 48000, oversample: int = 8) -> float:
+    """Compute ITU-R BS.1770 8x-oversampled VHQ True Peak in dBTP from a (C, N) buffer."""
     x_nc = np.ascontiguousarray(buf_2xN.T, dtype=np.float32)  # (N, C)
-    x_4x = soxr.resample(x_nc, sr, sr * oversample, quality="VHQ")
-    peak = float(np.max(np.abs(x_4x)))
+    x_os = soxr.resample(x_nc, sr, sr * oversample, quality="VHQ")
+    peak = float(np.max(np.abs(x_os)))
     return -np.inf if peak == 0.0 else 20.0 * np.log10(peak)
 
 def measure_lufs_and_lra(buf_2xN: np.ndarray, sr: int = 48000) -> tuple[float, float]:
@@ -282,7 +282,7 @@ def measure_lufs_and_lra(buf_2xN: np.ndarray, sr: int = 48000) -> tuple[float, f
 
 Because a brickwall limiter reduces loudness whenever peaks hit the ceiling, a single linear gain pass (`pyln.normalize.loudness`) followed by limiting will undershoot the LUFS target if significant limiting occurs, OR overshoot `-1.0 dBTP` if inter-sample peaks sneak past the limiter.
 
-The convergent loop below reliably hits **`target_lufs ± 0.2 LUFS`** and **`<= -1.0 dBTP`** in 2–5 iterations:
+The convergent loop below reliably hits **`target_lufs ± 0.15 LU`** and **`<= -1.0 dBTP`** (at 8× `soxr` `VHQ`) in 2–5 iterations:
 
 ```python
 def master_to_target(
@@ -290,12 +290,12 @@ def master_to_target(
     sr: int = 48000,
     target_lufs: float = -14.0,
     max_true_peak_dbtp: float = -1.0,
-    lufs_tolerance: float = 0.2,
+    lufs_tolerance: float = 0.15,
     max_iters: int = 8,
     release_ms: float = 100.0,
     lookahead_ms: float = 5.0,
 ) -> tuple[np.ndarray, dict]:
-    """Iteratively drive gain into BrickwallLimiter to hit target LUFS ±0.2 and <= max_true_peak_dbtp."""
+    """Iteratively drive gain into BrickwallLimiter to hit target LUFS ±0.15 LU and <= max_true_peak_dbtp."""
     meter = pyln.Meter(sr)
     base_lufs = float(meter.integrated_loudness(buf_2xN.T))
     if not np.isfinite(base_lufs):
@@ -330,7 +330,7 @@ def master_to_target(
         if abs(lufs_err) <= lufs_tolerance and tp_excess <= 0.0:
             break
 
-        # Tighten ceiling if 4x soxr detected inter-sample overshoot
+        # Tighten ceiling if 8x soxr VHQ detected inter-sample overshoot
         if tp_excess > 0.0:
             ceiling_db -= (tp_excess + 0.05)
 
