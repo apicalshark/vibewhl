@@ -39,7 +39,6 @@ from vibewhl.core.analysis import (
 )
 from vibewhl.core.automation import (
     AutomationLane,
-    AutomationPoint,
     apply_gain_db_curve,
     apply_pan_automation,
     apply_pan_curve,
@@ -3280,11 +3279,9 @@ class Session:
                 target_raw = ac.target.strip()
                 if self._legacy_clip_category(tname, target_raw) is not None:
                     continue
-                lane = ac.lane.slice(0.0, float(ac.length_beats), tl)
-                lane.points = [
-                    AutomationPoint(beat=p.beat + float(ac.start_beat), value=p.value)
-                    for p in lane.points
-                ]
+                lane = ac.lane.slice(0.0, float(ac.length_beats), tl).shift(
+                    float(ac.start_beat)
+                )
                 if not lane.points:
                     continue
                 # Validate target early and choose additive dB semantics for trim/gain/fader.
@@ -5605,15 +5602,8 @@ class Session:
                         continue
                     if self.playlist.sections.is_muted_at(float(ac.start_beat)):
                         continue
-                    lane = AutomationLane(
-                        points=[
-                            AutomationPoint(
-                                beat=p.beat + float(ac.start_beat), value=p.value
-                            )
-                            for p in ac.lane.points
-                            if 0.0 <= p.beat <= float(ac.length_beats)
-                        ],
-                        curve=ac.lane.curve,
+                    lane = ac.lane.slice(0.0, float(ac.length_beats), tl).shift(
+                        float(ac.start_beat)
                     )
                     if not lane.points:
                         continue
@@ -6095,8 +6085,8 @@ class Session:
         if lane is None:
             return None
         sliced = lane.slice(ws, we, tl_orig)
-        if tl_orig.tempo_points and sliced.curve == "smooth":
-            # Avoid evaluating original-beat smooth source against a rebased tempo map.
+        if tl_orig.tempo_points and sliced._smooth_source is not None:
+            # Avoid evaluating original-beat sliced source against a rebased tempo map.
             sliced._smooth_source = None
             sliced._smooth_points_snapshot = None
         return sliced
@@ -6473,11 +6463,9 @@ class Session:
         if excluded_auto_clips:
             tl_win = win_session.timeline
             for _, ac in excluded_auto_clips:
-                lane = ac.lane.slice(0.0, float(ac.length_beats), tl_win)
-                lane.points = [
-                    AutomationPoint(beat=p.beat + float(ac.start_beat), value=p.value)
-                    for p in lane.points
-                ]
+                lane = ac.lane.slice(0.0, float(ac.length_beats), tl_win).shift(
+                    float(ac.start_beat)
+                )
                 if not lane.points:
                     continue
                 _, _, cat, _ = win_session._resolve_target(ac.target.strip())
