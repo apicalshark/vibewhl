@@ -5,11 +5,14 @@ from vibewhl.fx.chain import ALLOWED_PRESET_STAGES, FXChain, FXStage, ParallelFX
 from vibewhl.fx.console import console_strip
 from vibewhl.fx.dynamics import optical_leveler
 from vibewhl.fx.effects import (
+    MultibandBand,
     auto_pan,
     automated_filter,
     dynamic_eq,
     future_bass_wobble,
     hard_cut,
+    multiband_compressor,
+    soft_clipper,
     stutter_glitch,
     tape_stop,
     trance_gate,
@@ -55,6 +58,7 @@ __all__ = [
     "MasterLook",
     "MidiFXChain",
     "MidiFXStage",
+    "MultibandBand",
     "ParallelFX",
     "analog_saturate",
     "auto_pan",
@@ -73,6 +77,7 @@ __all__ = [
     "master_bus",
     "measure_true_peak_dbtp",
     "mono_below_hz",
+    "multiband_compressor",
     "multiband_saturator",
     "multiband_sidechain_duck",
     "optical_leveler",
@@ -80,6 +85,7 @@ __all__ = [
     "ping_pong_delay",
     "shimmer_reverb",
     "sidechain_duck",
+    "soft_clipper",
     "stutter_glitch",
     "supermassive_reverb",
     "tape_stop",

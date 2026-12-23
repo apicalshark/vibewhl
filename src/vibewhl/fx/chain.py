@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import functools
 import inspect
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from vibewhl.core.timeline import Timeline
 import numpy as np
 from pedalboard import (
+    BrickwallLimiter,
     Chorus,
     Compressor,
     Delay,
@@ -25,6 +26,7 @@ from pedalboard import (
     HighShelfFilter,
     LowpassFilter,
     LowShelfFilter,
+    NoiseGate,
     PeakFilter,
     Pedalboard,
     Phaser,
@@ -457,6 +459,29 @@ _PARAM_ALIASES: dict[str, dict[str, str]] = {
         "attack": "attack_ms",
         "release": "release_ms",
     },
+    "noise_gate": {
+        "threshold": "threshold_db",
+        "ratio": "ratio",
+        "attack": "attack_ms",
+        "release": "release_ms",
+    },
+    "limiter": {
+        "ceiling": "ceiling_db",
+        "threshold": "ceiling_db",
+        "release": "release_ms",
+        "lookahead": "lookahead_ms",
+    },
+    "clipper": {
+        "ceiling": "ceiling_db",
+        "drive": "drive_db",
+    },
+    "multiband_compressor": {
+        "crossovers": "crossover_hz",
+        "threshold": "threshold_db",
+        "attack": "attack_ms",
+        "release": "release_ms",
+        "makeup": "makeup_db",
+    },
     "delay": {"time": "delay_seconds", "delay": "delay_seconds", "wet": "mix"},
     "reverb": {
         "wet": "wet_level",
@@ -554,6 +579,8 @@ class FXChain:
             LowShelfFilter: "low_shelf",
             HighShelfFilter: "high_shelf",
             Compressor: "compressor",
+            NoiseGate: "noise_gate",
+            BrickwallLimiter: "limiter",
             Chorus: "chorus",
             Delay: "delay",
             Reverb: "reverb",
@@ -840,6 +867,104 @@ class FXChain:
                 ratio=ratio,
                 attack_ms=attack_ms,
                 release_ms=release_ms,
+            )
+        )
+
+    def noise_gate(
+        self,
+        threshold_db: float = -40.0,
+        ratio: float = 10.0,
+        attack_ms: float = 1.0,
+        release_ms: float = 100.0,
+    ) -> FXChain:
+        """Pedalboard NoiseGate attenuating signal segments below ``threshold_db``."""
+        return self.add_plugin(
+            NoiseGate(
+                threshold_db=threshold_db,
+                ratio=ratio,
+                attack_ms=attack_ms,
+                release_ms=release_ms,
+            )
+        )
+
+    def limiter(
+        self,
+        ceiling_db: float = -1.0,
+        release_ms: float = 100.0,
+        lookahead_ms: float = 5.0,
+        true_peak: bool = True,
+    ) -> FXChain:
+        """Pedalboard BrickwallLimiter enforcing a peak or true-peak ceiling."""
+        return self.add_plugin(
+            BrickwallLimiter(
+                ceiling_db=ceiling_db,
+                release_ms=release_ms,
+                lookahead_ms=lookahead_ms,
+                true_peak=true_peak,
+            )
+        )
+
+    def clipper(
+        self,
+        ceiling_db: float = -1.0,
+        drive_db: float = 0.0,
+        oversample: int = 2,
+        mix: float = 1.0,
+    ) -> FXChain:
+        """Oversampled tanh soft clipper backed by :func:`vibewhl.fx.effects.soft_clipper`."""
+        _ext_fx._validate_soft_clipper_params(
+            ceiling_db=ceiling_db,
+            drive_db=drive_db,
+            oversample=oversample,
+            mix=mix,
+        )
+        return self.add_stage(
+            lambda b: _ext_fx.soft_clipper(
+                b,
+                ceiling_db=ceiling_db,
+                drive_db=drive_db,
+                oversample=oversample,
+                mix=mix,
+            )
+        )
+
+    def multiband_compressor(
+        self,
+        crossover_hz: Sequence[float] = (200.0, 4000.0),
+        *,
+        bands: Sequence[_ext_fx.MultibandBand | Mapping[str, Any]] | None = None,
+        threshold_db: float | Sequence[float] = -18.0,
+        ratio: float | Sequence[float] = 2.0,
+        attack_ms: float | Sequence[float] = 10.0,
+        release_ms: float | Sequence[float] = 100.0,
+        makeup_db: float | Sequence[float] = 0.0,
+        bypass: bool | Sequence[bool] = False,
+        mix: float = 1.0,
+    ) -> FXChain:
+        """Parametric 2-to-4-band LR4 multiband compressor with per-band controls."""
+        _ext_fx._resolve_mbc_config(
+            crossover_hz=crossover_hz,
+            bands=bands,
+            threshold_db=threshold_db,
+            ratio=ratio,
+            attack_ms=attack_ms,
+            release_ms=release_ms,
+            makeup_db=makeup_db,
+            bypass=bypass,
+            mix=mix,
+        )
+        return self.add_stage(
+            lambda b: _ext_fx.multiband_compressor(
+                b,
+                crossover_hz=crossover_hz,
+                bands=bands,
+                threshold_db=threshold_db,
+                ratio=ratio,
+                attack_ms=attack_ms,
+                release_ms=release_ms,
+                makeup_db=makeup_db,
+                bypass=bypass,
+                mix=mix,
             )
         )
 

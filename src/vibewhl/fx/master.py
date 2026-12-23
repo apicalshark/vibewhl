@@ -199,6 +199,7 @@ def _apply_3band_mbc(
 ) -> np.ndarray:
     """3-band multiband compression with causal allpass-compensated LR4 crossovers (200/4000 Hz).
 
+<<<<<<< HEAD
     Splits stereo audio causally using 4th-order Linkwitz-Riley crossovers with
     all-pass phase compensation on the low band so the summed bands have exact
     unity magnitude. Envelopes are stereo-linked and strictly causal
@@ -246,6 +247,25 @@ def _apply_3band_mbc(
     out += _comp_band(b_mid, ratio_mid, rel_thresh_db=-5.0, attack_ms=10.0, release_ms=90.0)
     out += _comp_band(b_hi, ratio_hi, rel_thresh_db=-6.0, attack_ms=5.0, release_ms=60.0)
     return out.astype(np.float32)
+=======
+    Delegates to :func:`vibewhl.fx.effects.multiband_compressor` while preserving
+    the existing ``MasterLook`` 3-band mastering preset curves.
+    """
+    res = multiband_compressor(
+        AudioBuffer(data.astype(np.float32, copy=False)),
+        crossover_hz=(200.0, 4000.0),
+        threshold_db=(
+            float(20.0 * np.log10(0.22)),
+            float(20.0 * np.log10(0.18)),
+            float(20.0 * np.log10(0.12)),
+        ),
+        ratio=(float(ratio_lo), float(ratio_mid), float(ratio_hi)),
+        attack_ms=(13.3, 8.8, 5.7),
+        release_ms=(120.0, 90.0, 60.0),
+        makeup_db=(0.0, 0.0, 0.0),
+    )
+    return res.data
+>>>>>>> pr/78
 
 
 def _apply_master_look(buf: AudioBuffer, look: MasterLook) -> AudioBuffer:
@@ -513,6 +533,7 @@ def master_bus(
     ) -> tuple[AudioBuffer, float, float | None, bool]:
         if is_hyper_loud:
             assert pre_hyper_data is not None
+<<<<<<< HEAD
             assert hyper_lim_board is not None
             lin_gain = float(10.0 ** (gain_db / 20.0))
             driven = (pre_hyper_data * lin_gain).astype(np.float32)
@@ -520,6 +541,25 @@ def master_bus(
             cleaned = _oversampled_soft_clip(driven, limiter_ceiling, oversample=4, quality="VHQ")
             hyper_lim_board.reset()
             out = run_pedalboard(hyper_lim_board, cleaned, SAMPLE_RATE, reset=True)
+=======
+            # 2x oversampled soft clipper eliminates tanh aliasing & tames true-peak spikes
+            cleaned = soft_clipper(
+                AudioBuffer(pre_hyper_data),
+                ceiling_db=float(ceil_db) + 0.25,
+                drive_db=float(gain_db),
+                oversample=2,
+                mix=1.0,
+            ).data
+            lim_board = Pedalboard([
+                BrickwallLimiter(
+                    ceiling_db=float(ceil_db),
+                    release_ms=35.0,
+                    lookahead_ms=4.0,
+                    true_peak=True,
+                ),
+            ])
+            out = lim_board(cleaned, SAMPLE_RATE).astype(np.float32)
+>>>>>>> pr/78
         else:
             assert normal_board is not None
             assert gain_plugin is not None

@@ -133,11 +133,14 @@ from vibewhl.fx.chain import FXChain, FXStage, ParallelFX
 from vibewhl.fx.console import console_strip
 from vibewhl.fx.dynamics import optical_leveler
 from vibewhl.fx.effects import (
+    MultibandBand,
     auto_pan,
     automated_filter,
     dynamic_eq,
     future_bass_wobble,
     hard_cut,
+    multiband_compressor,
+    soft_clipper,
     stutter_glitch,
     tape_stop,
     trance_gate,
@@ -325,6 +328,7 @@ __all__ = [
     "MidiFXStage",
     "ModulationRoute",
     "MultiResSMSModel",
+    "MultibandBand",
     "NoteEvent",
     "NoteExpression",
     "NoteSpec",
@@ -431,6 +435,7 @@ __all__ = [
     "metal_friction_riser",
     "midi_to_note",
     "mrstft_mel_loss",
+    "multiband_compressor",
     "multiband_saturator",
     "multiband_sidechain_duck",
     "note_to_midi",
@@ -464,6 +469,7 @@ __all__ = [
     "shimmer_reverb",
     "sidechain_duck",
     "slide_whistle",
+    "soft_clipper",
     "sparkle_chime",
     "squeaky_toy",
     "stereo_metrics",
