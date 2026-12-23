@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import json
 import os
@@ -847,40 +848,68 @@ def init(
 def render(
     ctx: typer.Context,
     script: Annotated[Path, typer.Argument(help="Path to a Python song script to execute and render.")],
-    out: Annotated[Path | None, typer.Option("-o", "--out", help="Output directory or file path (.wav or .m4a).")] = None,
-    fmt: Annotated[str | None, typer.Option("--format", help="Output format: wav or m4a.")] = None,
+    out: Annotated[
+        Path | None,
+        typer.Option(
+            "-o",
+            "--out",
+            help="Output directory or file path (.wav, .flac, .mp3, .ogg, .aiff, or .m4a).",
+        ),
+    ] = None,
+    fmt: Annotated[
+        str | None,
+        typer.Option(
+            "--format",
+            help="Output format: wav, flac, mp3, ogg, aiff, or m4a.",
+        ),
+    ] = None,
     json_out: Annotated[bool, typer.Option("--json", help="Print structured JSON output.")] = False,
 ) -> None:
     """Execute a vibewhl song script and report rendered audio outputs."""
+    from collections.abc import Sequence
+
     from vibewhl.core.buffer import AudioBuffer
+    from vibewhl.core.export import ExportConfig, ExportFormat
     from vibewhl.core.session import RenderBundle, Session
 
     use_json = _enable_json_if_requested(ctx, json_out)
     if not script.exists() or not script.is_file():
         raise FileNotFoundError(f"Script not found: {script}")
 
+    valid_formats = [f.value for f in ExportFormat]
     out_suffix = out.suffix.lower() if out is not None else ""
-    out_is_file = out is not None and out_suffix in (".wav", ".m4a")
-    explicit_fmt = fmt.strip().lower().lstrip(".") if fmt is not None else None
-    if explicit_fmt is not None and explicit_fmt not in ("wav", "m4a"):
-        raise CLIInvalidArgumentError(
-            f"Unsupported format '{fmt}'.",
-            hint="Choose one of the supported output formats and retry.",
-            valid_values=["wav", "m4a"],
-        )
+    ext_fmt: ExportFormat | None = None
+    if out is not None and out_suffix:
+        try:
+            ext_fmt = ExportFormat.from_path(out)
+        except ValueError:
+            ext_fmt = None
+    out_is_file = ext_fmt is not None
+
+    explicit_fmt: ExportFormat | None = None
+    if fmt is not None:
+        try:
+            explicit_fmt = ExportFormat.parse(fmt)
+        except ValueError:
+            raise CLIInvalidArgumentError(
+                f"Unsupported format '{fmt}'.",
+                hint="Choose one of the supported output formats and retry.",
+                valid_values=valid_formats,
+            ) from None
+
     if out_is_file:
-        ext_fmt = out_suffix.lstrip(".")
+        assert ext_fmt is not None
         if explicit_fmt is not None and explicit_fmt != ext_fmt:
             raise CLIInvalidArgumentError(
-                f"Conflicting --format '{explicit_fmt}' and output file extension '{out_suffix}'.",
+                f"Conflicting --format '{explicit_fmt.value}' and output file extension '{out_suffix}'.",
                 hint="Match --format to the output file extension or omit --format.",
-                valid_values=["wav", "m4a"],
+                valid_values=valid_formats,
             )
         norm_fmt = ext_fmt
     else:
-        norm_fmt = explicit_fmt or "wav"
+        norm_fmt = explicit_fmt or ExportFormat.WAV
 
-    if norm_fmt == "m4a" and shutil.which("ffmpeg") is None:
+    if norm_fmt == ExportFormat.M4A and shutil.which("ffmpeg") is None:
         raise RuntimeError(
             "ffmpeg is required for .m4a export, but 'ffmpeg' was not found on PATH."
         )
@@ -896,15 +925,18 @@ def render(
         target_file.parent.mkdir(parents=True, exist_ok=True)
         kwargs_copy = dict(render_kwargs)
         kwargs_copy["export_m4a"] = False
+        kwargs_copy.pop("exports", None)
         with tempfile.TemporaryDirectory(dir=target_file.parent, prefix=".vibewhl-render-") as tmp_dir:
             bundle = original_render(session_obj, Path(tmp_dir), **kwargs_copy)
-            if target_file.suffix.lower() == ".m4a":
-                bundle.mix.save_m4a(target_file)
-                bundle.mix_m4a_path = target_file
-                bundle.mix_path = target_file
-            else:
+            if norm_fmt == ExportFormat.WAV:
                 shutil.move(str(bundle.mix_path), str(target_file))
                 bundle.mix_path = target_file
+                bundle.mix_m4a_path = None
+            else:
+                bundle.mix.export(target_file, format=norm_fmt)
+                bundle.mix_path = target_file
+                bundle.mix_m4a_path = target_file if norm_fmt == ExportFormat.M4A else None
+            bundle.exports = {norm_fmt.value: target_file}
             bundle.stems = {}
             bundle.stems_dir = None
             return bundle
@@ -916,13 +948,22 @@ def render(
             return bundle
 
         target_dir: str | Path = out if out is not None else out_dir
-        if norm_fmt == "m4a":
-            kwargs["export_m4a"] = True
+        if norm_fmt != ExportFormat.WAV:
+            existing_exports = kwargs.get("exports")
+            if existing_exports is None:
+                kwargs["exports"] = ExportConfig(format=norm_fmt)
+            elif isinstance(existing_exports, ExportConfig):
+                if ExportFormat.parse(existing_exports.format) != norm_fmt:
+                    kwargs["exports"] = [existing_exports, ExportConfig(format=norm_fmt)]
+            elif isinstance(existing_exports, Sequence) and not isinstance(existing_exports, (str, bytes)):
+                export_list = list(existing_exports)
+                if not any(
+                    isinstance(cfg, ExportConfig) and ExportFormat.parse(cfg.format) == norm_fmt
+                    for cfg in export_list
+                ):
+                    export_list.append(ExportConfig(format=norm_fmt))
+                kwargs["exports"] = export_list
         bundle = original_render(self, target_dir, **kwargs)
-        if norm_fmt == "m4a" and bundle.mix_m4a_path is None:
-            m4a_path = bundle.mix_path.with_suffix(".m4a")
-            bundle.mix.save_m4a(m4a_path)
-            bundle.mix_m4a_path = m4a_path
         captured_bundles.append(bundle)
         return bundle
 
@@ -933,8 +974,10 @@ def render(
         sys.path.insert(0, script_dir)
 
     Session.render = _hooked_render  # type: ignore[method-assign]
+    stdout_ctx = contextlib.redirect_stdout(sys.stderr) if use_json else contextlib.nullcontext()
     try:
-        ns = runpy.run_path(str(script_resolved), run_name="__main__")
+        with stdout_ctx:
+            ns = runpy.run_path(str(script_resolved), run_name="__main__")
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else 1
         if code != 0:
@@ -952,11 +995,14 @@ def render(
                 bundle = _render_to_file(session_obj, out, {})
             else:
                 fallback_dir = out if out is not None else (script_resolved.parent / "outputs")
-                bundle = original_render(
-                    session_obj,
-                    fallback_dir,
-                    export_m4a=(norm_fmt == "m4a"),
-                )
+                if norm_fmt == ExportFormat.WAV:
+                    bundle = original_render(session_obj, fallback_dir)
+                else:
+                    bundle = original_render(
+                        session_obj,
+                        fallback_dir,
+                        exports=ExportConfig(format=norm_fmt),
+                    )
             captured_bundles.append(bundle)
         else:
             buf_obj = next((v for v in ns.values() if isinstance(v, AudioBuffer)), None)
@@ -965,16 +1011,15 @@ def render(
                     out_path = out
                 else:
                     base_dir = out if out is not None else (script_resolved.parent / "outputs")
-                    out_path = base_dir / f"mix.{norm_fmt}"
-                if norm_fmt == "m4a":
-                    buf_obj.save_m4a(out_path)
-                else:
-                    buf_obj.save_wav(out_path)
+                    out_path = base_dir / f"mix.{norm_fmt.value}"
+                buf_obj.export(out_path, format=norm_fmt)
                 if use_json:
                     _emit_json(
                         {
                             "script": str(script),
                             "path": str(out_path),
+                            "format": norm_fmt.value,
+                            "exports": {norm_fmt.value: str(out_path)},
                             "duration_seconds": buf_obj.duration_seconds,
                             "sample_rate": buf_obj.sample_rate,
                         }
@@ -987,10 +1032,13 @@ def render(
         _emit_json(
             {
                 "script": str(script),
+                "format": norm_fmt.value,
                 "bundles": [
                     {
                         "mix_path": str(bundle.mix_path),
                         "mix_m4a_path": str(bundle.mix_m4a_path) if bundle.mix_m4a_path else None,
+                        "format": norm_fmt.value,
+                        "exports": {k: str(v) for k, v in bundle.exports.items()},
                         "duration_seconds": bundle.mix.duration_seconds,
                         "sample_rate": bundle.mix.sample_rate,
                         "stems_dir": str(bundle.stems_dir) if bundle.stems_dir else None,
@@ -1014,8 +1062,9 @@ def render(
                 f"({bundle.mix.duration_seconds:.2f}s, {bundle.mix.sample_rate} Hz)"
             )
         else:
+            mix_label = bundle.mix_path.suffix.lstrip(".").upper() or norm_fmt.value.upper()
             typer.echo(
-                f"  Mix (WAV): {bundle.mix_path} "
+                f"  Mix ({mix_label}): {bundle.mix_path} "
                 f"({bundle.mix.duration_seconds:.2f}s, {bundle.mix.sample_rate} Hz)"
             )
             if bundle.mix_m4a_path is not None:
@@ -1789,7 +1838,11 @@ def analyze(
     typer.echo(report_json if use_json else report.summary_text())
 
 
-def _load_session_from_script(script_path: Path) -> Any:
+def _load_session_from_script(
+    script_path: Path,
+    *,
+    redirect_stdout_to_stderr: bool = False,
+) -> Any:
     """Load a vibewhl.Session from a Python script defining `session` or `build_session()`."""
     import importlib.util
 
@@ -1799,16 +1852,22 @@ def _load_session_from_script(script_path: Path) -> Any:
     if spec is None or spec.loader is None:
         raise ValueError(f"Could not load Python module from: {script_path}")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    stdout_ctx = (
+        contextlib.redirect_stdout(sys.stderr)
+        if redirect_stdout_to_stderr
+        else contextlib.nullcontext()
+    )
+    with stdout_ctx:
+        spec.loader.exec_module(module)
 
-    for attr in ("session", "build_session", "create_session"):
-        obj = getattr(module, attr, None)
-        if isinstance(obj, Session):
-            return obj
-        if callable(obj):
-            result = obj()
-            if isinstance(result, Session):
-                return result
+        for attr in ("session", "build_session", "create_session"):
+            obj = getattr(module, attr, None)
+            if isinstance(obj, Session):
+                return obj
+            if callable(obj):
+                result = obj()
+                if isinstance(result, Session):
+                    return result
     raise ValueError(
         f"Script '{script_path}' must define a `session` Session instance or a "
         "`build_session()` / `create_session()` function returning a Session."
@@ -1817,6 +1876,7 @@ def _load_session_from_script(script_path: Path) -> Any:
 
 @app.command("export-dawproject")
 def export_dawproject_cmd(
+    ctx: typer.Context,
     source: Annotated[
         Path,
         typer.Argument(
@@ -1827,23 +1887,30 @@ def export_dawproject_cmd(
         Path,
         typer.Argument(help="Destination .dawproject file path."),
     ],
+    json_out: Annotated[bool, typer.Option("--json", help="Print structured JSON output.")] = False,
 ) -> None:
     """Export a vibewhl Session to a .dawproject v1.0 archive."""
     from vibewhl.core.dawproject import export_dawproject, import_dawproject
 
-    if not source.exists():
-        typer.echo(f"Source file not found: {source}", err=True)
-        raise typer.Exit(code=1)
+    use_json = _enable_json_if_requested(ctx, json_out)
+    if not source.exists() or not source.is_file():
+        raise FileNotFoundError(f"Source file not found: {source}")
 
-    try:
-        if source.suffix.lower() == ".dawproject":
-            session, _ = import_dawproject(source)
-        else:
-            session = _load_session_from_script(source)
-        report = export_dawproject(session, output)
-    except Exception as exc:
-        typer.echo(f"Export failed: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
+    if source.suffix.lower() == ".dawproject":
+        session, _ = import_dawproject(source)
+    else:
+        session = _load_session_from_script(source, redirect_stdout_to_stderr=use_json)
+    report = export_dawproject(session, output)
+
+    if use_json:
+        _emit_json(
+            {
+                "source": str(source),
+                "output": str(output),
+                "report": report.model_dump(mode="json"),
+            }
+        )
+        return
 
     typer.echo(f"Exported: {output}")
     typer.echo(report.summary())
@@ -1851,6 +1918,7 @@ def export_dawproject_cmd(
 
 @app.command("import-dawproject")
 def import_dawproject_cmd(
+    ctx: typer.Context,
     archive: Annotated[
         Path,
         typer.Argument(help="Path to a .dawproject archive to import."),
@@ -1863,26 +1931,41 @@ def import_dawproject_cmd(
             help="Optional path to write the imported Session inspection JSON.",
         ),
     ] = None,
+    json_out: Annotated[bool, typer.Option("--json", help="Print structured JSON output.")] = False,
 ) -> None:
     """Import a .dawproject v1.0 archive into a vibewhl Session and print compatibility summary."""
     from vibewhl.core.dawproject import import_dawproject
 
-    if not archive.exists():
-        typer.echo(f"Archive not found: {archive}", err=True)
-        raise typer.Exit(code=1)
+    use_json = _enable_json_if_requested(ctx, json_out)
+    if not archive.exists() or not archive.is_file():
+        raise FileNotFoundError(f"Archive not found: {archive}")
 
-    try:
-        session, report = import_dawproject(archive)
-    except Exception as exc:
-        typer.echo(f"Import failed: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
+    session, report = import_dawproject(archive)
 
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(
             json.dumps(session.inspect(), indent=2) + "\n", encoding="utf-8"
         )
-        typer.echo(f"Wrote session inspection: {output}")
+        if not use_json:
+            typer.echo(f"Wrote session inspection: {output}")
+
+    if use_json:
+        _emit_json(
+            {
+                "archive": str(archive),
+                "output": str(output) if output is not None else None,
+                "session": {
+                    "title": session.title,
+                    "tracks": len(session.tracks),
+                    "buses": len(session.buses),
+                    "bpm": session.bpm,
+                    "bars": session.bars,
+                },
+                "report": report.model_dump(mode="json"),
+            }
+        )
+        return
 
     typer.echo(
         f"Imported '{session.title}': {len(session.tracks)} tracks, "

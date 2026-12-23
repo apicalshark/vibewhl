@@ -515,6 +515,141 @@ def build_session() -> Session:
     assert "piano" in data["tracks"]
 
 
+def test_cli_dawproject_json_global_local_and_stdout_isolation(tmp_path: Path) -> None:
+    """Both global and local --json flags emit structured payloads and isolate script stdout."""
+    script = tmp_path / "noisy_session.py"
+    script.write_text(
+        """from vibewhl import NoteEvent, Pattern, PatternClip, Session
+
+print("module-level print")
+
+def build_session() -> Session:
+    print("factory-level print")
+    s = Session(bpm=124.0, bars=2.0, title="Noisy Demo")
+    pat = Pattern(notes=[NoteEvent(pitch=64, start_beat=0.0, duration_beats=8.0, velocity=96)])
+    s.add_track("lead", clips=[PatternClip(pattern=pat, start_beat=0.0)])
+    return s
+""",
+        encoding="utf-8",
+    )
+
+    out_local = tmp_path / "local.dawproject"
+    out_global = tmp_path / "global.dawproject"
+    inspect_json = tmp_path / "inspect_json.json"
+    runner = CliRunner()
+
+    # Local --json on export-dawproject
+    exp_local = runner.invoke(
+        cli_app, ["export-dawproject", str(script), str(out_local), "--json"]
+    )
+    assert exp_local.exit_code == 0, exp_local.output
+    exp_local_data = json.loads(exp_local.stdout)
+    assert exp_local_data["source"] == str(script)
+    assert exp_local_data["output"] == str(out_local)
+    assert exp_local_data["report"]["format"] == "dawproject"
+    assert exp_local_data["report"]["direction"] == "export"
+    assert "module-level print" in exp_local.stderr
+    assert "factory-level print" in exp_local.stderr
+
+    # Global --json on export-dawproject
+    exp_global = runner.invoke(
+        cli_app, ["--json", "export-dawproject", str(script), str(out_global)]
+    )
+    assert exp_global.exit_code == 0, exp_global.output
+    exp_global_data = json.loads(exp_global.stdout)
+    assert exp_global_data["output"] == str(out_global)
+    assert exp_global_data["report"]["direction"] == "export"
+
+    # Local --json on import-dawproject (with --output)
+    imp_local = runner.invoke(
+        cli_app,
+        ["import-dawproject", str(out_local), "--output", str(inspect_json), "--json"],
+    )
+    assert imp_local.exit_code == 0, imp_local.output
+    imp_local_data = json.loads(imp_local.stdout)
+    assert imp_local_data["archive"] == str(out_local)
+    assert imp_local_data["output"] == str(inspect_json)
+    assert imp_local_data["session"] == {
+        "title": "Noisy Demo",
+        "tracks": 1,
+        "buses": 0,
+        "bpm": 124.0,
+        "bars": 2.0,
+    }
+    assert imp_local_data["report"]["format"] == "dawproject"
+    assert imp_local_data["report"]["direction"] == "import"
+    assert inspect_json.is_file()
+
+    # Global --json on import-dawproject (without --output)
+    imp_global = runner.invoke(cli_app, ["--json", "import-dawproject", str(out_global)])
+    assert imp_global.exit_code == 0, imp_global.output
+    imp_global_data = json.loads(imp_global.stdout)
+    assert imp_global_data["output"] is None
+    assert imp_global_data["session"]["title"] == "Noisy Demo"
+    assert imp_global_data["report"]["direction"] == "import"
+
+
+def test_cli_dawproject_missing_file_and_error_envelopes(tmp_path: Path) -> None:
+    """Missing files and bad inputs in DAWproject commands use VibewhlGroup error envelopes and semantic exit codes."""
+    from vibewhl.cli import CLIExitCode
+
+    runner = CliRunner()
+    missing_script = tmp_path / "does_not_exist.py"
+    missing_archive = tmp_path / "does_not_exist.dawproject"
+    out_archive = tmp_path / "out.dawproject"
+
+    # export-dawproject missing file: plain-text, local --json, global --json, --debug
+    res_exp_text = runner.invoke(cli_app, ["export-dawproject", str(missing_script), str(out_archive)])
+    assert res_exp_text.exit_code == int(CLIExitCode.FILE_NOT_FOUND)
+    assert res_exp_text.stdout == ""
+    assert "Error [FILE_NOT_FOUND]" in res_exp_text.stderr
+
+    for argv in (
+        ["export-dawproject", str(missing_script), str(out_archive), "--json"],
+        ["--json", "export-dawproject", str(missing_script), str(out_archive)],
+    ):
+        res = runner.invoke(cli_app, argv)
+        assert res.exit_code == int(CLIExitCode.FILE_NOT_FOUND)
+        payload = json.loads(res.stdout)
+        assert payload["error_code"] == "FILE_NOT_FOUND"
+        assert payload["category"] == "file_not_found"
+
+    res_exp_debug = runner.invoke(
+        cli_app, ["--debug", "export-dawproject", str(missing_script), str(out_archive)]
+    )
+    assert res_exp_debug.exit_code != 0
+    assert isinstance(res_exp_debug.exception, FileNotFoundError)
+
+    # import-dawproject missing file: plain-text, local --json, global --json, --debug
+    res_imp_text = runner.invoke(cli_app, ["import-dawproject", str(missing_archive)])
+    assert res_imp_text.exit_code == int(CLIExitCode.FILE_NOT_FOUND)
+    assert res_imp_text.stdout == ""
+    assert "Error [FILE_NOT_FOUND]" in res_imp_text.stderr
+
+    for argv in (
+        ["import-dawproject", str(missing_archive), "--json"],
+        ["--json", "import-dawproject", str(missing_archive)],
+    ):
+        res = runner.invoke(cli_app, argv)
+        assert res.exit_code == int(CLIExitCode.FILE_NOT_FOUND)
+        payload = json.loads(res.stdout)
+        assert payload["error_code"] == "FILE_NOT_FOUND"
+        assert payload["category"] == "file_not_found"
+
+    res_imp_debug = runner.invoke(cli_app, ["--debug", "import-dawproject", str(missing_archive)])
+    assert res_imp_debug.exit_code != 0
+    assert isinstance(res_imp_debug.exception, FileNotFoundError)
+
+    # Corrupt archive -> INVALID_ARGUMENT (2) with JSON envelope
+    corrupt_archive = tmp_path / "corrupt.dawproject"
+    corrupt_archive.write_text("not a zip", encoding="utf-8")
+    res_corrupt = runner.invoke(cli_app, ["import-dawproject", str(corrupt_archive), "--json"])
+    assert res_corrupt.exit_code == int(CLIExitCode.INVALID_ARGUMENT)
+    corrupt_payload = json.loads(res_corrupt.stdout)
+    assert corrupt_payload["error_code"] == "INVALID_ARGUMENT"
+
+
+
 # ---------------------------------------------------------------------------
 # Security regression tests (ZIP-bomb, symlink, duplicate path, XML DTD/ENTITY)
 # ---------------------------------------------------------------------------
