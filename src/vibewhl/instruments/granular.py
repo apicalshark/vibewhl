@@ -20,17 +20,16 @@ from scipy.signal.windows import gaussian, tukey
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._tuning import hz_to_semitone_offset, resolve_note_hz
+from vibewhl.instruments.protocol import (
+    ChannelMidiCache,
+    extend_for_sustain,
+    resolve_render_timeline,
+)
 from vibewhl.instruments.sampler import (
     _adsr_envelope,
     _resolve_audio_source,
-    _sustain_pedal_lookup,
-    _sustained_end,
 )
-from vibewhl.instruments.sfz import (
-    _apply_sfz_filter,
-    _build_cc_curve,
-    _build_pitch_bend_curve,
-)
+from vibewhl.instruments.sfz import _apply_sfz_filter
 
 WindowType = Literal["hann", "tukey", "gaussian"]
 
@@ -299,18 +298,14 @@ class GranularSynth:
         seed: int | None = None,
     ) -> AudioBuffer:
         """Render polyphonic granular synthesis for `notes` to a canonical stereo AudioBuffer."""
-        tl = timeline or Timeline()
-        if duration_seconds is not None:
-            total_sec = float(duration_seconds) + float(tail_seconds)
-        elif duration_beats is not None:
-            total_sec = tl.beats_to_seconds(duration_beats) + float(tail_seconds)
-        elif notes:
-            end_beat = max(n.start_beat + n.duration_beats for n in notes)
-            total_sec = tl.beats_to_seconds(end_beat) + max(self.release_s, float(tail_seconds))
-        else:
-            return AudioBuffer.silence(0)
-
-        total_samples = tl.seconds_to_samples(total_sec)
+        tl, total_samples = resolve_render_timeline(
+            notes,
+            timeline=timeline,
+            duration_beats=duration_beats,
+            duration_seconds=duration_seconds,
+            tail_seconds=tail_seconds,
+            release_seconds=self.release_s,
+        )
         if total_samples <= 0 or self.buffer.num_samples < 2:
             return AudioBuffer.silence(max(0, total_samples))
 
@@ -329,65 +324,7 @@ class GranularSynth:
         spread_full = _eval_automation_curve(spread_src, tl, total_samples, "stereo_spread")
         cutoff_full = _eval_automation_curve(cutoff_src, tl, total_samples, "cutoff_hz")
 
-        # Per-channel CC1, CC11, CC74, CC64, and pitch-bend caches
-        cc1_by_channel: dict[int, np.ndarray | None] = {}
-        cc11_by_channel: dict[int, np.ndarray | None] = {}
-        cc74_by_channel: dict[int, np.ndarray | None] = {}
-        sustain_by_channel: dict[int, tuple[list[int], list[int]]] = {}
-        pb_by_channel: dict[int, np.ndarray | None] = {}
-
-        def _get_cc1(channel: int) -> np.ndarray | None:
-            if not cc_events:
-                return None
-            if channel not in cc1_by_channel:
-                ch_ev = [c for c in cc_events if c.controller == 1 and int(c.channel) == channel]
-                cc1_by_channel[channel] = (
-                    _build_cc_curve(ch_ev, 1, 0, tl, total_samples) if ch_ev else None
-                )
-            return cc1_by_channel[channel]
-
-        def _get_cc11(channel: int) -> np.ndarray | None:
-            if not cc_events:
-                return None
-            if channel not in cc11_by_channel:
-                ch_ev = [c for c in cc_events if c.controller == 11 and int(c.channel) == channel]
-                cc11_by_channel[channel] = (
-                    _build_cc_curve(ch_ev, 11, 127, tl, total_samples) if ch_ev else None
-                )
-            return cc11_by_channel[channel]
-
-        def _get_cc74(channel: int) -> np.ndarray | None:
-            if not cc_events:
-                return None
-            if channel not in cc74_by_channel:
-                ch_ev = [c for c in cc_events if c.controller == 74 and int(c.channel) == channel]
-                cc74_by_channel[channel] = (
-                    _build_cc_curve(ch_ev, 74, 64, tl, total_samples, hold_default_before_first=True)
-                    if ch_ev
-                    else None
-                )
-            return cc74_by_channel[channel]
-
-        def _get_sustain(channel: int) -> tuple[list[int], list[int]]:
-            if not cc_events:
-                return [], []
-            if channel not in sustain_by_channel:
-                sustain_by_channel[channel] = _sustain_pedal_lookup(
-                    cc_events, tl, total_samples, channel=channel
-                )
-            return sustain_by_channel[channel]
-
-        def _get_pb(channel: int) -> np.ndarray | None:
-            if not pitch_bends:
-                return None
-            if channel not in pb_by_channel:
-                ch_pbs = [pb for pb in pitch_bends if int(pb.channel) == channel]
-                if ch_pbs:
-                    curve = _build_pitch_bend_curve(ch_pbs, tl, total_samples)
-                    pb_by_channel[channel] = curve if float(np.max(np.abs(curve))) > 1e-4 else None
-                else:
-                    pb_by_channel[channel] = None
-            return pb_by_channel[channel]
+        midi_cache = ChannelMidiCache(cc_events, pitch_bends, tl, total_samples)
 
         render_seed = self.seed if seed is None else int(seed)
         rng = np.random.default_rng(render_seed)
@@ -400,8 +337,8 @@ class GranularSynth:
                 continue
             ch = int(note.channel)
             end_idx = tl.beats_to_samples(note.start_beat + note.duration_beats)
-            sustain_downs, sustain_ups = _get_sustain(ch)
-            end_idx = _sustained_end(end_idx, sustain_downs, sustain_ups, total_samples)
+            sustain_downs, sustain_ups = midi_cache.sustain(ch)
+            end_idx = extend_for_sustain(end_idx, sustain_downs, sustain_ups, total_samples)
             note_n = max(1, end_idx - start_idx)
             voice_n = min(note_n + rel_n, total_samples - start_idx)
             if voice_n <= 0:
@@ -414,10 +351,10 @@ class GranularSynth:
                 base_semis = float(note.pitch - self.root_note)
 
             # CC1 modulates scan position per channel when no explicit position automation is given
-            eff_pos_full = pos_full if pos_full is not None else _get_cc1(ch)
-            cc74_full = _get_cc74(ch)
-            cc11_full = _get_cc11(ch)
-            pb_ch = _get_pb(ch)
+            eff_pos_full = pos_full if pos_full is not None else midi_cache.cc1(ch)
+            cc74_full = midi_cache.cc74(ch)
+            cc11_full = midi_cache.cc11(ch)
+            pb_ch, _ = midi_cache.pitch_bend(ch)
 
             voice = self._render_voice(
                 base_semis=base_semis,

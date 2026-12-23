@@ -25,7 +25,13 @@ from vibewhl.core.catalog import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.fx.effects import _rbj_section_coeffs, _timevarying_biquad_run
 from vibewhl.instruments._tuning import resolve_note_hz
-from vibewhl.instruments.protocol import ExpressiveInstrumentMixin, ParameterSpec
+from vibewhl.instruments.protocol import (
+    ExpressiveInstrumentMixin,
+    ParameterSpec,
+    build_cc_curve,
+    build_pitch_bend_curve,
+    extend_for_sustain_seconds,
+)
 from vibewhl.instruments.sample_library import (
     list_wavetables,
     load_wavetable,
@@ -124,25 +130,6 @@ def _sample_table(table: np.ndarray, phase: np.ndarray) -> np.ndarray:
     idx1 = (idx0 + 1) % n
     frac = (pos - np.floor(pos)).astype(np.float32)
     return table[idx0] * (1.0 - frac) + table[idx1] * frac
-
-
-def _apply_sustain_pedal_seconds(
-    note_start_s: float,
-    note_end_s: float,
-    sustain_downs_s: list[float],
-    sustain_ups_s: list[float],
-    total_sec: float,
-) -> float:
-    """Extend `note_end_s` when CC64 sustain pedal is held down at note-off."""
-    downs_before = [d for d in sustain_downs_s if d <= note_end_s]
-    if not downs_before:
-        return note_end_s
-    last_down = downs_before[-1]
-    ups_after = [u for u in sustain_ups_s if u > last_down]
-    if not ups_after:
-        return max(note_end_s, total_sec)
-    next_up = ups_after[0]
-    return max(note_end_s, next_up) if next_up > note_end_s else note_end_s
 
 
 def _adsr_curve(
@@ -528,13 +515,11 @@ class WavetableSynth(ExpressiveInstrumentMixin):
 
         pb_by_channel: dict[int, np.ndarray | None] = {}
         if pitch_bends:
-            from vibewhl.instruments.sfz import _build_pitch_bend_curve
-
             def _get_pb_curve(channel: int) -> np.ndarray | None:
                 if channel not in pb_by_channel:
                     ch_pbs = [pb for pb in pitch_bends if int(pb.channel) == channel]
                     pb_by_channel[channel] = (
-                        _build_pitch_bend_curve(ch_pbs, tl, total_samples) if ch_pbs else None
+                        build_pitch_bend_curve(ch_pbs, tl, total_samples) if ch_pbs else None
                     )
                 return pb_by_channel[channel]
         else:
@@ -543,19 +528,17 @@ class WavetableSynth(ExpressiveInstrumentMixin):
 
         cc_gain_by_channel: dict[int, np.ndarray | None] = {}
         if ch_cc_map:
-            from vibewhl.instruments.sfz import _build_cc_curve
-
             def _get_cc_gain_curve(channel: int) -> np.ndarray | None:
                 if channel not in cc_gain_by_channel:
                     ch_cc = ch_cc_map.get(channel)
                     curve: np.ndarray | None = None
                     if ch_cc:
                         if any(c.controller == 11 for c in ch_cc):
-                            curve = _build_cc_curve(
+                            curve = build_cc_curve(
                                 ch_cc, 11, 127, tl, total_samples, hold_default_before_first=True
                             )
                         if any(c.controller == 7 for c in ch_cc):
-                            cc7 = _build_cc_curve(
+                            cc7 = build_cc_curve(
                                 ch_cc, 7, 100, tl, total_samples, hold_default_before_first=True
                             )
                             curve = cc7 if curve is None else (curve * cc7)
@@ -601,8 +584,7 @@ class WavetableSynth(ExpressiveInstrumentMixin):
                 if sustain_downs_s:
                     start_s = tl.note_start_seconds(note)
                     base_end_s = start_s + tl.note_duration_seconds(note)
-                    ext_end_s = _apply_sustain_pedal_seconds(
-                        start_s,
+                    ext_end_s = extend_for_sustain_seconds(
                         base_end_s,
                         sustain_downs_s,
                         ch_sustain_ups.get(ch, []),

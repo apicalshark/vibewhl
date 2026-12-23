@@ -14,7 +14,11 @@ from vibewhl.core.catalog import Param
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.instruments._faust_stereo import with_ms_widen
 from vibewhl.instruments._tuning import resolve_note_hz
-from vibewhl.instruments.protocol import ExpressiveInstrumentMixin, ParameterSpec
+from vibewhl.instruments.protocol import (
+    ExpressiveInstrumentMixin,
+    ParameterSpec,
+    extend_for_sustain_seconds,
+)
 
 if TYPE_CHECKING:
     from vibewhl.core.presets import Preset
@@ -1670,25 +1674,6 @@ def _build_pitch_bend_curve_sr(
     return np.interp(idx, xs, ys).astype(np.float32)
 
 
-def _apply_sustain_pedal_seconds(
-    note_start_s: float,
-    note_end_s: float,
-    sustain_downs_s: list[float],
-    sustain_ups_s: list[float],
-    total_sec: float,
-) -> float:
-    """Extend `note_end_s` when CC64 sustain pedal is held down at note-off."""
-    downs_before = [d for d in sustain_downs_s if d <= note_end_s]
-    if not downs_before:
-        return note_end_s
-    last_down = downs_before[-1]
-    ups_after = [u for u in sustain_ups_s if u > last_down]
-    if not ups_after:
-        return max(note_end_s, total_sec)
-    next_up = ups_after[0]
-    return max(note_end_s, next_up) if next_up > note_end_s else note_end_s
-
-
 def _resample_control_array(arr: np.ndarray, target_len: int) -> np.ndarray:
     """Resample a 1D float32 control array to `target_len` via linear interpolation."""
     arr = np.asarray(arr, dtype=np.float32).reshape(-1)
@@ -2052,7 +2037,7 @@ class Synth(ExpressiveInstrumentMixin):
             if round(s_on * render_sr) >= render_samples:
                 continue
             s_off = s_on + tl.note_duration_seconds(note)
-            s_off = _apply_sustain_pedal_seconds(s_on, s_off, sustain_downs_s, sustain_ups_s, total_sec)
+            s_off = extend_for_sustain_seconds(s_off, sustain_downs_s, sustain_ups_s, total_sec)
 
             if (note.slide or note.porta) and lanes:
                 chosen = last_lane_idx
@@ -2588,8 +2573,8 @@ class Synth(ExpressiveInstrumentMixin):
                     for note in ch_notes:
                         start_s = tl.note_start_seconds(note)
                         end_s = start_s + tl.note_duration_seconds(note)
-                        end_s = _apply_sustain_pedal_seconds(
-                            start_s, end_s, sustain_downs_s, sustain_ups_s, total_sec
+                        end_s = extend_for_sustain_seconds(
+                            end_s, sustain_downs_s, sustain_ups_s, total_sec
                         )
                         dur_s = max(1e-4, end_s - start_s)
                         proc.add_midi_note(int(note.pitch), int(note.velocity), start_s, dur_s)

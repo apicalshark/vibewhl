@@ -170,6 +170,137 @@ def extend_for_sustain(
     return max(s_off, next_up) if next_up > s_off else s_off
 
 
+def extend_for_sustain_seconds(
+    note_end_s: float,
+    sustain_downs_s: Sequence[float],
+    sustain_ups_s: Sequence[float],
+    total_sec: float,
+) -> float:
+    """Extend ``note_end_s`` in seconds when CC64 sustain pedal is held down at note-off."""
+    downs_before = [d for d in sustain_downs_s if d <= note_end_s]
+    if not downs_before:
+        return note_end_s
+    last_down = downs_before[-1]
+    ups_after = [u for u in sustain_ups_s if u > last_down]
+    if not ups_after:
+        return max(note_end_s, total_sec)
+    next_up = ups_after[0]
+    return max(note_end_s, next_up) if next_up > note_end_s else note_end_s
+
+
+def resolve_render_timeline(
+    notes: Sequence[NoteEvent],
+    *,
+    timeline: Timeline | None = None,
+    duration_beats: float | None = None,
+    duration_seconds: float | None = None,
+    tail_seconds: float = 0.0,
+    release_seconds: float = 0.0,
+) -> tuple[Timeline, int]:
+    """Resolve ``(timeline, total_samples)`` from explicit duration arguments or note span."""
+    tl = timeline or Timeline()
+    if duration_seconds is not None:
+        total_sec = float(duration_seconds) + float(tail_seconds)
+    elif duration_beats is not None:
+        total_sec = tl.beats_to_seconds(duration_beats) + float(tail_seconds)
+    elif notes:
+        end_beat = max(n.start_beat + n.duration_beats for n in notes)
+        total_sec = tl.beats_to_seconds(end_beat) + max(float(release_seconds), float(tail_seconds))
+    else:
+        return tl, 0
+    return tl, tl.seconds_to_samples(total_sec)
+
+
+class ChannelMidiCache:
+    """Lazy per-channel cache for MIDI CC curves, CC64 sustain windows, and pitch bends."""
+
+    def __init__(
+        self,
+        cc_events: Sequence[CCEvent] | None,
+        pitch_bends: Sequence[PitchBendEvent] | None,
+        tl: Timeline,
+        total_samples: int,
+    ) -> None:
+        self._cc_events = cc_events
+        self._pitch_bends = pitch_bends
+        self._tl = tl
+        self._total_samples = total_samples
+        self._cc_cache: dict[tuple[int, int, int, bool], np.ndarray | None] = {}
+        self._sustain_cache: dict[int, tuple[list[int], list[int]]] = {}
+        self._pb_cache: dict[int, tuple[np.ndarray | None, float]] = {}
+
+    def cc_curve(
+        self,
+        channel: int,
+        controller: int,
+        default_val: int,
+        *,
+        hold_default_before_first: bool = False,
+    ) -> np.ndarray | None:
+        """Return a cached normalized CC curve for ``channel``, or ``None`` if no events exist."""
+        if not self._cc_events:
+            return None
+        key = (channel, controller, default_val, hold_default_before_first)
+        if key not in self._cc_cache:
+            ch_ev = [
+                c
+                for c in self._cc_events
+                if int(c.controller) == int(controller) and int(c.channel) == channel
+            ]
+            self._cc_cache[key] = (
+                build_cc_curve(
+                    ch_ev,
+                    controller,
+                    default_val,
+                    self._tl,
+                    self._total_samples,
+                    hold_default_before_first=hold_default_before_first,
+                )
+                if ch_ev
+                else None
+            )
+        return self._cc_cache[key]
+
+    def cc1(self, channel: int) -> np.ndarray | None:
+        """Return cached CC1 (Mod Wheel) curve for ``channel``, or ``None``."""
+        return self.cc_curve(channel, 1, 0)
+
+    def cc11(self, channel: int) -> np.ndarray | None:
+        """Return cached CC11 (Expression) curve for ``channel``, or ``None``."""
+        return self.cc_curve(channel, 11, 127)
+
+    def cc74(self, channel: int) -> np.ndarray | None:
+        """Return cached CC74 (Filter Cutoff) curve for ``channel``, or ``None``."""
+        return self.cc_curve(channel, 74, 64, hold_default_before_first=True)
+
+    def sustain(self, channel: int) -> tuple[list[int], list[int]]:
+        """Return cached ``(sustain_downs, sustain_ups)`` sample indices for ``channel``."""
+        if not self._cc_events:
+            return [], []
+        if channel not in self._sustain_cache:
+            self._sustain_cache[channel] = extract_sustain_windows(
+                self._cc_events, self._tl, channel=channel
+            )
+        return self._sustain_cache[channel]
+
+    def pitch_bend(self, channel: int) -> tuple[np.ndarray | None, float]:
+        """Return cached ``(pb_curve_or_none, min_ratio)`` for ``channel``."""
+        if not self._pitch_bends:
+            return None, 1.0
+        if channel not in self._pb_cache:
+            ch_pbs = [pb for pb in self._pitch_bends if int(pb.channel) == channel]
+            if ch_pbs:
+                curve = build_pitch_bend_curve(ch_pbs, self._tl, self._total_samples)
+                if float(np.max(np.abs(curve))) > 1e-4:
+                    min_ratio = float(2.0 ** (float(np.min(curve)) / 12.0))
+                    self._pb_cache[channel] = (curve, min_ratio)
+                else:
+                    self._pb_cache[channel] = (None, 1.0)
+            else:
+                self._pb_cache[channel] = (None, 1.0)
+        return self._pb_cache[channel]
+
+
 def build_pitch_bend_curve(
     pitch_bends: Sequence[PitchBendEvent] | None,
     tl: Timeline,
