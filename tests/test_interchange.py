@@ -532,6 +532,88 @@ def test_dawproject_rejects_xml_doctype_and_entity(tmp_path: Path) -> None:
         import_dawproject(archive)
 
 
+@pytest.mark.parametrize(
+    ("xml_encoding", "py_encoding"),
+    [
+        ("UTF-8", "utf-8"),
+        ("UTF-8", "utf-8-sig"),
+        ("UTF-16BE", "utf-16-be"),
+        ("UTF-16LE", "utf-16-le"),
+        ("UTF-16", "utf-16"),
+    ],
+)
+@pytest.mark.parametrize("target", ["project.xml", "metadata.xml"])
+def test_dawproject_rejects_xml_dtd_and_entity_across_encodings(
+    tmp_path: Path,
+    xml_encoding: str,
+    py_encoding: str,
+    target: str,
+) -> None:
+    """Parser-level Expat callbacks block DTD/ENTITY regardless of encoding or BOM."""
+    archive = tmp_path / f"dtd_{target}_{py_encoding}.dawproject"
+    valid_project = (
+        f'<?xml version="1.0" encoding="{xml_encoding}"?>\n'
+        '<Project version="1.0"><Transport/></Project>\n'
+    ).encode(py_encoding)
+
+    if target == "project.xml":
+        project_bytes = (
+            f'<?xml version="1.0" encoding="{xml_encoding}"?>\n'
+            '<!DOCTYPE Project [<!ENTITY inert_marker "INERT_ENTITY_EXPANDED">]>\n'
+            '<Project version="1.0"><Transport/></Project>\n'
+        ).encode(py_encoding)
+        metadata_bytes = None
+    else:
+        project_bytes = valid_project
+        metadata_bytes = (
+            f'<?xml version="1.0" encoding="{xml_encoding}"?>\n'
+            '<!DOCTYPE MetaData [<!ENTITY inert_marker "INERT_ENTITY_EXPANDED">]>\n'
+            "<MetaData><Title>&inert_marker;</Title></MetaData>\n"
+        ).encode(py_encoding)
+
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("project.xml", project_bytes)
+        if metadata_bytes is not None:
+            zf.writestr("metadata.xml", metadata_bytes)
+
+    with pytest.raises(ValueError, match="DOCTYPE|ENTITY"):
+        import_dawproject(archive)
+
+
+def test_dawproject_allows_builtin_xml_entities_and_utf16be_valid_xml(tmp_path: Path) -> None:
+    """Built-in XML character references and valid UTF-16-BE XML continue to import cleanly."""
+    archive = tmp_path / "valid_utf16be.dawproject"
+    project_bytes = (
+        '<?xml version="1.0" encoding="UTF-16BE"?>\n'
+        '<Project version="1.0"><Transport/></Project>\n'
+    ).encode("utf-16-be")
+    metadata_bytes = (
+        '<?xml version="1.0" encoding="UTF-16BE"?>\n'
+        "<MetaData><Title>Rock &amp; Roll &lt;v1&gt;&#10;</Title></MetaData>\n"
+    ).encode("utf-16-be")
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("project.xml", project_bytes)
+        zf.writestr("metadata.xml", metadata_bytes)
+
+    session, _report = import_dawproject(archive)
+    assert session.title == "Rock & Roll <v1>"
+
+
+def test_dawproject_malformed_metadata_falls_back_to_default_title(tmp_path: Path) -> None:
+    """Malformed metadata.xml still raises ET.ParseError internally and falls back safely."""
+    archive = tmp_path / "malformed_meta.dawproject"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("project.xml", '<Project version="1.0"><Transport/></Project>')
+        zf.writestr("metadata.xml", "<MetaData><Title>unclosed</MetaData>")
+
+    session, report = import_dawproject(archive)
+    assert session.title == "vibewhl session"
+    assert any(
+        entry.item == "metadata.xml" and "Failed to parse metadata.xml" in entry.detail
+        for entry in report.info
+    )
+
+
 def test_dawproject_rejects_zip_symlink(tmp_path: Path) -> None:
     import stat
 
