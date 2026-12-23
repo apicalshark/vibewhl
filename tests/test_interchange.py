@@ -145,7 +145,9 @@ def test_full_multitrack_roundtrip(tmp_path: Path) -> None:
     exp_report = session.export_dawproject(archive, metadata={"artist": "vibewhl-test"})
     assert isinstance(exp_report, InterchangeReport)
     assert exp_report.direction == "export"
-    assert exp_report.is_lossless, exp_report.summary()
+    assert exp_report.dropped == []
+    assert exp_report.is_lossless is False
+    assert {i.item for i in exp_report.approximated} == {"lead.trim_db", "vox_audio.trim_db"}
 
     # Inspect ZIP contents
     with zipfile.ZipFile(archive, "r") as zf:
@@ -159,7 +161,12 @@ def test_full_multitrack_roundtrip(tmp_path: Path) -> None:
     imported, imp_report = Session.from_dawproject(archive)
     assert isinstance(imp_report, InterchangeReport)
     assert imp_report.direction == "import"
-    assert imp_report.is_lossless, imp_report.summary()
+    assert imp_report.dropped == []
+    assert imp_report.is_lossless is False
+    assert any(i.category == "instrument" and i.item.startswith("lead:") for i in imp_report.approximated)
+    assert isinstance(imported.tracks["lead"].instrument, Synth)
+    assert imported.tracks["vox_audio"].instrument is None
+    assert imported.validate().ok is True
 
     # Verify Session metadata & transport
     assert imported.title == "Hybrid Roundtrip Test"
@@ -1202,3 +1209,173 @@ def test_meter_map_bar_calculation_uses_epsilon_tolerance(tmp_path: Path) -> Non
     imported, _ = import_dawproject(archive)
     assert imported.meter_map is not None
     assert imported.bars == pytest.approx(4.0)
+
+
+def test_dawproject_lossless_audio_only_roundtrip(tmp_path: Path) -> None:
+    """Audio-only session using post-FX fader_db (zero trim_db) round-trips losslessly."""
+    session = Session(bpm=120.0, bars=2.0, title="Lossless Audio")
+    session.add_bus("sub", fader_db=-2.0, pan=0.1, solo=False)
+    session.add_track("pad", _sine_buffer(330.0, 0.25), fader_db=-3.0, pan=-0.1, bus="sub")
+
+    archive = tmp_path / "lossless.dawproject"
+    exp_report = export_dawproject(session, archive)
+    assert exp_report.is_lossless, exp_report.summary()
+
+    imported, imp_report = import_dawproject(archive)
+    assert imp_report.is_lossless, imp_report.summary()
+    assert imported.tracks["pad"].fader_db == pytest.approx(-3.0, abs=1e-4)
+    assert imported.buses["sub"].fader_db == pytest.approx(-2.0, abs=1e-4)
+
+
+def test_dawproject_master_gain_db_and_bus_solo_roundtrip(tmp_path: Path) -> None:
+    """Session.master_gain_db and Bus.solo round-trip faithfully via standard DAWproject XML."""
+    session = Session(bpm=122.0, bars=2.0, title="Master & Bus Solo", master_gain_db=-3.5)
+    session.add_bus("drums", fader_db=-1.0, solo=True)
+    session.add_aux("reverb_aux", fader_db=-6.0, solo=False)
+    session.add_track("kick", _sine_buffer(80.0, 0.2), fader_db=-2.0, bus="drums")
+
+    archive = tmp_path / "master_bus_solo.dawproject"
+    exp_report = export_dawproject(session, archive)
+    assert exp_report.is_lossless, exp_report.summary()
+
+    imported, imp_report = import_dawproject(archive)
+    assert imp_report.is_lossless, imp_report.summary()
+    assert imported.master_gain_db == pytest.approx(-3.5, abs=1e-4)
+    assert imported.buses["drums"].solo is True
+    assert imported.buses["reverb_aux"].solo is False
+
+    # Also verify standalone <Channel> master and bus nodes (external DAW format)
+    standalone_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<Project version="1.0">
+  <Application name="ExternalDAW" version="1.0"/>
+  <Structure>
+    <Channel id="ch_m" name="Master" role="master" audioChannels="2">
+      <Volume id="vm" unit="decibel" value="-2.25"/>
+    </Channel>
+    <Channel id="ch_b" name="SubBus" role="submix" audioChannels="2" destination="ch_m" solo="true">
+      <Volume id="vb" unit="decibel" value="-1.5"/>
+    </Channel>
+  </Structure>
+</Project>
+"""
+    ext_archive = tmp_path / "standalone_channels.dawproject"
+    with zipfile.ZipFile(ext_archive, "w") as zf:
+        zf.writestr("project.xml", standalone_xml)
+    ext_sess, _ = import_dawproject(ext_archive)
+    assert ext_sess.master_gain_db == pytest.approx(-2.25, abs=1e-4)
+    assert ext_sess.buses["SubBus"].solo is True
+
+
+def test_dawproject_reports_dropped_and_approximated_mixer_and_midi_fx(tmp_path: Path) -> None:
+    """Non-default master_width, bus.phase_invert, track/clip midi_fx, and trim_db are reported."""
+    from vibewhl.core.midi_fx import MidiFXChain
+
+    session = Session(
+        bpm=126.0,
+        bars=2.0,
+        title="Full Diagnostics",
+        master_gain_db=-1.5,
+        master_width=1.35,
+    )
+    session.add_bus(
+        "mix_bus",
+        trim_db=1.5,
+        fader_db=-2.0,
+        phase_invert=True,
+        solo=True,
+    )
+    pat = Pattern(
+        name="Chords",
+        notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100)],
+        length_beats=4.0,
+    )
+    pclip = PatternClip(
+        pattern=pat,
+        start_beat=0.0,
+        length_beats=4.0,
+        midi_fx=MidiFXChain().velocity(scale=0.9),
+    )
+    session.add_track(
+        "keys",
+        clips=[pclip],
+        trim_db=-2.0,
+        fader_db=-1.0,
+        bus="mix_bus",
+        midi_fx=MidiFXChain().humanize(timing_beats=0.01),
+    )
+
+    archive = tmp_path / "diagnostics.dawproject"
+    exp_report = export_dawproject(session, archive)
+    assert exp_report.is_lossless is False
+
+    dropped_items = {i.item for i in exp_report.dropped}
+    approx_items = {i.item for i in exp_report.approximated}
+
+    assert "master.master_width" in dropped_items
+    assert "bus:mix_bus.phase_invert" in dropped_items
+    assert "keys.midi_fx" in dropped_items
+    assert "keys:PatternClip@0.0.midi_fx" in dropped_items
+
+    assert "bus:mix_bus.trim_db" in approx_items
+    assert "keys.trim_db" in approx_items
+
+    imported, imp_report = import_dawproject(archive)
+    assert imported.master_gain_db == pytest.approx(-1.5, abs=1e-4)
+    assert imported.buses["mix_bus"].solo is True
+    assert imported.buses["mix_bus"].fader_db == pytest.approx(-0.5, abs=1e-4)
+    assert imported.tracks["keys"].fader_db == pytest.approx(-3.0, abs=1e-4)
+    assert imp_report.is_lossless is False
+    assert any(i.category == "instrument" for i in imp_report.approximated)
+
+
+def test_dawproject_import_placeholder_instrument_validates_and_renders(tmp_path: Path) -> None:
+    """Imported tracks with live PatternClip notes get a fallback Synth, pass validate(), and render()."""
+    session = Session(bpm=120.0, bars=1.0, title="Renderable Roundtrip")
+    pat = Pattern(
+        name="Melody",
+        notes=[
+            NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100),
+            NoteEvent(pitch=64, start_beat=1.0, duration_beats=1.0, velocity=100),
+        ],
+        length_beats=2.0,
+    )
+    session.add_instrument_track("synth_lead", Synth("supersaw"), pattern=pat)
+    session.add_track(
+        "muted_notes",
+        clips=[PatternClip(pattern=pat, start_beat=0.0, mute=True)],
+    )
+    session.add_track("audio_bed", _sine_buffer(220.0, 0.25))
+
+    archive = tmp_path / "renderable.dawproject"
+    export_dawproject(session, archive)
+
+    # Default placeholder instrument
+    imported, imp_report = import_dawproject(archive)
+    assert imp_report.is_lossless is False
+    assert any(
+        i.category == "instrument" and i.item.startswith("synth_lead:Synth(")
+        for i in imp_report.approximated
+    )
+    assert isinstance(imported.tracks["synth_lead"].instrument, Synth)
+    assert imported.tracks["muted_notes"].instrument is None
+    assert imported.tracks["audio_bed"].instrument is None
+
+    val = imported.validate()
+    assert val.ok is True, val.summary()
+    assert not any(issue.code == "missing_pattern_instrument" for issue in val.issues)
+
+    bundle = imported.render(tmp_path / "render_out")
+    assert bundle.mix_path.exists()
+    assert float(np.max(np.abs(bundle.mix.data))) > 0.01
+
+    # Custom placeholder_instrument factory via Session.from_dawproject
+    imported_custom, custom_report = Session.from_dawproject(
+        archive,
+        placeholder_instrument=lambda: Synth("pluck"),
+    )
+    assert isinstance(imported_custom.tracks["synth_lead"].instrument, Synth)
+    assert imported_custom.tracks["synth_lead"].instrument.preset == "pluck"
+    assert any(
+        i.category == "instrument" and "Synth(pluck)" in i.item
+        for i in custom_report.approximated
+    )

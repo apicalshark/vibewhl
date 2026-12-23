@@ -22,7 +22,12 @@ from vibewhl.core.dither import (
 )
 
 if TYPE_CHECKING:
-    from vibewhl.core.export import ExportConfig, ExportFormat, ExportMetadata
+    from vibewhl.core.export import (
+        ExportConfig,
+        ExportFormat,
+        ExportMetadata,
+        ExportResult,
+    )
 
 SAMPLE_RATE: int = 48000
 CHANNELS: int = 2
@@ -611,7 +616,7 @@ class AudioBuffer:
         dither_seed: int | None = None,
         metadata: ExportMetadata | Mapping[str, Any] | None = None,
         config: ExportConfig | None = None,
-    ) -> Path:
+    ) -> ExportResult:
         """Export stereo audio to WAV, FLAC, MP3, OGG, AIFF, or M4A.
 
         WAV, FLAC, MP3, OGG, and AIFF are written natively via ``soundfile``,

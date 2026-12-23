@@ -5,12 +5,13 @@ from __future__ import annotations
 import contextlib
 import io
 import math
+import os
 import re
 import struct
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -98,6 +99,39 @@ class ExportFormat(str, Enum):
                 f"Pass format=... explicitly or use a supported extension ({supported})."
             )
         return cls(fmt_str)
+
+
+@dataclass(frozen=True)
+class ExportResult(os.PathLike[str]):
+    """Structured result returned by ``export_buffer()`` and ``AudioBuffer.export()``."""
+
+    path: Path
+    format: ExportFormat
+    written_tags: tuple[str, ...] = ()
+    dropped_tags: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+    def __fspath__(self) -> str:
+        return os.fspath(self.path)
+
+    def __str__(self) -> str:
+        return str(self.path)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, ExportResult):
+            return (
+                self.path == other.path
+                and self.format == other.format
+                and self.written_tags == other.written_tags
+                and self.dropped_tags == other.dropped_tags
+                and self.warnings == other.warnings
+            )
+        if isinstance(other, PurePath):
+            return self.path == other
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(self.path)
 
 
 @dataclass(frozen=True)
@@ -506,14 +540,17 @@ def _build_id3v23(tags: Mapping[str, str]) -> bytes:
     return b"ID3\x03\x00\x00" + syncsafe + bytes(frames)
 
 
-def _append_wav_id3_chunk(path: Path, tags: Mapping[str, str]) -> None:
+_ID3V23_TAG_KEYS: frozenset[str] = frozenset({"title", "artist", "album", "comment", "bpm"})
+
+
+def _append_wav_id3_chunk(path: Path, tags: Mapping[str, str]) -> set[str]:
     """Append an 'id3 ' RIFF chunk to a standard WAV file so TBPM and ID3 tags are preserved."""
     id3 = _build_id3v23(tags)
     if not id3:
-        return
+        return set()
     raw = bytearray(path.read_bytes())
     if len(raw) < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
-        return
+        return set()
     if len(raw) % 2 == 1:
         raw.append(0)
     raw.extend(b"id3 ")
@@ -523,6 +560,27 @@ def _append_wav_id3_chunk(path: Path, tags: Mapping[str, str]) -> None:
         raw.append(0)
     struct.pack_into("<I", raw, 4, len(raw) - 8)
     path.write_bytes(raw)
+    return {k for k in tags if k in _ID3V23_TAG_KEYS}
+
+
+def _append_aiff_id3_chunk(path: Path, tags: Mapping[str, str]) -> set[str]:
+    """Append an 'ID3 ' IFF chunk to an AIFF or AIFC file so all ID3 tags (including album and BPM) persist."""
+    id3 = _build_id3v23(tags)
+    if not id3:
+        return set()
+    raw = bytearray(path.read_bytes())
+    if len(raw) < 12 or raw[:4] != b"FORM" or raw[8:12] not in (b"AIFF", b"AIFC"):
+        return set()
+    if len(raw) % 2 == 1:
+        raw.append(0)
+    raw.extend(b"ID3 ")
+    raw.extend(struct.pack(">I", len(id3)))
+    raw.extend(id3)
+    if len(id3) % 2 == 1:
+        raw.append(0)
+    struct.pack_into(">I", raw, 4, len(raw) - 8)
+    path.write_bytes(raw)
+    return {k for k in tags if k in _ID3V23_TAG_KEYS}
 
 
 def _build_vorbis_comment_body(vendor: bytes, comments: list[tuple[str, str]]) -> bytes:
@@ -538,13 +596,13 @@ def _build_vorbis_comment_body(vendor: bytes, comments: list[tuple[str, str]]) -
     return bytes(out)
 
 
-def _inject_flac_vorbis_comments(path: Path, tags: Mapping[str, str]) -> None:
+def _inject_flac_vorbis_comments(path: Path, tags: Mapping[str, str]) -> set[str]:
     """Update or insert a FLAC VORBIS_COMMENT metadata block with all tags (including BPM)."""
     if not tags:
-        return
+        return set()
     raw = path.read_bytes()
     if len(raw) < 8 or raw[:4] != b"fLaC":
-        return
+        return set()
 
     tag_pairs = [(k.upper(), v) for k, v in tags.items()]
     tag_keys = {k for k, _ in tag_pairs}
@@ -607,6 +665,7 @@ def _inject_flac_vorbis_comments(path: Path, tags: Mapping[str, str]) -> None:
         out.extend(payload)
     out.extend(audio_frames)
     path.write_bytes(out)
+    return set(tags.keys())
 
 
 def _build_ogg_crc32_table() -> tuple[int, ...]:
@@ -943,6 +1002,15 @@ def read_audio_metadata(path: str | Path) -> dict[str, str]:
             if cid.lower() == b"id3 ":
                 tags.update(_parse_id3v2(raw[pos : pos + csize]))
             pos += csize + (csize % 2)
+    elif len(raw) >= 12 and raw[:4] == b"FORM" and raw[8:12] in (b"AIFF", b"AIFC"):
+        pos = 12
+        while pos + 8 <= len(raw):
+            cid = raw[pos : pos + 4]
+            csize = struct.unpack_from(">I", raw, pos + 4)[0]
+            pos += 8
+            if cid.lower() == b"id3 ":
+                tags.update(_parse_id3v2(raw[pos : pos + csize]))
+            pos += csize + (csize % 2)
     return tags
 
 
@@ -974,6 +1042,37 @@ def _export_m4a_ffmpeg(
     )
 
 
+def _build_export_result(
+    out: Path,
+    fmt: ExportFormat,
+    tags: Mapping[str, str],
+    written_set: set[str],
+    native_errors: Mapping[str, str] | None = None,
+    extra_warnings: Sequence[str] = (),
+) -> ExportResult:
+    written = tuple(k for k in tags if k in written_set)
+    dropped = tuple(k for k in tags if k not in written_set)
+    warn_list: list[str] = list(extra_warnings)
+    errs = native_errors or {}
+    for key in dropped:
+        detail = errs.get(key)
+        if detail:
+            warn_list.append(
+                f"Container format '{fmt.value}' rejected metadata tag '{key}': {detail}"
+            )
+        else:
+            warn_list.append(
+                f"Container format '{fmt.value}' did not persist metadata tag '{key}'."
+            )
+    return ExportResult(
+        path=out,
+        format=fmt,
+        written_tags=written,
+        dropped_tags=dropped,
+        warnings=tuple(warn_list),
+    )
+
+
 def export_buffer(
     buffer: AudioBuffer,
     path: str | Path,
@@ -987,10 +1086,12 @@ def export_buffer(
     dither_seed: int | None = None,
     metadata: ExportMetadata | Mapping[str, Any] | None = None,
     config: ExportConfig | None = None,
-) -> Path:
+) -> ExportResult:
     """Export an AudioBuffer to WAV, FLAC, MP3, OGG, AIFF, or M4A.
 
-    Validates all parameters before creating parent directories or writing any file.
+    Validates all parameters before creating parent directories or writing any file,
+    and returns a ``PathLike`` ``ExportResult`` with written/dropped metadata tags
+    and any diagnostic warnings.
     """
     out = Path(path)
 
@@ -1045,18 +1146,22 @@ def export_buffer(
     )
 
     if fmt == ExportFormat.M4A:
-        return _export_m4a_ffmpeg(
+        written_path = _export_m4a_ffmpeg(
             frames,
             out,
             sample_rate=eff_sr,
             bitrate=str(resolved_quality),
             tags=tags,
         )
+        m4a_written = {k for k in tags if k in _ID3V23_TAG_KEYS}
+        return _build_export_result(written_path, fmt, tags, m4a_written)
 
     out.parent.mkdir(parents=True, exist_ok=True)
 
     if fmt in (ExportFormat.WAV, ExportFormat.FLAC, ExportFormat.AIFF):
         sf_format = fmt.value.upper()
+        native_attempted: set[str] = set()
+        native_errors: dict[str, str] = {}
         with sf.SoundFile(
             str(out),
             mode="w",
@@ -1070,16 +1175,37 @@ def export_buffer(
                 if val is not None:
                     try:
                         setattr(f, attr, val)
-                    except (sf.LibsndfileError, RuntimeError):
-                        # Container format does not support this metadata field (e.g., AIFF album)
-                        pass
+                        native_attempted.add(attr)
+                    except (sf.LibsndfileError, RuntimeError) as exc:
+                        native_errors[attr] = str(exc) or type(exc).__name__
             f.write(frames)
 
+        native_written: set[str] = set()
+        if native_attempted:
+            with contextlib.suppress(sf.LibsndfileError, OSError), sf.SoundFile(
+                str(out), "r"
+            ) as rf:
+                persisted = {
+                    k.lower(): v for k, v in rf.copy_metadata().items() if v
+                }
+                native_written = {
+                    attr for attr in native_attempted if attr in persisted
+                }
+
+        chunk_written: set[str] = set()
         if fmt == ExportFormat.WAV and tags:
-            _append_wav_id3_chunk(out, tags)
+            chunk_written = _append_wav_id3_chunk(out, tags)
         elif fmt == ExportFormat.FLAC and tags:
-            _inject_flac_vorbis_comments(out, tags)
-        return out
+            chunk_written = _inject_flac_vorbis_comments(out, tags)
+        elif fmt == ExportFormat.AIFF and tags:
+            chunk_written = _append_aiff_id3_chunk(out, tags)
+        return _build_export_result(
+            out,
+            fmt,
+            tags,
+            native_written | chunk_written,
+            native_errors=native_errors,
+        )
 
     if fmt in (ExportFormat.MP3, ExportFormat.OGG):
         buf = io.BytesIO()
@@ -1095,11 +1221,18 @@ def export_buffer(
             if ch_first.shape[1] > 0:
                 f.write(ch_first)
         encoded = buf.getvalue()
+        written_set: set[str] = set()
         if fmt == ExportFormat.MP3 and tags:
-            encoded = _build_id3v23(tags) + encoded
+            id3 = _build_id3v23(tags)
+            if id3:
+                encoded = id3 + encoded
+                written_set = {k for k in tags if k in _ID3V23_TAG_KEYS}
         elif fmt == ExportFormat.OGG and tags:
-            encoded = _inject_ogg_vorbis_comments(encoded, tags)
+            injected = _inject_ogg_vorbis_comments(encoded, tags)
+            if injected is not encoded:
+                encoded = injected
+                written_set = set(tags.keys())
         out.write_bytes(encoded)
-        return out
+        return _build_export_result(out, fmt, tags, written_set)
 
     raise ValueError(f"Unsupported export format: {fmt!r}")
