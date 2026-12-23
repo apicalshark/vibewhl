@@ -57,9 +57,14 @@ from vibewhl.core.buffer import (
 )
 from vibewhl.core.dither import DitherMode, normalize_dither_mode
 from vibewhl.core.export import ExportConfig, ExportFormat, ExportMetadata
+from vibewhl.core.interchange import InterchangeReport
 from vibewhl.core.meter import MeterChange, MeterMap
 from vibewhl.core.midi_fx import MidiFXChain
-from vibewhl.core.midi_io import KeySignatureEvent, ProgramChangeEvent
+from vibewhl.core.midi_io import (
+    KeySignatureEvent,
+    MidiExportResult,
+    ProgramChangeEvent,
+)
 from vibewhl.core.midi_io import export_midi as _export_midi_file
 from vibewhl.core.modulation import (
     ADSRModulator,
@@ -1331,14 +1336,22 @@ class Session:
             ],
         ]
         | None = None,
-    ) -> Path:
+        report: InterchangeReport | None = None,
+    ) -> MidiExportResult:
         """Export active ``PatternClip`` tracks in this Session to a Type-1 MIDI file.
 
         Expands non-muted ``PatternClip`` instances (respecting muted sections and
         track mute/solo state unless ``include_muted_tracks=True``), preserving
         ``NoteEvent``, ``CCEvent``, ``PitchBendEvent``, ``tempo_points``, and
-        ``meter_map``. Audio-only ``AudioClip`` tracks are omitted.
+        ``meter_map``. Audio-only ``AudioClip`` tracks, FX chains, and other
+        non-MIDI features are omitted and recorded in the returned
+        ``MidiExportResult.report`` (and in ``report`` if supplied).
         """
+        active_report = (
+            report
+            if report is not None
+            else InterchangeReport(format="midi", direction="export")
+        )
         tl = self.timeline
         total_beats = tl._bars_to_beats(self.bars)
         any_solo = any(t.solo for t in self.tracks.values())
@@ -1355,7 +1368,49 @@ class Session:
                 track.mute or (any_solo and not track.solo)
             ):
                 continue
+            if track.fx is not None and len(track.fx) > 0:
+                active_report.add_dropped(
+                    "effects",
+                    f"{track.name}:fx_chain",
+                    f"Track FXChain ({len(track.fx)} stage(s)) cannot be represented in Standard MIDI.",
+                )
+            if track.audio is not None:
+                active_report.add_dropped(
+                    "audio",
+                    f"{track.name}:audio",
+                    "Pre-rendered Track.audio buffer cannot be represented in Standard MIDI.",
+                )
+            for lane_name, lane_obj in (
+                ("volume_automation", track.volume_automation),
+                ("pan_automation", track.pan_automation),
+                ("width_automation", track.width_automation),
+            ):
+                if lane_obj is not None:
+                    active_report.add_dropped(
+                        "automation",
+                        f"{track.name}:{lane_name}",
+                        f"Track '{lane_name}' curve is not converted to Standard MIDI.",
+                    )
+
             clips = self._merged_clips(track)
+            for c in clips:
+                if getattr(c, "mute", False) or _section_muted(c):
+                    continue
+                if float(c.start_beat) >= total_beats:
+                    continue
+                if isinstance(c, AudioClip):
+                    active_report.add_dropped(
+                        "audio",
+                        f"{track.name}:AudioClip@{float(c.start_beat):.3f}",
+                        "Standard MIDI cannot represent AudioClip audio lanes.",
+                    )
+                elif isinstance(c, AutomationClip):
+                    active_report.add_dropped(
+                        "automation",
+                        f"{track.name}:AutomationClip@{float(c.start_beat):.3f}",
+                        "Standard MIDI export does not convert AutomationClip parameter curves.",
+                    )
+
             live_pattern_clips = [
                 c
                 for c in clips
@@ -1393,6 +1448,26 @@ class Session:
                 if pitch_bends:
                     tracks_bends[track.name] = pitch_bends
 
+        for bus in self.buses.values():
+            if bus.fx is not None and len(bus.fx) > 0:
+                active_report.add_dropped(
+                    "effects",
+                    f"bus:{bus.name}:fx_chain",
+                    f"Bus FXChain ({len(bus.fx)} stage(s)) cannot be represented in Standard MIDI.",
+                )
+        if self.master_fx is not None and len(self.master_fx) > 0:
+            active_report.add_dropped(
+                "effects",
+                "master:fx_chain",
+                f"Master FXChain ({len(self.master_fx)} stage(s)) cannot be represented in Standard MIDI.",
+            )
+        if self.post_master_fx is not None and len(self.post_master_fx) > 0:
+            active_report.add_dropped(
+                "effects",
+                "post_master:fx_chain",
+                f"Post-master FXChain ({len(self.post_master_fx)} stage(s)) cannot be represented in Standard MIDI.",
+            )
+
         resolved_keys: list[KeySignatureEvent | tuple[float, str]] | None = (
             list(key_signatures) if key_signatures is not None else None
         )
@@ -1409,10 +1484,20 @@ class Session:
                 elif mode_l in ("minor", "aeolian", "natural_minor"):
                     key_str = f"{marker.tonic}m"
                 else:
+                    active_report.add_dropped(
+                        "key_signature",
+                        f"key_marker:{marker.tonic} {marker.mode}@{float(marker.start_beat):.3f}",
+                        f"MIDI key_signature meta message only supports major/minor, not mode '{marker.mode}'.",
+                    )
                     continue
                 try:
                     mido.MetaMessage("key_signature", key=key_str, time=0)
                 except ValueError:
+                    active_report.add_dropped(
+                        "key_signature",
+                        f"key_marker:{key_str}@{float(marker.start_beat):.3f}",
+                        f"Key signature '{key_str}' is not valid in Standard MIDI.",
+                    )
                     continue
                 derived_keys.append(
                     KeySignatureEvent(key=key_str, beat=float(marker.start_beat))
@@ -1420,7 +1505,7 @@ class Session:
             if derived_keys:
                 resolved_keys = derived_keys
 
-        return _export_midi_file(
+        out_path = _export_midi_file(
             tracks_notes,
             path,
             bpm=self.bpm,
@@ -1433,7 +1518,9 @@ class Session:
             program_changes=program_changes,
             key_signatures=resolved_keys,
             meter_map=self.meter_map,
+            report=active_report,
         )
+        return MidiExportResult(out_path, report=active_report)
 
     def add_bus(
         self,
