@@ -57,7 +57,6 @@ class FaustEngineKey:
     block_size: int
     num_voices: int
     group_voices: bool
-    release_length: float
     playback_names: tuple[str, ...] = ()
 
 
@@ -136,12 +135,10 @@ class FaustEnginePool:
         block_size: int,
         num_voices: int,
         group_voices: bool,
-        release_length: float,
         playback_names: tuple[str, ...],
     ) -> FaustEngineKey:
         voices = int(num_voices)
         norm_group = bool(group_voices) if voices > 0 else False
-        norm_release = round(float(release_length), 6) if voices > 0 else 0.0
         dsp_hash = hashlib.sha256(dsp_code.encode("utf-8")).hexdigest()
         return FaustEngineKey(
             dsp_hash=dsp_hash,
@@ -149,7 +146,6 @@ class FaustEnginePool:
             block_size=int(block_size),
             num_voices=voices,
             group_voices=norm_group,
-            release_length=norm_release,
             playback_names=tuple(playback_names),
         )
 
@@ -169,7 +165,6 @@ class FaustEnginePool:
         proc.num_voices = key.num_voices
         if key.num_voices > 0:
             proc.group_voices = key.group_voices
-            proc.release_length = key.release_length
         proc.compile()
         raw_descs = proc.get_parameters_description()
         params_desc = tuple(dict(d) for d in raw_descs)
@@ -235,7 +230,6 @@ class FaustEnginePool:
             block_size=block_size,
             num_voices=num_voices,
             group_voices=group_voices,
-            release_length=release_length,
             playback_names=playback_names,
         )
         # DawDreamer/JUCE RenderEngine is not safe for concurrent multi-thread rendering;
@@ -247,6 +241,8 @@ class FaustEnginePool:
                 entry = self._compile_entry(key, dsp_code, processor_name)
             else:
                 entry.reset()
+            if key.num_voices > 0:
+                entry.processor.release_length = float(release_length)
             try:
                 yield entry
             finally:
