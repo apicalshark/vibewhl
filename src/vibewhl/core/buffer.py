@@ -2,17 +2,187 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import warnings
+from collections.abc import Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import soundfile as sf
 import soxr
 
+from vibewhl.core.dither import (
+    DitherMode,
+    dither_for_subtype,
+    normalize_dither_mode,
+    subtype_bit_depth,
+)
+
+if TYPE_CHECKING:
+    from vibewhl.core.export import ExportConfig, ExportFormat, ExportMetadata
+
 SAMPLE_RATE: int = 48000
 CHANNELS: int = 2
+
+ClipGuard = Literal["warn", "limit", "raise", "none"]
+_VALID_CLIP_GUARDS: frozenset[str] = frozenset({"warn", "limit", "raise", "none"})
+_FLOAT_WAV_SUBTYPES: frozenset[str] = frozenset({"FLOAT", "DOUBLE"})
+_BITRATE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kKmM])?\s*$")
+
+
+def _validate_wav_export_options(clip_guard: str, dither: str) -> None:
+    if clip_guard not in _VALID_CLIP_GUARDS:
+        valid = ", ".join(sorted(_VALID_CLIP_GUARDS))
+        raise ValueError(f"Invalid clip_guard {clip_guard!r}; expected one of: {valid}")
+    normalize_dither_mode(dither)
+
+
+def _measure_true_peak_linear(
+    frames_ch: np.ndarray,
+    sample_rate: int = SAMPLE_RATE,
+    oversample: int = 8,
+    quality: str = "VHQ",
+) -> float:
+    """Return linear oversampled true peak of a channel-last (N, C) array."""
+    n = frames_ch.shape[0]
+    if n == 0 or frames_ch.size == 0:
+        return 0.0
+    pad = int(min(8192, max(0, n - 1))) if oversample > 1 and n > 1 else 0
+    work = (
+        np.pad(frames_ch, ((pad, pad), (0, 0)), mode="reflect")
+        if pad
+        else frames_ch
+    )
+    if oversample > 1:
+        os_audio = soxr.resample(
+            np.ascontiguousarray(work, dtype=np.float32),
+            sample_rate,
+            sample_rate * oversample,
+            quality=quality,
+        )
+        if pad:
+            os_audio = os_audio[pad * oversample : len(os_audio) - pad * oversample]
+    else:
+        os_audio = work
+    return max(float(os_audio.max()), float(-os_audio.min()))
+
+
+def _parse_bitrate_kbps(bitrate: str) -> float | None:
+    match = _BITRATE_RE.match(bitrate)
+    if match is None:
+        return None
+    value = float(match.group(1))
+    unit = match.group(2)
+    if unit in ("k", "K"):
+        return value
+    if unit in ("m", "M"):
+        return value * 1000.0
+    return value / 1000.0
+
+
+def _resolve_aac_cutoff_hz(bitrate: str, cutoff_hz: int | None) -> int | None:
+    if cutoff_hz is not None:
+        if isinstance(cutoff_hz, bool) or cutoff_hz <= 0:
+            raise ValueError(f"cutoff_hz must be a positive integer, got {cutoff_hz!r}")
+        return int(cutoff_hz)
+    kbps = _parse_bitrate_kbps(bitrate)
+    if kbps is None or kbps >= 256.0:
+        return None
+    if kbps >= 160.0:
+        return 18000
+    return 16000
+
+
+def _encode_m4a_frames(
+    frames: np.ndarray,
+    path: str | Path,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+    bitrate: str = "320k",
+    codec: str = "aac",
+    max_peak_dbfs: float | None = None,
+    cutoff_hz: int | None = None,
+    tags: Mapping[str, str] | None = None,
+    warn_on_trim: bool = True,
+) -> Path:
+    """Shared ffmpeg M4A encoder used by AudioBuffer.save_m4a and core.export."""
+    resolved_cutoff_hz = (
+        _resolve_aac_cutoff_hz(bitrate, cutoff_hz)
+        if (codec == "aac" or cutoff_hz is not None)
+        else None
+    )
+    ffmpeg_bin = validate_m4a_export(
+        bitrate=bitrate,
+        codec=codec,
+        max_peak_dbfs=max_peak_dbfs,
+    )
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    work = frames
+    if max_peak_dbfs is not None and work.size > 0:
+        peak = _measure_true_peak_linear(
+            work, sample_rate=sample_rate, oversample=8, quality="VHQ"
+        )
+        ceil = float(10.0 ** (float(max_peak_dbfs) / 20.0))
+        if peak > ceil and peak > 1e-9:
+            scale = (ceil * (1.0 - 1e-6)) / peak
+            trim_db = float(20.0 * np.log10(scale))
+            peak_db = float(20.0 * np.log10(peak))
+            work = (work.astype(np.float64) * scale).astype(np.float32)
+            if warn_on_trim:
+                warnings.warn(
+                    f"AudioBuffer.save_m4a trimmed true peak from {peak_db:.2f} dBTP "
+                    f"to {float(max_peak_dbfs):.2f} dBFS ({trim_db:.2f} dB attenuation).",
+                    UserWarning,
+                    stacklevel=3,
+                )
+    pcm = np.ascontiguousarray(work, dtype="<f4").tobytes()
+    codec_flags: list[str] = []
+    if codec == "aac":
+        codec_flags.extend(["-aac_pns", "0"])
+    if resolved_cutoff_hz is not None:
+        codec_flags.extend(["-cutoff", str(resolved_cutoff_hz)])
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "f32le",
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        str(CHANNELS),
+        "-i",
+        "pipe:0",
+        "-c:a",
+        codec,
+        "-b:a",
+        bitrate,
+        *codec_flags,
+    ]
+    if tags:
+        meta_key_map = {
+            "title": "title",
+            "artist": "artist",
+            "album": "album",
+            "comment": "comment",
+            "bpm": "TBPM",
+        }
+        for key, value in tags.items():
+            ff_key = meta_key_map.get(key)
+            if ff_key is not None:
+                cmd.extend(["-metadata", f"{ff_key}={value}"])
+    cmd.extend(["-movflags", "+faststart", "-f", "ipod", str(out)])
+    proc = subprocess.run(cmd, input=pcm, capture_output=True, check=False)
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"ffmpeg .m4a encoding failed (exit {proc.returncode}): {err}")
+    return out
 
 
 def validate_m4a_export(
@@ -194,12 +364,91 @@ class AudioBuffer:
         frames_ch, sr = sf.read(str(path), dtype="float32", always_2d=True)
         return cls.from_frames_channels(frames_ch, sample_rate=int(sr))
 
-    def save_wav(self, path: str | Path, subtype: str = "PCM_24") -> Path:
-        """Write stereo WAV via soundfile."""
+    def save_wav(
+        self,
+        path: str | Path,
+        subtype: str = "PCM_24",
+        *,
+        clip_guard: ClipGuard = "warn",
+        dither: DitherMode = "auto",
+        dither_seed: int | None = 0,
+    ) -> Path:
+        """Write stereo WAV via soundfile with optional clip guard and TPDF/noise-shaped dither."""
+        _validate_wav_export_options(clip_guard, dither)
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        sf.write(str(out), self.to_frames_channels(), self.sample_rate, subtype=subtype)
+
+        subtype_upper = subtype.upper()
+        is_float_subtype = subtype_upper in _FLOAT_WAV_SUBTYPES
+        frames = self.to_frames_channels()
+
+        if not is_float_subtype and frames.size > 0:
+            bits = subtype_bit_depth(subtype_upper)
+            lsb = (1.0 / float(1 << (bits - 1))) if bits is not None else 0.0
+
+            abs_frames = np.abs(frames)
+            clipped_count = int(np.count_nonzero(abs_frames > 1.0))
+            if clipped_count > 0:
+                peak = float(np.max(abs_frames))
+                peak_dbfs = float(20.0 * np.log10(peak))
+                msg = (
+                    f"AudioBuffer.save_wav({out.name!r}, subtype={subtype!r}): "
+                    f"peak {peak_dbfs:+.2f} dBFS exceeds 0 dBFS "
+                    f"({clipped_count} clipped samples)"
+                )
+                if clip_guard == "warn":
+                    warnings.warn(msg, UserWarning, stacklevel=2)
+                elif clip_guard == "raise":
+                    raise ValueError(msg)
+                elif clip_guard == "limit":
+                    ceil = min(1.0 - 2.0 * lsb, 1.0 - 1e-5) if lsb > 0.0 else 1.0 - 1e-5
+                    frames = (frames.astype(np.float64) * (ceil / peak)).astype(np.float32)
+
+            frames = dither_for_subtype(
+                frames,
+                subtype=subtype_upper,
+                mode=dither,
+                seed=dither_seed,
+            )
+
+        sf.write(str(out), frames, self.sample_rate, subtype=subtype)
         return out
+
+    def export(
+        self,
+        path: str | Path,
+        *,
+        format: ExportFormat | str | None = None,
+        sample_rate: int = SAMPLE_RATE,
+        bit_depth: int | str | None = None,
+        quality: str | float | None = None,
+        bitrate: str | int | None = None,
+        dither: bool = True,
+        dither_seed: int | None = None,
+        metadata: ExportMetadata | Mapping[str, Any] | None = None,
+        config: ExportConfig | None = None,
+    ) -> Path:
+        """Export stereo audio to WAV, FLAC, MP3, OGG, AIFF, or M4A.
+
+        WAV, FLAC, MP3, OGG, and AIFF are written natively via ``soundfile``,
+        ``pedalboard``, and ``soxr`` without requiring external binaries.
+        M4A (AAC) remains optional via ``ffmpeg``.
+        """
+        from vibewhl.core.export import export_buffer
+
+        return export_buffer(
+            self,
+            path,
+            format=format,
+            sample_rate=sample_rate,
+            bit_depth=bit_depth,
+            quality=quality,
+            bitrate=bitrate,
+            dither=dither,
+            dither_seed=dither_seed,
+            metadata=metadata,
+            config=config,
+        )
 
     def save_m4a(
         self,
@@ -208,61 +457,21 @@ class AudioBuffer:
         bitrate: str = "320k",
         codec: str = "aac",
         max_peak_dbfs: float | None = None,
+        cutoff_hz: int | None = None,
+        tags: Mapping[str, str] | None = None,
     ) -> Path:
-        """Write stereo M4A (AAC) via ffmpeg with optional explicit peak headroom trim."""
-        ffmpeg_bin = validate_m4a_export(
+        """Write stereo M4A (AAC) via ffmpeg with optional 8x true-peak headroom trim."""
+        return _encode_m4a_frames(
+            self.to_frames_channels(),
+            path,
+            sample_rate=self.sample_rate,
             bitrate=bitrate,
             codec=codec,
             max_peak_dbfs=max_peak_dbfs,
+            cutoff_hz=cutoff_hz,
+            tags=tags,
+            warn_on_trim=True,
         )
-        out = Path(path)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        frames = self.to_frames_channels()
-        if max_peak_dbfs is not None and frames.size > 0:
-            peak = float(np.max(np.abs(frames)))
-            ceil = float(10.0 ** (float(max_peak_dbfs) / 20.0))
-            if peak > ceil and peak > 1e-9:
-                scale = ceil / peak
-                trim_db = float(20.0 * np.log10(scale))
-                peak_db = float(20.0 * np.log10(peak))
-                frames = frames * np.float32(scale)
-                warnings.warn(
-                    f"AudioBuffer.save_m4a trimmed sample peak from {peak_db:.2f} dBFS "
-                    f"to {float(max_peak_dbfs):.2f} dBFS ({trim_db:.2f} dB attenuation).",
-                    UserWarning,
-                    stacklevel=2,
-                )
-        pcm = np.ascontiguousarray(frames, dtype="<f4").tobytes()
-        cmd = [
-            ffmpeg_bin,
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "f32le",
-            "-ar",
-            str(self.sample_rate),
-            "-ac",
-            str(CHANNELS),
-            "-i",
-            "pipe:0",
-            "-c:a",
-            codec,
-            "-b:a",
-            bitrate,
-            *(["-aac_pns", "0", "-cutoff", "18000"] if codec == "aac" else []),
-            "-movflags",
-            "+faststart",
-            "-f",
-            "ipod",
-            str(out),
-        ]
-        proc = subprocess.run(cmd, input=pcm, capture_output=True, check=False)
-        if proc.returncode != 0:
-            err = proc.stderr.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"ffmpeg .m4a encoding failed (exit {proc.returncode}): {err}")
-        return out
 
     def apply_gain_db(self, gain_db: float) -> AudioBuffer:
         """Return a new AudioBuffer scaled by `gain_db`."""

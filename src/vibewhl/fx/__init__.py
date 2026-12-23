@@ -45,6 +45,8 @@ if TYPE_CHECKING:
     from vibewhl.fx.master import (
         MASTER_LOOKS,
         MasterLook,
+        build_master_chain,
+        build_master_look_chain,
         master_bus,
         measure_true_peak_dbtp,
     )
@@ -118,6 +120,8 @@ _LAZY_IMPORTS: dict[str, str] = {
     'windowed_fx': 'vibewhl.fx.effects',
     'MASTER_LOOKS': 'vibewhl.fx.master',
     'MasterLook': 'vibewhl.fx.master',
+    'build_master_chain': 'vibewhl.fx.master',
+    'build_master_look_chain': 'vibewhl.fx.master',
     'master_bus': 'vibewhl.fx.master',
     'measure_true_peak_dbtp': 'vibewhl.fx.master',
     'oversampled_process': 'vibewhl.fx.oversample',
@@ -168,6 +172,8 @@ __all__ = [
     'analog_saturate',
     'auto_pan',
     'automated_filter',
+    'build_master_chain',
+    'build_master_look_chain',
     'cabinet_ir',
     'channel_utility',
     'console_strip',

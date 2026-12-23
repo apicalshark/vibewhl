@@ -48,10 +48,14 @@ from vibewhl.core.automation import (
 )
 from vibewhl.core.buffer import (
     AudioBuffer,
+    ClipGuard,
+    _validate_wav_export_options,
     compute_m4a_peak_trim_db,
     validate_m4a_export,
     validate_m4a_export_options,
 )
+from vibewhl.core.dither import DitherMode, normalize_dither_mode
+from vibewhl.core.export import ExportConfig, ExportFormat, ExportMetadata
 from vibewhl.core.meter import MeterChange, MeterMap
 from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.midi_io import KeySignatureEvent, ProgramChangeEvent
@@ -76,6 +80,7 @@ from vibewhl.core.playlist import (
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent, Timeline
 from vibewhl.fx.chain import _PARAM_ALIASES, FXChain, FXStage, ParallelFX
 from vibewhl.fx.master import (
+    MasterLook,
     _master_bus_with_true_peak,
     _measure_integrated_lufs,
     master_bus,
@@ -325,6 +330,8 @@ class RenderBundle:
     mix_m4a_path: Path | None = None
     report_diff: ReportDiff | None = None
     report_diff_path: Path | None = None
+    exports: dict[str, Path] = field(default_factory=dict)
+    stem_exports: dict[str, dict[str, Path]] = field(default_factory=dict)
 
 
 class ValidationIssue(BaseModel):
@@ -458,6 +465,8 @@ class Session:
     buses: dict[str, Bus] = field(default_factory=dict)
     sidechains: list[SidechainRoute] = field(default_factory=list)
     master_fx: FXChain | None = None
+    master_gain_db: float = 0.0
+    master_width: float = 1.0
     modulations: list[ModulationRoute] = field(default_factory=list)
     post_master_fx: FXChain | None = None
     playlist: Playlist = field(default_factory=Playlist)
@@ -1261,9 +1270,17 @@ class Session:
     _PARAM_PAN: ClassVar[frozenset[str]] = frozenset({"pan"})
     _PARAM_WIDTH: ClassVar[frozenset[str]] = frozenset({"width", "stereo_width"})
 
-    def _stage_names(self, owner_kind: str, owner: str) -> list[str]:
+    def _stage_names(
+        self,
+        owner_kind: str,
+        owner: str,
+        *,
+        post_master_fx: FXChain | None = None,
+    ) -> list[str]:
         if owner_kind == "master":
             chain = self.master_fx
+        elif owner_kind == "post_master":
+            chain = post_master_fx if post_master_fx is not None else self.post_master_fx
         else:
             obj = (
                 self.tracks.get(owner)
@@ -1335,12 +1352,19 @@ class Session:
         *,
         stage_spec: str | None,
         param: str | None,
+        post_master_fx: FXChain | None = None,
     ) -> tuple[int, str]:
         if owner_kind == "master":
             chain = self.master_fx
             if chain is None:
                 raise ValueError(
                     "Target owner 'master' has no master_fx FXChain to target"
+                )
+        elif owner_kind == "post_master":
+            chain = post_master_fx if post_master_fx is not None else self.post_master_fx
+            if chain is None:
+                raise ValueError(
+                    "Target owner 'post_master' has no post_master_fx FXChain to target"
                 )
         else:
             obj = (
@@ -1395,6 +1419,7 @@ class Session:
         default_owner_kind: str | None = None,
         default_owner: str | None = None,
         allow_faust_compile: bool = True,
+        post_master_fx: FXChain | None = None,
     ) -> tuple[str, str, str, Any]:
         """Resolve a universal target string to ``(owner_kind, owner, category, extra)``.
 
@@ -1408,11 +1433,17 @@ class Session:
         owner_kind: str | None = None
         owner: str | None = None
         rest = raw
-        m = re.match(r"^(track|bus|aux|master):", raw, flags=re.IGNORECASE)
+        m = re.match(
+            r"^(track|bus|aux|post_master_fx|post_master|master):",
+            raw,
+            flags=re.IGNORECASE,
+        )
         if m:
             tag = m.group(1).lower()
             if tag == "master":
                 owner_kind, owner, rest = "master", "master", raw[m.end() :]
+            elif tag in ("post_master", "post_master_fx"):
+                owner_kind, owner, rest = "post_master", "post_master", raw[m.end() :]
             else:
                 forced = "bus" if tag == "aux" else tag
                 raw = raw[m.end() :]
@@ -1431,13 +1462,20 @@ class Session:
                 if raw.startswith((nm + ".", nm + ":")):
                     owner_kind, owner, rest = kind, nm, raw[len(nm) + 1 :]
                     break
-            if (
-                owner is None
-                and forced is None
-                and re.match(r"^master(\.|:|$)", raw, flags=re.IGNORECASE)
-            ):
-                owner_kind, owner = "master", "master"
-                rest = raw[7:] if len(raw) > 6 else ""
+            if owner is None and forced is None:
+                m_pm = re.match(
+                    r"^(post_master_fx|post_master)(\.|:|$)",
+                    raw,
+                    flags=re.IGNORECASE,
+                )
+                if m_pm:
+                    owner_kind, owner = "post_master", "post_master"
+                    rest = raw[m_pm.end() :]
+                else:
+                    m_m = re.match(r"^master(\.|:|$)", raw, flags=re.IGNORECASE)
+                    if m_m:
+                        owner_kind, owner = "master", "master"
+                        rest = raw[m_m.end() :]
         if owner is None:
             first = re.split(r"[.:]", raw, maxsplit=1)[0].lower()
             param_tokens = {
@@ -1456,7 +1494,13 @@ class Session:
                 "stereo_width",
             }
             default_stage_names = (
-                set(self._stage_names(default_owner_kind or "track", default_owner))
+                set(
+                    self._stage_names(
+                        default_owner_kind or "track",
+                        default_owner,
+                        post_master_fx=post_master_fx,
+                    )
+                )
                 if default_owner is not None
                 else set()
             )
@@ -1485,8 +1529,44 @@ class Session:
             raise ValueError(f"Unknown Bus '{owner}' in target '{raw_target}'")
 
         r = rest.strip()
+        if owner_kind == "master":
+            m_post = re.match(
+                r"^(post_master_fx|post_master|post_fx|post)[.:]",
+                r,
+                flags=re.IGNORECASE,
+            )
+            if m_post:
+                owner_kind, owner = "post_master", "post_master"
+                r = r[m_post.end() :].strip()
         low = r.lower()
         if owner_kind == "master":
+            if low == "" or low in self._PARAM_GAIN:
+                return owner_kind, owner, "gain_db", None
+            if low in self._PARAM_WIDTH:
+                return owner_kind, owner, "width", None
+            if (
+                low in self._PARAM_FADER
+                or low in self._PARAM_PAN
+                or low.startswith(
+                    (
+                        "send:",
+                        "send.",
+                        "sends:",
+                        "synth:",
+                        "synth.",
+                        "inst:",
+                        "inst.",
+                        "instrument:",
+                        "instrument.",
+                    )
+                )
+            ):
+                raise ValueError(
+                    f"Master target '{raw_target}' supports master gain_db, width, "
+                    "master_fx, or post_master_fx stage parameters, e.g. 'master.gain_db', "
+                    "'master.width', 'master.fx:0.gain_db', or 'post_master.fx:0.cutoff_hz'"
+                )
+        elif owner_kind == "post_master":
             if (
                 low == ""
                 or low in self._PARAM_GAIN
@@ -1508,7 +1588,8 @@ class Session:
                 )
             ):
                 raise ValueError(
-                    f"Master target '{raw_target}' only supports master_fx stage parameters, e.g. 'master.fx:0.gain_db'"
+                    f"Post-master target '{raw_target}' requires a post_master_fx stage "
+                    "parameter, e.g. 'post_master.fx:0.cutoff_hz'"
                 )
         elif low == "" or low in self._PARAM_GAIN:
             return owner_kind, owner, "gain_db", None
@@ -1561,7 +1642,9 @@ class Session:
             return owner_kind, owner, "synth", synth_param
 
         # FX stage parameter target.
-        chain_names = set(self._stage_names(owner_kind, owner))
+        chain_names = set(
+            self._stage_names(owner_kind, owner, post_master_fx=post_master_fx)
+        )
         stage_spec: str | None = None
         param: str | None = None
         if low.startswith("fx"):
@@ -1594,7 +1677,11 @@ class Session:
                 stage_spec, param = None, r
         try:
             stage_idx, canon = self._resolve_fx_target(
-                owner_kind, owner, stage_spec=stage_spec, param=param
+                owner_kind,
+                owner,
+                stage_spec=stage_spec,
+                param=param,
+                post_master_fx=post_master_fx,
             )
         except ValueError as exc:
             # Unprefixed ``bass.cutoff`` may target a Faust Synth hslider when
@@ -1616,14 +1703,30 @@ class Session:
         owner: str,
         category: str,
         extra: Any,
+        *,
+        post_master_fx: FXChain | None = None,
     ) -> float:
         if owner_kind == "master":
+            if category == "gain_db":
+                return float(self.master_gain_db)
+            if category == "width":
+                return float(self.master_width)
             if category != "fx" or self.master_fx is None:
                 raise ValueError(
-                    "Master target requires master_fx and an FX stage parameter"
+                    "Master target requires master gain_db/width or master_fx stage parameter"
                 )
             stage_idx, param = extra
             return float(self.master_fx.get_stage(int(stage_idx)).get_param(str(param)))
+        if owner_kind == "post_master":
+            post_chain = (
+                post_master_fx if post_master_fx is not None else self.post_master_fx
+            )
+            if category != "fx" or post_chain is None:
+                raise ValueError(
+                    "Post-master target requires post_master_fx and an FX stage parameter"
+                )
+            stage_idx, param = extra
+            return float(post_chain.get_stage(int(stage_idx)).get_param(str(param)))
         obj = self.tracks.get(owner) if owner_kind == "track" else self.buses.get(owner)
         if obj is None:
             raise ValueError(f"Unknown {owner_kind} '{owner}'")
@@ -1684,7 +1787,17 @@ class Session:
         if low == f"track:{tname}.pan":
             return "pan"
         if not low.startswith(
-            ("track:", "bus:", "aux:", "master:", "fx:", "send:", "sends:")
+            (
+                "track:",
+                "bus:",
+                "aux:",
+                "master:",
+                "post_master:",
+                "post_master_fx:",
+                "fx:",
+                "send:",
+                "sends:",
+            )
         ):
             if low.endswith("_volume"):
                 return "volume"
@@ -1722,7 +1835,10 @@ class Session:
         return None
 
     def _collect_modulation_entries(
-        self, tl: Timeline
+        self,
+        tl: Timeline,
+        *,
+        post_master_fx: FXChain | None = None,
     ) -> list[tuple[str | None, str | None, ModulationRoute]]:
         """Collect all session/Track/Bus modulation routes and universal AutomationClips."""
         entries: list[tuple[str | None, str | None, ModulationRoute]] = []
@@ -1753,7 +1869,10 @@ class Session:
                     continue
                 # Validate target early and choose additive dB semantics for gain_db/fader_db.
                 _, _, cat, _ = self._resolve_target(
-                    target_raw, default_owner_kind="track", default_owner=tname
+                    target_raw,
+                    default_owner_kind="track",
+                    default_owner=tname,
+                    post_master_fx=post_master_fx,
                 )
                 clip_mode: Literal["add", "replace"] = (
                     "add" if cat in ("gain_db", "fader_db") else "replace"
@@ -1784,13 +1903,14 @@ class Session:
         total: int,
         source_cache: dict[str, AudioBuffer] | None = None,
         entries: list[tuple[str | None, str | None, ModulationRoute]] | None = None,
+        post_master_fx: FXChain | None = None,
     ) -> tuple[
         dict[tuple[Any, ...], np.ndarray],
         dict[tuple[str, str, int], dict[str, np.ndarray]],
     ]:
         """Evaluate all session/Track/Bus modulation and AutomationClip routes."""
         if entries is None:
-            entries = self._collect_modulation_entries(tl)
+            entries = self._collect_modulation_entries(tl, post_master_fx=post_master_fx)
         cache = source_cache if source_cache is not None else {}
 
         curves: dict[tuple[Any, ...], np.ndarray] = {}
@@ -1803,12 +1923,19 @@ class Session:
                 route.target,
                 default_owner_kind=ctx_kind,
                 default_owner=ctx_owner,
+                post_master_fx=post_master_fx,
             )
             if category == "fx":
                 if owner_kind == "track":
                     fx_chain = self.tracks[owner].fx
                 elif owner_kind == "bus":
                     fx_chain = self.buses[owner].fx
+                elif owner_kind == "post_master":
+                    fx_chain = (
+                        post_master_fx
+                        if post_master_fx is not None
+                        else self.post_master_fx
+                    )
                 else:
                     fx_chain = self.master_fx
                 stage_index = int(extra[0])
@@ -1860,7 +1987,13 @@ class Session:
             else:
                 clip_mask = None
             depth = float(route.depth)
-            base_default = self._target_base(owner_kind, owner, category, extra)
+            base_default = self._target_base(
+                owner_kind,
+                owner,
+                category,
+                extra,
+                post_master_fx=post_master_fx,
+            )
             if mode == "replace":
                 if route.base is not None:
                     vals = float(route.base) + depth * ctrl_arr
@@ -2967,7 +3100,9 @@ class Session:
     def validate(
         self,
         *,
-        master_look: str | None = None,
+        master_look: str | MasterLook | FXChain | None = None,
+        master_chain: FXChain | None = None,
+        post_master_fx: FXChain | None = None,
         export_m4a: bool = False,
         m4a_bitrate: str = "320k",
         m4a_codec: str = "aac",
@@ -2979,9 +3114,19 @@ class Session:
         report = ValidationReport()
         tl = self.timeline
         total_beats = float(self.bars) * float(tl.beats_per_bar)
+        effective_post = (
+            post_master_fx if post_master_fx is not None else self.post_master_fx
+        )
 
-        # 1. Master look
-        if master_look is not None:
+        # 1. Master look / chain
+        if master_chain is not None and master_look is not None:
+            report.add_error(
+                code="conflicting_master_look_and_chain",
+                location="master_look",
+                message="Pass either 'master_look' or 'master_chain', not both.",
+                hint="Provide only one of master_look or master_chain.",
+            )
+        elif master_look is not None and not isinstance(master_look, FXChain):
             try:
                 resolve_master_look(master_look)
             except ValueError as exc:
@@ -2989,7 +3134,7 @@ class Session:
                     code="invalid_master_look",
                     location="master_look",
                     message=str(exc),
-                    hint="Pass a valid MASTER_LOOKS key or None.",
+                    hint="Pass a valid MASTER_LOOKS key, MasterLook, FXChain, or None.",
                 )
 
         non_aux_buses = sorted(
@@ -3230,6 +3375,7 @@ class Session:
                     default_owner_kind=ctx_kind,
                     default_owner=ctx_owner,
                     allow_faust_compile=False,
+                    post_master_fx=effective_post,
                 )
             except ValueError as exc:
                 report.add_error(
@@ -3421,17 +3567,28 @@ class Session:
         needed_tracks: set[str] | None = None,
         audible_buses: set[str] | None = None,
         needed_buses: set[str] | None = None,
+        post_master_fx: FXChain | None = None,
+        out_curves: dict[str, Any] | None = None,
     ) -> tuple[AudioBuffer, dict[str, AudioBuffer], dict[str, AudioBuffer]]:
         """Render tracks, sidechains, buses/auxes, and pre-master FX into ``mix_raw``."""
         if mod_entries is None:
-            mod_entries = self._collect_modulation_entries(tl)
+            mod_entries = self._collect_modulation_entries(
+                tl, post_master_fx=post_master_fx
+            )
         any_solo = any(t.solo for t in self.tracks.values())
         rendered_stems: dict[str, AudioBuffer] = {}
         rendered_prefader: dict[str, AudioBuffer] = {}
         source_cache: dict[str, AudioBuffer] = {}
         param_curves, fx_curves = self._build_curves(
-            tl, total, source_cache=source_cache, entries=mod_entries
+            tl,
+            total,
+            source_cache=source_cache,
+            entries=mod_entries,
+            post_master_fx=post_master_fx,
         )
+        if out_curves is not None:
+            out_curves["param"] = param_curves
+            out_curves["fx"] = fx_curves
 
         def _param_curve(
             owner_kind: str, owner: str, category: str, extra: Any = None
@@ -4709,7 +4866,9 @@ class Session:
         *,
         target_lufs: float = -10.5,
         ceiling_dbtp: float = -1.0,
-        master_look: str | None = None,
+        master_look: str | MasterLook | FXChain | None = None,
+        master_chain: FXChain | None = None,
+        bypass_mastering: bool = False,
         post_master_fx: FXChain | None = None,
         save_bus_stems: bool | Sequence[str] = False,
         write_report: bool = False,
@@ -4718,6 +4877,15 @@ class Session:
         m4a_bitrate: str = "320k",
         m4a_codec: str = "aac",
         m4a_max_peak_dbfs: float | None = None,
+        mix_subtype: str = "PCM_24",
+        stem_subtype: str = "PCM_24",
+        wav_subtype: str | None = None,
+        dither: DitherMode = "auto",
+        dither_seed: int | None = 0,
+        clip_guard: ClipGuard = "warn",
+        exports: ExportConfig | Sequence[ExportConfig] | None = None,
+        metadata: ExportMetadata | Mapping[str, Any] | None = None,
+        include_metadata: bool = True,
         dry_run: Literal[False] = False,
     ) -> RenderBundle: ...
 
@@ -4728,7 +4896,9 @@ class Session:
         *,
         target_lufs: float = -10.5,
         ceiling_dbtp: float = -1.0,
-        master_look: str | None = None,
+        master_look: str | MasterLook | FXChain | None = None,
+        master_chain: FXChain | None = None,
+        bypass_mastering: bool = False,
         post_master_fx: FXChain | None = None,
         save_bus_stems: bool | Sequence[str] = False,
         write_report: bool = False,
@@ -4737,6 +4907,15 @@ class Session:
         m4a_bitrate: str = "320k",
         m4a_codec: str = "aac",
         m4a_max_peak_dbfs: float | None = None,
+        mix_subtype: str = "PCM_24",
+        stem_subtype: str = "PCM_24",
+        wav_subtype: str | None = None,
+        dither: DitherMode = "auto",
+        dither_seed: int | None = 0,
+        clip_guard: ClipGuard = "warn",
+        exports: ExportConfig | Sequence[ExportConfig] | None = None,
+        metadata: ExportMetadata | Mapping[str, Any] | None = None,
+        include_metadata: bool = True,
         dry_run: Literal[True],
     ) -> ValidationReport: ...
 
@@ -4746,7 +4925,9 @@ class Session:
         *,
         target_lufs: float = -10.5,
         ceiling_dbtp: float = -1.0,
-        master_look: str | None = None,
+        master_look: str | MasterLook | FXChain | None = None,
+        master_chain: FXChain | None = None,
+        bypass_mastering: bool = False,
         post_master_fx: FXChain | None = None,
         save_bus_stems: bool | Sequence[str] = False,
         write_report: bool = False,
@@ -4755,6 +4936,15 @@ class Session:
         m4a_bitrate: str = "320k",
         m4a_codec: str = "aac",
         m4a_max_peak_dbfs: float | None = None,
+        mix_subtype: str = "PCM_24",
+        stem_subtype: str = "PCM_24",
+        wav_subtype: str | None = None,
+        dither: DitherMode = "auto",
+        dither_seed: int | None = 0,
+        clip_guard: ClipGuard = "warn",
+        exports: ExportConfig | Sequence[ExportConfig] | None = None,
+        metadata: ExportMetadata | Mapping[str, Any] | None = None,
+        include_metadata: bool = True,
         dry_run: bool = False,
     ) -> RenderBundle | ValidationReport:
         """Render all tracks, buses, aux returns, automation, sidechains, and master bus.
@@ -4763,17 +4953,35 @@ class Session:
         When ``dry_run=True``, returns the :class:`ValidationReport` immediately without
         rendering audio or touching ``out_dir``.
 
+        ``master_chain`` (or passing an ``FXChain`` via ``master_look``) supplies a
+        custom pre-limiter mastering chain (e.g. from ``build_master_look_chain`` or
+        ``build_master_chain``). ``bypass_mastering=True`` skips ``master_bus``
+        completely while keeping ``master_fx``, stems, reports, and atomic staging.
         ``post_master_fx`` (kwarg overrides the ``Session.post_master_fx`` field) runs
         *after* LUFS/true-peak mastering -- e.g. ``FXChain().hard_cut(...)`` to gate
         reverb/limiter tails to exact digital silence. The final mix is checked again
-        and attenuated if a post-master stage raises the true peak above the ceiling.
+        and attenuated if a post-master stage or master strip modulation raises the
+        true peak above the ceiling (unless ``bypass_mastering=True``).
+        ``mix_subtype`` (or legacy alias ``wav_subtype``) and ``stem_subtype`` control
+        the WAV encoding subtype, while ``dither``, ``dither_seed``, and ``clip_guard``
+        control integer PCM dithering and clip handling.
+        ``exports`` and ``metadata`` enable multi-format export (WAV, FLAC, OGG, MP3,
+        M4A) with embedded tags.
         ``save_bus_stems`` writes submix/aux returns to ``<out_dir>/bus_stems/``.
-        ``mix.wav`` is staged to a temp file in the output dir and atomically
-        ``os.replace``-d into place, so an unprocessed mix never appears at the
-        final path.
+        Outputs are staged in a temporary directory and atomically ``os.replace``-d
+        into place with rollback on failure.
         """
+        _validate_wav_export_options(clip_guard, dither)
+        norm_dither = normalize_dither_mode(dither)
+        effective_mix_subtype = wav_subtype if wav_subtype is not None else mix_subtype
+        effective_post = (
+            post_master_fx if post_master_fx is not None else self.post_master_fx
+        )
+
         validation = self.validate(
             master_look=master_look,
+            master_chain=master_chain,
+            post_master_fx=effective_post,
             export_m4a=export_m4a,
             m4a_bitrate=m4a_bitrate,
             m4a_codec=m4a_codec,
@@ -4791,28 +4999,80 @@ class Session:
         if out_dir is None:
             raise ValueError("out_dir is required when dry_run=False")
 
-        # Validate master_look and bus DAG before mutating out_dir or writing stems
-        resolved_look = resolve_master_look(master_look)
+        use_multi_export = exports is not None or metadata is not None
+        mix_export_plan: list[tuple[str, str, ExportConfig, ExportMetadata | None]] = []
+        stem_export_plan: list[tuple[str, str, ExportConfig, ExportMetadata | None]] = []
+        bus_export_plan: list[tuple[str, str, ExportConfig, ExportMetadata | None]] = []
+        if use_multi_export:
+            mix_export_plan, stem_export_plan, bus_export_plan = (
+                self._resolve_export_plan(
+                    exports=exports,
+                    export_m4a=export_m4a,
+                    m4a_bitrate=m4a_bitrate,
+                    metadata=metadata,
+                    include_metadata=include_metadata,
+                )
+            )
+            for _, _, cfg, _ in (*mix_export_plan, *stem_export_plan, *bus_export_plan):
+                if cfg.format == ExportFormat.M4A:
+                    validate_m4a_export(
+                        bitrate=str(cfg.resolved_quality or m4a_bitrate),
+                        codec=m4a_codec,
+                        max_peak_dbfs=m4a_max_peak_dbfs,
+                    )
+
+        # Validate master_look/master_chain and bus DAG before mutating out_dir
+        if isinstance(master_look, FXChain):
+            resolved_look: MasterLook | None = None
+            effective_master_chain: FXChain | None = master_look
+        else:
+            resolved_look = resolve_master_look(master_look)
+            effective_master_chain = master_chain
         tl = self.timeline
-        mod_entries = self._collect_modulation_entries(tl)
+        mod_entries = self._collect_modulation_entries(
+            tl, post_master_fx=effective_post
+        )
         bus_order = self._bus_order(tl, entries=mod_entries)
 
         out_root = Path(out_dir)
         stems_dir = out_root / "stems"
         total = self.total_samples
 
+        captured_curves: dict[str, Any] = {}
         mix_raw, rendered_stems, rendered_buses = self._render_mix_graph(
-            tl, total, bus_order=bus_order, mod_entries=mod_entries
+            tl,
+            total,
+            bus_order=bus_order,
+            mod_entries=mod_entries,
+            post_master_fx=effective_post,
+            out_curves=captured_curves,
+        )
+        param_curves: dict[tuple[Any, ...], np.ndarray] = captured_curves.get(
+            "param", {}
+        )
+        fx_curves: dict[tuple[str, str, int], dict[str, np.ndarray]] = (
+            captured_curves.get("fx", {})
         )
 
         # 5b. Iterative LUFS & 8x True-Peak Mastering
         master_true_peak: float | None = None
-        if master_bus is _DEFAULT_MASTER_BUS:
+        if bypass_mastering:
+            mix_mastered = mix_raw
+        elif master_bus is _DEFAULT_MASTER_BUS:
             mix_mastered, master_true_peak = _master_bus_with_true_peak(
                 mix_raw,
                 target_lufs=target_lufs,
                 ceiling_dbtp=ceiling_dbtp,
                 look=resolved_look,
+                master_chain=effective_master_chain,
+            )
+        elif effective_master_chain is not None:
+            mix_mastered = master_bus(
+                mix_raw,
+                target_lufs=target_lufs,
+                ceiling_dbtp=ceiling_dbtp,
+                look=resolved_look,
+                master_chain=effective_master_chain,
             )
         else:
             mix_mastered = master_bus(
@@ -4821,41 +5081,85 @@ class Session:
                 ceiling_dbtp=ceiling_dbtp,
                 look=resolved_look,
             )
-        effective_post = (
-            post_master_fx if post_master_fx is not None else self.post_master_fx
-        )
-        if effective_post is not None:
-            master_true_peak = None
-            mix_mastered = effective_post.process(
-                mix_mastered, timeline=tl
-            ).pad_or_trim(total)
-            nonzero_frames = np.flatnonzero(np.any(mix_mastered.data != 0.0, axis=0))
-            tail_start = int(nonzero_frames[-1]) + 1 if nonzero_frames.size > 0 else 0
-            if tail_start > 0:
-                post_peak = measure_true_peak_dbtp(
-                    mix_mastered, oversample=8, quality="VHQ"
-                )
-                post_lufs = _measure_integrated_lufs(mix_mastered)
-                needs_relimit = post_peak > ceiling_dbtp or (
-                    np.isfinite(post_lufs) and abs(post_lufs - target_lufs) > 0.15
-                )
-                if needs_relimit:
-                    mix_mastered = master_bus(
-                        mix_mastered,
-                        target_lufs=target_lufs,
-                        ceiling_dbtp=ceiling_dbtp,
-                        look=None,
-                    ).pad_or_trim(total)
-                    if tail_start < total:
-                        mix_mastered.data[:, tail_start:] = 0.0
 
-        # Stage track stems, optional bus stems, mix.wav, optional mix.m4a, and
-        # optional report.json concurrently after mastering and post-master
-        # checks succeed, keeping backups until all outputs are published.
+        # Master strip width/gain modulation + optional post_master_fx with modulation
+        master_strip_modified = False
+        post_modified = False
+        master_w_curve = param_curves.get(("master", "master", "width", None))
+        if master_w_curve is not None:
+            mix_mastered = apply_width_curve(mix_mastered, master_w_curve)
+            master_strip_modified = True
+            post_modified = True
+        elif abs(float(self.master_width) - 1.0) > 1e-6:
+            mix_mastered = mix_mastered.apply_width(self.master_width)
+            master_strip_modified = True
+            post_modified = True
+
+        master_g_curve = param_curves.get(("master", "master", "gain_db", None))
+        if master_g_curve is not None:
+            mix_mastered = apply_gain_db_curve(mix_mastered, master_g_curve)
+            master_strip_modified = True
+            post_modified = True
+        elif abs(float(self.master_gain_db)) > 1e-12:
+            mix_mastered = mix_mastered.apply_gain_db(self.master_gain_db)
+            master_strip_modified = True
+            post_modified = True
+
+        if effective_post is not None:
+            mix_mastered = effective_post.process(
+                mix_mastered,
+                param_curves=self._fx_curves_for(
+                    fx_curves, "post_master", "post_master"
+                ),
+                timeline=tl,
+            ).pad_or_trim(total)
+            post_modified = True
+
+        if post_modified:
+            master_true_peak = None
+            if not bypass_mastering:
+                if effective_post is not None and not master_strip_modified:
+                    nonzero_frames = np.flatnonzero(
+                        np.any(mix_mastered.data != 0.0, axis=0)
+                    )
+                    tail_start = (
+                        int(nonzero_frames[-1]) + 1 if nonzero_frames.size > 0 else 0
+                    )
+                    if tail_start > 0:
+                        post_peak = measure_true_peak_dbtp(
+                            mix_mastered, oversample=8, quality="VHQ"
+                        )
+                        post_lufs = _measure_integrated_lufs(mix_mastered)
+                        needs_relimit = post_peak > ceiling_dbtp or (
+                            np.isfinite(post_lufs)
+                            and abs(post_lufs - target_lufs) > 0.15
+                        )
+                        if needs_relimit:
+                            mix_mastered = master_bus(
+                                mix_mastered,
+                                target_lufs=target_lufs,
+                                ceiling_dbtp=ceiling_dbtp,
+                                look=None,
+                            ).pad_or_trim(total)
+                            if tail_start < total:
+                                mix_mastered.data[:, tail_start:] = 0.0
+                else:
+                    post_peak = measure_true_peak_dbtp(
+                        mix_mastered, oversample=4, quality="VHQ"
+                    )
+                    if post_peak > ceiling_dbtp:
+                        attenuation = 10.0 ** (
+                            ((ceiling_dbtp - 0.02) - post_peak) / 20.0
+                        )
+                        mix_mastered = AudioBuffer(
+                            (mix_mastered.data * attenuation).astype(np.float32)
+                        )
+
+        # Stage track stems, optional bus stems, mix outputs, and optional
+        # report.json concurrently after mastering and post-master checks
+        # succeed, keeping backups until all outputs are published.
         out_root.mkdir(parents=True, exist_ok=True)
         bus_stems_dir: Path | None = out_root / "bus_stems" if save_bus_stems else None
-        final_mix_path = out_root / "mix.wav"
-        final_m4a_path: Path | None = out_root / "mix.m4a" if export_m4a else None
         final_report_path: Path | None = (
             out_root / "report.json" if write_report else None
         )
@@ -4873,6 +5177,34 @@ class Session:
         # Mark mix_mastered read-only (zero-copy) so concurrent exporters share
         # any cached (N, 2) transpose safely.
         mix_mastered = mix_mastered.as_readonly()
+
+        if use_multi_export:
+            final_exports: dict[str, Path] = {
+                key: out_root / filename for key, filename, _, _ in mix_export_plan
+            }
+            wav_paths = [
+                out_root / filename
+                for _, filename, cfg, _ in mix_export_plan
+                if cfg.format == ExportFormat.WAV
+            ]
+            m4a_paths = [
+                out_root / filename
+                for _, filename, cfg, _ in mix_export_plan
+                if cfg.format == ExportFormat.M4A
+            ]
+            final_mix_path = (
+                wav_paths[0]
+                if wav_paths
+                else (out_root / mix_export_plan[0][1])
+            )
+            final_m4a_path: Path | None = m4a_paths[0] if m4a_paths else None
+        else:
+            final_mix_path = out_root / "mix.wav"
+            final_m4a_path = out_root / "mix.m4a" if export_m4a else None
+            final_exports = {"wav": final_mix_path}
+            if final_m4a_path is not None:
+                final_exports["m4a"] = final_m4a_path
+
         m4a_trim_db: float | None = (
             compute_m4a_peak_trim_db(mix_mastered, m4a_max_peak_dbfs)
             if final_m4a_path is not None
@@ -4881,6 +5213,7 @@ class Session:
         report_obj: AudioAnalysisReport | None = None
         report_diff_obj: ReportDiff | None = None
         final_report_diff_path: Path | None = None
+        final_stem_exports: dict[str, dict[str, Path]] = {}
 
         with tempfile.TemporaryDirectory(
             prefix=".render-stage-", dir=out_root
@@ -4889,18 +5222,10 @@ class Session:
             staged_stems_dir = stage_path / "stems"
             staged_stems_dir.mkdir()
             stem_filenames = _safe_stem_filename_map(list(rendered_stems), "stem-")
-            stem_export_jobs: list[tuple[AudioBuffer, Path]] = [
-                (
-                    stem,
-                    _resolve_contained_stem_path(
-                        staged_stems_dir, stem_filenames[s_name]
-                    ),
-                )
-                for s_name, stem in rendered_stems.items()
-            ]
 
             staged_bus_dir: Path | None = None
-            bus_export_jobs: list[tuple[AudioBuffer, Path]] = []
+            selected_bus_names: list[str] = []
+            bus_filenames: dict[str, str] = {}
             if save_bus_stems and bus_stems_dir is not None:
                 if isinstance(save_bus_stems, str):
                     selected = {save_bus_stems}
@@ -4910,41 +5235,88 @@ class Session:
                     selected = set(rendered_buses)
                 staged_bus_dir = stage_path / "bus_stems"
                 staged_bus_dir.mkdir()
-                selected_names = [
+                selected_bus_names = [
                     b_name for b_name in rendered_buses if b_name in selected
                 ]
-                bus_filenames = _safe_stem_filename_map(selected_names, "bus-")
-                for b_name in selected_names:
-                    b_buf = rendered_buses[b_name]
-                    bus_target = _resolve_contained_stem_path(
-                        staged_bus_dir, bus_filenames[b_name]
-                    )
-                    bus_export_jobs.append((b_buf, bus_target))
+                bus_filenames = _safe_stem_filename_map(selected_bus_names, "bus-")
 
-            staged_m4a: Path | None = (
-                stage_path / "mix.m4a" if final_m4a_path is not None else None
-            )
             staged_report: Path | None = (
                 stage_path / "report.json" if final_report_path is not None else None
             )
             staged_report_diff: Path | None = None
 
-            tmp_fd, tmp_name = tempfile.mkstemp(
-                prefix=".mix-", suffix=".wav", dir=str(out_root)
-            )
-            os.close(tmp_fd)
-            tmp_mix_path = Path(tmp_name)
-            try:
-                export_tasks: list[Callable[[], Any]] = [
-                    (lambda b=stem, p=stem_path: b.save_wav(p))
-                    for stem, stem_path in stem_export_jobs
-                ]
-                export_tasks.extend(
-                    (lambda b=b_buf, p=bus_path: b.save_wav(p))
-                    for b_buf, bus_path in bus_export_jobs
+            export_tasks: list[Callable[[], Any]] = []
+            # Mix files to publish: list of (staged_path, final_path)
+            staged_mix_files: list[tuple[Path, Path]] = []
+            tmp_mix_path: Path | None = None
+
+            if not use_multi_export:
+                use_default_wav_opts = (
+                    clip_guard == "warn"
+                    and norm_dither == "auto"
+                    and dither_seed == 0
                 )
-                export_tasks.append(lambda: mix_mastered.save_wav(tmp_mix_path))
-                if staged_m4a is not None:
+                for s_name, stem in rendered_stems.items():
+                    fname = stem_filenames[s_name]
+                    stem_path = _resolve_contained_stem_path(staged_stems_dir, fname)
+                    final_stem_exports[s_name] = {"wav": stems_dir / fname}
+                    if use_default_wav_opts and stem_subtype == "PCM_24":
+                        export_tasks.append(
+                            lambda b=stem, p=stem_path: b.save_wav(p)
+                        )
+                    else:
+                        export_tasks.append(
+                            lambda b=stem, p=stem_path: b.save_wav(
+                                p,
+                                subtype=stem_subtype,
+                                clip_guard=clip_guard,
+                                dither=norm_dither,
+                                dither_seed=dither_seed,
+                            )
+                        )
+                if staged_bus_dir is not None:
+                    for b_name in selected_bus_names:
+                        b_buf = rendered_buses[b_name]
+                        bus_path = _resolve_contained_stem_path(
+                            staged_bus_dir, bus_filenames[b_name]
+                        )
+                        if use_default_wav_opts and stem_subtype == "PCM_24":
+                            export_tasks.append(
+                                lambda b=b_buf, p=bus_path: b.save_wav(p)
+                            )
+                        else:
+                            export_tasks.append(
+                                lambda b=b_buf, p=bus_path: b.save_wav(
+                                    p,
+                                    subtype=stem_subtype,
+                                    clip_guard=clip_guard,
+                                    dither=norm_dither,
+                                    dither_seed=dither_seed,
+                                )
+                            )
+                tmp_fd, tmp_name = tempfile.mkstemp(
+                    prefix=".mix-", suffix=".wav", dir=str(out_root)
+                )
+                os.close(tmp_fd)
+                tmp_mix_path = Path(tmp_name)
+                staged_mix_files.append((tmp_mix_path, final_mix_path))
+                if use_default_wav_opts and effective_mix_subtype == "PCM_24":
+                    export_tasks.append(
+                        lambda p=tmp_mix_path: mix_mastered.save_wav(p)
+                    )
+                else:
+                    export_tasks.append(
+                        lambda p=tmp_mix_path: mix_mastered.save_wav(
+                            p,
+                            subtype=effective_mix_subtype,
+                            clip_guard=clip_guard,
+                            dither=norm_dither,
+                            dither_seed=dither_seed,
+                        )
+                    )
+                if final_m4a_path is not None:
+                    staged_m4a = stage_path / "mix.m4a"
+                    staged_mix_files.append((staged_m4a, final_m4a_path))
                     export_tasks.append(
                         lambda p=staged_m4a: mix_mastered.save_m4a(
                             p,
@@ -4953,39 +5325,87 @@ class Session:
                             max_peak_dbfs=m4a_max_peak_dbfs,
                         )
                     )
-
-                def _stage_report() -> tuple[AudioAnalysisReport, ReportDiff | None, Path | None]:
-                    rep = analyze_audio(
-                        mix_mastered, true_peak_dbtp=master_true_peak
-                    )
-                    if m4a_trim_db is not None:
-                        rep = replace(rep, m4a_trim_db=m4a_trim_db)
-                    assert staged_report is not None
-                    staged_report.write_text(
-                        rep.to_json(curve_mode=report_curve_mode) + "\n",
-                        encoding="utf-8",
-                    )
-                    diff_obj: ReportDiff | None = None
-                    diff_stage_path: Path | None = None
-                    if prev_report_data is not None:
-                        try:
-                            diff_obj = compare_reports(prev_report_data, rep)
-                            diff_stage_path = stage_path / "report_diff.json"
-                            diff_stage_path.write_text(
-                                diff_obj.to_json() + "\n",
-                                encoding="utf-8",
+            else:
+                for s_name, stem in rendered_stems.items():
+                    base_stem = Path(stem_filenames[s_name]).stem
+                    per_stem: dict[str, Path] = {}
+                    for fmt_key, suffix, cfg, eff_meta in stem_export_plan:
+                        fname = f"{base_stem}{suffix}"
+                        stem_path = _resolve_contained_stem_path(
+                            staged_stems_dir, fname
+                        )
+                        per_stem[fmt_key] = stems_dir / fname
+                        export_tasks.append(
+                            lambda b=stem, p=stem_path, c=cfg, m=eff_meta: b.export(
+                                p, config=c, metadata=m
                             )
-                        except (OSError, ValueError, TypeError, KeyError):
-                            diff_obj = None
-                            diff_stage_path = None
-                    return rep, diff_obj, diff_stage_path
+                        )
+                    final_stem_exports[s_name] = per_stem
 
-                total_tasks = len(export_tasks) + (1 if staged_report is not None else 0)
+                if staged_bus_dir is not None:
+                    for b_name in selected_bus_names:
+                        b_buf = rendered_buses[b_name]
+                        base_bus = Path(bus_filenames[b_name]).stem
+                        for _, suffix, cfg, eff_meta in bus_export_plan:
+                            fname = f"{base_bus}{suffix}"
+                            bus_path = _resolve_contained_stem_path(
+                                staged_bus_dir, fname
+                            )
+                            export_tasks.append(
+                                lambda b=b_buf, p=bus_path, c=cfg, m=eff_meta: b.export(
+                                    p, config=c, metadata=m
+                                )
+                            )
+
+                for _, filename, cfg, eff_meta in mix_export_plan:
+                    staged_file = stage_path / filename
+                    final_file = out_root / filename
+                    staged_mix_files.append((staged_file, final_file))
+                    export_tasks.append(
+                        lambda p=staged_file, c=cfg, m=eff_meta: mix_mastered.export(
+                            p, config=c, metadata=m
+                        )
+                    )
+
+            def _stage_report() -> tuple[
+                AudioAnalysisReport, ReportDiff | None, Path | None
+            ]:
+                rep = analyze_audio(
+                    mix_mastered, true_peak_dbtp=master_true_peak
+                )
+                if m4a_trim_db is not None:
+                    rep = replace(rep, m4a_trim_db=m4a_trim_db)
+                assert staged_report is not None
+                staged_report.write_text(
+                    rep.to_json(curve_mode=report_curve_mode) + "\n",
+                    encoding="utf-8",
+                )
+                diff_obj: ReportDiff | None = None
+                diff_stage_path: Path | None = None
+                if prev_report_data is not None:
+                    try:
+                        diff_obj = compare_reports(prev_report_data, rep)
+                        diff_stage_path = stage_path / "report_diff.json"
+                        diff_stage_path.write_text(
+                            diff_obj.to_json() + "\n",
+                            encoding="utf-8",
+                        )
+                    except (OSError, ValueError, TypeError, KeyError):
+                        diff_obj = None
+                        diff_stage_path = None
+                return rep, diff_obj, diff_stage_path
+
+            try:
+                total_tasks = len(export_tasks) + (
+                    1 if staged_report is not None else 0
+                )
                 if total_tasks <= 1:
                     for task in export_tasks:
                         task()
                     if staged_report is not None:
-                        report_obj, report_diff_obj, staged_report_diff = _stage_report()
+                        report_obj, report_diff_obj, staged_report_diff = (
+                            _stage_report()
+                        )
                 else:
                     max_workers = min(total_tasks, min(8, os.cpu_count() or 4))
                     with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -4993,7 +5413,13 @@ class Session:
                             pool.submit(task) for task in export_tasks
                         ]
                         report_future: (
-                            Future[tuple[AudioAnalysisReport, ReportDiff | None, Path | None]]
+                            Future[
+                                tuple[
+                                    AudioAnalysisReport,
+                                    ReportDiff | None,
+                                    Path | None,
+                                ]
+                            ]
                             | None
                         ) = (
                             pool.submit(_stage_report)
@@ -5028,16 +5454,11 @@ class Session:
                     and bus_stems_dir.exists()
                 ):
                     staged_bus_dir.chmod(stat.S_IMODE(bus_stems_dir.stat().st_mode))
-                # Preserve existing mix permissions when replacing; otherwise keep
-                # mkstemp's restrictive mode rather than forcing world-readable 0644.
-                if final_mix_path.exists():
-                    tmp_mix_path.chmod(stat.S_IMODE(final_mix_path.stat().st_mode))
-                if (
-                    staged_m4a is not None
-                    and final_m4a_path is not None
-                    and final_m4a_path.exists()
-                ):
-                    staged_m4a.chmod(stat.S_IMODE(final_m4a_path.stat().st_mode))
+                for staged_file, final_file in staged_mix_files:
+                    if final_file.exists():
+                        staged_file.chmod(stat.S_IMODE(final_file.stat().st_mode))
+                    else:
+                        staged_file.chmod(0o600)
                 if (
                     staged_report is not None
                     and final_report_path is not None
@@ -5066,24 +5487,15 @@ class Session:
                             backups.append((bus_stems_dir, None))
                         os.replace(staged_bus_dir, bus_stems_dir)
 
-                    # 3. Publish mix.wav
-                    old_mix = stage_path / "previous_mix.wav"
-                    if final_mix_path.exists():
-                        os.replace(final_mix_path, old_mix)
-                        backups.append((final_mix_path, old_mix))
-                    else:
-                        backups.append((final_mix_path, None))
-                    os.replace(tmp_mix_path, final_mix_path)
-
-                    # 3b. Publish mix.m4a (if requested)
-                    if staged_m4a is not None and final_m4a_path is not None:
-                        old_m4a = stage_path / "previous_mix.m4a"
-                        if final_m4a_path.exists():
-                            os.replace(final_m4a_path, old_m4a)
-                            backups.append((final_m4a_path, old_m4a))
+                    # 3. Publish mix outputs
+                    for idx, (staged_file, final_file) in enumerate(staged_mix_files):
+                        old_file = stage_path / f"previous_mix_{idx}_{final_file.name}"
+                        if final_file.exists():
+                            os.replace(final_file, old_file)
+                            backups.append((final_file, old_file))
                         else:
-                            backups.append((final_m4a_path, None))
-                        os.replace(staged_m4a, final_m4a_path)
+                            backups.append((final_file, None))
+                        os.replace(staged_file, final_file)
 
                     # 4. Publish report.json and optional report_diff.json (if requested)
                     if staged_report is not None and final_report_path is not None:
@@ -5095,11 +5507,16 @@ class Session:
                             backups.append((final_report_path, None))
                         os.replace(staged_report, final_report_path)
 
-                        if staged_report_diff is not None and final_report_diff_path is not None:
+                        if (
+                            staged_report_diff is not None
+                            and final_report_diff_path is not None
+                        ):
                             old_report_diff = stage_path / "previous_report_diff.json"
                             if final_report_diff_path.exists():
                                 os.replace(final_report_diff_path, old_report_diff)
-                                backups.append((final_report_diff_path, old_report_diff))
+                                backups.append(
+                                    (final_report_diff_path, old_report_diff)
+                                )
                             else:
                                 backups.append((final_report_diff_path, None))
                             os.replace(staged_report_diff, final_report_diff_path)
@@ -5114,7 +5531,8 @@ class Session:
                             os.replace(bkp, dst)
                     raise
             finally:
-                tmp_mix_path.unlink(missing_ok=True)
+                if tmp_mix_path is not None:
+                    tmp_mix_path.unlink(missing_ok=True)
         mix_path = final_mix_path
 
         return RenderBundle(
@@ -5129,4 +5547,157 @@ class Session:
             mix_m4a_path=final_m4a_path,
             report_diff=report_diff_obj,
             report_diff_path=final_report_diff_path,
+            exports=final_exports,
+            stem_exports=final_stem_exports,
         )
+
+    def _resolve_export_plan(
+        self,
+        *,
+        exports: ExportConfig | Sequence[ExportConfig] | None,
+        export_m4a: bool,
+        m4a_bitrate: str,
+        metadata: ExportMetadata | Mapping[str, Any] | None,
+        include_metadata: bool,
+    ) -> tuple[
+        list[tuple[str, str, ExportConfig, ExportMetadata | None]],
+        list[tuple[str, str, ExportConfig, ExportMetadata | None]],
+        list[tuple[str, str, ExportConfig, ExportMetadata | None]],
+    ]:
+        """Validate and resolve mix, stem, and bus export plans fail-fast."""
+        base_meta = ExportMetadata.coerce(metadata)
+        if include_metadata:
+            base_meta = (
+                base_meta.merged_with_defaults(title=self.title, bpm=self.bpm)
+                if base_meta is not None
+                else ExportMetadata(title=self.title, bpm=self.bpm)
+            )
+
+        def _merge_cfg_meta(cfg: ExportConfig) -> ExportMetadata | None:
+            if cfg.metadata is None:
+                return base_meta
+            if base_meta is None:
+                return cfg.metadata
+            return ExportMetadata(
+                title=cfg.metadata.title
+                if cfg.metadata.title is not None
+                else base_meta.title,
+                artist=cfg.metadata.artist
+                if cfg.metadata.artist is not None
+                else base_meta.artist,
+                album=cfg.metadata.album
+                if cfg.metadata.album is not None
+                else base_meta.album,
+                comment=cfg.metadata.comment
+                if cfg.metadata.comment is not None
+                else base_meta.comment,
+                bpm=cfg.metadata.bpm if cfg.metadata.bpm is not None else base_meta.bpm,
+            )
+
+        if exports is None:
+            configs: list[ExportConfig] = [ExportConfig(format=ExportFormat.WAV)]
+        elif isinstance(exports, ExportConfig):
+            configs = [exports]
+        elif isinstance(exports, Sequence) and not isinstance(exports, (str, bytes)):
+            if len(exports) == 0:
+                raise ValueError("exports must contain at least one ExportConfig.")
+            configs = []
+            for item in exports:
+                if not isinstance(item, ExportConfig):
+                    raise TypeError(
+                        f"Each item in exports must be an ExportConfig, got {type(item).__name__}."
+                    )
+                configs.append(item)
+        else:
+            raise ValueError(
+                f"exports must be an ExportConfig, sequence of ExportConfig, or None; "
+                f"got {type(exports).__name__}."
+            )
+
+        if export_m4a:
+            has_default_m4a = any(
+                c.format == ExportFormat.M4A
+                and (c.filename is None or c.filename == "mix.m4a")
+                for c in configs
+            )
+            if not has_default_m4a:
+                configs.append(ExportConfig(format=ExportFormat.M4A, quality=m4a_bitrate))
+
+        def _disambig_tag(cfg: ExportConfig) -> str:
+            parts = [f"{cfg.sample_rate}hz"]
+            if cfg.resolved_subtype is not None:
+                parts.append(cfg.resolved_subtype.lower())
+            elif cfg.resolved_quality is not None:
+                parts.append(re.sub(r"[^a-z0-9]+", "", str(cfg.resolved_quality).lower()))
+            return "_".join(parts)
+
+        unnamed_fmt_counts: dict[ExportFormat, int] = {}
+        for cfg in configs:
+            if cfg.filename is None:
+                fmt = ExportFormat.parse(cfg.format)
+                unnamed_fmt_counts[fmt] = unnamed_fmt_counts.get(fmt, 0) + 1
+
+        reserved_names = {"stems", "bus_stems", "report.json"}
+        seen_filenames: set[str] = set()
+        seen_keys: set[str] = set()
+        mix_plan: list[tuple[str, str, ExportConfig, ExportMetadata | None]] = []
+
+        for cfg in configs:
+            fmt = ExportFormat.parse(cfg.format)
+            if cfg.filename is not None:
+                filename = cfg.filename
+                key = filename
+            elif unnamed_fmt_counts[fmt] == 1:
+                filename = f"mix.{fmt.value}"
+                key = fmt.value
+            else:
+                tag = _disambig_tag(cfg)
+                filename = f"mix_{tag}.{fmt.value}"
+                key = filename
+
+            if filename in reserved_names:
+                raise ValueError(
+                    f"Export filename {filename!r} collides with a reserved render output."
+                )
+            if filename in seen_filenames:
+                raise ValueError(
+                    f"Duplicate export filename {filename!r}. Specify distinct filename=... values."
+                )
+            seen_filenames.add(filename)
+            if key in seen_keys:
+                key = filename
+            seen_keys.add(key)
+            mix_plan.append((key, filename, cfg, _merge_cfg_meta(cfg)))
+
+        def _build_stem_plan(
+            selected_cfgs: list[ExportConfig],
+        ) -> list[tuple[str, str, ExportConfig, ExportMetadata | None]]:
+            if not selected_cfgs:
+                default_cfg = ExportConfig(format=ExportFormat.WAV)
+                return [("wav", ".wav", default_cfg, None)]
+            fmt_counts: dict[ExportFormat, int] = {}
+            for c in selected_cfgs:
+                fmt = ExportFormat.parse(c.format)
+                fmt_counts[fmt] = fmt_counts.get(fmt, 0) + 1
+            plan: list[tuple[str, str, ExportConfig, ExportMetadata | None]] = []
+            seen_suffixes: set[str] = set()
+            for c in selected_cfgs:
+                fmt = ExportFormat.parse(c.format)
+                if fmt_counts[fmt] == 1:
+                    suffix = f".{fmt.value}"
+                    key = fmt.value
+                else:
+                    tag = _disambig_tag(c)
+                    suffix = f"_{tag}.{fmt.value}"
+                    key = f"{fmt.value}_{tag}"
+                if suffix in seen_suffixes:
+                    raise ValueError(
+                        f"Duplicate stem export suffix {suffix!r} in exports configuration."
+                    )
+                seen_suffixes.add(suffix)
+                plan.append((key, suffix, c, _merge_cfg_meta(c)))
+            return plan
+
+        stem_cfgs = [c for c in configs if c.include_stems]
+        bus_cfgs = [c for c in configs if c.include_bus_stems or c.include_stems]
+        return mix_plan, _build_stem_plan(stem_cfgs), _build_stem_plan(bus_cfgs)

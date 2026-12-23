@@ -167,7 +167,8 @@ def test_save_m4a_default_no_trim_and_explicit_trim_warns(
     with pytest.warns(UserWarning, match=rf"{expected_trim_db:.2f} dB"):
         buf.save_m4a(tmp_path / "trimmed.m4a", max_peak_dbfs=-2.8)
     pcm_trimmed = np.frombuffer(captured_pcm[-1], dtype="<f4")
-    assert float(20.0 * np.log10(np.max(np.abs(pcm_trimmed)))) == pytest.approx(-2.8, abs=1e-3)
+    # 8x true-peak trim (#88) may place sample peak ~0.001 dB below max_peak_dbfs
+    assert float(20.0 * np.log10(np.max(np.abs(pcm_trimmed)))) == pytest.approx(-2.8, abs=2e-3)
 
     # Explicit max_peak_dbfs above buffer peak does not trim or warn
     with warnings.catch_warnings(record=True) as caught_high:

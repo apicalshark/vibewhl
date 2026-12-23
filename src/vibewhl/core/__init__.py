@@ -26,6 +26,16 @@ if TYPE_CHECKING:
         instrument_catalog,
         parse_faust_hsliders,
     )
+    from vibewhl.core.dither import (
+        DitherMode,
+        apply_dither,
+    )
+    from vibewhl.core.export import (
+        ExportConfig,
+        ExportFormat,
+        ExportMetadata,
+        read_audio_metadata,
+    )
     from vibewhl.core.interchange import (
         InterchangeIssue,
         InterchangeReport,
@@ -120,6 +130,12 @@ _LAZY_IMPORTS: dict[str, str] = {
     'effect_catalog': 'vibewhl.core.catalog',
     'instrument_catalog': 'vibewhl.core.catalog',
     'parse_faust_hsliders': 'vibewhl.core.catalog',
+    'DitherMode': 'vibewhl.core.dither',
+    'apply_dither': 'vibewhl.core.dither',
+    'ExportConfig': 'vibewhl.core.export',
+    'ExportFormat': 'vibewhl.core.export',
+    'ExportMetadata': 'vibewhl.core.export',
+    'read_audio_metadata': 'vibewhl.core.export',
     'InterchangeIssue': 'vibewhl.core.interchange',
     'InterchangeReport': 'vibewhl.core.interchange',
     'VALID_DENOMINATORS': 'vibewhl.core.meter',
@@ -198,7 +214,11 @@ __all__ = [
     'ChordBlock',
     'ChordLane',
     'Clip',
+    'DitherMode',
     'EnvelopeFollower',
+    'ExportConfig',
+    'ExportFormat',
+    'ExportMetadata',
     'InterchangeIssue',
     'InterchangeReport',
     'JointStereoSMSModel',
@@ -238,6 +258,7 @@ __all__ = [
     'analyze_joint_stereo_sms',
     'analyze_multires_sms',
     'analyze_sms',
+    'apply_dither',
     'apply_gain_db_curve',
     'apply_pan_automation',
     'apply_pan_curve',
@@ -252,6 +273,7 @@ __all__ = [
     'mrstft_mel_loss',
     'note_value_to_beats',
     'parse_faust_hsliders',
+    'read_audio_metadata',
     'reverse_engineer_mix',
     'stereo_metrics',
     'synthesize_joint_stereo_sms',
