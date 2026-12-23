@@ -362,7 +362,10 @@ def extract_groove_from_audio(
 
     buf, _ = resolve_audio_source(source)
     mono = to_mono_float32(buf)
-    if mono.size < 1024 or float(np.sqrt(np.mean(mono.astype(np.float64) ** 2))) <= 1e-6:
+    if (
+        mono.size < 1024
+        or float(np.sqrt(np.mean(mono.astype(np.float64) ** 2))) <= 1e-6
+    ):
         return GrooveTemplate(name=name, timing_jitter_beats=0.0, velocity_jitter=0)
 
     import librosa

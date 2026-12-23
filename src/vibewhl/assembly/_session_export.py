@@ -42,9 +42,7 @@ class _SessionExportMixin:
         key_signatures: Sequence[KeySignatureEvent | tuple[float, str]] | None = None,
         program_changes: Mapping[
             str,
-            Sequence[
-                ProgramChangeEvent | tuple[float, int] | tuple[float, int, int]
-            ],
+            Sequence[ProgramChangeEvent | tuple[float, int] | tuple[float, int, int]],
         ]
         | None = None,
         report: InterchangeReport | None = None,
@@ -104,7 +102,9 @@ class _SessionExportMixin:
 
             clips = self._merged_clips(track)
             for c in clips:
-                if getattr(c, "mute", False) or sections.is_muted_at(float(c.start_beat)):
+                if getattr(c, "mute", False) or sections.is_muted_at(
+                    float(c.start_beat)
+                ):
                     continue
                 if float(c.start_beat) >= total_beats:
                     continue
@@ -146,9 +146,7 @@ class _SessionExportMixin:
                     track_name=track.name,
                     meter_map=tl.meter_map,
                 )
-                n, cc, bends = filter_events_for_muted_sections(
-                    n, cc, bends, sections
-                )
+                n, cc, bends = filter_events_for_muted_sections(n, cc, bends, sections)
                 notes.extend(e for e in n if float(e.start_beat) < total_beats)
                 cc_events.extend(e for e in cc if float(e.beat) < total_beats)
                 pitch_bends.extend(e for e in bends if float(e.beat) < total_beats)
@@ -237,7 +235,6 @@ class _SessionExportMixin:
         )
         return MidiExportResult(out_path, report=active_report)
 
-
     def _resolve_export_plan(
         self,
         *,
@@ -305,16 +302,16 @@ class _SessionExportMixin:
                 if fmt == ExportFormat.M4A and cfg.quality is None
                 else cfg.quality
             )
-            eff_clip_guard = (
-                clip_guard if cfg.clip_guard is None else cfg.clip_guard
-            )
-            eff_dither = (
-                dither if cfg.dither is None else cfg.dither
-            )
+            eff_clip_guard = clip_guard if cfg.clip_guard is None else cfg.clip_guard
+            eff_dither = dither if cfg.dither is None else cfg.dither
             eff_seed = (
                 dither_seed
                 if cfg.dither_seed is None
-                or (cfg.dither_seed == 0 and dither_seed is not None and dither_seed != 0)
+                or (
+                    cfg.dither_seed == 0
+                    and dither_seed is not None
+                    and dither_seed != 0
+                )
                 else cfg.dither_seed
             )
             if fmt == ExportFormat.M4A:
@@ -383,14 +380,18 @@ class _SessionExportMixin:
                     )
                 )
 
-        mix_configs = [_apply_defaults(cfg, default_subtype=mix_subtype) for cfg in configs]
+        mix_configs = [
+            _apply_defaults(cfg, default_subtype=mix_subtype) for cfg in configs
+        ]
 
         def _disambig_tag(cfg: ExportConfig) -> str:
             parts = [f"{cfg.sample_rate}hz"]
             if cfg.resolved_subtype is not None:
                 parts.append(cfg.resolved_subtype.lower())
             elif cfg.resolved_quality is not None:
-                parts.append(re.sub(r"[^a-z0-9]+", "", str(cfg.resolved_quality).lower()))
+                parts.append(
+                    re.sub(r"[^a-z0-9]+", "", str(cfg.resolved_quality).lower())
+                )
             return "_".join(parts)
 
         unnamed_fmt_counts: dict[ExportFormat, int] = {}
@@ -472,4 +473,3 @@ class _SessionExportMixin:
         stem_cfgs = [c for c in configs if c.include_stems]
         bus_cfgs = [c for c in configs if c.include_bus_stems or c.include_stems]
         return mix_plan, _build_stem_plan(stem_cfgs), _build_stem_plan(bus_cfgs)
-

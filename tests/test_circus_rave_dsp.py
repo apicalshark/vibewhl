@@ -76,7 +76,9 @@ def test_hyper_supersaw_portamento_glide() -> None:
         NoteEvent(pitch=62, start_beat=0.0, duration_beats=0.75, velocity=115),
         NoteEvent(pitch=74, start_beat=0.75, duration_beats=0.75, velocity=115),
     ]
-    synth = Synth("hyper_supersaw", params={"glide": 0.035, "detune": 0.02}, num_voices=1)
+    synth = Synth(
+        "hyper_supersaw", params={"glide": 0.035, "detune": 0.02}, num_voices=1
+    )
     buf = synth.render(notes, timeline=tl, duration_beats=2.0)
     assert buf.rms_dbfs() > -30.0
 
@@ -159,17 +161,25 @@ def test_foley_rbj_sweeps_direction_determinism_and_edge_cases() -> None:
         c_early = _spectral_centroid_hz(early)
         c_late = _spectral_centroid_hz(late)
         if expect_rising:
-            assert c_late > c_early, f"{fn.__name__}: expected rising centroid ({c_early:.1f} -> {c_late:.1f} Hz)"
+            assert c_late > c_early, (
+                f"{fn.__name__}: expected rising centroid ({c_early:.1f} -> {c_late:.1f} Hz)"
+            )
         else:
-            assert c_late < c_early, f"{fn.__name__}: expected falling centroid ({c_early:.1f} -> {c_late:.1f} Hz)"
+            assert c_late < c_early, (
+                f"{fn.__name__}: expected falling centroid ({c_early:.1f} -> {c_late:.1f} Hz)"
+            )
 
     # 3. Non-shrill 3-10 kHz energy ceiling on metal_friction_riser
     mfr = metal_friction_riser(duration_seconds=1.0)
     mono_mfr = 0.5 * (mfr.data[0] + mfr.data[1])
     f, pxx = signal.welch(mono_mfr, fs=SAMPLE_RATE, nperseg=min(4096, len(mono_mfr)))
     tot = float(np.trapezoid(pxx, f)) + 1e-18
-    shrill = float(np.trapezoid(pxx[(f >= 3000) & (f <= 10000)], f[(f >= 3000) & (f <= 10000)]))
-    assert (shrill / tot) < 0.20, f"metal_friction_riser 3-10kHz energy too high: {shrill / tot:.2%}"
+    shrill = float(
+        np.trapezoid(pxx[(f >= 3000) & (f <= 10000)], f[(f >= 3000) & (f <= 10000)])
+    )
+    assert (shrill / tot) < 0.20, (
+        f"metal_friction_riser 3-10kHz energy too high: {shrill / tot:.2%}"
+    )
 
     # 4. Direct edge cases on _sweep_bandpass_noise
     empty = _sweep_bandpass_noise(np.empty((2, 0), dtype=np.float64), 200.0, 2000.0)
@@ -209,7 +219,9 @@ def test_foley_rbj_sweep_warm_performance() -> None:
     assert metal.num_samples == round(4.0 * SAMPLE_RATE)
     # Previous SciPy per-hop loop took ~460 ms (white_noise_riser) and ~2650 ms (metal_friction_riser).
     assert t_riser < 0.5, f"white_noise_riser(4.0s) warm took {t_riser * 1000:.1f} ms"
-    assert t_metal < 1.2, f"metal_friction_riser(4.0s) warm took {t_metal * 1000:.1f} ms"
+    assert t_metal < 1.2, (
+        f"metal_friction_riser(4.0s) warm took {t_metal * 1000:.1f} ms"
+    )
 
 
 def test_time_varying_fx_auto_pan_tape_stop_glitch_gate_and_filter() -> None:
@@ -241,7 +253,11 @@ def test_time_varying_fx_auto_pan_tape_stop_glitch_gate_and_filter() -> None:
     glitched = (
         FXChain()
         .stutter_glitch(
-            start_beat=4.0, duration_beats=4.0, timeline=tl, slice_note="16n", accelerate=True
+            start_beat=4.0,
+            duration_beats=4.0,
+            timeline=tl,
+            slice_note="16n",
+            accelerate=True,
         )
         .process(src)
     )
@@ -250,22 +266,34 @@ def test_time_varying_fx_auto_pan_tape_stop_glitch_gate_and_filter() -> None:
     assert not np.allclose(glitched.data[:, w0:], src.data[:, w0:])
 
     # 4. Trance gate creates rhythmic silence pockets
-    gated = FXChain().trance_gate(bpm=185.0, note="16n", duty=0.45, depth=1.0).process(src)
+    gated = (
+        FXChain().trance_gate(bpm=185.0, note="16n", duty=0.45, depth=1.0).process(src)
+    )
     assert gated.rms_dbfs() < src.rms_dbfs() - 1.5
 
     # 5. Automated HPF sweep 20Hz -> 2000Hz attenuates 100Hz tone at the end
     low_tone = AudioBuffer(
-        np.vstack([
-            0.6 * np.sin(2.0 * np.pi * 80.0 * t),
-            0.6 * np.sin(2.0 * np.pi * 80.0 * t),
-        ]).astype(np.float32)
+        np.vstack(
+            [
+                0.6 * np.sin(2.0 * np.pi * 80.0 * t),
+                0.6 * np.sin(2.0 * np.pi * 80.0 * t),
+            ]
+        ).astype(np.float32)
     )
-    hpf_lane = AutomationLane.from_pairs([(0.0, 20.0), (4.0, 20.0), (8.0, 2000.0)], curve="linear")
+    hpf_lane = AutomationLane.from_pairs(
+        [(0.0, 20.0), (4.0, 20.0), (8.0, 2000.0)], curve="linear"
+    )
     swept_hp = (
-        FXChain().automated_filter(mode="highpass", cutoff_lane=hpf_lane, timeline=tl).process(low_tone)
+        FXChain()
+        .automated_filter(mode="highpass", cutoff_lane=hpf_lane, timeline=tl)
+        .process(low_tone)
     )
-    early_rms = float(np.sqrt(np.mean(swept_hp.data[:, : tl.beats_to_samples(3.0)] ** 2)))
-    late_rms = float(np.sqrt(np.mean(swept_hp.data[:, tl.beats_to_samples(7.0) :] ** 2)))
+    early_rms = float(
+        np.sqrt(np.mean(swept_hp.data[:, : tl.beats_to_samples(3.0)] ** 2))
+    )
+    late_rms = float(
+        np.sqrt(np.mean(swept_hp.data[:, tl.beats_to_samples(7.0) :] ** 2))
+    )
     assert late_rms < early_rms * 0.2
 
     # 6. Automated BPF narrow-radio (600-2200Hz) -> full (20-20000Hz)
@@ -278,7 +306,9 @@ def test_time_varying_fx_auto_pan_tape_stop_glitch_gate_and_filter() -> None:
         )
         .process(low_tone)
     )
-    bp_early = float(np.sqrt(np.mean(swept_bp.data[:, : tl.beats_to_samples(1.0)] ** 2)))
+    bp_early = float(
+        np.sqrt(np.mean(swept_bp.data[:, : tl.beats_to_samples(1.0)] ** 2))
+    )
     bp_late = float(np.sqrt(np.mean(swept_bp.data[:, tl.beats_to_samples(7.0) :] ** 2)))
     assert bp_late > bp_early * 2.5
 
@@ -293,8 +323,14 @@ def test_time_varying_fx_auto_pan_tape_stop_glitch_gate_and_filter() -> None:
         )
         .process(src)
     )
-    assert np.allclose(win_sat.data[:, : tl.beats_to_samples(3.8)], src.data[:, : tl.beats_to_samples(3.8)])
-    assert not np.allclose(win_sat.data[:, tl.beats_to_samples(4.5) :], src.data[:, tl.beats_to_samples(4.5) :])
+    assert np.allclose(
+        win_sat.data[:, : tl.beats_to_samples(3.8)],
+        src.data[:, : tl.beats_to_samples(3.8)],
+    )
+    assert not np.allclose(
+        win_sat.data[:, tl.beats_to_samples(4.5) :],
+        src.data[:, tl.beats_to_samples(4.5) :],
+    )
 
 
 def test_hard_cut_and_hyper_loud_mastering() -> None:
@@ -320,7 +356,9 @@ def test_hard_cut_and_hyper_loud_mastering() -> None:
     # Verify absolute silence within 50ms after cut_beat (beat 12.0)
     silence_check_idx = tl.beats_to_samples(12.0) + round(0.05 * SAMPLE_RATE)
     post_cut_peak = float(np.max(np.abs(mastered.data[:, silence_check_idx:])))
-    assert post_cut_peak < 1e-6, f"Expected silence after hard_cut, got peak={post_cut_peak}"
+    assert post_cut_peak < 1e-6, (
+        f"Expected silence after hard_cut, got peak={post_cut_peak}"
+    )
 
 
 def test_hyper_loud_mastering_does_not_duck_hf_cymbal_climax() -> None:
@@ -337,9 +375,9 @@ def test_hyper_loud_mastering_does_not_duck_hf_cymbal_climax() -> None:
     crash = render_drum_preset("b-crash")
     climax = base
     for b in range(8, 16, 2):
-        climax = climax.mix(crash, offset_samples=tl.beats_to_samples(b), gain_db=-4.0).pad_or_trim(
-            base.num_samples
-        )
+        climax = climax.mix(
+            crash, offset_samples=tl.beats_to_samples(b), gain_db=-4.0
+        ).pad_or_trim(base.num_samples)
 
     mastered = master_bus(climax, target_lufs=-5.5, ceiling_dbtp=-1.0)
     tp = measure_true_peak_dbtp(mastered)

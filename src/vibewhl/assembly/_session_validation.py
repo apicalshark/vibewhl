@@ -150,9 +150,7 @@ class _SessionValidationMixin:
                     ),
                 )
 
-        non_aux_buses = sorted(
-            name for name, b in self.buses.items() if not b.is_aux
-        )
+        non_aux_buses = sorted(name for name, b in self.buses.items() if not b.is_aux)
         all_buses = sorted(self.buses.keys())
         all_tracks = sorted(self.tracks.keys())
 
@@ -241,9 +239,7 @@ class _SessionValidationMixin:
                 and callable(track.instrument.validate)
             ):
                 report.extend(
-                    track.instrument.validate(
-                        location=f"track:{name}.instrument"
-                    )
+                    track.instrument.validate(location=f"track:{name}.instrument")
                 )
 
             if track.midi_fx is not None:
@@ -320,8 +316,9 @@ class _SessionValidationMixin:
                         ),
                         hint=f"Call freeze_track('{name}') to refresh or unfreeze_track('{name}').",
                     )
-                elif fs.fingerprint is not None and fs.fingerprint != track_freeze_fingerprint(
-                    self, track, fs.mode
+                elif (
+                    fs.fingerprint is not None
+                    and fs.fingerprint != track_freeze_fingerprint(self, track, fs.mode)
                 ):
                     report.add_warning(
                         code="stale_frozen_track",
@@ -462,9 +459,7 @@ class _SessionValidationMixin:
                     ),
                     hint="Use one of: add, replace, multiply.",
                 )
-            if route.trigger is not None and not isinstance(
-                route.trigger, AudioBuffer
-            ):
+            if route.trigger is not None and not isinstance(route.trigger, AudioBuffer):
                 if isinstance(route.trigger, str):
                     trig_kind, trig_name = self._parse_trigger_spec(
                         route.trigger, trigger_tap=route.trigger_tap
@@ -480,7 +475,10 @@ class _SessionValidationMixin:
                             ),
                             hint=f"Pass an AudioBuffer or an existing Track/Bus name: {avail_nodes}.",
                         )
-                    elif trig_kind in ("pre_fx", "post_fx") and trig_name not in self.tracks:
+                    elif (
+                        trig_kind in ("pre_fx", "post_fx")
+                        and trig_name not in self.tracks
+                    ):
                         avail_nodes = ", ".join(all_tracks + all_buses) or "(none)"
                         report.add_error(
                             code="unknown_modulation_trigger",
@@ -762,7 +760,9 @@ class _SessionValidationMixin:
                 raw_cfgs: list[ExportConfig] = []
                 if isinstance(exports, ExportConfig):
                     raw_cfgs = [exports]
-                elif isinstance(exports, Sequence) and not isinstance(exports, (str, bytes)):
+                elif isinstance(exports, Sequence) and not isinstance(
+                    exports, (str, bytes)
+                ):
                     raw_cfgs = [c for c in exports if isinstance(c, ExportConfig)]
                 for idx, cfg in enumerate(raw_cfgs):
                     if cfg.format == ExportFormat.M4A:
@@ -783,4 +783,3 @@ class _SessionValidationMixin:
                         )
 
         return report
-

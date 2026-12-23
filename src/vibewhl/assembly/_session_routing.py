@@ -40,7 +40,6 @@ class _SessionRoutingMixin:
             return ("bus", raw)
         return None
 
-
     def _render_order(
         self,
         tl: Timeline | None = None,
@@ -53,8 +52,12 @@ class _SessionRoutingMixin:
             *(("track", n) for n in self.tracks),
             *(("bus", n) for n in self.buses),
         ]
-        adj: dict[tuple[str, str], set[tuple[str, str]]] = {node: set() for node in nodes}
-        deps: dict[tuple[str, str], set[tuple[str, str]]] = {node: set() for node in nodes}
+        adj: dict[tuple[str, str], set[tuple[str, str]]] = {
+            node: set() for node in nodes
+        }
+        deps: dict[tuple[str, str], set[tuple[str, str]]] = {
+            node: set() for node in nodes
+        }
 
         def _fmt_node(node: tuple[str, str]) -> str:
             kind, name = node
@@ -63,7 +66,9 @@ class _SessionRoutingMixin:
         def add_edge(src: tuple[str, str], dst: tuple[str, str]) -> None:
             if src == dst:
                 if src[0] == "bus":
-                    raise ValueError(f"Bus routing cycle detected: {src[1]} -> {src[1]}")
+                    raise ValueError(
+                        f"Bus routing cycle detected: {src[1]} -> {src[1]}"
+                    )
                 raise ValueError(
                     f"Routing cycle detected: {_fmt_node(src)} -> {_fmt_node(src)}"
                 )
@@ -119,9 +124,7 @@ class _SessionRoutingMixin:
 
         # 3. Modulation entries: send edges, modulator cycle validation, and EnvelopeFollower trigger edges.
         mod_entries = (
-            entries
-            if entries is not None
-            else self._collect_modulation_entries(tl_eff)
+            entries if entries is not None else self._collect_modulation_entries(tl_eff)
         )
         mod_routes: list[ModulatorRoute] = []
         mod_trigger_deps: dict[str, set[tuple[str, str]]] = {}
@@ -163,7 +166,11 @@ class _SessionRoutingMixin:
                 if dep_node is not None:
                     mod_trigger_deps.setdefault(owner, set()).add(dep_node)
                 continue
-            if okind in ("track", "bus") and cat in ("send", "send_pan") and str(extra) in self.buses:
+            if (
+                okind in ("track", "bus")
+                and cat in ("send", "send_pan")
+                and str(extra) in self.buses
+            ):
                 add_edge((okind, owner), ("bus", str(extra)))
             if okind in ("track", "bus"):
                 target_node = (okind, owner)
@@ -214,15 +221,17 @@ class _SessionRoutingMixin:
             )
         return result.order
 
-
     def _bus_order(
         self,
         tl: Timeline | None = None,
         entries: list[tuple[str | None, str | None, ModulationRoute]] | None = None,
     ) -> list[str]:
         """Kahn topological sort for buses (derived from the unified Session DAG)."""
-        return [name for kind, name in self._render_order(tl, entries=entries) if kind == "bus"]
-
+        return [
+            name
+            for kind, name in self._render_order(tl, entries=entries)
+            if kind == "bus"
+        ]
 
     def _fx_curves_for(
         self,
@@ -235,7 +244,6 @@ class _SessionRoutingMixin:
             if kind == owner_kind and name == owner and pmap:
                 out[stage_idx] = pmap
         return out or None
-
 
     def _resolve_active_mix_nodes(
         self,
@@ -261,22 +269,18 @@ class _SessionRoutingMixin:
                 set(needed_tracks)
                 if needed_tracks is not None
                 else {
-                    n
-                    for n in self.tracks
-                    if not self._is_effectively_muted("track", n)
+                    n for n in self.tracks if not self._is_effectively_muted("track", n)
                 }
             )
             active_buses = (
                 set(needed_buses)
                 if needed_buses is not None
-                else {
-                    n
-                    for n in self.buses
-                    if not self._is_effectively_muted("bus", n)
-                }
+                else {n for n in self.buses if not self._is_effectively_muted("bus", n)}
             )
             tracks_to_master = (
-                set(audible_tracks) if audible_tracks is not None else set(active_tracks)
+                set(audible_tracks)
+                if audible_tracks is not None
+                else set(active_tracks)
             )
             buses_to_master = (
                 set(audible_buses) if audible_buses is not None else set(active_buses)
@@ -301,7 +305,11 @@ class _SessionRoutingMixin:
             for t_name, t in self.tracks.items():
                 if self._is_effectively_muted("track", t_name):
                     continue
-                if t.bus != "master" and t.bus in self.buses and not self.buses[t.bus].is_aux:
+                if (
+                    t.bus != "master"
+                    and t.bus in self.buses
+                    and not self.buses[t.bus].is_aux
+                ):
                     _add_flow(("track", t_name), ("bus", t.bus))
                 for send in _normalize_sends(t.sends).values():
                     if not send.sidechain_only and send.target in self.buses:
@@ -309,7 +317,11 @@ class _SessionRoutingMixin:
             for b_name, b in self.buses.items():
                 if self._is_effectively_muted("bus", b_name):
                     continue
-                if b.output_bus is not None and b.output_bus != "master" and b.output_bus in self.buses:
+                if (
+                    b.output_bus is not None
+                    and b.output_bus != "master"
+                    and b.output_bus in self.buses
+                ):
                     _add_flow(("bus", b_name), ("bus", b.output_bus))
                 for send in _normalize_sends(b.sends).values():
                     if not send.sidechain_only and send.target in self.buses:
@@ -352,10 +364,7 @@ class _SessionRoutingMixin:
                 n
                 for n in self.tracks
                 if not self._is_effectively_muted("track", n)
-                and (
-                    n in solo_tracks
-                    or ("track", n) in upstream_of_solo_bus
-                )
+                and (n in solo_tracks or ("track", n) in upstream_of_solo_bus)
             }
             active_buses = {
                 n

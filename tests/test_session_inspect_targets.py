@@ -98,7 +98,9 @@ def test_session_default_tuning_and_meter_fallback() -> None:
 
 
 def test_inspect_fx_stage_details_bypass_mix_params_and_parallel_fx() -> None:
-    lead_fx = FXChain().highpass(120.0).lowpass(4800.0).delay(0.25, feedback=0.4, mix=0.35)
+    lead_fx = (
+        FXChain().highpass(120.0).lowpass(4800.0).delay(0.25, feedback=0.4, mix=0.35)
+    )
     lead_fx[0].set_enabled(False)
     lead_fx[1].set_mix(0.6)
     lead_fx[1].set_param("cutoff", 3200.0)
@@ -153,7 +155,11 @@ def test_inspect_fx_stage_details_bypass_mix_params_and_parallel_fx() -> None:
     assert par["method_name"] == "parallel"
     assert par["enabled"] is True
     assert par["mix"] == pytest.approx(0.75)
-    assert par["weights"] == [pytest.approx(0.5), pytest.approx(0.3), pytest.approx(0.2)]
+    assert par["weights"] == [
+        pytest.approx(0.5),
+        pytest.approx(0.3),
+        pytest.approx(0.2),
+    ]
     assert "chains" not in par["params"]
     assert len(par["branches"]) == 3
     assert par["branches"][0]["type"] == "dry"
@@ -164,7 +170,9 @@ def test_inspect_fx_stage_details_bypass_mix_params_and_parallel_fx() -> None:
     assert par["branches"][2]["stages"][0]["name"] == "reverb"
     assert par["branches"][2]["stages"][0]["enabled"] is False
 
-    assert info["master_fx_stage_details"][0]["params"]["gain_db"] == pytest.approx(-1.5)
+    assert info["master_fx_stage_details"][0]["params"]["gain_db"] == pytest.approx(
+        -1.5
+    )
     assert info["post_master_fx_stage_details"][0]["enabled"] is False
 
     # inspect_text surfaces bypass markers concisely
@@ -276,7 +284,9 @@ def test_list_targets_resolves_every_canonical_and_alias_target() -> None:
     assert target_map["lead.synth:cutoff"]["base"] == pytest.approx(2200.0)
 
     assert "bus:hall.gain_db" in target_map
-    assert "bus:hall.fader_db" in target_map  # unified fader_db on both Track and Bus (PR #57/#91)
+    assert (
+        "bus:hall.fader_db" in target_map
+    )  # unified fader_db on both Track and Bus (PR #57/#91)
     assert "bus:drums.send:hall" in target_map
     assert "bus:drums.fx:0.cutoff_hz" in target_map
     assert "master.fx:0.gain_db" in target_map
@@ -309,7 +319,9 @@ def test_list_targets_resolves_every_canonical_and_alias_target() -> None:
 
     # Owner filtering
     lead_only = session.list_targets(owner="lead")
-    assert lead_only and all(t["owner"] == "lead" and t["owner_kind"] == "track" for t in lead_only)
+    assert lead_only and all(
+        t["owner"] == "lead" and t["owner_kind"] == "track" for t in lead_only
+    )
 
     bus_drums_only = session.list_targets(owner="bus:drums")
     assert bus_drums_only and all(
@@ -389,7 +401,11 @@ def test_inspect_json_safe_handles_nan_inf_and_numpy_arrays() -> None:
     stage0 = parsed["tracks"]["x"]["fx_stage_details"][0]
     assert stage0["params"]["bad_nan"] is None
     assert stage0["params"]["bad_inf"] is None
-    assert stage0["params"]["ir_array"] == {"type": "ndarray", "shape": [2, 16], "dtype": "float32"}
+    assert stage0["params"]["ir_array"] == {
+        "type": "ndarray",
+        "shape": [2, 16],
+        "dtype": "float32",
+    }
     assert stage0["params"]["ok_val"] == pytest.approx(0.5)
 
     stage1 = parsed["tracks"]["x"]["fx_stage_details"][1]
@@ -429,7 +445,9 @@ def test_session_tuning_and_tuning_system_audio_diff_render_and_preview(
     sess_alias.add_track("tone", instrument=_make_engine(), pattern=notes)
 
     assert sess_alias.tuning is tuning
-    assert sess_alias.inspect()["tuning_system"] == sess_tuning.inspect()["tuning_system"]
+    assert (
+        sess_alias.inspect()["tuning_system"] == sess_tuning.inspect()["tuning_system"]
+    )
 
     b_12tet = sess_12tet.render(tmp_path / "r_12tet")
     b_tuning = sess_tuning.render(tmp_path / "r_tuning")
@@ -445,14 +463,18 @@ def test_session_tuning_and_tuning_system_audio_diff_render_and_preview(
     p_tuning = sess_tuning.render_preview(bars=(0.0, 1.0))
     p_alias = sess_alias.render_preview(bars=(0.0, 1.0))
 
-    preview_diff_tuning = float(np.max(np.abs(p_tuning.audio.data - p_12tet.audio.data)))
+    preview_diff_tuning = float(
+        np.max(np.abs(p_tuning.audio.data - p_12tet.audio.data))
+    )
     preview_diff_alias = float(np.max(np.abs(p_alias.audio.data - p_12tet.audio.data)))
     assert preview_diff_tuning > 0.1
     assert preview_diff_alias > 0.1
     assert np.allclose(p_alias.audio.data, p_tuning.audio.data, atol=1e-6)
 
 
-def test_inspect_expands_frequency_split_and_mid_side_racks_without_placeholders() -> None:
+def test_inspect_expands_frequency_split_and_mid_side_racks_without_placeholders() -> (
+    None
+):
     low_chain = FXChain().highpass(35.0)
     mid_chain = FXChain().distortion(8.0)
     mid_chain[0].set_enabled(False)
@@ -509,7 +531,9 @@ def test_inspect_expands_frequency_split_and_mid_side_racks_without_placeholders
     assert split_stage["bands"][0]["low_hz"] is None
     assert split_stage["bands"][0]["high_hz"] == pytest.approx(150.0)
     assert split_stage["bands"][0]["stages"][0]["name"] == "highpass"
-    assert split_stage["bands"][0]["stages"][0]["params"]["cutoff_hz"] == pytest.approx(35.0)
+    assert split_stage["bands"][0]["stages"][0]["params"]["cutoff_hz"] == pytest.approx(
+        35.0
+    )
     assert split_stage["bands"][1]["stages"][0]["name"] == "distortion"
     assert split_stage["bands"][1]["stages"][0]["enabled"] is False
     assert split_stage["bands"][2]["mute"] is True
@@ -536,10 +560,18 @@ def test_inspect_expands_frequency_split_and_mid_side_racks_without_placeholders
 
 
 def test_inspect_and_clip_summary_and_inspect_text_expose_midi_fx_details() -> None:
-    track_mfx = MidiFXChain().velocity_processor(scale=0.85).humanizer(timing_beats=0.02, seed=7)
+    track_mfx = (
+        MidiFXChain()
+        .velocity_processor(scale=0.85)
+        .humanizer(timing_beats=0.02, seed=7)
+    )
     track_mfx.set_enabled(0, False)
 
-    clip_mfx = MidiFXChain().note_length(scale=0.5).random_probability(probability=0.9, seed=11)
+    clip_mfx = (
+        MidiFXChain()
+        .note_length(scale=0.5)
+        .random_probability(probability=0.9, seed=11)
+    )
     clip_mfx.set_enabled(1, False)
 
     pat = Pattern(
@@ -574,7 +606,9 @@ def test_inspect_and_clip_summary_and_inspect_text_expose_midi_fx_details() -> N
     json.dumps(info, allow_nan=False)
 
 
-def test_inspect_instrument_details_for_granular_sampler_and_parameterized_synths() -> None:
+def test_inspect_instrument_details_for_granular_sampler_and_parameterized_synths() -> (
+    None
+):
     buf = _silence(0.2)
     granular = GranularSynth(
         buf,
@@ -594,8 +628,18 @@ def test_inspect_instrument_details_for_granular_sampler_and_parameterized_synth
     )
     sampler = MultiZoneSampler(
         zones=[
-            SampleZone(buf, lokey=36, hikey=59, root_note=48, lovel=1, hivel=127, loop=True),
-            SampleZone(buf, lokey=60, hikey=84, root_note=72, lovel=64, hivel=127, one_shot=True),
+            SampleZone(
+                buf, lokey=36, hikey=59, root_note=48, lovel=1, hivel=127, loop=True
+            ),
+            SampleZone(
+                buf,
+                lokey=60,
+                hikey=84,
+                root_note=72,
+                lovel=64,
+                hivel=127,
+                one_shot=True,
+            ),
         ],
         filter_type="hpf_2p",
         cutoff_hz=450.0,
@@ -672,7 +716,13 @@ def test_inspect_instrument_details_for_granular_sampler_and_parameterized_synth
     assert fm_det["lfo2_waveform"] == "square"
     assert len(fm_det["operators"]) == 4
     assert fm_det["mod_routes"] == [
-        {"index": 0, "source": "velocity", "target": "mod_index", "amount": 0.4, "via": None}
+        {
+            "index": 0,
+            "source": "velocity",
+            "target": "mod_index",
+            "amount": 0.4,
+            "via": None,
+        }
     ]
 
     org_det = info["tracks"]["org"]["instrument_details"]
@@ -682,9 +732,13 @@ def test_inspect_instrument_details_for_granular_sampler_and_parameterized_synth
     assert org_det["vibrato_mode"] == "vibrato"
 
 
-def test_list_targets_covers_master_post_master_modulators_and_new_synths_contract() -> None:
+def test_list_targets_covers_master_post_master_modulators_and_new_synths_contract() -> (
+    None
+):
     buf = _silence(0.2)
-    granular = GranularSynth(buf, grain_ms=50.0, density=20.0, position=0.3, cutoff_hz=4000.0)
+    granular = GranularSynth(
+        buf, grain_ms=50.0, density=20.0, position=0.3, cutoff_hz=4000.0
+    )
     sampler = MultiZoneSampler([SampleZone(buf)], cutoff_hz=2800.0)
 
     session = Session(
@@ -699,7 +753,9 @@ def test_list_targets_covers_master_post_master_modulators_and_new_synths_contra
     session.add_instrument_track("samp", sampler)
 
     session.add_modulator("lfo1", LFO(rate_hz=2.5, phase=0.25, depth=0.8))
-    session.add_modulator("env1", EnvelopeFollower(sensitivity_db=3.0, depth=0.6, offset=0.1))
+    session.add_modulator(
+        "env1", EnvelopeFollower(sensitivity_db=3.0, depth=0.6, offset=0.1)
+    )
     session.add_modulator("adsr1", ADSRModulator(depth=0.9))
     session.add_modulator("step1", StepModulator([0.0, 1.0], depth=0.7))
     session.add_modulator("macro1", MacroKnob("macro1", value=0.4))
@@ -725,7 +781,14 @@ def test_list_targets_covers_master_post_master_modulators_and_new_synths_contra
     assert target_map["mod:macro1.value"]["base"] == pytest.approx(0.4)
 
     # GranularSynth & MultiZoneSampler synth targets
-    for param in ("position", "grain_ms", "density", "spray", "stereo_spread", "cutoff_hz"):
+    for param in (
+        "position",
+        "grain_ms",
+        "density",
+        "spray",
+        "stereo_spread",
+        "cutoff_hz",
+    ):
         assert f"gran.synth:{param}" in target_map
     assert target_map["gran.synth:grain_ms"]["base"] == pytest.approx(50.0)
     assert target_map["gran.synth:cutoff_hz"]["base"] == pytest.approx(4000.0)
@@ -761,7 +824,13 @@ def test_list_targets_covers_master_post_master_modulators_and_new_synths_contra
 
     all_mods = session.list_targets(owner="mod")
     assert all_mods and all(t["owner_kind"] == "mod" for t in all_mods)
-    assert {t["owner"] for t in all_mods} == {"lfo1", "env1", "adsr1", "step1", "macro1"}
+    assert {t["owner"] for t in all_mods} == {
+        "lfo1",
+        "env1",
+        "adsr1",
+        "step1",
+        "macro1",
+    }
 
     lfo_only = session.list_targets(owner="mod:lfo1")
     assert [t["target"] for t in lfo_only] == [
@@ -789,7 +858,8 @@ def test_custom_rack_and_custom_instrument_protocols_auto_discovered() -> None:
                 "mix": self.mix,
                 "custom_tag": "my_rack_v1",
                 "sub_stages": [
-                    {"name": st.name, "enabled": st.enabled} for st in self.subchain._stages
+                    {"name": st.name, "enabled": st.enabled}
+                    for st in self.subchain._stages
                 ],
             }
 
@@ -837,5 +907,6 @@ def test_custom_rack_and_custom_instrument_protocols_auto_discovered() -> None:
     assert target_map["custom.synth:tilt"]["base"] == pytest.approx(-0.15)
     for key in ("custom.synth:shimmer", "custom.synth:tilt"):
         ok, ow, cat, ex = session._resolve_target(key)
-        assert session._target_base(ok, ow, cat, ex) == pytest.approx(target_map[key]["base"])
-
+        assert session._target_base(ok, ow, cat, ex) == pytest.approx(
+            target_map[key]["base"]
+        )

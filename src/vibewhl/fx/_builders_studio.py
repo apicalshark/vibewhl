@@ -41,27 +41,91 @@ class _FXBuilders2Mixin:
     def console_strip(
         self,
         *,
-        hpf_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="High-pass filter cutoff")] = 20.0,
-        lpf_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="Low-pass filter cutoff")] = 20000.0,
-        low_db: Annotated[float, Param(unit="dB", description="Low shelf EQ gain")] = 0.0,
-        low_mid_db: Annotated[float, Param(unit="dB", description="Low-mid peaking EQ gain")] = 0.0,
-        high_mid_db: Annotated[float, Param(unit="dB", description="High-mid peaking EQ gain")] = 0.0,
-        high_db: Annotated[float, Param(unit="dB", description="High shelf EQ gain")] = 0.0,
-        low_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="Low shelf frequency")] = 80.0,
-        low_mid_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="Low-mid band frequency")] = 250.0,
-        high_mid_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="High-mid band frequency")] = 2500.0,
-        high_hz: Annotated[float, Param(min=20.0, max=21600.0, unit="Hz", description="High shelf frequency")] = 10000.0,
-        low_mid_q: Annotated[float, Param(min=0.1, unit="Q", description="Low-mid peaking Q")] = 0.9,
-        high_mid_q: Annotated[float, Param(min=0.1, unit="Q", description="High-mid peaking Q")] = 1.1,
-        threshold_db: Annotated[float, Param(unit="dB", description="VCA compressor threshold")] = -18.0,
-        ratio: Annotated[float, Param(min=1.0, unit="ratio", description="VCA compressor ratio")] = 2.0,
-        attack_ms: Annotated[float, Param(min=0.0, unit="ms", description="VCA compressor attack time")] = 10.0,
-        release_ms: Annotated[float, Param(min=0.0, unit="ms", description="VCA compressor release time")] = 100.0,
-        knee_db: Annotated[float, Param(min=0.0, unit="dB", description="Soft-knee width")] = 6.0,
-        makeup_db: Annotated[float, Param(unit="dB", description="Post-compressor makeup gain")] = 0.0,
-        warmth: Annotated[float, Param(min=-1.0, max=1.0, unit="ratio", description="Console harmonic warmth/saturation")] = 0.0,
-        mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet strip mix")] = 1.0,
-        oversample: Annotated[int, Param(min=1, max=8, unit="x", description="Nonlinear oversampling factor")] = 4,
+        hpf_hz: Annotated[
+            float,
+            Param(
+                min=20.0, max=21600.0, unit="Hz", description="High-pass filter cutoff"
+            ),
+        ] = 20.0,
+        lpf_hz: Annotated[
+            float,
+            Param(
+                min=20.0, max=21600.0, unit="Hz", description="Low-pass filter cutoff"
+            ),
+        ] = 20000.0,
+        low_db: Annotated[
+            float, Param(unit="dB", description="Low shelf EQ gain")
+        ] = 0.0,
+        low_mid_db: Annotated[
+            float, Param(unit="dB", description="Low-mid peaking EQ gain")
+        ] = 0.0,
+        high_mid_db: Annotated[
+            float, Param(unit="dB", description="High-mid peaking EQ gain")
+        ] = 0.0,
+        high_db: Annotated[
+            float, Param(unit="dB", description="High shelf EQ gain")
+        ] = 0.0,
+        low_hz: Annotated[
+            float,
+            Param(min=20.0, max=21600.0, unit="Hz", description="Low shelf frequency"),
+        ] = 80.0,
+        low_mid_hz: Annotated[
+            float,
+            Param(
+                min=20.0, max=21600.0, unit="Hz", description="Low-mid band frequency"
+            ),
+        ] = 250.0,
+        high_mid_hz: Annotated[
+            float,
+            Param(
+                min=20.0, max=21600.0, unit="Hz", description="High-mid band frequency"
+            ),
+        ] = 2500.0,
+        high_hz: Annotated[
+            float,
+            Param(min=20.0, max=21600.0, unit="Hz", description="High shelf frequency"),
+        ] = 10000.0,
+        low_mid_q: Annotated[
+            float, Param(min=0.1, unit="Q", description="Low-mid peaking Q")
+        ] = 0.9,
+        high_mid_q: Annotated[
+            float, Param(min=0.1, unit="Q", description="High-mid peaking Q")
+        ] = 1.1,
+        threshold_db: Annotated[
+            float, Param(unit="dB", description="VCA compressor threshold")
+        ] = -18.0,
+        ratio: Annotated[
+            float, Param(min=1.0, unit="ratio", description="VCA compressor ratio")
+        ] = 2.0,
+        attack_ms: Annotated[
+            float, Param(min=0.0, unit="ms", description="VCA compressor attack time")
+        ] = 10.0,
+        release_ms: Annotated[
+            float, Param(min=0.0, unit="ms", description="VCA compressor release time")
+        ] = 100.0,
+        knee_db: Annotated[
+            float, Param(min=0.0, unit="dB", description="Soft-knee width")
+        ] = 6.0,
+        makeup_db: Annotated[
+            float, Param(unit="dB", description="Post-compressor makeup gain")
+        ] = 0.0,
+        warmth: Annotated[
+            float,
+            Param(
+                min=-1.0,
+                max=1.0,
+                unit="ratio",
+                description="Console harmonic warmth/saturation",
+            ),
+        ] = 0.0,
+        mix: Annotated[
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet strip mix"),
+        ] = 1.0,
+        oversample: Annotated[
+            int,
+            Param(min=1, max=8, unit="x", description="Nonlinear oversampling factor"),
+        ] = 4,
     ) -> FXChain:
         """Clean-room SSL/Harrison-style channel/bus strip."""
         from vibewhl.fx.console import console_strip
@@ -79,11 +143,16 @@ class _FXBuilders2Mixin:
         low_mid_q = validate_positive("low_mid_q", low_mid_q)
         high_mid_q = validate_positive("high_mid_q", high_mid_q)
         threshold_db = validate_db(
-            "threshold_db", threshold_db, min_db=MIN_THRESHOLD_DB, max_db=MAX_THRESHOLD_DB
+            "threshold_db",
+            threshold_db,
+            min_db=MIN_THRESHOLD_DB,
+            max_db=MAX_THRESHOLD_DB,
         )
         ratio = validate_ratio("ratio", ratio)
         attack_ms = validate_time("attack_ms", attack_ms, allow_zero=False, unit="ms")
-        release_ms = validate_time("release_ms", release_ms, allow_zero=False, unit="ms")
+        release_ms = validate_time(
+            "release_ms", release_ms, allow_zero=False, unit="ms"
+        )
         knee_db = validate_non_negative("knee_db", knee_db, unit="dB")
         makeup_db = validate_db("makeup_db", makeup_db)
         warmth = validate_finite("warmth", warmth)
@@ -116,20 +185,48 @@ class _FXBuilders2Mixin:
             name="console_strip",
         )
 
-
     def optical_leveler(
         self,
         *,
-        threshold_db: Annotated[float, Param(unit="dB", description="Optical leveler threshold")] = -18.0,
-        ratio: Annotated[float, Param(min=1.0, unit="ratio", description="Compression ratio")] = 3.0,
-        attack_ms: Annotated[float, Param(min=0.0, unit="ms", description="Opto cell attack time")] = 10.0,
-        release_ms: Annotated[float, Param(min=0.0, unit="ms", description="Fast initial release time")] = 120.0,
-        slow_release_ms: Annotated[float, Param(min=0.0, unit="ms", description="Program-dependent slow tail release")] = 1500.0,
-        makeup_db: Annotated[float, Param(unit="dB", description="Output makeup gain")] = 0.0,
+        threshold_db: Annotated[
+            float, Param(unit="dB", description="Optical leveler threshold")
+        ] = -18.0,
+        ratio: Annotated[
+            float, Param(min=1.0, unit="ratio", description="Compression ratio")
+        ] = 3.0,
+        attack_ms: Annotated[
+            float, Param(min=0.0, unit="ms", description="Opto cell attack time")
+        ] = 10.0,
+        release_ms: Annotated[
+            float, Param(min=0.0, unit="ms", description="Fast initial release time")
+        ] = 120.0,
+        slow_release_ms: Annotated[
+            float,
+            Param(
+                min=0.0, unit="ms", description="Program-dependent slow tail release"
+            ),
+        ] = 1500.0,
+        makeup_db: Annotated[
+            float, Param(unit="dB", description="Output makeup gain")
+        ] = 0.0,
         mode: Literal["compress", "limit"] = "compress",
-        mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet parallel mix")] = 1.0,
-        harmonics: Annotated[float, Param(min=0.0, max=0.5, unit="ratio", description="Tube/transformer harmonic sheen")] = 0.15,
-        oversample: Annotated[int, Param(min=1, max=8, unit="x", description="Nonlinear oversampling factor")] = 4,
+        mix: Annotated[
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet parallel mix"),
+        ] = 1.0,
+        harmonics: Annotated[
+            float,
+            Param(
+                min=0.0,
+                max=0.5,
+                unit="ratio",
+                description="Tube/transformer harmonic sheen",
+            ),
+        ] = 0.15,
+        oversample: Annotated[
+            int,
+            Param(min=1, max=8, unit="x", description="Nonlinear oversampling factor"),
+        ] = 4,
     ) -> FXChain:
         """Program-dependent LA-2A-style optical leveler."""
         from vibewhl.fx.dynamics import optical_leveler, validate_optical_leveler_params
@@ -152,14 +249,17 @@ class _FXBuilders2Mixin:
             name="optical_leveler",
         )
 
-
     def multiband_saturator(
         self,
         *,
         crossover_hz: Sequence[float] = (120.0, 800.0, 4000.0),
         style: Literal["tube", "tape", "transistor", "fuzz"] = "tube",
-        drive_db: Annotated[float, Param(unit="dB", description="Per-band saturation drive")] = 6.0,
-        mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix")] = 1.0,
+        drive_db: Annotated[
+            float, Param(unit="dB", description="Per-band saturation drive")
+        ] = 6.0,
+        mix: Annotated[
+            float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix")
+        ] = 1.0,
         oversample: Annotated[
             int,
             Param(
@@ -197,21 +297,59 @@ class _FXBuilders2Mixin:
             name="multiband_saturator",
         )
 
-
     def shimmer_reverb(
         self,
         *,
         preset: str = "shimmer",
-        wet: Annotated[float | None, Param(min=0.0, unit="ratio", description="Wet shimmer reverb level")] = None,
-        dry: Annotated[float | None, Param(min=0.0, unit="ratio", description="Dry pass-through level")] = None,
-        mix: Annotated[float | None, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix blend")] = None,
-        rt60_sec: Annotated[float, Param(min=0.5, max=30.0, unit="s", description="Reverb decay time (RT60)")] = 4.0,
+        wet: Annotated[
+            float | None,
+            Param(min=0.0, unit="ratio", description="Wet shimmer reverb level"),
+        ] = None,
+        dry: Annotated[
+            float | None,
+            Param(min=0.0, unit="ratio", description="Dry pass-through level"),
+        ] = None,
+        mix: Annotated[
+            float | None,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix blend"),
+        ] = None,
+        rt60_sec: Annotated[
+            float,
+            Param(min=0.5, max=30.0, unit="s", description="Reverb decay time (RT60)"),
+        ] = 4.0,
         shift_semitones: Annotated[
-            float, Param(min=-24.0, max=24.0, unit="semitones", description="Feedback pitch shift interval")
+            float,
+            Param(
+                min=-24.0,
+                max=24.0,
+                unit="semitones",
+                description="Feedback pitch shift interval",
+            ),
         ] = 12.0,
-        feedback: Annotated[float, Param(min=0.0, max=0.78, unit="ratio", description="Shimmer feedback amount")] = 0.55,
-        hp_hz: Annotated[float, Param(min=20.0, max=2000.0, unit="Hz", description="Wet high-pass filter cutoff")] = 180.0,
-        lp_hz: Annotated[float, Param(min=500.0, max=20000.0, unit="Hz", description="Wet low-pass filter cutoff")] = 8500.0,
+        feedback: Annotated[
+            float,
+            Param(
+                min=0.0, max=0.78, unit="ratio", description="Shimmer feedback amount"
+            ),
+        ] = 0.55,
+        hp_hz: Annotated[
+            float,
+            Param(
+                min=20.0,
+                max=2000.0,
+                unit="Hz",
+                description="Wet high-pass filter cutoff",
+            ),
+        ] = 180.0,
+        lp_hz: Annotated[
+            float,
+            Param(
+                min=500.0,
+                max=20000.0,
+                unit="Hz",
+                description="Wet low-pass filter cutoff",
+            ),
+        ] = 8500.0,
     ) -> FXChain:
         """Shimmer / supermassive lush pitch-shifted feedback reverb."""
         from vibewhl.fx.reverb import shimmer_reverb
@@ -237,21 +375,58 @@ class _FXBuilders2Mixin:
             name="shimmer_reverb",
         )
 
-
     def supermassive_reverb(
         self,
         *,
         preset: str = "supermassive",
-        wet: Annotated[float | None, Param(min=0.0, unit="ratio", description="Wet reverb level")] = None,
-        dry: Annotated[float | None, Param(min=0.0, unit="ratio", description="Dry pass-through level")] = None,
-        mix: Annotated[float | None, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix blend")] = None,
-        rt60_sec: Annotated[float, Param(min=0.5, max=30.0, unit="s", description="Reverb decay time (RT60)")] = 8.0,
+        wet: Annotated[
+            float | None, Param(min=0.0, unit="ratio", description="Wet reverb level")
+        ] = None,
+        dry: Annotated[
+            float | None,
+            Param(min=0.0, unit="ratio", description="Dry pass-through level"),
+        ] = None,
+        mix: Annotated[
+            float | None,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix blend"),
+        ] = None,
+        rt60_sec: Annotated[
+            float,
+            Param(min=0.5, max=30.0, unit="s", description="Reverb decay time (RT60)"),
+        ] = 8.0,
         shift_semitones: Annotated[
-            float, Param(min=-24.0, max=24.0, unit="semitones", description="Feedback pitch shift interval")
+            float,
+            Param(
+                min=-24.0,
+                max=24.0,
+                unit="semitones",
+                description="Feedback pitch shift interval",
+            ),
         ] = 12.0,
-        feedback: Annotated[float, Param(min=0.0, max=0.85, unit="ratio", description="Feedback density amount")] = 0.55,
-        hp_hz: Annotated[float, Param(min=20.0, max=2000.0, unit="Hz", description="Wet high-pass filter cutoff")] = 180.0,
-        lp_hz: Annotated[float, Param(min=500.0, max=20000.0, unit="Hz", description="Wet low-pass filter cutoff")] = 8500.0,
+        feedback: Annotated[
+            float,
+            Param(
+                min=0.0, max=0.85, unit="ratio", description="Feedback density amount"
+            ),
+        ] = 0.55,
+        hp_hz: Annotated[
+            float,
+            Param(
+                min=20.0,
+                max=2000.0,
+                unit="Hz",
+                description="Wet high-pass filter cutoff",
+            ),
+        ] = 180.0,
+        lp_hz: Annotated[
+            float,
+            Param(
+                min=500.0,
+                max=20000.0,
+                unit="Hz",
+                description="Wet low-pass filter cutoff",
+            ),
+        ] = 8500.0,
     ) -> FXChain:
         """Supermassive wall-of-sound shimmer reverb."""
         from vibewhl.fx.reverb import supermassive_reverb as _supermassive_reverb
@@ -277,7 +452,6 @@ class _FXBuilders2Mixin:
             name="supermassive_reverb",
         )
 
-
     def future_bass_wobble(
         self,
         *,
@@ -294,7 +468,6 @@ class _FXBuilders2Mixin:
             ),
             name="future_bass_wobble",
         )
-
 
     def sidechain_duck(
         self,
@@ -322,7 +495,6 @@ class _FXBuilders2Mixin:
 
         return self.add_stage(_run, name="sidechain_duck")
 
-
     def parallel_saturate(
         self,
         drive_db: float = 14.0,
@@ -335,7 +507,6 @@ class _FXBuilders2Mixin:
             lambda b: _parallel_saturate(b, drive_db=float(drive_db), mix=float(mix)),
             name="parallel_saturate",
         )
-
 
     def dynamic_vocal_pocket(
         self,
@@ -362,7 +533,6 @@ class _FXBuilders2Mixin:
             )
 
         return self.add_stage(_run, name="dynamic_vocal_pocket")
-
 
     def multiband_sidechain_duck(
         self,
@@ -402,7 +572,6 @@ class _FXBuilders2Mixin:
 
         return self.add_stage(_run, name="multiband_sidechain_duck")
 
-
     def master_bus(
         self,
         *,
@@ -428,7 +597,6 @@ class _FXBuilders2Mixin:
             ),
             name="master_bus",
         )
-
 
     def ducked_dark_echo(
         self,
@@ -460,7 +628,6 @@ class _FXBuilders2Mixin:
             name="ducked_dark_echo",
         )
 
-
     def de_harsh_eq(
         self,
         *,
@@ -481,10 +648,11 @@ class _FXBuilders2Mixin:
             name="de_harsh_eq",
         )
 
-
     def guitar_amp(
         self,
-        model: Literal["clean_twin", "british_crunch", "modern_high_gain", "bass_tube"] = "british_crunch",
+        model: Literal[
+            "clean_twin", "british_crunch", "modern_high_gain", "bass_tube"
+        ] = "british_crunch",
         *,
         gain: float = 0.5,
         bass: float = 0.5,
@@ -516,7 +684,6 @@ class _FXBuilders2Mixin:
             name="guitar_amp",
         )
 
-
     def cabinet_ir(
         self,
         preset: Annotated[
@@ -544,7 +711,6 @@ class _FXBuilders2Mixin:
             ),
             name="cabinet_ir",
         )
-
 
     def vocoder(
         self,
@@ -578,7 +744,6 @@ class _FXBuilders2Mixin:
             name="vocoder",
         )
 
-
     def pitch_correct(
         self,
         *,
@@ -607,7 +772,6 @@ class _FXBuilders2Mixin:
             name="pitch_correct",
         )
 
-
     def formant_shift(
         self,
         semitones: float = 0.0,
@@ -632,7 +796,6 @@ class _FXBuilders2Mixin:
             name="formant_shift",
         )
 
-
     def spectral_denoise(
         self,
         *,
@@ -647,11 +810,17 @@ class _FXBuilders2Mixin:
         """STFT Wiener-style broadband spectral denoiser with explicit or automatic noise-floor estimation."""
         from vibewhl.fx.restoration import spectral_denoise as _spectral_denoise
 
-        red_db = validate_range("reduction_db", reduction_db, min_value=0.0, max_value=48.0, unit="dB")
-        fl_db = validate_range("floor_db", floor_db, min_value=-60.0, max_value=0.0, unit="dB")
+        red_db = validate_range(
+            "reduction_db", reduction_db, min_value=0.0, max_value=48.0, unit="dB"
+        )
+        fl_db = validate_range(
+            "floor_db", floor_db, min_value=-60.0, max_value=0.0, unit="dB"
+        )
         smooth = validate_range("smoothing", smoothing, min_value=0.0, max_value=0.98)
         fft_size = validate_int_range("n_fft", n_fft, min_value=256, max_value=16384)
-        hop = validate_int_range("hop_length", hop_length, min_value=32, max_value=fft_size // 2)
+        hop = validate_int_range(
+            "hop_length", hop_length, min_value=32, max_value=fft_size // 2
+        )
         m = validate_range("mix", mix, min_value=0.0, max_value=1.0)
         return self.add_stage(
             lambda b: _spectral_denoise(
@@ -666,7 +835,6 @@ class _FXBuilders2Mixin:
             ),
             name="spectral_denoise",
         )
-
 
     def de_hum(
         self,
@@ -683,7 +851,9 @@ class _FXBuilders2Mixin:
         f0 = validate_hz("base_hz", base_hz, min_hz=20.0, max_hz=500.0)
         n_harm = validate_int_range("harmonics", harmonics, min_value=1, max_value=16)
         q_val = validate_range("q", q, min_value=2.0, max_value=120.0)
-        depth = validate_range("depth_db", depth_db, min_value=0.0, max_value=60.0, unit="dB")
+        depth = validate_range(
+            "depth_db", depth_db, min_value=0.0, max_value=60.0, unit="dB"
+        )
         m = validate_range("mix", mix, min_value=0.0, max_value=1.0)
         return self.add_stage(
             lambda b: _de_hum(
@@ -696,4 +866,3 @@ class _FXBuilders2Mixin:
             ),
             name="de_hum",
         )
-

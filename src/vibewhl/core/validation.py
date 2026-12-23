@@ -42,9 +42,7 @@ class ValidationReport(BaseModel):
     def warnings(self) -> list[ValidationIssue]:
         return [issue for issue in self.issues if issue.severity == "warning"]
 
-    def add_error(
-        self, code: str, location: str, message: str, hint: str = ""
-    ) -> None:
+    def add_error(self, code: str, location: str, message: str, hint: str = "") -> None:
         self.issues.append(
             ValidationIssue(
                 severity="error",
@@ -82,17 +80,11 @@ class ValidationReport(BaseModel):
         if self.ok:
             if not self.issues:
                 return "Session validation passed (0 issues)."
-            header = (
-                f"Session validation passed with {len(self.warnings)} warning(s):"
-            )
+            header = f"Session validation passed with {len(self.warnings)} warning(s):"
         else:
             header = (
                 f"Session validation failed with {len(self.errors)} error(s)"
-                + (
-                    f" and {len(self.warnings)} warning(s)"
-                    if self.warnings
-                    else ""
-                )
+                + (f" and {len(self.warnings)} warning(s)" if self.warnings else "")
                 + ":"
             )
         lines = [header]

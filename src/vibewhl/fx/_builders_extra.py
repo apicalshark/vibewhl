@@ -29,7 +29,9 @@ class _FXBuilders3Mixin:
         from vibewhl.fx.restoration import de_click as _de_click
 
         sens = validate_range("sensitivity", sensitivity, min_value=0.0, max_value=1.0)
-        max_ms = validate_range("max_click_ms", max_click_ms, min_value=0.1, max_value=20.0, unit="ms")
+        max_ms = validate_range(
+            "max_click_ms", max_click_ms, min_value=0.1, max_value=20.0, unit="ms"
+        )
         m = validate_range("mix", mix, min_value=0.0, max_value=1.0)
         return self.add_stage(
             lambda b: _de_click(
@@ -40,7 +42,6 @@ class _FXBuilders3Mixin:
             ),
             name="de_click",
         )
-
 
     def de_reverb(
         self,
@@ -56,10 +57,16 @@ class _FXBuilders3Mixin:
         from vibewhl.fx.restoration import de_reverb as _de_reverb
 
         amt = validate_range("amount", amount, min_value=0.0, max_value=1.0)
-        decay = validate_range("decay_ms", decay_ms, min_value=20.0, max_value=2000.0, unit="ms")
-        fl_db = validate_range("floor_db", floor_db, min_value=-48.0, max_value=0.0, unit="dB")
+        decay = validate_range(
+            "decay_ms", decay_ms, min_value=20.0, max_value=2000.0, unit="ms"
+        )
+        fl_db = validate_range(
+            "floor_db", floor_db, min_value=-48.0, max_value=0.0, unit="dB"
+        )
         fft_size = validate_int_range("n_fft", n_fft, min_value=256, max_value=16384)
-        hop = validate_int_range("hop_length", hop_length, min_value=32, max_value=fft_size // 2)
+        hop = validate_int_range(
+            "hop_length", hop_length, min_value=32, max_value=fft_size // 2
+        )
         m = validate_range("mix", mix, min_value=0.0, max_value=1.0)
         return self.add_stage(
             lambda b: _de_reverb(
@@ -73,7 +80,6 @@ class _FXBuilders3Mixin:
             ),
             name="de_reverb",
         )
-
 
     def de_plosive(
         self,
@@ -89,10 +95,18 @@ class _FXBuilders3Mixin:
         from vibewhl.fx.restoration import de_plosive as _de_plosive
 
         fc = validate_hz("cutoff_hz", cutoff_hz, min_hz=40.0, max_hz=400.0)
-        thresh = validate_range("threshold_db", threshold_db, min_value=-60.0, max_value=0.0, unit="dB")
-        max_cut = validate_range("max_cut_db", max_cut_db, min_value=0.0, max_value=30.0, unit="dB")
-        att = validate_range("attack_ms", attack_ms, min_value=0.2, max_value=50.0, unit="ms")
-        rel = validate_range("release_ms", release_ms, min_value=5.0, max_value=500.0, unit="ms")
+        thresh = validate_range(
+            "threshold_db", threshold_db, min_value=-60.0, max_value=0.0, unit="dB"
+        )
+        max_cut = validate_range(
+            "max_cut_db", max_cut_db, min_value=0.0, max_value=30.0, unit="dB"
+        )
+        att = validate_range(
+            "attack_ms", attack_ms, min_value=0.2, max_value=50.0, unit="ms"
+        )
+        rel = validate_range(
+            "release_ms", release_ms, min_value=5.0, max_value=500.0, unit="ms"
+        )
         m = validate_range("mix", mix, min_value=0.0, max_value=1.0)
         return self.add_stage(
             lambda b: _de_plosive(
@@ -106,7 +120,6 @@ class _FXBuilders3Mixin:
             ),
             name="de_plosive",
         )
-
 
     def tape_delay(
         self,
@@ -136,7 +149,6 @@ class _FXBuilders3Mixin:
             name="tape_delay",
         )
 
-
     def rotary_speaker(
         self,
         speed: Literal["slow", "fast"] | float = "fast",
@@ -165,7 +177,6 @@ class _FXBuilders3Mixin:
             name="rotary_speaker",
         )
 
-
     def vibrato(
         self,
         rate_hz: float = 5.5,
@@ -185,4 +196,3 @@ class _FXBuilders3Mixin:
             ),
             name="vibrato",
         )
-

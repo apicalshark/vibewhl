@@ -30,7 +30,9 @@ def test_all_exports_resolve_and_cache(package_name: str) -> None:
         assert name in dir_names, f"{name!r} missing from dir({package_name})"
         value = getattr(pkg, name)
         assert value is not None or name == "__version__"
-        assert name in pkg.__dict__, f"{name!r} was not cached in {package_name}.__dict__"
+        assert name in pkg.__dict__, (
+            f"{name!r} was not cached in {package_name}.__dict__"
+        )
         assert getattr(pkg, name) is value
 
     with pytest.raises(AttributeError):
@@ -59,7 +61,9 @@ def test_lightweight_imports_do_not_load_heavy_stacks(import_stmt: str) -> None:
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, f"{import_stmt} failed:\nstdout: {proc.stdout}\nstderr: {proc.stderr}"
+    assert proc.returncode == 0, (
+        f"{import_stmt} failed:\nstdout: {proc.stdout}\nstderr: {proc.stderr}"
+    )
 
 
 def test_cli_readonly_commands_do_not_load_heavy_stacks() -> None:
@@ -82,7 +86,9 @@ def test_cli_readonly_commands_do_not_load_heavy_stacks() -> None:
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, f"CLI isolation check failed:\nstdout: {proc.stdout}\nstderr: {proc.stderr}"
+    assert proc.returncode == 0, (
+        f"CLI isolation check failed:\nstdout: {proc.stdout}\nstderr: {proc.stderr}"
+    )
 
 
 def test_adr0005_dawdreamer_loaded_before_sampler_librosa() -> None:
@@ -112,7 +118,9 @@ def test_adr0005_dawdreamer_loaded_before_sampler_librosa() -> None:
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, f"ADR 0005 check failed:\nstdout: {proc.stdout}\nstderr: {proc.stderr}"
+    assert proc.returncode == 0, (
+        f"ADR 0005 check failed:\nstdout: {proc.stdout}\nstderr: {proc.stderr}"
+    )
 
 
 def test_version_lookup_deferred_until_accessed() -> None:
@@ -132,7 +140,9 @@ def test_version_lookup_deferred_until_accessed() -> None:
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, f"Deferred __version__ check failed:\nstdout: {proc.stdout}\nstderr: {proc.stderr}"
+    assert proc.returncode == 0, (
+        f"Deferred __version__ check failed:\nstdout: {proc.stdout}\nstderr: {proc.stderr}"
+    )
 
 
 def test_drum_presets_and_metadata_cli_do_not_load_scipy() -> None:
@@ -167,11 +177,15 @@ def test_drum_presets_and_metadata_cli_do_not_load_scipy() -> None:
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, f"Metadata CLI isolation failed:\nstdout: {proc.stdout}\nstderr: {proc.stderr}"
+    assert proc.returncode == 0, (
+        f"Metadata CLI isolation failed:\nstdout: {proc.stdout}\nstderr: {proc.stderr}"
+    )
 
 
 @pytest.mark.parametrize("target_module", ["numba", "llvmlite"])
-def test_adr0005_llvm_guard_loads_dawdreamer_before_llvm_consumers(target_module: str) -> None:
+def test_adr0005_llvm_guard_loads_dawdreamer_before_llvm_consumers(
+    target_module: str,
+) -> None:
     """Importing numba or llvmlite after vibewhl loads dawdreamer first without recursion or duplicate guards."""
     code = (
         "import importlib\n"
@@ -200,7 +214,9 @@ def test_adr0005_llvm_guard_loads_dawdreamer_before_llvm_consumers(target_module
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, f"LLVM guard check for {target_module} failed:\nstdout: {proc.stdout}\nstderr: {proc.stderr}"
+    assert proc.returncode == 0, (
+        f"LLVM guard check for {target_module} failed:\nstdout: {proc.stdout}\nstderr: {proc.stderr}"
+    )
 
 
 def test_cli_error_dataclass_serialization() -> None:

@@ -68,9 +68,14 @@ class _SessionMixGraphMixin:
             trig_kind, trig_val = self._parse_trigger_spec(
                 sc.trigger, trigger_tap=sc.trigger_tap, default_track_tap="post_fx"
             )
-            if trig_kind == "unknown" or (
-                trig_kind in ("pre_fx", "post_fx") and str(trig_val) not in self.tracks
-            ) or (trig_kind == "bus" and str(trig_val) not in self.buses):
+            if (
+                trig_kind == "unknown"
+                or (
+                    trig_kind in ("pre_fx", "post_fx")
+                    and str(trig_val) not in self.tracks
+                )
+                or (trig_kind == "bus" and str(trig_val) not in self.buses)
+            ):
                 raise ValueError(
                     f"Sidechain route uses unknown trigger Track/Bus '{sc.trigger}'."
                 )
@@ -343,8 +348,14 @@ class _SessionMixGraphMixin:
                 used_frozen_fx = False
                 if track.is_frozen and track.frozen_audio is not None:
                     fs = track.freeze_state
-                    cur_fp = track_freeze_fingerprint(self, track, fs.mode) if fs is not None else None
-                    if fs is not None and (fs.fingerprint is None or cur_fp == fs.fingerprint):
+                    cur_fp = (
+                        track_freeze_fingerprint(self, track, fs.mode)
+                        if fs is not None
+                        else None
+                    )
+                    if fs is not None and (
+                        fs.fingerprint is None or cur_fp == fs.fingerprint
+                    ):
                         aligned = track.frozen_audio.pad_or_trim(total)
                         used_frozen_source = True
                         used_frozen_fx = fs.mode == "pre_fader"
@@ -544,7 +555,10 @@ class _SessionMixGraphMixin:
                         sidechain_trigger_accum[send.target] = AudioBuffer(cur)
                     elif send.target in active_buses and (
                         is_audible
-                        or (audible_buses is not None and send.target not in audible_buses)
+                        or (
+                            audible_buses is not None
+                            and send.target not in audible_buses
+                        )
                     ):
                         _accum_inplace(bus_accum[send.target], scaled)
 
@@ -555,7 +569,9 @@ class _SessionMixGraphMixin:
                 ):
                     if track.bus in active_buses and (
                         is_audible
-                        or (audible_buses is not None and track.bus not in audible_buses)
+                        or (
+                            audible_buses is not None and track.bus not in audible_buses
+                        )
                     ):
                         _accum_inplace(bus_accum[track.bus], aligned)
                 elif track.bus == "master":
@@ -677,7 +693,10 @@ class _SessionMixGraphMixin:
                         sidechain_trigger_accum[send.target] = AudioBuffer(cur)
                     elif send.target in active_buses and (
                         b_is_audible
-                        or (audible_buses is not None and send.target not in audible_buses)
+                        or (
+                            audible_buses is not None
+                            and send.target not in audible_buses
+                        )
                     ):
                         _accum_inplace(bus_accum[send.target], scaled)
 
@@ -705,4 +724,3 @@ class _SessionMixGraphMixin:
             ).pad_or_trim(total)
 
         return mix_raw, rendered_stems, rendered_buses
-

@@ -79,7 +79,9 @@ def test_full_multitrack_roundtrip(tmp_path: Path) -> None:
         "drums_bus",
         fader_db=-1.5,
         pan=-0.2,
-        volume_automation=AutomationLane.from_pairs([(0.0, -3.0), (4.0, 0.0)], curve="linear"),
+        volume_automation=AutomationLane.from_pairs(
+            [(0.0, -3.0), (4.0, 0.0)], curve="linear"
+        ),
     )
     session.add_aux(
         "hall_aux",
@@ -91,9 +93,15 @@ def test_full_multitrack_roundtrip(tmp_path: Path) -> None:
     pat = Pattern(
         name="Lead Riff",
         notes=[
-            NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=110, channel=0),
-            NoteEvent(pitch=64, start_beat=1.0, duration_beats=0.5, velocity=95, channel=0),
-            NoteEvent(pitch=67, start_beat=2.0, duration_beats=1.5, velocity=120, channel=1),
+            NoteEvent(
+                pitch=60, start_beat=0.0, duration_beats=1.0, velocity=110, channel=0
+            ),
+            NoteEvent(
+                pitch=64, start_beat=1.0, duration_beats=0.5, velocity=95, channel=0
+            ),
+            NoteEvent(
+                pitch=67, start_beat=2.0, duration_beats=1.5, velocity=120, channel=1
+            ),
         ],
         cc_events=[
             CCEvent(controller=64, value=127, beat=0.0, channel=0),
@@ -158,7 +166,9 @@ def test_full_multitrack_roundtrip(tmp_path: Path) -> None:
         names = set(zf.namelist())
         assert "metadata.xml" in names
         assert "project.xml" in names
-        audio_files = [n for n in names if n.startswith("audio/") and n.endswith(".wav")]
+        audio_files = [
+            n for n in names if n.startswith("audio/") and n.endswith(".wav")
+        ]
         assert len(audio_files) == 1
 
     # Import back
@@ -167,7 +177,10 @@ def test_full_multitrack_roundtrip(tmp_path: Path) -> None:
     assert imp_report.direction == "import"
     assert imp_report.dropped == []
     assert imp_report.is_lossless is False
-    assert any(i.category == "instrument" and i.item.startswith("lead:") for i in imp_report.approximated)
+    assert any(
+        i.category == "instrument" and i.item.startswith("lead:")
+        for i in imp_report.approximated
+    )
     assert isinstance(imported.tracks["lead"].instrument, Synth)
     assert imported.tracks["vox_audio"].instrument is None
     assert imported.validate().ok is True
@@ -181,7 +194,9 @@ def test_full_multitrack_roundtrip(tmp_path: Path) -> None:
 
     # Verify MeterMap (4/4 -> 7/8 -> 5/4)
     assert imported.meter_map is not None
-    assert [(mc.bar, mc.numerator, mc.denominator) for mc in imported.meter_map.changes] == [
+    assert [
+        (mc.bar, mc.numerator, mc.denominator) for mc in imported.meter_map.changes
+    ] == [
         (0, 4, 4),
         (2, 7, 8),
         (4, 5, 4),
@@ -195,7 +210,9 @@ def test_full_multitrack_roundtrip(tmp_path: Path) -> None:
     assert imported.buses["hall_aux"].is_aux is True
     assert imported.buses["hall_aux"].fader_db == pytest.approx(-4.0, abs=1e-4)
     assert imported.buses["drums_bus"].volume_automation is not None
-    assert [(p.beat, p.value) for p in imported.buses["drums_bus"].volume_automation.points] == [
+    assert [
+        (p.beat, p.value) for p in imported.buses["drums_bus"].volume_automation.points
+    ] == [
         pytest.approx((0.0, -3.0)),
         pytest.approx((4.0, 0.0)),
     ]
@@ -232,13 +249,19 @@ def test_full_multitrack_roundtrip(tmp_path: Path) -> None:
     assert pclip.start_beat == pytest.approx(2.0)
     assert pclip.length_beats == pytest.approx(4.0)
     assert len(pclip.pattern.notes) == 3
-    assert [(n.pitch, n.start_beat, n.duration_beats, n.velocity, n.channel) for n in pclip.pattern.notes] == [
+    assert [
+        (n.pitch, n.start_beat, n.duration_beats, n.velocity, n.channel)
+        for n in pclip.pattern.notes
+    ] == [
         (60, 0.0, 1.0, 110, 0),
         (64, 1.0, 0.5, 95, 0),
         (67, 2.0, 1.5, 120, 1),
     ]
     assert len(pclip.pattern.cc_events) == 3
-    cc_set = {(c.controller, c.value, round(c.beat, 4), c.channel) for c in pclip.pattern.cc_events}
+    cc_set = {
+        (c.controller, c.value, round(c.beat, 4), c.channel)
+        for c in pclip.pattern.cc_events
+    }
     assert (64, 127, 0.0, 0) in cc_set
     assert (64, 0, 3.5, 0) in cc_set
     assert (11, 80, 1.0, 0) in cc_set
@@ -327,11 +350,17 @@ def test_lossy_features_reported_truthfully(tmp_path: Path) -> None:
         synth,
         pattern=notes,
         fx=fx,
-        volume_automation=AutomationLane.from_pairs([(0.0, -6.0), (4.0, 0.0)], curve="smooth"),
-        modulations=[ModulationRoute(target="lead_synth.pan", source=LFO(note="2n"), depth=0.5)],
+        volume_automation=AutomationLane.from_pairs(
+            [(0.0, -6.0), (4.0, 0.0)], curve="smooth"
+        ),
+        modulations=[
+            ModulationRoute(target="lead_synth.pan", source=LFO(note="2n"), depth=0.5)
+        ],
     )
     session.add_track("kick", _sine_buffer(60.0, 0.2))
-    session.add_sidechain(target="lead_synth", trigger="kick", threshold_db=-24.0, ratio=6.0)
+    session.add_sidechain(
+        target="lead_synth", trigger="kick", threshold_db=-24.0, ratio=6.0
+    )
 
     archive = tmp_path / "lossy.dawproject"
     exp_report = export_dawproject(session, archive)
@@ -429,7 +458,10 @@ def test_import_rejects_malicious_zip_paths(tmp_path: Path, bad_entry: str) -> N
     """ZIP entry paths with directory traversal or absolute paths are rejected before reading."""
     archive = tmp_path / "malicious.dawproject"
     with zipfile.ZipFile(archive, "w") as zf:
-        zf.writestr("project.xml", '<Project version="1.0"><Application name="x" version="1"/></Project>')
+        zf.writestr(
+            "project.xml",
+            '<Project version="1.0"><Application name="x" version="1"/></Project>',
+        )
         zf.writestr(bad_entry, b"pwned")
 
     with pytest.raises(ValueError, match="rejected"):
@@ -509,7 +541,9 @@ def build_session() -> Session:
     inspect_json = tmp_path / "inspect.json"
     runner = CliRunner()
 
-    exp_res = runner.invoke(cli_app, ["export-dawproject", str(script), str(out_archive)])
+    exp_res = runner.invoke(
+        cli_app, ["export-dawproject", str(script), str(out_archive)]
+    )
     assert exp_res.exit_code == 0, exp_res.output
     assert out_archive.exists()
     assert "[DAWPROJECT export]" in exp_res.output
@@ -526,7 +560,9 @@ def build_session() -> Session:
     assert "piano" in data["tracks"]
 
 
-def test_cli_export_and_import_dawproject_json_success_and_errors(tmp_path: Path) -> None:
+def test_cli_export_and_import_dawproject_json_success_and_errors(
+    tmp_path: Path,
+) -> None:
     """Both DAWproject CLI commands honor global/local --json and emit semantic CLIError envelopes."""
     script = tmp_path / "my_session.py"
     script.write_text(
@@ -588,8 +624,18 @@ def build_session() -> Session:
     # Missing source file: both local --json and global --json -> exit 3 + FILE_NOT_FOUND
     missing_py = tmp_path / "missing.py"
     for argv in (
-        ["export-dawproject", "--json", str(missing_py), str(tmp_path / "out.dawproject")],
-        ["--json", "export-dawproject", str(missing_py), str(tmp_path / "out.dawproject")],
+        [
+            "export-dawproject",
+            "--json",
+            str(missing_py),
+            str(tmp_path / "out.dawproject"),
+        ],
+        [
+            "--json",
+            "export-dawproject",
+            str(missing_py),
+            str(tmp_path / "out.dawproject"),
+        ],
     ):
         res_missing = runner.invoke(cli_app, argv)
         assert res_missing.exit_code == 3
@@ -625,6 +671,7 @@ def build_session() -> Session:
 # ---------------------------------------------------------------------------
 # Security regression tests (ZIP-bomb, symlink, duplicate path, XML DTD/ENTITY)
 # ---------------------------------------------------------------------------
+
 
 def test_dawproject_rejects_xml_doctype_and_entity(tmp_path: Path) -> None:
     archive = tmp_path / "xxe.dawproject"
@@ -687,7 +734,9 @@ def test_dawproject_rejects_xml_dtd_and_entity_across_encodings(
         import_dawproject(archive)
 
 
-def test_dawproject_allows_builtin_xml_entities_and_utf16be_valid_xml(tmp_path: Path) -> None:
+def test_dawproject_allows_builtin_xml_entities_and_utf16be_valid_xml(
+    tmp_path: Path,
+) -> None:
     """Built-in XML character references and valid UTF-16-BE XML continue to import cleanly."""
     archive = tmp_path / "valid_utf16be.dawproject"
     project_bytes = (
@@ -706,7 +755,9 @@ def test_dawproject_allows_builtin_xml_entities_and_utf16be_valid_xml(tmp_path: 
     assert session.title == "Rock & Roll <v1>"
 
 
-def test_dawproject_malformed_metadata_falls_back_to_default_title(tmp_path: Path) -> None:
+def test_dawproject_malformed_metadata_falls_back_to_default_title(
+    tmp_path: Path,
+) -> None:
     """Malformed metadata.xml still raises ET.ParseError internally and falls back safely."""
     archive = tmp_path / "malformed_meta.dawproject"
     with zipfile.ZipFile(archive, "w") as zf:
@@ -743,7 +794,9 @@ def test_dawproject_rejects_duplicate_normalized_paths(tmp_path: Path) -> None:
         import_dawproject(archive)
 
 
-def test_dawproject_rejects_zip_bomb_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_dawproject_rejects_zip_bomb_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import vibewhl.core.dawproject as dp
 
     # Exceed member count limit
@@ -760,9 +813,14 @@ def test_dawproject_rejects_zip_bomb_limits(tmp_path: Path, monkeypatch: pytest.
     # Exceed per-entry XML size limit
     archive_big_xml = tmp_path / "bigxml.dawproject"
     with zipfile.ZipFile(archive_big_xml, "w") as zf:
-        zf.writestr("project.xml", '<Project version="1.0">' + (" " * 4096) + "</Project>")
+        zf.writestr(
+            "project.xml", '<Project version="1.0">' + (" " * 4096) + "</Project>"
+        )
     monkeypatch.setattr(dp, "_MAX_XML_BYTES", 512)
-    with pytest.raises(ValueError, match="exceeds maximum allowed size|exceeded uncompressed size limit"):
+    with pytest.raises(
+        ValueError,
+        match="exceeds maximum allowed size|exceeded uncompressed size limit",
+    ):
         import_dawproject(archive_big_xml)
 
 
@@ -774,7 +832,12 @@ def test_dawproject_rejects_oversized_decoded_audio_flac(
 
     # Create a tiny compressed 10-second silent FLAC (~a few KB on disk, 480,000 samples decoded)
     flac_path = tmp_path / "silent_10s.flac"
-    sf.write(str(flac_path), np.zeros((SAMPLE_RATE * 10, 2), dtype=np.float32), SAMPLE_RATE, format="FLAC")
+    sf.write(
+        str(flac_path),
+        np.zeros((SAMPLE_RATE * 10, 2), dtype=np.float32),
+        SAMPLE_RATE,
+        format="FLAC",
+    )
     assert flac_path.stat().st_size < 16384  # Highly compressed
 
     xml_one = """<?xml version="1.0" encoding="UTF-8"?>
@@ -833,7 +896,10 @@ def test_dawproject_rejects_oversized_decoded_audio_flac(
 
     monkeypatch.setattr(dp, "_MAX_AUDIO_CLIP_SAMPLES", SAMPLE_RATE * 12)
     monkeypatch.setattr(dp, "_MAX_AUDIO_TOTAL_SAMPLES", SAMPLE_RATE * 15)
-    with pytest.raises(ValueError, match="decoded sample count exceeds|cumulative decoded audio exceeds"):
+    with pytest.raises(
+        ValueError,
+        match="decoded sample count exceeds|cumulative decoded audio exceeds",
+    ):
         import_dawproject(archive_two)
 
 
@@ -845,7 +911,9 @@ def test_audio_buffer_load_wav_max_samples_and_edge_cases(
 
     # 1-second 44.1 kHz mono WAV -> ~48,000 samples at 48 kHz
     wav_44k = tmp_path / "one_sec_44k.wav"
-    sf.write(str(wav_44k), np.zeros((44100, 1), dtype=np.float32), 44100, subtype="PCM_16")
+    sf.write(
+        str(wav_44k), np.zeros((44100, 1), dtype=np.float32), 44100, subtype="PCM_16"
+    )
     buf = AudioBuffer.load_wav(wav_44k, max_samples=SAMPLE_RATE)
     assert buf.num_samples == SAMPLE_RATE
     with pytest.raises(ValueError, match="decoded sample count exceeds"):
@@ -853,13 +921,23 @@ def test_audio_buffer_load_wav_max_samples_and_edge_cases(
 
     # Multi-channel (>2) file rejected before full decode
     wav_4ch = tmp_path / "four_ch.wav"
-    sf.write(str(wav_4ch), np.zeros((1024, 4), dtype=np.float32), SAMPLE_RATE, subtype="PCM_16")
+    sf.write(
+        str(wav_4ch),
+        np.zeros((1024, 4), dtype=np.float32),
+        SAMPLE_RATE,
+        subtype="PCM_16",
+    )
     with pytest.raises(ValueError, match="unsupported channel count"):
         AudioBuffer.load_wav(wav_4ch, max_samples=SAMPLE_RATE)
 
     # Streaming OGG Vorbis file bounded even when sf.info().frames reports 0 (unknown length)
     ogg_path = tmp_path / "stream.ogg"
-    sf.write(str(ogg_path), np.zeros((SAMPLE_RATE * 2, 2), dtype=np.float32), SAMPLE_RATE, format="OGG")
+    sf.write(
+        str(ogg_path),
+        np.zeros((SAMPLE_RATE * 2, 2), dtype=np.float32),
+        SAMPLE_RATE,
+        format="OGG",
+    )
     monkeypatch.setattr(
         sf,
         "info",
@@ -990,7 +1068,12 @@ def test_dawproject_rejects_oversized_timeline_and_bpm(
 def test_dawproject_rejects_oversized_warp_markers(tmp_path: Path) -> None:
     """Crafted <Warp> marker with huge destination time fails fast on import."""
     wav_path = tmp_path / "short.wav"
-    sf.write(str(wav_path), np.zeros((4800, 2), dtype=np.float32), SAMPLE_RATE, subtype="PCM_16")
+    sf.write(
+        str(wav_path),
+        np.zeros((4800, 2), dtype=np.float32),
+        SAMPLE_RATE,
+        subtype="PCM_16",
+    )
 
     project_xml = """<?xml version="1.0" encoding="UTF-8"?>
 <Project version="1.0">
@@ -1024,7 +1107,9 @@ def test_dawproject_rejects_oversized_warp_markers(tmp_path: Path) -> None:
         zf.writestr("project.xml", project_xml)
         zf.write(wav_path, arcname="audio/short.wav")
 
-    with pytest.raises(ValueError, match="Warp marker.*exceeds maximum allowed warp duration"):
+    with pytest.raises(
+        ValueError, match="Warp marker.*exceeds maximum allowed warp duration"
+    ):
         import_dawproject(archive)
 
 
@@ -1033,7 +1118,9 @@ def test_dawproject_rejects_oversized_warp_markers(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_sidecar_roundtrip_preserves_arrangement_and_gain_staging(tmp_path: Path) -> None:
+def test_sidecar_roundtrip_preserves_arrangement_and_gain_staging(
+    tmp_path: Path,
+) -> None:
     """Sidecar round-trip preserves chord_lane, key_map, Section.mute, tail length, bars, and trim_db vs fader_db."""
     session = Session(bpm=120.0, bars=4.0, title="Sidecar Roundtrip")
     session.add_bus("music_bus", trim_db=-2.0, fader_db=-1.5)
@@ -1049,8 +1136,12 @@ def test_sidecar_roundtrip_preserves_arrangement_and_gain_staging(tmp_path: Path
         fader_db=-2.0,
         bus="music_bus",
     )
-    session.playlist.sections.add_section("Intro", start_beat=0.0, length_beats=8.0, mute=False)
-    session.playlist.sections.add_section("Drop", start_beat=8.0, length_beats=8.0, mute=True)
+    session.playlist.sections.add_section(
+        "Intro", start_beat=0.0, length_beats=8.0, mute=False
+    )
+    session.playlist.sections.add_section(
+        "Drop", start_beat=8.0, length_beats=8.0, mute=True
+    )
     session.playlist.chord_lane.add_chord(0.0, "Am9", 8.0)
     session.playlist.chord_lane.add_chord(8.0, "Fmaj7", 8.0)
     session.playlist.key_map.add(0.0, "A", "minor", label="Main")
@@ -1156,7 +1247,9 @@ def test_export_without_sidecar_reports_limits_and_includes_section_end_beats(
         bus="sub",
     )
     session.playlist.sections.add_section("Intro", start_beat=0.0, length_beats=8.0)
-    session.playlist.sections.add_section("Drop", start_beat=8.0, length_beats=8.0, mute=True)
+    session.playlist.sections.add_section(
+        "Drop", start_beat=8.0, length_beats=8.0, mute=True
+    )
     session.playlist.chord_lane.add_chord(0.0, "Am9", 4.0)
     session.playlist.key_map.add(0.0, "A", "minor")
 
@@ -1193,7 +1286,13 @@ def test_export_without_sidecar_reports_limits_and_includes_section_end_beats(
         json.dumps(
             {
                 "schema_version": 1,
-                "chord_lane": [{"start_beat": 0.0, "duration_beats": 4.0, "chord": "NOT_A_CHORD_$$$"}],
+                "chord_lane": [
+                    {
+                        "start_beat": 0.0,
+                        "duration_beats": 4.0,
+                        "chord": "NOT_A_CHORD_$$$",
+                    }
+                ],
             }
         ).encode("utf-8"),
     ],
@@ -1217,9 +1316,10 @@ def test_import_malformed_or_unsupported_sidecar_falls_back_gracefully(
     export_dawproject(session, clean_archive, include_vibewhl_sidecar=False)
 
     corrupt_archive = tmp_path / "corrupt_sidecar.dawproject"
-    with zipfile.ZipFile(clean_archive, "r") as zin, zipfile.ZipFile(
-        corrupt_archive, "w"
-    ) as zout:
+    with (
+        zipfile.ZipFile(clean_archive, "r") as zin,
+        zipfile.ZipFile(corrupt_archive, "w") as zout,
+    ):
         for item in zin.infolist():
             zout.writestr(item, zin.read(item.filename))
         zout.writestr("vibewhl/extensions.json", bad_sidecar_bytes)
@@ -1252,7 +1352,8 @@ def test_sidecar_security_limits_and_symlink_rejection(
         )
     monkeypatch.setattr(dp, "_MAX_SIDECAR_BYTES", 256)
     with pytest.raises(
-        ValueError, match="exceeds maximum allowed size|exceeded uncompressed size limit"
+        ValueError,
+        match="exceeds maximum allowed size|exceeded uncompressed size limit",
     ):
         import_dawproject(big_sidecar_archive)
     monkeypatch.undo()
@@ -1316,7 +1417,9 @@ def test_dawproject_lossless_audio_only_roundtrip(tmp_path: Path) -> None:
     """Audio-only session using post-FX fader_db (zero trim_db) round-trips losslessly."""
     session = Session(bpm=120.0, bars=2.0, title="Lossless Audio")
     session.add_bus("sub", fader_db=-2.0, pan=0.1, solo=False)
-    session.add_track("pad", _sine_buffer(330.0, 0.25), fader_db=-3.0, pan=-0.1, bus="sub")
+    session.add_track(
+        "pad", _sine_buffer(330.0, 0.25), fader_db=-3.0, pan=-0.1, bus="sub"
+    )
 
     archive = tmp_path / "lossless.dawproject"
     exp_report = export_dawproject(session, archive)
@@ -1330,7 +1433,9 @@ def test_dawproject_lossless_audio_only_roundtrip(tmp_path: Path) -> None:
 
 def test_dawproject_master_gain_db_and_bus_solo_roundtrip(tmp_path: Path) -> None:
     """Session.master_gain_db and Bus.solo round-trip faithfully via standard DAWproject XML."""
-    session = Session(bpm=122.0, bars=2.0, title="Master & Bus Solo", master_gain_db=-3.5)
+    session = Session(
+        bpm=122.0, bars=2.0, title="Master & Bus Solo", master_gain_db=-3.5
+    )
     session.add_bus("drums", fader_db=-1.0, solo=True)
     session.add_aux("reverb_aux", fader_db=-6.0, solo=False)
     session.add_track("kick", _sine_buffer(80.0, 0.2), fader_db=-2.0, bus="drums")
@@ -1367,7 +1472,9 @@ def test_dawproject_master_gain_db_and_bus_solo_roundtrip(tmp_path: Path) -> Non
     assert ext_sess.buses["SubBus"].solo is True
 
 
-def test_dawproject_reports_dropped_and_approximated_mixer_and_midi_fx(tmp_path: Path) -> None:
+def test_dawproject_reports_dropped_and_approximated_mixer_and_midi_fx(
+    tmp_path: Path,
+) -> None:
     """Non-default master_width, bus.phase_invert, track/clip midi_fx, and trim_db are reported."""
     from vibewhl.core.midi_fx import MidiFXChain
 
@@ -1439,7 +1546,9 @@ def test_dawproject_reports_dropped_and_approximated_mixer_and_midi_fx(tmp_path:
     assert imported_plain.tracks["keys"].fader_db == pytest.approx(-3.0, abs=1e-4)
 
 
-def test_dawproject_import_placeholder_instrument_validates_and_renders(tmp_path: Path) -> None:
+def test_dawproject_import_placeholder_instrument_validates_and_renders(
+    tmp_path: Path,
+) -> None:
     """Imported tracks with live PatternClip notes get a fallback Synth, pass validate(), and render()."""
     session = Session(bpm=120.0, bars=1.0, title="Renderable Roundtrip")
     pat = Pattern(

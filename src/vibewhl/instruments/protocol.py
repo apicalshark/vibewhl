@@ -77,11 +77,19 @@ def build_cc_curve(
         return np.full(total_samples, default_norm, dtype=np.float32)
 
     if hold_default_before_first and pts[0][0] > 0:
-        xs = np.array([0, max(0, pts[0][0] - 1)] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
-        ys = np.array([default_norm, default_norm] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
+        xs = np.array(
+            [0, max(0, pts[0][0] - 1)] + [p[0] for p in pts] + [total_samples],
+            dtype=np.float64,
+        )
+        ys = np.array(
+            [default_norm, default_norm] + [p[1] for p in pts] + [pts[-1][1]],
+            dtype=np.float64,
+        )
     else:
         xs = np.array([0] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
-        ys = np.array([pts[0][1]] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
+        ys = np.array(
+            [pts[0][1]] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64
+        )
     idx = np.arange(total_samples, dtype=np.float64)
     return np.interp(idx, xs, ys).astype(np.float32)
 
@@ -165,7 +173,9 @@ def resolve_render_timeline(
         total_sec = tl.beats_to_seconds(duration_beats) + float(tail_seconds)
     elif notes:
         end_beat = max(n.start_beat + n.duration_beats for n in notes)
-        total_sec = tl.beats_to_seconds(end_beat) + max(float(release_seconds), float(tail_seconds))
+        total_sec = tl.beats_to_seconds(end_beat) + max(
+            float(release_seconds), float(tail_seconds)
+        )
     else:
         return tl, 0
     return tl, tl.seconds_to_samples(total_sec)
@@ -286,11 +296,16 @@ def build_pitch_bend_curve(
         return np.zeros(total_samples, dtype=np.float32)
 
     if pts[0][0] > 0:
-        xs = np.array([0, max(0, pts[0][0] - 1)] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
+        xs = np.array(
+            [0, max(0, pts[0][0] - 1)] + [p[0] for p in pts] + [total_samples],
+            dtype=np.float64,
+        )
         ys = np.array([0.0, 0.0] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
     else:
         xs = np.array([0] + [p[0] for p in pts] + [total_samples], dtype=np.float64)
-        ys = np.array([pts[0][1]] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64)
+        ys = np.array(
+            [pts[0][1]] + [p[1] for p in pts] + [pts[-1][1]], dtype=np.float64
+        )
     idx = np.arange(total_samples, dtype=np.float64)
     return np.interp(idx, xs, ys).astype(np.float32)
 
@@ -376,7 +391,9 @@ def apply_pitch_bend_resample(
     eff_half = math.ceil(_SINC_HALF_WIDTH / max(min_fc, 0.25))
     offsets = np.arange(-eff_half + 1, eff_half + 1, dtype=np.int64)
 
-    padded = np.pad(stereo.astype(np.float64), ((0, 0), (eff_half, eff_half)), mode="edge")
+    padded = np.pad(
+        stereo.astype(np.float64), ((0, 0), (eff_half, eff_half)), mode="edge"
+    )
     out = np.zeros((2, n_valid), dtype=np.float32)
 
     block = 2048
@@ -388,19 +405,31 @@ def apply_pitch_bend_resample(
         # Scale low-pass cutoff inversely with upward pitch-bend ratio to suppress foldback
         fc = np.minimum(1.0, fc_scale / np.maximum(1.0, r_blk))[:, np.newaxis]
         tap_idx = idx0[:, np.newaxis] + offsets[np.newaxis, :] + eff_half
-        dt = np.abs(p_blk[:, np.newaxis] - (idx0[:, np.newaxis] + offsets[np.newaxis, :])) * fc
+        dt = (
+            np.abs(
+                p_blk[:, np.newaxis] - (idx0[:, np.newaxis] + offsets[np.newaxis, :])
+            )
+            * fc
+        )
         scaled = dt * float(_SINC_OVERSAMPLE)
         li = np.minimum(scaled.astype(np.int64), _SINC_LUT_MAX)
         lf = scaled - li
         in_range = scaled < _SINC_LUT_MAX
         weights = (
-            np.where(in_range, sinc_lut[li] + lf * (sinc_lut[li + 1] - sinc_lut[li]), 0.0) * fc
+            np.where(
+                in_range, sinc_lut[li] + lf * (sinc_lut[li + 1] - sinc_lut[li]), 0.0
+            )
+            * fc
         )
         w_sum = np.sum(weights, axis=1, keepdims=True)
         weights = np.where(np.abs(w_sum) > 1e-12, weights / w_sum, weights)
 
-        out[0, start:end] = np.sum(padded[0, tap_idx] * weights, axis=1).astype(np.float32)
-        out[1, start:end] = np.sum(padded[1, tap_idx] * weights, axis=1).astype(np.float32)
+        out[0, start:end] = np.sum(padded[0, tap_idx] * weights, axis=1).astype(
+            np.float32
+        )
+        out[1, start:end] = np.sum(padded[1, tap_idx] * weights, axis=1).astype(
+            np.float32
+        )
 
     return out
 
@@ -466,7 +495,9 @@ class ExpressiveInstrumentMixin:
 
     def parameter_defaults(self) -> dict[str, float]:
         """Return ``{param_name: default_value}`` derived from :meth:`parameter_specs`."""
-        return {name: float(spec.default) for name, spec in self.parameter_specs().items()}
+        return {
+            name: float(spec.default) for name, spec in self.parameter_specs().items()
+        }
 
     def inspect(self) -> dict[str, Any]:
         """Return optional read-only structural metadata for session inspection."""
@@ -554,7 +585,9 @@ class ExpressiveInstrumentMixin:
         """Apply MIDI CC11 (Expression) and CC7 (Channel Volume) smoothly to ``(2, N)`` audio."""
         if not cc_events or total_samples <= 0:
             return stereo
-        scoped = [c for c in cc_events if channel is None or int(c.channel) == int(channel)]
+        scoped = [
+            c for c in cc_events if channel is None or int(c.channel) == int(channel)
+        ]
         if not scoped:
             return stereo
         out = stereo
@@ -626,7 +659,9 @@ class ExpressiveInstrumentMixin:
                     f"Available: {avail}"
                 )
             spec = specs[canon_name]
-            arr = self._evaluate_control_source(source, tl, total_samples, target=canon_name)
+            arr = self._evaluate_control_source(
+                source, tl, total_samples, target=canon_name
+            )
             lo = -np.inf if spec.min_value is None else float(spec.min_value)
             hi = np.inf if spec.max_value is None else float(spec.max_value)
             if np.isfinite(lo) or np.isfinite(hi):

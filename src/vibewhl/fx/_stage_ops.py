@@ -97,7 +97,6 @@ class _FXChainStageOpsMixin:
             f"Expected FXStage, single-stage FXChain, Pedalboard plugin, or callable; got {type(stage).__name__}"
         )
 
-
     def remove_modulation(
         self,
         stage: int | str | FXStage | None = None,
@@ -127,7 +126,6 @@ class _FXChainStageOpsMixin:
         self._param_modulations = kept
         return removed
 
-
     def modulate_param(
         self,
         stage: int | str | FXStage,
@@ -145,7 +143,9 @@ class _FXChainStageOpsMixin:
         """Attach an inline parameter source (LFO/Modulator/AutomationLane) to a stage."""
         idx = self._resolve_stage_index(stage)
         if mode not in ("add", "replace", "multiply"):
-            raise ValueError(f"Unknown parameter modulation mode '{mode}'. Valid: add, replace, multiply")
+            raise ValueError(
+                f"Unknown parameter modulation mode '{mode}'. Valid: add, replace, multiply"
+            )
         slot = self._stages[idx]
         canon = slot.param_name(str(param))
         try:
@@ -171,7 +171,6 @@ class _FXChainStageOpsMixin:
         )
         return self
 
-
     def _add_parallel_stage(
         self,
         chains: Sequence[Any] | None = None,
@@ -180,7 +179,12 @@ class _FXChainStageOpsMixin:
         enabled: bool = True,
         mix: Annotated[
             float,
-            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix for parallel container"),
+            Param(
+                min=0.0,
+                max=1.0,
+                unit="ratio",
+                description="Dry/wet mix for parallel container",
+            ),
         ] = 1.0,
     ) -> Self:
         if chains is None:
@@ -199,20 +203,44 @@ class _FXChainStageOpsMixin:
         )
         return self
 
-
     def _add_frequency_split_stage(
         self,
-        crossovers: Annotated[Sequence[float], Param(min=20.0, max=20000.0, unit="Hz", description="Ascending crossover split frequencies in Hz")],
+        crossovers: Annotated[
+            Sequence[float],
+            Param(
+                min=20.0,
+                max=20000.0,
+                unit="Hz",
+                description="Ascending crossover split frequencies in Hz",
+            ),
+        ],
         chains: Sequence[Any] | None = None,
         *,
         weights: Sequence[float] | None = None,
         mutes: Sequence[bool] | None = None,
         solos: Sequence[bool] | None = None,
         linear_phase: bool = False,
-        width_oct: Annotated[float, Param(min=0.0, unit="octaves", description="Linear-phase transition width in octaves")] = 0.22,
+        width_oct: Annotated[
+            float,
+            Param(
+                min=0.0,
+                unit="octaves",
+                description="Linear-phase transition width in octaves",
+            ),
+        ] = 0.22,
         enabled: bool = True,
-        mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet blend")] = 1.0,
-        stage_mix: Annotated[float | None, Param(min=0.0, max=1.0, unit="ratio", description="Optional stage-level wet/dry override")] = None,
+        mix: Annotated[
+            float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet blend")
+        ] = 1.0,
+        stage_mix: Annotated[
+            float | None,
+            Param(
+                min=0.0,
+                max=1.0,
+                unit="ratio",
+                description="Optional stage-level wet/dry override",
+            ),
+        ] = None,
     ) -> Self:
         container = _racks.FrequencySplitFX(
             crossovers,
@@ -247,17 +275,30 @@ class _FXChainStageOpsMixin:
         )
         return self
 
-
     def _add_mid_side_stage(
         self,
         mid_chain: Any = None,
         side_chain: Any = None,
         *,
-        mid_gain_db: Annotated[float, Param(unit="dB", description="Mid-channel output gain in dB")] = 0.0,
-        side_gain_db: Annotated[float, Param(unit="dB", description="Side-channel output gain in dB")] = 0.0,
+        mid_gain_db: Annotated[
+            float, Param(unit="dB", description="Mid-channel output gain in dB")
+        ] = 0.0,
+        side_gain_db: Annotated[
+            float, Param(unit="dB", description="Side-channel output gain in dB")
+        ] = 0.0,
         enabled: bool = True,
-        mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet blend")] = 1.0,
-        stage_mix: Annotated[float | None, Param(min=0.0, max=1.0, unit="ratio", description="Optional stage-level wet/dry override")] = None,
+        mix: Annotated[
+            float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet blend")
+        ] = 1.0,
+        stage_mix: Annotated[
+            float | None,
+            Param(
+                min=0.0,
+                max=1.0,
+                unit="ratio",
+                description="Optional stage-level wet/dry override",
+            ),
+        ] = None,
     ) -> Self:
         container = _racks.MidSideFX(
             mid_chain,
@@ -285,4 +326,3 @@ class _FXChainStageOpsMixin:
             )
         )
         return self
-

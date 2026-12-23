@@ -168,7 +168,9 @@ class SFX:
         """Return ``{param_name: {default, min, max, step}}`` from compiled Faust metadata."""
         if dsp_code is None:
             if kind is None:
-                raise ValueError("Provide either 'kind' or 'dsp_code' to inspect SFX parameters.")
+                raise ValueError(
+                    "Provide either 'kind' or 'dsp_code' to inspect SFX parameters."
+                )
             if kind not in SFX_PRESETS:
                 valid = ", ".join(sorted(SFX_PRESETS))
                 raise ValueError(f"Unknown SFX kind '{kind}'. Available: {valid}")
@@ -204,7 +206,10 @@ class SFX:
         kind: str,
         *,
         duration_seconds: Annotated[
-            float, Param(min=0.0, unit="s", description="SFX render duration in seconds (> 0)")
+            float,
+            Param(
+                min=0.0, unit="s", description="SFX render duration in seconds (> 0)"
+            ),
         ] = 2.0,
         params: dict[str, float] | None = None,
         dsp_code: str | None = None,

@@ -47,7 +47,9 @@ def _all_assets() -> list[tuple[str, str, AssetSpec]]:
     return items
 
 
-def _stream_sha256(url: str, *, timeout: float = 180.0, max_retries: int = 3) -> tuple[str, int]:
+def _stream_sha256(
+    url: str, *, timeout: float = 180.0, max_retries: int = 3
+) -> tuple[str, int]:
     _validate_https_url(url)
     last_exc: Exception | None = None
     for attempt in range(max_retries + 1):
@@ -74,7 +76,9 @@ def _stream_sha256(url: str, *, timeout: float = 180.0, max_retries: int = 3) ->
                             next_url = str(resp.url.join(location))
                             _validate_https_url(next_url)
                             if hop >= MAX_REDIRECTS:
-                                raise RuntimeError(f"Too many redirects (>{MAX_REDIRECTS}) for {url}")
+                                raise RuntimeError(
+                                    f"Too many redirects (>{MAX_REDIRECTS}) for {url}"
+                                )
                             current_url = next_url
                             continue
                         resp.raise_for_status()
@@ -107,7 +111,9 @@ def verify_registry_offline(assets: list[tuple[str, str, AssetSpec]]) -> list[st
                 _validate_https_url(mirror)
             except ValueError as exc:
                 errors.append(f"{key}: mirror {exc}")
-        if not isinstance(spec.sha256, str) or not SHA256_RE.fullmatch(spec.sha256.lower()):
+        if not isinstance(spec.sha256, str) or not SHA256_RE.fullmatch(
+            spec.sha256.lower()
+        ):
             errors.append(f"{key}: invalid or missing sha256 pin ({spec.sha256!r})")
     return errors
 
@@ -125,7 +131,9 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="Filter to specific asset key(s), e.g. sf2:generaluser-gs.",
     )
-    parser.add_argument("--workers", type=int, default=4, help="Parallel workers for remote checks.")
+    parser.add_argument(
+        "--workers", type=int, default=4, help="Parallel workers for remote checks."
+    )
     args = parser.parse_args(argv)
 
     assets = _all_assets()
@@ -133,7 +141,9 @@ def main(argv: list[str] | None = None) -> int:
         wanted = set(args.asset)
         assets = [a for a in assets if f"{a[0]}:{a[1]}" in wanted]
         if not assets:
-            print(f"No matching assets for: {', '.join(sorted(wanted))}", file=sys.stderr)
+            print(
+                f"No matching assets for: {', '.join(sorted(wanted))}", file=sys.stderr
+            )
             return 2
 
     errors = verify_registry_offline(assets)
@@ -161,7 +171,9 @@ def main(argv: list[str] | None = None) -> int:
         return key, None
 
     remote_errors: list[str] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=max(1, args.workers)
+    ) as pool:
         for key, err in pool.map(_verify_one, assets):
             if err:
                 print(f"FAIL {key}: {err}", file=sys.stderr)

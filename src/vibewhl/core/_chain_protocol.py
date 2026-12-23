@@ -47,7 +47,9 @@ class StageChainProtocol(Protocol[StageT]):
 
     def remove_stage(self, stage: int | str | StageT) -> Any: ...
 
-    def replace_stage(self, stage: int | str | StageT, new_stage: Any, **kwargs: Any) -> StageT: ...
+    def replace_stage(
+        self, stage: int | str | StageT, new_stage: Any, **kwargs: Any
+    ) -> StageT: ...
 
     def move_stage(self, stage: int | str | StageT, to_index: int) -> Any: ...
 
@@ -63,7 +65,9 @@ class StageChainProtocol(Protocol[StageT]):
 
     def set_enabled(self, stage: int | str | StageT, enabled: bool) -> Any: ...
 
-    def set_stage_param(self, stage: int | str | StageT, param: str, value: Any) -> Any: ...
+    def set_stage_param(
+        self, stage: int | str | StageT, param: str, value: Any
+    ) -> Any: ...
 
     def set_stage(self, stage: int | str | StageT, **kwargs: Any) -> Any: ...
 
@@ -110,7 +114,9 @@ class StageChainMixin(Generic[StageT]):
         """Backward-compatible alias for :meth:`bypass_stage`."""
         return self.bypass_stage(stage, bypassed)
 
-    def set_stage_param(self, stage: int | str | StageT, param: str, value: Any) -> Self:
+    def set_stage_param(
+        self, stage: int | str | StageT, param: str, value: Any
+    ) -> Self:
         """Update a single parameter on an existing stage."""
         self.get_stage(stage).set_param(param, value)
         return self

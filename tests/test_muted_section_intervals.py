@@ -75,7 +75,9 @@ class _DryToneInstrument:
             s0 = max(0, timeline.beats_to_samples(float(n.start_beat)))
             s1 = min(
                 total,
-                timeline.beats_to_samples(float(n.start_beat) + float(n.duration_beats)),
+                timeline.beats_to_samples(
+                    float(n.start_beat) + float(n.duration_beats)
+                ),
             )
             if s1 <= s0:
                 continue
@@ -131,9 +133,15 @@ def test_spanning_clips_silent_in_muted_section_across_render_and_preview(
     # 16-beat pattern with notes every 2 beats (including one crossing beat 8.0 and notes inside [8, 16))
     lead_notes = [
         NoteEvent(pitch=60, start_beat=0.0, duration_beats=2.0, velocity=100),
-        NoteEvent(pitch=64, start_beat=6.0, duration_beats=4.0, velocity=100),  # crosses 8.0 -> truncated at 8.0
-        NoteEvent(pitch=67, start_beat=8.0, duration_beats=2.0, velocity=100),  # starts at 8.0 -> dropped
-        NoteEvent(pitch=72, start_beat=12.0, duration_beats=2.0, velocity=100),  # inside B -> dropped
+        NoteEvent(
+            pitch=64, start_beat=6.0, duration_beats=4.0, velocity=100
+        ),  # crosses 8.0 -> truncated at 8.0
+        NoteEvent(
+            pitch=67, start_beat=8.0, duration_beats=2.0, velocity=100
+        ),  # starts at 8.0 -> dropped
+        NoteEvent(
+            pitch=72, start_beat=12.0, duration_beats=2.0, velocity=100
+        ),  # inside B -> dropped
     ]
     lead_clip = PatternClip(
         pattern=Pattern(notes=lead_notes),
@@ -206,9 +214,15 @@ def test_spanning_clips_resume_cleanly_after_muted_middle_section(
     )
     # Chord-following pattern spanning A, B, C
     pat_notes = [
-        NoteEvent(pitch=61, start_beat=0.0, duration_beats=2.0, velocity=100),  # C# -> C (60)
-        NoteEvent(pitch=61, start_beat=10.0, duration_beats=2.0, velocity=100),  # muted in B
-        NoteEvent(pitch=61, start_beat=18.0, duration_beats=2.0, velocity=100),  # C# -> D (62) or B (59) in G major
+        NoteEvent(
+            pitch=61, start_beat=0.0, duration_beats=2.0, velocity=100
+        ),  # C# -> C (60)
+        NoteEvent(
+            pitch=61, start_beat=10.0, duration_beats=2.0, velocity=100
+        ),  # muted in B
+        NoteEvent(
+            pitch=61, start_beat=18.0, duration_beats=2.0, velocity=100
+        ),  # C# -> D (62) or B (59) in G major
     ]
     inst = _DryToneInstrument(amp=0.3)
     session.add_track("dc", clips=[dc_clip])
@@ -216,7 +230,11 @@ def test_spanning_clips_resume_cleanly_after_muted_middle_section(
     session.add_track(
         "lead",
         instrument=inst,
-        clips=[PatternClip(pattern=Pattern(notes=pat_notes), start_beat=0.0, follow_chords=True)],
+        clips=[
+            PatternClip(
+                pattern=Pattern(notes=pat_notes), start_beat=0.0, follow_chords=True
+            )
+        ],
     )
 
     bundle = session.render(tmp_path / "resume", bypass_mastering=True)
@@ -238,10 +256,18 @@ def test_spanning_clips_resume_cleanly_after_muted_middle_section(
     # Anti-click check: max sample-to-sample step around boundaries 8.0 and 16.0 is tiny (not a 0.5 step)
     b_start = tl.beats_to_samples(8.0)
     b_end = tl.beats_to_samples(16.0)
-    enter_diff = float(np.max(np.abs(np.diff(dc_stem.data[0, b_start - 200 : b_start + 50]))))
-    exit_diff = float(np.max(np.abs(np.diff(dc_stem.data[0, b_end - 50 : b_end + 200]))))
-    assert enter_diff < 0.02, f"Click detected entering muted section: max diff {enter_diff}"
-    assert exit_diff < 0.02, f"Click detected exiting muted section: max diff {exit_diff}"
+    enter_diff = float(
+        np.max(np.abs(np.diff(dc_stem.data[0, b_start - 200 : b_start + 50])))
+    )
+    exit_diff = float(
+        np.max(np.abs(np.diff(dc_stem.data[0, b_end - 50 : b_end + 200])))
+    )
+    assert enter_diff < 0.02, (
+        f"Click detected entering muted section: max diff {enter_diff}"
+    )
+    assert exit_diff < 0.02, (
+        f"Click detected exiting muted section: max diff {exit_diff}"
+    )
 
     # Chord-following preserved in Section A (C major: pitch 60) and Section C (G major: pitch 59 or 62)
     assert len(inst.last_notes) == 2
@@ -288,16 +314,24 @@ def test_export_midi_enforces_muted_intervals(tmp_path: Path) -> None:
     pat = Pattern(
         notes=[
             NoteEvent(pitch=60, start_beat=0.0, duration_beats=2.0, velocity=100),
-            NoteEvent(pitch=64, start_beat=6.0, duration_beats=6.0, velocity=100),  # crosses 8.0 -> ends at 8.0
-            NoteEvent(pitch=67, start_beat=8.0, duration_beats=2.0, velocity=100),  # starts at 8.0 -> dropped
-            NoteEvent(pitch=69, start_beat=12.0, duration_beats=6.0, velocity=100),  # starts in B -> dropped
-            NoteEvent(pitch=72, start_beat=16.0, duration_beats=2.0, velocity=100),  # starts at C -> kept
+            NoteEvent(
+                pitch=64, start_beat=6.0, duration_beats=6.0, velocity=100
+            ),  # crosses 8.0 -> ends at 8.0
+            NoteEvent(
+                pitch=67, start_beat=8.0, duration_beats=2.0, velocity=100
+            ),  # starts at 8.0 -> dropped
+            NoteEvent(
+                pitch=69, start_beat=12.0, duration_beats=6.0, velocity=100
+            ),  # starts in B -> dropped
+            NoteEvent(
+                pitch=72, start_beat=16.0, duration_beats=2.0, velocity=100
+            ),  # starts at C -> kept
         ],
         cc_events=[
             CCEvent(beat=4.0, controller=1, value=64),
-            CCEvent(beat=8.0, controller=1, value=100),   # muted
+            CCEvent(beat=8.0, controller=1, value=100),  # muted
             CCEvent(beat=12.0, controller=1, value=120),  # muted
-            CCEvent(beat=16.0, controller=1, value=32),   # unmuted
+            CCEvent(beat=16.0, controller=1, value=32),  # unmuted
         ],
         pitch_bends=[
             PitchBendEvent(beat=2.0, semitones=0.5),
@@ -324,7 +358,9 @@ def test_export_midi_enforces_muted_intervals(tmp_path: Path) -> None:
             beat = tick / tpb
             if msg.type == "note_on" and msg.velocity > 0:
                 note_ons.append((beat, msg.note))
-            elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
+            elif msg.type == "note_off" or (
+                msg.type == "note_on" and msg.velocity == 0
+            ):
                 note_offs.append((beat, msg.note))
             elif msg.type == "control_change":
                 cc_beats.append(beat)
@@ -333,7 +369,9 @@ def test_export_midi_enforces_muted_intervals(tmp_path: Path) -> None:
 
     assert sorted(p for _, p in note_ons) == [60, 64, 72]
     for beat, _ in note_ons:
-        assert not (8.0 <= beat < 16.0), f"Note-on leaked in muted section at beat {beat}"
+        assert not (8.0 <= beat < 16.0), (
+            f"Note-on leaked in muted section at beat {beat}"
+        )
     # Pitch 64 started at 6.0 and must end at 8.0 (not 12.0)
     offs_64 = [beat for beat, p in note_offs if p == 64]
     assert len(offs_64) == 1
@@ -353,7 +391,9 @@ def test_validate_reports_missing_instrument_by_unmuted_overlap() -> None:
         "lead",
         clips=[
             PatternClip(
-                pattern=Pattern(notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0)]),
+                pattern=Pattern(
+                    notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0)]
+                ),
                 start_beat=4.0,
                 length_beats=8.0,
             )
@@ -371,7 +411,9 @@ def test_validate_reports_missing_instrument_by_unmuted_overlap() -> None:
         "lead",
         clips=[
             PatternClip(
-                pattern=Pattern(notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0)]),
+                pattern=Pattern(
+                    notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0)]
+                ),
                 start_beat=2.0,
                 length_beats=4.0,
             )
@@ -406,9 +448,15 @@ def test_note_gate_and_automation_clips_respect_muted_intervals(tmp_path: Path) 
     )
     gate = session._track_note_gate("keys", tl, total)
     assert gate is not None
-    assert float(np.max(gate[tl.beats_to_samples(6.5) : tl.beats_to_samples(7.5)])) > 0.5
-    assert float(np.max(gate[tl.beats_to_samples(8.0) : tl.beats_to_samples(16.0)])) == 0.0
-    assert float(np.max(gate[tl.beats_to_samples(18.5) : tl.beats_to_samples(19.5)])) > 0.5
+    assert (
+        float(np.max(gate[tl.beats_to_samples(6.5) : tl.beats_to_samples(7.5)])) > 0.5
+    )
+    assert (
+        float(np.max(gate[tl.beats_to_samples(8.0) : tl.beats_to_samples(16.0)])) == 0.0
+    )
+    assert (
+        float(np.max(gate[tl.beats_to_samples(18.5) : tl.beats_to_samples(19.5)])) > 0.5
+    )
 
     # Universal AutomationClip starting in muted section or spanning muted section
     auto_clip = AutomationClip(
@@ -454,7 +502,9 @@ def test_note_gate_and_automation_clips_respect_muted_intervals(tmp_path: Path) 
         b_peak = _peak(_slice_beats(stem, tl, 10.0, 14.0))
         c_peak = _peak(_slice_beats(stem, tl, 18.0, 22.0))
         assert a_peak < 0.20, f"{name} in A should be attenuated, got {a_peak}"
-        assert b_peak > 0.45, f"{name} in muted B should NOT be attenuated, got {b_peak}"
+        assert b_peak > 0.45, (
+            f"{name} in muted B should NOT be attenuated, got {b_peak}"
+        )
         assert c_peak < 0.20, f"{name} in C should be attenuated, got {c_peak}"
 
 

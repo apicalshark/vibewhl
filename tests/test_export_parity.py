@@ -30,7 +30,9 @@ def _sine_buffer(
 ) -> AudioBuffer:
     n = round(seconds * SAMPLE_RATE)
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
-    wave = (amplitude * np.sin(2.0 * np.pi * freq_hz * t + phase_rad)).astype(np.float32)
+    wave = (amplitude * np.sin(2.0 * np.pi * freq_hz * t + phase_rad)).astype(
+        np.float32
+    )
     return AudioBuffer(np.vstack([wave, wave]))
 
 

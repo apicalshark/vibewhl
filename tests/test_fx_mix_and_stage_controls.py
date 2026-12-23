@@ -24,7 +24,9 @@ from vibewhl.fx import reverb as reverb_mod
 from vibewhl.fx.effects import dispersion, lomm
 
 
-def _test_signal(duration_s: float = 0.25, freq_hz: float = 440.0, amp: float = 0.25) -> AudioBuffer:
+def _test_signal(
+    duration_s: float = 0.25, freq_hz: float = 440.0, amp: float = 0.25
+) -> AudioBuffer:
     n = round(duration_s * SAMPLE_RATE)
     t = np.arange(n, dtype=np.float32) / float(SAMPLE_RATE)
     left = (amp * np.sin(2.0 * np.pi * freq_hz * t)).astype(np.float32)
@@ -46,7 +48,13 @@ def _impulse_burst(duration_s: float = 1.5, burst_s: float = 0.05) -> AudioBuffe
 
 def test_console_strip_chain_mix_matches_standalone() -> None:
     dry = _test_signal(0.2)
-    kwargs = {"low_db": 6.0, "high_db": -4.0, "threshold_db": -24.0, "ratio": 4.0, "warmth": 0.4}
+    kwargs = {
+        "low_db": 6.0,
+        "high_db": -4.0,
+        "threshold_db": -24.0,
+        "ratio": 4.0,
+        "warmth": 0.4,
+    }
 
     chain_zero = FXChain().console_strip(**kwargs, mix=0.0).process(dry)
     standalone_zero = console_strip(dry, **kwargs, mix=0.0)
@@ -63,7 +71,9 @@ def test_canonical_mix_aliases_and_legacy_parity() -> None:
     dry = _test_signal(0.2)
 
     # convolve_reverb
-    assert np.array_equal(convolve_reverb(dry, preset="tight_room", mix=0.0).data, dry.data)
+    assert np.array_equal(
+        convolve_reverb(dry, preset="tight_room", mix=0.0).data, dry.data
+    )
     conv_mix_1 = convolve_reverb(dry, preset="tight_room", mix=1.0)
     conv_leg_1 = convolve_reverb(dry, preset="tight_room", wet=1.0, dry=0.0)
     assert np.allclose(conv_mix_1.data, conv_leg_1.data, atol=1e-6)
@@ -77,7 +87,9 @@ def test_canonical_mix_aliases_and_legacy_parity() -> None:
         convolve_reverb(dry, preset="tight_room", mix=1.5)
 
     # FXChain.convolution_reverb
-    assert np.array_equal(FXChain().convolution_reverb("tight_room", mix=0.0).process(dry).data, dry.data)
+    assert np.array_equal(
+        FXChain().convolution_reverb("tight_room", mix=0.0).process(dry).data, dry.data
+    )
     assert np.allclose(
         FXChain().convolution_reverb("tight_room", mix=1.0).process(dry).data,
         conv_mix_1.data,
@@ -89,19 +101,25 @@ def test_canonical_mix_aliases_and_legacy_parity() -> None:
     sh_mix_1 = shimmer_reverb(dry, rt60_sec=1.0, mix=1.0)
     sh_leg_1 = shimmer_reverb(dry, rt60_sec=1.0, wet=1.0, dry=0.0)
     assert np.allclose(sh_mix_1.data, sh_leg_1.data, atol=1e-6)
-    assert np.array_equal(supermassive_reverb(dry, rt60_sec=1.0, mix=0.0).data, dry.data)
+    assert np.array_equal(
+        supermassive_reverb(dry, rt60_sec=1.0, mix=0.0).data, dry.data
+    )
     sm_mix_1 = supermassive_reverb(dry, rt60_sec=1.0, mix=1.0)
     sm_leg_1 = supermassive_reverb(dry, rt60_sec=1.0, wet=1.0, dry=0.0)
     assert np.allclose(sm_mix_1.data, sm_leg_1.data, atol=1e-6)
 
     # FXChain.shimmer_reverb & FXChain.supermassive_reverb
-    assert np.array_equal(FXChain().shimmer_reverb(rt60_sec=1.0, mix=0.0).process(dry).data, dry.data)
+    assert np.array_equal(
+        FXChain().shimmer_reverb(rt60_sec=1.0, mix=0.0).process(dry).data, dry.data
+    )
     assert np.allclose(
         FXChain().shimmer_reverb(rt60_sec=1.0, mix=1.0).process(dry).data,
         sh_mix_1.data,
         atol=1e-6,
     )
-    assert np.array_equal(FXChain().supermassive_reverb(rt60_sec=1.0, mix=0.0).process(dry).data, dry.data)
+    assert np.array_equal(
+        FXChain().supermassive_reverb(rt60_sec=1.0, mix=0.0).process(dry).data, dry.data
+    )
     assert np.allclose(
         FXChain().supermassive_reverb(rt60_sec=1.0, mix=1.0).process(dry).data,
         sm_mix_1.data,
@@ -118,7 +136,9 @@ def test_canonical_mix_aliases_and_legacy_parity() -> None:
     assert rev_one[0].processor.wet_level == pytest.approx(1.0)
     assert rev_one[0].processor.dry_level == pytest.approx(0.0)
     rev_leg_one = FXChain().reverb(room_size=0.7, wet_level=1.0, dry_level=0.0)
-    assert np.allclose(rev_one.process(dry).data, rev_leg_one.process(dry).data, atol=1e-6)
+    assert np.allclose(
+        rev_one.process(dry).data, rev_leg_one.process(dry).data, atol=1e-6
+    )
 
     with pytest.raises(ValueError, match="mix"):
         FXChain().reverb(room_size=0.7, mix=2.0)
@@ -135,8 +155,12 @@ def test_canonical_mix_aliases_and_legacy_parity() -> None:
 
     # dispersion & FXChain.dispersion
     assert np.array_equal(dispersion(dry, mix=0.0).data, dry.data)
-    assert np.allclose(dispersion(dry, mix=1.0).data, dispersion(dry, amount=1.0).data, atol=1e-6)
-    assert np.allclose(dispersion(dry, mix=0.35).data, dispersion(dry, amount=0.35).data, atol=1e-6)
+    assert np.allclose(
+        dispersion(dry, mix=1.0).data, dispersion(dry, amount=1.0).data, atol=1e-6
+    )
+    assert np.allclose(
+        dispersion(dry, mix=0.35).data, dispersion(dry, amount=0.35).data, atol=1e-6
+    )
     assert np.allclose(
         FXChain().dispersion(mix=0.35).process(dry).data,
         dispersion(dry, amount=0.35).data,
@@ -276,7 +300,9 @@ def test_shimmer_reverb_honors_rt60_down_to_floor_and_warns_below() -> None:
 
     # Below 0.5s emits UserWarning and clamps to 0.5s (matching exact floor render)
     with pytest.warns(UserWarning, match="0.5"):
-        clamped_out = shimmer_reverb(burst, rt60_sec=0.2, wet=1.0, dry=0.0, feedback=0.2)
+        clamped_out = shimmer_reverb(
+            burst, rt60_sec=0.2, wet=1.0, dry=0.0, feedback=0.2
+        )
     assert np.allclose(clamped_out.data, floor_out.data, atol=1e-6)
 
 

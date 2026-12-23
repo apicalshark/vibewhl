@@ -104,7 +104,5 @@ def topological_sort_with_cycle(
             if cycle_path is not None:
                 break
 
-    cycle_nodes = (
-        cycle_path if cycle_path is not None else [*remaining, remaining[0]]
-    )
+    cycle_nodes = cycle_path if cycle_path is not None else [*remaining, remaining[0]]
     return TopologicalSortResult(order=order, cycle=cycle_nodes)

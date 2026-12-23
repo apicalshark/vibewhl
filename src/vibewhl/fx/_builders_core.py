@@ -73,7 +73,6 @@ process = deess_ch, deess_ch;
 """
 
 
-
 def _run_faust_de_esser(
     buf: AudioBuffer,
     freq_hz: float,
@@ -119,39 +118,44 @@ def _run_faust_de_esser(
     return AudioBuffer(out).pad_or_trim(buf.num_samples)
 
 
-
 class _FXBuilders0Mixin:
     """Mixin providing fluent FXChain stage builder methods."""
 
     def highpass(
         self,
         cutoff_hz: Annotated[
-            float, Param(min=0.0, unit="Hz", description="High-pass filter cutoff frequency")
+            float,
+            Param(min=0.0, unit="Hz", description="High-pass filter cutoff frequency"),
         ] = 80.0,
     ) -> FXChain:
         """Apply a Pedalboard high-pass filter removing frequencies below `cutoff_hz`."""
         cutoff_hz = validate_hz("cutoff_hz", cutoff_hz)
         return self.add_plugin(HighpassFilter(cutoff_frequency_hz=cutoff_hz))
 
-
     def lowpass(
         self,
         cutoff_hz: Annotated[
-            float, Param(min=0.0, unit="Hz", description="Low-pass filter cutoff frequency")
+            float,
+            Param(min=0.0, unit="Hz", description="Low-pass filter cutoff frequency"),
         ] = 16000.0,
     ) -> FXChain:
         """Apply a Pedalboard low-pass filter removing frequencies above `cutoff_hz`."""
         cutoff_hz = validate_hz("cutoff_hz", cutoff_hz)
         return self.add_plugin(LowpassFilter(cutoff_frequency_hz=cutoff_hz))
 
-
     def peak_eq(
         self,
         cutoff_hz: Annotated[
-            float, Param(min=0.0, unit="Hz", description="Center frequency of the peaking EQ band")
+            float,
+            Param(
+                min=0.0,
+                unit="Hz",
+                description="Center frequency of the peaking EQ band",
+            ),
         ],
         gain_db: Annotated[
-            float, Param(unit="dB", description="Boost or cut gain at the center frequency")
+            float,
+            Param(unit="dB", description="Boost or cut gain at the center frequency"),
         ],
         q: Annotated[
             float, Param(min=0.0, unit="Q", description="Filter quality factor (> 0)")
@@ -161,8 +165,9 @@ class _FXBuilders0Mixin:
         cutoff_hz = validate_hz("cutoff_hz", cutoff_hz)
         gain_db = validate_db("gain_db", gain_db)
         q = validate_positive("q", q)
-        return self.add_plugin(PeakFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q))
-
+        return self.add_plugin(
+            PeakFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q)
+        )
 
     def low_shelf(
         self,
@@ -180,8 +185,9 @@ class _FXBuilders0Mixin:
         cutoff_hz = validate_hz("cutoff_hz", cutoff_hz)
         gain_db = validate_db("gain_db", gain_db)
         q = validate_positive("q", q)
-        return self.add_plugin(LowShelfFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q))
-
+        return self.add_plugin(
+            LowShelfFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q)
+        )
 
     def high_shelf(
         self,
@@ -199,8 +205,9 @@ class _FXBuilders0Mixin:
         cutoff_hz = validate_hz("cutoff_hz", cutoff_hz)
         gain_db = validate_db("gain_db", gain_db)
         q = validate_positive("q", q)
-        return self.add_plugin(HighShelfFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q))
-
+        return self.add_plugin(
+            HighShelfFilter(cutoff_frequency_hz=cutoff_hz, gain_db=gain_db, q=q)
+        )
 
     def compressor(
         self,
@@ -208,7 +215,8 @@ class _FXBuilders0Mixin:
             float, Param(unit="dB", description="Compression threshold level")
         ] = -18.0,
         ratio: Annotated[
-            float, Param(min=1.0, unit="ratio", description="Compression ratio (>= 1.0)")
+            float,
+            Param(min=1.0, unit="ratio", description="Compression ratio (>= 1.0)"),
         ] = 3.5,
         attack_ms: Annotated[
             float, Param(min=0.0, unit="ms", description="Compressor attack time")
@@ -219,11 +227,16 @@ class _FXBuilders0Mixin:
     ) -> FXChain:
         """Apply a Pedalboard dynamic range compressor."""
         threshold_db = validate_db(
-            "threshold_db", threshold_db, min_db=MIN_THRESHOLD_DB, max_db=MAX_THRESHOLD_DB
+            "threshold_db",
+            threshold_db,
+            min_db=MIN_THRESHOLD_DB,
+            max_db=MAX_THRESHOLD_DB,
         )
         ratio = validate_ratio("ratio", ratio)
         attack_ms = validate_time("attack_ms", attack_ms, allow_zero=False, unit="ms")
-        release_ms = validate_time("release_ms", release_ms, allow_zero=False, unit="ms")
+        release_ms = validate_time(
+            "release_ms", release_ms, allow_zero=False, unit="ms"
+        )
         return self.add_plugin(
             Compressor(
                 threshold_db=threshold_db,
@@ -232,7 +245,6 @@ class _FXBuilders0Mixin:
                 release_ms=release_ms,
             )
         )
-
 
     def noise_gate(
         self,
@@ -251,7 +263,6 @@ class _FXBuilders0Mixin:
             )
         )
 
-
     def limiter(
         self,
         ceiling_db: float = -1.0,
@@ -268,7 +279,6 @@ class _FXBuilders0Mixin:
                 true_peak=true_peak,
             )
         )
-
 
     def clipper(
         self,
@@ -293,7 +303,6 @@ class _FXBuilders0Mixin:
                 mix=mix,
             )
         )
-
 
     def multiband_compressor(
         self,
@@ -335,17 +344,23 @@ class _FXBuilders0Mixin:
             )
         )
 
-
     def chorus(
         self,
         rate_hz: Annotated[
-            float, Param(min=0.0, max=100.0, unit="Hz", description="Chorus LFO modulation rate")
+            float,
+            Param(
+                min=0.0, max=100.0, unit="Hz", description="Chorus LFO modulation rate"
+            ),
         ] = 1.0,
         depth: Annotated[
-            float, Param(min=0.0, max=1.0, unit="ratio", description="Chorus modulation depth")
+            float,
+            Param(
+                min=0.0, max=1.0, unit="ratio", description="Chorus modulation depth"
+            ),
         ] = 0.2,
         mix: Annotated[
-            float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet chorus mix")
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet chorus mix"),
         ] = 0.2,
     ) -> FXChain:
         """Apply a Pedalboard stereo chorus modulation effect."""
@@ -354,46 +369,69 @@ class _FXBuilders0Mixin:
         mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
         return self.add_plugin(Chorus(rate_hz=rate_hz, depth=depth, mix=mix))
 
-
     def delay(
         self,
         delay_seconds: Annotated[
-            float, Param(min=0.0, max=30.0, unit="s", description="Delay time in seconds")
+            float,
+            Param(min=0.0, max=30.0, unit="s", description="Delay time in seconds"),
         ] = 0.25,
         feedback: Annotated[
-            float, Param(min=0.0, max=1.0, unit="ratio", description="Delay feedback amount")
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Delay feedback amount"),
         ] = 0.25,
         mix: Annotated[
-            float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet delay mix")
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet delay mix"),
         ] = 0.15,
     ) -> FXChain:
         """Apply a Pedalboard stereo feedback delay line."""
-        delay_seconds = validate_time("delay_seconds", delay_seconds, allow_zero=True, unit="s")
+        delay_seconds = validate_time(
+            "delay_seconds", delay_seconds, allow_zero=True, unit="s"
+        )
         feedback = validate_range("feedback", feedback, min_value=0.0, max_value=1.0)
         mix = validate_range("mix", mix, min_value=0.0, max_value=1.0)
-        return self.add_plugin(Delay(delay_seconds=delay_seconds, feedback=feedback, mix=mix))
-
+        return self.add_plugin(
+            Delay(delay_seconds=delay_seconds, feedback=feedback, mix=mix)
+        )
 
     def reverb(
         self,
         room_size: Annotated[
-            float, Param(min=0.0, max=1.0, unit="ratio", description="Virtual room size")
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Virtual room size"),
         ] = 0.5,
         damping: Annotated[
-            float, Param(min=0.0, max=1.0, unit="ratio", description="High-frequency tail damping")
+            float,
+            Param(
+                min=0.0,
+                max=1.0,
+                unit="ratio",
+                description="High-frequency tail damping",
+            ),
         ] = 0.5,
         wet_level: Annotated[
-            float | None, Param(min=0.0, max=1.0, unit="ratio", description="Wet reverb signal level")
+            float | None,
+            Param(
+                min=0.0, max=1.0, unit="ratio", description="Wet reverb signal level"
+            ),
         ] = None,
         dry_level: Annotated[
-            float | None, Param(min=0.0, max=1.0, unit="ratio", description="Dry pass-through signal level")
+            float | None,
+            Param(
+                min=0.0,
+                max=1.0,
+                unit="ratio",
+                description="Dry pass-through signal level",
+            ),
         ] = None,
         width: Annotated[
-            float, Param(min=0.0, max=1.0, unit="ratio", description="Stereo reverb width")
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Stereo reverb width"),
         ] = 1.0,
         *,
         mix: Annotated[
-            float | None, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet reverb mix")
+            float | None,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet reverb mix"),
         ] = None,
     ) -> FXChain:
         """Apply a Pedalboard algorithmic Freeverb stereo reverb."""
@@ -409,11 +447,19 @@ class _FXBuilders0Mixin:
             eff_wet = m
             eff_dry = 1.0 - m
         else:
-            eff_wet = 0.25 if wet_level is None else validate_range(
-                "wet_level", wet_level, min_value=0.0, max_value=1.0
+            eff_wet = (
+                0.25
+                if wet_level is None
+                else validate_range(
+                    "wet_level", wet_level, min_value=0.0, max_value=1.0
+                )
             )
-            eff_dry = 0.85 if dry_level is None else validate_range(
-                "dry_level", dry_level, min_value=0.0, max_value=1.0
+            eff_dry = (
+                0.85
+                if dry_level is None
+                else validate_range(
+                    "dry_level", dry_level, min_value=0.0, max_value=1.0
+                )
             )
         return self.add_plugin(
             Reverb(
@@ -425,11 +471,14 @@ class _FXBuilders0Mixin:
             )
         )
 
-
     def distortion(
         self,
         drive_db: Annotated[
-            float, Param(unit="dB", description="Input drive gain into hyperbolic tangent waveshaper")
+            float,
+            Param(
+                unit="dB",
+                description="Input drive gain into hyperbolic tangent waveshaper",
+            ),
         ] = 12.0,
     ) -> FXChain:
         """Apply oversampled tanh waveshaping distortion."""
@@ -449,7 +498,6 @@ class _FXBuilders0Mixin:
 
         return self.add_stage(_process_distortion, name="distortion")
 
-
     def gain(
         self,
         gain_db: Annotated[
@@ -457,14 +505,18 @@ class _FXBuilders0Mixin:
         ] = 0.0,
     ) -> FXChain:
         """Apply linear Pedalboard output gain in decibels."""
-        gain_db = validate_db("gain_db", gain_db, min_db=MIN_GAIN_DB, max_db=MAX_GAIN_DB)
+        gain_db = validate_db(
+            "gain_db", gain_db, min_db=MIN_GAIN_DB, max_db=MAX_GAIN_DB
+        )
         return self.add_plugin(Gain(gain_db=gain_db))
-
 
     def pitch_shift(
         self,
         semitones: Annotated[
-            float, Param(min=-72.0, max=72.0, unit="semitones", description="Pitch shift amount")
+            float,
+            Param(
+                min=-72.0, max=72.0, unit="semitones", description="Pitch shift amount"
+            ),
         ] = 0.0,
         *,
         formant_shift: Annotated[
@@ -518,33 +570,57 @@ class _FXBuilders0Mixin:
 
         return self.add_stage(_elastic_pitch_shift, name="pitch_shift")
 
-
     def de_esser(
         self,
         freq_hz: Annotated[
-            float, Param(min=2000.0, max=10000.0, unit="Hz", description="Sibilance band split frequency")
+            float,
+            Param(
+                min=2000.0,
+                max=10000.0,
+                unit="Hz",
+                description="Sibilance band split frequency",
+            ),
         ] = 6500.0,
         threshold_db: Annotated[
-            float, Param(min=-60.0, max=0.0, unit="dB", description="De-esser detection threshold")
+            float,
+            Param(
+                min=-60.0,
+                max=0.0,
+                unit="dB",
+                description="De-esser detection threshold",
+            ),
         ] = -24.0,
         ratio: Annotated[
-            float, Param(min=1.0, max=20.0, unit="ratio", description="Sibilance attenuation ratio")
+            float,
+            Param(
+                min=1.0,
+                max=20.0,
+                unit="ratio",
+                description="Sibilance attenuation ratio",
+            ),
         ] = 6.0,
         attack_ms: Annotated[
-            float, Param(min=0.1, max=50.0, unit="ms", description="De-esser attack time")
+            float,
+            Param(min=0.1, max=50.0, unit="ms", description="De-esser attack time"),
         ] = 2.0,
         release_ms: Annotated[
-            float, Param(min=5.0, max=500.0, unit="ms", description="De-esser release time")
+            float,
+            Param(min=5.0, max=500.0, unit="ms", description="De-esser release time"),
         ] = 40.0,
     ) -> FXChain:
         """Split-band Faust de-esser attenuating sibilance while preserving low/mid body."""
         freq_hz = validate_hz("freq_hz", freq_hz)
         threshold_db = validate_db(
-            "threshold_db", threshold_db, min_db=MIN_THRESHOLD_DB, max_db=MAX_THRESHOLD_DB
+            "threshold_db",
+            threshold_db,
+            min_db=MIN_THRESHOLD_DB,
+            max_db=MAX_THRESHOLD_DB,
         )
         ratio = validate_ratio("ratio", ratio)
         attack_ms = validate_time("attack_ms", attack_ms, allow_zero=False, unit="ms")
-        release_ms = validate_time("release_ms", release_ms, allow_zero=False, unit="ms")
+        release_ms = validate_time(
+            "release_ms", release_ms, allow_zero=False, unit="ms"
+        )
         return self.add_stage(
             lambda b: _run_faust_de_esser(
                 b,
@@ -556,25 +632,48 @@ class _FXBuilders0Mixin:
             )
         )
 
-
     def convolution_reverb(
         self,
         preset: str = "concert_hall",
         *,
-        wet: Annotated[float | None, Param(min=0.0, unit="ratio", description="Wet reverb send level")] = None,
-        dry: Annotated[float | None, Param(min=0.0, unit="ratio", description="Dry signal level")] = None,
-        mix: Annotated[float | None, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix blend")] = None,
+        wet: Annotated[
+            float | None,
+            Param(min=0.0, unit="ratio", description="Wet reverb send level"),
+        ] = None,
+        dry: Annotated[
+            float | None, Param(min=0.0, unit="ratio", description="Dry signal level")
+        ] = None,
+        mix: Annotated[
+            float | None,
+            Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix blend"),
+        ] = None,
         rt60_sec: Annotated[
-            float | None, Param(min=0.05, unit="s", description="Optional reverb decay time (RT60)")
+            float | None,
+            Param(min=0.05, unit="s", description="Optional reverb decay time (RT60)"),
         ] = None,
         pre_delay_ms: Annotated[
-            float | None, Param(min=0.0, unit="ms", description="Optional pre-delay before wet onset")
+            float | None,
+            Param(
+                min=0.0, unit="ms", description="Optional pre-delay before wet onset"
+            ),
         ] = None,
         hp_hz: Annotated[
-            float, Param(min=20.0, max=21600.0, unit="Hz", description="Wet-return high-pass frequency")
+            float,
+            Param(
+                min=20.0,
+                max=21600.0,
+                unit="Hz",
+                description="Wet-return high-pass frequency",
+            ),
         ] = 250.0,
         lp_hz: Annotated[
-            float, Param(min=20.0, max=21600.0, unit="Hz", description="Wet-return low-pass frequency")
+            float,
+            Param(
+                min=20.0,
+                max=21600.0,
+                unit="Hz",
+                description="Wet-return low-pass frequency",
+            ),
         ] = 7500.0,
         ir_path: str | Path | None = None,
         ir_name: str | None = None,
@@ -598,11 +697,15 @@ class _FXBuilders0Mixin:
         if rt60_sec is not None:
             rt60_sec = validate_time("rt60_sec", rt60_sec, allow_zero=False, unit="s")
         if pre_delay_ms is not None:
-            pre_delay_ms = validate_time("pre_delay_ms", pre_delay_ms, allow_zero=True, unit="ms")
+            pre_delay_ms = validate_time(
+                "pre_delay_ms", pre_delay_ms, allow_zero=True, unit="ms"
+            )
         if tail_sec is not None:
             val = float(tail_sec)
             if not np.isfinite(val) or val < 0.0:
-                raise ValueError(f"tail_sec must be a non-negative finite duration in seconds; got {tail_sec}")
+                raise ValueError(
+                    f"tail_sec must be a non-negative finite duration in seconds; got {tail_sec}"
+                )
         validate_convolution_reverb_params(
             preset=preset,
             rt60_sec=rt60_sec,
@@ -631,22 +734,31 @@ class _FXBuilders0Mixin:
             )
         )
 
-
     def mono_below(
         self,
         cutoff_hz: Annotated[
-            float, Param(min=30.0, max=500.0, unit="Hz", description="Frequency below which stereo is collapsed to mono")
+            float,
+            Param(
+                min=30.0,
+                max=500.0,
+                unit="Hz",
+                description="Frequency below which stereo is collapsed to mono",
+            ),
         ] = 120.0,
     ) -> FXChain:
         """Collapse low frequencies below `cutoff_hz` to mono for tight sub phase coherence."""
         cutoff_hz = validate_hz("cutoff_hz", cutoff_hz)
         return self.add_stage(lambda b: mono_below_hz(b, cutoff_hz=cutoff_hz))
 
-
     def stereo_width(
         self,
         width: Annotated[
-            float, Param(min=0.0, unit="ratio", description="Mid/Side stereo width (0.0=mono, 1.0=original)")
+            float,
+            Param(
+                min=0.0,
+                unit="ratio",
+                description="Mid/Side stereo width (0.0=mono, 1.0=original)",
+            ),
         ] = 1.2,
         *,
         mono_below_hz: float | None = None,
@@ -656,7 +768,6 @@ class _FXBuilders0Mixin:
         return self.add_stage(
             lambda b: b.apply_width(width, mono_below_hz=mono_below_hz)
         )
-
 
     def multiband_comp(
         self,
@@ -688,7 +799,6 @@ class _FXBuilders0Mixin:
             name="multiband_comp",
         )
 
-
     def tape_warmth(self, warmth: float = 0.0, *, oversample: int = 4) -> FXChain:
         """Gentle even-harmonic warm tape saturation with HF roll-off and DC blocker."""
         from vibewhl.fx._master_dsp import apply_tape_warmth
@@ -698,7 +808,6 @@ class _FXBuilders0Mixin:
             name="tape_warmth",
         )
 
-
     def ultrasonic_lowpass(self, cutoff_hz: float = 18500.0, order: int = 4) -> FXChain:
         """Butterworth ultrasonic lowpass filter to clean dense HF peaks before limiting."""
         from vibewhl.fx._master_dsp import apply_ultrasonic_lowpass
@@ -707,7 +816,6 @@ class _FXBuilders0Mixin:
             lambda b: apply_ultrasonic_lowpass(b, cutoff_hz=cutoff_hz, order=order),
             name="ultrasonic_lowpass",
         )
-
 
     def soft_clipper(
         self,
@@ -727,7 +835,6 @@ class _FXBuilders0Mixin:
             ),
             name="soft_clipper",
         )
-
 
     def mid_side_eq(
         self,
@@ -772,7 +879,6 @@ class _FXBuilders0Mixin:
             )
         )
 
-
     def multiband_imager(
         self,
         crossovers: Sequence[float] = (140.0, 3500.0),
@@ -786,4 +892,3 @@ class _FXBuilders0Mixin:
                 b, crossovers=crossovers, widths=widths, linear_phase=linear_phase
             )
         )
-

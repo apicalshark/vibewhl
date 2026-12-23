@@ -74,10 +74,13 @@ def _capture_plugin_config(plugin: Any) -> dict[str, Any]:
     inst_dict = getattr(plugin, "__dict__", None)
     if isinstance(inst_dict, dict):
         for attr, val in inst_dict.items():
-            if not attr.startswith("_") and attr not in ("is_effect", "is_instrument") and not callable(val):
+            if (
+                not attr.startswith("_")
+                and attr not in ("is_effect", "is_instrument")
+                and not callable(val)
+            ):
                 config[attr] = val
     return config
-
 
 
 def _validate_plugin_param(plugin: Any, key: str, value: float) -> float:
@@ -94,7 +97,9 @@ def _validate_plugin_param(plugin: Any, key: str, value: float) -> float:
             return validate_positive(key, value)
     elif isinstance(plugin, Compressor):
         if key == "threshold_db":
-            return validate_db(key, value, min_db=MIN_THRESHOLD_DB, max_db=MAX_THRESHOLD_DB)
+            return validate_db(
+                key, value, min_db=MIN_THRESHOLD_DB, max_db=MAX_THRESHOLD_DB
+            )
         if key == "ratio":
             return validate_ratio(key, value)
         if key in ("attack_ms", "release_ms"):
@@ -126,12 +131,15 @@ def _validate_plugin_param(plugin: Any, key: str, value: float) -> float:
         if key == "feedback":
             return validate_range(key, value, min_value=-1.0, max_value=1.0)
     elif isinstance(plugin, PitchShift) and key == "semitones":
-        return validate_range(key, value, min_value=-72.0, max_value=72.0, unit="semitones")
+        return validate_range(
+            key, value, min_value=-72.0, max_value=72.0, unit="semitones"
+        )
     return validate_finite(key, value)
 
 
-
-def _rebuild_plugin(plugin: Any, base_config: dict[str, Any], overrides: dict[str, float]) -> Any:
+def _rebuild_plugin(
+    plugin: Any, base_config: dict[str, Any], overrides: dict[str, float]
+) -> Any:
     """Rebuild a plugin preserving non-numeric settings (e.g. Resample.quality)."""
     merged = dict(base_config)
     merged.update(_capture_plugin_config(plugin))
@@ -148,7 +156,6 @@ def _rebuild_plugin(plugin: Any, base_config: dict[str, Any], overrides: dict[st
                 except (AttributeError, RuntimeError, TypeError, ValueError):
                     continue
         return inst
-
 
 
 @dataclass
@@ -322,7 +329,9 @@ class FXStage:
         if val is None:
             val = _OPTIONAL_PARAM_DEFAULTS.get((self.method_name or self.name, key))
         if val is None:
-            raise TypeError(f"FX stage '{self.name}' parameter '{param}' is unset (None)")
+            raise TypeError(
+                f"FX stage '{self.name}' parameter '{param}' is unset (None)"
+            )
         return float(val)
 
     @staticmethod
@@ -331,7 +340,10 @@ class FXStage:
             for legacy in ("wet", "dry", "wet_level", "dry_level", "depth", "amount"):
                 if legacy in params:
                     params[legacy] = None
-        elif updated_key in ("wet", "dry", "wet_level", "dry_level", "depth", "amount") and "mix" in params:
+        elif (
+            updated_key in ("wet", "dry", "wet_level", "dry_level", "depth", "amount")
+            and "mix" in params
+        ):
             params["mix"] = None
 
     def set_param(self, param: str, value: float) -> FXStage:
@@ -351,7 +363,9 @@ class FXStage:
                     f"(0..{len(self.processor.weights) - 1})"
                 )
             self.processor.weights[w_idx] = float(value)
-            if isinstance(self.params.get("weights"), list) and w_idx < len(self.params["weights"]):
+            if isinstance(self.params.get("weights"), list) and w_idx < len(
+                self.params["weights"]
+            ):
                 self.params["weights"][w_idx] = float(value)
             return self
         if key not in self.params:
@@ -373,7 +387,9 @@ class FXStage:
         else:
             next_params[key] = self._resolve_value(str(param), key, val_f)
         if self.method_name is not None:
-            processor, _ = _build_method_processor_and_flag(self.method_name, next_params)
+            processor, _ = _build_method_processor_and_flag(
+                self.method_name, next_params
+            )
         elif self.is_plugin:
             _validate_plugin_param(self.processor, key, next_params[key])
             processor = _rebuild_plugin(self.processor, self.plugin_config, next_params)
@@ -434,7 +450,9 @@ class FXStage:
             for raw_key, val in inner_overrides.items():
                 key = self.param_name(raw_key)
                 if key not in params:
-                    raise KeyError(f"FX stage '{self.name}' has no parameter '{raw_key}'.")
+                    raise KeyError(
+                        f"FX stage '{self.name}' has no parameter '{raw_key}'."
+                    )
                 params[key] = self._resolve_value(str(raw_key), key, float(val))
             return _rebuild_plugin(self.processor, self.plugin_config, params)
         raise KeyError(f"FX stage '{self.name}' does not expose modulatable parameters")
@@ -460,7 +478,9 @@ class FXStage:
                     raise KeyError(
                         f"ParallelFX stage '{self.name}' weight index {w_idx} out of range"
                     )
-                if isinstance(params.get("weights"), list) and w_idx < len(params["weights"]):
+                if isinstance(params.get("weights"), list) and w_idx < len(
+                    params["weights"]
+                ):
                     params["weights"][w_idx] = float(value)
                 continue
             if key not in params:
@@ -645,7 +665,9 @@ class FXStage:
                     )
                 )
             try:
-                validate_int_range("order", p.get("order", 4), min_value=1, max_value=12)
+                validate_int_range(
+                    "order", p.get("order", 4), min_value=1, max_value=12
+                )
             except (ValueError, TypeError) as exc:
                 issues.append(
                     ValidationIssue(
@@ -720,7 +742,9 @@ class FXStage:
             issues.extend(lambda_issues)
             if not lambda_issues and self.method_name in _ORIGINAL_METHODS:
                 try:
-                    _build_method_processor_and_flag(self.method_name, dict(self.params))
+                    _build_method_processor_and_flag(
+                        self.method_name, dict(self.params)
+                    )
                 except (ValueError, TypeError, FileNotFoundError) as exc:
                     issues.append(
                         ValidationIssue(
@@ -768,4 +792,3 @@ class FXStage:
                 )
             )
         return issues
-

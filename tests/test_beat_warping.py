@@ -26,7 +26,9 @@ def _percussive_loop(bpm: float = 120.0, beats: int = 4) -> AudioBuffer:
     hit_len = round(0.04 * SAMPLE_RATE)
     t = np.arange(hit_len, dtype=np.float64) / SAMPLE_RATE
     # Sharp attack transient + 140 Hz body with fast decay
-    hit = (0.9 * np.sin(2.0 * np.pi * 140.0 * t) * np.exp(-t / 0.006)).astype(np.float32)
+    hit = (0.9 * np.sin(2.0 * np.pi * 140.0 * t) * np.exp(-t / 0.006)).astype(
+        np.float32
+    )
     hit[:8] += np.linspace(0.0, 0.25, 8, dtype=np.float32)
     for b in range(beats):
         pos = round(b * spb * SAMPLE_RATE)
@@ -94,10 +96,12 @@ def test_beats_mode_preserves_stereo_coherence_and_transients_vs_librosa() -> No
     lib_drop = max(0.0, 1.0 - lib_peak / peak_in)
 
     # Rubber Band beats mode keeps transient peak drop under 15% and outperforms librosa
-    assert rb_drop < 0.15, f"Expected <15% peak drop in beats mode, got {rb_drop * 100:.1f}%"
+    assert rb_drop < 0.15, (
+        f"Expected <15% peak drop in beats mode, got {rb_drop * 100:.1f}%"
+    )
     assert rb_peak > lib_peak, (
         f"Expected beats mode peak ({rb_peak:.3f}) > librosa peak ({lib_peak:.3f}); "
-        f"drops: rb={rb_drop*100:.1f}%, lib={lib_drop*100:.1f}%"
+        f"drops: rb={rb_drop * 100:.1f}%, lib={lib_drop * 100:.1f}%"
     )
 
     # Stereo L/R phase coherence on identical L/R percussive material
@@ -151,7 +155,9 @@ def test_repitch_mode_shifts_pitch_proportionally() -> None:
     spec = np.abs(np.fft.rfft(seg * np.hanning(len(seg))))
     freqs = np.fft.rfftfreq(len(seg), d=1.0 / SAMPLE_RATE)
     peak_hz = float(freqs[int(np.argmax(spec))])
-    assert abs(peak_hz - 880.0) < 10.0, f"Expected ~880 Hz in repitch mode, got {peak_hz:.1f} Hz"
+    assert abs(peak_hz - 880.0) < 10.0, (
+        f"Expected ~880 Hz in repitch mode, got {peak_hz:.1f} Hz"
+    )
 
 
 def test_custom_beat_warp_markers_on_tones_and_complex_modes() -> None:
@@ -173,11 +179,15 @@ def test_custom_beat_warp_markers_on_tones_and_complex_modes() -> None:
         expected_samples = tl.beats_to_samples(6.0) - tl.beats_to_samples(2.0)
         assert rendered.num_samples == expected_samples
         assert np.all(np.isfinite(rendered.data))
-        mid = rendered.data[0, rendered.num_samples // 4 : (3 * rendered.num_samples) // 4]
+        mid = rendered.data[
+            0, rendered.num_samples // 4 : (3 * rendered.num_samples) // 4
+        ]
         spec = np.abs(np.fft.rfft(mid * np.hanning(len(mid))))
         freqs = np.fft.rfftfreq(len(mid), d=1.0 / SAMPLE_RATE)
         peak_hz = float(freqs[int(np.argmax(spec))])
-        assert abs(peak_hz - 440.0) < 20.0, f"{mode}: expected ~440 Hz, got {peak_hz:.1f} Hz"
+        assert abs(peak_hz - 440.0) < 20.0, (
+            f"{mode}: expected ~440 Hz, got {peak_hz:.1f} Hz"
+        )
 
 
 def test_playlist_slice_and_metadata_preserve_beat_warp_settings() -> None:

@@ -59,7 +59,17 @@ def test_new_faust_synth_preset_compiles_and_renders(preset: str) -> None:
 
 
 def test_vibe_daw_preset_aliases_resolve() -> None:
-    for alias in ("epiano", "pluck_guitar", "bass808", "reese", "pad", "strings", "bell", "lead", "choir"):
+    for alias in (
+        "epiano",
+        "pluck_guitar",
+        "bass808",
+        "reese",
+        "pad",
+        "strings",
+        "bell",
+        "lead",
+        "choir",
+    ):
         assert alias in SYNTH_PRESETS
 
 
@@ -77,14 +87,22 @@ def test_sample_wavetable_synth_morph_and_render() -> None:
     assert buf.peak_dbfs() > -25.0
 
 
-def _sideband_snr_db(sig: np.ndarray, center_hz: float, *, half_width_hz: float = 12.0, bg_span_hz: float = 60.0) -> float:
+def _sideband_snr_db(
+    sig: np.ndarray,
+    center_hz: float,
+    *,
+    half_width_hz: float = 12.0,
+    bg_span_hz: float = 60.0,
+) -> float:
     """Measure narrowband peak SNR (dB) around `center_hz` relative to adjacent local floor."""
     n = sig.size
     win = np.hanning(n)
     mag = np.abs(np.fft.rfft(sig.astype(np.float64) * win)) + 1e-15
     freqs = np.fft.rfftfreq(n, 1.0 / SAMPLE_RATE)
     peak_mask = np.abs(freqs - center_hz) <= half_width_hz
-    bg_mask = (np.abs(freqs - center_hz) > half_width_hz) & (np.abs(freqs - center_hz) <= bg_span_hz)
+    bg_mask = (np.abs(freqs - center_hz) > half_width_hz) & (
+        np.abs(freqs - center_hz) <= bg_span_hz
+    )
     peak_val = float(np.max(mag[peak_mask]))
     floor_val = float(np.median(mag[bg_mask]))
     return float(20.0 * np.log10(peak_val / floor_val))
@@ -107,13 +125,17 @@ def test_wavetable_resonant_filter_sweep_has_no_zipper_sidebands() -> None:
     # Block stepping at 128 samples injects strong sidebands at f0 +/- 375 Hz.
     for sb_hz in (f0 - 375.0, f0 + 375.0):
         snr = _sideband_snr_db(out[0], sb_hz)
-        assert snr < 12.0, f"Detected 375 Hz zipper sideband at {sb_hz} Hz: {snr:.1f} dB SNR"
+        assert snr < 12.0, (
+            f"Detected 375 Hz zipper sideband at {sb_hz} Hz: {snr:.1f} dB SNR"
+        )
 
     # Max resonance (Q=14.0) and mismatched cutoff_curve_hz lengths remain finite and well-shaped.
     out_max_q = _apply_resonant_lowpass(stereo, fc_curve, resonance_q=14.0)
     assert np.all(np.isfinite(out_max_q))
     out_short = _apply_resonant_lowpass(stereo, fc_curve[: n // 2], resonance_q=8.0)
-    out_long = _apply_resonant_lowpass(stereo, np.concatenate([fc_curve, fc_curve[:100]]), resonance_q=8.0)
+    out_long = _apply_resonant_lowpass(
+        stereo, np.concatenate([fc_curve, fc_curve[:100]]), resonance_q=8.0
+    )
     assert out_short.shape == stereo.shape and np.all(np.isfinite(out_short))
     assert out_long.shape == stereo.shape and np.all(np.isfinite(out_long))
 
@@ -248,16 +270,25 @@ def test_wavetable_synth_render_parity_with_reference_and_cached_center_osc(
     morph_curve = np.linspace(0.0, 1.0, n_samples, dtype=np.float32)
 
     cases: list[tuple[str, WavetableSynth, dict[str, np.ndarray] | None, int]] = [
-        ("single", WavetableSynth("saw", unison_detune_cents=12.0, cutoff_hz=3800.0), None, 3),
+        (
+            "single",
+            WavetableSynth("saw", unison_detune_cents=12.0, cutoff_hz=3800.0),
+            None,
+            3,
+        ),
         (
             "morphed_static",
-            WavetableSynth("moog", wavetable_b="saw", morph=0.45, unison_detune_cents=10.0),
+            WavetableSynth(
+                "moog", wavetable_b="saw", morph=0.45, unison_detune_cents=10.0
+            ),
             None,
             6,
         ),
         (
             "morphed_auto",
-            WavetableSynth("moog", wavetable_b="tri", morph=0.0, unison_detune_cents=14.0),
+            WavetableSynth(
+                "moog", wavetable_b="tri", morph=0.0, unison_detune_cents=14.0
+            ),
             {"morph": morph_curve},
             6,
         ),
@@ -287,7 +318,9 @@ def test_wavetable_synth_render_parity_with_reference_and_cached_center_osc(
             return orig_sample_table(table, phase, padded=padded)
 
         monkeypatch.setattr(wt_mod, "_sample_table", counting_sample_table)
-        opt_buf = synth.render(notes, timeline=tl, duration_beats=1.5, param_automation=auto)
+        opt_buf = synth.render(
+            notes, timeline=tl, duration_beats=1.5, param_automation=auto
+        )
         assert call_count == len(notes) * expected_calls_per_voice, (
             f"{label}: expected {len(notes) * expected_calls_per_voice} _sample_table calls, got {call_count}"
         )
@@ -302,7 +335,9 @@ def test_wavetable_synth_render_parity_with_reference_and_cached_center_osc(
             return _reference_sample_table(unpadded, phase)
 
         monkeypatch.setattr(wt_mod, "_sample_table", ref_sample_wrapper)
-        ref_buf = synth.render(notes, timeline=tl, duration_beats=1.5, param_automation=auto)
+        ref_buf = synth.render(
+            notes, timeline=tl, duration_beats=1.5, param_automation=auto
+        )
         monkeypatch.setattr(wt_mod, "_sample_table", orig_sample_table)
 
         assert opt_buf.data.shape == ref_buf.data.shape

@@ -24,16 +24,20 @@ class _FXChainProcessingMixin:
     """Mixin implementing FXChain audio processing, modulation, and streaming."""
 
     @staticmethod
-    def _apply_stage_mix(stage: FXStage, dry: AudioBuffer, wet: AudioBuffer) -> AudioBuffer:
+    def _apply_stage_mix(
+        stage: FXStage, dry: AudioBuffer, wet: AudioBuffer
+    ) -> AudioBuffer:
         if stage.mix >= 1.0:
             return wet
         m = float(np.clip(stage.mix, 0.0, 1.0))
         length = max(dry.num_samples, wet.num_samples)
         dry_aligned = dry.pad_or_trim(length)
         wet_aligned = wet.pad_or_trim(length)
-        out = dry_aligned.data.astype(np.float32) * (1.0 - m) + wet_aligned.data.astype(np.float32) * m
+        out = (
+            dry_aligned.data.astype(np.float32) * (1.0 - m)
+            + wet_aligned.data.astype(np.float32) * m
+        )
         return AudioBuffer(out.astype(np.float32))
-
 
     def _process_stage(
         self,
@@ -69,7 +73,6 @@ class _FXChainProcessingMixin:
             return self._apply_stage_mix(stage, current, wet)
         return stage.process(current, reset=reset)
 
-
     @staticmethod
     def _smooth_enabled_mask(on_mask: np.ndarray, ramp_samples: int = 32) -> np.ndarray:
         """Convert a boolean enable curve into a click-free [0, 1] float32 blend mask."""
@@ -92,7 +95,6 @@ class _FXChainProcessingMixin:
                 out[start:end] = np.linspace(1.0, 0.0, span, dtype=np.float32)
         return out
 
-
     @staticmethod
     def _apply_stage_mix_curve(
         dry: AudioBuffer, wet: AudioBuffer, mix_curve: np.ndarray
@@ -106,9 +108,11 @@ class _FXChainProcessingMixin:
         else:
             m = m[:length]
         m = np.clip(m, 0.0, 1.0)[np.newaxis, :]
-        out = dry_aligned.data.astype(np.float32) * (1.0 - m) + wet_aligned.data.astype(np.float32) * m
+        out = (
+            dry_aligned.data.astype(np.float32) * (1.0 - m)
+            + wet_aligned.data.astype(np.float32) * m
+        )
         return AudioBuffer(out.astype(np.float32))
-
 
     def _process_stage_wet(
         self,
@@ -142,7 +146,6 @@ class _FXChainProcessingMixin:
             )
             return temp.process_wet(current, reset=reset)
         return stage.process_wet(current, reset=reset)
-
 
     def _process_stage_modulated(
         self,
@@ -218,30 +221,45 @@ class _FXChainProcessingMixin:
 
         if const_overrides and stage.params:
             # If all modulation is constant, render exactly like a static stage.
-            if all(abs(const_overrides[p] - stage.get_param(p)) < 1e-7 for p in const_overrides):
+            if all(
+                abs(const_overrides[p] - stage.get_param(p)) < 1e-7
+                for p in const_overrides
+            ):
                 const_overrides = {}
             elif not varying:
                 try:
                     temp = stage.fresh_stage(const_overrides)
                     temp.enabled = True
                     temp.mix = 1.0
-                    wet = self._process_stage_wet(temp, current, sidechain_trigger=sidechain_trigger)
+                    wet = self._process_stage_wet(
+                        temp, current, sidechain_trigger=sidechain_trigger
+                    )
                     return _finalize(wet)
                 except (KeyError, ValueError, TypeError, RuntimeError):
                     pass
         if not varying:
             if eff_mix is not None:
-                wet = self._process_stage_wet(stage, current, sidechain_trigger=sidechain_trigger)
+                wet = self._process_stage_wet(
+                    stage, current, sidechain_trigger=sidechain_trigger
+                )
                 return _finalize(wet)
-            return self._process_stage(stage, current, sidechain_trigger=sidechain_trigger)
+            return self._process_stage(
+                stage, current, sidechain_trigger=sidechain_trigger
+            )
 
         # Pedalboard Delay is stateful. Rebuilding a processor for overlapping
         # modulation blocks resets its delay line and drops all feedback repeats.
         # Evaluate the delay recurrence continuously across the full buffer for
         # varying delay_seconds, feedback, mix, simultaneous curves, and constant overrides.
-        if stage.name == "delay" and set(varying) <= {"delay_seconds", "feedback", "mix"}:
+        if stage.name == "delay" and set(varying) <= {
+            "delay_seconds",
+            "feedback",
+            "mix",
+        }:
             if "feedback" in varying:
-                feedback = np.clip(varying["feedback"], 0.0, 0.999).astype(np.float32, copy=False)
+                feedback = np.clip(varying["feedback"], 0.0, 0.999).astype(
+                    np.float32, copy=False
+                )
             else:
                 fb_val = float(
                     np.clip(
@@ -255,12 +273,16 @@ class _FXChainProcessingMixin:
                 internal_mix = np.clip(varying["mix"], 0.0, 1.0)[np.newaxis, :]
             else:
                 internal_mix = float(
-                    np.clip(const_overrides.get("mix", stage.get_param("mix")), 0.0, 1.0)
+                    np.clip(
+                        const_overrides.get("mix", stage.get_param("mix")), 0.0, 1.0
+                    )
                 )
 
             if "delay_seconds" not in varying:
                 eff_delay_sec = float(
-                    const_overrides.get("delay_seconds", stage.get_param("delay_seconds"))
+                    const_overrides.get(
+                        "delay_seconds", stage.get_param("delay_seconds")
+                    )
                 )
                 delay_samples = round(eff_delay_sec * SAMPLE_RATE)
                 if delay_samples <= 0:
@@ -281,9 +303,9 @@ class _FXChainProcessingMixin:
                 # evaluation whenever delay drops below 2 samples.
                 in_data = current.data.astype(np.float32, copy=False)
                 delayed = np.zeros((2, n), dtype=np.float32)
-                delay_samps = np.maximum(0.0, varying["delay_seconds"].astype(np.float64)) * float(
-                    SAMPLE_RATE
-                )
+                delay_samps = np.maximum(
+                    0.0, varying["delay_seconds"].astype(np.float64)
+                ) * float(SAMPLE_RATE)
                 pos = 0
                 max_block = 8192
                 while pos < n:
@@ -342,16 +364,18 @@ class _FXChainProcessingMixin:
                         k1_arr = k0_arr + 1
                         fb0_arr = feedback[k0_arr].astype(np.float64)[np.newaxis, :]
                         fb1_arr = feedback[k1_arr].astype(np.float64)[np.newaxis, :]
-                        v0_arr = in_data[:, k0_arr].astype(np.float64) + delayed[:, k0_arr].astype(
-                            np.float64
-                        ) * fb0_arr
-                        v1_arr = in_data[:, k1_arr].astype(np.float64) + delayed[:, k1_arr].astype(
-                            np.float64
-                        ) * fb1_arr
-                        w1_arr = frac_arr[np.newaxis, :]
-                        delayed[:, v_idx] = ((1.0 - w1_arr) * v0_arr + w1_arr * v1_arr).astype(
-                            np.float32
+                        v0_arr = (
+                            in_data[:, k0_arr].astype(np.float64)
+                            + delayed[:, k0_arr].astype(np.float64) * fb0_arr
                         )
+                        v1_arr = (
+                            in_data[:, k1_arr].astype(np.float64)
+                            + delayed[:, k1_arr].astype(np.float64) * fb1_arr
+                        )
+                        w1_arr = frac_arr[np.newaxis, :]
+                        delayed[:, v_idx] = (
+                            (1.0 - w1_arr) * v0_arr + w1_arr * v1_arr
+                        ).astype(np.float32)
                     pos += step
             plugin_out = (
                 current.data.astype(np.float32) * (1.0 - internal_mix)
@@ -367,10 +391,14 @@ class _FXChainProcessingMixin:
                 temp = stage.fresh_stage(overrides)
                 temp.enabled = True
                 temp.mix = 1.0  # original stage mix is applied once by _finalize
-                wet = self._process_stage(temp, current, sidechain_trigger=sidechain_trigger)
+                wet = self._process_stage(
+                    temp, current, sidechain_trigger=sidechain_trigger
+                )
                 return _finalize(wet)
             except (KeyError, ValueError, TypeError, RuntimeError):
-                return self._process_stage(stage, current, sidechain_trigger=sidechain_trigger)
+                return self._process_stage(
+                    stage, current, sidechain_trigger=sidechain_trigger
+                )
 
         if stage.is_plugin:
             # Contiguous chunked streaming preserves Pedalboard internal DSP state
@@ -394,22 +422,33 @@ class _FXChainProcessingMixin:
                         assert board is not None
                         for _rk, _val in block_overrides.items():
                             _key = temp_stage.param_name(str(_rk))
-                            _resolved = temp_stage._resolve_value(str(_rk), _key, float(_val))
+                            _resolved = temp_stage._resolve_value(
+                                str(_rk), _key, float(_val)
+                            )
                             _attr = _key
                             if not hasattr(temp_stage.processor, _attr):
                                 mapped = _PLUGIN_ATTR_MAP.get(_key)
-                                if mapped is not None and hasattr(temp_stage.processor, mapped):
+                                if mapped is not None and hasattr(
+                                    temp_stage.processor, mapped
+                                ):
                                     _attr = mapped
                             try:
                                 setattr(temp_stage.processor, _attr, _resolved)
                                 temp_stage.params[_key] = _resolved
                                 temp_stage.plugin_config[_attr] = _resolved
-                            except (AttributeError, RuntimeError, TypeError, ValueError):
+                            except (
+                                AttributeError,
+                                RuntimeError,
+                                TypeError,
+                                ValueError,
+                            ):
                                 temp_stage.set_param(str(_rk), float(_val))
                                 board[0] = temp_stage.processor
                     assert board is not None
                     chunk = current.data[:, start:end]
-                    out[:, start:end] = run_pedalboard(board, chunk, SAMPLE_RATE, reset=False)
+                    out[:, start:end] = run_pedalboard(
+                        board, chunk, SAMPLE_RATE, reset=False
+                    )
                 return _finalize(AudioBuffer(out))
             except (KeyError, ValueError, TypeError, RuntimeError):
                 return self._process_stage(stage, current)
@@ -440,7 +479,9 @@ class _FXChainProcessingMixin:
                     for _rk, _val in block_overrides.items():
                         temp_stage.set_param(str(_rk), float(_val))
                 wet_buf = self._process_stage(
-                    temp_stage, AudioBuffer(seg.copy()), sidechain_trigger=sidechain_trigger
+                    temp_stage,
+                    AudioBuffer(seg.copy()),
+                    sidechain_trigger=sidechain_trigger,
                 )
                 wet = wet_buf.data.astype(np.float32)
             except (KeyError, ValueError, TypeError, RuntimeError):
@@ -459,7 +500,6 @@ class _FXChainProcessingMixin:
         denom = np.maximum(win_acc[hop : hop + n], 1e-6)
         result = out_pad[:, hop : hop + n] / denom[np.newaxis, :]
         return _finalize(AudioBuffer(result.astype(np.float32)))
-
 
     def _compile_param_curves(
         self,
@@ -509,10 +549,19 @@ class _FXChainProcessingMixin:
                     n = int(entry.get("num_samples") or 0)
                 if not n:
                     if hasattr(source, "points"):
-                        n = max(1, int(tl.beats_to_samples(max((p.beat for p in source.points), default=1.0))))
+                        n = max(
+                            1,
+                            int(
+                                tl.beats_to_samples(
+                                    max((p.beat for p in source.points), default=1.0)
+                                )
+                            ),
+                        )
                     else:
                         n = max(1, int(tl.bars_to_samples(1.0)))
-                raw = evaluate_modulator(source, tl, n, trigger=trigger, target=entry["param"])
+                raw = evaluate_modulator(
+                    source, tl, n, trigger=trigger, target=entry["param"]
+                )
                 curve = raw.astype(np.float64)
                 mode = entry.get("mode", "add")
                 base = entry.get("base")
@@ -523,7 +572,11 @@ class _FXChainProcessingMixin:
                         base = 0.0
                 depth = float(entry.get("depth", 1.0))
                 if mode == "replace":
-                    vals = float(base) + depth * curve if entry.get("base") is not None else depth * curve
+                    vals = (
+                        float(base) + depth * curve
+                        if entry.get("base") is not None
+                        else depth * curve
+                    )
                 elif mode == "multiply":
                     vals = float(base) * (1.0 + depth * curve)
                 else:
@@ -535,13 +588,11 @@ class _FXChainProcessingMixin:
                 compiled.setdefault(idx, {})[entry["param"]] = vals.astype(np.float32)
         return compiled
 
-
     def reset(self) -> FXChain:
         """Clear internal DSP state on all Pedalboard plugin stages."""
         for stage in self._stages:
             stage.reset()
         return self
-
 
     @staticmethod
     def _is_stage_stream_safe(stage: FXStage) -> tuple[bool, str]:
@@ -552,10 +603,12 @@ class _FXChainProcessingMixin:
         desc = FX_STAGE_REGISTRY.get(key)
         if desc is not None and desc.stream_safe:
             if key == "stereo_width" and stage.params.get("mono_below_hz") is not None:
-                return False, f"{stage.name} (mono_below_hz uses a stateful crossover filter)"
+                return (
+                    False,
+                    f"{stage.name} (mono_below_hz uses a stateful crossover filter)",
+                )
             return True, ""
         return False, stage.name
-
 
     def validate_streaming(self, *, allow_stateful_callables: bool = False) -> None:
         """Raise ``NotImplementedError`` if any active stage is unsafe for chunked streaming."""
@@ -575,7 +628,6 @@ class _FXChainProcessingMixin:
                 f"stateful non-Pedalboard stage(s): {joined}. Use Pedalboard plugin stages, "
                 f"certified memoryless stages, or pass allow_stateful_callables=True to opt out."
             )
-
 
     def process(
         self,
@@ -615,11 +667,14 @@ class _FXChainProcessingMixin:
         for idx, stage in enumerate(self._stages):
             stage_curves = compiled.get(idx)
             has_enabled_mod = bool(
-                stage_curves and any(stage.param_name(k) == "enabled" for k in stage_curves)
+                stage_curves
+                and any(stage.param_name(k) == "enabled" for k in stage_curves)
             )
             has_mix_mod = bool(
                 stage_curves
-                and any(stage._is_stage_mix_param(stage.param_name(k)) for k in stage_curves)
+                and any(
+                    stage._is_stage_mix_param(stage.param_name(k)) for k in stage_curves
+                )
             )
             if not stage.enabled and not has_enabled_mod:
                 continue
@@ -651,7 +706,6 @@ class _FXChainProcessingMixin:
         _flush_pb()
         return current
 
-
     def process_file(
         self,
         input_path: str | Path,
@@ -671,8 +725,14 @@ class _FXChainProcessingMixin:
         reverb/delay tails with ``tail_seconds`` of silence, and writes the
         result to ``output_path``.
         """
-        if isinstance(chunk_frames, bool) or not isinstance(chunk_frames, int) or chunk_frames <= 0:
-            raise ValueError(f"chunk_frames must be a positive integer, got {chunk_frames!r}")
+        if (
+            isinstance(chunk_frames, bool)
+            or not isinstance(chunk_frames, int)
+            or chunk_frames <= 0
+        ):
+            raise ValueError(
+                f"chunk_frames must be a positive integer, got {chunk_frames!r}"
+            )
         tail_sec = validate_non_negative("tail_seconds", tail_seconds)
 
         self.validate_streaming(allow_stateful_callables=allow_stateful_callables)
@@ -715,7 +775,6 @@ class _FXChainProcessingMixin:
 
         return out
 
-
     def __call__(
         self,
         buf: AudioBuffer,
@@ -734,4 +793,3 @@ class _FXChainProcessingMixin:
             reset=reset,
             allow_stateful_callables=allow_stateful_callables,
         )
-

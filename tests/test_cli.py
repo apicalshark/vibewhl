@@ -40,19 +40,25 @@ def _assert_clean_cli_error(
 
 def test_fetch_assets_invalid_soundfont_shows_clean_error() -> None:
     res = runner.invoke(app, ["fetch-assets", "--soundfont", "invalid_name"])
-    _assert_clean_cli_error(res, expected_hint_substring="vibewhl banks", expected_exit_code=2)
+    _assert_clean_cli_error(
+        res, expected_hint_substring="vibewhl banks", expected_exit_code=2
+    )
     assert "Unknown SoundFont 'invalid_name'" in res.stderr
 
 
 def test_fetch_assets_invalid_sfz_shows_clean_error() -> None:
     res = runner.invoke(app, ["fetch-assets", "--sfz", "invalid_sfz"])
-    _assert_clean_cli_error(res, expected_hint_substring="vibewhl banks", expected_exit_code=2)
+    _assert_clean_cli_error(
+        res, expected_hint_substring="vibewhl banks", expected_exit_code=2
+    )
     assert "Unknown SFZ bank 'invalid_sfz'" in res.stderr
 
 
 def test_fetch_genre_invalid_genre_shows_clean_error() -> None:
     res = runner.invoke(app, ["fetch-genre", "invalid_genre"])
-    _assert_clean_cli_error(res, expected_hint_substring="vibewhl genres", expected_exit_code=2)
+    _assert_clean_cli_error(
+        res, expected_hint_substring="vibewhl genres", expected_exit_code=2
+    )
     assert "Unknown genre 'invalid_genre'" in res.stderr
 
 
@@ -82,7 +88,9 @@ def test_debug_flag_reraises_and_resets_between_invocations(tmp_path: Path) -> N
 
     # Subsequent invocation without --debug must return to concise error handling.
     normal_res = runner.invoke(app, ["analyze", str(bad_file)])
-    _assert_clean_cli_error(normal_res, expected_hint_substring="WAV", expected_exit_code=4)
+    _assert_clean_cli_error(
+        normal_res, expected_hint_substring="WAV", expected_exit_code=4
+    )
 
 
 def test_debug_flag_prints_full_traceback_in_subprocess(tmp_path: Path) -> None:
@@ -90,7 +98,14 @@ def test_debug_flag_prints_full_traceback_in_subprocess(tmp_path: Path) -> None:
     bad_file.write_text("# Not audio\n", encoding="utf-8")
 
     proc = subprocess.run(
-        [sys.executable, "-c", "import sys; from vibewhl.cli import app; sys.exit(app())", "--debug", "analyze", str(bad_file)],
+        [
+            sys.executable,
+            "-c",
+            "import sys; from vibewhl.cli import app; sys.exit(app())",
+            "--debug",
+            "analyze",
+            str(bad_file),
+        ],
         capture_output=True,
         text=True,
         check=False,
@@ -165,7 +180,9 @@ def test_other_commands_use_shared_error_boundary(
     _assert_clean_cli_error(res, expected_hint_substring="permissions")
 
 
-def test_genres_command_uses_shared_error_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_genres_command_uses_shared_error_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     class _BrokenDict(dict):
         def items(self):
             raise RuntimeError("broken registry")
@@ -178,7 +195,15 @@ def test_genres_command_uses_shared_error_boundary(monkeypatch: pytest.MonkeyPat
 def test_doctor_text_and_json_happy_path() -> None:
     text_res = runner.invoke(app, ["doctor"])
     assert text_res.exit_code == 0, text_res.output
-    for name in ("Python", "Pedalboard", "MeltySynth", "DawDreamer", "Soundbanks", "ffmpeg", "libfluidsynth"):
+    for name in (
+        "Python",
+        "Pedalboard",
+        "MeltySynth",
+        "DawDreamer",
+        "Soundbanks",
+        "ffmpeg",
+        "libfluidsynth",
+    ):
         assert name in text_res.stdout
 
     json_res = runner.invoke(app, ["doctor", "--json"])
@@ -188,7 +213,15 @@ def test_doctor_text_and_json_happy_path() -> None:
     checks = payload["checks"]
     assert isinstance(checks, list)
     names = [c["name"] for c in checks]
-    assert names == ["Python", "Pedalboard", "MeltySynth", "DawDreamer", "Soundbanks", "ffmpeg", "libfluidsynth"]
+    assert names == [
+        "Python",
+        "Pedalboard",
+        "MeltySynth",
+        "DawDreamer",
+        "Soundbanks",
+        "ffmpeg",
+        "libfluidsynth",
+    ]
     for check in checks:
         assert set(check.keys()) == {"name", "required", "status", "detail", "hint"}
         assert isinstance(check["required"], bool)
@@ -197,7 +230,9 @@ def test_doctor_text_and_json_happy_path() -> None:
         assert check["hint"] is None or isinstance(check["hint"], str)
 
 
-def test_doctor_direct_python_call_and_global_json_flag(capsys: pytest.CaptureFixture[str]) -> None:
+def test_doctor_direct_python_call_and_global_json_flag(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     cli.doctor()
     text_out = capsys.readouterr().out
     assert "Python" in text_out
@@ -248,7 +283,9 @@ def test_doctor_isolates_faust_compile_failure(monkeypatch: pytest.MonkeyPatch) 
     assert "libfluidsynth" in by_name
 
 
-def test_doctor_optional_dependencies_warn_without_failing(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_doctor_optional_dependencies_warn_without_failing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from vibewhl.instruments import soundfont as soundfont_mod
 
     monkeypatch.setattr(cli.shutil, "which", lambda cmd: None)
@@ -300,7 +337,9 @@ def test_global_json_flag_emits_structured_error_envelopes(tmp_path: Path) -> No
     assert payload_corrupt["category"] == "corrupt_audio"
 
     # Invalid argument -> exit 2 + INVALID_ARGUMENT JSON on stdout with valid_values
-    res_invalid = runner.invoke(app, ["--json", "sounds", "--category", "nonexistent_cat"])
+    res_invalid = runner.invoke(
+        app, ["--json", "sounds", "--category", "nonexistent_cat"]
+    )
     assert res_invalid.exit_code == int(cli.CLIExitCode.INVALID_ARGUMENT)
     payload_invalid = json.loads(res_invalid.stdout)
     assert payload_invalid["error_code"] == "INVALID_ARGUMENT"
@@ -318,7 +357,9 @@ def test_global_json_works_for_subcommands() -> None:
     assert json.loads(res_doc.stdout)["ok"] is True
 
 
-def test_env_vibewhl_debug_reraises(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_env_vibewhl_debug_reraises(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setenv("VIBEWHL_DEBUG", "1")
     missing = tmp_path / "nope.wav"
     res = runner.invoke(app, ["analyze", str(missing)])
@@ -356,7 +397,9 @@ def test_init_and_render_starter_templates_emit_zero_deprecation_warnings(
     out_wav = tmp_path / f"{template_name}.wav"
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", DeprecationWarning)
-        init_res = runner.invoke(app, ["init", str(proj_dir), "--template", template_name])
+        init_res = runner.invoke(
+            app, ["init", str(proj_dir), "--template", template_name]
+        )
         assert init_res.exit_code == 0, init_res.output
         script = proj_dir / "song.py"
         assert script.is_file()
@@ -372,7 +415,9 @@ def test_init_and_render_starter_templates_emit_zero_deprecation_warnings(
 def test_render_rejects_conflicting_format_and_extension(tmp_path: Path) -> None:
     script = tmp_path / "dummy.py"
     script.write_text("x = 1\n", encoding="utf-8")
-    res = runner.invoke(app, ["render", str(script), "--format", "m4a", "-o", str(tmp_path / "foo.wav")])
+    res = runner.invoke(
+        app, ["render", str(script), "--format", "m4a", "-o", str(tmp_path / "foo.wav")]
+    )
     assert res.exit_code == int(cli.CLIExitCode.INVALID_ARGUMENT)
     assert "Conflicting --format" in res.stderr
 
@@ -398,11 +443,16 @@ def test_play_audio_iterates_all_available_backends_on_failure(
     buf = AudioBuffer.silence(2048)
     tried: list[str] = []
 
-    monkeypatch.setattr(playback, "detect_playback_backends", lambda: ["sounddevice", "ffplay", "aplay"])
+    monkeypatch.setattr(
+        playback, "detect_playback_backends", lambda: ["sounddevice", "ffplay", "aplay"]
+    )
     monkeypatch.setattr(
         playback,
         "_play_sounddevice",
-        lambda _buf: (tried.append("sounddevice"), playback.PlaybackResult(False, "sounddevice", error="no device"))[1],
+        lambda _buf: (
+            tried.append("sounddevice"),
+            playback.PlaybackResult(False, "sounddevice", error="no device"),
+        )[1],
     )
 
     def _fake_subproc(backend: str, wav_path: Path) -> playback.PlaybackResult:
@@ -475,7 +525,9 @@ def test_preview_play_fallback_uses_unique_temp_file_and_ignores_symlink(
     monkeypatch.setattr(tempfile, "tempdir", None)
     monkeypatch.setattr(
         "vibewhl.core.playback.play_audio",
-        lambda _buf, wav_path=None: PlaybackResult(played=False, error="no audio device"),
+        lambda _buf, wav_path=None: PlaybackResult(
+            played=False, error="no audio device"
+        ),
     )
 
     canary = tmp_path / "canary.txt"
@@ -534,7 +586,9 @@ def test_click_bad_parameter_choice_and_range_emit_json_error() -> None:
     assert payload_tier["hint"]
 
     # Range option error with local --json
-    res_dur = runner.invoke(app, ["preview", "b-kick-house", "--duration", "999", "--json"])
+    res_dur = runner.invoke(
+        app, ["preview", "b-kick-house", "--duration", "999", "--json"]
+    )
     assert res_dur.exit_code == int(cli.CLIExitCode.INVALID_ARGUMENT)
     assert res_dur.stderr == ""
     payload_dur = json.loads(res_dur.stdout)
@@ -626,5 +680,3 @@ def test_direct_subprocess_cli_json_parsing_error() -> None:
     assert payload["error_code"] == "INVALID_ARGUMENT"
     assert payload["category"] == "invalid_argument"
     assert payload["valid_values"] == ["studio", "standard", "starter", "legacy"]
-
-

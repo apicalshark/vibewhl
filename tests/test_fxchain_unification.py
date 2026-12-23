@@ -175,7 +175,9 @@ def test_all_56_processors_callable_on_fxchain_and_preserve_buffer_contract() ->
         assert out.data.dtype == np.float32
         assert out.data.ndim == 2 and out.data.shape[0] == 2
         assert out.sample_rate == SAMPLE_RATE
-        assert np.isfinite(out.data).all(), f"FXChain.{name} produced non-finite samples"
+        assert np.isfinite(out.data).all(), (
+            f"FXChain.{name} produced non-finite samples"
+        )
 
 
 # ------------------------------------------------------------------ 2. Restored Parameters
@@ -234,11 +236,17 @@ def test_sidechain_stages_accept_explicit_or_context_trigger() -> None:
     target = _tone(440.0, duration=0.5, amp=0.3)
     key = _tone(100.0, duration=0.5, amp=0.7)
 
-    for stage_name in ("sidechain_duck", "dynamic_vocal_pocket", "multiband_sidechain_duck"):
+    for stage_name in (
+        "sidechain_duck",
+        "dynamic_vocal_pocket",
+        "multiband_sidechain_duck",
+    ):
         # Context trigger via FXChain.process(..., sidechain_trigger=key)
         ch_ctx = getattr(FXChain(), stage_name)(threshold_db=-30.0, ratio=6.0)
         out_ctx = ch_ctx.process(target, sidechain_trigger=key)
-        assert out_ctx.rms_dbfs() < target.rms_dbfs() - 2.0, f"{stage_name} did not duck with context key"
+        assert out_ctx.rms_dbfs() < target.rms_dbfs() - 2.0, (
+            f"{stage_name} did not duck with context key"
+        )
 
         # Without trigger or context key -> clean bypass
         out_bypass = ch_ctx.process(target)
@@ -255,7 +263,9 @@ def test_sidechain_stages_accept_explicit_or_context_trigger() -> None:
 
 def test_eq3_set_param_updates_only_targeted_band() -> None:
     src = _three_band_tone(duration=1.0)
-    chain = FXChain().eq3(low_db=6.0, mid_db=0.0, high_db=-6.0, low_hz=250.0, high_hz=3500.0)
+    chain = FXChain().eq3(
+        low_db=6.0, mid_db=0.0, high_db=-6.0, low_hz=250.0, high_hz=3500.0
+    )
     assert len(chain.stages) == 1
     assert chain.stages[0].name == "eq3"
 
@@ -323,20 +333,30 @@ def test_goal_knobs_and_channel_chains_have_zero_lambdas_and_export_cleanly() ->
         assert len(ch.stages) > 0
         for st in ch.stages:
             assert st.name != "<lambda>", f"goal_knob('{knob}') emitted opaque lambda"
-            assert st.method_name in FX_STAGE_REGISTRY, f"{st.method_name} not registered"
+            assert st.method_name in FX_STAGE_REGISTRY, (
+                f"{st.method_name} not registered"
+            )
         preset = preset_from_fx_chain(ch, name=f"knob_{knob}")
         rebuilt = build_fx_chain_from_preset(preset)
-        assert [s.method_name for s in rebuilt.stages] == [s.method_name for s in ch.stages]
+        assert [s.method_name for s in rebuilt.stages] == [
+            s.method_name for s in ch.stages
+        ]
 
     for preset_name in sorted(CHANNEL_CHAIN_PRESETS):
         ch = get_channel_chain(preset_name, bpm=128.0)
         assert len(ch.stages) > 0
         for st in ch.stages:
-            assert st.name != "<lambda>", f"get_channel_chain('{preset_name}') emitted opaque lambda"
-            assert st.method_name in FX_STAGE_REGISTRY, f"{st.method_name} not registered"
+            assert st.name != "<lambda>", (
+                f"get_channel_chain('{preset_name}') emitted opaque lambda"
+            )
+            assert st.method_name in FX_STAGE_REGISTRY, (
+                f"{st.method_name} not registered"
+            )
         preset = preset_from_fx_chain(ch, name=f"chan_{preset_name}")
         rebuilt = build_fx_chain_from_preset(preset)
-        assert [s.method_name for s in rebuilt.stages] == [s.method_name for s in ch.stages]
+        assert [s.method_name for s in rebuilt.stages] == [
+            s.method_name for s in ch.stages
+        ]
 
 
 # ------------------------------------------------------------------ 6. effect_catalog() Parity
@@ -394,7 +414,9 @@ def test_preset_from_fx_chain_roundtrip_preserves_order_params_enabled_and_mix(
     chain.set_enabled("highpass", False)
     chain.set_mix("eq3", 0.65)
 
-    preset = preset_from_fx_chain(chain, name="Studio Vocal Strip", tags=["vocal", "studio"])
+    preset = preset_from_fx_chain(
+        chain, name="Studio Vocal Strip", tags=["vocal", "studio"]
+    )
     assert preset.kind == "fx_chain"
     assert len(preset.effects) == len(chain.stages)
 
@@ -418,7 +440,9 @@ def test_preset_from_fx_chain_roundtrip_preserves_order_params_enabled_and_mix(
     assert np.allclose(out_orig.data, out_rebuilt.data, atol=1e-5)
 
 
-def test_legacy_preset_json_without_enabled_or_mix_loads_with_defaults(tmp_path: Path) -> None:
+def test_legacy_preset_json_without_enabled_or_mix_loads_with_defaults(
+    tmp_path: Path,
+) -> None:
     legacy = {
         "name": "Legacy Strip",
         "kind": "fx_chain",
@@ -513,7 +537,9 @@ def test_process_stage_wet_respects_supports_sidechain_context_flag() -> None:
         assert len(enabled_factory_calls) == 2
         assert all(call["trigger"] is key for call in enabled_factory_calls)
         assert np.allclose(wet_bound.data, src.data * 0.25, atol=1e-6)
-        assert np.allclose(stage_bound.data, 0.5 * src.data + 0.5 * (src.data * 0.25), atol=1e-6)
+        assert np.allclose(
+            stage_bound.data, 0.5 * src.data + 0.5 * (src.data * 0.25), atol=1e-6
+        )
     finally:
         FX_STAGE_REGISTRY.pop(disabled_name, None)
         FX_STAGE_REGISTRY.pop(enabled_name, None)

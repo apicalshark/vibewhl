@@ -159,9 +159,7 @@ def test_render_preview_preroll_preserves_reverb_tail_and_sidechain() -> None:
         release_ms=200.0,
     )
 
-    sc_with = sc_session.render_preview(
-        bars=(2, 3), tracks=["bass"], preroll_beats=4.0
-    )
+    sc_with = sc_session.render_preview(bars=(2, 3), tracks=["bass"], preroll_beats=4.0)
     sc_without = sc_session.render_preview(
         bars=(2, 3), tracks=["bass"], preroll_beats=0.0
     )
@@ -402,16 +400,33 @@ def test_render_preview_64_bar_4_track_performance() -> None:
         base = bar * 4.0
         for beat in range(4):
             drum_notes.append(
-                NoteEvent(pitch=36, start_beat=base + beat, duration_beats=0.5, velocity=110)
+                NoteEvent(
+                    pitch=36, start_beat=base + beat, duration_beats=0.5, velocity=110
+                )
             )
         bass_notes.append(
-            NoteEvent(pitch=36 + (bar % 4) * 2, start_beat=base, duration_beats=3.5, velocity=100)
+            NoteEvent(
+                pitch=36 + (bar % 4) * 2,
+                start_beat=base,
+                duration_beats=3.5,
+                velocity=100,
+            )
         )
         pad_notes.append(
-            NoteEvent(pitch=60 + (bar % 4) * 2, start_beat=base, duration_beats=3.8, velocity=80)
+            NoteEvent(
+                pitch=60 + (bar % 4) * 2,
+                start_beat=base,
+                duration_beats=3.8,
+                velocity=80,
+            )
         )
         lead_notes.append(
-            NoteEvent(pitch=72 + (bar % 7), start_beat=base + 0.5, duration_beats=1.0, velocity=95)
+            NoteEvent(
+                pitch=72 + (bar % 7),
+                start_beat=base + 0.5,
+                duration_beats=1.0,
+                velocity=95,
+            )
         )
 
     session.add_aux(
@@ -544,7 +559,9 @@ def test_render_preview_master_parity_with_session_render(tmp_path: Path) -> Non
         seg = low[:, 2048:-2048]
         mid = 0.5 * (seg[0] + seg[1])
         side = 0.5 * (seg[0] - seg[1])
-        return float(np.sqrt(np.mean(side**2))) / (float(np.sqrt(np.mean(mid**2))) + 1e-12)
+        return float(np.sqrt(np.mean(side**2))) / (
+            float(np.sqrt(np.mean(mid**2))) + 1e-12
+        )
 
     session = Session(bpm=120.0, bars=2.0, master_width=1.4, master_gain_db=2.5)
     n = session.total_samples
@@ -628,7 +645,9 @@ def test_render_preview_master_parity_with_session_render(tmp_path: Path) -> Non
     assert np.allclose(prev_chain.audio.data, bundle_chain.mix.data, atol=1e-5)
     assert np.allclose(prev_look_chain.audio.data, bundle_chain.mix.data, atol=1e-5)
     assert abs(_measure_integrated_lufs(prev_look_obj.audio) - (-11.0)) <= 0.15
-    assert measure_true_peak_dbtp(prev_look_obj.audio, oversample=8, quality="VHQ") <= -1.0
+    assert (
+        measure_true_peak_dbtp(prev_look_obj.audio, oversample=8, quality="VHQ") <= -1.0
+    )
 
     # Passing both master_look and master_chain raises ValueError
     with pytest.raises(ValueError, match="not both"):
@@ -717,7 +736,9 @@ def test_render_preview_no_deprecation_warnings_and_preserves_bus_trim_db(
         preview = session.render_preview(bars=(0, 1))
 
     dep_warnings = [w for w in rec if issubclass(w.category, DeprecationWarning)]
-    assert dep_warnings == [], f"Unexpected DeprecationWarnings: {[str(w.message) for w in dep_warnings]}"
+    assert dep_warnings == [], (
+        f"Unexpected DeprecationWarnings: {[str(w.message) for w in dep_warnings]}"
+    )
 
     full = session.render(tmp_path / "full", bypass_mastering=True)
     assert np.allclose(preview.audio.data, full.mix.data, atol=1e-5)
@@ -768,7 +789,11 @@ def test_render_preview_parity_midi_fx_tuning_bus_trim_phase_and_warnings(
         clips=[
             PatternClip(
                 pattern=Pattern(
-                    notes=[NoteEvent(pitch=69, start_beat=0.0, duration_beats=7.5, velocity=100)]
+                    notes=[
+                        NoteEvent(
+                            pitch=69, start_beat=0.0, duration_beats=7.5, velocity=100
+                        )
+                    ]
                 ),
                 start_beat=0.0,
             )
@@ -783,11 +808,17 @@ def test_render_preview_parity_midi_fx_tuning_bus_trim_phase_and_warnings(
         warnings.simplefilter("always", DeprecationWarning)
         prev_tune = s_tune.render_preview(bars=(0, 2), preroll_beats=0.0)
     dep_warnings = [w for w in caught if issubclass(w.category, DeprecationWarning)]
-    assert dep_warnings == [], f"Unexpected DeprecationWarnings: {[str(w.message) for w in dep_warnings]}"
+    assert dep_warnings == [], (
+        f"Unexpected DeprecationWarnings: {[str(w.message) for w in dep_warnings]}"
+    )
 
     assert np.allclose(prev_tune.audio.data, ref_tune.mix.data, atol=1e-4)
-    assert abs(_dominant_freq_hz(prev_tune.audio) - _dominant_freq_hz(ref_tune.mix)) < 2.0
-    assert _dominant_freq_hz(prev_tune.audio) > 850.0  # tuned up to ~880 Hz (not 440 Hz)
+    assert (
+        abs(_dominant_freq_hz(prev_tune.audio) - _dominant_freq_hz(ref_tune.mix)) < 2.0
+    )
+    assert (
+        _dominant_freq_hz(prev_tune.audio) > 850.0
+    )  # tuned up to ~880 Hz (not 440 Hz)
 
     # 2. Bus.trim_db + Bus.fader_db + Bus.phase_invert + Track.trim_db with zero warnings
     s_bus = Session(bpm=120.0, bars=2.0)
@@ -801,7 +832,9 @@ def test_render_preview_parity_midi_fx_tuning_bus_trim_phase_and_warnings(
         warnings.simplefilter("always", DeprecationWarning)
         prev_bus = s_bus.render_preview(bars=(0, 2), preroll_beats=0.0)
     dep_bus = [w for w in caught_bus if issubclass(w.category, DeprecationWarning)]
-    assert dep_bus == [], f"Unexpected DeprecationWarnings: {[str(w.message) for w in dep_bus]}"
+    assert dep_bus == [], (
+        f"Unexpected DeprecationWarnings: {[str(w.message) for w in dep_bus]}"
+    )
 
     assert _corr(prev_bus.audio, ref_bus.mix) > 0.9999
     assert abs(_rms(prev_bus.audio) - _rms(ref_bus.mix)) < 1e-5
@@ -895,10 +928,12 @@ def test_render_preview_parity_master_strip_master_chain_and_post_master_fx(
     n2 = s_mod.total_samples
     t2 = np.arange(n2, dtype=np.float32) / SAMPLE_RATE
     l2 = (
-        0.22 * np.sin(2.0 * np.pi * 300.0 * t2) + 0.18 * np.sin(2.0 * np.pi * 5000.0 * t2)
+        0.22 * np.sin(2.0 * np.pi * 300.0 * t2)
+        + 0.18 * np.sin(2.0 * np.pi * 5000.0 * t2)
     ).astype(np.float32)
     r2 = (
-        0.22 * np.sin(2.0 * np.pi * 360.0 * t2) + 0.18 * np.sin(2.0 * np.pi * 5500.0 * t2)
+        0.22 * np.sin(2.0 * np.pi * 360.0 * t2)
+        + 0.18 * np.sin(2.0 * np.pi * 5500.0 * t2)
     ).astype(np.float32)
     s_mod.add_track("synth", AudioBuffer(np.vstack([l2, r2])))
     s_mod.post_master_fx = FXChain().lowpass(8000.0)
@@ -940,7 +975,9 @@ def test_render_preview_parity_master_strip_master_chain_and_post_master_fx(
     s1 = s_mod.timeline.bars_to_samples(2.0)
     # Past the short IIR startup transient of post_master_fx lowpass, output matches closely
     assert np.allclose(
-        prev_win.audio.data[:, 2048:], ref_mod_raw.mix.data[:, s0 + 2048 : s1], atol=1e-3
+        prev_win.audio.data[:, 2048:],
+        ref_mod_raw.mix.data[:, s0 + 2048 : s1],
+        atol=1e-3,
     )
 
 
@@ -1028,7 +1065,11 @@ def test_build_preview_session_dataclass_field_parity() -> None:
         clips=[
             PatternClip(
                 pattern=Pattern(
-                    notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=2.0, velocity=90)]
+                    notes=[
+                        NoteEvent(
+                            pitch=60, start_beat=0.0, duration_beats=2.0, velocity=90
+                        )
+                    ]
                 ),
                 start_beat=0.0,
             )
@@ -1111,6 +1152,6 @@ def test_build_preview_session_dataclass_field_parity() -> None:
     for f in fields(Session):
         if f.name in windowed_session_fields:
             continue
-        assert getattr(win, f.name) == getattr(
-            session, f.name
-        ), f"Session.{f.name} was not preserved in preview clone"
+        assert getattr(win, f.name) == getattr(session, f.name), (
+            f"Session.{f.name} was not preserved in preview clone"
+        )

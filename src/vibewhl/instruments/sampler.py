@@ -139,8 +139,8 @@ def _adsr_envelope(
     rel_start_val = float(env[gate_end - 1]) if gate_end > 0 else 0.0
     r_end = min(total_samples, gate_end + rel_n)
     if r_end > gate_end:
-        env[gate_end:r_end] = (
-            rel_start_val * (np.linspace(1.0, 0.0, r_end - gate_end, dtype=np.float32) ** 1.5)
+        env[gate_end:r_end] = rel_start_val * (
+            np.linspace(1.0, 0.0, r_end - gate_end, dtype=np.float32) ** 1.5
         )
     return env
 
@@ -223,7 +223,10 @@ def _eval_note_expression_curve(
         return None
     sorted_pts = sorted(points, key=lambda pt: pt[0])
     xs = np.array(
-        [tl.beats_to_samples(note_start_beat + float(b_off)) - start_idx for b_off, _ in sorted_pts],
+        [
+            tl.beats_to_samples(note_start_beat + float(b_off)) - start_idx
+            for b_off, _ in sorted_pts
+        ],
         dtype=np.float64,
     )
     ys = np.array([float(val) for _, val in sorted_pts], dtype=np.float64)
@@ -294,12 +297,16 @@ def _apply_voice_filter(
 
     voice_len = voice.shape[1]
     if cutoff_hz is None and has_timbre and timbre_seg is not None and not has_env:
-        fc_curve = 250.0 * np.power(18000.0 / 250.0, np.clip(timbre_seg.astype(np.float64), 0.0, 1.0))
+        fc_curve = 250.0 * np.power(
+            18000.0 / 250.0, np.clip(timbre_seg.astype(np.float64), 0.0, 1.0)
+        )
     else:
         base_fc = float(cutoff_hz) if cutoff_hz is not None else 18000.0
         fc_curve = np.full(voice_len, base_fc, dtype=np.float64)
         if has_timbre and timbre_seg is not None:
-            fc_curve = fc_curve * np.power(2.0, (np.clip(timbre_seg.astype(np.float64), 0.0, 1.0) - 0.5) * 4.0)
+            fc_curve = fc_curve * np.power(
+                2.0, (np.clip(timbre_seg.astype(np.float64), 0.0, 1.0) - 0.5) * 4.0
+            )
 
     if has_env:
         flt_env = _adsr_envelope(
@@ -393,7 +400,9 @@ def _render_sampler_voice(
         return None
 
     pb_seg: np.ndarray | None = (
-        pb_curve[start_idx : start_idx + voice_len].copy() if pb_curve is not None else None
+        pb_curve[start_idx : start_idx + voice_len].copy()
+        if pb_curve is not None
+        else None
     )
     if expr_pitch_pts and tl is not None:
         expr_pitch_cents = _eval_note_expression_curve(
@@ -403,7 +412,9 @@ def _render_sampler_voice(
             expr_semis = expr_pitch_cents / np.float32(100.0)
             pb_seg = expr_semis if pb_seg is None else (pb_seg + expr_semis)
 
-    has_pb = pb_seg is not None and pb_seg.size > 0 and float(np.max(np.abs(pb_seg))) > 1e-4
+    has_pb = (
+        pb_seg is not None and pb_seg.size > 0 and float(np.max(np.abs(pb_seg))) > 1e-4
+    )
 
     need_src_len = voice_len
     if has_pb and pb_seg is not None:
@@ -448,7 +459,12 @@ def _render_sampler_voice(
 
     timbre_seg = (
         _eval_note_expression_curve(
-            expr.timbre, note_start_beat, start_idx, voice_len, tl, clip_range=(0.0, 1.0)
+            expr.timbre,
+            note_start_beat,
+            start_idx,
+            voice_len,
+            tl,
+            clip_range=(0.0, 1.0),
         )
         if expr is not None and expr.timbre and tl is not None
         else None
@@ -464,17 +480,26 @@ def _render_sampler_voice(
         flt_decay_s=flt_decay_s,
         flt_sustain=flt_sustain,
         flt_release_s=flt_release_s,
-        cc74_seg=cc74_full[start_idx : start_idx + voice_len] if cc74_full is not None else None,
+        cc74_seg=cc74_full[start_idx : start_idx + voice_len]
+        if cc74_full is not None
+        else None,
         timbre_seg=timbre_seg,
     )
 
     vel_gain = float(np.clip(velocity, 1, 127)) / 127.0
-    voice_gain = float(10.0 ** (gain_db / 20.0)) * vel_gain if gain_db != 0.0 else vel_gain
+    voice_gain = (
+        float(10.0 ** (gain_db / 20.0)) * vel_gain if gain_db != 0.0 else vel_gain
+    )
     voice *= voice_gain
 
     if expr is not None and expr.pressure and tl is not None:
         pres_seg = _eval_note_expression_curve(
-            expr.pressure, note_start_beat, start_idx, voice_len, tl, clip_range=(0.0, 1.0)
+            expr.pressure,
+            note_start_beat,
+            start_idx,
+            voice_len,
+            tl,
+            clip_range=(0.0, 1.0),
         )
         if pres_seg is not None:
             voice *= pres_seg[np.newaxis, :]
@@ -517,39 +542,140 @@ class SampleInstrument(ExpressiveInstrumentMixin):
         self,
         source: str | Path | AudioBuffer,
         *,
-        root_note: Annotated[int, Param(min=0, max=127, unit="MIDI note", description="Unity-pitch MIDI root note")] = 60,
-        start_frac: Annotated[float, Param(min=0.0, max=0.99, unit="ratio", description="Normalized sample trim start")] = 0.0,
-        end_frac: Annotated[float, Param(min=0.01, max=1.0, unit="ratio", description="Normalized sample trim end")] = 1.0,
+        root_note: Annotated[
+            int,
+            Param(
+                min=0,
+                max=127,
+                unit="MIDI note",
+                description="Unity-pitch MIDI root note",
+            ),
+        ] = 60,
+        start_frac: Annotated[
+            float,
+            Param(
+                min=0.0,
+                max=0.99,
+                unit="ratio",
+                description="Normalized sample trim start",
+            ),
+        ] = 0.0,
+        end_frac: Annotated[
+            float,
+            Param(
+                min=0.01,
+                max=1.0,
+                unit="ratio",
+                description="Normalized sample trim end",
+            ),
+        ] = 1.0,
         reverse: bool = False,
         loop: bool = False,
-        loop_start: Annotated[int | None, Param(min=0, unit="samples", description="Optional loop start sample index")] = None,
-        loop_end: Annotated[int | None, Param(min=1, unit="samples", description="Optional loop end sample index")] = None,
-        loop_crossfade_ms: Annotated[float, Param(min=0.0, unit="ms", description="Loop boundary crossfade duration")] = 10.0,
-        loop_crossfade_samples: Annotated[
-            int | None, Param(min=0, unit="samples", description="Optional loop crossfade length in samples (overrides loop_crossfade_ms)")
+        loop_start: Annotated[
+            int | None,
+            Param(
+                min=0, unit="samples", description="Optional loop start sample index"
+            ),
         ] = None,
-        attack_s: Annotated[float, Param(min=0.0, unit="s", description="Envelope attack time")] = 0.003,
-        decay_s: Annotated[float, Param(min=0.0, unit="s", description="Envelope decay time")] = 0.1,
-        sustain: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Envelope sustain level")] = 1.0,
-        release_s: Annotated[float, Param(min=0.0, unit="s", description="Envelope release time")] = 0.08,
+        loop_end: Annotated[
+            int | None,
+            Param(min=1, unit="samples", description="Optional loop end sample index"),
+        ] = None,
+        loop_crossfade_ms: Annotated[
+            float,
+            Param(min=0.0, unit="ms", description="Loop boundary crossfade duration"),
+        ] = 10.0,
+        loop_crossfade_samples: Annotated[
+            int | None,
+            Param(
+                min=0,
+                unit="samples",
+                description="Optional loop crossfade length in samples (overrides loop_crossfade_ms)",
+            ),
+        ] = None,
+        attack_s: Annotated[
+            float, Param(min=0.0, unit="s", description="Envelope attack time")
+        ] = 0.003,
+        decay_s: Annotated[
+            float, Param(min=0.0, unit="s", description="Envelope decay time")
+        ] = 0.1,
+        sustain: Annotated[
+            float,
+            Param(min=0.0, max=1.0, unit="ratio", description="Envelope sustain level"),
+        ] = 1.0,
+        release_s: Annotated[
+            float, Param(min=0.0, unit="s", description="Envelope release time")
+        ] = 0.08,
         one_shot: bool = False,
         filter_type: Annotated[
             str,
-            Param(choices=("lpf_1p", "hpf_1p", "lpf_2p", "lpf_4p", "hpf_2p", "hpf_4p", "bpf_2p", "brf_2p"), description="Voice filter topology"),
+            Param(
+                choices=(
+                    "lpf_1p",
+                    "hpf_1p",
+                    "lpf_2p",
+                    "lpf_4p",
+                    "hpf_2p",
+                    "hpf_4p",
+                    "bpf_2p",
+                    "brf_2p",
+                ),
+                description="Voice filter topology",
+            ),
         ] = "lpf_2p",
-        cutoff_hz: Annotated[float | None, Param(min=25.0, max=21600.0, unit="Hz", description="Optional voice filter cutoff frequency")] = None,
-        resonance_db: Annotated[float, Param(min=0.0, max=24.0, unit="dB", description="Voice filter resonance gain")] = 0.0,
-        flt_env_amount: Annotated[float, Param(min=-10.0, max=10.0, unit="octaves", description="Filter envelope modulation depth")] = 0.0,
-        flt_attack_s: Annotated[float | None, Param(min=0.0, unit="s", description="Filter envelope attack time")] = None,
-        flt_decay_s: Annotated[float | None, Param(min=0.0, unit="s", description="Filter envelope decay time")] = None,
-        flt_sustain: Annotated[float | None, Param(min=0.0, max=1.0, unit="ratio", description="Filter envelope sustain level")] = None,
-        flt_release_s: Annotated[float | None, Param(min=0.0, unit="s", description="Filter envelope release time")] = None,
+        cutoff_hz: Annotated[
+            float | None,
+            Param(
+                min=25.0,
+                max=21600.0,
+                unit="Hz",
+                description="Optional voice filter cutoff frequency",
+            ),
+        ] = None,
+        resonance_db: Annotated[
+            float,
+            Param(
+                min=0.0, max=24.0, unit="dB", description="Voice filter resonance gain"
+            ),
+        ] = 0.0,
+        flt_env_amount: Annotated[
+            float,
+            Param(
+                min=-10.0,
+                max=10.0,
+                unit="octaves",
+                description="Filter envelope modulation depth",
+            ),
+        ] = 0.0,
+        flt_attack_s: Annotated[
+            float | None,
+            Param(min=0.0, unit="s", description="Filter envelope attack time"),
+        ] = None,
+        flt_decay_s: Annotated[
+            float | None,
+            Param(min=0.0, unit="s", description="Filter envelope decay time"),
+        ] = None,
+        flt_sustain: Annotated[
+            float | None,
+            Param(
+                min=0.0,
+                max=1.0,
+                unit="ratio",
+                description="Filter envelope sustain level",
+            ),
+        ] = None,
+        flt_release_s: Annotated[
+            float | None,
+            Param(min=0.0, unit="s", description="Filter envelope release time"),
+        ] = None,
         preserve_duration: bool = False,
         formant_shift: float | None = None,
         warp_mode: str = "complex",
     ) -> None:
         buf = _resolve_audio_source(source)
-        self.source: str | None = str(source) if isinstance(source, (str, Path)) else None
+        self.source: str | None = (
+            str(source) if isinstance(source, (str, Path)) else None
+        )
         self.start_frac = float(np.clip(start_frac, 0.0, 0.99))
         self.end_frac = float(np.clip(end_frac, 0.01, 1.0))
         self.reverse = bool(reverse)
@@ -564,7 +690,9 @@ class SampleInstrument(ExpressiveInstrumentMixin):
         self.loop_end = int(loop_end) if loop_end is not None else None
         self.loop_crossfade_ms = max(0.0, float(loop_crossfade_ms))
         self.loop_crossfade_samples: int | None = (
-            max(0, int(loop_crossfade_samples)) if loop_crossfade_samples is not None else None
+            max(0, int(loop_crossfade_samples))
+            if loop_crossfade_samples is not None
+            else None
         )
         self.attack_s = float(attack_s)
         self.decay_s = float(decay_s)
@@ -575,10 +703,14 @@ class SampleInstrument(ExpressiveInstrumentMixin):
         self.cutoff_hz = float(cutoff_hz) if cutoff_hz is not None else None
         self.resonance_db = max(0.0, float(resonance_db))
         self.flt_env_amount = float(flt_env_amount)
-        self.flt_attack_s = self.attack_s if flt_attack_s is None else float(flt_attack_s)
+        self.flt_attack_s = (
+            self.attack_s if flt_attack_s is None else float(flt_attack_s)
+        )
         self.flt_decay_s = self.decay_s if flt_decay_s is None else float(flt_decay_s)
         self.flt_sustain = self.sustain if flt_sustain is None else float(flt_sustain)
-        self.flt_release_s = self.release_s if flt_release_s is None else float(flt_release_s)
+        self.flt_release_s = (
+            self.release_s if flt_release_s is None else float(flt_release_s)
+        )
         self.preserve_duration = bool(preserve_duration)
         self.formant_shift: float | None = (
             float(formant_shift) if formant_shift is not None else None
@@ -590,12 +722,22 @@ class SampleInstrument(ExpressiveInstrumentMixin):
         return {
             "gain": ParameterSpec("gain", 1.0, min_value=0.0, max_value=None),
             "cutoff_hz": ParameterSpec(
-                "cutoff_hz", SAMPLE_RATE * 0.45, min_value=25.0, max_value=SAMPLE_RATE * 0.45, unit="Hz"
+                "cutoff_hz",
+                SAMPLE_RATE * 0.45,
+                min_value=25.0,
+                max_value=SAMPLE_RATE * 0.45,
+                unit="Hz",
             ),
-            "attack_s": ParameterSpec("attack_s", 0.003, min_value=0.0, max_value=None, unit="s"),
-            "decay_s": ParameterSpec("decay_s", 0.1, min_value=0.0, max_value=None, unit="s"),
+            "attack_s": ParameterSpec(
+                "attack_s", 0.003, min_value=0.0, max_value=None, unit="s"
+            ),
+            "decay_s": ParameterSpec(
+                "decay_s", 0.1, min_value=0.0, max_value=None, unit="s"
+            ),
             "sustain": ParameterSpec("sustain", 1.0, min_value=0.0, max_value=1.0),
-            "release_s": ParameterSpec("release_s", 0.08, min_value=0.0, max_value=None, unit="s"),
+            "release_s": ParameterSpec(
+                "release_s", 0.08, min_value=0.0, max_value=None, unit="s"
+            ),
         }
 
     def parameter_specs(self) -> dict[str, ParameterSpec]:
@@ -608,13 +750,23 @@ class SampleInstrument(ExpressiveInstrumentMixin):
                 max_value=SAMPLE_RATE * 0.45,
                 unit="Hz",
             ),
-            "attack_s": ParameterSpec("attack_s", self.attack_s, min_value=0.0, max_value=None, unit="s"),
-            "decay_s": ParameterSpec("decay_s", self.decay_s, min_value=0.0, max_value=None, unit="s"),
-            "sustain": ParameterSpec("sustain", self.sustain, min_value=0.0, max_value=1.0),
-            "release_s": ParameterSpec("release_s", self.release_s, min_value=0.0, max_value=None, unit="s"),
+            "attack_s": ParameterSpec(
+                "attack_s", self.attack_s, min_value=0.0, max_value=None, unit="s"
+            ),
+            "decay_s": ParameterSpec(
+                "decay_s", self.decay_s, min_value=0.0, max_value=None, unit="s"
+            ),
+            "sustain": ParameterSpec(
+                "sustain", self.sustain, min_value=0.0, max_value=1.0
+            ),
+            "release_s": ParameterSpec(
+                "release_s", self.release_s, min_value=0.0, max_value=None, unit="s"
+            ),
         }
 
-    def to_preset(self, name: str | None = None, *, tags: list[str] | None = None) -> Preset:
+    def to_preset(
+        self, name: str | None = None, *, tags: list[str] | None = None
+    ) -> Preset:
         """Serialize this SampleInstrument configuration to a lossless ``Preset``."""
         from vibewhl.core.presets import Preset
 
@@ -689,7 +841,9 @@ class SampleInstrument(ExpressiveInstrumentMixin):
                     source_field = f"params.{key}"
                     break
         if not source:
-            raise ValueError(f"Sampler preset '{preset.name}' requires `instrument` sample ID/path.")
+            raise ValueError(
+                f"Sampler preset '{preset.name}' requires `instrument` sample ID/path."
+            )
         validated_source, is_bundled = _validate_preset_source(
             source,
             kind=preset.kind,
@@ -699,7 +853,9 @@ class SampleInstrument(ExpressiveInstrumentMixin):
             allowed_root=allowed_root,
         )
         sampler_params = {
-            k: v for k, v in preset.params.items() if k not in ("path", "sfz_path", "sf2_path", "source")
+            k: v
+            for k, v in preset.params.items()
+            if k not in ("path", "sfz_path", "sf2_path", "source")
         }
         if is_bundled:
             buf = _resolve_audio_source(validated_source, allow_filesystem=False)
@@ -734,13 +890,20 @@ class SampleInstrument(ExpressiveInstrumentMixin):
         *,
         timeline: Timeline | None = None,
         duration_beats: Annotated[
-            float | None, Param(min=0.0, unit="beats", description="Optional render length in beats")
+            float | None,
+            Param(min=0.0, unit="beats", description="Optional render length in beats"),
         ] = None,
         duration_seconds: Annotated[
-            float | None, Param(min=0.0, unit="s", description="Optional render length in seconds")
+            float | None,
+            Param(min=0.0, unit="s", description="Optional render length in seconds"),
         ] = None,
         tail_seconds: Annotated[
-            float, Param(min=0.0, unit="s", description="Extra decay tail appended after the last note")
+            float,
+            Param(
+                min=0.0,
+                unit="s",
+                description="Extra decay tail appended after the last note",
+            ),
         ] = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
@@ -790,18 +953,26 @@ class SampleInstrument(ExpressiveInstrumentMixin):
                 semis = float(note.pitch - self.root_note)
             semis_key = round(semis, 4)
             if semis_key not in pitch_cache:
-                pitch_cache[semis_key] = self._pitch_sample(int(note.pitch), semitones=semis)
+                pitch_cache[semis_key] = self._pitch_sample(
+                    int(note.pitch), semitones=semis
+                )
             src = pitch_cache[semis_key]
             if src.shape[1] == 0:
                 continue
 
-            att_s = float(att_full[start_idx]) if att_full is not None else self.attack_s
+            att_s = (
+                float(att_full[start_idx]) if att_full is not None else self.attack_s
+            )
             dec_s = float(dec_full[start_idx]) if dec_full is not None else self.decay_s
             sus_v = float(sus_full[start_idx]) if sus_full is not None else self.sustain
-            rel_s = float(rel_full[start_idx]) if rel_full is not None else self.release_s
+            rel_s = (
+                float(rel_full[start_idx]) if rel_full is not None else self.release_s
+            )
 
             pb_curve, pb_min_ratio = midi_cache.pitch_bend(ch)
-            sustain_downs, sustain_ups = midi_cache.sustain(ch) if not self.one_shot else ([], [])
+            sustain_downs, sustain_ups = (
+                midi_cache.sustain(ch) if not self.one_shot else ([], [])
+            )
             voice = _render_sampler_voice(
                 src,
                 start_idx=start_idx,
@@ -834,7 +1005,9 @@ class SampleInstrument(ExpressiveInstrumentMixin):
                 cc74_full=midi_cache.cc74(ch),
                 cc11_full=midi_cache.cc11(ch),
                 cc7_full=midi_cache.cc_curve(ch, 7, 100),
-                cc10_full=midi_cache.cc_curve(ch, 10, 64, hold_default_before_first=True),
+                cc10_full=midi_cache.cc_curve(
+                    ch, 10, 64, hold_default_before_first=True
+                ),
                 expr=note.expression,
                 note_start_beat=note.start_beat,
                 tl=tl,
@@ -895,21 +1068,103 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
         self,
         zones: Sequence[SampleZone] = (),
         *,
-        attack_s: Annotated[float, Param(min=0.001, max=10.0, unit="s", description="Default voice envelope attack time")] = 0.005,
-        decay_s: Annotated[float, Param(min=0.0, max=10.0, unit="s", description="Default voice envelope decay time")] = 0.15,
-        sustain: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Default voice envelope sustain level")] = 0.85,
-        release_s: Annotated[float, Param(min=0.005, max=10.0, unit="s", description="Default voice envelope release time")] = 0.2,
+        attack_s: Annotated[
+            float,
+            Param(
+                min=0.001,
+                max=10.0,
+                unit="s",
+                description="Default voice envelope attack time",
+            ),
+        ] = 0.005,
+        decay_s: Annotated[
+            float,
+            Param(
+                min=0.0,
+                max=10.0,
+                unit="s",
+                description="Default voice envelope decay time",
+            ),
+        ] = 0.15,
+        sustain: Annotated[
+            float,
+            Param(
+                min=0.0,
+                max=1.0,
+                unit="ratio",
+                description="Default voice envelope sustain level",
+            ),
+        ] = 0.85,
+        release_s: Annotated[
+            float,
+            Param(
+                min=0.005,
+                max=10.0,
+                unit="s",
+                description="Default voice envelope release time",
+            ),
+        ] = 0.2,
         filter_type: Annotated[
             str,
-            Param(choices=("lpf_1p", "hpf_1p", "lpf_2p", "lpf_4p", "hpf_2p", "hpf_4p", "bpf_2p", "brf_2p"), description="Voice filter topology"),
+            Param(
+                choices=(
+                    "lpf_1p",
+                    "hpf_1p",
+                    "lpf_2p",
+                    "lpf_4p",
+                    "hpf_2p",
+                    "hpf_4p",
+                    "bpf_2p",
+                    "brf_2p",
+                ),
+                description="Voice filter topology",
+            ),
         ] = "lpf_2p",
-        cutoff_hz: Annotated[float | None, Param(min=25.0, max=21600.0, unit="Hz", description="Optional voice filter cutoff frequency")] = None,
-        resonance_db: Annotated[float, Param(min=0.0, max=24.0, unit="dB", description="Voice filter resonance gain")] = 0.0,
-        flt_env_amount: Annotated[float, Param(min=-10.0, max=10.0, unit="octaves", description="Filter envelope modulation depth")] = 0.0,
-        flt_attack_s: Annotated[float | None, Param(min=0.0, unit="s", description="Filter envelope attack time")] = None,
-        flt_decay_s: Annotated[float | None, Param(min=0.0, unit="s", description="Filter envelope decay time")] = None,
-        flt_sustain: Annotated[float | None, Param(min=0.0, max=1.0, unit="ratio", description="Filter envelope sustain level")] = None,
-        flt_release_s: Annotated[float | None, Param(min=0.0, unit="s", description="Filter envelope release time")] = None,
+        cutoff_hz: Annotated[
+            float | None,
+            Param(
+                min=25.0,
+                max=21600.0,
+                unit="Hz",
+                description="Optional voice filter cutoff frequency",
+            ),
+        ] = None,
+        resonance_db: Annotated[
+            float,
+            Param(
+                min=0.0, max=24.0, unit="dB", description="Voice filter resonance gain"
+            ),
+        ] = 0.0,
+        flt_env_amount: Annotated[
+            float,
+            Param(
+                min=-10.0,
+                max=10.0,
+                unit="octaves",
+                description="Filter envelope modulation depth",
+            ),
+        ] = 0.0,
+        flt_attack_s: Annotated[
+            float | None,
+            Param(min=0.0, unit="s", description="Filter envelope attack time"),
+        ] = None,
+        flt_decay_s: Annotated[
+            float | None,
+            Param(min=0.0, unit="s", description="Filter envelope decay time"),
+        ] = None,
+        flt_sustain: Annotated[
+            float | None,
+            Param(
+                min=0.0,
+                max=1.0,
+                unit="ratio",
+                description="Filter envelope sustain level",
+            ),
+        ] = None,
+        flt_release_s: Annotated[
+            float | None,
+            Param(min=0.0, unit="s", description="Filter envelope release time"),
+        ] = None,
     ) -> None:
         self.zones: list[SampleZone] = list(zones)
         self.attack_s = max(0.001, float(attack_s))
@@ -920,10 +1175,14 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
         self.cutoff_hz = float(cutoff_hz) if cutoff_hz is not None else None
         self.resonance_db = max(0.0, float(resonance_db))
         self.flt_env_amount = float(flt_env_amount)
-        self.flt_attack_s = self.attack_s if flt_attack_s is None else float(flt_attack_s)
+        self.flt_attack_s = (
+            self.attack_s if flt_attack_s is None else float(flt_attack_s)
+        )
         self.flt_decay_s = self.decay_s if flt_decay_s is None else float(flt_decay_s)
         self.flt_sustain = self.sustain if flt_sustain is None else float(flt_sustain)
-        self.flt_release_s = self.release_s if flt_release_s is None else float(flt_release_s)
+        self.flt_release_s = (
+            self.release_s if flt_release_s is None else float(flt_release_s)
+        )
         self._pitched_cache: dict[tuple[int, float], np.ndarray] = {}
 
     @classmethod
@@ -937,10 +1196,18 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
                 max_value=SAMPLE_RATE * 0.45,
                 unit="Hz",
             ),
-            "attack_s": ParameterSpec("attack_s", 0.005, min_value=0.001, max_value=10.0, unit="s"),
-            "decay_s": ParameterSpec("decay_s", 0.15, min_value=0.0, max_value=10.0, unit="s"),
-            "sustain": ParameterSpec("sustain", 0.85, min_value=0.0, max_value=1.0, unit="ratio"),
-            "release_s": ParameterSpec("release_s", 0.2, min_value=0.005, max_value=10.0, unit="s"),
+            "attack_s": ParameterSpec(
+                "attack_s", 0.005, min_value=0.001, max_value=10.0, unit="s"
+            ),
+            "decay_s": ParameterSpec(
+                "decay_s", 0.15, min_value=0.0, max_value=10.0, unit="s"
+            ),
+            "sustain": ParameterSpec(
+                "sustain", 0.85, min_value=0.0, max_value=1.0, unit="ratio"
+            ),
+            "release_s": ParameterSpec(
+                "release_s", 0.2, min_value=0.005, max_value=10.0, unit="s"
+            ),
         }
 
     def parameter_specs(self) -> dict[str, ParameterSpec]:
@@ -949,20 +1216,32 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
             "gain": ParameterSpec("gain", 1.0, min_value=0.0, max_value=None),
             "cutoff_hz": ParameterSpec(
                 "cutoff_hz",
-                float(self.cutoff_hz) if self.cutoff_hz is not None else float(SAMPLE_RATE * 0.45),
+                float(self.cutoff_hz)
+                if self.cutoff_hz is not None
+                else float(SAMPLE_RATE * 0.45),
                 min_value=25.0,
                 max_value=float(SAMPLE_RATE * 0.45),
                 unit="Hz",
             ),
-            "attack_s": ParameterSpec("attack_s", self.attack_s, min_value=0.001, max_value=None, unit="s"),
-            "decay_s": ParameterSpec("decay_s", self.decay_s, min_value=0.0, max_value=None, unit="s"),
-            "sustain": ParameterSpec("sustain", self.sustain, min_value=0.0, max_value=1.0),
-            "release_s": ParameterSpec("release_s", self.release_s, min_value=0.005, max_value=None, unit="s"),
+            "attack_s": ParameterSpec(
+                "attack_s", self.attack_s, min_value=0.001, max_value=None, unit="s"
+            ),
+            "decay_s": ParameterSpec(
+                "decay_s", self.decay_s, min_value=0.0, max_value=None, unit="s"
+            ),
+            "sustain": ParameterSpec(
+                "sustain", self.sustain, min_value=0.0, max_value=1.0
+            ),
+            "release_s": ParameterSpec(
+                "release_s", self.release_s, min_value=0.005, max_value=None, unit="s"
+            ),
         }
 
     def parameter_defaults(self) -> dict[str, float]:
         """Return effective numeric defaults for automatable MultiZoneSampler parameters."""
-        return {name: float(spec.default) for name, spec in self.parameter_specs().items()}
+        return {
+            name: float(spec.default) for name, spec in self.parameter_specs().items()
+        }
 
     def inspect(self) -> dict[str, Any]:
         """Return read-only zone definitions and filter/envelope metadata."""
@@ -981,7 +1260,9 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
                     "hivel": int(z.hivel),
                     "rr_group": int(z.rr_group) if z.rr_group is not None else None,
                     "loop": bool(z.loop),
-                    "loop_start": int(z.loop_start) if z.loop_start is not None else None,
+                    "loop_start": int(z.loop_start)
+                    if z.loop_start is not None
+                    else None,
                     "loop_end": int(z.loop_end) if z.loop_end is not None else None,
                     "loop_crossfade_ms": float(z.loop_crossfade_ms),
                     "one_shot": bool(z.one_shot),
@@ -994,7 +1275,9 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
                     "attack_s": float(z.attack_s) if z.attack_s is not None else None,
                     "decay_s": float(z.decay_s) if z.decay_s is not None else None,
                     "sustain": float(z.sustain) if z.sustain is not None else None,
-                    "release_s": float(z.release_s) if z.release_s is not None else None,
+                    "release_s": float(z.release_s)
+                    if z.release_s is not None
+                    else None,
                 }
             )
         return {
@@ -1014,7 +1297,9 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
             "release_s": float(self.release_s),
         }
 
-    def to_preset(self, name: str | None = None, *, tags: list[str] | None = None) -> Preset:
+    def to_preset(
+        self, name: str | None = None, *, tags: list[str] | None = None
+    ) -> Preset:
         """Serialize this MultiZoneSampler configuration to a lossless ``Preset``."""
         from vibewhl.core.presets import Preset
 
@@ -1105,6 +1390,7 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
                 )
             zones.append(SampleZone(**dict(item)))
         return cls(zones, **raw)
+
     def add_zone(self, zone: SampleZone) -> MultiZoneSampler:
         """Append a `SampleZone` to this sampler."""
         self.zones.append(zone)
@@ -1190,13 +1476,20 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
         *,
         timeline: Timeline | None = None,
         duration_beats: Annotated[
-            float | None, Param(min=0.0, unit="beats", description="Optional render length in beats")
+            float | None,
+            Param(min=0.0, unit="beats", description="Optional render length in beats"),
         ] = None,
         duration_seconds: Annotated[
-            float | None, Param(min=0.0, unit="s", description="Optional render length in seconds")
+            float | None,
+            Param(min=0.0, unit="s", description="Optional render length in seconds"),
         ] = None,
         tail_seconds: Annotated[
-            float, Param(min=0.0, unit="s", description="Extra decay tail appended after the last note")
+            float,
+            Param(
+                min=0.0,
+                unit="s",
+                description="Extra decay tail appended after the last note",
+            ),
         ] = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
@@ -1205,7 +1498,10 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
     ) -> AudioBuffer:
         """Render `notes` across matching key/velocity/round-robin zones."""
         max_rel = max(
-            [self.release_s, *(z.release_s for z in self.zones if z.release_s is not None)],
+            [
+                self.release_s,
+                *(z.release_s for z in self.zones if z.release_s is not None),
+            ],
             default=self.release_s,
         )
         tl, total_samples = resolve_render_timeline(
@@ -1245,8 +1541,13 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
                     continue
 
                 if tuning is not None or abs(note.fine_pitch_cents) > 1e-4:
-                    target_hz = resolve_note_hz(note.pitch, note.fine_pitch_cents, tuning)
-                    semis = hz_to_semitone_offset(target_hz, zone.root_note) + zone.tune_cents / 100.0
+                    target_hz = resolve_note_hz(
+                        note.pitch, note.fine_pitch_cents, tuning
+                    )
+                    semis = (
+                        hz_to_semitone_offset(target_hz, zone.root_note)
+                        + zone.tune_cents / 100.0
+                    )
                 else:
                     semis = float(note.pitch - zone.root_note) + zone.tune_cents / 100.0
 
@@ -1270,11 +1571,15 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
                     loop=zone.loop,
                     loop_start=zone.loop_start,
                     loop_end=zone.loop_end,
-                    loop_crossfade_samples=round(zone.loop_crossfade_ms * 0.001 * SAMPLE_RATE),
+                    loop_crossfade_samples=round(
+                        zone.loop_crossfade_ms * 0.001 * SAMPLE_RATE
+                    ),
                     attack_s=self.attack_s if zone.attack_s is None else zone.attack_s,
                     decay_s=self.decay_s if zone.decay_s is None else zone.decay_s,
                     sustain=self.sustain if zone.sustain is None else zone.sustain,
-                    release_s=self.release_s if zone.release_s is None else zone.release_s,
+                    release_s=self.release_s
+                    if zone.release_s is None
+                    else zone.release_s,
                     filter_type=self.filter_type,
                     cutoff_hz=self.cutoff_hz,
                     resonance_db=self.resonance_db,
@@ -1290,7 +1595,9 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
                     cc74_full=cc74_full,
                     cc11_full=cc11_full,
                     cc7_full=midi_cache.cc_curve(ch, 7, 100),
-                    cc10_full=midi_cache.cc_curve(ch, 10, 64, hold_default_before_first=True),
+                    cc10_full=midi_cache.cc_curve(
+                        ch, 10, 64, hold_default_before_first=True
+                    ),
                     expr=note.expression,
                     note_start_beat=note.start_beat,
                     tl=tl,
@@ -1322,22 +1629,54 @@ class BeatSlicer(ExpressiveInstrumentMixin):
         source: str | Path | AudioBuffer,
         *,
         num_slices: Annotated[
-            int | None, Param(min=1, unit="slices", description="Optional equal-grid slice count (None = transient detection)")
+            int | None,
+            Param(
+                min=1,
+                unit="slices",
+                description="Optional equal-grid slice count (None = transient detection)",
+            ),
         ] = None,
-        base_note: Annotated[int, Param(min=0, max=127, unit="MIDI note", description="MIDI note mapped to slice 0")] = 48,
-        fade_ms: Annotated[float, Param(min=0.0, unit="ms", description="Edge de-click fade duration per slice")] = 4.0,
+        base_note: Annotated[
+            int,
+            Param(
+                min=0,
+                max=127,
+                unit="MIDI note",
+                description="MIDI note mapped to slice 0",
+            ),
+        ] = 48,
+        fade_ms: Annotated[
+            float,
+            Param(
+                min=0.0, unit="ms", description="Edge de-click fade duration per slice"
+            ),
+        ] = 4.0,
         one_shot: bool = False,
         choke_groups: dict[int, Sequence[int]] | None = None,
-        choke_fade_ms: Annotated[float, Param(min=0.5, unit="ms", description="Choke fade-out duration")] = 4.0,
+        choke_fade_ms: Annotated[
+            float, Param(min=0.5, unit="ms", description="Choke fade-out duration")
+        ] = 4.0,
         exclusive: bool = False,
         slice_fx: dict[int, Any] | None = None,
         slice_configs: Mapping[int, SliceConfig | Mapping[str, float]] | None = None,
-        source_bpm: Annotated[float | None, Param(min=20.0, max=400.0, unit="BPM", description="Optional loop source tempo in BPM")] = None,
+        source_bpm: Annotated[
+            float | None,
+            Param(
+                min=20.0,
+                max=400.0,
+                unit="BPM",
+                description="Optional loop source tempo in BPM",
+            ),
+        ] = None,
         tempo_sync: bool = False,
         warp_mode: str = "beats",
     ) -> None:
-        self.source: str | None = str(source) if isinstance(source, (str, Path)) else None
-        self.num_slices: int | None = int(num_slices) if num_slices is not None else None
+        self.source: str | None = (
+            str(source) if isinstance(source, (str, Path)) else None
+        )
+        self.num_slices: int | None = (
+            int(num_slices) if num_slices is not None else None
+        )
         self.fade_ms: float = float(fade_ms)
         self.buffer = _resolve_audio_source(source)
         self.base_note = int(base_note)
@@ -1366,7 +1705,9 @@ class BeatSlicer(ExpressiveInstrumentMixin):
                         pan=float(np.clip(cfg.get("pan", 0.0), -1.0, 1.0)),
                         tune_semitones=float(cfg.get("tune_semitones", 0.0)),
                     )
-        resolved_bpm: float | None = float(source_bpm) if source_bpm is not None else None
+        resolved_bpm: float | None = (
+            float(source_bpm) if source_bpm is not None else None
+        )
         if resolved_bpm is not None and resolved_bpm <= 0.0:
             raise ValueError(f"BeatSlicer.source_bpm must be > 0, got {source_bpm}")
         if resolved_bpm is None and isinstance(source, (str, Path)):
@@ -1387,24 +1728,36 @@ class BeatSlicer(ExpressiveInstrumentMixin):
         self.tempo_sync: bool = bool(tempo_sync)
         self.warp_mode: str = validate_warp_mode(warp_mode)
         self.boundaries: list[int] = []
-        self.slices: list[AudioBuffer] = self._build_slices(self.num_slices, self.fade_ms)
+        self.slices: list[AudioBuffer] = self._build_slices(
+            self.num_slices, self.fade_ms
+        )
 
     @classmethod
     def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
         return {
             "gain": ParameterSpec("gain", 1.0, min_value=0.0, max_value=None),
             "cutoff_hz": ParameterSpec(
-                "cutoff_hz", SAMPLE_RATE * 0.45, min_value=25.0, max_value=SAMPLE_RATE * 0.45, unit="Hz"
+                "cutoff_hz",
+                SAMPLE_RATE * 0.45,
+                min_value=25.0,
+                max_value=SAMPLE_RATE * 0.45,
+                unit="Hz",
             ),
             "pitch_semitones": ParameterSpec(
-                "pitch_semitones", 0.0, min_value=-24.0, max_value=24.0, unit="semitones"
+                "pitch_semitones",
+                0.0,
+                min_value=-24.0,
+                max_value=24.0,
+                unit="semitones",
             ),
         }
 
     def parameter_specs(self) -> dict[str, ParameterSpec]:
         return self.default_parameter_specs()
 
-    def to_preset(self, name: str | None = None, *, tags: list[str] | None = None) -> Preset:
+    def to_preset(
+        self, name: str | None = None, *, tags: list[str] | None = None
+    ) -> Preset:
         """Serialize this BeatSlicer configuration to a lossless ``Preset``."""
         from vibewhl.core.presets import Preset
 
@@ -1422,7 +1775,8 @@ class BeatSlicer(ExpressiveInstrumentMixin):
             params["one_shot"] = True
         if self.choke_groups:
             params["choke_groups"] = {
-                str(k): [int(t) for t in v] for k, v in sorted(self.choke_groups.items())
+                str(k): [int(t) for t in v]
+                for k, v in sorted(self.choke_groups.items())
             }
         if abs(self.choke_fade_ms - 4.0) > 1e-6:
             params["choke_fade_ms"] = self.choke_fade_ms
@@ -1476,7 +1830,9 @@ class BeatSlicer(ExpressiveInstrumentMixin):
                     source_field = f"params.{key}"
                     break
         if not source:
-            raise ValueError(f"BeatSlicer preset '{preset.name}' requires `instrument` sample ID/path.")
+            raise ValueError(
+                f"BeatSlicer preset '{preset.name}' requires `instrument` sample ID/path."
+            )
         validated_source, is_bundled = _validate_preset_source(
             source,
             kind=preset.kind,
@@ -1486,11 +1842,14 @@ class BeatSlicer(ExpressiveInstrumentMixin):
             allowed_root=allowed_root,
         )
         slicer_params = {
-            k: v for k, v in preset.params.items() if k not in ("path", "sfz_path", "sf2_path", "source")
+            k: v
+            for k, v in preset.params.items()
+            if k not in ("path", "sfz_path", "sf2_path", "source")
         }
         if isinstance(slicer_params.get("choke_groups"), Mapping):
             slicer_params["choke_groups"] = {
-                int(k): [int(t) for t in v] for k, v in slicer_params["choke_groups"].items()
+                int(k): [int(t) for t in v]
+                for k, v in slicer_params["choke_groups"].items()
             }
         if isinstance(slicer_params.get("slice_configs"), Mapping):
             slicer_params["slice_configs"] = {
@@ -1503,7 +1862,9 @@ class BeatSlicer(ExpressiveInstrumentMixin):
             return inst
         return cls(validated_source, **slicer_params)
 
-    def set_choke_group(self, trigger_note: int, target_notes: Sequence[int]) -> BeatSlicer:
+    def set_choke_group(
+        self, trigger_note: int, target_notes: Sequence[int]
+    ) -> BeatSlicer:
         """Configure `trigger_note` (MIDI note) to cleanly choke `target_notes` on hit."""
         self.choke_groups[int(trigger_note)] = [int(n) for n in target_notes]
         return self
@@ -1542,7 +1903,9 @@ class BeatSlicer(ExpressiveInstrumentMixin):
             self.slice_fx[idx] = fx
         return self
 
-    def _build_slices(self, num_slices: int | None, fade_ms: float) -> list[AudioBuffer]:
+    def _build_slices(
+        self, num_slices: int | None, fade_ms: float
+    ) -> list[AudioBuffer]:
         n = self.buffer.num_samples
         if n == 0:
             self.boundaries = []
@@ -1569,7 +1932,9 @@ class BeatSlicer(ExpressiveInstrumentMixin):
             seg = self.buffer.data[:, s:e].copy()
             f = min(fade_n, seg.shape[1] // 4)
             if f > 1:
-                fade_in = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, f, dtype=np.float32)))
+                fade_in = 0.5 * (
+                    1.0 - np.cos(np.linspace(0.0, np.pi, f, dtype=np.float32))
+                )
                 seg[:, :f] *= fade_in[np.newaxis, :]
                 seg[:, -f:] *= fade_in[::-1][np.newaxis, :]
             result.append(AudioBuffer(seg))
@@ -1591,7 +1956,11 @@ class BeatSlicer(ExpressiveInstrumentMixin):
             to_mono_float32,
         )
 
-        pat_name = name if name is not None else (Path(self.source).stem if self.source else "beat_slicer")
+        pat_name = (
+            name
+            if name is not None
+            else (Path(self.source).stem if self.source else "beat_slicer")
+        )
         if not self.slices or len(self.boundaries) < 2:
             return Pattern(notes=[], name=pat_name, length_beats=0.0)
 
@@ -1602,7 +1971,9 @@ class BeatSlicer(ExpressiveInstrumentMixin):
 
         # Compute per-slice RMS energy for musical velocity dynamics when velocity is not fixed.
         slice_rms = [
-            float(np.sqrt(np.mean(sl.data.astype(np.float64) ** 2))) if sl.num_samples > 0 else 0.0
+            float(np.sqrt(np.mean(sl.data.astype(np.float64) ** 2)))
+            if sl.num_samples > 0
+            else 0.0
             for sl in self.slices
         ]
         max_rms = max(slice_rms, default=0.0)
@@ -1619,7 +1990,7 @@ class BeatSlicer(ExpressiveInstrumentMixin):
                 vel = int(np.clip(int(velocity), 1, 127))
             elif max_rms > 1e-12:
                 ratio = float(np.clip(slice_rms[idx] / max_rms, 0.0, 1.0))
-                vel = int(np.clip(round(36.0 + 91.0 * (ratio ** 0.65)), 1, 127))
+                vel = int(np.clip(round(36.0 + 91.0 * (ratio**0.65)), 1, 127))
             else:
                 vel = 100
             notes.append(
@@ -1646,9 +2017,15 @@ class BeatSlicer(ExpressiveInstrumentMixin):
         """Extract a ``GrooveTemplate`` from this slicer's detected slice boundaries and energies."""
         from vibewhl.theory.groove import GrooveTemplate, extract_groove
 
-        groove_name = name if name is not None else (Path(self.source).stem if self.source else "beat_slicer")
+        groove_name = (
+            name
+            if name is not None
+            else (Path(self.source).stem if self.source else "beat_slicer")
+        )
         if not self.slices or len(self.boundaries) < 2:
-            return GrooveTemplate(name=groove_name, timing_jitter_beats=0.0, velocity_jitter=0)
+            return GrooveTemplate(
+                name=groove_name, timing_jitter_beats=0.0, velocity_jitter=0
+            )
 
         pat = self.to_pattern(timeline=timeline, bpm=bpm, name=groove_name)
         return extract_groove(
@@ -1664,13 +2041,20 @@ class BeatSlicer(ExpressiveInstrumentMixin):
         *,
         timeline: Timeline | None = None,
         duration_beats: Annotated[
-            float | None, Param(min=0.0, unit="beats", description="Optional render length in beats")
+            float | None,
+            Param(min=0.0, unit="beats", description="Optional render length in beats"),
         ] = None,
         duration_seconds: Annotated[
-            float | None, Param(min=0.0, unit="s", description="Optional render length in seconds")
+            float | None,
+            Param(min=0.0, unit="s", description="Optional render length in seconds"),
         ] = None,
         tail_seconds: Annotated[
-            float, Param(min=0.0, unit="s", description="Extra decay tail appended after the last note")
+            float,
+            Param(
+                min=0.0,
+                unit="s",
+                description="Extra decay tail appended after the last note",
+            ),
         ] = 0.0,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
@@ -1684,7 +2068,9 @@ class BeatSlicer(ExpressiveInstrumentMixin):
         elif duration_beats is not None:
             total_sec = tl.beats_to_seconds(duration_beats) + float(tail_seconds)
         elif notes:
-            end_sec = max(tl.beats_to_seconds(n.start_beat + n.duration_beats) for n in notes)
+            end_sec = max(
+                tl.beats_to_seconds(n.start_beat + n.duration_beats) for n in notes
+            )
             if self.one_shot and self.slices:
                 for n in notes:
                     idx = int(n.pitch) - self.base_note
@@ -1712,7 +2098,9 @@ class BeatSlicer(ExpressiveInstrumentMixin):
                 ch_pbs = [pb for pb in pitch_bends if int(pb.channel) == ch]
                 if ch_pbs:
                     curve = self._build_pitch_bend_curve(ch_pbs, tl, total_samples)
-                    pb_by_ch[ch] = curve if float(np.max(np.abs(curve))) > 1e-4 else None
+                    pb_by_ch[ch] = (
+                        curve if float(np.max(np.abs(curve))) > 1e-4 else None
+                    )
                 else:
                     pb_by_ch[ch] = None
 
@@ -1720,11 +2108,23 @@ class BeatSlicer(ExpressiveInstrumentMixin):
         cc10_by_ch: dict[int, np.ndarray | None] = {}
         if cc_events:
             for ch in {int(n.channel) for n in notes}:
-                sustain_by_ch[ch] = self._extract_sustain_windows(cc_events, tl, channel=ch)
-                ch_cc10 = [c for c in cc_events if int(c.controller) == 10 and int(c.channel) == ch]
+                sustain_by_ch[ch] = self._extract_sustain_windows(
+                    cc_events, tl, channel=ch
+                )
+                ch_cc10 = [
+                    c
+                    for c in cc_events
+                    if int(c.controller) == 10 and int(c.channel) == ch
+                ]
                 cc10_by_ch[ch] = (
                     self._build_cc_curve(
-                        ch_cc10, 10, 64, tl, total_samples, channel=ch, hold_default_before_first=True
+                        ch_cc10,
+                        10,
+                        64,
+                        tl,
+                        total_samples,
+                        channel=ch,
+                        hold_default_before_first=True,
                     )
                     if ch_cc10
                     else None
@@ -1757,7 +2157,11 @@ class BeatSlicer(ExpressiveInstrumentMixin):
                 fx = self.slice_fx.get(idx)
                 processed_slices[idx] = fx.process(sl) if fx is not None else sl
             base_sl = processed_slices[idx]
-            if self.tempo_sync and self.source_bpm is not None and self.source_bpm > 0.0:
+            if (
+                self.tempo_sync
+                and self.source_bpm is not None
+                and self.source_bpm > 0.0
+            ):
                 rate = _local_bpm_at(beat) / self.source_bpm
                 if abs(rate - 1.0) > 1e-4:
                     rkey = (idx, round(rate, 4))
@@ -1807,11 +2211,15 @@ class BeatSlicer(ExpressiveInstrumentMixin):
                             rem = v_seg.shape[1] - cut_offset
                             f_len = min(fade_n, rem)
                             if f_len > 0:
-                                ramp = (
-                                    0.5
-                                    * (1.0 + np.cos(np.linspace(0.0, np.pi, f_len, dtype=np.float32)))
+                                ramp = 0.5 * (
+                                    1.0
+                                    + np.cos(
+                                        np.linspace(0.0, np.pi, f_len, dtype=np.float32)
+                                    )
                                 )
-                                v_seg[:, cut_offset : cut_offset + f_len] *= ramp[np.newaxis, :]
+                                v_seg[:, cut_offset : cut_offset + f_len] *= ramp[
+                                    np.newaxis, :
+                                ]
                             if cut_offset + f_len < v_seg.shape[1]:
                                 voice[2] = v_seg[:, : cut_offset + f_len]
 
@@ -1891,11 +2299,17 @@ class BeatSlicer(ExpressiveInstrumentMixin):
 
             if expr is not None and expr.timbre:
                 timbre_seg = _eval_note_expression_curve(
-                    expr.timbre, note.start_beat, start_idx, seg_len, tl, clip_range=(0.0, 1.0)
+                    expr.timbre,
+                    note.start_beat,
+                    start_idx,
+                    seg_len,
+                    tl,
+                    clip_range=(0.0, 1.0),
                 )
                 if timbre_seg is not None:
                     fc_curve = 250.0 * np.power(
-                        18000.0 / 250.0, np.clip(timbre_seg.astype(np.float64), 0.0, 1.0)
+                        18000.0 / 250.0,
+                        np.clip(timbre_seg.astype(np.float64), 0.0, 1.0),
                     )
                     seg = _apply_sfz_filter(
                         seg,
@@ -1911,12 +2325,19 @@ class BeatSlicer(ExpressiveInstrumentMixin):
             seg *= vel_gain
             if expr is not None and expr.pressure:
                 pres_seg = _eval_note_expression_curve(
-                    expr.pressure, note.start_beat, start_idx, seg_len, tl, clip_range=(0.0, 1.0)
+                    expr.pressure,
+                    note.start_beat,
+                    start_idx,
+                    seg_len,
+                    tl,
+                    clip_range=(0.0, 1.0),
                 )
                 if pres_seg is not None:
                     seg *= pres_seg[np.newaxis, :]
 
-            base_pan = float(note.pan) + (slice_cfg.pan if slice_cfg is not None else 0.0)
+            base_pan = float(note.pan) + (
+                slice_cfg.pan if slice_cfg is not None else 0.0
+            )
             cc10_full = cc10_by_ch.get(ch)
             if cc10_full is not None:
                 pan_curve = np.clip(

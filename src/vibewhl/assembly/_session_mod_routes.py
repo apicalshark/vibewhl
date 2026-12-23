@@ -25,7 +25,6 @@ class _SessionModRoutesMixin:
         self.modulators[str(name)] = modulator
         return modulator
 
-
     def _ensure_modulator_name(self, modulator: Any) -> str:
         for existing_name, existing_mod in self.modulators.items():
             if existing_mod is modulator:
@@ -38,7 +37,6 @@ class _SessionModRoutesMixin:
             suffix += 1
         self.modulators[cand] = modulator
         return cand
-
 
     def add_modulation(
         self,
@@ -186,7 +184,9 @@ class _SessionModRoutesMixin:
                 # With explicit track=/bus=, attach either a relative param or
                 # an already-qualified target belonging to another owner.
                 low = target.lower()
-                prefixed = low.startswith(("track:", "bus:", "aux:", "mod:", "modulator:"))
+                prefixed = low.startswith(
+                    ("track:", "bus:", "aux:", "mod:", "modulator:")
+                )
                 named = any(
                     target.startswith((nm + ".", nm + ":"))
                     for nm in (*self.tracks.keys(), *self.buses.keys())
@@ -214,7 +214,6 @@ class _SessionModRoutesMixin:
         )
         self.modulations.append(route)
         return route
-
 
     def add_macro(
         self,
@@ -256,7 +255,6 @@ class _SessionModRoutesMixin:
                 )
             )
         return added
-
 
     def add_automation(
         self,
@@ -352,7 +350,6 @@ class _SessionModRoutesMixin:
             trigger=trigger,
         )
 
-
     def add_sidechain(
         self,
         *,
@@ -393,7 +390,6 @@ class _SessionModRoutesMixin:
         )
         self.sidechains.append(route)
         return route
-
 
     def remove_modulation(
         self, modulation: ModulationRoute | int | str
@@ -473,7 +469,6 @@ class _SessionModRoutesMixin:
             f"remove_modulation() expected ModulationRoute, int, or str; got {type(modulation).__name__}"
         )
 
-
     def remove_sidechain(
         self,
         sidechain: SidechainRoute | int | None = None,
@@ -516,7 +511,6 @@ class _SessionModRoutesMixin:
         self.sidechains = kept
         return removed
 
-
     def _routes_matching(
         self,
         routes: Sequence[ModulationRoute],
@@ -557,7 +551,6 @@ class _SessionModRoutesMixin:
             if send_target is not None and cat == "send" and str(extra) == send_target:
                 matched.add(id(r))
         return matched
-
 
     def _automation_clips_matching(
         self,
@@ -601,7 +594,6 @@ class _SessionModRoutesMixin:
                     matched.setdefault(tname, set()).add(id(c))
         return matched
 
-
     def _prune_invalid_modulations(self) -> None:
         """Drop any modulation routes whose targets no longer resolve."""
 
@@ -630,7 +622,6 @@ class _SessionModRoutesMixin:
                 r for r in bus.modulations if _is_valid(r, "bus", bus.name)
             ]
 
-
     @staticmethod
     def _rewrite_owner_target(
         raw_target: str, old_name: str, new_name: str, *, owner_kind: str
@@ -652,7 +643,6 @@ class _SessionModRoutesMixin:
             return f"{prefix}{new_name}{body[len(old_name) :]}"
         return raw_target
 
-
     @staticmethod
     def _rewrite_send_target(raw_target: str, old_name: str, new_name: str) -> str:
         pattern = re.compile(
@@ -660,4 +650,3 @@ class _SessionModRoutesMixin:
             flags=re.IGNORECASE,
         )
         return pattern.sub(lambda m: f"{m.group(1)}{new_name}", str(raw_target).strip())
-

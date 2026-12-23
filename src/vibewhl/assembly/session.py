@@ -113,7 +113,6 @@ class Session(
     cache_dir: str | Path | None = None
     tuning_system: InitVar[Any | None] = None
 
-
     def __post_init__(self, tuning_system: Any | None) -> None:
         if tuning_system is not None:
             warnings.warn(
@@ -132,7 +131,6 @@ class Session(
                 )
             self.tuning = tuning_system
 
-
     @property
     def timeline(self) -> Timeline:
         return Timeline(
@@ -142,11 +140,9 @@ class Session(
             meter_map=self.meter_map,
         )
 
-
     @property
     def total_samples(self) -> int:
         return self.timeline.bars_to_samples(self.bars)
-
 
     def export_dawproject(
         self,
@@ -166,7 +162,6 @@ class Session(
             include_vibewhl_sidecar=include_vibewhl_sidecar,
         )
 
-
     @classmethod
     def from_dawproject(
         cls,
@@ -180,9 +175,9 @@ class Session(
         _, import_dawproject = get_dawproject_handlers()
         return import_dawproject(path, placeholder_instrument=placeholder_instrument)
 
-
     def __getattr__(self, name: str) -> Any:
         if name == "modulate":
+
             def _modulate(*args: Any, **kwargs: Any) -> ModulationRoute:
                 warnings.warn(
                     "Session.modulate() is deprecated; use Session.add_modulation() instead.",
@@ -192,11 +187,12 @@ class Session(
                 return self.add_modulation(*args, **kwargs)
 
             return _modulate
-        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+        raise AttributeError(
+            f"{type(self).__name__!r} object has no attribute {name!r}"
+        )
 
     def __dir__(self) -> list[str]:
         return sorted(set(super().__dir__()) - _DEPRECATED_SESSION_ALIASES)
-
 
 
 def _session_get_tuning_system(
@@ -214,9 +210,7 @@ def _session_set_tuning_system(self: Session, value: Any | None) -> None:
     self.tuning = value
 
 
-Session.tuning_system = property(
-    _session_get_tuning_system, _session_set_tuning_system
-)  # type: ignore[assignment]
+Session.tuning_system = property(_session_get_tuning_system, _session_set_tuning_system)  # type: ignore[assignment]
 
 
 __all__ = [

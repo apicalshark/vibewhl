@@ -28,7 +28,9 @@ def test_starter_templates_render_json_cleanly_without_warnings_or_clipping(
     template: str,
 ) -> None:
     proj_dir = tmp_path / template
-    init_res = runner.invoke(app, ["init", str(proj_dir), "--template", template, "--json"])
+    init_res = runner.invoke(
+        app, ["init", str(proj_dir), "--template", template, "--json"]
+    )
     assert init_res.exit_code == 0, init_res.output
     init_payload = json.loads(init_res.stdout)
     script = Path(init_payload["script_path"])
@@ -40,7 +42,9 @@ def test_starter_templates_render_json_cleanly_without_warnings_or_clipping(
 
     assert render_res.exit_code == 0, render_res.output
     deprecations = [w for w in caught if issubclass(w.category, DeprecationWarning)]
-    assert deprecations == [], f"Unexpected DeprecationWarnings for {template}: {[str(w.message) for w in deprecations]}"
+    assert deprecations == [], (
+        f"Unexpected DeprecationWarnings for {template}: {[str(w.message) for w in deprecations]}"
+    )
 
     payload = json.loads(render_res.stdout)
     assert payload["format"] == "wav"
@@ -88,7 +92,12 @@ def test_starter_template_direct_python_execution(tmp_path: Path) -> None:
         ("x = 1\ny = undefined_symbol_xyz\n", "NameError", "SCRIPT_ERROR", 2),
         ("x = 'a' + 1\n", "TypeError", "SCRIPT_ERROR", 1),
         ("x = None\nx.missing_method()\n", "AttributeError", "SCRIPT_ERROR", 2),
-        ("import nonexistent_module_xyz_123\n", "ModuleNotFoundError", "SCRIPT_ERROR", 1),
+        (
+            "import nonexistent_module_xyz_123\n",
+            "ModuleNotFoundError",
+            "SCRIPT_ERROR",
+            1,
+        ),
         ("x = 1 / 0\n", "ZeroDivisionError", "SCRIPT_ERROR", 1),
     ],
 )
@@ -198,7 +207,9 @@ def build_session() -> Session:
 
     # Directory output with --format
     out_dir = tmp_path / f"dir_{fmt}"
-    res = runner.invoke(app, ["render", str(script), "-o", str(out_dir), "--format", fmt, "--json"])
+    res = runner.invoke(
+        app, ["render", str(script), "-o", str(out_dir), "--format", fmt, "--json"]
+    )
     assert res.exit_code == 0, res.output
     payload = json.loads(res.stdout)
     assert payload["format"] == fmt
@@ -211,7 +222,9 @@ def build_session() -> Session:
     # Direct file output with extension
     file_dir = tmp_path / f"file_{fmt}"
     target_file = file_dir / f"custom.{fmt}"
-    res_file = runner.invoke(app, ["render", str(script), "-o", str(target_file), "--json"])
+    res_file = runner.invoke(
+        app, ["render", str(script), "-o", str(target_file), "--json"]
+    )
     assert res_file.exit_code == 0, res_file.output
     assert target_file.is_file()
     assert list(file_dir.iterdir()) == [target_file]
@@ -314,7 +327,9 @@ def build_session() -> Session:
 
 
 @pytest.mark.parametrize("bad_bars", ["4:2", "-1:2", "abc", "1"])
-def test_render_rejects_invalid_bars_before_running_script(tmp_path: Path, bad_bars: str) -> None:
+def test_render_rejects_invalid_bars_before_running_script(
+    tmp_path: Path, bad_bars: str
+) -> None:
     script = tmp_path / "should_not_run.py"
     script.write_text("raise RuntimeError('should not execute')\n", encoding="utf-8")
 

@@ -76,8 +76,7 @@ def _make_melody(
             env[:fade] = np.linspace(0.0, 1.0, fade)
             env[-fade:] = np.linspace(1.0, 0.0, fade)
         wave = 0.5 * (
-            np.sin(2.0 * np.pi * freq * t)
-            + 0.25 * np.sin(2.0 * np.pi * 2.0 * freq * t)
+            np.sin(2.0 * np.pi * freq * t) + 0.25 * np.sin(2.0 * np.pi * 2.0 * freq * t)
         )
         y[s0:s1] += wave * env
     return _stereo(y.astype(np.float32))
@@ -178,7 +177,9 @@ def test_lazy_librosa_import_and_dawdreamer_order() -> None:
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, f"Subprocess failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    assert proc.returncode == 0, (
+        f"Subprocess failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    )
 
 
 def test_detect_tempo_click_track_and_full_clip_duration() -> None:
@@ -272,7 +273,9 @@ def test_transcribe_melody_recovers_pitches_and_quantizes() -> None:
         assert expected_pitch in pitches, f"Expected MIDI {expected_pitch} in {pitches}"
     # Verify quantization grid alignment
     for n in pat.notes:
-        assert (n.start_beat / 0.25) == pytest.approx(round(n.start_beat / 0.25), abs=1e-5)
+        assert (n.start_beat / 0.25) == pytest.approx(
+            round(n.start_beat / 0.25), abs=1e-5
+        )
 
     # Also test unquantized via audio_to_midi dispatcher
     pat_unq = audio_to_midi(buf, mode="melody", bpm=120.0, quantize_beats=None)
@@ -306,7 +309,9 @@ def test_transcribe_harmony_recovers_chord_pitches() -> None:
     detected_pitches = {n.pitch for n in pat.notes}
     # Expect all triad notes (or their pitch classes) to be recovered
     for expected in (60, 64, 67):
-        assert expected in detected_pitches, f"Expected C-major note {expected} in {detected_pitches}"
+        assert expected in detected_pitches, (
+            f"Expected C-major note {expected} in {detected_pitches}"
+        )
     assert 57 in detected_pitches, f"Expected A3 (57) in {detected_pitches}"
 
 

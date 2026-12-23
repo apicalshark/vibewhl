@@ -339,9 +339,7 @@ def track_freeze_fingerprint(
 
     clips = session._merged_clips(track)
     source_clips = [
-        _serialize_clip(c)
-        for c in clips
-        if isinstance(c, (PatternClip, AudioClip))
+        _serialize_clip(c) for c in clips if isinstance(c, (PatternClip, AudioClip))
     ]
     uses_chords = bool(track.follow_chords) or any(
         isinstance(c, PatternClip) and bool(c.follow_chords) for c in clips
@@ -369,7 +367,9 @@ def track_freeze_fingerprint(
     ]
 
     # Collect modulation routes relevant to the frozen boundary.
-    relevant_categories = {"synth"} if mode == "source_only" else {"synth", "trim_db", "gain_db", "fx"}
+    relevant_categories = (
+        {"synth"} if mode == "source_only" else {"synth", "trim_db", "gain_db", "fx"}
+    )
     relevant_mods: list[dict[str, Any]] = []
     for ctx_kind, ctx_owner, route in session._collect_modulation_entries(
         session.timeline
@@ -402,9 +402,7 @@ def track_freeze_fingerprint(
             )
 
     relevant_auto_clips = [
-        _serialize_clip(c)
-        for c in clips
-        if isinstance(c, AutomationClip)
+        _serialize_clip(c) for c in clips if isinstance(c, AutomationClip)
     ]
 
     payload: dict[str, Any] = {
@@ -590,7 +588,11 @@ def find_unfrozen_pre_fader_trigger_deps(
             )
         except ValueError:
             continue
-        if okind != "track" or owner != track_name or cat not in ("fx", "trim_db", "gain_db"):
+        if (
+            okind != "track"
+            or owner != track_name
+            or cat not in ("fx", "trim_db", "gain_db")
+        ):
             continue
         kind, val = session._parse_trigger_spec(
             route.trigger, trigger_tap=route.trigger_tap

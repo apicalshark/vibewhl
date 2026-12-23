@@ -19,7 +19,9 @@ def _soft_ceiling(out: np.ndarray) -> AudioBuffer:
     return AudioBuffer(out.astype(np.float32))
 
 
-def _attack_release_envelope(rectified: np.ndarray, attack_ms: float, release_ms: float) -> np.ndarray:
+def _attack_release_envelope(
+    rectified: np.ndarray, attack_ms: float, release_ms: float
+) -> np.ndarray:
     """Fast block-rate asymmetric attack/release envelope follower for `(2, N)` rectified audio."""
     n = rectified.shape[1]
     if n == 0:
@@ -55,10 +57,12 @@ def _attack_release_envelope(rectified: np.ndarray, attack_ms: float, release_ms
     # Linearly upsample back to sample rate.
     src_x = np.arange(n_blocks, dtype=np.float64) * hop
     dst_x = np.arange(n, dtype=np.float64)
-    return np.vstack([
-        np.interp(dst_x, src_x, env_blk[0]),
-        np.interp(dst_x, src_x, env_blk[1]),
-    ])
+    return np.vstack(
+        [
+            np.interp(dst_x, src_x, env_blk[0]),
+            np.interp(dst_x, src_x, env_blk[1]),
+        ]
+    )
 
 
 _DEFAULT_CEPSTRAL_ORDER: int = max(32, round(SAMPLE_RATE / 480.0))
@@ -67,11 +71,15 @@ _DEFAULT_CEPSTRAL_ORDER: int = max(32, round(SAMPLE_RATE / 480.0))
 def _cepstral_lifter(fft_size: int, cepstral_order: int) -> np.ndarray:
     """Build a symmetric Gaussian low-quefrency lifter window for real-cepstrum envelope extraction."""
     order = max(8, min(fft_size // 4, int(cepstral_order)))
-    q = np.minimum(np.arange(fft_size), fft_size - np.arange(fft_size)).astype(np.float64)
+    q = np.minimum(np.arange(fft_size), fft_size - np.arange(fft_size)).astype(
+        np.float64
+    )
     return np.exp(-0.5 * (q / float(order)) ** 2)
 
 
-def _cepstral_envelope(log_mag: np.ndarray, lifter: np.ndarray, fft_size: int) -> np.ndarray:
+def _cepstral_envelope(
+    log_mag: np.ndarray, lifter: np.ndarray, fft_size: int
+) -> np.ndarray:
     """Extract smooth log-magnitude spectral envelope via real cepstrum along axis 0."""
     cep = np.fft.irfft(log_mag, n=fft_size, axis=0)
     if log_mag.ndim == 2:
@@ -161,14 +169,20 @@ def _lr4_vocoder_bands(x: np.ndarray, edges: np.ndarray) -> list[np.ndarray]:
         return signal.sosfilt(sos, sig, axis=1)
 
     # Outer passband limits (flat inside [f_lo, f_hi], sharp roll-off outside).
-    sos_hi = signal.butter(4, float(edges[-1]), btype="lowpass", fs=SAMPLE_RATE, output="sos")
-    sos_lo = signal.butter(4, float(edges[0]), btype="highpass", fs=SAMPLE_RATE, output="sos")
+    sos_hi = signal.butter(
+        4, float(edges[-1]), btype="lowpass", fs=SAMPLE_RATE, output="sos"
+    )
+    sos_lo = signal.butter(
+        4, float(edges[0]), btype="highpass", fs=SAMPLE_RATE, output="sos"
+    )
     rem = _apply_sos(_apply_sos(x, sos_hi), sos_lo)
 
     # Interior crossovers via telescoping zero-phase LR4 (exact unity sum).
     bands_rev: list[np.ndarray] = []
     for fc in reversed(edges[1:-1]):
-        sos_lp = signal.butter(2, float(fc), btype="lowpass", fs=SAMPLE_RATE, output="sos")
+        sos_lp = signal.butter(
+            2, float(fc), btype="lowpass", fs=SAMPLE_RATE, output="sos"
+        )
         lp = _apply_sos(rem, sos_lp)
         bands_rev.append(rem - lp)
         rem = lp
@@ -227,7 +241,9 @@ def vocoder(
         if carrier.num_samples == 0:
             car = np.zeros((2, n), dtype=np.float64)
         elif carrier.num_samples < n:
-            car = np.pad(carrier.data.astype(np.float64), ((0, 0), (0, n - carrier.num_samples)))
+            car = np.pad(
+                carrier.data.astype(np.float64), ((0, 0), (0, n - carrier.num_samples))
+            )
         else:
             car = carrier.data[:, :n].astype(np.float64)
     elif isinstance(carrier, str):
@@ -238,7 +254,9 @@ def vocoder(
             )
         car = _synthesize_vocoder_carrier(car_mode, n, carrier_freq_hz)  # type: ignore[arg-type]
     else:
-        raise TypeError(f"vocoder carrier must be an AudioBuffer or str, got {type(carrier).__name__}")
+        raise TypeError(
+            f"vocoder carrier must be an AudioBuffer or str, got {type(carrier).__name__}"
+        )
 
     mod_rms = float(np.sqrt(np.mean(mod**2)))
     car_rms = float(np.sqrt(np.mean(car**2)))
@@ -251,7 +269,8 @@ def vocoder(
     mod_bands = _lr4_vocoder_bands(mod, edges)
     car_bands = _lr4_vocoder_bands(car, edges)
     mod_envs = [
-        _attack_release_envelope(np.abs(m_band), attack_ms, release_ms) for m_band in mod_bands
+        _attack_release_envelope(np.abs(m_band), attack_ms, release_ms)
+        for m_band in mod_bands
     ]
 
     wet = np.zeros((2, n), dtype=np.float64)
@@ -316,7 +335,9 @@ def _voiced_crossfade_mask(
 
     # Map frame-level voiced flags to sample positions centered at each STFT hop.
     sample_idx = np.arange(num_samples, dtype=np.float64)
-    frame_idx = np.clip(np.rint(sample_idx / float(hop_length)).astype(np.int64), 0, n_frames - 1)
+    frame_idx = np.clip(
+        np.rint(sample_idx / float(hop_length)).astype(np.int64), 0, n_frames - 1
+    )
     raw_mask = voiced_frames[frame_idx].astype(np.float64)
 
     # Smooth transitions with a short Hann (raised-cosine) moving average kernel.
@@ -344,6 +365,7 @@ def _phase_vocoder_frame_shift(
 ) -> np.ndarray:
     """Shift voiced STFT frames with identity phase locking, cepstral formant preservation, and V/UV crossfades."""
     from scipy import signal
+
     n = ch_data.size
     _, _, stft_mat = signal.stft(
         ch_data,
@@ -360,7 +382,12 @@ def _phase_vocoder_frame_shift(
     if shift_ratios.size != n_frames:
         idx_src = np.linspace(0.0, max(0, shift_ratios.size - 1), n_frames)
         ratios = np.interp(idx_src, np.arange(shift_ratios.size), shift_ratios)
-        voiced = np.interp(idx_src, np.arange(voiced_mask.size), voiced_mask.astype(np.float64)) >= 0.5
+        voiced = (
+            np.interp(
+                idx_src, np.arange(voiced_mask.size), voiced_mask.astype(np.float64)
+            )
+            >= 0.5
+        )
     else:
         ratios = shift_ratios.copy()
         voiced = voiced_mask.copy()
@@ -455,7 +482,9 @@ def _phase_vocoder_frame_shift(
         peaks = [
             int(p)
             for p in cand_peaks
-            if in_mag[p] >= 0.05 * float(np.max(in_mag[max(0, int(p) - 3) : min(n_bins, int(p) + 4)]))
+            if in_mag[p]
+            >= 0.05
+            * float(np.max(in_mag[max(0, int(p) - 3) : min(n_bins, int(p) + 4)]))
         ]
         if not peaks:
             out_stft[:, t] = frame
@@ -611,7 +640,9 @@ def pitch_correct(
                 if abs(delta) <= deadzone:
                     delta = 0.0
                 else:
-                    delta = np.sign(delta) * (abs(delta) - deadzone) * (1.0 - 0.35 * hum)
+                    delta = (
+                        np.sign(delta) * (abs(delta) - deadzone) * (1.0 - 0.35 * hum)
+                    )
             raw_shifts[t] = delta * speed
 
     # Smooth shift trajectory across consecutive voiced frames based on retune_speed.
@@ -620,14 +651,20 @@ def pitch_correct(
     if smooth_alpha > 1e-4:
         for t in range(1, n_frames):
             if voiced[t] and voiced[t - 1]:
-                shifts[t] = smooth_alpha * shifts[t - 1] + (1.0 - smooth_alpha) * raw_shifts[t]
+                shifts[t] = (
+                    smooth_alpha * shifts[t - 1] + (1.0 - smooth_alpha) * raw_shifts[t]
+                )
 
     # Clamp maximum pitch shift to +/-6 semitones for artifact-free vocal correction.
     shifts = np.clip(shifts, -6.0, 6.0)
     ratios = np.where(voiced, 2.0 ** (shifts / 12.0), 1.0)
 
-    wet_l = _phase_vocoder_frame_shift(dry[0], ratios, voiced, n_fft=n_fft, hop_length=hop_length)
-    wet_r = _phase_vocoder_frame_shift(dry[1], ratios, voiced, n_fft=n_fft, hop_length=hop_length)
+    wet_l = _phase_vocoder_frame_shift(
+        dry[0], ratios, voiced, n_fft=n_fft, hop_length=hop_length
+    )
+    wet_r = _phase_vocoder_frame_shift(
+        dry[1], ratios, voiced, n_fft=n_fft, hop_length=hop_length
+    )
     wet = np.vstack([wet_l, wet_r])
 
     return _soft_ceiling(dry * (1.0 - m) + wet * m)

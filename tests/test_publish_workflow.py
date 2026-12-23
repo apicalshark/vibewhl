@@ -18,7 +18,9 @@ PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 AGENTS_PATH = REPO_ROOT / "AGENTS.md"
 
 PINNED_SHA_RE = re.compile(r"^[^@]+@[0-9a-f]{40}$")
-PYPI_PUBLISH_ACTION = "pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086"
+PYPI_PUBLISH_ACTION = (
+    "pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086"
+)
 
 
 def _load_publish_workflow() -> dict[str, Any]:
@@ -98,7 +100,9 @@ def test_publish_build_job_runs_twine_and_wheel_smoke_test_before_upload() -> No
     assert "pytest -n auto" in pytest_step["run"]
     assert "uv build" in build_step["run"]
     assert "twine check --strict dist/*" in twine_step["run"]
-    assert "--isolated --no-project --python 3.12 --with dist/*.whl" in smoke_step["run"]
+    assert (
+        "--isolated --no-project --python 3.12 --with dist/*.whl" in smoke_step["run"]
+    )
     assert "vibewhl doctor" in smoke_step["run"]
 
 
@@ -111,7 +115,9 @@ def test_release_tag_verification_script_enforces_v_prefix_and_version_parity() 
     assert verify_step["if"] == "github.event_name == 'release'"
     script = verify_step["run"]
 
-    pkg_version = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))["project"]["version"]
+    pkg_version = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))["project"][
+        "version"
+    ]
 
     def _run_verify(ref_name: str) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
@@ -130,7 +136,9 @@ def test_release_tag_verification_script_enforces_v_prefix_and_version_parity() 
 
     for bad_tag in (pkg_version, f"release-{pkg_version}", "v999.0.0", "v", ""):
         bad_result = _run_verify(bad_tag)
-        assert bad_result.returncode != 0, f"Expected tag {bad_tag!r} to fail verification"
+        assert bad_result.returncode != 0, (
+            f"Expected tag {bad_tag!r} to fail verification"
+        )
 
 
 def test_agents_md_documents_packaging_and_smoke_test_commands() -> None:

@@ -314,7 +314,9 @@ def timevarying_biquad_run(
     coeffs: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
 ) -> np.ndarray:
     """Cascade of per-sample-coefficient DF-I biquads; state carried, never reset."""
-    b0s, b1s, b2s, a1s, a2s = [np.ascontiguousarray(c, dtype=np.float64) for c in coeffs]
+    b0s, b1s, b2s, a1s, a2s = [
+        np.ascontiguousarray(c, dtype=np.float64) for c in coeffs
+    ]
     kernel = _get_jit_kernel(_timevarying_biquad_kernel)
     return kernel(np.ascontiguousarray(x, dtype=np.float64), b0s, b1s, b2s, a1s, a2s)
 
@@ -322,9 +324,7 @@ def timevarying_biquad_run(
 _timevarying_biquad_run = timevarying_biquad_run
 
 
-def _measure_integrated_lufs(
-    candidate: AudioBuffer, meter: Any | None = None
-) -> float:
+def _measure_integrated_lufs(candidate: AudioBuffer, meter: Any | None = None) -> float:
     """Integrated LUFS tolerant of short (<400 ms) and sub-gate (<-70 LUFS) audio."""
     peak = float(np.max(np.abs(candidate.data))) if candidate.num_samples else 0.0
     if peak <= 1e-12:
@@ -414,7 +414,9 @@ def _varispeed_stretch(buf: AudioBuffer, rate: float | np.ndarray) -> AudioBuffe
             out_len = max(1, round(float(cum_out[-1])))
             out_grid = np.arange(out_len, dtype=np.float64)
             src_edges = np.arange(n + 1, dtype=np.float64)
-            src_pos = np.clip(np.interp(out_grid, cum_out, src_edges), 0.0, float(n - 1))
+            src_pos = np.clip(
+                np.interp(out_grid, cum_out, src_edges), 0.0, float(n - 1)
+            )
             base_idx = np.arange(n, dtype=np.float64)
             out = np.vstack(
                 [
@@ -446,7 +448,9 @@ def _varispeed_stretch(buf: AudioBuffer, rate: float | np.ndarray) -> AudioBuffe
     )
     if resampled.ndim == 1:
         resampled = np.column_stack([resampled, resampled])
-    return AudioBuffer.from_frames_channels(np.ascontiguousarray(resampled, dtype=np.float32))
+    return AudioBuffer.from_frames_channels(
+        np.ascontiguousarray(resampled, dtype=np.float32)
+    )
 
 
 def time_stretch(

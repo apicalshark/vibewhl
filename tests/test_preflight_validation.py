@@ -151,10 +151,14 @@ def test_session_validate_and_dry_run_do_not_compile_faust_or_write_disk(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def _forbid_render_engine(*_args: object, **_kwargs: object) -> object:
-        raise AssertionError("Faust/DawDreamer RenderEngine must not run during validate/dry_run")
+        raise AssertionError(
+            "Faust/DawDreamer RenderEngine must not run during validate/dry_run"
+        )
 
     def _forbid_param_defaults(self: object) -> dict[str, float]:
-        raise AssertionError("Synth.parameter_defaults() must not compile Faust during validate")
+        raise AssertionError(
+            "Synth.parameter_defaults() must not compile Faust during validate"
+        )
 
     monkeypatch.setattr(daw, "RenderEngine", _forbid_render_engine)
     monkeypatch.setattr(Synth, "parameter_defaults", _forbid_param_defaults)
@@ -379,7 +383,9 @@ def test_shimmer_reverb_rejects_unknown_preset_directly() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_preset_json_validation_rejects_unknown_stages_and_invalid_params(tmp_path: Path) -> None:
+def test_preset_json_validation_rejects_unknown_stages_and_invalid_params(
+    tmp_path: Path,
+) -> None:
     assert "resonant_filter" in SUPPORTED_FX_STAGES
     assert "process" not in SUPPORTED_FX_STAGES
 
@@ -486,10 +492,16 @@ def test_preset_json_validation_rejects_unknown_stages_and_invalid_params(tmp_pa
             "kind": "fx_chain",
             "effects": [
                 {"type": "highpass", "params": {"cutoff_hz": 100.0}},
-                {"type": "resonant_filter", "params": {"mode": "lowpass", "cutoff_hz": 1800.0}},
+                {
+                    "type": "resonant_filter",
+                    "params": {"mode": "lowpass", "cutoff_hz": 1800.0},
+                },
                 {"type": "waveshaper", "params": {"mode": "tanh", "drive": 0.4}},
                 {"type": "optical_leveler", "params": {"mode": "compress"}},
-                {"type": "multiband_saturator", "params": {"style": "tube", "crossover_hz": [120, 800, 4000]}},
+                {
+                    "type": "multiband_saturator",
+                    "params": {"style": "tube", "crossover_hz": [120, 800, 4000]},
+                },
                 {"type": "shimmer_reverb", "params": {"preset": "shimmer"}},
             ],
         }
@@ -602,7 +614,9 @@ def test_validate_catches_mutated_midi_fx_stage_params_on_track_and_clip() -> No
     track_midi = MidiFXChain().arpeggiator(mode="up")
     track_midi.set_stage_param(0, "mode", "bogus_mode")
 
-    clip_midi = MidiFXChain().scale_quantizer(key="C", mode="major", direction="nearest")
+    clip_midi = MidiFXChain().scale_quantizer(
+        key="C", mode="major", direction="nearest"
+    )
     clip_midi.set_stage_param(0, "direction", "sideways")
 
     s.add_track(
@@ -671,10 +685,16 @@ def test_validate_catches_mutated_fx_stages_racks_and_nested_chains() -> None:
     codes = {e.code for e in rep.errors}
 
     assert any(loc.startswith("track:kick.fx") for loc in locs)
-    assert any(loc.startswith("bus:drums.fx") and loc.endswith(".crossovers") for loc in locs)
+    assert any(
+        loc.startswith("bus:drums.fx") and loc.endswith(".crossovers") for loc in locs
+    )
     assert any(loc.startswith("master_fx") and "side_chain" in loc for loc in locs)
-    assert any(loc.startswith("master_chain") and loc.endswith(".weights") for loc in locs)
-    assert any(loc.startswith("post_master_fx") and loc.endswith(".oversample") for loc in locs)
+    assert any(
+        loc.startswith("master_chain") and loc.endswith(".weights") for loc in locs
+    )
+    assert any(
+        loc.startswith("post_master_fx") and loc.endswith(".oversample") for loc in locs
+    )
     assert "invalid_fx_stage_param" in codes
     assert "invalid_frequency_split_crossovers" in codes
     assert "invalid_parallel_weights" in codes
@@ -708,4 +728,3 @@ def test_validate_flags_empty_multizone_sampler_on_live_pattern_track(
     )
     dry_rep = s.render(dry_run=True)
     assert any(i.code == "empty_sampler_zones" for i in dry_rep.issues)
-

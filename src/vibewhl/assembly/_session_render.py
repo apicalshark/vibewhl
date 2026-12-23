@@ -80,7 +80,6 @@ class _SessionRenderMixin:
         dry_run: Literal[False] = False,
     ) -> RenderBundle: ...
 
-
     @overload
     def render(
         self,
@@ -111,7 +110,6 @@ class _SessionRenderMixin:
         include_metadata: bool = True,
         dry_run: Literal[True],
     ) -> ValidationReport: ...
-
 
     def render(
         self,
@@ -195,7 +193,9 @@ class _SessionRenderMixin:
 
         use_multi_export = exports is not None or metadata is not None
         mix_export_plan: list[tuple[str, str, ExportConfig, ExportMetadata | None]] = []
-        stem_export_plan: list[tuple[str, str, ExportConfig, ExportMetadata | None]] = []
+        stem_export_plan: list[
+            tuple[str, str, ExportConfig, ExportMetadata | None]
+        ] = []
         bus_export_plan: list[tuple[str, str, ExportConfig, ExportMetadata | None]] = []
         if use_multi_export:
             mix_export_plan, stem_export_plan, bus_export_plan = (
@@ -271,9 +271,7 @@ class _SessionRenderMixin:
             mix_raw,
             width_curve=param_curves.get(("master", "master", "width", None)),
             gain_db_curve=param_curves.get(("master", "master", "gain_db", None)),
-            post_fx_curves=self._fx_curves_for(
-                fx_curves, "post_master", "post_master"
-            ),
+            post_fx_curves=self._fx_curves_for(fx_curves, "post_master", "post_master"),
             timeline=tl,
             master_bus_fn=custom_master_bus,
             warning_stacklevel=4,
@@ -290,9 +288,7 @@ class _SessionRenderMixin:
         prev_report_data: dict[str, Any] | None = None
         if final_report_path is not None and final_report_path.exists():
             try:
-                loaded_prev = json.loads(
-                    final_report_path.read_text(encoding="utf-8")
-                )
+                loaded_prev = json.loads(final_report_path.read_text(encoding="utf-8"))
                 if isinstance(loaded_prev, dict):
                     prev_report_data = loaded_prev
             except (OSError, json.JSONDecodeError, ValueError, TypeError):
@@ -318,9 +314,7 @@ class _SessionRenderMixin:
                 if cfg.format == ExportFormat.M4A
             ]
             final_mix_path = (
-                wav_paths[0]
-                if wav_paths
-                else (out_root / mix_export_plan[0][1])
+                wav_paths[0] if wav_paths else (out_root / mix_export_plan[0][1])
             )
             final_m4a_path: Path | None = m4a_entries[0][0] if m4a_entries else None
             primary_m4a_cfg = m4a_entries[0][1] if m4a_entries else None
@@ -401,18 +395,14 @@ class _SessionRenderMixin:
 
             if not use_multi_export:
                 use_default_wav_opts = (
-                    clip_guard == "warn"
-                    and norm_dither == "auto"
-                    and dither_seed == 0
+                    clip_guard == "warn" and norm_dither == "auto" and dither_seed == 0
                 )
                 for s_name, stem in rendered_stems.items():
                     fname = stem_filenames[s_name]
                     stem_path = _resolve_contained_stem_path(staged_stems_dir, fname)
                     final_stem_exports[s_name] = {"wav": stems_dir / fname}
                     if use_default_wav_opts and stem_subtype == "PCM_24":
-                        export_tasks.append(
-                            lambda b=stem, p=stem_path: b.save_wav(p)
-                        )
+                        export_tasks.append(lambda b=stem, p=stem_path: b.save_wav(p))
                     else:
                         export_tasks.append(
                             lambda b=stem, p=stem_path: b.save_wav(
@@ -450,9 +440,7 @@ class _SessionRenderMixin:
                 tmp_mix_path = Path(tmp_name)
                 staged_mix_files.append((tmp_mix_path, final_mix_path))
                 if use_default_wav_opts and effective_mix_subtype == "PCM_24":
-                    export_tasks.append(
-                        lambda p=tmp_mix_path: mix_mastered.save_wav(p)
-                    )
+                    export_tasks.append(lambda p=tmp_mix_path: mix_mastered.save_wav(p))
                 else:
                     export_tasks.append(
                         lambda p=tmp_mix_path: mix_mastered.save_wav(
@@ -519,9 +507,7 @@ class _SessionRenderMixin:
             def _stage_report() -> tuple[
                 AudioAnalysisReport, ReportDiff | None, Path | None
             ]:
-                rep = analyze_audio(
-                    mix_mastered, true_peak_dbtp=master_true_peak
-                )
+                rep = analyze_audio(mix_mastered, true_peak_dbtp=master_true_peak)
                 if m4a_trim_db is not None:
                     rep = replace(rep, m4a_trim_db=m4a_trim_db)
                 assert staged_report is not None
@@ -763,4 +749,3 @@ class _SessionRenderMixin:
             masking_matrix=masking_matrix_obj,
             stem_diagnostics_path=final_stem_diag_path,
         )
-

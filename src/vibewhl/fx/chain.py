@@ -92,12 +92,10 @@ class FXChain(
         self._stages: list[FXStage] = []
         self._param_modulations: list[dict[str, Any]] = []
 
-
     @classmethod
     def stage_method_names(cls) -> frozenset[str]:
         """Return the read-only allowlist of public FX stage method names."""
         return ALLOWED_PRESET_STAGES
-
 
     def validate(self, *, location: str = "fx") -> list[ValidationIssue]:
         """Preflight-validate all stages and nested racks without running DSP."""
@@ -117,9 +115,10 @@ class FXChain(
                     )
                 )
                 continue
-            issues.extend(stage.validate(location=f"{location}.stages[{idx}]({stage.name})"))
+            issues.extend(
+                stage.validate(location=f"{location}.stages[{idx}]({stage.name})")
+            )
         return issues
-
 
     def _infer_name(self, processor: Any) -> str:
         mapping = {
@@ -147,7 +146,6 @@ class FXChain(
             return str(nm)
         return type(processor).__name__
 
-
     def add_plugin(
         self,
         plugin: Any,
@@ -164,7 +162,9 @@ class FXChain(
                 value = getattr(plugin, attr)
             except Exception:  # noqa: BLE001 - properties may raise on probe
                 value = None
-            if isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool):
+            if isinstance(
+                value, (int, float, np.integer, np.floating)
+            ) and not isinstance(value, bool):
                 params[attr] = float(value)
         self._stages.append(
             FXStage(
@@ -178,7 +178,6 @@ class FXChain(
             )
         )
         return self
-
 
     def add_stage(
         self,
@@ -203,7 +202,6 @@ class FXChain(
         )
         return self
 
-
     def _resolve_stage_index(self, stage: int | str | FXStage) -> int:
         if isinstance(stage, FXStage):
             for i, st in enumerate(self._stages):
@@ -215,7 +213,9 @@ class FXChain(
             if idx < 0:
                 idx += len(self._stages)
             if not (0 <= idx < len(self._stages)):
-                raise IndexError(f"FXChain stage index {stage} out of range (len={len(self._stages)})")
+                raise IndexError(
+                    f"FXChain stage index {stage} out of range (len={len(self._stages)})"
+                )
             return idx
         key = str(stage)
         if key.isdigit():
@@ -230,12 +230,8 @@ class FXChain(
             + ", ".join(f"{i}:{st.name}" for i, st in enumerate(self._stages))
         )
 
-
     def get_stage(self, stage: int | str | FXStage) -> FXStage:
         return self._stages[self._resolve_stage_index(stage)]
-
-
-
 
     def remove_stage(self, stage: int | str | FXStage) -> FXStage:
         """Remove and return a stage, pruning any parameter modulations bound to it."""
@@ -257,7 +253,6 @@ class FXChain(
                 updated_mods.append(m)
         self._param_modulations = updated_mods
         return removed
-
 
     def replace_stage(
         self,
@@ -286,7 +281,6 @@ class FXChain(
             self._param_modulations.extend(extra_mods)
         return replacement
 
-
     def insert_stage(
         self,
         index: int,
@@ -305,7 +299,6 @@ class FXChain(
         if extra_mods:
             self._param_modulations.extend(extra_mods)
         return self
-
 
     def move_stage(self, stage: int | str | FXStage, to_index: int) -> FXChain:
         """Move `stage` to `to_index`, keeping all parameter modulations bound to their stages."""
@@ -338,15 +331,11 @@ class FXChain(
                 entry["stage"] = mod_idx + 1
         return self
 
-
     def clear_stages(self) -> FXChain:
         """Remove all stages and all attached parameter modulations."""
         self._stages.clear()
         self._param_modulations.clear()
         return self
-
-
-
 
     def set_stage(
         self,
@@ -366,19 +355,9 @@ class FXChain(
                 slot.set_param(key, value)
         return self
 
-
     def set_mix(self, stage: int | str | FXStage, mix: float) -> FXChain:
         self.get_stage(stage).mix = float(np.clip(float(mix), 0.0, 1.0))
         return self
-
-
-
-
-
-
-
-
-
 
     def reorder_stage(self, stage: int | str | FXStage, new_index: int) -> FXChain:
         warnings.warn(
@@ -388,7 +367,9 @@ class FXChain(
         )
         return self.move_stage(stage, new_index)
 
-    def bypass_stage(self, stage: int | str | FXStage, bypassed: bool = True) -> FXChain:
+    def bypass_stage(
+        self, stage: int | str | FXStage, bypassed: bool = True
+    ) -> FXChain:
         warnings.warn(
             "FXChain.bypass_stage() is deprecated; use FXChain.set_enabled() instead.",
             DeprecationWarning,
@@ -399,6 +380,7 @@ class FXChain(
     def __getattr__(self, name: str) -> Any:
         target = _DEPRECATED_ALIAS_TARGETS.get(name)
         if target is not None:
+
             def _alias(*args: Any, **kwargs: Any) -> Any:
                 warnings.warn(
                     f"FXChain.{name}() is deprecated; use FXChain.{target}() instead.",
@@ -408,7 +390,9 @@ class FXChain(
                 return getattr(self, target)(*args, **kwargs)
 
             return _alias
-        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+        raise AttributeError(
+            f"{type(self).__name__!r} object has no attribute {name!r}"
+        )
 
     def __dir__(self) -> list[str]:
         return sorted(set(super().__dir__()) - _DEPRECATED_FXCHAIN_ALIASES)

@@ -31,6 +31,7 @@ def parse_bpm_from_name(name: str) -> float | None:
         return val
     return None
 
+
 # BandLimitedWave mipmap table sizes (24 mipmap tables)
 _MIPMAP_LENS: tuple[int, ...] = tuple(
     val for k in range(12) for val in (2 << k, 3 << k)

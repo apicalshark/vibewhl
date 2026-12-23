@@ -64,8 +64,14 @@ class AudioStreamReader:
         target_sample_rate: int = SAMPLE_RATE,
         resampling_quality: Any | None = None,
     ) -> None:
-        if isinstance(target_sample_rate, bool) or not isinstance(target_sample_rate, int) or target_sample_rate <= 0:
-            raise ValueError(f"target_sample_rate must be a positive integer, got {target_sample_rate!r}")
+        if (
+            isinstance(target_sample_rate, bool)
+            or not isinstance(target_sample_rate, int)
+            or target_sample_rate <= 0
+        ):
+            raise ValueError(
+                f"target_sample_rate must be a positive integer, got {target_sample_rate!r}"
+            )
 
         self._path = Path(path)
         if not self._path.is_file():
@@ -192,8 +198,14 @@ class AudioStreamReader:
         """Read up to ``num_frames`` frames as a canonical stereo ``(2, M)`` float32 array."""
         if self._closed:
             raise ValueError("I/O operation on closed AudioStreamReader")
-        if isinstance(num_frames, bool) or not isinstance(num_frames, int) or num_frames < 0:
-            raise ValueError(f"num_frames must be a non-negative integer, got {num_frames!r}")
+        if (
+            isinstance(num_frames, bool)
+            or not isinstance(num_frames, int)
+            or num_frames < 0
+        ):
+            raise ValueError(
+                f"num_frames must be a non-negative integer, got {num_frames!r}"
+            )
         if num_frames == 0 or self._eof:
             return np.zeros((CHANNELS, 0), dtype=np.float32)
 
@@ -210,17 +222,23 @@ class AudioStreamReader:
         assert self._proc is not None and self._proc.stdout is not None
         byte_count = num_frames * _BYTES_PER_F32_STEREO_FRAME
         raw_bytes = self._proc.stdout.read(byte_count)
-        usable = (len(raw_bytes) // _BYTES_PER_F32_STEREO_FRAME) * _BYTES_PER_F32_STEREO_FRAME
+        usable = (
+            len(raw_bytes) // _BYTES_PER_F32_STEREO_FRAME
+        ) * _BYTES_PER_F32_STEREO_FRAME
         if usable == 0:
             self._eof = True
-            stderr_bytes = self._proc.stderr.read() if self._proc.stderr is not None else b""
+            stderr_bytes = (
+                self._proc.stderr.read() if self._proc.stderr is not None else b""
+            )
             rc = self._proc.wait()
             if rc != 0:
                 err = stderr_bytes.decode("utf-8", errors="replace").strip()
                 raise RuntimeError(f"ffmpeg audio decoding failed (exit {rc}): {err}")
             return np.zeros((CHANNELS, 0), dtype=np.float32)
 
-        interleaved = np.frombuffer(raw_bytes[:usable], dtype="<f4").reshape(-1, CHANNELS)
+        interleaved = np.frombuffer(raw_bytes[:usable], dtype="<f4").reshape(
+            -1, CHANNELS
+        )
         out = np.ascontiguousarray(interleaved.T, dtype=np.float32)
         self._frames_read += int(out.shape[1])
         return out
@@ -239,8 +257,14 @@ class AudioStreamReader:
 
     def iter_chunks(self, chunk_frames: int = SAMPLE_RATE) -> Iterator[AudioBuffer]:
         """Yield consecutive ``AudioBuffer`` chunks of up to ``chunk_frames`` samples."""
-        if isinstance(chunk_frames, bool) or not isinstance(chunk_frames, int) or chunk_frames <= 0:
-            raise ValueError(f"chunk_frames must be a positive integer, got {chunk_frames!r}")
+        if (
+            isinstance(chunk_frames, bool)
+            or not isinstance(chunk_frames, int)
+            or chunk_frames <= 0
+        ):
+            raise ValueError(
+                f"chunk_frames must be a positive integer, got {chunk_frames!r}"
+            )
         while True:
             chunk = self.read(chunk_frames)
             if chunk.num_samples == 0:
@@ -254,7 +278,9 @@ class AudioStreamReader:
             return AudioBuffer.silence(0)
         if len(chunks) == 1:
             return AudioBuffer(chunks[0])
-        return AudioBuffer(np.ascontiguousarray(np.concatenate(chunks, axis=1), dtype=np.float32))
+        return AudioBuffer(
+            np.ascontiguousarray(np.concatenate(chunks, axis=1), dtype=np.float32)
+        )
 
     def close(self) -> None:
         """Close the underlying file or ffmpeg subprocess."""
@@ -311,9 +337,19 @@ class AudioStreamWriter:
         format: ExportFormat | str | None = None,
         quality: str | float | None = None,
     ) -> None:
-        if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or sample_rate <= 0:
-            raise ValueError(f"sample_rate must be a positive integer, got {sample_rate!r}")
-        if isinstance(num_channels, bool) or not isinstance(num_channels, int) or num_channels not in (1, 2):
+        if (
+            isinstance(sample_rate, bool)
+            or not isinstance(sample_rate, int)
+            or sample_rate <= 0
+        ):
+            raise ValueError(
+                f"sample_rate must be a positive integer, got {sample_rate!r}"
+            )
+        if (
+            isinstance(num_channels, bool)
+            or not isinstance(num_channels, int)
+            or num_channels not in (1, 2)
+        ):
             raise ValueError(f"num_channels must be 1 or 2, got {num_channels!r}")
 
         self._path = Path(path)

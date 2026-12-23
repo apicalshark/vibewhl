@@ -77,7 +77,6 @@ class _SessionModulationMixin:
             return None
         return notes_to_gate_array(notes, tl, total)
 
-
     def _parse_trigger_spec(
         self,
         trigger: Any,
@@ -123,7 +122,6 @@ class _SessionModulationMixin:
                 return "bus", raw
             return "unknown", raw
         return "unknown", trigger
-
 
     def _trigger_buffer(
         self,
@@ -184,7 +182,6 @@ class _SessionModulationMixin:
             return None
         return None
 
-
     @staticmethod
     def _apply_sidechain_route(
         target_buf: AudioBuffer,
@@ -226,7 +223,6 @@ class _SessionModulationMixin:
             attack_ms=route.attack_ms,
             release_ms=route.release_ms,
         ).pad_or_trim(total)
-
 
     def _collect_modulation_entries(
         self,
@@ -293,7 +289,6 @@ class _SessionModulationMixin:
                     )
         return entries
 
-
     def _build_curves(
         self,
         tl: Timeline,
@@ -313,7 +308,9 @@ class _SessionModulationMixin:
     ]:
         """Evaluate all session/Track/Bus modulation and AutomationClip routes."""
         if entries is None:
-            entries = self._collect_modulation_entries(tl, post_master_fx=post_master_fx)
+            entries = self._collect_modulation_entries(
+                tl, post_master_fx=post_master_fx
+            )
         cache = source_cache if source_cache is not None else {}
 
         # 1. Partition modulator-targeted routes vs audio-node routes.
@@ -383,7 +380,10 @@ class _SessionModulationMixin:
             for _, _, route, (okind, owner, _, _) in audio_entries:
                 for mname, mod_obj in mod_registry.items():
                     if route.source is mod_obj:
-                        if isinstance(mod_obj, EnvelopeFollower) and route.trigger is not None:
+                        if (
+                            isinstance(mod_obj, EnvelopeFollower)
+                            and route.trigger is not None
+                        ):
                             mod_triggers[mname] = self._trigger_buffer(
                                 route.trigger,
                                 total,
@@ -412,7 +412,12 @@ class _SessionModulationMixin:
             mod_by_id = {id(mod_obj): mname for mname, mod_obj in mod_registry.items()}
 
         curves: dict[tuple[Any, ...], np.ndarray] = {}
-        for ctx_kind, ctx_owner, route, (owner_kind, owner, category, extra) in audio_entries:
+        for ctx_kind, ctx_owner, route, (
+            owner_kind,
+            owner,
+            category,
+            extra,
+        ) in audio_entries:
             if target_nodes is not None and (owner_kind, owner) not in target_nodes:
                 continue
             if category == "fx":
@@ -598,4 +603,3 @@ class _SessionModulationMixin:
             else:
                 param_curves[key] = arr.astype(np.float32)
         return param_curves, fx_curves
-

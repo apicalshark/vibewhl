@@ -65,7 +65,9 @@ def _synth_sine_melody(
     return AudioBuffer(np.vstack([sig, sig]))
 
 
-def _synth_drum_hit(voice: str, *, length: int = 4800, amp: float = 0.85, seed: int = 0) -> np.ndarray:
+def _synth_drum_hit(
+    voice: str, *, length: int = 4800, amp: float = 0.85, seed: int = 0
+) -> np.ndarray:
     t = np.arange(length, dtype=np.float64) / SAMPLE_RATE
     rng = np.random.default_rng(seed)
     if voice == "kick":
@@ -76,7 +78,9 @@ def _synth_drum_hit(voice: str, *, length: int = 4800, amp: float = 0.85, seed: 
         return amp * env * np.sin(phase)
     if voice == "snare":
         # Mid-band body + band-limited noise (~800 Hz tone + mid noise)
-        body = 0.7 * np.sin(2.0 * np.pi * 650.0 * t) + 0.5 * np.sin(2.0 * np.pi * 1100.0 * t)
+        body = 0.7 * np.sin(2.0 * np.pi * 650.0 * t) + 0.5 * np.sin(
+            2.0 * np.pi * 1100.0 * t
+        )
         noise = rng.standard_normal(length)
         # Simple 2-pass moving-average bandpass emphasizing 400..2500 Hz
         k = np.ones(12) / 12.0
@@ -242,13 +246,17 @@ def test_extract_groove_from_audio_matches_swung_midi_feel() -> None:
         vel = 115 if is_down else 78
         amp = 0.92 if is_down else 0.55
         midi_notes.append(
-            NoteEvent(pitch=42, start_beat=beat, duration_beats=0.2, velocity=vel, channel=9)
+            NoteEvent(
+                pitch=42, start_beat=beat, duration_beats=0.2, velocity=vel, channel=9
+            )
         )
         hits.append(("hat" if not is_down else "kick", beat, amp))
 
     midi_groove = extract_groove(midi_notes, name="midi_swung", grid_beats=0.25)
     buf = _synth_drum_loop(hits, bpm=120.0, total_beats=8.0)
-    audio_groove = extract_groove_from_audio(buf, name="audio_swung", bpm=120.0, grid_beats=0.25)
+    audio_groove = extract_groove_from_audio(
+        buf, name="audio_swung", bpm=120.0, grid_beats=0.25
+    )
 
     assert isinstance(audio_groove, GrooveTemplate)
     assert audio_groove.name == "audio_swung"
@@ -272,7 +280,9 @@ def test_beat_slicer_bundled_909_loop_boundaries_pattern_groove_and_preset() -> 
     assert len(slicer.boundaries) == len(slicer.slices) + 1
     assert slicer.boundaries[0] == 0
     assert slicer.boundaries[-1] == slicer.buffer.num_samples
-    assert all(a < b for a, b in zip(slicer.boundaries, slicer.boundaries[1:], strict=False))
+    assert all(
+        a < b for a, b in zip(slicer.boundaries, slicer.boundaries[1:], strict=False)
+    )
 
     pat = slicer.to_pattern(bpm=122.0)
     assert isinstance(pat, Pattern)
@@ -293,7 +303,9 @@ def test_beat_slicer_bundled_909_loop_boundaries_pattern_groove_and_preset() -> 
     assert rebuilt.boundaries == slicer.boundaries
 
 
-def test_pattern_from_audio_and_audio_clip_bridges_on_buffer_and_path(tmp_path: Path) -> None:
+def test_pattern_from_audio_and_audio_clip_bridges_on_buffer_and_path(
+    tmp_path: Path,
+) -> None:
     buf = _synth_sine_melody(
         [(60, 0.0, 0.9, 0.8), (67, 1.0, 0.9, 0.85)],
         bpm=120.0,
@@ -335,7 +347,9 @@ def test_silent_empty_and_short_buffers_return_clean_empty_results() -> None:
             assert isinstance(pat, Pattern)
             assert pat.notes == []
         groove = extract_groove_from_audio(buf, name="neutral", bpm=120.0)
-        assert groove == GrooveTemplate(name="neutral", timing_jitter_beats=0.0, velocity_jitter=0)
+        assert groove == GrooveTemplate(
+            name="neutral", timing_jitter_beats=0.0, velocity_jitter=0
+        )
 
     empty_slicer = BeatSlicer(empty)
     assert empty_slicer.boundaries == []
@@ -385,5 +399,7 @@ def test_adr0005_transcription_coexists_with_faust_synth_in_fresh_process() -> N
         check=False,
         timeout=60,
     )
-    assert proc.returncode == 0, f"Subprocess failed ({proc.returncode}):\n{proc.stderr}"
+    assert proc.returncode == 0, (
+        f"Subprocess failed ({proc.returncode}):\n{proc.stderr}"
+    )
     assert "OK" in proc.stdout

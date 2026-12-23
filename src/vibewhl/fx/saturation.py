@@ -74,9 +74,13 @@ def _split_lr4(data: np.ndarray, crossover_hz: Sequence[float]) -> list[np.ndarr
 
     freqs = [float(f) for f in crossover_hz]
     if len(freqs) != 3:
-        raise ValueError(f"multiband_saturator requires exactly 3 crossover frequencies, got {len(freqs)}")
+        raise ValueError(
+            f"multiband_saturator requires exactly 3 crossover frequencies, got {len(freqs)}"
+        )
     if not (20.0 <= freqs[0] < freqs[1] < freqs[2] < SAMPLE_RATE * 0.45):
-        raise ValueError(f"crossover_hz must be strictly ascending in 20 Hz..Nyquist, got {freqs}")
+        raise ValueError(
+            f"crossover_hz must be strictly ascending in 20 Hz..Nyquist, got {freqs}"
+        )
 
     def _lp(x: np.ndarray, fc: float) -> np.ndarray:
         return safe_sosfilt(_lr_sos(fc, high=False), x, axis=1)
@@ -250,8 +254,12 @@ def multiband_saturator(
     *,
     crossover_hz: Sequence[float] = (120.0, 800.0, 4000.0),
     style: Literal["tube", "tape", "transistor", "fuzz"] = "tube",
-    drive_db: Annotated[float, Param(unit="dB", description="Per-band saturation drive")] = 6.0,
-    mix: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix")] = 1.0,
+    drive_db: Annotated[
+        float, Param(unit="dB", description="Per-band saturation drive")
+    ] = 6.0,
+    mix: Annotated[
+        float, Param(min=0.0, max=1.0, unit="ratio", description="Dry/wet mix")
+    ] = 1.0,
     oversample: Annotated[
         int,
         Param(
@@ -281,7 +289,9 @@ def multiband_saturator(
     )
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
-    freqs = [validate_finite(f"crossover_hz[{i}]", f, unit="Hz") for i, f in enumerate(freqs)]
+    freqs = [
+        validate_finite(f"crossover_hz[{i}]", f, unit="Hz") for i, f in enumerate(freqs)
+    ]
     if len(freqs) != 3:
         raise ValueError(
             f"multiband_saturator requires exactly 3 crossover frequencies, got {len(freqs)}"

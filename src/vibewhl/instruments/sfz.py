@@ -163,7 +163,9 @@ def _resolve_within_root(base_dir: Path, raw_rel: str, allowed_root: Path) -> Pa
     """Resolve an SFZ-relative path and enforce containment within `allowed_root`."""
     norm = raw_rel.replace("\\", "/")
     if _is_absolute_sfz_path(norm):
-        raise ValueError(f"SFZ path '{raw_rel}' must be relative to the soundbank root '{allowed_root}'")
+        raise ValueError(
+            f"SFZ path '{raw_rel}' must be relative to the soundbank root '{allowed_root}'"
+        )
     root = allowed_root.resolve()
     candidate = (base_dir / norm).resolve()
     if not candidate.is_relative_to(root):
@@ -177,7 +179,9 @@ def _default_allowed_root(sfz_path: Path, root_dir: str | Path | None = None) ->
     if root_dir is not None:
         allowed_root = Path(root_dir).expanduser().resolve()
         if not resolved_sfz.is_relative_to(allowed_root):
-            raise ValueError(f"SFZ file '{resolved_sfz}' escapes allowed root '{allowed_root}'")
+            raise ValueError(
+                f"SFZ file '{resolved_sfz}' escapes allowed root '{allowed_root}'"
+            )
         return allowed_root
     bundled_sfz = BUNDLED_SFZ_DIR.resolve()
     if resolved_sfz.is_relative_to(bundled_sfz):
@@ -206,9 +210,13 @@ def _expand_sfz_text(
     if budget is None:
         budget = _SFZExpansionBudget()
     resolved = sfz_path.resolve()
-    effective_root = allowed_root.resolve() if allowed_root is not None else root_dir.resolve()
+    effective_root = (
+        allowed_root.resolve() if allowed_root is not None else root_dir.resolve()
+    )
     if not resolved.is_relative_to(effective_root):
-        raise ValueError(f"SFZ include '{sfz_path}' escapes allowed root '{effective_root}'")
+        raise ValueError(
+            f"SFZ include '{sfz_path}' escapes allowed root '{effective_root}'"
+        )
     if resolved in stack:
         return ""
     if len(stack) >= _MAX_SFZ_INCLUDE_DEPTH:
@@ -257,6 +265,7 @@ def _expand_sfz_text(
         # Expand one or more inline `#include "..."` directives on the same line
         included_chars = 0
         if "#include" in line:
+
             def _repl(match: re.Match[str]) -> str:
                 nonlocal included_chars
                 raw_rel = match.group(1)
@@ -270,7 +279,9 @@ def _expand_sfz_text(
 
                 if cand is None or not cand.exists():
                     try:
-                        alt = _resolve_within_root(resolved.parent, raw_rel, effective_root)
+                        alt = _resolve_within_root(
+                            resolved.parent, raw_rel, effective_root
+                        )
                     except ValueError:
                         if first_err is not None:
                             raise first_err from None
@@ -326,7 +337,9 @@ def _extract_opcodes(block: str) -> dict[str, str]:
     return opcodes
 
 
-def parse_sfz(sfz_path: str | Path, root_dir: str | Path | None = None) -> list[SFZRegion]:
+def parse_sfz(
+    sfz_path: str | Path, root_dir: str | Path | None = None
+) -> list[SFZRegion]:
     """Parse an `.sfz` file into a list of resolved `SFZRegion` records."""
     path = Path(sfz_path).expanduser().resolve()
     if not path.exists():
@@ -375,7 +388,9 @@ def parse_sfz(sfz_path: str | Path, root_dir: str | Path | None = None) -> list[
                 raise ValueError(
                     f"SFZ sample path '{sample_rel}' must be relative to the soundbank root '{allowed_root}'"
                 )
-            combined_rel = f"{default_path}/{sample_rel}" if default_path else sample_rel
+            combined_rel = (
+                f"{default_path}/{sample_rel}" if default_path else sample_rel
+            )
             sample_path = _resolve_within_root(path.parent, combined_rel, allowed_root)
 
             # Skip pedal/CC-triggered non-note noise regions (e.g. locc64 / pedal noise)
@@ -394,7 +409,9 @@ def parse_sfz(sfz_path: str | Path, root_dir: str | Path | None = None) -> list[
                     else lokey
                 )
 
-            def _safe_float(key: str, default: float, ops_map: dict[str, str] = merged) -> float:
+            def _safe_float(
+                key: str, default: float, ops_map: dict[str, str] = merged
+            ) -> float:
                 v = ops_map.get(key)
                 if v is None:
                     return default
@@ -404,7 +421,9 @@ def parse_sfz(sfz_path: str | Path, root_dir: str | Path | None = None) -> list[
                     return default
                 return fv if math.isfinite(fv) else default
 
-            def _safe_int(key: str, default: int, ops_map: dict[str, str] = merged) -> int:
+            def _safe_int(
+                key: str, default: int, ops_map: dict[str, str] = merged
+            ) -> int:
                 v = ops_map.get(key)
                 if v is None:
                     return default
@@ -442,7 +461,9 @@ def parse_sfz(sfz_path: str | Path, root_dir: str | Path | None = None) -> list[
                     try:
                         fv = float(v_op)
                         if math.isfinite(fv):
-                            amp_velcurve[int(m_vc.group(1))] = float(np.clip(fv, 0.0, 1.0))
+                            amp_velcurve[int(m_vc.group(1))] = float(
+                                np.clip(fv, 0.0, 1.0)
+                            )
                     except ValueError:
                         pass
                 m_cc = _CUTOFF_CC_RE.match(k_op)
@@ -473,17 +494,27 @@ def parse_sfz(sfz_path: str | Path, root_dir: str | Path | None = None) -> list[
                     amp_veltrack_explicit="amp_veltrack" in merged,
                     ampeg_attack=max(0.001, _safe_float("ampeg_attack", 0.005)),
                     ampeg_decay=max(0.0, _safe_float("ampeg_decay", 0.0)),
-                    ampeg_sustain=float(np.clip(_safe_float("ampeg_sustain", 100.0), 0.0, 100.0)),
+                    ampeg_sustain=float(
+                        np.clip(_safe_float("ampeg_sustain", 100.0), 0.0, 100.0)
+                    ),
                     ampeg_release=max(0.005, _safe_float("ampeg_release", 0.35)),
                     loop_mode=merged.get("loop_mode", "no_loop").lower(),
                     loop_start=_safe_int("loop_start", 0),
                     loop_end=_safe_int("loop_end", 0),
                     offset=_safe_int("offset", 0),
                     trigger=merged.get("trigger", "attack").lower(),
-                    sw_lokey=_parse_sfz_note(merged["sw_lokey"]) if "sw_lokey" in merged else None,
-                    sw_hikey=_parse_sfz_note(merged["sw_hikey"]) if "sw_hikey" in merged else None,
-                    sw_last=_parse_sfz_note(merged["sw_last"]) if "sw_last" in merged else None,
-                    sw_default=_parse_sfz_note(merged["sw_default"]) if "sw_default" in merged else None,
+                    sw_lokey=_parse_sfz_note(merged["sw_lokey"])
+                    if "sw_lokey" in merged
+                    else None,
+                    sw_hikey=_parse_sfz_note(merged["sw_hikey"])
+                    if "sw_hikey" in merged
+                    else None,
+                    sw_last=_parse_sfz_note(merged["sw_last"])
+                    if "sw_last" in merged
+                    else None,
+                    sw_default=_parse_sfz_note(merged["sw_default"])
+                    if "sw_default" in merged
+                    else None,
                     xfin_locc1=_safe_int("xfin_locc1", 0),
                     xfin_hicc1=_safe_int("xfin_hicc1", 0),
                     xfout_locc1=_safe_int("xfout_locc1", 127),
@@ -494,14 +525,18 @@ def parse_sfz(sfz_path: str | Path, root_dir: str | Path | None = None) -> list[
                     cutoff=_opt_float("cutoff"),
                     resonance=max(0.0, _safe_float("resonance", 0.0)),
                     fil_type=merged.get("fil_type", "lpf_2p").lower(),
-                    fil_keytrack=_safe_float("fil_keytrack", _safe_float("keytrack", 0.0)),
+                    fil_keytrack=_safe_float(
+                        "fil_keytrack", _safe_float("keytrack", 0.0)
+                    ),
                     fil_keycenter=_parse_sfz_note(merged["fil_keycenter"])
                     if "fil_keycenter" in merged
                     else 60,
                     fil_veltrack=_safe_float("fil_veltrack", 0.0),
                     fileg_attack=max(0.0, _safe_float("fileg_attack", 0.0)),
                     fileg_decay=max(0.0, _safe_float("fileg_decay", 0.0)),
-                    fileg_sustain=float(np.clip(_safe_float("fileg_sustain", 100.0), 0.0, 100.0)),
+                    fileg_sustain=float(
+                        np.clip(_safe_float("fileg_sustain", 100.0), 0.0, 100.0)
+                    ),
                     fileg_release=max(0.0, _safe_float("fileg_release", 0.0)),
                     fileg_depth=_safe_float("fileg_depth", 0.0),
                     cutoff_cc=cutoff_cc,
@@ -546,7 +581,9 @@ def _build_kaiser_sinc_lut() -> np.ndarray:
     n = _SINC_LUT_MAX + 2
     x = np.arange(n, dtype=np.float64) / float(_SINC_OVERSAMPLE)
     u = np.clip(x / float(_SINC_HALF_WIDTH), 0.0, 1.0)
-    win = special.i0(_SINC_BETA * np.sqrt(np.maximum(0.0, 1.0 - u * u))) / float(special.i0(_SINC_BETA))
+    win = special.i0(_SINC_BETA * np.sqrt(np.maximum(0.0, 1.0 - u * u))) / float(
+        special.i0(_SINC_BETA)
+    )
     lut = np.sinc(x) * win
     lut[_SINC_LUT_MAX:] = 0.0
     return lut
@@ -562,7 +599,9 @@ def _get_kaiser_sinc_lut() -> np.ndarray:
     return _SINC_LUT
 
 
-def _apply_pitch_bend_resample(stereo: np.ndarray, pb_semitones: np.ndarray, out_len: int) -> np.ndarray:
+def _apply_pitch_bend_resample(
+    stereo: np.ndarray, pb_semitones: np.ndarray, out_len: int
+) -> np.ndarray:
     """Resample `stereo` `(2, M)` with a time-varying pitch-bend curve `(out_len,)` in semitones.
 
     Uses `soxr` VHQ for constant pitch bends and a vectorized 32-tap Kaiser-windowed sinc
@@ -605,7 +644,9 @@ def _apply_pitch_bend_resample(stereo: np.ndarray, pb_semitones: np.ndarray, out
     eff_half = math.ceil(_SINC_HALF_WIDTH / max(min_fc, 0.25))
     offsets = np.arange(-eff_half + 1, eff_half + 1, dtype=np.int64)
 
-    padded = np.pad(stereo.astype(np.float64), ((0, 0), (eff_half, eff_half)), mode="edge")
+    padded = np.pad(
+        stereo.astype(np.float64), ((0, 0), (eff_half, eff_half)), mode="edge"
+    )
     out = np.zeros((2, n_valid), dtype=np.float32)
 
     sinc_lut = _get_kaiser_sinc_lut()
@@ -618,22 +659,38 @@ def _apply_pitch_bend_resample(stereo: np.ndarray, pb_semitones: np.ndarray, out
         # Scale low-pass cutoff inversely with upward pitch-bend ratio to suppress foldback
         fc = np.minimum(1.0, fc_scale / np.maximum(1.0, r_blk))[:, np.newaxis]
         tap_idx = idx0[:, np.newaxis] + offsets[np.newaxis, :] + eff_half
-        dt = np.abs(p_blk[:, np.newaxis] - (idx0[:, np.newaxis] + offsets[np.newaxis, :])) * fc
+        dt = (
+            np.abs(
+                p_blk[:, np.newaxis] - (idx0[:, np.newaxis] + offsets[np.newaxis, :])
+            )
+            * fc
+        )
         scaled = dt * float(_SINC_OVERSAMPLE)
         li = np.minimum(scaled.astype(np.int64), _SINC_LUT_MAX)
         lf = scaled - li
         in_range = scaled < _SINC_LUT_MAX
-        weights = np.where(in_range, sinc_lut[li] + lf * (sinc_lut[li + 1] - sinc_lut[li]), 0.0) * fc
+        weights = (
+            np.where(
+                in_range, sinc_lut[li] + lf * (sinc_lut[li + 1] - sinc_lut[li]), 0.0
+            )
+            * fc
+        )
         w_sum = np.sum(weights, axis=1, keepdims=True)
         weights = np.where(np.abs(w_sum) > 1e-12, weights / w_sum, weights)
 
-        out[0, start:end] = np.sum(padded[0, tap_idx] * weights, axis=1).astype(np.float32)
-        out[1, start:end] = np.sum(padded[1, tap_idx] * weights, axis=1).astype(np.float32)
+        out[0, start:end] = np.sum(padded[0, tap_idx] * weights, axis=1).astype(
+            np.float32
+        )
+        out[1, start:end] = np.sum(padded[1, tap_idx] * weights, axis=1).astype(
+            np.float32
+        )
 
     return out
 
 
-def _design_sfz_biquad(fil_type: str, cutoff_hz: float, resonance_db: float) -> np.ndarray:
+def _design_sfz_biquad(
+    fil_type: str, cutoff_hz: float, resonance_db: float
+) -> np.ndarray:
     """Design a stable RBJ/Butterworth SOS filter for SFZ `fil_type`, `cutoff`, and `resonance`."""
     ft = fil_type.lower()
     if ft in ("lpf_1p", "hpf_1p"):
@@ -653,7 +710,9 @@ def _design_sfz_biquad(fil_type: str, cutoff_hz: float, resonance_db: float) -> 
     else:
         filter_type, sections = "lowpass", 2 if ft == "lpf_4p" else 1
     return coeffs_to_sos(
-        rbj_biquad_coeffs(filter_type, cutoff_hz, q=q, fc_min=25.0, q_min=0.5, q_max=12.0),
+        rbj_biquad_coeffs(
+            filter_type, cutoff_hz, q=q, fc_min=25.0, q_min=0.5, q_max=12.0
+        ),
         sections=sections,
     )
 
@@ -688,7 +747,11 @@ def _apply_sfz_filter(
     ):
         from scipy import signal
 
-        fc = float(cutoff_curve_hz[0]) if cutoff_curve_hz is not None and cutoff_curve_hz.size > 0 else cutoff_hz
+        fc = (
+            float(cutoff_curve_hz[0])
+            if cutoff_curve_hz is not None and cutoff_curve_hz.size > 0
+            else cutoff_hz
+        )
         sos = _design_sfz_biquad(fil_type, fc, resonance_db)
         return signal.sosfilt(sos, seg, axis=1).astype(np.float32)
 
@@ -699,7 +762,9 @@ def _apply_sfz_filter(
     elif fc_curve.size > n:
         fc_curve = fc_curve[:n]
     fc_curve = np.clip(fc_curve, 25.0, SAMPLE_RATE * 0.45)
-    q_val = float(np.clip(0.7071 * (10.0 ** (max(0.0, resonance_db) / 20.0)), 0.5, 12.0))
+    q_val = float(
+        np.clip(0.7071 * (10.0 ** (max(0.0, resonance_db) / 20.0)), 0.5, 12.0)
+    )
 
     kind, nsec = _SFZ_FILTER_SPEC.get(fil_type.lower(), (0, 1))
     coeffs = _rbj_section_coeffs(fc_curve, kind, q_val)
@@ -741,7 +806,9 @@ def _adsr_envelope(
         env[att + dec : hold_samples] = sus
     if release_samples > 0:
         rel_start = float(env[hold_samples - 1]) if hold_samples > 0 else sus
-        env[hold_samples:] = rel_start * np.linspace(1.0, 0.0, release_samples, dtype=np.float32) ** 1.5
+        env[hold_samples:] = (
+            rel_start * np.linspace(1.0, 0.0, release_samples, dtype=np.float32) ** 1.5
+        )
     return env
 
 
@@ -781,7 +848,9 @@ def _filter_eg_envelope(
         if release_s > 0.0:
             rel_n = min(release_samples, max(1, round(release_s * SAMPLE_RATE)))
             t_rel = np.linspace(0.0, 1.0, rel_n, dtype=np.float64)
-            env[hold_samples : hold_samples + rel_n] = rel_start * np.power(1.0 - t_rel, 1.5)
+            env[hold_samples : hold_samples + rel_n] = rel_start * np.power(
+                1.0 - t_rel, 1.5
+            )
             if rel_n < release_samples:
                 env[hold_samples + rel_n :] = 0.0
         else:
@@ -827,8 +896,12 @@ def _normalize_stereo_array(buf: AudioBuffer | np.ndarray) -> np.ndarray:
         if arr.shape[0] == 1:
             return np.ascontiguousarray(np.vstack([arr[0], arr[0]]), dtype=np.float32)
         if arr.shape[1] == 1:
-            return np.ascontiguousarray(np.vstack([arr[:, 0], arr[:, 0]]), dtype=np.float32)
-    raise ValueError(f"Expected AudioBuffer or 1D/2D stereo/mono ndarray, got shape {arr.shape}")
+            return np.ascontiguousarray(
+                np.vstack([arr[:, 0], arr[:, 0]]), dtype=np.float32
+            )
+    raise ValueError(
+        f"Expected AudioBuffer or 1D/2D stereo/mono ndarray, got shape {arr.shape}"
+    )
 
 
 @dataclass
@@ -848,7 +921,9 @@ class SFZInstrument(ExpressiveInstrumentMixin):
     resonance_db: float = 0.0
     _sample_cache: dict[Path, np.ndarray] = field(default_factory=dict, repr=False)
     _sample_sr_cache: dict[Path, int] = field(default_factory=dict, repr=False)
-    _pitched_cache: dict[tuple[Path, int, float], np.ndarray] = field(default_factory=dict, repr=False)
+    _pitched_cache: dict[tuple[Path, int, float], np.ndarray] = field(
+        default_factory=dict, repr=False
+    )
 
     def __init__(
         self,
@@ -869,8 +944,12 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         self.regions = parse_sfz(self.sfz_path, root_dir=self.root_dir)
         self.gain = float(gain)
         self.tail_seconds = float(tail_seconds)
-        self.active_keyswitch = int(active_keyswitch) if active_keyswitch is not None else None
-        self.release_override = float(release_override) if release_override is not None else None
+        self.active_keyswitch = (
+            int(active_keyswitch) if active_keyswitch is not None else None
+        )
+        self.release_override = (
+            float(release_override) if release_override is not None else None
+        )
         self.enable_release_triggers = bool(enable_release_triggers)
         self.seed = int(seed)
         self.cutoff_hz = float(cutoff_hz) if cutoff_hz is not None else None
@@ -884,12 +963,24 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         return {
             "gain": ParameterSpec("gain", 0.85, min_value=0.0, max_value=None),
             "cutoff_hz": ParameterSpec(
-                "cutoff_hz", SAMPLE_RATE * 0.45, min_value=25.0, max_value=SAMPLE_RATE * 0.45, unit="Hz"
+                "cutoff_hz",
+                SAMPLE_RATE * 0.45,
+                min_value=25.0,
+                max_value=SAMPLE_RATE * 0.45,
+                unit="Hz",
             ),
-            "resonance_db": ParameterSpec("resonance_db", 0.0, min_value=0.0, max_value=24.0, unit="dB"),
-            "expression": ParameterSpec("expression", 1.0, min_value=0.0, max_value=1.0),
-            "modulation": ParameterSpec("modulation", 1.0, min_value=0.0, max_value=1.0),
-            "tail_seconds": ParameterSpec("tail_seconds", 0.8, min_value=0.0, max_value=None, unit="s"),
+            "resonance_db": ParameterSpec(
+                "resonance_db", 0.0, min_value=0.0, max_value=24.0, unit="dB"
+            ),
+            "expression": ParameterSpec(
+                "expression", 1.0, min_value=0.0, max_value=1.0
+            ),
+            "modulation": ParameterSpec(
+                "modulation", 1.0, min_value=0.0, max_value=1.0
+            ),
+            "tail_seconds": ParameterSpec(
+                "tail_seconds", 0.8, min_value=0.0, max_value=None, unit="s"
+            ),
         }
 
     def parameter_specs(self) -> dict[str, ParameterSpec]:
@@ -903,16 +994,30 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                 unit="Hz",
             ),
             "resonance_db": ParameterSpec(
-                "resonance_db", self.resonance_db, min_value=0.0, max_value=24.0, unit="dB"
+                "resonance_db",
+                self.resonance_db,
+                min_value=0.0,
+                max_value=24.0,
+                unit="dB",
             ),
-            "expression": ParameterSpec("expression", 1.0, min_value=0.0, max_value=1.0),
-            "modulation": ParameterSpec("modulation", 1.0, min_value=0.0, max_value=1.0),
+            "expression": ParameterSpec(
+                "expression", 1.0, min_value=0.0, max_value=1.0
+            ),
+            "modulation": ParameterSpec(
+                "modulation", 1.0, min_value=0.0, max_value=1.0
+            ),
             "tail_seconds": ParameterSpec(
-                "tail_seconds", self.tail_seconds, min_value=0.0, max_value=None, unit="s"
+                "tail_seconds",
+                self.tail_seconds,
+                min_value=0.0,
+                max_value=None,
+                unit="s",
             ),
         }
 
-    def to_preset(self, name: str | None = None, *, tags: list[str] | None = None) -> Preset:
+    def to_preset(
+        self, name: str | None = None, *, tags: list[str] | None = None
+    ) -> Preset:
         """Serialize this SFZInstrument configuration to a lossless ``Preset``."""
         from vibewhl.core.presets import Preset
 
@@ -977,7 +1082,11 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         sfz_target: str | Path = validated_path
         if is_bundled:
             starter_key = validated_path.strip().lower().removesuffix(".sfz")
-            if "/" not in validated_path and "\\" not in validated_path and starter_key in list_starter_sfz():
+            if (
+                "/" not in validated_path
+                and "\\" not in validated_path
+                and starter_key in list_starter_sfz()
+            ):
                 sfz_target = get_starter_sfz(starter_key)
         allowed = {
             "gain",
@@ -1009,7 +1118,11 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         """Construct an in-memory `SFZInstrument` programmatically without disk `.sfz` files."""
         inst = cls.__new__(cls)
         inst.sfz_path = Path(name)
-        inst.root_dir = Path(root_dir).expanduser().resolve() if root_dir is not None else Path.cwd().resolve()
+        inst.root_dir = (
+            Path(root_dir).expanduser().resolve()
+            if root_dir is not None
+            else Path.cwd().resolve()
+        )
         inst.gain = 0.85
         inst.tail_seconds = 0.8
         inst.active_keyswitch = None
@@ -1060,7 +1173,11 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                 d["tune_cents"] = d.pop("tune")
             if "key" in d:
                 k_val = d.pop("key")
-                k_midi = _parse_sfz_note(str(k_val)) if isinstance(k_val, str) else int(k_val)
+                k_midi = (
+                    _parse_sfz_note(str(k_val))
+                    if isinstance(k_val, str)
+                    else int(k_val)
+                )
                 d.setdefault("lokey", k_midi)
                 d.setdefault("hikey", k_midi)
                 d.setdefault("pitch_keycenter", k_midi)
@@ -1073,7 +1190,9 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             elif sample_val is not None:
                 d["sample"] = Path(sample_val)
             else:
-                raise ValueError("Region mapping in from_regions() must specify 'sample'.")
+                raise ValueError(
+                    "Region mapping in from_regions() must specify 'sample'."
+                )
 
             kwargs: dict[str, Any] = {}
             for k, v in d.items():
@@ -1088,7 +1207,9 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         inst.regions = parsed_regions
         return inst
 
-    def _load_sample(self, sample_path: Path, *, allow_ffmpeg: bool = True) -> np.ndarray:
+    def _load_sample(
+        self, sample_path: Path, *, allow_ffmpeg: bool = True
+    ) -> np.ndarray:
         """Load audio file as read-only `(2, N)` float32 @ 48 kHz and cache across instances."""
         if sample_path in self._sample_cache:
             return self._sample_cache[sample_path]
@@ -1142,7 +1263,9 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             )
             raw = np.frombuffer(proc.stdout, dtype=np.float32)
             n_frames = len(raw) // 2
-            stereo = np.ascontiguousarray(raw[: n_frames * 2].reshape(n_frames, 2).T, dtype=np.float32)
+            stereo = np.ascontiguousarray(
+                raw[: n_frames * 2].reshape(n_frames, 2).T, dtype=np.float32
+            )
             orig_sr = SAMPLE_RATE
         else:
             orig_sr = int(sr)
@@ -1191,7 +1314,10 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         offset_48k: int = 0,
     ) -> np.ndarray:
         cur_len = stereo.shape[1]
-        if cur_len >= target_len or region.loop_mode not in ("loop_continuous", "loop_sustain"):
+        if cur_len >= target_len or region.loop_mode not in (
+            "loop_continuous",
+            "loop_sustain",
+        ):
             return stereo
         if region.loop_start > 0:
             ls_48k = max(0, round(region.loop_start * sr_scale) - offset_48k)
@@ -1218,7 +1344,9 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         pre_c = min(xf, ls)
         if pre_c >= 2:
             pre_loop = stereo[:, ls - pre_c : ls]
-            fade_in = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, pre_c, dtype=np.float32)))
+            fade_in = 0.5 * (
+                1.0 - np.cos(np.linspace(0.0, np.pi, pre_c, dtype=np.float32))
+            )
             fade_out = 1.0 - fade_in
             while pos < target_len:
                 if pos >= pre_c:
@@ -1239,7 +1367,8 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                 if xf > 0 and pos >= xf:
                     c = min(xf, loop_len)
                     out[:, pos - c : pos] = (
-                        out[:, pos - c : pos] * fade_out[:c] + loop_seg[:, :c] * fade_in[:c]
+                        out[:, pos - c : pos] * fade_out[:c]
+                        + loop_seg[:, :c] * fade_in[:c]
                     )
                     rem = min(loop_len - c, target_len - pos)
                     if rem > 0:
@@ -1259,35 +1388,63 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         *,
         timeline: Timeline | None = None,
         duration_beats: Annotated[
-            float | None, Param(min=0.0, unit="beats", description="Optional render length in beats")
+            float | None,
+            Param(min=0.0, unit="beats", description="Optional render length in beats"),
         ] = None,
         duration_seconds: Annotated[
-            float | None, Param(min=0.0, unit="s", description="Optional render length in seconds")
+            float | None,
+            Param(min=0.0, unit="s", description="Optional render length in seconds"),
         ] = None,
         cc_events: Sequence[CCEvent] | None = None,
         pitch_bends: Sequence[PitchBendEvent] | None = None,
         tail_seconds: Annotated[
-            float | None, Param(min=0.0, unit="s", description="Extra decay tail appended after the last note")
+            float | None,
+            Param(
+                min=0.0,
+                unit="s",
+                description="Extra decay tail appended after the last note",
+            ),
         ] = None,
-        gain: Annotated[float | None, Param(min=0.0, unit="gain", description="Linear output gain multiplier")] = None,
+        gain: Annotated[
+            float | None,
+            Param(min=0.0, unit="gain", description="Linear output gain multiplier"),
+        ] = None,
         active_keyswitch: Annotated[
-            int | None, Param(min=0, max=127, unit="MIDI note", description="Initial active keyswitch MIDI note")
+            int | None,
+            Param(
+                min=0,
+                max=127,
+                unit="MIDI note",
+                description="Initial active keyswitch MIDI note",
+            ),
         ] = None,
         release_override: Annotated[
-            float | None, Param(min=0.0, unit="s", description="Optional override for SFZ ampeg_release time")
+            float | None,
+            Param(
+                min=0.0,
+                unit="s",
+                description="Optional override for SFZ ampeg_release time",
+            ),
         ] = None,
         enable_release_triggers: bool | None = None,
         tuning: Any | None = None,
         param_automation: Mapping[str, Any] | None = None,
-        seed: Annotated[int | None, Param(description="Deterministic RNG seed for round-robin and amp_random")] = None,
+        seed: Annotated[
+            int | None,
+            Param(description="Deterministic RNG seed for round-robin and amp_random"),
+        ] = None,
     ) -> AudioBuffer:
         """Render `notes` through the parsed SFZ regions to a canonical AudioBuffer."""
         tl = timeline or Timeline()
         eff_tail = self.tail_seconds if tail_seconds is None else float(tail_seconds)
         eff_gain = self.gain if gain is None else float(gain)
-        eff_keyswitch = self.active_keyswitch if active_keyswitch is None else int(active_keyswitch)
+        eff_keyswitch = (
+            self.active_keyswitch if active_keyswitch is None else int(active_keyswitch)
+        )
         eff_release_override = (
-            self.release_override if release_override is None else float(release_override)
+            self.release_override
+            if release_override is None
+            else float(release_override)
         )
         eff_release_triggers = (
             self.enable_release_triggers
@@ -1303,7 +1460,9 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         elif notes:
             end_beat = max(n.start_beat + n.duration_beats for n in notes)
             if cc_events:
-                pedal_ups = [c.beat for c in cc_events if c.controller == 64 and c.value < 64]
+                pedal_ups = [
+                    c.beat for c in cc_events if c.controller == 64 and c.value < 64
+                ]
                 if pedal_ups:
                     end_beat = max(end_beat, max(pedal_ups))
             total_sec = tl.beats_to_seconds(end_beat) + eff_tail
@@ -1320,7 +1479,9 @@ class SFZInstrument(ExpressiveInstrumentMixin):
 
         attack_regions = [r for r in self.regions if r.trigger == "attack"]
         release_regions = (
-            [r for r in self.regions if r.trigger == "release"] if eff_release_triggers else []
+            [r for r in self.regions if r.trigger == "release"]
+            if eff_release_triggers
+            else []
         )
         if not attack_regions and not release_regions:
             return AudioBuffer.silence(total_samples)
@@ -1336,7 +1497,9 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                     cache[channel] = auto["modulation"]
                 else:
                     ch_cc = [c for c in (cc_events or []) if int(c.channel) == channel]
-                    curve = build_cc_curve(ch_cc or None, cc_num, default_val, tl, total_samples)
+                    curve = build_cc_curve(
+                        ch_cc or None, cc_num, default_val, tl, total_samples
+                    )
                     if cc_num == 11 and "expression" in auto:
                         curve = (curve * auto["expression"]).astype(np.float32)
                     cache[channel] = curve
@@ -1349,7 +1512,12 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             if key not in cutoff_cc_cache:
                 ch_cc = [c for c in (cc_events or []) if int(c.channel) == channel]
                 cutoff_cc_cache[key] = build_cc_curve(
-                    ch_cc or None, cc_num, 0, tl, total_samples, hold_default_before_first=True
+                    ch_cc or None,
+                    cc_num,
+                    0,
+                    tl,
+                    total_samples,
+                    hold_default_before_first=True,
                 )
             return cutoff_cc_cache[key]
 
@@ -1367,8 +1535,16 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                     else:
                         curve = build_pitch_bend_curve(ch_pbs, tl, total_samples)
                         active = float(np.max(np.abs(curve))) > 1e-4
-                        min_ratio = float(2.0 ** (float(np.min(curve)) / 12.0)) if active else 1.0
-                        pb_cache[channel] = (curve if active else None, active, min_ratio)
+                        min_ratio = (
+                            float(2.0 ** (float(np.min(curve)) / 12.0))
+                            if active
+                            else 1.0
+                        )
+                        pb_cache[channel] = (
+                            curve if active else None,
+                            active,
+                            min_ratio,
+                        )
             return pb_cache[channel]
 
         sustain_by_ch: dict[int, tuple[list[int], list[int]]] = {}
@@ -1400,8 +1576,13 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             return next_up if next_up > sample_idx else None
 
         # Derive attack and release keyswitch state separately so release-only ranges never silence playable attacks
-        atk_default_sw = next((r.sw_default for r in attack_regions if r.sw_default is not None), None)
-        rel_default_sw = next((r.sw_default for r in release_regions if r.sw_default is not None), atk_default_sw)
+        atk_default_sw = next(
+            (r.sw_default for r in attack_regions if r.sw_default is not None), None
+        )
+        rel_default_sw = next(
+            (r.sw_default for r in release_regions if r.sw_default is not None),
+            atk_default_sw,
+        )
         current_atk_sw = eff_keyswitch if eff_keyswitch is not None else atk_default_sw
         current_rel_sw = eff_keyswitch if eff_keyswitch is not None else rel_default_sw
         atk_sw_ranges = [
@@ -1444,7 +1625,9 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             if in_mem:
                 orig_sr = self._sample_sr_cache.get(region.sample, SAMPLE_RATE)
             else:
-                orig_sr = self._sample_sr_cache.get(region.sample.expanduser().resolve(), SAMPLE_RATE)
+                orig_sr = self._sample_sr_cache.get(
+                    region.sample.expanduser().resolve(), SAMPLE_RATE
+                )
             sr_scale = float(SAMPLE_RATE) / float(orig_sr)
             offset_48k = round(region.offset * sr_scale) if region.offset > 0 else 0
             if 0 < offset_48k < raw.shape[1]:
@@ -1528,10 +1711,15 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                     pb_seg = plfo_semis
                     voice_has_pb = True
 
-            if not is_release and region.loop_mode in ("loop_continuous", "loop_sustain"):
+            if not is_release and region.loop_mode in (
+                "loop_continuous",
+                "loop_sustain",
+            ):
                 if voice_has_pb and pb_seg is not None:
                     pb_ratios = np.power(2.0, pb_seg.astype(np.float64) / 12.0)
-                    pb_headroom = max(2, math.ceil(float(np.sum(pb_ratios) - pb_ratios[0])) + 2)
+                    pb_headroom = max(
+                        2, math.ceil(float(np.sum(pb_ratios) - pb_ratios[0])) + 2
+                    )
                 else:
                     pb_headroom = need
                 pitched = self._extend_loop(
@@ -1564,7 +1752,9 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                 seg *= env[np.newaxis, :]
             elif n_play < pitched.shape[1] and n_play > 16:
                 declick_n = min(64, n_play // 2)
-                ramp = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, declick_n, dtype=np.float32)))
+                ramp = 0.5 * (
+                    1.0 + np.cos(np.linspace(0.0, np.pi, declick_n, dtype=np.float32))
+                )
                 seg[:, -declick_n:] *= ramp[np.newaxis, :]
 
             # Filter opcode (static, keytrack/veltrack, filter EG, filter LFO, and/or CC-modulated cutoff)
@@ -1576,12 +1766,15 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             )
             if region.cutoff is not None or region.cutoff_cc or has_fileg or has_fillfo:
                 base_fc = region.cutoff if region.cutoff is not None else 18000.0
-                static_cents = (
-                    region.fil_keytrack * float(note.pitch - region.fil_keycenter)
-                    + region.fil_veltrack * (float(note.velocity) / 127.0)
-                )
+                static_cents = region.fil_keytrack * float(
+                    note.pitch - region.fil_keycenter
+                ) + region.fil_veltrack * (float(note.velocity) / 127.0)
                 note_fc = float(
-                    np.clip(base_fc * (2.0 ** (static_cents / 1200.0)), 25.0, SAMPLE_RATE * 0.45)
+                    np.clip(
+                        base_fc * (2.0 ** (static_cents / 1200.0)),
+                        25.0,
+                        SAMPLE_RATE * 0.45,
+                    )
                 )
                 if region.cutoff_cc or has_fileg or has_fillfo:
                     cents_mod = np.zeros(n_play, dtype=np.float64)
@@ -1609,7 +1802,9 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                         )
                         cents_mod += flfo * float(region.fillfo_depth)
                     fc_curve = np.clip(
-                        note_fc * np.power(2.0, cents_mod / 1200.0), 25.0, SAMPLE_RATE * 0.45
+                        note_fc * np.power(2.0, cents_mod / 1200.0),
+                        25.0,
+                        SAMPLE_RATE * 0.45,
                     )
                     seg = _apply_sfz_filter(
                         seg,
@@ -1627,23 +1822,29 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                     )
 
             # Amplitude LFO (tremolo in dB)
-            if not is_release and region.amplfo_freq > 0.0 and abs(region.amplfo_depth) > 1e-4:
+            if (
+                not is_release
+                and region.amplfo_freq > 0.0
+                and abs(region.amplfo_depth) > 1e-4
+            ):
                 alfo = _lfo_curve(
                     n_play,
                     freq_hz=region.amplfo_freq,
                     delay_s=region.amplfo_delay,
                     fade_s=region.amplfo_fade,
                 )
-                alfo_gain = np.power(10.0, (alfo * float(region.amplfo_depth)) / 20.0).astype(
-                    np.float32
-                )
+                alfo_gain = np.power(
+                    10.0, (alfo * float(region.amplfo_depth)) / 20.0
+                ).astype(np.float32)
                 seg *= alfo_gain[np.newaxis, :]
 
             # Velocity scaling (amp_velcurve_N or default/explicit veltrack) + velocity crossfades
             vel_norm = note.velocity / 127.0
             if region.amp_velcurve:
                 vel_gain = _eval_amp_velcurve(note.velocity, region.amp_velcurve)
-            elif not region.amp_veltrack_explicit and (region.hivel - region.lovel) < 100:
+            elif (
+                not region.amp_veltrack_explicit and (region.hivel - region.lovel) < 100
+            ):
                 vel_gain = 0.45 + 0.55 * vel_norm
             else:
                 vt = float(np.clip(region.amp_veltrack / 100.0, -1.0, 1.0))
@@ -1655,39 +1856,66 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             vel_use_power = region.xf_velcurve != "gain"
             if region.xfin_hivel > region.xfin_lovel:
                 t_in = float(
-                    np.clip((note.velocity - region.xfin_lovel) / (region.xfin_hivel - region.xfin_lovel), 0.0, 1.0)
+                    np.clip(
+                        (note.velocity - region.xfin_lovel)
+                        / (region.xfin_hivel - region.xfin_lovel),
+                        0.0,
+                        1.0,
+                    )
                 )
                 vel_gain *= math.sqrt(t_in) if vel_use_power else t_in
             if region.xfout_hivel > region.xfout_lovel:
                 t_out = float(
-                    np.clip((region.xfout_hivel - note.velocity) / (region.xfout_hivel - region.xfout_lovel), 0.0, 1.0)
+                    np.clip(
+                        (region.xfout_hivel - note.velocity)
+                        / (region.xfout_hivel - region.xfout_lovel),
+                        0.0,
+                        1.0,
+                    )
                 )
                 vel_gain *= math.sqrt(t_out) if vel_use_power else t_out
 
-            amp_rand_db = float(rng.uniform(0.0, region.amp_random)) if region.amp_random > 0.0 else 0.0
-            rt_atten_db = -region.rt_decay * max(0.0, held_sec) if is_release and region.rt_decay > 0.0 else 0.0
-            reg_gain = float(10.0 ** ((region.volume_db + amp_rand_db + rt_atten_db) / 20.0)) * vel_gain * eff_gain
+            amp_rand_db = (
+                float(rng.uniform(0.0, region.amp_random))
+                if region.amp_random > 0.0
+                else 0.0
+            )
+            rt_atten_db = (
+                -region.rt_decay * max(0.0, held_sec)
+                if is_release and region.rt_decay > 0.0
+                else 0.0
+            )
+            reg_gain = (
+                float(10.0 ** ((region.volume_db + amp_rand_db + rt_atten_db) / 20.0))
+                * vel_gain
+                * eff_gain
+            )
             seg *= reg_gain
 
             ch_cc11 = _get_cc_curve(cc11_cache, int(note.channel), 11, 127)
             expr = ch_cc11[s_start : s_start + n_play]
             seg *= expr[np.newaxis, :]
 
-            if region.xfin_hicc1 > region.xfin_locc1 or region.xfout_locc1 < region.xfout_hicc1:
+            if (
+                region.xfin_hicc1 > region.xfin_locc1
+                or region.xfout_locc1 < region.xfout_hicc1
+            ):
                 ch_cc1 = _get_cc_curve(cc1_cache, int(note.channel), 1, 127)
                 cc1_val = ch_cc1[s_start : s_start + n_play] * 127.0
                 xf_gain = np.ones(n_play, dtype=np.float32)
                 cc_use_power = region.xf_cccurve != "gain"
                 if region.xfin_hicc1 > region.xfin_locc1:
                     t_cc_in = np.clip(
-                        (cc1_val - region.xfin_locc1) / max(1.0, region.xfin_hicc1 - region.xfin_locc1),
+                        (cc1_val - region.xfin_locc1)
+                        / max(1.0, region.xfin_hicc1 - region.xfin_locc1),
                         0.0,
                         1.0,
                     )
                     xf_gain *= np.sqrt(t_cc_in) if cc_use_power else t_cc_in
                 if region.xfout_hicc1 > region.xfout_locc1:
                     t_cc_out = np.clip(
-                        (region.xfout_hicc1 - cc1_val) / max(1.0, region.xfout_hicc1 - region.xfout_locc1),
+                        (region.xfout_hicc1 - cc1_val)
+                        / max(1.0, region.xfout_hicc1 - region.xfout_locc1),
                         0.0,
                         1.0,
                     )
@@ -1710,7 +1938,9 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             return seg
 
         # Pending voice-start events: (evt_start, order_rank, note, s_end, is_release, held_sec, regions)
-        pending_events: list[tuple[int, int, NoteEvent, int, bool, float, list[SFZRegion]]] = []
+        pending_events: list[
+            tuple[int, int, NoteEvent, int, bool, float, list[SFZRegion]]
+        ] = []
         for note in sorted_notes:
             is_atk_sw = any(lo <= note.pitch <= hi for lo, hi in atk_sw_ranges)
             is_rel_sw = any(lo <= note.pitch <= hi for lo, hi in rel_sw_ranges)
@@ -1740,8 +1970,15 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                 for r in attack_regions
                 if r.lokey <= note.pitch <= r.hikey
                 and r.lovel <= note.velocity <= r.hivel
-                and (r.sw_last is None or current_atk_sw is None or r.sw_last == current_atk_sw)
-                and (r.lorand <= rand_u < r.hirand or (r.hirand >= 1.0 and rand_u >= r.lorand))
+                and (
+                    r.sw_last is None
+                    or current_atk_sw is None
+                    or r.sw_last == current_atk_sw
+                )
+                and (
+                    r.lorand <= rand_u < r.hirand
+                    or (r.hirand >= 1.0 and rand_u >= r.lorand)
+                )
             ]
             matching: list[SFZRegion] = []
             pool_idx_map: dict[tuple[int, int | None, int, int, int], int] = {}
@@ -1768,8 +2005,15 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                     for r in release_regions
                     if r.lokey <= note.pitch <= r.hikey
                     and r.lovel <= note.velocity <= r.hivel
-                    and (r.sw_last is None or current_rel_sw is None or r.sw_last == current_rel_sw)
-                    and (r.lorand <= rel_rand_u < r.hirand or (r.hirand >= 1.0 and rel_rand_u >= r.lorand))
+                    and (
+                        r.sw_last is None
+                        or current_rel_sw is None
+                        or r.sw_last == current_rel_sw
+                    )
+                    and (
+                        r.lorand <= rel_rand_u < r.hirand
+                        or (r.hirand >= 1.0 and rel_rand_u >= r.lorand)
+                    )
                 ]
                 rel_matches: list[SFZRegion] = []
                 rel_pool_idx_map: dict[tuple[int, int | None, int, int, int], int] = {}
@@ -1777,22 +2021,40 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                     if r.seq_length <= 1:
                         rel_matches.append(r)
                         continue
-                    pool_key = (note.pitch, current_rel_sw, r.lovel, r.hivel, r.seq_length)
+                    pool_key = (
+                        note.pitch,
+                        current_rel_sw,
+                        r.lovel,
+                        r.hivel,
+                        r.seq_length,
+                    )
                     if pool_key not in rel_pool_idx_map:
                         idx_val = rel_rr_counter.get(pool_key, 0)
                         rel_rr_counter[pool_key] = idx_val + 1
                         rel_pool_idx_map[pool_key] = idx_val
-                    if (rel_pool_idx_map[pool_key] % r.seq_length) + 1 == r.seq_position:
+                    if (
+                        rel_pool_idx_map[pool_key] % r.seq_length
+                    ) + 1 == r.seq_position:
                         rel_matches.append(r)
                 if rel_matches:
-                    pending_events.append((s_off, 1, note, total_samples, True, held_sec, rel_matches))
+                    pending_events.append(
+                        (s_off, 1, note, total_samples, True, held_sec, rel_matches)
+                    )
 
         pending_events.sort(key=lambda ev: (ev[0], ev[1]))
         possible_trigger_groups = {
             r.group for ev in pending_events for r in ev[6] if r.group is not None
         }
 
-        for evt_start, _, note, evt_end, is_rel, held_sec, evt_regions in pending_events:
+        for (
+            evt_start,
+            _,
+            note,
+            evt_end,
+            is_rel,
+            held_sec,
+            evt_regions,
+        ) in pending_events:
             # Flush any retained voices that finished at or before evt_start
             if scheduled:
                 still_active: list[list[Any]] = []
@@ -1809,12 +2071,21 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             choked_groups: set[int] = set()
             for region in evt_regions:
                 seg = _render_region_voice(
-                    region, note, evt_start, evt_end, is_release=is_rel, held_sec=held_sec
+                    region,
+                    note,
+                    evt_start,
+                    evt_end,
+                    is_release=is_rel,
+                    held_sec=held_sec,
                 )
                 if seg is None:
                     continue
 
-                if region.group is not None and region.group not in choked_groups and scheduled:
+                if (
+                    region.group is not None
+                    and region.group not in choked_groups
+                    and scheduled
+                ):
                     choked_groups.add(region.group)
                     for voice in scheduled:
                         _, v_off_by, v_off_mode, v_rel_s, v_start, v_seg = voice
@@ -1830,17 +2101,33 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                                 )
                                 f_len = min(fade_len, rem)
                                 if f_len > 0:
-                                    ramp = (
-                                        0.5
-                                        * (1.0 + np.cos(np.linspace(0.0, np.pi, f_len, dtype=np.float32)))
+                                    ramp = 0.5 * (
+                                        1.0
+                                        + np.cos(
+                                            np.linspace(
+                                                0.0, np.pi, f_len, dtype=np.float32
+                                            )
+                                        )
                                     )
-                                    v_seg[:, cut_offset : cut_offset + f_len] *= ramp[np.newaxis, :]
+                                    v_seg[:, cut_offset : cut_offset + f_len] *= ramp[
+                                        np.newaxis, :
+                                    ]
                                 if cut_offset + f_len < v_seg.shape[1]:
                                     voice[5] = v_seg[:, : cut_offset + f_len]
 
-                if region.off_by is not None and region.off_by in possible_trigger_groups:
+                if (
+                    region.off_by is not None
+                    and region.off_by in possible_trigger_groups
+                ):
                     scheduled.append(
-                        [region.group, region.off_by, region.off_mode, region.ampeg_release, evt_start, seg]
+                        [
+                            region.group,
+                            region.off_by,
+                            region.off_mode,
+                            region.ampeg_release,
+                            evt_start,
+                            seg,
+                        ]
                     )
                 else:
                     out[:, evt_start : evt_start + seg.shape[1]] += seg
@@ -1850,7 +2137,9 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             out[:, s_start : s_start + n_play] += seg
 
         if "gain" in auto and eff_gain > 1e-9:
-            out = (out * (auto["gain"] / np.float32(eff_gain))[np.newaxis, :]).astype(np.float32)
+            out = (out * (auto["gain"] / np.float32(eff_gain))[np.newaxis, :]).astype(
+                np.float32
+            )
 
         if "cutoff_hz" in auto or self.cutoff_hz is not None:
             fc_curve = (
@@ -1858,7 +2147,11 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                 if "cutoff_hz" in auto
                 else np.full(total_samples, float(self.cutoff_hz), dtype=np.float32)
             )
-            res_db = float(np.mean(auto["resonance_db"])) if "resonance_db" in auto else self.resonance_db
+            res_db = (
+                float(np.mean(auto["resonance_db"]))
+                if "resonance_db" in auto
+                else self.resonance_db
+            )
             out = _apply_sfz_filter(
                 out,
                 fil_type="lpf_2p",

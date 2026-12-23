@@ -46,11 +46,7 @@ def _measure_true_peak_linear(
     if n == 0 or frames_ch.size == 0:
         return 0.0
     pad = int(min(8192, max(0, n - 1))) if oversample > 1 and n > 1 else 0
-    work = (
-        np.pad(frames_ch, ((pad, pad), (0, 0)), mode="reflect")
-        if pad
-        else frames_ch
-    )
+    work = np.pad(frames_ch, ((pad, pad), (0, 0)), mode="reflect") if pad else frames_ch
     if oversample > 1:
         os_audio = soxr.resample(
             np.ascontiguousarray(work, dtype=np.float32),
@@ -176,7 +172,9 @@ def _encode_m4a_frames(
     proc = subprocess.run(cmd, input=pcm, capture_output=True, check=False)
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"ffmpeg .m4a encoding failed (exit {proc.returncode}): {err}")
+        raise RuntimeError(
+            f"ffmpeg .m4a encoding failed (exit {proc.returncode}): {err}"
+        )
     return out
 
 
@@ -205,9 +203,7 @@ def _validate_m4a_options(
     max_peak_dbfs: float | None = None,
 ) -> None:
     if not isinstance(bitrate, str) or not _BITRATE_RE.match(bitrate):
-        raise ValueError(
-            f"Invalid bitrate {bitrate!r}; expected e.g. '320k' or '256k'"
-        )
+        raise ValueError(f"Invalid bitrate {bitrate!r}; expected e.g. '320k' or '256k'")
     if codec is None:
         raise ValueError(f"Invalid codec: {codec!r}")
     _validate_m4a_codec_and_peak(codec=codec, max_peak_dbfs=max_peak_dbfs)

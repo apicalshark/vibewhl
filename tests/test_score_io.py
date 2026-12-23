@@ -93,7 +93,9 @@ def test_musicxml_roundtrip_parts_ties_chords_key_tempo_meter(tmp_path: Path) ->
 
     # Verify melody pitches, starts, and merged barline-tied duration
     mel = imported.parts["Melody"]
-    assert [(n.pitch, round(n.start_beat, 3), round(n.duration_beats, 3)) for n in mel] == [
+    assert [
+        (n.pitch, round(n.start_beat, 3), round(n.duration_beats, 3)) for n in mel
+    ] == [
         (60, 0.0, 1.0),
         (64, 1.0, 1.0),
         (67, 3.0, 2.0),
@@ -182,7 +184,9 @@ def test_abc_roundtrip_parts_ties_chords_key_tempo_meter(tmp_path: Path) -> None
     assert set(imported.parts.keys()) == {"Melody", "Chords"}
 
     mel = imported.parts["Melody"]
-    assert [(n.pitch, round(n.start_beat, 3), round(n.duration_beats, 3)) for n in mel] == [
+    assert [
+        (n.pitch, round(n.start_beat, 3), round(n.duration_beats, 3)) for n in mel
+    ] == [
         (60, 0.0, 1.0),
         (64, 1.0, 1.0),
         (67, 3.0, 2.0),
@@ -344,6 +348,8 @@ def test_mxl_security_limits_and_malformed_archives(
             "META-INF/container.xml",
             '<container><rootfiles><rootfile full-path="score.musicxml"/></rootfiles></container>',
         )
-        zf.writestr("score.musicxml", b"<score-partwise>" + b"A" * 4096 + b"</score-partwise>")
+        zf.writestr(
+            "score.musicxml", b"<score-partwise>" + b"A" * 4096 + b"</score-partwise>"
+        )
     with pytest.raises(ValueError, match="exceeds maximum allowed size"):
         import_musicxml(big_zip)

@@ -208,9 +208,7 @@ def evaluate_violations(rel_path: str, metrics: SampleMetrics) -> list[str]:
             f"true_peak={metrics.true_peak_dbtp:+.2f} dBTP (> {MAX_TRUE_PEAK_DBTP:.1f} dBTP)"
         )
     if metrics.max_clip_run > MAX_CLIP_RUN:
-        violations.append(
-            f"clip_run={metrics.max_clip_run} (> {MAX_CLIP_RUN})"
-        )
+        violations.append(f"clip_run={metrics.max_clip_run} (> {MAX_CLIP_RUN})")
     if metrics.max_dc_offset >= MAX_DC_OFFSET:
         violations.append(
             f"dc_offset={metrics.max_dc_offset:.5f} (>= {MAX_DC_OFFSET:.3f})"
@@ -257,7 +255,11 @@ def _raised_cosine_fade(
 
 
 def _butter_filter(
-    x: np.ndarray, sr: int, cutoff_hz: float | tuple[float, float], btype: str, order: int = 4
+    x: np.ndarray,
+    sr: int,
+    cutoff_hz: float | tuple[float, float],
+    btype: str,
+    order: int = 4,
 ) -> np.ndarray:
     nyq = 0.5 * sr
     if isinstance(cutoff_hz, tuple):
@@ -268,7 +270,9 @@ def _butter_filter(
     return signal.sosfilt(sos, x, axis=0)
 
 
-def _place_hit(buf: np.ndarray, hit: np.ndarray, start_idx: int, gain: float = 1.0) -> None:
+def _place_hit(
+    buf: np.ndarray, hit: np.ndarray, start_idx: int, gain: float = 1.0
+) -> None:
     if start_idx >= buf.shape[0]:
         return
     end_idx = min(buf.shape[0], start_idx + hit.shape[0])
@@ -370,8 +374,12 @@ def _make_hihat_mono(
 
     env = np.exp(-t / decay_s) * (1.0 - np.exp(-t / 0.0010))
     transient = np.exp(-t / 0.004)
-    sig = ((0.62 * metal + 0.55 * shimmer) * env + 0.25 * shimmer * transient)[:, np.newaxis]
-    sig = _raised_cosine_fade(sig, sr, fade_in_ms=1.0, fade_out_ms=min(15.0, duration_s * 180.0))
+    sig = ((0.62 * metal + 0.55 * shimmer) * env + 0.25 * shimmer * transient)[
+        :, np.newaxis
+    ]
+    sig = _raised_cosine_fade(
+        sig, sr, fade_in_ms=1.0, fade_out_ms=min(15.0, duration_s * 180.0)
+    )
     peak = float(np.max(np.abs(sig)))
     if peak > 0.0:
         sig *= 0.76 / peak
@@ -457,7 +465,9 @@ def _synth_bassdrum_acoustic02() -> np.ndarray:
     f2 = 114.0 + 62.0 * np.exp(-t / 0.014)
     p1 = 2.0 * np.pi * np.cumsum(f1) / sr
     p2 = 2.0 * np.pi * np.cumsum(f2) / sr
-    shell = 0.78 * np.sin(p1) * np.exp(-t / 0.24) + 0.28 * np.sin(p2) * np.exp(-t / 0.11)
+    shell = 0.78 * np.sin(p1) * np.exp(-t / 0.24) + 0.28 * np.sin(p2) * np.exp(
+        -t / 0.11
+    )
 
     noise = rng.standard_normal(n)
     beater = _butter_filter(noise, sr, (180.0, 4500.0), "bandpass", order=3)
@@ -529,7 +539,9 @@ def _synth_electro_beat02() -> np.ndarray:
     buf = np.zeros((n, 2), dtype=np.float64)
     step = (60.0 / bpm) / 4.0
 
-    kick = _make_kick_mono(sr, duration_s=0.24, f_start=190.0, f_end=54.0, drive=1.5, seed=2011)
+    kick = _make_kick_mono(
+        sr, duration_s=0.24, f_start=190.0, f_end=54.0, drive=1.5, seed=2011
+    )
     snare = _make_snare_mono(sr, duration_s=0.19, tone_hz=225.0, seed=2012)
     ch = _make_hihat_mono(sr, duration_s=0.065, decay_s=0.016, seed=2013)
     oh = _make_hihat_mono(sr, duration_s=0.18, decay_s=0.055, seed=2014)
@@ -554,7 +566,9 @@ def _synth_rave_kick01() -> np.ndarray:
     n = round(total_s * sr)
     buf = np.zeros((n, 1), dtype=np.float64)
     beat = 60.0 / bpm
-    kick = _make_kick_mono(sr, duration_s=0.22, f_start=195.0, f_end=58.0, drive=1.5, seed=2021)
+    kick = _make_kick_mono(
+        sr, duration_s=0.22, f_start=195.0, f_end=58.0, drive=1.5, seed=2021
+    )
     for b in range(8):
         _place_hit(buf, kick, round(b * beat * sr), gain=0.90)
     return _raised_cosine_fade(buf, sr, fade_in_ms=1.5, fade_out_ms=6.0)
@@ -567,7 +581,9 @@ def _synth_rave_kick02() -> np.ndarray:
     n = round(total_s * sr)
     buf = np.zeros((n, 1), dtype=np.float64)
     step = (60.0 / bpm) / 4.0
-    kick = _make_kick_mono(sr, duration_s=0.20, f_start=210.0, f_end=51.0, drive=1.6, seed=2022)
+    kick = _make_kick_mono(
+        sr, duration_s=0.20, f_start=210.0, f_end=51.0, drive=1.6, seed=2022
+    )
     for s in (0, 4, 8, 12, 14, 16, 20, 24, 28, 30):
         gain = 0.90 if s % 4 == 0 else 0.72
         _place_hit(buf, kick, round(s * step * sr), gain=gain)
@@ -581,7 +597,9 @@ def _synth_rave_snare01() -> np.ndarray:
     n = round(total_s * sr)
     buf = np.zeros((n, 1), dtype=np.float64)
     step = (60.0 / bpm) / 4.0
-    snare = _make_snare_mono(sr, duration_s=0.16, tone_hz=230.0, noise_decay_s=0.055, seed=2023)
+    snare = _make_snare_mono(
+        sr, duration_s=0.16, tone_hz=230.0, noise_decay_s=0.055, seed=2023
+    )
     for s in (4, 12, 20, 28, 30, 31):
         gain = 0.85 if s in (4, 12, 20, 28) else 0.58
         _place_hit(buf, snare, round(s * step * sr), gain=gain)
@@ -681,8 +699,22 @@ def _synth_rave_bass02() -> np.ndarray:
     buf = np.zeros((n, 1), dtype=np.float64)
     step = (60.0 / bpm) / 4.0
     seq = [
-        (0, 36), (2, 36), (3, 48), (6, 39), (8, 36), (10, 41), (12, 43), (14, 39),
-        (16, 36), (18, 36), (19, 48), (22, 41), (24, 43), (26, 46), (28, 43), (30, 41),
+        (0, 36),
+        (2, 36),
+        (3, 48),
+        (6, 39),
+        (8, 36),
+        (10, 41),
+        (12, 43),
+        (14, 39),
+        (16, 36),
+        (18, 36),
+        (19, 48),
+        (22, 41),
+        (24, 43),
+        (26, 46),
+        (28, 43),
+        (30, 41),
     ]
     for s, midi in seq:
         note = _make_bass_note(
@@ -731,7 +763,12 @@ def _synth_techno_synth04() -> np.ndarray:
         )
         pan_l = 0.68 if s % 2 == 0 else 0.52
         pan_r = 0.52 if s % 2 == 0 else 0.68
-        _place_hit(buf, np.hstack([note_l * pan_l, note_r * pan_r]), round(s * step * sr), gain=0.68)
+        _place_hit(
+            buf,
+            np.hstack([note_l * pan_l, note_r * pan_r]),
+            round(s * step * sr),
+            gain=0.68,
+        )
     return _raised_cosine_fade(buf, sr, fade_in_ms=1.5, fade_out_ms=12.0)
 
 
@@ -782,13 +819,17 @@ def condition_pcm(
 
     # 2. Apply 1.5 ms raised-cosine micro-fades to abrupt boundaries (>= 0.01)
     need_in = fade_in_ms > 0.0 or float(np.max(np.abs(x[0]))) >= MAX_BOUNDARY_AMPLITUDE
-    need_out = fade_out_ms > 0.0 or float(np.max(np.abs(x[-1]))) >= MAX_BOUNDARY_AMPLITUDE
+    need_out = (
+        fade_out_ms > 0.0 or float(np.max(np.abs(x[-1]))) >= MAX_BOUNDARY_AMPLITUDE
+    )
     if need_in or need_out:
         x = _raised_cosine_fade(
             x,
             sr,
             fade_in_ms=fade_in_ms if fade_in_ms > 0.0 else (1.5 if need_in else 0.0),
-            fade_out_ms=fade_out_ms if fade_out_ms > 0.0 else (1.5 if need_out else 0.0),
+            fade_out_ms=fade_out_ms
+            if fade_out_ms > 0.0
+            else (1.5 if need_out else 0.0),
         )
         # Re-center DC if fading introduced a measurable shift
         if float(np.max(np.abs(np.mean(x, axis=0)))) >= MAX_DC_OFFSET * 0.5:
@@ -849,16 +890,21 @@ def write_and_verify_audio(
                 work = (work.astype(np.float64) - decoded_dc).astype(np.float32)
             if metrics.start_amplitude >= MAX_BOUNDARY_AMPLITUDE:
                 fade_in_ms = min(5.0, max(1.5, fade_in_ms + 0.75))
-                work = _raised_cosine_fade(work.astype(np.float64), sr, fade_in_ms=fade_in_ms).astype(
-                    np.float32
-                )
+                work = _raised_cosine_fade(
+                    work.astype(np.float64), sr, fade_in_ms=fade_in_ms
+                ).astype(np.float32)
             if metrics.end_amplitude >= MAX_BOUNDARY_AMPLITUDE:
                 fade_out_ms = min(5.0, max(1.5, fade_out_ms + 0.75))
-                work = _raised_cosine_fade(work.astype(np.float64), sr, fade_out_ms=fade_out_ms).astype(
-                    np.float32
-                )
-            if metrics.true_peak_linear > MAX_TRUE_PEAK_LINEAR or metrics.max_clip_run > MAX_CLIP_RUN:
-                scale = (MAX_TRUE_PEAK_LINEAR / max(metrics.true_peak_linear, 1e-6)) * 0.985
+                work = _raised_cosine_fade(
+                    work.astype(np.float64), sr, fade_out_ms=fade_out_ms
+                ).astype(np.float32)
+            if (
+                metrics.true_peak_linear > MAX_TRUE_PEAK_LINEAR
+                or metrics.max_clip_run > MAX_CLIP_RUN
+            ):
+                scale = (
+                    MAX_TRUE_PEAK_LINEAR / max(metrics.true_peak_linear, 1e-6)
+                ) * 0.985
                 work = (work.astype(np.float64) * scale).astype(np.float32)
 
         raise RuntimeError(
@@ -963,7 +1009,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.check:
         if violations_found:
-            print(f"FAILED: {len(violations_found)}/{len(files)} bundled samples violate hygiene:")
+            print(
+                f"FAILED: {len(violations_found)}/{len(files)} bundled samples violate hygiene:"
+            )
             for rel, errs in violations_found:
                 print(f"  - {rel}: {'; '.join(errs)}")
             return 1

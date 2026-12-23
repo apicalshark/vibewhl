@@ -64,9 +64,7 @@ def parse_faust_hsliders(
 def _matches(entry: dict[str, Any], query: str) -> bool:
     q = query.lower()
     preset_tag_tokens = [
-        str(t)
-        for tags in (entry.get("preset_tags") or {}).values()
-        for t in tags
+        str(t) for tags in (entry.get("preset_tags") or {}).values() for t in tags
     ]
     hay = " ".join(
         [
@@ -138,7 +136,10 @@ _EFFECT_TAGS: dict[str, tuple[str, list[str]]] = {
     "noise_gate": ("dynamics", ["dynamics", "gate", "noise-gate"]),
     "limiter": ("dynamics", ["dynamics", "limiter", "brickwall", "true-peak"]),
     "clipper": ("dynamics", ["dynamics", "clipper", "soft-clipper", "oversampling"]),
-    "multiband_compressor": ("dynamics", ["dynamics", "multiband", "compressor", "crossover"]),
+    "multiband_compressor": (
+        "dynamics",
+        ["dynamics", "multiband", "compressor", "crossover"],
+    ),
     "gain": ("utility", ["level"]),
     "saturate": ("distortion", ["saturation"]),
     "distortion": ("distortion", ["distortion"]),
@@ -171,18 +172,33 @@ _EFFECT_TAGS: dict[str, tuple[str, list[str]]] = {
     "hard_cut": ("timing", ["gate", "silence"]),
     "windowed": ("utility", ["window", "timing"]),
     "console_strip": ("channel-strip", ["console", "eq", "compressor", "warmth"]),
-    "optical_leveler": ("dynamics", ["compressor", "limiter", "optical", "program-dependent"]),
-    "multiband_saturator": ("distortion", ["multiband", "saturation", "crossover", "oversampling"]),
-    "shimmer_reverb": ("reverb", ["reverb", "shimmer", "supermassive", "pitch-shifted"]),
+    "optical_leveler": (
+        "dynamics",
+        ["compressor", "limiter", "optical", "program-dependent"],
+    ),
+    "multiband_saturator": (
+        "distortion",
+        ["multiband", "saturation", "crossover", "oversampling"],
+    ),
+    "shimmer_reverb": (
+        "reverb",
+        ["reverb", "shimmer", "supermassive", "pitch-shifted"],
+    ),
     "supermassive_reverb": ("reverb", ["reverb", "supermassive", "shimmer"]),
     "transient_shaper": ("dynamics", ["transient", "attack", "sustain"]),
     "parallel": ("routing", ["parallel", "split", "patcher"]),
-    "frequency_split": ("routing", ["multiband", "crossover", "split", "lr4", "linear-phase"]),
+    "frequency_split": (
+        "routing",
+        ["multiband", "crossover", "split", "lr4", "linear-phase"],
+    ),
     "mid_side": ("routing", ["mid-side", "stereo", "split"]),
     "mid_side_eq": ("eq", ["eq", "mid-side", "stereo", "mastering"]),
     "multiband_imager": ("stereo", ["multiband", "width", "stereo", "imager"]),
     "haas_delay": ("stereo", ["haas", "delay", "width", "stereo"]),
-    "channel_utility": ("utility", ["dc-block", "phase", "mono", "swap", "gain", "utility"]),
+    "channel_utility": (
+        "utility",
+        ["dc-block", "phase", "mono", "swap", "gain", "utility"],
+    ),
     "guitar_amp": ("amp", ["amp", "guitar", "tube", "distortion", "oversampling"]),
     "cabinet_ir": ("amp", ["cabinet", "ir", "convolution", "guitar", "speaker"]),
     "vocoder": ("vocal", ["vocoder", "vocal", "filterbank", "carrier"]),
@@ -191,7 +207,10 @@ _EFFECT_TAGS: dict[str, tuple[str, list[str]]] = {
     "tape_delay": ("delay", ["delay", "tape", "echo", "wow", "flutter", "saturation"]),
     "rotary_speaker": ("modulation", ["rotary", "leslie", "doppler", "modulation"]),
     "vibrato": ("modulation", ["vibrato", "pitch", "modulation", "lfo"]),
-    "spectral_denoise": ("restoration", ["restoration", "denoise", "noise-reduction", "spectral"]),
+    "spectral_denoise": (
+        "restoration",
+        ["restoration", "denoise", "noise-reduction", "spectral"],
+    ),
     "de_hum": ("restoration", ["restoration", "hum", "notch", "mains"]),
     "de_click": ("restoration", ["restoration", "de-click", "impulse", "vinyl"]),
     "de_reverb": ("restoration", ["restoration", "de-reverb", "room", "tail"]),
@@ -206,7 +225,11 @@ def _stage_param_meta(fn: Any, desc: Any) -> list[dict[str, Any]]:
         pname = item["name"]
         if pname in ("enabled", "stage_mix"):
             continue
-        if pname == "mix" and not desc.has_internal_mix and desc.name not in ("parallel", "frequency_split", "mid_side"):
+        if (
+            pname == "mix"
+            and not desc.has_internal_mix
+            and desc.name not in ("parallel", "frequency_split", "mid_side")
+        ):
             continue
         if pname in desc.param_ranges:
             item["range"] = list(desc.param_ranges[pname])
@@ -331,7 +354,12 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
         ("FrequencySplitFX", "routing", FrequencySplitFX, []),
         ("MidSideFX", "routing", MidSideFX, []),
         ("build_master_chain", "mastering", build_master_chain, sorted(MASTER_LOOKS)),
-        ("build_master_look_chain", "mastering", build_master_look_chain, sorted(MASTER_LOOKS)),
+        (
+            "build_master_look_chain",
+            "mastering",
+            build_master_look_chain,
+            sorted(MASTER_LOOKS),
+        ),
         ("apply_3band_mbc", "mastering", apply_3band_mbc, []),
         ("apply_soft_clipper", "mastering", apply_soft_clipper, []),
         ("apply_tape_warmth", "mastering", apply_tape_warmth, []),
@@ -349,7 +377,9 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
                 stage_ranges["mix"] = clipper_desc.param_ranges["mix"]
         params = param_meta(fn, extra_ranges=stage_ranges or None)
         if name in entries:
-            stage_param_by_name = {p["name"]: p for p in entries[name].get("parameters", [])}
+            stage_param_by_name = {
+                p["name"]: p for p in entries[name].get("parameters", [])
+            }
             for item in params:
                 stage_p = stage_param_by_name.get(item["name"])
                 if stage_p is None:
@@ -362,7 +392,10 @@ def effect_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
                     item["unit"] = stage_p["unit"]
                 if item.get("step") is None and stage_p.get("step") is not None:
                     item["step"] = stage_p["step"]
-                if item.get("description") is None and stage_p.get("description") is not None:
+                if (
+                    item.get("description") is None
+                    and stage_p.get("description") is not None
+                ):
                     item["description"] = stage_p["description"]
         entries[key] = {
             "name": key,
@@ -429,8 +462,20 @@ def midi_fx_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
     chord_qualities = sorted(CHORD_INTERVALS)
 
     specs: tuple[tuple[str, str, list[str], list[str], list[str]], ...] = (
-        ("arpeggiator", "rhythm", ["midi", "midi_fx", "arpeggiator", "arp", "rhythm"], ["arp"], arp_modes),
-        ("chord_generator", "harmony", ["midi", "midi_fx", "chord", "harmony"], ["chord"], chord_qualities),
+        (
+            "arpeggiator",
+            "rhythm",
+            ["midi", "midi_fx", "arpeggiator", "arp", "rhythm"],
+            ["arp"],
+            arp_modes,
+        ),
+        (
+            "chord_generator",
+            "harmony",
+            ["midi", "midi_fx", "chord", "harmony"],
+            ["chord"],
+            chord_qualities,
+        ),
         (
             "scale_quantizer",
             "pitch",
@@ -438,8 +483,20 @@ def midi_fx_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             ["scale"],
             quantize_directions,
         ),
-        ("velocity_processor", "dynamics", ["midi", "midi_fx", "velocity", "dynamics"], ["velocity"], []),
-        ("note_length", "timing", ["midi", "midi_fx", "duration", "length", "timing"], [], []),
+        (
+            "velocity_processor",
+            "dynamics",
+            ["midi", "midi_fx", "velocity", "dynamics"],
+            ["velocity"],
+            [],
+        ),
+        (
+            "note_length",
+            "timing",
+            ["midi", "midi_fx", "duration", "length", "timing"],
+            [],
+            [],
+        ),
         (
             "random_probability",
             "generative",
@@ -447,9 +504,27 @@ def midi_fx_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
             ["probability"],
             [],
         ),
-        ("humanizer", "groove", ["midi", "midi_fx", "humanize", "timing", "groove"], ["humanize"], []),
-        ("note_chop", "rhythm", ["midi", "midi_fx", "chop", "slice", "rhythm"], ["chop"], []),
-        ("note_flam", "articulation", ["midi", "midi_fx", "flam", "grace", "articulation"], ["flam"], []),
+        (
+            "humanizer",
+            "groove",
+            ["midi", "midi_fx", "humanize", "timing", "groove"],
+            ["humanize"],
+            [],
+        ),
+        (
+            "note_chop",
+            "rhythm",
+            ["midi", "midi_fx", "chop", "slice", "rhythm"],
+            ["chop"],
+            [],
+        ),
+        (
+            "note_flam",
+            "articulation",
+            ["midi", "midi_fx", "flam", "grace", "articulation"],
+            ["flam"],
+            [],
+        ),
     )
 
     entries: dict[str, dict[str, Any]] = {}
@@ -508,7 +583,9 @@ def export_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
         val = fmt.value
         is_lossless = val in _LOSSLESS_FORMATS
         is_lossy = val in _LOSSY_FORMATS
-        extensions = sorted(ext for ext, mapped in _EXTENSION_TO_FORMAT.items() if mapped == val)
+        extensions = sorted(
+            ext for ext, mapped in _EXTENSION_TO_FORMAT.items() if mapped == val
+        )
         if val in ("wav", "aiff"):
             pcm_subtypes = ["PCM_16", "PCM_24", "FLOAT"]
         elif val == "flac":
@@ -516,7 +593,9 @@ def export_catalog(query: str | None = None) -> dict[str, dict[str, Any]]:
         else:
             pcm_subtypes = []
 
-        valid_sample_rates: list[int] | None = sorted(_MP3_VALID_SAMPLE_RATES) if val == "mp3" else None
+        valid_sample_rates: list[int] | None = (
+            sorted(_MP3_VALID_SAMPLE_RATES) if val == "mp3" else None
+        )
         if val == "mp3":
             valid_bitrates: list[int] | None = sorted(_MP3_VALID_CBR_KBPS)
             named_qualities: list[str] | None = sorted(_PEDALBOARD_NAMED_QUALITIES)

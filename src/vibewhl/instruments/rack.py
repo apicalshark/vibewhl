@@ -77,7 +77,9 @@ def _normalize_midi_range(
         raise ValueError(f"{field_name} must be a 2-tuple (low, high), got {value!r}")
     lo_raw, hi_raw = value
     if isinstance(lo_raw, bool) or isinstance(hi_raw, bool):
-        raise TypeError(f"{field_name} bounds must be integers in 0..127, got {value!r}")
+        raise TypeError(
+            f"{field_name} bounds must be integers in 0..127, got {value!r}"
+        )
     lo = int(lo_raw)
     hi = int(hi_raw)
     if not (0 <= lo <= 127 and 0 <= hi <= 127):
@@ -95,7 +97,9 @@ def _normalize_fade_margin(
     if value is None:
         return (0.0, 0.0)
     if isinstance(value, bool):
-        raise TypeError(f"{field_name} must be a non-negative number or 2-tuple, got {value!r}")
+        raise TypeError(
+            f"{field_name} must be a non-negative number or 2-tuple, got {value!r}"
+        )
     if isinstance(value, (int, float, np.integer, np.floating)):
         v = float(value)
         if not math.isfinite(v) or v < 0.0:
@@ -108,9 +112,13 @@ def _normalize_fade_margin(
         lo = float(lo_raw)
         hi = float(hi_raw)
         if not (math.isfinite(lo) and math.isfinite(hi)) or lo < 0.0 or hi < 0.0:
-            raise ValueError(f"{field_name} values must be finite and >= 0, got {value!r}")
+            raise ValueError(
+                f"{field_name} values must be finite and >= 0, got {value!r}"
+            )
         return (lo, hi)
-    raise ValueError(f"{field_name} must be a non-negative number or 2-tuple, got {value!r}")
+    raise ValueError(
+        f"{field_name} must be a non-negative number or 2-tuple, got {value!r}"
+    )
 
 
 def _zone_gain(
@@ -273,7 +281,7 @@ class MacroBinding:
     def map_value(self, macro_value: float) -> float:
         """Map a scalar normalized macro value ``0..1`` through this binding's curve."""
         v = float(np.clip(float(macro_value), 0.0, 1.0))
-        shaped = v ** self.curve
+        shaped = v**self.curve
         return float(self.min_value + (self.max_value - self.min_value) * shaped)
 
     def map_curve(self, macro_curve: np.ndarray) -> np.ndarray:
@@ -311,8 +319,12 @@ class RackLayer:
             )
         self.name = str(self.name).strip()
         self.key_range = _normalize_midi_range(self.key_range, "key_range")
-        self.velocity_range = _normalize_midi_range(self.velocity_range, "velocity_range")
-        self.selector_range = _normalize_midi_range(self.selector_range, "selector_range")
+        self.velocity_range = _normalize_midi_range(
+            self.velocity_range, "velocity_range"
+        )
+        self.selector_range = _normalize_midi_range(
+            self.selector_range, "selector_range"
+        )
         self.key_fade = _normalize_fade_margin(self.key_fade, "key_fade")
         self.velocity_fade = _normalize_fade_margin(self.velocity_fade, "velocity_fade")
         self.selector_fade = _normalize_fade_margin(self.selector_fade, "selector_fade")
@@ -408,7 +420,9 @@ class InstrumentRack(ExpressiveInstrumentMixin):
     ) -> None:
         self.name: str = str(name).strip() or "instrument_rack"
         if fx is not None and not isinstance(fx, FXChain):
-            raise TypeError(f"InstrumentRack.fx must be an FXChain or None, got {type(fx).__name__}")
+            raise TypeError(
+                f"InstrumentRack.fx must be an FXChain or None, got {type(fx).__name__}"
+            )
         self.fx: FXChain | None = fx
         self.layers: list[RackLayer] = []
         self.macros: dict[str, float] = {m: 0.0 for m in MACRO_NAMES}
@@ -646,9 +660,13 @@ class InstrumentRack(ExpressiveInstrumentMixin):
         layer = self.layers[layer_idx]
         rest_low = rest.lower()
         if rest_low == "gain_db":
-            return _ResolvedBinding(binding=binding, kind="layer_gain", layer_idx=layer_idx)
+            return _ResolvedBinding(
+                binding=binding, kind="layer_gain", layer_idx=layer_idx
+            )
         if rest_low == "pan":
-            return _ResolvedBinding(binding=binding, kind="layer_pan", layer_idx=layer_idx)
+            return _ResolvedBinding(
+                binding=binding, kind="layer_pan", layer_idx=layer_idx
+            )
         if rest_low.startswith(("fx:", "fx.")):
             stage_spec, param_spec = _split_fx_target(rest)
             stage_idx, canon_param = self._validate_fx_stage_param(
@@ -667,7 +685,14 @@ class InstrumentRack(ExpressiveInstrumentMixin):
 
         # Strip optional synth:/inst: prefix for child instrument parameter.
         inst_param = rest
-        for prefix in ("synth:", "synth.", "inst:", "inst.", "instrument:", "instrument."):
+        for prefix in (
+            "synth:",
+            "synth.",
+            "inst:",
+            "inst.",
+            "instrument:",
+            "instrument.",
+        ):
             if rest_low.startswith(prefix):
                 inst_param = rest[len(prefix) :].strip()
                 break
@@ -789,7 +814,8 @@ class InstrumentRack(ExpressiveInstrumentMixin):
             total_sec = tl.beats_to_seconds(float(duration_beats)) + float(tail_seconds)
         elif note_list:
             max_end_s = max(
-                tl.note_start_seconds(n) + tl.note_duration_seconds(n) for n in note_list
+                tl.note_start_seconds(n) + tl.note_duration_seconds(n)
+                for n in note_list
             )
             total_sec = max_end_s + max(0.5, float(tail_seconds))
         else:
@@ -841,16 +867,18 @@ class InstrumentRack(ExpressiveInstrumentMixin):
                 layer_gain_curves[rb.layer_idx] = mapped
             elif rb.kind == "layer_pan":
                 assert rb.layer_idx is not None
-                layer_pan_curves[rb.layer_idx] = np.clip(mapped, -1.0, 1.0).astype(np.float32)
+                layer_pan_curves[rb.layer_idx] = np.clip(mapped, -1.0, 1.0).astype(
+                    np.float32
+                )
             elif rb.kind == "layer_fx":
                 assert (
                     rb.layer_idx is not None
                     and rb.stage_idx is not None
                     and rb.param_name is not None
                 )
-                layer_fx_curves.setdefault(rb.layer_idx, {}).setdefault(rb.stage_idx, {})[
-                    rb.param_name
-                ] = mapped
+                layer_fx_curves.setdefault(rb.layer_idx, {}).setdefault(
+                    rb.stage_idx, {}
+                )[rb.param_name] = mapped
             elif rb.kind == "layer_param":
                 assert rb.layer_idx is not None and rb.param_name is not None
                 layer_inst_auto.setdefault(rb.layer_idx, {})[rb.param_name] = mapped
@@ -883,7 +911,9 @@ class InstrumentRack(ExpressiveInstrumentMixin):
             # Filter notes by key/velocity zones and active selector window.
             grouped: dict[float, list[NoteEvent]] = {}
             for note in note_list:
-                g_key = _zone_gain(float(note.pitch), float(k_lo), float(k_hi), kf_lo, kf_hi)
+                g_key = _zone_gain(
+                    float(note.pitch), float(k_lo), float(k_hi), kf_lo, kf_hi
+                )
                 if g_key <= 0.0:
                     continue
                 g_vel = _zone_gain(
@@ -895,7 +925,9 @@ class InstrumentRack(ExpressiveInstrumentMixin):
                 s_start = tl.beats_to_samples(note.start_beat)
                 if s_start >= total_samples:
                     continue
-                s_end = min(total_samples, s_start + max(1, tl.note_duration_samples(note)))
+                s_end = min(
+                    total_samples, s_start + max(1, tl.note_duration_samples(note))
+                )
                 if not np.any(sel_gain_curve[s_start:s_end] > 0.0):
                     continue
                 gain_key = round(note_gain, 4)
@@ -909,7 +941,9 @@ class InstrumentRack(ExpressiveInstrumentMixin):
 
             for gain_val in sorted(grouped.keys()):
                 group_notes = grouped[gain_val]
-                group_cc = [c.model_copy(deep=True) for c in cc_base] if cc_base else None
+                group_cc = (
+                    [c.model_copy(deep=True) for c in cc_base] if cc_base else None
+                )
                 group_bends = (
                     [b.model_copy(deep=True) for b in bend_base] if bend_base else None
                 )
@@ -1022,8 +1056,12 @@ class InstrumentRack(ExpressiveInstrumentMixin):
                         if layer.midi_fx is not None
                         else []
                     ),
-                    midi_fx_seed=int(layer.midi_fx.seed) if layer.midi_fx is not None else 0,
-                    effects=_fx_chain_to_specs(layer.fx) if layer.fx is not None else [],
+                    midi_fx_seed=int(layer.midi_fx.seed)
+                    if layer.midi_fx is not None
+                    else 0,
+                    effects=_fx_chain_to_specs(layer.fx)
+                    if layer.fx is not None
+                    else [],
                     gain_db=layer.gain_db,
                     pan=layer.pan,
                     mute=layer.mute,

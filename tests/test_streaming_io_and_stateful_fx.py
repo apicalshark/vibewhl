@@ -78,10 +78,14 @@ def _create_fake_ffmpeg(tmp_path: Path, *, fail: bool = False) -> Path:
 
 def test_fxchain_reverb_stateful_chunks_match_full_buffer() -> None:
     buf = _sine_burst(burst_seconds=0.5, total_seconds=2.0)
-    full_chain = FXChain().reverb(room_size=0.8, damping=0.4, wet_level=0.5, dry_level=0.5)
+    full_chain = FXChain().reverb(
+        room_size=0.8, damping=0.4, wet_level=0.5, dry_level=0.5
+    )
     full_out = full_chain.process(buf, reset=True)
 
-    chunk_chain = FXChain().reverb(room_size=0.8, damping=0.4, wet_level=0.5, dry_level=0.5)
+    chunk_chain = FXChain().reverb(
+        room_size=0.8, damping=0.4, wet_level=0.5, dry_level=0.5
+    )
     chunk_chain.reset()
     chunk_frames = SAMPLE_RATE // 2  # 0.5-second chunks
     pieces = []
@@ -128,10 +132,14 @@ def test_fxchain_reset_clears_plugin_state() -> None:
 def test_fxstage_and_partial_mix_preserve_state_with_reset_false() -> None:
     buf = _sine_burst(burst_seconds=0.5, total_seconds=1.5)
 
-    full_chain = FXChain().reverb(room_size=0.7, wet_level=0.6, dry_level=0.4, stage_mix=0.5)
+    full_chain = FXChain().reverb(
+        room_size=0.7, wet_level=0.6, dry_level=0.4, stage_mix=0.5
+    )
     full_out = full_chain.process(buf, reset=True)
 
-    chunk_chain = FXChain().reverb(room_size=0.7, wet_level=0.6, dry_level=0.4, stage_mix=0.5)
+    chunk_chain = FXChain().reverb(
+        room_size=0.7, wet_level=0.6, dry_level=0.4, stage_mix=0.5
+    )
     chunk_chain.reset()
     chunk_frames = SAMPLE_RATE // 2
     pieces = [
@@ -357,7 +365,9 @@ def test_fxchain_process_file_bounded_memory_10_minutes(tmp_path: Path) -> None:
             writer.write(stereo_chunk)
 
     rss_before_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    chain = FXChain().highpass(100.0).reverb(room_size=0.5, wet_level=0.25, dry_level=0.75)
+    chain = (
+        FXChain().highpass(100.0).reverb(room_size=0.5, wet_level=0.25, dry_level=0.75)
+    )
     chain.process_file(in_path, out_path, chunk_frames=chunk_frames)
     rss_after_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
 
@@ -371,7 +381,9 @@ def test_fxchain_process_file_bounded_memory_10_minutes(tmp_path: Path) -> None:
     assert info.channels == 2
     assert info.samplerate == SAMPLE_RATE
     # 10 min stereo float32 in RAM would be ~230 MB (460 MB with copy); bounded growth << 80 MB
-    assert rss_growth_mb < 80.0, f"Peak RSS grew by {rss_growth_mb:.1f} MB during 10-min stream"
+    assert rss_growth_mb < 80.0, (
+        f"Peak RSS grew by {rss_growth_mb:.1f} MB during 10-min stream"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -399,7 +411,9 @@ def test_registry_streaming_safety_classification() -> None:
     }
     for name in expected_plugin_stages:
         assert name in FX_STAGE_REGISTRY
-        assert FX_STAGE_REGISTRY[name].stream_safe is True, f"{name} should be stream_safe"
+        assert FX_STAGE_REGISTRY[name].stream_safe is True, (
+            f"{name} should be stream_safe"
+        )
 
     assert FX_STAGE_REGISTRY["stereo_matrix"].stream_safe is True
     assert FX_STAGE_REGISTRY["stereo_width"].stream_safe is True
@@ -414,7 +428,9 @@ def test_registry_streaming_safety_classification() -> None:
         "eq3",
     ]
     for name in stateful_callables:
-        assert FX_STAGE_REGISTRY[name].stream_safe is False, f"{name} should NOT be stream_safe"
+        assert FX_STAGE_REGISTRY[name].stream_safe is False, (
+            f"{name} should NOT be stream_safe"
+        )
 
 
 def test_streaming_rejects_stateful_callables_with_stage_name(tmp_path: Path) -> None:
@@ -437,7 +453,9 @@ def test_streaming_rejects_stateful_callables_with_stage_name(tmp_path: Path) ->
         crossover_chain.process(buf, reset=False)
 
     # Pure memoryless stereo_width and stereo_matrix are allowed
-    safe_chain = FXChain().highpass(80.0).stereo_width(1.2).stereo_matrix(ll=1.0, rr=1.0)
+    safe_chain = (
+        FXChain().highpass(80.0).stereo_width(1.2).stereo_matrix(ll=1.0, rr=1.0)
+    )
     out = safe_chain.process(buf, reset=False)
     assert out.num_samples == buf.num_samples
 
@@ -454,7 +472,9 @@ def test_streaming_rejects_stateful_callables_with_stage_name(tmp_path: Path) ->
     with pytest.raises(NotImplementedError, match="my_stateful_fx"):
         custom_unsafe.process(buf, reset=False)
 
-    custom_safe = FXChain().add_stage(lambda b: b, name="my_memoryless_fx", stream_safe=True)
+    custom_safe = FXChain().add_stage(
+        lambda b: b, name="my_memoryless_fx", stream_safe=True
+    )
     assert custom_safe.process(buf, reset=False).num_samples == buf.num_samples
 
 

@@ -21,7 +21,9 @@ from vibewhl.instruments.sampler import (
 )
 
 
-def _measure_sfdr_db(x: np.ndarray, target_hz: float, *, exclude_hz: float = 100.0) -> float:
+def _measure_sfdr_db(
+    x: np.ndarray, target_hz: float, *, exclude_hz: float = 100.0
+) -> float:
     seg = x[2048:-2048].astype(np.float64)
     win = np.blackman(len(seg))
     spec = np.abs(np.fft.rfft(seg * win))
@@ -79,13 +81,19 @@ def test_protocol_pitch_bend_resample_suppresses_14khz_foldback() -> None:
     out_len = 16000
     pb_const = np.full(out_len, 12.0, dtype=np.float32)
     y_const = apply_pitch_bend_resample(stereo_14k, pb_const, out_len)
-    fb_const_db = 20.0 * math.log10(float(np.max(np.abs(y_const[0, 2048:-2048]))) + 1e-15)
-    assert fb_const_db <= -50.0, f"Constant +12 st 14 kHz foldback too high: {fb_const_db:.2f} dBFS"
+    fb_const_db = 20.0 * math.log10(
+        float(np.max(np.abs(y_const[0, 2048:-2048]))) + 1e-15
+    )
+    assert fb_const_db <= -50.0, (
+        f"Constant +12 st 14 kHz foldback too high: {fb_const_db:.2f} dBFS"
+    )
 
     pb_var = np.linspace(11.5, 12.5, out_len, dtype=np.float32)
     y_var = apply_pitch_bend_resample(stereo_14k, pb_var, out_len)
     fb_var_db = 20.0 * math.log10(float(np.max(np.abs(y_var[0, 2048:-2048]))) + 1e-15)
-    assert fb_var_db <= -50.0, f"Time-varying +12 st 14 kHz foldback too high: {fb_var_db:.2f} dBFS"
+    assert fb_var_db <= -50.0, (
+        f"Time-varying +12 st 14 kHz foldback too high: {fb_var_db:.2f} dBFS"
+    )
 
 
 def test_protocol_pitch_bend_resample_10khz_sfdr() -> None:
@@ -99,25 +107,33 @@ def test_protocol_pitch_bend_resample_10khz_sfdr() -> None:
     pb_const = np.full(out_len, 12.0, dtype=np.float32)
     y_const = apply_pitch_bend_resample(stereo_10k, pb_const, out_len)
     sfdr_const = _measure_sfdr_db(y_const[0], 20000.0)
-    assert sfdr_const >= 100.0, f"Constant +12 st 10 kHz SFDR too low: {sfdr_const:.2f} dB"
+    assert sfdr_const >= 100.0, (
+        f"Constant +12 st 10 kHz SFDR too low: {sfdr_const:.2f} dB"
+    )
 
     # Micro-ramped curve forces the time-varying Kaiser-sinc LUT path
     pb_var = np.linspace(11.9995, 12.0005, out_len, dtype=np.float32)
     y_var = apply_pitch_bend_resample(stereo_10k, pb_var, out_len)
     sfdr_var = _measure_sfdr_db(y_var[0], 20000.0)
-    assert sfdr_var >= 100.0, f"Time-varying +12 st 10 kHz SFDR too low: {sfdr_var:.2f} dB"
+    assert sfdr_var >= 100.0, (
+        f"Time-varying +12 st 10 kHz SFDR too low: {sfdr_var:.2f} dB"
+    )
 
 
 def test_protocol_pitch_bend_resample_edge_cases() -> None:
     """Handles short pb curves, empty pb curves, zero out_len, and tiny input buffers safely."""
     stereo = np.ones((2, 64), dtype=np.float32) * 0.5
-    assert apply_pitch_bend_resample(stereo, np.array([2.0], dtype=np.float32), 0).shape == (2, 0)
+    assert apply_pitch_bend_resample(
+        stereo, np.array([2.0], dtype=np.float32), 0
+    ).shape == (2, 0)
     out_empty_pb = apply_pitch_bend_resample(stereo, np.array([], dtype=np.float32), 32)
     assert out_empty_pb.shape == (2, 32)
     assert np.allclose(out_empty_pb, 0.5, atol=1e-5)
 
     # Short pb curve padded with edge mode
-    out_short_pb = apply_pitch_bend_resample(stereo, np.array([0.0, 2.0], dtype=np.float32), 32)
+    out_short_pb = apply_pitch_bend_resample(
+        stereo, np.array([0.0, 2.0], dtype=np.float32), 32
+    )
     assert out_short_pb.shape[0] == 2
     assert out_short_pb.shape[1] > 0
     assert np.all(np.isfinite(out_short_pb))
@@ -139,9 +155,9 @@ def test_protocol_apply_block_lowpass_eliminates_375hz_block_zipper() -> None:
     n = SAMPLE_RATE // 2
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     # Rich signal with low and mid-high harmonics
-    sig = (0.5 * np.sin(2.0 * np.pi * 220.0 * t) + 0.4 * np.sin(2.0 * np.pi * 2800.0 * t)).astype(
-        np.float32
-    )
+    sig = (
+        0.5 * np.sin(2.0 * np.pi * 220.0 * t) + 0.4 * np.sin(2.0 * np.pi * 2800.0 * t)
+    ).astype(np.float32)
     stereo = np.vstack([sig, sig])
     fc_sweep = np.geomspace(250.0, 12000.0, n, dtype=np.float32)
 
@@ -153,17 +169,23 @@ def test_protocol_apply_block_lowpass_eliminates_375hz_block_zipper() -> None:
 
     # Per-sample biquad must have no 128-sample (375 Hz) block-boundary spikes
     ratio = _block_boundary_ratio(out[0], block_size=128)
-    assert ratio < 1.5, f"Detected 128-sample block-boundary discontinuity: ratio={ratio:.2f}"
+    assert ratio < 1.5, (
+        f"Detected 128-sample block-boundary discontinuity: ratio={ratio:.2f}"
+    )
 
     # Verify 375 Hz harmonic spur is absent on a swept lowpass of a 100 Hz tone
     sig_100 = (0.7 * np.sin(2.0 * np.pi * 100.0 * t)).astype(np.float32)
-    out_100 = apply_block_lowpass(np.vstack([sig_100, sig_100]), fc_sweep, resonance_q=4.0)
+    out_100 = apply_block_lowpass(
+        np.vstack([sig_100, sig_100]), fc_sweep, resonance_q=4.0
+    )
     seg = out_100[0, 2048:-2048].astype(np.float64)
     spec = np.abs(np.fft.rfft(seg * np.blackman(len(seg))))
     spec_db = 20.0 * np.log10(spec / (np.max(spec) + 1e-15) + 1e-15)
     freqs = np.fft.rfftfreq(len(seg), 1.0 / SAMPLE_RATE)
     spur_375_db = float(np.max(spec_db[(freqs >= 365.0) & (freqs <= 385.0)]))
-    assert spur_375_db < -60.0, f"375 Hz block-boundary zipper spur detected: {spur_375_db:.2f} dB"
+    assert spur_375_db < -60.0, (
+        f"375 Hz block-boundary zipper spur detected: {spur_375_db:.2f} dB"
+    )
 
     # Verify static fast path and transparent high-cutoff bypass are preserved
     high_fc = np.full(n, SAMPLE_RATE * 0.45, dtype=np.float32)
@@ -180,9 +202,9 @@ def test_swept_cutoff_automation_smooth_across_protocol_instruments() -> None:
     """Swept cutoff_hz automation stays finite and free of 128-sample spikes across instruments."""
     n_src = SAMPLE_RATE
     t = np.arange(n_src, dtype=np.float64) / SAMPLE_RATE
-    tone = (0.45 * np.sin(2.0 * np.pi * 220.0 * t) + 0.35 * np.sin(2.0 * np.pi * 2400.0 * t)).astype(
-        np.float32
-    )
+    tone = (
+        0.45 * np.sin(2.0 * np.pi * 220.0 * t) + 0.35 * np.sin(2.0 * np.pi * 2400.0 * t)
+    ).astype(np.float32)
     src_buf = AudioBuffer(np.vstack([tone, tone]))
     tl = Timeline(bpm=120.0)
     dur_s = 0.5
@@ -197,7 +219,11 @@ def test_swept_cutoff_automation_smooth_across_protocol_instruments() -> None:
     for inst in end_to_end_instruments:
         note_pitch = 36 if isinstance(inst, DrumKit) else 60
         out = inst.render(
-            [NoteEvent(pitch=note_pitch, start_beat=0.0, duration_beats=1.0, velocity=110)],
+            [
+                NoteEvent(
+                    pitch=note_pitch, start_beat=0.0, duration_beats=1.0, velocity=110
+                )
+            ],
             timeline=tl,
             duration_seconds=dur_s,
             tail_seconds=0.0,
@@ -206,7 +232,9 @@ def test_swept_cutoff_automation_smooth_across_protocol_instruments() -> None:
         assert np.all(np.isfinite(out.data))
         assert float(np.max(np.abs(out.data))) > 1e-3
         ratio = _block_boundary_ratio(out.data[0], block_size=128)
-        assert ratio < 1.5, f"{type(inst).__name__} showed 128-sample zipper spike: ratio={ratio:.2f}"
+        assert ratio < 1.5, (
+            f"{type(inst).__name__} showed 128-sample zipper spike: ratio={ratio:.2f}"
+        )
 
     # Verify MultiZoneSampler and SoundFont inherit the same per-sample _apply_block_lowpass
     from vibewhl.instruments.soundfont import SoundFont
@@ -216,7 +244,9 @@ def test_swept_cutoff_automation_smooth_across_protocol_instruments() -> None:
         filtered = cls._apply_block_lowpass(seg, fc_curve, 4.0)
         assert np.all(np.isfinite(filtered))
         ratio = _block_boundary_ratio(filtered[0], block_size=128)
-        assert ratio < 1.5, f"{cls.__name__} showed 128-sample zipper spike: ratio={ratio:.2f}"
+        assert ratio < 1.5, (
+            f"{cls.__name__} showed 128-sample zipper spike: ratio={ratio:.2f}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -230,7 +260,9 @@ def test_synth_bass808_envelope_continuous_at_50ms(decay: float) -> None:
     buf = synth_bass808(note=36, decay=decay, punch=0.6, drive=0.3, click=0.0)
     assert np.all(np.isfinite(buf.data))
     jump_ratio = _measure_808_50ms_jump_ratio(buf)
-    assert jump_ratio <= 1.05, f"synth_bass808(decay={decay}) 50 ms jump ratio={jump_ratio:.3f}x > 1.05x"
+    assert jump_ratio <= 1.05, (
+        f"synth_bass808(decay={decay}) 50 ms jump ratio={jump_ratio:.3f}x > 1.05x"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -278,7 +310,9 @@ def _render_oscillator(
 
 
 @pytest.mark.parametrize("loop_mode", [LoopMode.NO_LOOP, LoopMode.CONTINUOUS])
-def test_meltysynth_oscillator_14khz_foldback_and_10khz_sfdr(loop_mode: LoopMode) -> None:
+def test_meltysynth_oscillator_14khz_foldback_and_10khz_sfdr(
+    loop_mode: LoopMode,
+) -> None:
     """MeltySynth _Oscillator suppresses +12 st 14 kHz foldback <= -50 dBFS and 10 kHz SFDR >= 80 dB."""
     n = SAMPLE_RATE
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
@@ -288,13 +322,17 @@ def test_meltysynth_oscillator_14khz_foldback_and_10khz_sfdr(loop_mode: LoopMode
 
     n_out = 16000
     for ratio in (2.0, 2.0 ** (11.7 / 12.0)):
-        y14 = _render_oscillator(s14, loop_mode=loop_mode, pitch_ratio=ratio, n_out=n_out)
+        y14 = _render_oscillator(
+            s14, loop_mode=loop_mode, pitch_ratio=ratio, n_out=n_out
+        )
         fb_db = 20.0 * math.log10(float(np.max(np.abs(y14[2048:-2048]))) + 1e-15)
         assert fb_db <= -50.0, (
             f"MeltySynth ({loop_mode.name}, ratio={ratio:.4f}) 14 kHz foldback={fb_db:.2f} dBFS"
         )
 
-        y10 = _render_oscillator(s10, loop_mode=loop_mode, pitch_ratio=ratio, n_out=n_out)
+        y10 = _render_oscillator(
+            s10, loop_mode=loop_mode, pitch_ratio=ratio, n_out=n_out
+        )
         sfdr_db = _measure_sfdr_db(y10, 10000.0 * ratio)
         assert sfdr_db >= 80.0, (
             f"MeltySynth ({loop_mode.name}, ratio={ratio:.4f}) 10 kHz SFDR={sfdr_db:.2f} dB"

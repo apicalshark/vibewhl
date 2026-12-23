@@ -271,15 +271,16 @@ def load_preset(path: str | Path) -> Preset:
     return Preset.model_validate_json(Path(path).read_text(encoding="utf-8"))
 
 
-
-
 def _serialize_midi_fx_value(value: Any, stage_name: str, key: str) -> Any:
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     if isinstance(value, (list, tuple)):
         return [_serialize_midi_fx_value(v, stage_name, key) for v in value]
     if isinstance(value, dict):
-        return {str(k): _serialize_midi_fx_value(v, stage_name, key) for k, v in value.items()}
+        return {
+            str(k): _serialize_midi_fx_value(v, stage_name, key)
+            for k, v in value.items()
+        }
     if hasattr(value, "item") and callable(value.item):
         return value.item()
     # Handle vibewhl.theory.Key instances in scale_quantizer cleanly.
@@ -297,13 +298,18 @@ def _midi_fx_chain_to_specs(chain: MidiFXChain) -> list[MidiFXStageSpec]:
     specs: list[MidiFXStageSpec] = []
     for stage in chain.stages:
         stage_type = stage.method_name
-        if not stage._is_builtin or not stage_type or stage_type not in ALLOWED_MIDI_FX_STAGES:
+        if (
+            not stage._is_builtin
+            or not stage_type
+            or stage_type not in ALLOWED_MIDI_FX_STAGES
+        ):
             raise ValueError(
                 f"Cannot serialize custom or unregistered MidiFXChain stage '{stage.name}' to Preset. "
                 "Use built-in declarative MidiFXChain stage methods."
             )
         serialized_params = {
-            k: _serialize_midi_fx_value(v, stage_type, k) for k, v in stage.params.items()
+            k: _serialize_midi_fx_value(v, stage_type, k)
+            for k, v in stage.params.items()
         }
         specs.append(
             MidiFXStageSpec(
@@ -359,8 +365,6 @@ def _build_midi_fx_chain_from_specs(
                 f"in preset '{preset_name}': {exc}"
             ) from exc
     return chain
-
-
 
 
 def preset_from_midi_fx_chain(

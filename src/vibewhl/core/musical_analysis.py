@@ -237,11 +237,15 @@ def _prepare_mono_audio(
     return mono, sr, total_sec, analyzed_sec
 
 
-def _resample_for_analysis(mono: np.ndarray, sr: int, target_sr: int = _ANALYSIS_SR) -> tuple[np.ndarray, int]:
+def _resample_for_analysis(
+    mono: np.ndarray, sr: int, target_sr: int = _ANALYSIS_SR
+) -> tuple[np.ndarray, int]:
     """Resample mono float32 signal to ``target_sr`` when higher for fast/accurate librosa DSP."""
     if mono.size == 0 or sr <= target_sr:
         return mono, sr
-    resampled = soxr.resample(mono, sr, target_sr, quality="HQ").astype(np.float32, copy=False)
+    resampled = soxr.resample(mono, sr, target_sr, quality="HQ").astype(
+        np.float32, copy=False
+    )
     return resampled, target_sr
 
 
@@ -327,7 +331,9 @@ def detect_tempo(
         bpm_est = 0.0
 
     beat_frames = [int(f) for f in beat_frames_arr]
-    beat_times_arr = librosa.frames_to_time(beat_frames_arr, sr=y_sr, hop_length=hop_length)
+    beat_times_arr = librosa.frames_to_time(
+        beat_frames_arr, sr=y_sr, hop_length=hop_length
+    )
     beat_times = [round(float(t), 6) for t in beat_times_arr]
 
     # Confidence combines inter-beat interval consistency and onset strength at beats.
@@ -344,7 +350,9 @@ def detect_tempo(
             peak_ratio = float(np.clip(beat_strength / (mean_env * 2.5), 0.0, 1.0))
         else:
             peak_ratio = 0.0
-        confidence = round(float(np.clip(0.65 * regularity + 0.35 * peak_ratio, 0.0, 1.0)), 4)
+        confidence = round(
+            float(np.clip(0.65 * regularity + 0.35 * peak_ratio, 0.0, 1.0)), 4
+        )
 
     return TempoResult(
         bpm=round(bpm_est, 3),
@@ -574,9 +582,7 @@ def transcribe_melody(
     mono, sr, _total_sec, analyzed_sec = _prepare_mono_audio(
         audio, sample_rate=sample_rate, max_duration_sec=max_duration_sec
     )
-    eff_bpm = _resolve_bpm(
-        mono, bpm=bpm, sample_rate=sr, max_duration_sec=None
-    )
+    eff_bpm = _resolve_bpm(mono, bpm=bpm, sample_rate=sr, max_duration_sec=None)
     beats_per_sec = eff_bpm / 60.0
     total_beats = analyzed_sec * beats_per_sec
 
@@ -611,7 +617,11 @@ def transcribe_melody(
 
     # Bridge single-frame unvoiced dropouts inside sustained notes.
     for idx in range(1, n_frames - 1):
-        if midi_frames[idx] < 0 and midi_frames[idx - 1] >= 0 and midi_frames[idx - 1] == midi_frames[idx + 1]:
+        if (
+            midi_frames[idx] < 0
+            and midi_frames[idx - 1] >= 0
+            and midi_frames[idx - 1] == midi_frames[idx + 1]
+        ):
             midi_frames[idx] = midi_frames[idx - 1]
 
     # Segment contiguous runs with the same quantized semitone pitch.
@@ -635,7 +645,9 @@ def transcribe_melody(
             start_beat = max(0.0, q_start)
             dur_beats = max(quantize_beats, q_end - start_beat)
         seg_rms_slice = frame_rms[start_idx : min(end_idx, frame_rms.size)]
-        norm_amp = float(np.mean(seg_rms_slice) / max_rms) if seg_rms_slice.size else 0.7
+        norm_amp = (
+            float(np.mean(seg_rms_slice) / max_rms) if seg_rms_slice.size else 0.7
+        )
         vel = int(np.clip(round(30.0 + 97.0 * min(1.0, norm_amp)), 1, 127))
         notes.append(
             NoteEvent(
@@ -684,9 +696,7 @@ def transcribe_drums(
     mono, sr, _total_sec, analyzed_sec = _prepare_mono_audio(
         audio, sample_rate=sample_rate, max_duration_sec=max_duration_sec
     )
-    eff_bpm = _resolve_bpm(
-        mono, bpm=bpm, sample_rate=sr, max_duration_sec=None
-    )
+    eff_bpm = _resolve_bpm(mono, bpm=bpm, sample_rate=sr, max_duration_sec=None)
     beats_per_sec = eff_bpm / 60.0
     total_beats = analyzed_sec * beats_per_sec
 
@@ -700,7 +710,10 @@ def transcribe_drums(
     y_perc = y
     if y.size >= 4096:
         _, cand_perc = librosa.effects.hpss(y)
-        if float(np.sqrt(np.mean(cand_perc.astype(np.float64) ** 2))) > _SILENCE_RMS_FLOOR:
+        if (
+            float(np.sqrt(np.mean(cand_perc.astype(np.float64) ** 2)))
+            > _SILENCE_RMS_FLOOR
+        ):
             y_perc = cand_perc
 
     onset_env = librosa.onset.onset_strength(y=y_perc, sr=y_sr, hop_length=hop_length)
@@ -751,7 +764,9 @@ def transcribe_drums(
             gm_pitch = 36  # Acoustic Bass Drum / Kick
         elif high_ratio >= 0.50 or centroid >= 3500.0:
             # Distinguish closed hat (42) vs open hat (46) via tail-to-attack RMS ratio.
-            tail_seg = mono[min(mono.size, start_s + orig_win) : min(mono.size, start_s + orig_tail)]
+            tail_seg = mono[
+                min(mono.size, start_s + orig_win) : min(mono.size, start_s + orig_tail)
+            ]
             head_rms = float(np.sqrt(np.mean(seg.astype(np.float64) ** 2))) + 1e-12
             tail_rms = (
                 float(np.sqrt(np.mean(tail_seg.astype(np.float64) ** 2)))
@@ -809,9 +824,7 @@ def transcribe_harmony(
     mono, sr, _total_sec, analyzed_sec = _prepare_mono_audio(
         audio, sample_rate=sample_rate, max_duration_sec=max_duration_sec
     )
-    eff_bpm = _resolve_bpm(
-        mono, bpm=bpm, sample_rate=sr, max_duration_sec=None
-    )
+    eff_bpm = _resolve_bpm(mono, bpm=bpm, sample_rate=sr, max_duration_sec=None)
     beats_per_sec = eff_bpm / 60.0
     total_beats = analyzed_sec * beats_per_sec
 

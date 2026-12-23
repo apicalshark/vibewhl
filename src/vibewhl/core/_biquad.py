@@ -29,7 +29,11 @@ def rbj_biquad_coeffs(
     bypass_db: float | None = None,
 ) -> tuple[float, float, float, float, float]:
     """Compute normalized RBJ biquad coefficients ``(b0, b1, b2, a1, a2)`` with ``a0 == 1``."""
-    if filter_type in _GAIN_FILTER_TYPES and bypass_db is not None and abs(gain_db) < bypass_db:
+    if (
+        filter_type in _GAIN_FILTER_TYPES
+        and bypass_db is not None
+        and abs(gain_db) < bypass_db
+    ):
         return (1.0, 0.0, 0.0, 0.0, 0.0)
 
     fc = float(np.clip(fc_hz, fc_min, fs * fc_max_ratio))
@@ -61,7 +65,13 @@ def rbj_biquad_coeffs(
         a0, a1, a2 = 1.0 + alpha / a_lin, -2.0 * cos_w0, 1.0 - alpha / a_lin
     elif filter_type in ("low_shelf", "high_shelf"):
         a_lin = 10.0 ** (float(gain_db) / 40.0)
-        alpha = sin_w0 * 0.5 * float(np.sqrt(max(1e-6, (a_lin + 1.0 / a_lin) * (1.0 / slope - 1.0) + 2.0)))
+        alpha = (
+            sin_w0
+            * 0.5
+            * float(
+                np.sqrt(max(1e-6, (a_lin + 1.0 / a_lin) * (1.0 / slope - 1.0) + 2.0))
+            )
+        )
         two_sqrt_a_alpha = 2.0 * float(np.sqrt(a_lin)) * alpha
         ap1, am1 = a_lin + 1.0, a_lin - 1.0
         sign = 1.0 if filter_type == "high_shelf" else -1.0
@@ -78,10 +88,14 @@ def rbj_biquad_coeffs(
     return (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
 
 
-def coeffs_to_ba(coeffs: tuple[float, float, float, float, float]) -> tuple[np.ndarray, np.ndarray]:
+def coeffs_to_ba(
+    coeffs: tuple[float, float, float, float, float],
+) -> tuple[np.ndarray, np.ndarray]:
     """Format normalized ``(b0, b1, b2, a1, a2)`` as a ``(b, a)`` tuple."""
     b0, b1, b2, a1, a2 = coeffs
-    return np.array([b0, b1, b2], dtype=np.float64), np.array([1.0, a1, a2], dtype=np.float64)
+    return np.array([b0, b1, b2], dtype=np.float64), np.array(
+        [1.0, a1, a2], dtype=np.float64
+    )
 
 
 def coeffs_to_sos_row(coeffs: tuple[float, float, float, float, float]) -> np.ndarray:
@@ -90,7 +104,9 @@ def coeffs_to_sos_row(coeffs: tuple[float, float, float, float, float]) -> np.nd
     return np.array([b0, b1, b2, 1.0, a1, a2], dtype=np.float64)
 
 
-def coeffs_to_sos(coeffs: tuple[float, float, float, float, float], *, sections: int = 1) -> np.ndarray:
+def coeffs_to_sos(
+    coeffs: tuple[float, float, float, float, float], *, sections: int = 1
+) -> np.ndarray:
     """Format normalized ``(b0, b1, b2, a1, a2)`` as a 2D ``(sections, 6)`` SOS array."""
     b0, b1, b2, a1, a2 = coeffs
     row = np.array([[b0, b1, b2, 1.0, a1, a2]], dtype=np.float64)

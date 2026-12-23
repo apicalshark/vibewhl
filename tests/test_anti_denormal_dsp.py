@@ -40,8 +40,13 @@ def _make_sparse_stereo(duration_s: float = 30.0, pulse_s: float = 0.1) -> np.nd
     t = np.arange(n_pulse, dtype=np.float64) / SAMPLE_RATE
     # Smoothly windowed musical chord pulse to avoid hard-edge clicks.
     env = np.hanning(n_pulse) if n_pulse >= 4 else np.ones(n_pulse)
-    sig_l = (0.35 * np.sin(2.0 * np.pi * 440.0 * t) + 0.20 * np.sin(2.0 * np.pi * 120.0 * t)) * env
-    sig_r = (0.31 * np.sin(2.0 * np.pi * 440.0 * t + 0.25) + 0.20 * np.sin(2.0 * np.pi * 120.0 * t)) * env
+    sig_l = (
+        0.35 * np.sin(2.0 * np.pi * 440.0 * t) + 0.20 * np.sin(2.0 * np.pi * 120.0 * t)
+    ) * env
+    sig_r = (
+        0.31 * np.sin(2.0 * np.pi * 440.0 * t + 0.25)
+        + 0.20 * np.sin(2.0 * np.pi * 120.0 * t)
+    ) * env
     data[0, :n_pulse] = sig_l.astype(np.float32)
     data[1, :n_pulse] = sig_r.astype(np.float32)
     return data
@@ -51,8 +56,12 @@ def _make_dense_stereo(duration_s: float = 30.0) -> np.ndarray:
     """Create a stereo (2, N) float32 buffer with continuous audio across the full duration."""
     n = round(duration_s * SAMPLE_RATE)
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
-    sig_l = 0.25 * np.sin(2.0 * np.pi * 440.0 * t) + 0.15 * np.sin(2.0 * np.pi * 120.0 * t)
-    sig_r = 0.22 * np.sin(2.0 * np.pi * 440.0 * t + 0.25) + 0.15 * np.sin(2.0 * np.pi * 120.0 * t)
+    sig_l = 0.25 * np.sin(2.0 * np.pi * 440.0 * t) + 0.15 * np.sin(
+        2.0 * np.pi * 120.0 * t
+    )
+    sig_r = 0.22 * np.sin(2.0 * np.pi * 440.0 * t + 0.25) + 0.15 * np.sin(
+        2.0 * np.pi * 120.0 * t
+    )
     return np.vstack([sig_l, sig_r]).astype(np.float32)
 
 
@@ -113,7 +122,9 @@ def test_wrappers_preserve_exact_digital_silence() -> None:
 
 
 def test_flush_subnormals_preserves_nan_and_inf() -> None:
-    arr = np.array([0.0, 1e-30, -1e-24, 1e-19, -0.5, np.nan, np.inf, -np.inf], dtype=np.float64)
+    arr = np.array(
+        [0.0, 1e-30, -1e-24, 1e-19, -0.5, np.nan, np.inf, -np.inf], dtype=np.float64
+    )
     out = flush_subnormals(arr, threshold=SILENCE_FLUSH_THRESHOLD)
     assert out[0] == 0.0
     assert out[1] == 0.0
@@ -143,7 +154,9 @@ def test_wrappers_numerical_equivalence_within_1e6(sparse: bool) -> None:
 
     sos_lp = signal.butter(2, 200.0, btype="lowpass", fs=SAMPLE_RATE, output="sos")
     sos_hp = signal.butter(2, 200.0, btype="highpass", fs=SAMPLE_RATE, output="sos")
-    sos_bp = signal.butter(2, [300.0, 2400.0], btype="bandpass", fs=SAMPLE_RATE, output="sos")
+    sos_bp = signal.butter(
+        2, [300.0, 2400.0], btype="bandpass", fs=SAMPLE_RATE, output="sos"
+    )
 
     for sos in (sos_lp, sos_hp, sos_bp):
         ref = signal.sosfilt(sos, x, axis=1)
@@ -253,7 +266,9 @@ def test_sparse_30s_no_subnormal_slowdown() -> None:
     t_mb_dense = time.perf_counter() - t0
 
     t0 = time.perf_counter()
-    mastered_sparse = master_bus(sparse_buf, target_lufs=-20.0, ceiling_dbtp=-1.0, look="balanced")
+    mastered_sparse = master_bus(
+        sparse_buf, target_lufs=-20.0, ceiling_dbtp=-1.0, look="balanced"
+    )
     t_mb_sparse = time.perf_counter() - t0
     assert t_mb_sparse <= max(t_mb_dense * 2.0, 0.5), (
         f"master_bus subnormal slowdown: sparse={t_mb_sparse:.3f}s vs dense={t_mb_dense:.3f}s"

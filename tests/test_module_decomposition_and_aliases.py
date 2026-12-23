@@ -59,7 +59,9 @@ def test_decomposed_module_line_limits() -> None:
     chain_lines = len(
         (_SRC_ROOT / "fx" / "chain.py").read_text(encoding="utf-8").splitlines()
     )
-    assert session_lines < 900, f"assembly/session.py has {session_lines} lines (limit < 900)"
+    assert session_lines < 900, (
+        f"assembly/session.py has {session_lines} lines (limit < 900)"
+    )
     assert chain_lines < 600, f"fx/chain.py has {chain_lines} lines (limit < 600)"
 
     extracted = sorted((_SRC_ROOT / "assembly").glob("_session_*.py")) + sorted(
@@ -70,7 +72,9 @@ def test_decomposed_module_line_limits() -> None:
         if path.name == "__init__.py":
             continue
         lines = len(path.read_text(encoding="utf-8").splitlines())
-        assert lines < 800, f"{path.relative_to(_REPO_ROOT)} has {lines} lines (limit < 800)"
+        assert lines < 800, (
+            f"{path.relative_to(_REPO_ROOT)} has {lines} lines (limit < 800)"
+        )
 
 
 def test_fxchain_dir_hides_deprecated_aliases_and_keeps_canonical_methods() -> None:

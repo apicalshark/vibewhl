@@ -78,7 +78,9 @@ def _is_type_checking_guard(test: ast.expr) -> bool:
     return isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
 
 
-def _resolve_relative(current_mod: str, is_pkg: bool, level: int, module: str | None) -> str:
+def _resolve_relative(
+    current_mod: str, is_pkg: bool, level: int, module: str | None
+) -> str:
     parts = current_mod.split(".")
     base = parts if is_pkg else parts[:-1]
     if level > 1:
@@ -133,7 +135,9 @@ def _extract_runtime_imports(
                             )
             elif isinstance(node, ast.ImportFrom):
                 if node.level > 0:
-                    base = _resolve_relative(current_mod, is_pkg, node.level, node.module)
+                    base = _resolve_relative(
+                        current_mod, is_pkg, node.level, node.module
+                    )
                 else:
                     base = node.module or ""
                 if base == "vibewhl" or base.startswith("vibewhl."):
@@ -272,7 +276,9 @@ def test_zero_private_instruments_to_fx_and_zero_fx_to_instruments() -> None:
             )
         elif ls == "instruments" and ld == "fx":
             private_names = [
-                n for n in edge.imported_names if n.startswith("_") or edge.dst.rsplit(".", 1)[-1].startswith("_")
+                n
+                for n in edge.imported_names
+                if n.startswith("_") or edge.dst.rsplit(".", 1)[-1].startswith("_")
             ]
             if private_names:
                 violations.append(
@@ -354,4 +360,6 @@ def test_adr0005_dawdreamer_imported_before_numba_or_librosa() -> None:
     assert dawdreamer_line is not None, (
         "vibewhl/__init__.py must import dawdreamer or call _install_llvm_import_guard() at top level"
     )
-    assert forbidden_before == [], f"numba/librosa imported before dawdreamer: {forbidden_before}"
+    assert forbidden_before == [], (
+        f"numba/librosa imported before dawdreamer: {forbidden_before}"
+    )

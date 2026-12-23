@@ -154,7 +154,9 @@ def _inspect_waveform(frames_ch: np.ndarray, sample_rate: int) -> HygieneReport:
 def _check_violations(rel_path: str, report: HygieneReport) -> list[str]:
     violations: list[str] = []
     if report.sample_rate < MIN_SAMPLE_RATE:
-        violations.append(f"sample_rate={report.sample_rate} Hz (< {MIN_SAMPLE_RATE} Hz)")
+        violations.append(
+            f"sample_rate={report.sample_rate} Hz (< {MIN_SAMPLE_RATE} Hz)"
+        )
     if rel_path in MODULATION_AND_WAVEFORM_ALLOWLIST:
         return violations
     if report.true_peak_linear > MAX_TRUE_PEAK_LINEAR:
@@ -164,7 +166,9 @@ def _check_violations(rel_path: str, report: HygieneReport) -> list[str]:
     if report.max_clip_run > MAX_CLIP_RUN:
         violations.append(f"clip_run={report.max_clip_run} (> {MAX_CLIP_RUN})")
     if report.max_dc_offset >= MAX_DC_OFFSET:
-        violations.append(f"dc_offset={report.max_dc_offset:.5f} (>= {MAX_DC_OFFSET:.3f})")
+        violations.append(
+            f"dc_offset={report.max_dc_offset:.5f} (>= {MAX_DC_OFFSET:.3f})"
+        )
     if report.start_amplitude >= MAX_BOUNDARY_AMPLITUDE:
         violations.append(
             f"start_amp={report.start_amplitude:.4f} (>= {MAX_BOUNDARY_AMPLITUDE:.2f})"

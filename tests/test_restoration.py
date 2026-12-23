@@ -33,14 +33,18 @@ RESTORATION_STAGES = (
 )
 
 
-def _sine_buf(freq_hz: float, duration_sec: float = 0.5, amp: float = 0.35) -> AudioBuffer:
+def _sine_buf(
+    freq_hz: float, duration_sec: float = 0.5, amp: float = 0.35
+) -> AudioBuffer:
     n = round(duration_sec * SAMPLE_RATE)
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     s = (amp * np.sin(2.0 * np.pi * freq_hz * t)).astype(np.float32)
     return AudioBuffer(np.vstack([s, s]))
 
 
-def _noise_buf(duration_sec: float = 0.5, amp: float = 0.08, seed: int = 12345) -> AudioBuffer:
+def _noise_buf(
+    duration_sec: float = 0.5, amp: float = 0.08, seed: int = 12345
+) -> AudioBuffer:
     rng = np.random.default_rng(seed)
     n = round(duration_sec * SAMPLE_RATE)
     data = rng.normal(0.0, amp, size=(2, n)).astype(np.float32)
@@ -61,7 +65,9 @@ def _tone_power_db(buf: AudioBuffer, freq_hz: float, bw_hz: float = 12.0) -> flo
 
 
 def _band_rms(buf: AudioBuffer, lo_hz: float, hi_hz: float) -> float:
-    sos = signal.butter(4, [lo_hz, hi_hz], btype="bandpass", fs=SAMPLE_RATE, output="sos")
+    sos = signal.butter(
+        4, [lo_hz, hi_hz], btype="bandpass", fs=SAMPLE_RATE, output="sos"
+    )
     filt = signal.sosfilt(sos, buf.data.astype(np.float64), axis=1)
     return float(np.sqrt(np.mean(filt**2)))
 
@@ -81,7 +87,9 @@ def _band_rms(buf: AudioBuffer, lo_hz: float, hi_hz: float) -> float:
         (de_plosive, {}),
     ],
 )
-def test_restoration_edge_cases_bypass_and_determinism(fn, kwargs: dict[str, object]) -> None:
+def test_restoration_edge_cases_bypass_and_determinism(
+    fn, kwargs: dict[str, object]
+) -> None:
     # 1. Empty buffer
     empty = AudioBuffer.silence(0)
     out_empty = fn(empty, **kwargs)
@@ -143,24 +151,40 @@ def test_spectral_denoise_reduces_broadband_noise_with_profile_and_auto() -> Non
     )
     assert np.all(np.isfinite(cleaned_prof.data))
     in_noise_rms = float(np.sqrt(np.mean(buf.data[:, 2048 : n_intro - 2048] ** 2)))
-    out_noise_rms = float(np.sqrt(np.mean(cleaned_prof.data[:, 2048 : n_intro - 2048] ** 2)))
+    out_noise_rms = float(
+        np.sqrt(np.mean(cleaned_prof.data[:, 2048 : n_intro - 2048] ** 2))
+    )
     noise_drop_db = 20.0 * np.log10((in_noise_rms + 1e-12) / (out_noise_rms + 1e-12))
-    assert noise_drop_db >= 8.0, f"Expected >= 8 dB noise reduction, got {noise_drop_db:.2f} dB"
+    assert noise_drop_db >= 8.0, (
+        f"Expected >= 8 dB noise reduction, got {noise_drop_db:.2f} dB"
+    )
 
     # Tone integrity preserved
-    in_tone_db = _tone_power_db(AudioBuffer(buf.data[:, n_intro : n_intro + n_mid]), 440.0)
-    out_tone_db = _tone_power_db(AudioBuffer(cleaned_prof.data[:, n_intro : n_intro + n_mid]), 440.0)
+    in_tone_db = _tone_power_db(
+        AudioBuffer(buf.data[:, n_intro : n_intro + n_mid]), 440.0
+    )
+    out_tone_db = _tone_power_db(
+        AudioBuffer(cleaned_prof.data[:, n_intro : n_intro + n_mid]), 440.0
+    )
     assert abs(out_tone_db - in_tone_db) < 2.0
 
     # Automatic quiet-frame estimation mode (noise_profile=None)
-    cleaned_auto = spectral_denoise(buf, reduction_db=16.0, floor_db=-24.0, smoothing=0.6)
-    auto_noise_rms = float(np.sqrt(np.mean(cleaned_auto.data[:, 2048 : n_intro - 2048] ** 2)))
+    cleaned_auto = spectral_denoise(
+        buf, reduction_db=16.0, floor_db=-24.0, smoothing=0.6
+    )
+    auto_noise_rms = float(
+        np.sqrt(np.mean(cleaned_auto.data[:, 2048 : n_intro - 2048] ** 2))
+    )
     auto_drop_db = 20.0 * np.log10((in_noise_rms + 1e-12) / (auto_noise_rms + 1e-12))
-    assert auto_drop_db >= 6.0, f"Expected >= 6 dB auto noise reduction, got {auto_drop_db:.2f} dB"
+    assert auto_drop_db >= 6.0, (
+        f"Expected >= 6 dB auto noise reduction, got {auto_drop_db:.2f} dB"
+    )
 
 
 @pytest.mark.parametrize("base_hz", [50.0, 60.0])
-def test_de_hum_attenuates_fundamental_and_harmonics_preserving_signal(base_hz: float) -> None:
+def test_de_hum_attenuates_fundamental_and_harmonics_preserving_signal(
+    base_hz: float,
+) -> None:
     dur = 1.0
     n = round(dur * SAMPLE_RATE)
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
@@ -180,8 +204,12 @@ def test_de_hum_attenuates_fundamental_and_harmonics_preserving_signal(base_hz: 
 
     for k in (1, 2, 3):
         fk = base_hz * k
-        drop_db = _tone_power_db(buf, fk, bw_hz=5.0) - _tone_power_db(out, fk, bw_hz=5.0)
-        assert drop_db >= 14.0, f"Expected >= 14 dB cut at {fk} Hz, got {drop_db:.2f} dB"
+        drop_db = _tone_power_db(buf, fk, bw_hz=5.0) - _tone_power_db(
+            out, fk, bw_hz=5.0
+        )
+        assert drop_db >= 14.0, (
+            f"Expected >= 14 dB cut at {fk} Hz, got {drop_db:.2f} dB"
+        )
 
     # Desired 440 Hz tone must be preserved
     tone_delta = abs(_tone_power_db(out, 440.0) - _tone_power_db(buf, 440.0))
@@ -234,7 +262,8 @@ def test_de_reverb_attenuates_decay_tail_while_preserving_direct_onset() -> None
     tt = np.arange(tail_len, dtype=np.float64) / SAMPLE_RATE
     tail_env = 0.25 * np.exp(-tt / 0.28)
     tail_sig = tail_env * (
-        0.6 * np.sin(2.0 * np.pi * 660.0 * tt) + 0.4 * rng.normal(0.0, 0.5, size=tail_len)
+        0.6 * np.sin(2.0 * np.pi * 660.0 * tt)
+        + 0.4 * rng.normal(0.0, 0.5, size=tail_len)
     )
     wet_sig = dry_burst.copy()
     wet_sig[onset_start + onset_len :] += tail_sig
@@ -245,7 +274,9 @@ def test_de_reverb_attenuates_decay_tail_while_preserving_direct_onset() -> None
     assert np.all(np.isfinite(out.data))
 
     onset_slice = slice(onset_start, onset_start + onset_len)
-    tail_slice = slice(onset_start + round(0.15 * SAMPLE_RATE), onset_start + round(0.65 * SAMPLE_RATE))
+    tail_slice = slice(
+        onset_start + round(0.15 * SAMPLE_RATE), onset_start + round(0.65 * SAMPLE_RATE)
+    )
 
     onset_in = float(np.max(np.abs(buf.data[:, onset_slice])))
     onset_out = float(np.max(np.abs(out.data[:, onset_slice])))
@@ -254,10 +285,14 @@ def test_de_reverb_attenuates_decay_tail_while_preserving_direct_onset() -> None
     tail_in = float(np.sqrt(np.mean(buf.data[:, tail_slice] ** 2)))
     tail_out = float(np.sqrt(np.mean(out.data[:, tail_slice] ** 2)))
     tail_drop_db = 20.0 * np.log10((tail_in + 1e-12) / (tail_out + 1e-12))
-    assert tail_drop_db >= 4.0, f"Expected >= 4 dB reverb tail reduction, got {tail_drop_db:.2f} dB"
+    assert tail_drop_db >= 4.0, (
+        f"Expected >= 4 dB reverb tail reduction, got {tail_drop_db:.2f} dB"
+    )
 
 
-def test_de_plosive_attenuates_low_band_burst_and_preserves_mid_vocal_and_quiet_lows() -> None:
+def test_de_plosive_attenuates_low_band_burst_and_preserves_mid_vocal_and_quiet_lows() -> (
+    None
+):
     dur = 0.8
     n = round(dur * SAMPLE_RATE)
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
@@ -268,13 +303,20 @@ def test_de_plosive_attenuates_low_band_burst_and_preserves_mid_vocal_and_quiet_
     b_len = round(0.08 * SAMPLE_RATE)
     tb = np.arange(b_len, dtype=np.float64) / SAMPLE_RATE
     plosive = np.zeros(n, dtype=np.float64)
-    plosive[b_start : b_start + b_len] = 0.75 * np.hanning(b_len) * np.sin(2.0 * np.pi * 60.0 * tb)
+    plosive[b_start : b_start + b_len] = (
+        0.75 * np.hanning(b_len) * np.sin(2.0 * np.pi * 60.0 * tb)
+    )
 
     sig = (vocal + plosive).astype(np.float32)
     buf = AudioBuffer(np.vstack([sig, sig]))
 
     out = de_plosive(
-        buf, cutoff_hz=120.0, threshold_db=-18.0, max_cut_db=14.0, attack_ms=2.0, release_ms=60.0
+        buf,
+        cutoff_hz=120.0,
+        threshold_db=-18.0,
+        max_cut_db=14.0,
+        attack_ms=2.0,
+        release_ms=60.0,
     )
     assert out.shape == buf.shape
     assert np.all(np.isfinite(out.data))
@@ -284,15 +326,21 @@ def test_de_plosive_attenuates_low_band_burst_and_preserves_mid_vocal_and_quiet_
     low_in = _band_rms(burst_in, 30.0, 100.0)
     low_out = _band_rms(burst_out, 30.0, 100.0)
     low_drop_db = 20.0 * np.log10((low_in + 1e-12) / (low_out + 1e-12))
-    assert low_drop_db >= 5.0, f"Expected >= 5 dB plosive attenuation, got {low_drop_db:.2f} dB"
+    assert low_drop_db >= 5.0, (
+        f"Expected >= 5 dB plosive attenuation, got {low_drop_db:.2f} dB"
+    )
 
     # 1 kHz vocal tone remains preserved
     mid_delta = abs(_tone_power_db(out, 1000.0) - _tone_power_db(buf, 1000.0))
     assert mid_delta < 0.5, f"1 kHz tone shifted by {mid_delta:.2f} dB"
 
     # Quiet low-frequency signal below threshold is untouched
-    quiet_low = _sine_buf(60.0, duration_sec=0.3, amp=0.02)  # ~ -34 dBFS < -18 dB threshold
-    quiet_out = de_plosive(quiet_low, cutoff_hz=120.0, threshold_db=-18.0, max_cut_db=14.0)
+    quiet_low = _sine_buf(
+        60.0, duration_sec=0.3, amp=0.02
+    )  # ~ -34 dBFS < -18 dB threshold
+    quiet_out = de_plosive(
+        quiet_low, cutoff_hz=120.0, threshold_db=-18.0, max_cut_db=14.0
+    )
     assert np.allclose(quiet_out.data, quiet_low.data, atol=1e-5)
 
 
@@ -304,14 +352,7 @@ def test_de_plosive_attenuates_low_band_burst_and_preserves_mid_vocal_and_quiet_
 def test_fxchain_full_restoration_pipeline() -> None:
     buf = _sine_buf(330.0, duration_sec=0.4, amp=0.3)
     noisy = AudioBuffer((buf.data + _noise_buf(0.4, amp=0.03).data).astype(np.float32))
-    chain = (
-        FXChain()
-        .de_hum()
-        .de_plosive()
-        .de_click()
-        .spectral_denoise()
-        .de_reverb()
-    )
+    chain = FXChain().de_hum().de_plosive().de_click().spectral_denoise().de_reverb()
     out = chain.process(noisy)
     assert out.shape == noisy.shape
     assert out.data.dtype == np.float32

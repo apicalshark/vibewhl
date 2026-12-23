@@ -34,7 +34,9 @@ def _validate_crossovers(crossovers: Sequence[float]) -> list[float]:
     """Validate strictly ascending crossover frequencies inside (20.0, 20000.0) Hz."""
     freqs = [float(f) for f in crossovers]
     if not freqs:
-        raise ValueError("crossovers must contain at least one frequency in (20.0, 20000.0) Hz")
+        raise ValueError(
+            "crossovers must contain at least one frequency in (20.0, 20000.0) Hz"
+        )
     for f in freqs:
         if not np.isfinite(f) or not (_MIN_CROSSOVER_HZ < f < _MAX_CROSSOVER_HZ):
             raise ValueError(
@@ -66,10 +68,14 @@ def _validate_haas_delay_params(
     if not np.isfinite(d_ms) or not (0.1 <= d_ms <= 40.0):
         raise ValueError(f"haas_delay delay_ms must be in [0.1, 40.0], got {delay_ms}")
     if not isinstance(channel, str) or channel.lower() not in ("left", "right"):
-        raise ValueError(f"haas_delay channel must be 'left' or 'right', got {channel!r}")
+        raise ValueError(
+            f"haas_delay channel must be 'left' or 'right', got {channel!r}"
+        )
     ch_norm = channel.lower()
     if isinstance(mix, bool):
-        raise TypeError(f"haas_delay mix must be a finite number in [0.0, 1.0], got {mix!r}")
+        raise TypeError(
+            f"haas_delay mix must be a finite number in [0.0, 1.0], got {mix!r}"
+        )
     try:
         mix_f = float(mix)
     except (TypeError, ValueError) as exc:
@@ -90,7 +96,9 @@ def _validate_multiband_imager_params(
     width_list = [float(w) for w in widths]
     for idx, w in enumerate(width_list):
         if not np.isfinite(w):
-            raise ValueError(f"multiband_imager widths[{idx}] must be finite, got {w!r}")
+            raise ValueError(
+                f"multiband_imager widths[{idx}] must be finite, got {w!r}"
+            )
     expected_bands = len(freqs) + 1
     if len(width_list) != expected_bands:
         raise ValueError(
@@ -174,13 +182,17 @@ def _inspect_branch(branch: Any) -> Any:
     if callable(inspect_fn):
         return inspect_fn()
     raw_name = getattr(branch, "__name__", None)
-    name = str(raw_name) if raw_name and raw_name != "<lambda>" else type(branch).__name__
+    name = (
+        str(raw_name) if raw_name and raw_name != "<lambda>" else type(branch).__name__
+    )
     return {"type": type(branch).__name__, "name": name}
 
 
 def _is_chain_like_param(key: str, value: Any, *, has_inspect: bool = False) -> bool:
     """Return True if a stage param holds sub-chain/rack objects expanded elsewhere."""
-    if hasattr(value, "_stages") or (hasattr(value, "processor") and hasattr(value, "params")):
+    if hasattr(value, "_stages") or (
+        hasattr(value, "processor") and hasattr(value, "params")
+    ):
         return True
     if callable(getattr(value, "inspect", None)):
         return True
@@ -231,9 +243,9 @@ def _serialize_fx_stage_obj(idx: int, stage: Any) -> dict[str, Any]:
         if isinstance(proc_info.get("enabled"), bool):
             enabled = bool(enabled and proc_info["enabled"])
         proc_mix = proc_info.get("mix")
-        if isinstance(proc_mix, (int, float, np.integer, np.floating)) and not isinstance(
-            proc_mix, bool
-        ):
+        if isinstance(
+            proc_mix, (int, float, np.integer, np.floating)
+        ) and not isinstance(proc_mix, bool):
             mix = mix * float(proc_mix)
 
     entry: dict[str, Any] = {
@@ -383,7 +395,8 @@ class FrequencySplitFX:
                 description="Strictly ascending crossover frequencies inside (20, 20000) Hz",
             ),
         ],
-        chains: Sequence[FXChain | Callable[[AudioBuffer], AudioBuffer] | None] | None = None,
+        chains: Sequence[FXChain | Callable[[AudioBuffer], AudioBuffer] | None]
+        | None = None,
         *,
         weights: Annotated[
             Sequence[float] | None,
@@ -399,7 +412,9 @@ class FrequencySplitFX:
         ] = None,
         linear_phase: Annotated[
             bool,
-            Param(description="Use zero-phase FFT crossover masks instead of LR4 IIR filters"),
+            Param(
+                description="Use zero-phase FFT crossover masks instead of LR4 IIR filters"
+            ),
         ] = False,
         width_oct: Annotated[
             float,
@@ -553,7 +568,8 @@ class FrequencySplitFX:
         self,
         crossovers: Sequence[float],
         *,
-        chains: Sequence[FXChain | Callable[[AudioBuffer], AudioBuffer] | None] | None = None,
+        chains: Sequence[FXChain | Callable[[AudioBuffer], AudioBuffer] | None]
+        | None = None,
         weights: Sequence[float] | None = None,
         mutes: Sequence[bool] | None = None,
         solos: Sequence[bool] | None = None,
@@ -787,7 +803,9 @@ class FrequencySplitFX:
         n = buf.num_samples
         dry = buf.data.astype(np.float64)
         if self._linear_phase:
-            bands = _split_linear_phase_bands(dry, self._crossovers, width_oct=self._width_oct)
+            bands = _split_linear_phase_bands(
+                dry, self._crossovers, width_oct=self._width_oct
+            )
         else:
             bands = _split_lr4_bands(dry, self._crossovers)
 
@@ -825,7 +843,9 @@ class FrequencySplitFX:
                 {
                     "index": idx,
                     "low_hz": None if idx == 0 else float(self.crossovers[idx - 1]),
-                    "high_hz": None if idx == num_crossovers else float(self.crossovers[idx]),
+                    "high_hz": None
+                    if idx == num_crossovers
+                    else float(self.crossovers[idx]),
                     "weight": float(weight),
                     "mute": bool(muted),
                     "solo": bool(soloed),
@@ -892,7 +912,9 @@ class MidSideFX:
         return self._mid_chain
 
     @mid_chain.setter
-    def mid_chain(self, value: FXChain | Callable[[AudioBuffer], AudioBuffer] | None) -> None:
+    def mid_chain(
+        self, value: FXChain | Callable[[AudioBuffer], AudioBuffer] | None
+    ) -> None:
         self._mid_chain = _validate_branch(value)
 
     @property
@@ -900,7 +922,9 @@ class MidSideFX:
         return self._side_chain
 
     @side_chain.setter
-    def side_chain(self, value: FXChain | Callable[[AudioBuffer], AudioBuffer] | None) -> None:
+    def side_chain(
+        self, value: FXChain | Callable[[AudioBuffer], AudioBuffer] | None
+    ) -> None:
         self._side_chain = _validate_branch(value)
 
     @property
@@ -1001,7 +1025,9 @@ class MidSideFX:
                 )
             )
         issues.extend(_validate_branch_issues(self.mid_chain, f"{location}.mid_chain"))
-        issues.extend(_validate_branch_issues(self.side_chain, f"{location}.side_chain"))
+        issues.extend(
+            _validate_branch_issues(self.side_chain, f"{location}.side_chain")
+        )
         return issues
 
     def process(self, buf: AudioBuffer) -> AudioBuffer:
@@ -1069,7 +1095,9 @@ def _build_eq_processor(
     if hp_hz is not None and float(hp_hz) > 0.0:
         plugins.append(HighpassFilter(cutoff_frequency_hz=float(hp_hz)))
     if abs(float(low_db)) > 1e-6:
-        plugins.append(LowShelfFilter(cutoff_frequency_hz=float(low_hz), gain_db=float(low_db)))
+        plugins.append(
+            LowShelfFilter(cutoff_frequency_hz=float(low_hz), gain_db=float(low_db))
+        )
     if abs(float(peak_db)) > 1e-6:
         plugins.append(
             PeakFilter(
@@ -1180,7 +1208,9 @@ def haas_delay(
     ch_idx = 0 if ch_norm == "left" else 1
     delay_samples = d_ms * (float(SAMPLE_RATE) / 1000.0)
     sample_grid = np.arange(n, dtype=np.float64)
-    wet[ch_idx] = np.interp(sample_grid - delay_samples, sample_grid, dry[ch_idx], left=0.0, right=0.0)
+    wet[ch_idx] = np.interp(
+        sample_grid - delay_samples, sample_grid, dry[ch_idx], left=0.0, right=0.0
+    )
 
     if mix_clamped < 1.0:
         out = (1.0 - mix_clamped) * dry + mix_clamped * wet

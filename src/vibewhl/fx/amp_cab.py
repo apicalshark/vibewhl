@@ -110,21 +110,52 @@ CABINET_PRESETS: tuple[str, ...] = (
 )
 
 
-def _biquad_low_shelf(fc: float, gain_db: float, fs: float = SAMPLE_RATE, slope: float = 0.75) -> tuple[np.ndarray, np.ndarray]:
+def _biquad_low_shelf(
+    fc: float, gain_db: float, fs: float = SAMPLE_RATE, slope: float = 0.75
+) -> tuple[np.ndarray, np.ndarray]:
     return coeffs_to_ba(
-        rbj_biquad_coeffs("low_shelf", fc, gain_db=gain_db, slope=slope, fs=fs, fc_min=20.0, bypass_db=1e-4)
+        rbj_biquad_coeffs(
+            "low_shelf",
+            fc,
+            gain_db=gain_db,
+            slope=slope,
+            fs=fs,
+            fc_min=20.0,
+            bypass_db=1e-4,
+        )
     )
 
 
-def _biquad_high_shelf(fc: float, gain_db: float, fs: float = SAMPLE_RATE, slope: float = 0.75) -> tuple[np.ndarray, np.ndarray]:
+def _biquad_high_shelf(
+    fc: float, gain_db: float, fs: float = SAMPLE_RATE, slope: float = 0.75
+) -> tuple[np.ndarray, np.ndarray]:
     return coeffs_to_ba(
-        rbj_biquad_coeffs("high_shelf", fc, gain_db=gain_db, slope=slope, fs=fs, fc_min=20.0, bypass_db=1e-4)
+        rbj_biquad_coeffs(
+            "high_shelf",
+            fc,
+            gain_db=gain_db,
+            slope=slope,
+            fs=fs,
+            fc_min=20.0,
+            bypass_db=1e-4,
+        )
     )
 
 
-def _biquad_peak(fc: float, gain_db: float, q: float = 1.0, fs: float = SAMPLE_RATE) -> tuple[np.ndarray, np.ndarray]:
+def _biquad_peak(
+    fc: float, gain_db: float, q: float = 1.0, fs: float = SAMPLE_RATE
+) -> tuple[np.ndarray, np.ndarray]:
     return coeffs_to_ba(
-        rbj_biquad_coeffs("peak", fc, q=q, gain_db=gain_db, fs=fs, fc_min=20.0, q_min=0.1, bypass_db=1e-4)
+        rbj_biquad_coeffs(
+            "peak",
+            fc,
+            q=q,
+            gain_db=gain_db,
+            fs=fs,
+            fc_min=20.0,
+            q_min=0.1,
+            bypass_db=1e-4,
+        )
     )
 
 
@@ -216,7 +247,9 @@ def _amp_nonlinear_stage(
 def guitar_amp(
     buf: AudioBuffer,
     *,
-    model: Literal["clean_twin", "british_crunch", "modern_high_gain", "bass_tube"] = "british_crunch",
+    model: Literal[
+        "clean_twin", "british_crunch", "modern_high_gain", "bass_tube"
+    ] = "british_crunch",
     gain: float = 0.5,
     bass: float = 0.5,
     mid: float = 0.5,
@@ -264,7 +297,9 @@ def guitar_amp(
         return AudioBuffer(buf.data.copy())
 
     # 1. Input conditioning highpass (keeps low end tight before distortion)
-    sos_pre_hp = signal.butter(2, voicing.pre_hp_hz, btype="highpass", fs=SAMPLE_RATE, output="sos")
+    sos_pre_hp = signal.butter(
+        2, voicing.pre_hp_hz, btype="highpass", fs=SAMPLE_RATE, output="sos"
+    )
     conditioned = safe_sosfilt(sos_pre_hp, dry, axis=1)
 
     # 2. Power-sag rail envelope
@@ -273,9 +308,13 @@ def guitar_amp(
 
     # 3. Oversampled asymmetric preamp + sag-modulated power-amp saturation
     g = float(np.clip(gain, 0.0, 1.0))
-    pre_drive = voicing.pre_drive_min + (voicing.pre_drive_max - voicing.pre_drive_min) * (g**1.5)
+    pre_drive = voicing.pre_drive_min + (
+        voicing.pre_drive_max - voicing.pre_drive_min
+    ) * (g**1.5)
     effective_os = (
-        8 if (os_factor == 4 and (voicing.cascaded_stages >= 2 or pre_drive > 5.0)) else os_factor
+        8
+        if (os_factor == 4 and (voicing.cascaded_stages >= 2 or pre_drive > 5.0))
+        else os_factor
     )
     wet = _amp_nonlinear_stage(
         conditioned,
@@ -299,7 +338,9 @@ def guitar_amp(
     ):
         wet = safe_lfilter(b, a, wet, axis=1)
 
-    sos_post_lp = signal.butter(2, voicing.post_lp_hz, btype="lowpass", fs=SAMPLE_RATE, output="sos")
+    sos_post_lp = signal.butter(
+        2, voicing.post_lp_hz, btype="lowpass", fs=SAMPLE_RATE, output="sos"
+    )
     wet = safe_sosfilt(sos_post_lp, wet, axis=1)
 
     # 5. Gentle level compensation so output sits in a musical range + user output_db
@@ -340,7 +381,9 @@ def _minimum_phase_from_magnitude(mag_rfft: np.ndarray, ir_len: int) -> np.ndarr
     return ir
 
 
-def _bell_db(freqs: np.ndarray, center_hz: float, gain_db: float, width_oct: float) -> np.ndarray:
+def _bell_db(
+    freqs: np.ndarray, center_hz: float, gain_db: float, width_oct: float
+) -> np.ndarray:
     """Smooth log-frequency Gaussian bell curve in dB."""
     ratio = np.maximum(freqs, 1.0) / max(center_hz, 1.0)
     oct_dist = np.log2(ratio)

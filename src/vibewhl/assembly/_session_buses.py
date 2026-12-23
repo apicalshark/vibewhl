@@ -95,7 +95,6 @@ class _SessionBusesMixin:
             self._prune_invalid_modulations()
         return bus
 
-
     def add_aux(
         self,
         name: str,
@@ -167,7 +166,6 @@ class _SessionBusesMixin:
             self._prune_invalid_modulations()
         return aux
 
-
     def replace_bus(
         self,
         name: str,
@@ -209,7 +207,6 @@ class _SessionBusesMixin:
             mute=mute,
             overwrite=True,
         )
-
 
     def remove_bus(self, name: str) -> Bus:
         """Remove a Bus/Aux and cascade cleanup across tracks, buses, sends, modulations, automation clips, and sidechains."""
@@ -255,9 +252,7 @@ class _SessionBusesMixin:
                 other.output_bus = None
             other.sends = _remove_send_target(other.sends, name)
         for vca in self.vca_groups.values():
-            vca.members = [
-                m for m in vca.members if m not in (name, f"bus:{name}")
-            ]
+            vca.members = [m for m in vca.members if m not in (name, f"bus:{name}")]
 
         if drop_auto_clips:
             for tname, clip_ids in drop_auto_clips.items():
@@ -284,12 +279,9 @@ class _SessionBusesMixin:
                 ]
         if name not in self.tracks:
             self.sidechains = [
-                sc
-                for sc in self.sidechains
-                if sc.target != name and sc.trigger != name
+                sc for sc in self.sidechains if sc.target != name and sc.trigger != name
             ]
         return removed
-
 
     def rename_bus(self, old_name: str, new_name: str) -> Bus:
         """Rename a Bus/Aux and cascade across track.bus, sends, output_bus, modulations, automation clips, and sidechains."""
@@ -425,7 +417,6 @@ class _SessionBusesMixin:
                     sc.trigger = new_name
         return bus
 
-
     def _validate_vca_member(self, member: str) -> str:
         raw = str(member).strip()
         if not raw:
@@ -441,11 +432,8 @@ class _SessionBusesMixin:
                 raise KeyError(f"Unknown bus '{bname}' for VCA group")
             return f"bus:{bname}"
         if raw not in self.tracks and raw not in self.buses:
-            raise KeyError(
-                f"Unknown track or bus '{raw}' for VCA group; add it first."
-            )
+            raise KeyError(f"Unknown track or bus '{raw}' for VCA group; add it first.")
         return raw
-
 
     def add_vca_group(
         self,
@@ -478,7 +466,6 @@ class _SessionBusesMixin:
         self.vca_groups[vca_name] = group
         return group
 
-
     def assign_vca(
         self,
         vca_name: str,
@@ -500,7 +487,6 @@ class _SessionBusesMixin:
                 group.members.append(validated)
         return group
 
-
     def _vca_groups_for(self, owner_kind: str, owner: str) -> list[VCAGroup]:
         """Return all VCA groups that include ``(owner_kind, owner)``."""
         if not self.vca_groups:
@@ -512,17 +498,14 @@ class _SessionBusesMixin:
                 out.append(vca)
         return out
 
-
     def _is_effectively_muted(self, owner_kind: str, owner: str) -> bool:
         obj = self.tracks[owner] if owner_kind == "track" else self.buses[owner]
         if obj.mute:
             return True
         return any(vca.mute for vca in self._vca_groups_for(owner_kind, owner))
 
-
     def _is_effectively_soloed(self, owner_kind: str, owner: str) -> bool:
         obj = self.tracks[owner] if owner_kind == "track" else self.buses[owner]
         if obj.solo:
             return True
         return any(vca.solo for vca in self._vca_groups_for(owner_kind, owner))
-

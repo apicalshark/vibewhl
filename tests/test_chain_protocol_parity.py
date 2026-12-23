@@ -36,12 +36,7 @@ REQUIRED_SHARED_METHODS: tuple[str, ...] = (
 
 
 def _build_fx_chain() -> FXChain:
-    return (
-        FXChain()
-        .highpass(80.0)
-        .gain(3.0)
-        .lowpass(12000.0)
-    )
+    return FXChain().highpass(80.0).gain(3.0).lowpass(12000.0)
 
 
 def _build_midi_chain() -> MidiFXChain:
@@ -54,18 +49,29 @@ def _build_midi_chain() -> MidiFXChain:
 
 
 @pytest.mark.parametrize("chain_cls", [FXChain, MidiFXChain])
-def test_chain_classes_implement_shared_protocol_and_methods(chain_cls: type[Any]) -> None:
+def test_chain_classes_implement_shared_protocol_and_methods(
+    chain_cls: type[Any],
+) -> None:
     assert issubclass(chain_cls, StageChainMixin)
     chain = chain_cls()
     assert isinstance(chain, StageChainProtocol)
     for method_name in REQUIRED_SHARED_METHODS:
-        assert hasattr(chain, method_name), f"{chain_cls.__name__} missing {method_name}"
+        assert hasattr(chain, method_name), (
+            f"{chain_cls.__name__} missing {method_name}"
+        )
         assert callable(getattr(chain, method_name))
 
     methods = chain_cls.stage_method_names()
     assert isinstance(methods, frozenset)
     assert len(methods) > 0
-    for non_stage in ("bypass", "bypass_stage", "reorder", "reorder_stage", "inspect", "clear_stages"):
+    for non_stage in (
+        "bypass",
+        "bypass_stage",
+        "reorder",
+        "reorder_stage",
+        "inspect",
+        "clear_stages",
+    ):
         assert non_stage not in methods
 
 
@@ -113,11 +119,19 @@ def test_shared_stage_crud_aliases_iteration_and_inspect(
     # reorder_stage, reorder, and move_stage
     names_before = [st.name for st in chain]
     assert chain.reorder_stage(0, 2) is chain
-    assert [st.name for st in chain] == [names_before[1], names_before[2], names_before[0]]
+    assert [st.name for st in chain] == [
+        names_before[1],
+        names_before[2],
+        names_before[0],
+    ]
     assert chain.reorder(2, 0) is chain
     assert [st.name for st in chain] == names_before
     assert chain.move_stage(1, 0) is chain
-    assert [st.name for st in chain] == [names_before[1], names_before[0], names_before[2]]
+    assert [st.name for st in chain] == [
+        names_before[1],
+        names_before[0],
+        names_before[2],
+    ]
 
     with pytest.raises(TypeError):
         chain.move_stage(0, True)  # type: ignore[arg-type]
@@ -162,7 +176,9 @@ def test_fxchain_and_midifxchain_replace_and_remove_semantics() -> None:
 
     midi_callable_rep = midi.replace_stage(2, _transpose_up, name="up2")
     assert isinstance(midi_callable_rep, MidiFXStage)
-    out = midi.process_notes([NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=80)])
+    out = midi.process_notes(
+        [NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=80)]
+    )
     assert [n.pitch for n in out] == [62, 66, 69]
 
     with pytest.raises(ValueError, match="single-stage MidiFXChain"):

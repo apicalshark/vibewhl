@@ -23,7 +23,9 @@ from vibewhl.theory.groove import GrooveTemplate
 from vibewhl.theory.tuning import TuningSystem
 
 
-def _dominant_freq_hz(buf: AudioBuffer, start_sec: float = 0.05, end_sec: float = 0.45) -> float:
+def _dominant_freq_hz(
+    buf: AudioBuffer, start_sec: float = 0.05, end_sec: float = 0.45
+) -> float:
     s0 = int(start_sec * SAMPLE_RATE)
     s1 = min(buf.num_samples, int(end_sec * SAMPLE_RATE))
     seg = buf.data[0, s0:s1].astype(np.float64)
@@ -405,9 +407,7 @@ def test_create_studio_session_forwards_meter_map_and_tuning() -> None:
     assert [
         {"bar": c["bar"], "numerator": c["numerator"], "denominator": c["denominator"]}
         for c in sess.inspect()["meter_map"]["changes"]
-    ] == [
-        {"bar": 0, "numerator": 7, "denominator": 8}
-    ]
+    ] == [{"bar": 0, "numerator": 7, "denominator": 8}]
 
 
 def test_session_tuning_system_alias_warnings_conflicts_and_property() -> None:
@@ -498,12 +498,20 @@ def test_session_tuning_and_tuning_system_render_and_preview_audio_parity(
 
 def test_session_validate_tuning() -> None:
     assert Session(bpm=120.0, bars=1.0).validate().ok is True
-    assert Session(
-        bpm=120.0, bars=1.0, tuning=TuningSystem.preset("24-TET")
-    ).validate().ok is True
-    assert Session(
-        bpm=120.0, bars=1.0, tuning=lambda midi: 440.0 * (2.0 ** ((midi - 69) / 12.0))
-    ).validate().ok is True
+    assert (
+        Session(bpm=120.0, bars=1.0, tuning=TuningSystem.preset("24-TET")).validate().ok
+        is True
+    )
+    assert (
+        Session(
+            bpm=120.0,
+            bars=1.0,
+            tuning=lambda midi: 440.0 * (2.0 ** ((midi - 69) / 12.0)),
+        )
+        .validate()
+        .ok
+        is True
+    )
 
     bad_str = Session(bpm=120.0, bars=1.0, tuning="19-EDO")  # type: ignore[arg-type]
     report_str = bad_str.validate()
@@ -524,4 +532,3 @@ def test_session_validate_tuning() -> None:
 
     bad_obj = Session(bpm=120.0, bars=1.0, tuning=_NonCallableNoteToHz())  # type: ignore[arg-type]
     assert bad_obj.validate().ok is False
-

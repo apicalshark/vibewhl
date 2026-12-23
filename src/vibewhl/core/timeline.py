@@ -131,6 +131,7 @@ class Timeline(BaseModel):
                 f"Timeline requires canonical sample_rate={SAMPLE_RATE}, got {v}."
             )
         return v
+
     tempo_points: list[tuple[float, float]] = Field(
         default_factory=list,
         description="Optional sorted (beat, bpm) breakpoints for tempo ramps",
@@ -405,4 +406,3 @@ class Timeline(BaseModel):
 
     def note_duration_samples(self, note: NoteEvent) -> int:
         return self.seconds_to_samples(self.note_duration_seconds(note))
-

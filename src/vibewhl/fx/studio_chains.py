@@ -43,10 +43,26 @@ __all__ = [
 
 
 def goal_knob(
-    name: Literal["warm", "brighter", "bass", "punch", "level", "dirty", "room", "echo", "de_harsh"],
-    amount: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="One-knob macro intensity")] = 0.5,
+    name: Literal[
+        "warm",
+        "brighter",
+        "bass",
+        "punch",
+        "level",
+        "dirty",
+        "room",
+        "echo",
+        "de_harsh",
+    ],
+    amount: Annotated[
+        float,
+        Param(min=0.0, max=1.0, unit="ratio", description="One-knob macro intensity"),
+    ] = 0.5,
     *,
-    bpm: Annotated[float, Param(min=1.0, unit="BPM", description="Tempo for tempo-synced echo macro")] = 120.0,
+    bpm: Annotated[
+        float,
+        Param(min=1.0, unit="BPM", description="Tempo for tempo-synced echo macro"),
+    ] = 120.0,
 ) -> FXChain:
     """Return an FXChain implementing one of the 9 LYNX-inspired one-knob mixing macros.
 
@@ -73,9 +89,13 @@ def goal_knob(
         chain.saturate(drive_db=drive_db, mix=0.25 + 0.55 * a)
         chain.lowpass(lp_hz).high_shelf(4500.0, -1.5 * a).gain(-0.8 * a)
     elif key == "brighter":
-        chain.high_shelf(8500.0, 3.2 * a).peak_eq(2800.0, -1.0 * a, q=2.0).gain(-1.3 * a)
+        chain.high_shelf(8500.0, 3.2 * a).peak_eq(2800.0, -1.0 * a, q=2.0).gain(
+            -1.3 * a
+        )
     elif key == "bass":
-        chain.low_shelf(90.0, 4.5 * a).peak_eq(300.0, -2.5 * a, q=1.2).mono_below(120.0).gain(-1.2 * a)
+        chain.low_shelf(90.0, 4.5 * a).peak_eq(300.0, -2.5 * a, q=1.2).mono_below(
+            120.0
+        ).gain(-1.2 * a)
     elif key == "punch":
         chain.transient_shaper(attack=0.75 * a, sustain=-0.15 * a, ceiling_db=-3.1)
     elif key == "level":
@@ -86,9 +106,9 @@ def goal_knob(
             release_ms=110.0,
         ).gain(min(2.7, 2.7 * a))
     elif key == "dirty":
-        chain.waveshaper(drive=0.3 + 0.9 * a, mode="asym", mix=min(0.8, 0.25 + 0.55 * a)).lowpass(
-            9500.0 - 2500.0 * a
-        )
+        chain.waveshaper(
+            drive=0.3 + 0.9 * a, mode="asym", mix=min(0.8, 0.25 + 0.55 * a)
+        ).lowpass(9500.0 - 2500.0 * a)
     elif key == "room":
         rt60 = 0.45 + 1.55 * a
         chain.convolution_reverb(
@@ -143,7 +163,9 @@ def _build_smash_room(_bpm: float) -> FXChain:
         .highpass(45.0)
         .compressor(threshold_db=-22.0, ratio=6.0, attack_ms=5.0, release_ms=90.0)
         .saturate(drive_db=6.0, mix=0.35)
-        .convolution_reverb(preset="tight_room", wet=0.22, dry=1.0, hp_hz=220.0, lp_hz=4800.0)
+        .convolution_reverb(
+            preset="tight_room", wet=0.22, dry=1.0, hp_hz=220.0, lp_hz=4800.0
+        )
     )
 
 
@@ -187,7 +209,9 @@ def _build_soft_felt(_bpm: float) -> FXChain:
         .peak_eq(2800.0, -3.0, q=1.8)
         .lowpass(5500.0)
         .saturate(drive_db=3.5, mix=0.22)
-        .convolution_reverb(preset="tight_room", wet=0.18, dry=1.0, hp_hz=220.0, lp_hz=4200.0)
+        .convolution_reverb(
+            preset="tight_room", wet=0.18, dry=1.0, hp_hz=220.0, lp_hz=4200.0
+        )
     )
 
 
@@ -245,7 +269,9 @@ def _build_canyon(bpm: float) -> FXChain:
         FXChain()
         .highpass(180.0)
         .lowpass(6200.0)
-        .convolution_reverb(preset="concert_hall", wet=0.42, dry=0.9, hp_hz=240.0, lp_hz=4800.0)
+        .convolution_reverb(
+            preset="concert_hall", wet=0.42, dry=0.9, hp_hz=240.0, lp_hz=4800.0
+        )
         .ducked_dark_echo(
             bpm=bpm, note="4n", feedback=0.42, mix=0.26, hp_hz=300.0, lp_hz=5000.0
         )
@@ -314,7 +340,14 @@ CHANNEL_CHAIN_PRESETS: dict[str, Callable[[float], FXChain]] = {
 def get_channel_chain(
     name: str,
     *,
-    bpm: Annotated[float, Param(min=1.0, unit="BPM", description="Tempo for tempo-synced stages in the preset")] = 120.0,
+    bpm: Annotated[
+        float,
+        Param(
+            min=1.0,
+            unit="BPM",
+            description="Tempo for tempo-synced stages in the preset",
+        ),
+    ] = 120.0,
 ) -> FXChain:
     """Build one of the built-in LYNX-inspired anti-harshness and restoration channel/bus FX chains."""
     key = name.strip().lower().replace(" ", "_")

@@ -22,11 +22,15 @@ def _sine_buffer(
 ) -> AudioBuffer:
     n = round(seconds * SAMPLE_RATE)
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
-    wave = (amplitude * np.sin(2.0 * np.pi * freq_hz * t + phase_rad)).astype(np.float32)
+    wave = (amplitude * np.sin(2.0 * np.pi * freq_hz * t + phase_rad)).astype(
+        np.float32
+    )
     return AudioBuffer(np.vstack([wave, wave]))
 
 
-def _measure_thd_and_sfdr_db(signal: np.ndarray, freq_hz: float, sr: int = SAMPLE_RATE) -> tuple[float, float]:
+def _measure_thd_and_sfdr_db(
+    signal: np.ndarray, freq_hz: float, sr: int = SAMPLE_RATE
+) -> tuple[float, float]:
     """Compute harmonic distortion (THD, harmonics 2..10) and SFDR in dB on a coherent sine."""
     n = len(signal)
     spec = np.abs(np.fft.rfft(signal.astype(np.float64)))
@@ -93,7 +97,9 @@ def test_save_wav_clip_guard_modes_on_hot_sine(tmp_path: Path, subtype: str) -> 
 
 
 @pytest.mark.parametrize("subtype", ["FLOAT", "DOUBLE"])
-def test_save_wav_float_subtypes_bypass_clip_guard(tmp_path: Path, subtype: str) -> None:
+def test_save_wav_float_subtypes_bypass_clip_guard(
+    tmp_path: Path, subtype: str
+) -> None:
     amp = float(10.0 ** (3.52 / 20.0))
     buf = _sine_buffer(seconds=0.25, freq_hz=440.0, amplitude=amp)
     out_path = tmp_path / f"hot_{subtype}.wav"
@@ -125,7 +131,9 @@ def test_save_wav_pcm16_tpdf_dither_improves_thd_and_sfdr(tmp_path: Path) -> Non
     dithered_path = tmp_path / "dithered.wav"
     buf.save_wav(dithered_path, subtype="PCM_16", dither_seed=42)
     dithered = AudioBuffer.load_wav(dithered_path)
-    thd_dithered, sfdr_dithered = _measure_thd_and_sfdr_db(dithered.data[0], freq_hz=1000.0)
+    thd_dithered, sfdr_dithered = _measure_thd_and_sfdr_db(
+        dithered.data[0], freq_hz=1000.0
+    )
     assert thd_dithered <= -30.0
     assert sfdr_dithered > 35.0
 
@@ -231,13 +239,17 @@ def test_save_m4a_true_peak_trim_and_bitrate_adaptive_cutoff(
         Path(cmd[-1]).write_bytes(b"fake-m4a")
         return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
-    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None)
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None
+    )
     monkeypatch.setattr(subprocess, "run", _fake_run)
 
     # 12 kHz tone at 48 kHz with pi/4 phase has true peak +3.01 dB above sample peak.
     # Taper edges so reflection padding sees zero discontinuity, yielding exact +0.79 dBTP.
     amp_hot_tp = float(10.0 ** (0.79 / 20.0))
-    tone_arr = _sine_buffer(seconds=0.25, freq_hz=12000.0, amplitude=amp_hot_tp, phase_rad=np.pi / 4.0).data.copy()
+    tone_arr = _sine_buffer(
+        seconds=0.25, freq_hz=12000.0, amplitude=amp_hot_tp, phase_rad=np.pi / 4.0
+    ).data.copy()
     fade = np.hanning(512).astype(np.float32)
     tone_arr[:, :256] *= fade[:256]
     tone_arr[:, -256:] *= fade[256:]
@@ -256,13 +268,17 @@ def test_save_m4a_true_peak_trim_and_bitrate_adaptive_cutoff(
 
     # Inter-sample peak > -2.8 dBTP even when sample peak < -2.8 dBFS
     amp_isp = float(10.0 ** (-2.9 / 20.0) / np.sin(np.pi / 4.0))
-    isp_tone = _sine_buffer(seconds=0.25, freq_hz=12000.0, amplitude=amp_isp, phase_rad=np.pi / 4.0)
+    isp_tone = _sine_buffer(
+        seconds=0.25, freq_hz=12000.0, amplitude=amp_isp, phase_rad=np.pi / 4.0
+    )
     assert isp_tone.peak_dbfs() < -2.8
     assert measure_true_peak_dbtp(isp_tone) > -2.8
     isp_tone.save_m4a(tmp_path / "isp.m4a", bitrate="256k", max_peak_dbfs=-2.8)
     cmd_256, pcm_256 = captured[-1]
     assert "-cutoff" not in cmd_256
-    isp_piped = AudioBuffer.from_frames_channels(np.frombuffer(pcm_256, dtype="<f4").reshape(-1, 2))
+    isp_piped = AudioBuffer.from_frames_channels(
+        np.frombuffer(pcm_256, dtype="<f4").reshape(-1, 2)
+    )
     assert measure_true_peak_dbtp(isp_piped) <= -2.8
 
     # Bitrates below 256k apply adaptive cutoff
@@ -326,7 +342,9 @@ def test_export_buffer_clip_guard_across_all_formats(
 
     if ext == ".m4a":
         monkeypatch.setattr(
-            shutil, "which", lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None
+            shutil,
+            "which",
+            lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None,
         )
         monkeypatch.setattr(subprocess, "run", _fake_run)
 
@@ -407,10 +425,14 @@ def test_export_buffer_resampling_reflect_padding_and_post_resample_clip_guard(
     assert measure_true_peak_dbtp(isp) == pytest.approx(2.23, abs=0.1)
 
     with pytest.warns(UserWarning, match=r"clipped samples"):
-        export_buffer(isp, tmp_path / "isp_warn.wav", sample_rate=44100, clip_guard="warn")
+        export_buffer(
+            isp, tmp_path / "isp_warn.wav", sample_rate=44100, clip_guard="warn"
+        )
 
     with pytest.raises(ValueError, match=r"clipped samples"):
-        export_buffer(isp, tmp_path / "isp_raise.wav", sample_rate=44100, clip_guard="raise")
+        export_buffer(
+            isp, tmp_path / "isp_raise.wav", sample_rate=44100, clip_guard="raise"
+        )
     assert not (tmp_path / "isp_raise.wav").exists()
 
     limited_path = tmp_path / "isp_limit.wav"
@@ -495,7 +517,11 @@ def test_session_render_multi_export_preserves_fidelity_and_metadata(
     # Verify mix matches direct save_wav with noise_shaped dither and clip_guard="limit"
     ref_mix = tmp_path / "ref_mix.wav"
     bundle.mix.save_wav(
-        ref_mix, subtype="PCM_16", clip_guard="limit", dither="noise_shaped", dither_seed=42
+        ref_mix,
+        subtype="PCM_16",
+        clip_guard="limit",
+        dither="noise_shaped",
+        dither_seed=42,
     )
     ref_data, _ = sf.read(str(ref_mix), dtype="float64")
     assert np.array_equal(mix_data, ref_data)
@@ -543,12 +569,16 @@ def test_session_render_multi_export_preserves_fidelity_and_metadata(
     assert m4a_bundle.mix_m4a_path is not None and m4a_bundle.mix_m4a_path.exists()
     cmd, pcm = captured_cmds[-1]
     assert cmd[cmd.index("-c:a") + 1] == "aac_at"
-    piped = AudioBuffer.from_frames_channels(np.frombuffer(pcm, dtype="<f4").reshape(-1, 2))
+    piped = AudioBuffer.from_frames_channels(
+        np.frombuffer(pcm, dtype="<f4").reshape(-1, 2)
+    )
     assert measure_true_peak_dbtp(piped) <= -1.0 + 1e-3
 
     assert m4a_bundle.report is not None and m4a_bundle.report_path is not None
     report_json = json.loads(m4a_bundle.report_path.read_text(encoding="utf-8"))
-    assert report_json["m4a_trim_db"] == pytest.approx(m4a_bundle.report.m4a_trim_db, abs=1e-6)
+    assert report_json["m4a_trim_db"] == pytest.approx(
+        m4a_bundle.report.m4a_trim_db, abs=1e-6
+    )
     assert report_json["m4a_trim_db"] < -3.0
 
 
@@ -595,4 +625,3 @@ def test_compute_m4a_peak_trim_db_matches_encode_m4a_frames_true_peak(
         20.0 * np.log10(float(np.max(np.abs(piped))) / float(np.max(np.abs(isp.data))))
     )
     assert reported_trim == pytest.approx(actual_trim_db, abs=0.01)
-

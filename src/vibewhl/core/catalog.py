@@ -119,12 +119,19 @@ def _resolve_hints(fn: Any, sig: inspect.Signature) -> dict[str, Any]:
             for name, p in sig.parameters.items()
             if p.annotation is not inspect.Parameter.empty
         }
-    localns: dict[str, Any] = {"Annotated": Annotated, "Literal": Literal, "Param": Param, "Any": Any}
+    localns: dict[str, Any] = {
+        "Annotated": Annotated,
+        "Literal": Literal,
+        "Param": Param,
+        "Any": Any,
+    }
     for name, raw in raw_anns.items():
         if not isinstance(raw, str):
             hints[name] = raw
             continue
-        with contextlib.suppress(NameError, TypeError, AttributeError, SyntaxError, ValueError):
+        with contextlib.suppress(
+            NameError, TypeError, AttributeError, SyntaxError, ValueError
+        ):
             hints[name] = eval(raw, globs, localns)
     return hints
 
@@ -147,7 +154,10 @@ def param_meta(
     for name, param in sig.parameters.items():
         if name in ("self", "cls"):
             continue
-        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+        if param.kind in (
+            inspect.Parameter.VAR_POSITIONAL,
+            inspect.Parameter.VAR_KEYWORD,
+        ):
             continue
         hint = hints.get(name)
         param_spec: Param | None = None
@@ -164,7 +174,11 @@ def param_meta(
             ann = _format_type(hint)
             choices = _extract_literal_choices(hint)
         else:
-            ann = "" if param.annotation is inspect.Parameter.empty else str(param.annotation)
+            ann = (
+                ""
+                if param.annotation is inspect.Parameter.empty
+                else str(param.annotation)
+            )
             choices = None
             m = _LITERAL_RE.search(ann)
             if m:
@@ -177,22 +191,32 @@ def param_meta(
             default = None
         elif isinstance(default, Enum):
             default = default.value
-        elif callable(default) and not isinstance(default, (str, int, float, bool, type(None))):
+        elif callable(default) and not isinstance(
+            default, (str, int, float, bool, type(None))
+        ):
             default = f"<{getattr(default, '__name__', type(default).__name__)}>"
         elif isinstance(default, tuple):
             default = list(default)
 
-        param_range: list[float | None] | None = param_spec.range if param_spec is not None else None
+        param_range: list[float | None] | None = (
+            param_spec.range if param_spec is not None else None
+        )
         unit: str | None = param_spec.unit if param_spec is not None else None
         step: float | None = param_spec.step if param_spec is not None else None
-        description: str | None = param_spec.description if param_spec is not None else None
+        description: str | None = (
+            param_spec.description if param_spec is not None else None
+        )
 
         if name in spec_map:
             pspec = spec_map[name]
             spec_range = pspec.range if hasattr(pspec, "range") else pspec.get("range")
             spec_unit = pspec.unit if hasattr(pspec, "unit") else pspec.get("unit")
             spec_step = pspec.step if hasattr(pspec, "step") else pspec.get("step")
-            spec_desc = pspec.description if hasattr(pspec, "description") else pspec.get("description")
+            spec_desc = (
+                pspec.description
+                if hasattr(pspec, "description")
+                else pspec.get("description")
+            )
             if param_range is None and spec_range is not None:
                 param_range = list(spec_range)
             if unit is None and spec_unit is not None:
@@ -239,7 +263,6 @@ def _derive_capabilities(render_fn: Any | None) -> dict[str, bool]:
         "param_automation": "param_automation" in params,
         "timeline": "timeline" in params,
     }
-
 
 
 _COMPAT_ASSEMBLY_EXPORTS: frozenset[str] = frozenset(

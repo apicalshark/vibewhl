@@ -69,7 +69,9 @@ def _validate_branch_entry(branch: Any, stage_type: str) -> FXChain | None:
     )
 
 
-def _rebuild_branch_entry(branch: Any, preset_name: str, stage_type: str) -> FXChain | None:
+def _rebuild_branch_entry(
+    branch: Any, preset_name: str, stage_type: str
+) -> FXChain | None:
     """Recursively rebuild a serialized branch entry into an `FXChain | None`."""
     if branch is None:
         return None
@@ -84,7 +86,6 @@ def _rebuild_branch_entry(branch: Any, preset_name: str, stage_type: str) -> FXC
     raise ValueError(
         f"Unsupported {stage_type} branch entry in preset '{preset_name}': {type(branch).__name__}"
     )
-
 
 
 _STAGE_WRAPPER_PARAMS: frozenset[str] = frozenset({"enabled", "stage_mix", "mix"})
@@ -131,7 +132,9 @@ def _validate_stage_params(
         )
 
     sig = inspect.signature(method)
-    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    has_var_kw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
     if not has_var_kw:
         accepted = set(sig.parameters) | _STAGE_WRAPPER_PARAMS
         unknown = sorted(set(validated) - accepted)
@@ -154,7 +157,9 @@ def _serialize_stage_value(value: Any, stage_name: str, key: str) -> Any:
     if isinstance(value, (list, tuple)):
         return [_serialize_stage_value(v, stage_name, key) for v in value]
     if isinstance(value, dict):
-        return {str(k): _serialize_stage_value(v, stage_name, key) for k, v in value.items()}
+        return {
+            str(k): _serialize_stage_value(v, stage_name, key) for k, v in value.items()
+        }
     if hasattr(value, "item") and callable(value.item):
         return value.item()
     raise ValueError(
@@ -210,7 +215,10 @@ def _build_chain_from_specs(specs: list[FXStageSpec], preset_name: str) -> FXCha
             not isinstance(stage_type, str)
             or stage_type.startswith("_")
             or stage_type not in FX_STAGE_REGISTRY
-            or (stage_type not in ALLOWED_PRESET_STAGES and stage_type not in FX_STAGE_REGISTRY)
+            or (
+                stage_type not in ALLOWED_PRESET_STAGES
+                and stage_type not in FX_STAGE_REGISTRY
+            )
         ):
             valid = ", ".join(sorted(FX_STAGE_REGISTRY))
             raise ValueError(
@@ -263,7 +271,9 @@ def _build_chain_from_specs(specs: list[FXStageSpec], preset_name: str) -> FXCha
             )
             params.update(rebuilt_branch_values)
         else:
-            params = _validate_stage_params(stage_type, method, stage.params, preset_name)
+            params = _validate_stage_params(
+                stage_type, method, stage.params, preset_name
+            )
         before = len(chain.stages)
         try:
             method(**params)
@@ -280,13 +290,9 @@ def _build_chain_from_specs(specs: list[FXStageSpec], preset_name: str) -> FXCha
     return chain
 
 
-
-
 def build_fx_chain_from_preset(preset: Preset) -> FXChain:
     """Instantiate an `FXChain` from a preset's `effects` list, preserving enabled and mix."""
     return _build_chain_from_specs(preset.effects, preset.name)
-
-
 
 
 fx_chain_to_specs = _fx_chain_to_specs

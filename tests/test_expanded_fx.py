@@ -12,7 +12,9 @@ from vibewhl.fx.effects import note_value_to_seconds
 def _test_tone(seconds: float = 0.5, freq_hz: float = 220.0) -> AudioBuffer:
     n = round(seconds * SAMPLE_RATE)
     t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
-    sig = 0.35 * np.sin(2.0 * np.pi * freq_hz * t) + 0.15 * np.sin(2.0 * np.pi * (freq_hz * 3.0) * t)
+    sig = 0.35 * np.sin(2.0 * np.pi * freq_hz * t) + 0.15 * np.sin(
+        2.0 * np.pi * (freq_hz * 3.0) * t
+    )
     return AudioBuffer(np.vstack([sig, sig * 0.9]).astype(np.float32))
 
 
@@ -43,7 +45,9 @@ def test_all_expanded_fx_stages_process_cleanly() -> None:
         FXChain().dispersion(freq_hz=700.0, stages=8),
         FXChain().frequency_shifter(shift_hz=12.0, mix=0.5),
         FXChain().stereo_matrix(ll=0.0, lr=1.0, rl=1.0, rr=0.0),
-        FXChain().multitap_echo(taps_ms=(80.0, 160.0, 240.0), gains=(0.5, 0.35, 0.2), mix=0.4),
+        FXChain().multitap_echo(
+            taps_ms=(80.0, 160.0, 240.0), gains=(0.5, 0.35, 0.2), mix=0.4
+        ),
     ]
     for chain in chains:
         out = chain(src)

@@ -100,11 +100,15 @@ def humanize_notes(
         DeprecationWarning,
         stacklevel=2,
     )
-    return Pattern(notes=list(notes)).humanize(
-        timing_beats=timing_beats,
-        velocity_range=velocity_range,
-        seed=seed,
-    ).notes
+    return (
+        Pattern(notes=list(notes))
+        .humanize(
+            timing_beats=timing_beats,
+            velocity_range=velocity_range,
+            seed=seed,
+        )
+        .notes
+    )
 
 
 def __getattr__(name: str) -> Any:

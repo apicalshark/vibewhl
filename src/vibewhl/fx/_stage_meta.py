@@ -104,7 +104,9 @@ class ParallelFX:
                 )
             )
         for idx, branch in enumerate(self.chains):
-            issues.extend(_racks._validate_branch_issues(branch, f"{location}.chains[{idx}]"))
+            issues.extend(
+                _racks._validate_branch_issues(branch, f"{location}.chains[{idx}]")
+            )
         return issues
 
     def process(
@@ -119,18 +121,24 @@ class ParallelFX:
             return AudioBuffer(buf.data.copy())
         n = buf.num_samples
         out = np.zeros((2, n), dtype=np.float64)
-        for idx, (branch, weight) in enumerate(zip(self.chains, self.weights, strict=True)):
+        for idx, (branch, weight) in enumerate(
+            zip(self.chains, self.weights, strict=True)
+        ):
             if branch is None:
                 branch_out = buf.data
             elif hasattr(branch, "process") and callable(branch.process):
-                branch_out = branch.process(AudioBuffer(buf.data.copy())).pad_or_trim(n).data
+                branch_out = (
+                    branch.process(AudioBuffer(buf.data.copy())).pad_or_trim(n).data
+                )
             elif callable(branch):
                 branch_out = branch(AudioBuffer(buf.data.copy()))
                 if not isinstance(branch_out, AudioBuffer):
                     branch_out = AudioBuffer.from_array(np.asarray(branch_out))
                 branch_out = branch_out.pad_or_trim(n).data
             else:
-                raise TypeError(f"ParallelFX branch {type(branch).__name__} is not processible")
+                raise TypeError(
+                    f"ParallelFX branch {type(branch).__name__} is not processible"
+                )
             if weight_curves is not None and idx in weight_curves:
                 w_arr = np.asarray(weight_curves[idx], dtype=np.float64).reshape(-1)
                 if w_arr.size == 0:
@@ -159,7 +167,9 @@ class ParallelFX:
                     "weight": float(w),
                     **_racks._serialize_fx_branch(branch),
                 }
-                for idx, (branch, w) in enumerate(zip(self.chains, self.weights, strict=True))
+                for idx, (branch, w) in enumerate(
+                    zip(self.chains, self.weights, strict=True)
+                )
             ],
         }
 
@@ -167,11 +177,9 @@ class ParallelFX:
         return self.process(buf)
 
 
-
 _PLUGIN_ATTR_MAP: dict[str, str] = {
     "cutoff_hz": "cutoff_frequency_hz",
 }
-
 
 
 _OPTIONAL_PARAM_DEFAULTS: dict[tuple[str, str], float] = {
@@ -186,7 +194,6 @@ _OPTIONAL_PARAM_DEFAULTS: dict[tuple[str, str], float] = {
     ("lomm", "depth"): 0.5,
     ("dispersion", "amount"): 0.7,
 }
-
 
 
 _PARAM_ALIASES: dict[str, dict[str, str]] = {
@@ -314,19 +321,64 @@ _PARAM_ALIASES: dict[str, dict[str, str]] = {
         "threshold": "threshold_db",
         "ratio": "ratio",
     },
-    "optical_leveler": {"threshold": "threshold_db", "attack": "attack_ms", "release": "release_ms"},
+    "optical_leveler": {
+        "threshold": "threshold_db",
+        "attack": "attack_ms",
+        "release": "release_ms",
+    },
     "multiband_saturator": {"drive": "drive_db", "mode": "style"},
-    "eq_highpass": {"cutoff": "cutoff_frequency_hz", "cutoff_hz": "cutoff_frequency_hz", "freq": "cutoff_frequency_hz"},
-    "eq_low_shelf": {"cutoff": "cutoff_frequency_hz", "cutoff_hz": "cutoff_frequency_hz", "freq": "cutoff_frequency_hz", "gain": "gain_db"},
-    "eq_mud_peak": {"cutoff": "cutoff_frequency_hz", "cutoff_hz": "cutoff_frequency_hz", "freq": "cutoff_frequency_hz", "gain": "gain_db"},
-    "eq_mid_peak": {"cutoff": "cutoff_frequency_hz", "cutoff_hz": "cutoff_frequency_hz", "freq": "cutoff_frequency_hz", "gain": "gain_db"},
-    "eq_deharsh_peak": {"cutoff": "cutoff_frequency_hz", "cutoff_hz": "cutoff_frequency_hz", "freq": "cutoff_frequency_hz", "gain": "gain_db"},
-    "eq_presence_peak": {"cutoff": "cutoff_frequency_hz", "cutoff_hz": "cutoff_frequency_hz", "freq": "cutoff_frequency_hz", "gain": "gain_db"},
-    "eq_air_shelf": {"cutoff": "cutoff_frequency_hz", "cutoff_hz": "cutoff_frequency_hz", "freq": "cutoff_frequency_hz", "gain": "gain_db"},
-    "glue_compressor": {"threshold": "threshold_db", "attack": "attack_ms", "release": "release_ms"},
-    "ultrasonic_lowpass": {"cutoff": "cutoff_hz", "freq": "cutoff_hz", "frequency": "cutoff_hz"},
+    "eq_highpass": {
+        "cutoff": "cutoff_frequency_hz",
+        "cutoff_hz": "cutoff_frequency_hz",
+        "freq": "cutoff_frequency_hz",
+    },
+    "eq_low_shelf": {
+        "cutoff": "cutoff_frequency_hz",
+        "cutoff_hz": "cutoff_frequency_hz",
+        "freq": "cutoff_frequency_hz",
+        "gain": "gain_db",
+    },
+    "eq_mud_peak": {
+        "cutoff": "cutoff_frequency_hz",
+        "cutoff_hz": "cutoff_frequency_hz",
+        "freq": "cutoff_frequency_hz",
+        "gain": "gain_db",
+    },
+    "eq_mid_peak": {
+        "cutoff": "cutoff_frequency_hz",
+        "cutoff_hz": "cutoff_frequency_hz",
+        "freq": "cutoff_frequency_hz",
+        "gain": "gain_db",
+    },
+    "eq_deharsh_peak": {
+        "cutoff": "cutoff_frequency_hz",
+        "cutoff_hz": "cutoff_frequency_hz",
+        "freq": "cutoff_frequency_hz",
+        "gain": "gain_db",
+    },
+    "eq_presence_peak": {
+        "cutoff": "cutoff_frequency_hz",
+        "cutoff_hz": "cutoff_frequency_hz",
+        "freq": "cutoff_frequency_hz",
+        "gain": "gain_db",
+    },
+    "eq_air_shelf": {
+        "cutoff": "cutoff_frequency_hz",
+        "cutoff_hz": "cutoff_frequency_hz",
+        "freq": "cutoff_frequency_hz",
+        "gain": "gain_db",
+    },
+    "glue_compressor": {
+        "threshold": "threshold_db",
+        "attack": "attack_ms",
+        "release": "release_ms",
+    },
+    "ultrasonic_lowpass": {
+        "cutoff": "cutoff_hz",
+        "freq": "cutoff_hz",
+        "frequency": "cutoff_hz",
+    },
     "soft_clipper": {"ceiling": "ceiling_db", "drive": "drive_db"},
     "stereo_width": {"stereo_width": "width"},
     "tape_warmth": {"tape_warmth": "warmth", "drive": "warmth"},
 }
-

@@ -46,7 +46,9 @@ _UNSET: Any = object()
 ClipGuard = Literal["warn", "limit", "raise", "none"]
 FadeCurve = Literal["cosine", "linear", "equal_power", "exp"]
 _VALID_CLIP_GUARDS: frozenset[str] = frozenset({"warn", "limit", "raise", "none"})
-_VALID_FADE_CURVES: frozenset[str] = frozenset({"cosine", "linear", "equal_power", "exp"})
+_VALID_FADE_CURVES: frozenset[str] = frozenset(
+    {"cosine", "linear", "equal_power", "exp"}
+)
 _FLOAT_WAV_SUBTYPES: frozenset[str] = frozenset({"FLOAT", "DOUBLE"})
 _EXP_FADE_K: float = 4.0
 
@@ -58,7 +60,9 @@ def _validate_fade_curve(curve: str) -> FadeCurve:
     return curve  # type: ignore[return-value]
 
 
-def _validate_finite_float(name: str, value: float, *, min_value: float | None = None) -> float:
+def _validate_finite_float(
+    name: str, value: float, *, min_value: float | None = None
+) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float, np.floating)):
         raise TypeError(f"{name} must be a finite number, got {value!r}")
     v = float(value)
@@ -111,7 +115,9 @@ def _crossfade_ramps(
     return fade_out.astype(np.float32), fade_in.astype(np.float32)
 
 
-def _validate_wav_export_options(clip_guard: str, dither: DitherMode | bool | str) -> None:
+def _validate_wav_export_options(
+    clip_guard: str, dither: DitherMode | bool | str
+) -> None:
     if not isinstance(clip_guard, str) or clip_guard not in _VALID_CLIP_GUARDS:
         valid = ", ".join(sorted(_VALID_CLIP_GUARDS))
         raise ValueError(f"Invalid clip_guard {clip_guard!r}; expected one of: {valid}")
@@ -228,7 +234,6 @@ def prepare_export_frames(
             )
 
     return frames
-
 
 
 class AudioBuffer:
@@ -367,7 +372,9 @@ class AudioBuffer:
         return cls(np.ascontiguousarray(frames_ch.T, dtype=np.float32))
 
     @classmethod
-    def from_frames_channels(cls, data: np.ndarray, sample_rate: int = SAMPLE_RATE) -> AudioBuffer:
+    def from_frames_channels(
+        cls, data: np.ndarray, sample_rate: int = SAMPLE_RATE
+    ) -> AudioBuffer:
         """Construct from a channel-last (N, C) array."""
         return cls.from_array(data, sample_rate=sample_rate, channels_last=True)
 
@@ -391,7 +398,9 @@ class AudioBuffer:
             if p.suffix.lower() in {".m4a", ".aac", ".mp4"}:
                 from vibewhl.core._hooks import load_attr
 
-                audio_stream_reader = load_attr("vibewhl.core.stream", "AudioStreamReader")
+                audio_stream_reader = load_attr(
+                    "vibewhl.core.stream", "AudioStreamReader"
+                )
                 with audio_stream_reader(p, target_sample_rate=SAMPLE_RATE) as reader:
                     return reader.read_all()
             try:
@@ -402,10 +411,14 @@ class AudioBuffer:
                     raise
                 from vibewhl.core._hooks import load_attr
 
-                audio_stream_reader = load_attr("vibewhl.core.stream", "AudioStreamReader")
+                audio_stream_reader = load_attr(
+                    "vibewhl.core.stream", "AudioStreamReader"
+                )
                 is_m4a_or_aac = load_attr("vibewhl.core.stream", "_is_m4a_or_aac_file")
                 try:
-                    with audio_stream_reader(p, target_sample_rate=SAMPLE_RATE) as reader:
+                    with audio_stream_reader(
+                        p, target_sample_rate=SAMPLE_RATE
+                    ) as reader:
                         return reader.read_all()
                 except ValueError:
                     if not is_m4a_or_aac(p):
@@ -729,17 +742,23 @@ class AudioBuffer:
         if isinstance(self, (list, tuple)):
             for buf in self:
                 if not isinstance(buf, AudioBuffer):
-                    raise TypeError(f"layer() expected AudioBuffer, got {type(buf).__name__}")
+                    raise TypeError(
+                        f"layer() expected AudioBuffer, got {type(buf).__name__}"
+                    )
                 buffers.append(buf)
         elif isinstance(self, AudioBuffer):
             buffers.append(self)
         else:
-            raise TypeError(f"layer() expected AudioBuffer(s), got {type(self).__name__}")
+            raise TypeError(
+                f"layer() expected AudioBuffer(s), got {type(self).__name__}"
+            )
         for buf in (other, *others):
             if buf is None:
                 continue
             if not isinstance(buf, AudioBuffer):
-                raise TypeError(f"layer() expected AudioBuffer, got {type(buf).__name__}")
+                raise TypeError(
+                    f"layer() expected AudioBuffer, got {type(buf).__name__}"
+                )
             buffers.append(buf)
         if not buffers:
             raise ValueError("layer() requires at least one AudioBuffer")
@@ -748,7 +767,9 @@ class AudioBuffer:
         if (weights is not None or gains_db is not None) and (
             abs(weight - 1.0) > 1e-12 or gain is not None or abs(gain_db) > 1e-12
         ):
-            raise ValueError("layer(): weight/gain/gain_db cannot be combined with weights or gains_db")
+            raise ValueError(
+                "layer(): weight/gain/gain_db cannot be combined with weights or gains_db"
+            )
         n = len(buffers)
         if weights is not None:
             if len(weights) != n:
@@ -759,7 +780,11 @@ class AudioBuffer:
                 raise ValueError(f"layer(): {len(gains_db)} gains_db for {n} buffers")
             scales = [float(10.0 ** (float(g) / 20.0)) for g in gains_db]
         else:
-            other_scale = float(gain) if gain is not None else float(weight) * float(10.0 ** (gain_db / 20.0))
+            other_scale = (
+                float(gain)
+                if gain is not None
+                else float(weight) * float(10.0 ** (gain_db / 20.0))
+            )
             scales = [1.0] + [other_scale] * (n - 1)
         total = max(b.num_samples for b in buffers)
         out = np.zeros((CHANNELS, total), dtype=np.float32)
@@ -768,7 +793,9 @@ class AudioBuffer:
                 out[:, : buf.num_samples] += buf.data * np.float32(scale)
         return AudioBuffer(out)
 
-    def mix(self, other: AudioBuffer, offset_samples: int = 0, gain_db: float = 0.0) -> AudioBuffer:
+    def mix(
+        self, other: AudioBuffer, offset_samples: int = 0, gain_db: float = 0.0
+    ) -> AudioBuffer:
         """Sum `other` into a copy of this buffer starting at `offset_samples`."""
         if offset_samples < 0:
             raise ValueError(f"offset_samples must be >= 0, got {offset_samples}")
@@ -788,9 +815,7 @@ class AudioBuffer:
         if end_sec is not None:
             end = _validate_finite_float("end_sec", end_sec, min_value=0.0)
             if end < start:
-                raise ValueError(
-                    f"end_sec ({end}) must be >= start_sec ({start})"
-                )
+                raise ValueError(f"end_sec ({end}) must be >= start_sec ({start})")
             s1 = min(self.num_samples, round(end * self.sample_rate))
         else:
             s1 = self.num_samples
@@ -798,9 +823,7 @@ class AudioBuffer:
         s1 = max(s0, s1)
         return AudioBuffer._from_trusted(self._data[:, s0:s1].copy())
 
-    def fade_in(
-        self, duration_ms: float, curve: FadeCurve = "cosine"
-    ) -> AudioBuffer:
+    def fade_in(self, duration_ms: float, curve: FadeCurve = "cosine") -> AudioBuffer:
         """Return a new AudioBuffer with a fade-in of ``duration_ms`` using ``curve``."""
         dur = _validate_finite_float("duration_ms", duration_ms, min_value=0.0)
         _validate_fade_curve(curve)
@@ -811,9 +834,7 @@ class AudioBuffer:
             out[:, :n] *= ramp[np.newaxis, :]
         return AudioBuffer._from_trusted(out)
 
-    def fade_out(
-        self, duration_ms: float, curve: FadeCurve = "cosine"
-    ) -> AudioBuffer:
+    def fade_out(self, duration_ms: float, curve: FadeCurve = "cosine") -> AudioBuffer:
         """Return a new AudioBuffer with a fade-out of ``duration_ms`` using ``curve``."""
         dur = _validate_finite_float("duration_ms", duration_ms, min_value=0.0)
         _validate_fade_curve(curve)

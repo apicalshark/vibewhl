@@ -144,9 +144,16 @@ class _SessionPreviewMixin:
             t = self.tracks[tname]
             frozen_hit = False
             frozen_with_fx = False
-            if t.is_frozen and t.frozen_audio is not None and t.freeze_state is not None:
+            if (
+                t.is_frozen
+                and t.frozen_audio is not None
+                and t.freeze_state is not None
+            ):
                 cur_fp = track_freeze_fingerprint(self, t, t.freeze_state.mode)
-                if t.freeze_state.fingerprint is None or cur_fp == t.freeze_state.fingerprint:
+                if (
+                    t.freeze_state.fingerprint is None
+                    or cur_fp == t.freeze_state.fingerprint
+                ):
                     frozen_hit = True
                     frozen_with_fx = t.freeze_state.mode == "pre_fader"
                 else:
@@ -253,7 +260,9 @@ class _SessionPreviewMixin:
                 mute=False,
                 solo=False if clear_solo else t.solo,
                 modulations=t_mods,
-                instrument=None if (frozen_hit or sliced_freeze_state is not None) else t.instrument,
+                instrument=None
+                if (frozen_hit or sliced_freeze_state is not None)
+                else t.instrument,
                 clips=win_clips,
                 follow_chords=False,
             )
@@ -442,7 +451,6 @@ class _SessionPreviewMixin:
 
         return win_session
 
-
     @staticmethod
     def _resolve_master_options(
         master_look: str | MasterLook | FXChain | None,
@@ -459,7 +467,6 @@ class _SessionPreviewMixin:
             return None, master_look
         return resolve_master_look(master_look), master_chain
 
-
     @staticmethod
     def _slice_preview_curve(
         curve: np.ndarray | None, start: int, length: int
@@ -473,7 +480,6 @@ class _SessionPreviewMixin:
         if arr.size < end:
             arr = np.pad(arr, (0, end - arr.size), mode="edge")
         return arr[start:end].copy()
-
 
     def render_preview(
         self,
@@ -678,4 +684,3 @@ class _SessionPreviewMixin:
             tracks=ordered_tracks,
             mastered=bool(master),
         )
-

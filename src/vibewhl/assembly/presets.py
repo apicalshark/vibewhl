@@ -179,7 +179,12 @@ def _validate_preset_source(
     """
     is_bundled = _is_known_bundled_source(source, kind=kind)
     if is_bundled:
-        if allow_external_paths and kind in ("sampler", "beat_slicer", "drum_kit", "wavetable"):
+        if allow_external_paths and kind in (
+            "sampler",
+            "beat_slicer",
+            "drum_kit",
+            "wavetable",
+        ):
             return source, False
         return source, True
 
@@ -213,7 +218,15 @@ def _validate_preset_paths(
 ) -> None:
     """Validate every source/path field on a file-backed instrument ``Preset`` before any I/O."""
     kind = preset.kind
-    if kind not in ("drum_kit", "sampler", "beat_slicer", "wavetable", "sfz", "sfz_instrument", "soundfont"):
+    if kind not in (
+        "drum_kit",
+        "sampler",
+        "beat_slicer",
+        "wavetable",
+        "sfz",
+        "sfz_instrument",
+        "soundfont",
+    ):
         return
 
     if kind != "drum_kit" and preset.instrument:
@@ -279,8 +292,6 @@ def _validate_preset_paths(
                         )
 
 
-
-
 def _preset_path(preset: Preset) -> str | None:
     if preset.instrument:
         return preset.instrument
@@ -306,7 +317,9 @@ PlayableInstrument = (
     | DrawbarOrgan
 )
 
-_InstrumentPresetBuilder = Callable[[Preset, bool, bool, str | Path | None], PlayableInstrument]
+_InstrumentPresetBuilder = Callable[
+    [Preset, bool, bool, str | Path | None], PlayableInstrument
+]
 
 
 def _wrap_simple_builder(
@@ -381,5 +394,3 @@ def build_instrument_from_preset(
         f"Preset kind '{preset.kind}' does not define an instrument; "
         "use pattern_from_preset() for kind='pattern' or build_midi_fx_chain_from_preset() for kind='midi_fx_chain'."
     )
-
-

@@ -33,7 +33,9 @@ def test_catalogs_are_json_serializable_deterministic_and_zero_faust_compile(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def _forbid_render_engine(*args, **kwargs):
-        raise AssertionError("Catalog generation must not invoke dawdreamer.RenderEngine")
+        raise AssertionError(
+            "Catalog generation must not invoke dawdreamer.RenderEngine"
+        )
 
     monkeypatch.setattr(daw, "RenderEngine", _forbid_render_engine)
 
@@ -157,7 +159,9 @@ def test_effect_catalog_descriptions_ranges_no_duplication_and_subsystems() -> N
     # Zero empty descriptions and zero duplicated render_parameters across the catalog.
     for name, entry in ec.items():
         assert entry["description"].strip(), f"{name} has empty description"
-        assert entry["render_parameters"] == [], f"{name} should not duplicate parameters into render_parameters"
+        assert entry["render_parameters"] == [], (
+            f"{name} should not duplicate parameters into render_parameters"
+        )
 
     # Omitted public subsystems registered
     for name in (
@@ -216,7 +220,9 @@ def test_static_faust_parser_parity_with_dawdreamer_all_presets() -> None:
         assert set(static) == set(compiled), f"Synth preset '{preset}' keys mismatch"
         for param_name, spec in static.items():
             for field in ("default", "min", "max", "step"):
-                assert spec[field] == pytest.approx(compiled[param_name][field], rel=1e-5, abs=1e-5)
+                assert spec[field] == pytest.approx(
+                    compiled[param_name][field], rel=1e-5, abs=1e-5
+                )
 
     for preset in sorted(SFX_PRESETS):
         compiled = SFX.parameter_specs(preset)
@@ -224,7 +230,9 @@ def test_static_faust_parser_parity_with_dawdreamer_all_presets() -> None:
         assert set(static) == set(compiled), f"SFX preset '{preset}' keys mismatch"
         for param_name, spec in static.items():
             for field in ("default", "min", "max", "step"):
-                assert spec[field] == pytest.approx(compiled[param_name][field], rel=1e-5, abs=1e-5)
+                assert spec[field] == pytest.approx(
+                    compiled[param_name][field], rel=1e-5, abs=1e-5
+                )
 
 
 def test_synth_and_sfx_parameter_specs_custom_dsp_and_backward_compat() -> None:
@@ -411,7 +419,9 @@ def test_effect_catalog_racks_mastering_helpers_and_param_bounds() -> None:
     master_filtered = effect_catalog("master")
     for helper in mastering_helpers:
         assert helper in ec, f"{helper} missing from effect_catalog()"
-        assert helper in master_filtered, f"{helper} missing from effect_catalog('master')"
+        assert helper in master_filtered, (
+            f"{helper} missing from effect_catalog('master')"
+        )
         assert ec[helper]["kind"] == "standalone"
         assert ec[helper]["category"] == "mastering"
         assert ec[helper]["description"].strip()
@@ -443,15 +453,35 @@ def test_export_catalog_formats_dither_metadata_and_functions() -> None:
     assert set(formats_meta) == set(all_formats)
     assert formats_meta["wav"]["lossless"] is True
     assert formats_meta["wav"]["lossy"] is False
-    assert formats_meta["wav"]["supported_pcm_subtypes"] == ["PCM_16", "PCM_24", "FLOAT"]
+    assert formats_meta["wav"]["supported_pcm_subtypes"] == [
+        "PCM_16",
+        "PCM_24",
+        "FLOAT",
+    ]
     assert formats_meta["flac"]["supported_pcm_subtypes"] == ["PCM_16", "PCM_24"]
     assert formats_meta["mp3"]["lossy"] is True
     assert formats_meta["mp3"]["lossless"] is False
-    assert formats_meta["mp3"]["valid_sample_rates"] == [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000]
+    assert formats_meta["mp3"]["valid_sample_rates"] == [
+        8000,
+        11025,
+        12000,
+        16000,
+        22050,
+        24000,
+        32000,
+        44100,
+        48000,
+    ]
     assert formats_meta["mp3"]["supported_pcm_subtypes"] == []
     assert formats_meta["aiff"]["extensions"] == [".aif", ".aiff"]
 
-    assert xc["ExportMetadata"]["allowed_keys"] == ["album", "artist", "bpm", "comment", "title"]
+    assert xc["ExportMetadata"]["allowed_keys"] == [
+        "album",
+        "artist",
+        "bpm",
+        "comment",
+        "title",
+    ]
     assert xc["ExportConfig"]["parameters"]
     assert xc["export_buffer"]["parameters"]
     assert xc["read_audio_metadata"]["parameters"]
@@ -537,7 +567,11 @@ def test_instrument_registry_and_catalog_zero_drift() -> None:
         assert name in ic
         assert name in entry_names
 
-    leaked_studio_helpers = {"STUDIO_METHOD_ROLES", "load_studio_instrument", "studio_roles"}
+    leaked_studio_helpers = {
+        "STUDIO_METHOD_ROLES",
+        "load_studio_instrument",
+        "studio_roles",
+    }
     assert not (set(ic["StudioBundle"]["presets"]) & leaked_studio_helpers)
 
     cap_keys = {"cc_events", "pitch_bends", "tuning", "param_automation", "timeline"}
@@ -589,7 +623,13 @@ def test_pr96_instruments_and_fx_stages_bound_coverage() -> None:
 
     pr96_fx_stages: dict[str, set[str]] = {
         "cabinet_ir": {"ir_path"},
-        "channel_utility": {"dc_block", "swap_lr", "mono", "invert_left", "invert_right"},
+        "channel_utility": {
+            "dc_block",
+            "swap_lr",
+            "mono",
+            "invert_left",
+            "invert_right",
+        },
         "clipper": set(),
         "formant_shift": set(),
         "frequency_split": {"chains", "weights", "mutes", "solos", "linear_phase"},
@@ -613,7 +653,9 @@ def test_pr96_instruments_and_fx_stages_bound_coverage() -> None:
         "vocoder": set(),
     }
     for stage, allowed_unbounded in pr96_fx_stages.items():
-        assert FX_STAGE_REGISTRY[stage].param_ranges, f"FX_STAGE_REGISTRY[{stage!r}] has empty param_ranges"
+        assert FX_STAGE_REGISTRY[stage].param_ranges, (
+            f"FX_STAGE_REGISTRY[{stage!r}] has empty param_ranges"
+        )
         actual_unbounded = {
             p["name"]
             for p in ec[stage]["parameters"]

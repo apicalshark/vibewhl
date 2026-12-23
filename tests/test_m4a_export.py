@@ -17,14 +17,18 @@ from vibewhl import SAMPLE_RATE, AudioBuffer, Session
 from vibewhl.core import session as session_mod
 
 
-def _sine_buffer(seconds: float = 0.5, freq_hz: float = 440.0, amp: float = 0.25) -> AudioBuffer:
+def _sine_buffer(
+    seconds: float = 0.5, freq_hz: float = 440.0, amp: float = 0.25
+) -> AudioBuffer:
     n = round(seconds * SAMPLE_RATE)
     t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
     wave = amp * np.sin(2.0 * np.pi * freq_hz * t)
     return AudioBuffer(np.vstack([wave, wave]).astype(np.float32))
 
 
-def test_save_m4a_missing_ffmpeg_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_save_m4a_missing_ffmpeg_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(shutil, "which", lambda _name: None)
     buf = _sine_buffer(0.1)
     with pytest.raises(RuntimeError, match="ffmpeg"):
@@ -106,7 +110,10 @@ def test_session_render_m4a_encode_failure_leaves_existing_outputs_untouched(
 
     def _failing_run(*_args, **_kwargs) -> subprocess.CompletedProcess[bytes]:
         return subprocess.CompletedProcess(
-            args=["ffmpeg"], returncode=1, stdout=b"", stderr=b"simulated ffmpeg failure"
+            args=["ffmpeg"],
+            returncode=1,
+            stdout=b"",
+            stderr=b"simulated ffmpeg failure",
         )
 
     monkeypatch.setattr(subprocess, "run", _failing_run)
@@ -142,7 +149,9 @@ def test_save_m4a_default_no_trim_and_explicit_trim_warns(
     def _mock_run(cmd, *, input=b"", **_kwargs) -> subprocess.CompletedProcess[bytes]:
         captured_pcm.append(input)
         Path(cmd[-1]).write_bytes(b"mock-m4a")
-        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=b"", stderr=b"")
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout=b"", stderr=b""
+        )
 
     monkeypatch.setattr(subprocess, "run", _mock_run)
 
@@ -168,7 +177,9 @@ def test_save_m4a_default_no_trim_and_explicit_trim_warns(
         buf.save_m4a(tmp_path / "trimmed.m4a", max_peak_dbfs=-2.8)
     pcm_trimmed = np.frombuffer(captured_pcm[-1], dtype="<f4")
     # 8x true-peak trim (#88) may place sample peak ~0.001 dB below max_peak_dbfs
-    assert float(20.0 * np.log10(np.max(np.abs(pcm_trimmed)))) == pytest.approx(-2.8, abs=2e-3)
+    assert float(20.0 * np.log10(np.max(np.abs(pcm_trimmed)))) == pytest.approx(
+        -2.8, abs=2e-3
+    )
 
     # Explicit max_peak_dbfs above buffer peak does not trim or warn
     with warnings.catch_warnings(record=True) as caught_high:
@@ -186,7 +197,9 @@ def test_session_render_m4a_default_preserves_loudness_and_explicit_trim_reports
     def _mock_run(cmd, *, input=b"", **_kwargs) -> subprocess.CompletedProcess[bytes]:
         captured_pcm.append(input)
         Path(cmd[-1]).write_bytes(b"mock-m4a")
-        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=b"", stderr=b"")
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout=b"", stderr=b""
+        )
 
     monkeypatch.setattr(subprocess, "run", _mock_run)
 
@@ -277,7 +290,9 @@ def test_save_m4a_writes_valid_aac(tmp_path: Path) -> None:
 def test_session_render_export_m4a(tmp_path: Path) -> None:
     s = Session(bpm=120.0, bars=1.0, title="m4a_test")
     s.add_track("tone", _sine_buffer(2.0))
-    bundle = s.render(tmp_path / "out", target_lufs=-14.0, export_m4a=True, m4a_bitrate="192k")
+    bundle = s.render(
+        tmp_path / "out", target_lufs=-14.0, export_m4a=True, m4a_bitrate="192k"
+    )
     assert bundle.mix_path.exists()
     assert bundle.mix_m4a_path is not None
     assert bundle.mix_m4a_path.exists()

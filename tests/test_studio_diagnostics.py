@@ -45,7 +45,9 @@ def _sine(
     return AudioBuffer(np.vstack([wave, right]).astype(np.float32))
 
 
-def _chord_tone(freqs_hz: tuple[float, ...], duration_sec: float, amp: float = 0.15) -> AudioBuffer:
+def _chord_tone(
+    freqs_hz: tuple[float, ...], duration_sec: float, amp: float = 0.15
+) -> AudioBuffer:
     n = round(duration_sec * SAMPLE_RATE)
     t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
     wave = np.zeros(n, dtype=np.float32)
@@ -224,7 +226,13 @@ def test_session_render_stem_diagnostics_and_masking(tmp_path: Path) -> None:
     assert bundle.report is not None
     assert bundle.stem_diagnostics_path == out_dir / "stem_diagnostics.json"
     assert bundle.stem_diagnostics_path.exists()
-    assert set(bundle.stem_reports.keys()) >= {"bass", "guitar", "hihat", "hot_lead", "low_bus"}
+    assert set(bundle.stem_reports.keys()) >= {
+        "bass",
+        "guitar",
+        "hihat",
+        "hot_lead",
+        "low_bus",
+    }
     assert isinstance(bundle.stem_reports["bass"], StemDiagnostics)
     assert bundle.stem_reports["bass"].kind == "track"
     assert bundle.stem_reports["low_bus"].kind == "bus"
@@ -262,7 +270,9 @@ def test_session_render_stem_diagnostics_rollback(
 
     real_replace = os.replace
 
-    def failing_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+    def failing_replace(
+        src: str | os.PathLike[str], dst: str | os.PathLike[str]
+    ) -> None:
         if Path(dst).name == "stem_diagnostics.json":
             raise OSError("Simulated stem_diagnostics swap failure")
         real_replace(src, dst)
@@ -321,7 +331,9 @@ def test_cli_analyze_reference_genre_and_pitch(tmp_path: Path) -> None:
     _sine(1000.0, 2.0, amp=0.25).save_wav(ref_wav)
 
     # 1. --reference --json
-    res_ref = runner.invoke(app, ["analyze", str(mix_wav), "--reference", str(ref_wav), "--json"])
+    res_ref = runner.invoke(
+        app, ["analyze", str(mix_wav), "--reference", str(ref_wav), "--json"]
+    )
     assert res_ref.exit_code == 0, res_ref.output
     data_ref = json.loads(res_ref.output)
     assert data_ref["target_kind"] == "wav"
@@ -330,7 +342,9 @@ def test_cli_analyze_reference_genre_and_pitch(tmp_path: Path) -> None:
     assert len(data_ref["third_octave_deltas_db"]) == 31
 
     # 2. --genre rock --json and text
-    res_genre_json = runner.invoke(app, ["analyze", str(mix_wav), "--genre", "rock", "--json"])
+    res_genre_json = runner.invoke(
+        app, ["analyze", str(mix_wav), "--genre", "rock", "--json"]
+    )
     assert res_genre_json.exit_code == 0, res_genre_json.output
     data_genre = json.loads(res_genre_json.output)
     assert data_genre["target_kind"] == "genre"
@@ -354,7 +368,9 @@ def test_cli_analyze_reference_genre_and_pitch(tmp_path: Path) -> None:
     assert "A4" in res_pitch_text.output
 
     # 4. --genre rock --pitch --json
-    res_combo = runner.invoke(app, ["analyze", str(mix_wav), "--genre", "rock", "--pitch", "--json"])
+    res_combo = runner.invoke(
+        app, ["analyze", str(mix_wav), "--genre", "rock", "--pitch", "--json"]
+    )
     assert res_combo.exit_code == 0, res_combo.output
     data_combo = json.loads(res_combo.output)
     assert data_combo["pitch"]["nearest_midi_note"] == "A4"
@@ -371,7 +387,9 @@ def test_cli_analyze_reference_genre_and_pitch(tmp_path: Path) -> None:
     )
     assert res_missing.exit_code == 3
 
-    res_bad_genre = runner.invoke(app, ["analyze", str(mix_wav), "--genre", "nonexistent"])
+    res_bad_genre = runner.invoke(
+        app, ["analyze", str(mix_wav), "--genre", "nonexistent"]
+    )
     assert res_bad_genre.exit_code != 0
 
     # 6. Direct analyze_stems helper sanity

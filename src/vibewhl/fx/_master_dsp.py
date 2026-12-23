@@ -46,7 +46,9 @@ def register_master_bus(fn: Callable[..., AudioBuffer]) -> None:
 def get_master_bus() -> Callable[..., AudioBuffer]:
     """Return the registered ``master_bus`` callable."""
     if _MASTER_BUS_FN is None:
-        raise RuntimeError("master_bus handler is not registered; import vibewhl.fx first.")
+        raise RuntimeError(
+            "master_bus handler is not registered; import vibewhl.fx first."
+        )
     return _MASTER_BUS_FN
 
 
@@ -91,13 +93,19 @@ def _causal_ar_envelope(
 
     blk = np.empty(n_blocks, dtype=np.float64)
     if full_blocks > 0:
-        blk[:full_blocks] = linked[: full_blocks * hop].reshape(full_blocks, hop).mean(axis=1)
+        blk[:full_blocks] = (
+            linked[: full_blocks * hop].reshape(full_blocks, hop).mean(axis=1)
+        )
     if rem > 0:
         blk[full_blocks] = float(linked[full_blocks * hop :].mean())
 
     fs_blk = SAMPLE_RATE / float(hop)
-    a_att = float(np.exp(-1.0 / max(1e-3, (max(0.1, float(attack_ms)) / 1000.0) * fs_blk)))
-    a_rel = float(np.exp(-1.0 / max(1e-3, (max(0.1, float(release_ms)) / 1000.0) * fs_blk)))
+    a_att = float(
+        np.exp(-1.0 / max(1e-3, (max(0.1, float(attack_ms)) / 1000.0) * fs_blk))
+    )
+    a_rel = float(
+        np.exp(-1.0 / max(1e-3, (max(0.1, float(release_ms)) / 1000.0) * fs_blk))
+    )
     b_att = 1.0 - a_att
     b_rel = 1.0 - a_rel
 
@@ -132,7 +140,9 @@ def _gated_band_rms(band: np.ndarray) -> float:
         return 0.0
 
     ungated_rms = float(np.sqrt(np.mean(band**2)))
-    frame_len = max(1, round(0.050 * SAMPLE_RATE))  # 50 ms frames (2400 samples @ 48 kHz)
+    frame_len = max(
+        1, round(0.050 * SAMPLE_RATE)
+    )  # 50 ms frames (2400 samples @ 48 kHz)
     if n < frame_len:
         return ungated_rms
 
@@ -141,7 +151,9 @@ def _gated_band_rms(band: np.ndarray) -> float:
     n_frames = full_frames + (1 if rem > 0 else 0)
     frame_ms = np.empty(n_frames, dtype=np.float64)
     if full_frames > 0:
-        head = band[:, : full_frames * frame_len].reshape(band.shape[0], full_frames, frame_len)
+        head = band[:, : full_frames * frame_len].reshape(
+            band.shape[0], full_frames, frame_len
+        )
         frame_ms[:full_frames] = np.mean(head**2, axis=(0, 2))
     if rem > 0:
         frame_ms[full_frames] = float(np.mean(band[:, full_frames * frame_len :] ** 2))
@@ -215,7 +227,10 @@ def _apply_3band_mbc(
         if band_rms <= 1e-6:
             return
         if abs_thresh is not None and abs_thresh > 0.0:
-            thresh = min(float(abs_thresh), max(band_rms * float(10.0 ** (rel_thresh_db / 20.0)), 1e-4))
+            thresh = min(
+                float(abs_thresh),
+                max(band_rms * float(10.0 ** (rel_thresh_db / 20.0)), 1e-4),
+            )
         else:
             thresh = max(band_rms * float(10.0 ** (rel_thresh_db / 20.0)), 1e-4)
         linked = np.abs(band[0])
@@ -238,10 +253,31 @@ def _apply_3band_mbc(
                 band[0, mask] *= g
                 band[1, mask] *= g
 
-    _comp_band_inplace(b_lo, ratio_lo, rel_thresh_db=-4.0, attack_ms=15.0, release_ms=120.0, abs_thresh=thresh_lo)
-    _comp_band_inplace(b_mid, ratio_mid, rel_thresh_db=-5.0, attack_ms=10.0, release_ms=90.0, abs_thresh=thresh_mid)
+    _comp_band_inplace(
+        b_lo,
+        ratio_lo,
+        rel_thresh_db=-4.0,
+        attack_ms=15.0,
+        release_ms=120.0,
+        abs_thresh=thresh_lo,
+    )
+    _comp_band_inplace(
+        b_mid,
+        ratio_mid,
+        rel_thresh_db=-5.0,
+        attack_ms=10.0,
+        release_ms=90.0,
+        abs_thresh=thresh_mid,
+    )
     b_lo += b_mid
-    _comp_band_inplace(b_hi, ratio_hi, rel_thresh_db=-6.0, attack_ms=5.0, release_ms=60.0, abs_thresh=thresh_hi)
+    _comp_band_inplace(
+        b_hi,
+        ratio_hi,
+        rel_thresh_db=-6.0,
+        attack_ms=5.0,
+        release_ms=60.0,
+        abs_thresh=thresh_hi,
+    )
     b_lo += b_hi
     return b_lo
 
@@ -305,7 +341,9 @@ def apply_tape_warmth(
         return sig
 
     sat = oversampled_process(buf.data, _tape_sat, oversample=factor, frames_first=True)
-    blended = (1.0 - 0.45 * w) * buf.data.astype(np.float64) + (0.45 * w) * sat.astype(np.float64)
+    blended = (1.0 - 0.45 * w) * buf.data.astype(np.float64) + (0.45 * w) * sat.astype(
+        np.float64
+    )
 
     sos_lp = signal.butter(
         2, 15500.0 - 2000.0 * w, btype="lowpass", fs=SAMPLE_RATE, output="sos"
@@ -314,7 +352,11 @@ def apply_tape_warmth(
     a_dc = float(np.exp(-2.0 * np.pi * 5.0 / SAMPLE_RATE))
     zi_dc = signal.lfilter_zi([1.0 - a_dc], [1.0, -a_dc])
     lp_dc, _ = safe_lfilter(
-        [1.0 - a_dc], [1.0, -a_dc], blended, axis=1, zi=zi_dc[:, np.newaxis] * blended[:, :1]
+        [1.0 - a_dc],
+        [1.0, -a_dc],
+        blended,
+        axis=1,
+        zi=zi_dc[:, np.newaxis] * blended[:, :1],
     )
     blended = blended - lp_dc
     return AudioBuffer(blended.astype(np.float32)).pad_or_trim(buf.num_samples)
@@ -360,8 +402,6 @@ def apply_soft_clipper(
     return AudioBuffer(cleaned).pad_or_trim(buf.num_samples)
 
 
-
-
 def _oversampled_soft_clip(
     data: np.ndarray,
     ceil_db: float,
@@ -405,5 +445,3 @@ def _oversampled_soft_clip(
     if down.shape[0] < n:
         down = np.pad(down, ((0, n - down.shape[0]), (0, 0)))
     return np.ascontiguousarray(down[:n].T, dtype=np.float32)
-
-

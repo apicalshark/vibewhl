@@ -64,7 +64,9 @@ class _CountingSineInstrument:
         return AudioBuffer(out)
 
 
-def _tone_buf(seconds: float = 1.0, freq: float = 220.0, amp: float = 0.5) -> AudioBuffer:
+def _tone_buf(
+    seconds: float = 1.0, freq: float = 220.0, amp: float = 0.5
+) -> AudioBuffer:
     n = round(seconds * SAMPLE_RATE)
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     s = (amp * np.sin(2.0 * np.pi * freq * t)).astype(np.float32)
@@ -130,7 +132,9 @@ def test_freeze_track_hash_invalidation_on_clip_bpm_and_instrument_change(
 ) -> None:
     inst = _CountingSineInstrument(gain=0.3)
     session = Session(bpm=120.0, bars=1.0)
-    pat = Pattern(notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=2.0, velocity=100)])
+    pat = Pattern(
+        notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=2.0, velocity=100)]
+    )
     track = session.add_track("lead", instrument=inst, pattern=pat)
 
     # 1) Instrument parameter change invalidates freeze
@@ -157,7 +161,9 @@ def test_freeze_track_hash_invalidation_on_clip_bpm_and_instrument_change(
     session.freeze_track("lead", include_fx=True)
     h3 = track.freeze_hash
     assert inst.render_calls == 5
-    pat.notes.append(NoteEvent(pitch=67, start_beat=2.0, duration_beats=1.0, velocity=110))
+    pat.notes.append(
+        NoteEvent(pitch=67, start_beat=2.0, duration_beats=1.0, velocity=110)
+    )
     assert session._compute_track_freeze_hash(track, include_fx=True) != h3
     b_clip = session.render(tmp_path / "after_clip", bypass_mastering=True)
     assert inst.render_calls == 6
@@ -166,13 +172,17 @@ def test_freeze_track_hash_invalidation_on_clip_bpm_and_instrument_change(
 
 
 def test_unfreeze_track_lossless_matches_unfrozen_control(tmp_path: Path) -> None:
-    pat = Pattern(notes=[NoteEvent(pitch=62, start_beat=0.0, duration_beats=3.0, velocity=105)])
+    pat = Pattern(
+        notes=[NoteEvent(pitch=62, start_beat=0.0, duration_beats=3.0, velocity=105)]
+    )
     fx_a = FXChain().gain(3.0)
     fx_b = FXChain().gain(3.0)
 
     s_frozen = Session(bpm=120.0, bars=1.0)
     inst_a = _CountingSineInstrument(gain=0.35)
-    t_a = s_frozen.add_track("synth", instrument=inst_a, pattern=pat, fx=fx_a, trim_db=-2.0)
+    t_a = s_frozen.add_track(
+        "synth", instrument=inst_a, pattern=pat, fx=fx_a, trim_db=-2.0
+    )
 
     s_ctrl = Session(bpm=120.0, bars=1.0)
     inst_b = _CountingSineInstrument(gain=0.35)
@@ -198,11 +208,15 @@ def test_freeze_track_cache_dir_and_path_traversal_safety(tmp_path: Path) -> Non
     cache_dir = tmp_path / "freeze_cache"
     inst = _CountingSineInstrument(gain=0.4)
     session = Session(bpm=120.0, bars=1.0)
-    pat = Pattern(notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100)])
+    pat = Pattern(
+        notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=100)]
+    )
     evil_name = "../../escape_attempt"
     track = session.add_track(evil_name, instrument=inst, pattern=pat)
 
-    buf1 = session.freeze_track(evil_name, include_fx=True, cache_dir=cache_dir).frozen_audio
+    buf1 = session.freeze_track(
+        evil_name, include_fx=True, cache_dir=cache_dir
+    ).frozen_audio
     assert buf1 is not None
     assert track.freeze_cache_path is not None
     assert track.freeze_cache_path.is_file()
@@ -213,7 +227,9 @@ def test_freeze_track_cache_dir_and_path_traversal_safety(tmp_path: Path) -> Non
     inst2 = _CountingSineInstrument(gain=0.4)
     session2 = Session(bpm=120.0, bars=1.0)
     session2.add_track(evil_name, instrument=inst2, pattern=pat)
-    buf2 = session2.freeze_track(evil_name, include_fx=True, cache_dir=cache_dir).frozen_audio
+    buf2 = session2.freeze_track(
+        evil_name, include_fx=True, cache_dir=cache_dir
+    ).frozen_audio
     assert buf2 is not None
     assert inst2.render_calls == 0
     np.testing.assert_allclose(buf2.data, buf1.data, atol=1e-4)
@@ -225,7 +241,9 @@ def test_freeze_track_cache_dir_and_path_traversal_safety(tmp_path: Path) -> Non
 
 
 def test_bounce_in_place_matches_original_and_includes_tail(tmp_path: Path) -> None:
-    pat = Pattern(notes=[NoteEvent(pitch=60, start_beat=3.0, duration_beats=1.0, velocity=100)])
+    pat = Pattern(
+        notes=[NoteEvent(pitch=60, start_beat=3.0, duration_beats=1.0, velocity=100)]
+    )
     # Reference session with 1.5 bars (6 beats) so the 2-beat tail is fully captured.
     s_ref = Session(bpm=120.0, bars=1.5)
     s_ref.add_track(
@@ -267,7 +285,9 @@ def test_bounce_in_place_matches_original_and_includes_tail(tmp_path: Path) -> N
 
 
 def test_bounce_in_place_replace_and_keep_source_modes(tmp_path: Path) -> None:
-    pat = Pattern(notes=[NoteEvent(pitch=64, start_beat=0.0, duration_beats=2.0, velocity=100)])
+    pat = Pattern(
+        notes=[NoteEvent(pitch=64, start_beat=0.0, duration_beats=2.0, velocity=100)]
+    )
 
     # keep_source=True with target_track=None creates <name>_bounced
     s1 = Session(bpm=120.0, bars=1.0)
@@ -320,7 +340,9 @@ def test_vca_group_static_and_automated_preserves_wet_dry_ratio(tmp_path: Path) 
                     AutomationPoint(beat=4.0, value=vca_db),
                 ]
             )
-            s.add_vca_group("drums_vca", members=["kick"], fader_db=0.0, volume_automation=lane)
+            s.add_vca_group(
+                "drums_vca", members=["kick"], fader_db=0.0, volume_automation=lane
+            )
             s.assign_vca("drums_vca", "snare")
         else:
             s.add_vca_group("drums_vca", members=["kick", "snare"], fader_db=vca_db)
@@ -337,8 +359,12 @@ def test_vca_group_static_and_automated_preserves_wet_dry_ratio(tmp_path: Path) 
     )
 
     for label, pulled in (("static", static_down), ("automated", auto_down)):
-        kick_delta = _rms_db(pulled.stems["kick"].data) - _rms_db(base.stems["kick"].data)
-        snare_delta = _rms_db(pulled.stems["snare"].data) - _rms_db(base.stems["snare"].data)
+        kick_delta = _rms_db(pulled.stems["kick"].data) - _rms_db(
+            base.stems["kick"].data
+        )
+        snare_delta = _rms_db(pulled.stems["snare"].data) - _rms_db(
+            base.stems["snare"].data
+        )
         post_delta = _rms_db(pulled.bus_stems["post_reverb"].data) - _rms_db(
             base.bus_stems["post_reverb"].data
         )
@@ -363,7 +389,12 @@ def test_vca_modulation_mute_solo_and_preview(tmp_path: Path) -> None:
     assert isinstance(vca, VCAGroup)
 
     # Target resolution & modulation via vca:<name>.fader_db
-    assert s._resolve_target("vca:drums_vca.fader_db") == ("vca", "drums_vca", "fader_db", None)
+    assert s._resolve_target("vca:drums_vca.fader_db") == (
+        "vca",
+        "drums_vca",
+        "fader_db",
+        None,
+    )
     assert any(t["target"] == "vca:drums_vca.fader_db" for t in s.list_targets())
     s.add_modulation(
         "vca:drums_vca.fader_db",
@@ -423,9 +454,7 @@ def test_independent_send_pan_opposite_side_and_inspect(tmp_path: Path) -> None:
         sends=[SendRoute(target="reverb_aux", gain_db=0.0, pan=1.0)],
     )
 
-    bundle = s.render(
-        tmp_path / "send_pan", bypass_mastering=True, save_bus_stems=True
-    )
+    bundle = s.render(tmp_path / "send_pan", bypass_mastering=True, save_bus_stems=True)
     dry = bundle.stems["guitar"].data
     wet = bundle.bus_stems["reverb_aux"].data
 

@@ -48,7 +48,9 @@ class _Float32STFTPlan:
 
         from scipy import signal
 
-        self.win = signal.get_window("hann", self.n_fft, fftbins=True).astype(np.float32)
+        self.win = signal.get_window("hann", self.n_fft, fftbins=True).astype(
+            np.float32
+        )
         win_sum = float(np.sum(self.win, dtype=np.float64))
         self.scale = np.float32(1.0 / win_sum)
         self.synth_win = (self.win * np.float32(win_sum)).astype(np.float32)
@@ -100,7 +102,9 @@ class _Float32STFTPlan:
 
     def stft(self, x: np.ndarray) -> np.ndarray:
         """Compute float32->complex64 STFT in C-contiguous `(..., n_bins, n_frames)` layout."""
-        return np.ascontiguousarray(np.swapaxes(self.stft_frames(x), -1, -2), dtype=np.complex64)
+        return np.ascontiguousarray(
+            np.swapaxes(self.stft_frames(x), -1, -2), dtype=np.complex64
+        )
 
     def istft_frames(self, spec_frames: np.ndarray) -> np.ndarray:
         """Compute complex64->float32 ISTFT from `(..., n_frames, n_bins)` to `(..., n_samples)`."""
@@ -109,7 +113,9 @@ class _Float32STFTPlan:
         z = np.asarray(spec_frames, dtype=np.complex64)
         batch_shape = z.shape[:-2]
         n_frames = z.shape[-2]
-        inv_frames = sp_fft.irfft(z, n=self.n_fft, axis=-1).astype(np.float32, copy=False)
+        inv_frames = sp_fft.irfft(z, n=self.n_fft, axis=-1).astype(
+            np.float32, copy=False
+        )
         inv_frames *= self.synth_win
         if self._pad_extra > 0:
             pad_width = [(0, 0)] * (inv_frames.ndim - 1) + [(0, self._pad_extra)]
@@ -126,12 +132,18 @@ class _Float32STFTPlan:
             y_blocks[..., j : j + n_frames, :] += inv_blocks[..., :, j, :]
 
         y_valid = y_acc[..., :out_len]
-        inv_norm = self.inv_norm if n_frames == self.n_frames else self._build_inv_norm(n_frames)
+        inv_norm = (
+            self.inv_norm
+            if n_frames == self.n_frames
+            else self._build_inv_norm(n_frames)
+        )
         y_valid *= inv_norm
         end = min(self.pad_left + self.n_samples, out_len)
         out = y_valid[..., self.pad_left : end]
         if out.shape[-1] < self.n_samples:
-            pad_width = [(0, 0)] * (out.ndim - 1) + [(0, self.n_samples - out.shape[-1])]
+            pad_width = [(0, 0)] * (out.ndim - 1) + [
+                (0, self.n_samples - out.shape[-1])
+            ]
             out = np.pad(out, pad_width)
         return out
 
@@ -182,7 +194,9 @@ def _hann_mainlobe(delta: np.ndarray) -> np.ndarray:
     guarded division collapsed ~18x discontinuously at exactly |delta|=1.
     """
     d = delta.astype(np.float64, copy=False)
-    return np.abs(np.sinc(d) + 0.5 * np.sinc(d - 1.0) + 0.5 * np.sinc(d + 1.0)).astype(np.float32)
+    return np.abs(np.sinc(d) + 0.5 * np.sinc(d - 1.0) + 0.5 * np.sinc(d + 1.0)).astype(
+        np.float32
+    )
 
 
 def _reconstruct_harmonic_mag(
@@ -203,7 +217,11 @@ def _reconstruct_harmonic_mag(
     b_m1 = np.clip(bins - 1, 0, n_bins - 1)
     b_p1 = np.clip(bins + 1, 0, n_bins - 1)
 
-    delta = np.clip(peak_freqs_hz.astype(np.float32) / np.float32(df) - bins.astype(np.float32), -0.5, 0.5)
+    delta = np.clip(
+        peak_freqs_hz.astype(np.float32) / np.float32(df) - bins.astype(np.float32),
+        -0.5,
+        0.5,
+    )
     w0 = _hann_mainlobe(delta)
     wm1 = _hann_mainlobe(-1.0 - delta) / np.maximum(w0, np.float32(1e-6))
     wp1 = _hann_mainlobe(1.0 - delta) / np.maximum(w0, np.float32(1e-6))
@@ -254,7 +272,9 @@ def _analyze_channel(
     is_peak = np.zeros_like(mag, dtype=bool)
     is_peak[1:-1, :] = (mag[1:-1, :] > mag[:-2, :]) & (mag[1:-1, :] >= mag[2:, :])
     peak_vals = np.where(is_peak, mag, np.float32(-1.0))
-    bin_freqs = np.arange(n_bins, dtype=np.float64) * (float(sample_rate) / float(n_fft))
+    bin_freqs = np.arange(n_bins, dtype=np.float64) * (
+        float(sample_rate) / float(n_fft)
+    )
     f_hi = float(sample_rate) * 0.5 if f_max_hz is None else float(f_max_hz)
     out_of_range = (bin_freqs < float(f_min_hz)) | (bin_freqs > f_hi)
     if np.any(out_of_range):
@@ -277,7 +297,9 @@ def _analyze_channel(
     gamma = np.log(mag[b_p1, frame_idx] + np.float32(1e-12))
     denom = alpha - 2.0 * beta + gamma
     safe_denom = np.where(np.abs(denom) > 1e-12, denom, np.float32(1.0))
-    delta = np.where(np.abs(denom) > 1e-12, 0.5 * (alpha - gamma) / safe_denom, np.float32(0.0))
+    delta = np.where(
+        np.abs(denom) > 1e-12, 0.5 * (alpha - gamma) / safe_denom, np.float32(0.0)
+    )
     delta = np.clip(delta, -0.5, 0.5)
     df = float(sample_rate) / float(n_fft)
     top_freqs = ((top_bins + delta) * df).astype(np.float32)
@@ -300,7 +322,11 @@ def _analyze_channel(
 
     # Summarize stochastic residual into compact log-frequency band envelopes
     bin_freqs = np.fft.rfftfreq(n_fft, 1.0 / sample_rate)
-    hi_hz = float(sample_rate * 0.5 + 1.0) if f_max_hz is None else min(float(f_max_hz), float(sample_rate * 0.5 + 1.0))
+    hi_hz = (
+        float(sample_rate * 0.5 + 1.0)
+        if f_max_hz is None
+        else min(float(f_max_hz), float(sample_rate * 0.5 + 1.0))
+    )
     lo_hz = max(0.0, min(float(f_min_hz), hi_hz * 0.5))
     edges = _build_hybrid_band_edges(lo_hz, hi_hz, n_noise_bands)
     env = np.zeros((n_noise_bands, n_frames), dtype=np.float32)
@@ -338,7 +364,9 @@ def _fast_griffin_lim(
     rng = np.random.default_rng(seed)
     plan = _Float32STFTPlan(n_fft=n_fft, hop_length=hop_length, n_samples=n_samples)
     mag32 = target_mag.astype(np.float32, copy=False)
-    angles = np.exp(1j * rng.uniform(-np.pi, np.pi, size=mag32.shape).astype(np.float32)).astype(np.complex64)
+    angles = np.exp(
+        1j * rng.uniform(-np.pi, np.pi, size=mag32.shape).astype(np.float32)
+    ).astype(np.complex64)
     mag_tf = np.ascontiguousarray(mag32.T, dtype=np.float32)
     spec_tf = np.ascontiguousarray((mag32 * angles).T, dtype=np.complex64)
     t_prev = np.zeros_like(spec_tf)
@@ -387,7 +415,9 @@ def _synthesize_channel(
     for b in range(ch.noise_band_env.shape[0]):
         m = (bin_freqs >= edges[b]) & (bin_freqs < edges[b + 1])
         if np.any(m):
-            noise_mag[m, :] = ch.noise_band_env[b, :][np.newaxis, :] * np.float32(noise_gain)
+            noise_mag[m, :] = ch.noise_band_env[b, :][np.newaxis, :] * np.float32(
+                noise_gain
+            )
 
     total_mag = np.sqrt(harm_mag**2 + noise_mag**2)
     y = _fast_griffin_lim(
@@ -417,7 +447,9 @@ def analyze_sms(
     f_max_hz: float | None = None,
 ) -> SMSModel:
     """Analyze a stereo audio buffer into a parametric Mid/Side SMS model (zero raw audio/phase stored)."""
-    data = (buf.data if isinstance(buf, AudioBuffer) else np.asarray(buf, dtype=np.float32)).astype(np.float64, copy=False)
+    data = (
+        buf.data if isinstance(buf, AudioBuffer) else np.asarray(buf, dtype=np.float32)
+    ).astype(np.float64, copy=False)
     if data.ndim == 1:
         mid = data
         side = np.zeros_like(data)
@@ -451,10 +483,37 @@ def analyze_sms(
 def synthesize_sms(
     model: SMSModel,
     *,
-    seed: Annotated[int, Param(min=0, unit="seed", description="Shared PRNG seed for stereo phase-coherent stochastic residual")] = 42,
-    harmonic_gain: Annotated[float, Param(min=0.0, unit="linear", description="Sinusoidal harmonic component linear gain")] = 1.0,
-    noise_gain: Annotated[float, Param(min=0.0, unit="linear", description="Stochastic residual noise linear gain")] = 1.0,
-    gl_iters: Annotated[int, Param(min=1, max=256, unit="iterations", description="Fast Griffin-Lim phase reconstruction iterations")] = 28,
+    seed: Annotated[
+        int,
+        Param(
+            min=0,
+            unit="seed",
+            description="Shared PRNG seed for stereo phase-coherent stochastic residual",
+        ),
+    ] = 42,
+    harmonic_gain: Annotated[
+        float,
+        Param(
+            min=0.0,
+            unit="linear",
+            description="Sinusoidal harmonic component linear gain",
+        ),
+    ] = 1.0,
+    noise_gain: Annotated[
+        float,
+        Param(
+            min=0.0, unit="linear", description="Stochastic residual noise linear gain"
+        ),
+    ] = 1.0,
+    gl_iters: Annotated[
+        int,
+        Param(
+            min=1,
+            max=256,
+            unit="iterations",
+            description="Fast Griffin-Lim phase reconstruction iterations",
+        ),
+    ] = 28,
     normalize_peak: bool = True,
 ) -> AudioBuffer:
     """Resynthesize a stereo 48 kHz `AudioBuffer` purely from an `SMSModel` via shared-seed Fast Griffin-Lim."""
@@ -503,11 +562,15 @@ def analyze_multires_sms(
     """Analyze a stereo clip into a 2-band Multi-Resolution SMS model."""
     from scipy import signal
 
-    data = (buf.data if isinstance(buf, AudioBuffer) else np.asarray(buf, dtype=np.float32)).astype(np.float64, copy=False)
+    data = (
+        buf.data if isinstance(buf, AudioBuffer) else np.asarray(buf, dtype=np.float32)
+    ).astype(np.float64, copy=False)
     if data.ndim == 1:
         data = np.vstack([data, data])
 
-    sos_lp = signal.butter(4, float(crossover_hz), btype="lowpass", fs=sample_rate, output="sos")
+    sos_lp = signal.butter(
+        4, float(crossover_hz), btype="lowpass", fs=sample_rate, output="sos"
+    )
     low_sig = signal.sosfiltfilt(sos_lp, data, axis=1)
     high_sig = data - low_sig
 
@@ -531,7 +594,12 @@ def analyze_multires_sms(
         f_min_hz=crossover_hz * 0.7,
         f_max_hz=sample_rate * 0.495,
     )
-    return MultiResSMSModel(low=low_model, high=high_model, crossover_hz=crossover_hz, sample_rate=sample_rate)
+    return MultiResSMSModel(
+        low=low_model,
+        high=high_model,
+        crossover_hz=crossover_hz,
+        sample_rate=sample_rate,
+    )
 
 
 def synthesize_multires_sms(
@@ -544,11 +612,19 @@ def synthesize_multires_sms(
     """Resynthesize a stereo 48 kHz `AudioBuffer` from a 2-band `MultiResSMSModel`."""
     from scipy import signal
 
-    low_buf = synthesize_sms(model.low, seed=seed, gl_iters=low_gl_iters, normalize_peak=False)
-    high_buf = synthesize_sms(model.high, seed=seed + 503, gl_iters=high_gl_iters, normalize_peak=False)
+    low_buf = synthesize_sms(
+        model.low, seed=seed, gl_iters=low_gl_iters, normalize_peak=False
+    )
+    high_buf = synthesize_sms(
+        model.high, seed=seed + 503, gl_iters=high_gl_iters, normalize_peak=False
+    )
     n = min(low_buf.num_samples, high_buf.num_samples)
-    sos_lp = signal.butter(4, float(model.crossover_hz), btype="lowpass", fs=SAMPLE_RATE, output="sos")
-    low_clean = signal.sosfiltfilt(sos_lp, low_buf.data[:, :n].astype(np.float64), axis=1)
+    sos_lp = signal.butter(
+        4, float(model.crossover_hz), btype="lowpass", fs=SAMPLE_RATE, output="sos"
+    )
+    low_clean = signal.sosfiltfilt(
+        sos_lp, low_buf.data[:, :n].astype(np.float64), axis=1
+    )
     high_raw = high_buf.data[:, :n].astype(np.float64)
     high_clean = high_raw - signal.sosfiltfilt(sos_lp, high_raw, axis=1)
 
@@ -604,7 +680,9 @@ def analyze_joint_stereo_sms(
     sample_rate: int = SAMPLE_RATE,
 ) -> JointStereoSMSModel:
     """Analyze stereo audio into 4-way L/R/M/S SMS models + band-level IPD spatial cues."""
-    data = (buf.data if isinstance(buf, AudioBuffer) else np.asarray(buf, dtype=np.float32)).astype(np.float64, copy=False)
+    data = (
+        buf.data if isinstance(buf, AudioBuffer) else np.asarray(buf, dtype=np.float32)
+    ).astype(np.float64, copy=False)
     if data.ndim == 1:
         l_sig, r_sig = data, data
     else:
@@ -619,22 +697,58 @@ def analyze_joint_stereo_sms(
     zm = np.float32(0.5) * (zl + zr)
     zs = np.float32(0.5) * (zl - zr)
 
-    left_m = _analyze_channel(l_sig, n_fft=n_fft, hop_length=hop_clamped, n_partials=n_partials, n_noise_bands=n_noise_bands, sample_rate=sample_rate, zxx=zl)
-    right_m = _analyze_channel(r_sig, n_fft=n_fft, hop_length=hop_clamped, n_partials=n_partials, n_noise_bands=n_noise_bands, sample_rate=sample_rate, zxx=zr)
-    mid_m = _analyze_channel(m_sig, n_fft=n_fft, hop_length=hop_clamped, n_partials=n_partials, n_noise_bands=n_noise_bands, sample_rate=sample_rate, zxx=zm)
-    side_m = _analyze_channel(s_sig, n_fft=n_fft, hop_length=hop_clamped, n_partials=n_partials, n_noise_bands=n_noise_bands, sample_rate=sample_rate, zxx=zs)
+    left_m = _analyze_channel(
+        l_sig,
+        n_fft=n_fft,
+        hop_length=hop_clamped,
+        n_partials=n_partials,
+        n_noise_bands=n_noise_bands,
+        sample_rate=sample_rate,
+        zxx=zl,
+    )
+    right_m = _analyze_channel(
+        r_sig,
+        n_fft=n_fft,
+        hop_length=hop_clamped,
+        n_partials=n_partials,
+        n_noise_bands=n_noise_bands,
+        sample_rate=sample_rate,
+        zxx=zr,
+    )
+    mid_m = _analyze_channel(
+        m_sig,
+        n_fft=n_fft,
+        hop_length=hop_clamped,
+        n_partials=n_partials,
+        n_noise_bands=n_noise_bands,
+        sample_rate=sample_rate,
+        zxx=zm,
+    )
+    side_m = _analyze_channel(
+        s_sig,
+        n_fft=n_fft,
+        hop_length=hop_clamped,
+        n_partials=n_partials,
+        n_noise_bands=n_noise_bands,
+        sample_rate=sample_rate,
+        zxx=zs,
+    )
 
     # Compact band-level Inter-channel Phase Difference (unit phasor per log band, zero absolute phase)
     cross = np.conj(zl) * zr
     n_frames = zl.shape[1]
     bin_freqs = np.fft.rfftfreq(n_fft, 1.0 / sample_rate)
-    sp_edges = _build_hybrid_band_edges(0.0, float(sample_rate * 0.5 + 1.0), n_spatial_bands)
+    sp_edges = _build_hybrid_band_edges(
+        0.0, float(sample_rate * 0.5 + 1.0), n_spatial_bands
+    )
     ipd_bands = np.ones((n_spatial_bands, n_frames), dtype=np.complex64)
     for b in range(n_spatial_bands):
         m = (bin_freqs >= sp_edges[b]) & (bin_freqs < sp_edges[b + 1])
         if np.any(m):
             c_sum = np.sum(cross[m, :], axis=0)
-            ipd_bands[b, :] = (c_sum / (np.abs(c_sum) + np.float32(1e-12))).astype(np.complex64)
+            ipd_bands[b, :] = (c_sum / (np.abs(c_sum) + np.float32(1e-12))).astype(
+                np.complex64
+            )
 
     return JointStereoSMSModel(
         left=left_m,
@@ -679,7 +793,9 @@ def synthesize_joint_stereo_sms(
             ipd_full[m, :] = model.ipd_band_phasor[b, :n_frames][np.newaxis, :]
 
     rng = np.random.default_rng(seed)
-    ang_l = np.exp(1j * rng.uniform(-np.pi, np.pi, size=(n_bins, n_frames)).astype(np.float32)).astype(np.complex64)
+    ang_l = np.exp(
+        1j * rng.uniform(-np.pi, np.pi, size=(n_bins, n_frames)).astype(np.float32)
+    ).astype(np.complex64)
     mag_l_tf = np.ascontiguousarray(mag_l.T, dtype=np.float32)
     mag_r_tf = np.ascontiguousarray(mag_r.T, dtype=np.float32)
     mag_m_tf = np.ascontiguousarray(mag_m.T, dtype=np.float32)

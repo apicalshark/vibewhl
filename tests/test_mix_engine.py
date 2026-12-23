@@ -93,7 +93,9 @@ def test_session_render_fails_fast_on_invalid_routing(tmp_path: Path) -> None:
     s_bus.add_bus("drums")
     s_bus.add_track("kick", buf, bus="drims")
     out_bus = tmp_path / "invalid_bus"
-    with pytest.raises(ValueError, match=r"unknown bus 'drims'.*Did you mean:.*'drums'"):
+    with pytest.raises(
+        ValueError, match=r"unknown bus 'drims'.*Did you mean:.*'drums'"
+    ):
         s_bus.render(out_bus)
     assert not out_bus.exists()
 
@@ -108,7 +110,9 @@ def test_session_render_fails_fast_on_invalid_routing(tmp_path: Path) -> None:
     s_tsend = Session(bpm=120.0, bars=0.25)
     s_tsend.add_aux("reverb")
     s_tsend.add_track("lead", buf, sends={"revrb": -6.0})
-    with pytest.raises(ValueError, match=r"unknown bus 'revrb'.*Did you mean:.*'reverb'"):
+    with pytest.raises(
+        ValueError, match=r"unknown bus 'revrb'.*Did you mean:.*'reverb'"
+    ):
         s_tsend.render(tmp_path / "bad_track_send")
 
     # 4. Unknown Bus.sends target raises ValueError with close match
@@ -116,7 +120,9 @@ def test_session_render_fails_fast_on_invalid_routing(tmp_path: Path) -> None:
     s_bsend.add_aux("delay")
     s_bsend.add_bus("inst", sends={"delai": -6.0})
     s_bsend.add_track("lead", buf, bus="inst")
-    with pytest.raises(ValueError, match=r"unknown Bus 'delai'.*Did you mean:.*'delay'"):
+    with pytest.raises(
+        ValueError, match=r"unknown Bus 'delai'.*Did you mean:.*'delay'"
+    ):
         s_bsend.render(tmp_path / "bad_bus_send")
 
     # 5. Unknown SidechainRoute target and trigger raise ValueError with close matches
@@ -124,14 +130,18 @@ def test_session_render_fails_fast_on_invalid_routing(tmp_path: Path) -> None:
     s_sc_target.add_track("kick", buf)
     s_sc_target.add_track("bass", buf)
     s_sc_target.add_sidechain(target="bas", trigger="kick")
-    with pytest.raises(ValueError, match=r"Sidechain target 'bas'.*Did you mean:.*'bass'"):
+    with pytest.raises(
+        ValueError, match=r"Sidechain target 'bas'.*Did you mean:.*'bass'"
+    ):
         s_sc_target.render(tmp_path / "bad_sc_target")
 
     s_sc_trig = Session(bpm=120.0, bars=0.25)
     s_sc_trig.add_track("kick", buf)
     s_sc_trig.add_track("bass", buf)
     s_sc_trig.add_sidechain(target="bass", trigger="kic")
-    with pytest.raises(ValueError, match=r"Sidechain trigger 'kic'.*Did you mean:.*'kick'"):
+    with pytest.raises(
+        ValueError, match=r"Sidechain trigger 'kic'.*Did you mean:.*'kick'"
+    ):
         s_sc_trig.render(tmp_path / "bad_sc_trig")
 
     # 6. Track-level sidechain triggered by an upstream bus is supported in the unified DAG (PR #91),
@@ -173,7 +183,9 @@ def test_session_sidechain_allows_muted_or_non_soloed_tracks_and_bus_send_master
     assert "pad" not in bundle.stems
 
 
-def test_session_sanitizes_track_stem_filenames_and_case_collisions(tmp_path: Path) -> None:
+def test_session_sanitizes_track_stem_filenames_and_case_collisions(
+    tmp_path: Path,
+) -> None:
     dur = 0.5
     s = Session(bpm=120.0, bars=0.25)
     hex_ab = b"a/b".hex()
@@ -191,7 +203,15 @@ def test_session_sanitizes_track_stem_filenames_and_case_collisions(tmp_path: Pa
     assert len(wavs) == 6
     assert len({w.lower() for w in wavs}) == 6
     assert "clean_kick.wav" in wavs
-    assert all(p.resolve().parent == stems_dir.resolve() for p in stems_dir.glob("*.wav"))
+    assert all(
+        p.resolve().parent == stems_dir.resolve() for p in stems_dir.glob("*.wav")
+    )
     assert not (out_dir / "escape.wav").exists()
-    assert set(bundle.stems) == {"a/b", "../escape", f"track-{hex_ab}", "Lead", "lead", "clean_kick"}
-
+    assert set(bundle.stems) == {
+        "a/b",
+        "../escape",
+        f"track-{hex_ab}",
+        "Lead",
+        "lead",
+        "clean_kick",
+    }

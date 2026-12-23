@@ -30,7 +30,9 @@ def test_configure_genre_console_wires_buses_and_auxes() -> None:
     info = session.inspect()
     assert "space" in info["buses"] and info["buses"]["space"]["is_aux"] is True
     assert "delay" in info["buses"] and info["buses"]["delay"]["is_aux"] is True
-    assert "drums" in info["buses"] and "bass" in info["buses"] and "inst" in info["buses"]
+    assert (
+        "drums" in info["buses"] and "bass" in info["buses"] and "inst" in info["buses"]
+    )
 
     with pytest.raises(ValueError):
         get_genre_palette("nonexistent_genre")

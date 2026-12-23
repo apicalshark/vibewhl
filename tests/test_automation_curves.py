@@ -73,7 +73,9 @@ def test_mixed_curve_and_tension_lane_evaluation() -> None:
             AutomationPoint(2.0, 10000.0, curve="log"),
             AutomationPoint(3.0, 100.0, curve="linear", tension=-0.5),
             AutomationPoint(4.0, 1100.0, curve="smooth", tension=0.5),
-            AutomationPoint(5.0, 100.0, curve=None, tension=0.0),  # falls back to lane.curve="linear"
+            AutomationPoint(
+                5.0, 100.0, curve=None, tension=0.0
+            ),  # falls back to lane.curve="linear"
             AutomationPoint(6.0, 500.0),
         ],
         curve="linear",
@@ -136,7 +138,9 @@ def test_exp_and_log_safe_fallback_across_zero() -> None:
             assert float(np.max(out)) <= hi + 1e-5
 
 
-def test_exponential_filter_sweep_through_modulator_fxchain_and_automated_filter() -> None:
+def test_exponential_filter_sweep_through_modulator_fxchain_and_automated_filter() -> (
+    None
+):
     """100 Hz -> 10000 Hz exp sweep hits 1000 Hz at midpoint in evaluate_modulator and FXChain."""
     tl = Timeline(bpm=120.0, sample_rate=SAMPLE_RATE)
     n = tl.beats_to_samples(4.0) + 1
@@ -165,7 +169,9 @@ def test_exponential_filter_sweep_through_modulator_fxchain_and_automated_filter
 
     # Also verify automated_filter runs cleanly with the curved lane.
     buf = _sine(440.0, seconds=2.0)
-    filtered = automated_filter(buf, mode="lowpass", cutoff_lane=cutoff_lane, timeline=tl)
+    filtered = automated_filter(
+        buf, mode="lowpass", cutoff_lane=cutoff_lane, timeline=tl
+    )
     assert filtered.num_samples == buf.num_samples
     assert np.all(np.isfinite(filtered.data))
 
@@ -208,7 +214,9 @@ def test_lane_shift_and_slice_preserve_curve_and_tension() -> None:
     sh0 = tl.beats_to_samples(1.0)
     sh1 = tl.beats_to_samples(6.0)
     shifted_slice_eval = shifted_slice.evaluate(tl, sh1)
-    assert np.allclose(shifted_slice_eval[sh0:sh1], full_eval[s0:s1], rtol=0.0, atol=1e-4)
+    assert np.allclose(
+        shifted_slice_eval[sh0:sh1], full_eval[s0:s1], rtol=0.0, atol=1e-4
+    )
 
 
 def test_session_automation_clip_preserves_curve_and_tension(tmp_path: Path) -> None:
@@ -236,7 +244,10 @@ def test_session_automation_clip_preserves_curve_and_tension(tmp_path: Path) -> 
         sess.add_clip(
             "pad",
             AutomationClip(
-                lane=clip_lane, target="lowpass.cutoff_hz", start_beat=1.0, length_beats=2.0
+                lane=clip_lane,
+                target="lowpass.cutoff_hz",
+                start_beat=1.0,
+                length_beats=2.0,
             ),
         )
         return sess
@@ -276,13 +287,15 @@ def test_session_automation_clip_preserves_curve_and_tension(tmp_path: Path) -> 
     out_vol = s_vol_step.render(tmp_path / "vol", bypass_mastering=True).mix
     # Midpoint of clip [1.0, 3.0] is still held at -24 dB (not ramped to -12 dB).
     rms_mid = float(np.sqrt(np.mean(out_vol.data[:, w0:w1] ** 2)))
-    expected_rms = float(np.sqrt(np.mean(_sine(440.0, seconds=0.25, amp=0.3).data ** 2))) * (
-        10.0 ** (-24.0 / 20.0)
-    )
+    expected_rms = float(
+        np.sqrt(np.mean(_sine(440.0, seconds=0.25, amp=0.3).data ** 2))
+    ) * (10.0 ** (-24.0 / 20.0))
     assert rms_mid == pytest.approx(expected_rms, rel=0.05)
 
 
-def test_dawproject_mixed_hold_linear_roundtrip_and_curve_approximation(tmp_path: Path) -> None:
+def test_dawproject_mixed_hold_linear_roundtrip_and_curve_approximation(
+    tmp_path: Path,
+) -> None:
     """Mixed hold/linear RealPoint lanes round-trip losslessly; curved/tensioned lanes log approximation."""
     mixed_lane = AutomationLane(
         points=[
@@ -321,7 +334,9 @@ def test_dawproject_mixed_hold_linear_roundtrip_and_curve_approximation(tmp_path
     imp_lane = imported.tracks["lead"].volume_automation
     assert imp_lane is not None
     assert [p.curve for p in imp_lane.points] == ["step", "linear", "step", "linear"]
-    assert [p.beat for p in imp_lane.points] == pytest.approx([0.0, 1.0, 2.0, 3.0], abs=1e-4)
+    assert [p.beat for p in imp_lane.points] == pytest.approx(
+        [0.0, 1.0, 2.0, 3.0], abs=1e-4
+    )
 
     # Exporting a lane with exp/log or non-zero tension records an automation approximation note.
     for label, curved_lane in [
@@ -347,6 +362,8 @@ def test_dawproject_mixed_hold_linear_roundtrip_and_curve_approximation(tmp_path
         ),
     ]:
         s_approx = Session(bpm=120.0, title=f"Approx {label}")
-        s_approx.add_track("pad", _sine(220.0, seconds=1.0), volume_automation=curved_lane)
+        s_approx.add_track(
+            "pad", _sine(220.0, seconds=1.0), volume_automation=curved_lane
+        )
         rep = export_dawproject(s_approx, tmp_path / f"approx_{label}.dawproject")
         assert any(i.category == "automation" for i in rep.approximated)

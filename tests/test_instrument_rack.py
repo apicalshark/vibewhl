@@ -77,7 +77,9 @@ def test_instrument_rack_protocol_and_parameter_surface() -> None:
     assert specs["chain_selector"].range == (0.0, 127.0)
 
 
-def test_instrument_rack_heterogeneous_session_render_and_determinism(tmp_path: Path) -> None:
+def test_instrument_rack_heterogeneous_session_render_and_determinism(
+    tmp_path: Path,
+) -> None:
     rack = InstrumentRack(
         [
             RackLayer(Synth("reese_bass"), name="bass", key_range=(0, 55)),
@@ -96,11 +98,15 @@ def test_instrument_rack_heterogeneous_session_render_and_determinism(tmp_path: 
     buf1 = rack.render(notes, timeline=tl, duration_beats=4.0)
     buf2 = rack.render(notes, timeline=tl, duration_beats=4.0)
     assert _rms(buf1) > 1e-3
-    assert np.array_equal(buf1.data, buf2.data), "InstrumentRack rendering must be bit-deterministic"
+    assert np.array_equal(buf1.data, buf2.data), (
+        "InstrumentRack rendering must be bit-deterministic"
+    )
 
     # Renders natively via Session.add_instrument_track without modifying Session track routing.
     session = Session(bpm=120.0, bars=1.0, title="Rack Session")
-    session.add_instrument_track("stack", rack, pattern=Pattern(notes=notes, length_beats=4.0))
+    session.add_instrument_track(
+        "stack", rack, pattern=Pattern(notes=notes, length_beats=4.0)
+    )
     bundle = session.render(tmp_path / "out")
     rendered_track = bundle.stems["stack"]
     assert _rms(rendered_track) > 1e-3
@@ -251,7 +257,9 @@ def test_per_layer_midi_fx_and_audio_fx_isolation() -> None:
     fx_a = FXChain().lowpass(cutoff_hz=250.0)
     rack = InstrumentRack(
         [
-            RackLayer(WavetableSynth("saw"), name="a", midi_fx=midi_fx_a, fx=fx_a, pan=-1.0),
+            RackLayer(
+                WavetableSynth("saw"), name="a", midi_fx=midi_fx_a, fx=fx_a, pan=-1.0
+            ),
             RackLayer(WavetableSynth("saw"), name="b", pan=1.0),
         ]
     )
@@ -260,7 +268,12 @@ def test_per_layer_midi_fx_and_audio_fx_isolation() -> None:
     # Verify Layer B (right channel) matches a standalone un-effected WavetableSynth panned right.
     ref_b = (
         WavetableSynth("saw")
-        .render(note, timeline=tl, duration_seconds=tl.beats_to_seconds(2.5), tail_seconds=0.0)
+        .render(
+            note,
+            timeline=tl,
+            duration_seconds=tl.beats_to_seconds(2.5),
+            tail_seconds=0.0,
+        )
         .apply_pan(1.0)
     )
     assert np.allclose(buf.data[1], ref_b.data[1], atol=1e-5)
@@ -268,7 +281,12 @@ def test_per_layer_midi_fx_and_audio_fx_isolation() -> None:
     # Verify Layer A (left channel) differs from un-effected signal because of MidiFX + FXChain.
     ref_a = (
         WavetableSynth("saw")
-        .render(note, timeline=tl, duration_seconds=tl.beats_to_seconds(2.5), tail_seconds=0.0)
+        .render(
+            note,
+            timeline=tl,
+            duration_seconds=tl.beats_to_seconds(2.5),
+            tail_seconds=0.0,
+        )
         .apply_pan(-1.0)
     )
     assert not np.allclose(buf.data[0], ref_a.data[0], atol=1e-2)
@@ -281,7 +299,9 @@ def test_per_layer_midi_fx_and_audio_fx_isolation() -> None:
     dry_rack = InstrumentRack([RackLayer(WavetableSynth("saw"), name="only")])
     dry_buf = dry_rack.render(note, timeline=tl, duration_beats=1.5)
     post_buf = rack_with_post.render(note, timeline=tl, duration_beats=1.5)
-    assert _rms(post_buf) == pytest.approx(_rms(dry_buf) * 10.0 ** (-12.0 / 20.0), rel=2e-2)
+    assert _rms(post_buf) == pytest.approx(
+        _rms(dry_buf) * 10.0 ** (-12.0 / 20.0), rel=2e-2
+    )
 
 
 def test_nested_instrument_rack() -> None:
@@ -384,7 +404,9 @@ def test_macro_binding_curve_and_session_automation(tmp_path: Path) -> None:
 
     # 1. Session.add_automation on synth:macro_1 and synth:chain_selector
     session = Session(bpm=120.0, bars=1.0, title="Macro Auto")
-    session.add_instrument_track("stack", rack, pattern=Pattern(notes=notes, length_beats=4.0))
+    session.add_instrument_track(
+        "stack", rack, pattern=Pattern(notes=notes, length_beats=4.0)
+    )
     session.add_automation(
         "stack",
         "synth:macro_1",
@@ -415,7 +437,9 @@ def test_macro_binding_curve_and_session_automation(tmp_path: Path) -> None:
 
     # 2. Session.add_macro driving synth:macro_2 (which drives chain_selector via MacroBinding)
     session2 = Session(bpm=120.0, bars=1.0, title="Session MacroKnob")
-    session2.add_instrument_track("stack", rack, pattern=Pattern(notes=notes, length_beats=4.0))
+    session2.add_instrument_track(
+        "stack", rack, pattern=Pattern(notes=notes, length_beats=4.0)
+    )
     macro_knob = MacroKnob(
         "sweep",
         routes={"synth:macro_2": (0.0, 1.0)},
@@ -427,7 +451,9 @@ def test_macro_binding_curve_and_session_automation(tmp_path: Path) -> None:
     bundle2 = session2.render(tmp_path / "macro_out")
     macro_buf = bundle2.stems["stack"]
     assert float(np.sqrt(np.mean(macro_buf.data[0, :q].astype(np.float64) ** 2))) > 1e-3
-    assert float(np.sqrt(np.mean(macro_buf.data[1, -q:].astype(np.float64) ** 2))) > 1e-3
+    assert (
+        float(np.sqrt(np.mean(macro_buf.data[1, -q:].astype(np.float64) ** 2))) > 1e-3
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -532,7 +558,9 @@ def test_preset_rejects_custom_callables_and_disallowed_stages() -> None:
     rack_custom_midi = InstrumentRack(
         [RackLayer(WavetableSynth("moog"), name="a", midi_fx=custom_midi)]
     )
-    with pytest.raises(ValueError, match="Cannot serialize custom or unregistered MidiFXChain stage"):
+    with pytest.raises(
+        ValueError, match="Cannot serialize custom or unregistered MidiFXChain stage"
+    ):
         preset_from_instrument(rack_custom_midi)
 
     # 2. Custom FXChain callable rejected on serialization
@@ -556,4 +584,6 @@ def test_preset_rejects_custom_callables_and_disallowed_stages() -> None:
 
     # 5. InstrumentRack.from_preset rejects wrong PresetKind
     with pytest.raises(ValueError, match="requires kind='instrument_rack'"):
-        InstrumentRack.from_preset(Preset(name="not_a_rack", kind="synth", instrument="supersaw"))
+        InstrumentRack.from_preset(
+            Preset(name="not_a_rack", kind="synth", instrument="supersaw")
+        )

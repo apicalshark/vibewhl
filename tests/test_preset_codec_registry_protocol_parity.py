@@ -61,7 +61,9 @@ def _make_test_stereo_buffer(duration_s: float = 0.4) -> AudioBuffer:
     return AudioBuffer(np.stack([left, right], axis=0).astype(np.float32))
 
 
-def _write_test_wav(path: Path, freq: float = 261.625565, duration_s: float = 0.5) -> Path:
+def _write_test_wav(
+    path: Path, freq: float = 261.625565, duration_s: float = 0.5
+) -> Path:
     n = round(duration_s * SAMPLE_RATE)
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     env = np.minimum(1.0, t / 0.005) * np.exp(-2.0 * t)
@@ -79,7 +81,9 @@ def _write_test_wav(path: Path, freq: float = 261.625565, duration_s: float = 0.
 # ---------------------------------------------------------------------------
 
 
-def test_fx_rack_frequency_split_and_mid_side_roundtrip_zero_drift(tmp_path: Path) -> None:
+def test_fx_rack_frequency_split_and_mid_side_roundtrip_zero_drift(
+    tmp_path: Path,
+) -> None:
     audio = _make_test_stereo_buffer()
 
     # 1a. FrequencySplitFX rack
@@ -207,7 +211,9 @@ def test_parameterized_synths_roundtrip_without_dsp_code(tmp_path: Path) -> None
     sub_path = save_preset(sub_preset, tmp_path / "custom_sub.json")
     assert "dsp_code" not in sub_path.read_text(encoding="utf-8")
 
-    reloaded_sub = build_instrument_from_preset(load_preset(sub_path), allow_custom_dsp=False)
+    reloaded_sub = build_instrument_from_preset(
+        load_preset(sub_path), allow_custom_dsp=False
+    )
     assert type(reloaded_sub) is SubtractiveSynth
     assert reloaded_sub.topology_key == sub.topology_key
     assert reloaded_sub.mod_routes == sub.mod_routes
@@ -222,10 +228,45 @@ def test_parameterized_synths_roundtrip_without_dsp_code(tmp_path: Path) -> None
     # 2b. FMSynth
     fm = FMSynth(
         algorithm=5,
-        op1=FMOperator(ratio=1.0, level=0.88, velocity_sens=0.6, attack=0.004, decay=0.4, sustain=0.3, release=0.25),
-        op2=FMOperator(ratio=7.0, detune_cents=3.5, level=0.42, velocity_sens=0.85, attack=0.002, decay=0.12, sustain=0.05, release=0.1),
-        op3=FMOperator(ratio=1.0, detune_cents=-4.0, level=0.72, velocity_sens=0.5, attack=0.005, decay=0.5, sustain=0.35, release=0.3),
-        op4=FMOperator(ratio=2.0, level=0.5, velocity_sens=0.75, attack=0.002, decay=0.2, sustain=0.15, release=0.15, feedback=0.22),
+        op1=FMOperator(
+            ratio=1.0,
+            level=0.88,
+            velocity_sens=0.6,
+            attack=0.004,
+            decay=0.4,
+            sustain=0.3,
+            release=0.25,
+        ),
+        op2=FMOperator(
+            ratio=7.0,
+            detune_cents=3.5,
+            level=0.42,
+            velocity_sens=0.85,
+            attack=0.002,
+            decay=0.12,
+            sustain=0.05,
+            release=0.1,
+        ),
+        op3=FMOperator(
+            ratio=1.0,
+            detune_cents=-4.0,
+            level=0.72,
+            velocity_sens=0.5,
+            attack=0.005,
+            decay=0.5,
+            sustain=0.35,
+            release=0.3,
+        ),
+        op4=FMOperator(
+            ratio=2.0,
+            level=0.5,
+            velocity_sens=0.75,
+            attack=0.002,
+            decay=0.2,
+            sustain=0.15,
+            release=0.15,
+            feedback=0.22,
+        ),
         feedback=0.31,
         mod_index=2.25,
         stereo_spread=0.45,
@@ -242,7 +283,9 @@ def test_parameterized_synths_roundtrip_without_dsp_code(tmp_path: Path) -> None
     fm_path = save_preset(fm_preset, tmp_path / "custom_fm.json")
     assert "dsp_code" not in fm_path.read_text(encoding="utf-8")
 
-    reloaded_fm = build_instrument_from_preset(load_preset(fm_path), allow_custom_dsp=False)
+    reloaded_fm = build_instrument_from_preset(
+        load_preset(fm_path), allow_custom_dsp=False
+    )
     assert type(reloaded_fm) is FMSynth
     assert reloaded_fm.algorithm == 5
     assert reloaded_fm.topology_key == fm.topology_key
@@ -280,7 +323,9 @@ def test_parameterized_synths_roundtrip_without_dsp_code(tmp_path: Path) -> None
     organ_path = save_preset(organ_preset, tmp_path / "custom_organ.json")
     assert "dsp_code" not in organ_path.read_text(encoding="utf-8")
 
-    reloaded_organ = build_instrument_from_preset(load_preset(organ_path), allow_custom_dsp=False)
+    reloaded_organ = build_instrument_from_preset(
+        load_preset(organ_path), allow_custom_dsp=False
+    )
     assert type(reloaded_organ) is DrawbarOrgan
     assert reloaded_organ.drawbars == organ.drawbars
     assert reloaded_organ.percussion_harmonic == 3
@@ -307,7 +352,9 @@ def test_curated_starter_presets_and_custom_dsp_guardrail(tmp_path: Path) -> Non
         p = preset_from_instrument(inst)
         path = save_preset(p, tmp_path / f"{expected_cls.__name__}.json")
         assert "dsp_code" not in path.read_text(encoding="utf-8")
-        reloaded = build_instrument_from_preset(load_preset(path), allow_custom_dsp=False)
+        reloaded = build_instrument_from_preset(
+            load_preset(path), allow_custom_dsp=False
+        )
         assert type(reloaded) is expected_cls
 
     # Untrusted raw Faust dsp_code in kind="synth" is still rejected by default
@@ -369,9 +416,7 @@ def test_granular_synth_roundtrip_and_protocol_parity(tmp_path: Path) -> None:
     sess = Session(bpm=120.0)
     sess.add_track("gran", gran)
     gran_targets = {
-        t["param"]
-        for t in sess.list_targets(owner="gran")
-        if t["category"] == "synth"
+        t["param"] for t in sess.list_targets(owner="gran") if t["category"] == "synth"
     }
     assert {
         "position",
@@ -407,7 +452,9 @@ def test_granular_synth_roundtrip_and_protocol_parity(tmp_path: Path) -> None:
 
     # Bundled sample key GranularSynth
     bundled_gran = GranularSynth("drums/kick04", grain_ms=30.0, density=14.0, seed=7)
-    bundled_path = save_preset(preset_from_instrument(bundled_gran), tmp_path / "bundled_gran.json")
+    bundled_path = save_preset(
+        preset_from_instrument(bundled_gran), tmp_path / "bundled_gran.json"
+    )
     reloaded_bundled = build_instrument_from_preset(load_preset(bundled_path))
     assert type(reloaded_bundled) is GranularSynth
     assert reloaded_bundled.source == "drums/kick04"
@@ -491,9 +538,7 @@ def test_multizone_sampler_roundtrip_and_session_targets(tmp_path: Path) -> None
     sess = Session(bpm=120.0)
     sess.add_track("mz", mz)
     mz_targets = {
-        t["param"]
-        for t in sess.list_targets(owner="mz")
-        if t["category"] == "synth"
+        t["param"] for t in sess.list_targets(owner="mz") if t["category"] == "synth"
     }
     assert {"gain", "cutoff_hz"}.issubset(mz_targets)
 
@@ -547,7 +592,15 @@ def test_multitrack_pattern_preset_roundtrip_and_legacy_compat(tmp_path: Path) -
     )
     pat = Pattern(
         name="groove_kit",
-        notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0, velocity=95, expression=expr)],
+        notes=[
+            NoteEvent(
+                pitch=60,
+                start_beat=0.0,
+                duration_beats=1.0,
+                velocity=95,
+                expression=expr,
+            )
+        ],
         tracks={
             "kick": [
                 NoteEvent(pitch=36, start_beat=0.0, duration_beats=0.5, velocity=115),
@@ -562,7 +615,13 @@ def test_multitrack_pattern_preset_roundtrip_and_legacy_compat(tmp_path: Path) -
                     pan=0.15,
                     expression=expr,
                 ),
-                NoteEvent(pitch=38, start_beat=3.0, duration_beats=0.5, velocity=100, chance=0.85),
+                NoteEvent(
+                    pitch=38,
+                    start_beat=3.0,
+                    duration_beats=0.5,
+                    velocity=100,
+                    chance=0.85,
+                ),
             ],
         },
         cc_events=[CCEvent(controller=74, value=80, beat=1.5)],
@@ -591,7 +650,9 @@ def test_multitrack_pattern_preset_roundtrip_and_legacy_compat(tmp_path: Path) -
     legacy_payload = {
         "name": "legacy_clip",
         "kind": "pattern",
-        "notes": [{"pitch": 60, "start_beat": 0.0, "duration_beats": 1.0, "velocity": 100}],
+        "notes": [
+            {"pitch": 60, "start_beat": 0.0, "duration_beats": 1.0, "velocity": 100}
+        ],
     }
     legacy_path = tmp_path / "legacy_clip.json"
     legacy_path.write_text(json.dumps(legacy_payload), encoding="utf-8")

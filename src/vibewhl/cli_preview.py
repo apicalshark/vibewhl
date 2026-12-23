@@ -102,5 +102,7 @@ def render_preview(
         max_samples = round(float(duration) * SAMPLE_RATE)
         if buf.num_samples > max_samples:
             buf = buf.pad_or_trim(max_samples)
-    kind: Literal["sample", "drumsynth"] = "drumsynth" if entry.kind == "drumsynth" else "sample"
+    kind: Literal["sample", "drumsynth"] = (
+        "drumsynth" if entry.kind == "drumsynth" else "sample"
+    )
     return PreviewResult(sound_id=entry.id, kind=kind, buffer=buf)

@@ -78,7 +78,9 @@ def test_dedicated_submodules_export_moved_symbols_without_warnings() -> None:
 def test_all_deprecated_root_exports_resolve_with_warning_naming_submodule() -> None:
     assert len(vibewhl._DEPRECATED_EXPORTS) >= 150
     for name, target_module in vibewhl._DEPRECATED_EXPORTS.items():
-        assert name not in vibewhl.__all__, f"{name} should not be in both __all__ and _DEPRECATED_EXPORTS"
+        assert name not in vibewhl.__all__, (
+            f"{name} should not be in both __all__ and _DEPRECATED_EXPORTS"
+        )
         with pytest.warns(DeprecationWarning, match=target_module.replace(".", r"\.")):
             obj = getattr(vibewhl, name)
         expected = getattr(importlib.import_module(target_module), name)
@@ -92,6 +94,7 @@ def test_track_and_bus_trim_db_pre_fx_and_fader_db_post_fx(tmp_path: Path) -> No
     """Both Track and Bus apply trim_db before insert FX and fader_db after insert FX."""
     n = 4800
     const_half = AudioBuffer(np.full((2, n), 0.5, dtype=np.float32))
+
     # Nonlinear hard-clip waveshaper (drive=0.5 -> 5x input, clipped at [-1, 1]).
     # Pre-FX -12 dB: 0.5 * 0.2512 * 5 = 0.628 (unclipped).
     # Post-FX -12 dB: clip(0.5 * 5, -1, 1) * 0.2512 = 1.0 * 0.2512 = 0.2512.
@@ -108,7 +111,9 @@ def test_track_and_bus_trim_db_pre_fx_and_fader_db_post_fx(tmp_path: Path) -> No
     res_t_fader = s_t_fader.render(tmp_path / "t_fader")
 
     assert float(np.mean(res_t_trim.stems["t"].data[:, :n])) > 0.50
-    assert float(np.mean(res_t_fader.stems["t"].data[:, :n])) == pytest.approx(0.2512, abs=0.02)
+    assert float(np.mean(res_t_fader.stems["t"].data[:, :n])) == pytest.approx(
+        0.2512, abs=0.02
+    )
 
     # Bus: trim_db vs fader_db (identical pre-FX / post-FX semantics!)
     s_b_trim = Session(bpm=120.0, bars=0.25)
@@ -121,11 +126,17 @@ def test_track_and_bus_trim_db_pre_fx_and_fader_db_post_fx(tmp_path: Path) -> No
     s_b_fader.add_track("t", const_half, bus="b")
     res_b_fader = s_b_fader.render(tmp_path / "b_fader")
 
-    assert np.allclose(res_b_trim.bus_stems["b"].data, res_t_trim.stems["t"].data, atol=1e-6)
-    assert np.allclose(res_b_fader.bus_stems["b"].data, res_t_fader.stems["t"].data, atol=1e-6)
+    assert np.allclose(
+        res_b_trim.bus_stems["b"].data, res_t_trim.stems["t"].data, atol=1e-6
+    )
+    assert np.allclose(
+        res_b_fader.bus_stems["b"].data, res_t_fader.stems["t"].data, atol=1e-6
+    )
 
 
-def test_gain_db_deprecated_alias_preserves_legacy_routing_bit_compatibly(tmp_path: Path) -> None:
+def test_gain_db_deprecated_alias_preserves_legacy_routing_bit_compatibly(
+    tmp_path: Path,
+) -> None:
     n = 4800
     const_half = AudioBuffer(np.full((2, n), 0.5, dtype=np.float32))
     fx = FXChain().waveshaper(drive=0.5, mix=1.0)
@@ -176,7 +187,14 @@ def test_canonical_studio_console_and_deprecated_configure_genre_console() -> No
         warnings.simplefilter("always", DeprecationWarning)
         session = create_studio_session(bpm=120.0, bars=4.0, genre="jazz_lofi")
     assert caught == []
-    assert set(session.buses) == {"drums", "bass", "keys", "leads", "aux_room", "aux_echo"}
+    assert set(session.buses) == {
+        "drums",
+        "bass",
+        "keys",
+        "leads",
+        "aux_room",
+        "aux_echo",
+    }
 
     from vibewhl.genres import configure_genre_console
 
@@ -238,9 +256,7 @@ def test_example_scripts_have_no_local_note_wrappers_and_parse_cleanly() -> None
     for path in example_files:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         local_defs = {
-            node.name
-            for node in tree.body
-            if isinstance(node, ast.FunctionDef)
+            node.name for node in tree.body if isinstance(node, ast.FunctionDef)
         }
         assert "_n" not in local_defs, f"{path.name} still defines _n()"
         assert "n" not in local_defs, f"{path.name} still defines n()"
@@ -294,13 +310,17 @@ def test_templates_and_examples_avoid_deprecated_exports_and_session_gain_db() -
     assert set(STARTER_TEMPLATES) == {"house", "ambient", "sfx"}
     violations: list[str] = []
     for name, template_source in sorted(STARTER_TEMPLATES.items()):
-        violations.extend(_find_deprecated_ast_usages(template_source, f"cli_templates:{name}"))
+        violations.extend(
+            _find_deprecated_ast_usages(template_source, f"cli_templates:{name}")
+        )
 
     examples_dir = Path(__file__).resolve().parent.parent / "examples"
     example_files = sorted(examples_dir.glob("*.py"))
     assert len(example_files) == 7
     for path in example_files:
-        violations.extend(_find_deprecated_ast_usages(path.read_text(encoding="utf-8"), path.name))
+        violations.extend(
+            _find_deprecated_ast_usages(path.read_text(encoding="utf-8"), path.name)
+        )
 
     assert violations == [], "Found deprecated usages:\n" + "\n".join(violations)
 
@@ -312,9 +332,14 @@ def test_runtime_catalogs_recommend_create_studio_session_for_studio_bundle() ->
     catalog_entries = instrument_catalog()
     registry_entries = get_instrument_registry().to_catalog()
 
-    for label, entries in (("catalog", catalog_entries), ("registry", registry_entries)):
+    for label, entries in (
+        ("catalog", catalog_entries),
+        ("registry", registry_entries),
+    ):
         studio_desc = entries["StudioBundle"]["description"]
-        assert "create_studio_session" in studio_desc, f"{label} StudioBundle missing create_studio_session"
+        assert "create_studio_session" in studio_desc, (
+            f"{label} StudioBundle missing create_studio_session"
+        )
         assert "configure_genre_console" not in studio_desc, (
             f"{label} StudioBundle still mentions deprecated configure_genre_console"
         )
@@ -337,7 +362,11 @@ def _find_deprecated_root_imports_and_attrs(tree: ast.AST, filename: str) -> lis
 
     violations: list[str] = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "vibewhl":
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module == "vibewhl"
+        ):
             for alias in node.names:
                 if alias.name in deprecated:
                     violations.append(
@@ -405,7 +434,9 @@ def _find_deprecated_gain_db_calls(tree: ast.AST, filename: str) -> list[str]:
     return violations
 
 
-def test_no_deprecated_top_level_imports_or_gain_db_in_library_tests_and_templates() -> None:
+def test_no_deprecated_top_level_imports_or_gain_db_in_library_tests_and_templates() -> (
+    None
+):
     """CI guardrail: reject new deprecated top-level imports or gain_db calls in internals/tests/templates."""
     import re
 
@@ -416,7 +447,10 @@ def test_no_deprecated_top_level_imports_or_gain_db_in_library_tests_and_templat
 
     for sub in ("src/vibewhl", "tests"):
         for path in sorted((repo_root / sub).rglob("*.py")):
-            if path.name in {"test_api_facade_deprecations.py", "test_gain_fader_signatures.py"}:
+            if path.name in {
+                "test_api_facade_deprecations.py",
+                "test_gain_fader_signatures.py",
+            }:
                 continue
             if "_vendor" in path.parts:
                 continue
@@ -432,12 +466,20 @@ def test_no_deprecated_top_level_imports_or_gain_db_in_library_tests_and_templat
         violations.extend(_find_deprecated_gain_db_calls(tree, label))
 
     readme_text = (repo_root / "README.md").read_text(encoding="utf-8")
-    section = re.search(r"^## Quickstart\b(.*?)(?:^## |\Z)", readme_text, flags=re.MULTILINE | re.DOTALL)
+    section = re.search(
+        r"^## Quickstart\b(.*?)(?:^## |\Z)", readme_text, flags=re.MULTILINE | re.DOTALL
+    )
     assert section is not None
     code_match = re.search(r"```python\n(.*?)```", section.group(1), flags=re.DOTALL)
     assert code_match is not None
     readme_tree = ast.parse(code_match.group(1), filename="README.md:Quickstart")
-    violations.extend(_find_deprecated_root_imports_and_attrs(readme_tree, "README.md:Quickstart"))
-    violations.extend(_find_deprecated_gain_db_calls(readme_tree, "README.md:Quickstart"))
+    violations.extend(
+        _find_deprecated_root_imports_and_attrs(readme_tree, "README.md:Quickstart")
+    )
+    violations.extend(
+        _find_deprecated_gain_db_calls(readme_tree, "README.md:Quickstart")
+    )
 
-    assert violations == [], "Found deprecated internal/test/template API usages:\n" + "\n".join(violations)
+    assert violations == [], (
+        "Found deprecated internal/test/template API usages:\n" + "\n".join(violations)
+    )

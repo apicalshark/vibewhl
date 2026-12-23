@@ -24,7 +24,9 @@ def validate_tuning(tuning: Any | None) -> None:
     """Validate that ``tuning`` is ``None``, satisfies ``TuningProtocol``, or is callable(midi_note)."""
     if tuning is None:
         return
-    if isinstance(tuning, TuningProtocol) and callable(getattr(tuning, "note_to_hz", None)):
+    if isinstance(tuning, TuningProtocol) and callable(
+        getattr(tuning, "note_to_hz", None)
+    ):
         return
     if callable(tuning):
         try:

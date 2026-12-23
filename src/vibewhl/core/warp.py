@@ -28,9 +28,9 @@ VALID_WARP_MODES: tuple[WarpMode, ...] = ("beats", "tones", "complex", "repitch"
 
 _ANALYSIS_CACHE_MAX = 32
 _ONSET_CACHE: OrderedDict[tuple[bytes, int, int], tuple[int, ...]] = OrderedDict()
-_STFT_CACHE: OrderedDict[
-    tuple[bytes, int, int, int], tuple[np.ndarray, np.ndarray]
-] = OrderedDict()
+_STFT_CACHE: OrderedDict[tuple[bytes, int, int, int], tuple[np.ndarray, np.ndarray]] = (
+    OrderedDict()
+)
 
 
 @dataclass(frozen=True)
@@ -46,9 +46,7 @@ class WarpMarker:
                 f"WarpMarker.source_sec must be >= 0, got {self.source_sec}"
             )
         if float(self.dest_beat) < 0.0:
-            raise ValueError(
-                f"WarpMarker.dest_beat must be >= 0, got {self.dest_beat}"
-            )
+            raise ValueError(f"WarpMarker.dest_beat must be >= 0, got {self.dest_beat}")
 
 
 def validate_warp_mode(mode: str) -> WarpMode:
@@ -76,9 +74,7 @@ def _cache_get(cache: OrderedDict[AnyKey, AnyVal], key: AnyKey) -> AnyVal | None
     return None
 
 
-def _cache_put(
-    cache: OrderedDict[AnyKey, AnyVal], key: AnyKey, value: AnyVal
-) -> None:
+def _cache_put(cache: OrderedDict[AnyKey, AnyVal], key: AnyKey, value: AnyVal) -> None:
     cache[key] = value
     cache.move_to_end(key)
     while len(cache) > _ANALYSIS_CACHE_MAX:
@@ -152,7 +148,7 @@ def detect_onsets_cached(
 
     import librosa
 
-    mono = (0.5 * (data[0].astype(np.float32) + data[1].astype(np.float32)))
+    mono = 0.5 * (data[0].astype(np.float32) + data[1].astype(np.float32))
     onsets = librosa.onset.onset_detect(
         y=mono,
         sr=int(sample_rate),
@@ -167,12 +163,16 @@ def detect_onsets_cached(
     return pts
 
 
-def _choose_fft_params(num_samples: int, preferred_n_fft: int = 2048) -> tuple[int, int]:
+def _choose_fft_params(
+    num_samples: int, preferred_n_fft: int = 2048
+) -> tuple[int, int]:
     """Choose a power-of-2 FFT size <= ``num_samples`` and hop length."""
     n_fft = preferred_n_fft
     while n_fft > 64 and n_fft > num_samples:
         n_fft //= 2
-    n_fft = max(64, min(n_fft, num_samples)) if num_samples >= 64 else max(16, num_samples)
+    n_fft = (
+        max(64, min(n_fft, num_samples)) if num_samples >= 64 else max(16, num_samples)
+    )
     hop = max(1, n_fft // 4)
     return n_fft, hop
 
@@ -537,7 +537,9 @@ def time_stretch_buffer(
         raise ValueError(f"rate must be a finite value > 0, got {rate}")
     warp_mode = validate_warp_mode(mode)
     if buf.num_samples == 0:
-        return AudioBuffer.silence(0 if target_samples is None else max(0, int(target_samples)))
+        return AudioBuffer.silence(
+            0 if target_samples is None else max(0, int(target_samples))
+        )
     dst_len = (
         max(0, int(target_samples))
         if target_samples is not None

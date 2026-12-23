@@ -36,7 +36,9 @@ def _soft_ceiling(out: np.ndarray) -> AudioBuffer:
     return AudioBuffer(out.astype(np.float32))
 
 
-def _asymmetric_envelope_mono(rectified: np.ndarray, attack_ms: float, release_ms: float) -> np.ndarray:
+def _asymmetric_envelope_mono(
+    rectified: np.ndarray, attack_ms: float, release_ms: float
+) -> np.ndarray:
     """Fast block-rate asymmetric attack/release envelope follower for a 1D rectified signal."""
     n = rectified.size
     if n == 0:
@@ -70,7 +72,9 @@ def _asymmetric_envelope_mono(rectified: np.ndarray, attack_ms: float, release_m
 
 def _validate_stft_params(n_fft: int, hop_length: int) -> tuple[int, int]:
     fft_size = validate_int_range("n_fft", n_fft, min_value=256, max_value=16384)
-    hop = validate_int_range("hop_length", hop_length, min_value=32, max_value=fft_size // 2)
+    hop = validate_int_range(
+        "hop_length", hop_length, min_value=32, max_value=fft_size // 2
+    )
     return fft_size, hop
 
 
@@ -98,8 +102,12 @@ def spectral_denoise(
         hop_length: STFT hop length in samples (default ``512``).
         mix: Dry/wet blend in ``0.0..1.0`` (``0.0`` is exact dry bypass).
     """
-    red_db = validate_range("reduction_db", reduction_db, min_value=0.0, max_value=48.0, unit="dB")
-    fl_db = validate_range("floor_db", floor_db, min_value=-60.0, max_value=0.0, unit="dB")
+    red_db = validate_range(
+        "reduction_db", reduction_db, min_value=0.0, max_value=48.0, unit="dB"
+    )
+    fl_db = validate_range(
+        "floor_db", floor_db, min_value=-60.0, max_value=0.0, unit="dB"
+    )
     smooth = validate_range("smoothing", smoothing, min_value=0.0, max_value=0.98)
     fft_size, hop = _validate_stft_params(n_fft, hop_length)
     m = validate_range("mix", mix, min_value=0.0, max_value=1.0)
@@ -195,7 +203,9 @@ def spectral_denoise(
             w = 0.2 * smooth
             g_smooth = g_time.copy()
             g_smooth[1:-1, :] = (
-                w * g_time[:-2, :] + (1.0 - 2.0 * w) * g_time[1:-1, :] + w * g_time[2:, :]
+                w * g_time[:-2, :]
+                + (1.0 - 2.0 * w) * g_time[1:-1, :]
+                + w * g_time[2:, :]
             )
         else:
             g_smooth = g_time
@@ -240,7 +250,9 @@ def de_hum(
     f0 = validate_hz("base_hz", base_hz, min_hz=20.0, max_hz=500.0)
     n_harm = validate_int_range("harmonics", harmonics, min_value=1, max_value=16)
     q_val = validate_range("q", q, min_value=2.0, max_value=120.0)
-    depth = validate_range("depth_db", depth_db, min_value=0.0, max_value=60.0, unit="dB")
+    depth = validate_range(
+        "depth_db", depth_db, min_value=0.0, max_value=60.0, unit="dB"
+    )
     m = validate_range("mix", mix, min_value=0.0, max_value=1.0)
 
     if buf.num_samples == 0:
@@ -357,7 +369,9 @@ def de_click(
         mix: Dry/wet blend in ``0.0..1.0`` (``0.0`` is exact dry bypass).
     """
     sens = validate_range("sensitivity", sensitivity, min_value=0.0, max_value=1.0)
-    max_ms = validate_range("max_click_ms", max_click_ms, min_value=0.1, max_value=20.0, unit="ms")
+    max_ms = validate_range(
+        "max_click_ms", max_click_ms, min_value=0.1, max_value=20.0, unit="ms"
+    )
     m = validate_range("mix", mix, min_value=0.0, max_value=1.0)
 
     if buf.num_samples == 0:
@@ -440,8 +454,12 @@ def de_reverb(
         mix: Dry/wet blend in ``0.0..1.0`` (``0.0`` is exact dry bypass).
     """
     amt = validate_range("amount", amount, min_value=0.0, max_value=1.0)
-    decay = validate_range("decay_ms", decay_ms, min_value=20.0, max_value=2000.0, unit="ms")
-    fl_db = validate_range("floor_db", floor_db, min_value=-48.0, max_value=0.0, unit="dB")
+    decay = validate_range(
+        "decay_ms", decay_ms, min_value=20.0, max_value=2000.0, unit="ms"
+    )
+    fl_db = validate_range(
+        "floor_db", floor_db, min_value=-48.0, max_value=0.0, unit="dB"
+    )
     fft_size, hop = _validate_stft_params(n_fft, hop_length)
     m = validate_range("mix", mix, min_value=0.0, max_value=1.0)
 
@@ -483,7 +501,9 @@ def de_reverb(
         reverb_est = np.zeros_like(power)
         one_minus_b = 1.0 - beta
         for t in range(early_frames, n_frames):
-            reverb_est[:, t] = beta * reverb_est[:, t - 1] + one_minus_b * power[:, t - early_frames]
+            reverb_est[:, t] = (
+                beta * reverb_est[:, t - 1] + one_minus_b * power[:, t - early_frames]
+            )
 
         direct_est = np.maximum(power - gamma * reverb_est, 0.0)
         g_mag = np.sqrt(direct_est / np.maximum(power, 1e-18))
@@ -496,12 +516,18 @@ def de_reverb(
             prev = g_smooth[:, t - 1]
             curr = g_raw[:, t]
             rising = curr > prev
-            g_smooth[:, t] = np.where(rising, 0.2 * prev + 0.8 * curr, 0.65 * prev + 0.35 * curr)
+            g_smooth[:, t] = np.where(
+                rising, 0.2 * prev + 0.8 * curr, 0.65 * prev + 0.35 * curr
+            )
 
         # Light 3-bin frequency smoothing to avoid narrow-band ringing.
         if n_bins >= 3:
             g_freq = g_smooth.copy()
-            g_freq[1:-1, :] = 0.15 * g_smooth[:-2, :] + 0.70 * g_smooth[1:-1, :] + 0.15 * g_smooth[2:, :]
+            g_freq[1:-1, :] = (
+                0.15 * g_smooth[:-2, :]
+                + 0.70 * g_smooth[1:-1, :]
+                + 0.15 * g_smooth[2:, :]
+            )
         else:
             g_freq = g_smooth
 
@@ -545,10 +571,18 @@ def de_plosive(
         mix: Dry/wet blend in ``0.0..1.0`` (``0.0`` is exact dry bypass).
     """
     fc = validate_hz("cutoff_hz", cutoff_hz, min_hz=40.0, max_hz=400.0)
-    thresh = validate_range("threshold_db", threshold_db, min_value=-60.0, max_value=0.0, unit="dB")
-    max_cut = validate_range("max_cut_db", max_cut_db, min_value=0.0, max_value=30.0, unit="dB")
-    att = validate_range("attack_ms", attack_ms, min_value=0.2, max_value=50.0, unit="ms")
-    rel = validate_range("release_ms", release_ms, min_value=5.0, max_value=500.0, unit="ms")
+    thresh = validate_range(
+        "threshold_db", threshold_db, min_value=-60.0, max_value=0.0, unit="dB"
+    )
+    max_cut = validate_range(
+        "max_cut_db", max_cut_db, min_value=0.0, max_value=30.0, unit="dB"
+    )
+    att = validate_range(
+        "attack_ms", attack_ms, min_value=0.2, max_value=50.0, unit="ms"
+    )
+    rel = validate_range(
+        "release_ms", release_ms, min_value=5.0, max_value=500.0, unit="ms"
+    )
     m = validate_range("mix", mix, min_value=0.0, max_value=1.0)
 
     if buf.num_samples == 0:

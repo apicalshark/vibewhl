@@ -78,9 +78,21 @@ class _SessionInspectViewsMixin:
                 continue
             prefix = self._canonical_owner_prefix("track", name)
             channel_specs = (
-                ("trim_db", float(track.trim_db), sorted(self._PARAM_TRIM - {"trim_db"})),
-                ("gain_db", float(track.gain_db), sorted(self._PARAM_GAIN - {"gain_db"})),
-                ("fader_db", float(track.fader_db), sorted(self._PARAM_FADER - {"fader_db"})),
+                (
+                    "trim_db",
+                    float(track.trim_db),
+                    sorted(self._PARAM_TRIM - {"trim_db"}),
+                ),
+                (
+                    "gain_db",
+                    float(track.gain_db),
+                    sorted(self._PARAM_GAIN - {"gain_db"}),
+                ),
+                (
+                    "fader_db",
+                    float(track.fader_db),
+                    sorted(self._PARAM_FADER - {"fader_db"}),
+                ),
                 ("pan", float(track.pan), sorted(self._PARAM_PAN - {"pan"})),
                 ("width", float(track.width), sorted(self._PARAM_WIDTH - {"width"})),
             )
@@ -168,7 +180,11 @@ class _SessionInspectViewsMixin:
             channel_specs = (
                 ("trim_db", float(bus.trim_db), sorted(self._PARAM_TRIM - {"trim_db"})),
                 ("gain_db", float(bus.gain_db), sorted(self._PARAM_GAIN - {"gain_db"})),
-                ("fader_db", float(bus.fader_db), sorted(self._PARAM_FADER - {"fader_db"})),
+                (
+                    "fader_db",
+                    float(bus.fader_db),
+                    sorted(self._PARAM_FADER - {"fader_db"}),
+                ),
                 ("pan", float(bus.pan), sorted(self._PARAM_PAN - {"pan"})),
                 ("width", float(bus.width), sorted(self._PARAM_WIDTH - {"width"})),
             )
@@ -308,13 +324,10 @@ class _SessionInspectViewsMixin:
                 }
                 if include_aliases:
                     entry["aliases"] = aliases
-                    entry["target_aliases"] = [
-                        f"mod:{mod_name}.{a}" for a in aliases
-                    ]
+                    entry["target_aliases"] = [f"mod:{mod_name}.{a}" for a in aliases]
                 targets.append(entry)
 
         return targets
-
 
     def inspect(self, include_targets: bool = False) -> dict[str, Any]:
         """Return a structured, read-only session summary (ADR 0008 introspection).
@@ -362,7 +375,9 @@ class _SessionInspectViewsMixin:
                 "is_frozen": t.is_frozen,
                 "freeze_include_fx": t.freeze_include_fx if t.is_frozen else None,
                 "freeze_hash": t.freeze_hash,
-                "clips": [self._json_safe(clip_summary(c, tl)) for c in self._merged_clips(t)],
+                "clips": [
+                    self._json_safe(clip_summary(c, tl)) for c in self._merged_clips(t)
+                ],
             }
         playlist_clips: dict[str, Any] = {
             track_name: [self._json_safe(clip_summary(c, tl)) for c in clips]
@@ -370,7 +385,9 @@ class _SessionInspectViewsMixin:
         }
         # Tracks may own clips not registered on the playlist (direct Track.clips appends).
         for name, t in self.tracks.items():
-            merged = [self._json_safe(clip_summary(c, tl)) for c in self._merged_clips(t)]
+            merged = [
+                self._json_safe(clip_summary(c, tl)) for c in self._merged_clips(t)
+            ]
             if merged:
                 playlist_clips[name] = merged
         summary: dict[str, Any] = {
@@ -533,7 +550,6 @@ class _SessionInspectViewsMixin:
             summary["targets"] = self.list_targets()
         return summary
 
-
     @staticmethod
     def _format_fx_stages_text(
         stage_names: list[str],
@@ -542,10 +558,11 @@ class _SessionInspectViewsMixin:
         if not stage_details:
             return stage_names
         return [
-            f"{st['name']}(bypassed)" if not st.get("enabled", True) else str(st["name"])
+            f"{st['name']}(bypassed)"
+            if not st.get("enabled", True)
+            else str(st["name"])
             for st in stage_details
         ]
-
 
     def inspect_text(self) -> str:
         """Return a compact, human-readable text summary of ``self.inspect()``."""
@@ -663,4 +680,3 @@ class _SessionInspectViewsMixin:
             )
             lines.append(f"Post-Master FX: {post_labels}")
         return "\n".join(lines)
-

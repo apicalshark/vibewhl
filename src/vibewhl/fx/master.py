@@ -56,17 +56,52 @@ class MasterLook:
     """LYNX-inspired 5-stage studio mastering preset (7-band EQ + 3-band MBC + tone/width)."""
 
     name: str
-    low_110_db: Annotated[float, Param(unit="dB", description="110 Hz low-shelf gain")] = 0.0
-    mud_300_db: Annotated[float, Param(unit="dB", description="300 Hz mud-carve peaking gain")] = 0.0
-    mid_1200_db: Annotated[float, Param(unit="dB", description="1.2 kHz midrange peaking gain")] = 0.0
-    deharsh_2800_db: Annotated[float, Param(unit="dB", description="2.8 kHz ear-fatigue cut gain")] = -1.5
-    pres_4000_db: Annotated[float, Param(unit="dB", description="4 kHz presence peaking gain")] = 0.0
-    air_10000_db: Annotated[float, Param(unit="dB", description="10 kHz high-shelf air gain")] = 0.0
-    mb_ratio_lo: Annotated[float, Param(min=1.0, unit="ratio", description="Low-band multiband compression ratio")] = 2.0
-    mb_ratio_mid: Annotated[float, Param(min=1.0, unit="ratio", description="Mid-band multiband compression ratio")] = 2.2
-    mb_ratio_hi: Annotated[float, Param(min=1.0, unit="ratio", description="High-band multiband compression ratio")] = 2.5
-    tape_warmth: Annotated[float, Param(min=0.0, max=1.0, unit="ratio", description="Warm tape saturation amount")] = 0.0
-    stereo_width: Annotated[float, Param(min=0.0, unit="ratio", description="Mid/Side stereo width multiplier")] = 1.0
+    low_110_db: Annotated[
+        float, Param(unit="dB", description="110 Hz low-shelf gain")
+    ] = 0.0
+    mud_300_db: Annotated[
+        float, Param(unit="dB", description="300 Hz mud-carve peaking gain")
+    ] = 0.0
+    mid_1200_db: Annotated[
+        float, Param(unit="dB", description="1.2 kHz midrange peaking gain")
+    ] = 0.0
+    deharsh_2800_db: Annotated[
+        float, Param(unit="dB", description="2.8 kHz ear-fatigue cut gain")
+    ] = -1.5
+    pres_4000_db: Annotated[
+        float, Param(unit="dB", description="4 kHz presence peaking gain")
+    ] = 0.0
+    air_10000_db: Annotated[
+        float, Param(unit="dB", description="10 kHz high-shelf air gain")
+    ] = 0.0
+    mb_ratio_lo: Annotated[
+        float,
+        Param(
+            min=1.0, unit="ratio", description="Low-band multiband compression ratio"
+        ),
+    ] = 2.0
+    mb_ratio_mid: Annotated[
+        float,
+        Param(
+            min=1.0, unit="ratio", description="Mid-band multiband compression ratio"
+        ),
+    ] = 2.2
+    mb_ratio_hi: Annotated[
+        float,
+        Param(
+            min=1.0, unit="ratio", description="High-band multiband compression ratio"
+        ),
+    ] = 2.5
+    tape_warmth: Annotated[
+        float,
+        Param(
+            min=0.0, max=1.0, unit="ratio", description="Warm tape saturation amount"
+        ),
+    ] = 0.0
+    stereo_width: Annotated[
+        float,
+        Param(min=0.0, unit="ratio", description="Mid/Side stereo width multiplier"),
+    ] = 1.0
 
     def to_fx_chain(self) -> FXChain:
         """Convert this MasterLook preset into an inspectable, editable FXChain."""
@@ -199,7 +234,9 @@ def build_master_look_chain(look: str | MasterLook, *, oversample: int = 4) -> F
     factor = validate_oversample(oversample)
     look_obj = resolve_master_look(look)
     if look_obj is None:
-        raise ValueError("build_master_look_chain requires a valid MasterLook name or instance")
+        raise ValueError(
+            "build_master_look_chain requires a valid MasterLook name or instance"
+        )
 
     chain = FXChain()
     chain.add_plugin(HighpassFilter(cutoff_frequency_hz=25.0), name="eq_highpass")
@@ -259,10 +296,14 @@ def build_master_chain(
         chain.ultrasonic_lowpass(cutoff_hz=18500.0, order=4)
         if include_glue:
             chain.add_plugin(
-                Compressor(threshold_db=-14.0, ratio=2.5, attack_ms=8.0, release_ms=55.0),
+                Compressor(
+                    threshold_db=-14.0, ratio=2.5, attack_ms=8.0, release_ms=55.0
+                ),
                 name="glue_compressor",
             )
-        chain.soft_clipper(ceiling_db=limiter_ceiling + 0.25, oversample=4, drive_db=0.0)
+        chain.soft_clipper(
+            ceiling_db=limiter_ceiling + 0.25, oversample=4, drive_db=0.0
+        )
     elif include_glue:
         chain.add_plugin(
             Compressor(threshold_db=-10.0, ratio=2.5, attack_ms=10.0, release_ms=80.0),
@@ -281,7 +322,11 @@ def _apply_master_look(
     validate_oversample(oversample)
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
-    return build_master_look_chain(look, oversample=oversample).process(buf).pad_or_trim(buf.num_samples)
+    return (
+        build_master_look_chain(look, oversample=oversample)
+        .process(buf)
+        .pad_or_trim(buf.num_samples)
+    )
 
 
 def resolve_master_look(look: str | MasterLook | None) -> MasterLook | None:
@@ -300,10 +345,21 @@ def resolve_master_look(look: str | MasterLook | None) -> MasterLook | None:
 def _master_bus_with_true_peak(
     buf: AudioBuffer,
     *,
-    target_lufs: Annotated[float, Param(unit="LUFS", description="Target integrated loudness")] = -10.5,
-    ceiling_dbtp: Annotated[float, Param(max=0.0, unit="dBTP", description="Maximum true-peak limiter ceiling")] = -1.0,
-    tolerance_lufs: Annotated[float, Param(min=0.01, unit="LU", description="Acceptable LUFS solver tolerance")] = 0.15,
-    max_iters: Annotated[int, Param(min=1, unit="iters", description="Maximum loudness solver iterations")] = 16,
+    target_lufs: Annotated[
+        float, Param(unit="LUFS", description="Target integrated loudness")
+    ] = -10.5,
+    ceiling_dbtp: Annotated[
+        float,
+        Param(max=0.0, unit="dBTP", description="Maximum true-peak limiter ceiling"),
+    ] = -1.0,
+    tolerance_lufs: Annotated[
+        float,
+        Param(min=0.01, unit="LU", description="Acceptable LUFS solver tolerance"),
+    ] = 0.15,
+    max_iters: Annotated[
+        int,
+        Param(min=1, unit="iters", description="Maximum loudness solver iterations"),
+    ] = 16,
     look: str | MasterLook | FXChain | None = None,
     master_chain: FXChain | None = None,
     warn_on_tolerance_miss: bool = False,
@@ -345,7 +401,10 @@ def _master_bus_with_true_peak(
     if active_indices:
         last_idx = active_indices[-1]
         last_stage = effective_chain.stages[last_idx]
-        if last_stage.name == "soft_clipper" or last_stage.method_name == "soft_clipper":
+        if (
+            last_stage.name == "soft_clipper"
+            or last_stage.method_name == "soft_clipper"
+        ):
             trailing_clipper = last_stage
             pre_chain = FXChain()
             pre_chain._stages = list(effective_chain.stages[:last_idx])
@@ -381,35 +440,45 @@ def _master_bus_with_true_peak(
     lookahead_ms = 4.0 if is_hyper_loud else 5.0
 
     gain_plugin = Gain(gain_db=0.0)
-    lim_only_board = Pedalboard([
-        BrickwallLimiter(
-            ceiling_db=float(limiter_ceiling),
-            release_ms=release_ms,
-            lookahead_ms=lookahead_ms,
-            true_peak=True,
-        ),
-    ])
-    glue_board: Pedalboard | None = None
-    if trailing_glue is not None and trailing_glue.is_plugin and trailing_glue.mix >= 1.0 - 1e-6:
-        glue_board = Pedalboard([
-            gain_plugin,
-            trailing_glue.processor,
+    lim_only_board = Pedalboard(
+        [
             BrickwallLimiter(
                 ceiling_db=float(limiter_ceiling),
                 release_ms=release_ms,
                 lookahead_ms=lookahead_ms,
                 true_peak=True,
             ),
-        ])
-    plain_board = Pedalboard([
-        gain_plugin,
-        BrickwallLimiter(
-            ceiling_db=float(limiter_ceiling),
-            release_ms=release_ms,
-            lookahead_ms=lookahead_ms,
-            true_peak=True,
-        ),
-    ])
+        ]
+    )
+    glue_board: Pedalboard | None = None
+    if (
+        trailing_glue is not None
+        and trailing_glue.is_plugin
+        and trailing_glue.mix >= 1.0 - 1e-6
+    ):
+        glue_board = Pedalboard(
+            [
+                gain_plugin,
+                trailing_glue.processor,
+                BrickwallLimiter(
+                    ceiling_db=float(limiter_ceiling),
+                    release_ms=release_ms,
+                    lookahead_ms=lookahead_ms,
+                    true_peak=True,
+                ),
+            ]
+        )
+    plain_board = Pedalboard(
+        [
+            gain_plugin,
+            BrickwallLimiter(
+                ceiling_db=float(limiter_ceiling),
+                release_ms=release_ms,
+                lookahead_ms=lookahead_ms,
+                true_peak=True,
+            ),
+        ]
+    )
 
     use_coarse_clipper = (
         trailing_clipper is not None
@@ -464,7 +533,9 @@ def _master_bus_with_true_peak(
                     wet_arr = (
                         (1.0 - coarse_mix) * driven.data + coarse_mix * wet_arr
                     ).astype(np.float32)
-                clipped = AudioBuffer._from_trusted(wet_arr).pad_or_trim(buf.num_samples)
+                clipped = AudioBuffer._from_trusted(wet_arr).pad_or_trim(
+                    buf.num_samples
+                )
             else:
                 clipped = trailing_clipper.process(driven).pad_or_trim(buf.num_samples)
             lim_only_board.reset()
@@ -478,7 +549,9 @@ def _master_bus_with_true_peak(
                 driven = work_buf.apply_gain_db(float(gain_db))
                 glued = trailing_glue.process(driven).pad_or_trim(buf.num_samples)
                 lim_only_board.reset()
-                out = run_pedalboard(lim_only_board, glued.data, SAMPLE_RATE, reset=True)
+                out = run_pedalboard(
+                    lim_only_board, glued.data, SAMPLE_RATE, reset=True
+                )
         else:
             plain_board.reset()
             gain_plugin.gain_db = float(gain_db)
@@ -499,7 +572,10 @@ def _master_bus_with_true_peak(
         should_verify_tp = (
             verify_tp
             or abs(target_lufs - lufs) <= tp_verify_band_lu
-            or (best_verified_err is not None and abs(target_lufs - lufs) < best_verified_err)
+            or (
+                best_verified_err is not None
+                and abs(target_lufs - lufs) < best_verified_err
+            )
         )
         if not should_verify_tp:
             return cand, lufs, None, False
@@ -610,7 +686,9 @@ def _master_bus_with_true_peak(
                 if sec_slope > 1e-3:
                     damped_step = float(np.clip(0.9 * (err / sec_slope), -18.0, 18.0))
                     if (err > 0 and damped_step > 0) or (err < 0 and damped_step < 0):
-                        next_g = float(np.clip(g + damped_step, min_gain_db, max_gain_db))
+                        next_g = float(
+                            np.clip(g + damped_step, min_gain_db, max_gain_db)
+                        )
 
             if next_g is None:
                 pos_mult = 1.8 if is_hyper_loud else 1.25
@@ -657,7 +735,9 @@ def _master_bus_with_true_peak(
             needs_refine = True
 
     # Conditional 8x VHQ safety guard only when 4x peak is within 0.25 dB of ceiling.
-    best_buf, best_lufs, final_tp, trimmed_tp8 = _apply_tp8_guard(best_buf, best_tp4, best_lufs)
+    best_buf, best_lufs, final_tp, trimmed_tp8 = _apply_tp8_guard(
+        best_buf, best_tp4, best_lufs
+    )
     if trimmed_tp8:
         best_err = abs(target_lufs - best_lufs)
         needs_refine = True
@@ -696,10 +776,24 @@ def _master_bus_with_true_peak(
 def master_bus(
     buf: AudioBuffer,
     *,
-    target_lufs: Annotated[float, Param(min=-40.0, max=0.0, unit="LUFS", description="Target integrated loudness")] = -10.5,
-    ceiling_dbtp: Annotated[float, Param(min=-12.0, max=0.0, unit="dBTP", description="Maximum true-peak ceiling")] = -1.0,
-    tolerance_lufs: Annotated[float, Param(min=0.01, unit="LU", description="Acceptable LUFS solver tolerance")] = 0.15,
-    max_iters: Annotated[int, Param(min=1, unit="iters", description="Maximum loudness solver iterations")] = 16,
+    target_lufs: Annotated[
+        float,
+        Param(
+            min=-40.0, max=0.0, unit="LUFS", description="Target integrated loudness"
+        ),
+    ] = -10.5,
+    ceiling_dbtp: Annotated[
+        float,
+        Param(min=-12.0, max=0.0, unit="dBTP", description="Maximum true-peak ceiling"),
+    ] = -1.0,
+    tolerance_lufs: Annotated[
+        float,
+        Param(min=0.01, unit="LU", description="Acceptable LUFS solver tolerance"),
+    ] = 0.15,
+    max_iters: Annotated[
+        int,
+        Param(min=1, unit="iters", description="Maximum loudness solver iterations"),
+    ] = 16,
     look: str | MasterLook | FXChain | None = None,
     master_chain: FXChain | None = None,
     warn_on_tolerance_miss: bool = False,
@@ -817,9 +911,7 @@ class MasterPipeline:
             )
             post_modified = True
         elif abs(float(self.master_width) - 1.0) > 1e-6:
-            work = work.apply_width(
-                self.master_width, mono_below_hz=self.mono_below_hz
-            )
+            work = work.apply_width(self.master_width, mono_below_hz=self.mono_below_hz)
             post_modified = True
 
         if gain_db_curve is not None:

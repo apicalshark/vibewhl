@@ -22,12 +22,18 @@ from vibewhl.fx import amp_cab, console, effects
 from vibewhl.instruments import protocol, sfz, wavetable
 
 
-def _ref_low_shelf(fc: float, gain_db: float, fs: float, slope: float) -> tuple[np.ndarray, np.ndarray]:
+def _ref_low_shelf(
+    fc: float, gain_db: float, fs: float, slope: float
+) -> tuple[np.ndarray, np.ndarray]:
     a_lin = 10.0 ** (gain_db / 40.0)
     w0 = 2.0 * np.pi * float(np.clip(fc, 20.0, fs * 0.45)) / fs
     cos_w0 = np.cos(w0)
     sin_w0 = np.sin(w0)
-    alpha = sin_w0 * 0.5 * np.sqrt(max(1e-6, (a_lin + 1.0 / a_lin) * (1.0 / slope - 1.0) + 2.0))
+    alpha = (
+        sin_w0
+        * 0.5
+        * np.sqrt(max(1e-6, (a_lin + 1.0 / a_lin) * (1.0 / slope - 1.0) + 2.0))
+    )
     two_sqrt_a_alpha = 2.0 * np.sqrt(a_lin) * alpha
     b0 = a_lin * ((a_lin + 1.0) - (a_lin - 1.0) * cos_w0 + two_sqrt_a_alpha)
     b1 = 2.0 * a_lin * ((a_lin - 1.0) - (a_lin + 1.0) * cos_w0)
@@ -38,12 +44,18 @@ def _ref_low_shelf(fc: float, gain_db: float, fs: float, slope: float) -> tuple[
     return np.array([b0, b1, b2]) / a0, np.array([a0, a1, a2]) / a0
 
 
-def _ref_high_shelf(fc: float, gain_db: float, fs: float, slope: float) -> tuple[np.ndarray, np.ndarray]:
+def _ref_high_shelf(
+    fc: float, gain_db: float, fs: float, slope: float
+) -> tuple[np.ndarray, np.ndarray]:
     a_lin = 10.0 ** (gain_db / 40.0)
     w0 = 2.0 * np.pi * float(np.clip(fc, 20.0, fs * 0.45)) / fs
     cos_w0 = np.cos(w0)
     sin_w0 = np.sin(w0)
-    alpha = sin_w0 * 0.5 * np.sqrt(max(1e-6, (a_lin + 1.0 / a_lin) * (1.0 / slope - 1.0) + 2.0))
+    alpha = (
+        sin_w0
+        * 0.5
+        * np.sqrt(max(1e-6, (a_lin + 1.0 / a_lin) * (1.0 / slope - 1.0) + 2.0))
+    )
     two_sqrt_a_alpha = 2.0 * np.sqrt(a_lin) * alpha
     b0 = a_lin * ((a_lin + 1.0) + (a_lin - 1.0) * cos_w0 + two_sqrt_a_alpha)
     b1 = -2.0 * a_lin * ((a_lin - 1.0) + (a_lin + 1.0) * cos_w0)
@@ -54,7 +66,9 @@ def _ref_high_shelf(fc: float, gain_db: float, fs: float, slope: float) -> tuple
     return np.array([b0, b1, b2]) / a0, np.array([a0, a1, a2]) / a0
 
 
-def _ref_peak(fc: float, gain_db: float, q: float, fs: float) -> tuple[np.ndarray, np.ndarray]:
+def _ref_peak(
+    fc: float, gain_db: float, q: float, fs: float
+) -> tuple[np.ndarray, np.ndarray]:
     a_lin = 10.0 ** (gain_db / 40.0)
     w0 = 2.0 * np.pi * float(np.clip(fc, 20.0, fs * 0.45)) / fs
     cos_w0 = np.cos(w0)
@@ -71,7 +85,9 @@ def _ref_peak(fc: float, gain_db: float, q: float, fs: float) -> tuple[np.ndarra
 @pytest.mark.parametrize("fc", [5.0, 20.0, 120.0, 1000.0, 8000.0, 40000.0])
 @pytest.mark.parametrize("q", [0.01, 0.5, 0.707, 4.0, 25.0])
 @pytest.mark.parametrize("filter_type", ["lowpass", "highpass", "bandpass", "notch"])
-def test_scalar_non_gain_filters_match_reference(fc: float, q: float, filter_type: str) -> None:
+def test_scalar_non_gain_filters_match_reference(
+    fc: float, q: float, filter_type: str
+) -> None:
     fc_c = float(np.clip(fc, 25.0, SAMPLE_RATE * 0.45))
     q_c = float(np.clip(q, 0.1, 18.0))
     w0 = 2.0 * np.pi * fc_c / SAMPLE_RATE
@@ -79,13 +95,37 @@ def test_scalar_non_gain_filters_match_reference(fc: float, q: float, filter_typ
     alpha = np.sin(w0) / (2.0 * q_c)
     a0 = 1.0 + alpha
     if filter_type == "lowpass":
-        expected = ((1.0 - cos_w0) * 0.5 / a0, (1.0 - cos_w0) / a0, (1.0 - cos_w0) * 0.5 / a0, -2.0 * cos_w0 / a0, (1.0 - alpha) / a0)
+        expected = (
+            (1.0 - cos_w0) * 0.5 / a0,
+            (1.0 - cos_w0) / a0,
+            (1.0 - cos_w0) * 0.5 / a0,
+            -2.0 * cos_w0 / a0,
+            (1.0 - alpha) / a0,
+        )
     elif filter_type == "highpass":
-        expected = ((1.0 + cos_w0) * 0.5 / a0, -(1.0 + cos_w0) / a0, (1.0 + cos_w0) * 0.5 / a0, -2.0 * cos_w0 / a0, (1.0 - alpha) / a0)
+        expected = (
+            (1.0 + cos_w0) * 0.5 / a0,
+            -(1.0 + cos_w0) / a0,
+            (1.0 + cos_w0) * 0.5 / a0,
+            -2.0 * cos_w0 / a0,
+            (1.0 - alpha) / a0,
+        )
     elif filter_type == "bandpass":
-        expected = (alpha / a0, 0.0, -alpha / a0, -2.0 * cos_w0 / a0, (1.0 - alpha) / a0)
+        expected = (
+            alpha / a0,
+            0.0,
+            -alpha / a0,
+            -2.0 * cos_w0 / a0,
+            (1.0 - alpha) / a0,
+        )
     else:
-        expected = (1.0 / a0, -2.0 * cos_w0 / a0, 1.0 / a0, -2.0 * cos_w0 / a0, (1.0 - alpha) / a0)
+        expected = (
+            1.0 / a0,
+            -2.0 * cos_w0 / a0,
+            1.0 / a0,
+            -2.0 * cos_w0 / a0,
+            (1.0 - alpha) / a0,
+        )
 
     got = rbj_biquad_coeffs(filter_type, fc, q=q, fc_min=25.0, q_min=0.1, q_max=18.0)  # type: ignore[arg-type]
     np.testing.assert_allclose(got, expected, atol=1e-12, rtol=0.0)
@@ -97,7 +137,11 @@ def test_scalar_non_gain_filters_match_reference(fc: float, q: float, filter_typ
 def test_amp_cab_helpers_match_reference(fc: float, gain_db: float, fs: float) -> None:
     if abs(gain_db) < 1e-4:
         b_id, a_id = np.array([1.0, 0.0, 0.0]), np.array([1.0, 0.0, 0.0])
-        for fn in (amp_cab._biquad_low_shelf, amp_cab._biquad_high_shelf, amp_cab._biquad_peak):
+        for fn in (
+            amp_cab._biquad_low_shelf,
+            amp_cab._biquad_high_shelf,
+            amp_cab._biquad_peak,
+        ):
             b, a = fn(fc, gain_db, fs=fs)
             np.testing.assert_allclose(b, b_id, atol=1e-12)
             np.testing.assert_allclose(a, a_id, atol=1e-12)
@@ -132,7 +176,9 @@ def test_console_helpers_match_reference(fc: float, gain_db: float) -> None:
         row_sh = console._biquad_shelf(fc, gain_db, high=high)
         assert row_sh.shape == (6,)
         assert row_sh.dtype == np.float64
-        rb, ra = (_ref_high_shelf if high else _ref_low_shelf)(fc, gain_db, SAMPLE_RATE, 1.0)
+        rb, ra = (_ref_high_shelf if high else _ref_low_shelf)(
+            fc, gain_db, SAMPLE_RATE, 1.0
+        )
         np.testing.assert_allclose(row_sh, np.concatenate([rb, ra]), atol=1e-12)
 
 
@@ -142,13 +188,25 @@ def test_instrument_lowpass_clamping_floors_preserved() -> None:
     sos_wt = wavetable._rbj_lowpass_sos(10.0, 0.1)
     assert sos_proto.shape == (1, 6)
     assert sos_wt.shape == (1, 6)
-    np.testing.assert_allclose(sos_proto, protocol._rbj_lowpass_sos(25.0, 0.5), atol=1e-12)
-    np.testing.assert_allclose(sos_wt, wavetable._rbj_lowpass_sos(30.0, 0.5), atol=1e-12)
+    np.testing.assert_allclose(
+        sos_proto, protocol._rbj_lowpass_sos(25.0, 0.5), atol=1e-12
+    )
+    np.testing.assert_allclose(
+        sos_wt, wavetable._rbj_lowpass_sos(30.0, 0.5), atol=1e-12
+    )
     assert not np.allclose(sos_proto, sos_wt)
 
     # Upper Q clamp at 14.0
-    np.testing.assert_allclose(protocol._rbj_lowpass_sos(1000.0, 99.0), protocol._rbj_lowpass_sos(1000.0, 14.0), atol=1e-12)
-    np.testing.assert_allclose(wavetable._rbj_lowpass_sos(1000.0, 99.0), wavetable._rbj_lowpass_sos(1000.0, 14.0), atol=1e-12)
+    np.testing.assert_allclose(
+        protocol._rbj_lowpass_sos(1000.0, 99.0),
+        protocol._rbj_lowpass_sos(1000.0, 14.0),
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        wavetable._rbj_lowpass_sos(1000.0, 99.0),
+        wavetable._rbj_lowpass_sos(1000.0, 14.0),
+        atol=1e-12,
+    )
 
 
 @pytest.mark.parametrize(
@@ -209,7 +267,9 @@ def test_vectorized_section_coeffs_and_reexport() -> None:
         b0, b1, b2, a1, a2 = _rbj_section_coeffs(fc_arr, kind, 1.5)
         for i, fc in enumerate(fc_arr):
             sc = rbj_biquad_coeffs(ftype, float(fc), q=1.5, fc_min=20.0, q_min=0.05)  # type: ignore[arg-type]
-            np.testing.assert_allclose([b0[i], b1[i], b2[i], a1[i], a2[i]], sc, atol=1e-12)
+            np.testing.assert_allclose(
+                [b0[i], b1[i], b2[i], a1[i], a2[i]], sc, atol=1e-12
+            )
 
 
 def test_leaf_module_and_protocol_import_hygiene() -> None:

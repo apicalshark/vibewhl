@@ -116,21 +116,15 @@ class KeyboardMapping:
         if self.map_size < 0:
             raise ValueError(f"map_size must be >= 0, got {self.map_size}")
         if not (0 <= self.first_midi <= 127):
-            raise ValueError(
-                f"first_midi must be in 0..127, got {self.first_midi}"
-            )
+            raise ValueError(f"first_midi must be in 0..127, got {self.first_midi}")
         if not (0 <= self.last_midi <= 127):
-            raise ValueError(
-                f"last_midi must be in 0..127, got {self.last_midi}"
-            )
+            raise ValueError(f"last_midi must be in 0..127, got {self.last_midi}")
         if self.first_midi > self.last_midi:
             raise ValueError(
                 f"first_midi ({self.first_midi}) must be <= last_midi ({self.last_midi})"
             )
         if not (0 <= self.middle_midi <= 127):
-            raise ValueError(
-                f"middle_midi must be in 0..127, got {self.middle_midi}"
-            )
+            raise ValueError(f"middle_midi must be in 0..127, got {self.middle_midi}")
         if not (0 <= self.reference_midi <= 127):
             raise ValueError(
                 f"reference_midi must be in 0..127, got {self.reference_midi}"

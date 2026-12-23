@@ -37,7 +37,9 @@ class _SessionTargetsMixin:
         if owner_kind == "master":
             chain = self.master_fx
         elif owner_kind == "post_master":
-            chain = post_master_fx if post_master_fx is not None else self.post_master_fx
+            chain = (
+                post_master_fx if post_master_fx is not None else self.post_master_fx
+            )
         else:
             obj = (
                 self.tracks.get(owner)
@@ -53,7 +55,6 @@ class _SessionTargetsMixin:
             if st.method_name:
                 names.append(str(st.method_name))
         return names
-
 
     @staticmethod
     def _synth_parameter_defaults(
@@ -104,7 +105,6 @@ class _SessionTargetsMixin:
                 return {}
         return {}
 
-
     def _resolve_synth_parameter(
         self, owner: str, param: str, *, allow_compile: bool = True
     ) -> str | None:
@@ -125,7 +125,6 @@ class _SessionTargetsMixin:
             return "cutoff"
         return None
 
-
     def _resolve_fx_target(
         self,
         owner_kind: str,
@@ -142,7 +141,9 @@ class _SessionTargetsMixin:
                     "Target owner 'master' has no master_fx FXChain to target"
                 )
         elif owner_kind == "post_master":
-            chain = post_master_fx if post_master_fx is not None else self.post_master_fx
+            chain = (
+                post_master_fx if post_master_fx is not None else self.post_master_fx
+            )
             if chain is None:
                 raise ValueError(
                     "Target owner 'post_master' has no post_master_fx FXChain to target"
@@ -192,7 +193,6 @@ class _SessionTargetsMixin:
                 f"'{param}'. Available: {avail}"
             ) from exc
         return stage_idx, canon
-
 
     def _resolve_target(
         self,
@@ -540,7 +540,6 @@ class _SessionTargetsMixin:
             ) from exc
         return owner_kind, owner, "fx", (stage_idx, canon)
 
-
     def _target_base(
         self,
         owner_kind: str,
@@ -604,7 +603,11 @@ class _SessionTargetsMixin:
                     if key.lower() == str(extra).lower():
                         route = candidate
                         break
-            return float(route.pan) if (route is not None and route.pan is not None) else 0.0
+            return (
+                float(route.pan)
+                if (route is not None and route.pan is not None)
+                else 0.0
+            )
         if category == "fx":
             stage_idx, param = extra
             assert obj.fx is not None
@@ -617,7 +620,6 @@ class _SessionTargetsMixin:
                 return float(inst_params[param])
             return float(defaults.get(param, 0.0))
         raise ValueError(f"Unknown target category '{category}'")
-
 
     @staticmethod
     def _legacy_clip_category(track_name: str, raw_target: str) -> str | None:
@@ -668,4 +670,3 @@ class _SessionTargetsMixin:
             if low.endswith("_pan"):
                 return "pan"
         return None
-

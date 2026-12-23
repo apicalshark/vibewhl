@@ -22,15 +22,23 @@ def _make_stereo_test_signal(dur_s: float = 1.0) -> AudioBuffer:
     t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
     rng = np.random.default_rng(7)
     bass = 0.35 * np.sin(2.0 * np.pi * 110.0 * t)
-    chord_l = 0.25 * np.sin(2.0 * np.pi * 440.0 * t) + 0.15 * np.sin(2.0 * np.pi * 2640.0 * t)
-    chord_r = 0.25 * np.sin(2.0 * np.pi * 554.37 * t) + 0.15 * np.sin(2.0 * np.pi * 3520.0 * t)
+    chord_l = 0.25 * np.sin(2.0 * np.pi * 440.0 * t) + 0.15 * np.sin(
+        2.0 * np.pi * 2640.0 * t
+    )
+    chord_r = 0.25 * np.sin(2.0 * np.pi * 554.37 * t) + 0.15 * np.sin(
+        2.0 * np.pi * 3520.0 * t
+    )
     burst = rng.standard_normal(n) * np.exp(-((t - 0.5) ** 2) / (2 * 0.015**2)) * 0.2
-    return AudioBuffer(np.vstack([bass + chord_l + burst, bass + chord_r + burst]).astype(np.float32))
+    return AudioBuffer(
+        np.vstack([bass + chord_l + burst, bass + chord_r + burst]).astype(np.float32)
+    )
 
 
 def test_sms_roundtrip_harmonic_and_noise() -> None:
     src = _make_stereo_test_signal(1.0)
-    model = analyze_sms(src, n_fft=2048, hop_length=256, n_partials=64, n_noise_bands=48)
+    model = analyze_sms(
+        src, n_fft=2048, hop_length=256, n_partials=64, n_noise_bands=48
+    )
     resyn = synthesize_sms(model, seed=123, gl_iters=16)
 
     assert resyn.data.shape == src.data.shape
@@ -143,7 +151,9 @@ def test_sms_short_buffer_and_clamped_hop() -> None:
     raw = (0.25 * rng.standard_normal((2, n_samples))).astype(np.float32)
     buf = AudioBuffer(raw)
 
-    sms_model = analyze_sms(buf, n_fft=1024, hop_length=2048, n_partials=16, n_noise_bands=16)
+    sms_model = analyze_sms(
+        buf, n_fft=1024, hop_length=2048, n_partials=16, n_noise_bands=16
+    )
     assert sms_model.mid.n_samples == n_samples
     assert sms_model.mid.hop_length == 1024
     sms_out = synthesize_sms(sms_model, seed=11, gl_iters=4)
@@ -151,7 +161,12 @@ def test_sms_short_buffer_and_clamped_hop() -> None:
     assert np.all(np.isfinite(sms_out.data))
 
     joint_model = analyze_joint_stereo_sms(
-        buf, n_fft=1024, hop_length=2048, n_partials=16, n_noise_bands=16, n_spatial_bands=16
+        buf,
+        n_fft=1024,
+        hop_length=2048,
+        n_partials=16,
+        n_noise_bands=16,
+        n_spatial_bands=16,
     )
     assert joint_model.left.n_samples == n_samples
     assert joint_model.left.hop_length == 1024
@@ -173,20 +188,34 @@ def test_joint_stereo_reuses_single_batched_stft(monkeypatch) -> None:
 
     monkeypatch.setattr(_Float32STFTPlan, "stft", _counting_stft)
     joint_model = analyze_joint_stereo_sms(
-        src, n_fft=1024, hop_length=128, n_partials=64, n_noise_bands=48, n_spatial_bands=48
+        src,
+        n_fft=1024,
+        hop_length=128,
+        n_partials=64,
+        n_noise_bands=48,
+        n_spatial_bands=48,
     )
 
     assert len(calls) == 1
     assert calls[0] == (2, src.num_samples)
 
     # Verify M/S models derived by STFT linearity match analyze_sms
-    sms_model = analyze_sms(src, n_fft=1024, hop_length=128, n_partials=64, n_noise_bands=48)
+    sms_model = analyze_sms(
+        src, n_fft=1024, hop_length=128, n_partials=64, n_noise_bands=48
+    )
     assert joint_model.mid.target_rms == sms_model.mid.target_rms
     assert joint_model.side.target_rms == sms_model.side.target_rms
-    np.testing.assert_allclose(joint_model.mid.peak_amps, sms_model.mid.peak_amps, rtol=1e-3, atol=1e-4)
-    np.testing.assert_allclose(joint_model.side.peak_amps, sms_model.side.peak_amps, rtol=1e-3, atol=1e-4)
     np.testing.assert_allclose(
-        joint_model.mid.noise_band_env, sms_model.mid.noise_band_env, rtol=1e-3, atol=1e-4
+        joint_model.mid.peak_amps, sms_model.mid.peak_amps, rtol=1e-3, atol=1e-4
+    )
+    np.testing.assert_allclose(
+        joint_model.side.peak_amps, sms_model.side.peak_amps, rtol=1e-3, atol=1e-4
+    )
+    np.testing.assert_allclose(
+        joint_model.mid.noise_band_env,
+        sms_model.mid.noise_band_env,
+        rtol=1e-3,
+        atol=1e-4,
     )
 
     # Deterministic synthesis for identical seeds

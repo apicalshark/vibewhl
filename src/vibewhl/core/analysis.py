@@ -65,14 +65,52 @@ _BAND_NAMES: tuple[str, ...] = tuple(name for name, _, _ in _SPECTRAL_BANDS)
 
 # Standard ISO 266 31-band 1/3-octave center frequencies (20 Hz .. 20 kHz)
 ISO_THIRD_OCTAVE_CENTERS_HZ: tuple[float, ...] = (
-    20.0, 25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0,
-    200.0, 250.0, 315.0, 400.0, 500.0, 630.0, 800.0, 1000.0, 1250.0, 1600.0,
-    2000.0, 2500.0, 3150.0, 4000.0, 5000.0, 6300.0, 8000.0, 10000.0, 12500.0, 16000.0,
+    20.0,
+    25.0,
+    31.5,
+    40.0,
+    50.0,
+    63.0,
+    80.0,
+    100.0,
+    125.0,
+    160.0,
+    200.0,
+    250.0,
+    315.0,
+    400.0,
+    500.0,
+    630.0,
+    800.0,
+    1000.0,
+    1250.0,
+    1600.0,
+    2000.0,
+    2500.0,
+    3150.0,
+    4000.0,
+    5000.0,
+    6300.0,
+    8000.0,
+    10000.0,
+    12500.0,
+    16000.0,
     20000.0,
 )
 _THIRD_OCTAVE_HALF_STEP = 2.0 ** (1.0 / 6.0)
 _NOTE_NAMES_SHARP: tuple[str, ...] = (
-    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    "C",
+    "C#",
+    "D",
+    "D#",
+    "E",
+    "F",
+    "F#",
+    "G",
+    "G#",
+    "A",
+    "A#",
+    "B",
 )
 # Krumhansl-Schmuckler tonal hierarchy profiles (C major / C minor)
 _KS_MAJOR_PROFILE = np.array(
@@ -102,7 +140,9 @@ def _build_third_octave_slices(freqs: np.ndarray) -> tuple[tuple[int, int], ...]
     return tuple(slices)
 
 
-_THIRD_OCTAVE_SLICES_4096: tuple[tuple[int, int], ...] = _build_third_octave_slices(_RFFT_FREQS_4096)
+_THIRD_OCTAVE_SLICES_4096: tuple[tuple[int, int], ...] = _build_third_octave_slices(
+    _RFFT_FREQS_4096
+)
 
 
 def _midi_to_note_name(midi: int) -> str:
@@ -156,7 +196,11 @@ def _validate_curve_options(curve_mode: str, curve_max_points: int = 60) -> None
         raise ValueError(
             f"Unknown curve_mode {curve_mode!r}; expected one of {_VALID_CURVE_MODES}"
         )
-    if isinstance(curve_max_points, bool) or not isinstance(curve_max_points, int) or curve_max_points < 1:
+    if (
+        isinstance(curve_max_points, bool)
+        or not isinstance(curve_max_points, int)
+        or curve_max_points < 1
+    ):
         raise ValueError(
             f"curve_max_points must be an integer >= 1, got {curve_max_points!r}"
         )
@@ -295,7 +339,9 @@ class AudioAnalysisReport:
                 if data.get(k) is None:
                     data.pop(k, None)
         elif curve_mode == "downsampled":
-            curve_ds, hop_sec = _downsample_curve(self.short_term_lufs_curve, curve_max_points)
+            curve_ds, hop_sec = _downsample_curve(
+                self.short_term_lufs_curve, curve_max_points
+            )
             data["short_term_lufs_curve"] = _sanitize_json_value(curve_ds)
             data["short_term_lufs_curve_hop_sec"] = hop_sec
             data.pop("third_octave_mean_db", None)
@@ -329,9 +375,7 @@ class AudioAnalysisReport:
 
     def summary_text(self) -> str:
         """Compact, human-readable text summary of the analysis report."""
-        bands = " | ".join(
-            f"{k}:{v:+.1f}dB" for k, v in self.band_energy_db.items()
-        )
+        bands = " | ".join(f"{k}:{v:+.1f}dB" for k, v in self.band_energy_db.items())
         lines = [
             f"Audio Analysis ({self.duration_seconds:.2f}s @ {self.sample_rate} Hz)",
             (
@@ -367,7 +411,11 @@ class AudioAnalysisReport:
                 f"{h.start_sec:.2f}-{h.end_sec:.2f}s (min={h.min_correlation:+.2f})"
                 for h in self.phase_hotspots[:5]
             )
-            more = f" +{len(self.phase_hotspots) - 5} more" if len(self.phase_hotspots) > 5 else ""
+            more = (
+                f" +{len(self.phase_hotspots) - 5} more"
+                if len(self.phase_hotspots) > 5
+                else ""
+            )
             lines.append(f"  PhaseHotspots: {hs_str}{more}")
         if (
             self.f0_hz is not None
@@ -387,7 +435,9 @@ class AudioAnalysisReport:
                     if self.pitch_confidence is not None
                     else ""
                 )
-                parts.append(f"f0={self.f0_hz:.2f} Hz [{note_part}{cents_part}]{conf_part}")
+                parts.append(
+                    f"f0={self.f0_hz:.2f} Hz [{note_part}{cents_part}]{conf_part}"
+                )
             if self.musical_key is not None:
                 parts.append(f"Key={self.musical_key}")
             if self.estimated_bpm is not None:
@@ -417,9 +467,13 @@ class AudioAnalyzer:
         true_peak_dbtp: float | None = None,
         include_pitch: bool = False,
     ) -> AudioAnalysisReport:
-        buf = AudioBuffer.load_wav(source) if isinstance(source, (str, Path)) else source
+        buf = (
+            AudioBuffer.load_wav(source) if isinstance(source, (str, Path)) else source
+        )
         if not isinstance(buf, AudioBuffer):
-            raise TypeError(f"AudioAnalyzer.analyze expected AudioBuffer or path, got {type(buf).__name__}")
+            raise TypeError(
+                f"AudioAnalyzer.analyze expected AudioBuffer or path, got {type(buf).__name__}"
+            )
 
         n = buf.num_samples
         dur = float(n) / float(SAMPLE_RATE)
@@ -445,11 +499,15 @@ class AudioAnalyzer:
         e_r = float(np.dot(clean_f32[1], clean_f32[1]))
         rms = float(np.sqrt(max(0.0, e_l + e_r) / float(2 * n)))
         rms_dbfs = _lin_to_db(rms)
-        crest_factor_db = float(max(0.0, sample_peak_dbfs - rms_dbfs)) if sample_peak > 0.0 else 0.0
+        crest_factor_db = (
+            float(max(0.0, sample_peak_dbfs - rms_dbfs)) if sample_peak > 0.0 else 0.0
+        )
         if true_peak_dbtp is not None and not has_nan_or_inf:
             measured_true_peak = float(true_peak_dbtp)
         else:
-            measured_true_peak = float(measure_true_peak_dbtp(clean_buf, oversample=8, quality="VHQ"))
+            measured_true_peak = float(
+                measure_true_peak_dbtp(clean_buf, oversample=8, quality="VHQ")
+            )
         if not np.isfinite(measured_true_peak):
             measured_true_peak = _FLOOR_DB
         true_peak_dbtp = measured_true_peak
@@ -617,7 +675,9 @@ class AudioAnalyzer:
             val = -0.691 + 10.0 * np.log10(mean_sq) if mean_sq > 1e-18 else _FLOOR_DB
             return np.array([max(_FLOOR_DB, val)], dtype=np.float64)
         n_windows = cs_hop.size - win_hops
-        mean_sq = (cs_hop[win_hops : win_hops + n_windows] - cs_hop[:n_windows]) / float(win_samples)
+        mean_sq = (
+            cs_hop[win_hops : win_hops + n_windows] - cs_hop[:n_windows]
+        ) / float(win_samples)
         with np.errstate(divide="ignore"):
             lufs = np.where(
                 mean_sq > 1e-18,
@@ -650,7 +710,9 @@ class AudioAnalyzer:
         total_e = float(cs_hop[-1]) + rem_e
 
         # Momentary (400 ms, 100 ms hop = 75% overlap per BS.1770-4)
-        mom_blocks = self._window_lufs_hops(cs_hop, total_e, n, win_400ms_hops, win_400ms)
+        mom_blocks = self._window_lufs_hops(
+            cs_hop, total_e, n, win_400ms_hops, win_400ms
+        )
         mom_max = float(np.max(mom_blocks)) if mom_blocks.size else _FLOOR_DB
 
         # Integrated LUFS (BS.1770-4 dual-gate on 400 ms / 75% overlap blocks;
@@ -666,7 +728,9 @@ class AudioAnalyzer:
                 integrated_lufs = float(max(_FLOOR_DB, ungated_lufs))
             else:
                 rel_pow = np.power(10.0, (rel_gated + 0.691) / 10.0)
-                integrated_lufs = float(max(_FLOOR_DB, -0.691 + 10.0 * float(np.log10(np.mean(rel_pow)))))
+                integrated_lufs = float(
+                    max(_FLOOR_DB, -0.691 + 10.0 * float(np.log10(np.mean(rel_pow))))
+                )
 
         # Short-term (3.0 s, 100 ms hop) & EBU Tech 3342 LRA.
         # LRA appends 1.5 s of silence before the short-term windows (Tech 3342 /
@@ -685,7 +749,9 @@ class AudioAnalyzer:
             cs_hop_ext = np.concatenate(
                 [cs_hop, np.full(n_ext_hops - n_full_hops, total_e, dtype=np.float64)]
             )
-            st_lra_blocks = self._window_lufs_hops(cs_hop_ext, total_e, n_ext, win_3s_hops, win_3s)
+            st_lra_blocks = self._window_lufs_hops(
+                cs_hop_ext, total_e, n_ext, win_3s_hops, win_3s
+            )
             st_abs = st_lra_blocks[st_lra_blocks > -70.0]
             if st_abs.size < 2:
                 lra_lu = 0.0
@@ -696,7 +762,9 @@ class AudioAnalyzer:
                 if st_rel.size < 2:
                     lra_lu = 0.0
                 else:
-                    lra_lu = float(np.percentile(st_rel, 95) - np.percentile(st_rel, 10))
+                    lra_lu = float(
+                        np.percentile(st_rel, 95) - np.percentile(st_rel, 10)
+                    )
 
         st_curve = [round(float(v), 2) for v in st_blocks.tolist()]
         return integrated_lufs, st_max, st_min, st_curve, mom_max, lra_lu
@@ -762,11 +830,15 @@ class AudioAnalyzer:
             r_blk = right[: n_full * win_n].reshape(n_full, win_n)
             el_w = np.einsum("ij,ij->i", l_blk, l_blk, optimize=True).astype(np.float64)
             er_w = np.einsum("ij,ij->i", r_blk, r_blk, optimize=True).astype(np.float64)
-            dot_w = np.einsum("ij,ij->i", l_blk, r_blk, optimize=True).astype(np.float64)
+            dot_w = np.einsum("ij,ij->i", l_blk, r_blk, optimize=True).astype(
+                np.float64
+            )
             denom_w = np.sqrt(np.maximum(el_w * er_w, 0.0))
             energy_gate = 1e-10 * float(win_n)
             is_act = (denom_w > 1e-12) & ((el_w + er_w) > energy_gate)
-            corr_w = np.where(is_act, np.clip(dot_w / np.maximum(denom_w, 1e-18), -1.0, 1.0), 0.0)
+            corr_w = np.where(
+                is_act, np.clip(dot_w / np.maximum(denom_w, 1e-18), -1.0, 1.0), 0.0
+            )
             for idx in range(n_full):
                 starts.append(round((idx * win_n) / float(SAMPLE_RATE), 4))
                 ends.append(round(((idx + 1) * win_n) / float(SAMPLE_RATE), 4))
@@ -805,7 +877,9 @@ class AudioAnalyzer:
                             start_sec=run_start,
                             end_sec=run_end,
                             min_correlation=round(float(min(run_vals)), 4),
-                            mean_correlation=round(float(sum(run_vals) / len(run_vals)), 4),
+                            mean_correlation=round(
+                                float(sum(run_vals) / len(run_vals)), 4
+                            ),
                         )
                     )
                     run_start = None
@@ -827,7 +901,8 @@ class AudioAnalyzer:
         *,
         e_l: float | None = None,
         e_r: float | None = None,
-        _stft_cache: tuple[np.ndarray, np.ndarray, np.ndarray, int, float] | None = None,
+        _stft_cache: tuple[np.ndarray, np.ndarray, np.ndarray, int, float]
+        | None = None,
     ) -> tuple[float, float, float, float, list[PhaseHotspot], dict[str, float]]:
         left, right = data[0], data[1]
         n_int = left.size
@@ -849,42 +924,68 @@ class AudioAnalyzer:
         elif side_rms <= 1e-12:
             sm_ratio_db = _FLOOR_DB
         else:
-            sm_ratio_db = float(np.clip(20.0 * np.log10(side_rms / mid_rms), _FLOOR_DB, 60.0))
+            sm_ratio_db = float(
+                np.clip(20.0 * np.log10(side_rms / mid_rms), _FLOOR_DB, 60.0)
+            )
 
         # Sub-bass (<120 Hz) stereo width & phase correlation.
         # Decimate 16x (48 kHz -> 3 kHz, Nyquist 1.5 kHz >> 120 Hz) before 4th-order
         # Butterworth lowpass for 16x fewer IIR samples with < 0.02 dB passband droop.
         if n_int >= _SUB_DECIM_FACTOR * 4:
             m = (n_int // _SUB_DECIM_FACTOR) * _SUB_DECIM_FACTOR
-            dec = data[:, :m].reshape(2, -1, _SUB_DECIM_FACTOR).mean(axis=2, dtype=np.float64)
+            dec = (
+                data[:, :m]
+                .reshape(2, -1, _SUB_DECIM_FACTOR)
+                .mean(axis=2, dtype=np.float64)
+            )
             sub = safe_sosfilt(_SUB_LP_SOS_3K, dec, axis=1)
         else:
-            sub = safe_sosfilt(_SUB_LP_SOS_48K, data.astype(np.float64, copy=False), axis=1)
+            sub = safe_sosfilt(
+                _SUB_LP_SOS_48K, data.astype(np.float64, copy=False), axis=1
+            )
         sub_l, sub_r = sub[0], sub[1]
         sub_el = float(np.dot(sub_l, sub_l))
         sub_er = float(np.dot(sub_r, sub_r))
         sub_dot = float(np.dot(sub_l, sub_r))
         sub_denom = float(np.sqrt(sub_el * sub_er))
         sub_corr = (
-            float(np.clip(sub_dot / sub_denom, -1.0, 1.0))
-            if sub_denom > 1e-18
-            else 0.0
+            float(np.clip(sub_dot / sub_denom, -1.0, 1.0)) if sub_denom > 1e-18 else 0.0
         )
         e_m = max(0.0, 0.25 * (sub_el + sub_er + 2.0 * sub_dot))
         e_s = max(0.0, 0.25 * (sub_el + sub_er - 2.0 * sub_dot))
-        sub_width = float(np.clip(e_s / (e_m + e_s), 0.0, 1.0)) if (e_m + e_s) > 1e-18 else 0.0
+        sub_width = (
+            float(np.clip(e_s / (e_m + e_s), 0.0, 1.0)) if (e_m + e_s) > 1e-18 else 0.0
+        )
 
         # 100 ms windowed phase correlation hotspots
         phase_hotspots = AudioAnalyzer._compute_windowed_phase_hotspots(left, right)
 
         # Per-band stereo correlation across the 6 spectral bands via cross-spectral density
-        stft_res = _stft_cache if _stft_cache is not None else AudioAnalyzer._compute_lr_stft(data)
-        band_phase_corr: dict[str, float] = {name: 0.0 for name, _, _ in _SPECTRAL_BANDS}
+        stft_res = (
+            _stft_cache
+            if _stft_cache is not None
+            else AudioAnalyzer._compute_lr_stft(data)
+        )
+        band_phase_corr: dict[str, float] = {
+            name: 0.0 for name, _, _ in _SPECTRAL_BANDS
+        }
         if stft_res is not None:
             spec_l, spec_r, freqs, _, _ = stft_res
-            s_ll = np.mean(spec_l.real * spec_l.real + spec_l.imag * spec_l.imag, axis=0, dtype=np.float64)
-            s_rr = np.mean(spec_r.real * spec_r.real + spec_r.imag * spec_r.imag, axis=0, dtype=np.float64)
-            s_lr_re = np.mean(spec_l.real * spec_r.real + spec_l.imag * spec_r.imag, axis=0, dtype=np.float64)
+            s_ll = np.mean(
+                spec_l.real * spec_l.real + spec_l.imag * spec_l.imag,
+                axis=0,
+                dtype=np.float64,
+            )
+            s_rr = np.mean(
+                spec_r.real * spec_r.real + spec_r.imag * spec_r.imag,
+                axis=0,
+                dtype=np.float64,
+            )
+            s_lr_re = np.mean(
+                spec_l.real * spec_r.real + spec_l.imag * spec_r.imag,
+                axis=0,
+                dtype=np.float64,
+            )
             for name, lo, hi in _SPECTRAL_BANDS:
                 mask = (freqs >= lo) & (freqs < hi)
                 el_b = float(np.sum(s_ll[mask]))
@@ -897,13 +998,21 @@ class AudioAnalyzer:
                     else 0.0
                 )
 
-        return phase_corr, sm_ratio_db, sub_width, sub_corr, phase_hotspots, band_phase_corr
+        return (
+            phase_corr,
+            sm_ratio_db,
+            sub_width,
+            sub_corr,
+            phase_hotspots,
+            band_phase_corr,
+        )
 
     @staticmethod
     def _compute_spectral(
         data: np.ndarray,
         *,
-        _stft_cache: tuple[np.ndarray, np.ndarray, np.ndarray, int, float] | None = None,
+        _stft_cache: tuple[np.ndarray, np.ndarray, np.ndarray, int, float]
+        | None = None,
     ) -> tuple[
         dict[str, float],
         dict[str, float],
@@ -913,7 +1022,11 @@ class AudioAnalyzer:
         list[float],
         list[float],
     ]:
-        stft_res = _stft_cache if _stft_cache is not None else AudioAnalyzer._compute_lr_stft(data)
+        stft_res = (
+            _stft_cache
+            if _stft_cache is not None
+            else AudioAnalyzer._compute_lr_stft(data)
+        )
         if stft_res is None:
             return (
                 {name: _FLOOR_DB for name, _, _ in _SPECTRAL_BANDS},
@@ -928,7 +1041,9 @@ class AudioAnalyzer:
         spec_l, spec_r, freqs, nperseg, scale = stft_res
         # RFFT is linear: RFFT(0.5 * (L + R)) == 0.5 * (RFFT(L) + RFFT(R))
         spec = 0.5 * (spec_l + spec_r)
-        frame_power = (spec.real * spec.real + spec.imag * spec.imag) * np.float32(scale)
+        frame_power = (spec.real * spec.real + spec.imag * spec.imag) * np.float32(
+            scale
+        )
         if nperseg % 2 == 0:
             frame_power[:, 1:-1] *= np.float32(2.0)
         else:
@@ -963,7 +1078,9 @@ class AudioAnalyzer:
             third_oct_peak.append(round(_pow_to_db(peak_e), 2))
 
         if total_energy > 1e-20:
-            centroid_hz = float(np.sum(freqs[broad_mask] * pxx[broad_mask]) / total_energy)
+            centroid_hz = float(
+                np.sum(freqs[broad_mask] * pxx[broad_mask]) / total_energy
+            )
         else:
             centroid_hz = 0.0
 
@@ -974,7 +1091,11 @@ class AudioAnalyzer:
             y_db = 10.0 * np.log10(np.maximum(pxx[tilt_mask], 1e-20))
             x_centered = x_oct - np.mean(x_oct)
             denom = float(np.sum(x_centered * x_centered))
-            tilt_db_oct = float(np.sum(x_centered * (y_db - np.mean(y_db))) / denom) if denom > 1e-12 else 0.0
+            tilt_db_oct = (
+                float(np.sum(x_centered * (y_db - np.mean(y_db))) / denom)
+                if denom > 1e-12
+                else 0.0
+            )
         else:
             tilt_db_oct = 0.0
 
@@ -1014,7 +1135,9 @@ class AudioAnalyzer:
             med_d2 = float(np.median(d2[ch, ::stride]))
             # Threshold requires both an absolute jump floor and strong outlier status vs local signal
             thresh = max(self.click_jump_threshold * 1.5, 12.0 * med_d2)
-            hits = np.flatnonzero((d2[ch] > thresh) & (d1[ch, :-1] > self.click_jump_threshold))
+            hits = np.flatnonzero(
+                (d2[ch] > thresh) & (d1[ch, :-1] > self.click_jump_threshold)
+            )
             if hits.size > 0:
                 # Coalesce contiguous/nearby samples (within 32 samples = 0.67 ms) into one click event
                 click_count += 1 + int(np.sum(np.diff(hits) > 32))
@@ -1138,8 +1261,12 @@ def _as_float(mapping: Mapping[str, Any], key: str) -> float:
     val = mapping[key]
     if val is None:
         return float("nan")
-    if isinstance(val, bool) or not isinstance(val, (int, float, np.floating, np.integer)):
-        raise TypeError(f"Expected numeric value for report field {key!r}, got {type(val).__name__}")
+    if isinstance(val, bool) or not isinstance(
+        val, (int, float, np.floating, np.integer)
+    ):
+        raise TypeError(
+            f"Expected numeric value for report field {key!r}, got {type(val).__name__}"
+        )
     return float(val)
 
 
@@ -1148,7 +1275,9 @@ def _as_int(mapping: Mapping[str, Any], key: str) -> int:
         raise KeyError(f"Missing required report field: {key!r}")
     val = mapping[key]
     if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
-        raise TypeError(f"Expected int value for report field {key!r}, got {type(val).__name__}")
+        raise TypeError(
+            f"Expected int value for report field {key!r}, got {type(val).__name__}"
+        )
     return int(val)
 
 
@@ -1157,7 +1286,9 @@ def _as_bool(mapping: Mapping[str, Any], key: str) -> bool:
         raise KeyError(f"Missing required report field: {key!r}")
     val = mapping[key]
     if not isinstance(val, bool):
-        raise TypeError(f"Expected bool value for report field {key!r}, got {type(val).__name__}")
+        raise TypeError(
+            f"Expected bool value for report field {key!r}, got {type(val).__name__}"
+        )
     return val
 
 
@@ -1166,13 +1297,17 @@ def _as_bands(mapping: Mapping[str, Any], key: str) -> dict[str, float]:
         raise KeyError(f"Missing required report field: {key!r}")
     val = mapping[key]
     if not isinstance(val, Mapping):
-        raise TypeError(f"Expected mapping for report field {key!r}, got {type(val).__name__}")
+        raise TypeError(
+            f"Expected mapping for report field {key!r}, got {type(val).__name__}"
+        )
     out: dict[str, float] = {}
     for band in _BAND_NAMES:
         if band not in val:
             raise KeyError(f"Missing band {band!r} in report field {key!r}")
         bval = val[band]
-        if isinstance(bval, bool) or not isinstance(bval, (int, float, np.floating, np.integer)):
+        if isinstance(bval, bool) or not isinstance(
+            bval, (int, float, np.floating, np.integer)
+        ):
             raise TypeError(
                 f"Expected numeric value for {key}[{band!r}], got {type(bval).__name__}"
             )
@@ -1180,7 +1315,9 @@ def _as_bands(mapping: Mapping[str, Any], key: str) -> dict[str, float]:
     return out
 
 
-def _normalize_report_mapping(report: AudioAnalysisReport | Mapping[str, Any]) -> Mapping[str, Any]:
+def _normalize_report_mapping(
+    report: AudioAnalysisReport | Mapping[str, Any],
+) -> Mapping[str, Any]:
     if isinstance(report, AudioAnalysisReport):
         return report.to_dict(curve_mode="none")
     if isinstance(report, Mapping):
@@ -1211,36 +1348,59 @@ def compare_reports(
     c_clicks = _as_int(c, "click_count")
 
     return ReportDiff(
-        duration_seconds_delta=_as_float(c, "duration_seconds") - _as_float(b, "duration_seconds"),
-        integrated_lufs_delta=_as_float(c, "integrated_lufs") - _as_float(b, "integrated_lufs"),
-        short_term_lufs_max_delta=_as_float(c, "short_term_lufs_max") - _as_float(b, "short_term_lufs_max"),
-        short_term_lufs_min_delta=_as_float(c, "short_term_lufs_min") - _as_float(b, "short_term_lufs_min"),
-        momentary_lufs_max_delta=_as_float(c, "momentary_lufs_max") - _as_float(b, "momentary_lufs_max"),
+        duration_seconds_delta=_as_float(c, "duration_seconds")
+        - _as_float(b, "duration_seconds"),
+        integrated_lufs_delta=_as_float(c, "integrated_lufs")
+        - _as_float(b, "integrated_lufs"),
+        short_term_lufs_max_delta=_as_float(c, "short_term_lufs_max")
+        - _as_float(b, "short_term_lufs_max"),
+        short_term_lufs_min_delta=_as_float(c, "short_term_lufs_min")
+        - _as_float(b, "short_term_lufs_min"),
+        momentary_lufs_max_delta=_as_float(c, "momentary_lufs_max")
+        - _as_float(b, "momentary_lufs_max"),
         lra_lu_delta=_as_float(c, "lra_lu") - _as_float(b, "lra_lu"),
-        sample_peak_dbfs_delta=_as_float(c, "sample_peak_dbfs") - _as_float(b, "sample_peak_dbfs"),
-        true_peak_dbtp_delta=_as_float(c, "true_peak_dbtp") - _as_float(b, "true_peak_dbtp"),
+        sample_peak_dbfs_delta=_as_float(c, "sample_peak_dbfs")
+        - _as_float(b, "sample_peak_dbfs"),
+        true_peak_dbtp_delta=_as_float(c, "true_peak_dbtp")
+        - _as_float(b, "true_peak_dbtp"),
         rms_dbfs_delta=_as_float(c, "rms_dbfs") - _as_float(b, "rms_dbfs"),
-        crest_factor_db_delta=_as_float(c, "crest_factor_db") - _as_float(b, "crest_factor_db"),
-        phase_correlation_delta=_as_float(c, "phase_correlation") - _as_float(b, "phase_correlation"),
-        side_to_mid_ratio_db_delta=_as_float(c, "side_to_mid_ratio_db") - _as_float(b, "side_to_mid_ratio_db"),
-        sub_bass_stereo_width_delta=_as_float(c, "sub_bass_stereo_width") - _as_float(b, "sub_bass_stereo_width"),
-        sub_bass_correlation_delta=_as_float(c, "sub_bass_correlation") - _as_float(b, "sub_bass_correlation"),
-        band_energy_db_delta={band: c_band_db[band] - b_band_db[band] for band in _BAND_NAMES},
-        band_energy_ratio_delta={band: c_band_ratio[band] - b_band_ratio[band] for band in _BAND_NAMES},
-        spectral_centroid_hz_delta=_as_float(c, "spectral_centroid_hz") - _as_float(b, "spectral_centroid_hz"),
+        crest_factor_db_delta=_as_float(c, "crest_factor_db")
+        - _as_float(b, "crest_factor_db"),
+        phase_correlation_delta=_as_float(c, "phase_correlation")
+        - _as_float(b, "phase_correlation"),
+        side_to_mid_ratio_db_delta=_as_float(c, "side_to_mid_ratio_db")
+        - _as_float(b, "side_to_mid_ratio_db"),
+        sub_bass_stereo_width_delta=_as_float(c, "sub_bass_stereo_width")
+        - _as_float(b, "sub_bass_stereo_width"),
+        sub_bass_correlation_delta=_as_float(c, "sub_bass_correlation")
+        - _as_float(b, "sub_bass_correlation"),
+        band_energy_db_delta={
+            band: c_band_db[band] - b_band_db[band] for band in _BAND_NAMES
+        },
+        band_energy_ratio_delta={
+            band: c_band_ratio[band] - b_band_ratio[band] for band in _BAND_NAMES
+        },
+        spectral_centroid_hz_delta=_as_float(c, "spectral_centroid_hz")
+        - _as_float(b, "spectral_centroid_hz"),
         spectral_tilt_db_per_oct_delta=(
-            _as_float(c, "spectral_tilt_db_per_oct") - _as_float(b, "spectral_tilt_db_per_oct")
+            _as_float(c, "spectral_tilt_db_per_oct")
+            - _as_float(b, "spectral_tilt_db_per_oct")
         ),
-        harshness_index_db_delta=_as_float(c, "harshness_index_db") - _as_float(b, "harshness_index_db"),
-        dc_offset_max_delta=_as_float(c, "dc_offset_max") - _as_float(b, "dc_offset_max"),
-        max_sample_jump_delta=_as_float(c, "max_sample_jump") - _as_float(b, "max_sample_jump"),
+        harshness_index_db_delta=_as_float(c, "harshness_index_db")
+        - _as_float(b, "harshness_index_db"),
+        dc_offset_max_delta=_as_float(c, "dc_offset_max")
+        - _as_float(b, "dc_offset_max"),
+        max_sample_jump_delta=_as_float(c, "max_sample_jump")
+        - _as_float(b, "max_sample_jump"),
         click_count_delta=c_clicks - b_clicks,
         baseline_click_count=b_clicks,
         candidate_click_count=c_clicks,
         has_nan_or_inf_baseline=_as_bool(b, "has_nan_or_inf"),
         has_nan_or_inf_candidate=_as_bool(c, "has_nan_or_inf"),
-        leading_silence_sec_delta=_as_float(c, "leading_silence_sec") - _as_float(b, "leading_silence_sec"),
-        trailing_silence_sec_delta=_as_float(c, "trailing_silence_sec") - _as_float(b, "trailing_silence_sec"),
+        leading_silence_sec_delta=_as_float(c, "leading_silence_sec")
+        - _as_float(b, "leading_silence_sec"),
+        trailing_silence_sec_delta=_as_float(c, "trailing_silence_sec")
+        - _as_float(b, "trailing_silence_sec"),
         is_silent_baseline=_as_bool(b, "is_silent"),
         is_silent_candidate=_as_bool(c, "is_silent"),
     )
@@ -1257,7 +1417,11 @@ def estimate_pitch_key_tempo(
 
     Analyzes the full audio clip with no duration truncation and never imports ``librosa``.
     """
-    arr = source.data if isinstance(source, AudioBuffer) else np.asarray(source, dtype=np.float32)
+    arr = (
+        source.data
+        if isinstance(source, AudioBuffer)
+        else np.asarray(source, dtype=np.float32)
+    )
     if arr.ndim == 2:
         mono = (0.5 * (arr[0] + arr[1])).astype(np.float64, copy=False)
     else:
@@ -1310,10 +1474,18 @@ def estimate_pitch_key_tempo(
             fft_full = sp_fft.rfft(v_frames, n=n_fft, axis=1)
             fft_pref = sp_fft.rfft(prefix, n=n_fft, axis=1)
             # Cross-correlation sum_{j=0}^{M-1} x[j] * x[j + tau]
-            xcorr = sp_fft.irfft(fft_full * np.conj(fft_pref), n=n_fft, axis=1)[:, : tau_max + 1]
+            xcorr = sp_fft.irfft(fft_full * np.conj(fft_pref), n=n_fft, axis=1)[
+                :, : tau_max + 1
+            ]
 
             sq = v_frames * v_frames
-            cs = np.concatenate([np.zeros((v_frames.shape[0], 1), dtype=np.float64), np.cumsum(sq, axis=1)], axis=1)
+            cs = np.concatenate(
+                [
+                    np.zeros((v_frames.shape[0], 1), dtype=np.float64),
+                    np.cumsum(sq, axis=1),
+                ],
+                axis=1,
+            )
             e0 = cs[:, m_len : m_len + 1]
             taus = np.arange(tau_max + 1, dtype=np.int64)
             e_tau = cs[:, taus + m_len] - cs[:, taus]
@@ -1323,7 +1495,9 @@ def estimate_pitch_key_tempo(
             cmndf = np.ones_like(diff)
             cum_diff = np.cumsum(diff[:, 1:], axis=1)
             denom = np.where(cum_diff > 1e-18, cum_diff, 1.0)
-            cmndf[:, 1:] = diff[:, 1:] * np.arange(1, tau_max + 1, dtype=np.float64) / denom
+            cmndf[:, 1:] = (
+                diff[:, 1:] * np.arange(1, tau_max + 1, dtype=np.float64) / denom
+            )
 
             f0_vals: list[float] = []
             confs: list[float] = []
@@ -1343,7 +1517,11 @@ def estimate_pitch_key_tempo(
                 conf = float(np.clip(1.0 - d_val, 0.0, 1.0))
                 # Parabolic interpolation around idx
                 if tau_min < idx < tau_max:
-                    y0, y1, y2 = float(row[idx - 1]), float(row[idx]), float(row[idx + 1])
+                    y0, y1, y2 = (
+                        float(row[idx - 1]),
+                        float(row[idx]),
+                        float(row[idx + 1]),
+                    )
                     denom_p = y0 - 2.0 * y1 + y2
                     delta = 0.5 * (y0 - y2) / denom_p if abs(denom_p) > 1e-12 else 0.0
                     tau_hat = float(idx) + float(np.clip(delta, -0.5, 0.5))
@@ -1404,7 +1582,10 @@ def estimate_pitch_key_tempo(
                 best_corr = -2.0
                 best_pc = 0
                 best_mode = "major"
-                for mode_name, prof in (("major", _KS_MAJOR_PROFILE), ("minor", _KS_MINOR_PROFILE)):
+                for mode_name, prof in (
+                    ("major", _KS_MAJOR_PROFILE),
+                    ("minor", _KS_MINOR_PROFILE),
+                ):
                     prof_z = (prof - float(np.mean(prof))) / float(np.std(prof))
                     for shift in range(12):
                         rot = np.roll(prof_z, shift)
@@ -1457,7 +1638,9 @@ def estimate_pitch_key_tempo(
                         )
                         denom_t = y0 - 2.0 * y1 + y2
                         if abs(denom_t) > 1e-12:
-                            best_lag += float(np.clip(0.5 * (y0 - y2) / denom_t, -0.5, 0.5))
+                            best_lag += float(
+                                np.clip(0.5 * (y0 - y2) / denom_t, -0.5, 0.5)
+                            )
                     estimated_bpm = round(float(60.0 * frame_rate / best_lag), 2)
 
     return {
@@ -1491,14 +1674,18 @@ def _compute_single_stem_diagnostics(
             is_clipping=False,
             third_octave_mean_db=[_FLOOR_DB] * len(ISO_THIRD_OCTAVE_CENTERS_HZ),
         )
-    clean = np.nan_to_num(raw, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32, copy=False)
+    clean = np.nan_to_num(raw, nan=0.0, posinf=0.0, neginf=0.0).astype(
+        np.float32, copy=False
+    )
     sample_peak = float(np.max(np.abs(clean)))
     sample_peak_dbfs = round(_lin_to_db(sample_peak), 2)
     e_l = float(np.dot(clean[0], clean[0]))
     e_r = float(np.dot(clean[1], clean[1]))
     rms = float(np.sqrt(max(0.0, e_l + e_r) / float(2 * n)))
     rms_dbfs = round(_lin_to_db(rms), 2)
-    crest_factor_db = round(float(max(0.0, sample_peak_dbfs - rms_dbfs)) if sample_peak > 0.0 else 0.0, 2)
+    crest_factor_db = round(
+        float(max(0.0, sample_peak_dbfs - rms_dbfs)) if sample_peak > 0.0 else 0.0, 2
+    )
     tp = float(measure_true_peak_dbtp(AudioBuffer(clean), oversample=4, quality="HQ"))
     if not np.isfinite(tp):
         tp = _FLOOR_DB
@@ -1556,7 +1743,9 @@ def analyze_stems(
                 max_clash: float | None = None
             else:
                 # Bhattacharyya coefficient in [0, 1] over normalized 1/3-octave power spectra
-                overlap = float(np.clip(np.sum(np.sqrt(pa * pb)) / np.sqrt(sum_a * sum_b), 0.0, 1.0))
+                overlap = float(
+                    np.clip(np.sum(np.sqrt(pa * pb)) / np.sqrt(sum_a * sum_b), 0.0, 1.0)
+                )
                 da = db_vecs[a_name]
                 db_ = db_vecs[b_name]
                 peak_a = float(np.max(da))
@@ -1569,7 +1758,9 @@ def analyze_stems(
                     & (np.abs(da - db_) <= 9.0)
                 )
                 clash_indices = np.flatnonzero(clash_mask)
-                clashing = [ISO_THIRD_OCTAVE_CENTERS_HZ[int(idx)] for idx in clash_indices]
+                clashing = [
+                    ISO_THIRD_OCTAVE_CENTERS_HZ[int(idx)] for idx in clash_indices
+                ]
                 if clash_indices.size > 0:
                     combined = np.sqrt(pa[clash_indices] * pb[clash_indices])
                     best_idx = int(clash_indices[int(np.argmax(combined))])
@@ -1662,9 +1853,7 @@ def compare_to_reference(
         raise ValueError("Provide exactly one of 'reference' or 'genre'.")
 
     mix_rep = (
-        source
-        if isinstance(source, AudioAnalysisReport)
-        else analyze_audio(source)
+        source if isinstance(source, AudioAnalysisReport) else analyze_audio(source)
     )
     mix_31_rel = _normalize_third_octave_curve(mix_rep.third_octave_mean_db)
 
@@ -1677,7 +1866,11 @@ def compare_to_reference(
             target_label = "reference_report"
         else:
             ref_rep = analyze_audio(reference)
-            target_label = str(reference) if isinstance(reference, (str, Path)) else "reference_buffer"
+            target_label = (
+                str(reference)
+                if isinstance(reference, (str, Path))
+                else "reference_buffer"
+            )
         ref_31_rel = _normalize_third_octave_curve(ref_rep.third_octave_mean_db)
         deltas_31 = mix_31_rel - ref_31_rel
         lufs_delta = mix_rep.integrated_lufs - ref_rep.integrated_lufs
@@ -1687,13 +1880,19 @@ def compare_to_reference(
 
         checks["loudness"] = "pass" if abs(lufs_delta) <= 2.0 else "warn"
         if checks["loudness"] == "warn":
-            warn_msgs.append(f"Integrated loudness differs by {lufs_delta:+.2f} LUFS from reference.")
+            warn_msgs.append(
+                f"Integrated loudness differs by {lufs_delta:+.2f} LUFS from reference."
+            )
         checks["lra"] = "pass" if abs(lra_delta) <= 3.0 else "warn"
         if checks["lra"] == "warn":
-            warn_msgs.append(f"Loudness range (LRA) differs by {lra_delta:+.2f} LU from reference.")
+            warn_msgs.append(
+                f"Loudness range (LRA) differs by {lra_delta:+.2f} LU from reference."
+            )
         checks["stereo_width"] = "pass" if abs(sm_delta) <= 4.0 else "warn"
         if checks["stereo_width"] == "warn":
-            warn_msgs.append(f"Side/Mid ratio differs by {sm_delta:+.1f} dB from reference.")
+            warn_msgs.append(
+                f"Side/Mid ratio differs by {sm_delta:+.1f} dB from reference."
+            )
         target_kind: Literal["wav", "genre"] = "wav"
     else:
         assert genre is not None
@@ -1718,7 +1917,9 @@ def compare_to_reference(
         else:
             lra_delta = 0.0
 
-        tilt_delta = mix_rep.spectral_tilt_db_per_oct - pal.target_spectral_tilt_db_per_oct
+        tilt_delta = (
+            mix_rep.spectral_tilt_db_per_oct - pal.target_spectral_tilt_db_per_oct
+        )
 
         sm_lo, sm_hi = pal.target_stereo_width_range
         if mix_rep.side_to_mid_ratio_db < sm_lo:
@@ -1746,17 +1947,23 @@ def compare_to_reference(
 
     checks["spectral_tilt"] = "pass" if abs(tilt_delta) <= 2.0 else "warn"
     if checks["spectral_tilt"] == "warn":
-        warn_msgs.append(f"Spectral tilt differs by {tilt_delta:+.2f} dB/oct from target.")
+        warn_msgs.append(
+            f"Spectral tilt differs by {tilt_delta:+.2f} dB/oct from target."
+        )
 
     band_deltas = _third_octave_to_six_band_deltas(deltas_31)
     max_band_err = max((abs(v) for v in band_deltas.values()), default=0.0)
     checks["tonal_balance"] = "pass" if max_band_err <= 6.0 else "warn"
     if checks["tonal_balance"] == "warn":
-        warn_msgs.append(f"Tonal balance deviates by up to {max_band_err:.1f} dB across spectral bands.")
+        warn_msgs.append(
+            f"Tonal balance deviates by up to {max_band_err:.1f} dB across spectral bands."
+        )
 
     checks["phase_safety"] = "pass" if not mix_rep.phase_hotspots else "warn"
     if checks["phase_safety"] == "warn":
-        warn_msgs.append(f"Detected {len(mix_rep.phase_hotspots)} negative phase-correlation hotspot(s).")
+        warn_msgs.append(
+            f"Detected {len(mix_rep.phase_hotspots)} negative phase-correlation hotspot(s)."
+        )
 
     return ReferenceComparison(
         target_label=target_label,

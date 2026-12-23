@@ -95,9 +95,7 @@ def _serialize_specs(specs: Mapping[str, ParameterSpec]) -> dict[str, dict[str, 
 def _matches(entry: dict[str, Any], query: str) -> bool:
     q = query.lower()
     preset_tag_tokens = [
-        str(t)
-        for tags in (entry.get("preset_tags") or {}).values()
-        for t in tags
+        str(t) for tags in (entry.get("preset_tags") or {}).values() for t in tags
     ]
     hay = " ".join(
         [
@@ -252,7 +250,9 @@ class InstrumentRegistry:
         slicer_specs = BeatSlicer.default_parameter_specs()
         wt_specs = WavetableSynth.default_parameter_specs()
 
-        drum_tags = sorted({t for meta in DRUM_PRESETS.values() for t in (meta.tags or ())})
+        drum_tags = sorted(
+            {t for meta in DRUM_PRESETS.values() for t in (meta.tags or ())}
+        )
         drum_presets_qualified = [
             f"drum_kit:{pid}" if meta.category in ("fx", "texture") else pid
             for pid, meta in sorted(DRUM_PRESETS.items())
@@ -262,8 +262,12 @@ class InstrumentRegistry:
             for m in dir(StudioBundle)
             if not m.startswith("_") and m not in _STUDIO_BUNDLE_EXCLUDED_ATTRS
         )
-        studio_sfz_banks = sorted(k for k, spec in SFZ_BANK_REGISTRY.items() if spec.tier == "studio")
-        studio_sf2_banks = sorted(k for k, spec in SOUNDFONT_REGISTRY.items() if spec.tier == "studio")
+        studio_sfz_banks = sorted(
+            k for k, spec in SFZ_BANK_REGISTRY.items() if spec.tier == "studio"
+        )
+        studio_sf2_banks = sorted(
+            k for k, spec in SOUNDFONT_REGISTRY.items() if spec.tier == "studio"
+        )
         synth_preset_params = {
             preset: parse_faust_hsliders(dsp, exclude=_POLY_VOICE_PARAMS)
             for preset, dsp in sorted(SYNTH_PRESETS.items())
@@ -272,7 +276,9 @@ class InstrumentRegistry:
             f"faust_sfx:{preset}": parse_faust_hsliders(dsp)
             for preset, dsp in sorted(SFX_PRESETS.items())
         }
-        world_preset_tags = {preset: ["world"] for preset in sorted(WORLD_SYNTH_PRESETS)}
+        world_preset_tags = {
+            preset: ["world"] for preset in sorted(WORLD_SYNTH_PRESETS)
+        }
         drumsynth_patches = sorted(s.id for s in list_samples(category="drumsynth"))
 
         entries: dict[str, dict[str, Any]] = {
@@ -430,7 +436,13 @@ class InstrumentRegistry:
                 "kind": "instrument",
                 "engine": "sfz",
                 "category": "sfz",
-                "tags": ["sfz", "multi-sample", "studio", "velocity-layered", "round-robin"],
+                "tags": [
+                    "sfz",
+                    "multi-sample",
+                    "studio",
+                    "velocity-layered",
+                    "round-robin",
+                ],
                 "presets": sorted(list_starter_sfz()),
                 "banks": sorted(SFZ_BANK_REGISTRY),
                 "studio_banks": studio_sfz_banks,
@@ -438,7 +450,10 @@ class InstrumentRegistry:
                 "parameters": param_meta(
                     SFZInstrument.__init__,
                     specs=sfz_specs,
-                    extra_ranges={"active_keyswitch": (0.0, 127.0), "release_override": (0.002, None)},
+                    extra_ranges={
+                        "active_keyswitch": (0.0, 127.0),
+                        "release_override": (0.002, None),
+                    },
                 ),
                 "render_parameters": param_meta(
                     SFZInstrument.render,
@@ -779,11 +794,17 @@ class InstrumentRegistry:
                 "capabilities": _derive_capabilities(synthesize_sms),
                 "parameters": param_meta(
                     synthesize_sms,
-                    extra_ranges={"harmonic_gain": (0.0, None), "noise_gain": (0.0, None)},
+                    extra_ranges={
+                        "harmonic_gain": (0.0, None),
+                        "noise_gain": (0.0, None),
+                    },
                 ),
                 "render_parameters": param_meta(
                     synthesize_sms,
-                    extra_ranges={"harmonic_gain": (0.0, None), "noise_gain": (0.0, None)},
+                    extra_ranges={
+                        "harmonic_gain": (0.0, None),
+                        "noise_gain": (0.0, None),
+                    },
                 ),
                 "render_kind": "resynthesis",
                 "description": "Spectral Modeling Synthesis (sinusoidal + stochastic FFT resynthesis).",
@@ -797,7 +818,9 @@ class InstrumentRegistry:
         """Return catalog metadata for a single registered instrument/generator."""
         cat = self.to_catalog()
         if name not in cat:
-            raise KeyError(f"Unknown instrument/generator '{name}'. Available: {', '.join(sorted(cat))}")
+            raise KeyError(
+                f"Unknown instrument/generator '{name}'. Available: {', '.join(sorted(cat))}"
+            )
         return cat[name]
 
     def list_entries(
@@ -811,10 +834,16 @@ class InstrumentRegistry:
         cat = self.to_catalog(query=query)
         if category is not None:
             c_low = category.lower()
-            cat = {k: v for k, v in cat.items() if str(v.get("category", "")).lower() == c_low}
+            cat = {
+                k: v
+                for k, v in cat.items()
+                if str(v.get("category", "")).lower() == c_low
+            }
         if kind is not None:
             k_low = kind.lower()
-            cat = {k: v for k, v in cat.items() if str(v.get("kind", "")).lower() == k_low}
+            cat = {
+                k: v for k, v in cat.items() if str(v.get("kind", "")).lower() == k_low
+            }
         return cat
 
 

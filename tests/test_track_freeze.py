@@ -53,7 +53,9 @@ class CountingSineInstrument:
         out = np.zeros((2, total), dtype=np.float32)
         for n in notes:
             start = timeline.beats_to_samples(float(n.start_beat))
-            end = min(total, timeline.beats_to_samples(float(n.start_beat + n.duration_beats)))
+            end = min(
+                total, timeline.beats_to_samples(float(n.start_beat + n.duration_beats))
+            )
             if end <= start:
                 continue
             t = np.arange(end - start, dtype=np.float64) / float(SAMPLE_RATE)
@@ -82,7 +84,9 @@ def _make_two_track_session(
     session = Session(bpm=bpm, bars=bars, title="Freeze Test", cache_dir=cache_dir)
     lead_inst = CountingSineInstrument(gain=0.25)
     bass_inst = CountingSineInstrument(gain=0.30)
-    session.add_aux("verb", fx=FXChain().reverb(room_size=0.4, wet_level=0.3, dry_level=0.0))
+    session.add_aux(
+        "verb", fx=FXChain().reverb(room_size=0.4, wet_level=0.3, dry_level=0.0)
+    )
     session.add_track(
         "lead",
         instrument=lead_inst,
@@ -141,7 +145,9 @@ def test_source_only_freeze_skips_assembly_and_matches_unfrozen(tmp_path: Path) 
     orig_assemble = Session._assemble_track_source
     assembled_tracks: list[str] = []
 
-    def _spy_assemble(self_sess: Session, track: Any, *args: Any, **kwargs: Any) -> AudioBuffer:
+    def _spy_assemble(
+        self_sess: Session, track: Any, *args: Any, **kwargs: Any
+    ) -> AudioBuffer:
         assembled_tracks.append(track.name)
         return orig_assemble(self_sess, track, *args, **kwargs)
 
@@ -156,12 +162,16 @@ def test_source_only_freeze_skips_assembly_and_matches_unfrozen(tmp_path: Path) 
     assert lead_inst.render_calls == 1
 
     max_diff_full = float(np.max(np.abs(frozen_bundle.mix.data - ref_bundle.mix.data)))
-    max_diff_prev = float(np.max(np.abs(frozen_preview.audio.data - ref_preview.audio.data)))
+    max_diff_prev = float(
+        np.max(np.abs(frozen_preview.audio.data - ref_preview.audio.data))
+    )
     assert max_diff_full < 1e-5
     assert max_diff_prev < 1e-5
 
 
-def test_pre_fader_freeze_skips_assembly_and_fx_while_keeping_strip_live(tmp_path: Path) -> None:
+def test_pre_fader_freeze_skips_assembly_and_fx_while_keeping_strip_live(
+    tmp_path: Path,
+) -> None:
     ref_session, _, _ = _make_two_track_session()
     ref_session.tracks["lead"].phase_invert = True
     ref_session.tracks["lead"].fader_db = -4.0
@@ -202,7 +212,9 @@ def test_pre_fader_freeze_skips_assembly_and_fx_while_keeping_strip_live(tmp_pat
     orig_assemble = Session._assemble_track_source
     assembled_tracks: list[str] = []
 
-    def _spy_assemble(self_sess: Session, track: Any, *args: Any, **kwargs: Any) -> AudioBuffer:
+    def _spy_assemble(
+        self_sess: Session, track: Any, *args: Any, **kwargs: Any
+    ) -> AudioBuffer:
         assembled_tracks.append(track.name)
         return orig_assemble(self_sess, track, *args, **kwargs)
 
@@ -218,7 +230,9 @@ def test_pre_fader_freeze_skips_assembly_and_fx_while_keeping_strip_live(tmp_pat
     assert lead_inst.render_calls == 1
 
     max_diff_full = float(np.max(np.abs(frozen_bundle.mix.data - ref_bundle.mix.data)))
-    max_diff_prev = float(np.max(np.abs(frozen_preview.audio.data - ref_preview.audio.data)))
+    max_diff_prev = float(
+        np.max(np.abs(frozen_preview.audio.data - ref_preview.audio.data))
+    )
     assert max_diff_full < 1e-5
     assert max_diff_prev < 1e-5
 
@@ -253,11 +267,16 @@ def test_unfreeze_restores_live_synthesis_and_reflects_edits(tmp_path: Path) -> 
     # Mutate synth parameter and notes; next render must re-synthesize with new sound.
     lead_inst.detune_hz = 120.0
     session.tracks["lead"].clips = [
-        PatternClip(pattern=Pattern(notes=_make_notes([72, 76, 79, 84])), start_beat=0.0)
+        PatternClip(
+            pattern=Pattern(notes=_make_notes([72, 76, 79, 84])), start_beat=0.0
+        )
     ]
     second = session.render(tmp_path / "unfrozen", bypass_mastering=True)
     assert lead_inst.render_calls == 2
-    assert float(np.max(np.abs(second.stems["lead"].data - first.stems["lead"].data))) > 1e-2
+    assert (
+        float(np.max(np.abs(second.stems["lead"].data - first.stems["lead"].data)))
+        > 1e-2
+    )
 
 
 def test_freeze_tracks_and_unfreeze_tracks_batch() -> None:
@@ -321,7 +340,9 @@ def test_bounce_track_in_place_source_only_and_pre_fader(tmp_path: Path) -> None
 def test_bounce_track_to_new_track_preserves_original(tmp_path: Path) -> None:
     sess, lead_inst, _ = _make_two_track_session()
     orig_lead = sess.tracks["lead"]
-    new_track = sess.bounce_track("lead", mode="pre_fader", in_place=False, new_name="lead_audio")
+    new_track = sess.bounce_track(
+        "lead", mode="pre_fader", in_place=False, new_name="lead_audio"
+    )
     assert new_track.name == "lead_audio"
     assert "lead_audio" in sess.tracks
     assert new_track.audio is not None
@@ -343,7 +364,9 @@ def test_bounce_track_to_new_track_preserves_original(tmp_path: Path) -> None:
     assert float(np.max(np.abs(bounced_bundle.stems["lead_audio"].data))) > 0.0
 
 
-def test_pre_fx_sidechain_trigger_works_when_trigger_track_frozen(tmp_path: Path) -> None:
+def test_pre_fx_sidechain_trigger_works_when_trigger_track_frozen(
+    tmp_path: Path,
+) -> None:
     ref_sess, _, _ = _make_two_track_session()
     ref_sess.add_sidechain(
         target="lead",
@@ -398,9 +421,17 @@ def test_disk_cache_reuse_invalidation_and_corrupt_recovery(tmp_path: Path) -> N
     s2.freeze_track("lead", mode="source_only")
     assert lead2.render_calls == 0
     assert s2.tracks["lead"].freeze_cache_path == wav_path
-    assert float(
-        np.max(np.abs(s2.tracks["lead"].frozen_audio.data - s1.tracks["lead"].frozen_audio.data))
-    ) == 0.0
+    assert (
+        float(
+            np.max(
+                np.abs(
+                    s2.tracks["lead"].frozen_audio.data
+                    - s1.tracks["lead"].frozen_audio.data
+                )
+            )
+        )
+        == 0.0
+    )
 
     # Corrupting cached WAV triggers clean regeneration instead of crashing.
     wav_path.write_bytes(b"not a valid wav file")
@@ -493,9 +524,13 @@ session.render(Path({str(out_dir)!r}), bypass_mastering=True)
     assert json.loads(counter_file.read_text())["calls"] == 3
 
 
-def test_validate_and_auto_refresh_on_timeline_and_cache_staleness(tmp_path: Path) -> None:
+def test_validate_and_auto_refresh_on_timeline_and_cache_staleness(
+    tmp_path: Path,
+) -> None:
     cache_dir = tmp_path / "stale_cache"
-    session, lead_inst, _ = _make_two_track_session(bars=2.0, bpm=120.0, cache_dir=cache_dir)
+    session, lead_inst, _ = _make_two_track_session(
+        bars=2.0, bpm=120.0, cache_dir=cache_dir
+    )
     session.freeze_track("lead")
     assert lead_inst.render_calls == 1
     assert session.validate().warnings == []
@@ -525,7 +560,9 @@ def test_validate_and_auto_refresh_on_timeline_and_cache_staleness(tmp_path: Pat
         session.render_preview(bars=(0.0, 1.0), master=False)
     assert session.tracks["lead"].frozen_samples == session.total_samples
 
-    session.meter_map = MeterMap(changes=[MeterChange(bar=0, numerator=3, denominator=4)])
+    session.meter_map = MeterMap(
+        changes=[MeterChange(bar=0, numerator=3, denominator=4)]
+    )
     assert any(w.code == "stale_frozen_track" for w in session.validate().warnings)
 
 
@@ -543,7 +580,11 @@ def test_faust_synth_freeze_matches_unfrozen_within_tolerance(tmp_path: Path) ->
     sess.freeze_track("lead", mode="source_only")
     sess.tracks["lead"].fader_db = -4.0
 
-    with patch.object(Session, "_assemble_track_source", side_effect=AssertionError("should not synthesize")):
+    with patch.object(
+        Session,
+        "_assemble_track_source",
+        side_effect=AssertionError("should not synthesize"),
+    ):
         frozen_bundle = sess.render(tmp_path / "faust_frozen", bypass_mastering=True)
 
     assert float(np.max(np.abs(frozen_bundle.mix.data - ref_bundle.mix.data))) < 1e-5

@@ -328,7 +328,9 @@ def test_export_result_reports_dropped_tags_and_warnings_when_container_rejects_
     import vibewhl.core.export as export_mod
 
     # Simulate container metadata rejection without ID3 chunk rescue
-    monkeypatch.setattr(export_mod, "_append_aiff_id3_chunk", lambda _path, _tags: set())
+    monkeypatch.setattr(
+        export_mod, "_append_aiff_id3_chunk", lambda _path, _tags: set()
+    )
 
     buf = _sine_buffer(0.2)
     meta = ExportMetadata(
@@ -561,7 +563,11 @@ def test_session_render_atomic_rollback_on_publish_failure(
 
     def flaky_replace(src: str | os.PathLike, dst: str | os.PathLike) -> None:
         nonlocal failed_once
-        if not failed_once and Path(dst).name == "mix.flac" and Path(src).name == "mix.flac":
+        if (
+            not failed_once
+            and Path(dst).name == "mix.flac"
+            and Path(src).name == "mix.flac"
+        ):
             failed_once = True
             raise OSError("simulated disk failure during publish")
         real_replace(src, dst)

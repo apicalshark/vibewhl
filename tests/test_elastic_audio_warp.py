@@ -69,7 +69,9 @@ def _synthetic_vocal_buf(
 
     # Parallel vocal formant filter bank
     out = np.zeros(n, dtype=np.float64)
-    for f_hz, bw_hz, gain in zip(formants_hz, (90.0, 130.0, 180.0), (1.0, 0.8, 0.5), strict=True):
+    for f_hz, bw_hz, gain in zip(
+        formants_hz, (90.0, 130.0, 180.0), (1.0, 0.8, 0.5), strict=True
+    ):
         q = f_hz / bw_hz
         b, a = scipy.signal.iirpeak(f_hz / (SAMPLE_RATE * 0.5), q)
         out += gain * scipy.signal.lfilter(b, a, src)
@@ -212,7 +214,9 @@ def test_all_four_warp_modes_valid_and_click_free(mode: str) -> None:
     boundary_region = warped.data[0, b_idx - 64 : b_idx + 64]
     max_step = float(np.max(np.abs(np.diff(boundary_region))))
     # A 440 Hz sine at amp 0.5 has max theoretical sample step ~ 2*pi*440/48000*0.5 ~= 0.029
-    assert max_step < 0.15, f"Click/discontinuity detected in {mode} mode: max_step={max_step:.4f}"
+    assert max_step < 0.15, (
+        f"Click/discontinuity detected in {mode} mode: max_step={max_step:.4f}"
+    )
 
 
 def test_complex_mode_preserves_stereo_phase_coherence() -> None:
@@ -227,8 +231,12 @@ def test_complex_mode_preserves_stereo_phase_coherence() -> None:
     spec_r = np.fft.rfft(mid[1] * np.hanning(mid.shape[1]))
     peak_bin = int(np.argmax(np.abs(spec_l)))
     measured_phase_diff = float(np.angle(spec_r[peak_bin] * np.conj(spec_l[peak_bin])))
-    err = abs((measured_phase_diff - phase_offset + math.pi) % (2.0 * math.pi) - math.pi)
-    assert err < 0.15, f"Stereo phase coherence drifted: expected {phase_offset:.3f}, got {measured_phase_diff:.3f}"
+    err = abs(
+        (measured_phase_diff - phase_offset + math.pi) % (2.0 * math.pi) - math.pi
+    )
+    assert err < 0.15, (
+        f"Stereo phase coherence drifted: expected {phase_offset:.3f}, got {measured_phase_diff:.3f}"
+    )
 
 
 def test_short_warp_segment_under_256_samples_preserves_pitch() -> None:
@@ -290,7 +298,9 @@ def test_audioclip_pitch_accuracy_within_10_cents_and_exact_duration(
 
 
 @pytest.mark.parametrize("semitones", [7.0, 12.0, -7.0, -12.0])
-def test_formant_preserving_pitch_keeps_spectral_envelope_stable(semitones: float) -> None:
+def test_formant_preserving_pitch_keeps_spectral_envelope_stable(
+    semitones: float,
+) -> None:
     vocal = _synthetic_vocal_buf(f0_hz=150.0, dur_sec=0.8)
     orig_centroid = _spectral_centroid_hz(vocal.data[0, 4096:-4096])
 
@@ -344,7 +354,10 @@ def test_playlist_slice_range_tempo_synced_and_beat_warped_clips() -> None:
     assert right_clip.warp_mode == "beats"
 
     full_render = clip.render_segment(tl)
-    concat_len = left_clip.render_segment(tl).num_samples + right_clip.render_segment(tl).num_samples
+    concat_len = (
+        left_clip.render_segment(tl).num_samples
+        + right_clip.render_segment(tl).num_samples
+    )
     assert abs(concat_len - full_render.num_samples) <= 2
 
     # Beat-anchored WarpMarker slicing rebases markers non-destructively
@@ -407,7 +420,10 @@ def test_sampler_beatslicer_and_fxchain_elastic_options() -> None:
         warp_mode="beats",
     )
     assert slicer.source_bpm == pytest.approx(120.0)
-    notes = [NoteEvent(pitch=48 + i, start_beat=float(i), duration_beats=1.0) for i in range(4)]
+    notes = [
+        NoteEvent(pitch=48 + i, start_beat=float(i), duration_beats=1.0)
+        for i in range(4)
+    ]
     tl_fast = Timeline(bpm=150.0)
     out = slicer.render(notes, timeline=tl_fast, duration_beats=4.0)
     assert out.num_samples == tl_fast.beats_to_samples(4.0)

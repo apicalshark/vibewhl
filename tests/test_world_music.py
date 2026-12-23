@@ -221,7 +221,13 @@ class TestTuningSystem(unittest.TestCase):
             (2, 0, 127, 60, -1),
             (2, 0, 127, 60, 128),
         ]
-        for map_size, first_midi, last_midi, middle_midi, reference_midi in invalid_headers:
+        for (
+            map_size,
+            first_midi,
+            last_midi,
+            middle_midi,
+            reference_midi,
+        ) in invalid_headers:
             with self.assertRaises(ValueError):
                 KeyboardMapping(
                     map_size=map_size,
@@ -243,7 +249,9 @@ class TestTuningSystem(unittest.TestCase):
                 TuningSystem.from_kbm(just_scl, kbm_text, unmapped_policy="nearest")
 
     def test_kbm_nearest_policy_tie_breaking_bounds_and_all_unmapped(self) -> None:
-        scl = "! oct.scl\n12-TET\n12\n" + "\n".join(f"{100.0 * i:.1f}" for i in range(1, 13))
+        scl = "! oct.scl\n12-TET\n12\n" + "\n".join(
+            f"{100.0 * i:.1f}" for i in range(1, 13)
+        )
 
         # 4-key cycle: degree 0 at 60, 64, 68...; x at 61, 62, 63...
         kbm_cycle = "4\n60\n72\n60\n60\n261.6255653\n12\n0\nx\nx\nx\n"
@@ -683,7 +691,9 @@ class TestReviewRegressionFixes(unittest.TestCase):
         self.assertIn("i [meta] tempo", rep.summary())
 
 
-def _dominant_freq_hz(buf: Any, sr: int = 48000, start_s: float = 0.05, end_s: float = 0.45) -> float:
+def _dominant_freq_hz(
+    buf: Any, sr: int = 48000, start_s: float = 0.05, end_s: float = 0.45
+) -> float:
     mono = buf.data.mean(axis=0)
     lo = min(len(mono), int(start_s * sr))
     hi = min(len(mono), int(end_s * sr))
@@ -722,7 +732,9 @@ class TestSessionAndTrackTuning(unittest.TestCase):
         )
         return SFZInstrument(sfz_path)
 
-    def test_session_tuning_renders_pitch_shifts_across_synth_sfz_wavetable(self) -> None:
+    def test_session_tuning_renders_pitch_shifts_across_synth_sfz_wavetable(
+        self,
+    ) -> None:
         from vibewhl.core.session import Session
         from vibewhl.instruments.faust_synths import Synth
         from vibewhl.instruments.wavetable import WavetableSynth
@@ -740,7 +752,10 @@ class TestSessionAndTrackTuning(unittest.TestCase):
             tmp_dir = Path(td)
             engines: list[tuple[str, Any]] = [
                 ("synth", Synth("sub_bass")),
-                ("wavetable", WavetableSynth(sine_cycle, attack_s=0.005, release_s=0.02)),
+                (
+                    "wavetable",
+                    WavetableSynth(sine_cycle, attack_s=0.005, release_s=0.02),
+                ),
                 ("sfz", self._make_sine_sfz(tmp_dir)),
             ]
             for name, engine in engines:
@@ -780,7 +795,12 @@ class TestSessionAndTrackTuning(unittest.TestCase):
             tmp_dir = Path(td)
             sess = Session(bpm=120.0, bars=1.0, tuning=session_tuning)
             sess.playlist.add_key_marker(0.0, "C", "major", tuning=marker_tuning)
-            sess.add_track("overridden", instrument=wt, pattern=[note], tuning=track_override_tuning)
+            sess.add_track(
+                "overridden",
+                instrument=wt,
+                pattern=[note],
+                tuning=track_override_tuning,
+            )
             sess.add_track("inherited", instrument=wt, pattern=[note])
             bundle = sess.render(tmp_dir / "override")
 
@@ -822,7 +842,9 @@ class TestSessionAndTrackTuning(unittest.TestCase):
             self.assertAlmostEqual(f_span1, expected_24tet, delta=12.0)
             self.assertAlmostEqual(f_span2, expected_12tet, delta=12.0)
 
-    def test_session_inspect_and_inspect_text_report_session_and_track_tuning(self) -> None:
+    def test_session_inspect_and_inspect_text_report_session_and_track_tuning(
+        self,
+    ) -> None:
         from vibewhl.core.buffer import AudioBuffer
         from vibewhl.core.session import Session
 
@@ -855,7 +877,9 @@ class TestSessionAndTrackTuning(unittest.TestCase):
         self.assertIn("Tuning: 24-TET", text)
         self.assertIn("tuning=my_callable_tuning", text)
         self.assertIn("tuning=_CallableObj", text)
-        self.assertNotIn("t_default: bus=master trim=+0.0dB fader=+0.0dB pan=+0.00 tuning=", text)
+        self.assertNotIn(
+            "t_default: bus=master trim=+0.0dB fader=+0.0dB pan=+0.00 tuning=", text
+        )
 
     def test_tuning_validation_rejects_invalid_values(self) -> None:
         from vibewhl.core.buffer import AudioBuffer
@@ -872,4 +896,3 @@ class TestSessionAndTrackTuning(unittest.TestCase):
         sess = Session()
         with self.assertRaises(TypeError):
             sess.add_track("bad_fn", AudioBuffer.silence(100), tuning=lambda: 440.0)  # type: ignore[arg-type]
-

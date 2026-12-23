@@ -59,7 +59,6 @@ class _SessionInspectMixin:
             ]
         return sends
 
-
     @staticmethod
     def _json_safe(value: Any) -> Any:
         """Convert arbitrary Python/NumPy values into strict JSON-safe primitives."""
@@ -85,11 +84,12 @@ class _SessionInspectMixin:
                 "dtype": str(value.dtype),
             }
         if isinstance(value, Mapping):
-            return {str(k): _SessionInspectMixin._json_safe(v) for k, v in value.items()}
+            return {
+                str(k): _SessionInspectMixin._json_safe(v) for k, v in value.items()
+            }
         if isinstance(value, (list, tuple, set)):
             return [_SessionInspectMixin._json_safe(v) for v in value]
         return type(value).__name__
-
 
     @staticmethod
     def _fx_stage_names(chain: FXChain | MidiFXChain | None) -> list[str]:
@@ -103,7 +103,6 @@ class _SessionInspectMixin:
                 nm = raw_nm if raw_nm and raw_nm != "<lambda>" else type(stage).__name__
             names.append(str(nm))
         return names
-
 
     @classmethod
     def _serialize_parallel_branch(
@@ -158,7 +157,6 @@ class _SessionInspectMixin:
             "name": str(nm),
         }
 
-
     @classmethod
     def _serialize_fx_stage(cls, idx: int, stage: Any) -> dict[str, Any]:
         nm = getattr(stage, "name", None)
@@ -192,9 +190,9 @@ class _SessionInspectMixin:
             if isinstance(proc_info.get("enabled"), bool):
                 enabled = bool(enabled and proc_info["enabled"])
             proc_mix = proc_info.get("mix")
-            if isinstance(proc_mix, (int, float, np.integer, np.floating)) and not isinstance(
-                proc_mix, bool
-            ):
+            if isinstance(
+                proc_mix, (int, float, np.integer, np.floating)
+            ) and not isinstance(proc_mix, bool):
                 mix = mix * float(proc_mix)
 
         entry: dict[str, Any] = {
@@ -213,7 +211,6 @@ class _SessionInspectMixin:
                 entry[key] = cls._json_safe(v)
         return entry
 
-
     @classmethod
     def _fx_stage_details(cls, chain: FXChain | None) -> list[dict[str, Any]]:
         if chain is None:
@@ -222,7 +219,6 @@ class _SessionInspectMixin:
             cls._serialize_fx_stage(idx, stage)
             for idx, stage in enumerate(getattr(chain, "_stages", []))
         ]
-
 
     @classmethod
     def _midi_fx_stage_details(cls, chain: MidiFXChain | None) -> list[dict[str, Any]]:
@@ -234,7 +230,6 @@ class _SessionInspectMixin:
             safe = cls._json_safe(raw)
             return safe if isinstance(safe, list) else []
         return []
-
 
     @classmethod
     def _instrument_details(cls, track: Track) -> dict[str, Any] | None:
@@ -305,9 +300,9 @@ class _SessionInspectMixin:
         ):
             if hasattr(inst, attr) and attr not in live_params:
                 val = getattr(inst, attr)
-                if isinstance(val, (int, float, np.integer, np.floating)) and not isinstance(
-                    val, bool
-                ):
+                if isinstance(
+                    val, (int, float, np.integer, np.floating)
+                ) and not isinstance(val, bool):
                     live_params[attr] = cls._json_safe(val)
 
         inspect_fn = getattr(inst, "inspect", None)
@@ -330,7 +325,6 @@ class _SessionInspectMixin:
 
         return details
 
-
     @classmethod
     def _tuning_for_inspect(cls, tuning_system: Any | None) -> dict[str, Any]:
         if tuning_system is None:
@@ -338,7 +332,11 @@ class _SessionInspectMixin:
         if isinstance(tuning_system, str):
             return {"name": tuning_system, "status": "configured"}
         name = getattr(tuning_system, "name", None)
-        is_plain_callable = callable(tuning_system) and name is None and getattr(tuning_system, "cents", None) is None
+        is_plain_callable = (
+            callable(tuning_system)
+            and name is None
+            and getattr(tuning_system, "cents", None) is None
+        )
         if not name:
             fn_name = getattr(tuning_system, "__name__", None)
             name = (
@@ -383,7 +381,9 @@ class _SessionInspectMixin:
                 "last_midi": int(getattr(kbm, "last_midi", 127)),
                 "middle_midi": int(getattr(kbm, "middle_midi", 60)),
                 "reference_midi": int(getattr(kbm, "reference_midi", 69)),
-                "reference_hz": cls._json_safe(float(getattr(kbm, "reference_hz", 440.0))),
+                "reference_hz": cls._json_safe(
+                    float(getattr(kbm, "reference_hz", 440.0))
+                ),
                 "formal_octave": int(getattr(kbm, "formal_octave", 0)),
                 "mapping": [
                     int(deg) if deg is not None else None
@@ -391,7 +391,6 @@ class _SessionInspectMixin:
                 ],
             }
         return out
-
 
     def _canonical_owner_prefix(self, owner_kind: str, owner: str) -> str:
         if owner_kind == "bus":
@@ -404,7 +403,6 @@ class _SessionInspectMixin:
         if low == "master" or low.startswith(("track:", "bus:", "aux:", "master:")):
             return f"track:{owner}"
         return owner
-
 
     @staticmethod
     def _stage_param_aliases(stage: Any, canon: str) -> list[str]:
@@ -427,7 +425,6 @@ class _SessionInspectMixin:
             if resolved == canon:
                 aliases.append(str(cand))
         return aliases
-
 
     def _collect_fx_targets(
         self,
@@ -487,4 +484,3 @@ class _SessionInspectMixin:
                     ]
                 entries.append(entry)
         return entries
-

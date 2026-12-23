@@ -38,7 +38,9 @@ def _sine(freq_hz: float, duration_sec: float = 0.5, amp: float = 0.25) -> Audio
 # ------------------------------------------------------------------ Duplicate guards
 
 
-def test_add_track_duplicate_raises_by_default_and_overwrites_with_pruning(tmp_path: Path) -> None:
+def test_add_track_duplicate_raises_by_default_and_overwrites_with_pruning(
+    tmp_path: Path,
+) -> None:
     session = Session(bpm=120.0, bars=1.0)
     tone = _sine(220.0, 2.0)
     session.add_track("kick", tone, fx=FXChain().lowpass(800.0))
@@ -65,7 +67,9 @@ def test_add_bus_and_add_aux_duplicate_guards_and_overwrite(tmp_path: Path) -> N
     session = Session(bpm=120.0, bars=1.0)
     session.add_bus("drums", fx=FXChain().lowpass(4000.0))
     session.add_track("kick", _sine(80.0, 2.0), bus="drums")
-    session.add_modulation("bus:drums.fx:0.cutoff_hz", LFO("sine", rate_hz=1.0), depth=500.0)
+    session.add_modulation(
+        "bus:drums.fx:0.cutoff_hz", LFO("sine", rate_hz=1.0), depth=500.0
+    )
 
     with pytest.raises(ValueError, match="already exists"):
         session.add_bus("drums")
@@ -85,7 +89,9 @@ def test_add_bus_and_add_aux_duplicate_guards_and_overwrite(tmp_path: Path) -> N
 # ------------------------------------------------------------------ Session track CRUD
 
 
-def test_replace_and_remove_track_prune_stale_modulations_and_sidechains(tmp_path: Path) -> None:
+def test_replace_and_remove_track_prune_stale_modulations_and_sidechains(
+    tmp_path: Path,
+) -> None:
     session = Session(bpm=120.0, bars=1.0)
     session.add_track("kick", _sine(80.0, 2.0), fx=FXChain().lowpass(600.0))
     session.add_track("bass", _sine(110.0, 2.0))
@@ -174,7 +180,9 @@ def test_remove_replace_and_rename_bus_cascade_all_references(tmp_path: Path) ->
         bus="drums",
         sends=[SendRoute(target="hall", gain_db=-9.0, pre_fader=True)],
     )
-    session.add_modulation("bus:drums.fx:0.cutoff_hz", LFO("sine", rate_hz=1.0), depth=20.0)
+    session.add_modulation(
+        "bus:drums.fx:0.cutoff_hz", LFO("sine", rate_hz=1.0), depth=20.0
+    )
     session.add_modulation("kick.send:hall", LFO("sine", rate_hz=0.5), depth=2.0)
     session.add_sidechain(target="sub_master", trigger="drums")
 
@@ -249,7 +257,9 @@ def test_remove_modulation_and_remove_sidechain() -> None:
 # ------------------------------------------------------------------ Bus validation
 
 
-def test_session_validate_and_render_reject_unknown_or_aux_track_bus(tmp_path: Path) -> None:
+def test_session_validate_and_render_reject_unknown_or_aux_track_bus(
+    tmp_path: Path,
+) -> None:
     # 1. Typo / unknown track.bus
     s_typo = Session(bpm=120.0, bars=1.0)
     s_typo.add_bus("drums")
@@ -336,8 +346,12 @@ def test_fxchain_stage_lifecycle_and_modulation_stability() -> None:
     hpf_stage = chain.get_stage(0)
 
     lfo = LFO("sine", rate_hz=2.0)
-    chain.modulate_param(1, "cutoff_hz", lfo, depth=400.0, min_value=200.0, max_value=4000.0)
-    chain.modulate_param(0, "cutoff_hz", lfo, depth=20.0, min_value=40.0, max_value=200.0)
+    chain.modulate_param(
+        1, "cutoff_hz", lfo, depth=400.0, min_value=200.0, max_value=4000.0
+    )
+    chain.modulate_param(
+        0, "cutoff_hz", lfo, depth=20.0, min_value=40.0, max_value=200.0
+    )
 
     # Move lowpass from index 1 to index 0: modulation stays bound to lpf_stage.
     chain.move_stage(1, 0)
@@ -389,11 +403,15 @@ def test_playlist_sections_and_chord_lane_removal_methods() -> None:
     pl = Playlist()
     c1 = AudioClip(source=_sine(220.0, 0.25), start_beat=0.0)
     c2 = PatternClip(
-        pattern=Pattern(notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0)]),
+        pattern=Pattern(
+            notes=[NoteEvent(pitch=60, start_beat=0.0, duration_beats=1.0)]
+        ),
         start_beat=4.0,
     )
     c3 = AutomationClip(
-        lane=AutomationLane(points=[AutomationPoint(0.0, 0.0), AutomationPoint(4.0, -6.0)]),
+        lane=AutomationLane(
+            points=[AutomationPoint(0.0, 0.0), AutomationPoint(4.0, -6.0)]
+        ),
         target="volume",
         start_beat=8.0,
         length_beats=4.0,
@@ -458,11 +476,17 @@ def test_remove_and_rename_preserve_automation_clip_integrity() -> None:
 
     lane = AutomationLane(points=[AutomationPoint(0.0, 0.2), AutomationPoint(4.0, 0.5)])
     # Track-local FX target starts with "reverb." — must NOT be rewritten when bus "reverb" is renamed.
-    fx_clip = AutomationClip(lane=lane, target="reverb.mix", start_beat=0.0, length_beats=4.0)
+    fx_clip = AutomationClip(
+        lane=lane, target="reverb.mix", start_beat=0.0, length_beats=4.0
+    )
     # Explicit bus target on lead track — MUST be rewritten when bus "reverb" is renamed.
-    bus_clip = AutomationClip(lane=lane, target="bus:reverb.fader_db", start_beat=0.0, length_beats=4.0)
+    bus_clip = AutomationClip(
+        lane=lane, target="bus:reverb.fader_db", start_beat=0.0, length_beats=4.0
+    )
     # Explicit track target on lead track targeting bass — MUST be pruned when bass is removed.
-    bass_clip = AutomationClip(lane=lane, target="track:bass.fader_db", start_beat=0.0, length_beats=4.0)
+    bass_clip = AutomationClip(
+        lane=lane, target="track:bass.fader_db", start_beat=0.0, length_beats=4.0
+    )
     s.add_clip("lead", fx_clip)
     s.add_clip("lead", bus_clip)
     s.add_clip("lead", bass_clip)
@@ -487,7 +511,9 @@ def test_remove_modulation_by_target_searches_track_and_bus_modulations() -> Non
 
     s = Session(bpm=120.0, bars=1.0)
     lfo = LFO(rate_hz=2.0)
-    bus = s.add_bus("drums", modulations=[ModulationRoute(source=lfo, target="fader_db", depth=1.0)])
+    bus = s.add_bus(
+        "drums", modulations=[ModulationRoute(source=lfo, target="fader_db", depth=1.0)]
+    )
     track = s.add_track(
         "lead",
         _sine(440.0, 1.0),
@@ -517,4 +543,3 @@ def test_fxchain_replace_stage_rebuilds_processor_when_params_updated() -> None:
     rms_in = float(np.sqrt(np.mean(buf.data**2)))
     rms_out = float(np.sqrt(np.mean(out.data**2)))
     assert rms_out == pytest.approx(rms_in * (10.0 ** (-12.0 / 20.0)), rel=1e-2)
-

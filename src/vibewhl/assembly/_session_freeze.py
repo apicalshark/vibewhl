@@ -93,7 +93,6 @@ class _SessionFreezeMixin:
 
         return aligned.pad_or_trim(total)
 
-
     def _ensure_frozen_tracks_fresh(
         self,
         track_names: Iterable[str] | None = None,
@@ -107,9 +106,9 @@ class _SessionFreezeMixin:
             if track is None or track.freeze_state is None:
                 continue
             fs = track.freeze_state
-            tl_changed = (
-                fs.num_samples != cur_total
-                or (fs.timeline_signature is not None and fs.timeline_signature != cur_tl_sig)
+            tl_changed = fs.num_samples != cur_total or (
+                fs.timeline_signature is not None
+                and fs.timeline_signature != cur_tl_sig
             )
             if tl_changed:
                 warnings.warn(
@@ -125,7 +124,6 @@ class _SessionFreezeMixin:
                     cache_dir=fs.cache_dir,
                     force=False,
                 )
-
 
     def freeze_track(
         self,
@@ -169,7 +167,9 @@ class _SessionFreezeMixin:
         elif include_fx is not None:
             norm_mode = "pre_fader" if include_fx else "source_only"
         else:
-            norm_mode = validate_freeze_mode(mode if mode is not None else "source_only")
+            norm_mode = validate_freeze_mode(
+                mode if mode is not None else "source_only"
+            )
         track = self.tracks[name]
 
         if norm_mode == "pre_fader":
@@ -228,7 +228,6 @@ class _SessionFreezeMixin:
         )
         return track
 
-
     def freeze_tracks(
         self,
         names: Sequence[str] | None = None,
@@ -247,7 +246,6 @@ class _SessionFreezeMixin:
             for n in target_names
         ]
 
-
     def unfreeze_track(self, name: str) -> Track:
         """Clear frozen audio state on ``name`` and restore live synthesis/FX processing."""
         if name not in self.tracks:
@@ -255,7 +253,6 @@ class _SessionFreezeMixin:
         track = self.tracks[name]
         track.freeze_state = None
         return track
-
 
     def unfreeze_tracks(
         self,
@@ -267,7 +264,6 @@ class _SessionFreezeMixin:
             if n not in self.tracks:
                 raise KeyError(f"Unknown track '{n}'")
         return [self.unfreeze_track(n) for n in target_names]
-
 
     def bounce_track(
         self,
@@ -334,7 +330,9 @@ class _SessionFreezeMixin:
                 prune_track_modulations(self, name, ("synth",))
             return track
 
-        target_name = str(new_name).strip() if new_name is not None else f"{name}_bounced"
+        target_name = (
+            str(new_name).strip() if new_name is not None else f"{name}_bounced"
+        )
         if not target_name:
             raise ValueError("new_name cannot be empty")
         if target_name in self.tracks:
@@ -358,7 +356,6 @@ class _SessionFreezeMixin:
             mute=track.mute,
             solo=track.solo,
         )
-
 
     @classmethod
     def _fingerprint_value(cls, value: Any, *, _depth: int = 0) -> Any:
@@ -419,13 +416,13 @@ class _SessionFreezeMixin:
                 if callable(v) and not hasattr(v, "__dict__"):
                     continue
                 fields[ks] = cls._fingerprint_value(v, _depth=_depth + 1)
-            return {"__type__": f"{type(value).__module__}.{type(value).__qualname__}", "fields": fields}
+            return {
+                "__type__": f"{type(value).__module__}.{type(value).__qualname__}",
+                "fields": fields,
+            }
         return f"{type(value).__qualname__}:{value!r}"
 
-
-    def _compute_track_freeze_hash(
-        self, track: Track, *, include_fx: bool
-    ) -> str:
+    def _compute_track_freeze_hash(self, track: Track, *, include_fx: bool) -> str:
         """Compute a deterministic SHA-256 content hash for ``track``."""
         tl = self.timeline
         clips_payload: list[dict[str, Any]] = []
@@ -463,9 +460,7 @@ class _SessionFreezeMixin:
                                 if pat.length_beats is None
                                 else float(pat.length_beats)
                             ),
-                            "notes": [
-                                self._fingerprint_value(n) for n in pat.notes
-                            ],
+                            "notes": [self._fingerprint_value(n) for n in pat.notes],
                             "cc_events": [
                                 self._fingerprint_value(c) for c in pat.cc_events
                             ],
@@ -531,9 +526,7 @@ class _SessionFreezeMixin:
                     {
                         "name": getattr(st, "name", type(st).__name__),
                         "enabled": bool(getattr(st, "enabled", True)),
-                        "params": self._fingerprint_value(
-                            getattr(st, "params", {})
-                        ),
+                        "params": self._fingerprint_value(getattr(st, "params", {})),
                     }
                 )
 
@@ -545,9 +538,7 @@ class _SessionFreezeMixin:
                 "bpm": float(self.bpm),
                 "bars": float(self.bars),
                 "beats_per_bar": int(self.beats_per_bar),
-                "tempo_points": [
-                    [float(b), float(v)] for b, v in self.tempo_points
-                ],
+                "tempo_points": [[float(b), float(v)] for b, v in self.tempo_points],
                 "meter_map": (
                     [
                         [
@@ -566,9 +557,7 @@ class _SessionFreezeMixin:
             },
             "offset_samples": int(track.offset_samples),
             "audio": (
-                None
-                if track.audio is None
-                else self._fingerprint_value(track.audio)
+                None if track.audio is None else self._fingerprint_value(track.audio)
             ),
             "clips": clips_payload,
             "follow_chords": bool(track.follow_chords),
@@ -576,9 +565,7 @@ class _SessionFreezeMixin:
             "tuning": {
                 "inspect": self._tuning_for_inspect(tuning_obj),
                 "fingerprint": (
-                    None
-                    if tuning_obj is None
-                    else self._fingerprint_value(tuning_obj)
+                    None if tuning_obj is None else self._fingerprint_value(tuning_obj)
                 ),
             },
             "instrument": (
@@ -596,12 +583,10 @@ class _SessionFreezeMixin:
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode()).hexdigest()
 
-
     @staticmethod
     def _invalidate_track_freeze(track: Track) -> None:
         """Clear cached freeze state on ``track`` without mutating its live source/FX."""
         track.freeze_state = None
-
 
     def bounce_in_place(
         self,
@@ -737,4 +722,3 @@ class _SessionFreezeMixin:
             src.mute = True
 
         return clip
-

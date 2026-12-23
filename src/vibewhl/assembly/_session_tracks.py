@@ -179,7 +179,6 @@ class _SessionTracksMixin:
             self._prune_invalid_modulations()
         return track
 
-
     def replace_track(
         self,
         name: str,
@@ -240,7 +239,6 @@ class _SessionTracksMixin:
             overlap_mode=overlap_mode,
             overwrite=True,
         )
-
 
     def remove_track(self, name: str) -> Track:
         """Remove a Track, its playlist clips, and dependent modulations/sidechains/automation clips."""
@@ -310,16 +308,11 @@ class _SessionTracksMixin:
                 ]
         if name not in self.buses:
             self.sidechains = [
-                sc
-                for sc in self.sidechains
-                if sc.target != name and sc.trigger != name
+                sc for sc in self.sidechains if sc.target != name and sc.trigger != name
             ]
         for vca in self.vca_groups.values():
-            vca.members = [
-                m for m in vca.members if m not in (name, f"track:{name}")
-            ]
+            vca.members = [m for m in vca.members if m not in (name, f"track:{name}")]
         return removed
-
 
     def rename_track(self, old_name: str, new_name: str) -> Track:
         """Rename a Track and cascade the rename across clips, modulations, and sidechains."""
@@ -420,7 +413,6 @@ class _SessionTracksMixin:
             ]
         return track
 
-
     def add_instrument_track(
         self,
         name: str,
@@ -440,7 +432,6 @@ class _SessionTracksMixin:
             follow_chords=follow_chords,
             **kwargs,
         )
-
 
     def add_drum_kit(
         self,
@@ -480,13 +471,20 @@ class _SessionTracksMixin:
             per_pad=per_pad,
         )
 
-        if create_buses and parent_bus and parent_bus != "master" and parent_bus not in self.buses:
+        if (
+            create_buses
+            and parent_bus
+            and parent_bus != "master"
+            and parent_bus not in self.buses
+        ):
             self.add_bus(parent_bus)
 
         created_tracks: dict[str, Track] = {}
         for bus_name, stem_buf in stems.items():
             if create_buses and bus_name != "master" and bus_name not in self.buses:
-                out_bus = parent_bus if (parent_bus and parent_bus != bus_name) else None
+                out_bus = (
+                    parent_bus if (parent_bus and parent_bus != bus_name) else None
+                )
                 self.add_bus(bus_name, output_bus=out_bus)
             track_name = bus_name if bus_name == name else f"{name}_{bus_name}"
             created_tracks[bus_name] = self.add_track(
@@ -497,7 +495,6 @@ class _SessionTracksMixin:
                 bus=bus_name,
             )
         return created_tracks
-
 
     def add_clip(
         self,
@@ -522,13 +519,11 @@ class _SessionTracksMixin:
             )
         return self.playlist.add_clip(resolved_track, resolved_clip)
 
-
     def remove_clip(self, track_name: str, clip: Clip | int) -> Clip:
         """Remove a clip (object or index) from a track's canonical Playlist lane."""
         if track_name not in self.tracks:
             raise KeyError(f"Unknown track '{track_name}'")
         return self.playlist.remove_clip(track_name, clip)
-
 
     def place_pattern(
         self,
@@ -581,7 +576,6 @@ class _SessionTracksMixin:
             placed.append(clip)
         return placed
 
-
     def _merged_clips(self, track: Track) -> list[Clip]:
         """Return sorted clips for `track` from the single canonical Playlist store."""
         if track._playlist is self.playlist:
@@ -598,7 +592,6 @@ class _SessionTracksMixin:
                 out.append(c)
         out.sort(key=lambda c: float(c.start_beat))
         return out
-
 
     def _assemble_track_source(
         self,
@@ -669,9 +662,7 @@ class _SessionTracksMixin:
                     track_name=track.name,
                     meter_map=tl.meter_map,
                 )
-                n, cc, bends = filter_events_for_muted_sections(
-                    n, cc, bends, sections
-                )
+                n, cc, bends = filter_events_for_muted_sections(n, cc, bends, sections)
                 notes.extend(e for e in n if float(e.start_beat) < total_beats_eff)
                 cc_events.extend(cc)
                 pitch_bends.extend(bends)
@@ -772,9 +763,11 @@ class _SessionTracksMixin:
                 tl,
                 total,
                 overlap_mode=track.overlap_mode,
-                section_muted=lambda c: not sections.has_unmuted_overlap(
-                    float(c.start_beat),
-                    min(float(c.end_beat_for(tl)), total_beats_eff),
+                section_muted=lambda c: (
+                    not sections.has_unmuted_overlap(
+                        float(c.start_beat),
+                        min(float(c.end_beat_for(tl)), total_beats_eff),
+                    )
                 ),
             )
             clips_buf = mask_audio_for_muted_sections(
@@ -786,4 +779,3 @@ class _SessionTracksMixin:
             _accumulate(clips_buf, 0)
 
         return AudioBuffer(acc)
-

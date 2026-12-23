@@ -120,7 +120,9 @@ def test_audioclip_loop_subregion_and_bounds_validation() -> None:
 def test_audioclip_default_loop_false_still_zero_pads() -> None:
     tl = Timeline(bpm=120.0)
     src = AudioBuffer(np.full((2, SAMPLE_RATE // 2), 0.5, dtype=np.float32))
-    clip = AudioClip(src, 0.0, length_beats=2.0, fade_in_ms=0.0, fade_out_ms=0.0, declick=False)
+    clip = AudioClip(
+        src, 0.0, length_beats=2.0, fade_in_ms=0.0, fade_out_ms=0.0, declick=False
+    )
     rendered = clip.render_segment(tl)
     assert rendered.num_samples == SAMPLE_RATE
     assert np.allclose(rendered.data[:, SAMPLE_RATE // 2 :], 0.0)
@@ -233,11 +235,15 @@ def test_playlist_render_audio_clips_overlap_crossfade_and_sum_mode() -> None:
     # Add out of order to verify sorting by start_beat
     pl.add_clip(
         "vox",
-        AudioClip(buf_b, start_beat=1.0, fade_in_ms=0.0, fade_out_ms=0.0, declick=False),
+        AudioClip(
+            buf_b, start_beat=1.0, fade_in_ms=0.0, fade_out_ms=0.0, declick=False
+        ),
     )
     pl.add_clip(
         "vox",
-        AudioClip(buf_a, start_beat=0.0, fade_in_ms=0.0, fade_out_ms=0.0, declick=False),
+        AudioClip(
+            buf_a, start_beat=0.0, fade_in_ms=0.0, fade_out_ms=0.0, declick=False
+        ),
     )
 
     xfaded = pl.render_audio_clips("vox", tl, total)
@@ -268,8 +274,12 @@ def test_session_render_overlap_crossfade_and_sum_opt_out(tmp_path) -> None:
     sess_xf.add_track(
         "vox",
         clips=[
-            AudioClip(buf_a, start_beat=0.0, fade_in_ms=0.0, fade_out_ms=0.0, declick=False),
-            AudioClip(buf_b, start_beat=1.0, fade_in_ms=0.0, fade_out_ms=0.0, declick=False),
+            AudioClip(
+                buf_a, start_beat=0.0, fade_in_ms=0.0, fade_out_ms=0.0, declick=False
+            ),
+            AudioClip(
+                buf_b, start_beat=1.0, fade_in_ms=0.0, fade_out_ms=0.0, declick=False
+            ),
         ],
     )
     bundle_xf = sess_xf.render(tmp_path / "xf")
@@ -283,13 +293,19 @@ def test_session_render_overlap_crossfade_and_sum_opt_out(tmp_path) -> None:
     sess_sum.add_track(
         "vox",
         clips=[
-            AudioClip(buf_a, start_beat=0.0, fade_in_ms=0.0, fade_out_ms=0.0, declick=False),
-            AudioClip(buf_b, start_beat=1.0, fade_in_ms=0.0, fade_out_ms=0.0, declick=False),
+            AudioClip(
+                buf_a, start_beat=0.0, fade_in_ms=0.0, fade_out_ms=0.0, declick=False
+            ),
+            AudioClip(
+                buf_b, start_beat=1.0, fade_in_ms=0.0, fade_out_ms=0.0, declick=False
+            ),
         ],
         overlap_mode="sum",
     )
     bundle_sum = sess_sum.render(tmp_path / "sum")
-    assert float(bundle_sum.stems["vox"].data[0, ov_mid]) == pytest.approx(1.0, abs=1e-5)
+    assert float(bundle_sum.stems["vox"].data[0, ov_mid]) == pytest.approx(
+        1.0, abs=1e-5
+    )
 
 
 # ---------------------------------------------------------------------------

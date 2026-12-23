@@ -208,7 +208,9 @@ class ScoreData:
         """Convert to ``MidiData`` with ``KeySignatureEvent``s and ``MeterMap``."""
         key_events: list[KeySignatureEvent] = []
         for beat, key in self.key_signatures:
-            suffix = "m" if key.mode.lower() in ("minor", "aeolian", "natural_minor") else ""
+            suffix = (
+                "m" if key.mode.lower() in ("minor", "aeolian", "natural_minor") else ""
+            )
             key_events.append(KeySignatureEvent(key=f"{key.tonic}{suffix}", beat=beat))
         return MidiData(
             bpm=self.bpm,
@@ -306,14 +308,18 @@ class ScoreData:
                 parts[str(pname)] = pat.sorted_notes()
 
         eff_bpm = float(
-            bpm if bpm is not None else (timeline.bpm if timeline is not None else 120.0)
+            bpm
+            if bpm is not None
+            else (timeline.bpm if timeline is not None else 120.0)
         )
         eff_bpb = timeline.beats_per_bar if timeline is not None else 4
         tempo_pts = list(timeline.tempo_points) if timeline is not None else []
         meter_map = timeline.meter_map if timeline is not None else None
         key_sigs: list[tuple[float, Key]] = []
         if key is not None:
-            key_sigs.append((0.0, key if isinstance(key, Key) else _parse_key_string(key)))
+            key_sigs.append(
+                (0.0, key if isinstance(key, Key) else _parse_key_string(key))
+            )
 
         return cls(
             parts=parts,
@@ -337,16 +343,32 @@ def _coerce_score_data(
     composer: str = "",
 ) -> ScoreData:
     if isinstance(source, ScoreData):
-        eff_bpm = float(bpm) if bpm is not None else (timeline.bpm if timeline is not None else source.bpm)
-        eff_meter = timeline.meter_map if timeline is not None and timeline.meter_map is not None else source.meter_map
-        eff_tempo = list(timeline.tempo_points) if timeline is not None and timeline.tempo_points else list(source.tempo_points)
+        eff_bpm = (
+            float(bpm)
+            if bpm is not None
+            else (timeline.bpm if timeline is not None else source.bpm)
+        )
+        eff_meter = (
+            timeline.meter_map
+            if timeline is not None and timeline.meter_map is not None
+            else source.meter_map
+        )
+        eff_tempo = (
+            list(timeline.tempo_points)
+            if timeline is not None and timeline.tempo_points
+            else list(source.tempo_points)
+        )
         eff_keys = list(source.key_signatures)
         if key is not None and not eff_keys:
-            eff_keys.append((0.0, key if isinstance(key, Key) else _parse_key_string(key)))
+            eff_keys.append(
+                (0.0, key if isinstance(key, Key) else _parse_key_string(key))
+            )
         return ScoreData(
             parts=source.parts,
             bpm=eff_bpm,
-            beats_per_bar=timeline.beats_per_bar if timeline is not None else source.beats_per_bar,
+            beats_per_bar=timeline.beats_per_bar
+            if timeline is not None
+            else source.beats_per_bar,
             tempo_points=eff_tempo,
             key_signatures=eff_keys,
             meter_map=eff_meter,
@@ -410,7 +432,13 @@ def _key_to_fifths(key: Key) -> tuple[int, str]:
     """Convert a ``Key`` to MusicXML ``(fifths, mode)``."""
     pc = key.tonic_pc
     mode_l = key.mode.lower()
-    if mode_l in ("minor", "aeolian", "natural_minor", "harmonic_minor", "melodic_minor"):
+    if mode_l in (
+        "minor",
+        "aeolian",
+        "natural_minor",
+        "harmonic_minor",
+        "melodic_minor",
+    ):
         return _PC_TO_MINOR_FIFTHS[pc], "minor"
     return _PC_TO_MAJOR_FIFTHS[pc], "major"
 
@@ -436,7 +464,9 @@ def _key_accidental_map(key: Key) -> dict[str, int]:
     return acc
 
 
-def _midi_to_step_alter_octave(midi: int, *, prefer_flats: bool = False) -> tuple[str, int, int]:
+def _midi_to_step_alter_octave(
+    midi: int, *, prefer_flats: bool = False
+) -> tuple[str, int, int]:
     octave = (int(midi) // 12) - 1
     pc = int(midi) % 12
     step, alter = (_FLAT_SPELLING if prefer_flats else _SHARP_SPELLING)[pc]
@@ -651,7 +681,9 @@ def _read_mxl_root_xml(path: Path) -> bytes:
     try:
         zf = zipfile.ZipFile(path, "r")
     except (zipfile.BadZipFile, OSError) as exc:
-        raise ValueError(f"Invalid or unreadable .mxl archive {str(path)!r}: {exc}") from exc
+        raise ValueError(
+            f"Invalid or unreadable .mxl archive {str(path)!r}: {exc}"
+        ) from exc
 
     with zf:
         infos = zf.infolist()
@@ -669,7 +701,9 @@ def _read_mxl_root_xml(path: Path) -> bytes:
                 continue
             canon = _validate_zip_member_path(info.filename)
             if stat.S_ISLNK(info.external_attr >> 16):
-                raise ValueError(f"Symlink entry rejected in .mxl archive: {info.filename!r}")
+                raise ValueError(
+                    f"Symlink entry rejected in .mxl archive: {info.filename!r}"
+                )
             cumulative_declared += info.file_size
             if cumulative_declared > _MAX_MXL_TOTAL_BYTES:
                 raise ValueError(
@@ -706,7 +740,8 @@ def _read_mxl_root_xml(path: Path) -> bytes:
             xml_candidates = [
                 p
                 for p in by_path
-                if not p.startswith("META-INF/") and p.lower().endswith((".musicxml", ".xml"))
+                if not p.startswith("META-INF/")
+                and p.lower().endswith((".musicxml", ".xml"))
             ]
             if len(xml_candidates) == 1:
                 rootfile_path = xml_candidates[0]
@@ -869,7 +904,9 @@ def parse_musicxml(
                             try:
                                 k = _fifths_to_key(int(fifths_txt), mode_txt)
                                 key_sigs.append((round(cursor, 6), k))
-                                report.add_converted(f"key:{k.tonic} {k.mode}@beat={cursor:.2f}")
+                                report.add_converted(
+                                    f"key:{k.tonic} {k.mode}@beat={cursor:.2f}"
+                                )
                             except ValueError:
                                 _log_once(
                                     "approximated",
@@ -903,7 +940,9 @@ def parse_musicxml(
                                     meter_changes[m_idx] = MeterChange(
                                         bar=m_idx, numerator=num, denominator=den
                                     )
-                                    report.add_converted(f"meter:{num}/{den}@bar={m_idx}")
+                                    report.add_converted(
+                                        f"meter:{num}/{den}@bar={m_idx}"
+                                    )
                             except ValueError:
                                 _log_once(
                                     "approximated",
@@ -920,7 +959,9 @@ def parse_musicxml(
                             t_val = float(tempo_attr)
                             if math.isfinite(t_val) and t_val > 0.0:
                                 tempo_marks.append((round(cursor, 6), t_val))
-                                report.add_converted(f"tempo:{t_val:.2f}@beat={cursor:.2f}")
+                                report.add_converted(
+                                    f"tempo:{t_val:.2f}@beat={cursor:.2f}"
+                                )
                         except ValueError:
                             pass
                     continue
@@ -934,24 +975,34 @@ def parse_musicxml(
                                 t_val = float(tempo_attr)
                                 if math.isfinite(t_val) and t_val > 0.0:
                                     tempo_marks.append((round(cursor, 6), t_val))
-                                    report.add_converted(f"tempo:{t_val:.2f}@beat={cursor:.2f}")
+                                    report.add_converted(
+                                        f"tempo:{t_val:.2f}@beat={cursor:.2f}"
+                                    )
                             except ValueError:
                                 pass
                     for dt in _children(child, "direction-type"):
                         for sub in dt:
                             sub_tag = _local_tag(sub.tag)
-                            if sub_tag == "metronome" and p_idx == 0 and sound_el is None:
+                            if (
+                                sub_tag == "metronome"
+                                and p_idx == 0
+                                and sound_el is None
+                            ):
                                 bu = _child_text(sub, "beat-unit") or "quarter"
                                 pm = _child_text(sub, "per-minute")
                                 if pm is not None:
                                     try:
                                         pm_val = float(pm)
-                                        unit_q = _BEAT_UNIT_QUARTERS.get(bu.lower(), 1.0)
+                                        unit_q = _BEAT_UNIT_QUARTERS.get(
+                                            bu.lower(), 1.0
+                                        )
                                         if _child(sub, "beat-unit-dot") is not None:
                                             unit_q *= 1.5
                                         q_bpm = pm_val * unit_q
                                         if math.isfinite(q_bpm) and q_bpm > 0.0:
-                                            tempo_marks.append((round(cursor, 6), q_bpm))
+                                            tempo_marks.append(
+                                                (round(cursor, 6), q_bpm)
+                                            )
                                             report.add_converted(
                                                 f"tempo:{q_bpm:.2f}@beat={cursor:.2f}"
                                             )
@@ -962,7 +1013,13 @@ def parse_musicxml(
                                     dname = _local_tag(dyn.tag).lower()
                                     if dname in _DYNAMIC_VELOCITY:
                                         cur_velocity = _DYNAMIC_VELOCITY[dname]
-                            elif sub_tag in ("wedge", "pedal", "rehearsal", "words", "octave-shift"):
+                            elif sub_tag in (
+                                "wedge",
+                                "pedal",
+                                "rehearsal",
+                                "words",
+                                "octave-shift",
+                            ):
                                 _log_once(
                                     "dropped",
                                     "direction",
@@ -975,7 +1032,9 @@ def parse_musicxml(
                     dur_txt = _child_text(child, "duration")
                     if dur_txt is not None:
                         try:
-                            cursor = max(measure_start_beat, cursor - float(dur_txt) / divisions)
+                            cursor = max(
+                                measure_start_beat, cursor - float(dur_txt) / divisions
+                            )
                         except ValueError:
                             pass
                     continue
@@ -1035,7 +1094,9 @@ def parse_musicxml(
                         octave_txt = _child_text(pitch_el, "octave") or "4"
                         alter = round(float(alter_txt)) if alter_txt is not None else 0
                         octave = int(octave_txt)
-                        midi_pitch = (octave + 1) * 12 + _STEP_TO_SEMITONE.get(step, 0) + alter
+                        midi_pitch = (
+                            (octave + 1) * 12 + _STEP_TO_SEMITONE.get(step, 0) + alter
+                        )
                         midi_pitch = max(0, min(127, midi_pitch))
                     elif unpitched_el is not None:
                         channel = 9
@@ -1054,7 +1115,13 @@ def parse_musicxml(
                             ntag = _local_tag(nsub.tag)
                             if ntag == "tied":
                                 continue
-                            if ntag in ("slur", "fermata", "glissando", "slide", "arpeggiate"):
+                            if ntag in (
+                                "slur",
+                                "fermata",
+                                "glissando",
+                                "slide",
+                                "arpeggiate",
+                            ):
                                 _log_once(
                                     "dropped",
                                     "notations",
@@ -1080,7 +1147,8 @@ def parse_musicxml(
 
                     voice = _child_text(child, "voice") or "1"
                     tie_types = {
-                        t.attrib.get("type", "").lower() for t in _children(child, "tie")
+                        t.attrib.get("type", "").lower()
+                        for t in _children(child, "tie")
                     }
                     if notations_el is not None:
                         for t in _children(notations_el, "tied"):
@@ -1115,7 +1183,9 @@ def parse_musicxml(
                         max_cursor_in_measure = max(max_cursor_in_measure, cursor)
 
             # Advance measure start by the active meter length (or actual cursor if longer).
-            measure_start_beat = max(measure_start_beat + cur_bpb, max_cursor_in_measure)
+            measure_start_beat = max(
+                measure_start_beat + cur_bpb, max_cursor_in_measure
+            )
 
         part_notes.sort(key=lambda e: (e.start_beat, e.pitch, e.channel))
         parts_out[pname] = part_notes
@@ -1208,7 +1278,10 @@ def format_musicxml(
         part_el = ET.SubElement(root, "part", {"id": f"P{p_idx}"})
         # Check for expressive fields not representable in plain MusicXML.
         for n in raw_notes:
-            if abs(n.fine_pitch_cents) > 1e-6 and "fine_pitch_cents" not in seen_export_issues:
+            if (
+                abs(n.fine_pitch_cents) > 1e-6
+                and "fine_pitch_cents" not in seen_export_issues
+            ):
                 seen_export_issues.add("fine_pitch_cents")
                 report.add_dropped(
                     "expression",
@@ -1245,7 +1318,9 @@ def format_musicxml(
             for s_idx, (m_idx, st_tick, dur_tick) in enumerate(spans):
                 tie_stop = s_idx > 0
                 tie_start = s_idx < len(spans) - 1
-                per_measure[m_idx].append((st_tick, dur_tick, note.pitch, tie_start, tie_stop))
+                per_measure[m_idx].append(
+                    (st_tick, dur_tick, note.pitch, tie_start, tie_stop)
+                )
 
         active_key = key_by_bar.get(0, Key("C", "major"))
         prev_meter: tuple[int, int] | None = None
@@ -1253,7 +1328,11 @@ def format_musicxml(
         for m_idx, _m_start, m_len, num, den in measures:
             m_el = ET.SubElement(part_el, "measure", {"number": str(m_idx + 1)})
             m_ticks = max(1, round(m_len * div))
-            need_attr = m_idx == 0 or (num, den) != prev_meter or (m_idx in key_by_bar and m_idx > 0)
+            need_attr = (
+                m_idx == 0
+                or (num, den) != prev_meter
+                or (m_idx in key_by_bar and m_idx > 0)
+            )
             if need_attr:
                 attr_el = ET.SubElement(m_el, "attributes")
                 if m_idx == 0:
@@ -1280,8 +1359,12 @@ def format_musicxml(
                 dt_el = ET.SubElement(dir_el, "direction-type")
                 met_el = ET.SubElement(dt_el, "metronome")
                 ET.SubElement(met_el, "beat-unit").text = "quarter"
-                ET.SubElement(met_el, "per-minute").text = f"{t_bpm:.2f}".rstrip("0").rstrip(".")
-                ET.SubElement(dir_el, "sound", {"tempo": f"{t_bpm:.4f}".rstrip("0").rstrip(".")})
+                ET.SubElement(met_el, "per-minute").text = f"{t_bpm:.2f}".rstrip(
+                    "0"
+                ).rstrip(".")
+                ET.SubElement(
+                    dir_el, "sound", {"tempo": f"{t_bpm:.4f}".rstrip("0").rstrip(".")}
+                )
 
             fifths_now, _ = _key_to_fifths(active_key)
             prefer_flats = fifths_now < 0
@@ -1309,7 +1392,9 @@ def format_musicxml(
                         cursor_tick = st_tick
                     elif st_tick < cursor_tick:
                         bk_el = ET.SubElement(m_el, "backup")
-                        ET.SubElement(bk_el, "duration").text = str(cursor_tick - st_tick)
+                        ET.SubElement(bk_el, "duration").text = str(
+                            cursor_tick - st_tick
+                        )
                         cursor_tick = st_tick
 
                 n_el = ET.SubElement(m_el, "note")
@@ -1476,7 +1561,9 @@ def _parse_abc_unit_length(value: str) -> Fraction:
     if "/" in raw:
         parts = raw.split("/", 1)
         try:
-            return Fraction(max(1, int(parts[0].strip())), max(1, int(parts[1].strip())))
+            return Fraction(
+                max(1, int(parts[0].strip())), max(1, int(parts[1].strip()))
+            )
         except ValueError:
             return Fraction(1, 8)
     return Fraction(1, 8)
@@ -1586,7 +1673,9 @@ def parse_abc(abc_text: str) -> tuple[ScoreData, InterchangeReport]:
                 elif field_id == "K":
                     cur_key = _parse_key_string(val)
                     key_sigs.append((0.0, cur_key))
-                    report.add_converted(f"key:{cur_key.tonic} {cur_key.mode}@beat=0.00")
+                    report.add_converted(
+                        f"key:{cur_key.tonic} {cur_key.mode}@beat=0.00"
+                    )
                     in_body = True
                 continue
             # If body starts without K: header
@@ -1662,7 +1751,9 @@ def parse_abc(abc_text: str) -> tuple[ScoreData, InterchangeReport]:
                 meter_changes[state.bar_idx] = MeterChange(
                     bar=state.bar_idx, numerator=m_pair[0], denominator=m_pair[1]
                 )
-                report.add_converted(f"meter:{m_pair[0]}/{m_pair[1]}@bar={state.bar_idx}")
+                report.add_converted(
+                    f"meter:{m_pair[0]}/{m_pair[1]}@bar={state.bar_idx}"
+                )
         elif field_id == "L":
             state.unit = _parse_abc_unit_length(val)
         elif field_id == "K":
@@ -1841,13 +1932,21 @@ def parse_abc(abc_text: str) -> tuple[ScoreData, InterchangeReport]:
                     new_indices: list[int] = []
                     for nm in chord_notes_raw:
                         midi_p = _abc_note_to_midi(
-                            nm.group(1), nm.group(2), nm.group(3), vs.key_acc, vs.bar_acc
+                            nm.group(1),
+                            nm.group(2),
+                            nm.group(3),
+                            vs.key_acc,
+                            vs.bar_acc,
                         )
                         if midi_p in vs.active_ties:
                             prev_idx = vs.active_ties.pop(midi_p)
                             prev_n = vs.notes[prev_idx]
                             vs.notes[prev_idx] = prev_n.model_copy(
-                                update={"duration_beats": round(prev_n.duration_beats + dur_beats, 6)}
+                                update={
+                                    "duration_beats": round(
+                                        prev_n.duration_beats + dur_beats, 6
+                                    )
+                                }
                             )
                             new_indices.append(prev_idx)
                         else:
@@ -1910,7 +2009,11 @@ def parse_abc(abc_text: str) -> tuple[ScoreData, InterchangeReport]:
                     prev_idx = vs.active_ties.pop(midi_p)
                     prev_n = vs.notes[prev_idx]
                     vs.notes[prev_idx] = prev_n.model_copy(
-                        update={"duration_beats": round(prev_n.duration_beats + dur_beats, 6)}
+                        update={
+                            "duration_beats": round(
+                                prev_n.duration_beats + dur_beats, 6
+                            )
+                        }
                     )
                     vs.last_chord_indices = [prev_idx]
                 else:
@@ -2051,7 +2154,10 @@ def format_abc(
             lines.append(f'V:{p_idx} name="{safe_name}"')
 
         for n in raw_notes:
-            if abs(n.fine_pitch_cents) > 1e-6 and "fine_pitch_cents" not in seen_export_issues:
+            if (
+                abs(n.fine_pitch_cents) > 1e-6
+                and "fine_pitch_cents" not in seen_export_issues
+            ):
                 seen_export_issues.add("fine_pitch_cents")
                 report.add_dropped(
                     "expression",
@@ -2131,7 +2237,9 @@ def format_abc(
                     tokens.append(f"{p_tok}{dur_tok}{tie_suffix}")
                 else:
                     inner = "".join(
-                        _format_abc_pitch(e[2], key_acc, bar_acc, prefer_flats=prefer_flats)
+                        _format_abc_pitch(
+                            e[2], key_acc, bar_acc, prefer_flats=prefer_flats
+                        )
                         for e in evs
                     )
                     tokens.append(f"[{inner}]{dur_tok}{tie_suffix}")

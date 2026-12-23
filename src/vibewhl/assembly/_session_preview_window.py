@@ -87,7 +87,6 @@ class _SessionPreviewWindowMixin:
                 )
         return start_beat, end_beat
 
-
     def _rebase_tempo_points(
         self, ws: float, we: float
     ) -> tuple[float, list[tuple[float, float]]]:
@@ -131,7 +130,6 @@ class _SessionPreviewWindowMixin:
             return bpm_start, []
         return bpm_start, rebased
 
-
     def _resolve_preview_routing(
         self,
         tracks: Sequence[str] | None,
@@ -157,7 +155,9 @@ class _SessionPreviewWindowMixin:
             needed_buses = set(audible_buses)
             return audible_tracks, needed_tracks, audible_buses, needed_buses
 
-        selected_list = [tracks] if isinstance(tracks, str) else [str(n) for n in tracks]
+        selected_list = (
+            [tracks] if isinstance(tracks, str) else [str(n) for n in tracks]
+        )
         for name in selected_list:
             if name not in self.tracks:
                 available = ", ".join(self.tracks) or "(none)"
@@ -343,7 +343,6 @@ class _SessionPreviewWindowMixin:
 
         return audible_tracks, needed_tracks, audible_buses, needed_buses
 
-
     def _slice_automation_lane(
         self,
         lane: AutomationLane | None,
@@ -359,7 +358,6 @@ class _SessionPreviewWindowMixin:
             sliced._smooth_source = None
             sliced._smooth_points_snapshot = None
         return sliced
-
 
     def _window_modulation_route(
         self,
@@ -399,10 +397,18 @@ class _SessionPreviewWindowMixin:
         new_sample_range: tuple[int, int] | None = None
         if route.sample_range is not None:
             s0 = max(
-                0, min(window_total_samples, int(route.sample_range[0]) - render_start_sample)
+                0,
+                min(
+                    window_total_samples,
+                    int(route.sample_range[0]) - render_start_sample,
+                ),
             )
             s1 = max(
-                0, min(window_total_samples, int(route.sample_range[1]) - render_start_sample)
+                0,
+                min(
+                    window_total_samples,
+                    int(route.sample_range[1]) - render_start_sample,
+                ),
             )
             new_sample_range = (s0, s1)
 
@@ -492,7 +498,6 @@ class _SessionPreviewWindowMixin:
             mode=effective_mode,
             sample_range=new_sample_range,
         )
-
 
     def _pre_evaluate_static_modulators(
         self,
@@ -584,9 +589,7 @@ class _SessionPreviewWindowMixin:
         if not static_registry:
             return {}, dynamic_mods
 
-        static_routes = [
-            mr for mr in all_mod_routes if mr.target in static_registry
-        ]
+        static_routes = [mr for mr in all_mod_routes if mr.target in static_registry]
         full_curves = evaluate_modulation_graph(
             static_registry,
             static_routes,
@@ -600,4 +603,3 @@ class _SessionPreviewWindowMixin:
                 ctrl_arr = np.pad(ctrl_arr, (0, req_end_sample - ctrl_arr.size))
             sliced_curves[nm] = ctrl_arr[render_start_sample:req_end_sample].copy()
         return sliced_curves, dynamic_mods
-

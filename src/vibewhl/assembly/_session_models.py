@@ -167,7 +167,9 @@ def _normalize_sends(sends: SendsSpec) -> dict[str, SendRoute]:
                 gain = float(value[0])
                 pre = bool(value[1]) if len(value) > 1 else False
                 sc = bool(value[2]) if len(value) > 2 else False
-                send_pan = float(value[3]) if len(value) > 3 and value[3] is not None else None
+                send_pan = (
+                    float(value[3]) if len(value) > 3 and value[3] is not None else None
+                )
                 out[key_s] = SendRoute(
                     target=key_s,
                     gain_db=gain,
@@ -575,5 +577,3 @@ class PreviewResult:
     def mix(self) -> AudioBuffer:
         """Alias for ``audio`` for parity with :class:`RenderBundle`."""
         return self.audio
-
-

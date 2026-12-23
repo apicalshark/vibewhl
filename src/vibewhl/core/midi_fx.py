@@ -187,8 +187,14 @@ def humanize_notes(
     rng = np.random.default_rng(seed)
     out: list[NoteEvent] = []
     for n in notes:
-        dt = float(rng.uniform(-timing_beats, timing_beats)) if timing_beats > 0 else 0.0
-        dv = int(rng.integers(-velocity_range, velocity_range + 1)) if velocity_range > 0 else 0
+        dt = (
+            float(rng.uniform(-timing_beats, timing_beats)) if timing_beats > 0 else 0.0
+        )
+        dv = (
+            int(rng.integers(-velocity_range, velocity_range + 1))
+            if velocity_range > 0
+            else 0
+        )
         out.append(
             n.model_copy(
                 deep=True,
@@ -353,11 +359,15 @@ def _validate_chord_generator_params(
     try:
         _validate_finite_float("velocity_scale", velocity_scale, min_value=0.0)
     except (ValueError, TypeError) as exc:
-        errors.append(("velocity_scale", str(exc), "Set velocity_scale to a finite float >= 0.0."))
+        errors.append(
+            ("velocity_scale", str(exc), "Set velocity_scale to a finite float >= 0.0.")
+        )
     try:
         _validate_finite_float("strum_beats", strum_beats, min_value=0.0)
     except (ValueError, TypeError) as exc:
-        errors.append(("strum_beats", str(exc), "Set strum_beats to a finite float >= 0.0."))
+        errors.append(
+            ("strum_beats", str(exc), "Set strum_beats to a finite float >= 0.0.")
+        )
     return errors
 
 
@@ -383,7 +393,13 @@ def _validate_arpeggiator_params(
     try:
         _validate_finite_float("rate_beats", rate_beats, strictly_positive=True)
     except (ValueError, TypeError) as exc:
-        errors.append(("rate_beats", str(exc), "Set rate_beats to a positive finite float (e.g. 0.25)."))
+        errors.append(
+            (
+                "rate_beats",
+                str(exc),
+                "Set rate_beats to a positive finite float (e.g. 0.25).",
+            )
+        )
     try:
         _validate_int_param("octaves", octaves, min_value=1)
     except (ValueError, TypeError) as exc:
@@ -396,7 +412,11 @@ def _validate_arpeggiator_params(
         _validate_finite_float("chord_window_beats", chord_window_beats, min_value=0.0)
     except (ValueError, TypeError) as exc:
         errors.append(
-            ("chord_window_beats", str(exc), "Set chord_window_beats to a finite float >= 0.0.")
+            (
+                "chord_window_beats",
+                str(exc),
+                "Set chord_window_beats to a finite float >= 0.0.",
+            )
         )
     return errors
 
@@ -422,20 +442,28 @@ def _validate_velocity_processor_params(
     try:
         _validate_int_param("min_velocity", min_velocity, min_value=1, max_value=127)
     except (ValueError, TypeError) as exc:
-        errors.append(("min_velocity", str(exc), "Set min_velocity to an integer in 1..127."))
+        errors.append(
+            ("min_velocity", str(exc), "Set min_velocity to an integer in 1..127.")
+        )
     try:
         _validate_int_param("max_velocity", max_velocity, min_value=1, max_value=127)
     except (ValueError, TypeError) as exc:
-        errors.append(("max_velocity", str(exc), "Set max_velocity to an integer in 1..127."))
+        errors.append(
+            ("max_velocity", str(exc), "Set max_velocity to an integer in 1..127.")
+        )
     try:
         _validate_finite_float("curve", curve, strictly_positive=True)
     except (ValueError, TypeError) as exc:
-        errors.append(("curve", str(exc), "Set curve to a positive finite float (e.g. 1.0)."))
+        errors.append(
+            ("curve", str(exc), "Set curve to a positive finite float (e.g. 1.0).")
+        )
     if fixed is not None:
         try:
             _validate_int_param("fixed", fixed, min_value=1, max_value=127)
         except (ValueError, TypeError) as exc:
-            errors.append(("fixed", str(exc), "Set fixed to an integer in 1..127 or None."))
+            errors.append(
+                ("fixed", str(exc), "Set fixed to an integer in 1..127 or None.")
+            )
     return errors
 
 
@@ -462,7 +490,9 @@ def _validate_note_length_params(
             try:
                 _validate_finite_float(pname, val)
             except (ValueError, TypeError) as exc:
-                errors.append((pname, str(exc), f"Set {pname} to a finite float or None."))
+                errors.append(
+                    (pname, str(exc), f"Set {pname} to a finite float or None.")
+                )
     return errors
 
 
@@ -476,13 +506,23 @@ def _validate_random_probability_params(
     try:
         _validate_finite_float("probability", probability, min_value=0.0, max_value=1.0)
     except (ValueError, TypeError) as exc:
-        errors.append(("probability", str(exc), "Set probability to a finite float in [0.0, 1.0]."))
+        errors.append(
+            (
+                "probability",
+                str(exc),
+                "Set probability to a finite float in [0.0, 1.0].",
+            )
+        )
     try:
         _validate_int_param("velocity_jitter", velocity_jitter, min_value=0)
     except (ValueError, TypeError) as exc:
-        errors.append(("velocity_jitter", str(exc), "Set velocity_jitter to an integer >= 0."))
+        errors.append(
+            ("velocity_jitter", str(exc), "Set velocity_jitter to an integer >= 0.")
+        )
     if pitch_offsets is not None:
-        if isinstance(pitch_offsets, (str, bytes)) or not isinstance(pitch_offsets, Sequence):
+        if isinstance(pitch_offsets, (str, bytes)) or not isinstance(
+            pitch_offsets, Sequence
+        ):
             errors.append(
                 (
                     "pitch_offsets",
@@ -515,11 +555,15 @@ def _validate_humanizer_params(
     try:
         _validate_finite_float("timing_beats", timing_beats, min_value=0.0)
     except (ValueError, TypeError) as exc:
-        errors.append(("timing_beats", str(exc), "Set timing_beats to a finite float >= 0.0."))
+        errors.append(
+            ("timing_beats", str(exc), "Set timing_beats to a finite float >= 0.0.")
+        )
     try:
         _validate_int_param("velocity_range", velocity_range, min_value=0)
     except (ValueError, TypeError) as exc:
-        errors.append(("velocity_range", str(exc), "Set velocity_range to an integer >= 0."))
+        errors.append(
+            ("velocity_range", str(exc), "Set velocity_range to an integer >= 0.")
+        )
     return errors
 
 
@@ -532,11 +576,15 @@ def _validate_note_chop_params(
     try:
         _validate_finite_float("step_beats", step_beats, strictly_positive=True)
     except (ValueError, TypeError) as exc:
-        errors.append(("step_beats", str(exc), "Set step_beats to a positive finite float."))
+        errors.append(
+            ("step_beats", str(exc), "Set step_beats to a positive finite float.")
+        )
     try:
         _validate_finite_float("gate", gate, strictly_positive=True)
     except (ValueError, TypeError) as exc:
-        errors.append(("gate", str(exc), "Set gate to a positive finite float in (0.0, 1.0]."))
+        errors.append(
+            ("gate", str(exc), "Set gate to a positive finite float in (0.0, 1.0].")
+        )
     return errors
 
 
@@ -549,9 +597,13 @@ def _validate_note_flam_params(
     try:
         _validate_finite_float("offset_beats", offset_beats, strictly_positive=True)
     except (ValueError, TypeError) as exc:
-        errors.append(("offset_beats", str(exc), "Set offset_beats to a positive finite float."))
+        errors.append(
+            ("offset_beats", str(exc), "Set offset_beats to a positive finite float.")
+        )
     try:
-        _validate_finite_float("grace_velocity_scale", grace_velocity_scale, strictly_positive=True)
+        _validate_finite_float(
+            "grace_velocity_scale", grace_velocity_scale, strictly_positive=True
+        )
     except (ValueError, TypeError) as exc:
         errors.append(
             (
@@ -682,7 +734,11 @@ def _apply_arpeggiator(
     ordered = sorted(notes, key=lambda e: (e.start_beat, e.pitch, e.channel))
     clusters: list[list[NoteEvent]] = []
     for n in ordered:
-        if clusters and (float(n.start_beat) - float(clusters[-1][0].start_beat)) <= window + 1e-9:
+        if (
+            clusters
+            and (float(n.start_beat) - float(clusters[-1][0].start_beat))
+            <= window + 1e-9
+        ):
             clusters[-1].append(n)
         else:
             clusters.append([n])
@@ -714,7 +770,11 @@ def _apply_arpeggiator(
         if mode == "down":
             pattern = list(reversed(expanded))
         elif mode == "up_down":
-            pattern = expanded + list(reversed(expanded[1:-1])) if len(expanded) > 2 else list(expanded)
+            pattern = (
+                expanded + list(reversed(expanded[1:-1]))
+                if len(expanded) > 2
+                else list(expanded)
+            )
         elif mode == "down_up":
             rev = list(reversed(expanded))
             pattern = rev + list(reversed(rev[1:-1])) if len(rev) > 2 else rev
@@ -794,7 +854,11 @@ def _apply_note_length(
     add = float(add_beats)
     out: list[NoteEvent] = []
     for n in notes:
-        dur = float(fixed_beats) if fixed_beats is not None else float(n.duration_beats) * sc + add
+        dur = (
+            float(fixed_beats)
+            if fixed_beats is not None
+            else float(n.duration_beats) * sc + add
+        )
         if min_beats is not None:
             dur = max(dur, float(min_beats))
         if max_beats is not None:
@@ -896,7 +960,8 @@ def _invoke_custom_processor(
     pos_params = [
         p
         for p in params
-        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        if p.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
     ]
     has_var_pos = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params)
     accepts_seed = "seed" in sig.parameters or any(
@@ -1214,7 +1279,9 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
 
     def insert_stage(self, index: int, stage: MidiFXStage) -> MidiFXChain:
         if not isinstance(stage, MidiFXStage):
-            raise TypeError(f"insert_stage() requires a MidiFXStage, got {type(stage).__name__}")
+            raise TypeError(
+                f"insert_stage() requires a MidiFXStage, got {type(stage).__name__}"
+            )
         self._stages.insert(int(index), stage)
         return self
 
@@ -1236,8 +1303,11 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
                     )
                 )
                 continue
-            issues.extend(stage.validate(location=f"{location}.stages[{idx}]({stage.name})"))
+            issues.extend(
+                stage.validate(location=f"{location}.stages[{idx}]({stage.name})")
+            )
         return issues
+
     def add_stage(
         self,
         fn: Callable[..., Any],
@@ -1251,7 +1321,9 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         if not callable(fn):
             raise TypeError(f"add_stage() requires a callable, got {type(fn).__name__}")
         raw_name = getattr(fn, "__name__", None)
-        inferred = raw_name if raw_name and raw_name != "<lambda>" else type(fn).__name__
+        inferred = (
+            raw_name if raw_name and raw_name != "<lambda>" else type(fn).__name__
+        )
         self._stages.append(
             MidiFXStage(
                 processor=fn,
@@ -1295,7 +1367,11 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         *,
         rate_beats: Annotated[
             float,
-            Param(min=1e-4, unit="beats", description="Step duration between arpeggiated notes"),
+            Param(
+                min=1e-4,
+                unit="beats",
+                description="Step duration between arpeggiated notes",
+            ),
         ] = 0.25,
         mode: Annotated[
             ArpMode,
@@ -1349,7 +1425,10 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         *,
         intervals: Annotated[
             Sequence[int] | None,
-            Param(unit="semitones", description="Explicit semitone intervals stacked onto each note"),
+            Param(
+                unit="semitones",
+                description="Explicit semitone intervals stacked onto each note",
+            ),
         ] = None,
         quality: Annotated[
             str | None,
@@ -1360,7 +1439,11 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         ] = None,
         velocity_scale: Annotated[
             float,
-            Param(min=0.0, unit="ratio", description="Velocity multiplier for generated chord tones"),
+            Param(
+                min=0.0,
+                unit="ratio",
+                description="Velocity multiplier for generated chord tones",
+            ),
         ] = 1.0,
         strum_beats: Annotated[
             float,
@@ -1379,7 +1462,9 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             _apply_chord_generator,
             "chord_generator",
             {
-                "intervals": None if intervals is None else tuple(int(iv) for iv in intervals),
+                "intervals": None
+                if intervals is None
+                else tuple(int(iv) for iv in intervals),
                 "quality": quality,
                 "velocity_scale": float(velocity_scale),
                 "strum_beats": float(strum_beats),
@@ -1395,7 +1480,9 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         *,
         key: Annotated[
             Key | str,
-            Param(description="Musical key root (e.g. 'C', 'F# minor') or Key instance"),
+            Param(
+                description="Musical key root (e.g. 'C', 'F# minor') or Key instance"
+            ),
         ] = "C",
         mode: Annotated[
             str,
@@ -1437,15 +1524,28 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         ] = 1.0,
         offset: Annotated[
             int,
-            Param(unit="velocity", description="Signed velocity offset added after scaling"),
+            Param(
+                unit="velocity",
+                description="Signed velocity offset added after scaling",
+            ),
         ] = 0,
         min_velocity: Annotated[
             int,
-            Param(min=1, max=127, unit="velocity", description="Minimum output MIDI velocity"),
+            Param(
+                min=1,
+                max=127,
+                unit="velocity",
+                description="Minimum output MIDI velocity",
+            ),
         ] = 1,
         max_velocity: Annotated[
             int,
-            Param(min=1, max=127, unit="velocity", description="Maximum output MIDI velocity"),
+            Param(
+                min=1,
+                max=127,
+                unit="velocity",
+                description="Maximum output MIDI velocity",
+            ),
         ] = 127,
         curve: Annotated[
             float,
@@ -1453,7 +1553,12 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         ] = 1.0,
         fixed: Annotated[
             int | None,
-            Param(min=1, max=127, unit="velocity", description="Fixed output MIDI velocity override"),
+            Param(
+                min=1,
+                max=127,
+                unit="velocity",
+                description="Fixed output MIDI velocity override",
+            ),
         ] = None,
         enabled: bool = True,
         name: str | None = None,
@@ -1485,7 +1590,11 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         ] = 1.0,
         fixed_beats: Annotated[
             float | None,
-            Param(min=0.0, unit="beats", description="Fixed note duration override in beats"),
+            Param(
+                min=0.0,
+                unit="beats",
+                description="Fixed note duration override in beats",
+            ),
         ] = None,
         add_beats: Annotated[
             float,
@@ -1493,11 +1602,19 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         ] = 0.0,
         min_beats: Annotated[
             float | None,
-            Param(min=0.0, unit="beats", description="Minimum clamped note duration in beats"),
+            Param(
+                min=0.0,
+                unit="beats",
+                description="Minimum clamped note duration in beats",
+            ),
         ] = None,
         max_beats: Annotated[
             float | None,
-            Param(min=0.0, unit="beats", description="Maximum clamped note duration in beats"),
+            Param(
+                min=0.0,
+                unit="beats",
+                description="Maximum clamped note duration in beats",
+            ),
         ] = None,
         enabled: bool = True,
         name: str | None = None,
@@ -1522,15 +1639,27 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         *,
         probability: Annotated[
             float,
-            Param(min=0.0, max=1.0, unit="probability", description="Probability of keeping each note"),
+            Param(
+                min=0.0,
+                max=1.0,
+                unit="probability",
+                description="Probability of keeping each note",
+            ),
         ] = 1.0,
         velocity_jitter: Annotated[
             int,
-            Param(min=0, unit="velocity", description="Maximum symmetric random velocity offset (+/-)"),
+            Param(
+                min=0,
+                unit="velocity",
+                description="Maximum symmetric random velocity offset (+/-)",
+            ),
         ] = 0,
         pitch_offsets: Annotated[
             Sequence[int] | None,
-            Param(unit="semitones", description="Candidate semitone offsets randomly applied to each note"),
+            Param(
+                unit="semitones",
+                description="Candidate semitone offsets randomly applied to each note",
+            ),
         ] = None,
         enabled: bool = True,
         name: str | None = None,
@@ -1544,7 +1673,9 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
                 "probability": float(probability),
                 "velocity_jitter": int(velocity_jitter),
                 "pitch_offsets": (
-                    None if pitch_offsets is None else tuple(int(o) for o in pitch_offsets)
+                    None
+                    if pitch_offsets is None
+                    else tuple(int(o) for o in pitch_offsets)
                 ),
             },
             enabled=enabled,
@@ -1559,11 +1690,19 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         *,
         timing_beats: Annotated[
             float,
-            Param(min=0.0, unit="beats", description="Maximum symmetric random start-time jitter (+/-)"),
+            Param(
+                min=0.0,
+                unit="beats",
+                description="Maximum symmetric random start-time jitter (+/-)",
+            ),
         ] = 0.015,
         velocity_range: Annotated[
             int,
-            Param(min=0, unit="velocity", description="Maximum symmetric random velocity jitter (+/-)"),
+            Param(
+                min=0,
+                unit="velocity",
+                description="Maximum symmetric random velocity jitter (+/-)",
+            ),
         ] = 8,
         enabled: bool = True,
         name: str | None = None,
@@ -1589,11 +1728,18 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         *,
         step_beats: Annotated[
             float,
-            Param(min=1e-4, unit="beats", description="Sub-note slice interval in beats"),
+            Param(
+                min=1e-4, unit="beats", description="Sub-note slice interval in beats"
+            ),
         ] = 0.25,
         gate: Annotated[
             float,
-            Param(min=0.1, max=1.0, unit="ratio", description="Sub-note duration fraction of each step"),
+            Param(
+                min=0.1,
+                max=1.0,
+                unit="ratio",
+                description="Sub-note duration fraction of each step",
+            ),
         ] = 0.85,
         enabled: bool = True,
         name: str | None = None,
@@ -1617,11 +1763,20 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         *,
         offset_beats: Annotated[
             float,
-            Param(min=0.005, unit="beats", description="Grace note lead time before the main note in beats"),
+            Param(
+                min=0.005,
+                unit="beats",
+                description="Grace note lead time before the main note in beats",
+            ),
         ] = 0.04,
         grace_velocity_scale: Annotated[
             float,
-            Param(min=0.1, max=1.0, unit="ratio", description="Velocity multiplier for the prepended grace note"),
+            Param(
+                min=0.1,
+                max=1.0,
+                unit="ratio",
+                description="Velocity multiplier for the prepended grace note",
+            ),
         ] = 0.62,
         enabled: bool = True,
         name: str | None = None,
@@ -1660,7 +1815,9 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             if not stage.enabled:
                 continue
             stage_seed = (
-                stage.seed if stage.seed is not None else _derive_stage_seed(base_seed, idx)
+                stage.seed
+                if stage.seed is not None
+                else _derive_stage_seed(base_seed, idx)
             )
             cur_notes, cur_cc, cur_bends = stage.process(
                 cur_notes,
@@ -1699,7 +1856,9 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         if isinstance(value, Key):
             return f"{value.tonic} {value.mode}"
         if isinstance(value, (list, tuple)):
-            return [MidiFXChain._serialize_stage_value(v, stage_name, key) for v in value]
+            return [
+                MidiFXChain._serialize_stage_value(v, stage_name, key) for v in value
+            ]
         if isinstance(value, Mapping):
             return {
                 str(k): MidiFXChain._serialize_stage_value(v, stage_name, key)
