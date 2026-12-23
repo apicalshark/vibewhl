@@ -115,6 +115,26 @@ class KeyboardMapping:
     def __post_init__(self) -> None:
         if self.map_size < 0:
             raise ValueError(f"map_size must be >= 0, got {self.map_size}")
+        if not (0 <= self.first_midi <= 127):
+            raise ValueError(
+                f"first_midi must be in 0..127, got {self.first_midi}"
+            )
+        if not (0 <= self.last_midi <= 127):
+            raise ValueError(
+                f"last_midi must be in 0..127, got {self.last_midi}"
+            )
+        if self.first_midi > self.last_midi:
+            raise ValueError(
+                f"first_midi ({self.first_midi}) must be <= last_midi ({self.last_midi})"
+            )
+        if not (0 <= self.middle_midi <= 127):
+            raise ValueError(
+                f"middle_midi must be in 0..127, got {self.middle_midi}"
+            )
+        if not (0 <= self.reference_midi <= 127):
+            raise ValueError(
+                f"reference_midi must be in 0..127, got {self.reference_midi}"
+            )
         if self.map_size > 0 and len(self.mapping) != self.map_size:
             raise ValueError(
                 f"Expected {self.map_size} mapping entries, got {len(self.mapping)}"
@@ -556,20 +576,26 @@ class TuningSystem:
         """Find the closest mapped MIDI note within ``kbm`` bounds."""
         if self.kbm is None or self.kbm.map_size == 0:
             return midi_note
-        best: int | None = None
-        best_dist: int | None = None
+        if all(degree is None for degree in self.kbm.mapping):
+            return None
         lo, hi = self.kbm.first_midi, self.kbm.last_midi
-        for candidate in range(lo, hi + 1):
-            if self._midi_to_degree_offset(candidate) is not None:
-                dist = abs(candidate - midi_note)
-                if (
-                    best_dist is None
-                    or dist < best_dist
-                    or (dist == best_dist and candidate < best)
-                ):
-                    best = candidate
-                    best_dist = dist
-        return best
+        if lo > hi:
+            return None
+
+        start = min(max(int(midi_note), lo), hi)
+        if self._midi_to_degree_offset(start) is not None:
+            return start
+
+        for dist in range(1, self.kbm.map_size):
+            lower = start - dist
+            upper = start + dist
+            if lower < lo and upper > hi:
+                break
+            if lower >= lo and self._midi_to_degree_offset(lower) is not None:
+                return lower
+            if upper <= hi and self._midi_to_degree_offset(upper) is not None:
+                return upper
+        return None
 
     def note_to_hz(self, midi_note: int, fine_pitch_cents: float = 0.0) -> float:
         """Convert a MIDI note number (and optional fine pitch in cents) to Hz."""
