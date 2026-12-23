@@ -16,11 +16,11 @@ from pedalboard import (
     HighShelfFilter,
     LowShelfFilter,
     PeakFilter,
-    Pedalboard,
 )
 from scipy import signal
 
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
+from vibewhl.fx._pedalboard import run_pedalboard
 
 logger = logging.getLogger(__name__)
 
@@ -252,16 +252,19 @@ def _apply_master_look(buf: AudioBuffer, look: MasterLook) -> AudioBuffer:
     """Apply 7-band EQ + 3-band Multiband Comp + optional warm tape & width."""
     if buf.num_samples == 0:
         return AudioBuffer.silence(0)
-    eq_board = Pedalboard([
-        HighpassFilter(cutoff_frequency_hz=25.0),
-        LowShelfFilter(cutoff_frequency_hz=110.0, gain_db=look.low_110_db),
-        PeakFilter(cutoff_frequency_hz=300.0, gain_db=look.mud_300_db, q=1.2),
-        PeakFilter(cutoff_frequency_hz=1200.0, gain_db=look.mid_1200_db, q=1.0),
-        PeakFilter(cutoff_frequency_hz=2800.0, gain_db=look.deharsh_2800_db, q=1.8),
-        PeakFilter(cutoff_frequency_hz=4000.0, gain_db=look.pres_4000_db, q=1.4),
-        HighShelfFilter(cutoff_frequency_hz=10000.0, gain_db=look.air_10000_db),
-    ])
-    eq_data = eq_board(buf.data, SAMPLE_RATE).astype(np.float32)
+    eq_data = run_pedalboard(
+        [
+            HighpassFilter(cutoff_frequency_hz=25.0),
+            LowShelfFilter(cutoff_frequency_hz=110.0, gain_db=look.low_110_db),
+            PeakFilter(cutoff_frequency_hz=300.0, gain_db=look.mud_300_db, q=1.2),
+            PeakFilter(cutoff_frequency_hz=1200.0, gain_db=look.mid_1200_db, q=1.0),
+            PeakFilter(cutoff_frequency_hz=2800.0, gain_db=look.deharsh_2800_db, q=1.8),
+            PeakFilter(cutoff_frequency_hz=4000.0, gain_db=look.pres_4000_db, q=1.4),
+            HighShelfFilter(cutoff_frequency_hz=10000.0, gain_db=look.air_10000_db),
+        ],
+        buf.data,
+        SAMPLE_RATE,
+    )
     mb_data = _apply_3band_mbc(
         eq_data,
         ratio_lo=look.mb_ratio_lo,
@@ -476,10 +479,11 @@ def master_bus(
         pre_cleaned = signal.sosfilt(
             ultrasonic_sos, work_buf.data.astype(np.float64), axis=1
         ).astype(np.float32)
-        glue_board = Pedalboard([
-            Compressor(threshold_db=-14.0, ratio=2.5, attack_ms=8.0, release_ms=55.0),
-        ])
-        pre_hyper_data = glue_board(pre_cleaned, SAMPLE_RATE).astype(np.float32)
+        pre_hyper_data = run_pedalboard(
+            [Compressor(threshold_db=-14.0, ratio=2.5, attack_ms=8.0, release_ms=55.0)],
+            pre_cleaned,
+            SAMPLE_RATE,
+        )
         hyper_lim_board = Pedalboard([
             BrickwallLimiter(
                 ceiling_db=float(limiter_ceiling),
@@ -515,13 +519,13 @@ def master_bus(
             # 4x VHQ oversampled soft clipper suppresses tanh aliasing & tames true-peak spikes
             cleaned = _oversampled_soft_clip(driven, limiter_ceiling, oversample=4, quality="VHQ")
             hyper_lim_board.reset()
-            out = hyper_lim_board(cleaned, SAMPLE_RATE, reset=True).astype(np.float32)
+            out = run_pedalboard(hyper_lim_board, cleaned, SAMPLE_RATE, reset=True)
         else:
             assert normal_board is not None
             assert gain_plugin is not None
             normal_board.reset()
             gain_plugin.gain_db = float(gain_db)
-            out = normal_board(work_buf.data, SAMPLE_RATE, reset=True).astype(np.float32)
+            out = run_pedalboard(normal_board, work_buf.data, SAMPLE_RATE, reset=True)
 
         cand = AudioBuffer(out).pad_or_trim(buf.num_samples)
         lufs = _lufs_of(cand)

@@ -303,3 +303,47 @@ def test_multiband_sidechain_duck_preserves_out_of_band() -> None:
     # Low band must be noticeably ducked while 4 kHz band stays intact
     assert sub_after < sub_before * 0.6
     assert abs(hi_after - hi_before) / hi_before < 0.05
+
+
+@pytest.mark.parametrize("num_samples", [0, 1, 2])
+def test_short_stereo_buffers_safe_across_pedalboard_call_sites(num_samples: int) -> None:
+    """(2, 0), (2, 1), and square (2, 2) stereo buffers must not crash Pedalboard call sites."""
+    from vibewhl.fx.chain import FXChain
+    from vibewhl.fx.master import master_bus
+    from vibewhl.fx.routing import parallel_saturate
+
+    data = np.full((2, num_samples), 0.25, dtype=np.float32)
+    buf = AudioBuffer(data)
+
+    # 1. Batched Pedalboard plugins via FXChain._flush_pb
+    out_batch = FXChain().highpass(100.0).reverb(room_size=0.5).process(buf)
+    # 2. Single-stage FXStage.process_wet (partial mix avoids batching)
+    out_wet = FXChain().distortion(drive_db=12.0, mix=0.5).process(buf)
+    # 3. Modulated Pedalboard stage on short buffer
+    curve = np.linspace(0.2, 0.8, max(1, num_samples), dtype=np.float32)
+    out_mod = (
+        FXChain()
+        .reverb(room_size=0.5)
+        .modulate_param(0, "room_size", curve, mode="replace")
+        .process(buf)
+    )
+    # 4. parallel_saturate
+    out_sat = parallel_saturate(buf, drive_db=14.0, mix=0.3)
+    # 5. master_bus (standard, with MasterLook, and hyper-loud > -8 LUFS)
+    out_mb = master_bus(buf, target_lufs=-14.0)
+    out_mb_look = master_bus(buf, target_lufs=-14.0, look="warm_tape")
+    out_mb_hyper = master_bus(buf, target_lufs=-6.0)
+
+    for label, out in (
+        ("fx_batch", out_batch),
+        ("fx_wet", out_wet),
+        ("fx_mod", out_mod),
+        ("parallel_saturate", out_sat),
+        ("master_bus", out_mb),
+        ("master_bus_look", out_mb_look),
+        ("master_bus_hyper", out_mb_hyper),
+    ):
+        assert out.shape == (2, num_samples), f"{label} changed shape to {out.shape}"
+        assert out.data.dtype == np.float32, f"{label} dtype {out.data.dtype}"
+        assert np.all(np.isfinite(out.data)), f"{label} produced non-finite samples"
+
