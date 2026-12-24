@@ -320,6 +320,63 @@ def effect_catalog(
     )
     from vibewhl.fx.chain import FX_STAGE_REGISTRY, FXChain
     from vibewhl.fx.console import console_strip
+    from vibewhl.fx.downspout_dynamics_mix import (
+        ChipperFX,
+        EMixFX,
+        EnergiseFX,
+        GateFX,
+        GlueFX,
+        GristFX,
+        GuardianFX,
+        HelterskelterFX,
+        NamFX,
+        PaunchladFX,
+        PMixFX,
+        PrimefoldFX,
+        ScopeAnalyzer,
+        SkreamFX,
+        SpliffFX,
+        TMixFX,
+        TreatmentFX,
+    )
+    from vibewhl.fx.downspout_filters_spectral import (
+        BassopsFX,
+        BeardsFX,
+        InfraFX,
+        InterleaverFX,
+        KeyframeFX,
+        LadderFX,
+        MouthFX,
+        OctetFX,
+        PrismFX,
+        QuefrencyFX,
+        QuneFX,
+        SieveFX,
+        SilkenFX,
+        SinevoxFX,
+        TiltFX,
+        VoxmodFX,
+        ZmorphFX,
+    )
+    from vibewhl.fx.downspout_space_time import (
+        AmboFX,
+        BoxFX,
+        ChoraleFX,
+        DamianoFX,
+        FrescoFX,
+        HeavyverbFX,
+        LightverbFX,
+        LoopdelayFX,
+        OrbitFX,
+        OrchidFX,
+        ResonanceGardenFX,
+        RiftFX,
+        SpenseFX,
+        SpindownFX,
+        SplayFX,
+        TrioFX,
+        WhirligigFX,
+    )
     from vibewhl.fx.dynamics import optical_leveler
     from vibewhl.fx.effect_rack import AudioEffectRack
     from vibewhl.fx.effects import (
@@ -543,6 +600,65 @@ def effect_catalog(
         ("SpectralStereoize", "spectral", SpectralStereoize, []),
         ("SpecDiff", "spectral", SpecDiff, []),
         ("EcoSee", "analysis", EcoSee, []),
+        # Wave 5: Downspout Reverbs, Delays, Spatial, Resonators & Time FX
+        ("AmboFX", "reverb", AmboFX, []),
+        ("BoxFX", "reverb", BoxFX, []),
+        ("ChoraleFX", "modulation", ChoraleFX, []),
+        ("FrescoFX", "reverb", FrescoFX, []),
+        ("HeavyverbFX", "reverb", HeavyverbFX, []),
+        ("LightverbFX", "reverb", LightverbFX, []),
+        ("LoopdelayFX", "delay", LoopdelayFX, []),
+        ("OrbitFX", "stereo", OrbitFX, []),
+        ("OrchidFX", "reverb", OrchidFX, []),
+        ("ResonanceGardenFX", "filter", ResonanceGardenFX, []),
+        ("RiftFX", "delay", RiftFX, []),
+        ("SpenseFX", "stereo", SpenseFX, []),
+        ("SpindownFX", "timing", SpindownFX, []),
+        ("SplayFX", "stereo", SplayFX, []),
+        ("TrioFX", "delay", TrioFX, []),
+        ("WhirligigFX", "modulation", WhirligigFX, []),
+        ("DamianoFX", "delay", DamianoFX, []),
+        # Wave 5: Downspout Filters, EQs, Spectral, Vocal & Morph FX
+        ("BassopsFX", "eq", BassopsFX, []),
+        ("BeardsFX", "filter", BeardsFX, []),
+        ("InfraFX", "eq", InfraFX, []),
+        ("InterleaverFX", "spectral", InterleaverFX, []),
+        ("KeyframeFX", "filter", KeyframeFX, []),
+        ("LadderFX", "filter", LadderFX, []),
+        ("MouthFX", "vocal", MouthFX, []),
+        ("OctetFX", "eq", OctetFX, []),
+        ("PrismFX", "spectral", PrismFX, []),
+        ("QuefrencyFX", "spectral", QuefrencyFX, []),
+        ("QuneFX", "filter", QuneFX, []),
+        ("SieveFX", "spectral", SieveFX, []),
+        ("SinevoxFX", "spectral", SinevoxFX, []),
+        ("TiltFX", "eq", TiltFX, []),
+        ("VoxmodFX", "vocal", VoxmodFX, []),
+        ("ZmorphFX", "filter", ZmorphFX, []),
+        ("SilkenFX", "eq", SilkenFX, []),
+        # Wave 5: Downspout Distortion, Dynamics, Safety, Mixers & Analyzers
+        ("ChipperFX", "distortion", ChipperFX, []),
+        ("EnergiseFX", "distortion", EnergiseFX, []),
+        ("GateFX", "dynamics", GateFX, []),
+        ("GlueFX", "dynamics", GlueFX, []),
+        ("GristFX", "distortion", GristFX, []),
+        ("GuardianFX", "mastering", GuardianFX, []),
+        ("HelterskelterFX", "distortion", HelterskelterFX, []),
+        (
+            "NamFX",
+            "amp",
+            NamFX,
+            ["clean_twin", "crunch_plex", "high_gain_5150", "warm_bass"],
+        ),
+        ("PaunchladFX", "distortion", PaunchladFX, []),
+        ("PrimefoldFX", "distortion", PrimefoldFX, []),
+        ("SkreamFX", "distortion", SkreamFX, []),
+        ("SpliffFX", "distortion", SpliffFX, []),
+        ("TreatmentFX", "distortion", TreatmentFX, []),
+        ("EMixFX", "utility", EMixFX, []),
+        ("PMixFX", "stereo", PMixFX, []),
+        ("TMixFX", "eq", TMixFX, []),
+        ("ScopeAnalyzer", "analysis", ScopeAnalyzer, []),
     ]
     _aquanode_fx_ranges: dict[str, tuple[float | None, float | None]] = {
         "adi_max_hz": (500.0, 24000.0),
@@ -716,11 +832,33 @@ def effect_catalog(
         stage_ranges = dict(stage_desc.param_ranges) if stage_desc is not None else {}
         if getattr(fn, "__module__", "").startswith("vibewhl.fx.aquanode_"):
             stage_ranges.update(_aquanode_fx_ranges)
+        downspout_specs: dict[str, dict[str, Any]] = {}
+        if getattr(fn, "__module__", "").startswith(
+            "vibewhl.fx.downspout_"
+        ) and hasattr(fn, "parameter_specs"):
+            downspout_specs = fn.parameter_specs()
+            for pname, pspec in downspout_specs.items():
+                if "min" in pspec or "max" in pspec:
+                    lo_v = pspec.get("min")
+                    hi_v = pspec.get("max")
+                    stage_ranges[pname] = (
+                        float(lo_v) if lo_v is not None else None,
+                        float(hi_v) if hi_v is not None else None,
+                    )
         if name == "soft_clipper" and "mix" not in stage_ranges:
             clipper_desc = FX_STAGE_REGISTRY.get("clipper")
             if clipper_desc is not None and "mix" in clipper_desc.param_ranges:
                 stage_ranges["mix"] = clipper_desc.param_ranges["mix"]
         params = param_meta(fn, extra_ranges=stage_ranges or None)
+        if downspout_specs:
+            for item in params:
+                pspec = downspout_specs.get(item["name"])
+                if pspec is None:
+                    continue
+                if item.get("choices") is None and "choices" in pspec:
+                    item["choices"] = list(pspec["choices"])
+                if item.get("unit") is None and "unit" in pspec:
+                    item["unit"] = pspec["unit"]
         if name in entries:
             stage_param_by_name = {
                 p["name"]: p for p in entries[name].get("parameters", [])
