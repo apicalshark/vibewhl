@@ -489,6 +489,339 @@ class AutomationLane:
             else None,
         )
 
+    def scale(self, factor: float, *, pivot: float = 0.0) -> AutomationLane:
+        """Return a new lane with values scaled around ``pivot``."""
+        f = validate_finite_float("AutomationLane.scale.factor", factor)
+        piv = validate_finite_float("AutomationLane.scale.pivot", pivot)
+        return AutomationLane(
+            points=[
+                AutomationPoint(
+                    beat=p.beat,
+                    value=piv + (p.value - piv) * f,
+                    curve=p.curve,
+                    tension=p.tension,
+                )
+                for p in self.points
+            ],
+            curve=self.curve,
+        )
+
+    def offset(self, delta: float) -> AutomationLane:
+        """Return a new lane with ``delta`` added to every point value."""
+        d = validate_finite_float("AutomationLane.offset.delta", delta)
+        return AutomationLane(
+            points=[
+                AutomationPoint(
+                    beat=p.beat,
+                    value=p.value + d,
+                    curve=p.curve,
+                    tension=p.tension,
+                )
+                for p in self.points
+            ],
+            curve=self.curve,
+        )
+
+    def invert(
+        self,
+        *,
+        min_value: float | None = None,
+        max_value: float | None = None,
+        pivot: float | None = None,
+    ) -> AutomationLane:
+        """Return a new lane with values mirrored around ``pivot`` or ``[min_value, max_value]``."""
+        if not self.points:
+            return AutomationLane(points=[], curve=self.curve)
+        if pivot is not None:
+            piv = validate_finite_float("AutomationLane.invert.pivot", pivot)
+            sum_bounds = 2.0 * piv
+        else:
+            lo = (
+                validate_finite_float("AutomationLane.invert.min_value", min_value)
+                if min_value is not None
+                else min(p.value for p in self.points)
+            )
+            hi = (
+                validate_finite_float("AutomationLane.invert.max_value", max_value)
+                if max_value is not None
+                else max(p.value for p in self.points)
+            )
+            sum_bounds = lo + hi
+        return AutomationLane(
+            points=[
+                AutomationPoint(
+                    beat=p.beat,
+                    value=sum_bounds - p.value,
+                    curve=p.curve,
+                    tension=p.tension,
+                )
+                for p in self.points
+            ],
+            curve=self.curve,
+        )
+
+    def remap(
+        self,
+        in_min: float,
+        in_max: float,
+        out_min: float,
+        out_max: float,
+        *,
+        clamp: bool = False,
+    ) -> AutomationLane:
+        """Return a new lane linearly remapping values from ``[in_min, in_max]`` to ``[out_min, out_max]``."""
+        lo_in = validate_finite_float("AutomationLane.remap.in_min", in_min)
+        hi_in = validate_finite_float("AutomationLane.remap.in_max", in_max)
+        lo_out = validate_finite_float("AutomationLane.remap.out_min", out_min)
+        hi_out = validate_finite_float("AutomationLane.remap.out_max", out_max)
+        span_in = hi_in - lo_in
+        if abs(span_in) <= 1e-15:
+            raise ParameterValidationError(
+                f"AutomationLane.remap requires in_min != in_max, got {lo_in} and {hi_in}",
+                parameter="AutomationLane.remap.in_max",
+                value=hi_in,
+            )
+        span_out = hi_out - lo_out
+        pts: list[AutomationPoint] = []
+        for p in self.points:
+            t = (p.value - lo_in) / span_in
+            if clamp:
+                t = max(0.0, min(1.0, t))
+            pts.append(
+                AutomationPoint(
+                    beat=p.beat,
+                    value=lo_out + t * span_out,
+                    curve=p.curve,
+                    tension=p.tension,
+                )
+            )
+        return AutomationLane(points=pts, curve=self.curve)
+
+    def clamp(
+        self,
+        min_value: float | None = None,
+        max_value: float | None = None,
+    ) -> AutomationLane:
+        """Return a new lane with values clamped to ``[min_value, max_value]``."""
+        lo = (
+            validate_finite_float("AutomationLane.clamp.min_value", min_value)
+            if min_value is not None
+            else None
+        )
+        hi = (
+            validate_finite_float("AutomationLane.clamp.max_value", max_value)
+            if max_value is not None
+            else None
+        )
+        if lo is not None and hi is not None and lo > hi:
+            raise ParameterValidationError(
+                f"AutomationLane.clamp requires min_value <= max_value, got {lo} > {hi}",
+                parameter="AutomationLane.clamp.min_value",
+                value=lo,
+            )
+        pts: list[AutomationPoint] = []
+        for p in self.points:
+            val = p.value
+            if lo is not None and val < lo:
+                val = lo
+            if hi is not None and val > hi:
+                val = hi
+            pts.append(
+                AutomationPoint(
+                    beat=p.beat,
+                    value=val,
+                    curve=p.curve,
+                    tension=p.tension,
+                )
+            )
+        return AutomationLane(points=pts, curve=self.curve)
+
+    def reverse(
+        self,
+        *,
+        start_beat: float | None = None,
+        end_beat: float | None = None,
+    ) -> AutomationLane:
+        """Return a new lane with points mirrored in time across ``[start_beat, end_beat]``."""
+        if not self.points:
+            return AutomationLane(points=[], curve=self.curve)
+        pts = sorted(self.points, key=lambda p: p.beat)
+        lo = (
+            validate_finite_float("AutomationLane.reverse.start_beat", start_beat)
+            if start_beat is not None
+            else pts[0].beat
+        )
+        hi = (
+            validate_finite_float("AutomationLane.reverse.end_beat", end_beat)
+            if end_beat is not None
+            else pts[-1].beat
+        )
+        n = len(pts)
+        rev: list[AutomationPoint] = []
+        for idx in range(n - 1, -1, -1):
+            p = pts[idx]
+            # Outgoing segment from reversed point idx corresponds to original segment [idx-1 -> idx].
+            if idx > 0:
+                seg_curve = pts[idx - 1].curve
+                seg_tension = -float(pts[idx - 1].tension)
+            else:
+                seg_curve = p.curve
+                seg_tension = float(p.tension)
+            rev.append(
+                AutomationPoint(
+                    beat=lo + hi - p.beat,
+                    value=p.value,
+                    curve=seg_curve,
+                    tension=seg_tension,
+                )
+            )
+        return AutomationLane(points=rev, curve=self.curve)
+
+    def stretch(
+        self,
+        factor: float,
+        *,
+        anchor_beat: float = 0.0,
+    ) -> AutomationLane:
+        """Return a new lane with beat positions scaled by ``factor`` around ``anchor_beat``."""
+        f = validate_finite_float("AutomationLane.stretch.factor", factor)
+        if f <= 0.0:
+            raise ParameterValidationError(
+                f"AutomationLane.stretch.factor must be > 0, got {f}",
+                parameter="AutomationLane.stretch.factor",
+                value=f,
+                valid_range="> 0",
+            )
+        anchor = validate_finite_float("AutomationLane.stretch.anchor_beat", anchor_beat)
+        return AutomationLane(
+            points=[
+                AutomationPoint(
+                    beat=anchor + (p.beat - anchor) * f,
+                    value=p.value,
+                    curve=p.curve,
+                    tension=p.tension,
+                )
+                for p in self.points
+            ],
+            curve=self.curve,
+        )
+
+    def repeat(
+        self,
+        count: int,
+        *,
+        period_beats: float | None = None,
+    ) -> AutomationLane:
+        """Return a new lane repeating points ``count`` times spaced by ``period_beats``."""
+        if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+            raise ParameterValidationError(
+                f"AutomationLane.repeat.count must be an integer >= 1, got {count!r}",
+                parameter="AutomationLane.repeat.count",
+                value=count,
+                valid_range=">= 1",
+            )
+        if not self.points:
+            return AutomationLane(points=[], curve=self.curve)
+        pts = sorted(self.points, key=lambda p: p.beat)
+        if count == 1:
+            return AutomationLane(
+                points=[
+                    AutomationPoint(p.beat, p.value, curve=p.curve, tension=p.tension)
+                    for p in pts
+                ],
+                curve=self.curve,
+            )
+        period = (
+            validate_finite_float("AutomationLane.repeat.period_beats", period_beats)
+            if period_beats is not None
+            else float(pts[-1].beat - pts[0].beat)
+        )
+        if period <= 0.0:
+            raise ParameterValidationError(
+                f"AutomationLane.repeat requires period_beats > 0, got {period}",
+                parameter="AutomationLane.repeat.period_beats",
+                value=period,
+                valid_range="> 0",
+            )
+        out: list[AutomationPoint] = []
+        for cycle in range(count):
+            shift = cycle * period
+            for p in pts:
+                cand = AutomationPoint(
+                    beat=p.beat + shift,
+                    value=p.value,
+                    curve=p.curve,
+                    tension=p.tension,
+                )
+                if (
+                    out
+                    and abs(out[-1].beat - cand.beat) <= 1e-12
+                    and abs(out[-1].value - cand.value) <= 1e-12
+                ):
+                    out[-1] = cand
+                else:
+                    out.append(cand)
+        return AutomationLane(points=out, curve=self.curve)
+
+    def thin(self, tolerance: float = 0.01) -> AutomationLane:
+        """Return a new lane removing redundant interior breakpoints within ``tolerance``."""
+        tol = validate_finite_float(
+            "AutomationLane.thin.tolerance", tolerance, min_value=0.0
+        )
+        if len(self.points) <= 2:
+            return AutomationLane(
+                points=[
+                    AutomationPoint(p.beat, p.value, curve=p.curve, tension=p.tension)
+                    for p in sorted(self.points, key=lambda pt: pt.beat)
+                ],
+                curve=self.curve,
+            )
+        pts = sorted(self.points, key=lambda p: p.beat)
+        keep = [False] * len(pts)
+        keep[0] = True
+        keep[-1] = True
+
+        def _rdp(lo: int, hi: int) -> None:
+            if hi - lo <= 1:
+                return
+            p0, p1 = pts[lo], pts[hi]
+            seg_curve: CurveType = p0.curve if p0.curve is not None else self.curve
+            seg_tension = float(p0.tension)
+            dx = p1.beat - p0.beat
+            max_err = -1.0
+            max_idx = -1
+            for i in range(lo + 1, hi):
+                pi = pts[i]
+                pi_curve = pi.curve if pi.curve is not None else self.curve
+                if (
+                    pi_curve != seg_curve
+                    or abs(float(pi.tension) - seg_tension) > 1e-9
+                    or pi_curve == "step"
+                    or seg_curve == "step"
+                ):
+                    keep[i] = True
+                    _rdp(lo, i)
+                    _rdp(i, hi)
+                    return
+                t = 0.0 if dx <= 0.0 else (pi.beat - p0.beat) / dx
+                expected = _eval_scalar_segment(t, p0.value, p1.value, seg_curve, seg_tension)
+                err = abs(pi.value - expected)
+                if err > max_err:
+                    max_err = err
+                    max_idx = i
+            if max_idx != -1 and max_err > tol:
+                keep[max_idx] = True
+                _rdp(lo, max_idx)
+                _rdp(max_idx, hi)
+
+        _rdp(0, len(pts) - 1)
+        thinned = [
+            AutomationPoint(p.beat, p.value, curve=p.curve, tension=p.tension)
+            for p, k in zip(pts, keep, strict=True)
+            if k
+        ]
+        return AutomationLane(points=thinned, curve=self.curve)
+
 
 def apply_volume_automation(
     buf: AudioBuffer,

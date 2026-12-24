@@ -74,6 +74,7 @@ class _SessionTracksMixin(_SessionMixinHost):
         width: float = 1.0,
         phase_invert: bool = False,
         offset_beats: float = 0.0,
+        delay_ms: float = 0.0,
         fx: FXChain | None = None,
         midi_fx: MidiFXChain | None = None,
         tuning: TuningProtocol | Callable[[int], float] | None = None,
@@ -82,6 +83,7 @@ class _SessionTracksMixin(_SessionMixinHost):
         volume_automation: AutomationLane | None = None,
         pan_automation: AutomationLane | None = None,
         width_automation: AutomationLane | None = None,
+        mute_automation: AutomationLane | None = None,
         modulations: Sequence[ModulationRoute] | None = None,
         mute: bool = False,
         solo: bool = False,
@@ -174,6 +176,8 @@ class _SessionTracksMixin(_SessionMixinHost):
                 pan_automation = copy.deepcopy(pan_automation)
             if width_automation is not None:
                 width_automation = copy.deepcopy(width_automation)
+            if mute_automation is not None:
+                mute_automation = copy.deepcopy(mute_automation)
         track = Track(
             name=name,
             audio=audio,
@@ -186,12 +190,14 @@ class _SessionTracksMixin(_SessionMixinHost):
             width=width,
             phase_invert=phase_invert,
             offset_samples=offset_samples,
+            delay_ms=delay_ms,
             fx=fx,
             bus=bus,
             sends=_snapshot_sends(sends),
             volume_automation=volume_automation,
             pan_automation=pan_automation,
             width_automation=width_automation,
+            mute_automation=mute_automation,
             modulations=list(modulations or []),
             mute=mute,
             solo=solo,
@@ -235,6 +241,7 @@ class _SessionTracksMixin(_SessionMixinHost):
         width: float = 1.0,
         phase_invert: bool = False,
         offset_beats: float = 0.0,
+        delay_ms: float = 0.0,
         fx: FXChain | None = None,
         midi_fx: MidiFXChain | None = None,
         tuning: TuningProtocol | Callable[[int], float] | None = None,
@@ -243,6 +250,7 @@ class _SessionTracksMixin(_SessionMixinHost):
         volume_automation: AutomationLane | None = None,
         pan_automation: AutomationLane | None = None,
         width_automation: AutomationLane | None = None,
+        mute_automation: AutomationLane | None = None,
         modulations: Sequence[ModulationRoute] | None = None,
         mute: bool = False,
         solo: bool = False,
@@ -265,6 +273,7 @@ class _SessionTracksMixin(_SessionMixinHost):
             width=width,
             phase_invert=phase_invert,
             offset_beats=offset_beats,
+            delay_ms=delay_ms,
             fx=fx,
             midi_fx=midi_fx,
             tuning=tuning,
@@ -273,6 +282,7 @@ class _SessionTracksMixin(_SessionMixinHost):
             volume_automation=volume_automation,
             pan_automation=pan_automation,
             width_automation=width_automation,
+            mute_automation=mute_automation,
             modulations=modulations,
             mute=mute,
             solo=solo,
@@ -772,7 +782,7 @@ class _SessionTracksMixin(_SessionMixinHost):
                         param_automation=synth_automation or None,
                         tuning=span_tuning,
                     )
-                    _accumulate(rendered, 0)
+                    _accumulate(rendered, track.offset_samples)
 
         if audio_clips:
             clips_buf = assemble_audio_clips(
@@ -793,6 +803,6 @@ class _SessionTracksMixin(_SessionMixinHost):
                 sections=sections,
                 timeline=tl,
             )
-            _accumulate(clips_buf, 0)
+            _accumulate(clips_buf, track.offset_samples)
 
         return AudioBuffer(acc)

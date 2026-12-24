@@ -7,8 +7,10 @@ import numpy as np
 from vibewhl.assembly._session_freeze import track_freeze_fingerprint
 from vibewhl.assembly._session_mix_helpers import (
     accum_inplace_helper,
+    apply_channel_delay_helper,
     apply_fader_param_helper,
     apply_legacy_automation_clips_helper,
+    apply_mute_gate_helper,
     apply_trim_param_helper,
     apply_width_only_helper,
     apply_width_pan_helper,
@@ -386,6 +388,14 @@ class _SessionMixGraphMixin(_SessionMixinHost):
             aligned, post_fader_unpanned = apply_legacy_automation_clips_helper(
                 self, track, node_name, aligned, post_fader_unpanned, tl, eff_track_law
             )
+            mute_curve = param_curves.get(("track", node_name, "mute", None))
+            aligned = apply_mute_gate_helper(
+                aligned, track.mute_automation, mute_curve, tl, total
+            )
+            if post_fader_unpanned is not None:
+                post_fader_unpanned = apply_mute_gate_helper(
+                    post_fader_unpanned, track.mute_automation, mute_curve, tl, total
+                )
             has_pre_fader_send = any(send.pre_fader for send in track_sends.values())
             aligned = aligned.pad_or_trim(total)
             pre_fader_aligned = (
@@ -411,6 +421,11 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                             post_fader_unpanned = self._apply_sidechain_route(
                                 post_fader_unpanned, trig, route, total
                             )
+            aligned = apply_channel_delay_helper(aligned, track.delay_ms, total)
+            if post_fader_unpanned is not None:
+                post_fader_unpanned = apply_channel_delay_helper(
+                    post_fader_unpanned, track.delay_ms, total
+                )
             return aligned, post_fx, pre_fx_buf, pre_fader_aligned, post_fader_unpanned
 
         # Process Tracks and Buses in unified cycle-checked DAG topological order.
@@ -706,6 +721,18 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                             bus_post_fader_unpanned = apply_volume_automation(
                                 bus_post_fader_unpanned, bus.volume_automation, tl
                             )
+                    b_mute_curve = param_curves.get(("bus", b_name, "mute", None))
+                    b_buf = apply_mute_gate_helper(
+                        b_buf, bus.mute_automation, b_mute_curve, tl, total
+                    )
+                    if bus_post_fader_unpanned is not None:
+                        bus_post_fader_unpanned = apply_mute_gate_helper(
+                            bus_post_fader_unpanned,
+                            bus.mute_automation,
+                            b_mute_curve,
+                            tl,
+                            total,
+                        )
 
                     for route in self.sidechains:
                         if self._resolve_sidechain_target_node(route.target) == (
@@ -723,6 +750,11 @@ class _SessionMixGraphMixin(_SessionMixinHost):
                                             bus_post_fader_unpanned, trig, route, total
                                         )
                                     )
+                    b_buf = apply_channel_delay_helper(b_buf, bus.delay_ms, total)
+                    if bus_post_fader_unpanned is not None:
+                        bus_post_fader_unpanned = apply_channel_delay_helper(
+                            bus_post_fader_unpanned, bus.delay_ms, total
+                        )
                     cache.mark_changed("bus", b_name)
 
                 cache.record_bus(

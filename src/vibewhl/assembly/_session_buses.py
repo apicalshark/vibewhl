@@ -48,10 +48,12 @@ class _SessionBusesMixin(_SessionMixinHost):
         pan_r: float = 1.0,
         width: float = 1.0,
         phase_invert: bool = False,
+        delay_ms: float = 0.0,
         sends: SendsSpec = None,
         volume_automation: AutomationLane | None = None,
         pan_automation: AutomationLane | None = None,
         width_automation: AutomationLane | None = None,
+        mute_automation: AutomationLane | None = None,
         output_bus: str | None = None,
         modulations: Sequence[ModulationRoute] | None = None,
         mute: bool = False,
@@ -94,6 +96,8 @@ class _SessionBusesMixin(_SessionMixinHost):
                 pan_automation = copy.deepcopy(pan_automation)
             if width_automation is not None:
                 width_automation = copy.deepcopy(width_automation)
+            if mute_automation is not None:
+                mute_automation = copy.deepcopy(mute_automation)
         bus = Bus(
             name=name,
             fx=fx,
@@ -106,10 +110,12 @@ class _SessionBusesMixin(_SessionMixinHost):
             pan_r=pan_r,
             width=width,
             phase_invert=phase_invert,
+            delay_ms=delay_ms,
             sends=_snapshot_sends(sends),
             volume_automation=volume_automation,
             pan_automation=pan_automation,
             width_automation=width_automation,
+            mute_automation=mute_automation,
             output_bus=output_bus,
             modulations=list(modulations or []),
             is_aux=False,
@@ -136,10 +142,12 @@ class _SessionBusesMixin(_SessionMixinHost):
         pan_r: float = 1.0,
         width: float = 1.0,
         phase_invert: bool = False,
+        delay_ms: float = 0.0,
         sends: SendsSpec = None,
         volume_automation: AutomationLane | None = None,
         pan_automation: AutomationLane | None = None,
         width_automation: AutomationLane | None = None,
+        mute_automation: AutomationLane | None = None,
         output_bus: str | None = None,
         modulations: Sequence[ModulationRoute] | None = None,
         mute: bool = False,
@@ -180,6 +188,8 @@ class _SessionBusesMixin(_SessionMixinHost):
                 pan_automation = copy.deepcopy(pan_automation)
             if width_automation is not None:
                 width_automation = copy.deepcopy(width_automation)
+            if mute_automation is not None:
+                mute_automation = copy.deepcopy(mute_automation)
         aux = Bus(
             name=name,
             fx=fx,
@@ -192,10 +202,12 @@ class _SessionBusesMixin(_SessionMixinHost):
             pan_r=pan_r,
             width=width,
             phase_invert=phase_invert,
+            delay_ms=delay_ms,
             sends=_snapshot_sends(sends),
             volume_automation=volume_automation,
             pan_automation=pan_automation,
             width_automation=width_automation,
+            mute_automation=mute_automation,
             output_bus=output_bus,
             modulations=list(modulations or []),
             is_aux=True,
@@ -220,10 +232,12 @@ class _SessionBusesMixin(_SessionMixinHost):
         gain_db: float | None = None,
         pan: float = 0.0,
         width: float = 1.0,
+        delay_ms: float = 0.0,
         sends: SendsSpec = None,
         volume_automation: AutomationLane | None = None,
         pan_automation: AutomationLane | None = None,
         width_automation: AutomationLane | None = None,
+        mute_automation: AutomationLane | None = None,
         output_bus: str | None = None,
         modulations: Sequence[ModulationRoute] | None = None,
         mute: bool = False,
@@ -242,10 +256,12 @@ class _SessionBusesMixin(_SessionMixinHost):
             gain_db=gain_db,
             pan=pan,
             width=width,
+            delay_ms=delay_ms,
             sends=sends,
             volume_automation=volume_automation,
             pan_automation=pan_automation,
             width_automation=width_automation,
+            mute_automation=mute_automation,
             output_bus=output_bus,
             modulations=modulations,
             mute=mute,

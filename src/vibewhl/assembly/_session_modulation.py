@@ -322,8 +322,10 @@ class _SessionModulationMixin(_SessionMixinHost):
                 )
                 clip_start = float(ac.start_beat)
                 for span_lo, span_hi in spans:
-                    lane = ac.lane.slice(
-                        span_lo - clip_start, span_hi - clip_start, tl
+                    lane = ac.resolve_lane(
+                        tl,
+                        start_beat=span_lo - clip_start,
+                        end_beat=span_hi - clip_start,
                     ).shift(span_lo)
                     if not lane.points:
                         continue

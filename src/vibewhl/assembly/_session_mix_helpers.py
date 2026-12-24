@@ -283,6 +283,52 @@ def accumulate_buffer_into(
         ]
 
 
+def apply_channel_delay_helper(
+    buf: AudioBuffer, delay_ms: float, total: int
+) -> AudioBuffer:
+    """Apply signed post-strip channel delay in milliseconds with bounds clamping."""
+    if total <= 0 or buf.num_samples == 0:
+        return buf
+    ms = float(delay_ms)
+    if abs(ms) <= 1e-12:
+        return buf
+    from vibewhl.core.buffer import SAMPLE_RATE
+
+    shift_samples = round(ms * SAMPLE_RATE / 1000.0)
+    if shift_samples == 0:
+        return buf
+    shifted = np.zeros((CHANNELS, total), dtype=np.float32)
+    accumulate_buffer_into(shifted, total, buf, shift_samples)
+    return AudioBuffer(shifted)
+
+
+def apply_mute_gate_helper(
+    buf: AudioBuffer,
+    mute_lane: AutomationLane | None,
+    mute_curve: np.ndarray | None,
+    tl: Timeline,
+    total: int,
+) -> AudioBuffer:
+    """Apply step-gate muting (>= 0.5 mutes) from ``mute_lane`` and/or modulated ``mute_curve``."""
+    if buf.num_samples == 0 or total <= 0:
+        return buf
+    if mute_lane is None and mute_curve is None:
+        return buf
+    n = buf.num_samples
+    gate = np.ones(n, dtype=np.float32)
+    if mute_lane is not None and mute_lane.points:
+        lane_vals = mute_lane.evaluate(tl, n, default=0.0)
+        gate[lane_vals >= 0.5] = 0.0
+    if mute_curve is not None and mute_curve.size > 0:
+        mc = np.asarray(mute_curve, dtype=np.float64).reshape(-1)
+        if mc.size < n:
+            mc = np.pad(mc, (0, n - mc.size), mode="edge")
+        gate[mc[:n] >= 0.5] = 0.0
+    if np.all(gate == 1.0):
+        return buf
+    return AudioBuffer((buf.data * gate[np.newaxis, :]).astype(np.float32))
+
+
 def validate_session_tuning(report: Any, tuning: Any) -> None:
     """Validate optional session-level tuning object."""
     if tuning is None:
@@ -453,7 +499,9 @@ def apply_legacy_automation_clips_helper(
         if legacy_cat is None:
             continue
         if len(spans) == 1 and spans[0] == (clip_start, clip_end):
-            lane = ac.lane.slice(0.0, float(ac.length_beats), tl).shift(clip_start)
+            lane = ac.resolve_lane(
+                tl, start_beat=0.0, end_beat=float(ac.length_beats)
+            ).shift(clip_start)
             if not lane.points:
                 continue
             if legacy_cat == "volume":
@@ -485,8 +533,10 @@ def apply_legacy_automation_clips_helper(
                 s1 = max(s0, min(n_samp, tl.beats_to_samples(span_hi)))
                 if s1 <= s0:
                     continue
-                span_lane = ac.lane.slice(
-                    span_lo - clip_start, span_hi - clip_start, tl
+                span_lane = ac.resolve_lane(
+                    tl,
+                    start_beat=span_lo - clip_start,
+                    end_beat=span_hi - clip_start,
                 ).shift(span_lo)
                 if not span_lane.points:
                     continue

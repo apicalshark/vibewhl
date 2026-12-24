@@ -267,6 +267,9 @@ class _SessionPreviewMixin(_SessionMixinHost):
                 width_automation=self._slice_automation_lane(
                     t.width_automation, render_start_beat, render_end_beat, tl_orig
                 ),
+                mute_automation=self._slice_automation_lane(
+                    t.mute_automation, render_start_beat, render_end_beat, tl_orig
+                ),
                 mute=False,
                 solo=False if clear_solo else t.solo,
                 modulations=t_mods,
@@ -323,6 +326,9 @@ class _SessionPreviewMixin(_SessionMixinHost):
                 ),
                 width_automation=self._slice_automation_lane(
                     b.width_automation, render_start_beat, render_end_beat, tl_orig
+                ),
+                mute_automation=self._slice_automation_lane(
+                    b.mute_automation, render_start_beat, render_end_beat, tl_orig
                 ),
                 mute=False,
                 solo=False if clear_solo else b.solo,
@@ -590,14 +596,33 @@ class _SessionPreviewMixin(_SessionMixinHost):
             self._resolve_preview_routing(tracks, tl_orig)
         )
 
-        render_start_beat = max(0.0, req_start_beat - preroll)
+        max_pos_delay_sec = max(
+            [0.0]
+            + [max(0.0, float(self.tracks[n].delay_ms)) / 1000.0 for n in needed_tracks]
+            + [max(0.0, float(self.buses[n].delay_ms)) / 1000.0 for n in needed_buses]
+        )
+        max_neg_delay_sec = max(
+            [0.0]
+            + [max(0.0, -float(self.tracks[n].delay_ms)) / 1000.0 for n in needed_tracks]
+            + [max(0.0, -float(self.buses[n].delay_ms)) / 1000.0 for n in needed_buses]
+        )
+        pos_margin_beats = (
+            tl_orig.seconds_to_beats(max_pos_delay_sec) if max_pos_delay_sec > 0.0 else 0.0
+        )
+        neg_margin_beats = (
+            tl_orig.seconds_to_beats(max_neg_delay_sec) if max_neg_delay_sec > 0.0 else 0.0
+        )
+        render_start_beat = max(0.0, req_start_beat - preroll - pos_margin_beats)
+        render_end_beat = req_end_beat + neg_margin_beats
         actual_preroll_beats = req_start_beat - render_start_beat
         render_start_sample = tl_orig.beats_to_samples(render_start_beat)
         req_start_sample = tl_orig.beats_to_samples(req_start_beat)
         req_end_sample = tl_orig.beats_to_samples(req_end_beat)
+        render_end_sample = tl_orig.beats_to_samples(render_end_beat)
         preroll_samples = max(0, req_start_sample - render_start_sample)
         target_samples = max(0, req_end_sample - req_start_sample)
-        window_total_samples = preroll_samples + target_samples
+        postroll_samples = max(0, render_end_sample - req_end_sample)
+        window_total_samples = preroll_samples + target_samples + postroll_samples
 
         if target_samples == 0 or not audible_tracks:
             preview_audio = AudioBuffer.silence(target_samples)
@@ -606,9 +631,9 @@ class _SessionPreviewMixin(_SessionMixinHost):
             win_session = self._build_preview_session(
                 tl_orig=tl_orig,
                 render_start_beat=render_start_beat,
-                render_end_beat=req_end_beat,
+                render_end_beat=render_end_beat,
                 render_start_sample=render_start_sample,
-                req_end_sample=req_end_sample,
+                req_end_sample=render_end_sample,
                 window_total_samples=window_total_samples,
                 needed_tracks=needed_tracks,
                 needed_buses=needed_buses,

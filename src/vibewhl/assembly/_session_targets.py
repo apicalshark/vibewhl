@@ -63,6 +63,7 @@ class _SessionTargetsMixin(_SessionMixinHost):
     _PARAM_PAN_L: ClassVar[frozenset[str]] = frozenset({"pan_l", "pan_left"})
     _PARAM_PAN_R: ClassVar[frozenset[str]] = frozenset({"pan_r", "pan_right"})
     _PARAM_WIDTH: ClassVar[frozenset[str]] = frozenset({"width", "stereo_width"})
+    _PARAM_MUTE: ClassVar[frozenset[str]] = frozenset({"mute"})
 
     def _stage_names(
         self,
@@ -482,6 +483,8 @@ class _SessionTargetsMixin(_SessionMixinHost):
             return owner_kind, owner, "pan_r", None
         if low in self._PARAM_WIDTH:
             return owner_kind, owner, "width", None
+        if low in self._PARAM_MUTE:
+            return owner_kind, owner, "mute", None
         if low.startswith(("send_pan:", "send_pan.")):
             sep_pos = min(idx for idx, ch in enumerate(r) if ch in ".:")
             send_target = r[sep_pos + 1 :].strip()
@@ -627,6 +630,8 @@ class _SessionTargetsMixin(_SessionMixinHost):
         obj = self.tracks.get(owner) if owner_kind == "track" else self.buses.get(owner)
         if obj is None:
             raise ValueError(f"Unknown {owner_kind} '{owner}'")
+        if category == "mute":
+            return 1.0 if bool(getattr(obj, "mute", False)) else 0.0
         if category in (
             "gain_db",
             "trim_db",

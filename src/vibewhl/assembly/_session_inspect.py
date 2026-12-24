@@ -149,6 +149,8 @@ class _SessionInspectMixin(_SessionMixinHost):
             auto_flags.append("pan")
         if entry.get("has_width_automation"):
             auto_flags.append("width")
+        if entry.get("has_mute_automation"):
+            auto_flags.append("mute")
         return f" auto=[{','.join(auto_flags)}]" if auto_flags else ""
 
     @staticmethod
@@ -188,6 +190,12 @@ class _SessionInspectMixin(_SessionMixinHost):
             if w is not None and abs(float(w) - 1.0) > 1e-6
             else ""
         )
+        dly = t.get("delay_ms", 0.0)
+        delay_s = (
+            f" delay={float(dly):+.2f}ms"
+            if dly is not None and abs(float(dly)) > 1e-6
+            else ""
+        )
         inst_s = cls._format_instrument_text(t)
         sends_s = cls._format_sends_text(t.get("sends"))
         auto_s = cls._format_automation_flags_text(t)
@@ -215,7 +223,7 @@ class _SessionInspectMixin(_SessionMixinHost):
         )
         return (
             f"  - {name}: bus={t['bus']} trim={t['trim_db']:+.1f}dB "
-            f"fader={t['fader_db']:+.1f}dB {pan_s}{width_s}"
+            f"fader={t['fader_db']:+.1f}dB {pan_s}{width_s}{delay_s}"
             f"{flag_s}{inst_s}{mo_s}{sends_s}{auto_s}{key_s}{ov_s}{tuning_s}{fx_s}{mfx_s}"
         )
 
@@ -239,6 +247,12 @@ class _SessionInspectMixin(_SessionMixinHost):
             if bw is not None and abs(float(bw) - 1.0) > 1e-6
             else ""
         )
+        bdly = b.get("delay_ms", 0.0)
+        bdelay_s = (
+            f" delay={float(bdly):+.2f}ms"
+            if bdly is not None and abs(float(bdly)) > 1e-6
+            else ""
+        )
         bsends_s = cls._format_sends_text(b.get("sends"))
         bauto_s = cls._format_automation_flags_text(b)
         fx_labels = fx_fmt(b["fx_stages"], b.get("fx_stage_details", []))
@@ -246,7 +260,7 @@ class _SessionInspectMixin(_SessionMixinHost):
         bpan_s = cls._format_pan_text(b)
         return (
             f"  - {name} ({kind} -> {out_b}): trim={b['trim_db']:+.1f}dB "
-            f"fader={b['fader_db']:+.1f}dB {bpan_s}{bwidth_s}"
+            f"fader={b['fader_db']:+.1f}dB {bpan_s}{bwidth_s}{bdelay_s}"
             f"{bflag_s}{bsends_s}{bauto_s}{fx_s}"
         )
 

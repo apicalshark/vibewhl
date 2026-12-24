@@ -360,6 +360,7 @@ class Track:
     width: float = 1.0
     phase_invert: bool = False
     offset_samples: int = 0
+    delay_ms: float = 0.0
     fx: FXChain | None = None
     bus: str = "master"
     sends: dict[str, float | SendRoute] | list[SendRoute] = field(default_factory=dict)
@@ -368,6 +369,7 @@ class Track:
     mute: bool = False
     solo: bool = False
     width_automation: AutomationLane | None = None
+    mute_automation: AutomationLane | None = None
     modulations: list[ModulationRoute] = field(default_factory=list)
     instrument: Any | None = None
     clips: list[Clip] = field(default_factory=list)
@@ -437,6 +439,7 @@ class Track:
         self.trim_db = validate_finite_float("Track.trim_db", self.trim_db)
         self.fader_db = validate_finite_float("Track.fader_db", self.fader_db)
         self.width = validate_finite_float("Track.width", self.width, min_value=0.0)
+        self.delay_ms = validate_finite_float("Track.delay_ms", self.delay_ms)
         for attr in ("pan", "pan_l", "pan_r"):
             val = validate_finite_float(
                 f"Track.{attr}",
@@ -573,9 +576,11 @@ class Bus:
     mute: bool = False
     pan_automation: AutomationLane | None = None
     width_automation: AutomationLane | None = None
+    mute_automation: AutomationLane | None = None
     output_bus: str | None = None
     modulations: list[ModulationRoute] = field(default_factory=list)
     phase_invert: bool = False
+    delay_ms: float = 0.0
     solo: bool = False
     gain_db: InitVar[float | None] = None
 
@@ -590,6 +595,7 @@ class Bus:
         self.trim_db = validate_finite_float("Bus.trim_db", self.trim_db)
         self.fader_db = validate_finite_float("Bus.fader_db", self.fader_db)
         self.width = validate_finite_float("Bus.width", self.width, min_value=0.0)
+        self.delay_ms = validate_finite_float("Bus.delay_ms", self.delay_ms)
         for attr in ("pan", "pan_l", "pan_r"):
             val = validate_finite_float(
                 f"Bus.{attr}",

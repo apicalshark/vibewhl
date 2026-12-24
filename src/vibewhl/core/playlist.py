@@ -909,6 +909,13 @@ class AutomationClip(Clip):
     ``target`` is ``"volume"``/``"gain"`` (aliases incl. ``"volume_db"``),
     ``"pan"``, or the owning Track's name (volume). Applied to the track
     stem during Session render, after the track's own volume automation.
+
+    Non-destructive playback transforms:
+    - ``loop`` / ``loop_start_beats`` / ``loop_end_beats``: cycle a sub-region
+      of ``lane`` across the clip duration.
+    - ``offset_beats``: source-lane start offset in beats.
+    - ``rate``: playback speed multiplier (> 0; 2.0 plays twice as fast).
+    - ``value_scale`` / ``value_offset``: affine value transform ``v * scale + offset``.
     """
 
     lane: AutomationLane
@@ -916,17 +923,158 @@ class AutomationClip(Clip):
     start_beat: float
     length_beats: float
     mute: bool = False
+    loop: bool = False
+    loop_start_beats: float = 0.0
+    loop_end_beats: float | None = None
+    offset_beats: float = 0.0
+    rate: float = 1.0
+    value_scale: float = 1.0
+    value_offset: float = 0.0
 
     def __post_init__(self) -> None:
+        from vibewhl.core.errors import ParameterValidationError, validate_finite_float
+
         self.start_beat = _validate_start("AutomationClip.start_beat", self.start_beat)
         if float(self.length_beats) <= 0:
-            raise ValueError(
-                f"AutomationClip.length_beats must be > 0, got {self.length_beats}"
+            raise ParameterValidationError(
+                f"AutomationClip.length_beats must be > 0, got {self.length_beats}",
+                parameter="AutomationClip.length_beats",
+                value=self.length_beats,
+                valid_range="> 0",
             )
+        self.loop = bool(self.loop)
+        self.loop_start_beats = validate_finite_float(
+            "AutomationClip.loop_start_beats", self.loop_start_beats, min_value=0.0
+        )
+        if self.loop_end_beats is not None:
+            self.loop_end_beats = validate_finite_float(
+                "AutomationClip.loop_end_beats", self.loop_end_beats, min_value=0.0
+            )
+            if self.loop_end_beats <= self.loop_start_beats:
+                raise ParameterValidationError(
+                    f"AutomationClip.loop_end_beats ({self.loop_end_beats}) must be > "
+                    f"loop_start_beats ({self.loop_start_beats})",
+                    parameter="AutomationClip.loop_end_beats",
+                    value=self.loop_end_beats,
+                )
+        self.offset_beats = validate_finite_float(
+            "AutomationClip.offset_beats", self.offset_beats, min_value=0.0
+        )
+        self.rate = validate_finite_float("AutomationClip.rate", self.rate)
+        if self.rate <= 0.0:
+            raise ParameterValidationError(
+                f"AutomationClip.rate must be > 0, got {self.rate}",
+                parameter="AutomationClip.rate",
+                value=self.rate,
+                valid_range="> 0",
+            )
+        self.value_scale = validate_finite_float(
+            "AutomationClip.value_scale", self.value_scale
+        )
+        self.value_offset = validate_finite_float(
+            "AutomationClip.value_offset", self.value_offset
+        )
 
     @property
     def end_beat(self) -> float:
         return float(self.start_beat) + float(self.length_beats)
+
+    def resolve_lane(
+        self,
+        timeline: Timeline | None = None,
+        *,
+        start_beat: float = 0.0,
+        end_beat: float | None = None,
+    ) -> AutomationLane:
+        """Resolve this clip's non-destructive transforms over clip-relative ``[start_beat, end_beat]``.
+
+        Returned points are rebased so ``start_beat`` maps to beat ``0.0`` and
+        ``end_beat`` maps to ``end_beat - start_beat`` (matching ``AutomationLane.slice``).
+        """
+        from vibewhl.core.automation import AutomationPoint
+
+        clip_lo = max(0.0, float(start_beat))
+        clip_hi = (
+            float(self.length_beats)
+            if end_beat is None
+            else min(float(self.length_beats), float(end_beat))
+        )
+        if clip_hi <= clip_lo or not self.lane.points:
+            return AutomationLane(curve=self.lane.curve)
+
+        base = self.lane
+        if abs(self.value_scale - 1.0) > 1e-12:
+            base = base.scale(self.value_scale)
+        if abs(self.value_offset) > 1e-12:
+            base = base.offset(self.value_offset)
+
+        rate = float(self.rate)
+        off = float(self.offset_beats)
+        if not self.loop and off == 0.0 and abs(rate - 1.0) <= 1e-12:
+            return base.slice(clip_lo, clip_hi, timeline)
+
+        src_lo = off + clip_lo * rate
+        src_hi = off + clip_hi * rate
+        if not self.loop:
+            sliced = base.slice(src_lo, src_hi, timeline)
+            return sliced.stretch(1.0 / rate) if abs(rate - 1.0) > 1e-12 else sliced
+
+        lp_start = float(self.loop_start_beats)
+        if self.loop_end_beats is not None:
+            lp_end = float(self.loop_end_beats)
+        else:
+            max_pt_beat = max(p.beat for p in base.points)
+            lp_end = (
+                max_pt_beat
+                if max_pt_beat > lp_start
+                else lp_start + float(self.length_beats) * rate
+            )
+        lp_len = lp_end - lp_start
+        if lp_len <= 1e-12:
+            sliced = base.slice(src_lo, src_hi, timeline)
+            return sliced.stretch(1.0 / rate) if abs(rate - 1.0) > 1e-12 else sliced
+
+        combined: list[AutomationPoint] = []
+
+        def _append_seg(seg_src_lo: float, seg_src_hi: float, dest_offset: float) -> None:
+            if seg_src_hi <= seg_src_lo + 1e-12:
+                return
+            seg = base.slice(seg_src_lo, seg_src_hi, timeline)
+            if abs(rate - 1.0) > 1e-12:
+                seg = seg.stretch(1.0 / rate)
+            for p in seg.points:
+                pt = AutomationPoint(
+                    beat=p.beat + dest_offset,
+                    value=p.value,
+                    curve=p.curve,
+                    tension=p.tension,
+                )
+                if (
+                    combined
+                    and abs(combined[-1].beat - pt.beat) <= 1e-12
+                    and abs(combined[-1].value - pt.value) <= 1e-12
+                ):
+                    combined[-1] = pt
+                else:
+                    combined.append(pt)
+
+        cur = src_lo
+        if cur < lp_start:
+            pre_hi = min(src_hi, lp_start)
+            _append_seg(cur, pre_hi, (cur - src_lo) / rate)
+            cur = pre_hi
+
+        while cur < src_hi - 1e-12:
+            pos_in_loop = (cur - lp_start) % lp_len
+            seg_len = min(src_hi - cur, lp_len - pos_in_loop)
+            _append_seg(
+                lp_start + pos_in_loop,
+                lp_start + pos_in_loop + seg_len,
+                (cur - src_lo) / rate,
+            )
+            cur += seg_len
+
+        return AutomationLane(points=combined, curve=base.curve)
 
 
 def _apply_declick_fades(seg: AudioBuffer, clip: AudioClip) -> AudioBuffer:
@@ -2673,7 +2821,7 @@ class Playlist:
                     out.add_clip(track, new_clip)
                 elif isinstance(clip, AutomationClip):
                     rel_lo = lo - cs
-                    lane = clip.lane.slice(rel_lo, rel_lo + (hi - lo), tl)
+                    lane = clip.resolve_lane(tl, start_beat=rel_lo, end_beat=rel_lo + (hi - lo))
                     out.add_clip(
                         track,
                         AutomationClip(
