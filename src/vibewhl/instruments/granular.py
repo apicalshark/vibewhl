@@ -10,6 +10,7 @@ scan position, position spray, pitch jitter, window shapes (``hann``, ``tukey``,
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -61,6 +62,8 @@ _VALID_FILTER_TYPES: tuple[str, ...] = (
 _OLA_WEIGHT_FLOOR: float = 0.01
 _SINC_FC_SCALE: float = 0.85
 _SINC_BLOCK_SIZE: int = 2048
+_GRANULAR_PITCH_CACHE_MAXSIZE: int = 64
+_SOXR_GRAIN_PAD: int = 64
 
 
 def _pitch_resample_padded(stereo: np.ndarray, semitones: float) -> np.ndarray:
@@ -217,6 +220,61 @@ def _sinc_resample_grain(
         out[0, start:end] = np.sum(seg[0, tap_idx] * weights, axis=1).astype(np.float32)
         out[1, start:end] = np.sum(seg[1, tap_idx] * weights, axis=1).astype(np.float32)
 
+    return out
+
+
+def _soxr_resample_grain(
+    padded_src_cl: np.ndarray,
+    pad: int,
+    src_len: int,
+    src_start: float,
+    eff_len: int,
+    pitch_ratio: float,
+) -> np.ndarray:
+    """Resample a single grain from channel-last reflection-padded float32 audio via `soxr` HQ."""
+    if src_len < 2 or eff_len <= 0:
+        return np.zeros((2, max(0, eff_len)), dtype=np.float32)
+
+    padded_len = padded_src_cl.shape[0]
+    p_start = float(pad) + float(src_start)
+
+    # Unity-pitch fast path: direct slice or 2-tap fractional linear interpolation
+    if abs(pitch_ratio - 1.0) < 1e-4:
+        i0 = math.floor(p_start)
+        frac = p_start - i0
+        i0 = max(0, min(i0, max(0, padded_len - eff_len)))
+        if frac < 1e-4 or i0 + eff_len >= padded_len:
+            seg = padded_src_cl[i0 : i0 + eff_len]
+            out = np.ascontiguousarray(seg.T, dtype=np.float32)
+        else:
+            s0 = padded_src_cl[i0 : i0 + eff_len]
+            s1 = padded_src_cl[i0 + 1 : i0 + 1 + eff_len]
+            w0 = np.float32(1.0 - frac)
+            w1 = np.float32(frac)
+            out = np.ascontiguousarray((s0 * w0 + s1 * w1).T, dtype=np.float32)
+        if out.shape[1] < eff_len:
+            out = np.pad(out, ((0, 0), (0, eff_len - out.shape[1])), mode="edge")
+        return out
+
+    guard = min(pad, max(16, math.ceil(32.0 * pitch_ratio)))
+    in_span = eff_len * pitch_ratio
+    seg_start = max(0, math.floor(p_start) - guard)
+    seg_end = min(padded_len, math.ceil(p_start + in_span) + guard + 2)
+    seg_cl = padded_src_cl[seg_start:seg_end]
+    if seg_cl.shape[0] < 2:
+        return np.zeros((2, eff_len), dtype=np.float32)
+
+    src_rate = max(1.0, float(SAMPLE_RATE) * pitch_ratio)
+    out_cl = soxr.resample(seg_cl, src_rate, float(SAMPLE_RATE), quality="HQ")
+    out_offset = max(0, round((p_start - seg_start) / pitch_ratio))
+    if out_cl.shape[0] == 0:
+        return np.zeros((2, eff_len), dtype=np.float32)
+    if out_offset >= out_cl.shape[0]:
+        out_offset = max(0, out_cl.shape[0] - eff_len)
+    sliced = out_cl[out_offset : out_offset + eff_len]
+    out = np.ascontiguousarray(sliced.T, dtype=np.float32)
+    if out.shape[1] < eff_len:
+        out = np.pad(out, ((0, 0), (0, eff_len - out.shape[1])), mode="edge")
     return out
 
 
@@ -499,6 +557,43 @@ class GranularSynth(ExpressiveInstrumentMixin):
         self.mod_routes = parse_mod_routes(mod_routes)
         self.voice_mode = validate_voice_mode(voice_mode)
         self.glide_ms: float = max(0.0, float(glide_ms))
+        self._pitch_cache: OrderedDict[float, np.ndarray] = OrderedDict()
+        self._pitch_cache_source_ref: np.ndarray | None = self.buffer.data
+        self._padded_src_cl: np.ndarray | None = None
+        self._padded_src_pad: int = 0
+        self._padded_src_ref: np.ndarray | None = None
+
+    def _ensure_source_caches_valid(self) -> None:
+        """Invalidate cached pitched/padded views if `self.buffer.data` changed."""
+        cur_data = self.buffer.data
+        if self._pitch_cache_source_ref is not cur_data:
+            self._pitch_cache.clear()
+            self._pitch_cache_source_ref = cur_data
+        if self._padded_src_ref is not cur_data:
+            self._padded_src_cl = None
+            self._padded_src_pad = 0
+            self._padded_src_ref = cur_data
+
+    def _get_padded_source_cl(
+        self, min_pad: int = _SOXR_GRAIN_PAD
+    ) -> tuple[np.ndarray, int]:
+        """Return lazy channel-last reflection-padded float32 source `(M + 2*pad, 2)`."""
+        self._ensure_source_caches_valid()
+        src = self.buffer.data
+        target_pad = min(max(min_pad, _SOXR_GRAIN_PAD), max(0, src.shape[1] - 1))
+        if self._padded_src_cl is None or self._padded_src_pad < target_pad:
+            if target_pad > 0:
+                padded = np.pad(
+                    src,
+                    ((0, 0), (target_pad, target_pad)),
+                    mode="reflect",
+                    reflect_type="odd",
+                )
+            else:
+                padded = src
+            self._padded_src_cl = np.ascontiguousarray(padded.T, dtype=np.float32)
+            self._padded_src_pad = target_pad
+        return self._padded_src_cl, self._padded_src_pad
 
     @classmethod
     def default_parameter_specs(cls) -> dict[str, ParameterSpec]:
@@ -876,25 +971,31 @@ class GranularSynth(ExpressiveInstrumentMixin):
 
         use_constant_pitch = self.pitch_jitter <= 1e-6 and pb_is_constant
         pitched_src: np.ndarray | None = None
+        self._ensure_source_caches_valid()
         if use_constant_pitch:
             total_semis = base_semis + const_pb_semis
+            pitch_key = round(total_semis, 6)
             if pitch_cache is not None:
-                pitch_key = round(total_semis, 6)
                 pitched_src = pitch_cache.get(pitch_key)
                 if pitched_src is None:
                     pitched_src = _pitch_resample_padded(src, total_semis)
                     pitch_cache[pitch_key] = pitched_src
             else:
-                pitched_src = _pitch_resample_padded(src, total_semis)
+                pitched_src = self._pitch_cache.get(pitch_key)
+                if pitched_src is not None:
+                    self._pitch_cache.move_to_end(pitch_key)
+                else:
+                    pitched_src = _pitch_resample_padded(src, total_semis)
+                    self._pitch_cache[pitch_key] = pitched_src
+                    self._pitch_cache.move_to_end(pitch_key)
+                    while len(self._pitch_cache) > _GRANULAR_PITCH_CACHE_MAXSIZE:
+                        self._pitch_cache.popitem(last=False)
 
-        src_f64: np.ndarray | None = None
+        padded_src_cl: np.ndarray | None = None
+        padded_src_pad: int = 0
         if not use_constant_pitch:
-            if src_f64_cache is not None:
-                if src_f64_cache[0] is None:
-                    src_f64_cache[0] = np.ascontiguousarray(src, dtype=np.float64)
-                src_f64 = src_f64_cache[0]
-            else:
-                src_f64 = src.astype(np.float64)
+            padded_src_cl, padded_src_pad = self._get_padded_source_cl()
+        _ = src_f64_cache  # retained in signature for backwards compatibility
 
         t_pos = 0.0
         while t_pos < voice_n:
@@ -972,12 +1073,16 @@ class GranularSynth(ExpressiveInstrumentMixin):
                 src_span = max(0.0, (eff_len - 1) * pitch_ratio)
                 max_src_start = max(0.0, float(src_len - 1) - src_span)
                 src_start = norm_pos * max_src_start
-                read_pos = (
-                    src_start + np.arange(eff_len, dtype=np.float64) * pitch_ratio
-                )
 
-                assert src_f64 is not None
-                grain = _sinc_resample_grain(src_f64, read_pos, pitch_ratio)
+                assert padded_src_cl is not None
+                grain = _soxr_resample_grain(
+                    padded_src_cl,
+                    padded_src_pad,
+                    src_len,
+                    src_start,
+                    eff_len,
+                    pitch_ratio,
+                )
                 raw_l = grain[0]
                 raw_r = grain[1]
                 if self.reverse_prob > 1e-6 and float(rng.random()) < self.reverse_prob:
@@ -1117,8 +1222,6 @@ class GranularSynth(ExpressiveInstrumentMixin):
         render_seed = self.seed if seed is None else int(seed)
         rng = np.random.default_rng(render_seed)
         out = np.zeros((2, total_samples), dtype=np.float32)
-        pitch_cache: dict[float, np.ndarray] = {}
-        src_f64_cache: list[np.ndarray | None] = [None]
         rel_n = round(self.release_s * SAMPLE_RATE)
 
         for note, prev_pitch_alloc, _is_tie in allocated:
@@ -1309,8 +1412,6 @@ class GranularSynth(ExpressiveInstrumentMixin):
                     if cc74_full is not None
                     else None
                 ),
-                pitch_cache=pitch_cache,
-                src_f64_cache=src_f64_cache,
                 base_density=sync_density,
                 base_grain_ms=sync_grain_ms,
             )

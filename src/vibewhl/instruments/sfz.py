@@ -26,6 +26,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields
+from functools import lru_cache
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
@@ -67,6 +68,12 @@ _MAX_SFZ_EXPANDED_CHARS = 4 * 1024 * 1024
 _SFZ_SAMPLE_CACHE_MAXSIZE = 256
 _SFZ_SAMPLE_CACHE: OrderedDict[tuple[Path, int], tuple[np.ndarray, int]] = OrderedDict()
 _SFZ_SAMPLE_CACHE_LOCK = threading.Lock()
+
+_SFZ_PITCHED_CACHE_MAXSIZE = 512
+_SFZ_PITCHED_CACHE: OrderedDict[tuple[Path, int, int, float], np.ndarray] = (
+    OrderedDict()
+)
+_SFZ_PITCHED_CACHE_LOCK = threading.Lock()
 
 
 def _parse_sfz_note(val: str) -> int:
@@ -841,6 +848,15 @@ def _eval_amp_velcurve(vel: int, velcurve: dict[int, float]) -> float:
     return float(np.interp(float(vel), xs, ys))
 
 
+@lru_cache(maxsize=256)
+def _adsr_release_unit_curve(release_samples: int) -> np.ndarray:
+    """Return a cached read-only float32 unit release curve `linspace(1, 0)^1.5`."""
+    lin = np.linspace(1.0, 0.0, release_samples, dtype=np.float32)
+    curve = (lin * np.sqrt(lin)).astype(np.float32)
+    curve.setflags(write=False)
+    return curve
+
+
 def _adsr_envelope(
     hold_samples: int,
     release_samples: int,
@@ -864,9 +880,7 @@ def _adsr_envelope(
         env[att + dec : hold_samples] = sus
     if release_samples > 0:
         rel_start = float(env[hold_samples - 1]) if hold_samples > 0 else sus
-        env[hold_samples:] = (
-            rel_start * np.linspace(1.0, 0.0, release_samples, dtype=np.float32) ** 1.5
-        )
+        env[hold_samples:] = rel_start * _adsr_release_unit_curve(release_samples)
     return env
 
 
@@ -980,6 +994,9 @@ class SFZInstrument(ExpressiveInstrumentMixin):
     allow_ffmpeg: bool = False
     _sample_cache: dict[Path, np.ndarray] = field(default_factory=dict, repr=False)
     _sample_sr_cache: dict[Path, int] = field(default_factory=dict, repr=False)
+    _sample_meta_cache: dict[Path, tuple[Path, int]] = field(
+        default_factory=dict, repr=False
+    )
     _pitched_cache: dict[tuple[Path, int, float], np.ndarray] = field(
         default_factory=dict, repr=False
     )
@@ -1033,6 +1050,7 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         self.allow_ffmpeg = bool(allow_ffmpeg)
         self._sample_cache = {}
         self._sample_sr_cache = {}
+        self._sample_meta_cache = {}
         self._pitched_cache = {}
 
     def clone(self) -> SFZInstrument:
@@ -1058,6 +1076,7 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         cloned.allow_ffmpeg = bool(self.allow_ffmpeg)
         cloned._sample_cache = {}
         cloned._sample_sr_cache = {}
+        cloned._sample_meta_cache = {}
         cloned._pitched_cache = {}
         return cloned
 
@@ -1256,6 +1275,7 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         inst.allow_ffmpeg = False
         inst._sample_cache = {}
         inst._sample_sr_cache = {}
+        inst._sample_meta_cache = {}
         inst._pitched_cache = {}
 
         if sample_buffers:
@@ -1351,7 +1371,12 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             if cached_entry is not None:
                 _SFZ_SAMPLE_CACHE.move_to_end(cache_key)
                 stereo, orig_sr = cached_entry
+                self._sample_cache[resolved_sample] = stereo
+                self._sample_cache[sample_path] = stereo
                 self._sample_sr_cache[resolved_sample] = orig_sr
+                self._sample_sr_cache[sample_path] = orig_sr
+                self._sample_meta_cache[resolved_sample] = cache_key
+                self._sample_meta_cache[sample_path] = cache_key
                 return stereo
 
         try:
@@ -1412,7 +1437,12 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             _SFZ_SAMPLE_CACHE.move_to_end(cache_key)
             while len(_SFZ_SAMPLE_CACHE) > _SFZ_SAMPLE_CACHE_MAXSIZE:
                 _SFZ_SAMPLE_CACHE.popitem(last=False)
+        self._sample_cache[resolved_sample] = stereo
+        self._sample_cache[sample_path] = stereo
         self._sample_sr_cache[resolved_sample] = orig_sr
+        self._sample_sr_cache[sample_path] = orig_sr
+        self._sample_meta_cache[resolved_sample] = cache_key
+        self._sample_meta_cache[sample_path] = cache_key
         return stereo
 
     def _pitch_shift_sample(self, stereo: np.ndarray, semitones: float) -> np.ndarray:
@@ -1647,6 +1677,10 @@ class SFZInstrument(ExpressiveInstrumentMixin):
         cc1_cache: dict[int, np.ndarray] = {}
         cc11_cache: dict[int, np.ndarray] = {}
 
+        has_cc11 = ("expression" in auto) or any(
+            c.controller == 11 for c in (cc_events or ())
+        )
+
         def _get_cc_curve(
             cache: dict[int, np.ndarray], channel: int, cc_num: int, default_val: int
         ) -> np.ndarray:
@@ -1774,22 +1808,16 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             held_sec: float = 0.0,
             prev_pitch: float | None = None,
         ) -> np.ndarray | None:
-            in_mem = region.sample in self._sample_cache
-            if (not in_mem and not region.sample.exists()) or s_start >= total_samples:
+            if s_start >= total_samples:
                 return None
             try:
                 raw = self._load_sample(
                     region.sample,
                     allow_ffmpeg=self.allow_ffmpeg and not is_release,
                 )
-            except sf.LibsndfileError:
+            except (FileNotFoundError, sf.LibsndfileError):
                 return None
-            if in_mem:
-                orig_sr = self._sample_sr_cache.get(region.sample, SAMPLE_RATE)
-            else:
-                orig_sr = self._sample_sr_cache.get(
-                    region.sample.expanduser().resolve(), SAMPLE_RATE
-                )
+            orig_sr = self._sample_sr_cache.get(region.sample, SAMPLE_RATE)
             sr_scale = float(SAMPLE_RATE) / float(orig_sr)
             offset_48k = round(region.offset * sr_scale) if region.offset > 0 else 0
             if 0 < offset_48k < raw.shape[1]:
@@ -1806,13 +1834,40 @@ class SFZInstrument(ExpressiveInstrumentMixin):
             if abs(semis) < 1e-4:
                 pitched = raw
             else:
-                pkey = (region.sample, offset_48k, round(semis, 3))
+                semis_key = round(semis, 3)
+                pkey = (region.sample, offset_48k, semis_key)
                 cached_pitched = self._pitched_cache.get(pkey)
-                if cached_pitched is None:
-                    pitched = self._pitch_shift_sample(raw, semis)
-                    self._pitched_cache[pkey] = pitched
-                else:
+                if cached_pitched is not None:
                     pitched = cached_pitched
+                else:
+                    meta = self._sample_meta_cache.get(region.sample)
+                    if meta is not None:
+                        resolved_sample, mtime_ns = meta
+                        global_pkey = (resolved_sample, mtime_ns, offset_48k, semis_key)
+                        with _SFZ_PITCHED_CACHE_LOCK:
+                            g_cached = _SFZ_PITCHED_CACHE.get(global_pkey)
+                            if g_cached is not None:
+                                _SFZ_PITCHED_CACHE.move_to_end(global_pkey)
+                        if g_cached is not None:
+                            pitched = g_cached
+                        else:
+                            pitched = np.ascontiguousarray(
+                                self._pitch_shift_sample(raw, semis), dtype=np.float32
+                            )
+                            pitched.setflags(write=False)
+                            with _SFZ_PITCHED_CACHE_LOCK:
+                                _SFZ_PITCHED_CACHE[global_pkey] = pitched
+                                _SFZ_PITCHED_CACHE.move_to_end(global_pkey)
+                                while (
+                                    len(_SFZ_PITCHED_CACHE) > _SFZ_PITCHED_CACHE_MAXSIZE
+                                ):
+                                    _SFZ_PITCHED_CACHE.popitem(last=False)
+                    else:
+                        pitched = np.ascontiguousarray(
+                            self._pitch_shift_sample(raw, semis), dtype=np.float32
+                        )
+                        pitched.setflags(write=False)
+                    self._pitched_cache[pkey] = pitched
 
             max_frames = total_samples - s_start
             if max_frames <= 0:
@@ -2102,9 +2157,10 @@ class SFZInstrument(ExpressiveInstrumentMixin):
                     resample_pitch=False,
                 )
 
-            ch_cc11 = _get_cc_curve(cc11_cache, int(note.channel), 11, 127)
-            expr = ch_cc11[s_start : s_start + n_play]
-            seg *= expr[np.newaxis, :]
+            if has_cc11:
+                ch_cc11 = _get_cc_curve(cc11_cache, int(note.channel), 11, 127)
+                expr = ch_cc11[s_start : s_start + n_play]
+                seg *= expr[np.newaxis, :]
 
             if (
                 region.xfin_hicc1 > region.xfin_locc1

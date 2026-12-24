@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Annotated, Any
 
 import numpy as np
@@ -2196,6 +2198,7 @@ class Synth(ExpressiveInstrumentMixin):
             engine = pooled.engine
             proc = pooled.processor
             descs = list(pooled.params_desc)
+
             short_to_desc = {str(d["name"]).rsplit("/", 1)[-1]: d for d in descs}
 
             auto_map = self._resolve_param_automations(
@@ -2235,289 +2238,478 @@ class Synth(ExpressiveInstrumentMixin):
                     timbre_desc = cand_desc
                     break
 
-            for lane_idx, lane_notes in enumerate(lanes):
-                if lane_idx > 0:
-                    pooled.reset()
-
+            t_default = 0.0
+            if timbre_desc is not None:
+                t_name = str(timbre_desc["name"])
+                t_default = float(timbre_desc.get("value", 0.0))
                 if self.params:
-                    for desc in descs:
-                        name = str(desc["name"])
-                        for key, val in self.params.items():
-                            if name.endswith(f"/{key}") or name == key:
-                                proc.set_parameter(name, _clip_to_desc(desc, val))
+                    for key, val in self.params.items():
+                        if t_name.endswith(f"/{key}") or t_name == key:
+                            t_default = float(val)
 
-                pressure_arr: np.ndarray | None = (
-                    np.zeros(render_samples, dtype=np.float32)
-                    if pressure_desc is not None
-                    else None
-                )
-                has_pressure_slider = False
-                timbre_arr: np.ndarray | None = None
-                has_timbre = False
-                if timbre_desc is not None:
-                    t_name = str(timbre_desc["name"])
-                    t_default = float(timbre_desc.get("value", 0.0))
-                    if self.params:
-                        for key, val in self.params.items():
-                            if t_name.endswith(f"/{key}") or t_name == key:
-                                t_default = float(val)
-                    timbre_arr = np.full(render_samples, t_default, dtype=np.float32)
+            static_param_values: list[tuple[str, float]] = []
+            if self.params:
+                for desc in descs:
+                    name = str(desc["name"])
+                    for key, val in self.params.items():
+                        if name.endswith(f"/{key}") or name == key:
+                            static_param_values.append((name, _clip_to_desc(desc, val)))
 
-                first_hz = resolve_note_hz(
-                    lane_notes[0][0].pitch, lane_notes[0][0].fine_pitch_cents, tuning
-                )
-                freq_arr = np.full(render_samples, first_hz, dtype=np.float64)
-                gate_arr = np.zeros(render_samples, dtype=np.float32)
-                gain_arr = np.full(
-                    render_samples,
-                    float(lane_notes[0][0].velocity) / 127.0,
-                    dtype=np.float32,
-                )
-                pan_arr = np.zeros(render_samples, dtype=np.float32)
-                has_pan = False
-                mod_xy_spans: list[tuple[int, int, float, float]] = []
+            slide_samples_default = max(1, round((slide_time_ms / 1000.0) * render_sr))
+            release_margin_samples = max(
+                block_size, round(release_margin_s * render_sr)
+            )
 
-                prev_hz = first_hz
-                prev_end_idx = -1
-                slide_samples_default = max(
-                    1, round((slide_time_ms / 1000.0) * render_sr)
-                )
-
-                for idx_in_lane, (note, s_on, s_off) in enumerate(lane_notes):
+            def _partition_lane_spans(
+                lane_notes: list[tuple[NoteEvent, float, float]],
+            ) -> list[tuple[int, int, list[tuple[NoteEvent, float, float]]]]:
+                spans: list[tuple[int, int, list[tuple[NoteEvent, float, float]]]] = []
+                for entry in lane_notes:
+                    _, s_on, s_off = entry
                     raw_i0 = round(s_on * render_sr)
                     if raw_i0 >= render_samples:
                         continue
                     i0 = max(0, raw_i0)
                     i1 = max(i0 + 1, min(render_samples, round(s_off * render_sr)))
-                    target_hz = resolve_note_hz(
-                        note.pitch, note.fine_pitch_cents, tuning
+                    span_s0 = (i0 // block_size) * block_size
+                    span_s1 = min(render_samples, max(i1, i1 + release_margin_samples))
+                    if spans and span_s0 <= spans[-1][1]:
+                        prev_s0, prev_s1, prev_entries = spans[-1]
+                        prev_entries.append(entry)
+                        spans[-1] = (prev_s0, max(prev_s1, span_s1), prev_entries)
+                    else:
+                        spans.append((span_s0, span_s1, [entry]))
+                return spans
+
+            def _prepare_lane_spans(
+                lane_notes: list[tuple[NoteEvent, float, float]],
+            ) -> list[
+                tuple[
+                    int,
+                    int,
+                    np.ndarray,
+                    np.ndarray,
+                    np.ndarray,
+                    np.ndarray | None,
+                    bool,
+                    np.ndarray | None,
+                    bool,
+                    np.ndarray,
+                    bool,
+                    list[tuple[int, int, float, float]],
+                ]
+            ]:
+                spans = _partition_lane_spans(lane_notes)
+                if not spans:
+                    return []
+
+                prepared_spans: list[
+                    tuple[
+                        int,
+                        int,
+                        np.ndarray,
+                        np.ndarray,
+                        np.ndarray,
+                        np.ndarray | None,
+                        bool,
+                        np.ndarray | None,
+                        bool,
+                        np.ndarray,
+                        bool,
+                        list[tuple[int, int, float, float]],
+                    ]
+                ] = []
+
+                for span_s0, span_s1, span_notes in spans:
+                    span_len = span_s1 - span_s0
+                    if span_len <= 0:
+                        continue
+
+                    pressure_arr: np.ndarray | None = (
+                        np.zeros(span_len, dtype=np.float32)
+                        if pressure_desc is not None
+                        else None
                     )
-                    vel = float(np.clip(note.velocity, 0, 127)) / 127.0
+                    has_pressure_slider = False
+                    timbre_arr: np.ndarray | None = (
+                        np.full(span_len, t_default, dtype=np.float32)
+                        if timbre_desc is not None
+                        else None
+                    )
+                    has_timbre = False
 
-                    # Determine tail boundary until next note starts so pitch/gain hold cleanly during release
-                    if idx_in_lane + 1 < len(lane_notes):
-                        next_i0 = max(
-                            i1,
-                            min(
-                                render_samples,
-                                round(lane_notes[idx_in_lane + 1][1] * render_sr),
-                            ),
+                    first_hz = resolve_note_hz(
+                        span_notes[0][0].pitch,
+                        span_notes[0][0].fine_pitch_cents,
+                        tuning,
+                    )
+                    freq_arr = np.full(span_len, first_hz, dtype=np.float64)
+                    gate_arr = np.zeros(span_len, dtype=np.float32)
+                    gain_arr = np.full(
+                        span_len,
+                        float(span_notes[0][0].velocity) / 127.0,
+                        dtype=np.float32,
+                    )
+                    pan_arr = np.zeros(span_len, dtype=np.float32)
+                    has_pan = False
+                    mod_xy_spans: list[tuple[int, int, float, float]] = []
+
+                    prev_hz = first_hz
+                    prev_end_idx = -1
+
+                    for idx_in_span, (note, s_on, s_off) in enumerate(span_notes):
+                        raw_i0 = round(s_on * render_sr) - span_s0
+                        if raw_i0 >= span_len:
+                            continue
+                        i0 = max(0, raw_i0)
+                        i1 = max(
+                            i0 + 1, min(span_len, round(s_off * render_sr) - span_s0)
                         )
-                    else:
-                        next_i0 = render_samples
-
-                    is_glide = (note.slide or note.porta) and idx_in_lane > 0
-                    if is_glide:
-                        if (
-                            self.voice_mode == "retrigger"
-                            and prev_end_idx >= i0 >= block_size
-                        ):
-                            gate_arr[max(0, i0 - block_size) : i0] = 0.0
-                        glide_len = (
-                            (i1 - i0)
-                            if note.slide
-                            else min(i1 - i0, slide_samples_default)
+                        target_hz = resolve_note_hz(
+                            note.pitch, note.fine_pitch_cents, tuning
                         )
-                        glide_len = max(1, glide_len)
-                        t_ramp = np.linspace(0.0, 1.0, glide_len, dtype=np.float64)
-                        glide_hz = prev_hz * np.power(
-                            target_hz / max(1e-3, prev_hz), t_ramp
-                        )
-                        freq_arr[i0 : i0 + glide_len] = glide_hz
-                        if i0 + glide_len < next_i0:
-                            freq_arr[i0 + glide_len : next_i0] = target_hz
-                    else:
-                        # Insert a brief 1-block gate-off retrigger gap if touching/stealing previous note
-                        if (
-                            self.voice_mode != "legato"
-                            and prev_end_idx >= i0 >= block_size
-                        ):
-                            gate_arr[max(0, i0 - block_size) : i0] = 0.0
-                        freq_arr[i0:next_i0] = target_hz
+                        vel = float(np.clip(note.velocity, 0, 127)) / 127.0
 
-                    # Truncate any stolen/previous note's gate beyond this replacement note's release
-                    if prev_end_idx > i1:
-                        gate_arr[i1:prev_end_idx] = 0.0
-
-                    # Reset this note's timbre span to default before applying optional expression
-                    if timbre_arr is not None:
-                        timbre_arr[i0:next_i0] = t_default
-
-                    # Per-note expression curves (pitch in cents, pressure 0..1, timbre 0..1)
-                    if note.expression is not None:
-                        if note.expression.pitch:
-                            sorted_pitch = sorted(
-                                note.expression.pitch, key=lambda pt: pt[0]
+                        # Determine tail boundary until next note starts so pitch/gain hold cleanly during release
+                        if idx_in_span + 1 < len(span_notes):
+                            next_i0 = max(
+                                i1,
+                                min(
+                                    span_len,
+                                    round(span_notes[idx_in_span + 1][1] * render_sr)
+                                    - span_s0,
+                                ),
                             )
-                            expr_xs = [
-                                i0
-                                + round(
-                                    (
-                                        tl.beats_to_seconds(note.start_beat + b_off)
-                                        - s_on
-                                    )
-                                    * render_sr
-                                )
-                                for b_off, _ in sorted_pitch
-                            ]
-                            expr_ys = [float(c) for _, c in sorted_pitch]
-                            seg_idx = np.arange(i0, i1, dtype=np.float64)
-                            cents_curve = np.interp(seg_idx, expr_xs, expr_ys)
-                            freq_arr[i0:i1] *= np.power(2.0, cents_curve / 1200.0)
-                        if note.expression.pressure:
-                            sorted_pres = sorted(
-                                note.expression.pressure, key=lambda pt: pt[0]
-                            )
-                            p_xs = [
-                                i0
-                                + round(
-                                    (
-                                        tl.beats_to_seconds(note.start_beat + b_off)
-                                        - s_on
-                                    )
-                                    * render_sr
-                                )
-                                for b_off, _ in sorted_pres
-                            ]
-                            p_ys = [float(np.clip(v, 0.0, 1.0)) for _, v in sorted_pres]
-                            seg_idx = np.arange(i0, i1, dtype=np.float64)
-                            p_norm = np.interp(seg_idx, p_xs, p_ys).astype(np.float32)
-                            if pressure_arr is not None:
-                                pressure_arr[i0:i1] = p_norm
-                                if i1 < next_i0:
-                                    pressure_arr[i1:next_i0] = (
-                                        float(p_norm[-1]) if p_norm.size > 0 else 0.0
-                                    )
-                                has_pressure_slider = True
-                                gain_arr[i0:next_i0] = vel
-                            else:
-                                p_curve = (vel * p_norm).astype(np.float32)
-                                gain_arr[i0:i1] = p_curve
-                                if i1 < next_i0:
-                                    gain_arr[i1:next_i0] = (
-                                        float(p_curve[-1]) if p_curve.size > 0 else vel
-                                    )
                         else:
-                            gain_arr[i0:next_i0] = vel
-                        if (
-                            note.expression.timbre
-                            and timbre_desc is not None
-                            and timbre_arr is not None
-                        ):
-                            sorted_timbre = sorted(
-                                note.expression.timbre, key=lambda pt: pt[0]
-                            )
-                            t_xs = [
-                                i0
-                                + round(
-                                    (
-                                        tl.beats_to_seconds(note.start_beat + b_off)
-                                        - s_on
-                                    )
-                                    * render_sr
-                                )
-                                for b_off, _ in sorted_timbre
-                            ]
-                            t_ys = [
-                                float(np.clip(v, 0.0, 1.0)) for _, v in sorted_timbre
-                            ]
-                            seg_idx = np.arange(i0, i1, dtype=np.float64)
-                            t_norm = np.interp(seg_idx, t_xs, t_ys)
-                            lo = float(timbre_desc.get("min", 0.0))
-                            hi = float(timbre_desc.get("max", 1.0))
-                            t_short = str(timbre_desc["name"]).rsplit("/", 1)[-1]
+                            next_i0 = span_len
+
+                        is_glide = (note.slide or note.porta) and idx_in_span > 0
+                        if is_glide:
                             if (
-                                t_short == "cutoff"
-                                and lo > 0.0
-                                and hi / max(lo, 1e-6) > 20.0
+                                self.voice_mode == "retrigger"
+                                and prev_end_idx >= i0 >= block_size
                             ):
-                                t_vals = (lo * np.power(hi / lo, t_norm)).astype(
+                                gate_arr[max(0, i0 - block_size) : i0] = 0.0
+                            glide_len = (
+                                (i1 - i0)
+                                if note.slide
+                                else min(i1 - i0, slide_samples_default)
+                            )
+                            glide_len = max(1, glide_len)
+                            t_ramp = np.linspace(0.0, 1.0, glide_len, dtype=np.float64)
+                            glide_hz = prev_hz * np.power(
+                                target_hz / max(1e-3, prev_hz), t_ramp
+                            )
+                            freq_arr[i0 : i0 + glide_len] = glide_hz
+                            if i0 + glide_len < next_i0:
+                                freq_arr[i0 + glide_len : next_i0] = target_hz
+                        else:
+                            # Insert a brief 1-block gate-off retrigger gap if touching/stealing previous note
+                            if (
+                                self.voice_mode != "legato"
+                                and prev_end_idx >= i0 >= block_size
+                            ):
+                                gate_arr[max(0, i0 - block_size) : i0] = 0.0
+                            freq_arr[i0:next_i0] = target_hz
+
+                        # Truncate any stolen/previous note's gate beyond this replacement note's release
+                        if prev_end_idx > i1:
+                            gate_arr[i1:prev_end_idx] = 0.0
+
+                        # Reset this note's timbre span to default before applying optional expression
+                        if timbre_arr is not None:
+                            timbre_arr[i0:next_i0] = t_default
+
+                        # Per-note expression curves (pitch in cents, pressure 0..1, timbre 0..1)
+                        if note.expression is not None:
+                            if note.expression.pitch:
+                                sorted_pitch = sorted(
+                                    note.expression.pitch, key=lambda pt: pt[0]
+                                )
+                                expr_xs = [
+                                    i0
+                                    + round(
+                                        (
+                                            tl.beats_to_seconds(note.start_beat + b_off)
+                                            - s_on
+                                        )
+                                        * render_sr
+                                    )
+                                    for b_off, _ in sorted_pitch
+                                ]
+                                expr_ys = [float(c) for _, c in sorted_pitch]
+                                seg_idx = np.arange(i0, i1, dtype=np.float64)
+                                cents_curve = np.interp(seg_idx, expr_xs, expr_ys)
+                                freq_arr[i0:i1] *= np.power(2.0, cents_curve / 1200.0)
+                            if note.expression.pressure:
+                                sorted_pres = sorted(
+                                    note.expression.pressure, key=lambda pt: pt[0]
+                                )
+                                p_xs = [
+                                    i0
+                                    + round(
+                                        (
+                                            tl.beats_to_seconds(note.start_beat + b_off)
+                                            - s_on
+                                        )
+                                        * render_sr
+                                    )
+                                    for b_off, _ in sorted_pres
+                                ]
+                                p_ys = [
+                                    float(np.clip(v, 0.0, 1.0)) for _, v in sorted_pres
+                                ]
+                                seg_idx = np.arange(i0, i1, dtype=np.float64)
+                                p_norm = np.interp(seg_idx, p_xs, p_ys).astype(
                                     np.float32
                                 )
+                                if pressure_arr is not None:
+                                    pressure_arr[i0:i1] = p_norm
+                                    if i1 < next_i0:
+                                        pressure_arr[i1:next_i0] = (
+                                            float(p_norm[-1])
+                                            if p_norm.size > 0
+                                            else 0.0
+                                        )
+                                    has_pressure_slider = True
+                                    gain_arr[i0:next_i0] = vel
+                                else:
+                                    p_curve = (vel * p_norm).astype(np.float32)
+                                    gain_arr[i0:i1] = p_curve
+                                    if i1 < next_i0:
+                                        gain_arr[i1:next_i0] = (
+                                            float(p_curve[-1])
+                                            if p_curve.size > 0
+                                            else vel
+                                        )
                             else:
-                                t_vals = (lo + t_norm * (hi - lo)).astype(np.float32)
-                            timbre_arr[i0:i1] = t_vals
-                            if i1 < next_i0:
-                                timbre_arr[i1:next_i0] = float(t_vals[-1])
-                            has_timbre = True
-                    else:
-                        gain_arr[i0:next_i0] = vel
-
-                    # Ensure positive-duration notes wholly between block boundaries still reach a block boundary
-                    gate_end = i1
-                    b_hit = ((i0 + block_size - 1) // block_size) * block_size
-                    if b_hit >= i1:
-                        if b_hit < render_samples:
-                            gate_end = b_hit + 1
+                                gain_arr[i0:next_i0] = vel
+                            if (
+                                note.expression.timbre
+                                and timbre_desc is not None
+                                and timbre_arr is not None
+                            ):
+                                sorted_timbre = sorted(
+                                    note.expression.timbre, key=lambda pt: pt[0]
+                                )
+                                t_xs = [
+                                    i0
+                                    + round(
+                                        (
+                                            tl.beats_to_seconds(note.start_beat + b_off)
+                                            - s_on
+                                        )
+                                        * render_sr
+                                    )
+                                    for b_off, _ in sorted_timbre
+                                ]
+                                t_ys = [
+                                    float(np.clip(v, 0.0, 1.0))
+                                    for _, v in sorted_timbre
+                                ]
+                                seg_idx = np.arange(i0, i1, dtype=np.float64)
+                                t_norm = np.interp(seg_idx, t_xs, t_ys)
+                                lo = float(timbre_desc.get("min", 0.0))
+                                hi = float(timbre_desc.get("max", 1.0))
+                                t_short = str(timbre_desc["name"]).rsplit("/", 1)[-1]
+                                if (
+                                    t_short == "cutoff"
+                                    and lo > 0.0
+                                    and hi / max(lo, 1e-6) > 20.0
+                                ):
+                                    t_vals = (lo * np.power(hi / lo, t_norm)).astype(
+                                        np.float32
+                                    )
+                                else:
+                                    t_vals = (lo + t_norm * (hi - lo)).astype(
+                                        np.float32
+                                    )
+                                timbre_arr[i0:i1] = t_vals
+                                if i1 < next_i0:
+                                    timbre_arr[i1:next_i0] = float(t_vals[-1])
+                                has_timbre = True
                         else:
-                            b_prev = (i0 // block_size) * block_size
-                            gate_arr[b_prev:i1] = 1.0
-                            freq_arr[b_prev:i0] = freq_arr[i0]
-                            gain_arr[b_prev:i0] = gain_arr[i0]
-                            if timbre_arr is not None:
-                                timbre_arr[b_prev:i0] = timbre_arr[i0]
-                    gate_arr[i0:gate_end] = 1.0
-                    if abs(note.pan) > 1e-3:
-                        has_pan = True
-                    pan_arr[i0:next_i0] = float(np.clip(note.pan, -1.0, 1.0))
-                    mx_off = (
-                        float(note.mod_x) - 0.5
-                        if abs(float(note.mod_x) - 0.5) > 1e-4
-                        else 0.0
+                            gain_arr[i0:next_i0] = vel
+
+                        # Ensure positive-duration notes wholly between block boundaries still reach a block boundary
+                        gate_end = i1
+                        b_hit = ((i0 + block_size - 1) // block_size) * block_size
+                        if b_hit >= i1:
+                            if b_hit < span_len:
+                                gate_end = b_hit + 1
+                            else:
+                                b_prev = (i0 // block_size) * block_size
+                                gate_arr[b_prev:i1] = 1.0
+                                freq_arr[b_prev:i0] = freq_arr[i0]
+                                gain_arr[b_prev:i0] = gain_arr[i0]
+                                if timbre_arr is not None:
+                                    timbre_arr[b_prev:i0] = timbre_arr[i0]
+                        gate_arr[i0:gate_end] = 1.0
+                        if abs(note.pan) > 1e-3:
+                            has_pan = True
+                        pan_arr[i0:next_i0] = float(np.clip(note.pan, -1.0, 1.0))
+                        mx_off = (
+                            float(note.mod_x) - 0.5
+                            if abs(float(note.mod_x) - 0.5) > 1e-4
+                            else 0.0
+                        )
+                        my_off = (
+                            float(note.mod_y) - 0.5
+                            if abs(float(note.mod_y) - 0.5) > 1e-4
+                            else 0.0
+                        )
+                        if abs(mx_off) > 1e-4 or abs(my_off) > 1e-4:
+                            mod_xy_spans.append((i0, next_i0, mx_off, my_off))
+
+                        prev_hz = target_hz
+                        prev_end_idx = max(i1, gate_end)
+
+                    # Apply continuous pitch bend curve across this active span
+                    if pitch_bends:
+                        freq_arr *= pb_ratio[span_s0:span_s1]
+
+                    freq_final = np.clip(freq_arr, freq_min, freq_max).astype(
+                        np.float32
                     )
-                    my_off = (
-                        float(note.mod_y) - 0.5
-                        if abs(float(note.mod_y) - 0.5) > 1e-4
-                        else 0.0
+                    prepared_spans.append(
+                        (
+                            span_s0,
+                            span_s1,
+                            freq_final,
+                            gate_arr,
+                            gain_arr,
+                            pressure_arr,
+                            has_pressure_slider,
+                            timbre_arr,
+                            has_timbre,
+                            pan_arr,
+                            has_pan,
+                            mod_xy_spans,
+                        )
                     )
-                    if abs(mx_off) > 1e-4 or abs(my_off) > 1e-4:
-                        mod_xy_spans.append((i0, next_i0, mx_off, my_off))
+                return prepared_spans
 
-                    prev_hz = target_hz
-                    prev_end_idx = max(i1, gate_end)
+            max_workers = min(len(lanes), os.cpu_count() or 1, 4)
+            if len(lanes) == 1 or max_workers <= 1:
+                all_prepared_lanes = [_prepare_lane_spans(ln) for ln in lanes]
+            else:
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    all_prepared_lanes = list(pool.map(_prepare_lane_spans, lanes))
 
-                # Apply continuous pitch bend curve across the entire lane
-                if pitch_bends:
-                    freq_arr *= pb_ratio
+            all_rendered_lanes: list[
+                list[
+                    tuple[
+                        int,
+                        int,
+                        np.ndarray,
+                        np.ndarray,
+                        bool,
+                        list[tuple[int, int, float, float]],
+                    ]
+                ]
+            ] = []
+            need_post_parallel = False
+            rendered_any = False
+            for prepared_spans in all_prepared_lanes:
+                lane_rendered: list[
+                    tuple[
+                        int,
+                        int,
+                        np.ndarray,
+                        np.ndarray,
+                        bool,
+                        list[tuple[int, int, float, float]],
+                    ]
+                ] = []
+                for (
+                    span_s0,
+                    span_s1,
+                    freq_final,
+                    gate_arr,
+                    gain_arr,
+                    pressure_arr,
+                    has_pressure_slider,
+                    timbre_arr,
+                    has_timbre,
+                    pan_arr,
+                    has_pan,
+                    mod_xy_spans,
+                ) in prepared_spans:
+                    if rendered_any:
+                        pooled.reset()
+                    rendered_any = True
+                    for p_name, p_val in static_param_values:
+                        proc.set_parameter(p_name, p_val)
 
-                freq_final = np.clip(freq_arr, freq_min, freq_max).astype(np.float32)
+                    if freq_desc is not None and str(freq_desc["name"]) not in auto_map:
+                        proc.set_automation(str(freq_desc["name"]), freq_final)
+                    if gate_desc is not None and str(gate_desc["name"]) not in auto_map:
+                        proc.set_automation(str(gate_desc["name"]), gate_arr)
+                    if gain_desc is not None and str(gain_desc["name"]) not in auto_map:
+                        proc.set_automation(str(gain_desc["name"]), gain_arr)
+                    if (
+                        has_pressure_slider
+                        and pressure_desc is not None
+                        and pressure_arr is not None
+                    ):
+                        proc.set_automation(str(pressure_desc["name"]), pressure_arr)
+                    if (
+                        has_timbre
+                        and timbre_desc is not None
+                        and timbre_arr is not None
+                    ):
+                        proc.set_automation(str(timbre_desc["name"]), timbre_arr)
 
-                if freq_desc is not None and str(freq_desc["name"]) not in auto_map:
-                    proc.set_automation(str(freq_desc["name"]), freq_final)
-                if gate_desc is not None and str(gate_desc["name"]) not in auto_map:
-                    proc.set_automation(str(gate_desc["name"]), gate_arr)
-                if gain_desc is not None and str(gain_desc["name"]) not in auto_map:
-                    proc.set_automation(str(gain_desc["name"]), gain_arr)
-                if (
-                    has_pressure_slider
-                    and pressure_desc is not None
-                    and pressure_arr is not None
-                ):
-                    proc.set_automation(str(pressure_desc["name"]), pressure_arr)
-                if has_timbre and timbre_desc is not None and timbre_arr is not None:
-                    proc.set_automation(str(timbre_desc["name"]), timbre_arr)
+                    for target_name, arr in auto_map.items():
+                        proc.set_automation(target_name, arr[span_s0:span_s1])
 
-                for target_name, arr in auto_map.items():
-                    proc.set_automation(target_name, arr)
-
-                engine.load_graph([(proc, [])])
-                engine.render(total_sec)
-                lane_audio = engine.get_audio().astype(np.float32)
-                if lane_audio.shape[1] < render_samples:
-                    pad = np.zeros(
-                        (2, render_samples - lane_audio.shape[1]), dtype=np.float32
+                    span_len = span_s1 - span_s0
+                    span_sec = span_len / float(render_sr)
+                    engine.load_graph([(proc, [])])
+                    engine.render(span_sec)
+                    span_audio = engine.get_audio().astype(np.float32)
+                    if span_audio.shape[1] < span_len:
+                        pad = np.zeros(
+                            (2, span_len - span_audio.shape[1]), dtype=np.float32
+                        )
+                        span_audio = np.concatenate([span_audio, pad], axis=1)
+                    else:
+                        span_audio = span_audio[:, :span_len].copy()
+                    if has_pan or mod_xy_spans:
+                        need_post_parallel = True
+                    lane_rendered.append(
+                        (span_s0, span_s1, span_audio, pan_arr, has_pan, mod_xy_spans)
                     )
-                    lane_audio = np.concatenate([lane_audio, pad], axis=1)
-                else:
-                    lane_audio = lane_audio[:, :render_samples]
+                all_rendered_lanes.append(lane_rendered)
 
+        def _postprocess_lane_spans(
+            rendered_spans: list[
+                tuple[
+                    int,
+                    int,
+                    np.ndarray,
+                    np.ndarray,
+                    bool,
+                    list[tuple[int, int, float, float]],
+                ]
+            ],
+        ) -> list[tuple[int, int, np.ndarray]]:
+            lane_results: list[tuple[int, int, np.ndarray]] = []
+            for (
+                span_s0,
+                span_s1,
+                span_audio,
+                pan_arr,
+                has_pan,
+                mod_xy_spans,
+            ) in rendered_spans:
                 if mod_xy_spans:
                     from vibewhl.instruments.protocol import apply_note_expression_post
 
-                    for s0, s1, mx_off, my_off in mod_xy_spans:
-                        if s1 > s0:
-                            lane_audio[:, s0:s1] = apply_note_expression_post(
-                                lane_audio[:, s0:s1],
+                    for m0, m1, mx_off, my_off in mod_xy_spans:
+                        if m1 > m0:
+                            span_audio[:, m0:m1] = apply_note_expression_post(
+                                span_audio[:, m0:m1],
                                 mod_x_offset=mx_off,
                                 mod_y_offset=my_off,
                                 resample_pitch=False,
@@ -2525,14 +2717,28 @@ class Synth(ExpressiveInstrumentMixin):
 
                 if has_pan:
                     angle = (pan_arr + 1.0) * (np.pi / 4.0)
-                    lane_audio[0] *= np.cos(angle).astype(np.float32) * np.float32(
+                    span_audio[0] *= np.cos(angle).astype(np.float32) * np.float32(
                         np.sqrt(2.0)
                     )
-                    lane_audio[1] *= np.sin(angle).astype(np.float32) * np.float32(
+                    span_audio[1] *= np.sin(angle).astype(np.float32) * np.float32(
                         np.sqrt(2.0)
                     )
 
-                out += lane_audio
+                lane_results.append((span_s0, span_s1, span_audio))
+            return lane_results
+
+        if need_post_parallel and len(all_rendered_lanes) > 1 and max_workers > 1:
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                all_lane_spans = list(
+                    pool.map(_postprocess_lane_spans, all_rendered_lanes)
+                )
+        else:
+            all_lane_spans = [_postprocess_lane_spans(lr) for lr in all_rendered_lanes]
+
+        # Accumulate in deterministic lane_idx order
+        for lane_spans in all_lane_spans:
+            for s0, s1, span_audio in lane_spans:
+                out[:, s0:s1] += span_audio
 
         return out
 
