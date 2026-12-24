@@ -8,9 +8,9 @@ import numpy as np
 import soundfile as sf
 
 import vibewhl.instruments  # noqa: F401 - registers genre palette resolver
+from vibewhl.assembly.catalog import effect_catalog
 from vibewhl.core.analysis import compare_to_reference
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.catalog import effect_catalog
 from vibewhl.fx import (
     FX_STAGE_REGISTRY,
     FXChain,

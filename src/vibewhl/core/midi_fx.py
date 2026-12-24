@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 import inspect
 import math
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -25,6 +26,7 @@ from vibewhl.core.errors import (
     ParameterValidationError,
     TypeValidationError,
 )
+from vibewhl.core.pattern import Pattern
 from vibewhl.core.timeline import CCEvent, NoteEvent, PitchBendEvent
 from vibewhl.core.validation import ValidationIssue
 from vibewhl.theory.harmony import CHORD_INTERVALS, Key
@@ -251,29 +253,22 @@ def humanize_notes(
     velocity_range: int = 8,
     seed: int = 42,
 ) -> list[NoteEvent]:
-    """Apply deterministic micro-timing and velocity humanization (Piano Roll Humanize tool)."""
-    rng = np.random.default_rng(seed)
-    out: list[NoteEvent] = []
-    for n in notes:
-        dt = (
-            float(rng.uniform(-timing_beats, timing_beats)) if timing_beats > 0 else 0.0
+    """Deprecated: use ``Pattern.humanize(...)`` or ``apply_groove(...)`` instead."""
+    warnings.warn(
+        "humanize_notes() is deprecated; use Pattern.humanize("
+        "timing_beats=..., velocity_range=..., seed=...) or apply_groove() instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return (
+        Pattern(notes=list(notes))
+        .humanize(
+            timing_beats=timing_beats,
+            velocity_range=velocity_range,
+            seed=seed,
         )
-        dv = (
-            int(rng.integers(-velocity_range, velocity_range + 1))
-            if velocity_range > 0
-            else 0
-        )
-        out.append(
-            n.model_copy(
-                deep=True,
-                update={
-                    "start_beat": max(0.0, float(n.start_beat) + dt),
-                    "pitch": _clamp_pitch(n.pitch),
-                    "velocity": _clamp_velocity(n.velocity + dv),
-                },
-            )
-        )
-    return out
+        .notes
+    )
 
 
 # ------------------------------------------------------------------ Built-in MIDI FX Transform Functions
@@ -1645,11 +1640,14 @@ def _apply_humanizer(
     velocity_range: int = 8,
     seed: int = 42,
 ) -> list[NoteEvent]:
-    return humanize_notes(
-        notes,
-        timing_beats=float(timing_beats),
-        velocity_range=int(velocity_range),
-        seed=int(seed),
+    return (
+        Pattern(notes=list(notes))
+        .humanize(
+            timing_beats=float(timing_beats),
+            velocity_range=int(velocity_range),
+            seed=int(seed),
+        )
+        .notes
     )
 
 
@@ -2619,6 +2617,13 @@ _MIDI_FX_STAGE_METHODS: frozenset[str] = frozenset(
 class MidiFXChain(StageChainMixin[MidiFXStage]):
     """Fluent, ordered MIDI FX chain operating non-destructively on MIDI event streams."""
 
+    _stage_type = MidiFXStage
+    _stage_name_prefixes = ()
+    _missing_stage_error_cls = LookupValidationError
+    _validation_location = "midi_fx"
+    _validation_issue_code = "invalid_midi_fx_stage"
+    _validation_issue_hint = "Add stages via MidiFXChain fluent methods or add_stage()."
+
     def __init__(self, *, seed: int = 0) -> None:
         self._stages: list[MidiFXStage] = []
         self.seed: int = int(seed)
@@ -2637,32 +2642,6 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
     def stage_method_names(cls) -> frozenset[str]:
         """Return the read-only allowlist of built-in MIDI FX stage method names."""
         return _MIDI_FX_STAGE_METHODS
-
-    def _resolve_stage_index(self, stage: int | str | MidiFXStage) -> int:
-        if isinstance(stage, MidiFXStage):
-            for i, st in enumerate(self._stages):
-                if st is stage:
-                    return i
-            raise IndexError("MidiFXStage does not belong to this MidiFXChain")
-        if isinstance(stage, (int, np.integer)):
-            idx = int(stage)
-            if idx < 0:
-                idx += len(self._stages)
-            if not (0 <= idx < len(self._stages)):
-                raise IndexError(
-                    f"MidiFXChain stage index {stage} out of range (len={len(self._stages)})"
-                )
-            return idx
-        key = str(stage)
-        if key.isdigit():
-            return self._resolve_stage_index(int(key))
-        for i, st in enumerate(self._stages):
-            if st.name == key or st.method_name == key:
-                return i
-        avail = ", ".join(f"{i}:{st.name}" for i, st in enumerate(self._stages))
-        raise LookupValidationError(
-            f"MidiFXChain has no stage named '{stage}'. Available: {avail}"
-        )
 
     def _coerce_stage(
         self,
@@ -2718,18 +2697,10 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
         seed: int | None = _UNSET,
         params: dict[str, Any] | None = None,
     ) -> MidiFXChain:
-        slot = self.get_stage(stage)
-        if enabled is not None:
-            slot.enabled = bool(enabled)
+        slot = self._apply_stage_update(stage, enabled=enabled, params=params)
         if seed is not _UNSET:
             slot.set_seed(seed)
-        if params:
-            for key, value in params.items():
-                slot.set_param(key, value)
         return self
-
-    set_stage_enabled = StageChainMixin.set_enabled
-    configure_stage = set_stage
 
     def remove_stage(self, stage: int | str | MidiFXStage) -> MidiFXChain:
         idx = self._resolve_stage_index(stage)
@@ -2765,29 +2736,6 @@ class MidiFXChain(StageChainMixin[MidiFXStage]):
             )
         self._stages.insert(int(index), stage)
         return self
-
-    def validate(self, *, location: str = "midi_fx") -> list[ValidationIssue]:
-        """Preflight-validate all stages in this MIDI FX chain without running DSP."""
-        issues: list[ValidationIssue] = []
-        for idx, stage in enumerate(self._stages):
-            if not isinstance(stage, MidiFXStage):
-                issues.append(
-                    ValidationIssue(
-                        severity="error",
-                        code="invalid_midi_fx_stage",
-                        location=f"{location}.stages[{idx}]",
-                        message=(
-                            f"MidiFXChain stage[{idx}] must be a MidiFXStage, "
-                            f"got {type(stage).__name__}."
-                        ),
-                        hint="Add stages via MidiFXChain fluent methods or add_stage().",
-                    )
-                )
-                continue
-            issues.extend(
-                stage.validate(location=f"{location}.stages[{idx}]({stage.name})")
-            )
-        return issues
 
     def add_stage(
         self,

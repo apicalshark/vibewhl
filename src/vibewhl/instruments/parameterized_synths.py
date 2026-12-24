@@ -12,7 +12,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, TypeVar
 
 from vibewhl.core.catalog import Param, parse_faust_hsliders
 from vibewhl.core.errors import ParameterValidationError, TypeValidationError
@@ -30,6 +30,49 @@ if TYPE_CHECKING:
 
 _TOPOLOGY_DSP_CACHE: dict[tuple[Any, ...], str] = {}
 _TOPOLOGY_DSP_CACHE_LOCK = threading.RLock()
+
+_ParamSynthT = TypeVar("_ParamSynthT")
+
+
+def _from_parameterized_preset(
+    cls: type[_ParamSynthT],
+    preset: str | Preset,
+    *,
+    preset_table: Mapping[str, Mapping[str, Any]],
+    expected_kind: str,
+    overrides: Mapping[str, Any],
+) -> _ParamSynthT:
+    """Instantiate a parameterized Faust synth from a starter preset name or ``Preset``."""
+    cls_name = cls.__name__
+    if isinstance(preset, str):
+        if preset not in preset_table:
+            valid = ", ".join(sorted(preset_table))
+            raise ParameterValidationError(
+                f"Unknown {cls_name} preset '{preset}'. Available: {valid}"
+            )
+        kwargs = {**preset_table[preset], **overrides}
+        return cls(**kwargs)  # type: ignore[call-arg]
+
+    from vibewhl.core.presets import Preset
+
+    if isinstance(preset, Preset):
+        if preset.kind != expected_kind:
+            raise ParameterValidationError(
+                f"{cls_name}.from_preset() requires kind='{expected_kind}', got '{preset.kind}'."
+            )
+        raw = dict(preset.params)
+        if "dsp_code" in raw:
+            raise ParameterValidationError(
+                f"{cls_name} preset '{preset.name}' must not contain raw Faust 'dsp_code'."
+            )
+        if preset.instrument in preset_table and "preset" not in raw:
+            raw["preset"] = preset.instrument
+        raw.update(overrides)
+        return cls(**raw)  # type: ignore[call-arg]
+
+    raise TypeValidationError(
+        f"{cls_name}.from_preset() expects a preset name str or Preset, got {type(preset).__name__}"
+    )
 
 
 class _UnsetType:
@@ -1346,34 +1389,12 @@ class SubtractiveSynth(_ParameterizedFaustSynth):
     @classmethod
     def from_preset(cls, preset: str | Preset, **overrides: Any) -> SubtractiveSynth:
         """Instantiate a `SubtractiveSynth` from a starter preset name or a ``Preset`` object."""
-        if isinstance(preset, str):
-            if preset not in SUBTRACTIVE_PRESETS:
-                valid = ", ".join(sorted(SUBTRACTIVE_PRESETS))
-                raise ParameterValidationError(
-                    f"Unknown SubtractiveSynth preset '{preset}'. Available: {valid}"
-                )
-            kwargs = {**SUBTRACTIVE_PRESETS[preset], **overrides}
-            return cls(**kwargs)
-
-        from vibewhl.core.presets import Preset
-
-        if isinstance(preset, Preset):
-            if preset.kind != "subtractive_synth":
-                raise ParameterValidationError(
-                    f"SubtractiveSynth.from_preset() requires kind='subtractive_synth', got '{preset.kind}'."
-                )
-            raw = dict(preset.params)
-            if "dsp_code" in raw:
-                raise ParameterValidationError(
-                    f"SubtractiveSynth preset '{preset.name}' must not contain raw Faust 'dsp_code'."
-                )
-            if preset.instrument in SUBTRACTIVE_PRESETS and "preset" not in raw:
-                raw["preset"] = preset.instrument
-            raw.update(overrides)
-            return cls(**raw)
-
-        raise TypeValidationError(
-            f"SubtractiveSynth.from_preset() expects a preset name str or Preset, got {type(preset).__name__}"
+        return _from_parameterized_preset(
+            cls,
+            preset,
+            preset_table=SUBTRACTIVE_PRESETS,
+            expected_kind="subtractive_synth",
+            overrides=overrides,
         )
 
 
@@ -2484,34 +2505,12 @@ class FMSynth(_ParameterizedFaustSynth):
     @classmethod
     def from_preset(cls, preset: str | Preset, **overrides: Any) -> FMSynth:
         """Instantiate an `FMSynth` from a starter preset name or a ``Preset`` object."""
-        if isinstance(preset, str):
-            if preset not in FM_PRESETS:
-                valid = ", ".join(sorted(FM_PRESETS))
-                raise ParameterValidationError(
-                    f"Unknown FMSynth preset '{preset}'. Available: {valid}"
-                )
-            kwargs = {**FM_PRESETS[preset], **overrides}
-            return cls(**kwargs)
-
-        from vibewhl.core.presets import Preset
-
-        if isinstance(preset, Preset):
-            if preset.kind != "fm_synth":
-                raise ParameterValidationError(
-                    f"FMSynth.from_preset() requires kind='fm_synth', got '{preset.kind}'."
-                )
-            raw = dict(preset.params)
-            if "dsp_code" in raw:
-                raise ParameterValidationError(
-                    f"FMSynth preset '{preset.name}' must not contain raw Faust 'dsp_code'."
-                )
-            if preset.instrument in FM_PRESETS and "preset" not in raw:
-                raw["preset"] = preset.instrument
-            raw.update(overrides)
-            return cls(**raw)
-
-        raise TypeValidationError(
-            f"FMSynth.from_preset() expects a preset name str or Preset, got {type(preset).__name__}"
+        return _from_parameterized_preset(
+            cls,
+            preset,
+            preset_table=FM_PRESETS,
+            expected_kind="fm_synth",
+            overrides=overrides,
         )
 
 
@@ -3054,34 +3053,12 @@ class DrawbarOrgan(_ParameterizedFaustSynth):
     @classmethod
     def from_preset(cls, preset: str | Preset, **overrides: Any) -> DrawbarOrgan:
         """Instantiate a `DrawbarOrgan` from a starter preset name or a ``Preset`` object."""
-        if isinstance(preset, str):
-            if preset not in ORGAN_PRESETS:
-                valid = ", ".join(sorted(ORGAN_PRESETS))
-                raise ParameterValidationError(
-                    f"Unknown DrawbarOrgan preset '{preset}'. Available: {valid}"
-                )
-            kwargs = {**ORGAN_PRESETS[preset], **overrides}
-            return cls(**kwargs)
-
-        from vibewhl.core.presets import Preset
-
-        if isinstance(preset, Preset):
-            if preset.kind != "drawbar_organ":
-                raise ParameterValidationError(
-                    f"DrawbarOrgan.from_preset() requires kind='drawbar_organ', got '{preset.kind}'."
-                )
-            raw = dict(preset.params)
-            if "dsp_code" in raw:
-                raise ParameterValidationError(
-                    f"DrawbarOrgan preset '{preset.name}' must not contain raw Faust 'dsp_code'."
-                )
-            if preset.instrument in ORGAN_PRESETS and "preset" not in raw:
-                raw["preset"] = preset.instrument
-            raw.update(overrides)
-            return cls(**raw)
-
-        raise TypeValidationError(
-            f"DrawbarOrgan.from_preset() expects a preset name str or Preset, got {type(preset).__name__}"
+        return _from_parameterized_preset(
+            cls,
+            preset,
+            preset_table=ORGAN_PRESETS,
+            expected_kind="drawbar_organ",
+            overrides=overrides,
         )
 
 

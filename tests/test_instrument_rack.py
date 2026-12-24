@@ -17,6 +17,7 @@ from vibewhl import (
     Synth,
     Timeline,
 )
+from vibewhl.assembly.presets import build_instrument_from_preset
 from vibewhl.core.automation import AutomationPoint
 from vibewhl.core.midi_fx import MidiFXChain
 from vibewhl.core.modulation import MacroKnob
@@ -24,7 +25,6 @@ from vibewhl.core.presets import (
     FXStageSpec,
     MidiFXStageSpec,
     Preset,
-    build_instrument_from_preset,
     load_preset,
     preset_from_instrument,
     save_preset,

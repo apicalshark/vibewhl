@@ -8,7 +8,7 @@
 
 ## Locked Architectural Decisions
 
-1. **Python-First Session Model & Read-Only Introspection ([ADR 0008](docs/adr/0008-python-first-session-and-hybrid-playlist.md)):** Python scripts are the single, deterministic source of truth for projects—no full-session JSON schema or RFC-6902 patch engine. Agents inspect sessions via one-way read-only `session.inspect()`, `Audio Analyzer` reports, and `instrument_catalog()` / `effect_catalog()`.
+1. **Python-First Session Model & Read-Only Introspection ([ADR 0008](docs/adr/0008-python-first-session-and-hybrid-playlist.md)):** Python scripts are the single, deterministic source of truth for `Session`s—no full-session JSON schema or RFC-6902 patch engine (the `$project` filename token in `src/vibewhl/core/_wildcards.py` is an explicit export-wildcard exception for DAW compatibility). Agents inspect sessions via one-way read-only `session.inspect()`, `Audio Analyzer` reports, and `instrument_catalog()` / `effect_catalog()`.
 2. **Hybrid FL-Inspired Arrangement Model ([ADR 0008](docs/adr/0008-python-first-session-and-hybrid-playlist.md)):** Named `Track`s (each owning an `Instrument` or audio clip lane and emitting 1 `Stem`) combined with reusable single/multi-track `Pattern`s, `Clip`s (Pattern, Audio with trim/fade/declick/warp, Automation), `Playlist`, `Section`s lane, and `Chord Lane` (`follow_chords`).
 3. **Three-Pillar World-Genre Coverage ([ADR 0009](docs/adr/0009-world-music-primitives-and-dawproject-interchange.md)):** Orthogonal `Tuning System` + `Meter Map` + world groove primitives (Pillar A), expressive Faust physical/modal/formant synthesis & upgraded engines (Pillar B), and curated on-demand regional `SFZ Bank`s / `SoundFont`s (Pillar C)—no hardcoded 100-genre templates.
 4. **Universal Modulation, DAG Mixer, Missing Studio DSP & Metering:** Universal `AutomationLane` + `Modulator` targeting any synth/FX/send parameter, cycle-checked `Bus` DAG routing, clean-room LYNX-inspired studio DSP roles, and a built-in `Audio Analyzer` with automated DSP/loudness/click-free regression gates.
@@ -60,7 +60,7 @@ Eliminates raw `list[NoteEvent]` boilerplate and raw NumPy audio-placement canva
 
 ### 1C. Read-Only Session Introspection & Small Presets
 
-- [x] **Expand `session.inspect()` (`core/session.py`):** Return a structured, read-only summary (dict/pretty text) of `Timeline`, `Meter Map`, `Tuning System`, `Track`s, `Playlist` clips/`Section`s/`ChordLane`, `Bus`/`Aux Bus` DAG, active `FXChain` stages, and `SidechainRoute`s—zero round-trip deserializer or patch engine to maintain.
+- [x] **Expand `session.inspect()` (`assembly/session.py`):** Return a structured, read-only summary (dict/pretty text) of `Timeline`, `Meter Map`, `Tuning System`, `Track`s, `Playlist` clips/`Section`s/`ChordLane`, `Bus`/`Aux Bus` DAG, active `FXChain` stages, and `SidechainRoute`s—zero round-trip deserializer or patch engine to maintain.
 - [x] **Extend `core/presets.py`:** Support small, reusable single-component `Preset`s for `SFZInstrument`, `SoundFont`, and `Pattern` in addition to `Synth`/`DrumKit`/`SampleInstrument`/`WavetableSynth`/`FXChain`.
 
 **Acceptance Criteria:**
@@ -86,7 +86,7 @@ Unlocks FL-Studio/studio-console freedom for parameter automation, arbitrary bus
 
 ### 2B. Cycle-Checked `Bus` DAG & Parallel FX
 
-- [x] **Arbitrary `Bus`-to-`Bus` DAG routing (`core/session.py`):** Allow `Bus(output_bus=...)` with topological sort and cycle detection (`ValueError` on cycle).
+- [x] **Arbitrary `Bus`-to-`Bus` DAG routing (`assembly/session.py`):** Allow `Bus(output_bus=...)` with topological sort and cycle detection (`ValueError` on cycle).
 - [x] **Pre-fader, post-fader, and level-0 sidechain-only sends:** Extend `Track.sends` / `Bus.sends` with `SendRoute(target, gain_db, pre_fader=False, sidechain_only=False)`.
 - [x] **Per-slot FX controls & `ParallelFX` container (`fx/chain.py`):**
   - Every `FXChain` stage supports `enabled: bool = True` and `mix: float = 1.0` (wet/dry blend).
@@ -198,8 +198,8 @@ Enables authentic global music composition across Western, Electronic, Folk, and
 
 ### 5B. Pillar C — Curated On-Demand Regional `SFZ Bank`s & Genre Coverage Matrix
 
-- [ ] **Curate permissive (CC0/CC-BY/MIT) regional `SFZ Bank`s in `assets.py`:** Research, pin commit hashes/SHA-256, and register on-demand banks covering East Asian, South Asian, Middle Eastern, Latin/Afro-Cuban percussion, Celtic/Folk, and Choir/Brass gaps (strictly on-demand—never auto-downloaded).
-- [ ] **Expand `genres.py` coverage matrix:** Cover all 13 global families via composable palettes (linking `TuningSystem`, `MeterMap` defaults, `GrooveTemplate`, `SFZ Bank`s, Faust synths, reverb/mastering targets):
+- [x] **Curate permissive (CC0/CC-BY/MIT) regional `SFZ Bank`s in `assets.py`:** Researched, pinned commit hashes/SHA-256, and registered 69 curated on-demand banks covering orchestral, regional, percussion, folk, and choir/brass coverage (strictly on-demand—never auto-downloaded).
+- [ ] **Expand `instruments/genres.py` coverage matrix:** Cover all 13 global families via composable palettes (linking `TuningSystem`, `MeterMap` defaults, `GrooveTemplate`, `SFZ Bank`s, Faust synths, reverb/mastering targets):
   1. Western Classical / Orchestral / Film / Game
   2. Electronic / EDM / House / Techno / DnB / Hardcore / Rave / Synthwave
   3. Hip-Hop / Trap / Boom-Bap / Drill / Modern R&B
@@ -230,7 +230,7 @@ Enables structured interchange with open DAWs (LYNX-SHARE, Bitwig Studio, Studio
   - Preserve `CCEvent`s, `PitchBendEvent`s, `MeterMap` (`time_signature` meta events), and tempo maps on both `import_midi` and `export_midi`:
     - `import_midi` preserves MIDI's stepwise `set_tempo` changes as zero-length step pairs `[(b, prev_bpm), (b, new_bpm)]` in `Timeline.tempo_points` so `Timeline.beats_to_seconds()` holds each tempo flat until the next `set_tempo` event.
     - `export_midi` preserves stepwise jumps and approximates linearly interpolated `Timeline.tempo_points` ramps as discrete MIDI `set_tempo` events sampled at `tempo_step_beats` (default `0.25` beats) plus ramp endpoints.
-- [x] **Implement `.dawproject` XML Import/Export (`core/dawproject.py`):**
+- [x] **Implement `.dawproject` XML Import/Export (`assembly/dawproject.py`):**
   - Export `Session` (Tracks, Buses, Auxes, Timeline/Tempo/Meter, PatternClips/Notes/CCs, AudioClips embedded in zip, Volume/Pan AutomationLanes, basic EQ/Comp/Reverb device metadata) into a valid `.dawproject` archive (`project.xml` + `metadata.xml` + `audio/`).
   - Import `.dawproject` archives into a `vibewhl.Session` (mapping tracks, notes, audio clips, tempo/meter, and mixer gain/pan/automation).
 - [x] **CLI integration:** `vibewhl export-dawproject` / `vibewhl import-dawproject` (or via Python API `Session.export_dawproject(path)` / `Session.from_dawproject(path)`).
@@ -249,7 +249,7 @@ Informed by our audit of `research/LYNX-SHARE/`, the following are **explicitly 
 
 - **No AGPL-3.0 Code Copying:** `LYNX-SHARE` is AGPL-3.0; all `vibewhl` DSP, data models, and schemas are clean-room Python/NumPy/SciPy/Faust implementations.
 - **No GUI / Desktop App / Windowing:** Zero JUCE, Direct2D, X11, `Xvfb`, or interactive editors.
-- **No Real-Time Audio Engine / Hardware I/O:** Zero ASIO, CoreAudio, PipeWire, JACK, live audio recording/comping, or Ableton Link.
+- **No Real-Time Audio Engine / Hardware I/O:** Zero ASIO, CoreAudio, PipeWire, JACK, live audio recording, or Ableton Link (offline non-destructive multi-take comping is shipped in `src/vibewhl/core/comping.py`).
 - **No Third-Party Binary Plugin Hosting:** Zero VST2/VST3, AU, CLAP, ARA2, or out-of-process plugin sandboxing, and no third-party VST parameter-substitution tables (`PluginSubstitutes`).
 - **No Proprietary Binary Format Reverse-Engineering:** Zero `.flp`, `.als`, `.nki`, `.gig`, `.dwp` binary parsers or bit-exact FL Studio DLL clones (use standard MIDI + open `.dawproject` XML + `.sf2`/`.sfz` + `.scl` instead).
-- **No Full-Session JSON Schema or Loopback TCP RPC Daemon:** Python scripts are the single source of truth for projects (avoiding double-schema/deserializer/patch maintenance); external DAW interchange uses open `.dawproject` XML + Full MIDI (Phase 6), and agents inspect state via read-only `session.inspect()` and `AudioAnalyzer` reports.
+- **No Full-Session JSON Schema or Loopback TCP RPC Daemon:** Python scripts are the single source of truth for `Session`s (avoiding double-schema/deserializer/patch maintenance; `$project` in `src/vibewhl/core/_wildcards.py` is retained solely as an explicit export-wildcard token); external DAW interchange uses open `.dawproject` XML + Full MIDI (Phase 6), and agents inspect state via read-only `session.inspect()` and `AudioAnalyzer` reports.

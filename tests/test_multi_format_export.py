@@ -327,10 +327,7 @@ def test_export_result_reports_dropped_tags_and_warnings_when_container_rejects_
 ) -> None:
     import vibewhl.core.export as export_mod
 
-    # Simulate container metadata rejection without ID3 chunk rescue
-    monkeypatch.setattr(
-        export_mod, "_append_aiff_id3_chunk", lambda _path, _tags: set()
-    )
+    # Simulate container metadata rejection
     monkeypatch.setattr(
         export_mod,
         "_write_container_tags",

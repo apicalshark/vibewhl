@@ -1164,30 +1164,16 @@ class SFZInstrument(ExpressiveInstrumentMixin):
     ) -> SFZInstrument:
         """Reconstruct an ``SFZInstrument`` from a ``Preset`` preserving all parameters."""
         from vibewhl.assets import get_starter_sfz, list_starter_sfz
-        from vibewhl.core.presets import _validate_preset_paths, _validate_preset_source
-
-        _validate_preset_paths(
-            preset,
-            allow_external_paths=allow_external_paths,
-            allowed_root=allowed_root,
+        from vibewhl.instruments._preset_helpers import (
+            resolve_file_backed_preset_source,
         )
-        path = preset.instrument
-        source_field = "instrument"
-        if not path:
-            for key in ("path", "sfz_path", "source"):
-                if preset.params.get(key):
-                    path = str(preset.params[key])
-                    source_field = f"params.{key}"
-                    break
-        if not path:
-            raise ValueError(
+
+        validated_path, is_bundled = resolve_file_backed_preset_source(
+            preset,
+            fallback_keys=("path", "sfz_path", "source"),
+            missing_message=(
                 f"SFZ preset '{preset.name}' requires `instrument` (path to .sfz) or params['sfz_path']."
-            )
-        validated_path, is_bundled = _validate_preset_source(
-            path,
-            kind=preset.kind,
-            preset_name=preset.name,
-            field_name=source_field,
+            ),
             allow_external_paths=allow_external_paths,
             allowed_root=allowed_root,
         )

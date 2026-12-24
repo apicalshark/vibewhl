@@ -19,9 +19,9 @@ from vibewhl import (
     SFZInstrument,
     Timeline,
 )
+from vibewhl.assembly.catalog import instrument_catalog
 from vibewhl.core.automation import AutomationPoint
 from vibewhl.core.buffer import SAMPLE_RATE, AudioBuffer
-from vibewhl.core.catalog import instrument_catalog
 from vibewhl.instruments.drum_kit import render_kicker
 from vibewhl.instruments.granular import GranularSynth
 from vibewhl.instruments.sampler import BeatSlicer, MultiZoneSampler, SampleZone

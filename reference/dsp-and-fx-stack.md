@@ -9,12 +9,12 @@
 
 | Package | Latest PyPI | `requires_python` | Linux `x86_64` Wheel (Py 3.11 / 3.12) | Recommended `pyproject.toml` Constraint | License |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `dawdreamer` | `0.9.0` (2026-08-12) | `>=3.11` | `cp311`/`cp312` `manylinux_2_34_x86_64` | `dawdreamer>=0.9.0,<1.0` *(see glibc note)* | GPLv3 |
-| `pedalboard` | `0.9.26` (2026-10-07) | `>=3.10` | `cp311`/`cp312` `manylinux_2_27_x86_64` / `2_28` | `pedalboard>=0.9.26,<1.0` | GPLv3 |
-| `pyloudnorm` | `0.2.0` (2026-01-04) | `>=3.9` | `py3-none-any` | `pyloudnorm>=0.2.0,<1.0` | MIT |
-| `soxr` | `1.2.0` (2026-11-29) | `>=3.9` | `cp311` / `cp312-abi3` `manylinux_2_27_x86_64` | `soxr>=1.2.0,<2.0` | LGPLv2.1+ |
-| `soundfile` | `0.14.0` (2026-06-06) | `>=3.10` | `py2.py3-none-manylinux_2_28_x86_64` | `soundfile>=0.14.0,<1.0` | BSD-3-Clause |
-| `librosa` | `1.1.0` (2026-12-14) | **`>=3.13`** | `py3-none-any` | **See blocker below** | ISC |
+| `dawdreamer` | `0.9.0` (2026-08-12) | `>=3.11` | `cp311`/`cp312` `manylinux_2_34_x86_64` | `dawdreamer>=0.9.0` *(see glibc note)* | GPLv3 |
+| `pedalboard` | `0.9.26` (2026-10-07) | `>=3.10` | `cp311`/`cp312` `manylinux_2_27_x86_64` / `2_28` | `pedalboard>=0.9.20` | GPLv3 |
+| `pyloudnorm` | `0.2.0` (2026-01-04) | `>=3.9` | `py3-none-any` | `pyloudnorm>=0.2.0` | MIT |
+| `soxr` | `1.2.0` (2026-11-29) | `>=3.9` | `cp311` / `cp312-abi3` `manylinux_2_27_x86_64` | `soxr>=1.0.0` | LGPLv2.1+ |
+| `soundfile` | `0.14.0` (2026-06-06) | `>=3.10` | `py2.py3-none-manylinux_2_28_x86_64` | `soundfile>=0.12.1` | BSD-3-Clause |
+| `librosa` | `1.1.0` (2026-12-14) | **`>=3.13`** | `py3-none-any` | `librosa>=0.11.0,<1.0` *(see blocker below)* | ISC |
 
 ### Critical Compatibility Blockers & Pinning Rules
 

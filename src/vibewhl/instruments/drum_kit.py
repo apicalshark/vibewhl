@@ -1385,14 +1385,15 @@ class DrumKit(ExpressiveInstrumentMixin):
         allowed_root: str | Path | None = None,
     ) -> DrumKit:
         """Reconstruct a ``DrumKit`` from a ``Preset`` preserving pad configs, velocity layers, and choke groups."""
-        from vibewhl.core.presets import (
-            FXStageSpec,
-            Preset,
+        from vibewhl.core._hooks import get_build_instrument_from_preset_handler
+        from vibewhl.core.presets import FXStageSpec, Preset
+        from vibewhl.fx.presets import build_fx_chain_from_preset
+        from vibewhl.instruments._preset_validation import (
             _validate_preset_paths,
             _validate_preset_source,
-            build_instrument_from_preset,
         )
-        from vibewhl.fx.presets import build_fx_chain_from_preset
+
+        build_instrument_from_preset = get_build_instrument_from_preset_handler()
 
         _validate_preset_paths(
             preset,

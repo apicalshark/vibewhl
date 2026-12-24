@@ -20,7 +20,7 @@ from vibewhl import (
     Session,
     Timeline,
 )
-from vibewhl.core.catalog import effect_catalog
+from vibewhl.assembly.catalog import effect_catalog
 from vibewhl.core.modulation import (
     LFO,
     ADSRModulator,

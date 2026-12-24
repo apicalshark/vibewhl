@@ -778,7 +778,6 @@ app = typer.Typer(
 )
 
 _CATALOG_EFFECT_KINDS = CATALOG_EFFECT_KINDS
-_CATALOG_VALID_KINDS = get_catalog_registry().valid_kinds()
 
 _COMPACT_JSON: bool = False
 
@@ -2676,18 +2675,6 @@ def fetch_assets(
 
 
 _VALID_BANK_KINDS: tuple[str, ...] = ("starter-sfz", "sf2", "sfz", "ir")
-_SOUND_FAMILY_CATEGORIES: tuple[str, ...] = (
-    "synths",
-    "subtractive",
-    "fm",
-    "organ",
-    "wavetables",
-    "physical",
-    "spectral",
-    "kits",
-    "sfx",
-    "foley",
-)
 
 
 def _format_fidelity(info: dict[str, object]) -> str:
@@ -3783,7 +3770,7 @@ def import_dawproject_cmd(
         Path | None,
         typer.Option(
             "--scaffold",
-            help="Optional directory to scaffold a runnable offline song.py project referencing the archive.",
+            help="Optional directory to scaffold a runnable offline Session script referencing the archive.",
         ),
     ] = None,
     force: Annotated[
@@ -3864,7 +3851,7 @@ def collect_cmd(
         typer.Option(
             "--out",
             "-o",
-            help="Output directory for the portable project bundle.",
+            help="Output directory for the portable Session bundle.",
         ),
     ],
     asset_types: Annotated[

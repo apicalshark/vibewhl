@@ -9,14 +9,13 @@ upstream code does not declare them -- never invented.
 from __future__ import annotations
 
 import inspect
-import re
-from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any, ClassVar, get_args
 
 from vibewhl.core.catalog import (
     _param_meta,
     param_meta,
+    parse_faust_hsliders,  # noqa: F401
 )
 
 CATALOG_EFFECT_KINDS: tuple[str, ...] = (
@@ -27,40 +26,6 @@ CATALOG_EFFECT_KINDS: tuple[str, ...] = (
     "track_chain_preset",
     "mastering_preset",
 )
-
-_LITERAL_RE = re.compile(r"Literal\[(.+)\]")
-_FAUST_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
-_FAUST_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
-_FAUST_META_RE = re.compile(r"\[[^\]]*\]")
-_FAUST_NUM = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
-_FAUST_HSLIDER_RE = re.compile(
-    rf"\bhslider\(\s*\"([^\"]+)\"\s*,\s*({_FAUST_NUM})\s*,\s*({_FAUST_NUM})\s*,\s*({_FAUST_NUM})\s*,\s*({_FAUST_NUM})\s*\)"
-)
-_POLY_VOICE_PARAMS = frozenset({"freq", "gain", "gate"})
-
-
-def parse_faust_hsliders(
-    dsp_code: str,
-    *,
-    exclude: Collection[str] = (),
-) -> dict[str, dict[str, float]]:
-    """Statically parse Faust ``hslider`` declarations without compiling via DawDreamer."""
-    cleaned = _FAUST_BLOCK_COMMENT_RE.sub("", dsp_code)
-    cleaned = _FAUST_LINE_COMMENT_RE.sub("", cleaned)
-    excluded = set(exclude)
-    out: dict[str, dict[str, float]] = {}
-    for m in _FAUST_HSLIDER_RE.finditer(cleaned):
-        raw_label = m.group(1)
-        short_name = _FAUST_META_RE.sub("", raw_label).strip().rsplit("/", 1)[-1]
-        if not short_name or short_name in excluded:
-            continue
-        out[short_name] = {
-            "default": float(m.group(2)),
-            "min": float(m.group(3)),
-            "max": float(m.group(4)),
-            "step": float(m.group(5)),
-        }
-    return out
 
 
 def _matches(entry: dict[str, Any], query: str) -> bool:

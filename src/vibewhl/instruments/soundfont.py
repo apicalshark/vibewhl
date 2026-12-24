@@ -270,30 +270,16 @@ class SoundFont(ExpressiveInstrumentMixin):
     ) -> SoundFont:
         """Reconstruct a ``SoundFont`` from a ``Preset`` preserving programs, banks, gain, and backend."""
         from vibewhl.assets import SOUNDFONT_REGISTRY
-        from vibewhl.core.presets import _validate_preset_paths, _validate_preset_source
-
-        _validate_preset_paths(
-            preset,
-            allow_external_paths=allow_external_paths,
-            allowed_root=allowed_root,
+        from vibewhl.instruments._preset_helpers import (
+            resolve_file_backed_preset_source,
         )
-        path = preset.instrument
-        source_field = "instrument"
-        if not path:
-            for key in ("path", "sf2_path", "source"):
-                if preset.params.get(key):
-                    path = str(preset.params[key])
-                    source_field = f"params.{key}"
-                    break
-        if not path:
-            raise ValueError(
+
+        validated_path, is_bundled = resolve_file_backed_preset_source(
+            preset,
+            fallback_keys=("path", "sf2_path", "source"),
+            missing_message=(
                 f"SoundFont preset '{preset.name}' requires `instrument` (path to .sf2) or params['path']."
-            )
-        validated_path, is_bundled = _validate_preset_source(
-            path,
-            kind=preset.kind,
-            preset_name=preset.name,
-            field_name=source_field,
+            ),
             allow_external_paths=allow_external_paths,
             allowed_root=allowed_root,
         )

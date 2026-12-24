@@ -1065,7 +1065,10 @@ class WavetableSynth(ExpressiveInstrumentMixin):
         allowed_root: str | Path | None = None,
     ) -> WavetableSynth:
         """Reconstruct a ``WavetableSynth`` from a ``Preset`` preserving all engine settings."""
-        from vibewhl.core.presets import _validate_preset_paths, _validate_preset_source
+        from vibewhl.instruments._preset_validation import (
+            _validate_preset_paths,
+            _validate_preset_source,
+        )
 
         _validate_preset_paths(
             preset,

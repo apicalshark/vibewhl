@@ -209,7 +209,7 @@ Constant-memory chunked file reading and writing (`AudioStreamReader`, `AudioStr
 _Avoid_: Whole-file slurp, raw pipe hack
 
 **Track Freeze**:
-Content-addressed deterministic caching of a **Track**'s rendered source or post-FX **Audio Buffer** (`FreezeMode`, `TrackFreezeState` in `vibewhl.core.freeze` and `vibewhl.assembly._session_freeze`) using SHA-256 input fingerprinting without heap addresses or filesystem timestamp drift.
+Content-addressed deterministic caching of a **Track**'s rendered source or post-FX **Audio Buffer** (`FreezeMode`, `TrackFreezeState`, `freeze_track`, `bounce_in_place` in `vibewhl.core.freeze` and `vibewhl.assembly._session_freeze`) using SHA-256 input fingerprinting without heap addresses or filesystem timestamp drift.
 _Avoid_: Temp stem cache, mtime snapshot
 
 **Elastic Warp**:
@@ -227,3 +227,112 @@ _Avoid_: Pitch scraper, duplicate transcriber
 **Audio Restoration FX**:
 Deterministic spectral and time-domain signal cleanup processors (`de_hum`, `de_click`, `de_plosive`, `spectral_denoise`, `de_reverb` in `vibewhl.fx.restoration`) exposed as composable **FX Chain** stages.
 _Avoid_: Repair hack, black-box denoiser
+
+### Racks, Spatial/Spectral FX, Advanced Synthesis & Mixing Workflows
+
+**Audio Effect Rack**:
+A parallel or selector-switched container (`AudioEffectRack`, `EffectChain`, `MacroBinding` in `vibewhl.fx.effect_rack`) grouping multiple **FX Chains** under 8 assignable macro controls with JSON **Preset** round-tripping.
+_Avoid_: Parallel insert wrapper, multi-FX strip
+
+**Instrument Rack**:
+A multi-voice container (`InstrumentRack`, `RackLayer`, `MacroBinding` in `vibewhl.instruments.rack`) combining multiple playable **Instruments** across key, velocity, and selector zones with crossfades, per-zone **MIDI FX Chains**, and 8 shared macros.
+_Avoid_: Multisynth wrapper, instrument stack
+
+**Linear-Phase & Match EQ**:
+Zero-phase-shift FIR equalization (`linear_phase_eq`) and reference spectral matching (`match_eq`, `extract_match_eq_profile` in `vibewhl.fx.linear_eq`) preserving transient alignment during mastering and tonal transfer.
+_Avoid_: FFT EQ hack, blind spectrum clone
+
+**Spatial Audio FX**:
+Deterministic stereo-field and binaural positioning stages (`binaural_pan`, `binaural_orbit`, `spatial_room` in `vibewhl.fx.spatial`) synthesizing interaural timing, level, and room cues on **Audio Buffers**.
+_Avoid_: 3D panner hack, surround wrapper
+
+**Spectral FX**:
+Short-time Fourier transform frequency-domain stages (`spectral_freeze`, `spectral_blur`, `spectral_gate`, `spectral_resonator`, `ring_modulator` in `vibewhl.fx.spectral`) operating on stereo **Audio Buffers**.
+_Avoid_: FFT smear hack, bin mangler
+
+**Studio Reverb Suite**:
+Algorithmic stereo reverberation modes (`studio_reverb`, `spring_reverb`, `gated_reverb`, `STUDIO_REVERB_MODES` in `vibewhl.fx.studio_reverb`) complementing **Convolution Reverb** for plate, hall, chamber, spring, and gated spaces.
+_Avoid_: Echo box, generic reverb wrapper
+
+**Creative & Media FX**:
+Character, analog-media, and time-modulated **FX Chain** stages (`tape_machine`, `vinyl_emulator`, `granular_delay`, `reverse_delay`, `bbd_delay`, `stompbox_drive`, `wah_wah`, `auto_wah`, `octaver`, `step_filter` in `vibewhl.fx.creative_media`).
+_Avoid_: Lo-fi filter hack, stompbox emulation wrapper
+
+**Physical Synth**:
+A parameterized exciter-plus-resonator Faust physical-modeling **Instrument** (`PhysicalSynth`, `PHYSICAL_PRESETS` in `vibewhl.instruments.physical_synth`) synthesizing plucked, bowed, struck, and blown acoustic timbres deterministically.
+_Avoid_: Waveguide script, acoustic mock
+
+**Spectral Synth**:
+A polyphonic additive and **SMS Synthesis & Mix Reverse-Engineering** resynthesis **Instrument** (`SpectralSynth`, `SPECTRAL_PRESETS` in `vibewhl.instruments.spectral_synth`) supporting harmonic morphing and path-gated **Preset** loading.
+_Avoid_: Additive script, harmonic cloud mock
+
+**Per-Note Expression**:
+Per-note breakpoint modulation curves (`NoteExpression` on **Note Events** in `vibewhl.theory.events`) carrying pitch, timbre, pressure, gain, and pan trajectories across polyphonic **Instruments** and **DAWproject** interchange.
+_Avoid_: MPE blob, note CC hack
+
+**Comping**:
+Offline, non-destructive multi-take selection and editing (`TakeLane`, `CompRegion`, `strip_silence`, `split_on_transients` in `vibewhl.core.comping`) with equal-power boundary crossfades.
+_Avoid_: Manual slice paste, destructive take trim
+
+**Pan Mode**:
+Stereo positioning law (`PanMode`: `balance`, `stereo_combined`, `dual_pan` on **Tracks** and **Buses**) controlling constant-power balance versus independent left/right stereo placement.
+_Avoid_: Stereo hack, pan array
+
+**VCA Group**:
+A linked fader-scaling group (`VCAGroup` in `vibewhl.assembly.session`) that scales the gain of assigned **Tracks** and **Buses** proportionally without altering their audio routing topology.
+_Avoid_: Virtual fader hack, linked bus
+
+**Control Room**:
+Non-destructive auditioning configuration (`ControlRoomConfig`, `ReferenceABResult` in `vibewhl.assembly._session_monitor`) providing dim, mono fold-down, polarity invert, monitor **FX Chain**, and loudness-matched A/B reference comparison.
+_Avoid_: Preview hack, monitor bus strip
+
+**Multi-Out Routing**:
+Per-pad or per-voice routing (`vibewhl.assembly._session_multiout`) sending individual **Drum Kit** pads or **Instrument Rack** voices to dedicated **Buses** and **Aux Buses** for independent mixing.
+_Avoid_: Split-bus hack, pad stem dump
+
+**Mix Variant**:
+A named parameter snapshot (`MixVariant` in `vibewhl.assembly._session_variants` and `vibewhl.assembly._render_plan`) allowing a single **Session** to render and compare alternate mix balances deterministically.
+_Avoid_: Alternate render script, mix copy
+
+**Stem Separation & Drum Replacement**:
+Deterministic offline source separation (`separate_stems`, `register_stem_backend` in `vibewhl.core.stems`) paired with transient-driven drum replacement and augmentation (`analyze_drum_transients`, `replace_drums`, `replace_session_drums`, `separate_session_stems` in `vibewhl.assembly.drum_replace`).
+_Avoid_: Stem splitter hack, drum trigger script
+
+### Delivery, Bundling, Safety & Diagnostics
+
+**Asset Bundle**:
+A portable directory and `vibewhl.assets.json` SHA-256 manifest (`collect_session_assets`, `relink_session_assets`, `discover_session_assets` in `vibewhl.assembly.asset_bundle`) enabling offline **Session** archival and deterministic relinking.
+_Avoid_: Media archive dump, path rewrite script
+
+**Render Queue**:
+Declarative YAML/JSON batch orchestration (`RenderQueue`, `RenderJob`, `RenderQueueSummary` in `vibewhl.assembly.render_queue`) executing multiple **Session** renders with per-job error isolation and progress reporting.
+_Avoid_: Batch shell loop, render runner hack
+
+**Render Plan**:
+A read-only preflight inspection structure (`RenderPlan` in `vibewhl.assembly._render_plan`) enumerating output paths, **Mix Variants**, **Track Freeze** states, and delivery settings prior to audio rendering.
+_Avoid_: Dry-run dict, render preview blob
+
+**Delivery Preset**:
+Named platform loudness and true-peak mastering profiles (`vibewhl.core._loudness`, `--delivery-preset`) targeting Spotify, Apple Music, YouTube, Club, and EBU R128 compliance.
+_Avoid_: Loudness magic numbers, platform limiter hack
+
+**Export Wildcards**:
+Sanitized filename template tokens (`vibewhl.core._wildcards`) expanding `$track`, `$bus`, `$region`, `$variant`, and the explicit DAW-compatibility token `$project` into safe output paths.
+_Avoid_: Unsanitized path format, string interpolation hack
+
+**Typed Error Hierarchy**:
+The structured domain exception tree (`VibewhlError` in `vibewhl.theory._errors` and `ParameterValidationError`, `TypeValidationError`, `LookupValidationError`, `SessionValidationError`, `AssetNotFoundError`, `DSPExecutionError`, `MissingDependencyError`, `MacroRouteDisabledError` in `vibewhl.core.errors`).
+_Avoid_: Generic exception strings, untyped errors
+
+**WAV RIFF Chunks**:
+Pure-Python Broadcast Wave and sampler metadata chunk I/O (`bext`, `cue `, `LIST adtl`, `smpl` in `vibewhl.core._wav_chunks`) paired with pure-Python `mutagen` container tagging (`vibewhl.core._tagging`).
+_Avoid_: Raw byte tagging, binary header patch
+
+**Archive Security**:
+Shared ZIP and XML hardening primitives (`vibewhl.core._archive_security`) enforcing path-traversal containment, symlink rejection, decompression byte caps, and XML entity-expansion guards across **DAWproject** and **Score Interchange**.
+_Avoid_: Raw zipfile extract, unchecked XML parse
+
+**Hook Registry**:
+Typed dependency-inversion callbacks (`vibewhl.core._hooks`, `register_hook_bootstrapper`) allowing `vibewhl.core` modules to invoke sibling or upstream subpackage implementations lazily without upward runtime imports or import cycles.
+_Avoid_: Circular import hack, global monkeypatch
+

@@ -711,11 +711,6 @@ class _SessionFreezeMixin(_SessionMixinHost):
                 raise LookupValidationError(f"Unknown track '{n}'")
         return [self.unfreeze_track(n) for n in target_names]
 
-    @classmethod
-    def _fingerprint_value(cls, value: Any, *, _depth: int = 0) -> Any:
-        """Delegate to the single canonical deterministic serializer in ``vibewhl.core.freeze``."""
-        return _serialize_value(value, _depth=_depth)
-
     def _compute_track_freeze_hash(self, track: Track, *, include_fx: bool) -> str:
         """Compute a deterministic SHA-256 content hash for ``track`` via ``track_freeze_fingerprint``."""
         mode: FreezeMode = "pre_fader" if include_fx else "source_only"

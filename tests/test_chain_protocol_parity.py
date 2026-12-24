@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 from typing import Any
 
 import pytest
@@ -22,10 +21,6 @@ REQUIRED_SHARED_METHODS: tuple[str, ...] = (
     "remove_stage",
     "replace_stage",
     "move_stage",
-    "reorder_stage",
-    "reorder",
-    "bypass_stage",
-    "bypass",
     "clear_stages",
     "set_enabled",
     "set_stage_param",
@@ -107,37 +102,30 @@ def test_shared_stage_crud_aliases_iteration_and_inspect(
         assert "method_name" in entry
         assert isinstance(entry["params"], dict)
 
-    # bypass_stage and backward-compatible bypass() alias
-    deprec_ctx = (
-        pytest.warns(DeprecationWarning)
-        if stage_cls is FXStage
-        else contextlib.nullcontext()
-    )
-    with deprec_ctx:
+    # bypass_stage and backward-compatible bypass() alias both warn on both chains
+    with pytest.warns(DeprecationWarning, match="set_enabled"):
         assert chain.bypass_stage(0, True) is chain
     assert chain.get_stage(0).enabled is False
-    assert chain.bypass(0, False) is chain
+    with pytest.warns(DeprecationWarning, match="set_enabled"):
+        assert chain.bypass(0, False) is chain
     assert chain.get_stage(0).enabled is True
-    assert chain.bypass(1) is chain
+    with pytest.warns(DeprecationWarning, match="set_enabled"):
+        assert chain.bypass(1) is chain
     assert chain.get_stage(1).enabled is False
     assert chain.set_enabled(1, True) is chain
     assert chain.get_stage(1).enabled is True
 
     # reorder_stage, reorder, and move_stage
     names_before = [st.name for st in chain]
-    reorder_ctx = (
-        pytest.warns(DeprecationWarning)
-        if stage_cls is FXStage
-        else contextlib.nullcontext()
-    )
-    with reorder_ctx:
+    with pytest.warns(DeprecationWarning, match="move_stage"):
         assert chain.reorder_stage(0, 2) is chain
     assert [st.name for st in chain] == [
         names_before[1],
         names_before[2],
         names_before[0],
     ]
-    assert chain.reorder(2, 0) is chain
+    with pytest.warns(DeprecationWarning, match="move_stage"):
+        assert chain.reorder(2, 0) is chain
     assert [st.name for st in chain] == names_before
     assert chain.move_stage(1, 0) is chain
     assert [st.name for st in chain] == [

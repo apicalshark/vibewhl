@@ -56,42 +56,6 @@ _STEP_TO_SEMITONE: dict[str, int] = {
     "B": 11,
 }
 
-# Fifths (-7..+7) -> tonic name for major and minor modes.
-_FIFTHS_TO_MAJOR: dict[int, str] = {
-    -7: "Cb",
-    -6: "Gb",
-    -5: "Db",
-    -4: "Ab",
-    -3: "Eb",
-    -2: "Bb",
-    -1: "F",
-    0: "C",
-    1: "G",
-    2: "D",
-    3: "A",
-    4: "E",
-    5: "B",
-    6: "F#",
-    7: "C#",
-}
-_FIFTHS_TO_MINOR: dict[int, str] = {
-    -7: "Ab",
-    -6: "Eb",
-    -5: "Bb",
-    -4: "F",
-    -3: "C",
-    -2: "G",
-    -1: "D",
-    0: "A",
-    1: "E",
-    2: "B",
-    3: "F#",
-    4: "C#",
-    5: "G#",
-    6: "D#",
-    7: "A#",
-}
-
 _PC_TO_MAJOR_FIFTHS: dict[int, int] = {
     0: 0,
     1: -5,
@@ -749,7 +713,7 @@ def _measure_boundaries(score: ScoreData) -> list[tuple[int, float, float, int, 
 
 
 # ---------------------------------------------------------------------------
-# Security helpers for .mxl ZIP & XML parsing (mirrors core/dawproject.py)
+# Security helpers for .mxl ZIP & XML parsing (delegates to core/_archive_security.py)
 # ---------------------------------------------------------------------------
 
 

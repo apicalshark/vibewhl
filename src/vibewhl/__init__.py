@@ -54,7 +54,7 @@ def _bootstrap_hooks(domain: str) -> None:
     """Lazily import the owning subpackage to populate ``vibewhl.core._hooks`` on demand."""
     if domain in _BOOTSTRAPPED_DOMAINS:
         return
-    if domain not in {"core", "fx", "instruments"}:
+    if domain not in {"core", "fx", "instruments", "assembly"}:
         return
     _BOOTSTRAPPED_DOMAINS.add(domain)
     try:
@@ -63,7 +63,9 @@ def _bootstrap_hooks(domain: str) -> None:
         elif domain == "fx":
             import vibewhl.fx
         elif domain == "instruments":
-            import vibewhl.instruments  # noqa: F401
+            import vibewhl.instruments
+        elif domain == "assembly":
+            import vibewhl.assembly  # noqa: F401
     except Exception:
         _BOOTSTRAPPED_DOMAINS.discard(domain)
         raise

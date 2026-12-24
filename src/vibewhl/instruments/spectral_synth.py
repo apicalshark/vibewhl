@@ -1297,7 +1297,10 @@ class SpectralSynth(ExpressiveInstrumentMixin):
         allow_external_paths: bool = False,
         allowed_root: str | Path | None = None,
     ) -> SpectralSynth:
-        from vibewhl.core.presets import _validate_preset_paths, _validate_preset_source
+        from vibewhl.instruments._preset_validation import (
+            _validate_preset_paths,
+            _validate_preset_source,
+        )
 
         if preset.kind not in ("spectral_synth", "spectral"):
             raise ParameterValidationError(

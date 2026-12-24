@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from vibewhl import SAMPLE_RATE, AudioBuffer, FXChain
-from vibewhl.core.catalog import effect_catalog
+from vibewhl.assembly.catalog import effect_catalog
 from vibewhl.fx.modular import (
     FrequencySplitFX,
     MidSideFX,

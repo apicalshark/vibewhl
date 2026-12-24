@@ -924,44 +924,20 @@ class SampleInstrument(ExpressiveInstrumentMixin):
         allowed_root: str | Path | None = None,
     ) -> SampleInstrument:
         """Reconstruct a ``SampleInstrument`` from a ``Preset`` preserving all settings."""
-        from vibewhl.core.presets import _validate_preset_paths, _validate_preset_source
+        from vibewhl.instruments._preset_helpers import (
+            build_sample_backed_instrument_from_preset,
+        )
 
-        _validate_preset_paths(
+        return build_sample_backed_instrument_from_preset(
+            cls,
             preset,
-            allow_external_paths=allow_external_paths,
-            allowed_root=allowed_root,
-        )
-        source = preset.instrument
-        source_field = "instrument"
-        if not source:
-            for key in ("path", "sfz_path", "sf2_path", "source"):
-                if preset.params.get(key):
-                    source = str(preset.params[key])
-                    source_field = f"params.{key}"
-                    break
-        if not source:
-            raise ValueError(
+            resolve_audio_source=_resolve_audio_source,
+            missing_message=(
                 f"Sampler preset '{preset.name}' requires `instrument` sample ID/path."
-            )
-        validated_source, is_bundled = _validate_preset_source(
-            source,
-            kind=preset.kind,
-            preset_name=preset.name,
-            field_name=source_field,
+            ),
             allow_external_paths=allow_external_paths,
             allowed_root=allowed_root,
         )
-        sampler_params = {
-            k: v
-            for k, v in preset.params.items()
-            if k not in ("path", "sfz_path", "sf2_path", "source")
-        }
-        if is_bundled:
-            buf = _resolve_audio_source(validated_source, allow_filesystem=False)
-            inst = cls(buf, **sampler_params)
-            inst.source = validated_source
-            return inst
-        return cls(validated_source, **sampler_params)
 
     def _pitch_sample(
         self,
@@ -1600,7 +1576,10 @@ class MultiZoneSampler(ExpressiveInstrumentMixin):
             raise ValueError(
                 f"MultiZoneSampler.from_preset() requires kind='multi_zone_sampler', got '{preset.kind}'."
             )
-        from vibewhl.core.presets import _validate_preset_paths, _validate_preset_source
+        from vibewhl.instruments._preset_validation import (
+            _validate_preset_paths,
+            _validate_preset_source,
+        )
 
         _validate_preset_paths(
             preset,
@@ -2314,53 +2293,32 @@ class BeatSlicer(ExpressiveInstrumentMixin):
         allowed_root: str | Path | None = None,
     ) -> BeatSlicer:
         """Reconstruct a ``BeatSlicer`` from a ``Preset`` preserving all settings."""
-        from vibewhl.core.presets import _validate_preset_paths, _validate_preset_source
+        from vibewhl.instruments._preset_helpers import (
+            build_sample_backed_instrument_from_preset,
+        )
 
-        _validate_preset_paths(
+        def _normalize_slicer_params(slicer_params: dict[str, Any]) -> None:
+            if isinstance(slicer_params.get("choke_groups"), Mapping):
+                slicer_params["choke_groups"] = {
+                    int(k): [int(t) for t in v]
+                    for k, v in slicer_params["choke_groups"].items()
+                }
+            if isinstance(slicer_params.get("slice_configs"), Mapping):
+                slicer_params["slice_configs"] = {
+                    int(k): v for k, v in slicer_params["slice_configs"].items()
+                }
+
+        return build_sample_backed_instrument_from_preset(
+            cls,
             preset,
-            allow_external_paths=allow_external_paths,
-            allowed_root=allowed_root,
-        )
-        source = preset.instrument
-        source_field = "instrument"
-        if not source:
-            for key in ("path", "sfz_path", "sf2_path", "source"):
-                if preset.params.get(key):
-                    source = str(preset.params[key])
-                    source_field = f"params.{key}"
-                    break
-        if not source:
-            raise ValueError(
+            resolve_audio_source=_resolve_audio_source,
+            missing_message=(
                 f"BeatSlicer preset '{preset.name}' requires `instrument` sample ID/path."
-            )
-        validated_source, is_bundled = _validate_preset_source(
-            source,
-            kind=preset.kind,
-            preset_name=preset.name,
-            field_name=source_field,
+            ),
+            normalize_params=_normalize_slicer_params,
             allow_external_paths=allow_external_paths,
             allowed_root=allowed_root,
         )
-        slicer_params = {
-            k: v
-            for k, v in preset.params.items()
-            if k not in ("path", "sfz_path", "sf2_path", "source")
-        }
-        if isinstance(slicer_params.get("choke_groups"), Mapping):
-            slicer_params["choke_groups"] = {
-                int(k): [int(t) for t in v]
-                for k, v in slicer_params["choke_groups"].items()
-            }
-        if isinstance(slicer_params.get("slice_configs"), Mapping):
-            slicer_params["slice_configs"] = {
-                int(k): v for k, v in slicer_params["slice_configs"].items()
-            }
-        if is_bundled:
-            buf = _resolve_audio_source(validated_source, allow_filesystem=False)
-            inst = cls(buf, **slicer_params)
-            inst.source = validated_source
-            return inst
-        return cls(validated_source, **slicer_params)
 
     def set_choke_group(
         self, trigger_note: int, target_notes: Sequence[int]

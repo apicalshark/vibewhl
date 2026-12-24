@@ -344,7 +344,7 @@ def _design_vocoder_filters(edges: np.ndarray) -> tuple[np.ndarray, list[np.ndar
     return sos_bp, sos_lps
 
 
-def _vocoder_mod_chunk_kernel(
+def _vocoder_lr4_chunk_kernel(
     x_full: np.ndarray,
     in0: int,
     chunk_len: int,
@@ -360,17 +360,24 @@ def _vocoder_mod_chunk_kernel(
     flush_thresh: float,
     blk_offset: int,
     hop: int,
-    out_rect_blocks: np.ndarray,
+    is_modulator: bool,
+    blocks_buf: np.ndarray,
+    wet_out: np.ndarray,
+    c0: int,
 ) -> None:
-    """Zero-phase overlapping-chunk LR4 analysis + block-rate envelope accumulation (dual-channel ILP)."""
+    """Zero-phase overlapping-chunk LR4 split for modulator analysis or carrier synthesis."""
     n_bp = sos_bp.shape[0]
     n_lps = sos_lps.shape[0]
     n_bands = n_lps + 1
+    n_total_blocks = blocks_buf.shape[2]
 
     rem_l = np.empty(chunk_len, dtype=np.float32)
     rem_r = np.empty(chunk_len, dtype=np.float32)
     lp_l = np.empty(chunk_len, dtype=np.float32)
     lp_r = np.empty(chunk_len, dtype=np.float32)
+    wet_alloc = 1 if is_modulator else valid_len
+    wet_l = np.zeros(wet_alloc, dtype=np.float32)
+    wet_r = np.zeros(wet_alloc, dtype=np.float32)
     rpad_max = max(pad_right, 1)
     rpad_l = np.empty(rpad_max, dtype=np.float64)
     rpad_r = np.empty(rpad_max, dtype=np.float64)
@@ -600,47 +607,84 @@ def _vocoder_mod_chunk_kernel(
             z1_r = b2 * xv_r - a2 * yv_r
             lp_r[i] = np.float32(yv_r)
 
-        for b in range(n_full_blk):
-            base = valid_start + b * hop
-            acc_l = 0.0
-            acc_r = 0.0
-            for j in range(hop):
-                bl = float(rem_l[base + j]) - float(lp_l[base + j])
-                abl = -bl if bl < 0.0 else bl
-                if abl >= flush_thresh:
+        if is_modulator:
+            for b in range(n_full_blk):
+                base = valid_start + b * hop
+                acc_l = 0.0
+                acc_r = 0.0
+                for j in range(hop):
+                    bl = float(rem_l[base + j]) - float(lp_l[base + j])
+                    abl = -bl if bl < 0.0 else bl
+                    if abl >= flush_thresh:
+                        acc_l += abl
+                    br = float(rem_r[base + j]) - float(lp_r[base + j])
+                    abr = -br if br < 0.0 else br
+                    if abr >= flush_thresh:
+                        acc_r += abr
+                blocks_buf[band_idx, 0, blk_offset + b] = acc_l * inv_hop
+                blocks_buf[band_idx, 1, blk_offset + b] = acc_r * inv_hop
+            if rem_samps > 0:
+                base = valid_start + n_full_blk * hop
+                acc_l = 0.0
+                acc_r = 0.0
+                last_l = 0.0
+                last_r = 0.0
+                for j in range(rem_samps):
+                    bl = float(rem_l[base + j]) - float(lp_l[base + j])
+                    abl = -bl if bl < 0.0 else bl
+                    if abl < flush_thresh:
+                        abl = 0.0
                     acc_l += abl
-                br = float(rem_r[base + j]) - float(lp_r[base + j])
-                abr = -br if br < 0.0 else br
-                if abr >= flush_thresh:
+                    last_l = abl
+                    br = float(rem_r[base + j]) - float(lp_r[base + j])
+                    abr = -br if br < 0.0 else br
+                    if abr < flush_thresh:
+                        abr = 0.0
                     acc_r += abr
-            out_rect_blocks[band_idx, 0, blk_offset + b] = acc_l * inv_hop
-            out_rect_blocks[band_idx, 1, blk_offset + b] = acc_r * inv_hop
-        if rem_samps > 0:
-            base = valid_start + n_full_blk * hop
-            acc_l = 0.0
-            acc_r = 0.0
-            last_l = 0.0
-            last_r = 0.0
-            for j in range(rem_samps):
-                bl = float(rem_l[base + j]) - float(lp_l[base + j])
-                abl = -bl if bl < 0.0 else bl
-                if abl < flush_thresh:
-                    abl = 0.0
-                acc_l += abl
-                last_l = abl
-                br = float(rem_r[base + j]) - float(lp_r[base + j])
-                abr = -br if br < 0.0 else br
-                if abr < flush_thresh:
-                    abr = 0.0
-                acc_r += abr
-                last_r = abr
-            pad_f = float(hop - rem_samps)
-            out_rect_blocks[band_idx, 0, blk_offset + n_full_blk] = (
-                acc_l + pad_f * last_l
-            ) * inv_hop
-            out_rect_blocks[band_idx, 1, blk_offset + n_full_blk] = (
-                acc_r + pad_f * last_r
-            ) * inv_hop
+                    last_r = abr
+                pad_f = float(hop - rem_samps)
+                blocks_buf[band_idx, 0, blk_offset + n_full_blk] = (
+                    acc_l + pad_f * last_l
+                ) * inv_hop
+                blocks_buf[band_idx, 1, blk_offset + n_full_blk] = (
+                    acc_r + pad_f * last_r
+                ) * inv_hop
+        else:
+            for b in range(n_full_blk):
+                b_idx = blk_offset + b
+                e0_l = blocks_buf[band_idx, 0, b_idx]
+                e0_r = blocks_buf[band_idx, 1, b_idx]
+                if b_idx < n_total_blocks - 1:
+                    de_l = (blocks_buf[band_idx, 0, b_idx + 1] - e0_l) * inv_hop
+                    de_r = (blocks_buf[band_idx, 1, b_idx + 1] - e0_r) * inv_hop
+                else:
+                    de_l = 0.0
+                    de_r = 0.0
+                base = b * hop
+                vbase = valid_start + base
+                ev_l = e0_l
+                ev_r = e0_r
+                for j in range(hop):
+                    wet_l[base + j] += np.float32(
+                        (float(rem_l[vbase + j]) - float(lp_l[vbase + j])) * ev_l
+                    )
+                    wet_r[base + j] += np.float32(
+                        (float(rem_r[vbase + j]) - float(lp_r[vbase + j])) * ev_r
+                    )
+                    ev_l += de_l
+                    ev_r += de_r
+            if rem_samps > 0:
+                e_last_l = blocks_buf[band_idx, 0, n_total_blocks - 1]
+                e_last_r = blocks_buf[band_idx, 1, n_total_blocks - 1]
+                base = n_full_blk * hop
+                vbase = valid_start + base
+                for j in range(rem_samps):
+                    wet_l[base + j] += np.float32(
+                        (float(rem_l[vbase + j]) - float(lp_l[vbase + j])) * e_last_l
+                    )
+                    wet_r[base + j] += np.float32(
+                        (float(rem_r[vbase + j]) - float(lp_r[vbase + j])) * e_last_r
+                    )
 
         tmp_l = rem_l
         rem_l = lp_l
@@ -651,317 +695,56 @@ def _vocoder_mod_chunk_kernel(
         band_idx -= 1
 
     # 3. Lowest band (band_idx == 0)
-    for b in range(n_full_blk):
-        base = valid_start + b * hop
-        acc_l = 0.0
-        acc_r = 0.0
-        for j in range(hop):
-            bl = float(rem_l[base + j])
-            abl = -bl if bl < 0.0 else bl
-            if abl >= flush_thresh:
+    if is_modulator:
+        for b in range(n_full_blk):
+            base = valid_start + b * hop
+            acc_l = 0.0
+            acc_r = 0.0
+            for j in range(hop):
+                bl = float(rem_l[base + j])
+                abl = -bl if bl < 0.0 else bl
+                if abl >= flush_thresh:
+                    acc_l += abl
+                br = float(rem_r[base + j])
+                abr = -br if br < 0.0 else br
+                if abr >= flush_thresh:
+                    acc_r += abr
+            blocks_buf[0, 0, blk_offset + b] = acc_l * inv_hop
+            blocks_buf[0, 1, blk_offset + b] = acc_r * inv_hop
+        if rem_samps > 0:
+            base = valid_start + n_full_blk * hop
+            acc_l = 0.0
+            acc_r = 0.0
+            last_l = 0.0
+            last_r = 0.0
+            for j in range(rem_samps):
+                bl = float(rem_l[base + j])
+                abl = -bl if bl < 0.0 else bl
+                if abl < flush_thresh:
+                    abl = 0.0
                 acc_l += abl
-            br = float(rem_r[base + j])
-            abr = -br if br < 0.0 else br
-            if abr >= flush_thresh:
+                last_l = abl
+                br = float(rem_r[base + j])
+                abr = -br if br < 0.0 else br
+                if abr < flush_thresh:
+                    abr = 0.0
                 acc_r += abr
-        out_rect_blocks[0, 0, blk_offset + b] = acc_l * inv_hop
-        out_rect_blocks[0, 1, blk_offset + b] = acc_r * inv_hop
-    if rem_samps > 0:
-        base = valid_start + n_full_blk * hop
-        acc_l = 0.0
-        acc_r = 0.0
-        last_l = 0.0
-        last_r = 0.0
-        for j in range(rem_samps):
-            bl = float(rem_l[base + j])
-            abl = -bl if bl < 0.0 else bl
-            if abl < flush_thresh:
-                abl = 0.0
-            acc_l += abl
-            last_l = abl
-            br = float(rem_r[base + j])
-            abr = -br if br < 0.0 else br
-            if abr < flush_thresh:
-                abr = 0.0
-            acc_r += abr
-            last_r = abr
-        pad_f = float(hop - rem_samps)
-        out_rect_blocks[0, 0, blk_offset + n_full_blk] = (
-            acc_l + pad_f * last_l
-        ) * inv_hop
-        out_rect_blocks[0, 1, blk_offset + n_full_blk] = (
-            acc_r + pad_f * last_r
-        ) * inv_hop
-
-
-def _vocoder_car_chunk_kernel(
-    x_full: np.ndarray,
-    in0: int,
-    chunk_len: int,
-    valid_start: int,
-    valid_len: int,
-    pad_left: int,
-    pad_right: int,
-    sos_bp: np.ndarray,
-    zi_bp: np.ndarray,
-    sos_lps: np.ndarray,
-    zi_lps: np.ndarray,
-    dither: float,
-    flush_thresh: float,
-    blk_offset: int,
-    hop: int,
-    shifted_env_blocks: np.ndarray,
-    wet_out: np.ndarray,
-    c0: int,
-) -> None:
-    """Zero-phase overlapping-chunk LR4 carrier split + fused block-envelope upsample & accumulate."""
-    n_bp = sos_bp.shape[0]
-    n_lps = sos_lps.shape[0]
-    n_bands = n_lps + 1
-    n_total_blocks = shifted_env_blocks.shape[2]
-
-    rem_l = np.empty(chunk_len, dtype=np.float32)
-    rem_r = np.empty(chunk_len, dtype=np.float32)
-    lp_l = np.empty(chunk_len, dtype=np.float32)
-    lp_r = np.empty(chunk_len, dtype=np.float32)
-    wet_l = np.zeros(valid_len, dtype=np.float32)
-    wet_r = np.zeros(valid_len, dtype=np.float32)
-    rpad_max = max(pad_right, 1)
-    rpad_l = np.empty(rpad_max, dtype=np.float64)
-    rpad_r = np.empty(rpad_max, dtype=np.float64)
-
-    n_full_blk = valid_len // hop
-    rem_samps = valid_len - n_full_blk * hop
-    inv_hop = 1.0 / float(hop)
-    lp_pad_l = min(9, chunk_len - 1) if pad_left > 0 else 0
-    lp_pad_r = min(9, chunk_len - 1) if pad_right > 0 else 0
-
-    x0_l = float(x_full[0, in0]) + dither
-    x0_r = float(x_full[1, in0]) + dither
-    xn_l = float(x_full[0, in0 + chunk_len - 1]) + dither
-    xn_r = float(x_full[1, in0 + chunk_len - 1]) + dither
-    for i in range(chunk_len):
-        rem_l[i] = np.float32(float(x_full[0, in0 + i]) + dither)
-        rem_r[i] = np.float32(float(x_full[1, in0 + i]) + dither)
-
-    # 1. Outer bandpass zero-phase SOS (dual-channel ILP)
-    for s in range(n_bp):
-        b0 = sos_bp[s, 0]
-        b1 = sos_bp[s, 1]
-        b2 = sos_bp[s, 2]
-        a1 = sos_bp[s, 4]
-        a2 = sos_bp[s, 5]
-        zi0 = zi_bp[s, 0]
-        zi1 = zi_bp[s, 1]
-        if s == 0:
-            xs_l = (
-                2.0 * x0_l - (float(x_full[0, in0 + pad_left]) + dither)
-                if pad_left > 0
-                else x0_l
-            )
-            xs_r = (
-                2.0 * x0_r - (float(x_full[1, in0 + pad_left]) + dither)
-                if pad_left > 0
-                else x0_r
-            )
-        else:
-            xs_l = float(rem_l[0])
-            xs_r = float(rem_r[0])
-        z0_l = zi0 * xs_l
-        z1_l = zi1 * xs_l
-        z0_r = zi0 * xs_r
-        z1_r = zi1 * xs_r
-        if pad_left > 0 and s == 0:
-            for p in range(pad_left, 0, -1):
-                xv_l = 2.0 * x0_l - (float(x_full[0, in0 + p]) + dither)
-                yv_l = b0 * xv_l + z0_l
-                z0_l = b1 * xv_l - a1 * yv_l + z1_l
-                z1_l = b2 * xv_l - a2 * yv_l
-                xv_r = 2.0 * x0_r - (float(x_full[1, in0 + p]) + dither)
-                yv_r = b0 * xv_r + z0_r
-                z0_r = b1 * xv_r - a1 * yv_r + z1_r
-                z1_r = b2 * xv_r - a2 * yv_r
-        for i in range(chunk_len):
-            xv_l = float(rem_l[i])
-            yv_l = b0 * xv_l + z0_l
-            z0_l = b1 * xv_l - a1 * yv_l + z1_l
-            z1_l = b2 * xv_l - a2 * yv_l
-            rem_l[i] = np.float32(yv_l)
-            xv_r = float(rem_r[i])
-            yv_r = b0 * xv_r + z0_r
-            z0_r = b1 * xv_r - a1 * yv_r + z1_r
-            z1_r = b2 * xv_r - a2 * yv_r
-            rem_r[i] = np.float32(yv_r)
-        if pad_right > 0:
-            if s == 0:
-                for p in range(pad_right):
-                    xv_l = 2.0 * xn_l - (
-                        float(x_full[0, in0 + chunk_len - 2 - p]) + dither
-                    )
-                    yv_l = b0 * xv_l + z0_l
-                    z0_l = b1 * xv_l - a1 * yv_l + z1_l
-                    z1_l = b2 * xv_l - a2 * yv_l
-                    rpad_l[p] = yv_l
-                    xv_r = 2.0 * xn_r - (
-                        float(x_full[1, in0 + chunk_len - 2 - p]) + dither
-                    )
-                    yv_r = b0 * xv_r + z0_r
-                    z0_r = b1 * xv_r - a1 * yv_r + z1_r
-                    z1_r = b2 * xv_r - a2 * yv_r
-                    rpad_r[p] = yv_r
-            else:
-                for p in range(pad_right):
-                    xv_l = rpad_l[p]
-                    yv_l = b0 * xv_l + z0_l
-                    z0_l = b1 * xv_l - a1 * yv_l + z1_l
-                    z1_l = b2 * xv_l - a2 * yv_l
-                    rpad_l[p] = yv_l
-                    xv_r = rpad_r[p]
-                    yv_r = b0 * xv_r + z0_r
-                    z0_r = b1 * xv_r - a1 * yv_r + z1_r
-                    z1_r = b2 * xv_r - a2 * yv_r
-                    rpad_r[p] = yv_r
-
-    for s in range(n_bp):
-        b0 = sos_bp[s, 0]
-        b1 = sos_bp[s, 1]
-        b2 = sos_bp[s, 2]
-        a1 = sos_bp[s, 4]
-        a2 = sos_bp[s, 5]
-        zi0 = zi_bp[s, 0]
-        zi1 = zi_bp[s, 1]
-        xe_l = (
-            rpad_l[pad_right - 1]
-            if (pad_right > 0 and s == 0)
-            else float(rem_l[chunk_len - 1])
-        )
-        xe_r = (
-            rpad_r[pad_right - 1]
-            if (pad_right > 0 and s == 0)
-            else float(rem_r[chunk_len - 1])
-        )
-        z0_l = zi0 * xe_l
-        z1_l = zi1 * xe_l
-        z0_r = zi0 * xe_r
-        z1_r = zi1 * xe_r
-        if pad_right > 0 and s == 0:
-            for p in range(pad_right - 1, -1, -1):
-                xv_l = rpad_l[p]
-                yv_l = b0 * xv_l + z0_l
-                z0_l = b1 * xv_l - a1 * yv_l + z1_l
-                z1_l = b2 * xv_l - a2 * yv_l
-                xv_r = rpad_r[p]
-                yv_r = b0 * xv_r + z0_r
-                z0_r = b1 * xv_r - a1 * yv_r + z1_r
-                z1_r = b2 * xv_r - a2 * yv_r
-        for i in range(chunk_len - 1, -1, -1):
-            xv_l = float(rem_l[i])
-            yv_l = b0 * xv_l + z0_l
-            z0_l = b1 * xv_l - a1 * yv_l + z1_l
-            z1_l = b2 * xv_l - a2 * yv_l
-            rem_l[i] = np.float32(yv_l)
-            xv_r = float(rem_r[i])
-            yv_r = b0 * xv_r + z0_r
-            z0_r = b1 * xv_r - a1 * yv_r + z1_r
-            z1_r = b2 * xv_r - a2 * yv_r
-            rem_r[i] = np.float32(yv_r)
-
-    for i in range(chunk_len):
-        rem_l[i] = np.float32(float(rem_l[i]) + dither)
-        rem_r[i] = np.float32(float(rem_r[i]) + dither)
-
-    # 2. Telescoping LR4 interior lowpass splits + fused branchless upsample & accumulate
-    band_idx = n_bands - 1
-    for k in range(n_lps):
-        b0 = sos_lps[k, 0]
-        b1 = sos_lps[k, 1]
-        b2 = sos_lps[k, 2]
-        a1 = sos_lps[k, 4]
-        a2 = sos_lps[k, 5]
-        zi0 = zi_lps[k, 0]
-        zi1 = zi_lps[k, 1]
-
-        x0_l = float(rem_l[0])
-        x0_r = float(rem_r[0])
-        xn_l = float(rem_l[chunk_len - 1])
-        xn_r = float(rem_r[chunk_len - 1])
-        xs_l = 2.0 * x0_l - float(rem_l[lp_pad_l]) if lp_pad_l > 0 else x0_l
-        xs_r = 2.0 * x0_r - float(rem_r[lp_pad_l]) if lp_pad_l > 0 else x0_r
-        z0_l = zi0 * xs_l
-        z1_l = zi1 * xs_l
-        z0_r = zi0 * xs_r
-        z1_r = zi1 * xs_r
-        if lp_pad_l > 0:
-            for p in range(lp_pad_l, 0, -1):
-                xv_l = 2.0 * x0_l - float(rem_l[p])
-                yv_l = b0 * xv_l + z0_l
-                z0_l = b1 * xv_l - a1 * yv_l + z1_l
-                z1_l = b2 * xv_l - a2 * yv_l
-                xv_r = 2.0 * x0_r - float(rem_r[p])
-                yv_r = b0 * xv_r + z0_r
-                z0_r = b1 * xv_r - a1 * yv_r + z1_r
-                z1_r = b2 * xv_r - a2 * yv_r
-        for i in range(chunk_len):
-            xv_l = float(rem_l[i])
-            yv_l = b0 * xv_l + z0_l
-            z0_l = b1 * xv_l - a1 * yv_l + z1_l
-            z1_l = b2 * xv_l - a2 * yv_l
-            lp_l[i] = np.float32(yv_l)
-            xv_r = float(rem_r[i])
-            yv_r = b0 * xv_r + z0_r
-            z0_r = b1 * xv_r - a1 * yv_r + z1_r
-            z1_r = b2 * xv_r - a2 * yv_r
-            lp_r[i] = np.float32(yv_r)
-        if lp_pad_r > 0:
-            for p in range(lp_pad_r):
-                xv_l = 2.0 * xn_l - float(rem_l[chunk_len - 2 - p])
-                yv_l = b0 * xv_l + z0_l
-                z0_l = b1 * xv_l - a1 * yv_l + z1_l
-                z1_l = b2 * xv_l - a2 * yv_l
-                rpad_l[p] = yv_l
-                xv_r = 2.0 * xn_r - float(rem_r[chunk_len - 2 - p])
-                yv_r = b0 * xv_r + z0_r
-                z0_r = b1 * xv_r - a1 * yv_r + z1_r
-                z1_r = b2 * xv_r - a2 * yv_r
-                rpad_r[p] = yv_r
-            xe_l = rpad_l[lp_pad_r - 1]
-            xe_r = rpad_r[lp_pad_r - 1]
-        else:
-            xe_l = float(lp_l[chunk_len - 1])
-            xe_r = float(lp_r[chunk_len - 1])
-        z0_l = zi0 * xe_l
-        z1_l = zi1 * xe_l
-        z0_r = zi0 * xe_r
-        z1_r = zi1 * xe_r
-        if lp_pad_r > 0:
-            for p in range(lp_pad_r - 1, -1, -1):
-                xv_l = rpad_l[p]
-                yv_l = b0 * xv_l + z0_l
-                z0_l = b1 * xv_l - a1 * yv_l + z1_l
-                z1_l = b2 * xv_l - a2 * yv_l
-                xv_r = rpad_r[p]
-                yv_r = b0 * xv_r + z0_r
-                z0_r = b1 * xv_r - a1 * yv_r + z1_r
-                z1_r = b2 * xv_r - a2 * yv_r
-        for i in range(chunk_len - 1, -1, -1):
-            xv_l = float(lp_l[i])
-            yv_l = b0 * xv_l + z0_l
-            z0_l = b1 * xv_l - a1 * yv_l + z1_l
-            z1_l = b2 * xv_l - a2 * yv_l
-            lp_l[i] = np.float32(yv_l)
-            xv_r = float(lp_r[i])
-            yv_r = b0 * xv_r + z0_r
-            z0_r = b1 * xv_r - a1 * yv_r + z1_r
-            z1_r = b2 * xv_r - a2 * yv_r
-            lp_r[i] = np.float32(yv_r)
-
+                last_r = abr
+            pad_f = float(hop - rem_samps)
+            blocks_buf[0, 0, blk_offset + n_full_blk] = (
+                acc_l + pad_f * last_l
+            ) * inv_hop
+            blocks_buf[0, 1, blk_offset + n_full_blk] = (
+                acc_r + pad_f * last_r
+            ) * inv_hop
+    else:
         for b in range(n_full_blk):
             b_idx = blk_offset + b
-            e0_l = shifted_env_blocks[band_idx, 0, b_idx]
-            e0_r = shifted_env_blocks[band_idx, 1, b_idx]
+            e0_l = blocks_buf[0, 0, b_idx]
+            e0_r = blocks_buf[0, 1, b_idx]
             if b_idx < n_total_blocks - 1:
-                de_l = (shifted_env_blocks[band_idx, 0, b_idx + 1] - e0_l) * inv_hop
-                de_r = (shifted_env_blocks[band_idx, 1, b_idx + 1] - e0_r) * inv_hop
+                de_l = (blocks_buf[0, 0, b_idx + 1] - e0_l) * inv_hop
+                de_r = (blocks_buf[0, 1, b_idx + 1] - e0_r) * inv_hop
             else:
                 de_l = 0.0
                 de_r = 0.0
@@ -970,73 +753,28 @@ def _vocoder_car_chunk_kernel(
             ev_l = e0_l
             ev_r = e0_r
             for j in range(hop):
-                wet_l[base + j] += np.float32(
-                    (float(rem_l[vbase + j]) - float(lp_l[vbase + j])) * ev_l
-                )
-                wet_r[base + j] += np.float32(
-                    (float(rem_r[vbase + j]) - float(lp_r[vbase + j])) * ev_r
-                )
+                wet_l[base + j] += np.float32(float(rem_l[vbase + j]) * ev_l)
+                wet_r[base + j] += np.float32(float(rem_r[vbase + j]) * ev_r)
                 ev_l += de_l
                 ev_r += de_r
         if rem_samps > 0:
-            e_last_l = shifted_env_blocks[band_idx, 0, n_total_blocks - 1]
-            e_last_r = shifted_env_blocks[band_idx, 1, n_total_blocks - 1]
+            e_last_l = blocks_buf[0, 0, n_total_blocks - 1]
+            e_last_r = blocks_buf[0, 1, n_total_blocks - 1]
             base = n_full_blk * hop
             vbase = valid_start + base
             for j in range(rem_samps):
-                wet_l[base + j] += np.float32(
-                    (float(rem_l[vbase + j]) - float(lp_l[vbase + j])) * e_last_l
-                )
-                wet_r[base + j] += np.float32(
-                    (float(rem_r[vbase + j]) - float(lp_r[vbase + j])) * e_last_r
-                )
+                wet_l[base + j] += np.float32(float(rem_l[vbase + j]) * e_last_l)
+                wet_r[base + j] += np.float32(float(rem_r[vbase + j]) * e_last_r)
 
-        tmp_l = rem_l
-        rem_l = lp_l
-        lp_l = tmp_l
-        tmp_r = rem_r
-        rem_r = lp_r
-        lp_r = tmp_r
-        band_idx -= 1
-
-    # 3. Lowest band (band_idx == 0)
-    for b in range(n_full_blk):
-        b_idx = blk_offset + b
-        e0_l = shifted_env_blocks[0, 0, b_idx]
-        e0_r = shifted_env_blocks[0, 1, b_idx]
-        if b_idx < n_total_blocks - 1:
-            de_l = (shifted_env_blocks[0, 0, b_idx + 1] - e0_l) * inv_hop
-            de_r = (shifted_env_blocks[0, 1, b_idx + 1] - e0_r) * inv_hop
-        else:
-            de_l = 0.0
-            de_r = 0.0
-        base = b * hop
-        vbase = valid_start + base
-        ev_l = e0_l
-        ev_r = e0_r
-        for j in range(hop):
-            wet_l[base + j] += np.float32(float(rem_l[vbase + j]) * ev_l)
-            wet_r[base + j] += np.float32(float(rem_r[vbase + j]) * ev_r)
-            ev_l += de_l
-            ev_r += de_r
-    if rem_samps > 0:
-        e_last_l = shifted_env_blocks[0, 0, n_total_blocks - 1]
-        e_last_r = shifted_env_blocks[0, 1, n_total_blocks - 1]
-        base = n_full_blk * hop
-        vbase = valid_start + base
-        for j in range(rem_samps):
-            wet_l[base + j] += np.float32(float(rem_l[vbase + j]) * e_last_l)
-            wet_r[base + j] += np.float32(float(rem_r[vbase + j]) * e_last_r)
-
-    for i in range(valid_len):
-        wl = wet_l[i]
-        wr = wet_r[i]
-        wet_out[0, c0 + i] = (
-            wl if (wl >= flush_thresh or wl <= -flush_thresh) else np.float32(0.0)
-        )
-        wet_out[1, c0 + i] = (
-            wr if (wr >= flush_thresh or wr <= -flush_thresh) else np.float32(0.0)
-        )
+        for i in range(valid_len):
+            wl = wet_l[i]
+            wr = wet_r[i]
+            wet_out[0, c0 + i] = (
+                wl if (wl >= flush_thresh or wl <= -flush_thresh) else np.float32(0.0)
+            )
+            wet_out[1, c0 + i] = (
+                wr if (wr >= flush_thresh or wr <= -flush_thresh) else np.float32(0.0)
+            )
 
 
 def _iter_lr4_vocoder_bands_rev(
@@ -1170,13 +908,8 @@ def vocoder(
     edges_key = tuple(round(float(e), 6) for e in edges)
     n_blocks = (n + _ENV_HOP - 1) // _ENV_HOP
 
-    mod_kernel = _get_jit_kernel(_vocoder_mod_chunk_kernel)
-    car_kernel = _get_jit_kernel(_vocoder_car_chunk_kernel)
-    use_jit_streaming = (
-        n > 27
-        and mod_kernel is not _vocoder_mod_chunk_kernel
-        and car_kernel is not _vocoder_car_chunk_kernel
-    )
+    lr4_kernel = _get_jit_kernel(_vocoder_lr4_chunk_kernel)
+    use_jit_streaming = n > 27 and lr4_kernel is not _vocoder_lr4_chunk_kernel
 
     if use_jit_streaming:
         sos_bp_f64, zi_bp_f64, sos_lps_f64, zi_lps_f64 = (
@@ -1184,7 +917,10 @@ def vocoder(
         )
         mod_c = np.ascontiguousarray(mod, dtype=np.float32)
         car_c = np.ascontiguousarray(car, dtype=np.float32)
-        rect_blocks = np.zeros((n_bands, 2, n_blocks), dtype=np.float64)
+        rect_blocks = np.ascontiguousarray(
+            np.zeros((n_bands, 2, n_blocks), dtype=np.float64)
+        )
+        dummy_wet = np.ascontiguousarray(np.empty((2, 1), dtype=np.float32))
 
         bp_pad = min(3 * (2 * sos_bp_f64.shape[0] + 1), n - 1)
         chunk_sz = _VOCODER_CHUNK_SIZE
@@ -1199,7 +935,7 @@ def vocoder(
             valid_len = c1 - c0
             pad_l = min(bp_pad, (in1 - in0) - 1) if in0 == 0 else 0
             pad_r = min(bp_pad, (in1 - in0) - 1) if in1 == n else 0
-            mod_kernel(
+            lr4_kernel(
                 mod_c,
                 in0,
                 in1 - in0,
@@ -1215,7 +951,10 @@ def vocoder(
                 float(SILENCE_FLUSH_THRESHOLD),
                 c0 // _ENV_HOP,
                 _ENV_HOP,
+                True,
                 rect_blocks,
+                dummy_wet,
+                c0,
             )
 
         # Asymmetric attack/release envelope per band at block rate
@@ -1232,7 +971,7 @@ def vocoder(
 
         shift = float(formant_shift_bands)
         if shift == 0.0:
-            shifted_env_blocks = mod_env_blocks
+            shifted_env_blocks = np.ascontiguousarray(mod_env_blocks, dtype=np.float64)
         else:
             shifted_env_blocks = np.zeros_like(mod_env_blocks)
             for k in range(n_bands):
@@ -1243,9 +982,12 @@ def vocoder(
                     shifted_env_blocks[k] += (1.0 - frac) * mod_env_blocks[idx0]
                 if 0 <= idx0 + 1 < n_bands:
                     shifted_env_blocks[k] += frac * mod_env_blocks[idx0 + 1]
+            shifted_env_blocks = np.ascontiguousarray(
+                shifted_env_blocks, dtype=np.float64
+            )
 
         # Pass 2: overlapping-chunk LR4 carrier split + fused upsample & wet accumulation
-        wet = np.zeros((2, n), dtype=np.float32)
+        wet = np.ascontiguousarray(np.zeros((2, n), dtype=np.float32))
         for c0 in range(0, n, chunk_sz):
             c1 = min(n, c0 + chunk_sz)
             in0 = max(0, c0 - ov)
@@ -1254,7 +996,7 @@ def vocoder(
             valid_len = c1 - c0
             pad_l = min(bp_pad, (in1 - in0) - 1) if in0 == 0 else 0
             pad_r = min(bp_pad, (in1 - in0) - 1) if in1 == n else 0
-            car_kernel(
+            lr4_kernel(
                 car_c,
                 in0,
                 in1 - in0,
@@ -1270,6 +1012,7 @@ def vocoder(
                 float(SILENCE_FLUSH_THRESHOLD),
                 c0 // _ENV_HOP,
                 _ENV_HOP,
+                False,
                 shifted_env_blocks,
                 wet,
                 c0,

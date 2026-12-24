@@ -10,18 +10,18 @@ from typer.testing import CliRunner
 
 from vibewhl import SFX, Synth
 from vibewhl.assembly import export_catalog, midi_fx_catalog
-from vibewhl.cli import _CATALOG_EFFECT_KINDS
-from vibewhl.cli import app as cli_app
-from vibewhl.core.catalog import (
+from vibewhl.assembly.catalog import (
     CATALOG_EFFECT_KINDS,
     effect_catalog,
     instrument_catalog,
-    parse_faust_hsliders,
 )
+from vibewhl.assembly.registry import get_instrument_registry
+from vibewhl.cli import _CATALOG_EFFECT_KINDS
+from vibewhl.cli import app as cli_app
+from vibewhl.core.catalog import parse_faust_hsliders
 from vibewhl.core.dither import DitherMode
 from vibewhl.core.export import ExportFormat
 from vibewhl.core.midi_fx import ArpMode, QuantizeDirection
-from vibewhl.core.registry import get_instrument_registry
 from vibewhl.fx.chain import FX_STAGE_REGISTRY
 from vibewhl.instruments.faust_sfx import SFX_PRESETS
 from vibewhl.instruments.faust_synths import SYNTH_PRESETS

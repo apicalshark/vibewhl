@@ -252,7 +252,7 @@ def test_stage_bypass_reorder_param_tweak_and_inspect() -> None:
     # Bypassing velocity stage passes events through unchanged
     full = chain.process_notes(root)
     assert all(n.velocity == 110 for n in full)
-    chain.bypass("vel", True)
+    chain.set_enabled("vel", False)
     bypassed = chain.process_notes(root)
     assert all(n.velocity == 100 for n in bypassed)
     assert [n.pitch for n in bypassed] == [n.pitch for n in full]
@@ -265,7 +265,7 @@ def test_stage_bypass_reorder_param_tweak_and_inspect() -> None:
 
     # Reordering chord_generator after arpeggiator changes musical result
     chain.set_stage_param("arp", "rate_beats", 0.5)
-    chain.reorder("triad", 1)
+    chain.move_stage("triad", 1)
     assert [s.name for s in chain.stages] == ["arp", "triad", "vel"]
     reordered = chain.process_notes(root)
     # Arp splits single C4 into 2 notes (0.0 and 0.5), then triad stacks 3 notes on each = 6 notes

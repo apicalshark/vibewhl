@@ -38,7 +38,11 @@ from typer.main import get_command as typer_get_command
 from typer.testing import CliRunner
 
 import vibewhl
-from vibewhl.assembly.catalog import effect_catalog, instrument_catalog
+from vibewhl.assembly.catalog import (
+    effect_catalog,
+    instrument_catalog,
+    subsystem_catalog,
+)
 from vibewhl.assets import (
     SFZ_BANK_REGISTRY,
     SOUNDFONT_REGISTRY,
@@ -782,20 +786,33 @@ def test_guides_forbid_deprecated_facade_imports_and_helpers() -> None:
     )
 
 
-def _extract_spec_documented_filenames(spec_text: str) -> set[str]:
-    """Extract all documented Python module filenames from SPEC.md, expanding brace groups."""
+def _extract_spec_documented_filenames(
+    spec_text: str,
+    *,
+    allow_brace_globs: bool = True,
+) -> set[str]:
+    """Extract documented Python module filenames from SPEC.md.
+
+    Brace globs are only accepted when the line includes a descriptive ``# ...``
+    annotation (preventing unannotated glob dumping).
+    """
     documented: set[str] = set()
     for match in re.finditer(r"\b([A-Za-z0-9_]+\.py)\b", spec_text):
         documented.add(match.group(1))
-    for match in re.finditer(
-        r"([A-Za-z0-9_]*)\{([A-Za-z0-9_,]+)\}([A-Za-z0-9_]*\.py)",
-        spec_text,
-    ):
-        prefix, body, suffix = match.groups()
-        for item in body.split(","):
-            item = item.strip()
-            if item:
-                documented.add(f"{prefix}{item}{suffix}")
+    if allow_brace_globs:
+        for line in spec_text.splitlines():
+            for match in re.finditer(
+                r"([A-Za-z0-9_]*)\{([A-Za-z0-9_,]+)\}([A-Za-z0-9_]*\.py)",
+                line,
+            ):
+                # Require an explicit descriptive `# <comment>` on any brace-glob line.
+                if not re.search(r"#\s+\S+", line[match.end() :]):
+                    continue
+                prefix, body, suffix = match.groups()
+                for item in body.split(","):
+                    item = item.strip()
+                    if item:
+                        documented.add(f"{prefix}{item}{suffix}")
     return documented
 
 
@@ -804,12 +821,27 @@ def _find_undocumented_spec_modules(
     spec_text: str,
 ) -> list[str]:
     """Return relative module paths whose filenames are missing from SPEC.md."""
-    documented = _extract_spec_documented_filenames(spec_text)
+    documented_all = _extract_spec_documented_filenames(
+        spec_text, allow_brace_globs=True
+    )
+    documented_explicit = _extract_spec_documented_filenames(
+        spec_text, allow_brace_globs=False
+    )
+    deprecated_glob_shims = frozenset(
+        {"session.py", "dawproject.py", "catalog.py", "registry.py", "workflow.py"}
+    )
     missing: list[str] = []
     for path in module_paths:
         if path.name == "__init__.py" or "_vendor" in path.parts:
             continue
-        if path.name not in documented:
+        is_private = path.name.startswith("_")
+        is_deprecated_core_shim = (
+            path.parent.name == "core" and path.name in deprecated_glob_shims
+        )
+        if not is_private and not is_deprecated_core_shim:
+            if path.name not in documented_explicit:
+                missing.append(path.as_posix())
+        elif path.name not in documented_all:
             missing.append(path.as_posix())
     return missing
 
@@ -825,9 +857,13 @@ def test_spec_documents_all_non_vendor_modules() -> None:
         + "\n".join(missing)
     )
 
-    # Verify the gate catches a synthetic untracked module
+    # Verify the gate catches a synthetic untracked module AND unannotated brace globs
     dummy = Path("src/vibewhl/core/_untracked_dummy_module_xyz.py")
     assert _find_undocumented_spec_modules([dummy], spec_text) == [dummy.as_posix()]
+    unannotated_glob_spec = "└── _untracked_{dummy_module_xyz}.py\n"
+    assert _find_undocumented_spec_modules([dummy], unannotated_glob_spec) == [
+        dummy.as_posix()
+    ]
 
 
 def test_scaffold_session_formats_custom_filename_docstring(tmp_path: Path) -> None:
@@ -839,28 +875,37 @@ def test_scaffold_session_formats_custom_filename_docstring(tmp_path: Path) -> N
 
 
 def test_phase2_subsystems_and_stage_registry_documented() -> None:
-    """Phase 2 subsystems, delivery CLI flags, and FX_STAGE_REGISTRY count match across guides."""
+    """Live subsystem_catalog() entries and FX_STAGE_REGISTRY count match across guides."""
     live_stage_count = len(FX_STAGE_REGISTRY)
+    spec_text = SPEC_PATH.read_text(encoding="utf-8")
+    glossary_text = (REPO_ROOT / "GLOSSARY.md").read_text(encoding="utf-8")
+
+    # Live subsystem discovery via subsystem_catalog(): every subsystem's primary module
+    # or key symbol must be documented in SPEC.md and GLOSSARY.md.
+    live_subsystems = subsystem_catalog()
+    assert len(live_subsystems) >= 15
+    for key, entry in sorted(live_subsystems.items()):
+        modules = entry.get("modules") or []
+        symbols = entry.get("symbols") or []
+        tokens = [
+            *(m.rsplit(".", 1)[-1] + ".py" for m in modules if isinstance(m, str)),
+            *(s.rsplit(".", 1)[-1] for s in symbols if isinstance(s, str)),
+        ]
+        if tokens:
+            assert any(tok in spec_text for tok in tokens), (
+                f"Live subsystem {key!r} is undocumented in SPEC.md (checked {tokens})"
+            )
+            assert any(tok.removesuffix(".py") in glossary_text for tok in tokens), (
+                f"Live subsystem {key!r} is undocumented in GLOSSARY.md (checked {tokens})"
+            )
+
     docs = {
         "README.md": README_PATH.read_text(encoding="utf-8"),
         "AGENTS.md": AGENTS_PATH.read_text(encoding="utf-8"),
         "SKILL.md": SKILL_PATH.read_text(encoding="utf-8"),
         "vibewhl-dev.md": RULES_PATH.read_text(encoding="utf-8"),
     }
-    required_terms = (
-        ("Track Freeze", r"(?i)track\s+freeze|freeze_track"),
-        ("Streaming I/O", r"(?i)streaming\s+i/o|AudioStreamReader"),
-        ("Elastic Warp", r"(?i)elastic\s+warp|WarpMarker"),
-        ("Restoration FX", r"(?i)restoration\s+fx|spectral_denoise"),
-        ("Score Interchange", r"(?i)score\s+interchange|import_score"),
-        ("Local Playback", r"(?i)local\s+playback|play_audio"),
-        ("--delivery-preset", r"--delivery-preset\b"),
-    )
     for name, text in docs.items():
-        for label, pattern in required_terms:
-            assert re.search(pattern, text), (
-                f"Phase 2 feature '{label}' is missing from {name}"
-            )
         stage_match = re.search(r"(\d+)\s+`?FX_STAGE_REGISTRY`?\s+stages", text)
         assert stage_match is not None, (
             f"Missing live FX_STAGE_REGISTRY stage count in {name}"
@@ -975,9 +1020,20 @@ def test_spec_documented_module_symbols_exist_in_live_modules() -> None:
             continue
 
         mod_stem, comment = mod_match.groups()
+        verified_internal_modules = frozenset(
+            {
+                "_loudness",
+                "_preset_helpers",
+                "_preset_validation",
+                "_render_plan",
+                "_session_bounce",
+                "_session_monitor",
+                "_session_multiout",
+            }
+        )
         if (
             mod_stem in {"__init__", "__main__"}
-            or mod_stem.startswith("_")
+            or (mod_stem.startswith("_") and mod_stem not in verified_internal_modules)
             or "Deprecated" in comment
         ):
             continue
@@ -989,7 +1045,10 @@ def test_spec_documented_module_symbols_exist_in_live_modules() -> None:
         for token in re.findall(r"`([A-Za-z_][A-Za-z0-9_]*)(?:\(\))?`", comment):
             if token in non_symbol_allowlist:
                 continue
-            if not hasattr(module, token):
+            found = hasattr(module, token)
+            if not found and mod_stem.startswith("_session_"):
+                found = hasattr(vibewhl.Session, token)
+            if not found:
                 missing_symbols.append(
                     f"{full_mod_name}: documented symbol '{token}' not found"
                 )

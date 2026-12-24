@@ -24,7 +24,9 @@ _SRC_ROOT = _REPO_ROOT / "src" / "vibewhl"
 
 _DEPRECATED_FXCHAIN_ALIASES: dict[str, str] = {
     "reorder_stage": "move_stage",
+    "reorder": "move_stage",
     "bypass_stage": "set_enabled",
+    "bypass": "set_enabled",
     "set_stage_enabled": "set_enabled",
     "set_stage_mix": "set_mix",
     "configure_stage": "set_stage",

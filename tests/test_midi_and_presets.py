@@ -5,17 +5,17 @@ from __future__ import annotations
 from pathlib import Path
 
 from vibewhl import DrumKit, FXChain, NoteEvent, Session, Synth, Timeline
+from vibewhl.assembly.presets import build_instrument_from_preset
 from vibewhl.core.midi_io import export_midi, import_midi
 from vibewhl.core.presets import (
     FXStageSpec,
     NoteSpec,
     Preset,
-    build_fx_chain_from_preset,
-    build_instrument_from_preset,
     load_preset,
     notes_from_preset,
     save_preset,
 )
+from vibewhl.fx.presets import build_fx_chain_from_preset
 from vibewhl.instruments.wavetable import WavetableSynth
 
 

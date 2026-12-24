@@ -18,7 +18,7 @@ from vibewhl import (
     SendRoute,
     Session,
 )
-from vibewhl.core.catalog import instrument_catalog
+from vibewhl.assembly.catalog import instrument_catalog
 from vibewhl.core.modulation import LFO
 
 

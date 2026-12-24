@@ -15,6 +15,7 @@ import soundfile as sf
 from typer.testing import CliRunner
 
 from vibewhl import SAMPLE_RATE, AudioBuffer, NoteEvent, Session, StudioBundle, Timeline
+from vibewhl.assembly.catalog import instrument_catalog, soundbank_catalog
 from vibewhl.assets import (
     BANK_MANIFEST_FILENAME,
     DEFAULT_SOUNDFONT,
@@ -29,7 +30,6 @@ from vibewhl.assets import (
     list_soundbanks,
 )
 from vibewhl.cli import app
-from vibewhl.core.catalog import instrument_catalog, soundbank_catalog
 from vibewhl.instruments import configure_genre_console
 from vibewhl.instruments import genres as genres_mod
 from vibewhl.instruments import studio as studio_mod

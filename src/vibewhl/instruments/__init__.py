@@ -12,6 +12,9 @@ from vibewhl.core._hooks import (
     register_genre_palette_resolver as _register_genre_palette_resolver,
 )
 from vibewhl.core._hooks import (
+    register_preset_key_providers as _register_preset_key_providers,
+)
+from vibewhl.core._hooks import (
     register_sample_library_handlers as _register_sample_library_handlers,
 )
 
@@ -46,6 +49,18 @@ def _lazy_get_genre_palette(genre: str) -> Any:
     return get_genre_palette(genre)
 
 
+def _lazy_drum_preset_keys() -> frozenset[str]:
+    from vibewhl.instruments.drum_kit import DRUM_PRESETS
+
+    return frozenset(DRUM_PRESETS)
+
+
+def _lazy_spectral_preset_keys() -> frozenset[str]:
+    from vibewhl.instruments.spectral_synth import SPECTRAL_PRESETS
+
+    return frozenset(SPECTRAL_PRESETS)
+
+
 _register_sample_library_handlers(
     _lazy_load_sample,
     _lazy_resolve_sample,
@@ -53,6 +68,7 @@ _register_sample_library_handlers(
 )
 _register_drumsynth_renderer(_lazy_render_drumsynth)
 _register_genre_palette_resolver(_lazy_get_genre_palette)
+_register_preset_key_providers(_lazy_drum_preset_keys, _lazy_spectral_preset_keys)
 
 if TYPE_CHECKING:
     from vibewhl.instruments.drum_kit import (

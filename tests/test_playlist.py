@@ -355,10 +355,10 @@ def test_session_inspect_reports_playlist_and_automation_clip(tmp_path) -> None:
 
 def test_preset_pattern_roundtrip_and_sfz_soundfont_kinds(tmp_path) -> None:
     from vibewhl import SFZInstrument
+    from vibewhl.assembly.presets import build_instrument_from_preset
     from vibewhl.assets import get_starter_sfz
     from vibewhl.core.presets import (
         Preset,
-        build_instrument_from_preset,
         load_preset,
         pattern_from_preset,
         preset_from_pattern,

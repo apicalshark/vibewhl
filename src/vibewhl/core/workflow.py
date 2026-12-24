@@ -9,13 +9,10 @@ from __future__ import annotations
 
 import importlib
 import warnings
-from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from vibewhl.core.midi_fx import chop_notes, flam_notes
-from vibewhl.core.pattern import Pattern
-from vibewhl.core.timeline import NoteEvent
+from vibewhl.core.midi_fx import chop_notes, flam_notes, humanize_notes
 
 __all__ = [
     "RoleSpec",
@@ -86,35 +83,14 @@ def preset_for_role(channel_name: str) -> RoleSpec:
     return RoleSpec("lead", "lynx_lead", "wide_stage", "leads", 0.0)
 
 
-def humanize_notes(
-    notes: Sequence[NoteEvent],
-    *,
-    timing_beats: float = 0.015,
-    velocity_range: int = 8,
-    seed: int = 42,
-) -> list[NoteEvent]:
-    """Deprecated: use ``Pattern.humanize(...)`` or ``apply_groove(...)`` instead."""
-    warnings.warn(
-        "humanize_notes() is deprecated; use Pattern.humanize("
-        "timing_beats=..., velocity_range=..., seed=...) or apply_groove() instead.",
-        DeprecationWarning,
-        stacklevel=2,
-    )
-    return (
-        Pattern(notes=list(notes))
-        .humanize(
-            timing_beats=timing_beats,
-            velocity_range=velocity_range,
-            seed=seed,
-        )
-        .notes
-    )
-
-
 def __getattr__(name: str) -> Any:
     if name == "create_studio_session":
+        warnings.warn(
+            "Importing 'create_studio_session' from 'vibewhl.core.workflow' is deprecated "
+            "and will be removed in v0.4.0; import it from 'vibewhl.assembly.workflow' instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         mod = importlib.import_module("vibewhl.assembly.workflow")
-        value = getattr(mod, name)
-        globals()[name] = value
-        return value
+        return getattr(mod, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

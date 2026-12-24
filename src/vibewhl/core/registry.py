@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib
 import inspect
 import re
+import warnings
 from collections.abc import Mapping
 from typing import Any
 
@@ -88,8 +89,12 @@ _COMPAT_ASSEMBLY_EXPORTS: frozenset[str] = frozenset(
 
 def __getattr__(name: str) -> Any:
     if name in _COMPAT_ASSEMBLY_EXPORTS:
+        warnings.warn(
+            f"Importing {name!r} from 'vibewhl.core.registry' is deprecated and will be removed in v0.4.0; "
+            "import it from 'vibewhl.assembly.registry' instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         mod = importlib.import_module("vibewhl.assembly.registry")
-        value = getattr(mod, name)
-        globals()[name] = value
-        return value
+        return getattr(mod, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

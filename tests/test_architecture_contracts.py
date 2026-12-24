@@ -32,6 +32,10 @@ PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 SPEC_PATH = REPO_ROOT / "SPEC.md"
 README_PATH = REPO_ROOT / "README.md"
 ADR_0002_PATH = REPO_ROOT / "docs" / "adr" / "0002-vendored-meltysynth-over-pypi-sf2.md"
+ADR_0017_PATH = (
+    REPO_ROOT / "docs" / "adr" / "0017-streaming-audio-io-and-track-freeze-caching.md"
+)
+DSP_STACK_REF_PATH = REPO_ROOT / "reference" / "dsp-and-fx-stack.md"
 
 _EXPECTED_LIBROSA_NUMBA_IMPORTERS: dict[str, frozenset[str]] = {
     "vibewhl.core.dither": frozenset({"numba"}),
@@ -59,6 +63,18 @@ def _pkg_name(spec: str) -> str:
     match = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)", spec)
     assert match is not None, f"Could not parse package name from {spec!r}"
     return match.group(1).lower().replace("_", "-")
+
+
+def _normalize_pep508_spec(spec: str) -> tuple[str, str]:
+    """Return ``(normalized_name, normalized_version_specifier)`` from a PEP 508 string."""
+    match = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(.*)$", spec.strip())
+    assert match is not None, f"Could not parse PEP 508 requirement from {spec!r}"
+    name = match.group(1).lower().replace("_", "-")
+    rest = match.group(2).split(";", 1)[0].strip()
+    clauses = sorted(
+        re.sub(r"\s+", "", clause) for clause in rest.split(",") if clause.strip()
+    )
+    return name, ",".join(clauses)
 
 
 def _tracked_markdown_files() -> list[Path]:
@@ -289,10 +305,14 @@ def test_pyproject_spec_and_adr0002_dependency_contract() -> None:
     spec_text = SPEC_PATH.read_text(encoding="utf-8")
     adr0002_text = ADR_0002_PATH.read_text(encoding="utf-8")
 
-    proj_core_deps = {_pkg_name(dep) for dep in pyproject["project"]["dependencies"]}
-    proj_dev_deps = {_pkg_name(dep) for dep in pyproject["dependency-groups"]["dev"]}
-    proj_extras = {
-        extra.lower(): {_pkg_name(dep) for dep in deps}
+    proj_core_specs = dict(
+        _normalize_pep508_spec(dep) for dep in pyproject["project"]["dependencies"]
+    )
+    proj_dev_specs = dict(
+        _normalize_pep508_spec(dep) for dep in pyproject["dependency-groups"]["dev"]
+    )
+    proj_extra_specs = {
+        extra.lower(): dict(_normalize_pep508_spec(dep) for dep in deps)
         for extra, deps in pyproject["project"].get("optional-dependencies", {}).items()
     }
 
@@ -302,17 +322,19 @@ def test_pyproject_spec_and_adr0002_dependency_contract() -> None:
     assert core_match is not None, (
         "SPEC.md is missing '- Core runtime:' dependency list"
     )
-    spec_core_deps = {
-        _pkg_name(tok) for tok in re.findall(r"`([^`]+)`", core_match.group(1))
-    }
+    spec_core_specs = dict(
+        _normalize_pep508_spec(tok)
+        for tok in re.findall(r"`([^`]+)`", core_match.group(1))
+    )
 
     dev_match = re.search(
         r"^- Dev group(?:\s*\(\d+\))?:\s*(.+)$", spec_text, flags=re.MULTILINE
     )
     assert dev_match is not None, "SPEC.md is missing '- Dev group:' dependency list"
-    spec_dev_deps = {
-        _pkg_name(tok) for tok in re.findall(r"`([^`]+)`", dev_match.group(1))
-    }
+    spec_dev_specs = dict(
+        _normalize_pep508_spec(tok)
+        for tok in re.findall(r"`([^`]+)`", dev_match.group(1))
+    )
 
     extras_section = re.search(
         r"^- Optional extras:\n((?:  - .+\n)+)",
@@ -320,43 +342,87 @@ def test_pyproject_spec_and_adr0002_dependency_contract() -> None:
         flags=re.MULTILINE,
     )
     assert extras_section is not None, "SPEC.md is missing '- Optional extras:' list"
-    spec_extras: dict[str, set[str]] = {}
+    spec_extra_specs: dict[str, dict[str, str]] = {}
     for line in extras_section.group(1).splitlines():
         extra_match = re.match(r"^\s*-\s*`([^`]+)`:\s*(.+)$", line)
         assert extra_match is not None, (
             f"Could not parse SPEC.md optional extra line: {line!r}"
         )
-        spec_extras[extra_match.group(1).lower()] = {
-            _pkg_name(tok)
+        spec_extra_specs[extra_match.group(1).lower()] = dict(
+            _normalize_pep508_spec(tok)
             for tok in re.findall(r"`([^`]+)`", extra_match.group(2))
             if not tok.startswith(("backend=", "--"))
-        }
+        )
 
-    assert proj_core_deps == spec_core_deps, (
-        "Core runtime dependencies in pyproject.toml and SPEC.md differ: "
-        f"only_in_pyproject={sorted(proj_core_deps - spec_core_deps)}, "
-        f"only_in_spec={sorted(spec_core_deps - proj_core_deps)}"
+    assert proj_core_specs == spec_core_specs, (
+        "Core runtime PEP 508 specifiers in pyproject.toml and SPEC.md differ: "
+        f"pyproject={proj_core_specs}, spec={spec_core_specs}"
     )
-    assert proj_dev_deps == spec_dev_deps, (
-        "Dev dependencies in pyproject.toml and SPEC.md differ: "
-        f"only_in_pyproject={sorted(proj_dev_deps - spec_dev_deps)}, "
-        f"only_in_spec={sorted(spec_dev_deps - proj_dev_deps)}"
+    assert proj_dev_specs == spec_dev_specs, (
+        "Dev dependency PEP 508 specifiers in pyproject.toml and SPEC.md differ: "
+        f"pyproject={proj_dev_specs}, spec={spec_dev_specs}"
     )
-    assert set(spec_extras) == set(proj_extras), (
-        f"Optional extras differ between SPEC.md ({sorted(spec_extras)}) "
-        f"and pyproject.toml ({sorted(proj_extras)})"
+    assert set(spec_extra_specs) == set(proj_extra_specs), (
+        f"Optional extras differ between SPEC.md ({sorted(spec_extra_specs)}) "
+        f"and pyproject.toml ({sorted(proj_extra_specs)})"
     )
-    for extra_name in set(spec_extras) & set(proj_extras):
-        assert proj_extras[extra_name] == spec_extras[extra_name], (
-            f"Optional extra {extra_name!r} differs between pyproject.toml and SPEC.md"
+    for extra_name in set(spec_extra_specs) & set(proj_extra_specs):
+        assert proj_extra_specs[extra_name] == spec_extra_specs[extra_name], (
+            f"Optional extra {extra_name!r} PEP 508 specifiers differ between "
+            f"pyproject.toml ({proj_extra_specs[extra_name]}) and SPEC.md ({spec_extra_specs[extra_name]})"
+        )
+
+    # Also compare normalized PEP 508 specifiers in reference/dsp-and-fx-stack.md matrix
+    dsp_ref_text = DSP_STACK_REF_PATH.read_text(encoding="utf-8")
+    ref_specs: dict[str, str] = {}
+    for line in dsp_ref_text.splitlines():
+        if not line.startswith("| `"):
+            continue
+        cols = [c.strip() for c in line.strip("|").split("|")]
+        if len(cols) < 5:
+            continue
+        spec_match = re.search(r"`([A-Za-z0-9._-]+(?:[<>=!~][^`]*)?)`", cols[4])
+        if spec_match:
+            pkg, ver = _normalize_pep508_spec(spec_match.group(1))
+            ref_specs[pkg] = ver
+    for pkg in (
+        "dawdreamer",
+        "pedalboard",
+        "pyloudnorm",
+        "soxr",
+        "soundfile",
+        "librosa",
+    ):
+        assert pkg in ref_specs, (
+            f"Package {pkg!r} missing from reference/dsp-and-fx-stack.md constraint matrix"
+        )
+        assert ref_specs[pkg] == proj_core_specs[pkg], (
+            f"PEP 508 floor mismatch for {pkg!r}: "
+            f"pyproject.toml has {proj_core_specs[pkg]!r}, "
+            f"reference/dsp-and-fx-stack.md has {ref_specs[pkg]!r}"
         )
 
     assert "pyfluidsynth" in adr0002_text
     adr0002_rejected = {"meltysynth", "tinysoundfont", "pyaudio", "pyfluidsynth"}
-    unexpected_adr0002_deps = proj_core_deps & adr0002_rejected
+    unexpected_adr0002_deps = set(proj_core_specs) & adr0002_rejected
     assert not unexpected_adr0002_deps, (
         f"pyproject.toml core dependencies violate ADR 0002 / ADR 0012: {sorted(unexpected_adr0002_deps)}"
     )
+
+
+def test_runtime_constant_parity_across_docs() -> None:
+    """Documented runtime constants (e.g. FREEZE_CACHE_VERSION) match live code."""
+    from vibewhl.core.freeze import FREEZE_CACHE_VERSION
+
+    for doc_path in (SPEC_PATH, ADR_0017_PATH):
+        text = doc_path.read_text(encoding="utf-8")
+        matches = re.findall(r"FREEZE_CACHE_VERSION\s*=\s*(\d+)", text)
+        assert matches, f"{doc_path.name} does not document FREEZE_CACHE_VERSION"
+        for raw_val in matches:
+            assert int(raw_val) == FREEZE_CACHE_VERSION, (
+                f"{doc_path.name} documents FREEZE_CACHE_VERSION = {raw_val}, "
+                f"expected live runtime value {FREEZE_CACHE_VERSION}"
+            )
 
 
 def test_all_tracked_markdown_relative_links_exist() -> None:
@@ -655,13 +721,13 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/assembly/_session_tracks.py": 18,
     "vibewhl/assembly/catalog.py": 1,
     "vibewhl/assembly/drum_replace.py": 1,
-    "vibewhl/assembly/presets.py": 3,
+    "vibewhl/assembly/presets.py": 1,
     "vibewhl/assembly/registry.py": 3,
     "vibewhl/assembly/session.py": 1,
     "vibewhl/assets.py": 24,
     "vibewhl/cli.py": 11,
     "vibewhl/core/_biquad.py": 1,
-    "vibewhl/core/_chain_protocol.py": 2,
+    "vibewhl/core/_chain_protocol.py": 3,
     "vibewhl/core/_hooks.py": 7,
     "vibewhl/core/_m4a.py": 8,
     "vibewhl/core/analysis.py": 16,
@@ -672,7 +738,6 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/core/export.py": 43,
     "vibewhl/core/faust_util.py": 1,
     "vibewhl/core/freeze.py": 1,
-    "vibewhl/core/midi_fx.py": 2,
     "vibewhl/core/midi_io.py": 17,
     "vibewhl/core/params.py": 1,
     "vibewhl/core/playback.py": 1,
@@ -702,13 +767,12 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/fx/_stage_meta.py": 7,
     "vibewhl/fx/_stage_ops.py": 5,
     "vibewhl/fx/amp_cab.py": 2,
-    "vibewhl/fx/chain.py": 5,
     "vibewhl/fx/creative_media.py": 7,
     "vibewhl/fx/dynamics.py": 2,
     "vibewhl/fx/linear_eq.py": 11,
     "vibewhl/fx/master.py": 7,
     "vibewhl/fx/modular.py": 1,
-    "vibewhl/fx/presets.py": 16,
+    "vibewhl/fx/presets.py": 14,
     "vibewhl/fx/restoration.py": 1,
     "vibewhl/fx/reverb.py": 13,
     "vibewhl/fx/saturation.py": 10,
@@ -728,12 +792,12 @@ _RAW_RAISE_RATCHET_BASELINE: dict[str, int] = {
     "vibewhl/instruments/faust_synths.py": 7,
     "vibewhl/instruments/foley.py": 3,
     "vibewhl/instruments/genres.py": 2,
-    "vibewhl/instruments/granular.py": 5,
+    "vibewhl/instruments/granular.py": 3,
     "vibewhl/instruments/protocol.py": 1,
     "vibewhl/instruments/rack.py": 23,
-    "vibewhl/instruments/sampler.py": 10,
-    "vibewhl/instruments/sfz.py": 17,
-    "vibewhl/instruments/soundfont.py": 2,
+    "vibewhl/instruments/sampler.py": 8,
+    "vibewhl/instruments/sfz.py": 16,
+    "vibewhl/instruments/soundfont.py": 1,
     "vibewhl/instruments/studio.py": 5,
     "vibewhl/instruments/wavetable.py": 8,
     "vibewhl/theory/groove.py": 13,

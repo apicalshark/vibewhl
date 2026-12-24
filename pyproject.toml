@@ -117,8 +117,17 @@ extend-select = ["TID251"]
 "vibewhl.DRUM_PRESETS".msg = "Deprecated top-level re-export; import DRUM_PRESETS from vibewhl.instruments.drum_kit."
 "vibewhl.MASTER_LOOKS".msg = "Deprecated top-level re-export; import MASTER_LOOKS from vibewhl.fx.master."
 "vibewhl.GENRE_PALETTES".msg = "Deprecated top-level re-export; import GENRE_PALETTES from vibewhl.instruments.genres."
+"vibewhl.humanize_notes".msg = "Deprecated; use Pattern.humanize() or apply_groove() instead."
+"vibewhl.core.humanize_notes".msg = "Deprecated; use Pattern.humanize() or apply_groove() instead."
+"vibewhl.core.midi_fx.humanize_notes".msg = "Deprecated; use Pattern.humanize() or apply_groove() instead."
+"vibewhl.core.workflow.humanize_notes".msg = "Deprecated; use Pattern.humanize() or apply_groove() instead."
+"vibewhl.assembly.workflow.humanize_notes".msg = "Deprecated; use Pattern.humanize() or apply_groove() instead."
 
 [tool.ruff.lint.per-file-ignores]
+"src/vibewhl/core/__init__.py" = ["TID251"]
+"src/vibewhl/core/workflow.py" = ["TID251"]
+"src/vibewhl/assembly/workflow.py" = ["TID251"]
+"tests/test_api_facade_deprecations.py" = ["TID251"]
 "tests/test_dsp_gates.py" = ["TID251"]
 "tests/test_lynx_studio_dsp.py" = ["TID251"]
 "tests/test_modular_mastering_and_dither.py" = ["TID251"]

@@ -48,7 +48,7 @@ from vibewhl.fx.vocal_dsp import (
     vocal_harmonizer,
 )
 from vibewhl.instruments._wavetable_bank import WavetableBank
-from vibewhl.instruments.granular import GranularSynth, _sinc_resample_grain
+from vibewhl.instruments.granular import GranularSynth
 from vibewhl.instruments.spectral_synth import (
     SpectralSynth,
     _additive_bank_const_kernel,
@@ -477,11 +477,6 @@ def test_granular_pitch_cache_and_sinc_resampler(
     import vibewhl.instruments.granular as granular_mod
 
     src = _sine_buffer(220.0, duration_s=0.3)
-    # Verify _sinc_resample_grain produces finite stereo output
-    read_pos = np.linspace(10.0, 500.0, 256, dtype=np.float64)
-    g = _sinc_resample_grain(src.data.astype(np.float64), read_pos, pitch_ratio=1.25)
-    assert g.shape == (2, 256)
-    assert np.all(np.isfinite(g))
 
     # Verify per-render pitch cache avoids redundant _pitch_resample_padded calls
     calls = 0

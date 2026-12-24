@@ -14,7 +14,12 @@ from pedalboard import HighpassFilter
 from typer.testing import CliRunner
 
 import vibewhl
+import vibewhl.assembly as assembly_pkg
+import vibewhl.core as core_pkg
 import vibewhl.fx as fx_pkg
+import vibewhl.instruments as instruments_pkg
+import vibewhl.theory as theory_pkg
+from vibewhl.assembly.catalog import subsystem_catalog
 from vibewhl.cli import app
 from vibewhl.cli_templates import scaffold_project, scaffold_session
 from vibewhl.core.buffer import AudioBuffer
@@ -99,63 +104,199 @@ def _parse_glossary() -> list[tuple[str, str, list[str]]]:
 
 
 def test_glossary_defines_all_audited_subsystems() -> None:
+    """Every live public subpackage module and subsystem_catalog() entry maps to GLOSSARY.md."""
     entries = _parse_glossary()
     terms = {term for term, _, _ in entries}
-    required_terms = {
-        "Audio Buffer",
-        "Timeline",
-        "Meter Map",
-        "Tuning System",
-        "Note Event",
+    glossary_text = GLOSSARY_PATH.read_text(encoding="utf-8")
+
+    # 1. Every live subsystem_catalog() key must map to a canonical GLOSSARY.md term.
+    subsystem_to_glossary: dict[str, str] = {
+        "asset_bundle": "Asset Bundle",
+        "comping": "Comping",
+        "delivery_presets": "Delivery Preset",
+        "drum_replacement": "Stem Separation & Drum Replacement",
+        "elastic_warp": "Elastic Warp",
+        "hook_registries": "Session",
+        "multiout_routing": "Multi-Out Routing",
+        "musical_analysis": "Audio-to-MIDI Transcription",
+        "per_note_expression": "Per-Note Expression",
+        "render_queue": "Render Queue",
+        "score_and_dawproject": "Score Interchange",
+        "session_monitor": "Control Room",
+        "stem_separation": "Stem Separation & Drum Replacement",
+        "stereo_pan_modes": "Pan Mode",
+        "streaming_io": "Audio Stream I/O",
+        "track_freeze": "Track Freeze",
+        "transcription": "Audio-to-MIDI Transcription",
+    }
+    live_subsystems = set(subsystem_catalog())
+    unmapped_subsystems = sorted(live_subsystems - set(subsystem_to_glossary))
+    assert not unmapped_subsystems, (
+        "Live subsystem_catalog() entries missing GLOSSARY.md mapping: "
+        f"{unmapped_subsystems}"
+    )
+    missing_sub_terms = sorted(
+        {
+            subsystem_to_glossary[k]
+            for k in live_subsystems
+            if subsystem_to_glossary[k] not in terms
+        }
+    )
+    assert not missing_sub_terms, (
+        f"GLOSSARY.md is missing canonical subsystem terms: {missing_sub_terms}"
+    )
+
+    # 2. Every live public (non-private, non-deprecated-shim) subpackage module must map
+    #    to a canonical GLOSSARY.md entry.
+    deprecated_shims = frozenset(
+        {
+            "core/session.py",
+            "core/dawproject.py",
+            "core/catalog.py",
+            "core/registry.py",
+            "core/workflow.py",
+            "fx/racks.py",
+        }
+    )
+    module_to_glossary: dict[str, str] = {
+        "theory/events.py": "Note Event",
+        "theory/meter.py": "Meter Map",
+        "theory/harmony.py": "Voice Leading",
+        "theory/groove.py": "Groove Template",
+        "theory/tuning.py": "Tuning System",
+        "core/buffer.py": "Audio Buffer",
+        "core/dsp.py": "Audio Buffer",
+        "core/params.py": "Instrument Protocol & Registry",
+        "core/timeline.py": "Timeline",
+        "core/automation.py": "Automation Lane",
+        "core/modulation.py": "Modulation Graph",
+        "core/midi_fx.py": "MIDI FX Chain",
+        "core/midi_io.py": "Note Event",
+        "core/pattern.py": "Pattern",
+        "core/meter.py": "Meter Map",
+        "core/playlist.py": "Playlist",
+        "core/comping.py": "Comping",
+        "core/presets.py": "Preset",
+        "core/analysis.py": "Audio Analyzer",
+        "core/musical_analysis.py": "Audio-to-MIDI Transcription",
+        "core/stems.py": "Stem Separation & Drum Replacement",
+        "core/transcription.py": "Audio-to-MIDI Transcription",
+        "core/stream.py": "Audio Stream I/O",
+        "core/freeze.py": "Track Freeze",
+        "core/warp.py": "Elastic Warp",
+        "core/score_io.py": "Score Interchange",
+        "core/interchange.py": "Score Interchange",
+        "core/export.py": "Export Config & Dither Mode",
+        "core/dither.py": "Export Config & Dither Mode",
+        "core/playback.py": "Playback Engine",
+        "core/sms_synth.py": "SMS Synthesis & Mix Reverse-Engineering",
+        "core/reverse_engineer.py": "SMS Synthesis & Mix Reverse-Engineering",
+        "core/faust_util.py": "Instrument",
+        "core/routing_types.py": "Aux Bus",
+        "core/errors.py": "Typed Error Hierarchy",
+        "core/validation.py": "Session",
+        "instruments/protocol.py": "Instrument Protocol & Registry",
+        "instruments/rack.py": "Instrument Rack",
+        "instruments/studio.py": "SFZ Bank",
+        "instruments/soundfont.py": "SoundFont",
+        "instruments/sfz.py": "SFZ Bank",
+        "instruments/sampler.py": "Sample Instrument",
+        "instruments/sample_library.py": "Sample Instrument",
+        "instruments/drum_kit.py": "Drum Kit",
+        "instruments/drum_synth.py": "DrumSynth",
+        "instruments/drumsynth.py": "DrumSynth",
+        "instruments/foley.py": "Foley Engine",
+        "instruments/genres.py": "Session",
+        "instruments/parameterized_synths.py": "Parameterized Synths",
+        "instruments/physical_synth.py": "Physical Synth",
+        "instruments/spectral_synth.py": "Spectral Synth",
+        "instruments/granular.py": "Granular Synth",
+        "instruments/wavetable.py": "Wavetable Synth",
+        "instruments/faust_synths.py": "Instrument",
+        "instruments/faust_world.py": "Instrument",
+        "instruments/faust_sfx.py": "SFX Generator",
+        "fx/chain.py": "FX Chain",
+        "fx/effect_rack.py": "Audio Effect Rack",
+        "fx/spatial.py": "Spatial Audio FX",
+        "fx/studio_reverb.py": "Studio Reverb Suite",
+        "fx/creative_media.py": "Creative & Media FX",
+        "fx/spectral.py": "Spectral FX",
+        "fx/linear_eq.py": "Linear-Phase & Match EQ",
+        "fx/routing.py": "Sidechain Route",
+        "fx/master.py": "Mix",
+        "fx/restoration.py": "Audio Restoration FX",
+        "fx/effects.py": "FX Chain",
+        "fx/modular.py": "Mid-Side & Frequency-Split FX",
+        "fx/reverb.py": "Convolution Reverb",
+        "fx/dynamics.py": "FX Chain",
+        "fx/saturation.py": "FX Chain",
+        "fx/console.py": "FX Chain",
+        "fx/amp_cab.py": "Amp/Cab & Vocal DSP",
+        "fx/vocal_dsp.py": "Amp/Cab & Vocal DSP",
+        "fx/studio_chains.py": "FX Chain",
+        "fx/oversample.py": "FX Chain",
+        "fx/presets.py": "Preset",
+        "fx/validation.py": "FX Chain",
+        "assembly/session.py": "Session",
+        "assembly/dawproject.py": "DAWproject",
+        "assembly/catalog.py": "Instrument Protocol & Registry",
+        "assembly/registry.py": "Instrument Protocol & Registry",
+        "assembly/presets.py": "Preset",
+        "assembly/workflow.py": "Session",
+        "assembly/drum_replace.py": "Stem Separation & Drum Replacement",
+        "assembly/asset_bundle.py": "Asset Bundle",
+        "assembly/render_queue.py": "Render Queue",
+    }
+    src_root = REPO_ROOT / "src" / "vibewhl"
+    live_public_modules: set[str] = set()
+    for subpkg in ("theory", "core", "instruments", "fx", "assembly"):
+        for path in (src_root / subpkg).glob("*.py"):
+            if path.name == "__init__.py" or path.name.startswith("_"):
+                continue
+            rel = f"{subpkg}/{path.name}"
+            if rel in deprecated_shims:
+                continue
+            live_public_modules.add(rel)
+
+    unmapped_modules = sorted(live_public_modules - set(module_to_glossary))
+    assert not unmapped_modules, (
+        "Live public subpackage modules missing GLOSSARY.md mapping: "
+        f"{unmapped_modules}"
+    )
+    missing_mod_terms = sorted(
+        {
+            module_to_glossary[m]
+            for m in live_public_modules
+            if module_to_glossary[m] not in terms
+        }
+    )
+    assert not missing_mod_terms, (
+        f"GLOSSARY.md is missing canonical terms for live modules: {missing_mod_terms}"
+    )
+
+    # 3. Key domain primitives & post-PR #196 capabilities must also be defined.
+    for required_term in (
         "Track",
-        "Pattern",
         "Clip",
-        "Playlist",
         "Section",
         "Chord Lane",
         "Bus",
-        "Aux Bus",
-        "Automation Lane",
         "Modulator",
-        "Modulation Graph",
-        "MIDI FX Chain",
-        "Session",
-        "DAWproject",
-        "Instrument",
-        "Instrument Protocol & Registry",
-        "SoundFont",
-        "SFZ Bank",
-        "SFX Generator",
-        "Foley Engine",
-        "DrumSynth",
-        "Drum Kit",
-        "Sample Instrument",
         "Multi-Zone Sampler",
         "Beat Slicer",
-        "Wavetable Synth",
-        "Granular Synth",
-        "Parameterized Synths",
-        "Preset",
-        "FX Chain",
-        "Mid-Side & Frequency-Split FX",
-        "Amp/Cab & Vocal DSP",
-        "Sidechain Route",
         "Render Bundle",
-        "Mix",
         "Stem",
-        "Audio Analyzer",
-        "Export Config & Dither Mode",
-        "Playback Engine",
-        "SMS Synthesis & Mix Reverse-Engineering",
-        "Audio Stream I/O",
-        "Track Freeze",
-        "Elastic Warp",
-        "Score Interchange",
-        "Audio-to-MIDI Transcription",
-        "Audio Restoration FX",
-    }
-    missing = sorted(required_terms - terms)
-    assert not missing, f"GLOSSARY.md is missing canonical terms: {missing}"
+        "VCA Group",
+        "Mix Variant",
+        "Render Plan",
+        "Export Wildcards",
+        "WAV RIFF Chunks",
+        "Archive Security",
+    ):
+        assert required_term in terms, (
+            f"GLOSSARY.md missing key domain term: {required_term!r}"
+        )
+    assert "vibewhl.core._archive_security" in glossary_text
 
 
 def test_glossary_has_no_self_contradictory_avoid_terms() -> None:
@@ -204,20 +345,36 @@ def test_glossary_has_no_self_contradictory_avoid_terms() -> None:
 
 
 def test_cli_init_and_render_help_use_session_terminology() -> None:
+    """Every live Typer subcommand help avoids unexempted 'song'/'project' terms."""
     runner = CliRunner()
-    for cmd in ("init", "render"):
+    commands = sorted(
+        cmd.name or cmd.callback.__name__.replace("_", "-")
+        for cmd in app.registered_commands
+        if cmd.callback is not None
+    )
+    assert commands, "Expected registered Typer commands on vibewhl.cli.app"
+
+    violations: list[str] = []
+    for cmd in commands:
         res = runner.invoke(app, [cmd, "--help"])
-        assert res.exit_code == 0, res.output
+        assert res.exit_code == 0, f"`vibewhl {cmd} --help` failed:\n{res.output}"
         clean = _strip_ansi(res.output)
-        assert "Session" in clean, (
-            f"`vibewhl {cmd} --help` should reference Session:\n{clean}"
-        )
-        assert not re.search(r"\bsong\b", clean, re.IGNORECASE), (
-            f"`vibewhl {cmd} --help` must not use forbidden term 'song':\n{clean}"
-        )
-        assert not re.search(r"\bproject\b", clean, re.IGNORECASE), (
-            f"`vibewhl {cmd} --help` must not use forbidden term 'project':\n{clean}"
-        )
+        if cmd in ("init", "render"):
+            assert "Session" in clean, (
+                f"`vibewhl {cmd} --help` should reference Session:\n{clean}"
+            )
+        # Allow explicit .dawproject / DAWproject interchange format references.
+        scrubbed = re.sub(r"\.?dawproject", "", clean, flags=re.IGNORECASE)
+        if re.search(r"\bsongs?\b", scrubbed, re.IGNORECASE):
+            violations.append(
+                f"`vibewhl {cmd} --help` uses forbidden term 'song':\n{clean}"
+            )
+        if re.search(r"\bprojects?\b", scrubbed, re.IGNORECASE):
+            violations.append(
+                f"`vibewhl {cmd} --help` uses forbidden term 'project':\n{clean}"
+            )
+
+    assert not violations, "\n\n".join(violations)
 
 
 def _identifier_words(name: str) -> set[str]:
@@ -239,23 +396,49 @@ def test_public_exports_avoid_unaliased_forbidden_synonyms() -> None:
         "songs",
         "project",
         "projects",
+        "bounce",
+        "bounces",
     }
+    # Intentional domain-distinct exceptions across canonical subpackages:
+    # - AudioEffectRack / InstrumentRack / RackLayer / RackLayerSpec (named Rack containers)
+    # - SMSChannelModel (stereo L/R audio channel model, distinct from mixer Tracks)
+    intentional_exceptions: dict[str, frozenset[str]] = {
+        "vibewhl": frozenset(),
+        "vibewhl.core": frozenset({"RackLayerSpec", "SMSChannelModel"}),
+        "vibewhl.fx": frozenset({"AudioEffectRack"}),
+        "vibewhl.instruments": frozenset({"InstrumentRack", "RackLayer"}),
+        "vibewhl.assembly": frozenset(),
+        "vibewhl.theory": frozenset(),
+    }
+    packages = (
+        ("vibewhl", vibewhl),
+        ("vibewhl.core", core_pkg),
+        ("vibewhl.fx", fx_pkg),
+        ("vibewhl.instruments", instruments_pkg),
+        ("vibewhl.assembly", assembly_pkg),
+        ("vibewhl.theory", theory_pkg),
+    )
 
-    for name in vibewhl.__all__:
-        overlap = _identifier_words(name) & forbidden_tokens
-        assert not overlap, (
-            f"Top-level export {name!r} uses forbidden term(s): {sorted(overlap)}"
+    for pkg_name, pkg in packages:
+        deprecated = getattr(pkg, "_DEPRECATED_ALIASES", frozenset())
+        allowed = intentional_exceptions[pkg_name]
+        # Guard against stale exemptions (e.g., removed RackMacroBinding).
+        stale_allowed = allowed - set(pkg.__all__)
+        assert not stale_allowed, (
+            f"Stale exemption(s) in {pkg_name}: {sorted(stale_allowed)}"
         )
+        for name in pkg.__all__:
+            if name in deprecated or name in allowed:
+                continue
+            overlap = _identifier_words(name) & forbidden_tokens
+            assert not overlap, (
+                f"Canonical {pkg_name} export {name!r} uses forbidden term(s): {sorted(overlap)}"
+            )
 
-    deprecated_fx = getattr(fx_pkg, "_DEPRECATED_ALIASES", frozenset())
-    canonical_rack_exports = frozenset({"AudioEffectRack", "RackMacroBinding"})
-    for name in fx_pkg.__all__:
-        if name in deprecated_fx or name in canonical_rack_exports:
-            continue
-        overlap = _identifier_words(name) & forbidden_tokens
-        assert not overlap, (
-            f"Canonical vibewhl.fx export {name!r} uses forbidden term(s): {sorted(overlap)}"
-        )
+    # Intentional Session bounce methods (offline in-place bounce) are allowed on Session.
+    session_bounce_methods = frozenset({"bounce_track", "bounce_in_place"})
+    for method_name in session_bounce_methods:
+        assert callable(getattr(vibewhl.Session, method_name, None))
 
 
 def test_racks_and_channel_utility_deprecation_aliases() -> None:
@@ -354,6 +537,6 @@ def test_adr_index_documents_all_adrs_and_0004_gap() -> None:
     )
 
     adr_files = sorted(p.name for p in ADR_DIR.glob("[0-9][0-9][0-9][0-9]-*.md"))
-    assert len(adr_files) >= 18
+    assert len(adr_files) >= 23
     for fname in adr_files:
         assert fname in content, f"docs/adr/README.md does not list {fname}"

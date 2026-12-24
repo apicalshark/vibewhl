@@ -162,12 +162,6 @@ def _semitones_to_midi_pitchwheel_checked(
     return clamped, was_clamped
 
 
-def _semitones_to_midi_pitchwheel(semitones: float, bend_range: float) -> int:
-    """Convert semitones to signed 14-bit MIDI pitchwheel value clamped to [-8192, 8191]."""
-    clamped, _ = _semitones_to_midi_pitchwheel_checked(semitones, bend_range)
-    return clamped
-
-
 def _normalize_meter_pair(
     numerator: int,
     denominator: int,

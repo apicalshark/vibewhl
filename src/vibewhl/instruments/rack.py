@@ -1014,10 +1014,10 @@ class InstrumentRack(ExpressiveInstrumentMixin):
             MacroBindingSpec,
             Preset,
             RackLayerSpec,
-            _fx_chain_to_specs,
             _midi_fx_chain_to_specs,
             preset_from_instrument,
         )
+        from vibewhl.fx.presets import fx_chain_to_specs
 
         self.validate_bindings()
         layer_specs: list[RackLayerSpec] = []
@@ -1041,9 +1041,7 @@ class InstrumentRack(ExpressiveInstrumentMixin):
                     midi_fx_seed=int(layer.midi_fx.seed)
                     if layer.midi_fx is not None
                     else 0,
-                    effects=_fx_chain_to_specs(layer.fx)
-                    if layer.fx is not None
-                    else [],
+                    effects=fx_chain_to_specs(layer.fx) if layer.fx is not None else [],
                     gain_db=layer.gain_db,
                     pan=layer.pan,
                     mute=layer.mute,
@@ -1070,7 +1068,7 @@ class InstrumentRack(ExpressiveInstrumentMixin):
             name=name or self.name,
             kind="instrument_rack",
             tags=list(tags or []),
-            effects=_fx_chain_to_specs(self.fx) if self.fx is not None else [],
+            effects=fx_chain_to_specs(self.fx) if self.fx is not None else [],
             layers=layer_specs,
             macros=dict(self.macros),
             macro_bindings=binding_specs,
@@ -1087,11 +1085,11 @@ class InstrumentRack(ExpressiveInstrumentMixin):
         allowed_root: str | Any | None = None,
     ) -> InstrumentRack:
         """Reconstruct an ``InstrumentRack`` from a ``kind='instrument_rack'`` ``Preset``."""
-        from vibewhl.core.presets import (
-            _build_chain_from_specs,
-            _build_midi_fx_chain_from_specs,
-            build_instrument_from_preset,
-        )
+        from vibewhl.core._hooks import get_build_instrument_from_preset_handler
+        from vibewhl.core.presets import Preset, _build_midi_fx_chain_from_specs
+        from vibewhl.fx.presets import build_fx_chain_from_preset
+
+        build_instrument_from_preset = get_build_instrument_from_preset_handler()
 
         if preset.kind != "instrument_rack":
             raise ValueError(
@@ -1114,7 +1112,9 @@ class InstrumentRack(ExpressiveInstrumentMixin):
                 else None
             )
             layer_fx = (
-                _build_chain_from_specs(lspec.effects, preset.name)
+                build_fx_chain_from_preset(
+                    Preset(name=preset.name, kind="fx_chain", effects=lspec.effects)
+                )
                 if lspec.effects
                 else None
             )
@@ -1140,7 +1140,9 @@ class InstrumentRack(ExpressiveInstrumentMixin):
             )
 
         rack_fx = (
-            _build_chain_from_specs(preset.effects, preset.name)
+            build_fx_chain_from_preset(
+                Preset(name=preset.name, kind="fx_chain", effects=preset.effects)
+            )
             if preset.effects
             else None
         )
