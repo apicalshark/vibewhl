@@ -146,7 +146,11 @@ vibewhl/
 │   │   ├── _preset_validation.py   # Layer 2 preset source/path-gate validation (`_validate_preset_paths`, `_validate_preset_source`)
 │   │   └── {_faust_stereo,_sample_index,_tuning,_voice_mod,_wavetable_bank}.py  # Internal stereo Faust, sample index, tuning, voice modulation, and multi-frame wavetable bank helpers
 │   ├── fx/                         # Layer 2: studio effects, restoration, spatial, spectral, routing, mastering, and FX preset builders
-│   │   ├── chain.py                # Chainable Pedalboard wrapper + Faust split-band de-esser (136 cataloged FX stages) across 117 `FX_STAGE_REGISTRY` stages
+│   │   ├── chain.py                # Chainable Pedalboard wrapper + Faust split-band de-esser (220 cataloged FX stages) across 117 `FX_STAGE_REGISTRY` stages
+│   │   ├── aquanode_reverb_delay.py # 15 clean-room Aquanode reverbs, delays & time-stretch FX (`AquatonReverb`, `BloomReverb`, `SmoothHall`, `ShimmerReverb`, `SpringerReverb`, `SpringTank`, `ADelaySR`, `DubEcho`, `TapeEcho`, `MultibandDelay`, `FreeDelay`, `BeatRepeat`, `BeatStretcher`, `AudioStretcher`, `ChorusVerb83`)
+│   │   ├── aquanode_filters_eq.py  # 22 clean-room Aquanode filters, EQs, resonators & convolution FX (`BandpassModulator`, `AutoMorphEQ`, `FlowEQ`, `FullFilter`, `PlayableEQ`, `PitchControlEQ`, `PitchLockFilter`, `CenterComb`, `CombFilterStereo`, `EqualLoudness`, `FilterTableEQ`, `Graphic7EQ`, `ProgramEQ`, `ResonanceSuppressor`, `WarmLadder`, `AquaFilter`, `PanFilter`, `ResonateBank`, `ModalBody`, `CepstralIR`, `IRConvolve`, `IRForge`)
+│   │   ├── aquanode_mod_dynamics.py # 32 clean-room Aquanode distortion, modulation, glitch, vocoder, dynamics, utility & pitch FX (`ClipPreserve`, `SplineFolder`, `NyquistFolder`, `ClipFold`, `SRReduce`, `NoiseExciter`, `LiquidChorus`, `AquaChorus`, `PhorestPhaser`, `StereoPhaser`, `Circulator`, `Ensemble`, `Rotary`, `TapeWobble`, `TapElectric`, `QuadratureStereo`, `TapeStop`, `Stutter`, `Reverser`, `TranceGate`, `VocodeBank`, `AlphaBetaFX`, `VitaFX`, `AnyFM`, `FETComp`, `OptoComp`, `ThreeBandComp`, `SidechainComp`, `PrecisionUtility`, `BandSplitter`, `SineRetuner`, `LivePitchFormant`)
+│   │   ├── aquanode_spectral.py    # 14 Aquanode Spectral Suite STFT processors + `EcoSee` bioacoustic analyzer (`SpectralCompare`, `SpectralCompress`, `SpectralEdit`, `SpectralEnhance`, `SpectralFilter`, `SpectralGate`, `SpectralLatency`, `SpectralLock`, `SpectralMorph`, `CepstralMorph`, `SpectralSmoothe`, `SpectralResolve`, `SpectralStereoize`, `SpecDiff`, `EcoSee`)
 │   │   ├── effect_rack.py          # `AudioEffectRack`, `EffectChain`, `MacroBinding` (parallel/selector chains with 8 macros & presets)
 │   │   ├── spatial.py              # Spatial audio FX (`binaural_pan`, `binaural_orbit`, `spatial_room`)
 │   │   ├── studio_reverb.py        # 7-algorithm `studio_reverb`, `spring_reverb`, `gated_reverb`, `STUDIO_REVERB_MODES`
@@ -174,7 +178,8 @@ vibewhl/
 │   └── assembly/                   # Layer 3: multi-backend orchestration, discovery catalogs, registry, workflow, and `.dawproject` interchange
 │       ├── session.py              # Session (`trim_db`/`fader_db`, `replace_track`, `remove_track`, `Session.validate()`, `Session.inspect()`, `Session.inspect_text()`, `list_targets()`), Track, Bus -> Render Bundle
 │       ├── dawproject.py           # Pure-Python `.dawproject` v1.0 XML/ZIP import and export
-│       ├── catalog.py              # `instrument_catalog()` (85 instruments), `effect_catalog()` (136 FX stages), `subsystem_catalog()`, `studio_catalog()`, `CatalogRegistry`
+│       ├── catalog.py              # `instrument_catalog()` (85 instruments), `effect_catalog()` (220 FX stages), `subsystem_catalog()`, `studio_catalog()`, `CatalogRegistry`
+│       ├── aquanode_palettes.py    # Curated Aquatic, Ambient, Dub & Colorbass studio palettes (`AQUANODE_PALETTES`, `AquanodePalette`, `get_aquanode_palette`, `list_aquanode_palettes`)
 │       ├── registry.py             # `InstrumentRegistry` & `get_instrument_registry()`
 │       ├── presets.py              # Multi-instrument `build_instrument_from_preset()` and preset assembly helpers
 │       ├── workflow.py             # `create_studio_session()` 4-bus + 2-aux studio console template
